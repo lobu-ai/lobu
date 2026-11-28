@@ -20,6 +20,8 @@ import type { ToolContext } from "../../../registry";
 import { isPublicReader } from "../../../access-control";
 import type { ConnectorPolicyPrincipal } from "../../../../authz/connector-policy";
 import { resolvePolicyPrincipal } from "../../../../authz/policy-principal";
+import { compileRunConnectionVisibility } from "../../../../authz/connection-visibility";
+import { authzScopeFromToolContext } from "../../../../authz/scope";
 import { listOrgActivity } from "../activity-feed";
 import { ENTITY_CHANGE_ACTION_KEYS } from "../../run-decider";
 import {
@@ -39,6 +41,7 @@ export async function handleListActivity(
 	const result = await listOrgActivity({
 		organizationId: ctx.organizationId,
 		userId: ctx.userId,
+		automationReadPrincipalId: ctx.automationReadPrincipalId,
 		ownerSlug,
 		limit: args.limit,
 		includeNotifications: args.include_notifications,
@@ -47,7 +50,6 @@ export async function handleListActivity(
 		kinds: args.kinds,
 		agentId: args.agent_id,
 		caller: ctx,
-		publicReader: isPublicReader(ctx),
 	});
 	return {
 		action: "list_activity",
@@ -110,6 +112,18 @@ function publicRunRecord(
 		created_at,
 		completed_at,
 	};
+}
+
+/**
+ * A run on a connection is readable exactly when that connection is: its input
+ * and output are the connection's data. Shared by list_runs (count and page,
+ * so `total` cannot leak hidden runs) and get_run (a hidden run reads as a
+ * missing one). The fragment embeds only server-derived values, escaped.
+ */
+function runVisibility(sql: ReturnType<typeof getDb>, ctx: ToolContext) {
+  return sql.unsafe(
+    compileRunConnectionVisibility(authzScopeFromToolContext(ctx), "r"),
+  );
 }
 
 /**
@@ -176,7 +190,7 @@ export async function handleListRuns(
   const sql = getDb();
 
   // Shared WHERE fragment so the count and page queries can't drift apart.
-  let where = sql`r.organization_id = ${ctx.organizationId}`;
+  let where = sql`r.organization_id = ${ctx.organizationId} ${runVisibility(sql, ctx)}`;
   if (args.run_types && args.run_types.length > 0) {
     // fetch_types:false means JS arrays aren't auto-serialized — use the
     // PG array-literal helpers (see db/client.ts).
@@ -327,6 +341,7 @@ export async function handleGetRun(
     WHERE r.id = ${args.run_id}
       AND r.organization_id = ${ctx.organizationId}
       AND r.run_type <> ALL(${pgTextArray([...LIST_RUNS_DEFAULT_EXCLUDED_RUN_TYPES])}::text[])
+      ${runVisibility(sql, ctx)}
     LIMIT 1
   `;
 	if (rows.length === 0) return withFailureCode({ error: "Run not found" }, "NOT_FOUND");

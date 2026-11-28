@@ -16,6 +16,8 @@
  *    server-derived values escaped into the SQL, for tagged-template queries
  *    with no `$n` param list.
  *  - {@link compileConnectionRowVisibility} — for the `connections` row itself.
+ *  - {@link compileRunConnectionVisibility} — for a `runs` row: the row rule
+ *    applied to the run's connection, soft-deleted connections included.
  *
  * Rule: a connection is visible when `visibility = 'org'` OR it is the
  * principal's own private connection (`created_by = principal`). A `null`
@@ -109,4 +111,24 @@ export function compileConnectionFkVisibilityLiteral(scope: AuthzScope, tableAli
  */
 export function compileConnectionRowVisibility(scope: AuthzScope, tableAlias: string): string {
   return `AND ${connectionVisibilityPredicate(tableAlias, scope.principal == null ? null : sqlLiteral(scope.principal))}`;
+}
+
+/**
+ * Predicate for a `runs` row. A run that targets a connection carries that
+ * connection's operation input and output (attachments included), so it is
+ * readable exactly when the connection row is: the
+ * {@link compileConnectionRowVisibility} rule, with no role bypass. A run with
+ * no `connection_id` stays visible.
+ *
+ * Unlike the FK form, a soft-deleted connection does not hide its runs:
+ * deleting a connection neither exposes a private connection's history nor
+ * erases an org connection's. Same plain-SQL `AND (...)` shape as the row form,
+ * usable in tagged templates via `sql.unsafe(fragment)`.
+ */
+export function compileRunConnectionVisibility(scope: AuthzScope, runAlias: string): string {
+  return `AND (${runAlias}.connection_id IS NULL OR ${runAlias}.connection_id IN (
+      SELECT rc.id FROM public.connections rc
+      WHERE rc.organization_id = ${sqlLiteral(scope.organizationId)}
+        ${compileConnectionRowVisibility(scope, 'rc')}
+    ))`;
 }

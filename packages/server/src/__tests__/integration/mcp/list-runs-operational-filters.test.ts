@@ -18,12 +18,15 @@
 
 import { beforeAll, describe, expect, it } from "vitest";
 import type { Env } from "../../../index";
+import { publicVisitorContext } from "../../../authz/public-browse-context";
 import { manageOperations } from "../../../tools/admin/manage_operations";
 import type { ToolContext } from "../../../tools/registry";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
+	addUserToOrganization,
 	createTestConnection,
 	createTestOrganization,
+	createTestUser,
 } from "../../setup/test-fixtures";
 
 const env = {} as Env;
@@ -264,5 +267,167 @@ describe("manage_operations list_runs — operational filters (#2051)", () => {
 				ctx(),
 			),
 		).rejects.toThrow(/before_created_at/i);
+	});
+});
+
+/**
+ * A member's private OAuth connection in a public workspace: the runs of that
+ * connection carry the member's operation input and output, including
+ * attachment download URLs. They follow the connection's visibility, so only
+ * its creator reads them; another member, an owner who is not the creator,
+ * and an anonymous reader of the public org see neither the rows, nor their
+ * count, nor a get_run that differs from a missing run.
+ */
+describe("manage_operations list_runs / get_run — private connection runs", () => {
+	let orgId: string;
+	let creatorId: string;
+	let otherMemberId: string;
+	let ownerId: string;
+	let privateConnId: number;
+	let privateRunId: number;
+	let orgRunId: number;
+	let unscopedRunId: number;
+	const capture = "https://files.example.test/lobu/api/v1/files/synthetic-capture?token=t";
+
+	const memberCtx = (userId: string, memberRole: string): ToolContext => ({
+		organizationId: orgId,
+		userId,
+		memberRole,
+		isAuthenticated: true,
+		tokenType: "oauth",
+		scopes: ["mcp:read"],
+		scopedToOrg: false,
+		allowCrossOrg: false,
+	});
+	// Resolved lazily: it.each rows are built before beforeAll creates the users.
+	const readers: Array<[string, () => ToolContext]> = [
+		["another member", () => memberCtx(otherMemberId, "member")],
+		["an owner who is not the creator", () => memberCtx(ownerId, "owner")],
+		[
+			"an anonymous public-org reader",
+			() =>
+				publicVisitorContext(orgId, {
+					requestUrl: "https://lobu.example.test/api/runs",
+					baseUrl: "https://lobu.example.test",
+				}),
+		],
+	];
+
+	const listRunsAs = async (ctx: ToolContext, extra: Record<string, unknown> = {}) => {
+		const res = (await manageOperations(
+			{ action: "list_runs", limit: 100, ...extra },
+			env,
+			ctx,
+		)) as { runs?: Array<Record<string, unknown>>; total?: number };
+		expect(res.runs, JSON.stringify(res)).toBeDefined();
+		return { runs: res.runs ?? [], total: Number(res.total ?? 0) };
+	};
+	const getRunAs = async (ctx: ToolContext, runId: number) =>
+		(await manageOperations(
+			{ action: "get_run", run_id: runId },
+			env,
+			ctx,
+		)) as Record<string, unknown>;
+
+	beforeAll(async () => {
+		const org = await createTestOrganization({
+			name: "Private Connection Runs",
+			visibility: "public",
+		});
+		orgId = org.id;
+		const creator = await createTestUser();
+		const otherMember = await createTestUser();
+		const owner = await createTestUser();
+		creatorId = creator.id;
+		otherMemberId = otherMember.id;
+		ownerId = owner.id;
+		await addUserToOrganization(creatorId, orgId, "member");
+		await addUserToOrganization(otherMemberId, orgId, "member");
+		await addUserToOrganization(ownerId, orgId, "owner");
+
+		const privateConn = await createTestConnection({
+			organization_id: orgId,
+			connector_key: "synthetic_personal",
+			visibility: "private",
+			created_by: creatorId,
+			createDefaultFeed: false,
+		});
+		privateConnId = privateConn.id;
+		const orgConn = await createTestConnection({
+			organization_id: orgId,
+			connector_key: "synthetic_shared",
+			visibility: "org",
+			created_by: creatorId,
+			createDefaultFeed: false,
+		});
+
+		const db = getTestDb();
+		const inserted = (await db`
+      INSERT INTO runs (organization_id, run_type, connection_id, connector_key, action_key, action_input, action_output, status, created_by_user_id, created_at, run_at)
+      VALUES
+        (${orgId}, 'action', ${privateConnId}, 'synthetic_personal', 'capture_screen',
+         ${db.json({ note: "private input" })},
+         ${db.json({ state: "private state", attachments: [{ artifact_id: "synthetic-capture", download_url: capture }] })},
+         'completed', ${creatorId}, now(), now()),
+        (${orgId}, 'action', ${orgConn.id}, 'synthetic_shared', 'shared_read',
+         ${db.json({ note: "shared input" })}, ${db.json({ state: "shared state" })},
+         'completed', ${creatorId}, now(), now()),
+        (${orgId}, 'automation', NULL, NULL, NULL, NULL, NULL, 'completed', NULL, now(), now())
+      RETURNING id
+    `) as unknown as Array<{ id: number }>;
+		privateRunId = Number(inserted[0].id);
+		orgRunId = Number(inserted[1].id);
+		unscopedRunId = Number(inserted[2].id);
+	});
+
+	it("lists the private connection's run, with its output, to its creator", async () => {
+		const { runs, total } = await listRunsAs(memberCtx(creatorId, "member"));
+		expect(new Set(runs.map((r) => Number(r.id)))).toEqual(
+			new Set([privateRunId, orgRunId, unscopedRunId]),
+		);
+		expect(total).toBe(3);
+		expect(JSON.stringify(runs)).toContain(capture);
+		const own = await getRunAs(memberCtx(creatorId, "member"), privateRunId);
+		expect((own.run as Record<string, unknown> | undefined)?.id).toBe(privateRunId);
+	});
+
+	it.each(readers)("hides the private connection's runs and count from %s", async (_, readerCtx) => {
+		const ctx = readerCtx();
+		const { runs, total } = await listRunsAs(ctx);
+		expect(new Set(runs.map((r) => Number(r.id)))).toEqual(
+			new Set([orgRunId, unscopedRunId]),
+		);
+		expect(total).toBe(2);
+		expect(JSON.stringify(runs)).not.toContain(capture);
+
+		const scoped = await listRunsAs(ctx, { connection_id: privateConnId });
+		expect(scoped).toEqual({ runs: [], total: 0 });
+	});
+
+	it.each(readers)("answers get_run for the private run as if it did not exist, to %s", async (_, readerCtx) => {
+		const ctx = readerCtx();
+		const hidden = await getRunAs(ctx, privateRunId);
+		const missing = await getRunAs(ctx, privateRunId + 1_000_000);
+		expect(hidden).toEqual(missing);
+		expect(hidden.run).toBeUndefined();
+
+		const shared = await getRunAs(ctx, orgRunId);
+		expect((shared.run as Record<string, unknown> | undefined)?.id).toBe(orgRunId);
+		const unscoped = await getRunAs(ctx, unscopedRunId);
+		expect((unscoped.run as Record<string, unknown> | undefined)?.id).toBe(unscopedRunId);
+	});
+
+	// Runs last: it soft-deletes the connections the earlier cases read.
+	it("keeps the rule after the connections are soft-deleted", async () => {
+		await getTestDb()`
+      UPDATE connections SET deleted_at = now() WHERE organization_id = ${orgId}
+    `;
+		const creator = await listRunsAs(memberCtx(creatorId, "member"));
+		expect(creator.total).toBe(3);
+		const other = await listRunsAs(memberCtx(otherMemberId, "member"));
+		expect(new Set(other.runs.map((r) => Number(r.id)))).toEqual(
+			new Set([orgRunId, unscopedRunId]),
+		);
+		expect(other.total).toBe(2);
 	});
 });
