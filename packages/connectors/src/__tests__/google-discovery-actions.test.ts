@@ -281,6 +281,22 @@ describe('generic execute', () => {
     }
   );
 
+  test.each([
+    [404, { error: { code: 404, message: 'Requested entity was not found.', status: 'NOT_FOUND' } }, 'NOT_FOUND'],
+    [400, { error: { code: 400, message: 'Invalid id value', status: 'INVALID_ARGUMENT' } }, 'VALIDATION'],
+    [401, { error: { code: 401, message: 'Invalid Credentials', status: 'UNAUTHENTICATED' } }, 'AUTH_INVALID'],
+    [403, { error: { code: 403, message: 'Forbidden', status: 'PERMISSION_DENIED' } }, 'AUTH_INVALID'],
+    [500, { error: { code: 500, message: 'Backend Error' } }, 'UPSTREAM_5XX'],
+  ] as const)('reports HTTP %i with the typed runtime error_code', async (status, body, toolCode) => {
+    const http = { raw: async () => response(status, body) };
+    const result = await executeGoogleAction(
+      compiledApis.gmail_v1,
+      { actionKey: 'users_messages_get', input: { id: 'M1' }, credentials: null, config: {} },
+      http as never
+    );
+    expect(result).toMatchObject({ success: false, error_code: toolCode, output: { http_status: status } });
+  });
+
   test('returns an ActionResult when transport fails', async () => {
     const result = await executeGoogleAction(
       compiledApis.calendar_v3,

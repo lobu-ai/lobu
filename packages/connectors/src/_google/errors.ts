@@ -9,6 +9,7 @@
  * so the distinction is read from those enums once, here, and passed on as a
  * code; nothing downstream re-matches message text.
  */
+import type { ActionResult } from '@lobu/connector-sdk';
 
 export type GoogleErrorCode =
   | 'rate_limited'
@@ -22,6 +23,26 @@ export type GoogleErrorCode =
   | 'invalid_request'
   | 'server_error'
   | 'unknown';
+
+/**
+ * The runtime's typed code for each Google failure, so the server records an
+ * upstream refusal by kind (a missing message is the caller's, a 5xx is
+ * Google's) instead of as a Lobu system fault. Codes with no catalog
+ * equivalent stay unclassified.
+ */
+export const GOOGLE_TOOL_ERROR_CODES: Record<GoogleErrorCode, ActionResult['error_code']> = {
+  rate_limited: 'RATE_LIMITED',
+  quota_exhausted: 'RATE_LIMITED',
+  scope_insufficient: 'AUTH_INVALID',
+  api_disabled: undefined,
+  auth_expired: 'AUTH_INVALID',
+  permission_denied: 'AUTH_INVALID',
+  not_found: 'NOT_FOUND',
+  cursor_expired: undefined,
+  invalid_request: 'VALIDATION',
+  server_error: 'UPSTREAM_5XX',
+  unknown: undefined,
+};
 
 export interface GoogleError {
   code: GoogleErrorCode;
