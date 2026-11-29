@@ -249,6 +249,10 @@ export async function readAuthoredRelationshipPage(
       AND jsonb_typeof(${alias}.metadata_schema -> 'x-lobu-record-key') = 'string'))`);
   }
   if (!args.include_deleted) conditions.push('r.deleted_at IS NULL');
+  // A soft-deleted record keeps its links, and readableRelationships withholds
+  // them. Exclude them before LIMIT, or they take up the page in place of links
+  // to live records.
+  conditions.push('fe.deleted_at IS NULL', 'te.deleted_at IS NULL');
   if (args.direction === 'outbound') {
     conditions.push(endpointPredicate('from', endpoint, params));
   } else if (args.direction === 'inbound') {
