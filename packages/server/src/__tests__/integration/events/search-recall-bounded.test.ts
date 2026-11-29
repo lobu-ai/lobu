@@ -236,6 +236,43 @@ describe('recall query budget', () => {
     }
   });
 
+  it('matches substring punctuation literally in exact search and candidate recall', async () => {
+    const org = await createTestOrganization({ name: 'Recall Literal Substring Org' });
+    const markers = ['%__', '!%__', '\\%__'];
+    for (const [key, body] of [
+      ['literal', `Markers ${markers.join(' ')} are visible`],
+      ['other', 'Unrelated text with !xyz and %xy'],
+    ]) {
+      await insertEvent({
+        entityIds: [],
+        organizationId: org.id,
+        originId: `recall-punctuation-${key}`,
+        title: 'Recall punctuation',
+        content: body,
+        occurredAt: new Date('2026-01-01T00:00:00Z'),
+        semanticType: 'content',
+        originType: 'content',
+      });
+    }
+    const embedding = Array.from({ length: 768 }, (_, i) => (i === 0 ? 1 : 0));
+    for (const recall of [false, true]) {
+      for (const marker of markers) {
+        const result = await searchContentByText(marker, {
+          organization_id: org.id,
+          limit: 5,
+          sort_by: 'score',
+          include_total: false,
+          approximate_candidate_search: recall,
+          ...(recall ? { query_embedding: embedding } : {}),
+        });
+        expect.soft(
+          result.content.map((row) => row.origin_id),
+          `${recall ? 'Candidate recall' : 'Exact search'} for ${JSON.stringify(marker)}`
+        ).toEqual(['recall-punctuation-literal']);
+      }
+    }
+  });
+
   it(
     'reports partial coverage when embedding-less recall exceeds the budget',
     async () => {
