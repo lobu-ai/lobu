@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import { join } from "node:path";
+import { LOBU_CONFIG_DIR } from "../../../../internal/context.js";
 import {
   buildManagedMcpConnectorSource,
   hydrateManagedConnectorCatalog,
@@ -350,20 +353,37 @@ describe("loadManagedCloudConnectorCatalog", () => {
   };
 
   afterEach(() => {
+    mock.restore();
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
   });
 
-  // The grant owner is not a lender member, so a credential bound to their own
-  // workspace is refused by the lender. The lender's catalog is a public read.
-  test("reads the lender catalog without sending a credential", async () => {
-    process.env.LOBU_CLOUD_URL = "https://managed-cloud.example.test";
-    process.env.LOBU_CLOUD_CONTEXT = "managed-mcp-test-absent-context";
-    process.env.LOBU_CLOUD_PAT = "owl_pat_synthetic_home_workspace";
-    const requests: Request[] = [];
-    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  /** Serve synthetic CLI config files instead of the developer's own. */
+  function stubConfigFiles(files: { config?: unknown; credentials?: unknown }) {
+    const realReadFile = fs.readFile;
+    const byPath = new Map<string, unknown>([
+      [join(LOBU_CONFIG_DIR, "config.json"), files.config],
+      [join(LOBU_CONFIG_DIR, "credentials.json"), files.credentials],
+    ]);
+    spyOn(fs, "readFile").mockImplementation((async (
+      path: Parameters<typeof fs.readFile>[0],
+      options?: Parameters<typeof fs.readFile>[1]
+    ) => {
+      if (typeof path === "string" && byPath.has(path)) {
+        const content = byPath.get(path);
+        if (content === undefined) {
+          throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+        }
+        return JSON.stringify(content);
+      }
+      return realReadFile(path, options);
+    }) as typeof fs.readFile);
+  }
+
+  function catalogFetch(requests: Request[]): typeof fetch {
+    return (async (input: RequestInfo | URL, init?: RequestInit) => {
       requests.push(new Request(input, init));
       return Response.json({
         installed: {
@@ -383,18 +403,62 @@ describe("loadManagedCloudConnectorCatalog", () => {
         },
       });
     }) as typeof fetch;
+  }
+
+  // The grant owner is not a lender member, so a credential bound to their own
+  // workspace is refused by the lender. The lender's catalog is a public read.
+  // With no stored login, the headless LOBU_CLOUD_URL names the cloud, as it
+  // does for the runtime's managed token fetch.
+  test("reads a headless cloud's lender catalog without sending a credential", async () => {
+    stubConfigFiles({});
+    delete process.env.LOBU_CLOUD_CONTEXT;
+    process.env.LOBU_CLOUD_URL = "https://self-hosted-cloud.example.test";
+    process.env.LOBU_CLOUD_PAT = "owl_pat_synthetic_home_workspace";
+    const requests: Request[] = [];
 
     const catalog = await loadManagedCloudConnectorCatalog(
       "lobu-managed",
-      fetchImpl
+      catalogFetch(requests)
     );
 
     expect(catalog.map((definition) => definition.key)).toEqual([
       "mcp.atlassian",
     ]);
     expect(requests).toHaveLength(1);
-    expect(new URL(requests[0].url).pathname).toBe(
-      "/api/lobu-managed/manage_catalog"
+    const url = new URL(requests[0].url);
+    expect(url.origin).toBe("https://self-hosted-cloud.example.test");
+    expect(url.pathname).toBe("/api/lobu-managed/manage_catalog");
+    expect(requests[0].headers.has("authorization")).toBe(false);
+  });
+
+  test("reads from the logged-in cloud context before LOBU_CLOUD_URL", async () => {
+    stubConfigFiles({
+      config: {
+        contexts: {
+          "managed-mcp-logged-in": {
+            url: "https://logged-in-cloud.example.test",
+          },
+        },
+      },
+      credentials: {
+        version: 2,
+        contexts: {
+          "managed-mcp-logged-in": { accessToken: "synthetic-login-token" },
+        },
+      },
+    });
+    process.env.LOBU_CLOUD_CONTEXT = "managed-mcp-logged-in";
+    process.env.LOBU_CLOUD_URL = "https://self-hosted-cloud.example.test";
+    const requests: Request[] = [];
+
+    await loadManagedCloudConnectorCatalog(
+      "lobu-managed",
+      catalogFetch(requests)
+    );
+
+    expect(requests).toHaveLength(1);
+    expect(new URL(requests[0].url).origin).toBe(
+      "https://logged-in-cloud.example.test"
     );
     expect(requests[0].headers.has("authorization")).toBe(false);
   });

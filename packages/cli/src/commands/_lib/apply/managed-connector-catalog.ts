@@ -3,6 +3,7 @@ import {
   DEFAULT_CONTEXT_NAME,
   loadContextConfig,
 } from "../../../internal/context.js";
+import { loadCredentials } from "../../../internal/credentials.js";
 import { ValidationError } from "../../memory/_lib/errors.js";
 import { ApplyClient, type RemoteConnectorDefinition } from "./client.js";
 import type { DesiredState } from "./desired-state.js";
@@ -181,6 +182,10 @@ export async function hydrateManagedConnectorCatalog(
  * whose catalog is a public read, and the caller is normally not a lender
  * member, so the request carries no credential: a token bound to the caller's
  * own workspace would be refused there.
+ *
+ * The catalog comes from the same cloud the runtime fetches managed tokens
+ * from: the cloud context when it holds a stored login, otherwise the
+ * headless `LOBU_CLOUD_URL`, otherwise the context's default URL.
  */
 export async function loadManagedCloudConnectorCatalog(
   organizationSlug: string,
@@ -189,8 +194,12 @@ export async function loadManagedCloudConnectorCatalog(
   const contextName =
     process.env.LOBU_CLOUD_CONTEXT?.trim() || DEFAULT_CONTEXT_NAME;
   const config = await loadContextConfig().catch(() => null);
-  const cloudUrl =
-    config?.contexts[contextName]?.url ?? process.env.LOBU_CLOUD_URL?.trim();
+  const contextUrl = config?.contexts[contextName]?.url;
+  const hasStoredLogin = contextUrl
+    ? Boolean(await loadCredentials(contextName).catch(() => null))
+    : false;
+  const envUrl = process.env.LOBU_CLOUD_URL?.trim();
+  const cloudUrl = (hasStoredLogin ? contextUrl : envUrl) ?? contextUrl;
   if (!cloudUrl) {
     throw new ValidationError(
       `No Lobu Cloud URL is configured for context "${contextName}". Run \`lobu login --context ${contextName}\`, or set LOBU_CLOUD_URL.`
