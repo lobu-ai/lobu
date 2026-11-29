@@ -1304,6 +1304,17 @@ async function findConnectionlessEventByIdempotencyKey(
 }
 
 /**
+ * The run behind an Automation-written workspace row, under the same
+ * `acting_run_id` key config change rows carry, so every row one run wrote can
+ * be read back together. `events.run_id` stays the run that PRODUCED the event
+ * (a feed sync, an agent turn); a change an Automation's run caused is not
+ * that run's output.
+ */
+function actingRunMetadata(actingRunId: number | null): Record<string, string> {
+  return actingRunId == null ? {} : { acting_run_id: String(actingRunId) };
+}
+
+/**
  * Append a user/platform-authored workspace event and enqueue matching
  * Automations in the same transaction.
  *
@@ -1330,6 +1341,7 @@ export async function insertConnectionlessWorkspaceEvent(
         connectionId: null,
         automationId: producerAutomationId,
         metadata: {
+          ...actingRunMetadata(actingRunId),
           ...(params.metadata ?? {}),
           _lobu_idempotency_key: normalizedKey,
         },
@@ -1436,11 +1448,6 @@ export async function insertConnectionlessAuditEvent(
   // persisted `_lobu_idempotency_key`, which is the stripped form.
   const idempotencyKey = `${AUDIT_IDEMPOTENCY_KEY_PREFIX}${stripNul(params.originId)}`;
   const formattedEventType = formatAuditEventType(eventType);
-  const metadata: Record<string, unknown> = {
-    ...(params.metadata ?? {}),
-    _lobu_idempotency_key: idempotencyKey,
-    [AUDIT_EVENT_TYPE_METADATA_KEY]: formattedEventType,
-  };
   // Who caused this change. An explicit id wins over ambient scope so a writer
   // that already resolved its producer keeps saying so; absent both, the row is
   // a genuine root (a person, a cron tick, a connector sync).
@@ -1451,6 +1458,12 @@ export async function insertConnectionlessAuditEvent(
     actingScope != null && actingScope.automationId === producerAutomationId
       ? actingScope.runId
       : null;
+  const metadata: Record<string, unknown> = {
+    ...actingRunMetadata(actingRunId),
+    ...(params.metadata ?? {}),
+    _lobu_idempotency_key: idempotencyKey,
+    [AUDIT_EVENT_TYPE_METADATA_KEY]: formattedEventType,
+  };
 
   try {
     const eventParams = {
