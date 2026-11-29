@@ -56,14 +56,30 @@ describe('recall candidate routing', () => {
         approximate_candidate_search: true,
         agent_id: agentId,
       });
-      // Workspace-wide recall first reads its words' statistics in its own
-      // bounded transaction; both transactions carry the recall budget.
-      const transactions = agentId ? [queries] : [queries.slice(0, 4), queries.slice(4)];
-      expect(queries).toHaveLength(transactions.length * 4);
-      for (const statements of transactions) {
-        expect(statements[0]).toBe(`SET LOCAL statement_timeout = ${CANDIDATE_QUERY_TIMEOUT_MS}`);
-        expect(statements[1]).toBe(`SET LOCAL ivfflat.probes = ${CANDIDATE_IVFFLAT_PROBES}`);
-        expect(statements[2]).toBe('SET LOCAL ivfflat.iterative_scan = off');
+      // Workspace-wide recall reads word statistics, tries substring admission
+      // twice (the fixture has no free slots), then runs keyword/vector recall.
+      const transactions = agentId ? [queries] : [
+        queries.slice(0, 4), queries.slice(4, 6), queries.slice(6, 8), queries.slice(8),
+      ];
+      expect(transactions.map((statements) => statements.length)).toEqual(agentId ? [4] : [4, 2, 2, 4]);
+      const timeouts = transactions.map((statements) => {
+        const timeoutMs = Number(/^SET LOCAL statement_timeout = (\d+)$/.exec(statements[0])?.[1]);
+        expect(timeoutMs).toBeGreaterThan(0);
+        expect(timeoutMs).toBeLessThanOrEqual(CANDIDATE_QUERY_TIMEOUT_MS);
+        if (statements.length === 4) {
+          expect(statements[1]).toBe(`SET LOCAL ivfflat.probes = ${CANDIDATE_IVFFLAT_PROBES}`);
+          expect(statements[2]).toBe('SET LOCAL ivfflat.iterative_scan = off');
+        } else {
+          expect(statements[1]).toContain('pg_try_advisory_xact_lock');
+        }
+        return timeoutMs;
+      });
+      if (agentId) {
+        expect(timeouts).toEqual([CANDIDATE_QUERY_TIMEOUT_MS]);
+      } else {
+        // Time spent on statistics and admission comes out of the same deadline.
+        expect(timeouts[0]).toBeLessThan(CANDIDATE_QUERY_TIMEOUT_MS);
+        expect(timeouts.at(-1)).toBeLessThan(timeouts[0]);
       }
       expect(queries.at(-1)).toContain('WITH RECURSIVE');
     }
