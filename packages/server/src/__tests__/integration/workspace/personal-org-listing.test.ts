@@ -99,17 +99,21 @@ describe("workspace personal marker listing", () => {
 			process.env.LOBU_DISCOVERABLE_ORGS = " Listed-Sample ,";
 			process.env.LOBU_MANAGED_AUTH_ORGS = "managed-provider";
 
+			// The REST listing feeds the workspace picker; a lender is not a
+			// workspace, so only its members see it there.
 			const anonymous = await get("/api/organizations");
-			expect(slugs(await anonymous.json())).toEqual([
-				"listed-sample",
-				"managed-provider",
-			]);
+			expect(slugs(await anonymous.json())).toEqual(["listed-sample"]);
 
+			// The provider listing carries managed-auth offers, so the public
+			// lender stays in it even when LOBU_DISCOVERABLE_ORGS omits it.
 			const provider = getWorkspaceProvider();
 			const visitorList = await provider.listOrganizations(undefined, visitor.id);
 			expect(visitorList.map((organization) => organization.slug).sort()).toEqual(
 				["listed-sample", "managed-provider"],
 			);
+			expect(
+				(await provider.listOrganizations()).map((organization) => organization.slug),
+			).toContain("managed-provider");
 
 			// Members still see their own unlisted public workspace.
 			const ownerList = await provider.listOrganizations(undefined, owner.id);

@@ -153,6 +153,7 @@ import {
 import { getRuntimeInfo } from "./utils/runtime-info";
 import { getWorkspaceProvider } from "./workspace";
 import { joinPublicOrganization } from "./workspace/join-public";
+import { isManagedAuthLenderSlug } from "./workspace/managed-auth-discovery";
 
 export type { Env };
 
@@ -653,9 +654,9 @@ app.route("/connect", connectRoutes);
 
 /**
  * Managed-connector connection-token route — PAT-gated. A managed connector
- * lives in a PUBLIC org named in `LOBU_MANAGED_AUTH_ORGS` with a managed
- * `oauth_app`; a user joins it and
- * connects normally (a connection owned by them). Their LOCAL Lobu fetches a
+ * lives in a lender org named in `LOBU_MANAGED_AUTH_ORGS` with a managed
+ * `oauth_app`; a user authorizes through `connect_managed` without joining it
+ * and owns the resulting consent-only connection. Their LOCAL Lobu fetches a
  * fresh access token for its OWN user's connection via POST
  * /oauth/connection-token, authenticating with the user's cloud PAT. The
  * managed client secret + refresh token never leave the cloud.
@@ -1015,7 +1016,12 @@ app.get("/api/organizations", async (c) => {
 		// No session
 	}
 
-	const orgs = await provider.listOrganizations(search, userId);
+	// A managed-auth lender is listed to non-members only so SDK callers can
+	// read its offers. It is never a workspace to open, so this listing, which
+	// the app and CLI pick workspaces from, leaves it out for them.
+	const orgs = (await provider.listOrganizations(search, userId)).filter(
+		(org) => org.is_member || !isManagedAuthLenderSlug(org.slug),
+	);
 	// Membership is per-user authorization state: a cached `is_member: false`
 	// from the seconds after signup (before the member row commits) must never
 	// be replayed by a browser or intermediary cache — the client treats this

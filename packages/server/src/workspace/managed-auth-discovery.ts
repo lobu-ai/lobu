@@ -4,14 +4,19 @@ import { getDb, pgTextArray } from '../db/client';
  * Slugs of the workspaces that lend their OAuth apps to other Lobu users
  * (`LOBU_MANAGED_AUTH_ORGS`, comma-separated). Being public with an OAuth app
  * is not enough: a public workspace with its own app is an ordinary workspace
- * whose connections sync, so only a workspace named here is offered for
- * `connect_managed` and has its OAuth grants stamped consent-only.
+ * whose connections sync, so only a public workspace named here is offered for
+ * `connect_managed`. Nobody joins a lender: a grant belongs to its owner, who
+ * stays outside the lender.
  */
 export function managedAuthProviderSlugs(): string[] {
   return (process.env.LOBU_MANAGED_AUTH_ORGS ?? '')
     .split(',')
     .map((slug) => slug.trim().toLowerCase())
     .filter(Boolean);
+}
+
+export function isManagedAuthLenderSlug(slug: string | null | undefined): boolean {
+  return !!slug && managedAuthProviderSlugs().includes(slug.toLowerCase());
 }
 
 interface ManagedAuthConnectorOffer {

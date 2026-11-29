@@ -50,7 +50,8 @@ export interface RequestWithStatusOptions {
 export class ApiClient {
   constructor(
     private readonly apiBaseUrl: string,
-    private readonly token: string,
+    /** Null sends no Authorization header (a public read). */
+    private readonly token: string | null,
     private readonly fetchImpl: typeof fetch = fetch,
     /** Extra headers sent on EVERY request (e.g. `x-lobu-apply-id`). */
     private readonly extraHeaders: Record<string, string> = {}
@@ -72,7 +73,7 @@ export class ApiClient {
     const headers: Record<string, string> = {
       ...this.extraHeaders,
       ...options.headers,
-      Authorization: `Bearer ${this.token}`,
+      ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
     };
     if (options.sendAccept !== false) headers.Accept = "application/json";
     const init: RequestInit = { method, headers };

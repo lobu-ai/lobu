@@ -518,7 +518,7 @@ export async function resolveOAuthProfileApp(params: {
   method: OAuthAuthMethod;
   appAuthProfileSlug?: string;
   authProfile?: AuthProfileRow;
-  /** The server has verified a public managed-auth offer for this connector. */
+  /** The server has verified a managed-auth lender offer for this connector. */
   allowManagedApp?: boolean;
 }): Promise<{ appAuthProfile: AuthProfileRow | null } | { error: string }> {
   const { ctx, connectorKey, method, authProfile } = params;

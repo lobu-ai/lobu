@@ -1203,7 +1203,6 @@ export async function initFromOrg(opts: InitFromOrgOptions): Promise<void> {
     await writeFile(abs, file.body, "utf-8");
   }
 
-  // The managed-auth onboarding path points users at `lobu init --from-org`.
   // Give coding agents the same config and verification contract as a blank
   // scaffold; otherwise this path produces a runnable project with no guidance
   // and the agent has to guess the public authoring surface.

@@ -3,6 +3,7 @@ import { getDb } from '../db/client';
 import { ensureMemberEntity } from '../utils/member-entity';
 import { recordWorkspaceChangeEvent } from '../utils/insert-event';
 import logger from '../utils/logger';
+import { isManagedAuthLenderSlug } from './managed-auth-discovery';
 
 type JoinPublicResult =
   | { status: 'joined' | 'already_member'; organizationId: string; role: string }
@@ -17,6 +18,10 @@ interface JoinPublicParams {
 /**
  * Self-serve join for a public organization. Used by the REST /join endpoint.
  * Idempotent.
+ *
+ * A managed-auth lender is never joinable, whatever its visibility: it holds
+ * other people's OAuth grants, and membership there would let anyone create
+ * connections under the lender's apps.
  *
  * Replicates the durable member-entity side effect of Better Auth's
  * afterAddMember hook since Better Auth's addMember API is admin-gated and
@@ -38,7 +43,7 @@ export async function joinPublicOrganization({
   `;
   if (orgRows.length === 0) return { status: 'not_found' };
   const { id: organizationId, visibility } = orgRows[0];
-  if (visibility !== 'public') return { status: 'not_public' };
+  if (visibility !== 'public' || isManagedAuthLenderSlug(orgSlug)) return { status: 'not_public' };
 
   const userRows = await sql<{
     id: string;

@@ -184,7 +184,7 @@ export async function searchLiveConnectors(
           )
         : null;
     // Only PRIVATE memberships outside the grant snapshot are confidential;
-    // public managed-auth offers stay discoverable for their members.
+    // managed-auth offers stay discoverable to people outside the lender.
     const visibleOrganizations = organizations.filter(
       (organization) =>
         liveGrantIds === null ||
@@ -208,9 +208,7 @@ export async function searchLiveConnectors(
       string,
       Array<{
         organizationSlug: string;
-        joinRequired: boolean;
         connectMethod: 'connections.connectManaged';
-        localBootstrapCommand: string;
       }>
     >();
     for (const organization of visibleOrganizations) {
@@ -218,9 +216,7 @@ export async function searchLiveConnectors(
         const entries = managedOffers.get(offer.connector_key) ?? [];
         entries.push({
           organizationSlug: offer.managed_by_org,
-          joinRequired: organization.managed_auth?.join_required ?? !organization.is_member,
           connectMethod: organization.managed_auth!.connect_method,
-          localBootstrapCommand: organization.managed_auth!.local_bootstrap_command,
         });
         managedOffers.set(offer.connector_key, entries);
       }
@@ -255,10 +251,10 @@ export async function searchLiveConnectors(
       if (!offer) return outage ? `${line} ${outage}`.trimEnd() : line;
       const managedLifecycle = lifecycleForCaller(
         ['connections.connectManaged'],
-        `Start it with run_sdk → client.${offer.connectMethod}({ managed_by_org: '${offer.organizationSlug}', connector_key: '${connectorKey}' }); after consent, \`${offer.localBootstrapCommand}\` generates the local managedBy config so provider data stays local.`,
+        `Start it with run_sdk → client.${offer.connectMethod}({ managed_by_org: '${offer.organizationSlug}', connector_key: '${connectorKey}' }); after consent, declare the connection in the local lobu.config.ts with managedBy: { org: '${offer.organizationSlug}', connectionSlug: <the returned slug> } and run lobu apply so provider data stays local.`,
         ctx
       );
-      const managed = `${outage}Managed OAuth is available from public org '${offer.organizationSlug}' (Lobu login and one-time provider consent required; ${offer.joinRequired ? 'membership is added automatically' : 'already joined'}). ${managedLifecycle}`;
+      const managed = `${outage}Managed OAuth is available from '${offer.organizationSlug}' (Lobu login and one-time provider consent required; the user does not join that workspace). ${managedLifecycle}`;
       // An existing connection needs use/repair guidance, never a recommendation
       // to create another grant. For a new setup, show the managed route first.
       return bestStatusByKey.has(connectorKey)

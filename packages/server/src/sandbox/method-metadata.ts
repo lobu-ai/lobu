@@ -70,7 +70,7 @@ export const METHOD_METADATA: Record<string, MethodMetadata> = {
 	// organizations
 	"organizations.list": {
 		summary:
-			"List organizations the authenticated user belongs to, plus public orgs they can read. Public managed-OAuth providers carry structured managed_auth metadata with connector keys, the connect method, consent/login requirements, and the local bootstrap command.",
+			"List organizations the authenticated user belongs to, plus public orgs they can read. Managed-OAuth lenders are listed to everyone and carry structured managed_auth metadata with connector keys, the connect method, and consent/login requirements; a lender is not a workspace to join or select.",
 		access: "read",
 		example: "const orgs = await client.organizations.list();",
 	},
@@ -823,7 +823,7 @@ export default async (_ctx, client) => {
   },
 	"connections.connectManaged": {
 		summary:
-			"Run against the cloud runtime with a live managed OAuth offer from organizations.list. On account-scoped /mcp, first select an authorized home workspace with const home = await client.org(homeSlug), then call home.connections.connectManaged. The public provider org belongs in managed_by_org; it does not need to be selectable by this MCP authorization. Validates the public provider, automatically joins the signed-in user to that org, and returns a consent URL. The cloud keeps only the caller-owned consent grant with zero feeds; after consent, `lobu init --from-org <managed_by_org>` generates the local `managedBy` connection config so data access runs locally.",
+			"Run against the cloud runtime with a live managed OAuth offer from organizations.list. On account-scoped /mcp, first select an authorized home workspace with const home = await client.org(homeSlug), then call home.connections.connectManaged. The lender org belongs in managed_by_org; the caller does not join it and it does not need to be selectable by this MCP authorization. Validates the live offer and returns a consent URL plus the grant's `slug`. The cloud keeps only the caller-owned consent grant with zero feeds. Call again with the same arguments to check progress (status 'active' means ready), then declare the local connection with `managedBy: { org: <managed_by_org>, connectionSlug: <slug> }` and run `lobu apply` so data access runs locally.",
 		access: "write",
 		signature:
 			"connections.connectManaged(input: { managed_by_org: string; connector_key: string; display_name?: string; slug?: string; config?: object }): Promise<unknown>",

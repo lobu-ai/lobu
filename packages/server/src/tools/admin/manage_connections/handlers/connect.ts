@@ -61,7 +61,7 @@ import type { ToolContext } from "../../../registry";
 import type { ManageConnectionsResult, ConnectionsArgs } from "../schemas";
 import {
 	resolveDeviceBinding,
-	isManagedPublicOrgConnect,
+	isManagedLenderConnect,
 } from "./device-binding";
 import { getErrorMessage } from "@lobu/core";
 import { callerIsAdmin } from "../../helpers/db-helpers";
@@ -266,7 +266,7 @@ async function handleConnectImpl(
     return 'error' in recovered ? Object.assign(recovered, { setup_url: setupUrl }) : recovered;
   }
 
-  const authSelection = await resolveConnectionAuthSelection({
+  let authSelection = await resolveConnectionAuthSelection({
     organizationId,
     connectorKey: args.connector_key,
     authSchema: connector.auth_schema,
@@ -276,12 +276,45 @@ async function handleConnectImpl(
     oauthAccountCreatedBy: userId,
   });
 
+  // Primary profile selection excludes revoked grants. A managed caller cannot
+  // enter the lender to use reauthenticate, so select their existing account
+  // here and let the ordinary binding checks and reconnect flow below renew it.
+  // An explicit connection slug takes precedence over another active account;
+  // without one, retain normal primary selection and only recover a unique grant.
+  if (requireManaged && userId && args.auth_profile_slug === undefined &&
+      (explicitSlug || !authSelection.authProfile)) {
+    const revoked = await sql`
+      SELECT ap.slug FROM connections c
+      JOIN auth_profiles ap ON ap.id = c.auth_profile_id AND ap.organization_id = c.organization_id
+        AND ap.profile_kind = 'oauth_account' AND ap.connector_key = c.connector_key
+      WHERE c.organization_id = ${organizationId} AND c.connector_key = ${args.connector_key}
+        AND c.created_by = ${userId} AND ap.created_by = ${userId}
+        AND c.status = 'revoked' AND c.deleted_at IS NULL
+        AND c.config->>'consent_only' = 'true'
+        ${explicitSlug ? sql`AND c.slug = ${explicitSlug}` : sql``}
+        ${args.config ? sql`AND COALESCE(c.config, '{}'::jsonb) @> ${sql.json(args.config)}::jsonb` : sql``}
+      ORDER BY c.id LIMIT 2
+    `;
+    if (revoked.length > 1) return withFailureCode({ error: 'This account has multiple connections. Select the existing connection by slug before retrying.' }, 'VALIDATION');
+    if (revoked.length === 1) {
+      authSelection = await resolveConnectionAuthSelection({
+        organizationId,
+        connectorKey: args.connector_key,
+        authSchema: connector.auth_schema,
+        authProfileSlug: revoked[0].slug,
+        appAuthProfileSlug: args.app_auth_profile_slug,
+        deviceWorkerId: deviceBinding.deviceWorkerId,
+        oauthAccountCreatedBy: userId,
+      });
+    }
+  }
+
 	const isOAuthConnect =
 		authSelection.preferredMethodType === "oauth" &&
 		(authSelection.selectedKind === "none" ||
 			authSelection.selectedKind === "oauth_account");
   const acceptsManagedApp = isOAuthConnect && authSelection.oauthMethod
-    ? await isManagedPublicOrgConnect({ organizationId, connectorKey: args.connector_key, provider: authSelection.oauthMethod.provider })
+    ? await isManagedLenderConnect({ organizationId, connectorKey: args.connector_key, provider: authSelection.oauthMethod.provider })
     : false;
   if (isOAuthConnect && authSelection.oauthMethod) {
     const app = await resolveOAuthProfileApp({ ctx, connectorKey: args.connector_key,
@@ -569,7 +602,7 @@ async function handleConnectImpl(
   // connection `config` (where managedBy lives), and the manage_feeds guard
   // already refuses to create feeds on a consent_only connection.
   const isManagedConnect = isOAuthConnect && authSelection.oauthMethod
-    ? await isManagedPublicOrgConnect({
+    ? await isManagedLenderConnect({
         organizationId,
         connectorKey: args.connector_key,
         provider: authSelection.oauthMethod.provider,

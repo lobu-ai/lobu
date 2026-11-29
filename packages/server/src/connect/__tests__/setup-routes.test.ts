@@ -16,6 +16,7 @@ function fixture(overrides: Partial<SetupRouteDeps> = {}) {
     session: async () => ({ user: { id: 'synthetic-user' } }),
     home: async () => ({ id: 'synthetic-home' }),
     origin: () => 'https://cloud.example',
+    grantForToken: async () => null,
     connect: async (args, ctx) => {
       calls++;
       expect(ctx.organizationId).toBe('synthetic-home');
@@ -176,11 +177,16 @@ describe('managed setup browser handoff', () => {
       expect(await res.text()).toContain('href="/"');
     }
   });
-  test('explicit human submission uses their home workspace and returns local setup instructions', async () => {
+  test('explicit human submission uses their home workspace and returns the managedBy value', async () => {
     const f = fixture();
     const res = await f.app.request(url, { method: 'POST', headers });
     expect(res.status).toBe(200);
-    expect(await res.text()).toContain('lobu init --from-org public-provider');
+    const body = await res.text();
+    // The grant owner cannot read the lender, so no step may depend on it.
+    expect(body).not.toContain('--from-org');
+    expect(body).toContain('public-provider');
+    expect(body).toContain('synthetic-grant');
+    expect(body).toContain('lobu apply');
     expect(f.calls()).toBe(1);
   });
   test('redirects pending consent to the returned authorization URL', async () => {

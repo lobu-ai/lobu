@@ -897,9 +897,9 @@ export class MultiTenantProvider implements WorkspaceProvider {
           credential_mode: 'managed' as const,
           requires_user_login: true as const,
           requires_user_consent: true as const,
-          join_required: !organization.is_member,
+          join_required: false,
           connect_method: 'connections.connectManaged' as const,
-          local_bootstrap_command: `lobu init --from-org ${organization.slug}`,
+          local_bootstrap_command: 'npx @lobu/cli@latest init',
           connectors: connectors.map((connector) => ({
             ...connector,
             managed_by_org: organization.slug,

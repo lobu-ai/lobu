@@ -450,7 +450,8 @@ function hoistEntityTypeSchema(
 interface ApplyClientConfig {
   apiBaseUrl: string;
   orgSlug: string;
-  token: string;
+  /** Null for a public read, which sends no credential. */
+  token: string | null;
   /** Sent as `x-lobu-apply-id` on every request so the server can group this run's config-audit events into one deployment. */
   applyId?: string;
   /**
