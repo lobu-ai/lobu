@@ -29,8 +29,10 @@ import { isManagedAuthLenderSlug } from '../../../../workspace/managed-auth-disc
  *
  * Signal: the org is named in `LOBU_MANAGED_AUTH_ORGS` AND the connector
  * resolves to an org-level managed `oauth_app` profile for the OAuth method's
- * provider. Visibility plays no part. Any other workspace with its own OAuth
- * app is an ordinary workspace whose connections sync. We only mark
+ * provider. Visibility plays no part here, so a lender never syncs even if it
+ * stops being public (offers do require a public lender). Any other workspace
+ * with its own OAuth app is an ordinary workspace whose connections sync. We
+ * only mark
  * consent-only on the OAuth path — env-key / browser connectors aren't
  * delegated this way.
  */

@@ -12,8 +12,8 @@
  * Proven here by driving `manageConnections({ action: 'connect' })`:
  *   1. Lender + managed oauth_app → the new connection carries
  *      `config.consent_only = true` and has zero feeds.
- *   2. A PRIVATE lender with the same setup → still consent-only: visibility
- *      plays no part, so a lender can stay closed to everyone but its staff.
+ *   2. A PRIVATE lender with the same setup → still consent-only: a lender
+ *      never syncs, even if it stops being public and so stops offering.
  *   2b. PUBLIC org with its own app that is NOT named in
  *      `LOBU_MANAGED_AUTH_ORGS` → an ordinary connection that can have feeds:
  *      only a named provider workspace lends its app.

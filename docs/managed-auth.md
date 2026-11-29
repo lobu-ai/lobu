@@ -34,16 +34,17 @@ arguments reports its status and slug.
 A connector gains managed auth by being added to a lender's offer — there is
 no `managedBy` declaration in connector source.
 
-Only the workspaces named in the server's `LOBU_MANAGED_AUTH_ORGS`
-(comma-separated slugs; prod sets `lobu-cloud`) make offers, whatever their
-visibility. Any other workspace with its own OAuth app is an ordinary
-workspace: its connections are not consent-only and can sync. With the setting
-unset, no workspace offers managed auth.
+Only the public workspaces named in the server's `LOBU_MANAGED_AUTH_ORGS`
+(comma-separated slugs; prod sets `lobu-cloud`) make offers. Any other public
+workspace with its own OAuth app is an ordinary workspace: its connections are
+not consent-only and can sync. With the setting unset, no workspace offers
+managed auth.
 
-A lender is not a workspace people use. Keep it private: nobody can join it
-through `/join` or receive a workspace token for it without already being a
-member, it is listed in `organizations.list` only so its offers can be found,
-and the app's workspace picker leaves it out for non-members.
+A lender stays public so anyone can read its offers and connector catalog, but
+it is not a workspace people use: nobody can join it through `/join` or receive
+a workspace token for it without already being a member, and the app's
+workspace picker leaves it out for non-members. Consent-only grants are private
+connections, so each is visible only to its owner.
 
 ### 2. Use it (every run, locally)
 

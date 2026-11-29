@@ -2,13 +2,11 @@ import { getDb, pgTextArray } from '../db/client';
 
 /**
  * Slugs of the workspaces that lend their OAuth apps to other Lobu users
- * (`LOBU_MANAGED_AUTH_ORGS`, comma-separated). Being named here is the whole
- * signal: a lender is offered for `connect_managed` and has its OAuth grants
- * stamped consent-only whatever its visibility, and any other workspace with
- * its own app is an ordinary workspace whose connections sync.
- *
- * A lender holds grants for people who are not its members. Nobody joins it
- * through managed auth, so it should stay private.
+ * (`LOBU_MANAGED_AUTH_ORGS`, comma-separated). Being public with an OAuth app
+ * is not enough: a public workspace with its own app is an ordinary workspace
+ * whose connections sync, so only a public workspace named here is offered for
+ * `connect_managed`. Nobody joins a lender: a grant belongs to its owner, who
+ * stays outside the lender.
  */
 export function managedAuthProviderSlugs(): string[] {
   return (process.env.LOBU_MANAGED_AUTH_ORGS ?? '')
@@ -27,8 +25,8 @@ interface ManagedAuthConnectorOffer {
 }
 
 /**
- * List OAuth connectors backed by an active managed app in the workspaces
- * named in `LOBU_MANAGED_AUTH_ORGS`.
+ * List OAuth connectors backed by an active managed app in the public
+ * workspaces named in `LOBU_MANAGED_AUTH_ORGS`.
  *
  * This mirrors runtime auth selection: only a connector whose first declared
  * oauth/env_keys/browser method is OAuth is offered. The profile resolver's
@@ -65,6 +63,7 @@ export async function listManagedAuthConnectorOffers(
     ) preferred_method
     WHERE d.organization_id = ANY(${pgTextArray(organizationIds)}::text[])
       AND d.status = 'active'
+      AND o.visibility = 'public'
       AND lower(o.slug) = ANY(${pgTextArray(providerSlugs)}::text[])
       AND preferred_method.method->>'type' = 'oauth'
       AND NULLIF(preferred_method.method->>'provider', '') IS NOT NULL
@@ -104,6 +103,7 @@ export async function resolveManagedAuthConnectorOffer(params: {
     SELECT id, slug
     FROM "organization"
     WHERE slug = ${params.organizationSlug}
+      AND visibility = 'public'
     LIMIT 1
   `) as unknown as Array<{ id: string; slug: string }>;
   const organization = organizations[0];

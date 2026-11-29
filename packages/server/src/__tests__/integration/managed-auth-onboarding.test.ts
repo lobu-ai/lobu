@@ -2,7 +2,7 @@
  * Managed-auth onboarding must be self-describing and usable by a brand-new
  * Lobu user. The user starts in their own workspace, discovers a lender's
  * managed OAuth offer, and creates their own consent-only grant there without
- * ever becoming a member of the lender, which stays private.
+ * ever becoming a member of the public lender.
  */
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -30,7 +30,7 @@ async function seedManagedGoogleOrg() {
   const org = await createTestOrganization({
     name: 'Managed Connectors',
     slug: 'managed-connectors',
-    visibility: 'private',
+    visibility: 'public',
   });
 
   for (const [key, name] of [
@@ -210,10 +210,11 @@ describe('managed-auth onboarding', () => {
     expect(first.options[0].url).toContain('/connect/managed?');
     expect(JSON.stringify(first)).not.toContain('managed-client-secret');
     expect(JSON.stringify(first)).not.toContain('managed-client-id');
-    // Visibility plays no part: the offer follows the lender list alone.
+    // A private lender makes no offer.
     const sql = getTestDb();
+    await sql`UPDATE "organization" SET visibility = 'private' WHERE id = ${managed.id}`;
+    expect((await publicSetupOptions('google.gmail', 'https://gateway.example')).options).toEqual([]);
     await sql`UPDATE "organization" SET visibility = 'public' WHERE id = ${managed.id}`;
-    expect((await publicSetupOptions('google.gmail', 'https://gateway.example')).options).toHaveLength(1);
     process.env.LOBU_MANAGED_AUTH_ORGS = 'some-other-lender';
     expect((await publicSetupOptions('google.gmail', 'https://gateway.example')).options).toEqual([]);
   });
@@ -329,7 +330,7 @@ describe('managed-auth onboarding', () => {
     const organizations = await client.organizations.list();
     expect(organizations.find((organization) => organization.slug === managed.slug)).toMatchObject({
       is_member: false,
-      visibility: 'private',
+      visibility: 'public',
       managed_auth: { join_required: false },
     });
   });
@@ -579,11 +580,10 @@ describe('managed-auth onboarding', () => {
     ).toBe(404);
   });
 
-  it('is never joinable or listed as a workspace, even if it is made public', async () => {
+  it('is never joinable or listed as a workspace although it is public', async () => {
     const user = await createTestUser({ email: 'fresh-user@example.com' });
     const managed = await seedManagedGoogleOrg();
     const sql = getTestDb();
-    await sql`UPDATE "organization" SET visibility = 'public' WHERE id = ${managed.id}`;
 
     await expect(
       joinPublicOrganization({ userId: user.id, orgSlug: managed.slug })

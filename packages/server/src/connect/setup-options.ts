@@ -22,11 +22,7 @@ import {
 /** Mirrors `ConnectionSetupOptionsSchema`'s `maxItems`; over it the result fails contract validation. */
 const MAX_SETUP_OPTIONS = 100;
 
-/**
- * Offers anyone may see. No memberships, account grants, profile IDs or
- * credentials. Only a managed-auth lender carries `managed_auth`, and it is
- * offered whether or not the lender itself is public.
- */
+/** Public offers only. No memberships, account grants, profile IDs or credentials. */
 export async function publicSetupOptions(
   connectorKey: string,
   origin: string,
@@ -35,6 +31,7 @@ export async function publicSetupOptions(
   const options: ConnectionSetupOption[] = [];
   const publicOrganizations = organizations ?? (await getWorkspaceProvider().listOrganizations());
   for (const org of publicOrganizations) {
+    if (org.visibility !== 'public') continue;
     for (const offer of org.managed_auth?.connectors ?? []) {
       if (offer.connector_key !== connectorKey) continue;
       const url = new URL('/connect/managed', origin);

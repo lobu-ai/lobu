@@ -5,7 +5,7 @@
 # Proves the WHOLE managed-connector runtime path across TWO real `lobu run`
 # instances on separate embedded-Postgres clusters + separate config dirs:
 #
-#   CLOUD (:8901, pg :59101): a PRIVATE lender org (named in
+#   CLOUD (:8901, pg :59101): a public, memberless lender org (named in
 #     LOBU_MANAGED_AUTH_ORGS) holding the OAuth grant. Seeded (via SQL into its
 #     embedded PG) with the org, a user who is NOT a member of it and owns only
 #     their own home org, a connector
@@ -203,8 +203,8 @@ NONEXPIRY="$(node -e 'process.stdout.write(new Date(Date.now()+365*86400000).toI
 psql "$CLOUD_DB" -v ON_ERROR_STOP=1 <<SQL || fail "CLOUD seed SQL failed"
 BEGIN;
 INSERT INTO "organization" (id, name, slug, visibility, "createdAt")
-  VALUES ('$CLOUD_ORG_ID', 'Managed Cloud Lender', '$CLOUD_ORG_SLUG', 'private', NOW())
-  ON CONFLICT (id) DO UPDATE SET visibility = 'private', slug = '$CLOUD_ORG_SLUG';
+  VALUES ('$CLOUD_ORG_ID', 'Managed Cloud Lender', '$CLOUD_ORG_SLUG', 'public', NOW())
+  ON CONFLICT (id) DO UPDATE SET visibility = 'public', slug = '$CLOUD_ORG_SLUG';
 
 -- The grant owner's own workspace. Their cloud login is bound here.
 INSERT INTO "organization" (id, name, slug, visibility, "createdAt")
@@ -269,7 +269,7 @@ INSERT INTO personal_access_tokens (token_hash, token_prefix, user_id, organizat
   );
 COMMIT;
 SQL
-echo "✓ CLOUD seeded (private memberless lender, consent-only grant, owner PAT w/ connections:token)"
+echo "✓ CLOUD seeded (public memberless lender, consent-only grant, owner PAT w/ connections:token)"
 
 # Sanity: the PAT actually mints a token over real HTTP (pre-flight on the cloud
 # endpoint). This is also the first proof of the endpoint working.

@@ -16,7 +16,7 @@ import type { AuthInfo } from '../auth/oauth/types';
 import { recordAuthRejection } from '../auth/span-attributes';
 import { PersonalAccessTokenService } from '../auth/tokens';
 import { isPublicReadable, publicToolDenial } from '../auth/tool-access';
-import { getDb, pgTextArray } from '../db/client';
+import { getDb } from '../db/client';
 import { AUTOMATION_RUN_SOURCE } from '../gateway/automation-run-session';
 import { getRevokedTokenStore } from '../gateway/auth/revoked-token-store';
 import {
@@ -42,7 +42,7 @@ import {
   listedPublicOrganizationSql,
   listedPublicOrganizationsParam,
 } from './discoverable-workspaces';
-import { listManagedAuthConnectorOffers, managedAuthProviderSlugs } from './managed-auth-discovery';
+import { listManagedAuthConnectorOffers } from './managed-auth-discovery';
 import { organizationIdLiveSql, organizationLiveSql } from './deletion-state';
 import { getLiveOrganizationSlug } from './organization-slug';
 import { resolveSession, sessionCookieCandidates } from '../auth/resolve-session';
@@ -852,26 +852,22 @@ export class MultiTenantProvider implements WorkspaceProvider {
   async listOrganizations(search?: string, userId?: string | null): Promise<OrgInfo[]> {
     const sql = getDb();
     let organizations: OrgInfo[];
-    // A managed-auth lender is listed to everyone, private or not, because its
-    // offers ride on this listing. Non-members get the offer and nothing else.
-    const lenders = pgTextArray(managedAuthProviderSlugs());
 
     if (!userId) {
-      const params: (string | null)[] = [listedPublicOrganizationsParam(), lenders];
+      const params: (string | null)[] = [listedPublicOrganizationsParam()];
       const searchClause = search ? `AND o.name ILIKE $${params.push(`%${search}%`)}` : '';
 
       organizations = (await sql.unsafe(
         `SELECT o.id, o.name, o.slug, o.logo, o.description, o."createdAt" as created_at,
                 false as is_member, false as is_personal, o.visibility
          FROM "organization" o
-         WHERE ((o.visibility = 'public' AND ${listedPublicOrganizationSql('o', '$1')})
-                OR lower(o.slug) = ANY($2::text[]))
+         WHERE o.visibility = 'public' AND ${listedPublicOrganizationSql('o', '$1')}
            AND ${organizationLiveSql('o')} ${searchClause}
          ORDER BY o.name ASC`,
         params
       )) as unknown as OrgInfo[];
     } else {
-      const params: (string | null)[] = [userId, listedPublicOrganizationsParam(), lenders];
+      const params: (string | null)[] = [userId, listedPublicOrganizationsParam()];
       const searchClause = search ? `AND o.name ILIKE $${params.push(`%${search}%`)}` : '';
 
       organizations = (await sql.unsafe(
@@ -882,8 +878,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
          FROM "organization" o
          LEFT JOIN "member" m ON o.id = m."organizationId" AND m."userId" = $1
          WHERE (m."userId" IS NOT NULL
-                OR (o.visibility = 'public' AND ${listedPublicOrganizationSql('o', '$2')})
-                OR lower(o.slug) = ANY($3::text[]))
+                OR (o.visibility = 'public' AND ${listedPublicOrganizationSql('o', '$2')}))
            AND ${organizationLiveSql('o')} ${searchClause}
          ORDER BY o.name ASC`,
         params
