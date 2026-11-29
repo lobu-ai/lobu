@@ -3,6 +3,7 @@ import {
   buildManagedMcpConnectorSource,
   hydrateManagedConnectorCatalog,
   isManagedCloudTarget,
+  loadManagedCloudConnectorCatalog,
 } from "../managed-connector-catalog.js";
 import type { DesiredState } from "../desired-state.js";
 
@@ -37,7 +38,7 @@ function managedState(
 }
 
 describe("hydrateManagedConnectorCatalog", () => {
-  test("hydrates one missing connector from its authenticated Cloud org", async () => {
+  test("hydrates one missing connector from its Cloud lender", async () => {
     const requestedOrgs: string[] = [];
     const result = await hydrateManagedConnectorCatalog(
       managedState([
@@ -338,5 +339,63 @@ describe("isManagedCloudTarget", () => {
     expect(await isManagedCloudTarget("https://daytona.example.test")).toBe(
       false
     );
+  });
+});
+
+describe("loadManagedCloudConnectorCatalog", () => {
+  const saved = {
+    LOBU_CLOUD_URL: process.env.LOBU_CLOUD_URL,
+    LOBU_CLOUD_CONTEXT: process.env.LOBU_CLOUD_CONTEXT,
+    LOBU_CLOUD_PAT: process.env.LOBU_CLOUD_PAT,
+  };
+
+  afterEach(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  // The grant owner is not a lender member, so a credential bound to their own
+  // workspace is refused by the lender. The lender's catalog is a public read.
+  test("reads the lender catalog without sending a credential", async () => {
+    process.env.LOBU_CLOUD_URL = "https://managed-cloud.example.test";
+    process.env.LOBU_CLOUD_CONTEXT = "managed-mcp-test-absent-context";
+    process.env.LOBU_CLOUD_PAT = "owl_pat_synthetic_home_workspace";
+    const requests: Request[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(new Request(input, init));
+      return Response.json({
+        installed: {
+          connectors: {
+            items: [
+              {
+                id: "mcp.atlassian",
+                name: "Atlassian",
+                detail: {
+                  mcp_config: {
+                    upstream_url: "https://mcp.atlassian.com/v1/mcp/authv2",
+                  },
+                },
+              },
+            ],
+          },
+        },
+      });
+    }) as typeof fetch;
+
+    const catalog = await loadManagedCloudConnectorCatalog(
+      "lobu-managed",
+      fetchImpl
+    );
+
+    expect(catalog.map((definition) => definition.key)).toEqual([
+      "mcp.atlassian",
+    ]);
+    expect(requests).toHaveLength(1);
+    expect(new URL(requests[0].url).pathname).toBe(
+      "/api/lobu-managed/manage_catalog"
+    );
+    expect(requests[0].headers.has("authorization")).toBe(false);
   });
 });

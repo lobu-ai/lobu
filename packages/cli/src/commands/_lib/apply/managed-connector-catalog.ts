@@ -3,7 +3,6 @@ import {
   DEFAULT_CONTEXT_NAME,
   loadContextConfig,
 } from "../../../internal/context.js";
-import { getContextToken } from "../../../internal/credentials.js";
 import { ValidationError } from "../../memory/_lib/errors.js";
 import { ApplyClient, type RemoteConnectorDefinition } from "./client.js";
 import type { DesiredState } from "./desired-state.js";
@@ -73,8 +72,8 @@ export function buildManagedMcpConnectorSource(
 
 /**
  * Add installable definitions for managed MCP connections that a local Lobu
- * catalog does not know. The authenticated Cloud org remains the source of
- * truth; only its non-secret connector manifest crosses into the install plan.
+ * catalog does not know. The Cloud lender remains the source of truth; only
+ * its non-secret connector manifest crosses into the install plan.
  */
 export async function hydrateManagedConnectorCatalog(
   state: DesiredState,
@@ -177,54 +176,34 @@ export async function hydrateManagedConnectorCatalog(
   return [...merged, ...remaining.values()];
 }
 
-/** Read a managed org's catalog with its Cloud context credential, never local auth. */
+/**
+ * Read a managed lender's connector catalog. A lender is a public workspace
+ * whose catalog is a public read, and the caller is normally not a lender
+ * member, so the request carries no credential: a token bound to the caller's
+ * own workspace would be refused there.
+ */
 export async function loadManagedCloudConnectorCatalog(
   organizationSlug: string,
   fetchImpl: typeof fetch = fetch
 ): Promise<RemoteConnectorDefinition[]> {
   const contextName =
     process.env.LOBU_CLOUD_CONTEXT?.trim() || DEFAULT_CONTEXT_NAME;
-  let contextError: unknown;
-  let contextAuth: { apiBaseUrl: string; token: string } | null = null;
-  try {
-    const config = await loadContextConfig();
-    const context = config.contexts[contextName];
-    if (!context) throw new Error(`Unknown context "${contextName}"`);
-    const token = await getContextToken(contextName);
-    if (token) {
-      contextAuth = {
-        apiBaseUrl: apiBaseFromContextUrl(context.url),
-        token,
-      };
-    }
-  } catch (error) {
-    contextError = error;
+  const config = await loadContextConfig().catch(() => null);
+  const cloudUrl =
+    config?.contexts[contextName]?.url ?? process.env.LOBU_CLOUD_URL?.trim();
+  if (!cloudUrl) {
+    throw new ValidationError(
+      `No Lobu Cloud URL is configured for context "${contextName}". Run \`lobu login --context ${contextName}\`, or set LOBU_CLOUD_URL.`
+    );
   }
-  if (contextAuth) {
-    return new ApplyClient(
-      { ...contextAuth, orgSlug: organizationSlug },
-      fetchImpl
-    ).listConnectors(true);
-  }
-
-  const envToken = process.env.LOBU_CLOUD_PAT?.trim();
-  const envUrl = process.env.LOBU_CLOUD_URL?.trim();
-  if (envToken && envUrl) {
-    return new ApplyClient(
-      {
-        apiBaseUrl: apiBaseFromContextUrl(envUrl),
-        orgSlug: organizationSlug,
-        token: envToken,
-      },
-      fetchImpl
-    ).listConnectors(true);
-  }
-
-  const detail =
-    contextError instanceof Error ? ` (${contextError.message})` : "";
-  throw new ValidationError(
-    `No Lobu Cloud login is available for context "${contextName}"${detail}. Run \`lobu login --context ${contextName}\`, or configure both LOBU_CLOUD_PAT and LOBU_CLOUD_URL.`
-  );
+  return new ApplyClient(
+    {
+      apiBaseUrl: apiBaseFromContextUrl(cloudUrl),
+      orgSlug: organizationSlug,
+      token: null,
+    },
+    fetchImpl
+  ).listConnectors(true);
 }
 
 export async function isManagedCloudTarget(
