@@ -24,7 +24,7 @@ import {
   methodParameters,
   type UploadMedia,
 } from './discovery';
-import { classifyGoogleError, GOOGLE_TOOL_ERROR_CODES, type GoogleError } from './errors';
+import { classifyGoogleError, type GoogleError, googleToolErrorCode } from './errors';
 
 export interface GoogleApiPolicy {
   /**
@@ -224,7 +224,7 @@ export async function executeGoogleAction(
 }
 
 function actionFailure(methodId: string, error: GoogleError): ActionResult {
-  const toolCode = GOOGLE_TOOL_ERROR_CODES[error.code];
+  const toolCode = googleToolErrorCode(error);
   return {
     success: false,
     error: `${methodId} failed (${error.status} ${error.code}): ${error.message}`,

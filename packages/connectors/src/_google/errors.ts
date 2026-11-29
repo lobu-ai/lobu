@@ -30,9 +30,9 @@ export type GoogleErrorCode =
  * Google's) instead of as a Lobu system fault. Codes with no catalog
  * equivalent stay unclassified.
  */
-export const GOOGLE_TOOL_ERROR_CODES: Record<GoogleErrorCode, ActionResult['error_code']> = {
+const GOOGLE_TOOL_ERROR_CODES: Record<GoogleErrorCode, ActionResult['error_code']> = {
   rate_limited: 'RATE_LIMITED',
-  quota_exhausted: 'RATE_LIMITED',
+  quota_exhausted: 'ACTION_FAILED',
   scope_insufficient: 'AUTH_INVALID',
   api_disabled: undefined,
   auth_expired: 'AUTH_INVALID',
@@ -51,6 +51,11 @@ export interface GoogleError {
   retryable: boolean;
   /** Reasons as Google sent them, for logs. */
   reasons: string[];
+}
+
+export function googleToolErrorCode(error: GoogleError): ActionResult['error_code'] {
+  if (error.code === 'server_error' && error.status === 504) return 'UPSTREAM_TIMEOUT';
+  return GOOGLE_TOOL_ERROR_CODES[error.code];
 }
 
 interface GoogleErrorBody {

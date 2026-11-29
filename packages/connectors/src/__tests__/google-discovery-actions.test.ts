@@ -259,13 +259,22 @@ describe('generic execute', () => {
   const response = (status: number, body: unknown, headers: Record<string, string> = {}) =>
     new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers });
 
-  test.each([[429, 'rate_limited'], [503, 'server_error']] as const)(
-    'classifies SDK-thrown HTTP %i without starting another retry loop', async (status, code) => {
+  test.each([
+    [403, 'dailyLimitExceeded', 'quota_exhausted', 'ACTION_FAILED', false],
+    [403, 'quotaExceeded', 'quota_exhausted', 'ACTION_FAILED', false],
+    [429, undefined, 'rate_limited', 'RATE_LIMITED', true],
+    [503, undefined, 'server_error', 'UPSTREAM_5XX', true],
+    [504, undefined, 'server_error', 'UPSTREAM_TIMEOUT', true],
+  ] as const)(
+    'classifies HTTP %i (reason %s) through the SDK client without an extra retry',
+    async (status, reason, code, toolCode, retryable) => {
       const realFetch = globalThis.fetch;
       let calls = 0;
       globalThis.fetch = (async () => {
         calls++;
-        return response(status, { error: { message: 'Temporary failure' } });
+        return response(status, {
+          error: { message: 'Request failed', ...(reason && { errors: [{ reason }] }) },
+        });
       }) as typeof fetch;
       try {
         const result = await executeGoogleAction(
@@ -273,7 +282,11 @@ describe('generic execute', () => {
           { actionKey: 'events_insert', input: { body: {} }, credentials: null, config: {} },
           createHttpClient({ retry: false })
         );
-        expect(result).toMatchObject({ success: false, output: { error_code: code, http_status: status, retryable: true } });
+        expect(result).toMatchObject({
+          success: false,
+          error_code: toolCode,
+          output: { error_code: code, http_status: status, retryable },
+        });
         expect(calls).toBe(1);
       } finally {
         globalThis.fetch = realFetch;
