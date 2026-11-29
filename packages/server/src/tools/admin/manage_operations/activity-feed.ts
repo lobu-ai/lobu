@@ -8,7 +8,7 @@
 
 import type { NotificationDelivery } from "@lobu/core/contracts/tools/manage-operations";
 import { AGENT_ERRORS } from "@lobu/core";
-import { compileConnectionFkVisibilityLiteral } from "../../../authz/connection-visibility";
+import { compileRunConnectionVisibility } from "../../../authz/connection-visibility";
 import { authzScopeFromToolContext } from "../../../authz/scope";
 import { getDb, pgTextArray } from "../../../db/client";
 import { runErrorCode } from "../../../runs/run-outcome";
@@ -536,6 +536,8 @@ export function collapseAdjacentActivityCards(items: RawCard[]): RawCard[] {
 export async function listOrgActivity(opts: {
 	organizationId: string;
 	userId: string | null;
+	/** An Automation script's read principal (`ToolContext.automationReadPrincipalId`). */
+	automationReadPrincipalId?: string | null;
 	ownerSlug: string;
 	limit?: number;
 	includeNotifications?: boolean;
@@ -549,12 +551,6 @@ export async function listOrgActivity(opts: {
 	agentId?: string;
 	/** Trusted caller identity, independent of the agent display filter. */
 	caller?: ExternalActivityCaller;
-	/**
-	 * A reader outside the workspace. Their feed keeps runs on org-visible
-	 * connections and runs with no connection. Private device connections
-	 * (a paired browser, a team chat account) stay off the public home.
-	 */
-	publicReader?: boolean;
 }): Promise<{ items: ActivityCard[]; total: number; limit: number }> {
 	const limit = Math.min(Math.max(opts.limit ?? 24, 1), 50);
 	// Notifications are not agent-attributable, so an agent-scoped feed omits
@@ -596,20 +592,21 @@ export async function listOrgActivity(opts: {
 			const agentFilter = opts.agentId
 				? sql`AND w.managed_agent_id = ${opts.agentId}`
 				: sql``;
-			// Same FK predicate as every other connection-sourced read. NULL
-			// connection_id stays visible. The literal form is safe here: both
-			// values come from the server-derived caller, and the compiler escapes them.
-			const connectionFilter = opts.publicReader
-				? sql.unsafe(
-						compileConnectionFkVisibilityLiteral(
-							authzScopeFromToolContext({
-								organizationId: opts.organizationId,
-								userId: opts.userId,
-							}),
-							"r",
-						),
-					)
-				: sql``;
+			// The run rule list_runs and get_run apply: a run on a private
+			// connection (a paired browser, a member's own OAuth account) shows
+			// only to that connection's creator, for members and public readers
+			// alike. NULL connection_id stays visible. The literal form is safe:
+			// both values come from the server-derived caller, escaped.
+			const connectionFilter = sql.unsafe(
+				compileRunConnectionVisibility(
+					authzScopeFromToolContext({
+						organizationId: opts.organizationId,
+						userId: opts.userId,
+						automationReadPrincipalId: opts.automationReadPrincipalId,
+					}),
+					"r",
+				),
+			);
 			const rows = (await sql`
         SELECT r.id, r.run_type, r.automation_id, r.connection_id, r.feed_id,
                r.connector_key, r.action_key AS operation_key,

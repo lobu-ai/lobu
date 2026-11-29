@@ -603,11 +603,12 @@ describe("POST /api/v1/agents — org member using an agent they don't own", () 
   // Agent ownership (`agent_users`) authorizes chat without workspace
   // membership, and every direct-API turn is auto-injected with a workspace
   // attention digest. That digest must be read as the CALLER may see the
-  // agent's org: a member keeps the full org activity, an owner who is not a
-  // member reads it as a public reader and never sees another member's private
-  // connection name or error snippet.
+  // agent's org: runs on a private connection reach only the person who made
+  // it. Another member, and an owner who is not a member, never see its name
+  // or error snippet.
   for (const reader of [
-    { caller: "member", userId: MEMBER_ID, seesPrivate: true },
+    { caller: "connection creator", userId: ADMIN_ID, seesPrivate: true },
+    { caller: "member", userId: MEMBER_ID, seesPrivate: false },
     { caller: "non-member agent owner", userId: "user-nonmember-owner-attention", seesPrivate: false },
   ] as const) {
     test(`attention digest honors private connections (${reader.caller})`, async () => {

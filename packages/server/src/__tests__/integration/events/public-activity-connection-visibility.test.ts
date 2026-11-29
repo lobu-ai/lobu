@@ -1,7 +1,7 @@
 /**
- * A public org's home is manage_operations.list_activity. Readers outside the
- * workspace already cannot open a private connection, so that connection's
- * runs must not fill the home either.
+ * A public org's home is manage_operations.list_activity. A private connection
+ * is readable only by its creator, so its runs stay off the feed of every other
+ * reader: outside the workspace, and other members and owners inside it.
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -19,6 +19,8 @@ import {
 describe('public activity > private connection runs', () => {
   let org: Awaited<ReturnType<typeof createTestOrganization>>;
   let member: Awaited<ReturnType<typeof createTestUser>>;
+  let otherMember: Awaited<ReturnType<typeof createTestUser>>;
+  let owner: Awaited<ReturnType<typeof createTestUser>>;
   let outsider: Awaited<ReturnType<typeof createTestUser>>;
   let publicRunId: number;
   let privateRunId: number;
@@ -49,11 +51,11 @@ describe('public activity > private connection runs', () => {
     } as ToolContext;
   }
 
-  function memberCtx(): ToolContext {
+  function memberCtx(userId = member.id, memberRole = 'member'): ToolContext {
     return {
       organizationId: org.id,
-      userId: member.id,
-      memberRole: 'member',
+      userId,
+      memberRole,
       isAuthenticated: true,
       tokenType: 'oauth',
       scopedToOrg: false,
@@ -84,8 +86,12 @@ describe('public activity > private connection runs', () => {
     await cleanupTestDatabase();
     org = await createTestOrganization({ name: 'Public Activity Org', visibility: 'public' });
     member = await createTestUser({ email: 'member-public-activity@example.com' });
+    otherMember = await createTestUser({ email: 'other-member-public-activity@example.com' });
+    owner = await createTestUser({ email: 'owner-public-activity@example.com' });
     outsider = await createTestUser({ email: 'outsider-public-activity@example.com' });
     await addUserToOrganization(member.id, org.id, 'member');
+    await addUserToOrganization(otherMember.id, org.id, 'member');
+    await addUserToOrganization(owner.id, org.id, 'owner');
 
     const reddit = await createTestConnection({
       organization_id: org.id,
@@ -117,7 +123,7 @@ describe('public activity > private connection runs', () => {
     unscopedRunId = Number(inserted[2].id);
   });
 
-  it('shows a member the private device run', async () => {
+  it('shows the creator their private device run', async () => {
     const ids = await runIds(memberCtx());
     expect(ids.has(publicRunId)).toBe(true);
     expect(ids.has(privateRunId)).toBe(true);
@@ -127,6 +133,8 @@ describe('public activity > private connection runs', () => {
   it.each([
     ['anonymous', () => anonymousCtx()],
     ['signed-in non-member', () => outsiderCtx()],
+    ['another member', () => memberCtx(otherMember.id, 'member')],
+    ['an owner who is not the creator', () => memberCtx(owner.id, 'owner')],
   ] as const)('%s sees the public feed run and not the private device run', async (_, ctx) => {
     const ids = await runIds(ctx());
     expect(ids.has(publicRunId)).toBe(true);
