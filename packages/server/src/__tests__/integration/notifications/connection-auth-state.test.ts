@@ -77,7 +77,7 @@ describe('grant reauthorization notice for an owner outside the connection works
       await sql`UPDATE organization SET metadata = ${JSON.stringify({ personal_org_for_user_id: owner.id })} WHERE id = ${home.id}`;
     }
     const connection = await createTestConnection({ organization_id: workspace.id, created_by: owner.id,
-      connector_key: 'synthetic.oauth', display_name: 'Synthetic managed grant', visibility: 'private', status: 'revoked',
+      connector_key: 'synthetic.oauth', slug: 'synthetic-managed-grant', display_name: 'Synthetic managed grant', visibility: 'private', status: 'revoked',
       createDefaultFeed: false, ...(opts.consentOnly ? { config: { consent_only: true } } : {}) });
     await notifyConnectionPermissionRequest({ orgId: workspace.id, connectionId: connection.id,
       connectorKey: 'synthetic.oauth', reason: 'grant_rejected' });
@@ -96,7 +96,14 @@ describe('grant reauthorization notice for an owner outside the connection works
     const { notifications } = await listNotifications({ organizationId: s.home.id, userId: s.owner.id, attentionOnly: true });
     expect(notifications).toHaveLength(1);
     expect(notifications[0]).toMatchObject({ title: expect.stringContaining('Synthetic managed grant'),
-      body: expect.stringContaining('connect_managed'), resource_url: null, resource_type: null, resource_id: null });
+      resource_url: null, resource_type: null, resource_id: null });
+    // A connector-only retry is ambiguous across several grants, so the notice names the exact one.
+    const body = String(notifications[0].body);
+    for (const part of ['connect_managed', `managed_by_org '${s.workspace.slug}'`, `slug 'synthetic-managed-grant'`,
+      `managedBy: { org: '${s.workspace.slug}', connectionSlug: 'synthetic-managed-grant' }`]) expect(body).toContain(part);
+    const [event] = await getTestDb()`SELECT payload_data FROM events WHERE id = ${Number(notifications[0].id)}`;
+    expect(event.payload_data).toMatchObject({ connector: 'synthetic.oauth', managed_by_org: s.workspace.slug,
+      connection_slug: 'synthetic-managed-grant' });
     expect(await getUnreadCount(s.home.id, s.owner.id)).toBe(1);
   });
 

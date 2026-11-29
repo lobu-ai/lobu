@@ -598,6 +598,8 @@ async function notifyManagedGrantOwner(params: {
 	ownerUserId: string;
 	displayName: string | null;
 	connectorKey: string;
+	lenderSlug: string;
+	connectionSlug: string;
 	grantRejected: boolean;
 }): Promise<void> {
 	const home = await findExistingPersonalOrg(params.ownerUserId, getDb());
@@ -608,13 +610,18 @@ async function notifyManagedGrantOwner(params: {
 		);
 		return;
 	}
-	const reconnect = `Ask your agent to run connect_managed for ${params.connectorKey} again`;
+	// Name the exact grant: a connector-only retry is refused when the owner
+	// holds several revoked grants, and can renew a different active account.
+	const reconnect =
+		`Ask your agent to run connect_managed again with managed_by_org '${params.lenderSlug}', ` +
+		`connector_key '${params.connectorKey}' and slug '${params.connectionSlug}'`;
+	const managedBy = `managedBy: { org: '${params.lenderSlug}', connectionSlug: '${params.connectionSlug}' }`;
 	await sendNotification(home.id, [params.ownerUserId], {
 		type: "generic",
 		title: `Connection "${params.displayName ?? params.connectorKey}" needs authorization`,
 		body: params.grantRejected
-			? `Its account authorization expired or was revoked. ${reconnect} to restore access.`
-			: `${reconnect} to finish authorizing it.`,
+			? `Its account authorization expired or was revoked. ${reconnect} to restore access. This is the grant your local runtime uses as ${managedBy}.`
+			: `${reconnect} to finish authorizing it. Your local runtime uses it as ${managedBy}.`,
 		ownerUserId: params.ownerUserId,
 		semanticType: CONNECTION_AUTHORIZATION_KIND,
 		payloadData: {
@@ -622,6 +629,8 @@ async function notifyManagedGrantOwner(params: {
 			status: params.grantRejected
 				? "Authorization expired"
 				: "Waiting for OAuth authorization",
+			managed_by_org: params.lenderSlug,
+			connection_slug: params.connectionSlug,
 		},
 	});
 }
@@ -636,7 +645,7 @@ export async function notifyConnectionPermissionRequest(params: {
 	const grantRejected = params.reason === "grant_rejected";
 	const sql = getDb();
 	const [connection] = await sql`
-		SELECT c.created_by, c.display_name, o.slug AS org_slug,
+		SELECT c.created_by, c.display_name, c.slug, o.slug AS org_slug,
 			m."userId" IS NOT NULL AS owner_is_member,
 			c.config->>'consent_only' = 'true' AS consent_only
 		FROM connections c
@@ -651,6 +660,8 @@ export async function notifyConnectionPermissionRequest(params: {
 				ownerUserId: connection.created_by,
 				displayName: connection.display_name,
 				connectorKey: params.connectorKey,
+				lenderSlug: connection.org_slug,
+				connectionSlug: connection.slug,
 				grantRejected,
 			});
 		}
