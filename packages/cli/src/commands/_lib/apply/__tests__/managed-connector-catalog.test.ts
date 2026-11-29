@@ -407,11 +407,19 @@ describe("loadManagedCloudConnectorCatalog", () => {
 
   // The grant owner is not a lender member, so a credential bound to their own
   // workspace is refused by the lender. The lender's catalog is a public read.
-  // With no stored login, the headless LOBU_CLOUD_URL names the cloud, as it
-  // does for the runtime's managed token fetch.
+  // With no stored login, the headless LOBU_CLOUD_URL names the cloud even
+  // though the context has a URL (the default context always does), as it
+  // does for the runtime's managed token fetch. A context name of its own
+  // keeps the process-wide credential cache from leaking a login in.
   test("reads a headless cloud's lender catalog without sending a credential", async () => {
-    stubConfigFiles({});
-    delete process.env.LOBU_CLOUD_CONTEXT;
+    stubConfigFiles({
+      config: {
+        contexts: {
+          "managed-mcp-headless": { url: "https://app.lobu.ai" },
+        },
+      },
+    });
+    process.env.LOBU_CLOUD_CONTEXT = "managed-mcp-headless";
     process.env.LOBU_CLOUD_URL = "https://self-hosted-cloud.example.test";
     process.env.LOBU_CLOUD_PAT = "owl_pat_synthetic_home_workspace";
     const requests: Request[] = [];

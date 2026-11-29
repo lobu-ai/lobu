@@ -2904,11 +2904,11 @@ export type ManageConnectionsData = {
       }
     | {
         /**
-         * Connect through a managed OAuth offer advertised by a public Lobu org. Validates the live offer, enrolls the signed-in user in that org, and returns a provider consent URL. The resulting cloud connection is private, consent-only, and has no feeds.
+         * Connect through a managed OAuth offer advertised by a Lobu lender org. Validates the live offer and returns a provider consent URL; the signed-in user does not join that org. The resulting cloud connection is owned by the caller, consent-only, and has no feeds.
          */
         action: "connect_managed";
         /**
-         * Public organization slug from organizations.list managed_auth metadata
+         * Lender organization slug from organizations.list managed_auth metadata
          */
         managed_by_org: string;
         /**
