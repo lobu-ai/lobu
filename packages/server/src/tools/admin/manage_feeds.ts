@@ -81,6 +81,7 @@ import {
 import { DEVICE_ONLINE_WINDOW_SECONDS } from '../../utils/device-liveness';
 import { withFailureCode } from '../../utils/errors';
 import { recordChangeEvent } from '../../utils/insert-event';
+import { eventClientId } from '../../auth/event-client-id';
 import logger from '../../utils/logger';
 import {
   OAUTH_SCOPE_PAUSE_LAST_ERROR,
@@ -1126,6 +1127,8 @@ async function handleDeleteFeed(
       feed_key: feed.feed_key,
       connection_id: feed.connection_id,
     },
+    createdBy: ctx.userId ?? null,
+    clientId: eventClientId(ctx),
   });
 
 

@@ -22,6 +22,7 @@ import {
 } from "../../../../db/client";
 import { insertToolConfigChange } from "../../helpers/config-audit";
 import { slugify } from "../../../../auth/personal-org-provisioning";
+import { eventClientId } from "../../../../auth/event-client-id";
 import {
 	connectorSecretKeysFromSchemas,
 	loadConnectorSecretKeys,
@@ -1412,6 +1413,7 @@ export async function handleCreate(
 		entityId: Number(inserted[0].id),
     summary: `Connection "${displayName}" created`,
     extra: { connector_key: args.connector_key, slug: inserted[0].slug },
+    createdBy: ctx.userId ?? null,
   });
 
 
@@ -2605,6 +2607,8 @@ export async function handleDelete(
       slug: conn.slug,
       display_name: conn.display_name,
     },
+    createdBy: ctx.userId ?? null,
+    clientId: eventClientId(ctx),
   });
   recordLifecycleEvent({
     organizationId,
@@ -2613,6 +2617,7 @@ export async function handleDelete(
     entityId: args.connection_id,
     summary: `Connection "${connName}" deleted`,
     extra: { connector_key: conn.connector_key, slug: conn.slug },
+    createdBy: ctx.userId ?? null,
   });
 
 

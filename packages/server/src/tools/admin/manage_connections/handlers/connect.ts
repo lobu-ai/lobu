@@ -709,6 +709,7 @@ async function handleConnectImpl(
 			slug: connection.slug,
 			via: "connect",
 		},
+    createdBy: userId ?? null,
   });
 
 

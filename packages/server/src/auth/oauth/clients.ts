@@ -226,6 +226,7 @@ export class OAuthClientsStore {
         entityId: clientId,
         summary: `Connected app "${metadata.client_name || clientId}" registered`,
         extra: { user_id: userId ?? null },
+        createdBy: userId ?? null,
       });
     }
 

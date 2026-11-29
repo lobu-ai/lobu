@@ -17,6 +17,7 @@ import { isUniqueViolation } from '../../../utils/pg-errors';
 import { nextRunAt } from '../../../utils/cron';
 import { intervals } from '../../../config/intervals';
 import { recordChangeEvent, recordLifecycleEvent, stableJson } from '../../../utils/insert-event';
+import { eventClientId } from '../../../auth/event-client-id';
 import { insertToolConfigChange } from '../helpers/config-audit';
 import logger from '../../../utils/logger';
 import { buildAutomationUrl, getOrganizationSlug, getPublicWebUrl } from '../../../utils/url-builder';
@@ -510,6 +511,7 @@ export async function handleCreate(
       entityId: automationId,
       summary: `Automation "${args.name ?? args.slug}" created`,
       extra: { slug: args.slug, managed_agent_id: args.managed_agent_id ?? null },
+      createdBy: ctx.userId ?? null,
     });
   }
 
@@ -985,6 +987,8 @@ export async function handleDelete(
               automation_id: automationId,
               automation_name: (automation as Record<string, unknown>).name,
             },
+            createdBy: ctx.userId ?? null,
+            clientId: eventClientId(ctx),
           });
         }
         if ((automation as Record<string, unknown>).organization_id) {
@@ -999,6 +1003,7 @@ export async function handleDelete(
             op: 'deleted',
             entityId: automationId,
             summary: `Automation "${(automation as Record<string, unknown>).name || automationId}" archived`,
+            createdBy: ctx.userId ?? null,
           });
         }
 
@@ -1351,6 +1356,7 @@ export async function handleCreateFromVersion(
       entityId: p.automationId,
       summary: `Automation "${p.automationName}" created`,
       extra: { slug: p.automationSlug, via: 'create_from_version' },
+      createdBy: ctx.userId ?? null,
     });
   }
 
