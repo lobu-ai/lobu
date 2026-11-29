@@ -467,9 +467,11 @@ export async function searchContentBySingleQuery(
   const resultDocumentExpr = buildSearchDocumentExpr('fi');
   // A query past SUBSTRING_QUERY_MAX_CHARS has no substring arm: no row holds
   // it verbatim, and the trigram scan reads every trigram's matches to say so.
+  // Escape user text before adding the surrounding wildcards. Use ! as the
+  // escape character so backslashes in the query are also literal.
   const substringMatchFor = (alias: string) =>
     trimmedQuery.length <= SUBSTRING_QUERY_MAX_CHARS
-      ? `${alias}.payload_text ILIKE '%' || $1 || '%'`
+      ? `${alias}.payload_text ILIKE '%' || replace(replace(replace($1, '!', '!!'), '%', '!%'), '_', '!_') || '%' ESCAPE '!'`
       : 'false';
   // Guard ILIKE/tsquery on non-empty $1 so an embedding-only call (trimmedQuery='')
   // doesn't degenerate to ILIKE '%%' (matches everything) — we want the vector
