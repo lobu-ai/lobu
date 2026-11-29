@@ -64,6 +64,11 @@ function initializeMetrics() {
     "counter"
   );
   registerMetric(
+    "lobu_recall_substring_skipped_total",
+    "Substring recall stages skipped due to timeout or database-wide concurrency limit",
+    "counter"
+  );
+  registerMetric(
     "lobu_recall_query_embedding_failures_total",
     "Search query embeddings that failed to generate, leaving recall text-only",
     "counter"

@@ -33,6 +33,10 @@ import { saveContent } from '../../../tools/save_content';
 import { getDb } from '../../../db/client';
 import type { Env } from '../../../index';
 import type { ToolContext } from '../../../tools/registry';
+import {
+  SUBSTRING_RECALL_LOCK_NAMESPACE,
+  SUBSTRING_RECALL_SLOTS,
+} from '../../../utils/content-search/fts';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -193,6 +197,29 @@ describe('search_memory > recall contract', () => {
     expect(retried.coverage?.status).toBe('complete');
     expect(retried.coverage?.local_sources).toContain('events');
     expect(retried.content?.map((item) => item.id)).toEqual(expect.arrayContaining(strongIds));
+  });
+
+  it('returns hybrid results during substring saturation and exact matches when a slot frees', async () => {
+    const substringOnly = await createTestEvent({
+      organization_id: org.id,
+      content: 'Archived reference xrarecorpz',
+    });
+    const args = { query: 'corp', query_embedding: queryEmbedding, content_limit: 10 };
+    await getTestDb().begin(async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(${SUBSTRING_RECALL_LOCK_NAMESPACE}::int, slot)
+        FROM generate_series(1, ${SUBSTRING_RECALL_SLOTS}::int) AS slots(slot)`;
+      const results = await Promise.all(Array.from({ length: 8 }, () => search(args, env, ctx)));
+      for (const result of results) {
+        expect(result.coverage?.status).toBe('partial');
+        expect(result.coverage?.local_sources).toContain('events');
+        expect(result.content?.map((row) => row.id)).toEqual(expect.arrayContaining(strongIds));
+        expect(result.content?.map((row) => row.id)).not.toContain(substringOnly.id);
+      }
+    });
+
+    const result = await search(args, env, ctx);
+    expect(result.coverage?.status).toBe('complete');
+    expect(result.content?.map((row) => row.id)).toContain(substringOnly.id);
   });
 
   it('opens an exact content id from reviewer-style "memory <id>" language', async () => {

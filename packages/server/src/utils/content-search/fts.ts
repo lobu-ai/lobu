@@ -169,6 +169,10 @@ export const COLLAPSE_POOL_MAX = 1000;
 // Bound pathological candidate scans. Failures propagate to recall's existing
 // partial-coverage handling rather than masquerading as successful empty results.
 export const CANDIDATE_QUERY_TIMEOUT_MS = 6000;
+
+// Database-wide admission for substring recall, shared by all gateway replicas.
+export const SUBSTRING_RECALL_SLOTS = 4;
+export const SUBSTRING_RECALL_LOCK_NAMESPACE = 0x6d737562; // "msub"
 // Probe more of the global IVFFlat index because workspace filtering can
 // discard most of a single list's rows. The recall transaction disables
 // iterative scanning so selective filters cannot expand this probe budget.
