@@ -5,7 +5,7 @@
  * attached to an entity, plus access-control around the destructive actions.
  */
 
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { AUTOMATION_CATALOG_TEMPLATES } from '../../../catalog/automation-templates';
 import { executeReaction } from '../../../automations/reaction-executor';
 import { createAutomationRun } from '../../../runs/queue-service';
@@ -120,6 +120,24 @@ describe('automation CRUD', () => {
       automations?: Array<{ automation_id: string }>;
     };
     expect(list.automations?.some((w) => w.automation_id === automationId)).toBe(false);
+
+    // Lifecycle rows are written after commit, fire-and-forget; each must name
+    // the person who made the change, like its config row does.
+    await vi.waitFor(async () => {
+      const audit = await getTestDb()<{ origin_type: string; created_by: string | null }[]>`
+        SELECT origin_type, created_by
+        FROM events
+        WHERE organization_id = ${ownerOrgId}
+          AND semantic_type = 'change'
+          AND metadata->>'category' = 'lifecycle'
+          AND metadata->>'entity_id' = ${String(automationId)}
+        ORDER BY origin_type
+      `;
+      expect(audit).toEqual([
+        { origin_type: 'automation_created', created_by: ownerUserId },
+        { origin_type: 'automation_deleted', created_by: ownerUserId },
+      ]);
+    });
   });
 
   // The calendar cursor reset whenever a cadence change moved the granularity,

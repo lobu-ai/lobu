@@ -198,7 +198,6 @@ export async function buildContentItems(opts: {
       (f) =>
         !f.client_name ||
         (includePrivateAttribution && f.semantic_type === 'change' &&
-          ['config', 'deployment'].includes(String(parseJsonObject(f.metadata).category)) &&
           !f.author_name?.trim()) ||
         (includePrivateAttribution &&
           (!f.connection_name ||
@@ -220,7 +219,10 @@ export async function buildContentItems(opts: {
         SELECT
           e.id,
           e.client_id,
-          CASE WHEN e.semantic_type = 'change' AND e.metadata->>'category' IN ('config', 'deployment')
+          -- Every audited change names the person who made it. An Automation's
+          -- own writes carry no created_by, so they stay authorless and render
+          -- through automation_name instead.
+          CASE WHEN e.semantic_type = 'change'
             THEN COALESCE(NULLIF(creator.username, ''), NULLIF(creator.name, '')) END AS author_name,
           oc.client_name,
           COALESCE(direct_connection.display_name, metadata_connection.display_name)

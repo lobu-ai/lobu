@@ -34,6 +34,12 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { getContent } from '../../../tools/get_content';
 import { buildContentItems } from '../../../tools/get_content/render';
+import { runWithActingAutomation } from '../../../utils/acting-automation-context';
+import {
+  insertEntityUpdatedEventInTransaction,
+  insertWorkspaceChangeEventInTransaction,
+  recordLifecycleEvent,
+} from '../../../utils/insert-event';
 import type { ToolContext } from '../../../tools/registry';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
@@ -428,6 +434,75 @@ describe('getContent > resource filters intersect every stored read', () => {
     { ...filter, automation_id: 123 },
   ])('rejects incomplete or unsupported scope %j', async (args) => {
     await expect(read(args)).rejects.toMatchObject({ httpStatus: 400 });
+  });
+});
+
+describe('getContent > every change event names its human author', () => {
+  let ctx: ToolContext;
+  let username: string;
+  const ids: Record<string, number> = {};
+  beforeAll(async () => {
+    const seeded = await seedOwnerOrg('Change author test', 'change-author@example.test');
+    const { org, user } = seeded;
+    ctx = seeded.ctx;
+    username = user.username;
+    const sql = getTestDb();
+    const entity = await createTestEntity({ name: 'Authored record', organization_id: org.id });
+    const [automation] = await sql`INSERT INTO automations
+      (organization_id, created_by, automation_group_id, name, slug, managed_agent_id)
+      VALUES (${org.id}, ${user.id}, 0, 'Record grooming', 'record-grooming', 'synthetic-agent') RETURNING id`;
+    await sql`UPDATE automations SET automation_group_id = ${automation.id} WHERE id = ${automation.id}`;
+    const update = (name: string, createdBy: string | null) => sql.begin((tx) =>
+      insertEntityUpdatedEventInTransaction({
+        entityId: entity.id,
+        organizationId: org.id,
+        before: { name: 'Authored record', slug: null },
+        after: { name, slug: null },
+        contentChanged: false,
+        createdBy,
+        clientId: null,
+      }, tx));
+    ids.human = Number((await update('Renamed by a person', user.id))?.id);
+    ids.automation = Number((await runWithActingAutomation(
+      { automationId: Number(automation.id) },
+      () => update('Renamed by an Automation', null)
+    ))?.id);
+    ids.token = Number((await recordLifecycleEvent({
+      organizationId: org.id,
+      entityType: 'access_token',
+      op: 'created',
+      entityId: 'synthetic-token',
+      summary: 'Access token created',
+      createdBy: user.id,
+    }, sql))?.id);
+    ids.member = Number((await insertWorkspaceChangeEventInTransaction({
+      organizationId: org.id,
+      resourceKind: 'member',
+      resourceId: 'synthetic-member',
+      op: 'created',
+      summary: 'Member added',
+      state: { role: 'member' },
+      createdBy: user.id,
+    }, sql)).id);
+  });
+
+  it.each([
+    ['date listing', () => ({})],
+    ['exact IDs', () => ({ content_ids: Object.values(ids) })],
+  ])('%s resolves author_name from the stored actor', async (_name, extra) => {
+    const result = await getContent(
+      { semantic_type: 'change', limit: 20, ...extra() } as never,
+      {} as never,
+      ctx
+    );
+    const byId = new Map(result.content.map((event) => [Number(event.id), event]));
+    expect(byId.get(ids.human)?.author_name).toBe(username);
+    expect(byId.get(ids.token)?.author_name).toBe(username);
+    expect(byId.get(ids.member)?.author_name).toBe(username);
+    expect(byId.get(ids.automation)).toMatchObject({
+      author_name: null,
+      automation_name: 'Record grooming',
+    });
   });
 });
 
