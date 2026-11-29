@@ -1,4 +1,5 @@
 import { buildEventChatMessage } from "./event-card";
+import { findExistingPersonalOrg } from "../auth/personal-org-provisioning";
 import { type DbClient, getDb } from "../db/client";
 import { emit } from "../events/emitter";
 import type { McpActivityAttribution } from "../lobu/stores/mcp-client-conversations";
@@ -10,6 +11,8 @@ import {
 	INVITATION_RECEIVED_KIND,
 } from "../utils/platform-notification-kinds";
 import { buildResourcePermalink } from "../utils/url-builder";
+import logger from "../utils/logger";
+import { isManagedAuthLenderSlug } from "../workspace/managed-auth-discovery";
 import { resolveAskAffordance } from "./ask-schema";
 import type { ActionOrigin } from "./action-card-state";
 import { createNotificationForUsers, getOrgSlug } from "./service";
@@ -579,6 +582,59 @@ function connectionDetailUrl(
 	return `/${orgSlug}/connectors/${connectorKey}/${connectionId}`;
 }
 
+/**
+ * A managed grant's owner is deliberately not a member of the lender workspace
+ * that holds it, so a notice there would sit in an inbox they cannot read and
+ * link to a connection page they cannot open. Tell them in their own workspace
+ * instead, and point at the path that works for them: `connect_managed`
+ * reconnects their grant in place.
+ *
+ * This is a `generic` notice with no resource on purpose. The inbox projects a
+ * `connection_permission_request` from a connection in the notice's own
+ * workspace (hidden when none matches), and a connection resource would be
+ * linked as a connection of the owner's workspace.
+ */
+async function notifyManagedGrantOwner(params: {
+	ownerUserId: string;
+	displayName: string | null;
+	connectorKey: string;
+	lenderSlug: string;
+	connectionSlug: string;
+	grantRejected: boolean;
+}): Promise<void> {
+	const home = await findExistingPersonalOrg(params.ownerUserId, getDb());
+	if (!home) {
+		logger.info(
+			{ user_id: params.ownerUserId, connector_key: params.connectorKey },
+			"[Notifications] Managed grant owner has no personal workspace; skipping reauthorization notice",
+		);
+		return;
+	}
+	// Name the exact grant: a connector-only retry is refused when the owner
+	// holds several revoked grants, and can renew a different active account.
+	const reconnect =
+		`Ask your agent to run connect_managed again with managed_by_org '${params.lenderSlug}', ` +
+		`connector_key '${params.connectorKey}' and slug '${params.connectionSlug}'`;
+	const managedBy = `managedBy: { org: '${params.lenderSlug}', connectionSlug: '${params.connectionSlug}' }`;
+	await sendNotification(home.id, [params.ownerUserId], {
+		type: "generic",
+		title: `Connection "${params.displayName ?? params.connectorKey}" needs authorization`,
+		body: params.grantRejected
+			? `Its account authorization expired or was revoked. ${reconnect} to restore access. This is the grant your local runtime uses as ${managedBy}.`
+			: `${reconnect} to finish authorizing it. Your local runtime uses it as ${managedBy}.`,
+		ownerUserId: params.ownerUserId,
+		semanticType: CONNECTION_AUTHORIZATION_KIND,
+		payloadData: {
+			connector: params.connectorKey,
+			status: params.grantRejected
+				? "Authorization expired"
+				: "Waiting for OAuth authorization",
+			managed_by_org: params.lenderSlug,
+			connection_slug: params.connectionSlug,
+		},
+	});
+}
+
 export async function notifyConnectionPermissionRequest(params: {
 	orgId: string;
 	connectionId: number;
@@ -589,12 +645,28 @@ export async function notifyConnectionPermissionRequest(params: {
 	const grantRejected = params.reason === "grant_rejected";
 	const sql = getDb();
 	const [connection] = await sql`
-		SELECT c.created_by, c.display_name
+		SELECT c.created_by, c.display_name, c.slug, o.slug AS org_slug,
+			m."userId" IS NOT NULL AS owner_is_member,
+			c.config->>'consent_only' = 'true' AS consent_only
 		FROM connections c
-		JOIN "member" m ON m."organizationId" = c.organization_id AND m."userId" = c.created_by
+		JOIN "organization" o ON o.id = c.organization_id
+		LEFT JOIN "member" m ON m."organizationId" = c.organization_id AND m."userId" = c.created_by
 		WHERE c.organization_id = ${params.orgId} AND c.id = ${params.connectionId} AND c.deleted_at IS NULL
 	`;
 	if (!connection?.created_by) return;
+	if (!connection.owner_is_member) {
+		if (connection.consent_only && isManagedAuthLenderSlug(connection.org_slug)) {
+			await notifyManagedGrantOwner({
+				ownerUserId: connection.created_by,
+				displayName: connection.display_name,
+				connectorKey: params.connectorKey,
+				lenderSlug: connection.org_slug,
+				connectionSlug: connection.slug,
+				grantRejected,
+			});
+		}
+		return;
+	}
 	const orgSlug = await getOrgSlug(params.orgId);
 	await sendNotification(params.orgId, [connection.created_by], {
 		type: "connection_permission_request",
