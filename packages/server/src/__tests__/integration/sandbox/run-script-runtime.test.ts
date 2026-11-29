@@ -22,6 +22,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { ToolError } from "@lobu/core";
 import { Type } from "@sinclair/typebox";
+import * as automationSource from "../../../automations/automation-source";
 import { reactionErrorIsNonTransient } from "../../../automations/reaction-task";
 import type { ClientSDK } from "../../../sandbox/client-sdk";
 import { METHOD_METADATA } from "../../../sandbox/method-metadata";
@@ -32,6 +33,7 @@ import {
   runScript,
 } from "../../../sandbox/run-script";
 import { createValidatedSdkMethod } from "../../../sandbox/sdk-preflight";
+import { bindClientContext } from "../../../sandbox/workspace-activity";
 import {
   classifySdkScriptError,
   SdkScriptResultSchema,
@@ -1330,6 +1332,58 @@ describe("sandbox terminal deadlines", () => {
       await new Promise(resolve => setTimeout(resolve, 20));
     }
     expect(query).not.toHaveBeenCalled();
+  });
+
+  it.each(["timeout", "cancellation"])("does not write after attribution resolution outlives %s", async (kind) => {
+    const source = "export default async(_ctx, c) => c.entities.update({ entity_id: 101, automation_source: { automation_id: 7, run_id: 9 } });";
+    const committed: number[] = [];
+    const sdk = stubSDK({
+      entities: { update: async () => { committed.push(101); return { id: 101 }; } } as never,
+    });
+    expect(await runScript({ source, sdk })).toMatchObject({ success: true, returnValue: { id: 101 } });
+    committed.length = 0;
+    bindClientContext(sdk, {
+      organizationId: "synthetic-attribution-org",
+      userId: null,
+      memberRole: null,
+      sourceContext: null,
+      isAuthenticated: true,
+      tokenType: "session",
+      scopedToOrg: true,
+      allowCrossOrg: false,
+      grantedOrganizationIds: null,
+      directSearchFederation: false,
+    });
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const resolver = vi.spyOn(automationSource, "resolveActingAutomationScope").mockImplementationOnce(async () => {
+      entered();
+      await gate;
+      return { automationId: null, runId: null };
+    });
+    const controller = new AbortController();
+    const pending = runScript({
+      source,
+      sdk,
+      abortSignal: controller.signal,
+      limits: { timeoutMs: kind === "timeout" ? 100 : 1000 },
+    });
+    try {
+      await started;
+      if (kind === "cancellation") controller.abort(new Error("caller stopped"));
+      expect(await pending).toMatchObject({
+        success: false,
+        error: { name: kind === "timeout" ? "TimeoutError" : "AbortError" },
+      });
+    } finally {
+      release();
+      await pending;
+      await new Promise(resolve => setImmediate(resolve));
+      resolver.mockRestore();
+    }
+    expect(committed).toEqual([]);
   });
 
   it("terminates caught failures and cleanup without unhandled bridge rejections", async () => {

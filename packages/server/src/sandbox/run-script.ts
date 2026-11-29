@@ -1746,7 +1746,10 @@ export async function runScript(
 						}
 						appendTrace.append(sdkCallTrace, trace);
 						dispatched = true;
-						const call = () => Promise.resolve(namespace[method](...args));
+						const call = () => {
+							assertActive();
+							return Promise.resolve(namespace[method](...args));
+						};
 						// An Automation acts only in its own workspace, so a call
 						// through `client.org(...)` stays unattributed.
 						return orgPath.length === 0
