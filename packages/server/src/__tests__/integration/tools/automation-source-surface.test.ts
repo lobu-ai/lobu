@@ -20,8 +20,15 @@
  * is actually observable.
  */
 import { beforeEach, describe, expect, it } from 'vitest';
+import { clearInMemoryMcpSessionsForTests } from '../../../mcp-handler';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createAutomationResultRun, createTestAgent } from '../../setup/test-fixtures';
+import {
+  createAutomationResultRun,
+  createTestAccessToken,
+  createTestAgent,
+  createTestOAuthClient,
+} from '../../setup/test-fixtures';
+import { mcpToolsCall } from '../../setup/test-helpers';
 import { TestApiClient, TestWorkspace } from '../../setup/test-mcp-client';
 
 async function orgWithAutomationAndRun(name: string, slug: string) {
@@ -53,6 +60,8 @@ async function orgWithAutomationAndRun(name: string, slug: string) {
   return {
     api,
     organizationId: workspace.org.id,
+    orgSlug: workspace.org.slug,
+    ownerUserId,
     automationId,
     runId,
   };
@@ -265,6 +274,70 @@ describe('write surfaces credit a stamped acting Automation with no declaration'
         reaction_type: 'content_saved',
         entity_id: null,
       },
+    ]);
+  });
+});
+
+/**
+ * The same rule through a script. A `run_sdk` call reaches `manage_entity` from
+ * inside the isolate, whose host callbacks do not carry Node's async context, so
+ * the scope `executeTool` sets around the tool never reaches the change event.
+ * The record's history must still credit a verified declaration — and refuse a
+ * foreign one — exactly as the direct call does.
+ */
+describe('a run_sdk script attributes its record changes like a direct call', () => {
+  beforeEach(async () => {
+    await cleanupTestDatabase();
+    clearInMemoryMcpSessionsForTests();
+  });
+
+  it('credits the change event to a verified declared Automation only', async () => {
+    const victim = await orgWithAutomationAndRun('Script Victim', 'r-victim');
+    const org = await orgWithAutomationAndRun('Script Org', 'r-org');
+    await org.api.entity_schema.createType({ slug: 'synthetic-item', name: 'Synthetic item' });
+    const created = (await org.api.entities.create({
+      entity_type: 'synthetic-item',
+      name: 'Scripted',
+    })) as { entity: { id: number } };
+    const oauthClient = await createTestOAuthClient();
+    const { token } = await createTestAccessToken(
+      org.ownerUserId,
+      org.organizationId,
+      oauthClient.client_id,
+      { scope: 'mcp:read mcp:write profile:read' }
+    );
+    const update = async (status: string, source: { automation_id: number; run_id: number }) => {
+      const input = {
+        entity_id: created.entity.id,
+        metadata: { status },
+        automation_source: source,
+      };
+      const result = await mcpToolsCall<{ success: boolean }>(
+        'run_sdk',
+        { script: `export default async (_ctx, client) => client.entities.update(${JSON.stringify(input)});` },
+        { token, orgSlug: org.orgSlug }
+      );
+      expect(result.success).toBe(true);
+    };
+
+    await update('owned', { automation_id: org.automationId, run_id: org.runId });
+    await update('borrowed', { automation_id: victim.automationId, run_id: victim.runId });
+
+    const changes = await getTestDb()<{ automation_id: number | string | null; status: string }>`
+      SELECT automation_id, metadata->'changes'->0->>'new' AS status
+      FROM events
+      WHERE ${created.entity.id} = ANY(entity_ids)
+        AND metadata->>'_lobu_event_type' = 'entity.updated'
+      ORDER BY id
+    `;
+    expect(
+      changes.map((row) => ({
+        status: row.status,
+        automation_id: row.automation_id === null ? null : Number(row.automation_id),
+      }))
+    ).toEqual([
+      { status: 'owned', automation_id: org.automationId },
+      { status: 'borrowed', automation_id: null },
     ]);
   });
 });

@@ -18,7 +18,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { ClientSDK } from "./client-sdk";
-import { recordWorkspaceSdkCall } from "./workspace-activity";
+import { recordWorkspaceSdkCall, runAsClientActor } from "./workspace-activity";
 import {
 	classifyToolError,
 	isRetryable,
@@ -1746,7 +1746,15 @@ export async function runScript(
 						}
 						appendTrace.append(sdkCallTrace, trace);
 						dispatched = true;
-						return namespace[method](...args);
+						const call = () => {
+							assertActive();
+							return Promise.resolve(namespace[method](...args));
+						};
+						// An Automation acts only in its own workspace, so a call
+						// through `client.org(...)` stays unattributed.
+						return orgPath.length === 0
+							? runAsClientActor(target, args[0], call)
+							: call();
 					})();
 
 					const result = await raceAbort(dispatchPromise, abortController.signal);

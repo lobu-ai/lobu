@@ -358,6 +358,19 @@ describe("automation reaction crash safety", () => {
       SELECT metadata FROM entities WHERE id = ${entity.id}
     `;
 		expect(updated.metadata).toMatchObject({ provisioning_status: "provisioned" });
+
+		// The record's change history credits the Automation too. The script's
+		// SDK call crosses the isolate boundary, so the acting scope must be
+		// re-established host-side or this audit row claims nobody made it.
+		const changes = await sql<{ automation_id: number | string | null }>`
+      SELECT automation_id FROM events
+      WHERE ${entity.id} = ANY(entity_ids)
+        AND semantic_type = 'change'
+        AND metadata->>'_lobu_event_type' = 'entity.updated'
+    `;
+		expect(changes.map((row) => (row.automation_id === null ? null : Number(row.automation_id)))).toEqual([
+			automationId,
+		]);
 	});
 
 	it("does not queue a second reaction when the completion is replayed", async () => {
