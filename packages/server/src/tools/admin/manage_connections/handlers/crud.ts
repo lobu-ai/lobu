@@ -135,7 +135,7 @@ import {
 } from "../../helpers/feed-helpers";
 import type { ConnectionsArgs, ManageConnectionsResult } from "../schemas";
 import {
-	isManagedPublicOrgConnect,
+	isManagedLenderConnect,
 	resolveDeviceBinding,
 } from "./device-binding";
 import {
@@ -1223,8 +1223,8 @@ export async function handleCreate(
     return withFailureCode({ error: 'No-auth selection cannot be combined with delegated or app-installation credentials. Create a separate connection.' }, "VALIDATION");
   }
 
-  // Managed-connector path (mirrors handleConnect): a member creating an OAuth
-  // connection for a managed connector in a PUBLIC org gets a CONSENT-ONLY
+  // Managed-connector path (mirrors handleConnect): an OAuth connection created
+  // for a managed connector in a lender org is a CONSENT-ONLY
   // connection — it holds the OAuth grant for cloud-delegated token fetch but
   // has no feeds, so the cloud never syncs a copy (the member's data lives only
   // on their local instance; the manage_feeds guard refuses feeds on a
@@ -1234,10 +1234,10 @@ export async function handleCreate(
   //
   // Deliberately NOT marked for: a `managedBy` connection (its grant lives in
   // the cloud but it SYNCS LOCALLY — consent_only and managedBy are mutually
-  // exclusive), a non-OAuth method, or any non-managed / non-public-org create.
+  // exclusive), a non-OAuth method, or any create outside a managed-auth lender.
   const isManagedCreate =
     !isManagedByConnection && authSelection?.selectedKind === 'oauth_account' && authSelection.oauthMethod
-      ? await isManagedPublicOrgConnect({
+      ? await isManagedLenderConnect({
           organizationId,
           connectorKey: args.connector_key,
           provider: authSelection.oauthMethod.provider,

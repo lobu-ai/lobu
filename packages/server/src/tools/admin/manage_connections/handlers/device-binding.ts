@@ -11,41 +11,39 @@ import {
   describeDeviceLastSeen,
 } from '../../../../utils/device-liveness';
 import type { ScopedConnectorDefinitionRow } from '../../../../catalog/connector-definitions';
-import { managedAuthProviderSlugs } from '../../../../workspace/managed-auth-discovery';
+import { isManagedAuthLenderSlug } from '../../../../workspace/managed-auth-discovery';
 
 // ============================================
-// Managed-connector detection (public-org delegation)
+// Managed-connector detection (lender delegation)
 // ============================================
 
 /**
- * Is this connect happening against a MANAGED connector in a PUBLIC org?
+ * Is this connect happening against a MANAGED connector in a lender workspace?
  *
- * Managed connectors live in a `visibility='public'` org with a managed
- * org-level `oauth_app` profile (the client secret stays in the cloud). When a
- * member connects one here, the resulting connection must be CONSENT-ONLY: it
- * holds the OAuth grant for delegation (the local instance fetches a fresh
- * access token at runtime via /oauth/connection-token) but has NO feeds, so the
- * cloud never syncs a copy — the managed connector's data lives only on the
- * member's local instance.
+ * A lender (named in `LOBU_MANAGED_AUTH_ORGS`) holds a managed org-level
+ * `oauth_app` profile whose client secret stays in the cloud. A connection made
+ * there must be CONSENT-ONLY: it holds the OAuth grant for delegation (the
+ * local instance fetches a fresh access token at runtime via
+ * /oauth/connection-token) but has NO feeds, so the cloud never syncs a copy —
+ * the managed connector's data lives only on the grant owner's local instance.
  *
- * Signal: the org is public, is named in `LOBU_MANAGED_AUTH_ORGS`, AND the
- * connector resolves to an org-level managed `oauth_app` profile for the OAuth
- * method's provider. Any other public workspace with its own OAuth app is an
- * ordinary workspace whose connections sync. We only mark consent-only on the
- * OAuth path — env-key / browser connectors aren't delegated this way.
+ * Signal: the org is named in `LOBU_MANAGED_AUTH_ORGS` AND the connector
+ * resolves to an org-level managed `oauth_app` profile for the OAuth method's
+ * provider. Visibility plays no part. Any other workspace with its own OAuth
+ * app is an ordinary workspace whose connections sync. We only mark
+ * consent-only on the OAuth path — env-key / browser connectors aren't
+ * delegated this way.
  */
-export async function isManagedPublicOrgConnect(params: {
+export async function isManagedLenderConnect(params: {
   organizationId: string;
   connectorKey: string;
   provider: string;
 }): Promise<boolean> {
   const sql = getDb();
   const orgRows = (await sql`
-    SELECT slug, visibility FROM "organization" WHERE id = ${params.organizationId} LIMIT 1
-  `) as unknown as Array<{ slug: string; visibility: string | null }>;
-  const org = orgRows[0];
-  if (org?.visibility !== 'public') return false;
-  if (!managedAuthProviderSlugs().includes(org.slug.toLowerCase())) return false;
+    SELECT slug FROM "organization" WHERE id = ${params.organizationId} LIMIT 1
+  `) as unknown as Array<{ slug: string }>;
+  if (!isManagedAuthLenderSlug(orgRows[0]?.slug)) return false;
 
   const managedApp = await getPrimaryAuthProfileForKind({
     organizationId: params.organizationId,

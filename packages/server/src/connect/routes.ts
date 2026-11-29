@@ -38,6 +38,7 @@ import {
   toSecretRefAuthData,
 } from '../utils/auth-credential-secrets';
 import { type ConnectTokenRow, resolveConnectToken } from '../utils/connect-tokens';
+import { isManagedAuthLenderSlug } from '../workspace/managed-auth-discovery';
 import logger from '../utils/logger';
 import { connectionAccountStamp, lockOAuthAccountBinding, syncOAuthConnectionsForAuthProfile } from '../utils/oauth-connection-state';
 import {
@@ -1216,6 +1217,18 @@ async function oauthResultUrl(
   result: 'connected' | 'cancelled' | 'failed'
 ): Promise<string> {
   const ownerSlug = await getOrganizationSlug(tokenRow.organization_id);
+  // A managed grant's owner is not a member of the lender, so the lender's
+  // connection page is not theirs to open. The outcome page is token-keyed.
+  if (ownerSlug && tokenRow.connection_id && isManagedAuthLenderSlug(ownerSlug)) {
+    const consentOnly = await getDb()`
+      SELECT 1 FROM connections
+      WHERE id = ${tokenRow.connection_id} AND config->>'consent_only' = 'true'
+      LIMIT 1
+    `;
+    if (consentOnly.length > 0) {
+      return `${baseUrl}/connect/managed/result?${new URLSearchParams({ token: tokenRow.token })}`;
+    }
+  }
   if (ownerSlug && tokenRow.connection_id) {
     return buildConnectionAuthUrl(
       ownerSlug,

@@ -51,6 +51,7 @@ import { getConfiguredPublicOrigin } from '../../utils/public-origin';
 import { resolveSession } from '../resolve-session';
 import { recordOAuthClient, recordOAuthConsentDecision } from '../span-attributes';
 import { organizationLiveSql } from '../../workspace/deletion-state';
+import { isManagedAuthLenderSlug } from '../../workspace/managed-auth-discovery';
 import { routeFailure } from '../../diagnostics';
 
 const oauthRoutes = new Hono<{ Bindings: Env }>();
@@ -373,7 +374,9 @@ async function resolveMcpGrant(params: {
     }
     const workspace = rows[0];
     grantRole = (workspace.role as string | null) ?? null;
-    if (!grantRole && workspace.visibility !== 'public') {
+    // A lender is not readable by non-members even while public: a client bound
+    // to it would be working in the workspace that holds other people's grants.
+    if (!grantRole && (workspace.visibility !== 'public' || isManagedAuthLenderSlug(resourceOrgSlug))) {
       return {
         error: createOAuthError('access_denied', 'Not a member of requested organization'),
         status: 403,

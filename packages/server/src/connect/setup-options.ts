@@ -22,7 +22,11 @@ import {
 /** Mirrors `ConnectionSetupOptionsSchema`'s `maxItems`; over it the result fails contract validation. */
 const MAX_SETUP_OPTIONS = 100;
 
-/** Public offers only. No memberships, account grants, profile IDs or credentials. */
+/**
+ * Offers anyone may see. No memberships, account grants, profile IDs or
+ * credentials. Only a managed-auth lender carries `managed_auth`, and it is
+ * offered whether or not the lender itself is public.
+ */
 export async function publicSetupOptions(
   connectorKey: string,
   origin: string,
@@ -31,7 +35,6 @@ export async function publicSetupOptions(
   const options: ConnectionSetupOption[] = [];
   const publicOrganizations = organizations ?? (await getWorkspaceProvider().listOrganizations());
   for (const org of publicOrganizations) {
-    if (org.visibility !== 'public') continue;
     for (const offer of org.managed_auth?.connectors ?? []) {
       if (offer.connector_key !== connectorKey) continue;
       const url = new URL('/connect/managed', origin);
@@ -43,12 +46,12 @@ export async function publicSetupOptions(
         // The cloud connection is stamped `consent_only` and manage_feeds
         // refuses feeds on those, so the cloud can never sync its own copy.
         description:
-          'Use the managed app. This cloud holds only the authorization; your provider data syncs to your local Lobu runtime and is never copied into this workspace.',
+          'Use the managed app. This cloud holds only the authorization; your provider data syncs to your local Lobu runtime and is never copied into the cloud.',
         execution: 'local',
         configured: true,
         managed_by_org: org.slug,
         url: url.toString(),
-        instructions: `Sign in to this cloud and authorize your account. Then use lobu init --from-org ${org.slug} with the same cloud CLI context to generate managedBy configuration. Existing projects should import that exact grant without replacing their configuration. The local runtime needs its own cloud login; never copy provider secrets.`,
+        instructions: `Sign in to this cloud and authorize your account. The confirmation page shows the managedBy: { org: '${org.slug}', connectionSlug } value for that grant: add it to the connection in lobu.config.ts and run lobu apply. You do not join ${org.slug}. The local runtime needs its own cloud login; never copy provider secrets.`,
       });
     }
   }

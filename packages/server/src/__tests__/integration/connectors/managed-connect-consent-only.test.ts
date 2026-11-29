@@ -1,19 +1,19 @@
 /**
- * Stage 3 — connecting a managed connector in a PUBLIC org yields a
+ * Stage 3 — connecting a managed connector in a lender org yields a
  * consent-only connection (grant only, no feeds).
  *
- * A managed connector lives in a `visibility='public'` org with a managed
- * org-level `oauth_app` profile (the client secret stays in the cloud). When a
- * member runs the connect flow against it, the resulting connection must be
+ * A managed connector lives in an org named in `LOBU_MANAGED_AUTH_ORGS` with a
+ * managed org-level `oauth_app` profile (the client secret stays in the
+ * cloud). When the connect flow runs against it, the resulting connection must be
  * CONSENT-ONLY: it holds the OAuth grant for delegation but has NO feeds, so
  * the cloud never syncs a copy — the data lives only on the member's local
  * instance.
  *
  * Proven here by driving `manageConnections({ action: 'connect' })`:
- *   1. PUBLIC org + managed oauth_app → the new connection carries
+ *   1. Lender + managed oauth_app → the new connection carries
  *      `config.consent_only = true` and has zero feeds.
- *   2. PRIVATE org with the same setup → an ordinary connection (no
- *      consent_only), so the managed-only rule is scoped to public orgs.
+ *   2. A PRIVATE lender with the same setup → still consent-only: visibility
+ *      plays no part, so a lender can stay closed to everyone but its staff.
  *   2b. PUBLIC org with its own app that is NOT named in
  *      `LOBU_MANAGED_AUTH_ORGS` → an ordinary connection that can have feeds:
  *      only a named provider workspace lends its app.
@@ -187,7 +187,7 @@ describe('Stage 3 — managed-connect creates a consent-only connection', () => 
     }
   });
 
-  it('a managed connector in a PRIVATE org is an ordinary connection (no consent_only)', async () => {
+  it('a managed connector in a PRIVATE lender is still consent_only', async () => {
     const { ctx, connectorKey } = await seedManagedConnector({ visibility: 'private' });
 
     const result = (await manageConnections(
@@ -203,8 +203,8 @@ describe('Stage 3 — managed-connect creates a consent-only connection', () => 
     const connRows = (await sql`
       SELECT config FROM connections WHERE id = ${result.connection_id} LIMIT 1
     `) as unknown as Array<{ config: Record<string, unknown> | null }>;
-    // Not a public org → not managed → no consent_only marking.
-    expect(connRows[0]?.config?.consent_only).toBeUndefined();
+    // The lender list is the whole signal; visibility plays no part.
+    expect(connRows[0]?.config?.consent_only).toBe(true);
   });
 
   it.each([

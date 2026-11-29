@@ -61,7 +61,7 @@ import type { ToolContext } from "../../../registry";
 import type { ManageConnectionsResult, ConnectionsArgs } from "../schemas";
 import {
 	resolveDeviceBinding,
-	isManagedPublicOrgConnect,
+	isManagedLenderConnect,
 } from "./device-binding";
 import { getErrorMessage } from "@lobu/core";
 import { callerIsAdmin } from "../../helpers/db-helpers";
@@ -281,7 +281,7 @@ async function handleConnectImpl(
 		(authSelection.selectedKind === "none" ||
 			authSelection.selectedKind === "oauth_account");
   const acceptsManagedApp = isOAuthConnect && authSelection.oauthMethod
-    ? await isManagedPublicOrgConnect({ organizationId, connectorKey: args.connector_key, provider: authSelection.oauthMethod.provider })
+    ? await isManagedLenderConnect({ organizationId, connectorKey: args.connector_key, provider: authSelection.oauthMethod.provider })
     : false;
   if (isOAuthConnect && authSelection.oauthMethod) {
     const app = await resolveOAuthProfileApp({ ctx, connectorKey: args.connector_key,
@@ -569,7 +569,7 @@ async function handleConnectImpl(
   // connection `config` (where managedBy lives), and the manage_feeds guard
   // already refuses to create feeds on a consent_only connection.
   const isManagedConnect = isOAuthConnect && authSelection.oauthMethod
-    ? await isManagedPublicOrgConnect({
+    ? await isManagedLenderConnect({
         organizationId,
         connectorKey: args.connector_key,
         provider: authSelection.oauthMethod.provider,

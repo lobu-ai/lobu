@@ -5,17 +5,18 @@
 # Proves the WHOLE managed-connector runtime path across TWO real `lobu run`
 # instances on separate embedded-Postgres clusters + separate config dirs:
 #
-#   CLOUD (:8901, pg :59101): a lender org (named in LOBU_MANAGED_AUTH_ORGS)
-#     holding the OAuth grant. Seeded (via SQL into its embedded PG) with the
-#     org, a user, a connector
+#   CLOUD (:8901, pg :59101): a PRIVATE lender org (named in
+#     LOBU_MANAGED_AUTH_ORGS) holding the OAuth grant. Seeded (via SQL into its
+#     embedded PG) with the org, a user who is NOT a member of it and owns only
+#     their own home org, a connector
 #     definition with an `oauth` method, a managed `oauth_app` profile, an
 #     `oauth_account` grant (an `account` row with a NON-expiring access token),
-#     a CONSENT-ONLY connection owned by the member, and a PAT carrying
-#     `mcp:read mcp:write connections:token`. Its /oauth/connection-token returns
-#     ONLY a short-lived access token.
+#     a CONSENT-ONLY connection owned by that user, and a PAT bound to their
+#     home org carrying `mcp:read mcp:write connections:token`. Its
+#     /oauth/connection-token returns ONLY a short-lived access token.
 #
 #   LOCAL (:8902, pg :59102): a `lobu apply`'d project whose connection is
-#     `defineConnection({ managedBy: { org: <cloud-public-org> }, feeds })`. It
+#     `defineConnection({ managedBy: { org: <cloud-lender-org> }, feeds })`. It
 #     holds NO local grant. Pointed at the cloud via LOBU_CLOUD_URL +
 #     LOBU_CLOUD_PAT (the env fallback in resolveCloudCredential).
 #
@@ -52,7 +53,7 @@ MOCK_REPLY="MANAGED_E2E_OK"
 
 CONNECTOR_KEY="managede2e-pulse"
 MANAGED_ACCESS_TOKEN="managed-access-token-xyz"
-CLOUD_ORG_SLUG="managed-cloud-pub"
+CLOUD_ORG_SLUG="managed-cloud-lender"
 
 RUN_DIR="$WT/.managed-e2e-run"
 CLOUD_DATA="$RUN_DIR/cloud-data"
@@ -190,7 +191,8 @@ echo "✓ CLOUD embedded PG reachable on :$CLOUD_PG_PORT"
 # needed (the connector receives MANAGED_ACCESS_TOKEN verbatim → the data API
 # accepts it). The PAT hash is sha256(token) (auth/oauth/utils.hashToken).
 CLOUD_OWNER_ID="user_managed_e2e_owner"
-CLOUD_ORG_ID="org_managed_e2e_pub"
+CLOUD_ORG_ID="org_managed_e2e_lender"
+CLOUD_HOME_ORG_ID="org_managed_e2e_home"
 PAT="owl_pat_managed_e2e_$(node -e 'process.stdout.write(require("node:crypto").randomBytes(16).toString("hex"))')"
 PAT_HASH="$(node -e 'process.stdout.write(require("node:crypto").createHash("sha256").update(process.argv[1]).digest("hex"))' "$PAT")"
 ACCOUNT_ID="acct_managed_e2e"
@@ -201,15 +203,21 @@ NONEXPIRY="$(node -e 'process.stdout.write(new Date(Date.now()+365*86400000).toI
 psql "$CLOUD_DB" -v ON_ERROR_STOP=1 <<SQL || fail "CLOUD seed SQL failed"
 BEGIN;
 INSERT INTO "organization" (id, name, slug, visibility, "createdAt")
-  VALUES ('$CLOUD_ORG_ID', 'Managed Cloud Public', '$CLOUD_ORG_SLUG', 'public', NOW())
-  ON CONFLICT (id) DO UPDATE SET visibility = 'public', slug = '$CLOUD_ORG_SLUG';
+  VALUES ('$CLOUD_ORG_ID', 'Managed Cloud Lender', '$CLOUD_ORG_SLUG', 'private', NOW())
+  ON CONFLICT (id) DO UPDATE SET visibility = 'private', slug = '$CLOUD_ORG_SLUG';
+
+-- The grant owner's own workspace. Their cloud login is bound here.
+INSERT INTO "organization" (id, name, slug, visibility, "createdAt")
+  VALUES ('$CLOUD_HOME_ORG_ID', 'Managed Owner Home', 'managed-owner-home', 'private', NOW())
+  ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO "user" (id, email, name, username, "emailVerified", "createdAt", "updatedAt")
   VALUES ('$CLOUD_OWNER_ID', 'managed-owner@test.example.com', 'Managed Owner', 'managed-owner', true, NOW(), NOW())
   ON CONFLICT (id) DO NOTHING;
 
+-- Member of their home org only: the lender has no members at all.
 INSERT INTO "member" (id, "userId", "organizationId", role, "createdAt")
-  VALUES ('member_managed_e2e', '$CLOUD_OWNER_ID', '$CLOUD_ORG_ID', 'member', NOW())
+  VALUES ('member_managed_e2e', '$CLOUD_OWNER_ID', '$CLOUD_HOME_ORG_ID', 'owner', NOW())
   ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO connector_definitions (key, name, version, feeds_schema, auth_schema, organization_id, status, created_at, updated_at)
@@ -243,7 +251,7 @@ INSERT INTO auth_profiles (organization_id, connector_key, slug, display_name, p
     '$ACCOUNT_ID', '$CLOUD_OWNER_ID', 'active', NOW(), NOW()
   );
 
--- Consent-only connection OWNED by the member, wiring the grant + managed app.
+-- Consent-only connection OWNED by the user, wiring the grant + managed app.
 INSERT INTO connections (organization_id, connector_key, slug, display_name, status, account_id, auth_profile_id, app_auth_profile_id, created_by, config, visibility, created_at, updated_at)
   VALUES (
     '$CLOUD_ORG_ID', '$CONNECTOR_KEY', 'managed-consent', 'Managed Consent Connection', 'active',
@@ -256,12 +264,12 @@ INSERT INTO connections (organization_id, connector_key, slug, display_name, sta
 -- The instance's cloud PAT: the owner's own credential WITH connections:token.
 INSERT INTO personal_access_tokens (token_hash, token_prefix, user_id, organization_id, name, scope, created_at, updated_at)
   VALUES (
-    '$PAT_HASH', '${PAT:0:12}', '$CLOUD_OWNER_ID', '$CLOUD_ORG_ID', 'managed-e2e PAT',
+    '$PAT_HASH', '${PAT:0:12}', '$CLOUD_OWNER_ID', '$CLOUD_HOME_ORG_ID', 'managed-e2e PAT',
     'mcp:read mcp:write connections:token', NOW(), NOW()
   );
 COMMIT;
 SQL
-echo "✓ CLOUD seeded (public org, consent-only grant, owner PAT w/ connections:token)"
+echo "✓ CLOUD seeded (private memberless lender, consent-only grant, owner PAT w/ connections:token)"
 
 # Sanity: the PAT actually mints a token over real HTTP (pre-flight on the cloud
 # endpoint). This is also the first proof of the endpoint working.
@@ -290,7 +298,7 @@ const agent = defineAgent({
   providers: [{ id: "mock", model: "mock-model", key: secret("MOCK_API_KEY") }],
 });
 
-// The LOCAL connection: managed by the CLOUD public org. No local grant. It
+// The LOCAL connection: managed by the CLOUD lender org. No local grant. It
 // KEEPS its feed (local data), unlike the cloud's consent-only connection.
 const managedConn = defineConnection({
   slug: "managed-pulse",
@@ -312,6 +320,9 @@ TS
   echo "MOCK_API_KEY=mock-key-e2e"
   echo "DATABASE_URL=file://$LOCAL_DATA"
   echo "MANAGED_E2E_DATA_URL=http://127.0.0.1:$MOCK_DATA_PORT/items"
+  # The mock data API is plaintext on loopback; connector egress sends a bearer
+  # over HTTP only to a private IP literal the operator names here.
+  echo "LOBU_HTTP_EGRESS_ALLOW_HOSTS=127.0.0.1"
   # The env fallback in resolveCloudCredential: point the managed resolver at
   # the CLOUD instance with the owner's connections:token-scoped PAT.
   echo "LOBU_CLOUD_URL=http://localhost:$CLOUD_PORT"

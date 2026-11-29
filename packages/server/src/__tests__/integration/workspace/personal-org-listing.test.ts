@@ -80,6 +80,17 @@ describe("workspace personal marker listing", () => {
 			return { listed, unlisted, managed, owner, visitor };
 		}
 
+		/** Make the seeded lender private, as a production lender is. */
+		async function seedLender() {
+			const sql = getTestDb();
+			const rows = (await sql`
+				UPDATE "organization" SET visibility = 'private'
+				WHERE slug = 'managed-provider'
+				RETURNING id
+			`) as unknown as Array<{ id: string }>;
+			return { managed: rows[0] };
+		}
+
 		const slugs = (response: { organizations: Array<{ slug: string }> }) =>
 			response.organizations.map((organization) => organization.slug).sort();
 
@@ -99,17 +110,22 @@ describe("workspace personal marker listing", () => {
 			process.env.LOBU_DISCOVERABLE_ORGS = " Listed-Sample ,";
 			process.env.LOBU_MANAGED_AUTH_ORGS = "managed-provider";
 
+			// The REST listing feeds the workspace picker; a lender is not a
+			// workspace, so only its members see it there.
 			const anonymous = await get("/api/organizations");
-			expect(slugs(await anonymous.json())).toEqual([
-				"listed-sample",
-				"managed-provider",
-			]);
+			expect(slugs(await anonymous.json())).toEqual(["listed-sample"]);
 
+			// The provider listing carries managed-auth offers, so the lender
+			// stays in it whatever its visibility.
+			const { managed } = await seedLender();
 			const provider = getWorkspaceProvider();
 			const visitorList = await provider.listOrganizations(undefined, visitor.id);
 			expect(visitorList.map((organization) => organization.slug).sort()).toEqual(
 				["listed-sample", "managed-provider"],
 			);
+			expect(
+				(await provider.listOrganizations()).map((organization) => organization.id),
+			).toContain(managed.id);
 
 			// Members still see their own unlisted public workspace.
 			const ownerList = await provider.listOrganizations(undefined, owner.id);

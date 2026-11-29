@@ -7,7 +7,10 @@ import { resolveBaseUrl } from '../auth/base-url';
 import { getDb } from '../db/client';
 import { connectorDisplayName } from '../catalog/connector-group-display';
 import { publicSetupOptions } from './setup-options';
-import { resolveManagedAuthConnectorOffer } from '../workspace/managed-auth-discovery';
+import {
+  isManagedAuthLenderSlug,
+  resolveManagedAuthConnectorOffer,
+} from '../workspace/managed-auth-discovery';
 import { handleConnectManaged } from '../tools/admin/manage_connections/handlers/connect-managed';
 import { escapeHtml } from '../utils/html';
 import { renderLobuPage, renderOAuthErrorPage } from '../gateway/auth/oauth-templates';
@@ -21,12 +24,42 @@ function loginContinuation(org: string, connector: string): string {
   return `/auth/login?${new URLSearchParams({ callbackUrl })}`;
 }
 
+/** The consent-only lender grant a connect token was issued for, if any. */
+async function managedGrantForConnectToken(
+  token: string
+): Promise<{ org: string; connectorKey: string; slug: string; status: string } | null> {
+  const rows = (await getDb()`
+    SELECT o.slug AS org, c.connector_key, c.slug, c.status
+    FROM connect_tokens ct
+    JOIN connections c ON c.id = ct.connection_id AND c.deleted_at IS NULL
+    JOIN "organization" o ON o.id = c.organization_id
+    WHERE ct.token = ${token}
+      AND c.config->>'consent_only' = 'true'
+    LIMIT 1
+  `) as unknown as Array<{ org: string; connector_key: string; slug: string; status: string }>;
+  const row = rows[0];
+  if (!row || !isManagedAuthLenderSlug(row.org)) return null;
+  return { org: row.org, connectorKey: row.connector_key, slug: row.slug, status: row.status };
+}
+
 /** Every dead end a human can reach needs a way back into the product. */
 function errorPage(code: string, title: string, description: string): string {
   return renderOAuthErrorPage(code, description, {
     title,
     actionUrl: '/',
     actionLabel: 'Return to Lobu',
+  });
+}
+
+/**
+ * The grant owner is not a member of the lender, so this page is the only
+ * place a person sees the value their local config needs.
+ */
+function grantReadyPage(org: string, connectorName: string, connectionSlug: string): string {
+  const managedBy = `managedBy: { org: ${JSON.stringify(org)}, connectionSlug: ${JSON.stringify(connectionSlug)} }`;
+  return renderLobuPage({
+    title: 'Managed connection ready',
+    body: `<p>Your ${escapeHtml(connectorName)} authorization is ready. No provider data has been synced to the cloud.</p><p>Add this to the connection in your local <code>lobu.config.ts</code>, then run <code>lobu apply</code> with the same cloud login:</p><pre><code>${escapeHtml(managedBy)}</code></pre><p class="note">You can close this page.</p>`,
   });
 }
 
@@ -38,6 +71,7 @@ export interface SetupRouteDeps {
   home(userId: string): Promise<{ id: string } | null>;
   connect: typeof handleConnectManaged;
   origin(request: Request): string;
+  grantForToken: typeof managedGrantForConnectToken;
 }
 const DEFAULT_DEPS: SetupRouteDeps = {
   publicOptions: publicSetupOptions,
@@ -46,6 +80,7 @@ const DEFAULT_DEPS: SetupRouteDeps = {
   home: (userId) => findExistingPersonalOrg(userId, getDb()),
   connect: handleConnectManaged,
   origin: (request) => resolveBaseUrl({ request }),
+  grantForToken: managedGrantForConnectToken,
 };
 export function createSetupRoutes(deps: SetupRouteDeps = DEFAULT_DEPS) {
   const setupRoutes = new Hono<{ Bindings: Env }>();
@@ -85,7 +120,33 @@ export function createSetupRoutes(deps: SetupRouteDeps = DEFAULT_DEPS) {
     return c.html(
       renderLobuPage({
         title: `Connect ${await connectorDisplayName(connector)}`,
-        body: `<p>Use the managed app provided by ${escapeHtml(org)}. This creates or reuses a private authorization for your account. It does not sync provider data into this cloud workspace.</p><form method="post"><button class="btn" type="submit">Continue to account authorization</button></form><p class="note">You can use the authorized connection with your local Lobu runtime after signing its CLI into this cloud.</p>`,
+        body: `<p>Use the managed app provided by ${escapeHtml(org)}. This creates or reuses a private authorization for your account. It does not sync provider data into the cloud, and you do not join ${escapeHtml(org)}.</p><form method="post"><button class="btn" type="submit">Continue to account authorization</button></form><p class="note">You can use the authorized connection with your local Lobu runtime after signing its CLI into this cloud.</p>`,
+      })
+    );
+  });
+
+  // Where consent for a managed grant lands. Keyed by the connect token the
+  // browser just used, so it needs no session and reveals only that grant.
+  setupRoutes.get('/connect/managed/result', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const token = c.req.query('token') ?? '';
+    const grant = token && token.length <= 200 ? await deps.grantForToken(token) : null;
+    if (!grant)
+      return c.html(
+        errorPage(
+          'managed_grant_unavailable',
+          'Connection unavailable',
+          'This authorization link is no longer valid. Return to Lobu and start the managed connection again.'
+        ),
+        404
+      );
+    const connectorName = await connectorDisplayName(grant.connectorKey);
+    if (grant.status === 'active') return c.html(grantReadyPage(grant.org, connectorName, grant.slug));
+    const retry = `/connect/managed?${new URLSearchParams({ org: grant.org, connector: grant.connectorKey })}`;
+    return c.html(
+      renderLobuPage({
+        title: 'Authorization not completed',
+        body: `<p>${escapeHtml(connectorName)} was not authorized, so nothing was connected.</p><div class="actions"><a class="btn" href="${escapeHtml(retry)}">Try again</a></div>`,
       })
     );
   });
@@ -159,12 +220,16 @@ export function createSetupRoutes(deps: SetupRouteDeps = DEFAULT_DEPS) {
       );
     }
     const slug = 'slug' in result && typeof result.slug === 'string' ? result.slug : null;
-    return c.html(
-      renderLobuPage({
-        title: 'Managed connection ready',
-        body: `<p>Your managed authorization is ready. Provider data has not been synced.</p><p>In your local CLI, use the same cloud login and run:</p><pre><code>${escapeHtml(`lobu init --from-org ${org}`)}</code></pre><p>For an existing project, import the generated managedBy connection without replacing your project.${slug ? ` Grant: ${escapeHtml(slug)}.` : ''}</p>`,
-      })
-    );
+    if (!slug)
+      return c.html(
+        errorPage(
+          'managed_connect_incomplete',
+          'Connection setup needs attention',
+          'Complete connection setup in Lobu, then return here.'
+        ),
+        409
+      );
+    return c.html(grantReadyPage(org, await connectorDisplayName(connector), slug));
   });
 
   return setupRoutes;

@@ -161,9 +161,9 @@ describe("searchLiveConnectors (search_sdk connector intent search)", () => {
 			credential_mode: "managed",
 			requires_user_login: true,
 			requires_user_consent: true,
-			join_required: true,
+			join_required: false,
 			connect_method: "connections.connectManaged",
-			local_bootstrap_command: `lobu init --from-org ${managedByOrg}`,
+			local_bootstrap_command: "npx @lobu/cli@latest init",
 			connectors: [
 				{
 					connector_key: "google.gmail",
@@ -210,6 +210,9 @@ describe("searchLiveConnectors (search_sdk connector intent search)", () => {
 		const hits = await searchLiveConnectors("gmail", env, grantCtx, deps);
 		expect(hits.join("\n")).toContain("public-catalog");
 		expect(hits.join("\n")).not.toContain("secret-team");
+		// The grant owner never joins or reads the lender.
+		expect(hits.join("\n")).not.toContain("--from-org");
+		expect(hits.join("\n")).toContain("managedBy: { org: 'public-catalog'");
 	});
 
 	it("preserves private membership discovery when no OAuth grant snapshot exists", async () => {
@@ -219,7 +222,7 @@ describe("searchLiveConnectors (search_sdk connector intent search)", () => {
 			requires_user_consent: true,
 			join_required: false,
 			connect_method: "connections.connectManaged",
-			local_bootstrap_command: "lobu init --from-org legacy-team",
+			local_bootstrap_command: "npx @lobu/cli@latest init",
 			connectors: [
 				{
 					connector_key: "google.gmail",

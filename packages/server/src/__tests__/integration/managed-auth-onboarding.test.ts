@@ -1,15 +1,19 @@
 /**
  * Managed-auth onboarding must be self-describing and usable by a brand-new
- * Lobu user. The user starts in their own workspace, discovers a public org's
- * managed OAuth offer, joins it, and creates their own consent-only grant.
+ * Lobu user. The user starts in their own workspace, discovers a lender's
+ * managed OAuth offer, and creates their own consent-only grant there without
+ * ever becoming a member of the lender, which stays private.
  */
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { localSetupOption, publicSetupOptions } from '../../connect/setup-options';
 import { primeAppInstallationMethods, getPrimedBundledMethod } from '../../gateway/installation/app-install-credentials';
+import { connectRoutes } from '../../connect/routes';
 import { setupRoutes } from '../../connect/setup-routes';
+import type { Env } from '../../index';
 import { createAuthProfile } from '../../utils/auth-profiles';
-import { initWorkspaceProvider } from '../../workspace';
+import { getWorkspaceProvider, initWorkspaceProvider } from '../../workspace';
+import { joinPublicOrganization } from '../../workspace/join-public';
 import { TestApiClient } from '../setup/test-mcp-client';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
 import {
@@ -19,11 +23,13 @@ import {
   createTestUser,
 } from '../setup/test-fixtures';
 
+const originalFetch = globalThis.fetch;
+
 async function seedManagedGoogleOrg() {
   const org = await createTestOrganization({
     name: 'Managed Connectors',
     slug: 'managed-connectors',
-    visibility: 'public',
+    visibility: 'private',
   });
 
   for (const [key, name] of [
@@ -138,6 +144,7 @@ describe('managed-auth onboarding', () => {
 
   afterEach(() => {
     delete process.env.LOBU_MANAGED_AUTH_ORGS;
+    globalThis.fetch = originalFetch;
   });
 
   it('offers a configured bundled app before the catalog connector is installed', async () => {
@@ -189,7 +196,7 @@ describe('managed-auth onboarding', () => {
     ).toMatchObject({ configured: false });
   });
 
-  it('publishes only live public setup offers with no app secrets or private workspaces', async () => {
+  it('publishes only named lenders\' live setup offers with no app secrets', async () => {
     const managed = await seedManagedGoogleOrg();
     const first = await publicSetupOptions('google.gmail', 'https://gateway.example');
     expect(first.options).toHaveLength(1);
@@ -202,8 +209,11 @@ describe('managed-auth onboarding', () => {
     expect(first.options[0].url).toContain('/connect/managed?');
     expect(JSON.stringify(first)).not.toContain('managed-client-secret');
     expect(JSON.stringify(first)).not.toContain('managed-client-id');
+    // Visibility plays no part: the offer follows the lender list alone.
     const sql = getTestDb();
-    await sql`UPDATE "organization" SET visibility = 'private' WHERE id = ${managed.id}`;
+    await sql`UPDATE "organization" SET visibility = 'public' WHERE id = ${managed.id}`;
+    expect((await publicSetupOptions('google.gmail', 'https://gateway.example')).options).toHaveLength(1);
+    process.env.LOBU_MANAGED_AUTH_ORGS = 'some-other-lender';
     expect((await publicSetupOptions('google.gmail', 'https://gateway.example')).options).toEqual([]);
   });
 
@@ -243,9 +253,9 @@ describe('managed-auth onboarding', () => {
         credential_mode: 'managed',
         requires_user_login: true,
         requires_user_consent: true,
-        join_required: true,
+        join_required: false,
         connect_method: 'connections.connectManaged',
-        local_bootstrap_command: 'lobu init --from-org managed-connectors',
+        local_bootstrap_command: 'npx @lobu/cli@latest init',
         connectors: [
           {
             connector_key: 'google.calendar',
@@ -269,7 +279,7 @@ describe('managed-auth onboarding', () => {
     ).rejects.toThrow(/requires workspace membership with write access/i);
   });
 
-  it('auto-joins the signed-in user when managed connect starts', async () => {
+  it('starts a grant for a non-member and never enrols them in the lender', async () => {
     const home = await createTestOrganization({ name: 'Fresh User Home' });
     const user = await createTestUser({ email: 'fresh-user@example.com' });
     await addUserToOrganization(user.id, home.id, 'owner');
@@ -285,11 +295,19 @@ describe('managed-auth onboarding', () => {
     const first = (await client.connections.connectManaged({
       managed_by_org: managed.slug,
       connector_key: 'google.gmail',
-    })) as { connection_id: number; status: string };
+    })) as Record<string, unknown> & { connection_id: number; slug: string };
     expect(first).toMatchObject({
       connection_id: expect.any(Number),
+      slug: expect.any(String),
       status: 'pending_auth',
+      connect_url: expect.any(String),
     });
+    // The grant owner cannot open the lender's pages, so the result carries
+    // the local next step instead of a link into the lender.
+    expect(first.view_url).toBeUndefined();
+    expect(first.instructions).toContain(
+      `managedBy: { org: '${managed.slug}', connectionSlug: '${first.slug}' }`
+    );
     await expect(
       client.connections.connectManaged({
         managed_by_org: managed.slug,
@@ -297,14 +315,173 @@ describe('managed-auth onboarding', () => {
       })
     ).resolves.toMatchObject({
       connection_id: first.connection_id,
+      slug: first.slug,
       status: 'pending_auth',
     });
 
+    const sql = getTestDb();
+    const memberships = await sql`
+      SELECT 1 FROM "member"
+      WHERE "organizationId" = ${managed.id} AND "userId" = ${user.id}
+    `;
+    expect(memberships).toHaveLength(0);
     const organizations = await client.organizations.list();
     expect(organizations.find((organization) => organization.slug === managed.slug)).toMatchObject({
-      is_member: true,
+      is_member: false,
+      visibility: 'private',
       managed_auth: { join_required: false },
     });
+  });
+
+  it('reports the ready grant to its owner on a repeat call', async () => {
+    const home = await createTestOrganization({ name: 'Fresh User Home' });
+    const user = await createTestUser({ email: 'fresh-user@example.com' });
+    await addUserToOrganization(user.id, home.id, 'owner');
+    const managed = await seedManagedGoogleOrg();
+    const client = await TestApiClient.for({
+      organizationId: home.id,
+      userId: user.id,
+      memberRole: 'owner',
+      scopedToOrg: false,
+    });
+    const args = { managed_by_org: managed.slug, connector_key: 'google.gmail' };
+    const pending = (await client.connections.connectManaged(args)) as {
+      connection_id: number;
+      slug: string;
+    };
+
+    // What the OAuth callback leaves behind once the user has consented.
+    const account = await createAuthProfile({
+      organizationId: managed.id,
+      connectorKey: 'google.gmail',
+      displayName: 'Fresh User Gmail',
+      profileKind: 'oauth_account',
+      provider: 'google',
+      authData: { access_token: 'synthetic-access-token' },
+      createdBy: user.id,
+    });
+    const sql = getTestDb();
+    await sql`
+      UPDATE connections SET status = 'active', auth_profile_id = ${account.id}
+      WHERE id = ${pending.connection_id}
+    `;
+    await sql`
+      UPDATE connect_tokens SET status = 'completed', completed_at = NOW()
+      WHERE connection_id = ${pending.connection_id}
+    `;
+
+    const ready = (await client.connections.connectManaged(args)) as Record<string, unknown>;
+    expect(ready).toMatchObject({
+      connection_id: pending.connection_id,
+      slug: pending.slug,
+      status: 'active',
+    });
+    expect(ready.connect_url).toBeUndefined();
+    expect(ready.view_url).toBeUndefined();
+    expect(ready.message).toContain(
+      `managedBy: { org: '${managed.slug}', connectionSlug: '${pending.slug}' }`
+    );
+  });
+
+  it('lands consent on a page that hands the owner their managedBy value', async () => {
+    const home = await createTestOrganization({ name: 'Fresh User Home' });
+    const user = await createTestUser({ email: 'fresh-user@example.com' });
+    await addUserToOrganization(user.id, home.id, 'owner');
+    const managed = await seedManagedGoogleOrg();
+    const client = await TestApiClient.for({
+      organizationId: home.id,
+      userId: user.id,
+      memberRole: 'owner',
+      scopedToOrg: false,
+    });
+    const grant = (await client.connections.connectManaged({
+      managed_by_org: managed.slug,
+      connector_key: 'google.gmail',
+    })) as { connection_id: number; slug: string; connect_token: string };
+    const resultUrl = `https://gateway.example/connect/managed/result?token=${grant.connect_token}`;
+
+    // Consent abandoned or refused: nothing is claimed, and there is a way back.
+    const unfinished = await setupRoutes.request(resultUrl);
+    expect(unfinished.status).toBe(200);
+    const unfinishedHtml = await unfinished.text();
+    expect(unfinishedHtml).toContain('Authorization not completed');
+    expect(unfinishedHtml).not.toContain('managedBy');
+
+    // The real provider callback, for a user who holds no role in the lender.
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === 'https://accounts.example/token')
+        return Response.json({ access_token: 'synthetic-access-token', scope: 'openid' });
+      return originalFetch(input, init);
+    }) as typeof fetch;
+    const callback = await connectRoutes.request(
+      `/oauth/callback?state=${grant.connect_token}&code=synthetic-code`,
+      {},
+      {} as Env
+    );
+    const landing = new URL(callback.headers.get('location')!);
+    expect(landing.pathname).toBe('/connect/managed/result');
+    expect(landing.searchParams.get('token')).toBe(grant.connect_token);
+
+    const sql = getTestDb();
+    const rows = (await sql`
+      SELECT status, created_by, config FROM connections WHERE id = ${grant.connection_id}
+    `) as unknown as Array<{ status: string; created_by: string; config: Record<string, unknown> }>;
+    expect(rows[0]).toMatchObject({
+      status: 'active',
+      created_by: user.id,
+      config: { consent_only: true },
+    });
+    const memberships = await sql`
+      SELECT 1 FROM "member"
+      WHERE "organizationId" = ${managed.id} AND "userId" = ${user.id}
+    `;
+    expect(memberships).toHaveLength(0);
+
+    const ready = await setupRoutes.request(resultUrl);
+    expect(ready.status).toBe(200);
+    expect(ready.headers.get('cache-control')).toBe('no-store');
+    const html = await ready.text();
+    expect(html).toContain('Managed connection ready');
+    expect(html).toContain(grant.slug);
+    expect(html).toContain('managedBy');
+    expect(html).toContain('lobu apply');
+
+    // A token for anything but a lender grant reveals nothing.
+    const ordinary = await sql`
+      INSERT INTO connections (organization_id, connector_key, slug, display_name, status, created_by, config)
+      VALUES (${home.id}, 'google.gmail', 'ordinary-mail', 'Ordinary', 'active', ${user.id}, '{}'::jsonb)
+      RETURNING id
+    `;
+    await sql`
+      UPDATE connect_tokens SET connection_id = ${(ordinary[0] as { id: number }).id}
+      WHERE token = ${grant.connect_token}
+    `;
+    expect((await setupRoutes.request(resultUrl)).status).toBe(404);
+    expect(
+      (await setupRoutes.request('https://gateway.example/connect/managed/result?token=unknown'))
+        .status
+    ).toBe(404);
+  });
+
+  it('is never joinable or listed as a workspace, even if it is made public', async () => {
+    const user = await createTestUser({ email: 'fresh-user@example.com' });
+    const managed = await seedManagedGoogleOrg();
+    const sql = getTestDb();
+    await sql`UPDATE "organization" SET visibility = 'public' WHERE id = ${managed.id}`;
+
+    await expect(
+      joinPublicOrganization({ userId: user.id, orgSlug: managed.slug })
+    ).resolves.toEqual({ status: 'not_public' });
+    const memberships = await sql`
+      SELECT 1 FROM "member"
+      WHERE "organizationId" = ${managed.id} AND "userId" = ${user.id}
+    `;
+    expect(memberships).toHaveLength(0);
+
+    // Offers ride on the provider listing; the app's workspace picker is REST.
+    const listed = await getWorkspaceProvider().listOrganizations(undefined, user.id);
+    expect(listed.map((organization) => organization.slug)).toContain(managed.slug);
   });
 
   it('never reuses another user\'s managed OAuth account', async () => {
@@ -416,7 +593,7 @@ describe('managed-auth onboarding', () => {
     expect(feeds).toHaveLength(0);
   });
 
-  it('rejects a connector that the public org does not actively offer without joining', async () => {
+  it('rejects a connector that the lender does not actively offer', async () => {
     const home = await createTestOrganization({ name: 'Fresh User Home' });
     const user = await createTestUser({ email: 'fresh-user@example.com' });
     await addUserToOrganization(user.id, home.id, 'owner');
