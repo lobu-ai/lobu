@@ -120,7 +120,12 @@ export function createSetupRoutes(deps: SetupRouteDeps = DEFAULT_DEPS) {
     return c.html(
       renderLobuPage({
         title: `Connect ${await connectorDisplayName(connector)}`,
-        body: `<p>Use the managed app provided by ${escapeHtml(org)}. This creates or reuses a private authorization for your account. It does not sync provider data into the cloud, and you do not join ${escapeHtml(org)}.</p><form method="post"><button class="btn" type="submit">Continue to account authorization</button></form><p class="note">You can use the authorized connection with your local Lobu runtime after signing its CLI into this cloud.</p>`,
+        // The page submits itself: the provider's own consent screen is the
+        // approval step, so a second click here only adds friction. GET stays
+        // side-effect free (prefetchers and link previews run no script), and
+        // the POST keeps its same-origin check. The button is the no-script
+        // fallback.
+        body: `<p>Use the managed app provided by ${escapeHtml(org)}. This creates or reuses a private authorization for your account. It does not sync provider data into the cloud, and you do not join ${escapeHtml(org)}.</p><form id="managed-consent" method="post"><button class="btn" type="submit">Continue to account authorization</button></form><p class="note">You can use the authorized connection with your local Lobu runtime after signing its CLI into this cloud.</p><script>document.getElementById('managed-consent').submit();</script>`,
       })
     );
   });

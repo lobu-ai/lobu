@@ -40,11 +40,14 @@ const headers = {
 };
 
 describe('managed setup browser handoff', () => {
-  test('GET displays consent but never creates a grant', async () => {
+  test('GET continues to authorization on its own but never creates a grant', async () => {
     const f = fixture();
     const res = await f.app.request(url);
     expect(res.status).toBe(200);
-    expect(await res.text()).toContain('Continue to account authorization');
+    const html = await res.text();
+    // The page posts its own consent form; the button is the no-script fallback.
+    expect(html).toContain('<form id="managed-consent" method="post">');
+    expect(html).toContain("document.getElementById('managed-consent').submit()");
     expect(f.calls()).toBe(0);
   });
   test('consent names the connector by its catalog name, not its key', async () => {
