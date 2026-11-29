@@ -77,6 +77,32 @@ describe('entity relationship contract', () => {
     expect(links.relationships?.some((r) => r.id === linked.relationship?.id)).toBe(true);
   });
 
+  it('fills a page with links to live records when newer links point at deleted ones', async () => {
+    const { owner } = graphA.workspace;
+    const create = async (entity_type: string, name: string) =>
+      ((await owner.entities.create({ entity_type, name })) as { entity: { id: number } }).entity.id;
+    const hub = await create('company', 'A Hub');
+    const products: number[] = [];
+    for (const name of ['Kept', 'Deleted first', 'Deleted second']) {
+      const id = await create('product', `A ${name}`);
+      await owner.entities.link({
+        from_entity_id: hub,
+        to_entity_id: id,
+        relationship_type_slug: graphA.relationshipSlug,
+      });
+      products.push(id);
+    }
+    await owner.entities.delete({ entity_id: products[1] });
+    await owner.entities.delete({ entity_id: products[2] });
+
+    const page = (await owner.entities.listLinks({ entity_id: hub, limit: 2 })) as {
+      relationships: Array<{ to_entity_id: number }>;
+      metadata: { has_more: boolean };
+    };
+    expect(page.relationships.map((r) => Number(r.to_entity_id))).toEqual([products[0]]);
+    expect(page.metadata.has_more).toBe(false);
+  });
+
   it('rejects duplicate and self-referential relationships', async () => {
     await expect(
       graphA.workspace.owner.entities.link({
