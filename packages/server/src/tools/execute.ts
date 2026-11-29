@@ -11,7 +11,7 @@ import type { ChatSenderReach } from '../auth/oauth/types';
 import { isTokenDerivedSession, patPrincipalFromSession } from '../auth/oauth/scopes';
 import { resolveToolWorkspaceTarget } from '../sandbox/client-sdk';
 import { recordedOperationFailure, scriptFailureTelemetry } from '../sandbox/run-script';
-import { verifiedAutomationSource } from '../automations/automation-source';
+import { resolveActingAutomationScope } from '../automations/automation-source';
 import { runWithActingAutomation } from '../utils/acting-automation-context';
 import type { Context } from 'hono';
 import { classifyErrorKind, createSpan, isToolError, recordError, retryWithBackoff, runInSpanContext, SpanStatusCode, ToolError, type Span } from '@lobu/core';
@@ -536,22 +536,10 @@ async function executeToolInSpan(
     // fire-and-forget. Same rule `notify.ts` already applies to this field.
     // Skipped whenever a trusted reaction identity is present, and skipped
     // entirely when nothing was declared, so ordinary tool calls pay nothing.
-    const declaredSource =
-      toolContext.actingAutomationId != null || !toolContext.organizationId
-        ? null
-        : await verifiedAutomationSource(
-            declaredAutomationSource(args),
-            toolContext.organizationId
-          );
+    const acting = await resolveActingAutomationScope(toolContext, args);
     const runHandler = () =>
       runWithActingAutomation(
-        {
-          automationId:
-            toolContext.actingAutomationId ?? declaredSource?.automationId,
-          // The run is the causal identity for both trusted reaction sessions and
-          // verified declarations from agent/device lanes.
-          runId: toolContext.actingRunId ?? declaredSource?.runId ?? null,
-        },
+        acting,
         () =>
           isAccountContentRead(toolName, authCtx)
             ? getAccountContent(args, env, authCtx)
@@ -626,36 +614,6 @@ async function executeToolInSpan(
  * anyway — its `retryable` flag is advisory for the agent.
  */
 const RETRYABLE_TOOLS = new Set(['query_sql', 'query_sdk']);
-
-/**
- * The `automation_source` an agent declared on this call.
- *
- * Self-declared and therefore advisory — an agent that omits it is attributed
- * to nothing, exactly as today. The reaction identity checked first is
- * server-set and cannot be forged, so the non-forgeable source always wins.
- *
- * The run travels with the Automation id because it carries causal ancestry.
- */
-function declaredAutomationSource(
-  args: Record<string, unknown>
-): { automationId: number; runId: number } | null {
-  const source = args.automation_source;
-  if (!source || typeof source !== 'object') return null;
-  const positiveInteger = (value: unknown): number | null =>
-    typeof value === 'number' && Number.isSafeInteger(value) && value > 0
-      ? value
-      : null;
-  const automationId = positiveInteger(
-    (source as { automation_id?: unknown }).automation_id
-  );
-  if (automationId == null) return null;
-  const runId = positiveInteger((source as { run_id?: unknown }).run_id);
-  if (runId == null) return null;
-  return {
-    automationId,
-    runId,
-  };
-}
 
 /** True when a thrown value is a retryable typed error. */
 function isRetryableToolError(err: Error): boolean {

@@ -190,3 +190,55 @@ export async function resolveAutomationAttribution(
   );
   return verified ?? { automationId: null, runId: null };
 }
+
+/**
+ * The `automation_source` a call declared, when both halves are positive
+ * integers; null otherwise.
+ *
+ * Self-declared and therefore advisory: it reaches attribution only through
+ * {@link resolveAutomationAttribution}, which verifies it and lets the
+ * server-set session identity win.
+ */
+function declaredAutomationSource(args: unknown): DeclaredAutomationSource | null {
+  if (!args || typeof args !== 'object') return null;
+  const source = (args as { automation_source?: unknown }).automation_source;
+  if (!source || typeof source !== 'object') return null;
+  const positiveInteger = (value: unknown): number | null =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+      ? value
+      : null;
+  const automationId = positiveInteger((source as { automation_id?: unknown }).automation_id);
+  const runId = positiveInteger((source as { run_id?: unknown }).run_id);
+  if (automationId == null || runId == null) return null;
+  return { automation_id: automationId, run_id: runId };
+}
+
+/**
+ * The acting-Automation scope one tool or SDK call runs under, from the
+ * caller's context and the arguments of that call.
+ *
+ * Every lane that dispatches a handler derives the scope here, so the ambient
+ * attribution its audit rows read (`acting-automation-context.ts`) cannot drift
+ * between a direct tool call and the same handler reached from a script.
+ * Without a workspace there is nothing to verify a declaration against, so
+ * only the trusted session half applies.
+ */
+export async function resolveActingAutomationScope(
+  ctx: {
+    organizationId: string | null;
+    actingAutomationId?: number | null;
+    actingRunId?: number | null;
+  },
+  args: unknown
+): Promise<AutomationAttribution> {
+  if (!ctx.organizationId) {
+    return {
+      automationId: ctx.actingAutomationId ?? null,
+      runId: ctx.actingRunId ?? null,
+    };
+  }
+  return resolveAutomationAttribution(
+    { ...ctx, organizationId: ctx.organizationId },
+    declaredAutomationSource(args)
+  );
+}

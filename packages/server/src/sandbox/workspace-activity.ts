@@ -1,10 +1,34 @@
+import { resolveActingAutomationScope } from "../automations/automation-source";
 import type { AccountToolContext } from "../tools/registry";
+import { runWithActingAutomation } from "../utils/acting-automation-context";
 
 /** Host-only: the context each built SDK client acts in. Never reaches the guest. */
 const clientContexts = new WeakMap<object, AccountToolContext>();
 
 export function bindClientContext(client: object, ctx: AccountToolContext): void {
 	clientContexts.set(client, ctx);
+}
+
+/**
+ * Run one SDK method call on `client` attributed to the Automation its context
+ * acts as, the same scope `executeTool` gives a direct tool call.
+ *
+ * A script's SDK calls re-enter the host through an isolated-vm callback, which
+ * does not carry Node's async context, so a scope set around the script is gone
+ * by the time the handler writes its audit rows. Re-deriving it here from the
+ * client's own context is what keeps a reaction's `client.entities.update`
+ * from recording a change nobody made. `input` is the call's first argument,
+ * where a declared `automation_source` lives; it is verified before use.
+ */
+export async function runAsClientActor<T>(
+	client: object,
+	input: unknown,
+	call: () => Promise<T>,
+): Promise<T> {
+	const ctx = clientContexts.get(client);
+	if (!ctx) return call();
+	const acting = await resolveActingAutomationScope(ctx, input);
+	return runWithActingAutomation(acting, call);
 }
 
 /**
