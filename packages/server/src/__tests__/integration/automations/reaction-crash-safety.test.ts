@@ -362,15 +362,19 @@ describe("automation reaction crash safety", () => {
 		// The record's change history credits the Automation too. The script's
 		// SDK call crosses the isolate boundary, so the acting scope must be
 		// re-established host-side or this audit row claims nobody made it.
-		const changes = await sql<{ automation_id: number | string | null }>`
-      SELECT automation_id FROM events
+		// It also names the run, so one run's changes can be read back together.
+		const changes = await sql<{ automation_id: number | string | null; acting_run_id: string | null }>`
+      SELECT automation_id, metadata->>'acting_run_id' AS acting_run_id FROM events
       WHERE ${entity.id} = ANY(entity_ids)
         AND semantic_type = 'change'
         AND metadata->>'_lobu_event_type' = 'entity.updated'
     `;
-		expect(changes.map((row) => (row.automation_id === null ? null : Number(row.automation_id)))).toEqual([
-			automationId,
-		]);
+		expect(
+			changes.map((row) => ({
+				automationId: row.automation_id === null ? null : Number(row.automation_id),
+				runId: row.acting_run_id,
+			})),
+		).toEqual([{ automationId, runId: String(runId) }]);
 	});
 
 	it("does not queue a second reaction when the completion is replayed", async () => {

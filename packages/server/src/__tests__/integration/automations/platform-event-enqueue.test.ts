@@ -202,8 +202,8 @@ describe('platform event activation enqueue', () => {
     });
 
     const sql = getTestDb();
-    const rows = await sql<{ automation_id: number | null }>`
-      SELECT automation_id
+    const rows = await sql<{ automation_id: number | null; acting_run_id: string | null }>`
+      SELECT automation_id, metadata->>'acting_run_id' AS acting_run_id
       FROM public.events
       WHERE organization_id = ${organizationId}
         AND metadata->>'_lobu_event_type' = 'connection.deleted'
@@ -212,6 +212,8 @@ describe('platform event activation enqueue', () => {
     `;
     expect(rows).toHaveLength(1);
     expect(Number(rows[0]!.automation_id)).toBe(automationId);
+    // A scope without a run claims none.
+    expect(rows[0]!.acting_run_id).toBeNull();
   });
 
   it('leaves an unattributed write as a genuine root', async () => {
@@ -335,6 +337,17 @@ describe('audit rows inherit the producing run causal chain', () => {
       upstreamAutomationId,
       automationId,
     ]);
+
+    // The row names the run that wrote it, so a run's changes can be read
+    // back together.
+    const sql = getTestDb();
+    const rows = await sql<{ acting_run_id: string | null }>`
+      SELECT metadata->>'acting_run_id' AS acting_run_id
+      FROM public.events
+      WHERE organization_id = ${organizationId}
+        AND metadata->>'_lobu_event_type' = 'connection.deleted'
+    `;
+    expect(rows.map((row) => row.acting_run_id)).toEqual([String(runId)]);
   });
 
   it('commits a transactional mutation while terminating an over-broad causal chain', async () => {
