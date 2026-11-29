@@ -66,7 +66,9 @@ describe('grant reauthorization notice for an owner outside the connection works
   });
 
   /** A connection owned by someone who is not a member of its workspace, as a managed grant's owner is. */
-  async function seedOutsideOwner(opts: { lender: boolean; consentOnly: boolean; personalOrg?: boolean }) {
+  async function seedOutsideOwner(opts: {
+    lender: boolean; consentOnly: boolean; personalOrg?: boolean; reason?: 'setup' | 'grant_rejected';
+  }) {
     const sql = getTestDb();
     const workspace = await createTestOrganization({ name: 'Synthetic lending workspace', visibility: 'public' });
     process.env.LOBU_MANAGED_AUTH_ORGS = opts.lender ? workspace.slug.toUpperCase() : '';
@@ -80,7 +82,7 @@ describe('grant reauthorization notice for an owner outside the connection works
       connector_key: 'synthetic.oauth', slug: 'synthetic-managed-grant', display_name: 'Synthetic managed grant', visibility: 'private', status: 'revoked',
       createDefaultFeed: false, ...(opts.consentOnly ? { config: { consent_only: true } } : {}) });
     await notifyConnectionPermissionRequest({ orgId: workspace.id, connectionId: connection.id,
-      connectorKey: 'synthetic.oauth', reason: 'grant_rejected' });
+      connectorKey: 'synthetic.oauth', reason: opts.reason ?? 'grant_rejected' });
     return { workspace, owner, home, connection };
   }
 
@@ -111,6 +113,8 @@ describe('grant reauthorization notice for an owner outside the connection works
     ['the workspace is not a lender', { lender: false, consentOnly: true }],
     ['the connection is not a consent-only grant', { lender: true, consentOnly: false }],
     ['the owner has no personal workspace', { lender: true, consentOnly: true, personalOrg: false }],
+    // connect_managed creates the pending grant and already hands its owner the consent link.
+    ['the grant is only pending its first authorization', { lender: true, consentOnly: true, reason: 'setup' as const }],
   ])('sends nothing when %s', async (_case, opts) => {
     const s = await seedOutsideOwner(opts);
     expect(await targetedOrgs(s.owner.id)).toEqual([]);

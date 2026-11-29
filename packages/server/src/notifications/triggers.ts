@@ -589,6 +589,10 @@ function connectionDetailUrl(
  * instead, and point at the path that works for them: `connect_managed`
  * reconnects their grant in place.
  *
+ * Only a rejected grant gets one. A pending grant is always created by the
+ * owner's own `connect_managed` call, which already handed them the consent
+ * link, so a "finish authorizing" notice would only repeat it.
+ *
  * This is a `generic` notice with no resource on purpose. The inbox projects a
  * `connection_permission_request` from a connection in the notice's own
  * workspace (hidden when none matches), and a connection resource would be
@@ -600,7 +604,6 @@ async function notifyManagedGrantOwner(params: {
 	connectorKey: string;
 	lenderSlug: string;
 	connectionSlug: string;
-	grantRejected: boolean;
 }): Promise<void> {
 	const home = await findExistingPersonalOrg(params.ownerUserId, getDb());
 	if (!home) {
@@ -619,16 +622,12 @@ async function notifyManagedGrantOwner(params: {
 	await sendNotification(home.id, [params.ownerUserId], {
 		type: "generic",
 		title: `Connection "${params.displayName ?? params.connectorKey}" needs authorization`,
-		body: params.grantRejected
-			? `Its account authorization expired or was revoked. ${reconnect} to restore access. This is the grant your local runtime uses as ${managedBy}.`
-			: `${reconnect} to finish authorizing it. Your local runtime uses it as ${managedBy}.`,
+		body: `Its account authorization expired or was revoked. ${reconnect} to restore access. This is the grant your local runtime uses as ${managedBy}.`,
 		ownerUserId: params.ownerUserId,
 		semanticType: CONNECTION_AUTHORIZATION_KIND,
 		payloadData: {
 			connector: params.connectorKey,
-			status: params.grantRejected
-				? "Authorization expired"
-				: "Waiting for OAuth authorization",
+			status: "Authorization expired",
 			managed_by_org: params.lenderSlug,
 			connection_slug: params.connectionSlug,
 		},
@@ -655,14 +654,17 @@ export async function notifyConnectionPermissionRequest(params: {
 	`;
 	if (!connection?.created_by) return;
 	if (!connection.owner_is_member) {
-		if (connection.consent_only && isManagedAuthLenderSlug(connection.org_slug)) {
+		if (
+			grantRejected &&
+			connection.consent_only &&
+			isManagedAuthLenderSlug(connection.org_slug)
+		) {
 			await notifyManagedGrantOwner({
 				ownerUserId: connection.created_by,
 				displayName: connection.display_name,
 				connectorKey: params.connectorKey,
 				lenderSlug: connection.org_slug,
 				connectionSlug: connection.slug,
-				grantRejected,
 			});
 		}
 		return;
