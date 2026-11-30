@@ -181,7 +181,15 @@ async function handleSend(
 }> {
   const sql = getDb();
   const kind = args.semantic_type ?? null;
-  const expiresAt = args.expires_at === undefined ? null : askDeadline(args.expires_at, !!args.input_schema);
+  // A repeated ask keeps its stored deadline, even once it is near or past.
+  const priorAskNotificationId =
+    args.input_schema && args.idempotency_key
+      ? await findNotificationByIdempotencyKey(ctx.organizationId, args.idempotency_key)
+      : null;
+  const expiresAt =
+    args.expires_at === undefined || priorAskNotificationId !== null
+      ? null
+      : askDeadline(args.expires_at, !!args.input_schema);
 
   if (kind && args.input_schema) {
     throw new ToolUserError(
@@ -337,12 +345,14 @@ async function handleSend(
   // A repeat performs no new delivery, so resolve it before rejecting a route
   // that may have become stale after the original notification was created.
   const priorNotificationId =
-    args.idempotency_key && (args.input_schema || actingAutomationId !== null)
-      ? await findNotificationByIdempotencyKey(
-          ctx.organizationId,
-          args.idempotency_key
-        )
-      : null;
+    args.input_schema
+      ? priorAskNotificationId
+      : args.idempotency_key && actingAutomationId !== null
+        ? await findNotificationByIdempotencyKey(
+            ctx.organizationId,
+            args.idempotency_key
+          )
+        : null;
   if (actingAutomationId !== null && priorNotificationId === null) {
     const configuredDelivery = await loadConfiguredAutomationDeliveryTarget(
       getDb(),

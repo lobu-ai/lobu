@@ -15,7 +15,7 @@
  *   - an agent cannot answer its own question.
  */
 
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { pgTextArray } from "../../../db/client";
 import {
 	compileReactionScript,
@@ -1486,22 +1486,58 @@ describe("notify input_schema — agent asks a human", () => {
 		});
 
 		it("an idempotent re-send keeps the ORIGINAL run and deadline", async () => {
-			const original = fromNow(HOUR);
-			const first = await send({
+			const now = Date.now();
+			const original = new Date(now + 6 * 60 * 1000).toISOString();
+			const args = {
 				title: "Extend the trial?",
 				input_schema: {},
 				idempotency_key: "ask-deadline-retry-e2e",
 				expires_at: original,
-			});
+			};
+			const first = await send(args);
 			const retry = await send({
-				title: "Extend the trial?",
-				input_schema: {},
-				idempotency_key: "ask-deadline-retry-e2e",
+				...args,
 				expires_at: fromNow(3 * HOUR),
 			});
 			expect(retry.run_id).toBe(first.run_id);
 			expect(retry.expires_at).toBe(original);
+			const clock = vi.spyOn(Date, "now");
+			try {
+				// The original deadline is now under five minutes away, then past.
+				for (const elapsedMinutes of [2, 7]) {
+					clock.mockReturnValue(now + elapsedMinutes * 60 * 1000);
+					const replay = await send(args);
+					expect(replay.notified_count).toBe(0);
+					expect(replay.event_id).toBe(first.event_id);
+					expect(replay.run_id).toBe(first.run_id);
+					expect(replay.expires_at).toBe(original);
+				}
+			} finally {
+				clock.mockRestore();
+			}
 			expect((await runState(Number(first.run_id))).expires_at?.toISOString()).toBe(original);
+			const runs = await getTestDb()`
+				SELECT id FROM runs
+				WHERE organization_id = ${orgId}
+					AND action_key = 'agent_ask'
+					AND action_input->>'question' = ${args.title}
+			`;
+			expect(runs).toHaveLength(1);
+
+			// Once the deadline really lapses and the sweep expires the ask, a
+			// replay still recovers the same run, its stored deadline, and the
+			// expired state on getRun.
+			await lapse(Number(first.run_id));
+			await expireApprovalDeadlines();
+			const stored = (await runState(Number(first.run_id))).expires_at?.toISOString();
+			const afterExpiry = await send(args);
+			expect(afterExpiry.run_id).toBe(first.run_id);
+			expect(afterExpiry.event_id).toBe(first.event_id);
+			expect(afterExpiry.expires_at).toBe(stored);
+			const read = (await buildClientSDK(agentCtx, TEST_ENV).operations.getRun(Number(first.run_id))) as {
+				run: Record<string, unknown>;
+			};
+			expect(read.run).toMatchObject({ approval_status: "expired", status: "cancelled", expires_at: stored });
 		});
 
 		it("a lapsed deadline refuses approve, reject and cancel, and settles the card as expired", async () => {
