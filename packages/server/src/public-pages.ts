@@ -32,6 +32,8 @@ interface PublicOrganization {
   name: string;
   description: string | null;
   logo: string | null;
+  /** Advertised to non-members (`LOBU_DISCOVERABLE_ORGS`); an unlisted workspace is not indexed. */
+  listed: boolean;
 }
 
 interface PublicEntityTypeDetails {
@@ -434,22 +436,28 @@ function buildStructuredBreadcrumbs(
   };
 }
 
+/** An unlisted workspace stays readable by URL, but search engines are asked not to index it. */
+function publicRobots(organization: PublicOrganization): string {
+  return organization.listed ? 'index,follow,max-image-preview:large' : 'noindex,follow';
+}
+
 async function getPublicOrganizationBySlug(slug: string): Promise<PublicOrganization | null> {
   const sql = getDb();
   const rows = await sql.unsafe<PublicOrganization>(
     `
       SELECT
-        id,
-        slug,
-        name,
-        description,
-        logo
-      FROM "organization"
-      WHERE slug = $1
-        AND visibility = 'public'
+        o.id,
+        o.slug,
+        o.name,
+        o.description,
+        o.logo,
+        ${listedPublicOrganizationSql('o', '$2')} AS listed
+      FROM "organization" o
+      WHERE o.slug = $1
+        AND o.visibility = 'public'
       LIMIT 1
     `,
-    [slug]
+    [slug, listedPublicOrganizationsParam()]
   );
   return rows[0] ?? null;
 }
@@ -619,7 +627,7 @@ function buildWorkspaceModel(
     title: `${organization.name} | Lobu`,
     description,
     canonicalUrl,
-    robots: 'index,follow,max-image-preview:large',
+    robots: publicRobots(organization),
     openGraphImage: organization.logo,
     structuredData: [
       {
@@ -715,7 +723,7 @@ function buildEntityTypeModel(params: {
     title: `${params.entityType.name} | ${params.organization.name} | Lobu`,
     description,
     canonicalUrl,
-    robots: 'index,follow,max-image-preview:large',
+    robots: publicRobots(params.organization),
     openGraphImage: params.organization.logo,
     structuredData: [
       buildStructuredBreadcrumbs(origin, [
@@ -870,7 +878,7 @@ function buildEntityModel(
     title: `${entity.name} | ${organization.name} | Lobu`,
     description,
     canonicalUrl,
-    robots: 'index,follow,max-image-preview:large',
+    robots: publicRobots(organization),
     openGraphImage: organization.logo,
     structuredData: [
       buildStructuredBreadcrumbs(origin, [
@@ -975,7 +983,7 @@ function buildWorkspaceViewModel(params: {
     title: `${params.view.name} | ${params.organization.name} | Lobu`,
     description,
     canonicalUrl,
-    robots: 'index,follow,max-image-preview:large',
+    robots: publicRobots(params.organization),
     openGraphImage: params.organization.logo,
     structuredData: [
       buildStructuredBreadcrumbs(origin, [
