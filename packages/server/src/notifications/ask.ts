@@ -6,6 +6,7 @@
  */
 
 import { eventClientId } from "../auth/event-client-id";
+import { resolveActingPrincipal } from "../authz/entity-policy";
 import { getDb } from "../db/client";
 import { currentMcpActivityEventMetadata } from "../lobu/stores/mcp-client-conversations";
 import { resolveRunInitiator } from "../tools/initiator";
@@ -68,6 +69,16 @@ export async function queueAgentAsk(params: {
 		input_schema: params.inputSchema,
 	};
 	const initiator = resolveRunInitiator(params.ctx);
+	// Record who asked as the run's owning principal, resolved exactly as
+	// `manage_operations` cancel resolves its caller, so the asker can withdraw
+	// its own pending question and no other agent or Automation can.
+	const asker = await resolveActingPrincipal(sql, {
+		organizationId: params.ctx.organizationId,
+		userId: params.ctx.userId,
+		agentId: params.ctx.agentId,
+		sessionAutomationId: params.ctx.actingAutomationId,
+		appId: params.ctx.appPrincipalId ?? null,
+	});
 
 	// Atomic: the pending run and its approval card commit together. If the card
 	// INSERT fails, the run must not exist — otherwise the ask is durably
@@ -79,6 +90,7 @@ export async function queueAgentAsk(params: {
 				organization_id, run_type, action_key, action_input,
 				automation_id, parent_run_id,
 				created_by_user_id, initiator_kind, initiator_ref,
+				policy_principal_kind, policy_principal_id,
 				approval_status, status, created_at
 			) VALUES (
 				${params.ctx.organizationId}, 'internal', ${AGENT_ASK_ACTION_KEY},
@@ -88,6 +100,7 @@ export async function queueAgentAsk(params: {
 				${initiator.createdByUserId},
 				${initiator.initiatorKind},
 				${tx.json(initiator.initiatorRef)},
+				${asker.kind}, ${asker.id},
 				'pending', 'pending', current_timestamp
 			)
 			RETURNING id

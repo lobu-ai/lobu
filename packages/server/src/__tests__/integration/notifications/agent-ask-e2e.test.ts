@@ -17,9 +17,14 @@
 
 import { beforeAll, describe, expect, it } from "vitest";
 import { pgTextArray } from "../../../db/client";
+import {
+	compileReactionScript,
+	executeReaction,
+} from "../../../automations/reaction-executor";
 import type { Env } from "../../../index";
 import { createAutomationRun } from "../../../runs/queue-service";
 import { buildClientSDK } from "../../../sandbox/client-sdk";
+import { expirePendingApprovals } from "../../../scheduled/expire-pending-approvals";
 import { WORKSPACE_EVENT_ACTIVATION_TASK } from "../../../scheduled/task-definitions";
 import { getNextNumericId } from "../../../tools/admin/helpers/db-helpers";
 import type { AuthContext } from "../../../tools/execute";
@@ -1392,5 +1397,194 @@ describe("notify input_schema — agent asks a human", () => {
 			await sql.unsafe(`DROP FUNCTION IF EXISTS ${functionName}()`);
 			await sql.unsafe(`DROP SEQUENCE IF EXISTS ${sequenceName}`);
 		}
+	});
+
+	describe("an Automation script owns the lifecycle of the question it asks", () => {
+		type ScriptRun = { automationId: number; runId: number };
+		type RunRead = {
+			run?: {
+				status: string;
+				approval_status: string | null;
+				error_message: string | null;
+				output: unknown;
+			};
+			error?: string;
+		};
+		let asker: ScriptRun;
+		let sibling: ScriptRun;
+		// Both Automations belong to a real agent: an Automation whose owning agent
+		// is gone fails closed on every gate, withdrawal included.
+		let ownerAgentId: string;
+
+		async function automationWithWindow(slug: string): Promise<ScriptRun> {
+			const sql = getTestDb();
+			const [automation] = await sql.begin(async (tx) => {
+				const id = await getNextNumericId(tx, "automations");
+				return tx`
+					INSERT INTO automations (
+						id, automation_group_id, organization_id, managed_agent_id, created_by, name, slug
+					) VALUES (
+						${id}, ${id}, ${orgId}, ${ownerAgentId}, ${String(humanCtx.userId)}, ${slug}, ${slug}
+					)
+					RETURNING id
+				`;
+			});
+			const window = await createAutomationRun(
+				{
+					organizationId: orgId,
+					automationId: Number(automation.id),
+					agentId: ownerAgentId,
+					windowStart: "2026-08-11T00:00:00.000Z",
+					windowEnd: "2026-08-11T01:00:00.000Z",
+					dispatchSource: "manual",
+				},
+				sql,
+			);
+			return { automationId: Number(automation.id), runId: window.runId };
+		}
+
+		/** Run `body` as the code-only reaction script of `as`, exactly as the reaction executor does. */
+		async function script(as: ScriptRun, body: string): Promise<unknown> {
+			const result = await executeReaction({
+				compiledScript: await compileReactionScript(
+					`export default async (ctx, client) => {\n${body}\n};`,
+				),
+				context: {
+					extracted_data: {},
+					entities: [],
+					window: {
+						run_id: as.runId,
+						automation_id: as.automationId,
+						window_start: "2026-08-11T00:00:00.000Z",
+						window_end: "2026-08-11T01:00:00.000Z",
+						content_analyzed: 0,
+					},
+					automation: {
+						id: as.automationId,
+						slug: `ask-lifecycle-${as.automationId}`,
+						name: "Ask lifecycle",
+						version: 1,
+					},
+					organization_id: orgId,
+				} as never,
+				env: TEST_ENV as unknown as Record<string, string | undefined>,
+			});
+			expect(result.error ?? null).toBeNull();
+			return result.returnValue;
+		}
+
+		const ask = (as: ScriptRun, title: string) =>
+			script(
+				as,
+				`  const sent = await client.notifications.send({
+    title: ${JSON.stringify(title)},
+    input_schema: { type: "object", properties: { note: { type: "string" } }, required: ["note"] },
+  });
+  return sent.run_id;`,
+			).then(Number);
+		const withdraw = (as: ScriptRun, runId: number) =>
+			script(
+				as,
+				`  try { return await client.operations.cancel(${runId}); }
+  catch (error) { return { error: error.message, code: error.code }; }`,
+			) as Promise<Record<string, unknown>>;
+		const read = (as: ScriptRun, runId: number) =>
+			script(as, `  return await client.operations.getRun(${runId});`) as Promise<RunRead>;
+
+		beforeAll(async () => {
+			ownerAgentId = (
+				await createTestAgent({
+					organizationId: orgId,
+					ownerUserId: String(humanCtx.userId),
+					agentId: `ask-lifecycle-agent-${Date.now()}`,
+				})
+			).agentId;
+			asker = await automationWithWindow(`ask-lifecycle-asker-${Date.now()}`);
+			sibling = await automationWithWindow(`ask-lifecycle-sibling-${Date.now()}`);
+		});
+
+		it("withdraws its own pending ask; a sibling Automation and a non-admin agent cannot", async () => {
+			const runId = await ask(asker, "Is the vendor contract still worth renewing?");
+
+			const bySibling = await withdraw(sibling, runId);
+			expect(bySibling.error).toMatch(/Only the requester or a workspace administrator/);
+			// Not even the agent that owns the asking Automation.
+			const byAgent = (await executeTool(
+				"manage_operations",
+				{ action: "cancel", run_id: runId },
+				TEST_ENV,
+				{ ...agentCtx, agentId: ownerAgentId, requestedAgentId: ownerAgentId },
+			)) as { error?: string };
+			expect(byAgent.error).toMatch(/Only the requester or a workspace administrator/);
+			expect((await read(asker, runId)).run?.approval_status).toBe("pending");
+
+			expect(await withdraw(asker, runId)).toMatchObject({
+				action: "cancel",
+				run_id: runId,
+				status: "cancelled",
+				cancelled: true,
+			});
+			expect((await read(asker, runId)).run).toMatchObject({
+				status: "cancelled",
+				approval_status: "withdrawn",
+				output: null,
+			});
+			const answer = (await executeTool(
+				"manage_operations",
+				{ action: "approve", run_id: runId, input: { note: "too late" } },
+				TEST_ENV,
+				humanCtx,
+			)) as { approved?: boolean };
+			expect(answer.approved).not.toBe(true);
+		});
+
+		it("reads an edited answer, a rejection reason and an expiry, and cannot withdraw a decided ask", async () => {
+			const answered = await ask(asker, "Which renewal term should we propose?");
+			const rejected = await ask(asker, "Should we escalate the overdue invoice?");
+			const expired = await ask(asker, "Is the pilot still on track?");
+
+			await executeTool(
+				"manage_operations",
+				{ action: "approve", run_id: answered, input: { note: "two years, not one" } },
+				TEST_ENV,
+				humanCtx,
+			);
+			await executeTool(
+				"manage_operations",
+				{ action: "reject", run_id: rejected, reason: "The customer already paid." },
+				TEST_ENV,
+				humanCtx,
+			);
+			const sql = getTestDb();
+			await sql`
+				UPDATE runs SET created_at = NOW() - interval '400 days'
+				WHERE id = ${expired} AND organization_id = ${orgId}
+			`;
+			await expirePendingApprovals(365);
+
+			// The withdrawal lost the race: the caller learns the decided state
+			// instead of a missing run, and reads the answer next.
+			expect(await withdraw(asker, answered)).toEqual({
+				action: "cancel",
+				run_id: answered,
+				status: "completed",
+				cancelled: false,
+			});
+			expect((await read(asker, answered)).run).toMatchObject({
+				status: "completed",
+				approval_status: "approved",
+				output: { answer: { note: "two years, not one" } },
+			});
+			expect(await withdraw(asker, rejected)).toMatchObject({ status: "cancelled", cancelled: false });
+			expect((await read(asker, rejected)).run).toMatchObject({
+				status: "cancelled",
+				approval_status: "rejected",
+				error_message: "The customer already paid.",
+			});
+			expect((await read(asker, expired)).run).toMatchObject({
+				status: "cancelled",
+				approval_status: "expired",
+			});
+		});
 	});
 });
