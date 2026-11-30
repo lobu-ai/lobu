@@ -3827,10 +3827,10 @@ export default class LinkedInConnector extends ConnectorRuntime<
       },
       send_message: {
         key: "send_message",
-        name: "Send direct message reply",
+        name: "Send direct message",
         kind: "write",
         description:
-          "Send a text reply into an exact existing LinkedIn direct-message conversation and confirm it appears there. Pass a member-inbox row's thread_id, or a row's full conversation_id to reply from the inbox the message came from (a company page the signed-in member administers). This direct send is approved only for answering direct messages on accounts the owner operates; group conversations are refused, and posts, comments and other messages stay draft-only through prepare_message, prepare_post and prepare_comment. Sends at most once per operation run: repeating operations.execute with the same idempotency_key returns that run's result instead of sending again. A run that fails because delivery is uncertain is not retried; check the conversation before starting a new send.",
+          "Send a text direct message on LinkedIn and confirm it appears in the conversation. Pass exactly one target. conversation_id replies into an exact existing conversation: a member-inbox row's thread_id, or a row's full conversation_id to reply from the inbox the message came from (a company page the signed-in member administers). profile_url messages a 1st-degree connection from the member's own inbox: it reuses the conversation with that person, or opens one when there is none, and returns its conversation_id. Members who are not 1st-degree connections and group conversations are refused; posts and comments stay draft-only through prepare_post and prepare_comment. Sends at most once per operation run: repeating operations.execute with the same idempotency_key returns that run's result instead of sending again. A run that fails because delivery is uncertain is not retried; check the conversation before starting a new send.",
         annotations: {
           openWorldHint: true,
           destructiveHint: false,
@@ -3838,7 +3838,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
         },
         inputSchema: {
           type: "object",
-          required: ["conversation_id", "text"],
+          required: ["text"],
           additionalProperties: false,
           properties: {
             conversation_id: {
@@ -3850,6 +3850,14 @@ export default class LinkedInConnector extends ConnectorRuntime<
               description:
                 "The row's thread_id (the member's own inbox) or its full conversation_id (the inbox it names).",
               "x-lookup": { operation: "lookup_conversations" },
+            },
+            profile_url: {
+              type: "string",
+              format: "uri",
+              maxLength: 500,
+              title: "Profile",
+              description:
+                "Instead of a conversation: the LinkedIn profile URL of a 1st-degree connection, e.g. https://www.linkedin.com/in/<name>/.",
             },
             text: {
               type: "string",

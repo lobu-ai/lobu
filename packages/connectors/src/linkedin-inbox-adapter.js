@@ -1147,13 +1147,17 @@ export function linkedInInboxProgram() {
       if (listener.batches.length) post(listener, listener.batches[0]);
     }
   }
-  // Direct send, approved ONLY for replying to direct messages on accounts the
-  // owner operates. One reply per operation run: the run id becomes LinkedIn's
-  // client origin token, so a retry or re-claim of the same run finds the first
-  // attempt instead of sending again. Group or unknown conversations are refused.
+  // Direct send on accounts the owner operates: a reply into an existing direct
+  // conversation, or a message to a 1st-degree connection named by profile URL.
+  // One message per operation run: the run id becomes LinkedIn's client origin
+  // token, so a retry or re-claim of the same run finds the first attempt
+  // instead of sending again. Group or unknown conversations are refused, and
+  // so is anyone who is not a connection.
   const SEND_RECONFIRM_ATTEMPTS = 5;
-  async function originTokenOf(mailbox, conversation, runId) {
-    const hex = await digest(JSON.stringify([mailbox, conversation, runId]));
+  // `target` is what the run writes to: the conversation, or the recipient when
+  // the conversation may not exist yet, so both attempts of one run agree.
+  async function originTokenOf(mailbox, target, runId) {
+    const hex = await digest(JSON.stringify([mailbox, target, runId]));
     // UUID-shaped (version 4 / variant bits set), like LinkedIn's own tokens.
     return [
       hex.slice(0, 8),
@@ -1194,37 +1198,144 @@ export function linkedInInboxProgram() {
       fail("The conversation belongs to another LinkedIn account; not sending");
     return { inbox: { mailbox: member, member, page: false }, thread: match[2] };
   }
-  async function send(input) {
-    const { inbox, thread } = await sendTarget(input.conversation_id, input.expected_account);
-    const mailbox = inbox.mailbox;
-    const text = typeof input.text === "string" ? input.text.trim() : "";
-    if (!text || text.length > 3000)
-      fail("text must contain 1-3000 characters");
-    const runId = input.run_id;
-    if (typeof runId !== "string" || !runId) fail("run_id is required");
-    const conversation = `urn:li:msg_conversation:(${mailbox},${thread})`;
+  // An existing conversation the run replies into: it must be in the inbox and
+  // a direct message.
+  async function conversationTarget(given, expected) {
+    const { inbox, thread } = await sendTarget(given, expected);
+    const conversation = `urn:li:msg_conversation:(${inbox.mailbox},${thread})`;
     const recent = await searchConversations(
-      mailbox,
+      inbox.mailbox,
       async (element) => (element.entityUrn === conversation ? element : null)
     );
     if (!recent)
       fail("The conversation is not in the inbox; not sending");
     if (groupOf(recent) !== false)
       fail("send_message only answers direct messages; this conversation is a group or its membership is unknown");
-    const originToken = await originTokenOf(mailbox, conversation, runId);
+    return { inbox, conversation, recipient: null, key: conversation, reference: given };
+  }
+  const PROFILE_URL =
+    "profile_url must be a LinkedIn member profile URL (https://www.linkedin.com/in/<name>/)";
+  // The member a profile URL names: the path segment after /in/, decoded. It is
+  // a vanity name in any letter case, or a member id.
+  function profileNameOf(given) {
+    let url;
+    let name;
+    try {
+      url = new URL(given);
+      name = decodeURIComponent(url.pathname.split("/")[2] ?? "").normalize("NFC");
+    } catch {
+      fail(PROFILE_URL);
+    }
+    const host = url.hostname.toLowerCase();
+    if (
+      url.protocol !== "https:" ||
+      (host !== "linkedin.com" && !host.endsWith(".linkedin.com")) ||
+      !url.pathname.toLowerCase().startsWith("/in/") ||
+      !name
+    )
+      fail(PROFILE_URL);
+    return name;
+  }
+  // LinkedIn's own lookup for the Message button: the member inbox's direct
+  // conversation with one person, or null when there is none yet.
+  async function directConversationWith(mailbox, recipient) {
+    const found = await graph(
+      "messengerConversations.63990ee9d2202d495e1dbbbbbc7b330c",
+      `mailboxUrn:${encode(mailbox)},recipients:List(${encode(recipient)})`,
+      "messengerConversationsByRecipients"
+    );
+    for (const conversation of found.elements) {
+      const match =
+        typeof conversation?.entityUrn === "string" &&
+        conversation.entityUrn.match(CONVERSATION_URN);
+      if (
+        match?.[1] === mailbox &&
+        groupOf(conversation) === false &&
+        Array.isArray(conversation.conversationParticipants) &&
+        conversation.conversationParticipants.some(
+          (participant) => participant?.hostIdentityUrn === recipient
+        )
+      )
+        return { conversation: conversation.entityUrn, thread: match[2] };
+    }
+    return null;
+  }
+  // A person the run writes to from the member's own inbox. Only a 1st-degree
+  // connection can be messaged; their existing conversation is reused, and
+  // LinkedIn opens one with the first message when there is none.
+  async function recipientTarget(given, expected) {
+    if (typeof given !== "string") fail(PROFILE_URL);
+    const name = profileNameOf(given);
+    const member = await boundAccount(expected);
+    const json = { accept: "application/json" };
+    const unavailable = "The LinkedIn profile is unavailable to this account; not sending";
+    const profiles = await (
+      await request(
+        `/voyager/api/identity/dash/profiles?q=memberIdentity&memberIdentity=${encode(name)}`,
+        { headers: json },
+        unavailable
+      )
+    ).json();
+    const profile = (Array.isArray(profiles?.elements) ? profiles.elements : []).find(
+      (element) =>
+        element?.entityUrn === `urn:li:fsd_profile:${name}` ||
+        (typeof element?.publicIdentifier === "string" &&
+          element.publicIdentifier.normalize("NFC").toLowerCase() === name.toLowerCase())
+    );
+    const recipient = profile?.entityUrn;
+    const memberId = memberIdOf(recipient);
+    if (!memberId || !recipient.startsWith("urn:li:fsd_profile:"))
+      fail("The LinkedIn profile was not found; not sending");
+    if (recipient === member) fail("profile_url names the signed-in account; not sending");
+    const relationship = await (
+      await request(
+        `/voyager/api/relationships/dash/memberRelationships/${encode(`urn:li:fsd_memberRelationship:${memberId}`)}`,
+        { headers: json },
+        unavailable
+      )
+    ).json();
+    if (relationship?.memberRelationshipUnion?.connection?.connectedMember !== recipient)
+      fail("send_message starts a conversation only with a 1st-degree connection; this member is not connected to the account");
+    const existing = await directConversationWith(member, recipient);
+    return {
+      inbox: { mailbox: member, member, page: false },
+      conversation: existing?.conversation ?? null,
+      recipient,
+      key: recipient,
+      reference: existing?.thread ?? null,
+    };
+  }
+  async function send(input) {
+    const given = (value) => value !== undefined && value !== null && value !== "";
+    if (given(input.conversation_id) === given(input.profile_url))
+      fail("Pass exactly one of conversation_id or profile_url");
+    const text = typeof input.text === "string" ? input.text.trim() : "";
+    if (!text || text.length > 3000)
+      fail("text must contain 1-3000 characters");
+    const runId = input.run_id;
+    if (typeof runId !== "string" || !runId) fail("run_id is required");
+    const target = given(input.profile_url)
+      ? await recipientTarget(input.profile_url, input.expected_account)
+      : await conversationTarget(input.conversation_id, input.expected_account);
+    const { inbox, recipient } = target;
+    const mailbox = inbox.mailbox;
+    let { conversation, reference } = target;
+    const originToken = await originTokenOf(mailbox, target.key, runId);
     const sent = (message) => ({
       sent: true,
       message_id: message.entityUrn,
-      conversation_id: input.conversation_id,
+      conversation_id: reference,
       delivered_at: Number.isFinite(message.deliveredAt)
         ? new Date(message.deliveredAt).toISOString()
         : null,
     });
-    const prior = (await messageElements(conversation)).find(
-      (message) =>
-        fromMe(message.sender, inbox) === true &&
-        message.originToken === originToken
-    );
+    const prior =
+      conversation &&
+      (await messageElements(conversation)).find(
+        (message) =>
+          fromMe(message.sender, inbox) === true &&
+          message.originToken === originToken
+      );
     if (prior) return { ...sent(prior), already_sent: true };
     if ((await account()) !== inbox.member)
       fail("LinkedIn account changed during conversation lookup; not sending");
@@ -1241,7 +1352,7 @@ export function linkedInInboxProgram() {
             message: {
               body: { attributes: [], text },
               renderContentUnions: [],
-              conversationUrn: conversation,
+              ...(conversation ? { conversationUrn: conversation } : {}),
               originToken,
             },
             mailboxUrn: mailbox,
@@ -1249,19 +1360,29 @@ export function linkedInInboxProgram() {
             // Reads can lag or omit origin tokens, so request provider-side
             // deduplication for retries and concurrent attempts too.
             dedupeByClientGeneratedToken: true,
+            // LinkedIn's own first message: no conversation, one recipient.
+            ...(conversation ? {} : { hostRecipientUrns: [recipient] }),
           }),
         }
       )
     ).json();
     const messageId = response?.value?.entityUrn;
-    // Confirm the message is in the conversation before reporting success.
+    // Confirm the message is in the conversation before reporting success. A
+    // conversation the message opened is read back through the same lookup.
     for (let attempt = 0; attempt < SEND_RECONFIRM_ATTEMPTS; attempt++) {
-      const shown = (await messageElements(conversation)).find(
-        (message) =>
-          fromMe(message.sender, inbox) === true &&
-          ((typeof messageId === "string" && message.entityUrn === messageId) ||
-            message.originToken === originToken)
-      );
+      if (!conversation) {
+        const opened = await directConversationWith(mailbox, recipient);
+        conversation = opened?.conversation ?? null;
+        reference = opened?.thread ?? null;
+      }
+      const shown =
+        conversation &&
+        (await messageElements(conversation)).find(
+          (message) =>
+            fromMe(message.sender, inbox) === true &&
+            ((typeof messageId === "string" && message.entityUrn === messageId) ||
+              message.originToken === originToken)
+        );
       if (shown) return sent(shown);
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }

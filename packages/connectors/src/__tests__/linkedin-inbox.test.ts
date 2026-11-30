@@ -1458,6 +1458,10 @@ function messenger(options: {
   administers?: string[];
   member?: string;
   mailboxCountsResponse?: unknown;
+  /** Members a profile URL resolves to, by vanity name. */
+  profiles?: Record<string, string>;
+  /** Members the signed-in member is connected to. */
+  connections?: string[];
 }) {
   const profile = "urn:li:fsd_profile:synthetic-self";
   const posts: any[] = [];
@@ -1478,6 +1482,38 @@ function messenger(options: {
       data = {
         miniProfile: {
           entityUrn: (options.member ?? profile).replace("fsd_profile", "fs_miniProfile"),
+        },
+      };
+    } else if (url.includes("/identity/dash/profiles?")) {
+      const name = new URL(url, "https://www.linkedin.com").searchParams.get("memberIdentity") as string;
+      // LinkedIn resolves a vanity name in any letter case, or a member id.
+      const found = Object.entries(options.profiles ?? {}).find(
+        ([vanity, member]) => vanity === name.toLowerCase() || member === `urn:li:fsd_profile:${name}`
+      );
+      data = { elements: found ? [{ entityUrn: found[1], publicIdentifier: found[0] }] : [] };
+    } else if (url.includes("/relationships/dash/memberRelationships/")) {
+      const member = decodeURIComponent(url.slice(url.lastIndexOf("/") + 1)).replace(
+        "fsd_memberRelationship",
+        "fsd_profile"
+      );
+      data = {
+        memberRelationshipUnion: (options.connections ?? []).includes(member)
+          ? { connection: { connectedMember: member } }
+          : { noConnection: { memberDistance: "DISTANCE_2" } },
+      };
+    } else if (url.includes("recipients:List(")) {
+      const recipient = decodeURIComponent(
+        url.slice(url.indexOf("recipients:List(") + "recipients:List(".length, -2)
+      );
+      data = {
+        data: {
+          messengerConversationsByRecipients: {
+            elements: options.conversations.filter((conversation: any) =>
+              conversation.conversationParticipants?.some(
+                (participant: any) => participant.hostIdentityUrn === recipient
+              )
+            ),
+          },
         },
       };
     } else if (url.includes("messengerConversations.")) {
@@ -1521,8 +1557,27 @@ function messenger(options: {
           : { originToken: body.message.originToken }),
       };
       accepted.set(body.message.originToken, created);
+      // A first message names its recipient; LinkedIn opens the conversation.
+      let conversationUrn = body.message.conversationUrn;
+      if (!conversationUrn) {
+        const recipient = body.hostRecipientUrns[0];
+        const opened = options.conversations.find((conversation: any) =>
+          conversation.conversationParticipants?.some(
+            (participant: any) => participant.hostIdentityUrn === recipient
+          )
+        ) ?? {
+          entityUrn: `urn:li:msg_conversation:(${body.mailboxUrn},2-synthetic-opened-${posts.length}==)`,
+          groupChat: false,
+          conversationParticipants: [
+            { hostIdentityUrn: body.mailboxUrn },
+            { hostIdentityUrn: recipient },
+          ],
+        };
+        if (!options.conversations.includes(opened)) options.conversations.unshift(opened);
+        conversationUrn = opened.entityUrn as string;
+      }
       if (options.showSent !== false) {
-        const visible = (options.messages[body.message.conversationUrn] ??= []);
+        const visible = (options.messages[conversationUrn] ??= []);
         if (!visible.some((message) => message.entityUrn === created.entityUrn)) {
           visible.unshift(created);
         }
@@ -1539,6 +1594,7 @@ function messenger(options: {
 const SELF = "urn:li:fsd_profile:synthetic-self";
 const DM = `urn:li:msg_conversation:(${SELF},2-synthetic-dm==)`;
 const GROUP = `urn:li:msg_conversation:(${SELF},2-synthetic-group==)`;
+const PEER = "urn:li:fsd_profile:ACoAASyntheticPeer";
 const INBOUND = {
   entityUrn: `urn:li:msg_message:(${SELF},2-synthetic-inbound)`,
   deliveredAt: 1700000000000,
@@ -1785,6 +1841,103 @@ describe("LinkedIn direct messages", () => {
       dom.window.close();
     }
   }, 15_000);
+
+  test("send_message opens a conversation with a connection from their profile URL, once per run, then reuses it", async () => {
+    const conversations: Array<Record<string, unknown>> = [];
+    const messages: Record<string, any[]> = {};
+    const { dom, posts } = messenger({
+      conversations,
+      messages,
+      profiles: { "alex-example-synthetic": PEER },
+      connections: [PEER],
+    });
+    const browser = { dispatch: async (op: string, input: any) => op === "navigate" ? { tab_id: 42 } : { value: await dom.window.eval(input.expression) } };
+    const send = (runId: string) =>
+      new LinkedInConnector().execute({
+        actionKey: "send_message",
+        run: { id: runId },
+        input: { profile_url: "https://www.linkedin.com/in/Alex-Example-Synthetic/", text: "Thanks for connecting." },
+        browser,
+        sessionState: { account_id: "urn:li:fs_miniProfile:synthetic-self" },
+        credentials: null,
+        config: {},
+      } as any);
+    try {
+      const first = await send("201");
+      expect(first).toMatchObject({
+        success: true,
+        output: { sent: true, conversation_id: "2-synthetic-opened-1==" },
+      });
+      expect(posts).toHaveLength(1);
+      expect(posts[0].hostRecipientUrns).toEqual([PEER]);
+      expect(posts[0].message.conversationUrn).toBeUndefined();
+      expect(posts[0].mailboxUrn).toBe(SELF);
+      // A retry of the same run finds the opened conversation and adopts its message.
+      expect(await send("201")).toMatchObject({
+        success: true,
+        output: { already_sent: true, message_id: first.output?.message_id },
+      });
+      expect(posts).toHaveLength(1);
+      // A later run to the same person goes into the conversation that now exists.
+      expect(await send("202")).toMatchObject({
+        success: true,
+        output: { sent: true, conversation_id: "2-synthetic-opened-1==" },
+      });
+      expect(posts).toHaveLength(2);
+      expect(posts[1].hostRecipientUrns).toBeUndefined();
+      expect(posts[1].message.conversationUrn).toBe(conversations[0].entityUrn);
+      expect(conversations).toHaveLength(1);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  test.each([
+    ["a percent-encoded name", "https://www.linkedin.com/in/fixture-b%C3%A9ta/"],
+    ["a name with non-ASCII letters", "https://www.linkedin.com/in/fixture-béta"],
+    ["an encoded ASCII letter", "https://www.linkedin.com/in/fixture-b%C3%A9t%61/?trk=synthetic"],
+    ["a member id", "https://www.linkedin.com/in/ACoAASyntheticPeer/"],
+  ])("send_message resolves a profile URL with %s", async (_, profile_url) => {
+    const { api, dom, posts } = messenger({
+      conversations: [],
+      messages: {},
+      profiles: { "fixture-béta": PEER },
+      connections: [PEER],
+    });
+    try {
+      await expect(
+        api.send({ expected_account: "urn:li:fs_miniProfile:synthetic-self", profile_url, text: "hi", run_id: "k" })
+      ).resolves.toMatchObject({ sent: true });
+      expect(posts.map((post) => post.hostRecipientUrns)).toEqual([[PEER]]);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  test.each([
+    ["a member who is not a connection", { profile_url: "https://www.linkedin.com/in/alex-example-synthetic" }, [], "1st-degree connection"],
+    ["a profile LinkedIn does not show", { profile_url: "https://www.linkedin.com/in/absent-synthetic" }, [PEER], "profile was not found"],
+    ["a URL that is not a member profile", { profile_url: "https://www.linkedin.com/company/synthetic/" }, [PEER], "profile_url must be"],
+    ["a profile path with no name", { profile_url: "https://www.linkedin.com/in/" }, [PEER], "profile_url must be"],
+    ["a profile URL on another site", { profile_url: "https://example.com/in/alex-example-synthetic" }, [PEER], "profile_url must be"],
+    ["both a conversation and a profile", { conversation_id: "2-synthetic-dm==", profile_url: "https://www.linkedin.com/in/alex-example-synthetic" }, [PEER], "exactly one"],
+    ["neither a conversation nor a profile", {}, [PEER], "exactly one"],
+  ])("send_message refuses %s without sending", async (_, target, connections, error) => {
+    const { api, dom, posts } = messenger({
+      conversations: [{ entityUrn: DM, groupChat: false }],
+      messages: { [DM]: [INBOUND] },
+      profiles: { "alex-example-synthetic": PEER },
+      connections,
+    });
+    try {
+      await expect(
+        api.send({ expected_account: "urn:li:fs_miniProfile:synthetic-self", ...target, text: "hi", run_id: "k" })
+      ).rejects.toThrow(error);
+      expect(posts).toHaveLength(0);
+    } finally {
+      dom.window.close();
+    }
+  });
 
   test("direct_messages stores both sides of 1:1 conversations on the other member, skips groups, and re-syncs without duplicates", async () => {
     const participant = (id: string, first: string, last: string, profileUrl?: string) => ({
@@ -2328,17 +2481,16 @@ describe("LinkedIn chat declarations", () => {
     ).toMatchObject({ capabilities: { replyToSource: true } });
     const send = definition.actions?.send_message;
     expect(send?.inputSchema).toMatchObject({
-      required: ["conversation_id", "text"],
+      required: ["text"],
       properties: {
         conversation_id: { "x-lookup": { operation: "lookup_conversations" } },
+        profile_url: { type: "string" },
         text: { "x-multiline": true },
       },
     });
     // A caller still passing the removed input-level key fails the schema.
     expect((send?.inputSchema as any).additionalProperties).toBe(false);
     expect(definition.actions?.lookup_conversations?.kind).toBe("read");
-    expect(send?.description).toContain("approved only for answering direct messages");
-    expect(send?.description).toContain("draft-only");
     const pattern = new RegExp(
       (send?.inputSchema as any).properties.conversation_id.pattern
     );

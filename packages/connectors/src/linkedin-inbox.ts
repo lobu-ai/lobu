@@ -96,11 +96,14 @@ async function invoke<T>(
 }
 
 /**
- * Send one text reply into an existing direct-message conversation from the
- * scrape-owned tab, without opening the inbox. A full conversation URN sends
- * from the inbox it names (a company page's, for a page feed's row). The page program refuses group
- * or unknown conversations, sends at most once per operation run (`ctx.run.id`),
- * and returns only once the message shows in the conversation.
+ * Send one text message from the scrape-owned tab, without opening the inbox:
+ * a reply into an existing direct-message conversation (`conversation_id`), or
+ * a message to a 1st-degree connection named by `profile_url`, which reuses
+ * their conversation or opens one. A full conversation URN sends from the inbox
+ * it names (a company page's, for a page feed's row). The page program refuses
+ * group or unknown conversations and members who are not connections, sends at
+ * most once per operation run (`ctx.run.id`), and returns only once the message
+ * shows in the conversation.
  */
 export async function sendLinkedInMessage(
   ctx: ActionContext
@@ -115,6 +118,7 @@ export async function sendLinkedInMessage(
       {
         expected_account: expectedAccount,
         conversation_id: ctx.input.conversation_id,
+        profile_url: ctx.input.profile_url,
         text: ctx.input.text,
         run_id: ctx.run.id,
       }
