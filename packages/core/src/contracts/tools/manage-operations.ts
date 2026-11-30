@@ -634,6 +634,11 @@ export const ManageOperationsResultSchema = Type.Union([
         interaction_status: Type.Optional(Type.String()),
         /** This interaction can be completed inline from the feed. */
         interaction_inline: Type.Optional(Type.Boolean()),
+        /**
+         * ISO deadline after which this approval can no longer be decided
+         * (an ask's `notifications.send` `expires_at`). Absent when it has none.
+         */
+        interaction_expires_at: Type.Optional(Type.String()),
         member_run_ids: Type.Optional(Type.Array(Type.Integer())),
         platform: Type.Optional(Type.String()),
         connection_id: Type.Optional(Type.Integer()),

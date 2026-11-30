@@ -497,7 +497,7 @@ export type SearchSdkData = {
      */
     title?: string;
     /**
-     * SDK method or runtime-helper discovery query. Use a namespace (e.g. 'automations'), one or more dotted paths separated by whitespace (e.g. 'automations.create ctx.sleep'), an optional client. prefix, or free text. Pass mode='read' for query_sdk-safe methods only; omit mode for your full run_sdk tier. Namespaces: agents, authProfiles, automations, catalog, classifiers, connections, conversations, ctx, devices, entities, entitySchema, feeds, guardrails, inferenceProviders, knowledge, metrics, notifications, operations, organizations, schedules, skills, views.
+     * SDK method or runtime-helper discovery query. Use a namespace (e.g. 'automations'), one or more dotted paths separated by whitespace (e.g. 'automations.create ctx.sleep'), an optional client. prefix, or free text. Pass mode='read' for query_sdk-safe methods only; omit mode for your full run_sdk tier. Namespaces: agents, authProfiles, automations, catalog, classifiers, connections, conversations, ctx, devices, entities, entitySchema, feeds, inferenceProviders, knowledge, metrics, notifications, operations, organizations, schedules, skills, views.
      */
     query: string;
     /**
@@ -737,7 +737,7 @@ export type QuerySqlData = {
      */
     title?: string;
     /**
-     * Base SELECT query. Table references are auto-scoped to your organization. It is wrapped as a subquery, so ORDER BY / LIMIT / window functions inside it are fine; pagination + sort are added on the outside via sort_by/limit/offset.
+     * Base SELECT query. With no connection, table references are scoped to your organization. Discover queryable tables and column types with information_schema.tables and information_schema.columns. ORDER BY, LIMIT and window functions are supported inside the query; pagination and sort are added outside it via sort_by, limit and offset.
      */
     sql: string;
     /**
@@ -5688,6 +5688,7 @@ export type ManageOperationsResponses = {
           interaction_type?: string;
           interaction_status?: string;
           interaction_inline?: boolean;
+          interaction_expires_at?: string;
           member_run_ids?: Array<number>;
           platform?: string;
           connection_id?: number;
@@ -5835,6 +5836,10 @@ export type NotifyData = {
         input_schema?: {
           [key: string]: unknown;
         };
+        /**
+         * Deadline for a question (ISO 8601 timestamp; requires `input_schema`). Must be at least 5 minutes from now and no later than the workspace approval TTL (7 days by default); otherwise HTTP 422. Once it passes, the question can no longer be answered: it expires within about a minute (get_run shows approval_status `expired`), and approve/reject after the deadline are refused. Omit it to keep the default TTL. An idempotent repeat returns the original run and its original deadline. To withdraw a question before its deadline, cancel its run with manage_operations cancel (`operations.cancel(run_id)`).
+         */
+        expires_at?: string;
         /**
          * The Automation run this notification reports on. Honored only while the caller holds that run's unexpired window lease (claim_next_window): the notification is then attributed to the Automation and routed to its delivery_target. Otherwise ignored.
          */
@@ -7042,6 +7047,7 @@ export type GetAutomationResponses = {
       health_reasons?: Array<string>;
       last_scheduling_error?: string | null;
       last_run_outcome?: string | null;
+      automation_run_error_code?: string | null;
     };
     pending_analysis?: {
       unprocessed_content_count: number;

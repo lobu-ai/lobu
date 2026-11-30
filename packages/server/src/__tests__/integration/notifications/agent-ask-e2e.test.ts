@@ -24,7 +24,11 @@ import {
 import type { Env } from "../../../index";
 import { createAutomationRun } from "../../../runs/queue-service";
 import { buildClientSDK } from "../../../sandbox/client-sdk";
-import { expirePendingApprovals } from "../../../scheduled/expire-pending-approvals";
+import { sweepCompletedRuns } from "../../../gateway/infrastructure/queue/runs-queue";
+import {
+	expireApprovalDeadlines,
+	expirePendingApprovals,
+} from "../../../scheduled/expire-pending-approvals";
 import { WORKSPACE_EVENT_ACTIVATION_TASK } from "../../../scheduled/task-definitions";
 import { getNextNumericId } from "../../../tools/admin/helpers/db-helpers";
 import type { AuthContext } from "../../../tools/execute";
@@ -54,6 +58,7 @@ type SendResult = {
 	event_id: number | null;
 	url: string | null;
 	run_id?: number;
+	expires_at?: string | null;
 };
 
 type ActivityResult = {
@@ -66,6 +71,7 @@ type ActivityResult = {
 		interaction_inline?: boolean;
 		interaction_choice_field?: string;
 		interaction_choices?: Array<{ value: string; label: string }>;
+		interaction_expires_at?: string;
 	}>;
 };
 
@@ -1397,6 +1403,188 @@ describe("notify input_schema — agent asks a human", () => {
 			await sql.unsafe(`DROP FUNCTION IF EXISTS ${functionName}()`);
 			await sql.unsafe(`DROP SEQUENCE IF EXISTS ${sequenceName}`);
 		}
+	});
+
+	describe("an ask with a deadline", () => {
+		const fromNow = (ms: number) => new Date(Date.now() + ms).toISOString();
+		const HOUR = 60 * 60 * 1000;
+		const decide = (action: "approve" | "reject" | "cancel", runId: number, extra: Record<string, unknown> = {}) =>
+			executeTool("manage_operations", { action, run_id: runId, ...extra }, TEST_ENV, humanCtx) as Promise<
+				Record<string, unknown>
+			>;
+		/** The deadline has passed: move it into the past, as the clock would. */
+		async function lapse(runId: number) {
+			await getTestDb()`
+				UPDATE runs SET expires_at = NOW() - interval '1 second'
+				WHERE id = ${runId} AND organization_id = ${orgId}
+			`;
+		}
+		async function runState(runId: number) {
+			const [run] = await getTestDb()`
+				SELECT status, approval_status, error_message, expires_at FROM runs WHERE id = ${runId}
+			`;
+			return run as { status: string; approval_status: string | null; error_message: string | null; expires_at: Date | null };
+		}
+		/** The newest card in the run's supersede chain — what every reviewer surface shows. */
+		async function latestCard(runId: number) {
+			const [card] = await getTestDb()`
+				SELECT interaction_status, metadata FROM events
+				WHERE run_id = ${runId} AND organization_id = ${orgId} AND interaction_type = 'approval'
+				ORDER BY id DESC LIMIT 1
+			`;
+			return card as { interaction_status: string; metadata: Record<string, unknown> };
+		}
+
+		it("stores the deadline and reads it back on getRun, the activity card and the interaction", async () => {
+			const deadline = fromNow(2 * HOUR);
+			const sent = await send({ title: "Renew the hosting contract?", input_schema: {}, expires_at: deadline });
+			expect(sent.expires_at).toBe(deadline);
+			expect((await runState(Number(sent.run_id))).expires_at?.toISOString()).toBe(deadline);
+
+			const client = buildClientSDK(agentCtx, TEST_ENV);
+			const read = (await client.operations.getRun(Number(sent.run_id))) as { run: Record<string, unknown> };
+			expect(read.run.approval_status).toBe("pending");
+			expect(read.run.expires_at).toBe(deadline);
+
+			const card = (await activity()).items.find((i) => i.run_id === sent.run_id);
+			expect(card?.interaction_expires_at).toBe(deadline);
+			expect((await latestCard(Number(sent.run_id))).metadata.expires_at).toBe(deadline);
+
+			// No deadline stays no deadline, on every surface.
+			const open = await send({ title: "Renew the domain?", input_schema: {} });
+			expect(open.expires_at).toBeNull();
+			const openRead = (await client.operations.getRun(Number(open.run_id))) as { run: Record<string, unknown> };
+			expect(openRead.run.expires_at).toBeNull();
+			expect((await activity()).items.find((i) => i.run_id === open.run_id)?.interaction_expires_at).toBeUndefined();
+		});
+
+		it("refuses a deadline without input_schema or outside its bounds, before queueing anything", async () => {
+			const cases = [
+				{ title: "Deadline on a plain notification", expires_at: fromNow(HOUR), schema: false, error: /expires_at.*input_schema/i },
+				{ title: "Deadline that is not a timestamp", expires_at: "next tuesday", schema: true, error: /expires_at.*ISO 8601/i },
+				{ title: "Deadline under five minutes away", expires_at: fromNow(60 * 1000), schema: true, error: /expires_at.*at least 5 minutes/i },
+				{ title: "Deadline in the past", expires_at: fromNow(-HOUR), schema: true, error: /expires_at.*at least 5 minutes/i },
+				{ title: "Deadline past the approval TTL", expires_at: fromNow(400 * 24 * HOUR), schema: true, error: /expires_at.*no more than \d+ days/i },
+			];
+			for (const testCase of cases) {
+				const refused = await send({
+					title: testCase.title,
+					expires_at: testCase.expires_at,
+					...(testCase.schema ? { input_schema: {} } : {}),
+				}).then(
+					() => null,
+					(error: { httpStatus?: number; message: string }) => error,
+				);
+				expect(refused?.httpStatus, testCase.title).toBe(422);
+				expect(refused?.message, testCase.title).toMatch(testCase.error);
+			}
+			const events = await getTestDb()`
+				SELECT id FROM events
+				WHERE organization_id = ${orgId} AND title = ANY(${pgTextArray(cases.map((c) => c.title))}::text[])
+			`;
+			expect(events).toHaveLength(0);
+		});
+
+		it("an idempotent re-send keeps the ORIGINAL run and deadline", async () => {
+			const original = fromNow(HOUR);
+			const first = await send({
+				title: "Extend the trial?",
+				input_schema: {},
+				idempotency_key: "ask-deadline-retry-e2e",
+				expires_at: original,
+			});
+			const retry = await send({
+				title: "Extend the trial?",
+				input_schema: {},
+				idempotency_key: "ask-deadline-retry-e2e",
+				expires_at: fromNow(3 * HOUR),
+			});
+			expect(retry.run_id).toBe(first.run_id);
+			expect(retry.expires_at).toBe(original);
+			expect((await runState(Number(first.run_id))).expires_at?.toISOString()).toBe(original);
+		});
+
+		it("a lapsed deadline refuses approve, reject and cancel, and settles the card as expired", async () => {
+			const approveLate = await send({ title: "Approve the late refund?", input_schema: {}, expires_at: fromNow(HOUR) });
+			const rejectLate = await send({ title: "Reject the late refund?", input_schema: {}, expires_at: fromNow(HOUR) });
+			const cancelLate = await send({ title: "Withdraw the late refund?", input_schema: {}, expires_at: fromNow(HOUR) });
+			for (const sent of [approveLate, rejectLate, cancelLate]) await lapse(Number(sent.run_id));
+
+			// Before any sweep runs, the deadline alone decides: no human decision lands.
+			const approved = await decide("approve", Number(approveLate.run_id));
+			expect(approved.approved).not.toBe(true);
+			expect(String(approved.error)).toMatch(/expired/i);
+			const rejected = await decide("reject", Number(rejectLate.run_id), { reason: "too late" });
+			expect(rejected.rejected).not.toBe(true);
+			expect(String(rejected.error)).toMatch(/expired/i);
+			// A withdrawal after the deadline behaves like withdrawing a decided ask.
+			expect(await decide("cancel", Number(cancelLate.run_id))).toEqual({
+				action: "cancel",
+				run_id: Number(cancelLate.run_id),
+				status: "cancelled",
+				cancelled: false,
+			});
+
+			for (const sent of [approveLate, rejectLate, cancelLate]) {
+				expect(await runState(Number(sent.run_id))).toMatchObject({ status: "cancelled", approval_status: "expired" });
+				const card = await latestCard(Number(sent.run_id));
+				expect(card.interaction_status).toBe("rejected");
+				expect(card.metadata).toMatchObject({ expired: true });
+			}
+			// Asking again after expiry keeps saying so.
+			expect(String((await decide("approve", Number(approveLate.run_id))).error)).toMatch(/expired/i);
+		});
+
+		it("the minute sweep expires a lapsed ask; a human decision before the deadline wins", async () => {
+			const lapsed = await send({ title: "Is the migration still on?", input_schema: {}, expires_at: fromNow(HOUR) });
+			const decided = await send({ title: "Is the launch still on?", input_schema: {}, expires_at: fromNow(HOUR) });
+			const open = await send({ title: "Is the offsite still on?", input_schema: {}, expires_at: fromNow(HOUR) });
+			expect((await decide("approve", Number(decided.run_id))).approved).toBe(true);
+			await lapse(Number(lapsed.run_id));
+			await lapse(Number(decided.run_id));
+
+			await expireApprovalDeadlines();
+
+			expect(await runState(Number(lapsed.run_id))).toMatchObject({ status: "cancelled", approval_status: "expired" });
+			const card = await latestCard(Number(lapsed.run_id));
+			expect(card.interaction_status).toBe("rejected");
+			expect(card.metadata).toMatchObject({ expired: true, expires_at: expect.any(String) });
+			expect(String((await decide("reject", Number(lapsed.run_id), { reason: "late" })).error)).toMatch(/expired/i);
+
+			expect(await runState(Number(decided.run_id))).toMatchObject({ status: "completed", approval_status: "approved" });
+			expect(await runState(Number(open.run_id))).toMatchObject({ status: "pending", approval_status: "pending" });
+		});
+
+		it("leaves other lanes' expires_at alone: queue jobs keep their own expiry, page activations their window", async () => {
+			const ask = await send({ title: "Keep the sandbox running?", input_schema: {}, expires_at: fromNow(HOUR) });
+			await lapse(Number(ask.run_id));
+			const sql = getTestDb();
+			const [activation] = await sql`
+				INSERT INTO runs (
+					organization_id, run_type, status, approval_status, action_key,
+					activation_kind, activation_target_urls, expires_at
+				) VALUES (
+					${orgId}, 'action', 'pending', 'pending', 'send_message',
+					'page_visit', ${pgTextArray(["https://example.com/compose"])}::text[], NOW() - interval '1 second'
+				)
+				RETURNING id
+			`;
+			const [queueJob] = await sql`
+				INSERT INTO runs (organization_id, run_type, status, expires_at)
+				VALUES (${orgId}, 'internal', 'pending', NOW() - interval '1 second')
+				RETURNING id
+			`;
+
+			// The queue-job reaper fails its own expired jobs but never a pending ask.
+			await sweepCompletedRuns();
+			expect(await runState(Number(queueJob.id))).toMatchObject({ status: "failed" });
+			expect(await runState(Number(ask.run_id))).toMatchObject({ status: "pending", approval_status: "pending" });
+
+			// The deadline sweep expires the ask but not the activation window.
+			await expireApprovalDeadlines();
+			expect(await runState(Number(ask.run_id))).toMatchObject({ approval_status: "expired" });
+			expect(await runState(Number(activation.id))).toMatchObject({ status: "pending", approval_status: "pending" });
+		});
 	});
 
 	describe("an Automation script owns the lifecycle of the question it asks", () => {

@@ -31,6 +31,12 @@
  * per-invocation ceiling, so a backlog larger than one batch clears in a single
  * run instead of one batch per daily tick.
  *
+ * A second, minute-cadence sweep (`expireApprovalDeadlines`) expires asks whose
+ * caller-chosen deadline (`runs.expires_at`, set by `notifications.send`) has
+ * passed. Both sweeps drive the SAME transition (`runs/approval-expiry.ts`) and
+ * differ only in the lapse predicate, so a deadline expiry is indistinguishable
+ * from a TTL expiry except for its reason and card metadata.
+ *
  * Multi-pod safety: the UPDATE re-asserts `approval_status = 'pending'`, so it
  * is the authoritative claim — a row a human approved between scan and write is
  * excluded by the predicate, and only one overlapping runner can commit an
@@ -42,7 +48,11 @@
 import { intervals } from "../config/intervals";
 import { getDb, pgTextArray } from "../db/client";
 import { queueApprovalNotificationCardRefresh } from "../notifications/service";
-import { supersedeActionEvent } from "../tools/admin/approval-events";
+import {
+	type ApprovalLapse,
+	approvalLapsePredicate,
+	expireApprovalRun,
+} from "../runs/approval-expiry";
 import logger from "../utils/logger";
 import { APPROVAL_RUN_TYPES } from "../utils/run-statuses";
 
@@ -72,14 +82,9 @@ const EXPIRY_INVOCATION_LIMIT = 10_000;
  */
 const EXPIRY_PER_ORG_BATCH_SIZE = 50;
 
-interface ExpiredApprovalRow {
-	id: string | number;
-	organization_id: string;
-	action_key: string | null;
-}
-
 interface PendingApprovalCandidate {
 	id: string | number;
+	organization_id: string;
 }
 
 interface ExpirePendingApprovalsResult {
@@ -98,8 +103,28 @@ export async function expirePendingApprovals(
 	ttlDays: number = intervals.pendingApprovalTtlDays,
 	invocationLimit: number = EXPIRY_INVOCATION_LIMIT,
 ): Promise<ExpirePendingApprovalsResult> {
+	return drainLapsedApprovals({ kind: "ttl", ttlDays }, invocationLimit);
+}
+
+/**
+ * One pass of the deadline sweep: expire every pending approval whose own
+ * `expires_at` deadline has passed. Runs every minute; decision paths enforce
+ * the exact deadline themselves, so this only bounds how long a lapsed ask
+ * still LOOKS pending. Candidates come through the tiny
+ * `approval_status = 'pending'` partial index, not the `expires_at` index,
+ * which also spans every historical run that kept a lease deadline.
+ */
+export async function expireApprovalDeadlines(
+	invocationLimit: number = EXPIRY_INVOCATION_LIMIT,
+): Promise<ExpirePendingApprovalsResult> {
+	return drainLapsedApprovals({ kind: "deadline" }, invocationLimit);
+}
+
+async function drainLapsedApprovals(
+	lapse: ApprovalLapse,
+	invocationLimit: number,
+): Promise<ExpirePendingApprovalsResult> {
 	const sql = getDb();
-	const reason = `Approval expired: nobody decided within ${ttlDays} day${ttlDays === 1 ? "" : "s"}.`;
 
 	let expiredCount = 0;
 	const expiredRunIdsByOrg = new Map<string, number[]>();
@@ -125,15 +150,15 @@ export async function expirePendingApprovals(
 		// equal standing, and the per-org cap keeps one tenant from monopolising
 		// the tail of the batch.
 		const candidates = (await sql`
-      SELECT id FROM (
-        SELECT id, created_at,
+      SELECT id, organization_id FROM (
+        SELECT id, organization_id, created_at,
                ROW_NUMBER() OVER (
                  PARTITION BY organization_id ORDER BY created_at ASC, id ASC
                ) AS org_rank
         FROM runs
         WHERE approval_status = 'pending'
           AND run_type = ANY(${pgTextArray([...APPROVAL_RUN_TYPES])}::text[])
-          AND created_at < NOW() - (${ttlDays}::int * interval '1 day')
+          AND ${approvalLapsePredicate(sql, lapse)}
       ) ranked
       WHERE org_rank <= ${EXPIRY_PER_ORG_BATCH_SIZE}
       ORDER BY org_rank ASC, created_at ASC, id ASC
@@ -145,58 +170,23 @@ export async function expirePendingApprovals(
 		const expiredBeforeBatch = expiredCount;
 		for (const candidate of candidates) {
 			try {
-				const expiredRow = await sql.begin(async (tx) => {
-					// Re-assert the full candidate predicate while claiming the row. A
-					// human decision or another replica's committed expiry wins before
-					// this write.
-					const rows = (await tx`
-            UPDATE runs
-            SET approval_status = 'expired',
-                status = 'cancelled',
-                error_message = ${reason},
-                completed_at = NOW()
-            WHERE id = ${candidate.id}
-              AND approval_status = 'pending'
-              AND run_type = ANY(${pgTextArray([...APPROVAL_RUN_TYPES])}::text[])
-              AND created_at < NOW() - (${ttlDays}::int * interval '1 day')
-            RETURNING id, organization_id, action_key
-          `) as unknown as ExpiredApprovalRow[];
-					const row = rows[0];
-					if (!row) return null;
-
-					// `events` stays append-only. interaction_status has no 'expired'
-					// member, so the card uses 'rejected' as its non-actionable UI state
-					// while run status and metadata retain the precise expiry reason.
-					// A pending approval always HAS a card (written at queue time), so a
-					// missing one means corruption — fail closed: roll the expiry back and
-					// leave the run pending for the next sweep rather than committing a
-					// terminal run with no card.
-					const eventId = await supersedeActionEvent(
-						Number(row.id),
-						row.organization_id,
-						"rejected",
-						(operation) => `${operation} — expired`,
-						reason,
-						{ reason, expired: true, expired_after_days: ttlDays },
-						null,
-						tx,
-					);
-					if (eventId === undefined) {
-						throw new Error(
-							`Cannot expire approval run ${Number(row.id)}: its approval card is missing`,
-						);
-					}
-					return row;
-				});
+				// The transition re-asserts the full candidate predicate while
+				// claiming the row, so a human decision or another replica's
+				// committed expiry wins before this write. A pending approval always
+				// HAS a card (written at queue time); a missing one throws and rolls
+				// the expiry back, leaving the run pending for the next sweep.
+				const expiredRow = await sql.begin((tx) =>
+					expireApprovalRun(tx, Number(candidate.id), candidate.organization_id, lapse),
+				);
 				if (expiredRow) {
 					expiredCount += 1;
-					const orgRunIds = expiredRunIdsByOrg.get(expiredRow.organization_id) ?? [];
-					orgRunIds.push(Number(expiredRow.id));
-					expiredRunIdsByOrg.set(expiredRow.organization_id, orgRunIds);
+					const orgRunIds = expiredRunIdsByOrg.get(expiredRow.organizationId) ?? [];
+					orgRunIds.push(expiredRow.id);
+					expiredRunIdsByOrg.set(expiredRow.organizationId, orgRunIds);
 				}
 			} catch (error) {
 				logger.warn(
-					{ runId: Number(candidate.id), error: String(error) },
+					{ runId: Number(candidate.id), lapse: lapse.kind, error: String(error) },
 					"[task] expire-pending-approvals: expiry rolled back after card supersede failure",
 				);
 			}
@@ -219,5 +209,13 @@ export async function runExpirePendingApprovals(): Promise<void> {
 	const result = await expirePendingApprovals();
 	if (result.expired > 0) {
 		logger.info({ ...result }, "[task] expire-pending-approvals completed");
+	}
+}
+
+/** Scheduled-task wrapper for the minute deadline sweep. */
+export async function runExpireApprovalDeadlines(): Promise<void> {
+	const result = await expireApprovalDeadlines();
+	if (result.expired > 0) {
+		logger.info({ ...result }, "[task] expire-approval-deadlines completed");
 	}
 }

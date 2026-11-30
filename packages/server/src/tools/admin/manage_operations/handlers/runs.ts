@@ -106,11 +106,12 @@ function publicRunRecord(
 				? publicAutomationFields(row.initiator_ref)
 				: row.initiator_ref,
 	};
-	const { created_at, completed_at, ...redactable } = publicRecord;
+	const { created_at, completed_at, expires_at, ...redactable } = publicRecord;
 	return {
 		...(deepRedactSecrets(redactable) as Record<string, unknown>),
 		created_at,
 		completed_at,
+		...(expires_at !== undefined ? { expires_at } : {}),
 	};
 }
 
@@ -325,6 +326,9 @@ export async function handleGetRun(
            r.action_key AS operation_key, r.action_input AS input, r.action_output AS output,
            r.approval_status, r.status, r.error_message, r.run_type,
            r.created_at, r.completed_at,
+           -- The run's deadline: an ask's answer-by time
+           -- (notifications.send expires_at), or a lease/activation window.
+           r.expires_at,
            r.initiator_kind, r.initiator_ref, r.created_by_user_id,
            -- How a device-executed Automation's local CLI ended, and the tail of
            -- what it printed. The worker has always written these four; nothing
@@ -349,7 +353,11 @@ export async function handleGetRun(
 	return {
 		action: "get_run",
 		run: publicRunRecord(
-			{ ...row, error_code: runErrorCode(row.run_type, row.error_message) },
+			{
+				...row,
+				expires_at: row.expires_at == null ? null : new Date(row.expires_at as string | Date).toISOString(),
+				error_code: runErrorCode(row.run_type, row.error_message),
+			},
 			await skillBodiesFor(rows, ctx),
 		),
 	};

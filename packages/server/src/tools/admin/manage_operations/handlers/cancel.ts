@@ -2,6 +2,7 @@ import type { Static } from '@sinclair/typebox';
 import { resolveActingPrincipal } from '../../../../authz/entity-policy';
 import { leasedAutomationOfHeldRun } from '../../../../automations/automation-source';
 import { getDb } from '../../../../db/client';
+import { expireApprovalRun } from '../../../../runs/approval-expiry';
 import { withFailureCode } from '../../../../utils/errors';
 import type { ToolContext } from '../../../registry';
 import { supersedeActionEvent } from '../../approval-events';
@@ -34,9 +35,12 @@ export async function handleCancel(
       run_type: string; status: string; approval_status: string | null; action_key: string;
       created_by_user_id: string | null;
       policy_principal_kind: string | null; policy_principal_id: string | null;
+      deadline_lapsed: boolean;
     }>`
       SELECT run_type, status, approval_status, action_key, created_by_user_id,
-        policy_principal_kind, policy_principal_id
+        policy_principal_kind, policy_principal_id,
+        (activation_kind IS NULL AND expires_at IS NOT NULL
+          AND expires_at <= current_timestamp) AS deadline_lapsed
       FROM runs WHERE id = ${args.run_id} AND organization_id = ${ctx.organizationId}
         AND (run_type = 'action' OR (run_type = 'internal' AND approval_status IS NOT NULL))
       FOR UPDATE
@@ -50,6 +54,13 @@ export async function handleCancel(
       (run.policy_principal_kind == null || run.policy_principal_kind === 'user' || run.policy_principal_kind === 'app');
     if (!admin && !ownsPrincipal && !ownsUserRun) {
       return withFailureCode({ error: 'Only the requester or a workspace administrator can cancel this operation.' }, 'PERMISSION');
+    }
+    // An approval whose deadline passed was never withdrawn: it expired. Settle
+    // it as expired (the minute sweep may not have reached it) and answer like
+    // a withdrawal that lost the race to a decision.
+    if (run.approval_status === 'pending' && run.deadline_lapsed &&
+      await expireApprovalRun(tx, args.run_id, ctx.organizationId, { kind: 'deadline' })) {
+      return { action: 'cancel', run_id: args.run_id, status: 'cancelled', cancelled: false };
     }
     const proposalDecided = run.run_type === 'internal' && run.approval_status !== 'pending';
     if (proposalDecided || !['pending', 'claimed', 'running'].includes(run.status)) {

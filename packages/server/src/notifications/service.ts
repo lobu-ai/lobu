@@ -1824,6 +1824,13 @@ export async function listNotifications(opts: {
         ELSE ar.approval_status
       END AS approval_status,
       ar.action_key AS approval_action_key,
+      -- An ask's answer-by deadline (notifications.send expires_at). A
+      -- page-activated draft's expires_at is its activation window and a
+      -- decided run's may be a dispatch lease, so neither is shown.
+      CASE
+        WHEN ar.activation_kind IS NULL AND ar.approval_status IN ('pending', 'expired')
+        THEN ar.expires_at
+      END AS approval_expires_at,
       (t.read_at IS NOT NULL) AS is_read,
       t.delivered_at AS created_at
     FROM notification_targets t

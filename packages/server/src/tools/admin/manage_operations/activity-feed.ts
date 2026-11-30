@@ -92,6 +92,11 @@ export type ActivityCard = {
 	 */
 	interaction_choice_field?: string;
 	interaction_choices?: Array<{ value: string; label: string }>;
+	/**
+	 * ISO deadline after which this approval can no longer be decided (an
+	 * ask's `notifications.send` `expires_at`). Absent when it has none.
+	 */
+	interaction_expires_at?: string;
 	member_run_ids?: number[];
 	platform?: string;
 	connection_id?: number;
@@ -281,6 +286,10 @@ function buildNotificationCard(
 			affordance?.kind === "choice" ? affordance.field : undefined,
 		interaction_choices:
 			affordance?.kind === "choice" ? affordance.choices : undefined,
+		interaction_expires_at:
+			interactionType === "approval" && n.approval_expires_at != null
+				? new Date(n.approval_expires_at as string | Date).toISOString()
+				: undefined,
 		collapseKey: null,
 		itemsCollected: null,
 	};
