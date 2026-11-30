@@ -57,6 +57,8 @@ export async function queueAgentAsk(params: {
 	question: string;
 	body: string | null;
 	inputSchema: Record<string, unknown>;
+	/** Validated ISO deadline; null keeps the default approval TTL. */
+	expiresAt?: string | null;
 }): Promise<{ runId: number; interactionEventId: number }> {
 	const schemaError = validateAskInputSchema(params.inputSchema);
 	if (schemaError) throw new ToolUserError(schemaError, 422);
@@ -91,7 +93,7 @@ export async function queueAgentAsk(params: {
 				automation_id, parent_run_id,
 				created_by_user_id, initiator_kind, initiator_ref,
 				policy_principal_kind, policy_principal_id,
-				approval_status, status, created_at
+				approval_status, status, created_at, expires_at
 			) VALUES (
 				${params.ctx.organizationId}, 'internal', ${AGENT_ASK_ACTION_KEY},
 				${tx.json(proposal as unknown as Record<string, unknown>)},
@@ -101,7 +103,7 @@ export async function queueAgentAsk(params: {
 				${initiator.initiatorKind},
 				${tx.json(initiator.initiatorRef)},
 				${asker.kind}, ${asker.id},
-				'pending', 'pending', current_timestamp
+				'pending', 'pending', current_timestamp, ${params.expiresAt ?? null}::timestamptz
 			)
 			RETURNING id
 		`;
@@ -126,6 +128,9 @@ export async function queueAgentAsk(params: {
 					action_key: AGENT_ASK_ACTION_KEY,
 					question: params.question,
 					status: "pending_approval",
+					// Stamped on the card so every reviewer surface shows the deadline;
+					// the supersede chain carries it onto the decided card.
+					...(params.expiresAt ? { expires_at: params.expiresAt } : {}),
 					initiator: {
 						kind: initiator.initiatorKind,
 						...initiator.initiatorRef,

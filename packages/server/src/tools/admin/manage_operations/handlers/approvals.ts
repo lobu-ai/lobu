@@ -72,6 +72,8 @@ import {
 } from "../../manage_skills";
 import { isDelegatedBrowserAffinityConnector } from "../../../../utils/connector-execution-placement";
 import { newGatewayInlineOwner, runLeaseFence } from "../../../../runs/run-lease";
+import { approvalDeadlineOpen, settleLapsedApprovalDeadline } from "../../../../runs/approval-expiry";
+import { queueApprovalNotificationCardRefresh } from "../../../../notifications/service";
 import { ToolUserError, withFailureCode } from "../../../../utils/errors";
 import { executeOperationInline } from "./execute";
 import { heldRunContractError, loadHeldOperationRun } from "./held-run";
@@ -434,6 +436,7 @@ async function claimBuilderRun(
             AND approval_status = 'pending'
             AND run_type = 'internal'
             AND action_key = ANY(${actionKeys})
+            AND ${approvalDeadlineOpen(sql)}
           RETURNING action_input, created_by_user_id, action_key
         `
 			: await sql`
@@ -445,6 +448,7 @@ async function claimBuilderRun(
             AND approval_status = 'pending'
             AND run_type = 'internal'
             AND action_key = ANY(${actionKeys})
+            AND ${approvalDeadlineOpen(sql)}
           RETURNING action_input, created_by_user_id, action_key
         `;
 	if (rows.length === 0) return null;
@@ -868,6 +872,7 @@ async function claimEntityChangeRun(
             AND approval_status = 'pending'
             AND run_type = 'internal'
             AND action_key = ANY(${actionKeys}::text[])
+            AND ${approvalDeadlineOpen(sql)}
           RETURNING action_input
         `
       : await sql`
@@ -879,6 +884,7 @@ async function claimEntityChangeRun(
             AND approval_status = 'pending'
             AND run_type = 'internal'
             AND action_key = ANY(${actionKeys}::text[])
+            AND ${approvalDeadlineOpen(sql)}
           RETURNING action_input
         `;
 	if (rows.length === 0) return null;
@@ -1285,6 +1291,26 @@ async function tryRejectEntityChangeRun(
 	return sql.begin(reject);
 }
 
+/**
+ * A pending approval whose deadline (`runs.expires_at`, set by an ask's
+ * `notifications.send({ expires_at })`) has passed is expired, never decided:
+ * settle it now if the minute sweep has not yet, and refuse the decision.
+ * Every claim also re-asserts `approvalDeadlineOpen`, so a deadline that lapses
+ * between this check and the claim still cannot be decided.
+ */
+async function lapsedDeadlineRefusal(
+	decision: "approve" | "reject",
+	runId: number,
+	organizationId: string,
+): Promise<ManageOperationsResult | null> {
+	const lapsed = await getDb().begin((tx) => settleLapsedApprovalDeadline(tx, runId, organizationId));
+	if (!lapsed) return null;
+	if (lapsed.expiredNow) queueApprovalNotificationCardRefresh(organizationId, [runId]);
+	return withFailureCode({
+		error: `This request expired at its deadline (${lapsed.expiresAt}) before anyone decided, so it can no longer be ${decision === "approve" ? "approved" : "rejected"}.`,
+	}, "PRECONDITION_FAILED");
+}
+
 export async function handleApprove(
 	args: Static<typeof ApproveAction>,
 	ctx: ToolContext,
@@ -1293,6 +1319,8 @@ export async function handleApprove(
 	const humanGate = requireHumanApprovalContext(ctx, "approve");
 	if (humanGate) return humanGate;
 	await requireApprovalAuthority("approve", args.run_id, ctx);
+	const lapsed = await lapsedDeadlineRefusal("approve", args.run_id, ctx.organizationId);
+	if (lapsed) return lapsed;
 
 	const sql = getDb();
 
@@ -1319,7 +1347,9 @@ export async function handleApprove(
 
 	const pendingRun = await loadHeldOperationRun(sql, ctx.organizationId, args.run_id, "pending");
 	if (!pendingRun) {
-		return withFailureCode({ error: "Run not found or not pending approval" }, "NOT_FOUND");
+		// A deadline that lapsed after the check above made every claim miss.
+		return (await lapsedDeadlineRefusal("approve", args.run_id, ctx.organizationId))
+			?? withFailureCode({ error: "Run not found or not pending approval" }, "NOT_FOUND");
 	}
 	const resolved = await getOperationForConnection(
 		ctx.organizationId,
@@ -1452,6 +1482,7 @@ export async function handleApprove(
 				AND organization_id = ${ctx.organizationId}
 				AND approval_status = 'pending'
 				AND run_type = 'action'
+				AND ${approvalDeadlineOpen(tx)}
 			RETURNING id, connection_id, action_key, action_input, created_by_user_id, claimed_by, run_metadata
 		`;
 		if (rows.length === 0) return null;
@@ -1470,7 +1501,10 @@ export async function handleApprove(
 		requireApprovalCard(args.run_id, confirmedEventId, "confirmed");
 		return { runRows: rows, eventId: confirmedEventId };
 	});
-	if (!claimed) return withFailureCode({ error: "Run not found or not pending approval" }, "NOT_FOUND");
+	if (!claimed) {
+		return (await lapsedDeadlineRefusal("approve", args.run_id, ctx.organizationId))
+			?? withFailureCode({ error: "Run not found or not pending approval" }, "NOT_FOUND");
+	}
 	const { runRows, eventId } = claimed;
 	const run = runRows[0] as {
 		id: number;
@@ -1609,6 +1643,8 @@ export async function handleReject(
 	const humanGate = requireHumanApprovalContext(ctx, "reject");
 	if (humanGate) return humanGate;
 	await requireApprovalAuthority("reject", args.run_id, ctx);
+	const lapsed = await lapsedDeadlineRefusal("reject", args.run_id, ctx.organizationId);
+	if (lapsed) return lapsed;
 
 	const sql = getDb();
 	const reason = args.reason ?? "Rejected by user";
@@ -1631,6 +1667,7 @@ export async function handleReject(
 				AND organization_id = ${ctx.organizationId}
 				AND approval_status = 'pending'
 				AND run_type = 'action'
+				AND ${approvalDeadlineOpen(tx)}
 			RETURNING id, action_key
 		`;
 		if (updated.length === 0) return null;
@@ -1649,7 +1686,8 @@ export async function handleReject(
 		return eventId;
 	});
 	if (outcome === null) {
-		return withFailureCode({ error: "Run not found or not pending approval" }, "NOT_FOUND");
+		return (await lapsedDeadlineRefusal("reject", args.run_id, ctx.organizationId))
+			?? withFailureCode({ error: "Run not found or not pending approval" }, "NOT_FOUND");
 	}
 
 	return {

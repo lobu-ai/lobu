@@ -20,6 +20,7 @@ import {
   getOrgSlug,
 } from '../../notifications/service';
 import { buildActionApprovalCard } from '../../notifications/triggers';
+import { intervals } from '../../config/intervals';
 import { ToolUserError } from '../../utils/errors';
 import { validateSaveContentSemanticType } from '../../utils/event-kind-validation';
 import logger from '../../utils/logger';
@@ -111,6 +112,14 @@ const SendAction = Type.Object({
         'Turn this notification into a QUESTION the recipient answers, instead of an FYI. Pass {} for a plain yes/no decision; a single required string-enum property for one-click options; or a flat object of primitive fields, scalar enums, string/scalar-enum arrays, and optional nullable anyOf wrappers for a form. Give each property a `title`. Nested objects, references, other combinators, constants, formats, patterns, and string/number/array constraints are unsupported and fail with HTTP 422 before a run is created. Read the answer with manage_operations get_run.',
     })
   ),
+  expires_at: Type.Optional(
+    Type.String({
+      minLength: 1,
+      maxLength: 64,
+      description:
+        'Deadline for a question (ISO 8601 timestamp; requires `input_schema`). Must be at least 5 minutes from now and no later than the workspace approval TTL (7 days by default); otherwise HTTP 422. Once it passes, the question can no longer be answered: it expires within about a minute (get_run shows approval_status `expired`), and approve/reject after the deadline are refused. Omit it to keep the default TTL. An idempotent repeat returns the original run and its original deadline. To withdraw a question before its deadline, cancel its run with manage_operations cancel (`operations.cancel(run_id)`).',
+    })
+  ),
   automation_source: Type.Optional(
     Type.Object(
       {
@@ -168,9 +177,19 @@ async function handleSend(
   event_id: number | null;
   url: string | null;
   run_id?: number;
+  expires_at: string | null;
 }> {
   const sql = getDb();
   const kind = args.semantic_type ?? null;
+  // A repeated ask keeps its stored deadline, even once it is near or past.
+  const priorAskNotificationId =
+    args.input_schema && args.idempotency_key
+      ? await findNotificationByIdempotencyKey(ctx.organizationId, args.idempotency_key)
+      : null;
+  const expiresAt =
+    args.expires_at === undefined || priorAskNotificationId !== null
+      ? null
+      : askDeadline(args.expires_at, !!args.input_schema);
 
   if (kind && args.input_schema) {
     throw new ToolUserError(
@@ -238,7 +257,7 @@ async function handleSend(
   }
 
   if (userIds.length === 0) {
-    return { notified_count: 0, event_id: null, url: null };
+    return { notified_count: 0, event_id: null, url: null, expires_at: null };
   }
 
   if (args.browser_handoff_run_id != null && args.browser_url) {
@@ -326,12 +345,14 @@ async function handleSend(
   // A repeat performs no new delivery, so resolve it before rejecting a route
   // that may have become stale after the original notification was created.
   const priorNotificationId =
-    args.idempotency_key && (args.input_schema || actingAutomationId !== null)
-      ? await findNotificationByIdempotencyKey(
-          ctx.organizationId,
-          args.idempotency_key
-        )
-      : null;
+    args.input_schema
+      ? priorAskNotificationId
+      : args.idempotency_key && actingAutomationId !== null
+        ? await findNotificationByIdempotencyKey(
+            ctx.organizationId,
+            args.idempotency_key
+          )
+        : null;
   if (actingAutomationId !== null && priorNotificationId === null) {
     const configuredDelivery = await loadConfiguredAutomationDeliveryTarget(
       getDb(),
@@ -390,15 +411,15 @@ async function handleSend(
   // hand the agent a run_id no inbox points at, which it would poll forever
   // while the human answers the original.
   if (args.input_schema && priorNotificationId !== null) {
-    const priorRunId = await findAskRunForNotification(
+    const prior = await findAskRunForNotification(
       ctx.organizationId,
       priorNotificationId
     );
-    if (priorRunId !== null) {
+    if (prior !== null) {
       // The notification can commit before this feedback edge. A failed first
       // attempt therefore reconciles here on retry instead of returning early
       // forever with an ask the Automation cannot learn from.
-      await trackNotificationReaction(priorRunId);
+      await trackNotificationReaction(prior.runId);
     }
     return {
       notified_count: 0,
@@ -408,7 +429,9 @@ async function handleSend(
           kind: 'event',
           eventId: priorNotificationId,
         }) ?? null,
-      ...(priorRunId !== null ? { run_id: priorRunId } : {}),
+      ...(prior !== null ? { run_id: prior.runId } : {}),
+      // The ORIGINAL deadline: a repeat never moves it.
+      expires_at: prior?.expiresAt ?? null,
     };
   }
 
@@ -423,6 +446,7 @@ async function handleSend(
         question: args.title,
         body,
         inputSchema: args.input_schema as Record<string, unknown>,
+        expiresAt,
       })
     : null;
 
@@ -484,11 +508,14 @@ async function handleSend(
   // an orphan nothing points at. Resolve the delivered run before reaction
   // tracking so automation_reactions always points at the decision the human sees.
   let askRunId = ask?.runId ?? null;
+  let askExpiresAt = ask ? expiresAt : null;
   if (ask && !notification.created && notification.eventId !== null) {
-    askRunId = await findAskRunForNotification(
+    const delivered = await findAskRunForNotification(
       ctx.organizationId,
       notification.eventId
     );
+    askRunId = delivered?.runId ?? null;
+    askExpiresAt = delivered?.expiresAt ?? null;
     logger.warn(
       { orphanRunId: ask.runId, eventId: notification.eventId, askRunId },
       '[notify] Concurrent duplicate ask; returning the delivered run, orphan left to the approval expiry sweep'
@@ -531,7 +558,40 @@ async function handleSend(
     // human's answer back (`manage_operations get_run`), so it must come back
     // from the send that created it — there is no other way to find it.
     ...(askRunId !== null ? { run_id: askRunId } : {}),
+    expires_at: askRunId !== null ? askExpiresAt : null,
   };
+}
+
+const MIN_ASK_DEADLINE_MS = 5 * 60 * 1000;
+
+/**
+ * Normalize an ask's `expires_at` to canonical ISO, or refuse it (422) before
+ * anything is queued. The upper bound is the approval TTL: past it the daily
+ * expiry sweep would close the question first, so a later deadline would lie.
+ */
+function askDeadline(value: string, hasInputSchema: boolean): string {
+  if (!hasInputSchema) {
+    throw new ToolUserError(
+      'notify: `expires_at` requires `input_schema` — only a question has a deadline.',
+      422
+    );
+  }
+  const at = Date.parse(value);
+  if (!Number.isFinite(at)) {
+    throw new ToolUserError('notify: `expires_at` must be an ISO 8601 timestamp.', 422);
+  }
+  const now = Date.now();
+  const ttlDays = intervals.pendingApprovalTtlDays;
+  if (at < now + MIN_ASK_DEADLINE_MS) {
+    throw new ToolUserError('notify: `expires_at` must be at least 5 minutes from now.', 422);
+  }
+  if (at > now + ttlDays * 24 * 60 * 60 * 1000) {
+    throw new ToolUserError(
+      `notify: \`expires_at\` must be no more than ${ttlDays} days from now (the workspace approval TTL).`,
+      422
+    );
+  }
+  return new Date(at).toISOString();
 }
 
 /**
@@ -544,14 +604,14 @@ async function handleSend(
 async function findAskRunForNotification(
   organizationId: string,
   notificationEventId: number
-): Promise<number | null> {
+): Promise<{ runId: number; expiresAt: string | null } | null> {
   const sql = getDb();
   // MATERIALIZED is load-bearing, not style: `resource_id` is only an event id
   // when `resource_type` says 'event' — an invitation notification stores a
   // UUID there. Casting inside a JOIN lets the planner reach the cast before
   // that filter and raise `invalid input syntax for type bigint`. The fence
   // guarantees the row is narrowed first, and it costs nothing on a PK lookup.
-  const rows = await sql<{ run_id: string | number | null }>`
+  const rows = await sql<{ run_id: string | number | null; expires_at: Date | string | null }>`
     WITH target AS MATERIALIZED (
       SELECT metadata->>'resource_id' AS interaction_event_id
       FROM events
@@ -559,14 +619,21 @@ async function findAskRunForNotification(
         AND organization_id = ${organizationId}
         AND metadata->>'resource_type' = 'event'
     )
-    SELECT i.run_id
+    SELECT i.run_id, r.expires_at
     FROM target
     JOIN events i
       ON i.id = target.interaction_event_id::bigint
      AND i.organization_id = ${organizationId}
+    LEFT JOIN runs r
+      ON r.id = i.run_id
+     AND r.organization_id = ${organizationId}
     WHERE i.interaction_type = 'approval'
     LIMIT 1
   `;
-  const runId = rows[0]?.run_id;
-  return runId == null ? null : Number(runId);
+  const row = rows[0];
+  if (row?.run_id == null) return null;
+  return {
+    runId: Number(row.run_id),
+    expiresAt: row.expires_at == null ? null : new Date(row.expires_at).toISOString(),
+  };
 }

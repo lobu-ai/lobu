@@ -155,6 +155,17 @@ export interface NotificationsSendInput {
    * form. Rejection can carry a reason through the standard reject action.
    */
   input_schema?: Record<string, unknown>;
+  /**
+   * Answer-by deadline for an `input_schema` question (ISO 8601). Must be at
+   * least 5 minutes from now and within the workspace approval TTL (7 days by
+   * default); otherwise the send fails with HTTP 422, as it does without
+   * `input_schema`. After the deadline the question can no longer be answered:
+   * `operations.getRun(run_id)` reads `approval_status: "expired"` within about
+   * a minute, and approve/reject are refused. Withdraw it earlier with
+   * `operations.cancel(run_id)`. An idempotent repeat keeps the original
+   * deadline.
+   */
+  expires_at?: string;
 }
 
 export interface NotificationsSendResult {
@@ -165,6 +176,8 @@ export interface NotificationsSendResult {
   url: string | null;
   /** Present for input_schema asks; poll/read this run for the answer. */
   run_id?: number;
+  /** The ask's deadline (ISO 8601), or null when it has none. */
+  expires_at: string | null;
 }
 
 // ── Client ───────────────────────────────────────────────────────────────────

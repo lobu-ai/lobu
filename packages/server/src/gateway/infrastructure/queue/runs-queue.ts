@@ -1011,6 +1011,10 @@ export async function sweepCompletedRuns(): Promise<number> {
         AND expires_at <= now()
         AND status = 'pending'
         AND run_type IN ('chat_message', 'schedule', 'agent_run', 'internal', 'task')
+        -- A pending approval's expires_at is a decision deadline, settled as
+        -- 'expired' (with its card) by the approval deadline sweep — never a
+        -- queue job to fail here.
+        AND approval_status IS DISTINCT FROM 'pending'
       RETURNING run_type, queue_name
   `;
   recordQueueFailures(expired);

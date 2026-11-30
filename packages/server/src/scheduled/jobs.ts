@@ -67,7 +67,10 @@ import { logInstallTelemetryNotice, sendInstallPing } from '../telemetry/install
 import { runMemberClaimDriftCheck } from './member-claim-drift';
 import { runReapStaleDeviceWorkers } from './reap-stale-device-workers';
 import { runReapExpiredPendingInstalls } from './reap-expired-pending-installs';
-import { runExpirePendingApprovals } from './expire-pending-approvals';
+import {
+  runExpireApprovalDeadlines,
+  runExpirePendingApprovals,
+} from './expire-pending-approvals';
 import { getDb, pgTextArray } from '../db/client';
 import {
   createNotificationForUsers,
@@ -479,6 +482,17 @@ function registerMaintenanceTasks(
       await runExpirePendingApprovals();
     },
     { cron: '31 3 * * *' },
+  );
+
+  // Caller-chosen ask deadlines (`notifications.send({ input_schema, expires_at })`).
+  // Decision paths enforce the exact deadline themselves; this minute sweep
+  // only settles the run and its cards so a lapsed ask stops looking pending.
+  scheduler.register(
+    'expire-approval-deadlines',
+    async () => {
+      await runExpireApprovalDeadlines();
+    },
+    { cron: '* * * * *' },
   );
 
   // Automation tick: reconcile in-flight runs, materialize newly-due runs,
