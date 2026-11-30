@@ -1,9 +1,13 @@
-# Lobu — Give every agent a live model of your world
+# Lobu: the work stays, your agents can change
 
-**Lobu is an open-source, event-sourced context layer for AI agents.** Every tool call, data
-change, device signal, API event, and conversation becomes an event, linked to the entities and
-identities it belongs to — a person, a project, a customer, a home, a company. That gives agents
-a live, queryable model of your world instead of a transcript they forget when the session ends.
+**Lobu is open source. Your tools, memory and Automations live in Lobu, so ChatGPT, Claude, Slack
+or any model you pick can use them. Self-host it or use Lobu Cloud.**
+
+Switch models, use a cheaper one for routine work, or bring your own agent, and nothing has to be
+set up again. Under the hood, every tool call, data change, device signal, API event and
+conversation is recorded and linked to the person, project, customer or company it belongs to.
+Agents get a live, queryable model of your world instead of a transcript they forget when the
+session ends.
 
 ChatGPT, Claude, Codex, and your own agents read and write that same permission-aware history and
 current context, whether you're wiring up your own accounts or an entire company's stack. When a
@@ -124,7 +128,7 @@ flowchart TD
 
 **MCP is for doing. Lobu's event graph is for knowing.**
 
-## One context layer, personal or company
+## Same setup, personal or company
 
 The primitives don't change between a single person's accounts and an entire company's stack —
 only what's connected does. Identities, entities, events, history, and policy work the same way

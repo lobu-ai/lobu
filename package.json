@@ -1,7 +1,7 @@
 {
   "name": "lobu-monorepo",
   "version": "25.0.0",
-  "description": "Deploy autonomous AI agents with sandboxing, network isolation, and multi-platform access.",
+  "description": "Open-source home for your company's AI tools, memory and Automations, usable from ChatGPT, Claude, Slack or any model.",
   "license": "Apache-2.0",
   "workspaces": [
     "packages/*"

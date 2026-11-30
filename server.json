@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.lobu-ai/lobu",
   "title": "Lobu",
-  "description": "Shared, permission-aware company context for AI agents, with provenance, approvals and audit.",
-  "version": "0.2.0",
+  "description": "Your company's tools, memory and Automations for ChatGPT, Claude or any MCP agent. Open source.",
+  "version": "0.2.1",
   "repository": {
     "url": "https://github.com/lobu-ai/lobu",
     "source": "github"
