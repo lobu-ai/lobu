@@ -227,6 +227,8 @@ export const PUBLIC_READ_ACTIONS: Record<string, Set<string> | null> = {
 		"get_run",
 		"list_activity",
 	]),
+	// list_due deliberately falls through to the authenticated READ tier: it is
+	// the caller's own queue of external work, not something a public reader sees.
 	manage_automations: new Set([
 		"list",
 		"get_versions",

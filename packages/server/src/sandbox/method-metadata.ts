@@ -617,6 +617,15 @@ export default async (_ctx, client) => {
   return automations;
 };`,
 	},
+	"automations.listDue": {
+		summary:
+			"List external Automation work due for you: windows ready to claim (state 'due') and runs you already lease (state 'claimed_by_you', with run_id). Check it on startup or wake, after client.org(slug). Follow each item's next_action with automations.claimNextWindow, take the task from the claim's context.instructions, and finish with automations.completeWindow. Read-only: it never creates a run or renews a lease. Claiming writes to the workspace, so a member below admin gets an empty list.",
+		access: "read",
+		signature:
+			"automations.listDue(input?: { limit?: number }): Promise<{ due: Array<{ automation_id: number; name: string; state: 'due' | 'claimed_by_you'; run_id?: number; due_at: string; next_action: { method: 'automations.claimNextWindow'; input: { automation_id: string; run_id?: number } } }> }>",
+		example:
+			"const { due } = await client.automations.listDue();\nfor (const item of due) {\n  const claim = await client.automations.claimNextWindow(item.next_action.input);\n  // ...\n}",
+	},
 	"automations.get": {
 		summary:
 			"Fetch an Automation by id with a page of its completed windows, newest first (`page`, `page_size`). The previous window is `windows[i + 1]`. Window outputs share a 1 MiB budget per response: a window whose output does not fit returns `extracted_data: null` with `extracted_data_omitted: { bytes }`; read its full output with `operations.getRun(run_id)`. Each window's `reactions[]` is its reaction log; a `script_execution` entry's `tool_result.result` is the reaction script's return value (over 16 KiB, or past the page's 1 MiB result budget, it is `result_omitted: { bytes }` instead).",
@@ -708,6 +717,10 @@ export default async (_ctx, client) => {
 		summary:
 			"Submit LLM-extracted data for an Automation window and advance the Automation arrival mark. Requires a signed window_token. Required after every claimNextWindow, including when the window held nothing actionable: the mark moves only inside this call, so an unfinished claim lets the lease expire, times the run out, and serves the same content again on the next claim.",
 		access: "write",
+		signature:
+			"automations.completeWindow(input: { automation_id: string; run_id: number; window_token?: string; window_tokens?: string[]; extracted_data: Record<string, unknown>; client_id?: string; model?: string; run_metadata?: Record<string, unknown>; template_version_id?: number }): Promise<{ action: 'complete_window'; automation_id: string; run_id: number; window_start: string; window_end: string; content_linked: number }>",
+		example:
+			"const claim = await client.automations.claimNextWindow({ automation_id: '42' });\nif (claim.status === 'claimed') {\n  await client.automations.completeWindow({ automation_id: '42', run_id: claim.run_id, window_token: claim.context.window_token, extracted_data: { signals: [] } });\n}",
 	},
 	"automations.claimNextWindow": {
 		summary:
@@ -935,7 +948,7 @@ export default async (_ctx, client) => {
 		enforcedTier: "write",
 	},
 	"operations.listActivity": {
-		summary: "Read the existing workspace activity feed: notifications, runs, and due external Automations. Use kinds: [\"automation_due\"] for actionable external work without recent history; follow next_action to claim or resume. Polling does not claim, renew, or acknowledge anything. agent_id is a display filter, not identity.",
+		summary: "Read the workspace history feed: notifications and recent runs. For external Automation work due to you, use automations.listDue; for unread messages, notifications.list({ unread_only: true }). kinds: [\"source_changes\"] discovers captured-source subscriptions to read with knowledge.read. Reading does not claim, renew, or acknowledge anything. agent_id is a display filter, not identity.",
 		access: "read",
 	},
 	"operations.listAvailable": {

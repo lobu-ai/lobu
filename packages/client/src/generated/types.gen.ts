@@ -5348,7 +5348,7 @@ export type ManageOperationsData = {
       }
     | {
         /**
-         * Org attention feed: notifications + recent user-facing runs (Automation/sync/action/internal), with optional adjacent aggregation and deep-links for the UI and agent context.
+         * Org history feed: notifications + recent user-facing runs (Automation/sync/action/internal), with optional adjacent aggregation and deep-links for the UI and agent context. Due external Automation work is automations.list_due; unread messages are notifications.list.
          */
         action: "list_activity";
         /**
@@ -5698,21 +5698,13 @@ export type ManageOperationsResponses = {
           feed_name?: string;
           automation_id?: number;
           automation_name?: string;
-          next_action?:
-            | {
-                method: "automations.claimNextWindow";
-                input: {
-                  automation_id: string;
-                  run_id?: number;
-                };
-              }
-            | {
-                method: "knowledge.read";
-                input: {
-                  automation_id: number;
-                  view: "changes";
-                };
-              };
+          next_action?: {
+            method: "knowledge.read";
+            input: {
+              automation_id: number;
+              view: "changes";
+            };
+          };
           agent_id?: string;
           agent_name?: string;
           client_id?: string;
@@ -6036,6 +6028,7 @@ export type ManageAutomationsData = {
     action:
       | "create"
       | "list"
+      | "list_due"
       | "update"
       | "create_version"
       | "complete_window"
@@ -6407,7 +6400,7 @@ export type ManageAutomationsData = {
       note?: string;
     }>;
     /**
-     * [list/get_feedback] Maximum records to return (max: 500). get_feedback defaults to 50; list defaults to all matching Automations.
+     * [list/list_due/get_feedback] Maximum records to return (max: 500). get_feedback defaults to 50; list defaults to all matching Automations; list_due defaults to 20 and caps at 50.
      */
     limit?: number;
   };
@@ -6454,6 +6447,23 @@ export type ManageAutomationsResponses = {
         action: "list";
         automations: Array<{
           [key: string]: unknown;
+        }>;
+      }
+    | {
+        action: "list_due";
+        due: Array<{
+          automation_id: number;
+          name: string;
+          state: "due" | "claimed_by_you";
+          run_id?: number;
+          due_at: string;
+          next_action: {
+            method: "automations.claimNextWindow";
+            input: {
+              automation_id: string;
+              run_id?: number;
+            };
+          };
         }>;
       }
     | {

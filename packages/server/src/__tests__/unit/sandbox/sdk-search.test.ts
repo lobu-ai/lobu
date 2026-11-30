@@ -32,10 +32,9 @@ const adminCtx: ToolContext = {
 };
 
 describe("sdkSearch", () => {
-	it("discovers activity polling for a read-only MCP client", async () => {
-		const result = await sdkSearch({ query: "operations.listActivity" }, stubEnv, readCtx);
-		expect(result.match_count).toBe(1);
-		expect(result.results[0]).toContain("automation_due");
+	it("discovers due Automation work for a read-only MCP client", async () => {
+		const result = await sdkSearch({ query: "due automations" }, stubEnv, readCtx);
+		expect(result.results[0]).toContain("automations.listDue");
 	});
 	it.each(["@lobu/views", "@lobu/views/components", "  @LOBU/VIEWS/COMPONENTS  "])(
 		"discovers the view authoring contract from %s",

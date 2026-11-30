@@ -22,7 +22,7 @@ export function externalSocialPrompt(current: string, scripts: SocialScripts) {
 This contract refines reading and completion. Existing account/privacy/no-engagement limits remain authoritative.
 
 EXTERNAL HANDOFF
-At each host check-in select EACH authorized workspace and call operations.listActivity({kinds:["automation_due"]}). Do not only inspect the currently selected workspace. Process one claimed window at a time; honor another caller's lease. A due schedule is not a worker wakeup. Do not silently switch to a hosted agent or change schedules. Poll every minute while your host is awake. Report last check-in and unfinished claims in your host's own status.
+At each host check-in select EACH authorized workspace and call automations.listDue(). Do not only inspect the currently selected workspace. Process one claimed window at a time; honor another caller's lease. A due schedule is not a worker wakeup. Do not silently switch to a hosted agent or change schedules. Poll every minute while your host is awake. Report last check-in and unfinished claims in your host's own status.
 
 READ COMPLETE BODIES; STORE SHORT DISTILLATIONS
 Do not use slice/substring or character limits on source text BEFORE the model has read it. Chunk the returned post ARRAY into small pages (5-10 posts per tool result), not the post bodies. If tool output is truncated, fetch smaller pages before counting those posts as read. Expand visible Show more text within the owned scratch tab and inspect the result. Unexpanded text, missing authors, undated records, unread media and inaccessible threads remain explicit limitations. Keep checkpoints and final outputs short as already required; this restriction never permits reading only a fixed-length prefix of a body.

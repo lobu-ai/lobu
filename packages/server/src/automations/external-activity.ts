@@ -28,14 +28,12 @@ export async function listExternalSourceSubscriptions(params: {
 export async function listExternalAutomationWork(params: {
   organizationId: string;
   caller: ExternalActivityCaller;
-  agentId?: string;
   limit: number;
 }) {
   const { caller, organizationId, limit } = params;
   if (!caller.userId && !caller.agentId && !caller.clientId) return [];
   const owner = encodeExternalAutomationClaimOwner(caller);
   const sql = getDb();
-  const agentFilter = params.agentId ? sql`AND a.managed_agent_id = ${params.agentId}` : sql``;
   const identityFilter = caller.agentId
     ? sql`AND (active.claimed_by = ${owner}
         OR (active.id IS NOT NULL AND (active.agent_id IS NULL OR active.agent_id = ${caller.agentId}))
@@ -63,7 +61,7 @@ export async function listExternalAutomationWork(params: {
     WHERE a.organization_id = ${organizationId} AND a.status = 'active'
       -- An auto-paused Automation offers no work, not even a queued run.
       AND a.schedule_auto_paused_at IS NULL
-      ${agentFilter} ${identityFilter}
+      ${identityFilter}
       AND (
         (active.executor_kind = 'external' AND active.status IN ('claimed', 'running') AND active.claimed_by = ${owner})
         OR (active.executor_kind = 'external' AND active.status = 'pending')

@@ -196,7 +196,11 @@ function declaredRuntimeTier(
 	const authenticatedDuplicateDiscoveryRead = tool === "manage_entity" &&
 		action === "discover_duplicates";
 	const authenticatedProvidersRead = tool === "manage_inference_providers" && action === "list";
+	// Due external work is the caller's own queue, documented beside
+	// manage_automations in tool-access.ts: a member read, never public.
+	const authenticatedDueWorkRead = tool === "manage_automations" && action === "list_due";
 	const isExplicitlyDeclared = authenticatedProvidersRead || authenticatedConversationRead ||
+		authenticatedDueWorkRead ||
 		authenticatedViewsRead || authenticatedSkillsRead || authenticatedDuplicateDiscoveryRead ||
 		OWNER_ADMIN_ACTIONS[tool]?.has(action) ||
 		MEMBER_WRITE_ACTIONS[tool]?.has(action) ||

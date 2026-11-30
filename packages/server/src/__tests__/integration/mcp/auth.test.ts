@@ -2078,17 +2078,16 @@ describe('MCP Authentication', () => {
       expect(initBody.result?.instructions).toContain('connections.connect');
       expect(initBody.result?.instructions).not.toContain('primary workspace');
       expect(initBody.result?.instructions).toContain('client.org(');
-      expect(initBody.result?.instructions).toContain('operations.listActivity');
-      expect(initBody.result?.instructions).toContain('roughly every 60 seconds');
+      expect(initBody.result?.instructions).toContain('automations.listDue');
       expect(initBody.result?.instructions).toContain('no saved memories and no connections');
       const attention = await mcpToolsCall<any>('query_sdk', {
         script: `export default async (_ctx, client) => {
           const target = await client.org(${JSON.stringify(singletonOrg.slug)});
-          return target.operations.listActivity({ kinds: ['automation_due'] });
+          return target.automations.listDue();
         };`,
       }, { token });
       expect(attention.success).toBe(true);
-      expect(attention.return_value.items).toEqual([]);
+      expect(attention.return_value.due).toEqual([]);
       expect(initBody.result?.instructions).not.toContain('### Saving (do this automatically)');
 
       await createTestConnectorDefinition({
@@ -2103,7 +2102,7 @@ describe('MCP Authentication', () => {
         createDefaultFeed: false,
       });
       const connectedBody = await initialize();
-      expect(connectedBody.result?.instructions).toContain('operations.listActivity');
+      expect(connectedBody.result?.instructions).toContain('automations.listDue');
       expect(connectedBody.result?.instructions).not.toContain('connections.connect');
     });
 

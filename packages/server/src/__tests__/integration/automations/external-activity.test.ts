@@ -4,10 +4,10 @@ import type { DbClient } from '../../../db/client';
 import type { ToolContext } from '../../../tools/registry';
 import { initWorkspaceProvider } from '../../../workspace';
 import { materializeDueAutomationRuns, dispatchPendingAutomationRuns, sweepStaleAutomationRuns } from '../../../automations/automation';
-import { handleListActivity } from '../../../tools/admin/manage_operations/handlers/runs';
+import { handleListDue } from '../../../tools/admin/manage_automations/list-due';
 import { handleClaimNextWindow } from '../../../tools/admin/manage_automations/claim-next-window';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createTestAgent, createTestEvent, seedOwnerContext } from '../../setup/test-fixtures';
+import { addUserToOrganization, createTestAgent, createTestEvent, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
 import { TestApiClient } from '../../setup/test-mcp-client';
 import type { Env } from '../../../index';
 import { handleAutomationMode } from '../../../tools/get_content/automation-mode';
@@ -58,8 +58,7 @@ describe('external Automation activity', () => {
   }
 
   async function work(caller = ctx) {
-    const result = await handleListActivity({ action: 'list_activity', kinds: ['automation_due'], limit: 5 }, caller);
-    return (result as { items: Array<Record<string, any>> }).items;
+    return (await handleListDue({ action: 'list_due', limit: 5 } as never, caller)).due;
   }
 
   it('runs an unassigned schedule through external claims without an executor setting', async () => {
@@ -74,7 +73,7 @@ describe('external Automation activity', () => {
       next_window_start = NOW() - INTERVAL '1 hour' WHERE id = ${Number(id)}`;
     expect(await materializeDueAutomationRuns(ENV, sql, Number(id)))
       .toMatchObject({ runsCreated: 0, unrunnable: 0 });
-    expect((await work())[0]).toMatchObject({ automation_id: Number(id), status: 'due' });
+    expect((await work())[0]).toMatchObject({ automation_id: Number(id), state: 'due' });
     const claim = await api.automations.claimNextWindow({ automation_id: id });
     expect((await dispatchPendingAutomationRuns({ db: sql })).claimed).toBe(0);
     await api.automations.completeWindow({ automation_id: id, run_id: claim.run_id,
@@ -241,7 +240,7 @@ describe('external Automation activity', () => {
     const id = await createExternal({ execution_config: null, managed_agent_id: null, triggers: [] });
     const run = await api.automations.trigger({ automation_id: id });
     await api.automations.update({ automation_id: id, managed_agent_id: agentId });
-    expect((await work())[0]).toMatchObject({ run_id: run.run_id, status: 'due' });
+    expect((await work())[0]).toMatchObject({ run_id: run.run_id, state: 'due' });
     expect((await dispatchPendingAutomationRuns({ db: sql, runIds: [run.run_id] })).claimed).toBe(0);
     const claim = await api.automations.claimNextWindow({ automation_id: id });
     expect(claim.run_id).toBe(run.run_id);
@@ -256,12 +255,12 @@ describe('external Automation activity', () => {
     expect((await dispatchPendingAutomationRuns({ db: sql })).claimed).toBe(0);
     const items = await work();
     expect(items).toHaveLength(1);
-    expect(items[0]).toMatchObject({ automation_id: Number(id), status: 'due', next_action: {
+    expect(items[0]).toMatchObject({ automation_id: Number(id), state: 'due', next_action: {
       method: 'automations.claimNextWindow', input: { automation_id: id },
     } });
     const claim = await api.automations.claimNextWindow({ automation_id: id });
     const own = await work();
-    expect(own[0]).toMatchObject({ status: 'running', run_id: claim.run_id, next_action: {
+    expect(own[0]).toMatchObject({ state: 'claimed_by_you', run_id: claim.run_id, next_action: {
       method: 'automations.claimNextWindow', input: { automation_id: id, run_id: claim.run_id },
     } });
     expect(await work({ ...ctx, clientId: 'synthetic-other-client' })).toEqual([]);
@@ -413,7 +412,7 @@ describe('external Automation activity', () => {
     const id = await createExternal();
     const claim = await api.automations.claimNextWindow({ automation_id: id });
     await sql`UPDATE runs SET expires_at = NOW() - INTERVAL '1 second' WHERE id = ${claim.run_id}`;
-    expect((await work({ ...ctx, clientId: 'synthetic-next-client' }))[0]).toMatchObject({ status: 'due' });
+    expect((await work({ ...ctx, clientId: 'synthetic-next-client' }))[0]).toMatchObject({ state: 'due' });
     const next = await handleClaimNextWindow({ action: 'claim_next_window', automation_id: id } as never, ENV,
       { ...ctx, clientId: 'synthetic-next-client' });
     expect(next.context.window_start).toBe(claim.context.window_start);
@@ -430,19 +429,46 @@ describe('external Automation activity', () => {
     await expect(api.automations.create({ slug: 'retired-write', name: 'Retired write', managed_agent_id: agentId, prompt: 'Review.', execution_config: EXTERNAL, ...overrides } as never)).rejects.toThrow();
   });
 
-  it('returns due work through read-only activity despite newer completed history', async () => {
+  it('lists due work to a read-only client despite newer completed history, without creating a run', async () => {
     const id = await createExternal();
     await sql`INSERT INTO runs (organization_id, run_type, automation_id, status, created_at)
       SELECT ${ctx.organizationId!}, 'automation', ${Number(id)}, 'completed', NOW()
       FROM generate_series(1, 70)`;
     const reader = await TestApiClient.for({ organizationId: ctx.organizationId!, userId: ctx.userId!,
       memberRole: 'owner', scopes: ['mcp:read'] });
-    const result = await reader.operations.listActivity({ limit: 1 }) as { items: Array<{ kind: string }> };
-    expect(result.items[0].kind).toBe('automation_due');
-    const excluded = await reader.operations.listActivity({ include_runs: false }) as { items: unknown[] };
-    expect(excluded.items).toEqual([]);
+    const result = await reader.automations.listDue({ limit: 1 });
+    expect(result.due).toEqual([expect.objectContaining({ automation_id: Number(id), state: 'due' })]);
     const [counts] = await sql`SELECT COUNT(*)::int AS count FROM runs WHERE automation_id = ${Number(id)}`;
     expect(counts.count).toBe(70);
+  });
+
+  it('offers external work only to callers who can claim and complete it', async () => {
+    const member = await createTestUser({ name: 'Synthetic member' });
+    const admin = await createTestUser({ name: 'Synthetic admin' });
+    await addUserToOrganization(member.id, ctx.organizationId!, 'member');
+    await addUserToOrganization(admin.id, ctx.organizationId!, 'admin');
+    const mine = await createExternal({ slug: 'synthetic-member-work', name: 'Synthetic member work' });
+    const theirs = await createExternal({ slug: 'synthetic-owner-work', name: 'Synthetic owner work' });
+    await sql`UPDATE automations SET created_by = ${member.id} WHERE id = ${Number(mine)}`;
+    await sql`UPDATE automations SET created_by = ${ctx.userId!} WHERE id = ${Number(theirs)}`;
+    const memberApi = await TestApiClient.for({ organizationId: ctx.organizationId!, userId: member.id, memberRole: 'member' });
+    const adminApi = await TestApiClient.for({ organizationId: ctx.organizationId!, userId: admin.id, memberRole: 'admin' });
+    const ids = async (client: TestApiClient) => (await client.automations.listDue()).due.map((item) => item.automation_id).sort();
+
+    // A member cannot write the workspace, so even an Automation they created
+    // (as an admin since demoted) is not work they can claim or complete.
+    expect(await ids(memberApi)).toEqual([]);
+    await expect(memberApi.automations.claimNextWindow({ automation_id: mine })).rejects.toMatchObject({ httpStatus: 403 });
+    expect(await sql`SELECT id FROM runs WHERE automation_id = ${Number(mine)}`).toEqual([]);
+
+    expect(await ids(adminApi)).toEqual([Number(mine), Number(theirs)].sort());
+    const claim = await adminApi.automations.claimNextWindow({ automation_id: mine });
+    expect(claim.status).toBe('claimed');
+    expect((await adminApi.automations.listDue()).due).toEqual(expect.arrayContaining([expect.objectContaining({
+      automation_id: Number(mine), state: 'claimed_by_you', run_id: claim.run_id })]));
+    await adminApi.automations.completeWindow({ automation_id: mine, run_id: claim.run_id,
+      window_token: claim.context.window_token, extracted_data: { signals: [] } });
+    expect(await ids(adminApi)).toEqual([Number(theirs)]);
   });
 
   it.each([true, false])('keeps manual external handoff out of hosted dispatch and completes it (owner=%s)', async (hasOwner) => {
@@ -450,7 +476,7 @@ describe('external Automation activity', () => {
     const result = await api.automations.trigger({ automation_id: id });
     expect(result.execution.lane).toBe('external_client');
     expect((await dispatchPendingAutomationRuns({ db: sql, runIds: [result.run_id] })).claimed).toBe(0);
-    expect((await work())[0]).toMatchObject({ run_id: result.run_id, status: 'due' });
+    expect((await work())[0]).toMatchObject({ run_id: result.run_id, state: 'due' });
     const [snapshot] = await sql`SELECT approved_input FROM runs WHERE id = ${result.run_id}`;
     expect(snapshot.approved_input.agent_id ?? null).toBe(hasOwner ? agentId : null);
     const content = await handleAutomationMode({ automation_id: Number(id), run_id: result.run_id }, ENV, sql, { ...ctx, organizationId: ctx.organizationId!, userId: ctx.userId ?? null });
@@ -463,7 +489,7 @@ describe('external Automation activity', () => {
     const id = await createExternal();
     const claim = await api.automations.claimNextWindow({ automation_id: id });
     await api.automations.update({ automation_id: id, execution_config: null });
-    expect((await work())[0]).toMatchObject({ status: 'running', run_id: claim.run_id });
+    expect((await work())[0]).toMatchObject({ state: 'claimed_by_you', run_id: claim.run_id });
     const continued = await api.automations.claimNextWindow({ automation_id: id, run_id: claim.run_id });
     await api.automations.completeWindow({ automation_id: id, run_id: claim.run_id,
       window_token: continued.context.window_token, extracted_data: { signals: [] } });
@@ -489,7 +515,7 @@ describe('external Automation activity', () => {
       ...(executionConfig === null ? { execution_config: null } : {}) } as never);
     const original = { ...ctx, agentId };
     const other = { ...ctx, agentId: replacement.agentId };
-    expect((await work(original))[0]).toMatchObject({ run_id: run.run_id, status: 'due' });
+    expect((await work(original))[0]).toMatchObject({ run_id: run.run_id, state: 'due' });
     expect(await work(other)).toEqual([]);
     await expect(handleClaimNextWindow({ action: 'claim_next_window', automation_id: id } as never,
       ENV, other)).rejects.toThrow(/another agent/);
@@ -506,7 +532,7 @@ describe('external Automation activity', () => {
     const run = await api.automations.trigger({ automation_id: id });
     await api.automations.update({ automation_id: id, managed_agent_id: agentId });
     const other = { ...ctx, agentId: 'synthetic-other-agent' };
-    expect((await work(other))[0]).toMatchObject({ run_id: run.run_id, status: 'due' });
+    expect((await work(other))[0]).toMatchObject({ run_id: run.run_id, state: 'due' });
     const claim = await handleClaimNextWindow({ action: 'claim_next_window', automation_id: id } as never,
       ENV, other);
     expect(claim.run_id).toBe(run.run_id);
@@ -538,8 +564,6 @@ describe('external Automation activity', () => {
     const id = await createExternal();
     const other = { ...ctx, agentId: 'synthetic-other-agent' };
     expect(await work(other)).toEqual([]);
-    const result = await handleListActivity({ action: 'list_activity', agent_id: agentId, kinds: ['automation_due'] }, other);
-    expect((result as { items: unknown[] }).items).toEqual([]);
     await expect(handleClaimNextWindow({ action: 'claim_next_window', automation_id: id } as never, ENV, other)).rejects.toThrow(/another agent/);
   });
 });

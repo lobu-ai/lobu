@@ -92,7 +92,11 @@ import {
 } from './views/views';
 import { resolvePublicOrigin } from './utils/public-origin';
 import { ToolUserError } from './utils/errors';
-import { buildWorkspaceInstructions, directMcpInstructions } from './utils/workspace-instructions';
+import {
+  buildWorkspaceInstructions,
+  directMcpInstructions,
+  FIRST_RUN_INSTRUCTIONS,
+} from './utils/workspace-instructions';
 import { listLiveGrantedMemberWorkspaces } from './auth/oauth/workspace-grants';
 import { hasNoVisibleConnections } from './utils/connections';
 import logger from './utils/logger';
@@ -1066,13 +1070,6 @@ async function resolveMembershipRole(
   `;
   return rows.length > 0 ? ((rows[0].role as string) ?? null) : null;
 }
-
-// Session-level first-run guidance. It leads the instructions because some
-// hosts read only the first few thousand characters.
-const FIRST_RUN_INSTRUCTIONS = [
-  '## Lobu first run',
-  '- No workspace this connection can reach has a connected source yet. When the user asks what Lobu can do, or asks about data a source would hold, offer once to connect one (for example Gmail): find it with `search_sdk`, call `client.connections.connect({ connector_key })` through `run_sdk` after the user agrees, then show the returned setup or connect URL and follow its `next_action`. Unless it is code-only, a scheduled Automation runs by itself only with a managed agent or a paired device; without one its windows wait for a connected MCP client to claim them through `operations.listActivity`, so do not create one expecting it to fire on its own.',
-].join('\n');
 
 async function buildSessionInstructions(authCtx: AuthContext): Promise<string | undefined> {
   // Only verified worker-originated requests carry sourceContext. A client may
