@@ -380,7 +380,8 @@ export function buildActionApprovalCard(params: {
 	 */
 	inputSchema?: Record<string, unknown> | null;
 }) {
-	// Only a no-input decision is decidable from chat. Without buttons the card
+	// Only a decision that needs no typed input (none asked, or every field
+	// defaulted) is decidable from chat. Without buttons the card
 	// would carry a review link and nothing else, which the markdown body
 	// already says — so fall back to the body rather than repeat it.
 	if (

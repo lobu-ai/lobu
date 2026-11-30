@@ -398,6 +398,83 @@ describe("notify input_schema — agent asks a human", () => {
 		expect(card?.interaction_inline).toBeFalsy();
 	});
 
+	describe("an ask whose every field has a default", () => {
+		const defaultedSchema = {
+			type: "object",
+			properties: {
+				channel: { enum: ["email", "sms"], default: "email" },
+				send_at: { type: "string", default: "09:00" },
+			},
+			required: ["channel"],
+		};
+
+		it("is decidable in one click, and approving it blank records the defaults", async () => {
+			const client = buildClientSDK(agentCtx, TEST_ENV);
+			const sent = await send({
+				title: "Send the weekly digest as drafted?",
+				input_schema: defaultedSchema,
+			});
+			const card = (await activity()).items.find((i) => i.run_id === sent.run_id);
+			// Approve/Reject, not named choices: two fields, both pre-answered.
+			expect(card?.interaction_inline).toBe(true);
+			expect(card?.interaction_choices).toBeUndefined();
+
+			// What the inbox's Approve and "Approve all" send: no input at all. The
+			// required `channel` is answered by its default instead of refused.
+			const approved = (await executeTool(
+				"manage_operations",
+				{ action: "approve", run_id: sent.run_id },
+				TEST_ENV,
+				humanCtx,
+			)) as { approved?: boolean; error?: string };
+			expect(approved.error).toBeUndefined();
+			expect(approved.approved).toBe(true);
+
+			const completed = (await client.operations.getRun(Number(sent.run_id))) as {
+				run: Record<string, unknown>;
+			};
+			expect(completed.run.output).toEqual({
+				answer: { channel: "email", send_at: "09:00" },
+			});
+		});
+
+		it("keeps a provided value over its default", async () => {
+			const sent = await send({
+				title: "Send the weekly digest by SMS instead?",
+				input_schema: defaultedSchema,
+			});
+			const approved = (await executeTool(
+				"manage_operations",
+				{ action: "approve", run_id: sent.run_id, input: { channel: "sms" } },
+				TEST_ENV,
+				humanCtx,
+			)) as { approved?: boolean };
+			expect(approved.approved).toBe(true);
+
+			const [run] = await getTestDb()`
+				SELECT action_output FROM runs WHERE id = ${sent.run_id}
+			`;
+			expect(run.action_output).toEqual({
+				answer: { channel: "sms", send_at: "09:00" },
+			});
+		});
+
+		it("one field without a default still needs the form", async () => {
+			const sent = await send({
+				title: "Send the weekly digest, and to whom?",
+				input_schema: {
+					...defaultedSchema,
+					properties: {
+						...defaultedSchema.properties,
+						recipient: { type: "string" },
+					},
+				},
+			});
+			const card = (await activity()).items.find((i) => i.run_id === sent.run_id);
+			expect(card?.interaction_inline).toBeFalsy();
+		});
+	});
+
 	it("approving with input records THAT input as the answer", async () => {
 		const sent = await send({
 			title: "Which plan should we grandfather?",
