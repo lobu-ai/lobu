@@ -32,14 +32,18 @@ interface CapturedQuery {
 }
 
 /** Delegate to the real client while recording every `unsafe` statement. */
-function capturingClient(inner: ReturnType<typeof getTestDb>, captured: CapturedQuery[]): DbClient {
+function capturingClient(
+  inner: ReturnType<typeof getTestDb>,
+  captured: CapturedQuery[],
+  prepareQuery: (query: string) => string = (query) => query
+): DbClient {
   const wrap = (client: DbClient): DbClient =>
     new Proxy(client, {
       get(target, prop, receiver) {
         if (prop === 'unsafe') {
           return (query: string, params: unknown[] = [], options?: unknown) => {
             captured.push({ query, params });
-            return target.unsafe(query, params, options);
+            return target.unsafe(prepareQuery(query), params, options);
           };
         }
         if (prop === 'begin') {
@@ -205,8 +209,8 @@ describe('activity feed queries stay organization-bounded', () => {
     expect(result.content.map((row) => row.origin_id).sort()).toEqual([
       'own-1', 'own-2', 'own-3', 'own-4',
     ]);
-    const search = captured.find((c) => /search_candidates AS/.test(c.query));
-    if (!search) throw new Error('search did not issue a candidate query');
+    const search = captured.find((c) => c.query.includes('WHERE f.payload_text ILIKE'));
+    if (!search) throw new Error('search did not issue a substring candidate query');
     const plan = await planOf(search, true);
     const substringScans = plan.filter((node) =>
       node['Relation Name'] === 'events' &&
@@ -222,6 +226,27 @@ describe('activity feed queries stay organization-bounded', () => {
         + (scan['Rows Removed by Index Recheck'] ?? 0)) * loops;
       expect(examined).toBeLessThanOrEqual(FEED_EVENTS);
     }
+  });
+
+  it('returns keyword candidates when PostgreSQL cancels substring retrieval', async () => {
+    const sql = capturingClient(getTestDb(), [], (query) =>
+      query.replace(
+        /WHERE ([a-z]+\.payload_text ILIKE)/,
+        'WHERE (SELECT pg_sleep(7)) IS NOT NULL AND $1'
+      )
+    );
+    // PostgreSQL delays only substring candidate generation. The keyword arm
+    // can still find the scoped results for this query.
+    const result = await searchContentBySingleQuery(sql, 'plan-marker', {
+      organization_id: feedOrgId,
+      sort_by: 'score',
+      limit: 5,
+      approximate_candidate_search: true,
+      query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+    });
+    expect(result.content).toHaveLength(5);
+    expect(result.content.every((row) => row.origin_id.startsWith('own-'))).toBe(true);
+    expect(result).toMatchObject({ partial_recall: true });
   });
 
   it("agent-scoped recall reads the agent's rows, not the organization history", async () => {

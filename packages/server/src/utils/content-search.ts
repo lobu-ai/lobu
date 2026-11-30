@@ -48,11 +48,7 @@ export async function searchContentByText(
     return await listContentInternal(sql, options, limit, offset);
   }
 
-  // One pass through searchContentBySingleQuery. For an org-wide query it takes
-  // the index-driven candidate path internally (ivfflat ANN ∪ fulltext GIN ∪
-  // trigram GIN, merged + re-ranked); entity-scoped queries use the entity-link
-  // join. The old per-variant retry loop is gone — the candidate query's
-  // to_tsquery already ORs the query's tokens, which is what the variants were
-  // approximating.
+  // Org-wide recall ranks the union of vector, full-text and separately bounded
+  // substring candidates. Entity-scoped queries use the entity-link join.
   return await searchContentBySingleQuery(sql, queryText, options, env);
 }

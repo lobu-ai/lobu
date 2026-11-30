@@ -384,7 +384,7 @@ const QUERY_EMBEDDING_UNAVAILABLE_SUGGESTION =
   'Search returned partial results ranked on text only: the query embedding was unavailable, so semantic matches may be missing. Retry the search.';
 
 const PARTIAL_RECALL_SUGGESTION =
-  'Search returned partial results. Some memory sources could not be searched or discovered. Retry the search.';
+  'Search returned partial results. Some memory matches may be missing. Retry the search.';
 
 // Deliberately generic: every tenant-specific value (workspace, type slug)
 // reaches the client only through the structured coverage entries, never
@@ -1451,7 +1451,7 @@ async function fetchContentSnippets(
   excludeOperationalTrail?: boolean,
   entityId?: number,
   signal?: AbortSignal
-): Promise<{ snippets: ContentSnippet[]; queryEmbeddingUnavailable: boolean }> {
+): Promise<{ snippets: ContentSnippet[]; queryEmbeddingUnavailable: boolean; partialRecall: boolean }> {
   const result = await searchContentByText(
     query,
     {
@@ -1542,7 +1542,11 @@ async function fetchContentSnippets(
       workspace_slugs: [workspaceSlug],
     };
   });
-  return { snippets, queryEmbeddingUnavailable: result.query_embedding_unavailable === true };
+  return {
+    snippets,
+    queryEmbeddingUnavailable: result.query_embedding_unavailable === true,
+    partialRecall: result.partial_recall === true,
+  };
 }
 
 // Generic "what did we talk about" recall words carry no signal against a
@@ -1892,7 +1896,7 @@ function buildCoverage(
   workspaceSlug: string,
   local_sources: SearchCoverage['local_sources'],
   discovered: PromiseSettledResult<Awaited<ReturnType<typeof discoverSourceFeeds>>>,
-  localRecallFailed = false,
+  localRecallPartial = false,
   queryEmbeddingUnavailable = false,
   entityTypes?: PromiseSettledResult<SourceEntityTypeDiscovery>
 ): SearchCoverage {
@@ -1922,7 +1926,7 @@ function buildCoverage(
           more_source_entity_types: entityTypes.value.more,
         };
   const partial =
-    localRecallFailed ||
+    localRecallPartial ||
     queryEmbeddingUnavailable ||
     discovered.status === 'rejected' ||
     (sourceEntityFields.source_entity_discovery !== undefined &&
@@ -2018,14 +2022,15 @@ export async function gatherLocalRecall(
 
   const result: Partial<UnifiedSearchResult> = {};
   const local_sources: SearchCoverage['local_sources'] = [];
-  let localRecallFailed = false;
+  let localRecallPartial = false;
   let queryEmbeddingUnavailable = ctx.queryEmbeddingUnavailable === true;
   if (contentResult.status === 'fulfilled') {
     result.content = contentResult.value.snippets;
     queryEmbeddingUnavailable ||= contentResult.value.queryEmbeddingUnavailable;
+    localRecallPartial = contentResult.value.partialRecall;
     local_sources.push('events');
   } else {
-    localRecallFailed = true;
+    localRecallPartial = true;
     reportLocalRecallFailure(gate, 'events', contentResult.reason);
   }
   if (shouldSearchConversation && conversationResult.status === 'fulfilled') {
@@ -2034,7 +2039,7 @@ export async function gatherLocalRecall(
       result.conversation_messages = conversationResult.value;
     }
   } else if (conversationResult.status === 'rejected') {
-    localRecallFailed = true;
+    localRecallPartial = true;
     reportLocalRecallFailure(gate, 'conversation', conversationResult.reason);
   }
 
@@ -2042,7 +2047,7 @@ export async function gatherLocalRecall(
     ctx.workspaceSlug,
     local_sources,
     sourceFeedsResult,
-    localRecallFailed,
+    localRecallPartial,
     queryEmbeddingUnavailable,
     sourceEntityTypesPromise
       ? (sourceEntityTypesResult as PromiseSettledResult<SourceEntityTypeDiscovery>)

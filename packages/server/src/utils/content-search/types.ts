@@ -240,6 +240,8 @@ export interface ContentSearchResponse {
   page: ContentSearchPageInfo;
   /** The query embedding could not be generated, so ranking was text-only. */
   query_embedding_unavailable?: true;
+  /** Substring candidate retrieval was skipped or timed out. */
+  partial_recall?: true;
 }
 
 interface DateCursor {

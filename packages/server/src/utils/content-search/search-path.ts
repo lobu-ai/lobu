@@ -2,12 +2,13 @@
  * Content search path: searchContentBySingleQuery.
  */
 
+import { setTimeout as delay } from 'node:timers/promises';
 import postgres from 'postgres';
 import { buildEventResourceFilterClause } from './resource-filter';
 import type { Env } from '../../index';
 import { type DbClient, pgTextArray } from '../../db/client';
 import { incrementCounter } from '../../gateway/metrics/prometheus';
-import { boundedQuery, boundedRead, cancellable } from '../bounded-read';
+import { boundedQuery, boundedRead, cancellable, type BoundedReadOptions } from '../bounded-read';
 import { CONTENT_READ_STATEMENT_TIMEOUT_MS, CONTENT_RECALL_SNIPPET_CHARS } from '../content-read-bounds';
 import {
   buildConnectionFilter,
@@ -24,6 +25,7 @@ import {
 } from '../embeddings';
 import { toVectorLiteral } from '../entity-management';
 import logger from '../logger';
+import { isQueryCanceled } from '../pg-errors';
 import { validateNumericId } from '../sql-validation';
 import {
   buildClassificationExistsClauses,
@@ -40,6 +42,8 @@ import {
   COLLAPSE_POOL_MAX,
   QUERY_WORD_LIMIT,
   SUBSTRING_QUERY_MAX_CHARS,
+  SUBSTRING_RECALL_LOCK_NAMESPACE,
+  SUBSTRING_RECALL_SLOTS,
   type QueryWordFrequency,
   buildSearchDocumentExpr,
   selectCandidateWords,
@@ -81,6 +85,13 @@ import {
 // keeps the eligibility probe bounded for larger scopes that retain ANN.
 const EXACT_RECALL_SCOPE_LIMIT = 4096;
 
+// Leave most of the recall deadline for keyword/vector retrieval and ranking.
+const SUBSTRING_RECALL_TIMEOUT_MS = 1200;
+// Let a burst of cheap searches reuse slots without queuing behind slow scans.
+const SUBSTRING_RECALL_RETRY_MS = 25;
+// Allow PostgreSQL's cancellation to arrive before the outer pool-wait deadline.
+const RECALL_CANCEL_GRACE_MS = 100;
+
 /**
  * Run a recall query inside its own transaction with the recall budget applied
  * via `SET LOCAL`, cancelled with the caller. Database failures (including
@@ -91,12 +102,14 @@ export async function runBoundedRecallQuery(
   sql: DbClient,
   querySQL: string,
   queryParams: unknown[],
-  signal?: AbortSignal
+  { signal, statementTimeoutMs }: Pick<BoundedReadOptions, 'signal' | 'statementTimeoutMs'> = {
+    statementTimeoutMs: CANDIDATE_QUERY_TIMEOUT_MS,
+  }
 ): Promise<any[]> {
   try {
     return await boundedRead(
       sql,
-      { signal, statementTimeoutMs: CANDIDATE_QUERY_TIMEOUT_MS },
+      { signal, statementTimeoutMs },
       async (tx: DbClient) => {
         await tx.unsafe(`SET LOCAL ivfflat.probes = ${CANDIDATE_IVFFLAT_PROBES}`);
         await tx.unsafe('SET LOCAL ivfflat.iterative_scan = off');
@@ -111,6 +124,48 @@ export async function runBoundedRecallQuery(
     });
     throw error;
   }
+}
+
+async function readSubstringCandidates(
+  sql: DbClient,
+  query: string,
+  params: unknown[],
+  signal: AbortSignal,
+  remainingMs: number
+): Promise<string[] | null> {
+  const statementTimeoutMs = Math.min(remainingMs, SUBSTRING_RECALL_TIMEOUT_MS);
+  const timeout = AbortSignal.timeout(statementTimeoutMs);
+  const substringSignal = AbortSignal.any([signal, timeout]);
+  let skipped: 'busy' | 'timeout';
+  try {
+    const tryRead = () => boundedRead(sql, { signal: substringSignal, statementTimeoutMs }, async (tx) => {
+      // Try slots without waiting. PostgreSQL releases the acquired slot on
+      // commit or rollback, including after cancellation or a lost client.
+      const admitted = await cancellable(tx.unsafe(`
+        SELECT slot FROM generate_series(1, ${SUBSTRING_RECALL_SLOTS}) AS slots(slot)
+        WHERE pg_try_advisory_xact_lock(${SUBSTRING_RECALL_LOCK_NAMESPACE}, slot)
+        LIMIT 1
+      `), substringSignal);
+      if (admitted.length === 0) return null;
+      return cancellable(tx.unsafe<{ id: string }>(query, params), substringSignal);
+    });
+    let rows = await tryRead();
+    if (rows === null) {
+      // The first transaction has ended, so the wait ties up no pooled connection.
+      await delay(SUBSTRING_RECALL_RETRY_MS, undefined, { signal: substringSignal });
+      rows = await tryRead();
+    }
+    if (rows !== null) return rows.map(({ id }) => id);
+    skipped = 'busy';
+  } catch (error) {
+    signal.throwIfAborted();
+    const timedOut = timeout.aborted &&
+      (error === timeout.reason || (error instanceof Error && error.cause === timeout.reason));
+    if (!timedOut && !isQueryCanceled(error)) throw error;
+    skipped = 'timeout';
+  }
+  incrementCounter('lobu_recall_substring_skipped_total', { reason: skipped });
+  return null;
 }
 
 /**
@@ -264,11 +319,23 @@ export async function searchContentBySingleQuery(
     effectiveOffset === 0 &&
     hasEmbedding;
   const hasTextCandidates = useCandidatePath && trimmedQuery.length >= 3;
+  const hasSubstringCandidates = hasTextCandidates && trimmedQuery.length <= SUBSTRING_QUERY_MAX_CHARS;
+  const deadline = performance.now() + CANDIDATE_QUERY_TIMEOUT_MS;
+  const remainingRecallMs = () =>
+    Math.max(1, Math.ceil(deadline - performance.now()) - RECALL_CANCEL_GRACE_MS);
+  // The shared deadline also covers waiting for a database connection.
+  const budgetSignal = hasSubstringCandidates ? AbortSignal.timeout(CANDIDATE_QUERY_TIMEOUT_MS) : undefined;
+  const recallSignal = budgetSignal && options.signal
+    ? AbortSignal.any([budgetSignal, options.signal])
+    : budgetSignal ?? options.signal;
   // Recall opted into a bounded answer. Without a query embedding it cannot use
   // the candidate path, but it still must not outlast the candidate budget.
   const exactRead = { signal: options.signal, statementTimeoutMs: CONTENT_READ_STATEMENT_TIMEOUT_MS };
   const read: BoundedSearchRead = options.approximate_candidate_search === true
-    ? (query, params) => runBoundedRecallQuery(sql, query, params, options.signal)
+    ? (query, params) => runBoundedRecallQuery(sql, query, params, {
+      signal: recallSignal,
+      statementTimeoutMs: budgetSignal ? remainingRecallMs() : CANDIDATE_QUERY_TIMEOUT_MS,
+    })
     : (query, params) => boundedQuery(sql, query, params, exactRead);
   const queryTsqueries = await selectQueryTsqueries(trimmedQuery, {
     candidateArm: hasTextCandidates,
@@ -614,8 +681,9 @@ export async function searchContentBySingleQuery(
   // ── Recall-only index-driven candidate path ──────────────────────────────
   // (`useCandidatePath`, decided above.)
   let searchCandidatesCteSql = '';
+  let substringCandidateSql: string | undefined;
   if (useCandidatePath) {
-    // $tsq is appended last in queryParams; offsetParamIdx is the current tail
+    // Optional keyword and substring inputs follow the offset parameter.
     // (useDateFeed is false here, so there is no cursor block before it).
     const tsqueryParamIdx = offsetParamIdx + 1;
     const candidateFilterJoins = `LEFT JOIN connections c ON c.id = f.connection_id
@@ -683,13 +751,15 @@ export async function searchContentBySingleQuery(
           ORDER BY MIN(dist)
           LIMIT ${CANDIDATE_VECTOR_LIMIT}`);
     if (hasTextCandidates) {
-      const textCandidates = (matchSql: string, rankSql: string) => `SELECT ce.id AS id
-            FROM events ce
-            JOIN current_event_records f ON f.id = ce.id
+      // Both indexed columns are projected directly by the live view. Read
+      // it once so the planner can combine text, workspace and live predicates
+      // on the same events scan instead of joining events to itself.
+      const textCandidates = (idSql: string, matchSql: string, orderSql: string) => `SELECT ${idSql} AS id
+            FROM current_event_records f
             ${candidateFilterJoins}
             WHERE ${matchSql}
               AND ${standardFiltersSQL}
-            ORDER BY ${rankSql} DESC, ce.id + 0 DESC
+            ORDER BY ${orderSql}
             LIMIT ${CANDIDATE_VECTOR_LIMIT}`;
       // fulltext GIN — `@@` is index-served. Rank the STORED search_tsv before
       // the cap so the strongest matches survive CANDIDATE_VECTOR_LIMIT; this
@@ -698,16 +768,20 @@ export async function searchContentBySingleQuery(
       // that budget leave no fulltext arm at all.
       if (fulltextTsquery !== null) {
         branches.push(textCandidates(
-          `ce.search_tsv @@ to_tsquery('english', $${tsqueryParamIdx})`,
-          `ts_rank_cd(ce.search_tsv, to_tsquery('english', $${tsqueryParamIdx}))`
+          'f.id',
+          `f.search_tsv @@ to_tsquery('english', $${tsqueryParamIdx})`,
+          `ts_rank_cd(f.search_tsv, to_tsquery('english', $${tsqueryParamIdx})) DESC, f.id + 0 DESC`
         ));
       }
       // trigram GIN — preserves the payload substring match (exact strings, ids).
       // Sort the equivalent id expression so LIMIT cannot favor a backwards
       // primary-key scan through unrelated history. The explicit sort permits
       // filtered bitmap/index access before the same newest-id candidate cap.
-      if (trimmedQuery.length <= SUBSTRING_QUERY_MAX_CHARS) {
-        branches.push(textCandidates(substringMatchFor('ce'), 'ce.id + 0'));
+      if (hasSubstringCandidates) {
+        // Keep bigint identifiers exact as they round-trip through the JS client.
+        substringCandidateSql = textCandidates('f.id::text', substringMatchFor('f'), 'f.id + 0 DESC');
+        const substringParamIdx = tsqueryParamIdx + (fulltextTsquery === null ? 0 : 1);
+        branches.push(`SELECT unnest($${substringParamIdx}::bigint[]) AS id`);
       }
     }
     // Each branch has its own ORDER BY/LIMIT and must therefore be
@@ -905,9 +979,15 @@ export async function searchContentBySingleQuery(
     ...cursorClause.params,
     ...(useDateFeed ? [fetchLimit] : [includeTotal ? limit : limit + 1, effectiveOffset]),
   ];
-  if (fulltextTsquery !== null) {
-    // $tsq for the fulltext candidate branch, the last slot.
-    queryParams.push(fulltextTsquery);
+  if (fulltextTsquery !== null) queryParams.push(fulltextTsquery);
+  let partialRecall = false;
+  if (substringCandidateSql && recallSignal) {
+    const ids = await readSubstringCandidates(
+      sql, substringCandidateSql, queryParams.slice(0, baseParamIdx - 1),
+      recallSignal, remainingRecallMs()
+    );
+    partialRecall = ids === null;
+    queryParams.push(pgTextArray(ids ?? []));
   }
 
   const rawRows: any[] = await read(querySQL, queryParams);
@@ -947,5 +1027,6 @@ export async function searchContentBySingleQuery(
       fetchedCount: rawRows[0]?.cursor_fetched_count,
     }),
     ...(queryEmbeddingUnavailable && { query_embedding_unavailable: true }),
+    ...(partialRecall && { partial_recall: true }),
   };
 }

@@ -87,7 +87,9 @@ describe('search_memory without a query embedding', () => {
 
   function mockEmptyDatabase() {
     const sql = {
-      unsafe: vi.fn(async () => []),
+      unsafe: vi.fn(async (query: string) =>
+        query.includes('pg_try_advisory_xact_lock') ? [{ slot: 1 }] : []
+      ),
       begin: vi.fn(async (...args: unknown[]) => (args.at(-1) as (tx: unknown) => Promise<unknown>)(sql)),
     } as unknown as db.DbClient;
     vi.spyOn(db, 'getDb').mockReturnValue(sql);
