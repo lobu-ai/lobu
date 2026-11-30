@@ -46,7 +46,10 @@ import {
 	type EntityChangeProposal,
 } from "../../entity-field-approval";
 import { AGENT_ASK_ACTION_KEY, isAgentAskProposal } from "../../../../notifications/ask";
-import { validateAskAnswerForProposal } from "../../../../notifications/ask-schema";
+import {
+	fillAskDefaults,
+	validateAskAnswerForProposal,
+} from "../../../../notifications/ask-schema";
 import {
 	applyManageAgentsProposal,
 	MANAGE_AGENTS_ACTION_KEY,
@@ -377,8 +380,10 @@ function getBuilderApprovalHandlers(): BuilderApprovalHandler[] {
 			actionKey: AGENT_ASK_ACTION_KEY,
 			nounLabel: "Question",
 			isValidProposal: isAgentAskProposal,
-			apply: async (_proposal, _ctx, _env, _owner, input) => ({
-				answer: input ?? {},
+			apply: async (proposal, _ctx, _env, _owner, input) => ({
+				answer: isAgentAskProposal(proposal)
+					? fillAskDefaults(proposal.input_schema, input)
+					: (input ?? {}),
 			}),
 			describe: (p) =>
 				isAgentAskProposal(p) ? p.question : AGENT_ASK_ACTION_KEY,
@@ -388,7 +393,10 @@ function getBuilderApprovalHandlers(): BuilderApprovalHandler[] {
 			// Approving a blank form did exactly that (`{answer:{}}`).
 			validateInput: (proposal, input) =>
 				isAgentAskProposal(proposal)
-					? validateAskAnswerForProposal(proposal, input)
+					? validateAskAnswerForProposal(
+							proposal,
+							fillAskDefaults(proposal.input_schema, input),
+						)
 					: null,
 		},
 	];

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { resolveAskAffordance } from "../../notifications/ask-schema";
 import {
 	type ActionApprovalDetails,
 	buildActionApprovalCard,
@@ -205,5 +206,54 @@ describe("approval notification rendering", () => {
 			"run-approval:47:reject",
 			"https://app.lobu.ai/acme/runs/47",
 		]);
+	});
+
+	test("an ask is one-click only when its defaults are an approvable answer", () => {
+		// Approve fills each omitted field from its default and then runs the
+		// required-field and schema checks. Defaults that fail them would put
+		// buttons on a question whose Approve can only be refused.
+		const unapprovable: Record<string, Record<string, unknown>> = {
+			"empty required string": {
+				type: "object",
+				properties: { recipient: { type: "string", default: "" } },
+				required: ["recipient"],
+			},
+			"empty required array": {
+				type: "object",
+				properties: {
+					tags: { type: "array", items: { type: "string" }, default: [] },
+				},
+				required: ["tags"],
+			},
+			"default of the wrong type": {
+				type: "object",
+				properties: { count: { type: "number", default: "oops" } },
+			},
+		};
+		for (const [name, schema] of Object.entries(unapprovable)) {
+			expect({ name, kind: resolveAskAffordance(schema).kind }).toEqual({
+				name,
+				kind: "form",
+			});
+			expect(
+				buildActionApprovalCard({
+					runId: 48,
+					approvalUrl: "https://app.lobu.ai/acme/runs/48",
+					summary: "Send it?",
+					inputSchema: schema,
+				}),
+			).toBeUndefined();
+		}
+
+		expect(
+			resolveAskAffordance({
+				type: "object",
+				properties: {
+					recipient: { type: "string", default: "team" },
+					notify: { type: "boolean", default: false },
+				},
+				required: ["recipient", "notify"],
+			}).kind,
+		).toBe("binary");
 	});
 });

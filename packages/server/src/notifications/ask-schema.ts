@@ -48,7 +48,54 @@ export function resolveAskAffordance(
 		const choices = readInlineChoices(properties[field]);
 		if (choices) return { kind: "choice", field, choices };
 	}
+	// When every field carries a default, a bare approve can be a complete
+	// answer: the approve path fills each omitted field from its default. It is
+	// one-click only if those defaults pass the same checks that approve runs;
+	// otherwise Approve could only be refused and the question would stay open.
+	const everyFieldDefaulted = names.every((name) =>
+		hasDefault(properties[name]),
+	);
+	if (
+		everyFieldDefaulted &&
+		validateAskAnswerForProposal(
+			{
+				input_schema: schema,
+				input_schema_validation_version: CURRENT_ASK_SCHEMA_VERSION,
+			},
+			fillAskDefaults(schema, null),
+		) === null
+	) {
+		return { kind: "binary" };
+	}
 	return { kind: "form" };
+}
+
+function hasDefault(property: unknown): boolean {
+	return (
+		property !== null &&
+		typeof property === "object" &&
+		!Array.isArray(property) &&
+		Object.hasOwn(property, "default")
+	);
+}
+
+/**
+ * The answer an approval records: each field the reviewer left out takes its
+ * schema `default`; a value the reviewer gave always wins. Runs before the
+ * required-field and schema checks so a defaulted required field is answered.
+ */
+export function fillAskDefaults(
+	schema: Record<string, unknown>,
+	input: Record<string, unknown> | null,
+): Record<string, unknown> {
+	const answer: Record<string, unknown> = { ...(input ?? {}) };
+	for (const [field, property] of Object.entries(readProperties(schema))) {
+		if (answer[field] !== undefined || !hasDefault(property)) continue;
+		answer[field] = structuredClone(
+			(property as Record<string, unknown>).default,
+		);
+	}
+	return answer;
 }
 
 function findUnansweredRequired(
