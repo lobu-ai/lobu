@@ -619,7 +619,7 @@ export default async (_ctx, client) => {
 	},
 	"automations.listDue": {
 		summary:
-			"List external Automation work due for you: windows ready to claim (state 'due') and runs you already lease (state 'claimed_by_you', with run_id). Check it on startup or wake, after client.org(slug). Follow each item's next_action with automations.claimNextWindow, take the task from the claim's context.instructions, and finish with automations.completeWindow. Read-only: it never creates a run or renews a lease. Members see the external Automations they created; owners and admins see the whole workspace.",
+			"List external Automation work due for you: windows ready to claim (state 'due') and runs you already lease (state 'claimed_by_you', with run_id). Check it on startup or wake, after client.org(slug). Follow each item's next_action with automations.claimNextWindow, take the task from the claim's context.instructions, and finish with automations.completeWindow. Read-only: it never creates a run or renews a lease. Claiming writes to the workspace, so a member below admin gets an empty list.",
 		access: "read",
 		signature:
 			"automations.listDue(input?: { limit?: number }): Promise<{ due: Array<{ automation_id: number; name: string; state: 'due' | 'claimed_by_you'; run_id?: number; due_at: string; next_action: { method: 'automations.claimNextWindow'; input: { automation_id: string; run_id?: number } } }> }>",

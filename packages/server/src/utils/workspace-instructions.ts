@@ -79,25 +79,35 @@ export function issueReportingInstructions(
   ].join('\n');
 }
 
+/**
+ * Session-level first-run guidance for a direct MCP login that reaches no
+ * connected source. It leads the instructions, so with them it must still fit
+ * within the 4096 characters Claude Code reads.
+ */
+export const FIRST_RUN_INSTRUCTIONS = [
+  '## Lobu first run',
+  "- No reachable workspace has a connected source yet. When the user asks what Lobu can do or about a source's data, offer once to connect one (e.g. Gmail): find it with `search_sdk`, and after the user agrees call `client.connections.connect({ connector_key })` through `run_sdk`, show the returned URL and follow its `next_action`. Without a managed agent or paired device, a scheduled Automation that is not code-only waits for an MCP client to claim it via `automations.listDue`.",
+].join('\n');
+
 export function directMcpInstructions(
   target: IssueInbox | null = issueInbox()
 ): string {
   return [
     '## Lobu — Workspace Memory',
     '',
-    "Lobu provides access to persistent workspace memory. Use Lobu's tools only when they are relevant to the user's request.",
+    "Use Lobu's tools only when they are relevant to the user's request.",
     '',
     '### Empty workspace',
-    '- If a read shows no saved memories and no connections, offer one first step once: save a preference the user states, or connect a source (for example Gmail). Act only after the user agrees.',
+    '- If a read shows no saved memories and no connections, offer once to save a preference the user states or connect a source; act only after the user agrees.',
     '',
     '### Read tools',
     '- `search_memory` searches saved memory. On a multi-workspace grant its singular `workspace` argument narrows to one granted workspace; every other tool stays in the current workspace.',
-    "- `search_memory` does not search live source-backed records. When its `coverage.source_entity_types` lists entity types, look a named record up with `client.entities.list({ entity_type, search: <the record's name, not the whole question>, limit: 5 })` through `query_sdk` in that workspace (`client.org(workspace_slug)`), then verify the candidates. A local or empty result does not show what the live source contains.",
+    "- `search_memory` skips live source-backed records. When its `coverage.source_entity_types` lists types, look a named record up with `client.entities.list({ entity_type, search: <the record's name>, limit: 5 })` through `query_sdk` in that workspace (`client.org(workspace_slug)`), then verify. An empty local result says nothing about the source.",
     '- `search_sdk` discovers SDK methods and connector capabilities; `query_sdk` runs read-only TypeScript; `query_sql` runs member-safe, read-only SQL. Discover workspace schema and capabilities instead of assuming them.',
-    '- Pass `title`, a short human heading (e.g. "Companies missing a domain"), on every `run_sdk`, `query_sdk` and `query_sql` call; the activity feed shows it.',
+    '- Pass a short `title` (e.g. "Companies missing a domain") on every `run_sdk`, `query_sdk` and `query_sql` call.',
     '',
     '### Writes and approvals',
-    '- `save_memory` stores a requested fact or note. Use it only when the user asks or confirms a proposed save. Do not infer permission to store conversation details, personal information, relationships or files because they were mentioned.',
+    '- `save_memory` stores a requested fact or note. Use it only when the user asks or confirms a proposed save; a mention is not permission to store personal details or files.',
     '- `run_sdk` creates, updates or deletes workspace data and invokes connector operations, only for a user-requested action; `dry_run=true` previews supported writes.',
     '- Copy a connector `operation_key` exactly from `operations.listAvailable`; never derive it from the display name. If none matches, refresh discovery.',
     '- A policy-gated operation returns `status: "pending_approval"` and a `run_id`: call `get_approval` with it to show the review card, and treat it as waiting, not failed.',
@@ -107,7 +117,7 @@ export function directMcpInstructions(
     '### Staying up to date',
     '- On startup or wake, after `client.org(slug)`, read `client.automations.listDue()` and `client.notifications.list({ unread_only: true })`. Reading claims, renews and acknowledges nothing.',
     '- When the user has authorized Automation processing, follow each due item\'s `next_action` via `run_sdk` and take the task from the claim\'s `context.instructions`. Always finish with `automations.completeWindow`, even for empty output; a claim with `status: "completed"` needs none, and a 409 means refresh `listDue`.',
-    '- MCP does not wake clients; arrange wakeups with your own scheduler.',
+    '- MCP does not wake clients; use your own scheduler.',
     '',
     issueReportingInstructions(target),
   ].join('\n');

@@ -264,9 +264,9 @@ An authorized client runs one loop per workspace, after `client.org(slug)`:
    empty output. A 409 means the work changed or another client claimed it:
    refresh `listDue`.
 
-A signed-in member below admin sees and claims only the external Automations
-they created; claiming another member's answers 403. Owners and admins work the
-whole workspace, and a lease the caller already holds stays resumable.
+Claiming and completing a window write to the workspace, so only callers with
+workspace write access (owners, admins, and Automation or agent tokens) see due
+work. A member below admin gets an empty list.
 
 The caller owns wakeups. MCP instructions advise checking on startup or wake but
 do not start a scheduler, and device daemon credentials retain their existing

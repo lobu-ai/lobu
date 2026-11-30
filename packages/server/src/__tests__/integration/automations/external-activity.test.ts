@@ -442,7 +442,7 @@ describe('external Automation activity', () => {
     expect(counts.count).toBe(70);
   });
 
-  it('scopes a member to the external work they created; owners and admins see the workspace', async () => {
+  it('offers external work only to callers who can claim and complete it', async () => {
     const member = await createTestUser({ name: 'Synthetic member' });
     const admin = await createTestUser({ name: 'Synthetic admin' });
     await addUserToOrganization(member.id, ctx.organizationId!, 'member');
@@ -455,20 +455,20 @@ describe('external Automation activity', () => {
     const adminApi = await TestApiClient.for({ organizationId: ctx.organizationId!, userId: admin.id, memberRole: 'admin' });
     const ids = async (client: TestApiClient) => (await client.automations.listDue()).due.map((item) => item.automation_id).sort();
 
-    expect(await ids(memberApi)).toEqual([Number(mine)]);
-    expect(await ids(adminApi)).toEqual([Number(mine), Number(theirs)].sort());
-    await expect(memberApi.automations.claimNextWindow({ automation_id: theirs })).rejects.toMatchObject({ httpStatus: 403 });
+    // A member cannot write the workspace, so even an Automation they created
+    // (as an admin since demoted) is not work they can claim or complete.
+    expect(await ids(memberApi)).toEqual([]);
+    await expect(memberApi.automations.claimNextWindow({ automation_id: mine })).rejects.toMatchObject({ httpStatus: 403 });
+    expect(await sql`SELECT id FROM runs WHERE automation_id = ${Number(mine)}`).toEqual([]);
 
-    // The organization write gate already stops a member before the handler;
-    // the handler's own creator check holds without it.
-    const memberCtx = { ...ctx, userId: member.id, memberRole: 'member' as const };
-    await expect(handleClaimNextWindow({ action: 'claim_next_window', automation_id: theirs } as never, ENV, memberCtx))
-      .rejects.toMatchObject({ httpStatus: 403 });
-    expect(await sql`SELECT id FROM runs WHERE automation_id = ${Number(theirs)}`).toEqual([]);
-    const claim = await handleClaimNextWindow({ action: 'claim_next_window', automation_id: mine } as never, ENV, memberCtx);
+    expect(await ids(adminApi)).toEqual([Number(mine), Number(theirs)].sort());
+    const claim = await adminApi.automations.claimNextWindow({ automation_id: mine });
     expect(claim.status).toBe('claimed');
-    expect((await memberApi.automations.listDue()).due).toEqual([expect.objectContaining({
-      automation_id: Number(mine), state: 'claimed_by_you', run_id: claim.run_id })]);
+    expect((await adminApi.automations.listDue()).due).toEqual(expect.arrayContaining([expect.objectContaining({
+      automation_id: Number(mine), state: 'claimed_by_you', run_id: claim.run_id })]));
+    await adminApi.automations.completeWindow({ automation_id: mine, run_id: claim.run_id,
+      window_token: claim.context.window_token, extracted_data: { signals: [] } });
+    expect(await ids(adminApi)).toEqual([Number(theirs)]);
   });
 
   it.each([true, false])('keeps manual external handoff out of hosted dispatch and completes it (owner=%s)', async (hasOwner) => {
