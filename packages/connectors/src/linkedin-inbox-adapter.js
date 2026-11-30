@@ -1163,22 +1163,26 @@ export function linkedInInboxProgram() {
   }
   const PROFILE_URL =
     "profile_url must be a LinkedIn member profile URL (https://www.linkedin.com/in/<name>/)";
-  function profileSlugOf(given) {
+  // The member a profile URL names: the path segment after /in/, decoded. It is
+  // a vanity name in any letter case, or a member id.
+  function profileNameOf(given) {
     let url;
+    let name;
     try {
       url = new URL(given);
+      name = decodeURIComponent(url.pathname.split("/")[2] ?? "").normalize("NFC");
     } catch {
       fail(PROFILE_URL);
     }
     const host = url.hostname.toLowerCase();
-    const slug =
-      url.protocol === "https:" &&
-      (host === "linkedin.com" || host.endsWith(".linkedin.com")) &&
-      url.pathname.toLowerCase().startsWith("/in/")
-        ? slugOf(url.pathname)
-        : null;
-    if (!slug) fail(PROFILE_URL);
-    return slug;
+    if (
+      url.protocol !== "https:" ||
+      (host !== "linkedin.com" && !host.endsWith(".linkedin.com")) ||
+      !url.pathname.toLowerCase().startsWith("/in/") ||
+      !name
+    )
+      fail(PROFILE_URL);
+    return name;
   }
   // LinkedIn's own lookup for the Message button: the member inbox's direct
   // conversation with one person, or null when there is none yet.
@@ -1209,21 +1213,22 @@ export function linkedInInboxProgram() {
   // LinkedIn opens one with the first message when there is none.
   async function recipientTarget(given, expected) {
     if (typeof given !== "string") fail(PROFILE_URL);
-    const slug = profileSlugOf(given);
+    const name = profileNameOf(given);
     const member = await boundAccount(expected);
     const json = { accept: "application/json" };
     const unavailable = "The LinkedIn profile is unavailable to this account; not sending";
     const profiles = await (
       await request(
-        `/voyager/api/identity/dash/profiles?q=memberIdentity&memberIdentity=${encode(slug)}`,
+        `/voyager/api/identity/dash/profiles?q=memberIdentity&memberIdentity=${encode(name)}`,
         { headers: json },
         unavailable
       )
     ).json();
     const profile = (Array.isArray(profiles?.elements) ? profiles.elements : []).find(
       (element) =>
-        typeof element?.publicIdentifier === "string" &&
-        element.publicIdentifier.toLowerCase() === slug
+        element?.entityUrn === `urn:li:fsd_profile:${name}` ||
+        (typeof element?.publicIdentifier === "string" &&
+          element.publicIdentifier.normalize("NFC").toLowerCase() === name.toLowerCase())
     );
     const recipient = profile?.entityUrn;
     const memberId = memberIdOf(recipient);

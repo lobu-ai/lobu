@@ -1435,8 +1435,11 @@ function messenger(options: {
       };
     } else if (url.includes("/identity/dash/profiles?")) {
       const name = new URL(url, "https://www.linkedin.com").searchParams.get("memberIdentity") as string;
-      const member = options.profiles?.[name];
-      data = { elements: member ? [{ entityUrn: member, publicIdentifier: name }] : [] };
+      // LinkedIn resolves a vanity name in any letter case, or a member id.
+      const found = Object.entries(options.profiles ?? {}).find(
+        ([vanity, member]) => vanity === name.toLowerCase() || member === `urn:li:fsd_profile:${name}`
+      );
+      data = { elements: found ? [{ entityUrn: found[1], publicIdentifier: found[0] }] : [] };
     } else if (url.includes("/relationships/dash/memberRelationships/")) {
       const member = decodeURIComponent(url.slice(url.lastIndexOf("/") + 1)).replace(
         "fsd_memberRelationship",
@@ -1839,9 +1842,32 @@ describe("LinkedIn direct messages", () => {
   });
 
   test.each([
+    ["a percent-encoded name", "https://www.linkedin.com/in/fixture-b%C3%A9ta/"],
+    ["a name with non-ASCII letters", "https://www.linkedin.com/in/fixture-béta"],
+    ["an encoded ASCII letter", "https://www.linkedin.com/in/fixture-b%C3%A9t%61/?trk=synthetic"],
+    ["a member id", "https://www.linkedin.com/in/ACoAASyntheticPeer/"],
+  ])("send_message resolves a profile URL with %s", async (_, profile_url) => {
+    const { api, dom, posts } = messenger({
+      conversations: [],
+      messages: {},
+      profiles: { "fixture-béta": PEER },
+      connections: [PEER],
+    });
+    try {
+      await expect(
+        api.send({ expected_account: "urn:li:fs_miniProfile:synthetic-self", profile_url, text: "hi", run_id: "k" })
+      ).resolves.toMatchObject({ sent: true });
+      expect(posts.map((post) => post.hostRecipientUrns)).toEqual([[PEER]]);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  test.each([
     ["a member who is not a connection", { profile_url: "https://www.linkedin.com/in/alex-example-synthetic" }, [], "1st-degree connection"],
     ["a profile LinkedIn does not show", { profile_url: "https://www.linkedin.com/in/absent-synthetic" }, [PEER], "profile was not found"],
     ["a URL that is not a member profile", { profile_url: "https://www.linkedin.com/company/synthetic/" }, [PEER], "profile_url must be"],
+    ["a profile path with no name", { profile_url: "https://www.linkedin.com/in/" }, [PEER], "profile_url must be"],
     ["a profile URL on another site", { profile_url: "https://example.com/in/alex-example-synthetic" }, [PEER], "profile_url must be"],
     ["both a conversation and a profile", { conversation_id: "2-synthetic-dm==", profile_url: "https://www.linkedin.com/in/alex-example-synthetic" }, [PEER], "exactly one"],
     ["neither a conversation nor a profile", {}, [PEER], "exactly one"],
