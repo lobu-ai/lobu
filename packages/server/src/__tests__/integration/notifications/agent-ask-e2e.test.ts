@@ -1482,6 +1482,62 @@ describe("notify input_schema — agent asks a human", () => {
 		}
 	});
 
+	it("a later run of the same Automation re-sends its ask and reads the same run", async () => {
+		// A scheduled Automation re-sends one ask every window to read its answer.
+		// The feedback edge stays on the window that created the ask.
+		const sql = getTestDb();
+		const [automation] = await sql.begin(async (tx) => {
+			const id = await getNextNumericId(tx, "automations");
+			return tx`
+				INSERT INTO automations (
+					id, automation_group_id, organization_id, managed_agent_id, created_by, name, slug
+				) VALUES (
+					${id}, ${id}, ${orgId}, 'asking-agent', ${String(humanCtx.userId)},
+					'Recurring ask automation', ${`recurring-ask-${Date.now()}`}
+				)
+				RETURNING id
+			`;
+		});
+		const windowRun = (hour: number) =>
+			createAutomationRun(
+				{
+					organizationId: orgId,
+					automationId: Number(automation.id),
+					agentId: "asking-agent",
+					windowStart: `2026-08-12T0${hour}:00:00.000Z`,
+					windowEnd: `2026-08-12T0${hour + 1}:00:00.000Z`,
+					dispatchSource: "manual",
+				},
+				sql,
+			);
+		const asWindow = (runId: number): AuthContext => ({
+			...humanCtx,
+			actingAutomationId: Number(automation.id),
+			actingRunId: runId,
+		});
+		const args = {
+			action: "send",
+			title: "Review the intro message",
+			input_schema: { type: "object", properties: { message: { type: "string", default: "Hi" } } },
+			idempotency_key: `ask-later-window:${Date.now()}`,
+		};
+
+		const firstWindow = await windowRun(1);
+		const first = (await executeTool("notify", args, TEST_ENV, asWindow(firstWindow.runId))) as SendResult;
+		await sql`UPDATE runs SET status = 'completed', completed_at = now() WHERE id = ${firstWindow.runId}`;
+
+		const laterWindow = await windowRun(2);
+		expect(laterWindow.runId).not.toBe(firstWindow.runId);
+		const repeat = (await executeTool("notify", args, TEST_ENV, asWindow(laterWindow.runId))) as SendResult;
+		expect(repeat).toMatchObject({ notified_count: 0, event_id: first.event_id, run_id: first.run_id });
+
+		const edges = await sql`
+			SELECT source_run_id FROM automation_reactions
+			WHERE organization_id = ${orgId} AND run_id = ${first.run_id}
+		`;
+		expect(edges.map((edge) => Number(edge.source_run_id))).toEqual([firstWindow.runId]);
+	});
+
 	describe("an ask with a deadline", () => {
 		const fromNow = (ms: number) => new Date(Date.now() + ms).toISOString();
 		const HOUR = 60 * 60 * 1000;

@@ -382,17 +382,29 @@ async function handleSend(
   // Caller input must never choose another Automation's learning history.
   const reactionAutomationId = ctx.actingAutomationId ?? null;
   const reactionRunId = ctx.actingRunId ?? null;
-  const trackNotificationReaction = async (runId?: number): Promise<void> => {
-    if (reactionAutomationId === null || reactionRunId === null) return;
+  const trackNotificationReaction = async (
+    runId?: number,
+    sourceRunId: number | null = reactionRunId
+  ): Promise<void> => {
+    if (reactionAutomationId === null || sourceRunId === null) return;
     await trackAutomationReaction({
       organizationId: ctx.organizationId,
       automationId: reactionAutomationId,
-      sourceRunId: reactionRunId,
+      sourceRunId,
       reactionType: 'notification_sent',
       toolName: 'notify',
       toolArgs: { title: args.title, recipients: args.recipients },
       ...(runId != null ? { runId } : {}),
     });
+  };
+  // A repeat can resolve to an ask an EARLIER run of this Automation created:
+  // a scheduled Automation re-sends the same ask every window to read its
+  // answer. The feedback edge belongs to the run that created the ask, so the
+  // repair keys on that run's own provenance. An ask another Automation or a
+  // person created has no edge for this Automation to repair.
+  const trackExistingAskReaction = async (prior: ExistingAsk): Promise<void> => {
+    if (prior.automationId === null || prior.automationId !== reactionAutomationId) return;
+    await trackNotificationReaction(prior.runId, prior.parentRunId);
   };
 
   // An idempotent repeat of an ASK must resolve before anything is queued: the
@@ -409,7 +421,7 @@ async function handleSend(
       // The notification can commit before this feedback edge. A failed first
       // attempt therefore reconciles here on retry instead of returning early
       // forever with an ask the Automation cannot learn from.
-      await trackNotificationReaction(prior.runId);
+      await trackExistingAskReaction(prior);
     }
     return {
       notified_count: 0,
@@ -499,8 +511,9 @@ async function handleSend(
   // tracking so automation_reactions always points at the decision the human sees.
   let askRunId = ask?.runId ?? null;
   let askExpiresAt = ask ? expiresAt : null;
+  let delivered: ExistingAsk | null = null;
   if (ask && !notification.created && notification.eventId !== null) {
-    const delivered = await findAskRunForNotification(
+    delivered = await findAskRunForNotification(
       ctx.organizationId,
       notification.eventId
     );
@@ -512,9 +525,11 @@ async function handleSend(
     );
   }
 
-  if (askRunId !== null) {
-    // The ask-to-Automation edge is required and idempotent: if it fails, surface
-    // the failure so the caller retries and the preflight above repairs it.
+  // The ask-to-Automation edge is required and idempotent: if it fails, surface
+  // the failure so the caller retries and the preflight above repairs it.
+  if (delivered !== null) {
+    await trackExistingAskReaction(delivered);
+  } else if (askRunId !== null) {
     await trackNotificationReaction(askRunId);
   } else if (notification.created) {
     // Plain FYI notifications have no run handle to use as a durable dedupe
@@ -591,17 +606,30 @@ function askDeadline(value: string, hasInputSchema: boolean): string {
  * Null when the key belongs to a plain FYI notification — the repeat then
  * correctly reports "already sent" with no run to poll.
  */
+interface ExistingAsk {
+  runId: number;
+  expiresAt: string | null;
+  /** The Automation and window run that created the ask, if one did. */
+  automationId: number | null;
+  parentRunId: number | null;
+}
+
 async function findAskRunForNotification(
   organizationId: string,
   notificationEventId: number
-): Promise<{ runId: number; expiresAt: string | null } | null> {
+): Promise<ExistingAsk | null> {
   const sql = getDb();
   // MATERIALIZED is load-bearing, not style: `resource_id` is only an event id
   // when `resource_type` says 'event' — an invitation notification stores a
   // UUID there. Casting inside a JOIN lets the planner reach the cast before
   // that filter and raise `invalid input syntax for type bigint`. The fence
   // guarantees the row is narrowed first, and it costs nothing on a PK lookup.
-  const rows = await sql<{ run_id: string | number | null; expires_at: Date | string | null }>`
+  const rows = await sql<{
+    run_id: string | number | null;
+    expires_at: Date | string | null;
+    automation_id: string | number | null;
+    parent_run_id: string | number | null;
+  }>`
     WITH target AS MATERIALIZED (
       SELECT metadata->>'resource_id' AS interaction_event_id
       FROM events
@@ -609,7 +637,7 @@ async function findAskRunForNotification(
         AND organization_id = ${organizationId}
         AND metadata->>'resource_type' = 'event'
     )
-    SELECT i.run_id, r.expires_at
+    SELECT i.run_id, r.expires_at, r.automation_id, r.parent_run_id
     FROM target
     JOIN events i
       ON i.id = target.interaction_event_id::bigint
@@ -625,5 +653,7 @@ async function findAskRunForNotification(
   return {
     runId: Number(row.run_id),
     expiresAt: row.expires_at == null ? null : new Date(row.expires_at).toISOString(),
+    automationId: row.automation_id == null ? null : Number(row.automation_id),
+    parentRunId: row.parent_run_id == null ? null : Number(row.parent_run_id),
   };
 }
