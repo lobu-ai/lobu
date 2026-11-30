@@ -616,13 +616,13 @@ async function notifyManagedGrantOwner(params: {
 	// Name the exact grant: a connector-only retry is refused when the owner
 	// holds several revoked grants, and can renew a different active account.
 	const reconnect =
-		`Ask your agent to run connect_managed again with managed_by_org '${params.lenderSlug}', ` +
+		`ask your agent to run connect_managed again with managed_by_org '${params.lenderSlug}', ` +
 		`connector_key '${params.connectorKey}' and slug '${params.connectionSlug}'`;
 	const managedBy = `managedBy: { org: '${params.lenderSlug}', connectionSlug: '${params.connectionSlug}' }`;
 	await sendNotification(home.id, [params.ownerUserId], {
 		type: "generic",
 		title: `Connection "${params.displayName ?? params.connectorKey}" needs authorization`,
-		body: `Its account authorization expired or was revoked. ${reconnect} to restore access. This is the grant your local runtime uses as ${managedBy}.`,
+		body: `Its account authorization expired or was revoked. If you revoked it on purpose, you can ignore this. Otherwise, ${reconnect} to restore access. This is the grant your local runtime uses as ${managedBy}.`,
 		ownerUserId: params.ownerUserId,
 		semanticType: CONNECTION_AUTHORIZATION_KIND,
 		payloadData: {
@@ -674,7 +674,7 @@ export async function notifyConnectionPermissionRequest(params: {
 		type: "connection_permission_request",
 		title: `Connection "${connection.display_name ?? params.connectorKey}" needs authorization`,
 		body: grantRejected
-			? "Its account authorization expired or was revoked. Reconnect it to restore access."
+			? "Its account authorization expired or was revoked. If you revoked it on purpose, you can ignore this. Otherwise, reconnect it to restore access."
 			: "Connect your account to finish setting up this connection.",
 		ownerUserId: connection.created_by,
 		semanticType: CONNECTION_AUTHORIZATION_KIND,

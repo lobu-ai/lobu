@@ -22,7 +22,8 @@ export function managedGrantGuidance(organizationSlug: string, connectionSlug: s
 		`This grant is held by '${organizationSlug}' for the signed-in user only; no provider data is synced there. ` +
 		`Use it from a local Lobu runtime: declare the connection in lobu.config.ts with ` +
 		`managedBy: { org: '${organizationSlug}', connectionSlug: '${connectionSlug}' }, then run lobu apply with the same cloud login. ` +
-		`Do not select '${organizationSlug}' as a workspace and do not create feeds there.`
+		`Do not select '${organizationSlug}' as a workspace and do not create feeds there. ` +
+		`To disconnect later, the user revokes Lobu's access in their provider account settings; Lobu marks the grant revoked the next time it is refreshed.`
 	);
 }
 
