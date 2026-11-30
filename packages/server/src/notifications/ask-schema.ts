@@ -48,15 +48,25 @@ export function resolveAskAffordance(
 		const choices = readInlineChoices(properties[field]);
 		if (choices) return { kind: "choice", field, choices };
 	}
-	// Every field already carries an answer, so a bare approve is a complete
-	// answer: the approve path fills each omitted field from its default.
+	// When every field carries a default, a bare approve can be a complete
+	// answer: the approve path fills each omitted field from its default. It is
+	// one-click only if those defaults pass the same checks that approve runs;
+	// otherwise Approve could only be refused and the question would stay open.
 	const everyFieldDefaulted = names.every((name) =>
 		hasDefault(properties[name]),
 	);
-	const everyRequiredDeclared = required.every(
-		(field) => typeof field === "string" && Object.hasOwn(properties, field),
-	);
-	if (everyFieldDefaulted && everyRequiredDeclared) return { kind: "binary" };
+	if (
+		everyFieldDefaulted &&
+		validateAskAnswerForProposal(
+			{
+				input_schema: schema,
+				input_schema_validation_version: CURRENT_ASK_SCHEMA_VERSION,
+			},
+			fillAskDefaults(schema, null),
+		) === null
+	) {
+		return { kind: "binary" };
+	}
 	return { kind: "form" };
 }
 
