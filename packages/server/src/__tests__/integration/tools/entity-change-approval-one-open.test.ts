@@ -193,7 +193,7 @@ describe("withdrawing a pending proposal", () => {
 
 		expect(
 			await manageOperations({ action: "cancel", run_id: runId }, {} as Env, ownerCtx),
-		).toHaveProperty("error");
+		).toMatchObject({ status: "cancelled", cancelled: false });
 		const [run] = await getTestDb()`SELECT approval_status FROM runs WHERE id = ${runId}`;
 		expect(run?.approval_status).toBe("rejected");
 	});

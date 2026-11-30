@@ -28,15 +28,17 @@ export async function handleCancel(
   const human = !ctx.agentId && ctx.actingAutomationId == null && !!ctx.userId;
   const admin = human && await callerIsAdmin(sql, ctx);
   return sql.begin(async (tx) => {
+    // A proposal that was already decided still resolves, so a withdrawal that
+    // lost the race to the reviewer learns the decided state instead of NOT_FOUND.
     const [run] = await tx<{
-      status: string; approval_status: string | null; action_key: string;
+      run_type: string; status: string; approval_status: string | null; action_key: string;
       created_by_user_id: string | null;
       policy_principal_kind: string | null; policy_principal_id: string | null;
     }>`
-      SELECT status, approval_status, action_key, created_by_user_id,
+      SELECT run_type, status, approval_status, action_key, created_by_user_id,
         policy_principal_kind, policy_principal_id
       FROM runs WHERE id = ${args.run_id} AND organization_id = ${ctx.organizationId}
-        AND (run_type = 'action' OR (run_type = 'internal' AND approval_status = 'pending'))
+        AND (run_type = 'action' OR (run_type = 'internal' AND approval_status IS NOT NULL))
       FOR UPDATE
     `;
     if (!run) return withFailureCode({ error: 'Operation run not found' }, 'NOT_FOUND');
@@ -49,7 +51,8 @@ export async function handleCancel(
     if (!admin && !ownsPrincipal && !ownsUserRun) {
       return withFailureCode({ error: 'Only the requester or a workspace administrator can cancel this operation.' }, 'PERMISSION');
     }
-    if (!['pending', 'claimed', 'running'].includes(run.status)) {
+    const proposalDecided = run.run_type === 'internal' && run.approval_status !== 'pending';
+    if (proposalDecided || !['pending', 'claimed', 'running'].includes(run.status)) {
       return { action: 'cancel', run_id: args.run_id, status: run.status, cancelled: false };
     }
     const message = 'Operation cancelled by requester or workspace administrator.';
