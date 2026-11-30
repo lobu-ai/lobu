@@ -6,6 +6,8 @@
  *   retryable client error such as a rate limit.
  * - The sitemap lists only live types (a soft-deleted type's entities used to
  *   stay listed) and dates each workspace by its newest type or entity.
+ * - A public workspace left out of `LOBU_DISCOVERABLE_ORGS` is readable by
+ *   URL but marked noindex, so a crawler that finds it anyway does not index it.
  * - On an org subdomain (market.lobu.ai) rendered links drop the owner
  *   segment, which the host already implies, so following them takes no 301.
  * - An anonymous render spends the visitor's per-IP public-read budget, so a
@@ -118,6 +120,33 @@ describe('public pages > crawler-facing responses', () => {
       const home = entries.find((entry) => entry.loc === `${ORIGIN}/${org.slug}`);
       expect(home?.lastmod).not.toMatch(/^2024-01-02/);
       expect(home?.lastmod && home.lastmod >= '2026-10-01').toBe(true);
+    });
+  });
+
+  describe('an unlisted workspace', () => {
+    afterEach(() => {
+      delete process.env.LOBU_DISCOVERABLE_ORGS;
+    });
+
+    it('is indexed while every public workspace is listed', async () => {
+      const page = await buildPublicPageModel(liveEntitySlug, env, `${ORIGIN}${liveEntitySlug}`);
+      expect(page?.robots).toBe('index,follow,max-image-preview:large');
+    });
+
+    it('asks crawlers not to index any of its pages, and leaves the sitemap', async () => {
+      process.env.LOBU_DISCOVERABLE_ORGS = 'some-other-workspace';
+      for (const path of [`/${org.slug}`, `/${org.slug}/city`, liveEntitySlug]) {
+        const page = await buildPublicPageModel(path, env, `${ORIGIN}${path}`);
+        expect(page?.robots, path).toBe('noindex,follow');
+      }
+      const locs = (await buildSitemapEntries(ORIGIN)).map((entry) => entry.loc);
+      expect(locs).not.toContain(`${ORIGIN}/${org.slug}`);
+    });
+
+    it('is indexed again once it is listed', async () => {
+      process.env.LOBU_DISCOVERABLE_ORGS = `some-other-workspace, ${org.slug.toUpperCase()}`;
+      const page = await buildPublicPageModel(liveEntitySlug, env, `${ORIGIN}${liveEntitySlug}`);
+      expect(page?.robots).toBe('index,follow,max-image-preview:large');
     });
   });
 

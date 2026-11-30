@@ -6,7 +6,7 @@ import { managedAuthProviderSlugs } from './managed-auth-discovery';
  * (`LOBU_DISCOVERABLE_ORGS`, comma-separated slugs). Unset lists every public
  * workspace. Set, only the named workspaces appear in organization listings
  * and the sitemap; any other public workspace stays readable by anyone who
- * has its URL. Managed-auth providers stay listed because their connect
+ * has its URL, and its public pages are marked noindex. Managed-auth providers stay listed because their connect
  * offers are read from the same listing.
  *
  * Returns a `text[]` literal for a query parameter, or null when unset.
