@@ -1,7 +1,7 @@
 {
   "name": "@lobu/cli",
   "version": "25.0.0",
-  "description": "CLI for deploying and managing AI agents on Lobu",
+  "description": "CLI to run Lobu and connect ChatGPT, Claude, Codex and other agents to your tools, memory and Automations",
   "type": "module",
   "main": "dist/index.js",
   "exports": {
