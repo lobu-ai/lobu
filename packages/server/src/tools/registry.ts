@@ -441,7 +441,7 @@ const AGENT_TOOLS: ToolDefinition[] = [
     name: 'search_sdk',
     scope: 'account',
     description:
-      'Discover available SDK methods and runtime helpers. Search by method name, namespace (e.g. "entities", "connections", "automations"), or keyword. Returns documentation, signatures, and access requirements for each method. (Then call methods via query_sdk for reads or run_sdk for writes. Pass mode="read" to show only query_sdk-safe methods.) The search does not change workspace content or external systems. OAuth and PAT calls append a private audit/activity record.',
+      'Discover available SDK methods and runtime helpers. Search by method name, namespace (e.g. "entities", "connections", "automations"), or keyword. Returns documentation, signatures, and access requirements for each method. (Then call methods via query_sdk for reads or run_sdk for writes. Pass mode="read" to show only query_sdk-safe methods.) When you start, check `automations.listDue()` for due Automation work and `notifications.list({ unread_only: true })` for unread messages. The search does not change workspace content or external systems. OAuth and PAT calls append a private audit/activity record.',
     inputSchema: SdkSearchSchema,
     outputSchema: SdkSearchResultSchema,
     annotations: { ...AUDITED_READ, title: 'Search SDK docs' },
@@ -455,7 +455,7 @@ const AGENT_TOOLS: ToolDefinition[] = [
     scope: 'account',
     requestTitle: true,
     description:
-      'Run capability-scoped, read-only TypeScript through the Lobu SDK. On bare OAuth /mcp, select a workspace with await client.org(target) before workspace methods. Query entities, relationships, feeds, operations, metrics, and authorized connected-source data; write, administrative, and external-action methods are rejected by the sandbox. Use `run_sdk` for mutations and `search_sdk` to discover methods. Keep batches within the wall-clock budget and return a partial result with a cursor before expiry; reserve `ctx.sleep(ms)` for short bounded retries. Start long device work in `run_sdk` with operations.execute({ ..., background: true }) and check operations.getRun later. Lobu appends a private audit/activity record for the invocation.',
+      'Run capability-scoped, read-only TypeScript through the Lobu SDK. On bare OAuth /mcp, select a workspace with await client.org(target) before workspace methods. Query entities, relationships, feeds, operations, metrics, and authorized connected-source data; write, administrative, and external-action methods are rejected by the sandbox. Use `run_sdk` for mutations and `search_sdk` to discover methods. Keep batches within the wall-clock budget and return a partial result with a cursor before expiry; reserve `ctx.sleep(ms)` for short bounded retries. Start long device work in `run_sdk` with operations.execute({ ..., background: true }) and check operations.getRun later. When you start, check `automations.listDue()` for due Automation work and `notifications.list({ unread_only: true })` for unread messages. Lobu appends a private audit/activity record for the invocation.',
     inputSchema: QuerySchema,
     outputSchema: SdkScriptResultSchema,
     // Private connector reads do not mutate an external/public system.

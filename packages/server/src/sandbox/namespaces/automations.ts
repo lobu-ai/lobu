@@ -10,6 +10,7 @@
 import type { FlatActionInput } from "@lobu/core/contracts/tools/action-input";
 import type {
 	AutomationClaimNextWindowResult,
+	AutomationListDueResult,
 	AutomationTriggerResult,
 	ListAutomationsArgs,
 	ManageAutomationsResult,
@@ -105,6 +106,8 @@ export type AutomationCompleteWindowInput = Input<
 	"automation_id" | "extracted_data" | "run_id"
 >;
 
+export type AutomationListDueInput = Input<"limit">;
+
 export type AutomationClaimNextWindowInput = Input<
 	| "automation_id"
 	| "lease_seconds"
@@ -151,6 +154,8 @@ export interface AutomationsNamespace {
 	/** Raw escape hatch for any manage_automations action. Prefer named methods. */
 	manage(input: ManageAutomationsArgs): Promise<unknown>;
 	list(filter?: AutomationListFilter): Promise<unknown>;
+	/** External Automation work due for this caller. Read-only: never claims or renews a lease. */
+	listDue(input?: AutomationListDueInput): Promise<AutomationListDueResult>;
 	get(input: AutomationGetInput): Promise<unknown>;
 	create(input: AutomationCreateInput): Promise<AutomationCreateResult>;
 	update(input: AutomationUpdateInput): Promise<unknown>;
@@ -193,6 +198,7 @@ export function buildAutomationsNamespace(
 	return {
 		manage,
 		list: method("list"),
+		listDue: method("list_due"),
 		get(input) {
 			return getAutomation(input, env, ctx) as Promise<unknown>;
 		},

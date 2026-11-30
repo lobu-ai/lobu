@@ -1,4 +1,5 @@
 import { encodeExternalAutomationClaimOwner } from '../../../automations/external-claim-owner';
+import { externalWorkCreatorScope } from '../../../automations/external-activity';
 import type {
   AutomationClaimNextWindowContext,
   AutomationClaimNextWindowResult,
@@ -150,9 +151,10 @@ export async function handleClaimNextWindow(
       next_run_at: string | Date | null;
       schedule_auto_paused_at: string | Date | null;
       triggers: AutomationTrigger[] | null;
+      created_by: string | null;
     }>`
       SELECT organization_id, schedule, next_run_at, schedule_auto_paused_at, managed_agent_id, device_worker_id, agent_kind,
-             triggers, execution_config->'executor'->>'kind' AS executor_kind
+             triggers, created_by, execution_config->'executor'->>'kind' AS executor_kind
       FROM automations
       WHERE id = ${automationId}
         AND organization_id = ${ctx.organizationId}
@@ -210,6 +212,15 @@ export async function handleClaimNextWindow(
         WHERE id = ${runId}
       `;
     } else {
+      // A member below admin claims only the external work they created, the
+      // same scope list_due shows them. Checked before any write.
+      const creator = externalWorkCreatorScope(ctx);
+      if (creator && automation.created_by !== creator) {
+        throw new ToolUserError(
+          `Automation ${automationId} was created by another member. Only its creator or a workspace owner or admin can claim its external work.`,
+          403
+        );
+      }
       // Reconcile expired leases first: the expiry may be the failure that
       // pauses the Automation. A paused Automation hands out no new window,
       // queued or not; only a person's Run now (trigger) resumes it.

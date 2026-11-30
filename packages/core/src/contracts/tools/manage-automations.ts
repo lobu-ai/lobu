@@ -524,6 +524,10 @@ export const ManageAutomationsSchema = Type.Object(
             "Create an Automation. Put the task statement in `prompt` and reusable know-how in `skills`; either satisfies the instruction requirement, and an event trigger with execution 'turn' may omit both.",
         }),
         Type.Literal("list", { description: "List Automations." }),
+        Type.Literal("list_due", {
+          description:
+            "List external Automation work due for the authenticated caller: windows ready to claim and runs this caller already holds. Read-only: it never creates a run or renews a lease. Follow each item's next_action (claim_next_window), then finish with complete_window.",
+        }),
         Type.Literal("update", { description: "Patch Automation config." }),
         Type.Literal("create_version", {
           description: "Create a new versioned Automation config.",
@@ -907,7 +911,7 @@ export const ManageAutomationsSchema = Type.Object(
         minimum: 1,
         maximum: 500,
         description:
-          "[list/get_feedback] Maximum records to return (max: 500). get_feedback defaults to 50; list defaults to all matching Automations.",
+          "[list/list_due/get_feedback] Maximum records to return (max: 500). get_feedback defaults to 50; list defaults to all matching Automations; list_due defaults to 20 and caps at 50.",
       })
     ),
   },
@@ -1123,6 +1127,34 @@ export type AutomationClaimNextWindowResult = Static<
   typeof AutomationClaimNextWindowResultSchema
 >;
 
+/**
+ * External Automation work due for the caller. `claimed_by_you` is a run the
+ * caller already leases (continue it with run_id); `due` is a window ready for
+ * a new claim. `due_at` is the active run's creation time, else next_run_at.
+ */
+export const AutomationListDueResultSchema = Type.Object({
+  action: Type.Literal("list_due"),
+  due: Type.Array(
+    Type.Object({
+      automation_id: Type.Integer(),
+      name: Type.String(),
+      state: Type.Union([Type.Literal("due"), Type.Literal("claimed_by_you")]),
+      run_id: Type.Optional(Type.Integer()),
+      due_at: Type.String(),
+      next_action: Type.Object({
+        method: Type.Literal("automations.claimNextWindow"),
+        input: Type.Object({
+          automation_id: Type.String(),
+          run_id: Type.Optional(Type.Integer()),
+        }),
+      }),
+    })
+  ),
+});
+export type AutomationListDueResult = Static<
+  typeof AutomationListDueResultSchema
+>;
+
 export const AutomationTriggerExecutionSchema = Type.Union([
   Type.Object({
     lane: Type.Literal("managed_agent"),
@@ -1192,6 +1224,7 @@ export const ManageAutomationsResultSchema = Type.Union([
     action: Type.Literal("list"),
     automations: Type.Array(Type.Record(Type.String(), Type.Unknown())),
   }),
+  AutomationListDueResultSchema,
   Type.Object({
     action: Type.Literal("create"),
     automation_id: Type.String(),

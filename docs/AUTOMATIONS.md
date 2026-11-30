@@ -235,34 +235,45 @@ when a due window has no new or changed source content, `claimNextWindow`
 books it as a completed no-op run, advances the schedule, and returns a
 `status: "completed"` receipt (`skipped_unchanged: true`, the window bounds and
 the run id) instead of handing out a window. A receipt needs no
-`completeWindow`: refresh activity. Set `skip_if_unchanged: false` on the schedule trigger when the
+`completeWindow`: refresh `listDue`. Set `skip_if_unchanged: false` on the schedule trigger when the
 client must see every due window, empty or not.
 Every failure of an external run counts toward the auto-pause policy below,
 whatever started it (schedule, manual trigger or event) and whether or not the
 Automation has a schedule: a lease that expires from `claimed` or `running`,
 recovered by another claim, a trigger or the stale-run sweep, and a claimed
 window whose source read fails. While an external Automation is auto-paused,
-`automation_due` omits it (queued runs included), and `claimNextWindow` and a
+`automations.listDue` omits it (queued runs included), and `claimNextWindow` and a
 trigger from an agent, OAuth client or PAT answer 409. A person's Run now in a
 web session is the resume: it clears the pause and the counter, restarts the
 schedule, and queues the run.
 
-An authorized agent should query `operations.listActivity({ kinds:
-["automation_due"] })` on startup, between tasks, and approximately every minute
-while its own scheduler is awake. This is a read-only wrapper of the existing
-`list_activity` action. It returns due external work and the caller's unfinished
-claims, with `next_action` pointing to `automations.claimNextWindow`. Other live
-claim owners are excluded. Completed history cannot displace due work in this
-filtered view; unfiltered activity preserves human attention notifications.
+An authorized client runs one loop per workspace, after `client.org(slug)`:
 
-The caller owns wakeups. MCP instructions advise polling but do not start a
-scheduler, and device daemon credentials retain their existing worker-only
-scope. Select each authorized workspace explicitly with `client.org(slug)`;
-`agent_id` is a display filter, not authenticated identity. Discovery does not
-claim, renew a lease, mark notifications read, or send messages. Claim before
-processing, renew before lease expiry, and complete even quiet windows with
-empty output. On a claim conflict, refresh activity. Existing reactions decide
-whether completion should send a notification.
+1. `automations.listDue()` returns external work due for the caller: windows
+   ready to claim (`state: "due"`) and runs the caller already leases
+   (`state: "claimed_by_you"`, with `run_id`). Each item's `next_action` names the
+   `automations.claimNextWindow` input. Other live claim owners are excluded, and
+   completed history never displaces due work. Read
+   `notifications.list({ unread_only: true })` alongside it for messages.
+2. `automations.claimNextWindow(next_action.input)` leases the window. Take the
+   task from the first page's `context.instructions`, the prompt and skills of the
+   run's pinned version, never a cached copy. A `status: "completed"` receipt
+   needs no further call.
+3. `automations.completeWindow({ automation_id, run_id, window_token,
+   extracted_data })` finishes every claimed window, quiet ones included with
+   empty output. A 409 means the work changed or another client claimed it:
+   refresh `listDue`.
+
+A signed-in member below admin sees and claims only the external Automations
+they created; claiming another member's answers 403. Owners and admins work the
+whole workspace, and a lease the caller already holds stays resumable.
+
+The caller owns wakeups. MCP instructions advise checking on startup or wake but
+do not start a scheduler, and device daemon credentials retain their existing
+worker-only scope. `listDue` does not claim, renew a lease, mark notifications
+read, or send messages. Renew with `claimNextWindow` and the `run_id` before the
+lease expires. Existing reactions decide whether completion should send a
+notification.
 
 ### Source capture and independent polling
 
@@ -283,8 +294,7 @@ Automation stops capture and invalidates its change-read cursors.
 
 Discover subscriptions explicitly with `operations.listActivity({ kinds:
 ["source_changes"] })`, then follow its `knowledge.read` action. These cards
-mean configured subscriptions, not new arrivals or a shared unread count. They
-do not displace claimed/due work in default activity. To enumerate more than
+mean configured subscriptions, not new arrivals or a shared unread count. To enumerate more than
 an activity page, list Automations and inspect their capture triggers.
 
 ```ts

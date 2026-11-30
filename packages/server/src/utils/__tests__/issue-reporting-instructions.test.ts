@@ -10,13 +10,12 @@ describe('direct MCP issue reporting instructions', () => {
   it.each([
     ['configured', inbox],
     ['unset', null],
-  ])('keeps writes, approvals and issue reporting inside the limit when the inbox is %s', (_, target) => {
+  ])('fits the whole instructions inside the limit when the inbox is %s', (_, target) => {
     const text = directMcpInstructions(target);
     const reporting = text.indexOf('### Reporting Lobu issues');
-    const end = text.indexOf('\n\n', reporting);
     expect(text.indexOf('### Writes and approvals')).toBeLessThan(reporting);
     expect(reporting).toBeGreaterThan(0);
-    expect(end).toBeLessThan(CLAUDE_CODE_INSTRUCTION_LIMIT);
+    expect(text.length).toBeLessThanOrEqual(CLAUDE_CODE_INSTRUCTION_LIMIT);
   });
 
   it('names the configured inbox, and only discovery when there is none', () => {

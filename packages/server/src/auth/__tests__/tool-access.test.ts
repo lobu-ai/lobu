@@ -826,7 +826,7 @@ manage_auth_profiles: list_auth_profiles=read+public get_auth_profile=read+publi
 manage_operations: list_available=read+public execute=write list_runs=read+public get_run=read+public cancel=write confirm=write list_activity=read+public approve=write reject=write approve_batch=write reject_batch=write ?=read
 notify: list_inboxes=read+public submit=write send=admin ?=read
 manage_schedules: create=admin list=admin update=admin pause=admin cancel=admin ?=read
-manage_automations: create=admin list=read+public update=admin create_version=admin complete_window=write claim_next_window=write trigger=write delete=admin set_reaction_script=admin get_versions=read+public get_version_details=read+public get_component_reference=read+public submit_feedback=admin get_feedback=read+public list_promoted=read create_from_version=admin ?=read
+manage_automations: create=admin list=read+public list_due=read update=admin create_version=admin complete_window=write claim_next_window=write trigger=write delete=admin set_reaction_script=admin get_versions=read+public get_version_details=read+public get_component_reference=read+public submit_feedback=admin get_feedback=read+public list_promoted=read create_from_version=admin ?=read
 get_automation: read+public ?=read+public
 read_knowledge: read+public ?=read+public
 manage_classifiers: create=admin list=read+public delete=admin classify=admin ?=read

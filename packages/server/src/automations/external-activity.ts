@@ -3,8 +3,19 @@ import { automationArrivalSettleMs } from '../utils/window-utils';
 import type { ToolContext } from '../tools/registry';
 import { encodeExternalAutomationClaimOwner } from './external-claim-owner';
 import { externalAutomationPredicate } from '../tools/admin/manage_automations/executors';
+import { isAdminOrOwnerRole } from '../tools/access-control';
 
 export type ExternalActivityCaller = Pick<ToolContext, 'userId' | 'agentId' | 'clientId'>;
+
+/**
+ * The creator a caller's external Automation work is scoped to. A signed-in
+ * member below admin works only the external Automations they created; owners
+ * and admins work the whole workspace, and a caller without a user (an agent
+ * token) keeps the agent assignment filter instead. Null means no creator scope.
+ */
+export function externalWorkCreatorScope(caller: Pick<ToolContext, 'userId' | 'memberRole'>): string | null {
+  return caller.userId && !isAdminOrOwnerRole(caller.memberRole) ? caller.userId : null;
+}
 
 /** Subscription discovery, not a per-client unread count or processing acknowledgment. */
 export async function listExternalSourceSubscriptions(params: {
@@ -27,15 +38,17 @@ export async function listExternalSourceSubscriptions(params: {
 /** Read current config + active runs only. Discovery never creates a run or renews a lease. */
 export async function listExternalAutomationWork(params: {
   organizationId: string;
-  caller: ExternalActivityCaller;
-  agentId?: string;
+  caller: ExternalActivityCaller & Pick<ToolContext, 'memberRole'>;
   limit: number;
 }) {
   const { caller, organizationId, limit } = params;
   if (!caller.userId && !caller.agentId && !caller.clientId) return [];
   const owner = encodeExternalAutomationClaimOwner(caller);
   const sql = getDb();
-  const agentFilter = params.agentId ? sql`AND a.managed_agent_id = ${params.agentId}` : sql``;
+  const creator = externalWorkCreatorScope(caller);
+  // A lease the caller already holds stays visible so it can be finished.
+  const creatorFilter = creator
+    ? sql`AND (a.created_by = ${creator} OR active.claimed_by = ${owner})` : sql``;
   const identityFilter = caller.agentId
     ? sql`AND (active.claimed_by = ${owner}
         OR (active.id IS NOT NULL AND (active.agent_id IS NULL OR active.agent_id = ${caller.agentId}))
@@ -63,7 +76,7 @@ export async function listExternalAutomationWork(params: {
     WHERE a.organization_id = ${organizationId} AND a.status = 'active'
       -- An auto-paused Automation offers no work, not even a queued run.
       AND a.schedule_auto_paused_at IS NULL
-      ${agentFilter} ${identityFilter}
+      ${creatorFilter} ${identityFilter}
       AND (
         (active.executor_kind = 'external' AND active.status IN ('claimed', 'running') AND active.claimed_by = ${owner})
         OR (active.executor_kind = 'external' AND active.status = 'pending')

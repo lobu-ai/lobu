@@ -8,6 +8,7 @@
  * - update: Modify config (model, schedule, sources)
  * - create_version: Create a new version for an automation (prompt/schema/sources)
  * - create_from_version: Create a new automation from an existing version
+ * - list_due: List external Automation work due for the caller (read-only)
  * - claim_next_window: Atomically lease expected work and return bounded context
  * - complete_window: Complete a window using window_token from read_knowledge
  * - trigger: Manually trigger an automation run
@@ -79,6 +80,7 @@ import {
 } from './manage_automations/version-actions';
 import { handleCompleteWindow } from './manage_automations/complete-window';
 import { handleClaimNextWindow } from './manage_automations/claim-next-window';
+import { handleListDue } from './manage_automations/list-due';
 import { handleTrigger, handleSetReactionScript } from './manage_automations/trigger';
 import {
   handleSubmitFeedback,
@@ -168,6 +170,8 @@ async function manageAutomationsImpl(
     } else {
       await requireOrgReadAccess(pgSql, ctx);
     }
+  } else if (args.action === 'list_due') {
+    await requireOrgReadAccess(pgSql, ctx);
   } else if (args.action === 'update' && args.automation_id) {
     await requireAutomationAccess(pgSql, [args.automation_id], ctx, 'write');
   } else if (args.action === 'trigger' && args.automation_id) {
@@ -1114,6 +1118,7 @@ const runManageAutomations = defineFlatActionTool<ManageAutomationsArgs, ManageA
   {
     create: flatAction((args, ctx, env) => handleCreate(args, env, ctx)),
     list: flatAction((args: ManageAutomationsArgs, ctx, env) => handleList(args, env, ctx)),
+    list_due: flatAction((args, ctx) => handleListDue(args, ctx)),
     update: flatAction((args, ctx, env) => handleUpdate(args, env, ctx)),
     create_version: flatAction((args, ctx, env) => handleCreateVersion(args, env, ctx)),
     complete_window: flatAction((args, ctx, env) => handleCompleteWindow(args, env, ctx)),

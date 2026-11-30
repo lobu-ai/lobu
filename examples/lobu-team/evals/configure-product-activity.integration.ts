@@ -202,10 +202,8 @@ test("native cutover preserves bound Slack delivery and the checkpoint", async (
 
   expect(new Date(stored.next_run_at).getTime()).toBeGreaterThan(Date.now());
   await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '1 second' WHERE id = ${id}`;
-  const activity = (await workspace.owner.operations.listActivity({
-    kinds: ["automation_due"],
-  })) as { items: Array<{ automation_id: number }> };
-  expect(activity.items.map((item) => item.automation_id)).not.toContain(
+  const activity = await workspace.owner.automations.listDue();
+  expect(activity.due.map((item) => item.automation_id)).not.toContain(
     Number(id)
   );
 
@@ -246,10 +244,8 @@ test("native cutover preserves bound Slack delivery and the checkpoint", async (
     claimed.context.window_end
   );
   expect(new Date(advanced.next_run_at).getTime()).toBeGreaterThan(Date.now());
-  const after = (await workspace.owner.operations.listActivity({
-    kinds: ["automation_due"],
-  })) as { items: unknown[] };
-  expect(after.items).toEqual([]);
+  const after = await workspace.owner.automations.listDue();
+  expect(after.due).toEqual([]);
 });
 
 test("native migration pauses cadence without changing a claimed definition", async () => {

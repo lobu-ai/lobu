@@ -63,8 +63,8 @@ function renderSchemaFields(schema: unknown): string {
 export type WorkspaceInstructionAudience = 'managed-agent' | 'direct-mcp';
 
 /**
- * How agents report a Lobu problem. Kept near the top of the direct MCP
- * instructions: Claude Code reads only the first 4096 characters.
+ * How agents report a Lobu problem. Closes the direct MCP instructions, which
+ * must fit in full within the 4096 characters Claude Code reads.
  */
 export function issueReportingInstructions(
   target: IssueInbox | null = issueInbox()
@@ -88,34 +88,28 @@ export function directMcpInstructions(
     "Lobu provides access to persistent workspace memory. Use Lobu's tools only when they are relevant to the user's request.",
     '',
     '### Empty workspace',
-    '- If a read shows the workspace has no saved memories and no connections, offer the user one first step: save one preference they state, or connect one source (for example Gmail). Offer it once, and save or connect only after the user agrees.',
+    '- If a read shows no saved memories and no connections, offer one first step once: save a preference the user states, or connect a source (for example Gmail). Act only after the user agrees.',
     '',
     '### Read tools',
-    '- `search_memory` searches saved workspace memory.',
-    "- `search_memory` does not search live source-backed records. When its `coverage.source_entity_types` lists entity types, look a named record up with `client.entities.list({ entity_type, search: <the record's name, not the whole question>, limit: 5 })` through `query_sdk` in that workspace (`client.org(workspace_slug)`), then verify the candidates. Local matches or an empty result do not show what the live source contains.",
-    '- On a multi-workspace grant, `search_memory` accepts a singular `workspace` argument to narrow to one of the granted workspaces; every other tool stays in the current workspace.',
-    '- `search_sdk` discovers documented SDK methods and connector capabilities.',
-    '- `query_sdk` runs capability-scoped, read-only TypeScript.',
-    '- `query_sql` runs member-safe, read-only SQL.',
-    '- Use read tools to discover workspace-specific schema and capabilities instead of assuming they exist.',
-    '- Pass `title`, a short human-friendly heading for the result (e.g. "Companies missing a domain"), on every `run_sdk`, `query_sdk`, and `query_sql` call. The activity feed shows it on the call; without it the feed reads only the tool name.',
+    '- `search_memory` searches saved memory. On a multi-workspace grant its singular `workspace` argument narrows to one granted workspace; every other tool stays in the current workspace.',
+    "- `search_memory` does not search live source-backed records. When its `coverage.source_entity_types` lists entity types, look a named record up with `client.entities.list({ entity_type, search: <the record's name, not the whole question>, limit: 5 })` through `query_sdk` in that workspace (`client.org(workspace_slug)`), then verify the candidates. A local or empty result does not show what the live source contains.",
+    '- `search_sdk` discovers SDK methods and connector capabilities; `query_sdk` runs read-only TypeScript; `query_sql` runs member-safe, read-only SQL. Discover workspace schema and capabilities instead of assuming them.',
+    '- Pass `title`, a short human heading (e.g. "Companies missing a domain"), on every `run_sdk`, `query_sdk` and `query_sql` call; the activity feed shows it.',
     '',
     '### Writes and approvals',
-    '- `save_memory` stores a requested fact or note. Use it only when the user asks to remember or save information, or explicitly confirms a proposed save.',
-    '- `run_sdk` can create, update, or delete workspace data and can invoke connector operations. Use it only for a user-requested action; use `query_sdk` for reads and `dry_run=true` to preview supported writes.',
-    '- For connector operations, treat `operation_key` as an opaque manifest identifier: copy it exactly from `operations.listAvailable` and never derive it from the display name. If no returned operation matches, refresh discovery instead of inventing a key.',
-    '- A policy-gated operation returns `status: "pending_approval"` and a `run_id`. Call `get_approval` with that run id to show the canonical review card. Treat a pending operation as waiting, not failed.',
+    '- `save_memory` stores a requested fact or note. Use it only when the user asks or confirms a proposed save. Do not infer permission to store conversation details, personal information, relationships or files because they were mentioned.',
+    '- `run_sdk` creates, updates or deletes workspace data and invokes connector operations, only for a user-requested action; `dry_run=true` previews supported writes.',
+    '- Copy a connector `operation_key` exactly from `operations.listAvailable`; never derive it from the display name. If none matches, refresh discovery.',
+    '- A policy-gated operation returns `status: "pending_approval"` and a `run_id`: call `get_approval` with it to show the review card, and treat it as waiting, not failed.',
     `- ${PENDING_CHECK_INSTRUCTION}`,
-    '- Do not infer permission to store conversation details, preferences, personal information, relationships, or files merely because they were mentioned.',
     '- Do not request, expose, or return authentication secrets.',
     '',
-    issueReportingInstructions(target),
-    '',
     '### Staying up to date',
-    '- When the user has authorized ongoing Automation processing, connected MCP agents (including agents running on a device) should read `operations.listActivity` on startup, between tasks, and roughly every 60 seconds while their own scheduler is awake. Select the intended workspace with `client.org(slug)` first.',
-    '- Use `kinds: ["automation_due"]` for due work and owned unfinished claims; read unfiltered activity for notifications. Follow each returned `next_action`. Take the task from `context.instructions` on the claim (the prompt and skills of the version the run is pinned to), never from a cached copy; only the first page of a window carries it. Process bounded source pages, and always call `automations.completeWindow`, including quiet windows with empty output. A claim with `status: "completed"` had nothing new and was already booked as a no-op: do not call completeWindow. A 409 means work changed or another client claimed it. Refresh activity in both cases.',
-    '- The Automation schedule and timezone own cadence. Polling only discovers work: it does not acknowledge notifications, renew leases, or send messages. Refresh claims with `claimNextWindow` before their lease expires. Keep the same authenticated agent/client identity when resuming.',
-    '- MCP does not wake a sleeping client. Arrange wakeups in your own scheduler; use bounded calls, not a sleep loop inside `run_sdk`. A paired device daemon token only serves its existing worker poll and is not permission to use workspace MCP tools.',
+    '- On startup or wake, after `client.org(slug)`, read `client.automations.listDue()` and `client.notifications.list({ unread_only: true })`. Reading claims, renews and acknowledges nothing.',
+    '- When the user has authorized Automation processing, follow each due item\'s `next_action` via `run_sdk` and take the task from the claim\'s `context.instructions`. Always finish with `automations.completeWindow`, even for empty output; a claim with `status: "completed"` needs none, and a 409 means refresh `listDue`.',
+    '- MCP does not wake clients; arrange wakeups with your own scheduler.',
+    '',
+    issueReportingInstructions(target),
   ].join('\n');
 }
 
