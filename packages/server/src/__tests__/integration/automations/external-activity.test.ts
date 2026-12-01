@@ -468,7 +468,7 @@ describe('external Automation activity', () => {
     return blocks.slice(1).find((block) => block.text.startsWith(`Lobu (${orgSlug}):`))?.text ?? null;
   }
 
-  it('tells a direct MCP client what is waiting, at most once a minute per session', async () => {
+  it('tells a direct MCP client what is waiting, once per interval per session', async () => {
     // Each fresh session checks right away; a session that just checked waits.
     const fresh = () => mcpSession(ctx.userId!);
     const owner = await fresh();

@@ -279,9 +279,11 @@ Between polls, a direct MCP client's tool results (formatted, not
 `X-MCP-Format: json`) end with one extra text block per workspace the call acted
 in when something is waiting, for example `Lobu (acme): 1 Automation due, 2
 unread notifications`. A bare account session gets it for the workspaces it
-reached through `org_slug` or `client.org()`. Each client session checks a
-workspace at most once a minute, so the line appears at most that often however
-many calls the client makes. Work the client already claimed, managed-agent
+reached through `org_slug` or `client.org()`. Each server replica checks a
+client session's workspace about once a minute, so the line repeats roughly that
+often however many calls the client makes. The line always reflects current
+state; it is a hint, not a delivery record, so polling remains the source of
+truth. Work the client already claimed, managed-agent
 sessions, and due work for members without write access are left out.
 
 ### Source capture and independent polling

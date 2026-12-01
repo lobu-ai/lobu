@@ -66,9 +66,11 @@ async function countUnread(ctx: ToolContext, userId: string): Promise<number> {
  *
  * Due work is what `automations.listDue` returns, minus work this client
  * already claimed: that is in progress. Unread notifications are what
- * `notifications.list({ unread_only: true })` returns. Each client session
- * checks a workspace at most once per interval, so the line, and the reads
- * behind it, appear at most once a minute however many calls the client makes.
+ * `notifications.list({ unread_only: true })` returns. Each replica checks a
+ * client session's workspace about once per interval, so the line, and the
+ * reads behind it, repeat roughly once a minute however many calls the client
+ * makes. The line always states current state and records nothing, so a
+ * session served by several replicas only sees it a little more often.
  */
 export async function buildAttentionNotice(ctx: ToolContext): Promise<string | null> {
   const { organizationId, userId } = ctx;
