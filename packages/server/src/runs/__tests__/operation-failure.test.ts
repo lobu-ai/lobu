@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { dependencyUnavailableError } from '../../connectors/dependency-unavailable';
+import { dependencyUnavailableFailure } from '../../connectors/dependency-unavailable';
 import { describeOperationFailure, operationFailureMessage, recordOperationFailure } from '../operation-failure';
 
 const failure = {
@@ -32,7 +32,7 @@ describe('operation failure grouping', () => {
   it('reads the dependency marker as structure, not prose', () => {
     const report = describeOperationFailure({
       ...failure,
-      errorMessage: dependencyUnavailableError('browser_setup_required', 'Choose a paired Chrome browser for this connection before running it.'),
+      errorMessage: dependencyUnavailableFailure('browser_setup_required', 'Choose a paired Chrome browser for this connection before running it.').error_message,
     });
     expect(report.kind).toBe('dependency');
     expect(report.code).toBe('browser_setup_required');
