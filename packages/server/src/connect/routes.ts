@@ -146,8 +146,14 @@ async function unusableConnectLink(
     connection_id: number | null;
     status: string;
   }>`
-    SELECT organization_id, connector_key, connection_id, status
-    FROM connect_tokens WHERE token = ${token} LIMIT 1
+    SELECT ct.organization_id, ct.connector_key, c.id AS connection_id, ct.status
+    FROM connect_tokens ct
+    LEFT JOIN connections c
+      ON c.id = ct.connection_id
+     AND c.organization_id = ct.organization_id
+     AND c.deleted_at IS NULL
+    WHERE ct.token = ${token}
+    LIMIT 1
   `;
 
   const userId = await sessionUserId(c);
