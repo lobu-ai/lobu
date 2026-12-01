@@ -10,15 +10,15 @@ import { deleteNotification } from '../../../notifications/service';
 import { MAX_WORKSPACE_EVENT_DEPTH, MAX_WORKSPACE_EVENT_CAUSAL_AUTOMATIONS } from '../../../automations/workspace-event-contract';
 import { dispatchPendingAutomationRuns } from '../../../automations/automation';
 import { runAutomationScriptTask } from '../../../automations/script-task';
-import * as preparationTasks from '../../../automations/preparation-task';
 import * as reactionTasks from '../../../automations/reaction-task';
 import * as queue from '../../../runs/queue-service';
 import { initWorkspaceProvider } from '../../../workspace';
 import { AUTOMATION_RUN_SOURCE } from '../../../gateway/automation-run-session';
 import { buildAutomationRunConversationId } from '../../../gateway/permissions/automation-run-intent';
-import triageIssueReport from '../../../../../../examples/lobu-team/issue-triage.reaction';
+import triageIssueReport, { input as triageInput } from '../../../../../../examples/lobu-team/issue-triage.reaction';
 import teamConfig from '../../../../../../examples/lobu-team/lobu.config';
 import type { ReactionClient, ReactionContext } from '@lobu/connector-sdk';
+import type { AutomationClaimNextWindowResult } from '@lobu/core/contracts/tools/manage-automations';
 
 const ISSUE_DATA = {
   kind: 'bug',
@@ -72,17 +72,23 @@ async function fixture() {
     const entity = teamConfig.entities!.find((type) => type.key === key)!;
     await receiverSdk.entitySchema.createType({ slug: key, name: key, metadata_schema: { type: 'object', properties: entity.properties } });
   }
+  // Inbox activation reaches agent-run subscribers; triage itself is external.
   const agent = await createTestAgent({ organizationId: receiver.org.id, ownerUserId: receiver.user.id });
+  const subscriber = await receiverSdk.automations.create({ slug: 'synthetic-issue-subscriber', managed_agent_id: agent.agentId,
+    prompt: 'Read the delivered report.', triggers: [{ kind: 'event', source: 'workspace', event_types: ['product.issue'],
+      execution: 'window', active_run: 'queue' }] });
+  const automationId = Number(subscriber.automation_id);
   const triage = teamConfig.automations!.find((automation) => automation.slug === 'product-issue-triage')!;
-  const created = await receiverSdk.automations.create({ slug: 'synthetic-issue-triage', managed_agent_id: agent.agentId,
+  expect(triage.agent).toBeUndefined();
+  const created = await receiverSdk.automations.create({ slug: 'synthetic-issue-triage',
     prompt: triage.prompt, triggers: triage.triggers,
     sources: Object.entries(triage.sources!).map(([name, source]) => ({ name, ...(typeof source === 'string' ? { query: source } : source) })),
     reaction_script: reactionSource,
   });
-  const automationId = Number(created.automation_id);
+  const triageId = Number(created.automation_id);
   const message = { organization: receiver.org.slug, inbox: 'product.issue', title: 'Source sync fails',
     body: 'Expected a successful sync; received a failure after authorization.', data: ISSUE_DATA };
-  return { sender, receiver, sdk, receiverSdk, automationId, agentId: agent.agentId, sql, message };
+  return { sender, receiver, sdk, receiverSdk, automationId, triageId, agentId: agent.agentId, sql, message };
 }
 
 async function activate(f: Awaited<ReturnType<typeof fixture>>, eventId: number, organizationId = f.receiver.org.id) {
@@ -93,16 +99,36 @@ async function activate(f: Awaited<ReturnType<typeof fixture>>, eventId: number,
   await activateWorkspaceEventTask(queued.action_input.payload);
 }
 
-async function prepareRun(f: Awaited<ReturnType<typeof fixture>>, runId: number) {
-  const [task] = await f.sql`SELECT id FROM runs WHERE parent_run_id = ${runId} AND action_key = 'automation-preparation'`;
-  expect(task).toBeDefined();
-  await f.sql`UPDATE runs SET status = 'claimed', claimed_by = 'synthetic-issue-preparation', claimed_at = now() WHERE id = ${task.id}`;
-  await preparationTasks.runAutomationPreparationTask({ organizationId: f.receiver.org.id,
-    automationId: f.automationId, sourceRunId: runId }, TEST_ENV, Number(task.id));
-  const [run] = await f.sql`SELECT id, status, approved_input, run_metadata FROM runs WHERE id = ${runId}`;
-  expect(run.status).toBe('pending');
-  expect(run.run_metadata.preparation_sources.reports).toHaveLength(1);
-  return run;
+/** Claim the due triage window the way an external MCP client does. */
+async function claimTriage(f: Awaited<ReturnType<typeof fixture>>, arrival: 'spaced' | 'one-instant' = 'spaced') {
+  // Reports land after the window mark and behind the claim horizon: one
+  // submission after another, or all stored in the same instant.
+  const spacing = arrival === 'spaced' ? 1 : 0;
+  await f.sql`UPDATE events e SET created_at = now() - interval '5 seconds' + arrival.position * ${spacing} * interval '1 millisecond'
+    FROM (SELECT id, row_number() OVER (ORDER BY id) AS position FROM events
+      WHERE organization_id = ${f.receiver.org.id} AND semantic_type = 'product.issue') arrival
+    WHERE e.id = arrival.id`;
+  await f.sql`UPDATE automations SET next_window_start = now() - interval '1 hour',
+    next_run_at = now() - interval '1 minute' WHERE id = ${f.triageId}`;
+  const claim = () => f.receiverSdk.automations.claimNextWindow({
+    automation_id: String(f.triageId) }) as Promise<AutomationClaimNextWindowResult>;
+  let claimed = await claim();
+  // The empty range ahead of a shared arrival instant is booked as a no-op;
+  // the reports themselves are due at the next schedule slot.
+  if (claimed.status === 'completed' && arrival === 'one-instant') {
+    await f.sql`UPDATE automations SET next_run_at = now() - interval '1 minute' WHERE id = ${f.triageId}`;
+    claimed = await claim();
+  }
+  if (claimed.status !== 'claimed') throw new Error('Expected a claimed triage window');
+  const [run] = await f.sql`SELECT claimed_by FROM runs WHERE id = ${claimed.run_id}`;
+  expect(String(run.claimed_by)).toMatch(/^external:/);
+  return claimed;
+}
+
+function triageContext(f: Awaited<ReturnType<typeof fixture>>, claimed: Extract<AutomationClaimNextWindowResult,
+  { status: 'claimed' }>, reports: unknown[]) {
+  return { extracted_data: { reports }, window: { automation_id: f.triageId, run_id: claimed.run_id,
+    window_start: claimed.context.window_start, window_end: claimed.context.window_end } } as ReactionContext;
 }
 
 function automationSdk(f: Awaited<ReturnType<typeof fixture>>, automationId: number, runId: number, ctx = f.receiver.ctx) {
@@ -338,43 +364,26 @@ describe('published notification inbox end to end', () => {
   it('attaches user evidence to existing issues and creates only one task across reaction retries', async () => {
     const f = await fixture();
     const receipt = { id: Number((await f.sdk.notifications.submit({ ...f.message, idempotency_key: 'e2e-report' })).receipt) };
-    await activate(f, receipt.id);
     const issue = await f.receiverSdk.entities.create({ entity_type: 'issue', name: 'Synthetic production error', slug: 'synthetic-issue',
       metadata: { fingerprint: '0123456789abcdef0123456789abcdef', status: 'ongoing', kind: 'system', seen_24h: 17 } });
     if (!issue.entity) throw new Error('Missing issue');
-    const [queued] = await f.sql`SELECT id FROM runs WHERE automation_id = ${f.automationId} AND run_type = 'automation'`;
-    const run = await prepareRun(f, Number(queued.id));
-    expect(run.run_metadata.preparation_sources.reports).toEqual([{ id: receipt.id,
-      origin_id: expect.any(String) }]);
-    const context = {
-      extracted_data: { reports: [{ report_id: receipt.id, summary: 'A user reports that the authorized source sync fails. Reproduction remains pending.', kind: 'bug', issue_id: issue.entity.id }] },
-      sources: run.run_metadata.preparation_sources,
-      window: { automation_id: f.automationId, run_id: Number(run.id), window_start: run.approved_input.window_start, window_end: run.approved_input.window_end },
-    } as ReactionContext;
+    const claimed = await claimTriage(f);
+    expect(claimed.context.sources?.reports).toEqual([expect.objectContaining({ id: receipt.id, title: f.message.title,
+      payload_data: ISSUE_DATA, inbox_submission: expect.objectContaining({ organization_id: f.sender.org.id }) })]);
+    const decision = { report_id: receipt.id, summary: 'A user reports that the authorized source sync fails. Reproduction remains pending.',
+      kind: 'bug', issue_id: issue.entity.id };
+    const context = triageContext(f, claimed, [decision]);
     const client = f.receiverSdk as unknown as ReactionClient;
-    expect(await f.sql.begin((tx) => queue.claimPendingAutomationRun(tx, { runId: Number(run.id),
-      automationId: f.automationId, claimedBy: 'synthetic-issue-analysis', status: 'running' }))).toBe(true);
-    const read = await f.receiverSdk.knowledge.read({ automation_id: f.automationId, run_id: Number(run.id) }) as {
-      window_token: string; sources: Record<string, unknown[]>;
-    };
-    expect(read.sources.reports).toEqual(context.sources!.reports);
-    // The dispatched agent's own session reads its run without naming it.
-    const agentSdk = buildClientSDK({ ...f.receiver.ctx, agentId: f.agentId, actingAutomationId: f.automationId,
-      sourceContext: { source: AUTOMATION_RUN_SOURCE,
-        conversationId: buildAutomationRunConversationId(f.agentId, f.automationId, Number(run.id)) } }, TEST_ENV);
-    const sessionRead = await agentSdk.knowledge.read({ automation_id: f.automationId }) as { sources: Record<string, unknown[]> };
-    expect(sessionRead.sources.reports).toEqual(context.sources!.reports);
-    const complete = (reports: unknown[]) => f.receiverSdk.automations.completeWindow({ automation_id: String(f.automationId),
-      run_id: Number(run.id), window_token: read.window_token, extracted_data: { reports } });
+    const complete = (reports: unknown[]) => f.receiverSdk.automations.completeWindow({ automation_id: String(f.triageId),
+      run_id: claimed.run_id, window_token: claimed.context.window_token, extracted_data: { reports } });
     // Reject oversized extraction before the source run completes or any
     // side effect executes, rather than failing after the 200th SDK call.
-    await expect(complete(Array.from({ length: 100 }, () => (context.extracted_data.reports as unknown[])[0]))).rejects.toThrow(/reports: must NOT have more than 1 items/);
-    await expect(complete([])).rejects.toThrow(/reports: must NOT have fewer than 1 items/);
+    await expect(complete(Array.from({ length: 21 }, () => decision))).rejects.toThrow(/reports: must NOT have more than 20 items/);
     expect(await f.sql`SELECT e.id FROM entities e JOIN entity_types t ON t.id = e.entity_type_id
       WHERE e.organization_id = ${f.receiver.org.id} AND t.slug = 'task'`).toHaveLength(0);
-    await complete(context.extracted_data.reports as unknown[]);
-    const [reaction] = await f.sql`SELECT id FROM runs WHERE parent_run_id = ${run.id} AND action_key = 'automation-reaction'`;
-    const payload = { organizationId: f.receiver.org.id, automationId: f.automationId, sourceRunId: Number(run.id) };
+    await complete([decision]);
+    const [reaction] = await f.sql`SELECT id FROM runs WHERE parent_run_id = ${claimed.run_id} AND action_key = 'automation-reaction'`;
+    const payload = { organizationId: f.receiver.org.id, automationId: f.triageId, sourceRunId: claimed.run_id };
     expect(await reactionTasks.runAutomationReactionTask(payload, TEST_ENV, Number(reaction.id))).toEqual({ status: 'success' });
     expect(await reactionTasks.runAutomationReactionTask(payload, TEST_ENV, Number(reaction.id))).toEqual({ status: 'success' });
     const first = await triageIssueReport(context, client);
@@ -389,10 +398,13 @@ describe('published notification inbox end to end', () => {
     expect(evidence[0].linked_issue).toBe(true);
     const [unchanged] = await f.sql`SELECT metadata FROM entities WHERE id = ${issue.entity.id}`;
     expect(unchanged.metadata).toMatchObject({ seen_24h: 17, status: 'ongoing' });
-    const outside = { ...context, extracted_data: { reports: [{ report_id: receipt.id + 1000000, summary: 'Outside report', kind: 'bug' }] } } as ReactionContext;
-    await expect(triageIssueReport(outside, client)).rejects.toThrow('in this inbox');
-    await expect(triageIssueReport({ ...context, extracted_data: { reports: [] } }, client)).rejects.toThrow('every report');
-    const wrongIssue = { ...context, extracted_data: { reports: [{ report_id: receipt.id, summary: 'Reported failure', kind: 'bug', issue_id: tasks[0].id }] } } as ReactionContext;
+    // A decision outside the window, a missing one and a repeated one all
+    // leave the report with its one task.
+    for (const reports of [[{ ...decision, report_id: receipt.id + 1000000 }], [], [decision, decision]])
+      expect(await triageIssueReport(triageContext(f, claimed, reports), client)).toEqual(first);
+    expect(await f.sql`SELECT e.id FROM entities e JOIN entity_types t ON t.id = e.entity_type_id
+      WHERE e.organization_id = ${f.receiver.org.id} AND t.slug = 'task'`).toHaveLength(1);
+    const wrongIssue = triageContext(f, claimed, [{ ...decision, issue_id: tasks[0].id }]);
     // An already persisted decision is replayed instead of rematched.
     expect(await triageIssueReport(wrongIssue, client)).toEqual(first);
   });
@@ -416,13 +428,9 @@ describe('published notification inbox end to end', () => {
     if (!issue.entity) throw new Error('Missing issue');
     const receipt = Number((await f.sdk.notifications.submit({ ...f.message, idempotency_key: 'fingerprinted-report',
       data: { ...ISSUE_DATA, evidence: { run_ids: [101, 108], failure_fingerprint: fingerprint } } })).receipt);
-    await activate(f, receipt);
-    const [queued] = await f.sql`SELECT id FROM runs WHERE automation_id = ${f.automationId} AND run_type = 'automation'`;
-    const run = await prepareRun(f, Number(queued.id));
-    const context = { sources: run.run_metadata.preparation_sources, window: { automation_id: f.automationId, run_id: Number(run.id),
-      window_start: run.approved_input.window_start, window_end: run.approved_input.window_end },
+    const claimed = await claimTriage(f);
     // The model found no issue; the cited fingerprint still names it.
-    extracted_data: { reports: [{ report_id: receipt, summary: 'Reported connect failure; not yet reproduced.', kind: 'bug' }] } } as ReactionContext;
+    const context = triageContext(f, claimed, [{ report_id: receipt, summary: 'Reported connect failure; not yet reproduced.', kind: 'bug' }]);
     expect(await triageIssueReport(context, f.receiverSdk as unknown as ReactionClient))
       .toMatchObject({ reports: [{ report_id: receipt, task_id: expect.any(Number) }] });
     const [evidence] = await f.sql`SELECT ${issue.entity.id}::bigint = ANY(entity_ids) AS linked_issue, payload_data FROM events
@@ -433,36 +441,112 @@ describe('published notification inbox end to end', () => {
     expect(unchanged.metadata).toMatchObject({ seen_24h: 2, status: 'new' });
   });
 
-  it('keeps burst deliveries in separate bounded runs, including reports larger than the preparation budget', async () => {
+  it('triages a burst of reports in one external window and books a quiet window as a no-op', async () => {
     const f = await fixture();
     const receiptIds: number[] = [];
     for (let index = 0; index < 3; index++) {
       const receipt = await f.sdk.notifications.submit({ ...f.message, title: `Synthetic burst report ${index}`,
         data: { ...ISSUE_DATA, references: ['https://example.com/' + 'a'.repeat(8000)] }, idempotency_key: `burst-${index}` });
       receiptIds.push(Number(receipt.receipt));
-      await activate(f, Number(receipt.receipt));
     }
-    const queued = await f.sql`SELECT id FROM runs WHERE automation_id = ${f.automationId} AND run_type = 'automation' ORDER BY id`;
-    expect(queued).toHaveLength(receiptIds.length);
-    for (const [index, queuedRun] of queued.entries()) {
-      const run = await prepareRun(f, Number(queuedRun.id));
-      const sources = run.run_metadata.preparation_sources;
-      expect(sources.reports[0].id).toBe(receiptIds[index]);
-      expect(Buffer.byteLength(JSON.stringify(sources))).toBeLessThan(1024);
-      const context = { sources, window: { automation_id: f.automationId, run_id: Number(run.id),
-        window_start: run.approved_input.window_start, window_end: run.approved_input.window_end },
-      extracted_data: { reports: [{ report_id: receiptIds[index], summary: 'Synthetic user-reported failure; verification pending.', kind: 'bug' }] } } as ReactionContext;
-      const client = f.receiverSdk as unknown as ReactionClient;
-      await expect(triageIssueReport({ ...context, extracted_data: { reports: receiptIds.map((report_id) => ({ report_id,
-        summary: 'Cannot batch queued deliveries', kind: 'bug' })) } }, client)).rejects.toThrow('exactly once');
-      await expect(triageIssueReport({ ...context, extracted_data: { reports: [{ report_id: receiptIds[(index + 1) % receiptIds.length],
-        summary: 'Another queued delivery', kind: 'bug' }] } }, client)).rejects.toThrow('in this inbox');
-      expect(await triageIssueReport(context, client)).toMatchObject({ reports: [{ report_id: receiptIds[index], task_id: expect.any(Number) }] });
+    const claimed = await claimTriage(f);
+    expect((claimed.context.sources?.reports as Array<{ id: number }>).map((report) => Number(report.id)).sort())
+      .toEqual([...receiptIds].sort());
+    // Arrives after the claimed window closed, so it belongs to the next one.
+    const late = Number((await f.sdk.notifications.submit({ ...f.message, title: 'Synthetic late report',
+      idempotency_key: 'burst-late' })).receipt);
+    const decide = (ids: number[]) => ids.map((report_id) => ({ report_id,
+      summary: 'Synthetic user-reported failure; verification pending.', kind: 'bug' }));
+    const completeAndReact = async (window: typeof claimed, ids: number[]) => {
+      await f.receiverSdk.automations.completeWindow({ automation_id: String(f.triageId), run_id: window.run_id,
+        window_token: window.context.window_token, extracted_data: { reports: decide(ids) } });
+      const [reaction] = await f.sql`SELECT id FROM runs WHERE parent_run_id = ${window.run_id} AND action_key = 'automation-reaction'`;
+      expect(await reactionTasks.runAutomationReactionTask({ organizationId: f.receiver.org.id, automationId: f.triageId,
+        sourceRunId: window.run_id }, TEST_ENV, Number(reaction.id))).toEqual({ status: 'success' });
+    };
+    // The client skips the first report and decides one outside its window:
+    // the skipped report still gets a task and the late one waits its turn.
+    await completeAndReact(claimed, [...receiptIds.slice(1), late]);
+    const triaged = await f.sql`SELECT (payload_data->>'report_id')::bigint AS report_id FROM events
+      WHERE organization_id = ${f.receiver.org.id} AND metadata->>'_lobu_idempotency_key' LIKE 'issue-triage:%'`;
+    expect(triaged.map((row) => Number(row.report_id)).sort((a, b) => a - b)).toEqual([...receiptIds].sort((a, b) => a - b));
+    // The late report is the next window's only arrival.
+    await f.sql`UPDATE events SET created_at = ${claimed.context.window_end}::timestamptz + interval '1 millisecond' WHERE id = ${late}`;
+    await f.sql`UPDATE automations SET next_run_at = now() - interval '1 minute' WHERE id = ${f.triageId}`;
+    const next = await f.receiverSdk.automations.claimNextWindow({ automation_id: String(f.triageId) }) as AutomationClaimNextWindowResult;
+    if (next.status !== 'claimed') throw new Error('Expected the late report window');
+    expect((next.context.sources?.reports as Array<{ id: number }>).map((report) => Number(report.id))).toEqual([late]);
+    await completeAndReact(next, [late]);
+    const tasks = await f.sql`SELECT e.id FROM entities e JOIN entity_types t ON t.id = e.entity_type_id
+      WHERE e.organization_id = ${f.receiver.org.id} AND t.slug = 'task'`;
+    expect(tasks).toHaveLength(receiptIds.length + 1);
+    // Reaction writes are not reports: a quiet window needs no client.
+    await f.sql`UPDATE automations SET next_run_at = now() - interval '1 minute' WHERE id = ${f.triageId}`;
+    expect(await f.receiverSdk.automations.claimNextWindow({ automation_id: String(f.triageId) }))
+      .toMatchObject({ status: 'completed', skipped_unchanged: true });
+  });
+
+  it('drains a burst larger than one window across consecutive windows', async () => {
+    const f = await fixture();
+    const triage = teamConfig.automations!.find((automation) => automation.slug === 'product-issue-triage')!;
+    const ceiling = triage.triggers!.find((trigger) => trigger.kind === 'schedule')!.max_window_events!;
+    // A window the reaction would reject can never complete.
+    expect(ceiling).toBeLessThanOrEqual(triageInput.properties.reports.maxItems);
+    const receiptIds: number[] = [];
+    for (let index = 0; index < ceiling + 2; index++) {
+      receiptIds.push(Number((await f.sdk.notifications.submit({ ...f.message, title: `Synthetic burst report ${index}`,
+        idempotency_key: `overflow-${index}` })).receipt));
     }
+    const reported = (window: Extract<AutomationClaimNextWindowResult, { status: 'claimed' }>) =>
+      (window.context.sources?.reports as Array<{ id: number }>).map((report) => Number(report.id)).sort((a, b) => a - b);
+    const completeAndReact = async (window: Extract<AutomationClaimNextWindowResult, { status: 'claimed' }>) => {
+      await f.receiverSdk.automations.completeWindow({ automation_id: String(f.triageId), run_id: window.run_id,
+        window_token: window.context.window_token, extracted_data: { reports: reported(window).map((report_id) => ({ report_id,
+          summary: 'Synthetic user-reported failure; verification pending.', kind: 'bug' })) } });
+      const [reaction] = await f.sql`SELECT id FROM runs WHERE parent_run_id = ${window.run_id} AND action_key = 'automation-reaction'`;
+      expect(await reactionTasks.runAutomationReactionTask({ organizationId: f.receiver.org.id, automationId: f.triageId,
+        sourceRunId: window.run_id }, TEST_ENV, Number(reaction.id))).toEqual({ status: 'success' });
+    };
+    const first = await claimTriage(f);
+    expect(reported(first)).toEqual(receiptIds.slice(0, ceiling));
+    await completeAndReact(first);
+    // The rest is due at once, with no wait for the next schedule slot.
+    const rest = await f.receiverSdk.automations.claimNextWindow({ automation_id: String(f.triageId) }) as AutomationClaimNextWindowResult;
+    if (rest.status !== 'claimed') throw new Error('Expected the rest of the burst');
+    expect(reported(rest)).toEqual(receiptIds.slice(ceiling));
+    await completeAndReact(rest);
     const tasks = await f.sql`SELECT e.id FROM entities e JOIN entity_types t ON t.id = e.entity_type_id
       WHERE e.organization_id = ${f.receiver.org.id} AND t.slug = 'task'`;
     expect(tasks).toHaveLength(receiptIds.length);
-    const alerts = await f.receiverSdk.notifications.list({ limit: 50 });
-    expect(alerts.notifications).toHaveLength(receiptIds.length * 2);
   });
+
+  it('keeps every report visible when one arrival instant outgrows the decision list', async () => {
+    const f = await fixture();
+    const limit = triageInput.properties.reports.maxItems;
+    const receiptIds: number[] = [];
+    for (let index = 0; index < limit + 6; index++) {
+      receiptIds.push(Number((await f.sdk.notifications.submit({ ...f.message, title: `Synthetic flood report ${index}`,
+        idempotency_key: `flood-${index}` })).receipt));
+    }
+    // Stored in one instant, the reports cannot be split across windows.
+    const claimed = await claimTriage(f, 'one-instant');
+    expect(claimed.context.sources?.reports).toHaveLength(receiptIds.length);
+    const decide = (ids: number[]) => ids.map((report_id) => ({ report_id,
+      summary: 'Synthetic user-reported failure; verification pending.', kind: 'bug' }));
+    const complete = (ids: number[]) => f.receiverSdk.automations.completeWindow({ automation_id: String(f.triageId),
+      run_id: claimed.run_id, window_token: claimed.context.window_token, extracted_data: { reports: decide(ids) } });
+    await expect(complete(receiptIds)).rejects.toThrow(/must NOT have more than 20 items/);
+    await complete(receiptIds.slice(0, limit));
+    const [reaction] = await f.sql`SELECT id FROM runs WHERE parent_run_id = ${claimed.run_id} AND action_key = 'automation-reaction'`;
+    expect(await reactionTasks.runAutomationReactionTask({ organizationId: f.receiver.org.id, automationId: f.triageId,
+      sourceRunId: claimed.run_id }, TEST_ENV, Number(reaction.id))).toEqual({ status: 'success' });
+    // Every decided report and four undecided ones get a task; one alert
+    // names the two the run had no call budget left for.
+    const tasks = await f.sql`SELECT e.id FROM entities e JOIN entity_types t ON t.id = e.entity_type_id
+      WHERE e.organization_id = ${f.receiver.org.id} AND t.slug = 'task'`;
+    expect(tasks).toHaveLength(limit + 4);
+    const [untriaged] = await f.sql`SELECT count(*)::int AS alerts FROM events WHERE organization_id = ${f.receiver.org.id}
+      AND metadata->>'_lobu_idempotency_key' = ${`issue-report-untriaged:${claimed.run_id}`}`;
+    expect(untriaged.alerts).toBe(1);
+  }, 60_000);
 });

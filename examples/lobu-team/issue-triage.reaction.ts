@@ -1,18 +1,14 @@
-import type {
-  AutomationScriptContext,
-  ReactionClient,
-  ReactionContext,
-} from "@lobu/connector-sdk";
+import type { ReactionClient, ReactionContext } from "@lobu/connector-sdk";
 
 export const input = {
   type: "object",
   properties: {
     reports: {
       type: "array",
-      minItems: 1,
-      // The trigger queues one run per delivery. Keeping that boundary also
-      // bounds completion to at most eight SDK calls, below the 200-call quota.
-      maxItems: 1,
+      // A window with no reports completes with an empty list.
+      minItems: 0,
+      // Bounds completion below the 200-call SDK quota; see REPORT_CAPACITY.
+      maxItems: 20,
       items: {
         type: "object",
         properties: {
@@ -39,87 +35,102 @@ interface Decision {
   issue_id?: number;
 }
 
+interface WindowReport {
+  id: number;
+  title: string | null;
+  report_key: string;
+  failure_fingerprint: string | null;
+}
+
+// The SDK allows 200 calls a run. One window read, at most eight calls per
+// report and one alert leave room for 24 reports: every decision the schema
+// admits, plus four reports that came back without one.
+const REPORT_CAPACITY = 24;
+const WINDOW_READ_LIMIT = 1000;
+const UNDECIDED_SUMMARY =
+  "No triage decision was returned for this report. Read the report and triage it manually.";
+
 const literal = (value: string) => `'${value.replace(/'/g, "''")}'`;
 function id(value: unknown): number {
   if (!Number.isSafeInteger(value) || Number(value) <= 0)
     throw new Error("Expected a positive record id");
   return Number(value);
 }
-
-interface ReportPointer {
-  id: number;
-  origin_id: string;
-}
-
-/** Bind one accepted notification event by its durable trigger pointer. */
-export async function prepare(
-  ctx: AutomationScriptContext,
-  client: ReactionClient
-): Promise<{ reports: ReportPointer[] }> {
-  const signal = ctx.trigger_signals?.[0] as
-    | { source?: string; event_type?: string; event_id?: number }
-    | undefined;
-  if (
-    ctx.trigger_signals?.length !== 1 ||
-    signal?.source !== "workspace" ||
-    signal.event_type !== "product.issue"
-  )
-    throw new Error("Expected one queued issue report delivery");
-  const reports = (await client.query(`
-    SELECT id, origin_id FROM events
-    WHERE id = ${id(signal.event_id)} AND semantic_type = 'product.issue'
-      AND metadata->'inbox_submission'->>'inbox' = 'product.issue'
-    LIMIT 1
-  `)) as ReportPointer[];
-  if (reports.length !== 1)
-    throw new Error("Issue report is not accessible in this inbox");
-  return { reports };
+function instant(value: unknown): string {
+  const parsed = typeof value === "string" ? new Date(value) : undefined;
+  if (!parsed || Number.isNaN(parsed.getTime()))
+    throw new Error("Expected the run's arrival window bounds");
+  return literal(parsed.toISOString());
 }
 
 /** The inbox belongs to this example. Shared runtime knows no report keys,
  * task/issue semantics, recipient identifiers, or reporting policy.
+ *
+ * External clients claim the scheduled window and return one decision per
+ * report that arrived in it. The completed run's own arrival bounds name that
+ * set. The arrival mark has already moved past the window when this runs, so
+ * nothing reads these reports again: a report that came back without a
+ * decision still gets a task, a decision for a report outside the window is
+ * ignored, and reports beyond the call budget are named in one alert.
  */
 export default async function triageIssueReport(
   ctx: ReactionContext,
   client: ReactionClient
 ): Promise<Record<string, unknown>> {
   const decisions = ctx.extracted_data.reports as Decision[];
-  const expected = ctx.sources?.reports as ReportPointer[] | undefined;
-  if (
-    !Array.isArray(decisions) ||
-    decisions.length !== 1 ||
-    !Array.isArray(expected) ||
-    expected.length !== 1 ||
-    id(expected[0].id) !== id(decisions[0].report_id)
-  )
-    throw new Error(
-      "Expected every report in this inbox delivery exactly once"
-    );
-  const pointer = expected[0];
+  if (!Array.isArray(decisions))
+    throw new Error("Expected a list of issue triage decisions");
+  const reports = (await client.query(`
+    SELECT e.id, e.title,
+      md5(e.origin_id) AS report_key,
+      e.payload_data->'evidence'->>'failure_fingerprint' AS failure_fingerprint
+    FROM events e
+    WHERE e.semantic_type = 'product.issue'
+      AND e.metadata->'inbox_submission'->>'inbox' = 'product.issue'
+      AND e.created_at >= ${instant(ctx.window.window_start)}::timestamptz
+      AND e.created_at < ${instant(ctx.window.window_end)}::timestamptz
+    ORDER BY e.id
+    LIMIT ${WINDOW_READ_LIMIT}
+  `)) as WindowReport[];
+  // The first decision for a report stands.
+  const decisionFor = new Map<number, Decision>();
+  for (const decision of decisions) {
+    const reportId = id(decision.report_id);
+    if (!decisionFor.has(reportId)) decisionFor.set(reportId, decision);
+  }
+  const decided = reports.filter((report) =>
+    decisionFor.has(Number(report.id))
+  );
+  const undecided = reports.filter(
+    (report) => !decisionFor.has(Number(report.id))
+  );
+  const opened = Math.max(
+    0,
+    Math.min(undecided.length, REPORT_CAPACITY - decided.length)
+  );
+  const work = [
+    ...decided.map((report) => ({
+      report,
+      decision: decisionFor.get(Number(report.id)) as Decision,
+    })),
+    ...undecided.slice(0, opened).map((report) => ({
+      report,
+      decision: {
+        report_id: Number(report.id),
+        summary: UNDECIDED_SUMMARY,
+        kind: "bug",
+      } as Decision,
+    })),
+  ];
   const source = {
     automation_id: id(ctx.window.automation_id),
     run_id: id(ctx.window.run_id),
   };
   const results: Array<{ report_id: number; task_id: number }> = [];
-  for (const decision of decisions) {
-    const reportId = id(decision.report_id);
-    const [report] = (await client.query(`
-      SELECT e.id, e.title,
-        md5(e.origin_id) AS report_key,
-        e.payload_data->'evidence'->>'failure_fingerprint' AS failure_fingerprint
-      FROM events e
-      WHERE e.id = ${reportId} AND e.semantic_type = 'product.issue'
-        AND e.metadata->'inbox_submission'->>'inbox' = 'product.issue'
-        AND e.origin_id = ${literal(pointer.origin_id)}
-      LIMIT 1
-    `)) as Array<{
-      id: number;
-      title: string | null;
-      report_key: string;
-      failure_fingerprint: string | null;
-    }>;
-    if (!report || !/^[0-9a-f]{32}$/.test(report.report_key))
-      throw new Error("Issue report is not in this inbox delivery");
+  for (const { report, decision } of work) {
+    const reportId = id(Number(report.id));
+    if (!/^[0-9a-f]{32}$/.test(report.report_key))
+      throw new Error("Issue report has no stable source identity");
     if (
       !decision.summary?.trim() ||
       decision.summary.length > 2000 ||
@@ -152,7 +163,8 @@ export default async function triageIssueReport(
         `)) as Array<{ id: number }>;
         if (tracked) issueId = id(Number(tracked.id));
       }
-      const targets = [decision.task_id, issueId].filter(
+      let matchedTaskId = decision.task_id;
+      const targets = [matchedTaskId, issueId].filter(
         (value): value is number => value !== undefined
       );
       if (targets.length) {
@@ -160,22 +172,17 @@ export default async function triageIssueReport(
           SELECT e.id, e.entity_type FROM entities e
           WHERE e.id IN (${targets.map(id).join(",")}) AND e.deleted_at IS NULL
         `)) as Array<{ id: number; entity_type: string }>;
-        for (const [target, expected] of [
-          [decision.task_id, "task"],
-          [issueId, "issue"],
-        ] as const) {
-          if (
-            target !== undefined &&
-            !records.some(
-              (row) => Number(row.id) === target && row.entity_type === expected
-            )
-          )
-            throw new Error(
-              "Issue report target is not an accessible task or issue"
-            );
-        }
+        const accessible = (target: number | undefined, expected: string) =>
+          target !== undefined &&
+          records.some(
+            (row) => Number(row.id) === target && row.entity_type === expected
+          );
+        // A match that is not an accessible record of its kind is dropped:
+        // the report gets its own task instead of failing the whole window.
+        if (!accessible(matchedTaskId, "task")) matchedTaskId = undefined;
+        if (!accessible(issueId, "issue")) issueId = undefined;
       }
-      taskId = decision.task_id;
+      taskId = matchedTaskId;
       if (!taskId) {
         const slug = `issue-report-${report.report_key}`;
         const find = () =>
@@ -244,5 +251,15 @@ export default async function triageIssueReport(
     });
     results.push({ report_id: reportId, task_id: id(Number(taskId)) });
   }
-  return { reports: results };
+  const untriaged = undecided.length - opened;
+  if (untriaged > 0) {
+    await client.notifications.send({
+      title: "Lobu issue reports need manual triage",
+      body: `${untriaged}${reports.length === WINDOW_READ_LIMIT ? " or more" : ""} issue reports stored between ${new Date(String(ctx.window.window_start)).toISOString()} and ${new Date(String(ctx.window.window_end)).toISOString()} have no task. Triage them from the product.issue inbox.`,
+      recipients: "admins",
+      idempotency_key: `issue-report-untriaged:${source.run_id}`,
+      automation_source: source,
+    });
+  }
+  return { reports: results, untriaged };
 }
