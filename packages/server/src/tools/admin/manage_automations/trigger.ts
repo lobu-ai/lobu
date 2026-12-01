@@ -8,6 +8,7 @@ import { transform } from "esbuild";
 import { getDb, type DbClient } from "../../../db/client";
 import type { Env } from "../../../index";
 import { isLobuGatewayRunning } from "../../../lobu/gateway";
+import { planExternalRecoveryWindow } from "../../../runs/queue-service";
 import { ToolUserError } from "../../../utils/errors";
 import logger from "../../../utils/logger";
 import { stableJson } from "../../../utils/insert-event";
@@ -239,6 +240,7 @@ export async function handleTrigger(
   }
   const automationIdString = args.automation_id;
   const automationId = Number(automationIdString);
+  const recoveryWindow = await planExternalRecoveryWindow(ctx.organizationId, automationId);
 
   const queued = await sql.begin(async (tx) => {
     // Manual trigger recovery must reconcile an expired external window lease
@@ -252,6 +254,7 @@ export async function handleTrigger(
       automationId,
       "manual",
       tx,
+      recoveryWindow,
     );
     const loaded = await loadTriggerExecution(
       tx,
