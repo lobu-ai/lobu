@@ -9,6 +9,7 @@ import type { Env } from '../../../index';
 import {
   claimPendingAutomationRun,
   createAutomationRunInTransaction,
+  planExternalRecoveryWindow,
 } from '../../../runs/queue-service';
 import { classifyRunOutcome, SUPERSEDED_BY_ARRIVAL_MARK } from '../../../runs/run-outcome';
 import { ToolUserError } from '../../../utils/errors';
@@ -139,6 +140,8 @@ export async function handleClaimNextWindow(
 
   const sql = getDb();
   const owner = encodeExternalAutomationClaimOwner(ctx);
+  const recoveryWindow =
+    args.run_id == null ? await planExternalRecoveryWindow(ctx.organizationId, automationId) : undefined;
   const claimedWindow = await sql.begin(async (tx) => {
     const [automation] = await tx<{
       organization_id: string;
@@ -358,6 +361,7 @@ export async function handleClaimNextWindow(
               deviceWorkerId: automation.device_worker_id,
               agentKind: automation.agent_kind,
               sourceFingerprint,
+              recoveryWindow,
             },
             tx
           );

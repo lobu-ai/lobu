@@ -910,6 +910,54 @@ describe('Automation window claim and recovery', () => {
     await expect(completeClaim(claimed)).resolves.toMatchObject({ completed_now: true, content_linked: 100 });
   }, 30_000);
 
+  it('bounds a recovering claim on a one-connection database pool', async () => {
+    const matched = await seedRecoveryBacklog();
+    const healthy = await claim();
+    await sql`UPDATE runs SET expires_at = NOW() - INTERVAL '1 second' WHERE id = ${healthy.run_id}`;
+    const previousPoolMax = process.env.DB_POOL_MAX;
+    await closeDbSingleton();
+    clearAuthCacheForTests();
+    process.env.DB_POOL_MAX = '1';
+    try {
+      // The source read needs a connection of its own, so it must run before
+      // the claim's transaction takes the only one.
+      const retried = await claim();
+      expect(retried.context.window_end).toBe(matched[100].toISOString());
+    } finally {
+      await closeDbSingleton();
+      clearAuthCacheForTests();
+      if (previousPoolMax === undefined) delete process.env.DB_POOL_MAX;
+      else process.env.DB_POOL_MAX = previousPoolMax;
+    }
+  }, 30_000);
+
+  it('rechecks a newest-first limited source against the shortened recovery range', async () => {
+    await seedRecoveryBacklog();
+    // Newest 150 first: cutting at the 101st row still selects 150 rows from
+    // the shorter range, so the cut must be checked again.
+    await api.automations.createVersion({
+      automation_id: String(automationId),
+      prompt: 'Extract signals from the newest posts.',
+      sources: [
+        {
+          name: 'content',
+          query: "SELECT id, occurred_at, payload_text FROM events WHERE semantic_type = 'content' ORDER BY occurred_at DESC, id DESC LIMIT 150",
+        },
+      ],
+    });
+    await failRun(dayStart(1));
+    const triggered = (await api.automations.trigger({
+      automation_id: String(automationId),
+    })) as { run_id: number };
+    expect((await runWindow(triggered.run_id)).window_truncated).toBe('true');
+    const claimed = await claim({ limit: 500 });
+    expect(claimed.run_id).toBe(triggered.run_id);
+    const count = claimed.context.sources?.content.length ?? 0;
+    expect(count).toBeGreaterThan(0);
+    expect(count).toBeLessThanOrEqual(100);
+    await expect(completeClaim(claimed)).resolves.toMatchObject({ completed_now: true, content_linked: count });
+  }, 30_000);
+
   it('requires the latest lease token alongside earlier source pages', async () => {
     const start = dayStart(1);
     for (let index = 0; index < 3; index++) {

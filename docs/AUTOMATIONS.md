@@ -371,7 +371,9 @@ An external processor gets the whole range too, except while it recovers. When
 a failed or lease-expired window still sits at the mark, or the window that
 reached the mark was itself cut short, the next window ends after about 100 of
 the Automation's own event-source rows; other arrivals in the workspace, and
-context, metric and live feed sources, do not count. The remainder is due as
+context, metric and live feed sources, do not count. Each source is rerun over
+the shorter range, so one that orders and limits itself (newest first, say)
+also returns at most about 100 rows. The remainder is due as
 soon as that window completes, so a backlog that outgrew one turn drains in
 chunks instead of expiring the lease until the Automation pauses. The run
 stores the shorter bounds, and the claim and `completeWindow` use them.

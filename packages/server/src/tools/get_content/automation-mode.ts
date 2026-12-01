@@ -563,9 +563,8 @@ async function loadAutomationSourceSet(sql: DbClient, automationId: number) {
 }
 
 /**
- * The arrival time of the first stored event past `rowLimit` matches in any of
- * the Automation's own event sources over [windowStart, windowEnd). Ending the
- * window there leaves at most about `rowLimit` matches per source in it.
+ * An arrival cutoff for [windowStart, windowEnd) that leaves at most about
+ * `rowLimit` matches in each of the Automation's own event sources.
  * Undefined when no event source has more, or when it has no event source:
  * context, metric and live feed sources do not consume stored arrivals.
  *
@@ -587,48 +586,74 @@ export async function automationEventSourceCutoff(args: {
   const canonicalNames = new Set(
     eventSources.filter(hasCanonicalEventProjection).map((source) => source.name)
   );
-  const results = await executeDataSources(
-    eventSources.map(({ name, query }) => ({ name, query })),
-    {
-      organizationId,
-      userId,
-      entityIds: parsePgNumberArray(row.entity_ids),
-      windowStart: args.windowStart,
-      windowEnd: args.windowEnd,
-      excludeProducedByAutomationId: args.automationId,
-    },
-    args.sql,
-    {
-      throwOnError: true,
-      entityReadRestrictions: await entityReadRestrictions(args.sql, { organizationId, userId }),
-      wrapQuery: (scopedQuery, queryParams, sourceName) => {
-        // Custom event SQL is only required to project `id`; read it through
-        // to_jsonb unless the projection is canonical.
-        const idExpr = canonicalNames.has(sourceName)
-          ? '_automation_cut.id'
-          : `(to_jsonb(_automation_cut) ->> 'id')::bigint`;
-        const params = [...queryParams, organizationId, args.rowLimit];
-        return {
-          // security-allowed: scopedQuery is the validated, scoped source SQL;
-          // the organization and offset are bound parameters.
-          sql:
-            `SELECT _cut_event.created_at FROM (${scopedQuery}) AS _automation_cut ` +
-            `JOIN public.events _cut_event ON _cut_event.id = ${idExpr} ` +
-            `AND _cut_event.organization_id = $${params.length - 1} ` +
-            `ORDER BY _cut_event.created_at OFFSET $${params.length} LIMIT 1`,
-          params,
-        };
+  const queries = eventSources.map(({ name, query }) => ({ name, query }));
+  const entityIds = parsePgNumberArray(row.entity_ids);
+  const restrictions = await entityReadRestrictions(args.sql, { organizationId, userId });
+  // The arrival time of the first event past `rowLimit` matches in any source
+  // over [windowStart, windowEnd).
+  const firstOverflow = async (windowEnd: string): Promise<Date | undefined> => {
+    const results = await executeDataSources(
+      queries,
+      {
+        organizationId,
+        userId,
+        entityIds,
+        windowStart: args.windowStart,
+        windowEnd,
+        excludeProducedByAutomationId: args.automationId,
       },
+      args.sql,
+      {
+        throwOnError: true,
+        entityReadRestrictions: restrictions,
+        wrapQuery: (scopedQuery, queryParams, sourceName) => {
+          // Custom event SQL is only required to project `id`; read it through
+          // to_jsonb unless the projection is canonical.
+          const idExpr = canonicalNames.has(sourceName)
+            ? '_automation_cut.id'
+            : `(to_jsonb(_automation_cut) ->> 'id')::bigint`;
+          const params = [...queryParams, organizationId, args.rowLimit];
+          return {
+            // security-allowed: scopedQuery is the validated, scoped source SQL;
+            // the organization and offset are bound parameters.
+            sql:
+              `SELECT _cut_event.created_at FROM (${scopedQuery}) AS _automation_cut ` +
+              `JOIN public.events _cut_event ON _cut_event.id = ${idExpr} ` +
+              `AND _cut_event.organization_id = $${params.length - 1} ` +
+              `ORDER BY _cut_event.created_at OFFSET $${params.length} LIMIT 1`,
+            params,
+          };
+        },
+      }
+    );
+    let cutoff: Date | undefined;
+    for (const rows of Object.values(results)) {
+      const createdAt = (rows[0] as { created_at?: string | Date } | undefined)?.created_at;
+      if (createdAt == null) continue;
+      const at = new Date(createdAt);
+      if (!cutoff || at < cutoff) cutoff = at;
     }
-  );
-  let cutoff: Date | undefined;
-  for (const rows of Object.values(results)) {
-    const createdAt = (rows[0] as { created_at?: string | Date } | undefined)?.created_at;
-    if (createdAt == null) continue;
-    const at = new Date(createdAt);
-    if (!cutoff || at < cutoff) cutoff = at;
+    return cutoff;
+  };
+
+  const cutoff = await firstOverflow(args.windowEnd);
+  if (!cutoff) return undefined;
+  // A source that orders and limits itself (newest first, say) selects other
+  // rows from a shorter range, so every cut is checked again. Halving an
+  // oversized range keeps such a source from shedding one page per read.
+  const startMs = Date.parse(args.windowStart);
+  const minimumEndMs = Math.min(startMs + 1, Date.parse(args.windowEnd));
+  let endMs = Math.max(minimumEndMs, cutoff.getTime());
+  while (endMs > minimumEndMs) {
+    const overflow = await firstOverflow(new Date(endMs).toISOString());
+    if (!overflow) break;
+    endMs = Math.max(
+      minimumEndMs,
+      Math.min(overflow.getTime(), startMs + Math.ceil((endMs - startMs) / 2))
+    );
   }
-  return cutoff;
+  // The millisecond mark cannot split arrivals that share one millisecond.
+  return new Date(endMs);
 }
 
 /**
