@@ -1,8 +1,9 @@
 /**
  * DataForSEO Connector (lobu-team project-owned) — SEO reads.
  *
- * Three read-only actions, each a single request:
+ * Four read-only actions, each a single request:
  *
+ *   - `ai_answer({ engine, question })` → one paid answer with cited URLs.
  *   - `serp_live({ keyword, ... })` → Google Organic SERP items (Live POST).
  *   - `keyword_search_volume({ keywords, ... })` → Google Ads search volume
  *     (Live POST).
@@ -73,6 +74,7 @@ interface DataForSeoTask {
 }
 
 interface DataForSeoEnvelope {
+  cost?: number;
   status_code?: number;
   status_message?: string;
   tasks?: DataForSeoTask[];
@@ -121,13 +123,13 @@ async function assertHttpOk(response: Response, label: string): Promise<void> {
   );
 }
 
-async function postLive<T>(
+async function postEnvelope(
   path: string,
   login: string,
   password: string,
   body: unknown,
   fetchImpl: FetchLike = fetch
-): Promise<{ payload: T; cost: number }> {
+): Promise<DataForSeoEnvelope> {
   const response = await fetchImpl(`${API_BASE}${path}`, {
     method: "POST",
     headers: {
@@ -137,7 +139,17 @@ async function postLive<T>(
     body: JSON.stringify(body),
   });
   await assertHttpOk(response, "request");
-  const envelope = (await response.json()) as DataForSeoEnvelope;
+  return (await response.json()) as DataForSeoEnvelope;
+}
+
+async function postLive<T>(
+  path: string,
+  login: string,
+  password: string,
+  body: unknown,
+  fetchImpl: FetchLike = fetch
+): Promise<{ payload: T; cost: number }> {
+  const envelope = await postEnvelope(path, login, password, body, fetchImpl);
   // Classify on the numeric status codes, never on message text.
   if (envelope.status_code !== 20000) {
     throw new Error(
@@ -151,6 +163,74 @@ async function postLive<T>(
     );
   }
   return { payload: task.result as T, cost: task.cost ?? 0 };
+}
+
+const aiEndpoints = {
+  chatgpt: "/ai_optimization/chat_gpt/llm_scraper/live/advanced",
+  gemini: "/ai_optimization/gemini/llm_scraper/live/advanced",
+  google_ai_mode: "/serp/google/ai_mode/live/advanced",
+  claude: "/ai_optimization/claude/llm_responses/live",
+  perplexity: "/ai_optimization/perplexity/llm_responses/live",
+} as const;
+type AiEngine = keyof typeof aiEndpoints;
+
+type AnswerPart = {
+  type?: string;
+  markdown?: string;
+  text?: string;
+  references?: { url?: string }[];
+  annotations?: { url?: string }[];
+  sections?: AnswerPart[];
+  items?: AnswerPart[];
+};
+interface AiResult extends AnswerPart {
+  sources?: { url?: string }[];
+  datetime?: string;
+  model_name?: string;
+  web_search?: boolean;
+}
+
+function readAiAnswer(engine: AiEngine, result: AiResult) {
+  const urls = new Set<string>();
+  function collect(refs?: { url?: string }[]) {
+    for (const ref of refs ?? []) {
+      if (typeof ref?.url === "string" && /^https?:\/\//i.test(ref.url))
+        urls.add(ref.url);
+    }
+  }
+  let answer: string | undefined;
+  if (engine === "claude" || engine === "perplexity") {
+    const messages = (result.items ?? []).filter(
+      (item) => item.type === "message"
+    );
+    answer = messages
+      .map((message) =>
+        (message.sections ?? [])
+          .filter((section) => section.type === "text")
+          .map((section) => {
+            collect(section.annotations);
+            return section.text ?? "";
+          })
+          .join("")
+      )
+      .join("\n");
+  } else if (engine === "google_ai_mode") {
+    const overview = result.items?.find((item) => item.type === "ai_overview");
+    if (overview) {
+      collect(overview.references);
+      for (const block of overview.items ?? []) collect(block.references);
+      answer =
+        overview.markdown ||
+        overview.items
+          ?.map((block) => block.markdown || block.text)
+          .filter(Boolean)
+          .join("\n");
+    }
+  } else {
+    answer = result.markdown;
+    collect(result.sources);
+  }
+  return { answer: answer?.trim() || null, citations: Array.from(urls) };
 }
 
 // ── SERP live ─────────────────────────────────────────────────────────────
@@ -539,7 +619,7 @@ export default class DataForSeoConnector extends ConnectorRuntime {
     name: "DataForSEO",
     description:
       "On-demand SEO reads via DataForSEO Live endpoints plus scheduled rank tracking via the Standard method. Read-only; every paid call reports its cost.",
-    version: "1.1.1",
+    version: "1.2.0",
     faviconDomain: "dataforseo.com",
     authSchema: {
       methods: [
@@ -595,6 +675,23 @@ export default class DataForSeoConnector extends ConnectorRuntime {
       },
     },
     actions: {
+      ai_answer: {
+        key: "ai_answer",
+        name: "Read AI answer",
+        kind: "read",
+        description:
+          "One paid public buyer question. US English web results for ChatGPT, Gemini and Google AI Mode. Claude uses the Haiku API without web search; Perplexity uses the Sonar search API. Returns answered/unavailable, answer text, cited URLs, surface, task ID and provider-reported USD cost (null when unknown).",
+        annotations: { readOnlyHint: true, openWorldHint: true },
+        inputSchema: {
+          type: "object",
+          additionalProperties: false,
+          required: ["engine", "question"],
+          properties: {
+            engine: { type: "string", enum: Object.keys(aiEndpoints) },
+            question: { type: "string", minLength: 1, maxLength: 500 },
+          },
+        },
+      },
       serp_live: {
         key: "serp_live",
         name: "Live SERP",
@@ -636,6 +733,7 @@ export default class DataForSeoConnector extends ConnectorRuntime {
 
   async execute(ctx: ActionContext): Promise<ActionResult> {
     try {
+      if (ctx.actionKey === "ai_answer") return await this.aiAnswer(ctx);
       if (ctx.actionKey === "serp_live") return await this.serpLive(ctx);
       if (ctx.actionKey === "keyword_search_volume")
         return await this.searchVolume(ctx);
@@ -648,6 +746,74 @@ export default class DataForSeoConnector extends ConnectorRuntime {
         error: err instanceof Error ? err.message : String(err),
       };
     }
+  }
+
+  private async aiAnswer(ctx: ActionContext): Promise<ActionResult> {
+    const { engine, question: raw } = ctx.input;
+    if (typeof engine !== "string" || !Object.hasOwn(aiEndpoints, engine))
+      throw new Error("Unsupported AI engine");
+    const question = typeof raw === "string" ? raw.trim() : "";
+    if (!question || Array.from(question).length > 500)
+      throw new Error("question must contain 1 to 500 characters");
+    const selected = engine as AiEngine;
+    const api = selected === "claude" || selected === "perplexity";
+    const request = api
+      ? {
+          user_prompt: question,
+          model_name:
+            selected === "claude" ? "claude-haiku-4-5-20251001" : "sonar",
+          max_output_tokens: 1000,
+          ...(selected === "claude"
+            ? { web_search: false }
+            : { web_search_country_iso_code: "US" }),
+        }
+      : {
+          keyword: question,
+          location_code: DEFAULT_LOCATION_CODE,
+          language_code: DEFAULT_LANGUAGE_CODE,
+        };
+    const { login, password } = readCredentials(ctx.config);
+    const envelope = await postEnvelope(
+      aiEndpoints[selected],
+      login,
+      password,
+      [request],
+      this.fetchImpl
+    );
+    const task = envelope.tasks?.[0];
+    const result: AiResult =
+      envelope.status_code === 20000 &&
+      task?.status_code === 20000 &&
+      Array.isArray(task.result)
+        ? (task.result[0] ?? {})
+        : {};
+    const parsed = readAiAnswer(selected, result);
+    return {
+      success: true,
+      output: {
+        engine: selected,
+        question,
+        surface: api ? "model_api" : "consumer_search",
+        provider_status: task?.status_code ?? envelope.status_code ?? null,
+        provider_task_id: task?.id ?? null,
+        status: parsed.answer ? "answered" : "unavailable",
+        ...parsed,
+        cost: asNumber(task?.cost) ?? asNumber(envelope.cost) ?? null,
+        model: result.model_name ?? null,
+        observed_at: result.datetime ?? null,
+        web_search: result.web_search ?? (selected === "claude" ? false : null),
+        ...(parsed.answer
+          ? {}
+          : {
+              reason:
+                task?.status_code === 20000
+                  ? "No answer text returned"
+                  : (task?.status_message ??
+                    envelope.status_message ??
+                    "No provider result"),
+            }),
+      },
+    };
   }
 
   private async serpLive(ctx: ActionContext): Promise<ActionResult> {
