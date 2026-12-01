@@ -53,7 +53,7 @@ export interface ExecutorClient {
    * paired Owletto extension to claim/complete, and returns the observation
    * — multi-replica safe because the wait is Postgres-mediated.
    */
-  dispatchChromeAction(req: DispatchChromeActionRequest): Promise<Record<string, unknown>>;
+  dispatchChromeAction(req: DispatchChromeActionRequest, signal?: AbortSignal): Promise<Record<string, unknown>>;
   /** Delegate a native device operation on behalf of the running parent action. */
   executeConnectorOperation?(req: ExecuteConnectorOperationRequest, signal?: AbortSignal): Promise<ConnectorOperationResult>;
   /** Spend only the current run's gateway-held HTTP credentials. */
@@ -622,10 +622,11 @@ export class WorkerClient implements ExecutorClient {
    * times out. Throws on failure/timeout with the gateway's error message and
    * the step's own error code.
    */
-  async dispatchChromeAction(req: DispatchChromeActionRequest): Promise<Record<string, unknown>> {
+  async dispatchChromeAction(req: DispatchChromeActionRequest, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const result = await this.requestJson<DispatchChromeActionResponse>(
       '/api/workers/dispatch-chrome-action',
-      req
+      req,
+      signal
     );
     if (result.status === 'completed') {
       return result.output ?? {};

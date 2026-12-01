@@ -1116,6 +1116,9 @@ export async function dispatchChromeAction(c: Context<{ Bindings: Env }>) {
     actionInput: body.action_input ?? {},
     parentRunId: body.parent_run_id,
     visibilityUserId,
+    // The connector worker aborts this request when its own run ends; the
+    // browser step must not be queued or awaited for a caller that left.
+    abortSignal: c.req.raw.signal,
   });
   return c.json(result);
 }

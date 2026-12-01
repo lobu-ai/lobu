@@ -618,7 +618,7 @@ async function executeActionRun(
             worker_id: client.id,
             action_key: actionKey,
             action_input: actionInput,
-          });
+          }, monitor.signal);
         },
       },
     });
