@@ -14,6 +14,8 @@ import * as preparationTasks from '../../../automations/preparation-task';
 import * as reactionTasks from '../../../automations/reaction-task';
 import * as queue from '../../../runs/queue-service';
 import { initWorkspaceProvider } from '../../../workspace';
+import { AUTOMATION_RUN_SOURCE } from '../../../gateway/automation-run-session';
+import { buildAutomationRunConversationId } from '../../../gateway/permissions/automation-run-intent';
 import triageIssueReport from '../../../../../../examples/lobu-team/issue-triage.reaction';
 import teamConfig from '../../../../../../examples/lobu-team/lobu.config';
 import type { ReactionClient, ReactionContext } from '@lobu/connector-sdk';
@@ -80,7 +82,7 @@ async function fixture() {
   const automationId = Number(created.automation_id);
   const message = { organization: receiver.org.slug, inbox: 'product.issue', title: 'Source sync fails',
     body: 'Expected a successful sync; received a failure after authorization.', data: ISSUE_DATA };
-  return { sender, receiver, sdk, receiverSdk, automationId, sql, message };
+  return { sender, receiver, sdk, receiverSdk, automationId, agentId: agent.agentId, sql, message };
 }
 
 async function activate(f: Awaited<ReturnType<typeof fixture>>, eventId: number, organizationId = f.receiver.org.id) {
@@ -356,6 +358,12 @@ describe('published notification inbox end to end', () => {
       window_token: string; sources: Record<string, unknown[]>;
     };
     expect(read.sources.reports).toEqual(context.sources!.reports);
+    // The dispatched agent's own session reads its run without naming it.
+    const agentSdk = buildClientSDK({ ...f.receiver.ctx, agentId: f.agentId, actingAutomationId: f.automationId,
+      sourceContext: { source: AUTOMATION_RUN_SOURCE,
+        conversationId: buildAutomationRunConversationId(f.agentId, f.automationId, Number(run.id)) } }, TEST_ENV);
+    const sessionRead = await agentSdk.knowledge.read({ automation_id: f.automationId }) as { sources: Record<string, unknown[]> };
+    expect(sessionRead.sources.reports).toEqual(context.sources!.reports);
     const complete = (reports: unknown[]) => f.receiverSdk.automations.completeWindow({ automation_id: String(f.automationId),
       run_id: Number(run.id), window_token: read.window_token, extracted_data: { reports } });
     // Reject oversized extraction before the source run completes or any

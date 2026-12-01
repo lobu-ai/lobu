@@ -748,14 +748,12 @@ export async function handleAutomationMode(
       409
     );
   }
+  // A verified run session reads its own run even when the caller omits
+  // run_id: prepared sources and the run's snapshot exist only on the run.
+  const boundRunId = args.run_id != null ? Number(args.run_id) : context.claimedWindow?.runId;
   const boundRun =
-    args.run_id != null
-      ? await loadBoundAutomationRun(
-          sql,
-          context.organizationId,
-          automationId,
-          Number(args.run_id)
-        )
+    boundRunId != null
+      ? await loadBoundAutomationRun(sql, context.organizationId, automationId, boundRunId)
       : null;
 
   if (
@@ -764,7 +762,7 @@ export async function handleAutomationMode(
     Number(args.template_version_id) !== boundRun.versionId
   ) {
     throw new ToolUserError(
-      `Automation run ${args.run_id} is pinned to template version ${boundRun.versionId}, not ${args.template_version_id}.`,
+      `Automation run ${boundRunId} is pinned to template version ${boundRun.versionId}, not ${args.template_version_id}.`,
       409
     );
   }
@@ -850,7 +848,7 @@ export async function handleAutomationMode(
     );
     if (unexpected.length > 0) {
       throw new ToolUserError(
-        `Automation run ${args.run_id} does not include trigger content id${unexpected.length === 1 ? '' : 's'} ${unexpected.join(', ')}.`,
+        `Automation run ${boundRunId} does not include trigger content id${unexpected.length === 1 ? '' : 's'} ${unexpected.join(', ')}.`,
         409
       );
     }
@@ -962,8 +960,7 @@ export async function handleAutomationMode(
       throw new ToolUserError('Pair source_name with source_cursor; do not mix source and event cursors.', 400);
     }
     const cursor = await verifyWindowToken(args.source_cursor, env);
-    const expectedRunId = context.claimedWindow?.runId ?? (boundRun ? Number(args.run_id) : undefined);
-    if (!expectedRunId || cursor.run_id !== expectedRunId || cursor.automation_id !== automationId ||
+    if (!boundRunId || cursor.run_id !== boundRunId || cursor.automation_id !== automationId ||
         cursor.window_start !== windowStartIso || cursor.window_end !== windowEndIso) {
       throw new ToolUserError('Source cursor does not belong to this Automation run/window.', 409);
     }
@@ -1046,9 +1043,7 @@ export async function handleAutomationMode(
   // Claimed/internal execution tokens carry the run attempt and optional lease
   // fence. External run-bound reads carry the run whose snapshot supplied the
   // version, window, and content set. Interactive ad-hoc reads remain unbound.
-  const tokenRunId =
-    context.claimedWindow?.runId ??
-    (boundRun && args.run_id != null ? Number(args.run_id) : null);
+  const tokenRunId = boundRunId ?? null;
   const signWindow = () => generateWindowToken(
     {
       automation_id: automationId,
