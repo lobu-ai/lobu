@@ -543,6 +543,94 @@ async function queryContentData(
   };
 }
 
+/** The Automation's effective sources: a nonempty version list wins over the assignment's. */
+async function loadAutomationSourceSet(sql: DbClient, automationId: number) {
+  const rows = await sql`
+    SELECT w.organization_id, w.entity_ids, w.sources, w.created_by, v.version_sources
+    FROM automations w
+    LEFT JOIN automation_versions v ON v.id = w.current_version_id
+    WHERE w.id = ${automationId}
+    LIMIT 1
+  `;
+  const row = rows[0];
+  if (!row) throw new ToolUserError(`Automation ${automationId} not found`, 404);
+  const versionSources = parseJson(row.version_sources) || [];
+  const sources = (
+    versionSources.length > 0 ? versionSources : parseJson(row.sources) || []
+  ) as AutomationSource[];
+  const normalized = await normalizeAutomationSources(sql, String(row.organization_id), sources);
+  return { row, sources, normalized };
+}
+
+/**
+ * The arrival time of the first stored event past `rowLimit` matches in any of
+ * the Automation's own event sources over [windowStart, windowEnd). Ending the
+ * window there leaves at most about `rowLimit` matches per source in it.
+ * Undefined when no event source has more, or when it has no event source:
+ * context, metric and live feed sources do not consume stored arrivals.
+ *
+ * Reads with the same principal and scoping as `fingerprintAutomationSources`,
+ * so the count matches the rows the claim hands out.
+ */
+export async function automationEventSourceCutoff(args: {
+  sql: DbClient;
+  automationId: number;
+  windowStart: string;
+  windowEnd: string;
+  rowLimit: number;
+}): Promise<Date | undefined> {
+  const { row, normalized } = await loadAutomationSourceSet(args.sql, args.automationId);
+  const eventSources = normalized.filter((source) => source.kind === 'event');
+  if (eventSources.length === 0) return undefined;
+  const organizationId = String(row.organization_id);
+  const userId = row.created_by as string;
+  const canonicalNames = new Set(
+    eventSources.filter(hasCanonicalEventProjection).map((source) => source.name)
+  );
+  const results = await executeDataSources(
+    eventSources.map(({ name, query }) => ({ name, query })),
+    {
+      organizationId,
+      userId,
+      entityIds: parsePgNumberArray(row.entity_ids),
+      windowStart: args.windowStart,
+      windowEnd: args.windowEnd,
+      excludeProducedByAutomationId: args.automationId,
+    },
+    args.sql,
+    {
+      throwOnError: true,
+      entityReadRestrictions: await entityReadRestrictions(args.sql, { organizationId, userId }),
+      wrapQuery: (scopedQuery, queryParams, sourceName) => {
+        // Custom event SQL is only required to project `id`; read it through
+        // to_jsonb unless the projection is canonical.
+        const idExpr = canonicalNames.has(sourceName)
+          ? '_automation_cut.id'
+          : `(to_jsonb(_automation_cut) ->> 'id')::bigint`;
+        const params = [...queryParams, organizationId, args.rowLimit];
+        return {
+          // security-allowed: scopedQuery is the validated, scoped source SQL;
+          // the organization and offset are bound parameters.
+          sql:
+            `SELECT _cut_event.created_at FROM (${scopedQuery}) AS _automation_cut ` +
+            `JOIN public.events _cut_event ON _cut_event.id = ${idExpr} ` +
+            `AND _cut_event.organization_id = $${params.length - 1} ` +
+            `ORDER BY _cut_event.created_at OFFSET $${params.length} LIMIT 1`,
+          params,
+        };
+      },
+    }
+  );
+  let cutoff: Date | undefined;
+  for (const rows of Object.values(results)) {
+    const createdAt = (rows[0] as { created_at?: string | Date } | undefined)?.created_at;
+    if (createdAt == null) continue;
+    const at = new Date(createdAt);
+    if (!cutoff || at < cutoff) cutoff = at;
+  }
+  return cutoff;
+}
+
 /**
  * Cheap-vs-LLM schedule gate: execute the same normalized sources used by
  * read_knowledge and fingerprint their JSON rows. No model is called.
@@ -555,20 +643,7 @@ export async function fingerprintAutomationSources(args: {
   windowStart: string;
   windowEnd: string;
 }): Promise<{ fingerprint: string | undefined; empty: boolean }> {
-  const rows = await args.sql`
-    SELECT w.organization_id, w.entity_ids, w.sources, w.created_by, v.version_sources
-    FROM automations w
-    LEFT JOIN automation_versions v ON v.id = w.current_version_id
-    WHERE w.id = ${args.automationId}
-    LIMIT 1
-  `;
-  const row = rows[0];
-  if (!row) throw new ToolUserError(`Automation ${args.automationId} not found`, 404);
-  const versionSources = parseJson(row.version_sources) || [];
-  const sources = (
-    versionSources.length > 0 ? versionSources : parseJson(row.sources) || []
-  ) as AutomationSource[];
-  const normalized = await normalizeAutomationSources(args.sql, String(row.organization_id), sources);
+  const { row, sources, normalized } = await loadAutomationSourceSet(args.sql, args.automationId);
   // An unqueried or partial live source never proves an unchanged window.
   if (normalized.some((source) => source.kind === 'feed')) return { fingerprint: undefined, empty: false };
   const result = await queryContentData(args.sql, {

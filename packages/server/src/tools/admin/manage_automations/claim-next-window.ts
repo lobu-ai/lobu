@@ -376,12 +376,20 @@ export async function handleClaimNextWindow(
       }
     }
 
-    const [snapshot] = await tx<{ version_id: number | string | null }>`
+    // The run owns its bounds: creation may have ended a recovering window
+    // early, and completeWindow only accepts a token for the stored range.
+    const [snapshot] = await tx<{
+      version_id: number | string | null;
+      window_start: string;
+      window_end: string;
+    }>`
       SELECT CASE
                WHEN approved_input->>'version_id' ~ '^\\d+$'
                  THEN (approved_input->>'version_id')::bigint
                ELSE NULL
-             END AS version_id
+             END AS version_id,
+             approved_input->>'window_start' AS window_start,
+             approved_input->>'window_end' AS window_end
       FROM runs
       WHERE id = ${runId}
         AND automation_id = ${automationId}
@@ -391,8 +399,8 @@ export async function handleClaimNextWindow(
     return {
       skipped: false as const,
       runId,
-      windowStart,
-      windowEnd,
+      windowStart: snapshot ? new Date(snapshot.window_start) : windowStart,
+      windowEnd: snapshot ? new Date(snapshot.window_end) : windowEnd,
       leaseExpiresAt,
       templateVersionId: snapshot?.version_id == null ? null : Number(snapshot.version_id),
     };

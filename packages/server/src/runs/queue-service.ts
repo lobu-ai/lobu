@@ -23,6 +23,7 @@ import {
   type AutomationSource,
 } from '@lobu/core/contracts/tools/manage-automations';
 import { AutomationSourceValidationError, normalizeAutomationSources } from '../automations/source-refs';
+import { automationEventSourceCutoff } from '../tools/get_content/automation-mode';
 import { recordAutomationRunFailure } from '../automations/scheduled-failure-policy';
 import { advanceScheduleAfterTerminalFailure } from '../automations/schedule-cursor';
 import type { ConnectorTriggerSignal } from '@lobu/connector-sdk';
@@ -817,6 +818,8 @@ async function createAutomationRunWithClient(
       if (params.dispatchSource !== 'scheduled' || !(error instanceof AutomationSourceValidationError)) throw error;
       admissionFailure = error.message;
     }
+  } else if (admissionFailure === undefined && executor?.kind === 'external' && params.dispatchSource !== 'event') {
+    windowEnd = await boundExternalRecoveryWindowEnd(sql, params.automationId, params.windowStart, params.windowEnd);
   }
 
   // device_worker_id + agent_kind get persisted into approved_input so the
@@ -1004,10 +1007,8 @@ async function createAutomationRunInternal(
 const SCRIPT_WINDOW_TARGET_EVENTS = 200;
 
 /**
- * Bound stored arrivals across the org. A timestamp-only mark cannot split a
- * millisecond: when the cutoff rounds to the start, consume that millisecond
- * (possibly more than the target) rather than reopening the entire backlog.
- * This does not bound live feed reads or arbitrary work performed by a script.
+ * Bound stored arrivals across the org. This does not bound live feed reads
+ * or arbitrary work performed by a script.
  */
 async function boundScriptArrivalWindowEnd(
   sql: DbClient,
@@ -1025,9 +1026,78 @@ async function boundScriptArrivalWindowEnd(
     OFFSET ${SCRIPT_WINDOW_TARGET_EVENTS}
     LIMIT 1
   `;
+  return cutWindowEnd(cutoff ? new Date(cutoff.created_at) : undefined, windowStart, windowEnd);
+}
+
+/**
+ * Matched source rows per external window while an Automation recovers. An
+ * external client handles its window in one turn, and the arrival mark only
+ * advances on completion, so a backlog too large for that turn expires the
+ * lease on every retry until the Automation auto-pauses.
+ */
+const EXTERNAL_RECOVERY_WINDOW_ROWS = 100;
+
+/**
+ * Bound an external window only while the Automation recovers: a failed or
+ * expired window still sits at the arrival mark, or the window that reached
+ * the mark was itself bounded (a drain in progress). A healthy Automation,
+ * including a digest over a long range, keeps its whole window. The bound
+ * counts the Automation's own event-source rows, not every arrival in the org.
+ */
+async function boundExternalRecoveryWindowEnd(
+  sql: DbClient,
+  automationId: number,
+  windowStart: string,
+  windowEnd: string
+): Promise<string> {
+  const [recovering] = await sql<{ recovering: boolean }>`
+    SELECT EXISTS (
+      SELECT 1 FROM runs
+      WHERE automation_id = ${automationId}
+        AND run_type = 'automation'
+        AND status IN ('failed', 'timeout')
+        AND COALESCE(approved_input->>'dispatch_source', 'scheduled') <> 'event'
+        AND (approved_input->>'window_start')::timestamptz = ${windowStart}::timestamptz
+    ) OR EXISTS (
+      SELECT 1 FROM runs
+      WHERE automation_id = ${automationId}
+        AND run_type = 'automation'
+        AND status = 'completed'
+        AND COALESCE(approved_input->>'dispatch_source', 'scheduled') <> 'event'
+        AND (approved_input->>'window_end')::timestamptz = ${windowStart}::timestamptz
+        AND approved_input->>'window_truncated' = 'true'
+    ) AS recovering
+  `;
+  if (!recovering?.recovering) return windowEnd;
+  let cutoff: Date | undefined;
+  try {
+    // The source read opens its own read-only transaction, so it takes the
+    // pool client rather than this run's transaction, as the claim's
+    // skip_if_unchanged inspection does.
+    cutoff = await automationEventSourceCutoff({
+      sql: getDb(),
+      automationId,
+      windowStart,
+      windowEnd,
+      rowLimit: EXTERNAL_RECOVERY_WINDOW_ROWS,
+    });
+  } catch (error) {
+    // The claim reads the same sources and reports their failure to the
+    // client; an unbounded window is no worse than before recovery began.
+    logger.warn({ error, automationId }, '[queue] External recovery window bound failed; window left whole');
+    return windowEnd;
+  }
+  return cutWindowEnd(cutoff, windowStart, windowEnd);
+}
+
+/**
+ * A timestamp-only mark cannot split a millisecond: when the cutoff rounds to
+ * the start, consume that millisecond (possibly more than the target) rather
+ * than reopening the entire backlog.
+ */
+function cutWindowEnd(cutoff: Date | undefined, windowStart: string, windowEnd: string): string {
   if (!cutoff) return windowEnd;
-  const bounded = new Date(cutoff.created_at);
-  if (bounded > new Date(windowStart)) return bounded.toISOString();
+  if (cutoff > new Date(windowStart)) return cutoff.toISOString();
   return new Date(Math.min(new Date(windowStart).getTime() + 1, new Date(windowEnd).getTime())).toISOString();
 }
 

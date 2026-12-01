@@ -367,6 +367,15 @@ periods to walk: one window spans the uncompleted arrival range. The processor
 decides how much governed input it needs to fulfill the Automation instructions;
 completion advances the mark even if it did not read every row.
 
+An external processor gets the whole range too, except while it recovers. When
+a failed or lease-expired window still sits at the mark, or the window that
+reached the mark was itself cut short, the next window ends after about 100 of
+the Automation's own event-source rows; other arrivals in the workspace, and
+context, metric and live feed sources, do not count. The remainder is due as
+soon as that window completes, so a backlog that outgrew one turn drains in
+chunks instead of expiring the lease until the Automation pauses. The run
+stores the shorter bounds, and the claim and `completeWindow` use them.
+
 The cadence still decides WHEN a run fires; it no longer shapes what the run
 covers. The horizon is the earlier of `now - settle` and the start of the oldest
 visible client transaction still open on the database. `created_at` is stamped

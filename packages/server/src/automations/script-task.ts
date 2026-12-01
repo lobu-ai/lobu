@@ -3,8 +3,7 @@ import type { Env } from '../index';
 import { getDb, pgBigintArray } from '../db/client';
 import { AUTOMATION_SCRIPT_TASK } from '../scheduled/task-definitions';
 import { classifyRunOutcome } from '../runs/run-outcome';
-import { advanceAutomationArrivalMark } from '../utils/window-utils';
-import { advanceAutomationScheduleAfterSuccessfulWindow } from './schedule-cursor';
+import { bookCompletedArrivalWindow } from './schedule-cursor';
 import { dispatchNextPendingAutomationRuns } from './automation';
 import { QueueReportedError } from '../gateway/infrastructure/queue/types';
 import { executeAutomationScript } from './reaction-executor';
@@ -145,27 +144,11 @@ export async function runAutomationScriptTask(
     `;
     if (!completed) return false;
     if (input.dispatch_source !== 'event') {
-      const markMoved = await advanceAutomationArrivalMark(
-        tx,
-        payload.automationId,
-        new Date(input.window_start),
-        new Date(input.window_end)
-      );
-      const nextTick = await advanceAutomationScheduleAfterSuccessfulWindow(
-        tx,
-        payload.automationId
-      );
-      // Make actual backlog progress due on the next scheduler tick instead of
-      // the next cron slot, but never pull a later cursor back, and leave
-      // historical replays on the normal cadence. Completion never starts the
-      // next window itself: back-to-back windows would run a side-effecting
-      // script as fast as the sandbox returns.
-      if (markMoved && input.window_truncated === true && nextTick) {
-        await tx`
-          UPDATE automations SET next_run_at = current_timestamp
-          WHERE id = ${payload.automationId} AND next_run_at <= ${nextTick}::timestamptz
-        `;
-      }
+      await bookCompletedArrivalWindow(tx, payload.automationId, {
+        windowStart: new Date(input.window_start),
+        windowEnd: new Date(input.window_end),
+        truncated: input.window_truncated === true,
+      });
     }
     if (!module && automation?.reaction_script_compiled) {
       await enqueueAutomationReaction(

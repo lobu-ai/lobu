@@ -32,7 +32,7 @@ import { persistAutomationEventOutput } from '../../../utils/persist-automation-
 import { validateStableKeyComponents } from '../../../utils/stable-keys';
 import { deriveAutomationExtractionSchema } from '../../../utils/automation-extraction-schema';
 import { dispatchNextPendingAutomationRuns } from '../../../automations/automation';
-import { advanceAutomationScheduleAfterSuccessfulWindow } from '../../../automations/schedule-cursor';
+import { bookCompletedArrivalWindow } from '../../../automations/schedule-cursor';
 import { enqueueAutomationReaction } from '../../../automations/reaction-enqueue';
 import { enqueueAutomationDigest } from '../../../automations/digest-enqueue';
 import {
@@ -50,10 +50,7 @@ import { classifyRunOutcome } from "../../../runs/run-outcome";
 import { claimPendingAutomationRun } from '../../../runs/queue-service';
 import { encodeExternalAutomationClaimOwner } from './claim-next-window';
 import { AUTOMATION_EVAL_RUN_TYPE, AUTOMATION_RUN_TYPE } from "../../../runs/run-types.js";
-import {
-  advanceAutomationArrivalMark,
-  automationOutputOccurredAt,
-} from '../../../utils/window-utils';
+import { automationOutputOccurredAt } from '../../../utils/window-utils';
 
 /** Cap on the content ids echoed into `dry_run_preview` — the preview exists to
  *  be read, and an unbounded id list on a wide window is neither useful nor
@@ -895,13 +892,11 @@ export async function handleCompleteWindow(
     // next_run_at forward, or each retry would shift the schedule. An event
     // window is a signal range, not arrival progress, so it never moves the mark.
     if (completedRun.dispatch_source !== 'event') {
-      await advanceAutomationArrivalMark(
-        tx,
-        automationId,
-        new Date(window_start),
-        new Date(window_end)
-      );
-      await advanceAutomationScheduleAfterSuccessfulWindow(tx, automationId);
+      await bookCompletedArrivalWindow(tx, automationId, {
+        windowStart: new Date(window_start),
+        windowEnd: new Date(window_end),
+        truncated: approvedInputRecord.window_truncated === true,
+      });
     }
 
     // Reaction handoff, committed WITH the window. Reaching here means the
