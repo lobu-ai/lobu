@@ -441,7 +441,7 @@ export default class WhatsAppWebConnector extends ConnectorRuntime<
         key: "search_messages",
         name: "Search messages",
         description:
-          "Search WhatsApp's local full-text index globally or within one exact chat. Results are bounded; loaded-model matching is used only when the private search capability is unavailable.",
+          "Search WhatsApp's local full-text index globally or within one exact chat. Omit chat_jid and chat_name to search every chat; each result carries the chat_jid to reuse. Results are bounded; loaded-model matching is used only when the private search capability is unavailable.",
         kind: "read",
         annotations: { readOnlyHint: true, openWorldHint: true },
         inputSchema: {
@@ -455,7 +455,8 @@ export default class WhatsAppWebConnector extends ConnectorRuntime<
             },
             chat_name: {
               type: "string",
-              description: "Optional exact chat name; rejected when ambiguous.",
+              description:
+                "Optional exact chat name, case-insensitive, as a result's chat_name reports it; rejected when ambiguous. A miss lists chats whose name contains it.",
             },
             self_chat: {
               type: "boolean",

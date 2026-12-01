@@ -191,10 +191,16 @@ describe("whatsAppWebAdapterProgram send_message", () => {
     _serialized: `true_447000000000@c.us_${raw}`,
   });
 
-  function installAdapter(sendModule: Record<string, unknown>) {
+  function installAdapter(
+    sendModule: Record<string, unknown>,
+    extraChats: Record<string, unknown>[] = [],
+  ) {
     const chat = { id: wid("447000000000@c.us") };
     const modules: Record<string, unknown> = {
-      WAWebCollections: { Chat: { _models: [chat] }, Msg: { _models: [] } },
+      WAWebCollections: {
+        Chat: { _models: [chat, ...extraChats] },
+        Msg: { _models: [] },
+      },
       WAWebUserPrefsMeUser: {
         getMaybeMePnUser: () => wid("447000000000@c.us"),
       },
@@ -358,6 +364,44 @@ describe("whatsAppWebAdapterProgram send_message", () => {
       ok: false,
       error: { state: "not_found", reason: expect.stringContaining("chat not found") },
     });
+  });
+
+  it("finds a chat by the name the adapter reports for it", async () => {
+    // A contact with no saved name is known only by their own display name.
+    const adapter = installAdapter(
+      {
+        sendTextMsgToChat: (_chat: unknown, text: string) => ({
+          id: msgId("3EB0PUSHNAME"),
+          body: text,
+        }),
+      },
+      [{ id: wid("447000000002@c.us"), contact: { pushname: "Synthetic Ana" } }],
+    );
+    const result = await adapter.invoke({
+      op: "send_message",
+      adapter_version: WHATSAPP_ADAPTER_VERSION,
+      input: { chat_name: "synthetic ana", text: "hello" },
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.message_id).toBe("3EB0PUSHNAME");
+  });
+
+  it("names the chats that contain a missing chat name", async () => {
+    const adapter = installAdapter({ addAndSendTextMsg: () => ({}) }, [
+      { id: wid("447000000003@c.us"), name: "Synthetic Ana Lima" },
+      { id: wid("447000000004@c.us"), name: "Synthetic Bruno" },
+    ]);
+    const result = await adapter.invoke({
+      op: "send_message",
+      adapter_version: WHATSAPP_ADAPTER_VERSION,
+      input: { chat_name: "Synthetic Ana", text: "hello" },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.error.state).toBe("not_found");
+    expect(result.error.reason).toContain(
+      '"Synthetic Ana Lima" (447000000003@s.whatsapp.net)',
+    );
+    expect(result.error.reason).not.toContain("Synthetic Bruno");
   });
 
   it("still sends on a build that only offers the one-shot call", async () => {

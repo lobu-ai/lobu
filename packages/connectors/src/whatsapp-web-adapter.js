@@ -666,11 +666,9 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     );
   }
 
-  function chatName(names, jid) {
-    if (!jid) return null;
-    const chat = names?.chats?.get(jid);
-    if (!chat) return null;
-    const row = modelData(chat);
+  // The one name a chat goes by: reported as `chat_name` and accepted back as
+  // the `chat_name` input, so a name the adapter returns always resolves.
+  function chatRowName(row) {
     return (
       row.name ??
       row.formattedTitle ??
@@ -678,6 +676,13 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
       row.contact?.pushname ??
       null
     );
+  }
+
+  function chatName(names, jid) {
+    if (!jid) return null;
+    const chat = names?.chats?.get(jid);
+    if (!chat) return null;
+    return chatRowName(modelData(chat));
   }
 
   async function normalizeMessage(
@@ -1001,25 +1006,37 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
         ? input.chat_name.trim().toLowerCase()
         : null;
     const matches = [];
+    // Chats whose name contains a missing chat_name, so the caller can retry
+    // with an exact chat_jid instead of guessing again.
+    const similar = [];
     for (const chat of models(collections.Chat)) {
       const row = modelData(chat);
       const jid = (await canonicalJid(row.id ?? chat?.id)).jid;
-      const name = String(
-        row.name ?? row.formattedTitle ?? row.contact?.name ?? ""
-      )
-        .trim()
-        .toLowerCase();
+      const displayName = String(chatRowName(row) ?? "").trim();
+      const name = displayName.toLowerCase();
       if (
         requestedJid
           ? jid === requestedJid
           : requestedName && name === requestedName
       )
         matches.push(chat);
+      else if (
+        !requestedJid &&
+        requestedName &&
+        jid &&
+        similar.length < 5 &&
+        name.includes(requestedName)
+      )
+        similar.push(`"${displayName}" (${jid})`);
     }
     if (matches.length === 0)
       throw new RequestError(
         "not_found",
-        "WhatsApp chat not found; pass an exact canonical chat_jid or exact chat_name"
+        `WhatsApp chat not found; pass an exact canonical chat_jid or exact chat_name${
+          similar.length > 0
+            ? `. Chats whose name contains it: ${similar.join(", ")}`
+            : ""
+        }`
       );
     if (matches.length > 1)
       throw new RequestError(
