@@ -1,18 +1,15 @@
-import type {
-  AutomationScriptContext,
-  ReactionClient,
-  ReactionContext,
-} from "@lobu/connector-sdk";
+import type { ReactionClient, ReactionContext } from "@lobu/connector-sdk";
 
 export const input = {
   type: "object",
   properties: {
     reports: {
       type: "array",
-      minItems: 1,
-      // The trigger queues one run per delivery. Keeping that boundary also
-      // bounds completion to at most eight SDK calls, below the 200-call quota.
-      maxItems: 1,
+      // A window with no reports completes with an empty list.
+      minItems: 0,
+      // Bounds completion below the 200-call SDK quota: one window read plus
+      // at most eight calls per report.
+      maxItems: 20,
       items: {
         type: "object",
         properties: {
@@ -39,63 +36,59 @@ interface Decision {
   issue_id?: number;
 }
 
+interface WindowReport {
+  id: number;
+  title: string | null;
+  report_key: string;
+  failure_fingerprint: string | null;
+}
+
 const literal = (value: string) => `'${value.replace(/'/g, "''")}'`;
 function id(value: unknown): number {
   if (!Number.isSafeInteger(value) || Number(value) <= 0)
     throw new Error("Expected a positive record id");
   return Number(value);
 }
-
-interface ReportPointer {
-  id: number;
-  origin_id: string;
-}
-
-/** Bind one accepted notification event by its durable trigger pointer. */
-export async function prepare(
-  ctx: AutomationScriptContext,
-  client: ReactionClient
-): Promise<{ reports: ReportPointer[] }> {
-  const signal = ctx.trigger_signals?.[0] as
-    | { source?: string; event_type?: string; event_id?: number }
-    | undefined;
-  if (
-    ctx.trigger_signals?.length !== 1 ||
-    signal?.source !== "workspace" ||
-    signal.event_type !== "product.issue"
-  )
-    throw new Error("Expected one queued issue report delivery");
-  const reports = (await client.query(`
-    SELECT id, origin_id FROM events
-    WHERE id = ${id(signal.event_id)} AND semantic_type = 'product.issue'
-      AND metadata->'inbox_submission'->>'inbox' = 'product.issue'
-    LIMIT 1
-  `)) as ReportPointer[];
-  if (reports.length !== 1)
-    throw new Error("Issue report is not accessible in this inbox");
-  return { reports };
+function instant(value: unknown): string {
+  const parsed = typeof value === "string" ? new Date(value) : undefined;
+  if (!parsed || Number.isNaN(parsed.getTime()))
+    throw new Error("Expected the run's arrival window bounds");
+  return literal(parsed.toISOString());
 }
 
 /** The inbox belongs to this example. Shared runtime knows no report keys,
  * task/issue semantics, recipient identifiers, or reporting policy.
+ *
+ * External clients claim the scheduled window and return one decision per
+ * report that arrived in it. The completed run's own arrival bounds name that
+ * set, so a decision can neither skip a report nor reach outside the window.
  */
 export default async function triageIssueReport(
   ctx: ReactionContext,
   client: ReactionClient
 ): Promise<Record<string, unknown>> {
   const decisions = ctx.extracted_data.reports as Decision[];
-  const expected = ctx.sources?.reports as ReportPointer[] | undefined;
+  if (!Array.isArray(decisions))
+    throw new Error("Expected every report in this window exactly once");
+  const reports = (await client.query(`
+    SELECT e.id, e.title,
+      md5(e.origin_id) AS report_key,
+      e.payload_data->'evidence'->>'failure_fingerprint' AS failure_fingerprint
+    FROM events e
+    WHERE e.semantic_type = 'product.issue'
+      AND e.metadata->'inbox_submission'->>'inbox' = 'product.issue'
+      AND e.created_at >= ${instant(ctx.window.window_start)}::timestamptz
+      AND e.created_at < ${instant(ctx.window.window_end)}::timestamptz
+    ORDER BY e.id
+    LIMIT 21
+  `)) as WindowReport[];
+  const decided = new Set(decisions.map((decision) => id(decision.report_id)));
   if (
-    !Array.isArray(decisions) ||
-    decisions.length !== 1 ||
-    !Array.isArray(expected) ||
-    expected.length !== 1 ||
-    id(expected[0].id) !== id(decisions[0].report_id)
+    decided.size !== decisions.length ||
+    decided.size !== reports.length ||
+    reports.some((report) => !decided.has(id(Number(report.id))))
   )
-    throw new Error(
-      "Expected every report in this inbox delivery exactly once"
-    );
-  const pointer = expected[0];
+    throw new Error("Expected every report in this window exactly once");
   const source = {
     automation_id: id(ctx.window.automation_id),
     run_id: id(ctx.window.run_id),
@@ -103,23 +96,9 @@ export default async function triageIssueReport(
   const results: Array<{ report_id: number; task_id: number }> = [];
   for (const decision of decisions) {
     const reportId = id(decision.report_id);
-    const [report] = (await client.query(`
-      SELECT e.id, e.title,
-        md5(e.origin_id) AS report_key,
-        e.payload_data->'evidence'->>'failure_fingerprint' AS failure_fingerprint
-      FROM events e
-      WHERE e.id = ${reportId} AND e.semantic_type = 'product.issue'
-        AND e.metadata->'inbox_submission'->>'inbox' = 'product.issue'
-        AND e.origin_id = ${literal(pointer.origin_id)}
-      LIMIT 1
-    `)) as Array<{
-      id: number;
-      title: string | null;
-      report_key: string;
-      failure_fingerprint: string | null;
-    }>;
+    const report = reports.find((row) => Number(row.id) === reportId);
     if (!report || !/^[0-9a-f]{32}$/.test(report.report_key))
-      throw new Error("Issue report is not in this inbox delivery");
+      throw new Error("Issue report is not in this window");
     if (
       !decision.summary?.trim() ||
       decision.summary.length > 2000 ||

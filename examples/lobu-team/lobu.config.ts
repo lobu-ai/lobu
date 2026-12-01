@@ -377,25 +377,19 @@ const issueInbox = defineEntityType({
 });
 
 const issueTriage = defineAutomation({
-  agent: productOps,
+  // No managed agent or device: authorized external MCP clients claim each
+  // due window from automations.listDue() and complete it.
   slug: "product-issue-triage",
   name: "Product issue triage",
   description:
     "Attach reported Lobu issues to tasks and their telemetry issues without changing telemetry lifecycle or counts.",
-  triggers: [
-    {
-      kind: "event",
-      source: "workspace",
-      event_types: ["product.issue"],
-      execution: "window",
-      active_run: "queue",
-    },
-  ],
-  // The preparation script reads the exact accepted event from its trigger.
+  // A window with no new reports completes as a no-op without a claim.
+  triggers: [every("*/15 * * * *", { timezone: "UTC" })],
   sources: {
-    inbox: context(
-      "SELECT id FROM events WHERE semantic_type = 'product.issue' LIMIT 0"
-    ),
+    reports: `SELECT id, title, payload_text, payload_data, metadata->'inbox_submission' AS inbox_submission
+      FROM events
+      WHERE semantic_type = 'product.issue'
+        AND metadata->'inbox_submission'->>'inbox' = 'product.issue'`,
   },
   prompt: issueTriagePrompt,
   reaction: reactionFromFile<typeof IssueTriageReaction>(
