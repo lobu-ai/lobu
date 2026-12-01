@@ -197,6 +197,14 @@ function getBaseUrl(c: Context<ConnectTokenEnv>): string {
 
 const connectRoutes = new Hono<ConnectTokenEnv>();
 
+// Each answer depends on the token's live state and the caller's session, but
+// the URL is all a shared cache keys on: a cached expired page or member
+// redirect would be served to every later visitor of the same link.
+connectRoutes.use('*', async (c, next) => {
+  await next();
+  if (!c.res.headers.has('Cache-Control')) c.header('Cache-Control', 'no-store');
+});
+
 async function getLatestValidationRun(
   connectionId: number,
   createdAfter: Date
