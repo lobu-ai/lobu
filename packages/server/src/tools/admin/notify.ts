@@ -117,7 +117,13 @@ const SendAction = Type.Object({
       minLength: 1,
       maxLength: 64,
       description:
-        'Deadline for a question (ISO 8601 timestamp; requires `input_schema`). Must be at least 5 minutes from now and no later than the workspace approval TTL (7 days by default); otherwise HTTP 422. Once it passes, the question can no longer be answered: it expires within about a minute (get_run shows approval_status `expired`), and approve/reject after the deadline are refused. Omit it to keep the default TTL. An idempotent repeat returns the original run and its original deadline. To withdraw a question before its deadline, cancel its run with manage_operations cancel (`operations.cancel(run_id)`).',
+        'Deadline for a question (ISO 8601 timestamp; requires `input_schema`). Must be at least 5 minutes from now and no later than the workspace approval TTL (7 days by default); otherwise HTTP 422. Once it passes, the question can no longer be answered: it expires within about a minute (get_run shows approval_status `expired`), and approve/reject after the deadline are refused. Omit it to keep the default TTL. An idempotent repeat returns the original run and its original deadline. To withdraw a question before its deadline, cancel its run with manage_operations cancel (`operations.cancel(run_id)`). Pair it with `on_expire` to say what you will do at the deadline.',
+    })
+  ),
+  on_expire: Type.Optional(
+    Type.String({
+      description:
+        'What you will do at the deadline, as a short plain-text phrase (e.g. "Sends as written"); requires `expires_at`. Lobu only closes the question at the deadline; acting on it is up to you, so this tells the recipient what to expect: the inbox shows "<on_expire> in 3h" instead of "Expires in 3h". Rendered verbatim. Trimmed; 1-40 characters on a single line, otherwise HTTP 422. Echoed in the result; an idempotent repeat keeps the original value.',
     })
   ),
   automation_source: Type.Optional(
@@ -178,6 +184,7 @@ async function handleSend(
   url: string | null;
   run_id?: number;
   expires_at: string | null;
+  on_expire: string | null;
 }> {
   const sql = getDb();
   const kind = args.semantic_type ?? null;
@@ -191,6 +198,10 @@ async function handleSend(
     args.expires_at === undefined || (args.input_schema && priorNotificationId !== null)
       ? null
       : askDeadline(args.expires_at, !!args.input_schema);
+  const onExpire =
+    args.on_expire === undefined
+      ? null
+      : askOnExpire(args.on_expire, args.expires_at !== undefined);
 
   if (kind && args.input_schema) {
     throw new ToolUserError(
@@ -258,7 +269,7 @@ async function handleSend(
   }
 
   if (userIds.length === 0) {
-    return { notified_count: 0, event_id: null, url: null, expires_at: null };
+    return { notified_count: 0, event_id: null, url: null, expires_at: null, on_expire: null };
   }
 
   if (args.browser_handoff_run_id != null && args.browser_url) {
@@ -432,8 +443,9 @@ async function handleSend(
           eventId: priorNotificationId,
         }) ?? null,
       ...(prior !== null ? { run_id: prior.runId } : {}),
-      // The ORIGINAL deadline: a repeat never moves it.
+      // The ORIGINAL deadline and outcome: a repeat never moves either.
       expires_at: prior?.expiresAt ?? null,
+      on_expire: prior?.onExpire ?? null,
     };
   }
 
@@ -449,6 +461,7 @@ async function handleSend(
         body,
         inputSchema: args.input_schema as Record<string, unknown>,
         expiresAt,
+        onExpire,
       })
     : null;
 
@@ -511,6 +524,7 @@ async function handleSend(
   // tracking so automation_reactions always points at the decision the human sees.
   let askRunId = ask?.runId ?? null;
   let askExpiresAt = ask ? expiresAt : null;
+  let askOnExpireText = ask ? onExpire : null;
   let delivered: ExistingAsk | null = null;
   if (ask && !notification.created && notification.eventId !== null) {
     delivered = await findAskRunForNotification(
@@ -519,6 +533,7 @@ async function handleSend(
     );
     askRunId = delivered?.runId ?? null;
     askExpiresAt = delivered?.expiresAt ?? null;
+    askOnExpireText = delivered?.onExpire ?? null;
     logger.warn(
       { orphanRunId: ask.runId, eventId: notification.eventId, askRunId },
       '[notify] Concurrent duplicate ask; returning the delivered run, orphan left to the approval expiry sweep'
@@ -564,6 +579,7 @@ async function handleSend(
     // from the send that created it — there is no other way to find it.
     ...(askRunId !== null ? { run_id: askRunId } : {}),
     expires_at: askRunId !== null ? askExpiresAt : null,
+    on_expire: askRunId !== null ? askOnExpireText : null,
   };
 }
 
@@ -599,6 +615,40 @@ function askDeadline(value: string, hasInputSchema: boolean): string {
   return new Date(at).toISOString();
 }
 
+const MAX_ON_EXPIRE_LENGTH = 40;
+
+/**
+ * Normalize an ask's `on_expire` phrase, or refuse it (422) before anything is
+ * queued. It labels the deadline row verbatim, so it must be one short line:
+ * any control character (newline, tab, ...) or Unicode line/paragraph
+ * separator is refused rather than silently rendered.
+ */
+function askOnExpire(value: string, hasDeadline: boolean): string {
+  if (!hasDeadline) {
+    throw new ToolUserError(
+      'notify: `on_expire` requires `expires_at` — it describes what happens at the deadline.',
+      422
+    );
+  }
+  const text = value.trim();
+  if (text.length < 1 || text.length > MAX_ON_EXPIRE_LENGTH) {
+    throw new ToolUserError(
+      `notify: \`on_expire\` must be 1-${MAX_ON_EXPIRE_LENGTH} characters after trimming.`,
+      422
+    );
+  }
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f || code === 0x2028 || code === 0x2029) {
+      throw new ToolUserError(
+        'notify: `on_expire` must be a single line of plain text.',
+        422
+      );
+    }
+  }
+  return text;
+}
+
 /**
  * The run behind an ask notification: notification event → its interaction
  * event (`resource_id`) → that event's run. Used to answer an idempotent
@@ -609,6 +659,8 @@ function askDeadline(value: string, hasInputSchema: boolean): string {
 interface ExistingAsk {
   runId: number;
   expiresAt: string | null;
+  /** The sender's stated outcome at the deadline, from the interaction card. */
+  onExpire: string | null;
   /** The Automation and window run that created the ask, if one did. */
   automationId: number | null;
   parentRunId: number | null;
@@ -627,6 +679,7 @@ async function findAskRunForNotification(
   const rows = await sql<{
     run_id: string | number | null;
     expires_at: Date | string | null;
+    on_expire: string | null;
     automation_id: string | number | null;
     parent_run_id: string | number | null;
   }>`
@@ -637,7 +690,8 @@ async function findAskRunForNotification(
         AND organization_id = ${organizationId}
         AND metadata->>'resource_type' = 'event'
     )
-    SELECT i.run_id, r.expires_at, r.automation_id, r.parent_run_id
+    SELECT i.run_id, r.expires_at, i.metadata->>'on_expire' AS on_expire,
+      r.automation_id, r.parent_run_id
     FROM target
     JOIN events i
       ON i.id = target.interaction_event_id::bigint
@@ -653,6 +707,7 @@ async function findAskRunForNotification(
   return {
     runId: Number(row.run_id),
     expiresAt: row.expires_at == null ? null : new Date(row.expires_at).toISOString(),
+    onExpire: row.on_expire ?? null,
     automationId: row.automation_id == null ? null : Number(row.automation_id),
     parentRunId: row.parent_run_id == null ? null : Number(row.parent_run_id),
   };

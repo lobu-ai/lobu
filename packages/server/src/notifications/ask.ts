@@ -59,6 +59,8 @@ export async function queueAgentAsk(params: {
 	inputSchema: Record<string, unknown>;
 	/** Validated ISO deadline; null keeps the default approval TTL. */
 	expiresAt?: string | null;
+	/** Validated sender phrase for what happens at the deadline. */
+	onExpire?: string | null;
 }): Promise<{ runId: number; interactionEventId: number }> {
 	const schemaError = validateAskInputSchema(params.inputSchema);
 	if (schemaError) throw new ToolUserError(schemaError, 422);
@@ -131,6 +133,7 @@ export async function queueAgentAsk(params: {
 					// Stamped on the card so every reviewer surface shows the deadline;
 					// the supersede chain carries it onto the decided card.
 					...(params.expiresAt ? { expires_at: params.expiresAt } : {}),
+					...(params.onExpire ? { on_expire: params.onExpire } : {}),
 					initiator: {
 						kind: initiator.initiatorKind,
 						...initiator.initiatorRef,

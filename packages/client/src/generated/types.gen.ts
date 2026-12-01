@@ -5689,6 +5689,7 @@ export type ManageOperationsResponses = {
           interaction_status?: string;
           interaction_inline?: boolean;
           interaction_expires_at?: string;
+          interaction_on_expire?: string;
           member_run_ids?: Array<number>;
           platform?: string;
           connection_id?: number;
@@ -5829,9 +5830,13 @@ export type NotifyData = {
           [key: string]: unknown;
         };
         /**
-         * Deadline for a question (ISO 8601 timestamp; requires `input_schema`). Must be at least 5 minutes from now and no later than the workspace approval TTL (7 days by default); otherwise HTTP 422. Once it passes, the question can no longer be answered: it expires within about a minute (get_run shows approval_status `expired`), and approve/reject after the deadline are refused. Omit it to keep the default TTL. An idempotent repeat returns the original run and its original deadline. To withdraw a question before its deadline, cancel its run with manage_operations cancel (`operations.cancel(run_id)`).
+         * Deadline for a question (ISO 8601 timestamp; requires `input_schema`). Must be at least 5 minutes from now and no later than the workspace approval TTL (7 days by default); otherwise HTTP 422. Once it passes, the question can no longer be answered: it expires within about a minute (get_run shows approval_status `expired`), and approve/reject after the deadline are refused. Omit it to keep the default TTL. An idempotent repeat returns the original run and its original deadline. To withdraw a question before its deadline, cancel its run with manage_operations cancel (`operations.cancel(run_id)`). Pair it with `on_expire` to say what you will do at the deadline.
          */
         expires_at?: string;
+        /**
+         * What you will do at the deadline, as a short plain-text phrase (e.g. "Sends as written"); requires `expires_at`. Lobu only closes the question at the deadline; acting on it is up to you, so this tells the recipient what to expect: the inbox shows "<on_expire> in 3h" instead of "Expires in 3h". Rendered verbatim. Trimmed; 1-40 characters on a single line, otherwise HTTP 422. Echoed in the result; an idempotent repeat keeps the original value.
+         */
+        on_expire?: string;
         /**
          * The Automation run this notification reports on. Honored only while the caller holds that run's unexpired window lease (claim_next_window): the notification is then attributed to the Automation and routed to its delivery_target. Otherwise ignored.
          */

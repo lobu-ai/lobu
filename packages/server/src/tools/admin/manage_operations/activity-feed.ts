@@ -97,6 +97,11 @@ export type ActivityCard = {
 	 * ask's `notifications.send` `expires_at`). Absent when it has none.
 	 */
 	interaction_expires_at?: string;
+	/**
+	 * What the asker said it will do at `interaction_expires_at` (an ask's
+	 * `notifications.send` `on_expire`). Absent when it stated nothing.
+	 */
+	interaction_on_expire?: string;
 	member_run_ids?: number[];
 	platform?: string;
 	connection_id?: number;
@@ -286,6 +291,10 @@ function buildNotificationCard(
 		interaction_expires_at:
 			interactionType === "approval" && n.approval_expires_at != null
 				? new Date(n.approval_expires_at as string | Date).toISOString()
+				: undefined,
+		interaction_on_expire:
+			interactionType === "approval" && typeof n.approval_on_expire === "string"
+				? n.approval_on_expire
 				: undefined,
 		collapseKey: null,
 		itemsCollected: null,
