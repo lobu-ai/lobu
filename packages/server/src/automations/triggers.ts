@@ -190,6 +190,9 @@ function normalizedScheduleTrigger(
 		execution: "window",
 		active_run: "coalesce",
 		skip_if_unchanged: trigger.skip_if_unchanged ?? true,
+		...(trigger.max_window_events != null
+			? { max_window_events: trigger.max_window_events }
+			: {}),
 	};
 }
 

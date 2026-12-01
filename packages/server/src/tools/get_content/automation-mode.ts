@@ -543,6 +543,15 @@ async function queryContentData(
   };
 }
 
+/**
+ * The sources a window reads: an Automation with none reads every stored event.
+ * The claim reader, the unchanged-window fingerprint and the window bound all
+ * resolve them here, so they count the same rows.
+ */
+function effectiveAutomationSources(sources: AutomationSource[]): AutomationSource[] {
+  return sources.length > 0 ? sources : [{ name: 'content', query: DEFAULT_AUTOMATION_SOURCE_QUERY }];
+}
+
 /** The Automation's effective sources: a nonempty version list wins over the assignment's. */
 async function loadAutomationSourceSet(sql: DbClient, automationId: number) {
   const rows = await sql`
@@ -555,9 +564,9 @@ async function loadAutomationSourceSet(sql: DbClient, automationId: number) {
   const row = rows[0];
   if (!row) throw new ToolUserError(`Automation ${automationId} not found`, 404);
   const versionSources = parseJson(row.version_sources) || [];
-  const sources = (
-    versionSources.length > 0 ? versionSources : parseJson(row.sources) || []
-  ) as AutomationSource[];
+  const sources = effectiveAutomationSources(
+    (versionSources.length > 0 ? versionSources : parseJson(row.sources) || []) as AutomationSource[]
+  );
   const normalized = await normalizeAutomationSources(sql, String(row.organization_id), sources);
   return { row, sources, normalized };
 }
@@ -817,12 +826,7 @@ export async function handleAutomationMode(
   );
 
   const automationEntityIds = boundRun?.entityIds ?? parsePgNumberArray(automation.entity_ids);
-  let sources: AutomationSource[];
-  if (automationSources.length > 0) {
-    sources = automationSources;
-  } else {
-    sources = [{ name: 'content', query: DEFAULT_AUTOMATION_SOURCE_QUERY }];
-  }
+  let sources = effectiveAutomationSources(automationSources);
 
   // A workspace-sourced event window receives exact durable pointers in addition to
   // its authored context sources. Include those rows in the same Automation read

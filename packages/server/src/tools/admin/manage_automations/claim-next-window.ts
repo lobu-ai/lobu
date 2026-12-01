@@ -9,7 +9,8 @@ import type { Env } from '../../../index';
 import {
   claimPendingAutomationRun,
   createAutomationRunInTransaction,
-  planExternalRecoveryWindow,
+  automationConfigDigest,
+  planBoundedExternalWindow,
 } from '../../../runs/queue-service';
 import { classifyRunOutcome, SUPERSEDED_BY_ARRIVAL_MARK } from '../../../runs/run-outcome';
 import { ToolUserError } from '../../../utils/errors';
@@ -164,8 +165,8 @@ export async function handleClaimNextWindow(
 
   const sql = getDb();
   const owner = encodeExternalAutomationClaimOwner(ctx);
-  const recoveryWindow =
-    args.run_id == null ? await planExternalRecoveryWindow(ctx.organizationId, automationId) : undefined;
+  const boundedWindow =
+    args.run_id == null ? await planBoundedExternalWindow(ctx.organizationId, automationId) : undefined;
   const claimInTransaction = (inspected: InspectedWindow | null) => sql.begin(async (tx) => {
     const [automation] = await tx<{
       organization_id: string;
@@ -181,9 +182,8 @@ export async function handleClaimNextWindow(
     }>`
       SELECT organization_id, schedule, next_run_at, schedule_auto_paused_at, managed_agent_id, device_worker_id, agent_kind,
              triggers, execution_config->'executor'->>'kind' AS executor_kind,
-             -- Every column inspectUnchangedWindow reads off this row.
-             md5(row(triggers, sources, entity_ids, created_by, current_version_id, execution_config,
-                     reaction_script_compiled, reaction_input_schema)::text) AS config_digest
+             -- Every column inspectUnchangedWindow and the window bound read off this row.
+             ${automationConfigDigest(tx, 'automations')} AS config_digest
       FROM automations
       WHERE id = ${automationId}
         AND organization_id = ${ctx.organizationId}
@@ -339,6 +339,15 @@ export async function handleClaimNextWindow(
         throw new ToolUserError('This external Automation is not due. Read its schedule and next_run_at before checking again.', 409);
       }
       if (queued) windowEnd = new Date(queued.window_end);
+      // A planned bound ends the window before the horizon, so the inspection
+      // below fingerprints the range the run will cover. It holds only for the
+      // mark and configuration it was counted under; run creation refuses a
+      // stale one for an Automation that declares a ceiling.
+      if (!queued && boundedWindow?.windowStart === windowStart.toISOString() &&
+          boundedWindow.configDigest === automation.config_digest &&
+          new Date(boundedWindow.windowEnd) < windowEnd) {
+        windowEnd = new Date(boundedWindow.windowEnd);
+      }
       // A due external schedule honors `skip_if_unchanged` exactly like the
       // native materializer: a window with nothing new is booked as a no-op
       // run and the schedule advances, so the client is not handed a turn's
@@ -370,6 +379,7 @@ export async function handleClaimNextWindow(
             windowEnd: windowEnd.toISOString(),
             dispatchSource: 'scheduled',
             sourceFingerprint,
+            boundedWindow,
           },
           tx
         );
@@ -395,7 +405,7 @@ export async function handleClaimNextWindow(
               deviceWorkerId: automation.device_worker_id,
               agentKind: automation.agent_kind,
               sourceFingerprint,
-              recoveryWindow,
+              boundedWindow,
             },
             tx
           );

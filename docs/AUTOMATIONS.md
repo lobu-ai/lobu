@@ -378,6 +378,16 @@ soon as that window completes, so a backlog that outgrew one turn drains in
 chunks instead of expiring the lease until the Automation pauses. The run
 stores the shorter bounds, and the claim and `completeWindow` use them.
 
+To bound every external window, healthy or not, set `max_window_events` (1 to
+100) on the schedule trigger: `every("*/15 * * * *", { max_window_events: 40 })`.
+Each claimed window then holds at most that many of the Automation's own
+event-source rows, counted the same way, and the remainder is due as soon as
+the window completes. Use it when the output or reaction has a fixed capacity
+per window, so a burst drains in consecutive windows instead of producing one
+window that can never complete. The cut is an arrival timestamp: rows stored in
+the same millisecond, such as one connector page, stay in one window and can
+exceed the ceiling.
+
 The cadence still decides WHEN a run fires; it no longer shapes what the run
 covers. The horizon is the earlier of `now - settle` and the start of the oldest
 visible client transaction still open on the database. `created_at` is stamped
@@ -714,7 +724,7 @@ literal:
   `connection_id`, `match`, `execution`, `active_run`, `output`,
   `skip_if_unchanged`).
 - `every(cron, opts?)` — a schedule trigger. `opts` may carry `timezone` and the
-  other raw schedule fields.
+  other raw schedule fields (`skip_if_unchanged`, `max_window_events`).
 - `context(query)` — a context-only SQL source. Emits `{ query, context: true }`:
   reference data handed to the agent for reasoning but never linked into the
   window's event set, so a projected `id` is not interpreted as an `events.id`.

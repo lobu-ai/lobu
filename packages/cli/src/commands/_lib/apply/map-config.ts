@@ -680,6 +680,9 @@ function mapAutomation(automation: Automation): DesiredAutomation {
         execution: "window" as const,
         active_run: "coalesce" as const,
         skip_if_unchanged: trigger.skip_if_unchanged ?? true,
+        ...(trigger.max_window_events != null
+          ? { max_window_events: trigger.max_window_events }
+          : {}),
       };
     }
     if (trigger.kind === "event" && trigger.source === "workspace") {

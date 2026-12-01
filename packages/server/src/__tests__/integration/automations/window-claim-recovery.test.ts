@@ -8,7 +8,7 @@ import { clearAuthCacheForTests } from '../../../auth';
 import { closeDbSingleton, pgBigintArray, type DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
 import { runAutomationReactionTask } from '../../../automations/reaction-task';
-import { createAutomationRun } from '../../../runs/queue-service';
+import { createAutomationRun, planBoundedExternalWindow } from '../../../runs/queue-service';
 import { manageAutomations } from '../../../tools/admin/manage_automations';
 import { handleClaimNextWindow } from '../../../tools/admin/manage_automations/claim-next-window';
 import { computePendingWindow } from '../../../utils/window-utils';
@@ -969,6 +969,89 @@ describe('Automation window claim and recovery', () => {
     await expect(completeClaim(last)).resolves.toMatchObject({ completed_now: true, content_linked: 50 });
     const [settled] = await sql`SELECT next_run_at > NOW() AS later FROM automations WHERE id = ${automationId}`;
     expect(settled.later).toBe(true);
+  }, 30_000);
+
+  it('caps every external window at the schedule ceiling and drains a burst back to back', async () => {
+    const matched = await seedRecoveryBacklog();
+    await api.automations.update({
+      automation_id: String(automationId),
+      triggers: [{ kind: 'schedule', cron: '0 9 * * *', skip_if_unchanged: false, max_window_events: 40 }],
+    });
+    await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '1 minute' WHERE id = ${automationId}`;
+
+    // Nothing has failed: the first claim already ends at the 41st matched row.
+    const first = await claim();
+    expect(first.context.window_end).toBe(matched[40].toISOString());
+    expect(await runWindow(first.run_id)).toMatchObject({
+      window_end: matched[40].toISOString(),
+      window_truncated: 'true',
+    });
+    await expect(completeClaim(first)).resolves.toMatchObject({ completed_now: true, content_linked: 40 });
+
+    // The rest is due now, and the next window is cut the same way.
+    const [due] = await sql`SELECT next_run_at <= NOW() AS due FROM automations WHERE id = ${automationId}`;
+    expect(due.due).toBe(true);
+    const second = await claim();
+    expect(second.context.window_start).toBe(matched[40].toISOString());
+    expect(second.context.window_end).toBe(matched[80].toISOString());
+
+    // An expired lease retries under the ceiling, not the wider recovery bound.
+    await sql`UPDATE runs SET expires_at = NOW() - INTERVAL '1 second' WHERE id = ${second.run_id}`;
+    const retried = await claim();
+    expect(retried.context.window_start).toBe(matched[40].toISOString());
+    expect(retried.context.window_end).toBe(matched[80].toISOString());
+    await expect(completeClaim(retried)).resolves.toMatchObject({ completed_now: true, content_linked: 40 });
+  }, 30_000);
+
+  it('refuses a ceiling bound planned under an older configuration and bounds the retry', async () => {
+    const matched = await seedRecoveryBacklog();
+    const setCeiling = async (max_window_events: number) => {
+      await api.automations.update({
+        automation_id: String(automationId),
+        triggers: [{ kind: 'schedule', cron: '0 9 * * *', skip_if_unchanged: false, max_window_events }],
+      });
+      await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '1 minute' WHERE id = ${automationId}`;
+    };
+    await setCeiling(40);
+    const stale = await planBoundedExternalWindow(orgId, automationId);
+    expect(stale).toMatchObject({ windowEnd: matched[40].toISOString(), truncated: true });
+    // The ceiling drops to one row after the bound was counted.
+    await setCeiling(1);
+    const admit = (boundedWindow: typeof stale) =>
+      createAutomationRun({
+        organizationId: orgId,
+        automationId,
+        agentId,
+        windowStart: stale!.windowStart,
+        windowEnd: new Date().toISOString(),
+        dispatchSource: 'scheduled',
+        boundedWindow,
+      });
+    await expect(admit(stale)).rejects.toMatchObject({ httpStatus: 409 });
+    // No plan at all is refused the same way: a ceiling never yields a whole window.
+    await expect(admit(undefined)).rejects.toMatchObject({ httpStatus: 409 });
+    const retried = await claim();
+    expect(retried.context.window_end).toBe(matched[1].toISOString());
+    await expect(completeClaim(retried)).resolves.toMatchObject({ completed_now: true, content_linked: 1 });
+  }, 30_000);
+
+  it('applies the ceiling to an Automation that reads every stored event by default', async () => {
+    const matched = await seedRecoveryBacklog();
+    // No authored source: the reader hands out every stored event.
+    await api.automations.createVersion({
+      automation_id: String(automationId),
+      prompt: 'Extract signals from everything stored.',
+      sources: [],
+    });
+    await api.automations.update({
+      automation_id: String(automationId),
+      triggers: [{ kind: 'schedule', cron: '0 9 * * *', skip_if_unchanged: false, max_window_events: 40 }],
+    });
+    await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '1 minute' WHERE id = ${automationId}`;
+    const claimed = await claim({ limit: 500 });
+    expect(claimed.context.sources?.content).toHaveLength(40);
+    expect(Date.parse(claimed.context.window_end)).toBeLessThan(matched[0].getTime());
+    expect((await runWindow(claimed.run_id)).window_truncated).toBe('true');
   }, 30_000);
 
   it('bounds a manual Run now that resumes a failed external window', async () => {

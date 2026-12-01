@@ -26,6 +26,8 @@ import { AutomationSourceValidationError, normalizeAutomationSources } from '../
 import { automationEventSourceCutoff } from '../tools/get_content/automation-mode';
 import { readPendingWindow } from '../utils/window-utils';
 import { recordAutomationRunFailure } from '../automations/scheduled-failure-policy';
+import { scheduleTriggerOf } from '../automations/schedule-overdue-grace';
+import type { AutomationTrigger } from '../types/automations';
 import { advanceScheduleAfterTerminalFailure } from '../automations/schedule-cursor';
 import type { ConnectorTriggerSignal } from '@lobu/connector-sdk';
 import { type ToolErrorCode, toToolErrorCode } from '@lobu/core';
@@ -736,7 +738,7 @@ async function createAutomationRunWithClient(
     sourceFingerprint?: string;
     /** Scheduler-only fence against materializing an arrival window whose mark already advanced. */
     expectedWindowStart?: string;
-    recoveryWindow?: ExternalRecoveryWindow;
+    boundedWindow?: BoundedExternalWindow;
   }
 ): Promise<{ runId: number; status: string; created: boolean }> {
   const existing = await findActiveAutomationRun(sql, params.automationId);
@@ -758,9 +760,12 @@ async function createAutomationRunWithClient(
     execution_config: LegacyAutomationExecutionConfig | null;
     sources: AutomationSource[] | null;
     version_sources: AutomationSource[] | null;
+    triggers: AutomationTrigger[] | null;
+    config_digest: string;
   }>`
     SELECT a.current_version_id, a.next_window_start, a.execution_config,
-           a.sources, v.version_sources
+           a.sources, v.version_sources, a.triggers,
+           ${automationConfigDigest(sql, 'a')} AS config_digest
     FROM automations a
     LEFT JOIN automation_versions v ON v.id = a.current_version_id
     WHERE a.id = ${params.automationId}
@@ -799,6 +804,7 @@ async function createAutomationRunWithClient(
       // not transfer already-queued work to that agent.
       ?? (!params.agentId && !params.deviceWorkerId ? { kind: 'external' as const } : undefined);
   let windowEnd = params.windowEnd;
+  let boundTruncated: boolean | undefined;
   if (admissionFailure === undefined && executor?.kind === 'script' && params.dispatchSource !== 'event') {
     // Match source reads: a nonempty version source list wins; otherwise use
     // the assignment's sources. Freeze the resulting bounds with this run.
@@ -823,12 +829,28 @@ async function createAutomationRunWithClient(
   } else if (
     admissionFailure === undefined &&
     executor?.kind === 'external' &&
-    params.dispatchSource !== 'event' &&
-    params.recoveryWindow?.windowStart === params.windowStart &&
-    currentWindowStart === params.windowStart &&
-    new Date(params.recoveryWindow.windowEnd) < new Date(params.windowEnd)
+    params.dispatchSource !== 'event'
   ) {
-    windowEnd = params.recoveryWindow.windowEnd;
+    // A bound holds only for the mark and configuration its rows were counted
+    // under. Both are read under this row lock, so a completion or an edit
+    // that landed after planning voids it.
+    const bound = params.boundedWindow;
+    const current =
+      bound !== undefined &&
+      bound.windowStart === params.windowStart &&
+      currentWindowStart === params.windowStart &&
+      bound.configDigest === versionRows[0]?.config_digest;
+    if (!current && scheduleTriggerOf(versionRows[0]?.triggers)?.max_window_events !== undefined) {
+      // A declared ceiling is never dropped: the caller plans again.
+      throw new ToolUserError(
+        `Automation ${params.automationId} changed while its window was being bounded. Retry.`,
+        409
+      );
+    }
+    if (current && new Date(bound.windowEnd) <= new Date(params.windowEnd)) {
+      windowEnd = bound.windowEnd;
+      boundTruncated = bound.truncated;
+    }
   }
 
   // device_worker_id + agent_kind get persisted into approved_input so the
@@ -859,7 +881,7 @@ async function createAutomationRunWithClient(
     agent_kind: normalizedAgentKind,
     // A fingerprint of the full backlog cannot prove the remainder was processed.
     source_fingerprint: windowEnd === params.windowEnd ? params.sourceFingerprint : undefined,
-    ...(windowEnd !== params.windowEnd ? { window_truncated: true } : {}),
+    ...((boundTruncated ?? windowEnd !== params.windowEnd) ? { window_truncated: true } : {}),
   };
   const idempotencyKey = [
     'automation',
@@ -932,8 +954,8 @@ interface CreateAutomationRunParams {
   sourceFingerprint?: string;
   /** Scheduler-only fence against materializing an arrival window whose mark already advanced. */
   expectedWindowStart?: string;
-  /** External recovery bound from `planExternalRecoveryWindow`. */
-  recoveryWindow?: ExternalRecoveryWindow;
+  /** External bound from `planBoundedExternalWindow`. */
+  boundedWindow?: BoundedExternalWindow;
 }
 
 async function createAutomationRunInternal(
@@ -1041,39 +1063,59 @@ async function boundScriptArrivalWindowEnd(
 }
 
 /**
- * Matched source rows per external window while an Automation recovers. An
- * external client handles its window in one turn, and the arrival mark only
- * advances on completion, so a backlog too large for that turn expires the
- * lease on every retry until the Automation auto-pauses.
+ * Matched source rows per external window while an Automation without a
+ * `max_window_events` ceiling recovers. An external client handles its window
+ * in one turn, and the arrival mark only advances on completion, so a backlog
+ * too large for that turn expires the lease on every retry until the
+ * Automation auto-pauses.
  */
 const EXTERNAL_RECOVERY_WINDOW_ROWS = 100;
 
-/** A shortened external window planned before its run-creation transaction. */
-export interface ExternalRecoveryWindow {
+/** An external window end planned before its run-creation transaction. */
+export interface BoundedExternalWindow {
   windowStart: string;
   windowEnd: string;
+  /** False when the whole range fit and `windowEnd` is the planning horizon. */
+  truncated: boolean;
+  /** The configuration the rows were counted under. */
+  configDigest: string;
+}
+
+/** Digest of every Automation column a window's source reads and bound depend on. */
+export function automationConfigDigest(sql: DbClient, alias: string) {
+  const row = sql.unsafe(alias);
+  return sql`md5(row(${row}.triggers, ${row}.sources, ${row}.entity_ids, ${row}.created_by,
+    ${row}.current_version_id, ${row}.execution_config, ${row}.reaction_script_compiled,
+    ${row}.reaction_input_schema)::text)`;
 }
 
 /**
- * Plan a bounded external window while the Automation recovers: a failed or
- * expired window still sits at the arrival mark, or the window that reached
- * the mark was itself bounded (a drain in progress). A healthy Automation,
- * including a digest over a long range, keeps its whole window. The bound
- * counts the Automation's own event-source rows, not every arrival in the org.
+ * Plan a bounded external window. A schedule trigger's `max_window_events`
+ * bounds every window; without one, only a recovering Automation is bounded,
+ * and a healthy one, including a digest over a long range, keeps its whole
+ * window. The bound counts the Automation's own event-source rows, not every
+ * arrival in the org.
  *
  * Call outside any transaction. The source read takes its own read-only pool
  * connection, so planning it inside a transaction that already holds one can
  * exhaust the pool. Run creation applies the plan only while the locked mark
- * still equals its start.
+ * and configuration still match it, and refuses to create a run without a
+ * matching plan when a ceiling is declared.
  */
-export async function planExternalRecoveryWindow(
+export async function planBoundedExternalWindow(
   organizationId: string,
   automationId: number
-): Promise<ExternalRecoveryWindow | undefined> {
+): Promise<BoundedExternalWindow | undefined> {
   const sql = getDb();
-  const [automation] = await sql<{ executor_kind: string | null; assigned: boolean }>`
+  const [automation] = await sql<{
+    executor_kind: string | null;
+    assigned: boolean;
+    triggers: AutomationTrigger[] | null;
+    config_digest: string;
+  }>`
     SELECT execution_config->'executor'->>'kind' AS executor_kind,
-           (managed_agent_id IS NOT NULL OR device_worker_id IS NOT NULL) AS assigned
+           (managed_agent_id IS NOT NULL OR device_worker_id IS NOT NULL) AS assigned,
+           triggers, ${automationConfigDigest(sql, 'automations')} AS config_digest
     FROM automations WHERE id = ${automationId} AND organization_id = ${organizationId}
   `;
   if (!automation) return undefined;
@@ -1082,6 +1124,36 @@ export async function planExternalRecoveryWindow(
   if (!window || window.windowEnd <= window.windowStart) return undefined;
   const windowStart = window.windowStart.toISOString();
   const windowEnd = window.windowEnd.toISOString();
+  const ceiling = scheduleTriggerOf(automation.triggers)?.max_window_events;
+  if (ceiling === undefined && !(await isRecovering(sql, automationId, windowStart))) return undefined;
+  let cutoff: Date | undefined;
+  try {
+    cutoff = await automationEventSourceCutoff({
+      sql,
+      automationId,
+      windowStart,
+      windowEnd,
+      rowLimit: ceiling ?? EXTERNAL_RECOVERY_WINDOW_ROWS,
+    });
+  } catch (error) {
+    // A declared ceiling fails the claim rather than hand out a whole window.
+    if (ceiling !== undefined) throw error;
+    // Recovery is best effort: the claim reads the same sources and reports
+    // their failure, and a whole window is no worse than before it began.
+    logger.warn({ error, automationId }, '[queue] External recovery window bound failed; window left whole');
+    return undefined;
+  }
+  const end = cutWindowEnd(cutoff, windowStart, windowEnd);
+  const truncated = end < windowEnd;
+  if (!truncated && ceiling === undefined) return undefined;
+  return { windowStart, windowEnd: end, truncated, configDigest: automation.config_digest };
+}
+
+/**
+ * A failed or expired window still sits at the arrival mark, or the window
+ * that reached the mark was itself bounded (a drain in progress).
+ */
+async function isRecovering(sql: DbClient, automationId: number, windowStart: string): Promise<boolean> {
   // A lease that expired but is not yet reconciled is the timeout the claim
   // will record under its lock.
   const [recovering] = await sql<{ recovering: boolean }>`
@@ -1103,24 +1175,7 @@ export async function planExternalRecoveryWindow(
         AND approved_input->>'window_truncated' = 'true'
     ) AS recovering
   `;
-  if (!recovering?.recovering) return undefined;
-  let cutoff: Date | undefined;
-  try {
-    cutoff = await automationEventSourceCutoff({
-      sql,
-      automationId,
-      windowStart,
-      windowEnd,
-      rowLimit: EXTERNAL_RECOVERY_WINDOW_ROWS,
-    });
-  } catch (error) {
-    // The claim reads the same sources and reports their failure to the
-    // client; an unbounded window is no worse than before recovery began.
-    logger.warn({ error, automationId }, '[queue] External recovery window bound failed; window left whole');
-    return undefined;
-  }
-  const end = cutWindowEnd(cutoff, windowStart, windowEnd);
-  return end < windowEnd ? { windowStart, windowEnd: end } : undefined;
+  return recovering?.recovering === true;
 }
 
 /**
