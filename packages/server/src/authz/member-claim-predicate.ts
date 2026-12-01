@@ -63,7 +63,8 @@ export function resolvableMemberClaimExists(
 /**
  * String-SQL form for the query builders that assemble CTEs as text: a
  * `SELECT ei.entity_id ...` returning the `$member` entity id the claim
- * resolves to (at most one row, by `idx_entity_identities_live_unique`).
+ * resolves to (at most one row: a live claim is unique per workspace,
+ * namespace, identifier and scope, and this lookup fixes the scope to NULL).
  * `orgExpr`/`userExpr` are SQL text — a `$N` placeholder or a column reference;
  * `extraPredicate` is ANDed verbatim (e.g. ` AND <read policy on e>`).
  */

@@ -280,18 +280,6 @@ describe('QUERYABLE_SCHEMA vs database (drift detection)', () => {
     user: new Set(['email', 'phoneNumber', 'phoneNumberVerified', 'twoFactorEnabled']),
   };
 
-  /**
-   * Schema columns that legitimately have no physical column of that name on
-   * the backing table, because the CTE DERIVES them. Keep this list tiny: every
-   * entry is a column the reverse check can no longer protect.
-   */
-  const DERIVED_COLUMNS: Record<string, Set<string>> = {
-    // entities CTE JOINs entity_types and aliases et.slug AS entity_type.
-    entities: new Set(['entity_type']),
-    // user CTE resolves the login's `$member` pairing from entity_identities.
-    user: new Set(['member_entity_id']),
-  };
-
   /** relation name → physical column set, read once per drift test. */
   async function loadDbColumns(): Promise<Map<string, Set<string>>> {
     const { getDb, pgTextArray } = await import('../../db/client');
@@ -392,9 +380,9 @@ describe('QUERYABLE_SCHEMA vs database (drift detection)', () => {
     for (const t of QUERYABLE_SCHEMA.tables) {
       const dbCols = byRelation.get(t.name);
       if (!dbCols) continue; // asserted non-empty by the coverage test above
-      const derived = DERIVED_COLUMNS[t.name];
       for (const c of t.columns) {
-        if (derived?.has(c.name)) continue;
+        // A derived column is computed by the relation's CTE, not stored.
+        if (c.derived) continue;
         if (!dbCols.has(c.name)) phantom.push(`${t.name}.${c.name}`);
       }
     }

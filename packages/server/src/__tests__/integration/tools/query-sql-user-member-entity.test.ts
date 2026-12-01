@@ -8,12 +8,14 @@
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';
+import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
 import { querySql } from '../../../tools/admin/query_sql';
 import type { ToolContext } from '../../../tools/registry';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
+  createTestAgent,
   createTestEntity,
   createTestOrganization,
   createTestUser,
@@ -28,12 +30,12 @@ let unpairedId = '';
 let pairedElsewhereId = '';
 let deletedPairingId = '';
 
-function adminCtx(organizationId: string, userId: string): ToolContext {
+function adminCtx(organizationId: string, userId: string, agentId: string | null = null): ToolContext {
   return {
     organizationId,
     userId,
     memberRole: 'admin',
-    agentId: null,
+    agentId,
     isAuthenticated: true,
     clientId: null,
     scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
@@ -161,5 +163,29 @@ describe('query_sql user.member_entity_id', () => {
     expect(
       (result.rows ?? []).map((row) => [row.id, Number(row.member_entity_id)])
     ).toEqual([[pairedId, pairedMemberEntityId]]);
+  });
+
+  it('withholds the pairing from an agent that may not read the member record', async () => {
+    const agent = await createTestAgent({ organizationId: orgId, ownerUserId: adminId });
+    await upsertEntityApprovalPolicy(orgId, {
+      principalKind: 'agent',
+      principalId: agent.agentId,
+      entityId: pairedMemberEntityId,
+      effects: { read: 'deny' },
+    });
+    const query = { sql: `SELECT id, member_entity_id FROM "user" WHERE id = '${pairedId}'` };
+
+    const asAgent = (await querySql(query, {} as never, adminCtx(orgId, adminId, agent.agentId))) as {
+      rows?: Array<{ id: string; member_entity_id: unknown }>;
+      error?: string;
+    };
+    expect(asAgent.error).toBeUndefined();
+    expect(asAgent.rows).toEqual([{ id: pairedId, member_entity_id: null }]);
+
+    // The person who owns the agent still reads the pairing.
+    const asAdmin = (await querySql(query, {} as never, adminCtx(orgId, adminId))) as {
+      rows?: Array<{ member_entity_id: unknown }>;
+    };
+    expect(asAdmin.rows?.map((row) => Number(row.member_entity_id))).toEqual([pairedMemberEntityId]);
   });
 });
