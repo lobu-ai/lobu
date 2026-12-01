@@ -118,7 +118,7 @@ export function directMcpInstructions(
     '### Staying up to date',
     '- On startup or wake, after `client.org(slug)`, read `client.automations.listDue()` and `client.notifications.list({ unread_only: true })`. Reading claims, renews and acknowledges nothing.',
     '- When the user has authorized Automation processing, follow each due item\'s `next_action` via `run_sdk` and take the task from the claim\'s `context.instructions`. Always finish with `automations.completeWindow`, even for empty output; a claim with `status: "completed"` needs none, and a 409 means refresh `listDue`.',
-    '- MCP does not wake clients; use your own scheduler. A `Lobu (<slug>):` line on a tool result means new work or notifications.',
+    '- MCP does not wake clients; use your own scheduler. A `Lobu (<slug>):` line on a tool result lists what is waiting.',
     '',
     issueReportingInstructions(target),
   ].join('\n');
