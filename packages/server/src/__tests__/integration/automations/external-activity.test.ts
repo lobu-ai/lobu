@@ -17,6 +17,9 @@ import { handleCompleteWindow } from '../../../tools/admin/manage_automations/co
 import { createAutomationRun } from '../../../runs/queue-service';
 import { handleTrigger } from '../../../tools/admin/manage_automations/trigger';
 import { listDueExternalWork } from '../../../automations/external-activity';
+import { type AttentionEntry, describeAttention } from '../../../mcp-attention-notice';
+import Ajv from 'ajv';
+import addFormats from 'ajv-formats';
 
 const ENV = { JWT_SECRET: 'test-jwt-secret-for-testing-only' } as Env;
 const EXTERNAL = { executor: { kind: 'external' } };
@@ -459,78 +462,94 @@ describe('external Automation activity', () => {
       ...(options.agentId && { agentId: options.agentId }),
     } satisfies McpSession;
   }
-  /** The attention line a formatted tool call carries for the test workspace. */
-  async function notice(session: McpSession, call: { name: string; arguments: Record<string, unknown> } =
-    { name: 'query_sql', arguments: { sql: 'SELECT 1 AS one' } }) {
+  /**
+   * What a tool call says is waiting in the test workspace. Clients read either
+   * structured results or text content, so both must say it, and the
+   * structured result must still match the output schema the tool advertises.
+   */
+  async function attention(session: McpSession, call: { name: string; arguments: Record<string, unknown> } =
+    { name: 'query_sql', arguments: { sql: 'SELECT 1 AS one' } }): Promise<AttentionEntry | null> {
     const response = await mcpRequest('tools/call', call, session);
     expect(response.result.isError).not.toBe(true);
+    const structured = response.result.structuredContent as { attention?: AttentionEntry[] };
+    const listed = await mcpRequest('tools/list', {}, session);
+    const advertised = listed.result.tools.find((tool: { name: string }) => tool.name === call.name).outputSchema;
+    const validate = addFormats(new Ajv({ strict: false })).compile(advertised);
+    expect(validate(structured), JSON.stringify(validate.errors)).toBe(true);
+    const entry = structured.attention?.find((item) => item.workspace === orgSlug) ?? null;
     const blocks = response.result.content as Array<{ type: string; text: string }>;
-    return blocks.slice(1).find((block) => block.text.startsWith(`Lobu (${orgSlug}):`))?.text ?? null;
+    const line = blocks.slice(1).find((block) => block.text.startsWith(`Lobu (${orgSlug}):`))?.text ?? null;
+    expect(line).toBe(entry && describeAttention(entry));
+    return entry;
   }
+  const waiting = (automations_due: number, unread_notifications: number) =>
+    ({ workspace: orgSlug, automations_due, unread_notifications });
 
   it('tells a direct MCP client what is waiting, once per interval per session', async () => {
     // Each fresh session checks right away; a session that just checked waits.
     const fresh = () => mcpSession(ctx.userId!);
     const owner = await fresh();
-    expect(await notice(owner)).toBeNull();
+    // Every advertised output schema declares it, including each variant of a
+    // union, so a client validating structured results never rejects it.
+    const variants = (schema: any): any[] =>
+      schema.anyOf || schema.oneOf ? (schema.anyOf ?? schema.oneOf).flatMap(variants) : [schema];
+    const { tools } = (await mcpRequest('tools/list', {}, owner)).result;
+    const objectVariants = tools.flatMap((tool: { outputSchema?: unknown }) =>
+      tool.outputSchema ? variants(tool.outputSchema) : []).filter((schema: any) => schema.properties);
+    expect(objectVariants.length).toBeGreaterThan(0);
+    for (const schema of objectVariants) expect(schema.properties.attention?.type).toBe('array');
+    expect(await attention(owner)).toBeNull();
 
     const first = await createExternal();
-    expect(await notice(owner)).toBeNull();
-    const due = await notice(await fresh());
-    expect(due).toContain('1 Automation due');
-    expect(due).toContain('client.automations.listDue()');
-    expect(due).not.toContain('notifications.list');
+    expect(await attention(owner)).toBeNull();
+    expect(await attention(await fresh())).toEqual(waiting(1, 0));
 
     const { eventId } = await createNotificationForUsers([ctx.userId!], {
       organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic attention notice' });
     // Raw-JSON callers are internal machine clients and never carry it.
     const raw = await mcpToolsCall('query_sql', { sql: 'SELECT 1 AS one' }, await fresh());
     expect(JSON.stringify(raw)).not.toContain('Lobu (');
-    const both = await notice(await fresh());
-    expect(both).toContain('1 Automation due');
-    expect(both).toContain('1 unread notification');
-    expect(both).toContain('client.notifications.list({ unread_only: true })');
+    expect(JSON.stringify(raw)).not.toContain('attention');
+    expect(await attention(await fresh())).toEqual(waiting(1, 1));
 
     // Reading the notification and completing the window clear it.
     expect(await markAsRead(ctx.organizationId!, ctx.userId!, eventId!)).toBe(true);
     const claim = await api.automations.claimNextWindow({ automation_id: first });
     await api.automations.completeWindow({ automation_id: first, run_id: claim.run_id,
       window_token: claim.context.window_token, extracted_data: { signals: [] } });
-    expect(await notice(await fresh())).toBeNull();
+    expect(await attention(await fresh())).toBeNull();
 
     // A member cannot claim or complete external work, so it is never told of
     // any; their own unread notifications still are.
     await sql`UPDATE automations SET next_run_at = NOW() WHERE id = ${Number(first)}`;
     const member = await createTestUser({ name: 'Synthetic attention member' });
     await addUserToOrganization(member.id, ctx.organizationId!, 'member');
-    expect(await notice(await mcpSession(member.id))).toBeNull();
+    expect(await attention(await mcpSession(member.id))).toBeNull();
     await createNotificationForUsers([member.id], {
       organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic member notice' });
-    const memberNotice = await notice(await mcpSession(member.id));
-    expect(memberNotice).toContain('1 unread notification');
-    expect(memberNotice).not.toContain('Automation');
+    expect(await attention(await mcpSession(member.id))).toEqual(waiting(0, 1));
   });
 
   it('tells a bare account session about the workspaces its call reached', async () => {
     await createExternal();
     const account = await mcpSession(ctx.userId!, { orgSlug: null });
     // Nothing named a workspace, so there is nothing to say yet.
-    expect(await notice(account, { name: 'search_sdk', arguments: { query: 'automations' } })).toBeNull();
-    expect(await notice(account, { name: 'query_sql', arguments: { sql: 'SELECT 1 AS one', org_slug: orgSlug } }))
-      .toContain('1 Automation due');
+    expect(await attention(account, { name: 'search_sdk', arguments: { query: 'automations' } })).toBeNull();
+    expect(await attention(account, { name: 'query_sql', arguments: { sql: 'SELECT 1 AS one', org_slug: orgSlug } }))
+      .toEqual(waiting(1, 0));
     await createNotificationForUsers([ctx.userId!], {
       organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic account notice' });
-    expect(await notice(await mcpSession(ctx.userId!, { orgSlug: null }), { name: 'query_sdk', arguments: {
+    expect(await attention(await mcpSession(ctx.userId!, { orgSlug: null }), { name: 'query_sdk', arguments: {
       script: `export default async (_ctx, client) => (await client.org(${JSON.stringify(orgSlug)})).query('SELECT 1 AS one')` } }))
-      .toContain('1 unread notification');
+      .toEqual(waiting(1, 1));
   });
 
   it("counts only the due work a client's agent binding can claim", async () => {
     const other = (await createTestAgent({ organizationId: ctx.organizationId!, ownerUserId: ctx.userId! })).agentId;
     await createExternal();
     await createExternal({ slug: 'synthetic-other-agent-work', name: 'Synthetic other agent work', managed_agent_id: other });
-    expect(await notice(await mcpSession(ctx.userId!))).toContain('2 Automations due');
-    expect(await notice(await mcpSession(ctx.userId!, { agentId }))).toContain('1 Automation due');
+    expect(await attention(await mcpSession(ctx.userId!))).toEqual(waiting(2, 0));
+    expect(await attention(await mcpSession(ctx.userId!, { agentId }))).toEqual(waiting(1, 0));
   });
 
   it('leaves claimed work out before the notice limit applies', async () => {
