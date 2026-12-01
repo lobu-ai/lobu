@@ -269,7 +269,7 @@ async function handleConnectImpl(
     return 'error' in recovered ? Object.assign(recovered, { setup_url: setupUrl }) : recovered;
   }
 
-  const selectionRequest = {
+  let authSelection = await resolveConnectionAuthSelection({
     organizationId,
     connectorKey: args.connector_key,
     authSchema: connector.auth_schema,
@@ -277,15 +277,15 @@ async function handleConnectImpl(
     appAuthProfileSlug: args.app_auth_profile_slug,
     deviceWorkerId: deviceBinding.deviceWorkerId,
     oauthAccountCreatedBy: userId,
-  };
-  let authSelection = await resolveConnectionAuthSelection(selectionRequest);
+  });
 
   // An account profile's `active` status only records that its grant worked
   // when last used, which can be months ago. Check the grant the way a sync
   // would before this connection is reported active on it. A grant the
-  // provider rejects is revoked by that check. Selecting again skips it, and
-  // the recovery below returns the caller's revoked connection for renewal.
+  // provider rejects is revoked by that check. Keep it selected so every
+  // source still on it, whatever its status, is found and renewed below.
   const selectedAccount = authSelection.authProfile;
+  let grantRejected = false;
   if (selectedAccount?.profile_kind === 'oauth_account' && selectedAccount.status === 'active' &&
       selectedAccount.account_id && authSelection.appAuthProfile?.profile_kind === 'oauth_app') {
     // Refresh can rotate credentials or revoke every linked connection. Apply
@@ -300,33 +300,32 @@ async function handleConnectImpl(
     const refreshConfig = await resolveConnectorOAuthRefreshConfig(organizationId, args.connector_key,
       normalizeAuthValues(authSelection.appAuthProfile.auth_data ?? {}));
     if (refreshConfig && !(await new CredentialService(sql).confirmGrantUsable(selectedAccount.account_id, refreshConfig))) {
-      authSelection = await resolveConnectionAuthSelection(selectionRequest);
+      grantRejected = true;
+      authSelection.authProfile = { ...selectedAccount, status: 'revoked' };
     }
   }
 
-  // Primary profile selection excludes revoked grants. Retain the existing
-  // account and connection so the reconnect flow renews their grant and feeds.
-  // Managed callers also need this because they cannot enter the lender to
-  // use reauthenticate.
+  // Primary profile selection excludes revoked grants. Select the caller's
+  // revoked account again so the reconnect flow below renews its existing
+  // sources and feeds instead of creating replacements. Managed callers also
+  // need this because they cannot enter the lender to use reauthenticate.
   // An explicit connection slug takes precedence over another active account;
   // without one, retain normal primary selection and only recover a unique grant.
   if (userId && args.auth_profile_slug === undefined &&
       (explicitSlug || !authSelection.authProfile)) {
     const revoked = await sql`
-      SELECT ap.slug FROM connections c
+      SELECT DISTINCT ap.slug FROM connections c
       JOIN auth_profiles ap ON ap.id = c.auth_profile_id AND ap.organization_id = c.organization_id
         AND ap.profile_kind = 'oauth_account' AND ap.connector_key = c.connector_key
       WHERE c.organization_id = ${organizationId} AND c.connector_key = ${args.connector_key}
         AND c.created_by = ${userId} AND ap.created_by = ${userId}
-        AND c.status = 'revoked' AND c.deleted_at IS NULL
-        ${requireManaged ? sql`AND c.config->>'consent_only' = 'true'` : sql``}
+        AND c.deleted_at IS NULL
+        ${requireManaged ? sql`AND c.status = 'revoked' AND c.config->>'consent_only' = 'true'` : sql`AND ap.status = 'revoked'`}
         ${explicitSlug ? sql`AND c.slug = ${explicitSlug}` : sql``}
         ${args.config ? sql`AND COALESCE(c.config, '{}'::jsonb) @> ${sql.json(args.config)}::jsonb` : sql``}
-      ORDER BY c.id LIMIT 2
+      ORDER BY ap.slug LIMIT 2
     `;
-    // Ordinary connect keeps creating a source when the choice is ambiguous;
-    // a managed caller has no other way back to its grant, so it must choose.
-    if (revoked.length > 1 && requireManaged) return withFailureCode({ error: 'This account has multiple connections. Select the existing connection by slug before retrying.' }, 'VALIDATION');
+    if (revoked.length > 1) return withFailureCode({ error: 'This account has multiple connections. Select the existing connection by slug before retrying.' }, 'VALIDATION');
     if (revoked.length === 1) {
       authSelection = await resolveConnectionAuthSelection({
         organizationId,
@@ -442,6 +441,12 @@ async function handleConnectImpl(
       message: 'This account already has a connection. Reuse it and check operations.listAvailable for capability readiness; use connections.reauthenticate if additional authorization is needed.',
       };
     }
+  }
+
+  // No source remains on the rejected account, so authorize a fresh one.
+  if (grantRejected) {
+    authSelection.authProfile = null;
+    authSelection.selectedKind = 'none';
   }
 
   const browserSetup = await checkBrowserConnectionSetup({ action: 'connect', connector,
