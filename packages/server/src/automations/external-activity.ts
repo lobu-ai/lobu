@@ -1,4 +1,4 @@
-import { getDb } from '../db/client';
+import { type DbClient, getDb } from '../db/client';
 import { canWriteOrg } from '../utils/organization-access';
 import { automationArrivalSettleMs } from '../utils/window-utils';
 import type { ToolContext } from '../tools/registry';
@@ -26,17 +26,19 @@ export async function listExternalSourceSubscriptions(params: {
 }
 
 /** Read current config + active runs only. Discovery never creates a run or renews a lease. */
-export async function listExternalAutomationWork(params: {
-  organizationId: string;
-  caller: ExternalActivityCaller;
-  limit: number;
-  /** Leave out work the caller already holds a claim on. */
-  excludeOwnClaims?: boolean;
-}) {
+export async function listExternalAutomationWork(
+  params: {
+    organizationId: string;
+    caller: ExternalActivityCaller;
+    limit: number;
+    /** Leave out work the caller already holds a claim on. */
+    excludeOwnClaims?: boolean;
+  },
+  sql: DbClient = getDb(),
+) {
   const { caller, organizationId, limit, excludeOwnClaims = false } = params;
   if (!caller.userId && !caller.agentId && !caller.clientId) return [];
   const owner = encodeExternalAutomationClaimOwner(caller);
-  const sql = getDb();
   const identityFilter = caller.agentId
     ? sql`AND (active.claimed_by = ${owner}
         OR (active.id IS NOT NULL AND (active.agent_id IS NULL OR active.agent_id = ${caller.agentId}))
@@ -89,11 +91,15 @@ export async function listExternalAutomationWork(params: {
 export async function listDueExternalWork(
   ctx: ToolContext,
   options: { limit: number; excludeOwnClaims?: boolean },
+  sql: DbClient = getDb(),
 ) {
-  if (!(await canWriteOrg(getDb(), ctx))) return [];
-  return listExternalAutomationWork({
-    organizationId: ctx.organizationId,
-    caller: { userId: ctx.userId, agentId: ctx.agentId, clientId: ctx.clientId },
-    ...options,
-  });
+  if (!(await canWriteOrg(sql, ctx))) return [];
+  return listExternalAutomationWork(
+    {
+      organizationId: ctx.organizationId,
+      caller: { userId: ctx.userId, agentId: ctx.agentId, clientId: ctx.clientId },
+      ...options,
+    },
+    sql,
+  );
 }

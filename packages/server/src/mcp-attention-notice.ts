@@ -1,11 +1,17 @@
 import { listDueExternalWork } from './automations/external-activity';
-import { getDb, pgTextArray } from './db/client';
+import { type DbClient, getDb, pgTextArray } from './db/client';
 import { unreadNotificationFilter } from './notifications/service';
 import type { ToolContext } from './tools/registry';
 import { getOrganizationSlug } from './utils/url-builder';
 
 /** Items counted per kind; one more than this renders as "50+". */
 const NOTICE_COUNT_CAP = 50;
+
+/**
+ * Per-statement cap on the notice's reads and writes. The notice rides on a
+ * tool call that already finished, so it gives up rather than hold it.
+ */
+const NOTICE_STATEMENT_TIMEOUT_MS = 1000;
 
 type DueEntry = Awaited<ReturnType<typeof listDueExternalWork>>[number];
 
@@ -25,25 +31,50 @@ function dueKey(entry: DueEntry): string {
   return `window:${entry.id}:${at}`;
 }
 
+/** The transaction lock that orders one binding's due-work announcements. */
+export function dueWorkAnnouncementLockKey(userId: string, organizationId: string, agentId: string | null): string {
+  return `mcp_due_work_announcements:${userId}:${organizationId}:${agentId ?? ''}`;
+}
+
+function noticeTransaction<T>(run: (tx: DbClient) => Promise<T>): Promise<T> {
+  return getDb().begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL statement_timeout = ${NOTICE_STATEMENT_TIMEOUT_MS}`);
+    return run(tx);
+  });
+}
+
 /**
- * Record the due work a user's clients bound to `agentId` (or unbound, when
- * null) are being told about. True when some of it was not announced before:
- * only the statement that changes the row returns it, so concurrent calls on
- * any replica announce a new item once. The due set depends on the agent
- * binding, so each binding has its own row and two bindings never overwrite
- * each other's announced set.
+ * Read the due work for a user's clients bound to `agentId` (or unbound, when
+ * null) and record it as announced. `announced` is true when some of it was not
+ * announced before. The due set depends on the agent binding, so each binding
+ * has its own row and two bindings never overwrite each other's announced set.
+ *
+ * Calls for one binding read and record one at a time, under a transaction
+ * lock taken before the read, so a slower call can never store an older due set
+ * over a newer one and announce its items again. A call that finds the lock
+ * held does not wait: it records nothing, and the holder, or the next call,
+ * announces what it saw.
  */
-async function announceDueWork(ctx: ToolContext, userId: string, due: DueEntry[]): Promise<boolean> {
-  if (due.length === 0) return false;
-  const advanced = await getDb()`
-    INSERT INTO mcp_due_work_announcements AS w (user_id, organization_id, agent_id, due_keys)
-    VALUES (${userId}, ${ctx.organizationId}, ${ctx.agentId ?? null}, ${pgTextArray(due.map(dueKey))}::text[])
-    ON CONFLICT (user_id, organization_id, agent_id) DO UPDATE
-      SET due_keys = EXCLUDED.due_keys
-      WHERE NOT (EXCLUDED.due_keys <@ w.due_keys)
-    RETURNING 1
-  `;
-  return advanced.length > 0;
+async function readAndAnnounceDueWork(
+  ctx: ToolContext,
+  userId: string,
+): Promise<{ due: DueEntry[]; announced: boolean }> {
+  return noticeTransaction(async (tx) => {
+    const [lock] = await tx.unsafe('SELECT pg_try_advisory_xact_lock(hashtext($1)) AS locked', [
+      dueWorkAnnouncementLockKey(userId, ctx.organizationId, ctx.agentId ?? null),
+    ]);
+    const due = await listDueExternalWork(ctx, { limit: NOTICE_COUNT_CAP + 1, excludeOwnClaims: true }, tx);
+    if (!lock?.locked || due.length === 0) return { due, announced: false };
+    const advanced = await tx`
+      INSERT INTO mcp_due_work_announcements AS w (user_id, organization_id, agent_id, due_keys)
+      VALUES (${userId}, ${ctx.organizationId}, ${ctx.agentId ?? null}, ${pgTextArray(due.map(dueKey))}::text[])
+      ON CONFLICT (user_id, organization_id, agent_id) DO UPDATE
+        SET due_keys = EXCLUDED.due_keys
+        WHERE NOT (EXCLUDED.due_keys <@ w.due_keys)
+      RETURNING 1
+    `;
+    return { due, announced: advanced.length > 0 };
+  });
 }
 
 /**
@@ -53,23 +84,38 @@ async function announceDueWork(ctx: ToolContext, userId: string, due: DueEntry[]
  * still picked up by the next call and concurrent calls never both claim it.
  * Inactionable rows (a decided approval, a resolved connection request) are
  * marked too, so they leave the partial index this reads instead of piling up.
+ *
+ * At most one notice's worth of rows is marked per call, and a row another
+ * transaction holds is left for a later call instead of waited on. Deliveries
+ * that existed before the column did count as announced (see the migration),
+ * so there is no backlog to work through.
  */
 async function announceDeliveries(ctx: ToolContext, userId: string): Promise<boolean> {
-  const sql = getDb();
-  const filter = unreadNotificationFilter(sql, userId);
-  const marked = await sql<{ actionable: boolean }>`
-    UPDATE notification_targets t
-    SET announced_at = now()
-    FROM events e
-    ${filter.join}
-    WHERE e.id = t.event_id
-      AND t.user_id = ${userId}
-      AND e.organization_id = ${ctx.organizationId}
-      AND t.read_at IS NULL
-      AND t.announced_at IS NULL
-    RETURNING (${filter.visible} AND ${filter.unread}) AS actionable
-  `;
-  return marked.some((row) => row.actionable);
+  return noticeTransaction(async (tx) => {
+    const filter = unreadNotificationFilter(tx, userId);
+    const marked = await tx<{ actionable: boolean }>`
+      WITH pending AS (
+        SELECT t.event_id
+        FROM notification_targets t
+        JOIN events e ON e.id = t.event_id
+        WHERE t.user_id = ${userId}
+          AND e.organization_id = ${ctx.organizationId}
+          AND t.read_at IS NULL
+          AND t.announced_at IS NULL
+        LIMIT ${NOTICE_COUNT_CAP + 1}
+        FOR UPDATE OF t SKIP LOCKED
+      )
+      UPDATE notification_targets t
+      SET announced_at = now()
+      FROM pending p
+      JOIN events e ON e.id = p.event_id
+      ${filter.join}
+      WHERE t.event_id = p.event_id
+        AND t.user_id = ${userId}
+      RETURNING (${filter.visible} AND ${filter.unread}) AS actionable
+    `;
+    return marked.some((row) => row.actionable);
+  });
 }
 
 async function countUnread(ctx: ToolContext, userId: string): Promise<number> {
@@ -104,11 +150,10 @@ async function countUnread(ctx: ToolContext, userId: string): Promise<number> {
 export async function buildAttentionNotice(ctx: ToolContext): Promise<string | null> {
   const { organizationId, userId } = ctx;
   if (!userId) return null;
-  const [due, delivered] = await Promise.all([
-    listDueExternalWork(ctx, { limit: NOTICE_COUNT_CAP + 1, excludeOwnClaims: true }),
+  const [{ due, announced: dueAnnounced }, delivered] = await Promise.all([
+    readAndAnnounceDueWork(ctx, userId),
     announceDeliveries(ctx, userId),
   ]);
-  const dueAnnounced = await announceDueWork(ctx, userId, due);
   if (!dueAnnounced && !delivered) return null;
 
   const [unread, slug] = await Promise.all([

@@ -17,6 +17,7 @@ import { handleCompleteWindow } from '../../../tools/admin/manage_automations/co
 import { createAutomationRun } from '../../../runs/queue-service';
 import { handleTrigger } from '../../../tools/admin/manage_automations/trigger';
 import { listDueExternalWork } from '../../../automations/external-activity';
+import { dueWorkAnnouncementLockKey } from '../../../mcp-attention-notice';
 
 const ENV = { JWT_SECRET: 'test-jwt-secret-for-testing-only' } as Env;
 const EXTERNAL = { executor: { kind: 'external' } };
@@ -558,6 +559,46 @@ describe('external Automation activity', () => {
     await sql`UPDATE notification_targets SET delivered_at = NOW() - INTERVAL '1 hour'
       WHERE event_id = ${eventId!} AND user_id = ${ctx.userId!}`;
     expect(await notice(owner)).toContain('2 unread notifications');
+    expect(await notice(owner)).toBeNull();
+  });
+
+  it('never waits on a delivery or a due-work announcement another transaction holds', async () => {
+    const owner = await mcpSession(ctx.userId!);
+    await createExternal();
+    const { eventId: held } = await createNotificationForUsers([ctx.userId!], {
+      organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic held delivery' });
+    await createNotificationForUsers([ctx.userId!], {
+      organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic free delivery' });
+    await sql.begin(async (tx) => {
+      await tx.unsafe('SELECT pg_advisory_xact_lock(hashtext($1))',
+        [dueWorkAnnouncementLockKey(ctx.userId!, ctx.organizationId!, null)]);
+      await tx`SELECT 1 FROM notification_targets WHERE event_id = ${held!} AND user_id = ${ctx.userId!} FOR UPDATE`;
+      // A call that waited on either lock would time out and carry no notice.
+      // This one announces the free delivery and leaves the rest to later.
+      const during = await notice(owner);
+      expect(during).toContain('2 unread notifications');
+      expect(during).toContain('1 Automation due');
+    });
+    expect(await sql`SELECT 1 FROM mcp_due_work_announcements`).toHaveLength(0);
+    // Once released, the next call announces what the first had to leave.
+    const after = await notice(owner);
+    expect(after).toContain('1 Automation due');
+    expect(after).toContain('2 unread notifications');
+    expect(await notice(owner)).toBeNull();
+  });
+
+  it("marks at most one notice's worth of deliveries per call", async () => {
+    const owner = await mcpSession(ctx.userId!);
+    for (let i = 0; i < 52; i++) {
+      await createNotificationForUsers([ctx.userId!], {
+        organizationId: ctx.organizationId!, type: 'generic', title: `Synthetic burst delivery ${i}` });
+    }
+    expect(await notice(owner)).toContain('50+ unread notifications');
+    const announced = async () => (await sql`SELECT COUNT(*)::int AS count FROM notification_targets
+      WHERE user_id = ${ctx.userId!} AND announced_at IS NOT NULL`)[0].count;
+    expect(await announced()).toBe(51);
+    expect(await notice(owner)).toContain('50+ unread notifications');
+    expect(await announced()).toBe(52);
     expect(await notice(owner)).toBeNull();
   });
 

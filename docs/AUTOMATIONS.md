@@ -283,7 +283,10 @@ bare account session gets it for the workspaces it reached through `org_slug` or
 `client.org()`. Each new item is announced once per user and workspace:
 `notification_targets.announced_at` marks each delivery once, and
 `mcp_due_work_announcements` records the due work announced to each agent
-binding, because each binding sees its own due set. Work the client already
+binding, because each binding sees its own due set. Deliveries made before the
+column existed count as announced. The notice never waits on another call: a
+delivery or announcement another transaction holds is left to the next call.
+Work the client already
 claimed, managed-agent sessions, and members without write access to due work
 are left out. Completing work or reading notifications never triggers it.
 

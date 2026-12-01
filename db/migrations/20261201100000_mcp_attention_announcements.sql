@@ -36,8 +36,27 @@ CREATE INDEX IF NOT EXISTS mcp_due_work_announcements_org_agent
 -- When a tool result first mentioned this delivery to its user; NULL until
 -- then. Set once per delivery under its row lock, so a delivery whose
 -- transaction commits after a newer one was announced is still announced.
-ALTER TABLE public.notification_targets
-  ADD COLUMN IF NOT EXISTS announced_at timestamptz;
+--
+-- Deliveries that exist when the column is added count as announced at that
+-- moment: the user's clients already had them through notifications.list, and
+-- an unannounced backlog would make the first tool calls after deploy work
+-- through it. `now()` is evaluated once, so Postgres stores it as the column's
+-- missing value without rewriting the table; dropping the default in the same
+-- statement leaves every later delivery NULL. Existing rows never enter the
+-- partial index below.
+DO $announced_at$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'notification_targets'
+      AND column_name = 'announced_at'
+  ) THEN
+    ALTER TABLE public.notification_targets ADD COLUMN announced_at timestamptz DEFAULT now();
+    ALTER TABLE public.notification_targets ALTER COLUMN announced_at DROP DEFAULT;
+  END IF;
+END
+$announced_at$;
 
 -- Heal an INVALID carcass from a failed CONCURRENTLY build so every retry can
 -- rebuild it (same shape as 20261010220000).
