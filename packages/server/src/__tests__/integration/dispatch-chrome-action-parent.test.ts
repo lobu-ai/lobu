@@ -103,7 +103,7 @@ describe('dispatchChromeAction parent run authorization', () => {
     });
   });
 
-  it('inherits trusted context and changes Chrome flow ownership to the parent run', async () => {
+  it.each([false, true])('dispatches with trusted parent context unless already aborted (aborted=%s)', async (aborted) => {
     const org = await createTestOrganization({ name: 'Chrome context parent' });
     const user = await createTestUser({ email: 'chrome-context-parent@test.com' });
     await addUserToOrganization(user.id, org.id);
@@ -152,6 +152,22 @@ describe('dispatchChromeAction parent run authorization', () => {
     `;
     const parentRunId = Number(parent.id);
     await seedParentAuthority(org.id, parentRunId);
+
+    if (aborted) {
+      const controller = new AbortController();
+      controller.abort();
+      const result = await dispatchChromeActionToExtension({
+        organizationId: org.id,
+        parentRunId,
+        actionKey: 'navigate',
+        actionInput: { url: 'https://example.com/' },
+        abortSignal: controller.signal,
+      });
+      expect(result.status).toBe('failed');
+      const children = await sql`SELECT id FROM runs WHERE parent_run_id = ${parentRunId}`;
+      expect(children).toHaveLength(0);
+      return;
+    }
 
     const responsePromise = app.request('/dispatch', {
       method: 'POST',

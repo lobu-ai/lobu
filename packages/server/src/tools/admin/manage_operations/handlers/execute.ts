@@ -307,6 +307,10 @@ async function executeLocalActionInline(
 			},
 			hooks: {
 				onHttpFetch,
+				// The caller's deadline or cancellation ends the guest too. Without it
+				// a connector polling loop keeps dispatching browser steps for a caller
+				// that already left, and each step is cancelled as soon as it is queued.
+				signal: abortSignal,
 				onOperationExecute: (request) =>
 					executeConnectorOperation(
 						{ parentRunId: runId, claimedBy, organizationId, request, abortSignal },
