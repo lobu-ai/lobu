@@ -39,6 +39,8 @@ import { scheduleTriggerOf } from '../../../automations/schedule-overdue-grace';
 interface InspectedWindow {
   windowStart: Date;
   windowEnd: Date;
+  /** Digest of the configuration the inspection was made against. */
+  configDigest: string;
   state: UnchangedWindowState | null;
 }
 
@@ -47,9 +49,13 @@ class UninspectedWindow {
   constructor(
     readonly windowStart: Date,
     readonly windowEnd: Date,
+    readonly configDigest: string,
     readonly triggers: AutomationTrigger[] | null
   ) {}
 }
+
+/** Inspect-then-claim rounds before a claim that keeps racing edits gives up. */
+const MAX_INSPECTION_ROUNDS = 3;
 
 /** Preparation belongs to native execution, including after its result is saved. */
 async function assertNoNativeModuleClaim(sql: DbClient, runId: number): Promise<void> {
@@ -171,9 +177,13 @@ export async function handleClaimNextWindow(
       next_run_at: string | Date | null;
       schedule_auto_paused_at: string | Date | null;
       triggers: AutomationTrigger[] | null;
+      config_digest: string;
     }>`
       SELECT organization_id, schedule, next_run_at, schedule_auto_paused_at, managed_agent_id, device_worker_id, agent_kind,
-             triggers, execution_config->'executor'->>'kind' AS executor_kind
+             triggers, execution_config->'executor'->>'kind' AS executor_kind,
+             -- Every column inspectUnchangedWindow reads off this row.
+             md5(row(triggers, sources, entity_ids, created_by, current_version_id, execution_config,
+                     reaction_script_compiled, reaction_input_schema)::text) AS config_digest
       FROM automations
       WHERE id = ${automationId}
         AND organization_id = ${ctx.organizationId}
@@ -335,13 +345,16 @@ export async function handleClaimNextWindow(
       // worth of work to discover an empty window. The source reads need
       // their own pool connections, so they run between transactions: this
       // one hands back the window, and the retry uses the inspection only
-      // while the mark is unchanged, ending at the inspected horizon.
+      // while the mark and the inspected configuration are unchanged, ending
+      // at the inspected horizon. An edit in between (a new source, version
+      // or trigger) would otherwise book the edited Automation's arrivals as
+      // a no-op on the strength of the old configuration's empty read.
       let unchangedWindow: UnchangedWindowState | null = null;
       if (!queued && automation.schedule &&
           scheduleTriggerOf(automation.triggers)?.skip_if_unchanged === true) {
         if (!inspected || inspected.windowStart.getTime() !== windowStart.getTime() ||
-            inspected.windowEnd > windowEnd) {
-          return new UninspectedWindow(windowStart, windowEnd, automation.triggers);
+            inspected.windowEnd > windowEnd || inspected.configDigest !== automation.config_digest) {
+          return new UninspectedWindow(windowStart, windowEnd, automation.config_digest, automation.triggers);
         }
         windowEnd = inspected.windowEnd;
         unchangedWindow = inspected.state;
@@ -432,16 +445,16 @@ export async function handleClaimNextWindow(
   });
 
   let claimedWindow = await claimInTransaction(null);
-  if (claimedWindow instanceof UninspectedWindow) {
-    const { windowStart, windowEnd, triggers } = claimedWindow;
+  for (let round = 0; round < MAX_INSPECTION_ROUNDS && claimedWindow instanceof UninspectedWindow; round++) {
+    const { windowStart, windowEnd, configDigest, triggers } = claimedWindow;
     const state = await inspectUnchangedWindow(
       sql,
       { id: automationId, triggers },
       { windowStart, windowEnd }
     );
-    claimedWindow = await claimInTransaction({ windowStart, windowEnd, state });
+    claimedWindow = await claimInTransaction({ windowStart, windowEnd, configDigest, state });
   }
-  // The mark moved or the horizon shrank between the two transactions.
+  // The mark, the horizon or the configuration kept moving between rounds.
   if (claimedWindow instanceof UninspectedWindow) {
     throw new ToolUserError(`Automation ${automationId} window was claimed concurrently.`, 409);
   }
