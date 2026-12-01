@@ -51,3 +51,22 @@ export function recordWorkspaceActivity(
 	methods.add(method);
 	ctx.workspaceActivity.set(organizationId, methods);
 }
+
+/**
+ * Every workspace a tool invocation acted in, with the agent it acted as there:
+ * the context it resolved to (the connection's workspace, or the target a
+ * `workspaceTarget` argument selected) plus each workspace its SDK calls
+ * reached. Only an unbound session can reach another workspace
+ * (`resolveCrossOrgToolContext` denies agent- and Automation-bound ones), so
+ * every workspace but the resolved one is reached with no agent.
+ */
+export function workspacesActedIn(
+	ctx: Pick<AccountToolContext, "workspaceActivity" | "organizationId" | "agentId">,
+): Map<string, string | null> {
+	const workspaces = new Map<string, string | null>();
+	for (const organizationId of ctx.workspaceActivity?.keys() ?? []) {
+		workspaces.set(organizationId, null);
+	}
+	if (ctx.organizationId) workspaces.set(ctx.organizationId, ctx.agentId ?? null);
+	return workspaces;
+}

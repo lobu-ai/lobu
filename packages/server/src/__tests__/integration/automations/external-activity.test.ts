@@ -16,6 +16,7 @@ import { handleAutomationMode } from '../../../tools/get_content/automation-mode
 import { handleCompleteWindow } from '../../../tools/admin/manage_automations/complete-window';
 import { createAutomationRun } from '../../../runs/queue-service';
 import { handleTrigger } from '../../../tools/admin/manage_automations/trigger';
+import { listDueExternalWork } from '../../../automations/external-activity';
 
 const ENV = { JWT_SECRET: 'test-jwt-secret-for-testing-only' } as Env;
 const EXTERNAL = { executor: { kind: 'external' } };
@@ -446,22 +447,31 @@ describe('external Automation activity', () => {
     expect(counts.count).toBe(70);
   });
 
-  it('tells a direct MCP client once per new due item or notification, on whatever tool it calls', async () => {
+  type McpSession = { token: string; orgSlug?: string; agentId?: string };
+  async function mcpSession(userId: string, options: { orgSlug?: string | null; agentId?: string } = {}) {
     const oauth = await createTestOAuthClient();
-    const connect = async (userId: string) => ({
-      token: (await createTestAccessToken(userId, ctx.organizationId!, oauth.client_id, { scope: 'mcp:read mcp:write mcp:admin' })).token,
-      orgSlug,
-    });
-    const owner = await connect(ctx.userId!);
-    const notice = async (session: { token: string; orgSlug: string }) => {
-      const response = await mcpRequest('tools/call', { name: 'query_sql', arguments: { sql: 'SELECT 1 AS one' } }, session);
-      expect(response.result.isError).not.toBe(true);
-      const blocks = response.result.content as Array<{ type: string; text: string }>;
-      return blocks.slice(1).find((block) => block.text.startsWith(`Lobu (${orgSlug}):`))?.text ?? null;
-    };
+    // An account session has no default workspace, only grants.
+    const token = (await createTestAccessToken(userId, options.orgSlug === null ? null : ctx.organizationId!,
+      oauth.client_id, { scope: 'mcp:read mcp:write mcp:admin', grantedOrganizationIds: [ctx.organizationId!] })).token;
+    return {
+      token,
+      ...(options.orgSlug !== null && { orgSlug: options.orgSlug ?? orgSlug }),
+      ...(options.agentId && { agentId: options.agentId }),
+    } satisfies McpSession;
+  }
+  /** The attention line a formatted tool call carries for the test workspace. */
+  async function notice(session: McpSession, call: { name: string; arguments: Record<string, unknown> } =
+    { name: 'query_sql', arguments: { sql: 'SELECT 1 AS one' } }) {
+    const response = await mcpRequest('tools/call', call, session);
+    expect(response.result.isError).not.toBe(true);
+    const blocks = response.result.content as Array<{ type: string; text: string }>;
+    return blocks.slice(1).find((block) => block.text.startsWith(`Lobu (${orgSlug}):`))?.text ?? null;
+  }
 
+  it('tells a direct MCP client once per new due item or notification, on whatever tool it calls', async () => {
+    const owner = await mcpSession(ctx.userId!);
     expect(await notice(owner)).toBeNull();
-    expect(await sql`SELECT 1 FROM mcp_attention_watermarks`).toHaveLength(0);
+    expect(await sql`SELECT 1 FROM mcp_due_work_announcements`).toHaveLength(0);
 
     const first = await createExternal();
     const announced = await notice(owner);
@@ -498,13 +508,67 @@ describe('external Automation activity', () => {
     // any; their own unread notifications still are.
     const member = await createTestUser({ name: 'Synthetic attention member' });
     await addUserToOrganization(member.id, ctx.organizationId!, 'member');
-    const memberSession = await connect(member.id);
+    const memberSession = await mcpSession(member.id);
     expect(await notice(memberSession)).toBeNull();
     await createNotificationForUsers([member.id], {
       organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic member notice' });
     const memberNotice = await notice(memberSession);
     expect(memberNotice).toContain('1 unread notification');
     expect(memberNotice).not.toContain('Automation');
+  });
+
+  it('tells a bare account session about the workspaces its call reached', async () => {
+    await createExternal();
+    const account = await mcpSession(ctx.userId!, { orgSlug: null });
+    // Nothing named a workspace, so there is nothing to say yet.
+    expect(await notice(account, { name: 'search_sdk', arguments: { query: 'automations' } })).toBeNull();
+    expect(await notice(account, { name: 'query_sql', arguments: { sql: 'SELECT 1 AS one', org_slug: orgSlug } }))
+      .toContain('1 Automation due');
+    await createNotificationForUsers([ctx.userId!], {
+      organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic account notice' });
+    expect(await notice(account, { name: 'query_sdk', arguments: {
+      script: `export default async (_ctx, client) => (await client.org(${JSON.stringify(orgSlug)})).query('SELECT 1 AS one')` } }))
+      .toContain('1 unread notification');
+  });
+
+  it('keeps the due work announced to each agent binding apart', async () => {
+    const other = (await createTestAgent({ organizationId: ctx.organizationId!, ownerUserId: ctx.userId! })).agentId;
+    await createExternal();
+    await createExternal({ slug: 'synthetic-other-agent-work', name: 'Synthetic other agent work', managed_agent_id: other });
+    const unbound = await mcpSession(ctx.userId!);
+    const bound = await mcpSession(ctx.userId!, { agentId });
+    expect(await notice(unbound)).toContain('2 Automations due');
+    // The bound client sees only its agent's work. That is new to it, though
+    // the unbound client was already told about a superset.
+    expect(await notice(bound)).toContain('1 Automation due');
+    expect(await notice(unbound)).toBeNull();
+    expect(await notice(bound)).toBeNull();
+    expect(await notice(unbound)).toBeNull();
+  });
+
+  it('announces a notification whose delivery committed after a newer one was announced', async () => {
+    const owner = await mcpSession(ctx.userId!);
+    await createNotificationForUsers([ctx.userId!], {
+      organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic newer delivery' });
+    expect(await notice(owner)).toContain('1 unread notification');
+    // A delivery's time is its transaction's start, so one that commits late
+    // carries a time older than what was already announced.
+    const { eventId } = await createNotificationForUsers([ctx.userId!], {
+      organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic late delivery' });
+    await sql`UPDATE notification_targets SET delivered_at = NOW() - INTERVAL '1 hour'
+      WHERE event_id = ${eventId!} AND user_id = ${ctx.userId!}`;
+    expect(await notice(owner)).toContain('2 unread notifications');
+    expect(await notice(owner)).toBeNull();
+  });
+
+  it('leaves claimed work out before the notice limit applies', async () => {
+    const claimed = await createExternal();
+    const due = await createExternal({ slug: 'synthetic-unclaimed-work', name: 'Synthetic unclaimed work' });
+    await handleClaimNextWindow({ action: 'claim_next_window', automation_id: claimed } as never, ENV, ctx);
+    // Claimed work sorts first, so a limit applied after leaving it out would
+    // return nothing.
+    expect(await listDueExternalWork(ctx, { limit: 1, excludeOwnClaims: true }))
+      .toEqual([expect.objectContaining({ id: Number(due), run_id: null })]);
   });
 
   it('offers external work only to callers who can claim and complete it', async () => {

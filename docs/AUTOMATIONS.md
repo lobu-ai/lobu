@@ -276,14 +276,16 @@ lease expires. Existing reactions decide whether completion should send a
 notification.
 
 Between polls, a direct MCP client's tool results (formatted, not
-`X-MCP-Format: json`) end with one extra text block naming the workspace,
-for example `Lobu (acme): 1 Automation due, 2 unread notifications`, when work
-became due or a notification arrived since the user's clients were last told.
-It fires once per new item across all of the user's clients in that workspace:
-`mcp_attention_watermarks` records the due work and newest notification
-announced. Work the client already claimed, managed-agent sessions, and members
-without write access to due work are left out. Completing work or reading
-notifications never triggers it.
+`X-MCP-Format: json`) end with one extra text block per workspace the call acted
+in, for example `Lobu (acme): 1 Automation due, 2 unread notifications`, when
+work became due or a notification arrived since a tool result last said so. A
+bare account session gets it for the workspaces it reached through `org_slug` or
+`client.org()`. Each new item is announced once per user and workspace:
+`notification_targets.announced_at` marks each delivery once, and
+`mcp_due_work_announcements` records the due work announced to each agent
+binding, because each binding sees its own due set. Work the client already
+claimed, managed-agent sessions, and members without write access to due work
+are left out. Completing work or reading notifications never triggers it.
 
 ### Source capture and independent polling
 

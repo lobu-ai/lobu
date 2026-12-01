@@ -30,8 +30,10 @@ export async function listExternalAutomationWork(params: {
   organizationId: string;
   caller: ExternalActivityCaller;
   limit: number;
+  /** Leave out work the caller already holds a claim on. */
+  excludeOwnClaims?: boolean;
 }) {
-  const { caller, organizationId, limit } = params;
+  const { caller, organizationId, limit, excludeOwnClaims = false } = params;
   if (!caller.userId && !caller.agentId && !caller.clientId) return [];
   const owner = encodeExternalAutomationClaimOwner(caller);
   const sql = getDb();
@@ -64,7 +66,7 @@ export async function listExternalAutomationWork(params: {
       AND a.schedule_auto_paused_at IS NULL
       ${identityFilter}
       AND (
-        (active.executor_kind = 'external' AND active.status IN ('claimed', 'running') AND active.claimed_by = ${owner})
+        (${!excludeOwnClaims} AND active.executor_kind = 'external' AND active.status IN ('claimed', 'running') AND active.claimed_by = ${owner})
         OR (active.executor_kind = 'external' AND active.status = 'pending')
         OR (active.id IS NULL AND ${externalAutomationPredicate(sql, 'a')}
           AND a.next_window_start < CURRENT_TIMESTAMP - (${automationArrivalSettleMs()} * INTERVAL '1 millisecond')
@@ -81,13 +83,17 @@ export async function listExternalAutomationWork(params: {
  * External Automation work due for the authenticated caller. Claiming and
  * completing a window are workspace writes, so a caller without write access
  * (a member below admin) has no due work. `automations.listDue` and the
- * tool-result attention notice both read this, so they never disagree.
+ * tool-result attention notice both read this, so they never disagree; the
+ * notice leaves out work the caller already claimed, before the limit applies.
  */
-export async function listDueExternalWork(ctx: ToolContext, limit: number) {
+export async function listDueExternalWork(
+  ctx: ToolContext,
+  options: { limit: number; excludeOwnClaims?: boolean },
+) {
   if (!(await canWriteOrg(getDb(), ctx))) return [];
   return listExternalAutomationWork({
     organizationId: ctx.organizationId,
     caller: { userId: ctx.userId, agentId: ctx.agentId, clientId: ctx.clientId },
-    limit,
+    ...options,
   });
 }

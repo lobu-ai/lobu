@@ -2,6 +2,7 @@ import { createLogger } from "@lobu/core";
 import { getDb, pgTextArray } from "../../db/client.js";
 import type { ToolContext } from "../../tools/registry.js";
 import { eventClientId } from "../../auth/event-client-id";
+import { workspacesActedIn } from "../../sandbox/workspace-activity";
 
 const logger = createLogger("mcp-client-conversations");
 const MAX_TITLE_LENGTH = 200;
@@ -78,17 +79,6 @@ type ActivityWriteContext = McpActivityContext & Pick<ToolContext, "userId" | "a
 type ActivityRecordContext = ActivityWriteContext &
 	Pick<ToolContext, "workspaceActivity"> & { organizationId: string | null };
 
-/**
- * Workspaces an invocation did work in: the connection's own workspace, plus
- * every workspace a nested SDK call completed in. One conversation can span
- * several, and appears in each of their Recent lists.
- */
-function attributedWorkspaceIds(ctx: ActivityRecordContext): string[] {
-	const ids = new Set(ctx.workspaceActivity?.keys() ?? []);
-	if (ctx.organizationId) ids.add(ctx.organizationId);
-	return [...ids];
-}
-
 export async function recordMcpConversationActivity(args: {
 	ctx: ActivityRecordContext;
 	toolName: string;
@@ -105,7 +95,9 @@ export async function recordMcpConversationActivity(args: {
 		const clientId = eventClientId(args.ctx);
 		const sessionIds = transportSessionIds(args.ctx);
 		const userId = args.ctx.userId;
-		const workspaceIds = attributedWorkspaceIds(args.ctx);
+		// One conversation can span several workspaces and appears in each of
+		// their Recent lists.
+		const workspaceIds = [...workspacesActedIn(args.ctx).keys()];
 		await sql.begin(async (tx) => {
 			await tx`
       INSERT INTO public.mcp_client_conversations (

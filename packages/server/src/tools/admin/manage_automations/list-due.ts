@@ -16,7 +16,7 @@ export async function handleListDue(
   ctx: ToolContext
 ): Promise<AutomationListDueResult> {
   const limit = Math.min(MAX_LIMIT, Math.max(1, Math.trunc(args.limit ?? DEFAULT_LIMIT)));
-  const work = await listDueExternalWork(ctx, limit);
+  const work = await listDueExternalWork(ctx, { limit });
   return {
     action: 'list_due',
     due: work.map((entry) => {

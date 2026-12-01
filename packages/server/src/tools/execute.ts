@@ -27,6 +27,7 @@ import {
 } from '../auth/tool-access';
 import type { Env } from '../index';
 import { recordMcpConversationActivity } from '../lobu/stores/mcp-client-conversations';
+import { workspacesActedIn } from '../sandbox/workspace-activity';
 import { parseApplyId } from '../utils/apply-context';
 import { assertDeploymentsNotPaused } from '../utils/deployment-pause';
 import { asReadTimeout } from '../utils/bounded-read';
@@ -358,13 +359,19 @@ interface HandlerRun {
  * `ToolContext.abortSignal`, so a caller that disconnects stops its reads on
  * Postgres. Write-tier calls never see it: a write the caller abandons still
  * finishes rather than stopping halfway.
+ *
+ * `actedIn`, when given, receives every workspace a successful call acted in
+ * and the agent it acted as there (`workspacesActedIn`), so a caller can follow
+ * up in the workspaces a bare account session reached through a target
+ * argument or `client.org()`.
  */
 export async function executeTool(
   toolName: string,
   args: Record<string, unknown>,
   env: Env,
   authCtx: AuthContext,
-  callerSignal?: AbortSignal
+  callerSignal?: AbortSignal,
+  actedIn?: Map<string, string | null>
 ): Promise<unknown> {
   // Use the registered name, never a caller-supplied unknown name or arguments.
   const name = getTool(toolName)?.name ?? 'unregistered';
@@ -380,7 +387,7 @@ export async function executeTool(
   const handlerRun: HandlerRun = { admitted: false };
   return runInSpanContext(span, async () => {
     try {
-      const result = await executeToolInSpan(toolName, args, env, authCtx, callerSignal, span, handlerRun);
+      const result = await executeToolInSpan(toolName, args, env, authCtx, callerSignal, span, handlerRun, actedIn);
       // A read stopped because its caller left is not a failure: nobody was
       // waiting for the answer.
       if (handlerRun.signal?.aborted) return result;
@@ -448,6 +455,7 @@ async function executeToolInSpan(
   callerSignal: AbortSignal | undefined,
   span: Span | null,
   handlerRun: HandlerRun,
+  actedIn: Map<string, string | null> | undefined,
 ): Promise<unknown> {
   const startTime = Date.now();
 
@@ -571,6 +579,9 @@ async function executeToolInSpan(
     const failed = isSoftErrorResult(result);
     await recordWorkspaceActivityAudit({ ctx: toolContext, toolName, failed });
     await recordMcpConversationActivity({ ctx: toolContext, toolName, failed });
+    for (const [organizationId, agentId] of workspacesActedIn(toolContext)) {
+      actedIn?.set(organizationId, agentId);
+    }
     return result;
   } catch (thrown) {
     const error = asReadTimeout(thrown);
