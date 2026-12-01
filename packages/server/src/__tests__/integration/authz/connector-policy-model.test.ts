@@ -299,7 +299,14 @@ describe("org connector policy scopes", () => {
 		expect(allowed).toMatchObject({ effect: "auto", rules: [{ id: exact.id, note: "Safe to run unattended" }] });
 		const asked = { kind: "user", id: null, label: null } as const;
 		expect(explainConnectorPolicy(allowed, asked, true)).toMatchObject({ reason: "device_owner", principal: asked });
-		expect(connectorPolicyNoteSuffix(explainConnectorPolicy(allowed, asked, true))).toBe("");
+		expect(connectorPolicyNoteSuffix(explainConnectorPolicy(allowed, asked, true))).toBe(".");
+		// The suffix ends the caller's sentence exactly once, whether or not the
+		// rule's note carries its own terminal punctuation.
+		const noted = (note?: string) => connectorPolicyNoteSuffix({ rules: [{ id: 1, kind: "guardrail", note }] });
+		expect(noted("Needs a second approver")).toBe(": Needs a second approver.");
+		expect(noted("Needs a second approver.")).toBe(": Needs a second approver.");
+		expect(noted("Is this approved?")).toBe(": Is this approved?");
+		expect(noted()).toBe(".");
 		// A grant and a guardrail can share one scope.
 		const hold = await save({ connectorKey: operation.connector_key, kind: "guardrail", note: "Review fixture writes", effects: { execute: "approval" } });
 		const sameScopeGrant = await save({ connectorKey: operation.connector_key, effects: { execute: "auto" } });

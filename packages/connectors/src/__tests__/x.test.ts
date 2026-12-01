@@ -80,6 +80,7 @@ describe("X GraphQL response matching", () => {
 	for (const operation of [
 		"Search",
 		"UserTweets",
+		"UserOriginals",
 		"Bookmark",
 		"DM",
 		"Dm",
@@ -1760,6 +1761,56 @@ describe("XConnector browser-first routing", () => {
 
 		expect(calls).toHaveLength(1);
 		expect(calls[0].input.url).toBe("https://x.com/testuser");
+	});
+
+	test("captures profile posts from the UserOriginalsTimeline query", async () => {
+		const profileResponse = {
+			url: "https://x.com/i/api/graphql/synthetic-hash/UserOriginalsTimeline?variables=%7B%7D",
+			body: JSON.stringify({
+				data: {
+					user: {
+						result: {
+							rest_id: "1000000001",
+							core: { screen_name: "testuser" },
+							timeline: {
+								timeline: {
+									instructions: [
+										{
+											entries: [
+												{
+													entryId: "tweet-700",
+													content: {
+														itemContent: {
+															tweet_results: {
+																result: tweetResult("700", "testuser", "my post"),
+															},
+														},
+													},
+												},
+											],
+										},
+									],
+								},
+							},
+						},
+					},
+				},
+			}),
+		};
+		const dispatcher = {
+			dispatch: async () => ({ result: { responses: [profileResponse] } }),
+		};
+
+		const result = await runSync(new XConnector(), {
+			feedKey: "my_tweets",
+			config: { use_extension: true, account_handle: "testuser" },
+			checkpoint: {},
+			credentials: {},
+			entityIds: [],
+			browser: dispatcher,
+		});
+
+		expect(result.events.map((event) => event.origin_id)).toEqual(["700"]);
 	});
 
 	test("uses extension for direct_messages when OAuth lacks dm.read", async () => {

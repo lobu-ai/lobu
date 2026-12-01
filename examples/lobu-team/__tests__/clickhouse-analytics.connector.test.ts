@@ -268,6 +268,9 @@ describe("ClickHouse query HTTP boundary", () => {
   it.each([
     [500, "307", 400],
     [500, "158", 400],
+    // Timed out, or used a query parameter the relay cannot bind.
+    [500, "159", 400],
+    [500, "456", 400],
     // The statement itself is invalid; ClickHouse still answers HTTP 500.
     [500, "184", 400],
     [500, "215", 400],
@@ -321,8 +324,8 @@ describe("ClickHouse query HTTP boundary", () => {
     }
   });
 
-  // The analytics account runs one query at a time. ClickHouse refuses a second
-  // one at admission with code 202 (TOO_MANY_SIMULTANEOUS_QUERIES), before it runs.
+  // The analytics account has a concurrent-query limit. ClickHouse refuses a query
+  // over it at admission with code 202 (TOO_MANY_SIMULTANEOUS_QUERIES), before it runs.
   const slotBusy = (status: number) =>
     new Response(
       "Code: 202. DB::Exception: Too many simultaneous queries for user synthetic_reader. Current: 1, maximum: 1. (TOO_MANY_SIMULTANEOUS_QUERIES) (version 25.3.1.1)",

@@ -1,6 +1,7 @@
 import type { DbClient } from "../db/client";
 import { nextRunAt } from "../utils/cron";
 import logger from "../utils/logger";
+import { advanceAutomationArrivalMark } from "../utils/window-utils";
 import { resetScheduledFailureState } from "./scheduled-failure-policy";
 
 /**
@@ -81,7 +82,7 @@ export async function advanceAutomationSchedule(
 
 /**
  * Clear the failure streak and advance the cron cursor. Return the next tick so
- * a truncated script window can resume without pulling a later cursor back.
+ * a truncated window can resume without pulling a later cursor back.
  */
 export async function advanceAutomationScheduleAfterSuccessfulWindow(
 	sql: DbClient,
@@ -89,6 +90,36 @@ export async function advanceAutomationScheduleAfterSuccessfulWindow(
 ): Promise<string | undefined> {
 	await resetScheduledFailureState(sql, automationId);
 	return advanceAutomationSchedule(sql, automationId);
+}
+
+/**
+ * Book a completed arrival window inside the caller's completion transaction:
+ * move the mark, clear the failure streak and advance the cron cursor.
+ *
+ * A window that ended early with arrivals left behind it becomes due on the
+ * next tick instead of the next cron slot, but never pulls a later cursor
+ * back, and a historical replay that did not move the mark keeps the normal
+ * cadence. Completion never starts the next window itself: back-to-back
+ * windows would run a side-effecting executor as fast as it returns.
+ */
+export async function bookCompletedArrivalWindow(
+	sql: DbClient,
+	automationId: number,
+	window: { windowStart: Date; windowEnd: Date; truncated: boolean }
+): Promise<void> {
+	const markMoved = await advanceAutomationArrivalMark(
+		sql,
+		automationId,
+		window.windowStart,
+		window.windowEnd
+	);
+	const nextTick = await advanceAutomationScheduleAfterSuccessfulWindow(sql, automationId);
+	if (markMoved && window.truncated && nextTick) {
+		await sql`
+      UPDATE automations SET next_run_at = current_timestamp
+      WHERE id = ${automationId} AND next_run_at <= ${nextTick}::timestamptz
+    `;
+	}
 }
 
 /**

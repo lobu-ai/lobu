@@ -630,37 +630,50 @@ async function resolveAppInstallationCredential(
   };
 }
 
+type OAuthRefreshConfig = {
+  tokenUrl: string;
+  clientId: string;
+  clientSecret?: string;
+  authMethod?: 'client_secret_post' | 'client_secret_basic' | 'none';
+  resource?: string;
+};
+
 async function resolveExecutionOAuthConfig(
   organizationId: string,
   connectionId: number,
   appAuthValues: Record<string, string>
-): Promise<
-  | {
-      tokenUrl: string;
-      clientId: string;
-      clientSecret?: string;
-      authMethod?: 'client_secret_post' | 'client_secret_basic' | 'none';
-      resource?: string;
-    }
-  | undefined
-> {
-  const sql = getDb();
-  const rows = await sql`
-    SELECT c.connector_key, cd.auth_schema, cd.mcp_config
-    FROM connections c
-    JOIN connector_definitions cd
-      ON cd.key = c.connector_key
-     AND cd.organization_id = c.organization_id
-     AND cd.status = 'active'
-    WHERE c.id = ${connectionId}
-      AND c.organization_id = ${organizationId}
+): Promise<OAuthRefreshConfig | undefined> {
+  const [connection] = await getDb()`
+    SELECT connector_key FROM connections
+    WHERE id = ${connectionId} AND organization_id = ${organizationId}
+    LIMIT 1
+  `;
+  if (!connection) return undefined;
+  return resolveConnectorOAuthRefreshConfig(
+    organizationId,
+    connection.connector_key as string,
+    appAuthValues
+  );
+}
+
+/** Token-refresh settings for a connector's OAuth method and one app's client credentials. */
+export async function resolveConnectorOAuthRefreshConfig(
+  organizationId: string,
+  connectorKey: string,
+  appAuthValues: Record<string, string>
+): Promise<OAuthRefreshConfig | undefined> {
+  const rows = await getDb()`
+    SELECT auth_schema, mcp_config
+    FROM connector_definitions
+    WHERE key = ${connectorKey}
+      AND organization_id = ${organizationId}
+      AND status = 'active'
     LIMIT 1
   `;
 
   if (rows.length === 0) return undefined;
 
   const row = rows[0] as {
-    connector_key: string;
     auth_schema: unknown;
     mcp_config: unknown;
   };

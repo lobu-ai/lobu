@@ -2,7 +2,8 @@ import { COMPILE_CONFIG_HASH } from '@lobu/connector-worker/compile';
 import { compileConnectorSource } from '../../../utils/connector-compiler';
 import { generateWindowToken, verifyWindowToken } from '../../../utils/jwt';
 import { fingerprintAutomationSources } from '../../../tools/get_content/automation-mode';
-import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as unchangedWindow from '../../../automations/unchanged-window';
 import { clearAuthCacheForTests } from '../../../auth';
 import { closeDbSingleton, pgBigintArray, type DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
@@ -569,13 +570,26 @@ describe('Automation window claim and recovery', () => {
     ).rejects.toThrow('claim_next_window requires an identified caller');
   });
 
-  it('loads claimed source context with a one-connection database pool', async () => {
+  // The claim transaction holds the only pool connection on a one-connection
+  // pool, so any read it starts on a second connection deadlocks the claim.
+  async function withOneConnectionPool<T>(body: () => Promise<T>): Promise<T> {
     const previousPoolMax = process.env.DB_POOL_MAX;
     await closeDbSingleton();
     clearAuthCacheForTests();
     process.env.DB_POOL_MAX = '1';
     try {
-      const claimed = (await manageAutomations(
+      return await body();
+    } finally {
+      await closeDbSingleton();
+      clearAuthCacheForTests();
+      if (previousPoolMax === undefined) delete process.env.DB_POOL_MAX;
+      else process.env.DB_POOL_MAX = previousPoolMax;
+    }
+  }
+
+  it('loads claimed source context with a one-connection database pool', async () => {
+    const claimed = (await withOneConnectionPool(() =>
+      manageAutomations(
         {
           action: 'claim_next_window',
           automation_id: String(automationId),
@@ -583,26 +597,89 @@ describe('Automation window claim and recovery', () => {
         },
         ENV,
         ctx
-      )) as ClaimResult;
-      // The point of this test is that the claim completes at all on a
-      // single-connection pool — the nested lock in `computePendingWindow` has
-      // deadlocked here before. The window starts at the live mark (a claim
-      // reads it, it does not move it) and reaches the horizon.
-      const [automation] = await sql`
-        SELECT next_window_start FROM automations WHERE id = ${automationId}
-      `;
-      expect(claimed.context.window_start).toBe(
-        new Date(automation.next_window_start as string).toISOString()
-      );
-      expect(
-        new Date(claimed.context.window_end).getTime()
-      ).toBeGreaterThan(new Date(claimed.context.window_start).getTime());
-    } finally {
-      await closeDbSingleton();
-      clearAuthCacheForTests();
-      if (previousPoolMax === undefined) delete process.env.DB_POOL_MAX;
-      else process.env.DB_POOL_MAX = previousPoolMax;
-    }
+      )
+    )) as ClaimResult;
+    // The nested lock in `computePendingWindow` has deadlocked here before.
+    // The window starts at the live mark (a claim reads it, it does not move
+    // it) and reaches the horizon.
+    const [automation] = await sql`
+      SELECT next_window_start FROM automations WHERE id = ${automationId}
+    `;
+    expect(claimed.context.window_start).toBe(
+      new Date(automation.next_window_start as string).toISOString()
+    );
+    expect(
+      new Date(claimed.context.window_end).getTime()
+    ).toBeGreaterThan(new Date(claimed.context.window_start).getTime());
+  });
+
+  it('books an unchanged scheduled window as a no-op with a one-connection database pool', async () => {
+    await sql`
+      UPDATE automations
+      SET triggers = '[{"kind":"schedule","cron":"0 9 * * *","skip_if_unchanged":true}]'::jsonb
+      WHERE id = ${automationId}
+    `;
+    // `skip_if_unchanged` fingerprints the window's sources, and those reads
+    // need their own connection: they must not run inside the claim transaction.
+    const skipped = (await withOneConnectionPool(() =>
+      manageAutomations(
+        { action: 'claim_next_window', automation_id: String(automationId) },
+        ENV,
+        ctx
+      )
+    )) as { status: string; skipped_unchanged?: boolean; run_id: number; window_end: string };
+    expect(skipped).toMatchObject({ status: 'completed', skipped_unchanged: true });
+    const [automation] = await sql`
+      SELECT next_window_start FROM automations WHERE id = ${automationId}
+    `;
+    expect(new Date(automation.next_window_start as string).toISOString()).toBe(skipped.window_end);
+  });
+
+  it('re-inspects an unchanged window when the Automation is edited before it is booked', async () => {
+    const versionWithSource = (semanticType: string) => api.automations.createVersion({
+      automation_id: String(automationId),
+      sources: [{
+        name: 'content',
+        query: `SELECT id, occurred_at, payload_text FROM events WHERE semantic_type = '${semanticType}' ORDER BY occurred_at DESC, id DESC`,
+      }],
+    });
+    await versionWithSource('unmatched');
+    await sql`
+      UPDATE automations
+      SET triggers = '[{"kind":"schedule","cron":"0 9 * * *","skip_if_unchanged":true}]'::jsonb
+      WHERE id = ${automationId}
+    `;
+    const event = await createTestEvent({
+      entity_id: entityId,
+      organization_id: orgId,
+      content: 'Arrived before the source edit.',
+      occurred_at: new Date(dayStart(1).getTime() + 3_600_000),
+    });
+    // The first inspection reads the old, empty source. The edit lands before
+    // the claim books that window, so the empty read no longer describes it.
+    const inspect = unchangedWindow.inspectUnchangedWindow;
+    let edited = false;
+    const staged = vi.spyOn(unchangedWindow, 'inspectUnchangedWindow').mockImplementationOnce(
+      async (...args) => {
+        const state = await inspect(...args);
+        await versionWithSource('content');
+        edited = true;
+        return state;
+      }
+    );
+    const [before] = await sql<{ next_window_start: string | Date }>`
+      SELECT next_window_start FROM automations WHERE id = ${automationId}
+    `;
+    const claimed = await claim().finally(() => staged.mockRestore()) as ClaimResult & {
+      skipped_unchanged?: boolean;
+    };
+    expect(edited).toBe(true);
+    expect(claimed.skipped_unchanged).toBeUndefined();
+    expect(claimed.context.content.map((row) => Number(row.id))).toContain(Number(event.id));
+    const [after] = await sql<{ next_window_start: string | Date }>`
+      SELECT next_window_start FROM automations WHERE id = ${automationId}
+    `;
+    expect(new Date(after.next_window_start).getTime()).toBe(new Date(before.next_window_start).getTime());
   });
 
   it('uses the pending run version snapshot after an Automation edit', async () => {
@@ -811,6 +888,151 @@ describe('Automation window claim and recovery', () => {
     );
     const [after] = await sql`SELECT next_window_start FROM automations WHERE id = ${automationId}`;
     expect(new Date(after.next_window_start).toISOString()).toBe(claimed.context.window_end);
+  }, 30_000);
+
+  // 300 unmatched arrivals first, then 250 matched ones a second apart. An
+  // org-wide arrival count would end a bounded window inside the unmatched
+  // block, handing the client none of its own rows.
+  async function seedRecoveryBacklog(): Promise<Date[]> {
+    const mark = dayStart(1);
+    await sql`UPDATE automations SET next_window_start = ${mark.toISOString()}::timestamptz WHERE id = ${automationId}`;
+    await sql`
+      INSERT INTO events (organization_id, entity_ids, origin_id, payload_type,
+        payload_text, semantic_type, connector_key, occurred_at, created_at)
+      SELECT ${orgId}, ${pgBigintArray([entityId])}::bigint[], 'recovery-noise-' || item, 'text',
+        'Unmatched arrival', 'note', 'test.connector', t, t
+      FROM generate_series(1, 300) AS item,
+        LATERAL (SELECT ${mark.toISOString()}::timestamptz + item * interval '1 millisecond' AS t) AS at
+    `;
+    const matched = await sql<{ created_at: Date }>`
+      INSERT INTO events (organization_id, entity_ids, origin_id, payload_type,
+        payload_text, semantic_type, connector_key, occurred_at, created_at)
+      SELECT ${orgId}, ${pgBigintArray([entityId])}::bigint[], 'recovery-post-' || item, 'text',
+        'Matched arrival', 'content', 'test.connector', t, t
+      FROM generate_series(1, 250) AS item,
+        LATERAL (SELECT ${mark.toISOString()}::timestamptz + item * interval '1 second' AS t) AS at
+      RETURNING created_at
+    `;
+    return matched.map((row) => new Date(row.created_at)).sort((a, b) => a.getTime() - b.getTime());
+  }
+
+  async function runWindow(runId: number) {
+    const [row] = await sql<{ window_end: string; window_truncated: string | null }>`
+      SELECT approved_input->>'window_end' AS window_end,
+             approved_input->>'window_truncated' AS window_truncated
+      FROM runs WHERE id = ${runId}
+    `;
+    return row;
+  }
+
+  async function completeClaim(claimed: ClaimResult) {
+    return api.automations.completeWindow({
+      automation_id: String(automationId),
+      run_id: claimed.run_id,
+      window_token: claimed.context.window_token,
+      extracted_data: { signals: [] },
+    });
+  }
+
+  it('bounds a recovering external window to its own rows and drains the backlog back to back', async () => {
+    const matched = await seedRecoveryBacklog();
+
+    // Healthy: the whole range is one window, however large.
+    const healthy = await claim();
+    expect((await runWindow(healthy.run_id)).window_truncated).toBeNull();
+    expect(Date.parse(healthy.context.window_end)).toBeGreaterThan(matched[249].getTime());
+
+    // The client never finishes: the lease expires and the retry is bounded
+    // at the 101st matched row, and its token completes.
+    await sql`UPDATE runs SET expires_at = NOW() - INTERVAL '1 second' WHERE id = ${healthy.run_id}`;
+    const first = await claim();
+    expect(first.context.window_start).toBe(healthy.context.window_start);
+    expect(first.context.window_end).toBe(matched[100].toISOString());
+    expect(await runWindow(first.run_id)).toMatchObject({
+      window_end: matched[100].toISOString(),
+      window_truncated: 'true',
+    });
+    await expect(completeClaim(first)).resolves.toMatchObject({ completed_now: true, content_linked: 100 });
+
+    // The remainder is due now, not at the next 09:00 slot, and stays bounded.
+    const [due] = await sql`SELECT next_run_at <= NOW() AS due FROM automations WHERE id = ${automationId}`;
+    expect(due.due).toBe(true);
+    const second = await claim();
+    expect(second.context.window_start).toBe(matched[100].toISOString());
+    expect(second.context.window_end).toBe(matched[200].toISOString());
+    await expect(completeClaim(second)).resolves.toMatchObject({ completed_now: true, content_linked: 100 });
+
+    // The last 50 fit: the drain ends whole and the cron cadence resumes.
+    const last = await claim();
+    expect((await runWindow(last.run_id)).window_truncated).toBeNull();
+    expect(Date.parse(last.context.window_end)).toBeGreaterThan(matched[249].getTime());
+    await expect(completeClaim(last)).resolves.toMatchObject({ completed_now: true, content_linked: 50 });
+    const [settled] = await sql`SELECT next_run_at > NOW() AS later FROM automations WHERE id = ${automationId}`;
+    expect(settled.later).toBe(true);
+  }, 30_000);
+
+  it('bounds a manual Run now that resumes a failed external window', async () => {
+    const matched = await seedRecoveryBacklog();
+    await failRun(dayStart(1));
+    const triggered = (await api.automations.trigger({
+      automation_id: String(automationId),
+    })) as { run_id: number };
+    expect(await runWindow(triggered.run_id)).toMatchObject({
+      window_end: matched[100].toISOString(),
+      window_truncated: 'true',
+    });
+    const claimed = await claim();
+    expect(claimed.run_id).toBe(triggered.run_id);
+    expect(claimed.context.window_end).toBe(matched[100].toISOString());
+    await expect(completeClaim(claimed)).resolves.toMatchObject({ completed_now: true, content_linked: 100 });
+  }, 30_000);
+
+  it('bounds a recovering claim on a one-connection database pool', async () => {
+    const matched = await seedRecoveryBacklog();
+    const healthy = await claim();
+    await sql`UPDATE runs SET expires_at = NOW() - INTERVAL '1 second' WHERE id = ${healthy.run_id}`;
+    const previousPoolMax = process.env.DB_POOL_MAX;
+    await closeDbSingleton();
+    clearAuthCacheForTests();
+    process.env.DB_POOL_MAX = '1';
+    try {
+      // The source read needs a connection of its own, so it must run before
+      // the claim's transaction takes the only one.
+      const retried = await claim();
+      expect(retried.context.window_end).toBe(matched[100].toISOString());
+    } finally {
+      await closeDbSingleton();
+      clearAuthCacheForTests();
+      if (previousPoolMax === undefined) delete process.env.DB_POOL_MAX;
+      else process.env.DB_POOL_MAX = previousPoolMax;
+    }
+  }, 30_000);
+
+  it('rechecks a newest-first limited source against the shortened recovery range', async () => {
+    await seedRecoveryBacklog();
+    // Newest 150 first: cutting at the 101st row still selects 150 rows from
+    // the shorter range, so the cut must be checked again.
+    await api.automations.createVersion({
+      automation_id: String(automationId),
+      prompt: 'Extract signals from the newest posts.',
+      sources: [
+        {
+          name: 'content',
+          query: "SELECT id, occurred_at, payload_text FROM events WHERE semantic_type = 'content' ORDER BY occurred_at DESC, id DESC LIMIT 150",
+        },
+      ],
+    });
+    await failRun(dayStart(1));
+    const triggered = (await api.automations.trigger({
+      automation_id: String(automationId),
+    })) as { run_id: number };
+    expect((await runWindow(triggered.run_id)).window_truncated).toBe('true');
+    const claimed = await claim({ limit: 500 });
+    expect(claimed.run_id).toBe(triggered.run_id);
+    const count = claimed.context.sources?.content.length ?? 0;
+    expect(count).toBeGreaterThan(0);
+    expect(count).toBeLessThanOrEqual(100);
+    await expect(completeClaim(claimed)).resolves.toMatchObject({ completed_now: true, content_linked: count });
   }, 30_000);
 
   it('requires the latest lease token alongside earlier source pages', async () => {

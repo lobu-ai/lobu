@@ -1391,7 +1391,7 @@ export async function handleApprove(
 	if (policy?.effect === "deny") {
 		const why = policy.reason === "allowlist"
 			? allowlistRefusal(pendingRun.action_key)
-			: `Policy now blocks '${pendingRun.action_key}' for the requesting principal${connectorPolicyNoteSuffix(policy)}.`;
+			: `Policy now blocks '${pendingRun.action_key}' for the requesting principal${connectorPolicyNoteSuffix(policy)}`;
 		const explanation = explainConnectorPolicy(policy, await resolvePolicyPrincipal(sql, ctx.organizationId,
 			{ kind: pendingRun.policy_principal_kind, id: pendingRun.policy_principal_id }));
 		const reviewer = await resolveReviewer(ctx);

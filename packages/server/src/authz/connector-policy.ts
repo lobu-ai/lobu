@@ -139,18 +139,22 @@ export function requesterPolicyExplanation<T extends { rules: ConnectorPolicyRul
 }
 
 /**
- * `: <note>` from the first deciding rule that carries one, else "". A device
- * owner's hold is not explained by policy: its rules are the Auto grants that
- * allowed the run, so their notes never explain the hold.
+ * Ends a policy sentence exactly once: `: <note>` from the first deciding rule
+ * that carries one, with a period unless the note already ends a sentence, or
+ * just "." when no note explains the decision. A device owner's hold is not
+ * explained by policy: its rules are the Auto grants that allowed the run, so
+ * their notes never explain the hold.
  */
 export function connectorPolicyNoteSuffix(
 	policy: Pick<ConnectorPolicyResult, "rules"> & {
 		reason?: ConnectorPolicyExplanation["reason"];
 	},
 ): string {
-	if (policy.reason === "device_owner") return "";
-	const note = policy.rules.find((rule) => rule.note)?.note;
-	return note ? `: ${note}` : "";
+	const note = policy.reason === "device_owner"
+		? undefined
+		: policy.rules.find((rule) => rule.note?.trim())?.note?.trim();
+	if (!note) return ".";
+	return ".!?".includes(note.slice(-1)) ? `: ${note}` : `: ${note}.`;
 }
 
 type PolicyOperation = Pick<
