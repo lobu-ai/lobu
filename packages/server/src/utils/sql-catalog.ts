@@ -110,10 +110,9 @@ export function buildSqlCatalogCtes(
         table_name: name,
         column_name: column.name,
         ordinal_position: index + 1,
-        // Safe projections with an expression declare its result type. The
-        // entities projection also exposes the joined entity_types.slug.
-        projected_type: schema === 'information_schema' || column.expr ||
-          (name === 'entities' && column.name === 'entity_type') ? column.type : null,
+        // Expression and CTE-derived projections declare their result type.
+        projected_type: schema === 'information_schema' || column.expr || column.derived
+          ? column.type : null,
       }))
     )));
     // This is a trusted metadata lookup. The input is the allowlist above, and
