@@ -154,16 +154,22 @@ describe('dispatchChromeAction parent run authorization', () => {
     await seedParentAuthority(org.id, parentRunId);
 
     if (aborted) {
+      // A connector worker that already gave up (its request is aborted) must
+      // not leave a browser step queued for nobody.
       const controller = new AbortController();
       controller.abort();
-      const result = await dispatchChromeActionToExtension({
-        organizationId: org.id,
-        parentRunId,
-        actionKey: 'navigate',
-        actionInput: { url: 'https://example.com/' },
-        abortSignal: controller.signal,
+      const response = await app.request('/dispatch', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          parent_run_id: parentRunId,
+          worker_id: 'connector-worker-context',
+          action_key: 'navigate',
+          action_input: { url: 'https://example.com/' },
+        }),
+        signal: controller.signal,
       });
-      expect(result.status).toBe('failed');
+      await expect(response.json()).resolves.toMatchObject({ status: 'failed' });
       const children = await sql`SELECT id FROM runs WHERE parent_run_id = ${parentRunId}`;
       expect(children).toHaveLength(0);
       return;
