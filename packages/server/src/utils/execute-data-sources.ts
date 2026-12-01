@@ -955,6 +955,7 @@ export function buildScopedQuery(
             'u0.id',
             readPolicy((target) => entityReadPolicySql(readRestrictions, 'e', target))
           )} LIMIT 1)`;
+      // security-allowed: see block comment above the for-loop
       ctes.push(
         `"${safeName}" AS MATERIALIZED (SELECT ${sel(table, 'u')} FROM (` +
           `SELECT u0.*, ${claimLookup} AS member_entity_id FROM public."user" u0 ` +
