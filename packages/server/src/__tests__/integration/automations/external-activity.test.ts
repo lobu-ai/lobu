@@ -7,13 +7,16 @@ import { materializeDueAutomationRuns, dispatchPendingAutomationRuns, sweepStale
 import { handleListDue } from '../../../tools/admin/manage_automations/list-due';
 import { handleClaimNextWindow } from '../../../tools/admin/manage_automations/claim-next-window';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { addUserToOrganization, createTestAgent, createTestEvent, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
+import { addUserToOrganization, createTestAccessToken, createTestAgent, createTestEvent, createTestOAuthClient, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
+import { mcpRequest, mcpToolsCall } from '../../setup/test-helpers';
+import { createNotificationForUsers, markAsRead } from '../../../notifications/service';
 import { TestApiClient } from '../../setup/test-mcp-client';
 import type { Env } from '../../../index';
 import { handleAutomationMode } from '../../../tools/get_content/automation-mode';
 import { handleCompleteWindow } from '../../../tools/admin/manage_automations/complete-window';
 import { createAutomationRun } from '../../../runs/queue-service';
 import { handleTrigger } from '../../../tools/admin/manage_automations/trigger';
+import { listDueExternalWork } from '../../../automations/external-activity';
 
 const ENV = { JWT_SECRET: 'test-jwt-secret-for-testing-only' } as Env;
 const EXTERNAL = { executor: { kind: 'external' } };
@@ -29,12 +32,14 @@ describe('external Automation activity', () => {
   let api: TestApiClient;
   let ctx: ToolContext;
   let agentId: string;
+  let orgSlug: string;
 
   beforeAll(async () => { await initWorkspaceProvider(); });
   beforeEach(async () => {
     await cleanupTestDatabase();
     const seeded = await seedOwnerContext();
     ctx = seeded.ctx;
+    orgSlug = seeded.org.slug;
     sql = getTestDb() as unknown as DbClient;
     agentId = (await createTestAgent({ organizationId: ctx.organizationId!, ownerUserId: seeded.user.id })).agentId;
     api = await TestApiClient.for({ organizationId: seeded.org.id, userId: seeded.user.id, memberRole: 'owner' });
@@ -440,6 +445,102 @@ describe('external Automation activity', () => {
     expect(result.due).toEqual([expect.objectContaining({ automation_id: Number(id), state: 'due' })]);
     const [counts] = await sql`SELECT COUNT(*)::int AS count FROM runs WHERE automation_id = ${Number(id)}`;
     expect(counts.count).toBe(70);
+  });
+
+  type McpSession = { token: string; orgSlug?: string; agentId?: string };
+  async function mcpSession(userId: string, options: { orgSlug?: string | null; agentId?: string } = {}) {
+    const oauth = await createTestOAuthClient();
+    // An account session has no default workspace, only grants.
+    const token = (await createTestAccessToken(userId, options.orgSlug === null ? null : ctx.organizationId!,
+      oauth.client_id, { scope: 'mcp:read mcp:write mcp:admin', grantedOrganizationIds: [ctx.organizationId!] })).token;
+    return {
+      token,
+      ...(options.orgSlug !== null && { orgSlug: options.orgSlug ?? orgSlug }),
+      ...(options.agentId && { agentId: options.agentId }),
+    } satisfies McpSession;
+  }
+  /** The attention line a formatted tool call carries for the test workspace. */
+  async function notice(session: McpSession, call: { name: string; arguments: Record<string, unknown> } =
+    { name: 'query_sql', arguments: { sql: 'SELECT 1 AS one' } }) {
+    const response = await mcpRequest('tools/call', call, session);
+    expect(response.result.isError).not.toBe(true);
+    const blocks = response.result.content as Array<{ type: string; text: string }>;
+    return blocks.slice(1).find((block) => block.text.startsWith(`Lobu (${orgSlug}):`))?.text ?? null;
+  }
+
+  it('tells a direct MCP client what is waiting, once per interval per session', async () => {
+    // Each fresh session checks right away; a session that just checked waits.
+    const fresh = () => mcpSession(ctx.userId!);
+    const owner = await fresh();
+    expect(await notice(owner)).toBeNull();
+
+    const first = await createExternal();
+    expect(await notice(owner)).toBeNull();
+    const due = await notice(await fresh());
+    expect(due).toContain('1 Automation due');
+    expect(due).toContain('client.automations.listDue()');
+    expect(due).not.toContain('notifications.list');
+
+    const { eventId } = await createNotificationForUsers([ctx.userId!], {
+      organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic attention notice' });
+    // Raw-JSON callers are internal machine clients and never carry it.
+    const raw = await mcpToolsCall('query_sql', { sql: 'SELECT 1 AS one' }, await fresh());
+    expect(JSON.stringify(raw)).not.toContain('Lobu (');
+    const both = await notice(await fresh());
+    expect(both).toContain('1 Automation due');
+    expect(both).toContain('1 unread notification');
+    expect(both).toContain('client.notifications.list({ unread_only: true })');
+
+    // Reading the notification and completing the window clear it.
+    expect(await markAsRead(ctx.organizationId!, ctx.userId!, eventId!)).toBe(true);
+    const claim = await api.automations.claimNextWindow({ automation_id: first });
+    await api.automations.completeWindow({ automation_id: first, run_id: claim.run_id,
+      window_token: claim.context.window_token, extracted_data: { signals: [] } });
+    expect(await notice(await fresh())).toBeNull();
+
+    // A member cannot claim or complete external work, so it is never told of
+    // any; their own unread notifications still are.
+    await sql`UPDATE automations SET next_run_at = NOW() WHERE id = ${Number(first)}`;
+    const member = await createTestUser({ name: 'Synthetic attention member' });
+    await addUserToOrganization(member.id, ctx.organizationId!, 'member');
+    expect(await notice(await mcpSession(member.id))).toBeNull();
+    await createNotificationForUsers([member.id], {
+      organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic member notice' });
+    const memberNotice = await notice(await mcpSession(member.id));
+    expect(memberNotice).toContain('1 unread notification');
+    expect(memberNotice).not.toContain('Automation');
+  });
+
+  it('tells a bare account session about the workspaces its call reached', async () => {
+    await createExternal();
+    const account = await mcpSession(ctx.userId!, { orgSlug: null });
+    // Nothing named a workspace, so there is nothing to say yet.
+    expect(await notice(account, { name: 'search_sdk', arguments: { query: 'automations' } })).toBeNull();
+    expect(await notice(account, { name: 'query_sql', arguments: { sql: 'SELECT 1 AS one', org_slug: orgSlug } }))
+      .toContain('1 Automation due');
+    await createNotificationForUsers([ctx.userId!], {
+      organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic account notice' });
+    expect(await notice(await mcpSession(ctx.userId!, { orgSlug: null }), { name: 'query_sdk', arguments: {
+      script: `export default async (_ctx, client) => (await client.org(${JSON.stringify(orgSlug)})).query('SELECT 1 AS one')` } }))
+      .toContain('1 unread notification');
+  });
+
+  it("counts only the due work a client's agent binding can claim", async () => {
+    const other = (await createTestAgent({ organizationId: ctx.organizationId!, ownerUserId: ctx.userId! })).agentId;
+    await createExternal();
+    await createExternal({ slug: 'synthetic-other-agent-work', name: 'Synthetic other agent work', managed_agent_id: other });
+    expect(await notice(await mcpSession(ctx.userId!))).toContain('2 Automations due');
+    expect(await notice(await mcpSession(ctx.userId!, { agentId }))).toContain('1 Automation due');
+  });
+
+  it('leaves claimed work out before the notice limit applies', async () => {
+    const claimed = await createExternal();
+    const due = await createExternal({ slug: 'synthetic-unclaimed-work', name: 'Synthetic unclaimed work' });
+    await handleClaimNextWindow({ action: 'claim_next_window', automation_id: claimed } as never, ENV, ctx);
+    // Claimed work sorts first, so a limit applied after leaving it out would
+    // return nothing.
+    expect(await listDueExternalWork(ctx, { limit: 1, excludeOwnClaims: true }))
+      .toEqual([expect.objectContaining({ id: Number(due), run_id: null })]);
   });
 
   it('offers external work only to callers who can claim and complete it', async () => {

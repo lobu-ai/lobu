@@ -59,6 +59,7 @@ import {
   mcpSessionMap,
 } from './mcp-session-state';
 import { MCP_SESSION_MAX_AGE_MS, McpSessionStore, type PersistedMcpSession } from './mcp-session-store';
+import { buildAttentionNotice } from './mcp-attention-notice';
 import { getSkill, listSkills, LOBU_SKILL_RESOURCE, readSkillResource, SKILLS_EXTENSION_ID } from './skills/mcp-skills';
 import { mcpImagesForResourceLinks, readMcpAttachmentResource } from './mcp-media-resources';
 import { AccessDeniedError, isAdminOrOwnerRole, scopeRemedy, workspaceScopeDenialMessage } from './tools/access-control';
@@ -69,6 +70,7 @@ import {
   extractAuthContext,
   isSoftErrorResult,
   toAccountToolContext,
+  toToolContext,
 } from './tools/execute';
 import { resolveViewWorkspace } from './tools/open_view';
 import { VIEW_WORKSPACE_META_KEY } from '@lobu/core/contracts/tools/view-runtime';
@@ -733,7 +735,8 @@ function createServerForContext(
       // The call ends when the client cancels it or its HTTP request closes.
       const httpSignal = mcpRequestContext.getStore()?.signal;
       const callerSignal = httpSignal ? AbortSignal.any([extra.signal, httpSignal]) : extra.signal;
-      const result = await executeTool(name, callArgs ?? {}, env, callAuthCtx, callerSignal);
+      const actedIn = new Map<string, string | null>();
+      const result = await executeTool(name, callArgs ?? {}, env, callAuthCtx, callerSignal, actedIn);
 
       if (authCtx.agentId && authCtx.organizationId) {
         await touchAgentLastUsed(authCtx.organizationId, authCtx.agentId);
@@ -751,9 +754,17 @@ function createServerForContext(
         name === 'run_sdk' || name === 'query_sdk'
           ? toMcpPublicSdkScriptResult(result)
           : result;
-      const text = mcpRequestContext.getStore()?.rawJson
+      const rawJson = mcpRequestContext.getStore()?.rawJson ?? false;
+      const text = rawJson
         ? JSON.stringify(publicResult)
         : formatToolResult(name, publicResult, { includeRawJson: false });
+      // A direct client reading formatted results learns here, once, that work
+      // became due or a notification arrived since it was last told. Managed
+      // agents run inside the work itself, and raw-JSON callers are internal
+      // machine clients that parse the first block. A bare account session
+      // has no workspace of its own, so the notice covers each workspace the
+      // call acted in.
+      const noticeContent = rawJson ? [] : await attentionNoticeContent(callAuthCtx, actedIn);
       // When the tool declares an `outputSchema`, also return the result as
       // `structuredContent` (MCP spec: declaring outputSchema implies the result
       // is structured — and a spec-compliant client validates it against the
@@ -811,7 +822,7 @@ function createServerForContext(
         const structured = validateToolResult(tool.outputSchema, publicResult);
         if (structured !== null) {
           return {
-            content: [{ type: 'text' as const, text }, ...attachedContent],
+            content: [{ type: 'text' as const, text }, ...attachedContent, ...noticeContent],
             structuredContent: structured as Record<string, unknown>,
             _meta: resultMeta,
             ...(softError ? { isError: true } : {}),
@@ -819,7 +830,7 @@ function createServerForContext(
         }
       }
       return {
-        content: [{ type: 'text' as const, text }, ...attachedContent],
+        content: [{ type: 'text' as const, text }, ...attachedContent, ...noticeContent],
         _meta: resultMeta,
         ...(softError ? { isError: true } : {}),
       };
@@ -1069,6 +1080,33 @@ async function resolveMembershipRole(
     LIMIT 1
   `;
   return rows.length > 0 ? ((rows[0].role as string) ?? null) : null;
+}
+
+/**
+ * The attention notice as a trailing text block for a direct MCP client's
+ * tool result. Managed agents (worker requests and Automation runs) are told
+ * nothing: they run the work. The notice is advisory, so a failure to build it
+ * is logged and never fails the tool call it rides on.
+ */
+async function attentionNoticeContent(
+  authCtx: AuthContext,
+  actedIn: Map<string, string | null>
+): Promise<Array<{ type: 'text'; text: string }>> {
+  if (!authCtx.userId || authCtx.sourceContext != null || authCtx.actingAutomationId != null) {
+    return [];
+  }
+  const notices: Array<{ type: 'text'; text: string }> = [];
+  for (const [organizationId, agentId] of actedIn) {
+    try {
+      const notice = await buildAttentionNotice(
+        toToolContext({ ...authCtx, organizationId, agentId })
+      );
+      if (notice) notices.push({ type: 'text', text: notice });
+    } catch (err) {
+      logger.warn({ err, organizationId }, 'Failed to build the MCP attention notice');
+    }
+  }
+  return notices;
 }
 
 async function buildSessionInstructions(authCtx: AuthContext): Promise<string | undefined> {

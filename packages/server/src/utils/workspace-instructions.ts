@@ -71,10 +71,10 @@ export function issueReportingInstructions(
 ): string {
   const destination = target
     ? `- Send it from your current workspace with \`run_sdk\` → \`client.${issueInboxCall(target)}\`, reusing the idempotency key on retry; \`notifications.listInboxes({ organization: "${target.organization}" })\` returns the \`data\` schema.`
-    : '- Find a published inbox with `notifications.listInboxes({ organization: "<recipient-workspace>" })` from your current workspace and send with `run_sdk` → `client.notifications.submit({ organization, inbox, title, body, data, idempotency_key })`, reusing the key on retry. With none, keep the draft.';
+    : '- Find an inbox with `notifications.listInboxes({ organization: "<recipient-workspace>" })` from your current workspace and send with `run_sdk` → `client.notifications.submit({ organization, inbox, title, body, data, idempotency_key })`, reusing the key on retry; with none, keep the draft.';
   return [
     '### Reporting Lobu issues',
-    "- When Lobu looks broken, inconsistent, missing a capability or wrongly documented, offer once to file an issue the way you would on GitHub: what you expected and what happened, what you checked and ruled out, alternatives, a suggested fix, and evidence (run IDs, a failed run's `failure_fingerprint`). Send only the exact report the user approved; an Automation needs explicit authorization. Leave out secrets and other people's personal details.",
+    "- When Lobu looks broken, inconsistent, missing a capability or wrongly documented, offer once to file an issue as you would on GitHub: expected vs. actual, what you ruled out, a suggested fix, and evidence (run IDs, a failed run's `failure_fingerprint`). Send only the report the user approved (an Automation needs explicit authorization), without secrets or other people's personal details.",
     destination,
   ].join('\n');
 }
@@ -86,7 +86,7 @@ export function issueReportingInstructions(
  */
 export const FIRST_RUN_INSTRUCTIONS = [
   '## Lobu first run',
-  "- No reachable workspace has a connected source yet. When the user asks what Lobu can do or about a source's data, offer once to connect one (e.g. Gmail): find it with `search_sdk`, and after the user agrees call `client.connections.connect({ connector_key })` through `run_sdk`, show the returned URL and follow its `next_action`. Without a managed agent or paired device, a scheduled Automation that is not code-only waits for an MCP client to claim it via `automations.listDue`.",
+  "- No reachable workspace has a connected source yet. When the user asks what Lobu can do or about a source's data, offer once to connect one (e.g. Gmail): find it with `search_sdk`, and after the user agrees call `client.connections.connect({ connector_key })` through `run_sdk`, show the returned URL and follow its `next_action`. Without a managed agent or paired device, a scheduled non-code Automation waits for an MCP client to claim it via `automations.listDue`.",
 ].join('\n');
 
 export function directMcpInstructions(
@@ -101,23 +101,24 @@ export function directMcpInstructions(
     '- If a read shows no saved memories and no connections, offer once to save a preference the user states or connect a source; act only after the user agrees.',
     '',
     '### Read tools',
-    '- `search_memory` searches saved memory. On a multi-workspace grant its singular `workspace` argument narrows to one granted workspace; every other tool stays in the current workspace.',
-    "- `search_memory` skips live source-backed records. When its `coverage.source_entity_types` lists types, look a named record up with `client.entities.list({ entity_type, search: <the record's name>, limit: 5 })` through `query_sdk` in that workspace (`client.org(workspace_slug)`), then verify. An empty local result says nothing about the source.",
-    '- `search_sdk` discovers SDK methods and connector capabilities; `query_sdk` runs read-only TypeScript; `query_sql` runs member-safe, read-only SQL. Discover workspace schema and capabilities instead of assuming them.',
+    '- `search_memory` searches saved memory. On a multi-workspace grant, its `workspace` argument narrows to one granted workspace; other tools stay in the current one.',
+    "- `search_memory` skips live source-backed records: for types in its `coverage.source_entity_types`, look a named record up with `client.entities.list({ entity_type, search: <its name>, limit: 5 })` via `query_sdk` (`client.org(slug)`), then verify; an empty local result says nothing about the source.",
+    '- `search_sdk` discovers SDK methods and connector capabilities; `query_sdk` runs read-only TypeScript; `query_sql` runs member-safe, read-only SQL. Discover schema and capabilities; never assume them.',
     '- Pass a short `title` (e.g. "Companies missing a domain") on every `run_sdk`, `query_sdk` and `query_sql` call.',
+    '- Full guide: the `skill://lobu/SKILL.md` resource. Workspace skills: `client.skills.list()`.',
     '',
     '### Writes and approvals',
     '- `save_memory` stores a requested fact or note. Use it only when the user asks or confirms a proposed save; a mention is not permission to store personal details or files.',
     '- `run_sdk` creates, updates or deletes workspace data and invokes connector operations, only for a user-requested action; `dry_run=true` previews supported writes.',
-    '- Copy a connector `operation_key` exactly from `operations.listAvailable`; never derive it from the display name. If none matches, refresh discovery.',
-    '- A policy-gated operation returns `status: "pending_approval"` and a `run_id`: call `get_approval` with it to show the review card, and treat it as waiting, not failed.',
+    '- Copy a connector `operation_key` exactly from `operations.listAvailable`, never from its display name; if none matches, refresh discovery.',
+    '- A policy-gated operation returns `status: "pending_approval"` and a `run_id`: show its review card with `get_approval`; it is waiting, not failed.',
     `- ${PENDING_CHECK_INSTRUCTION}`,
     '- Do not request, expose, or return authentication secrets.',
     '',
     '### Staying up to date',
     '- On startup or wake, after `client.org(slug)`, read `client.automations.listDue()` and `client.notifications.list({ unread_only: true })`. Reading claims, renews and acknowledges nothing.',
     '- When the user has authorized Automation processing, follow each due item\'s `next_action` via `run_sdk` and take the task from the claim\'s `context.instructions`. Always finish with `automations.completeWindow`, even for empty output; a claim with `status: "completed"` needs none, and a 409 means refresh `listDue`.',
-    '- MCP does not wake clients; use your own scheduler.',
+    '- MCP does not wake clients; use your own scheduler. A `Lobu (<slug>):` line on a tool result lists what is waiting.',
     '',
     issueReportingInstructions(target),
   ].join('\n');

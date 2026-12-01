@@ -1,7 +1,5 @@
 import type { AutomationListDueResult } from '@lobu/core/contracts/tools/manage-automations';
-import { listExternalAutomationWork } from '../../../automations/external-activity';
-import { getDb } from '../../../db/client';
-import { canWriteOrg } from '../../../utils/organization-access';
+import { listDueExternalWork } from '../../../automations/external-activity';
 import type { ToolContext } from '../../registry';
 import type { ManageAutomationsArgs } from '../manage_automations';
 
@@ -11,21 +9,14 @@ const MAX_LIMIT = 50;
 /**
  * External Automation work due for the authenticated caller. A read: it never
  * creates a run or renews a lease. Completing the claimed window is what
- * removes an item, not an acknowledgement. Claiming and completing a window
- * are workspace writes, so a caller without write access (a member below
- * admin) has no due work.
+ * removes an item, not an acknowledgement.
  */
 export async function handleListDue(
   args: ManageAutomationsArgs,
   ctx: ToolContext
 ): Promise<AutomationListDueResult> {
-  if (!(await canWriteOrg(getDb(), ctx))) return { action: 'list_due', due: [] };
   const limit = Math.min(MAX_LIMIT, Math.max(1, Math.trunc(args.limit ?? DEFAULT_LIMIT)));
-  const work = await listExternalAutomationWork({
-    organizationId: ctx.organizationId,
-    caller: { userId: ctx.userId, agentId: ctx.agentId, clientId: ctx.clientId },
-    limit,
-  });
+  const work = await listDueExternalWork(ctx, { limit });
   return {
     action: 'list_due',
     due: work.map((entry) => {
