@@ -269,7 +269,7 @@ async function handleConnectImpl(
     return 'error' in recovered ? Object.assign(recovered, { setup_url: setupUrl }) : recovered;
   }
 
-  const selectionRequest = {
+  let authSelection = await resolveConnectionAuthSelection({
     organizationId,
     connectorKey: args.connector_key,
     authSchema: connector.auth_schema,
@@ -277,23 +277,7 @@ async function handleConnectImpl(
     appAuthProfileSlug: args.app_auth_profile_slug,
     deviceWorkerId: deviceBinding.deviceWorkerId,
     oauthAccountCreatedBy: userId,
-  };
-  let authSelection = await resolveConnectionAuthSelection(selectionRequest);
-
-  // An account profile's `active` status only records that its grant worked
-  // when last used, which can be months ago. Check the grant the way a sync
-  // would before this connection is reported active on it. A grant the
-  // provider rejects is revoked by that check, and primary selection skips
-  // revoked grants, so selecting again starts a fresh authorization instead.
-  const selectedAccount = authSelection.authProfile;
-  if (selectedAccount?.profile_kind === 'oauth_account' && selectedAccount.status === 'active' &&
-      selectedAccount.account_id && authSelection.appAuthProfile?.profile_kind === 'oauth_app') {
-    const refreshConfig = await resolveConnectorOAuthRefreshConfig(organizationId, args.connector_key,
-      normalizeAuthValues(authSelection.appAuthProfile.auth_data ?? {}));
-    if (refreshConfig && !(await new CredentialService(sql).confirmGrantUsable(selectedAccount.account_id, refreshConfig))) {
-      authSelection = await resolveConnectionAuthSelection(selectionRequest);
-    }
-  }
+  });
 
   // Primary profile selection excludes revoked grants. A managed caller cannot
   // enter the lender to use reauthenticate, so select their existing account
@@ -374,6 +358,31 @@ async function handleConnectImpl(
     if (ownershipError) return withFailureCode({ error: ownershipError }, 'PERMISSION');
   }
 
+  // An account profile's `active` status only records that its grant worked
+  // when last used, which can be months ago. Once the caller owns the account
+  // and it belongs to the selected app, check the grant the way a sync would
+  // before reporting a connection active on it. A grant the provider rejects
+  // is revoked by that check: an existing connection then gets a reconnect
+  // link below, and otherwise connect starts a fresh authorization.
+  const selectedAccount = authSelection.authProfile;
+  let grantRejected = false;
+  if (selectedAccount?.profile_kind === 'oauth_account' && selectedAccount.status === 'active' &&
+      selectedAccount.account_id && authSelection.appAuthProfile?.profile_kind === 'oauth_app') {
+    const appAuthProfile = authSelection.appAuthProfile;
+    const bound = await sql.begin(tx => lockOAuthAccountBinding(tx, {
+      organizationId, authProfileId: selectedAccount.id,
+      appAuthProfileId: appAuthProfile.id, ownerUserId: userId ?? null,
+    }));
+    const refreshConfig = bound
+      ? await resolveConnectorOAuthRefreshConfig(organizationId, args.connector_key,
+        normalizeAuthValues(appAuthProfile.auth_data ?? {}))
+      : null;
+    if (refreshConfig && !(await new CredentialService(sql).confirmGrantUsable(selectedAccount.account_id, refreshConfig))) {
+      grantRejected = true;
+      authSelection.authProfile = { ...selectedAccount, status: 'revoked' };
+    }
+  }
+
   const isOwnLiveBrowser = (authSelection.pendingLiveBrowser && authSelection.pendingLiveBrowser.userId === userId) ||
     (authSelection.authProfile?.auth_data?.mode === 'live' && authSelection.authProfile.created_by === userId);
   if (!isAdmin && !isOwnLiveBrowser) {
@@ -430,6 +439,11 @@ async function handleConnectImpl(
       message: 'This account already has a connection. Reuse it and check operations.listAvailable for capability readiness; use connections.reauthenticate if additional authorization is needed.',
       };
     }
+  }
+
+  if (grantRejected) {
+    authSelection.authProfile = null;
+    authSelection.selectedKind = 'none';
   }
 
   const browserSetup = await checkBrowserConnectionSetup({ action: 'connect', connector,
