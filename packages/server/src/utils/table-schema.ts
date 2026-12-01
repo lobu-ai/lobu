@@ -591,7 +591,10 @@ export const QUERYABLE_SCHEMA = {
         'created_at'
       ),
     },
-    // user (excludes: email, phoneNumber, phoneNumberVerified)
+    // user (excludes: email, phoneNumber, phoneNumberVerified).
+    // `member_entity_id` is derived, not physical: the id of the `$member`
+    // entity this login is paired with in the workspace (the `auth:signup`
+    // identity claim), or NULL for agents and unpaired logins.
     {
       name: 'user',
       columns: cols(
@@ -602,7 +605,8 @@ export const QUERYABLE_SCHEMA = {
         'createdAt',
         'updatedAt',
         'username',
-        'principal_kind'
+        'principal_kind',
+        'member_entity_id'
       ),
     },
     // feeds (`config` is REDACTED, not excluded — see redactedConfigColumn).

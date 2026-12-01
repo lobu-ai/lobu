@@ -288,6 +288,8 @@ describe('QUERYABLE_SCHEMA vs database (drift detection)', () => {
   const DERIVED_COLUMNS: Record<string, Set<string>> = {
     // entities CTE JOINs entity_types and aliases et.slug AS entity_type.
     entities: new Set(['entity_type']),
+    // user CTE resolves the login's `$member` pairing from entity_identities.
+    user: new Set(['member_entity_id']),
   };
 
   /** relation name → physical column set, read once per drift test. */

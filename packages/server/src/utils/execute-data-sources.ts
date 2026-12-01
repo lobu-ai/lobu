@@ -27,6 +27,7 @@ import {
 } from '../authz/connection-visibility';
 import { compileChannelMessagesVisibility } from '../authz/channel-messages-visibility';
 import { compileResourceVisibility } from '../authz/resource-visibility';
+import { memberClaimEntityIdSql } from '../authz/member-claim-predicate';
 import type { AuthzScope } from '../authz/scope';
 import {
   type EntityReadRestrictions,
@@ -943,10 +944,22 @@ export function buildScopedQuery(
         `"${safeName}" AS NOT MATERIALIZED (SELECT ${sel(table)} FROM public.oauth_tokens WHERE organization_id = ${orgP})`
       );
     } else if (table === 'user') {
+      // `member_entity_id` is the login's `$member` pairing in this workspace,
+      // resolved through the same claim the authz gate uses. Readers that may
+      // not see `$member` rows, or that entity read policy withholds the record
+      // from, get NULL rather than an id they cannot open.
+      const claimLookup = options?.excludeMemberEntities
+        ? 'NULL::bigint'
+        : `(${memberClaimEntityIdSql(
+            orgP,
+            'u0.id',
+            readPolicy((target) => entityReadPolicySql(readRestrictions, 'e', target))
+          )} LIMIT 1)`;
       ctes.push(
-        `"${safeName}" AS MATERIALIZED (SELECT ${sel(table, 'u')} FROM public."user" u ` +
-          `JOIN public.member m ON m."userId" = u.id ` +
-          `WHERE m."organizationId" = ${orgP})`
+        `"${safeName}" AS MATERIALIZED (SELECT ${sel(table, 'u')} FROM (` +
+          `SELECT u0.*, ${claimLookup} AS member_entity_id FROM public."user" u0 ` +
+          `JOIN public.member m ON m."userId" = u0.id ` +
+          `WHERE m."organizationId" = ${orgP}) u)`
       );
     } else if (table === 'device_workers') {
       // NOT an org-scoped table. The PK is (user_id, worker_id) and
