@@ -171,6 +171,9 @@ describe("operations.execute backend lifecycle", () => {
 				class ConnectorRuntime {
 					async sync() { return { items: [] }; }
 					async execute(ctx) {
+						if (ctx.input.value === 'wait-for-cancel') {
+							await new Promise(resolve => setTimeout(resolve, 3000));
+						}
 						if (ctx.input.value === 'nul-output') {
 							return { success: true, output: { backend: 'local_action', tail: 'before\\u0000after' } };
 						}
@@ -624,6 +627,33 @@ describe("operations.execute backend lifecycle", () => {
 			output: { backend: "local_action", value: "local-ok" },
 		});
 		expect(Date.now() - started).toBeLessThan(10_000);
+	});
+
+	it.each([false, true])("terminalizes a cancelled local isolate (alreadyAborted=%s)", async (alreadyAborted) => {
+		const sql = getTestDb();
+		const controller = new AbortController();
+		if (alreadyAborted) controller.abort();
+		const execution = manageOperations({
+			action: "execute", connection_id: localConnectionId,
+			operation_key: "echo", input: { value: "wait-for-cancel" },
+		}, {} as Env, { ...ctx, abortSignal: controller.signal }) as Promise<Record<string, unknown>>;
+		if (!alreadyAborted) {
+			await vi.waitFor(async () => {
+				const rows = await sql`SELECT id FROM runs WHERE connection_id = ${localConnectionId} AND status = 'running'`;
+				expect(rows).toHaveLength(1);
+			});
+			controller.abort();
+		}
+		const cancelledAt = Date.now();
+		const result = await execution;
+		expect(result).toMatchObject({ status: "failed" });
+		expect(Date.now() - cancelledAt).toBeLessThan(2000);
+		const [run] = await sql`SELECT status, completed_at FROM runs WHERE id = ${result.run_id as number}`;
+		expect(run.status).toBe("failed");
+		expect(run.completed_at).not.toBeNull();
+		const cards = await sql`SELECT interaction_status FROM current_event_records WHERE run_id = ${result.run_id as number} AND organization_id = ${orgId}`;
+		expect(cards).toHaveLength(1);
+		expect(cards[0].interaction_status).toBe("failed");
 	});
 
 	it("executes an inline action without rereading its run metadata", async () => {

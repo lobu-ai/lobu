@@ -948,6 +948,8 @@ export async function dispatchChromeActionToExtension(params: {
       if (browserResource.authProfileId && await browserAccountHeldByOtherRun(organizationId, browserResource.authProfileId, parentRunId, tx)) {
         throw new BrowserInterruptionError('recovery_unavailable', 'This browser account is owned by another active source read or recovery.');
       }
+      // A caller that already left must not enqueue a step nobody will wait for.
+      if (abortSignal?.aborted) return null;
       // Serialize with source-read cancellation. A bridge call already in flight
       // may not enqueue fresh work after its waiter has closed the parent.
       let sourceDeadline: Date | undefined;
@@ -991,9 +993,14 @@ export async function dispatchChromeActionToExtension(params: {
     if (claim === null) {
       logger.info(
         { parent_run_id: parentRunId, action_key: actionKey },
-        '[dispatchChromeAction] source read ended before the step was enqueued'
+        sourceRead
+          ? '[dispatchChromeAction] source read ended before the step was enqueued'
+          : '[dispatchChromeAction] caller cancelled before the step was enqueued'
       );
-      return { status: 'failed', error_message: 'The source read is no longer active.' };
+      return {
+        status: 'failed',
+        error_message: sourceRead ? 'The source read is no longer active.' : 'The caller cancelled this browser step.',
+      };
     }
     runId = claim.runId;
   } catch (err) {
