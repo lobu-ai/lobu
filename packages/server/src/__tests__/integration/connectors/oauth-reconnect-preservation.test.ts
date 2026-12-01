@@ -541,6 +541,13 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     expect(location.pathname).toContain(String(s.connection.id));
     expect(location.hash).toBe('#connection-auth');
 
+    await getTestDb()`UPDATE connections SET deleted_at = NOW() WHERE id = ${s.connection.id}`;
+    const deleted = await open(`/${token}/oauth/start`, { ...html, Cookie: member.cookieHeader });
+    expect(deleted.status).toBe(302);
+    const listing = new URL(deleted.headers.get('location')!, 'https://app.example');
+    expect(listing.pathname.endsWith(`/connectors/${KEY}`)).toBe(true);
+    expect(listing.hash).toBe('');
+
     const outsider = await createTestUser({ name: 'Synthetic outsider' });
     const other = await createTestSession(outsider.id);
     const refused = await open(`/${token}/oauth/start`, { ...html, Cookie: other.cookieHeader });
