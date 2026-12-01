@@ -83,8 +83,8 @@ export async function listExternalAutomationWork(params: {
  * External Automation work due for the authenticated caller. Claiming and
  * completing a window are workspace writes, so a caller without write access
  * (a member below admin) has no due work. `automations.listDue` and the
- * tool-result attention notice both read this, so they never disagree; the
- * notice leaves out work the caller already claimed, before the limit applies.
+ * tool-result attention both read this, so they never disagree; attention
+ * leaves out work the caller already claimed, before the limit applies.
  */
 export async function listDueExternalWork(
   ctx: ToolContext,

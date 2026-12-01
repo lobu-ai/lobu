@@ -276,14 +276,17 @@ lease expires. Existing reactions decide whether completion should send a
 notification.
 
 Between polls, a direct MCP client's tool results (formatted, not
-`X-MCP-Format: json`) end with one extra text block per workspace the call acted
-in when something is waiting, for example `Lobu (acme): 1 Automation due, 2
-unread notifications`. A bare account session gets it for the workspaces it
-reached through `org_slug` or `client.org()`. Each server replica checks a
-client session's workspace about once a minute, so the line repeats roughly that
-often however many calls the client makes. The line always reflects current
-state; it is a hint, not a delivery record, so polling remains the source of
-truth. Work the client already claimed, managed-agent
+`X-MCP-Format: json`) say what is waiting in each workspace the call acted in.
+Clients that read structured results get `structuredContent.attention`, for
+example `[{ "workspace": "acme", "automations_due": 1,
+"unread_notifications": 2 }]` (each count stops at 50); every advertised output
+schema declares it. Clients that read text get one extra block per workspace,
+for example `Lobu (acme): 1 Automation due, 2 unread notifications`. A bare
+account session gets it for the workspaces it reached through `org_slug` or
+`client.org()`. Each server replica checks a client session's workspace about
+once a minute, so it repeats roughly that often however many calls the client
+makes. It always reflects current state; it is a hint, not a delivery record,
+so polling remains the source of truth. Work the client already claimed, managed-agent
 sessions, and due work for members without write access are left out.
 
 ### Source capture and independent polling
