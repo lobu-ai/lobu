@@ -639,6 +639,11 @@ export const ManageOperationsResultSchema = Type.Union([
          * (an ask's `notifications.send` `expires_at`). Absent when it has none.
          */
         interaction_expires_at: Type.Optional(Type.String()),
+        /**
+         * What the asker said it will do at `interaction_expires_at` (an
+         * ask's `notifications.send` `on_expire`). Absent when it has none.
+         */
+        interaction_on_expire: Type.Optional(Type.String()),
         member_run_ids: Type.Optional(Type.Array(Type.Integer())),
         platform: Type.Optional(Type.String()),
         connection_id: Type.Optional(Type.Integer()),

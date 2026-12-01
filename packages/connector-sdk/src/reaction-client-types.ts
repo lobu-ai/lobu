@@ -166,6 +166,14 @@ export interface NotificationsSendInput {
    * deadline.
    */
   expires_at?: string;
+  /**
+   * What the sender will do at `expires_at`, as a short plain-text phrase
+   * (e.g. "Sends as written"). Requires `expires_at`; trimmed, 1-40
+   * characters on a single line, otherwise HTTP 422. Lobu does not act on it:
+   * the inbox reads "Sends as written in 3h" instead of "Expires in 3h". An
+   * idempotent repeat keeps the original value.
+   */
+  on_expire?: string;
 }
 
 export interface NotificationsSendResult {
@@ -178,6 +186,8 @@ export interface NotificationsSendResult {
   run_id?: number;
   /** The ask's deadline (ISO 8601), or null when it has none. */
   expires_at: string | null;
+  /** The ask's stated outcome at its deadline, or null when it has none. */
+  on_expire: string | null;
 }
 
 // ── Client ───────────────────────────────────────────────────────────────────

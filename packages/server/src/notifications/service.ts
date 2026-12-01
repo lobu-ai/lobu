@@ -1831,6 +1831,12 @@ export async function listNotifications(opts: {
         WHEN ar.activation_kind IS NULL AND ar.approval_status IN ('pending', 'expired')
         THEN ar.expires_at
       END AS approval_expires_at,
+      -- The asker's stated outcome at that deadline, shown beside it.
+      CASE
+        WHEN ar.activation_kind IS NULL AND ar.approval_status IN ('pending', 'expired')
+         AND ar.expires_at IS NOT NULL
+        THEN pe.metadata->>'on_expire'
+      END AS approval_on_expire,
       (t.read_at IS NOT NULL) AS is_read,
       t.delivered_at AS created_at
     FROM notification_targets t

@@ -59,6 +59,7 @@ type SendResult = {
 	url: string | null;
 	run_id?: number;
 	expires_at?: string | null;
+	on_expire?: string | null;
 };
 
 type ActivityResult = {
@@ -72,6 +73,7 @@ type ActivityResult = {
 		interaction_choice_field?: string;
 		interaction_choices?: Array<{ value: string; label: string }>;
 		interaction_expires_at?: string;
+		interaction_on_expire?: string;
 	}>;
 };
 
@@ -1591,6 +1593,58 @@ describe("notify input_schema — agent asks a human", () => {
 			expect((await activity()).items.find((i) => i.run_id === open.run_id)?.interaction_expires_at).toBeUndefined();
 		});
 
+		it("echoes, stores and surfaces what the sender will do at the deadline", async () => {
+			const deadline = fromNow(3 * HOUR);
+			const sent = await send({
+				title: "Send the weekly digest as drafted?",
+				input_schema: {},
+				expires_at: deadline,
+				on_expire: "  Sends as written ",
+			});
+			expect(sent.expires_at).toBe(deadline);
+			expect(sent.on_expire).toBe("Sends as written");
+			expect((await latestCard(Number(sent.run_id))).metadata.on_expire).toBe("Sends as written");
+			const card = (await activity()).items.find((i) => i.run_id === sent.run_id);
+			expect(card?.interaction_expires_at).toBe(deadline);
+			expect(card?.interaction_on_expire).toBe("Sends as written");
+
+			// A deadline without a stated outcome reads as a plain expiry.
+			const plain = await send({ title: "Send the monthly digest as drafted?", input_schema: {}, expires_at: deadline });
+			expect(plain.on_expire).toBeNull();
+			const plainCard = (await activity()).items.find((i) => i.run_id === plain.run_id);
+			expect(plainCard?.interaction_expires_at).toBe(deadline);
+			expect(plainCard?.interaction_on_expire).toBeUndefined();
+		});
+
+		it("refuses an on_expire without a deadline, empty, too long or spanning lines, before queueing anything", async () => {
+			const cases = [
+				{ title: "Outcome without a deadline", on_expire: "Sends as written", deadline: false, error: "`on_expire` requires `expires_at`" },
+				{ title: "Blank outcome", on_expire: "   ", deadline: true, error: "`on_expire` must be 1-40 characters" },
+				{ title: "Overlong outcome", on_expire: "x".repeat(41), deadline: true, error: "`on_expire` must be 1-40 characters" },
+				{ title: "Two-line outcome", on_expire: "Sends\nas written", deadline: true, error: "`on_expire` must be a single line of plain text" },
+			];
+			for (const testCase of cases) {
+				const refused = await send({
+					title: testCase.title,
+					input_schema: {},
+					on_expire: testCase.on_expire,
+					...(testCase.deadline ? { expires_at: fromNow(HOUR) } : {}),
+				}).then(
+					() => null,
+					(error: { httpStatus?: number; message: string }) => error,
+				);
+				expect(refused?.httpStatus, testCase.title).toBe(422);
+				expect(refused?.message, testCase.title).toContain(testCase.error);
+			}
+			const runs = await getTestDb()`
+				SELECT id FROM runs
+				WHERE organization_id = ${orgId}
+					AND action_key = 'agent_ask'
+					AND action_input->>'question' = ANY(${pgTextArray(cases.map((c) => c.title))}::text[])
+			`;
+			expect(runs).toHaveLength(0);
+		});
+
 		it("refuses a deadline without input_schema or outside its bounds, before queueing anything", async () => {
 			const cases = [
 				{ title: "Deadline on a plain notification", expires_at: fromNow(HOUR), schema: false, error: /expires_at.*input_schema/i },
@@ -1618,7 +1672,7 @@ describe("notify input_schema — agent asks a human", () => {
 			expect(events).toHaveLength(0);
 		});
 
-		it("an idempotent re-send keeps the ORIGINAL run and deadline", async () => {
+		it("an idempotent re-send keeps the ORIGINAL run, deadline and on_expire", async () => {
 			const now = Date.now();
 			const original = new Date(now + 6 * 60 * 1000).toISOString();
 			const args = {
@@ -1626,14 +1680,18 @@ describe("notify input_schema — agent asks a human", () => {
 				input_schema: {},
 				idempotency_key: "ask-deadline-retry-e2e",
 				expires_at: original,
+				on_expire: "Extends the trial",
 			};
 			const first = await send(args);
+			expect(first.on_expire).toBe("Extends the trial");
 			const retry = await send({
 				...args,
 				expires_at: fromNow(3 * HOUR),
+				on_expire: "Ends the trial",
 			});
 			expect(retry.run_id).toBe(first.run_id);
 			expect(retry.expires_at).toBe(original);
+			expect(retry.on_expire).toBe("Extends the trial");
 			const clock = vi.spyOn(Date, "now");
 			try {
 				// The original deadline is now under five minutes away, then past.
@@ -1644,6 +1702,7 @@ describe("notify input_schema — agent asks a human", () => {
 					expect(replay.event_id).toBe(first.event_id);
 					expect(replay.run_id).toBe(first.run_id);
 					expect(replay.expires_at).toBe(original);
+					expect(replay.on_expire).toBe("Extends the trial");
 				}
 			} finally {
 				clock.mockRestore();
@@ -1667,6 +1726,7 @@ describe("notify input_schema — agent asks a human", () => {
 			expect(afterExpiry.run_id).toBe(first.run_id);
 			expect(afterExpiry.event_id).toBe(first.event_id);
 			expect(afterExpiry.expires_at).toBe(stored);
+			expect(afterExpiry.on_expire).toBe("Extends the trial");
 			const read = (await buildClientSDK(agentCtx, TEST_ENV).operations.getRun(Number(first.run_id))) as {
 				run: Record<string, unknown>;
 			};
