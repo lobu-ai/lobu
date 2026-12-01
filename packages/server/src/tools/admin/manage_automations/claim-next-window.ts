@@ -31,7 +31,25 @@ import { recordAutomationRunFailure } from '../../../automations/scheduled-failu
 import {
   completeSkippedAutomationRun,
   inspectUnchangedWindow,
+  type UnchangedWindowState,
 } from '../../../automations/unchanged-window';
+import { scheduleTriggerOf } from '../../../automations/schedule-overdue-grace';
+
+/** A `skip_if_unchanged` inspection made outside the claim transaction. */
+interface InspectedWindow {
+  windowStart: Date;
+  windowEnd: Date;
+  state: UnchangedWindowState | null;
+}
+
+/** The claim transaction's request to inspect this window before retrying. */
+class UninspectedWindow {
+  constructor(
+    readonly windowStart: Date,
+    readonly windowEnd: Date,
+    readonly triggers: AutomationTrigger[] | null
+  ) {}
+}
 
 /** Preparation belongs to native execution, including after its result is saved. */
 async function assertNoNativeModuleClaim(sql: DbClient, runId: number): Promise<void> {
@@ -142,7 +160,7 @@ export async function handleClaimNextWindow(
   const owner = encodeExternalAutomationClaimOwner(ctx);
   const recoveryWindow =
     args.run_id == null ? await planExternalRecoveryWindow(ctx.organizationId, automationId) : undefined;
-  const claimedWindow = await sql.begin(async (tx) => {
+  const claimInTransaction = (inspected: InspectedWindow | null) => sql.begin(async (tx) => {
     const [automation] = await tx<{
       organization_id: string;
       schedule: string | null;
@@ -314,17 +332,20 @@ export async function handleClaimNextWindow(
       // A due external schedule honors `skip_if_unchanged` exactly like the
       // native materializer: a window with nothing new is booked as a no-op
       // run and the schedule advances, so the client is not handed a turn's
-      // worth of work to discover an empty window. The source read opens its
-      // own read-only transaction, so it takes the pool client; the row lock
-      // held here still serializes it against concurrent claims.
-      const unchangedWindow =
-        !queued && automation.schedule
-          ? await inspectUnchangedWindow(
-              sql,
-              { id: automationId, triggers: automation.triggers },
-              { windowStart, windowEnd }
-            )
-          : null;
+      // worth of work to discover an empty window. The source reads need
+      // their own pool connections, so they run between transactions: this
+      // one hands back the window, and the retry uses the inspection only
+      // while the mark is unchanged, ending at the inspected horizon.
+      let unchangedWindow: UnchangedWindowState | null = null;
+      if (!queued && automation.schedule &&
+          scheduleTriggerOf(automation.triggers)?.skip_if_unchanged === true) {
+        if (!inspected || inspected.windowStart.getTime() !== windowStart.getTime() ||
+            inspected.windowEnd > windowEnd) {
+          return new UninspectedWindow(windowStart, windowEnd, automation.triggers);
+        }
+        windowEnd = inspected.windowEnd;
+        unchangedWindow = inspected.state;
+      }
       const sourceFingerprint = unchangedWindow?.sourceFingerprint;
       if (unchangedWindow?.unchanged) {
         const skipped = await createAutomationRunInTransaction(
@@ -410,6 +431,20 @@ export async function handleClaimNextWindow(
     };
   });
 
+  let claimedWindow = await claimInTransaction(null);
+  if (claimedWindow instanceof UninspectedWindow) {
+    const { windowStart, windowEnd, triggers } = claimedWindow;
+    const state = await inspectUnchangedWindow(
+      sql,
+      { id: automationId, triggers },
+      { windowStart, windowEnd }
+    );
+    claimedWindow = await claimInTransaction({ windowStart, windowEnd, state });
+  }
+  // The mark moved or the horizon shrank between the two transactions.
+  if (claimedWindow instanceof UninspectedWindow) {
+    throw new ToolUserError(`Automation ${automationId} window was claimed concurrently.`, 409);
+  }
   if (claimedWindow instanceof ToolUserError) throw claimedWindow;
   if (claimedWindow.skipped) {
     return {

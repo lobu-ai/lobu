@@ -569,13 +569,26 @@ describe('Automation window claim and recovery', () => {
     ).rejects.toThrow('claim_next_window requires an identified caller');
   });
 
-  it('loads claimed source context with a one-connection database pool', async () => {
+  // The claim transaction holds the only pool connection on a one-connection
+  // pool, so any read it starts on a second connection deadlocks the claim.
+  async function withOneConnectionPool<T>(body: () => Promise<T>): Promise<T> {
     const previousPoolMax = process.env.DB_POOL_MAX;
     await closeDbSingleton();
     clearAuthCacheForTests();
     process.env.DB_POOL_MAX = '1';
     try {
-      const claimed = (await manageAutomations(
+      return await body();
+    } finally {
+      await closeDbSingleton();
+      clearAuthCacheForTests();
+      if (previousPoolMax === undefined) delete process.env.DB_POOL_MAX;
+      else process.env.DB_POOL_MAX = previousPoolMax;
+    }
+  }
+
+  it('loads claimed source context with a one-connection database pool', async () => {
+    const claimed = (await withOneConnectionPool(() =>
+      manageAutomations(
         {
           action: 'claim_next_window',
           automation_id: String(automationId),
@@ -583,26 +596,42 @@ describe('Automation window claim and recovery', () => {
         },
         ENV,
         ctx
-      )) as ClaimResult;
-      // The point of this test is that the claim completes at all on a
-      // single-connection pool — the nested lock in `computePendingWindow` has
-      // deadlocked here before. The window starts at the live mark (a claim
-      // reads it, it does not move it) and reaches the horizon.
-      const [automation] = await sql`
-        SELECT next_window_start FROM automations WHERE id = ${automationId}
-      `;
-      expect(claimed.context.window_start).toBe(
-        new Date(automation.next_window_start as string).toISOString()
-      );
-      expect(
-        new Date(claimed.context.window_end).getTime()
-      ).toBeGreaterThan(new Date(claimed.context.window_start).getTime());
-    } finally {
-      await closeDbSingleton();
-      clearAuthCacheForTests();
-      if (previousPoolMax === undefined) delete process.env.DB_POOL_MAX;
-      else process.env.DB_POOL_MAX = previousPoolMax;
-    }
+      )
+    )) as ClaimResult;
+    // The nested lock in `computePendingWindow` has deadlocked here before.
+    // The window starts at the live mark (a claim reads it, it does not move
+    // it) and reaches the horizon.
+    const [automation] = await sql`
+      SELECT next_window_start FROM automations WHERE id = ${automationId}
+    `;
+    expect(claimed.context.window_start).toBe(
+      new Date(automation.next_window_start as string).toISOString()
+    );
+    expect(
+      new Date(claimed.context.window_end).getTime()
+    ).toBeGreaterThan(new Date(claimed.context.window_start).getTime());
+  });
+
+  it('books an unchanged scheduled window as a no-op with a one-connection database pool', async () => {
+    await sql`
+      UPDATE automations
+      SET triggers = '[{"kind":"schedule","cron":"0 9 * * *","skip_if_unchanged":true}]'::jsonb
+      WHERE id = ${automationId}
+    `;
+    // `skip_if_unchanged` fingerprints the window's sources, and those reads
+    // need their own connection: they must not run inside the claim transaction.
+    const skipped = (await withOneConnectionPool(() =>
+      manageAutomations(
+        { action: 'claim_next_window', automation_id: String(automationId) },
+        ENV,
+        ctx
+      )
+    )) as { status: string; skipped_unchanged?: boolean; run_id: number; window_end: string };
+    expect(skipped).toMatchObject({ status: 'completed', skipped_unchanged: true });
+    const [automation] = await sql`
+      SELECT next_window_start FROM automations WHERE id = ${automationId}
+    `;
+    expect(new Date(automation.next_window_start as string).toISOString()).toBe(skipped.window_end);
   });
 
   it('uses the pending run version snapshot after an Automation edit', async () => {
