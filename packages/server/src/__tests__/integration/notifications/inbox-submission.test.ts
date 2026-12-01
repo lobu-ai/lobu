@@ -15,7 +15,7 @@ import * as queue from '../../../runs/queue-service';
 import { initWorkspaceProvider } from '../../../workspace';
 import { AUTOMATION_RUN_SOURCE } from '../../../gateway/automation-run-session';
 import { buildAutomationRunConversationId } from '../../../gateway/permissions/automation-run-intent';
-import triageIssueReport from '../../../../../../examples/lobu-team/issue-triage.reaction';
+import triageIssueReport, { input as triageInput } from '../../../../../../examples/lobu-team/issue-triage.reaction';
 import teamConfig from '../../../../../../examples/lobu-team/lobu.config';
 import type { ReactionClient, ReactionContext } from '@lobu/connector-sdk';
 import type { AutomationClaimNextWindowResult } from '@lobu/core/contracts/tools/manage-automations';
@@ -101,9 +101,12 @@ async function activate(f: Awaited<ReturnType<typeof fixture>>, eventId: number,
 
 /** Claim the due triage window the way an external MCP client does. */
 async function claimTriage(f: Awaited<ReturnType<typeof fixture>>) {
-  // Reports land after the window mark and behind the claim horizon.
-  await f.sql`UPDATE events SET created_at = now() - interval '5 seconds'
-    WHERE organization_id = ${f.receiver.org.id} AND semantic_type = 'product.issue'`;
+  // Reports land after the window mark and behind the claim horizon, one
+  // submission after another.
+  await f.sql`UPDATE events e SET created_at = now() - interval '5 seconds' + arrival.position * interval '1 millisecond'
+    FROM (SELECT id, row_number() OVER (ORDER BY id) AS position FROM events
+      WHERE organization_id = ${f.receiver.org.id} AND semantic_type = 'product.issue') arrival
+    WHERE e.id = arrival.id`;
   await f.sql`UPDATE automations SET next_window_start = now() - interval '1 hour',
     next_run_at = now() - interval '1 minute' WHERE id = ${f.triageId}`;
   const claimed = await f.receiverSdk.automations.claimNextWindow({
@@ -467,5 +470,39 @@ describe('published notification inbox end to end', () => {
     await f.sql`UPDATE automations SET next_run_at = now() - interval '1 minute' WHERE id = ${f.triageId}`;
     expect(await f.receiverSdk.automations.claimNextWindow({ automation_id: String(f.triageId) }))
       .toMatchObject({ status: 'completed', skipped_unchanged: true });
+  });
+
+  it('drains a burst larger than one window across consecutive windows', async () => {
+    const f = await fixture();
+    const triage = teamConfig.automations!.find((automation) => automation.slug === 'product-issue-triage')!;
+    const ceiling = triage.triggers!.find((trigger) => trigger.kind === 'schedule')!.max_window_events!;
+    // A window the reaction would reject can never complete.
+    expect(ceiling).toBeLessThanOrEqual(triageInput.properties.reports.maxItems);
+    const receiptIds: number[] = [];
+    for (let index = 0; index < ceiling + 2; index++) {
+      receiptIds.push(Number((await f.sdk.notifications.submit({ ...f.message, title: `Synthetic burst report ${index}`,
+        idempotency_key: `overflow-${index}` })).receipt));
+    }
+    const reported = (window: Extract<AutomationClaimNextWindowResult, { status: 'claimed' }>) =>
+      (window.context.sources?.reports as Array<{ id: number }>).map((report) => Number(report.id)).sort((a, b) => a - b);
+    const completeAndReact = async (window: Extract<AutomationClaimNextWindowResult, { status: 'claimed' }>) => {
+      await f.receiverSdk.automations.completeWindow({ automation_id: String(f.triageId), run_id: window.run_id,
+        window_token: window.context.window_token, extracted_data: { reports: reported(window).map((report_id) => ({ report_id,
+          summary: 'Synthetic user-reported failure; verification pending.', kind: 'bug' })) } });
+      const [reaction] = await f.sql`SELECT id FROM runs WHERE parent_run_id = ${window.run_id} AND action_key = 'automation-reaction'`;
+      expect(await reactionTasks.runAutomationReactionTask({ organizationId: f.receiver.org.id, automationId: f.triageId,
+        sourceRunId: window.run_id }, TEST_ENV, Number(reaction.id))).toEqual({ status: 'success' });
+    };
+    const first = await claimTriage(f);
+    expect(reported(first)).toEqual(receiptIds.slice(0, ceiling));
+    await completeAndReact(first);
+    // The rest is due at once, with no wait for the next schedule slot.
+    const rest = await f.receiverSdk.automations.claimNextWindow({ automation_id: String(f.triageId) }) as AutomationClaimNextWindowResult;
+    if (rest.status !== 'claimed') throw new Error('Expected the rest of the burst');
+    expect(reported(rest)).toEqual(receiptIds.slice(ceiling));
+    await completeAndReact(rest);
+    const tasks = await f.sql`SELECT e.id FROM entities e JOIN entity_types t ON t.id = e.entity_type_id
+      WHERE e.organization_id = ${f.receiver.org.id} AND t.slug = 'task'`;
+    expect(tasks).toHaveLength(receiptIds.length);
   });
 });

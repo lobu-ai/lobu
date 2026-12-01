@@ -383,8 +383,10 @@ const issueTriage = defineAutomation({
   name: "Product issue triage",
   description:
     "Attach reported Lobu issues to tasks and their telemetry issues without changing telemetry lifecycle or counts.",
-  // A window with no new reports completes as a no-op without a claim.
-  triggers: [every("*/15 * * * *", { timezone: "UTC" })],
+  // A window with no new reports completes as a no-op without a claim. A
+  // burst drains ten reports per window, inside what the reaction accepts and
+  // can finish in one run.
+  triggers: [every("*/15 * * * *", { timezone: "UTC", max_window_events: 10 })],
   sources: {
     reports: `SELECT id, title, payload_text, payload_data, metadata->'inbox_submission' AS inbox_submission
       FROM events
