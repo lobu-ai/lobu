@@ -50,6 +50,7 @@ import { hasAllScopes, mergeOAuthScopeAuthData, normalizeScopeList } from '../au
 import { createSyncRun, describeSyncRunSkip } from '../runs/queue-service';
 import { ACTIVE_RUN_STATUSES, runStatusLiteral } from '../utils/run-statuses';
 import { buildConnectionAuthUrl, buildConnectionsUrl, getOrganizationSlug, getPublicWebUrl } from '../utils/url-builder';
+import { renderLobuPage } from '../gateway/auth/oauth-templates';
 import {
   ATLASSIAN_JIRA_ISSUES_FEED_KEY,
   isAtlassianMcpConfig,
@@ -102,11 +103,93 @@ const requireConnectToken = createMiddleware<ConnectTokenEnv>(async (c, next) =>
   const token = c.req.param('token') as string;
   const tokenRow = await resolveConnectToken(token);
   if (!tokenRow) {
-    return c.json({ error: 'Invalid or expired connect token' }, 404);
+    return unusableConnectLink(c, token);
   }
   c.set('tokenRow', tokenRow);
   return next();
 });
+
+function wantsHtml(c: Context<ConnectTokenEnv, string>): boolean {
+  return (c.req.header('Accept') ?? '').includes('text/html');
+}
+
+async function sessionUserId(c: Context<ConnectTokenEnv, string>): Promise<string | null> {
+  try {
+    const auth = await createAuth(c.env, c.req.raw);
+    const session = await resolveSession(auth, c.req.raw.headers);
+    return session?.user?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A connect link that no longer resolves (expired, already used, or unknown).
+ * API callers keep the JSON 404. A browser never sees raw JSON: a signed-in
+ * member of the link's workspace is sent to the connection's own auth
+ * controls, which need no link; anyone else gets a page telling them to ask
+ * for a new link or sign in. Signing in returns here, so the second visit
+ * takes the member path. The link itself still grants nothing once expired.
+ */
+async function unusableConnectLink(
+  c: Context<ConnectTokenEnv, string>,
+  token: string
+): Promise<Response> {
+  if (!wantsHtml(c)) {
+    return c.json({ error: 'Invalid or expired connect token' }, 404);
+  }
+
+  const sql = getDb();
+  const [row] = await sql<{
+    organization_id: string;
+    connector_key: string;
+    connection_id: number | null;
+    status: string;
+  }>`
+    SELECT organization_id, connector_key, connection_id, status
+    FROM connect_tokens WHERE token = ${token} LIMIT 1
+  `;
+
+  const userId = await sessionUserId(c);
+  if (row && userId) {
+    const member = await sql`
+      SELECT 1 FROM "member"
+      WHERE "userId" = ${userId} AND "organizationId" = ${row.organization_id}
+      LIMIT 1
+    `;
+    const ownerSlug = member.length > 0 ? await getOrganizationSlug(row.organization_id) : null;
+    if (ownerSlug) {
+      const baseUrl = getPublicWebUrl(c.req.url) ?? '';
+      return c.redirect(
+        row.connection_id
+          ? buildConnectionAuthUrl(ownerSlug, row.connector_key, Number(row.connection_id), baseUrl)
+          : buildConnectionsUrl(ownerSlug, baseUrl, row.connector_key)
+      );
+    }
+  }
+
+  const used = row?.status === 'completed';
+  const intro = used
+    ? '<p>This sign-in link was already used, so it cannot be opened again.</p>'
+    : '<p>This sign-in link has expired. Links work for one hour after they are created.</p>';
+  const next =
+    '<p>Ask the agent that sent it to create a new link.</p>' +
+    (userId
+      ? ''
+      : '<p>If the connection is in your Lobu workspace, sign in and this link will take you to it.</p>');
+  const callbackUrl = `/connect/${encodeURIComponent(token)}/oauth/start`;
+  const actions = userId
+    ? '<a class="btn btn-secondary" href="/">Open Lobu</a>'
+    : `<a class="btn" href="/auth/login?${new URLSearchParams({ callbackUrl })}">Sign in to Lobu</a>`;
+  return c.html(
+    renderLobuPage({
+      title: used ? 'Link already used' : 'Link expired',
+      body: `${intro}${next}<div class="actions">${actions}</div>`,
+      details: used ? 'connect_link_used' : 'connect_link_expired',
+    }),
+    row ? 410 : 404
+  );
+}
 
 function getBaseUrl(c: Context<ConnectTokenEnv>): string {
   return getPublicWebUrl(c.req.url) ?? '';
@@ -177,12 +260,16 @@ connectRoutes.get('/:token', async (c, next) => {
     if (tokenRow?.auth_type === 'oauth') {
       return c.redirect(`${getBaseUrl(c)}/connect/${token}/oauth/start`);
     }
+    // `?error=` is the landing page oauthResultUrl sends a finished flow to.
+    if (!tokenRow && !c.req.query('error')) {
+      return unusableConnectLink(c, token);
+    }
     return next();
   }
 
   const tokenRow = await resolveConnectToken(token);
   if (!tokenRow) {
-    return c.json({ error: 'Invalid or expired connect token' }, 404);
+    return unusableConnectLink(c, token);
   }
 
   // Fetch connector info for display
@@ -723,7 +810,7 @@ connectRoutes.get('/oauth/callback', async (c) => {
       const auth = await createAuth(c.env, loginRequest);
       return serveAuthRequest(auth, loginRequest);
     }
-    return c.json({ error: 'Invalid or expired connect token' }, 404);
+    return unusableConnectLink(c, token);
   }
   // The callback is unauthenticated, so the request span has no session to
   // name the workspace or user. The connect token does; without them a
@@ -764,14 +851,7 @@ async function resolveConnectActorUserId(
   if (preferredUserId && preferredUserId.trim().length > 0) {
     return preferredUserId;
   }
-
-  try {
-    const auth = await createAuth(c.env, c.req.raw);
-    const session = await resolveSession(auth, c.req.raw.headers);
-    return session?.user?.id ?? null;
-  } catch {
-    return null;
-  }
+  return sessionUserId(c);
 }
 
 async function handleOAuthCallback(

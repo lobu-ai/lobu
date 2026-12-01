@@ -19,7 +19,7 @@ import { generateCodeChallenge } from '../../../utils/pkce';
 import { initWorkspaceProvider } from '../../../workspace';
 import { listNotifications } from '../../../notifications/service';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { addUserToOrganization, createTestConnection, createTestConnectorDefinition, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
+import { addUserToOrganization, createTestConnection, createTestConnectorDefinition, createTestSession, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
 
 const KEY = 'synthetic.oauth-recovery';
 const BASE = 'account.read';
@@ -507,6 +507,48 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     expect(connected.connection.status).toBe('active');
     expect(connected.connection.auth_data.granted_scopes).toEqual(authorizedScopes);
     expect(connected.connection.auth_data.requested_scopes).toEqual(saved.auth_config.requestedScopes);
+  });
+
+  it('answers an expired link in a browser with a page, or the connection for a signed-in member', async () => {
+    const s = await seed();
+    const env = { ...process.env, BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only' } as unknown as Env;
+    const result = await s.client.reauthenticate({ connection_id: s.connection.id }) as { connect_url: string };
+    const token = new URL(result.connect_url).pathname.split('/').at(-3)!;
+    await getTestDb()`UPDATE connect_tokens SET expires_at = NOW() - INTERVAL '1 minute' WHERE token = ${token}`;
+    const html = { Accept: 'text/html,application/xhtml+xml' };
+    const open = (path: string, headers: Record<string, string> = {}) => connectRoutes.request(path, { headers }, env);
+
+    const api = await open(`/${token}/oauth/start`);
+    expect(api.status).toBe(404);
+    expect(await api.json()).toEqual({ error: 'Invalid or expired connect token' });
+
+    for (const path of [`/${token}/oauth/start`, `/${token}`, `/oauth/callback?state=${token}&code=late`]) {
+      const anonymous = await open(path, html);
+      expect(anonymous.status).toBe(410);
+      const page = await anonymous.text();
+      expect(page).toContain('Link expired');
+      expect(page).toContain(`/auth/login?${new URLSearchParams({ callbackUrl: `/connect/${token}/oauth/start` })}`);
+    }
+
+    const member = await createTestSession(s.user.id);
+    const signedIn = await open(`/${token}/oauth/start`, { ...html, Cookie: member.cookieHeader });
+    expect(signedIn.status).toBe(302);
+    const location = new URL(signedIn.headers.get('location')!, 'https://app.example');
+    expect(location.pathname).toContain(`/connectors/${KEY}/`);
+    expect(location.pathname).toContain(String(s.connection.id));
+    expect(location.hash).toBe('#connection-auth');
+
+    const outsider = await createTestUser({ name: 'Synthetic outsider' });
+    const other = await createTestSession(outsider.id);
+    const refused = await open(`/${token}/oauth/start`, { ...html, Cookie: other.cookieHeader });
+    expect(refused.status).toBe(410);
+    const refusedPage = await refused.text();
+    expect(refusedPage).not.toContain('/auth/login');
+    expect(refusedPage).not.toContain('/connectors/');
+
+    const unknown = await open('/synthetic-unknown-token/oauth/start', html);
+    expect(unknown.status).toBe(404);
+    expect(await unknown.text()).toContain('Link expired');
   });
 
   it.each(['app', 'account', 'provider'] as const)('renews stale pending tokens after changing the selected %s', async (target) => {
