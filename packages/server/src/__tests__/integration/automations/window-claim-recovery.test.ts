@@ -971,6 +971,38 @@ describe('Automation window claim and recovery', () => {
     expect(settled.later).toBe(true);
   }, 30_000);
 
+  it('caps every external window at the schedule ceiling and drains a burst back to back', async () => {
+    const matched = await seedRecoveryBacklog();
+    await api.automations.update({
+      automation_id: String(automationId),
+      triggers: [{ kind: 'schedule', cron: '0 9 * * *', skip_if_unchanged: false, max_window_events: 40 }],
+    });
+    await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '1 minute' WHERE id = ${automationId}`;
+
+    // Nothing has failed: the first claim already ends at the 41st matched row.
+    const first = await claim();
+    expect(first.context.window_end).toBe(matched[40].toISOString());
+    expect(await runWindow(first.run_id)).toMatchObject({
+      window_end: matched[40].toISOString(),
+      window_truncated: 'true',
+    });
+    await expect(completeClaim(first)).resolves.toMatchObject({ completed_now: true, content_linked: 40 });
+
+    // The rest is due now, and the next window is cut the same way.
+    const [due] = await sql`SELECT next_run_at <= NOW() AS due FROM automations WHERE id = ${automationId}`;
+    expect(due.due).toBe(true);
+    const second = await claim();
+    expect(second.context.window_start).toBe(matched[40].toISOString());
+    expect(second.context.window_end).toBe(matched[80].toISOString());
+
+    // An expired lease retries under the ceiling, not the wider recovery bound.
+    await sql`UPDATE runs SET expires_at = NOW() - INTERVAL '1 second' WHERE id = ${second.run_id}`;
+    const retried = await claim();
+    expect(retried.context.window_start).toBe(matched[40].toISOString());
+    expect(retried.context.window_end).toBe(matched[80].toISOString());
+    await expect(completeClaim(retried)).resolves.toMatchObject({ completed_now: true, content_linked: 40 });
+  }, 30_000);
+
   it('bounds a manual Run now that resumes a failed external window', async () => {
     const matched = await seedRecoveryBacklog();
     await failRun(dayStart(1));
