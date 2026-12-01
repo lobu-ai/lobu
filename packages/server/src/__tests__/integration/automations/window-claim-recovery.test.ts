@@ -1035,6 +1035,25 @@ describe('Automation window claim and recovery', () => {
     await expect(completeClaim(retried)).resolves.toMatchObject({ completed_now: true, content_linked: 1 });
   }, 30_000);
 
+  it('applies the ceiling to an Automation that reads every stored event by default', async () => {
+    const matched = await seedRecoveryBacklog();
+    // No authored source: the reader hands out every stored event.
+    await api.automations.createVersion({
+      automation_id: String(automationId),
+      prompt: 'Extract signals from everything stored.',
+      sources: [],
+    });
+    await api.automations.update({
+      automation_id: String(automationId),
+      triggers: [{ kind: 'schedule', cron: '0 9 * * *', skip_if_unchanged: false, max_window_events: 40 }],
+    });
+    await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '1 minute' WHERE id = ${automationId}`;
+    const claimed = await claim({ limit: 500 });
+    expect(claimed.context.sources?.content).toHaveLength(40);
+    expect(Date.parse(claimed.context.window_end)).toBeLessThan(matched[0].getTime());
+    expect((await runWindow(claimed.run_id)).window_truncated).toBe('true');
+  }, 30_000);
+
   it('bounds a manual Run now that resumes a failed external window', async () => {
     const matched = await seedRecoveryBacklog();
     await failRun(dayStart(1));
