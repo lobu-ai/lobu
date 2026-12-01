@@ -576,6 +576,8 @@ export const ManageOperationsResultSchema = Type.Union([
     run_id: Type.Integer(),
     status: Type.Literal("timeout"),
     error_message: Type.String(),
+    /** Whether the action may already have taken effect, and so whether running it again is safe. */
+    next_action: Type.String(),
   }),
   Type.Object({
     action: Type.Literal("list_runs"),

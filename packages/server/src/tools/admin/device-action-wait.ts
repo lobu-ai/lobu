@@ -239,6 +239,12 @@ interface DeviceActionRunOutcome {
   cancelled?: boolean;
   /** The typed code the device reported with its failure, when it sent one. */
   error_code?: ToolErrorCode;
+  /**
+   * On a timeout: whether a device had claimed the run when it was finalized.
+   * A claimed run may have acted before the wait ended; an unclaimed one never
+   * started and, being terminal, never will.
+   */
+  claimed?: boolean;
 }
 
 interface WaitForDeviceActionRunOptions {
@@ -316,6 +322,7 @@ function settledOutcome(runId: number, row: WaitedRun): DeviceActionRunOutcome |
           ? operationFailureMessage(runId, row.error_message)
           : row.error_message ?? `Run ${runId} ${row.status}`,
       ...(row.status === 'cancelled' ? { cancelled: true } : {}),
+      ...(row.status === 'timeout' ? { claimed: row.claimed_at != null } : {}),
       ...(errorCode ? { error_code: errorCode } : {}),
     };
   }
@@ -418,9 +425,9 @@ export async function waitForDeviceActionRunWithOptions(
   // "the device may be offline", which sends the reader looking for a fault
   // that is already measured here. A run that WAS claimed died mid-execution
   // on the device, where last_seen tells you nothing.
-  // Looked up ONCE and used for both the stored `runs.error_message` and the
-  // string returned to the caller below — those are two different readers of
-  // the same failure and both used to say "may be offline". A caller abort
+  // Looked up ONCE, into the one message that is both stored on the run and
+  // returned to the caller: a later `operations.getRun` or a keyed replay reads
+  // the stored copy, and must be told the same thing. A caller abort
   // does not prove a phase timeout: skip the device lookup and report only
   // how long the caller waited.
   const deviceDiagnostic =
@@ -435,10 +442,8 @@ export async function waitForDeviceActionRunWithOptions(
   const timeoutMessage =
     callerAbortMessage ??
     (deviceDiagnostic == null
-      ? 'waitForDeviceActionRun: device claimed the run but did not complete in time'
-      : `waitForDeviceActionRun: no device claimed the run within ${Math.round(
-          claimWaitMs / 1000
-        )}s (${deviceDiagnostic})`);
+      ? `Run ${runId} claimed but the device worker didn't finish within ${postClaimMs}ms.`
+      : `Run ${runId} was never claimed within ${claimWaitMs}ms — ${deviceDiagnostic}.`);
 
   // Atomic timeout finalization, with the operation card supersede in the SAME
   // transaction: a gateway-side timeout is the run's terminal state, and the
@@ -463,8 +468,8 @@ export async function waitForDeviceActionRunWithOptions(
         AND organization_id = ${organizationId}
         AND status IN ('pending', 'running')
         AND approval_status <> 'pending'
-      RETURNING id, action_key
-    `) as Array<{ id: number; action_key: string | null }>;
+      RETURNING id, action_key, claimed_at
+    `) as Array<{ id: number; action_key: string | null; claimed_at: Date | string | null }>;
     if (rows.length === 0) return rows;
     await supersedeActionEvent(
       runId,
@@ -477,7 +482,7 @@ export async function waitForDeviceActionRunWithOptions(
       tx
     );
     return rows;
-  })) as Array<{ id: number }>;
+  })) as Array<{ id: number; claimed_at: Date | string | null }>;
 
   if (updated.length === 0) {
     // Someone else settled the run first (the device's verdict, or another
@@ -492,10 +497,11 @@ export async function waitForDeviceActionRunWithOptions(
 
   return {
     status: 'timeout',
-    error_message:
-      callerAbortMessage ??
-      (deviceDiagnostic == null
-        ? `Run ${runId} claimed but the device worker didn't finish within ${postClaimMs}ms.`
-        : `Run ${runId} was never claimed within ${claimWaitMs}ms — ${deviceDiagnostic}.`),
+    error_message: timeoutMessage,
+    // Read off the finalized row, not the last poll: a device that claimed the
+    // run between that poll and the write above had started it. A run this
+    // write did not finalize is in a state the waiter cannot name, so it is
+    // reported as possibly started.
+    claimed: updated[0] ? updated[0].claimed_at != null : true,
   };
 }

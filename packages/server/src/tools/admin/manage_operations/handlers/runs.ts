@@ -13,7 +13,7 @@ import {
 	pgTextArray,
 } from "../../../../db/client";
 import { GATEWAY_INLINE_OWNER_PREFIX } from "../../../../runs/run-lease";
-import { runErrorCode } from "../../../../runs/run-outcome";
+import { runFailureCode } from "../../../../runs/run-outcome";
 import { describeNonDeviceWorkerId } from "../../../../utils/device-worker-id";
 import { ToolUserError, withFailureCode } from "../../../../utils/errors";
 import type { ToolContext } from "../../../registry";
@@ -253,6 +253,7 @@ export async function handleListRuns(
     SELECT r.id, r.run_type, r.automation_id AS automation_id, r.parent_run_id, r.connection_id, r.feed_id, r.connector_key, r.connector_version,
            r.action_key AS operation_key, r.action_input AS input, r.action_output AS output,
            r.approval_status, r.status, r.error_message, r.items_collected, r.checkpoint,
+           r.run_metadata->>'error_code' AS stored_error_code,
            r.created_at, r.completed_at,
            r.initiator_kind, r.initiator_ref, r.created_by_user_id,
            r.policy_principal_kind, r.policy_principal_id,
@@ -288,9 +289,9 @@ export async function handleListRuns(
   };
   const skillBodies = await skillBodiesFor(pageRows, ctx);
   const runs = await Promise.all(
-    pageRows.map(async ({ policy_principal_kind, policy_principal_id, ...row }) => ({
+    pageRows.map(async ({ policy_principal_kind, policy_principal_id, stored_error_code, ...row }) => ({
       ...publicRunRecord(row, skillBodies),
-      error_code: runErrorCode(row.run_type, row.error_message),
+      error_code: runFailureCode(row.run_type, row.error_message, stored_error_code),
       policy_principal: await policyPrincipalOf(
         policy_principal_kind as string | null,
         policy_principal_id as string | null,
@@ -325,6 +326,7 @@ export async function handleGetRun(
     SELECT r.id, r.automation_id AS automation_id, r.parent_run_id, r.connection_id, r.connector_key,
            r.action_key AS operation_key, r.action_input AS input, r.action_output AS output,
            r.approval_status, r.status, r.error_message, r.run_type,
+           r.run_metadata->>'error_code' AS stored_error_code,
            r.created_at, r.completed_at,
            -- The run's deadline: an ask's answer-by time
            -- (notifications.send expires_at), or a lease/activation window.
@@ -349,14 +351,14 @@ export async function handleGetRun(
     LIMIT 1
   `;
 	if (rows.length === 0) return withFailureCode({ error: "Run not found" }, "NOT_FOUND");
-	const row = rows[0] as Record<string, unknown>;
+	const { stored_error_code, ...row } = rows[0] as Record<string, unknown>;
 	return {
 		action: "get_run",
 		run: publicRunRecord(
 			{
 				...row,
 				expires_at: row.expires_at == null ? null : new Date(row.expires_at as string | Date).toISOString(),
-				error_code: runErrorCode(row.run_type, row.error_message),
+				error_code: runFailureCode(row.run_type, row.error_message, stored_error_code),
 			},
 			await skillBodiesFor(rows, ctx),
 		),

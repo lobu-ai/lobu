@@ -46,6 +46,7 @@ import {
 	AgentErrorCode,
 	classifyErrorKind,
 	classifyErrorMessage,
+	type ToolErrorCode,
 	toToolErrorCode,
 } from "@lobu/core";
 
@@ -138,6 +139,24 @@ export function runErrorCode(
 		classifyErrorMessage(errorMessage) ??
 		null
 	);
+}
+
+/**
+ * The failure code a run surface returns for a stored run. An agent run's is
+ * its `AgentErrorCode`, derived from the message by {@link runErrorCode}. Any
+ * other run returns the `ToolErrorCode` its terminal write stored in
+ * `run_metadata.error_code` (an admission refusal, a device's report, an inline
+ * failure's structure), and null when it stored none: a connector run's message
+ * is never classified here, because the agent catalog misreads it.
+ */
+export function runFailureCode(
+	runType: unknown,
+	errorMessage: unknown,
+	storedCode: unknown,
+): AgentErrorCode | ToolErrorCode | null {
+	if (typeof runType === "string" && AGENT_RUN_TYPES.has(runType))
+		return runErrorCode(runType, errorMessage);
+	return toToolErrorCode(storedCode) ?? null;
 }
 
 /**

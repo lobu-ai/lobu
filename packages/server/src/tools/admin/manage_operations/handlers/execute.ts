@@ -51,7 +51,10 @@ import {
 } from "../../../../runs/page-activation";
 import { createConnectorOperationRun } from "../../../../runs/queue-service";
 import { describeOperationFailure, operationFailureMessage, recordOperationFailure } from "../../../../runs/operation-failure";
-import { failedOperationNextAction } from "../../../../operations/issue-inbox";
+import {
+	failedOperationNextAction,
+	timedOutOperationNextAction,
+} from "../../../../operations/issue-inbox";
 import { getAuthProfileById } from "../../../../utils/auth-profiles";
 import { isCloudMode } from "../../../../utils/cloud-mode";
 import { findBundledConnectorFile } from "../../../../utils/connector-catalog";
@@ -792,12 +795,11 @@ async function replayExistingOperationRun(
 		};
 	}
 	if (claim.status === "timeout") {
-		return {
-			action: "execute",
-			run_id: claim.runId,
-			status: "timeout",
-			error_message: claim.errorMessage ?? `Run ${claim.runId} timed out.`,
-		};
+		return timedOutExecuteResult(
+			claim.runId,
+			claim.errorMessage ?? `Run ${claim.runId} timed out.`,
+			claim.claimedBy !== null,
+		);
 	}
 	if (["pending", "claimed", "running"].includes(claim.status)) {
 		return {
@@ -820,6 +822,25 @@ async function replayExistingOperationRun(
 		claim.status === "failed",
 		claim.errorCode,
 	);
+}
+
+/**
+ * A run whose wait ended before it reported a result. `claimed` is whether an
+ * executor had taken the run, which is what decides if the action may already
+ * have taken effect and so what `next_action` advises.
+ */
+function timedOutExecuteResult(
+	runId: number,
+	errorMessage: string,
+	claimed: boolean,
+): ManageOperationsResult {
+	return {
+		action: "execute",
+		run_id: runId,
+		status: "timeout",
+		error_message: errorMessage,
+		next_action: timedOutOperationNextAction(claimed),
+	};
 }
 
 // The device waiter defaults missing output to {}. Omit that sentinel so a
@@ -1496,12 +1517,12 @@ export async function dispatchAdmittedRun(p: {
 		}
 		if (result.status === "pending_approval") return pendingApprovalResult(runId, operation.name, ctx);
 		if (result.status === "timeout") {
-			return {
-				action: "execute",
-				run_id: runId,
-				status: "timeout",
-				error_message: result.error_message ?? "Device action run timed out.",
-			};
+			return timedOutExecuteResult(
+				runId,
+				result.error_message ?? "Device action run timed out.",
+				// The waiter always says; an absent answer is read as possibly started.
+				result.claimed ?? true,
+			);
 		}
 		return failedExecuteResult(
 			runId,
