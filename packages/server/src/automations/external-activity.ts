@@ -1,4 +1,5 @@
 import { getDb } from '../db/client';
+import { canWriteOrg } from '../utils/organization-access';
 import { automationArrivalSettleMs } from '../utils/window-utils';
 import type { ToolContext } from '../tools/registry';
 import { encodeExternalAutomationClaimOwner } from './external-claim-owner';
@@ -74,4 +75,19 @@ export async function listExternalAutomationWork(params: {
              a.next_run_at ASC NULLS LAST, a.id
     LIMIT ${limit}
   `;
+}
+
+/**
+ * External Automation work due for the authenticated caller. Claiming and
+ * completing a window are workspace writes, so a caller without write access
+ * (a member below admin) has no due work. `automations.listDue` and the
+ * tool-result attention notice both read this, so they never disagree.
+ */
+export async function listDueExternalWork(ctx: ToolContext, limit: number) {
+  if (!(await canWriteOrg(getDb(), ctx))) return [];
+  return listExternalAutomationWork({
+    organizationId: ctx.organizationId,
+    caller: { userId: ctx.userId, agentId: ctx.agentId, clientId: ctx.clientId },
+    limit,
+  });
 }
