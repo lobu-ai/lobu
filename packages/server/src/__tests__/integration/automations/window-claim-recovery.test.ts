@@ -2,7 +2,8 @@ import { COMPILE_CONFIG_HASH } from '@lobu/connector-worker/compile';
 import { compileConnectorSource } from '../../../utils/connector-compiler';
 import { generateWindowToken, verifyWindowToken } from '../../../utils/jwt';
 import { fingerprintAutomationSources } from '../../../tools/get_content/automation-mode';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as unchangedWindow from '../../../automations/unchanged-window';
 import { clearAuthCacheForTests } from '../../../auth';
 import { closeDbSingleton, pgBigintArray, type DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
@@ -23,23 +24,6 @@ import {
 } from '../../setup/test-fixtures';
 import { TestApiClient } from '../../setup/test-mcp-client';
 import { SUPERSEDED_BY_ARRIVAL_MARK } from '../../../runs/run-outcome';
-
-// Stages an Automation edit that commits between a claim's unchanged-window
-// inspection and the transaction that books it.
-const inspection = vi.hoisted(() => ({ afterInspect: null as null | (() => Promise<void>) }));
-vi.mock('../../../automations/unchanged-window', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../automations/unchanged-window')>();
-  return {
-    ...actual,
-    inspectUnchangedWindow: async (...args: Parameters<typeof actual.inspectUnchangedWindow>) => {
-      const state = await actual.inspectUnchangedWindow(...args);
-      const afterInspect = inspection.afterInspect;
-      inspection.afterInspect = null;
-      await afterInspect?.();
-      return state;
-    },
-  };
-});
 
 const ENV = { JWT_SECRET: 'test-jwt-secret-for-testing-only' } as Env;
 const DAY_MS = 86_400_000;
@@ -91,10 +75,6 @@ describe('Automation window claim and recovery', () => {
 
   beforeAll(async () => {
     await initWorkspaceProvider();
-  });
-
-  afterEach(() => {
-    inspection.afterInspect = null;
   });
 
   beforeEach(async () => {
@@ -677,14 +657,23 @@ describe('Automation window claim and recovery', () => {
     });
     // The first inspection reads the old, empty source. The edit lands before
     // the claim books that window, so the empty read no longer describes it.
-    inspection.afterInspect = async () => {
-      await versionWithSource('content');
-    };
+    const inspect = unchangedWindow.inspectUnchangedWindow;
+    let edited = false;
+    const staged = vi.spyOn(unchangedWindow, 'inspectUnchangedWindow').mockImplementationOnce(
+      async (...args) => {
+        const state = await inspect(...args);
+        await versionWithSource('content');
+        edited = true;
+        return state;
+      }
+    );
     const [before] = await sql<{ next_window_start: string | Date }>`
       SELECT next_window_start FROM automations WHERE id = ${automationId}
     `;
-    const claimed = (await claim()) as ClaimResult & { skipped_unchanged?: boolean };
-    expect(inspection.afterInspect).toBeNull();
+    const claimed = await claim().finally(() => staged.mockRestore()) as ClaimResult & {
+      skipped_unchanged?: boolean;
+    };
+    expect(edited).toBe(true);
     expect(claimed.skipped_unchanged).toBeUndefined();
     expect(claimed.context.content.map((row) => Number(row.id))).toContain(Number(event.id));
     const [after] = await sql<{ next_window_start: string | Date }>`
