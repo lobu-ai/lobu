@@ -9,6 +9,7 @@ import type { Env } from '../../../index';
 import {
   claimPendingAutomationRun,
   createAutomationRunInTransaction,
+  planExternalRecoveryWindow,
 } from '../../../runs/queue-service';
 import { classifyRunOutcome, SUPERSEDED_BY_ARRIVAL_MARK } from '../../../runs/run-outcome';
 import { ToolUserError } from '../../../utils/errors';
@@ -30,7 +31,31 @@ import { recordAutomationRunFailure } from '../../../automations/scheduled-failu
 import {
   completeSkippedAutomationRun,
   inspectUnchangedWindow,
+  type UnchangedWindowState,
 } from '../../../automations/unchanged-window';
+import { scheduleTriggerOf } from '../../../automations/schedule-overdue-grace';
+
+/** A `skip_if_unchanged` inspection made outside the claim transaction. */
+interface InspectedWindow {
+  windowStart: Date;
+  windowEnd: Date;
+  /** Digest of the configuration the inspection was made against. */
+  configDigest: string;
+  state: UnchangedWindowState | null;
+}
+
+/** The claim transaction's request to inspect this window before retrying. */
+class UninspectedWindow {
+  constructor(
+    readonly windowStart: Date,
+    readonly windowEnd: Date,
+    readonly configDigest: string,
+    readonly triggers: AutomationTrigger[] | null
+  ) {}
+}
+
+/** Inspect-then-claim rounds before a claim that keeps racing edits gives up. */
+const MAX_INSPECTION_ROUNDS = 3;
 
 /** Preparation belongs to native execution, including after its result is saved. */
 async function assertNoNativeModuleClaim(sql: DbClient, runId: number): Promise<void> {
@@ -139,7 +164,9 @@ export async function handleClaimNextWindow(
 
   const sql = getDb();
   const owner = encodeExternalAutomationClaimOwner(ctx);
-  const claimedWindow = await sql.begin(async (tx) => {
+  const recoveryWindow =
+    args.run_id == null ? await planExternalRecoveryWindow(ctx.organizationId, automationId) : undefined;
+  const claimInTransaction = (inspected: InspectedWindow | null) => sql.begin(async (tx) => {
     const [automation] = await tx<{
       organization_id: string;
       schedule: string | null;
@@ -150,9 +177,13 @@ export async function handleClaimNextWindow(
       next_run_at: string | Date | null;
       schedule_auto_paused_at: string | Date | null;
       triggers: AutomationTrigger[] | null;
+      config_digest: string;
     }>`
       SELECT organization_id, schedule, next_run_at, schedule_auto_paused_at, managed_agent_id, device_worker_id, agent_kind,
-             triggers, execution_config->'executor'->>'kind' AS executor_kind
+             triggers, execution_config->'executor'->>'kind' AS executor_kind,
+             -- Every column inspectUnchangedWindow reads off this row.
+             md5(row(triggers, sources, entity_ids, created_by, current_version_id, execution_config,
+                     reaction_script_compiled, reaction_input_schema)::text) AS config_digest
       FROM automations
       WHERE id = ${automationId}
         AND organization_id = ${ctx.organizationId}
@@ -311,17 +342,23 @@ export async function handleClaimNextWindow(
       // A due external schedule honors `skip_if_unchanged` exactly like the
       // native materializer: a window with nothing new is booked as a no-op
       // run and the schedule advances, so the client is not handed a turn's
-      // worth of work to discover an empty window. The source read opens its
-      // own read-only transaction, so it takes the pool client; the row lock
-      // held here still serializes it against concurrent claims.
-      const unchangedWindow =
-        !queued && automation.schedule
-          ? await inspectUnchangedWindow(
-              sql,
-              { id: automationId, triggers: automation.triggers },
-              { windowStart, windowEnd }
-            )
-          : null;
+      // worth of work to discover an empty window. The source reads need
+      // their own pool connections, so they run between transactions: this
+      // one hands back the window, and the retry uses the inspection only
+      // while the mark and the inspected configuration are unchanged, ending
+      // at the inspected horizon. An edit in between (a new source, version
+      // or trigger) would otherwise book the edited Automation's arrivals as
+      // a no-op on the strength of the old configuration's empty read.
+      let unchangedWindow: UnchangedWindowState | null = null;
+      if (!queued && automation.schedule &&
+          scheduleTriggerOf(automation.triggers)?.skip_if_unchanged === true) {
+        if (!inspected || inspected.windowStart.getTime() !== windowStart.getTime() ||
+            inspected.windowEnd > windowEnd || inspected.configDigest !== automation.config_digest) {
+          return new UninspectedWindow(windowStart, windowEnd, automation.config_digest, automation.triggers);
+        }
+        windowEnd = inspected.windowEnd;
+        unchangedWindow = inspected.state;
+      }
       const sourceFingerprint = unchangedWindow?.sourceFingerprint;
       if (unchangedWindow?.unchanged) {
         const skipped = await createAutomationRunInTransaction(
@@ -358,6 +395,7 @@ export async function handleClaimNextWindow(
               deviceWorkerId: automation.device_worker_id,
               agentKind: automation.agent_kind,
               sourceFingerprint,
+              recoveryWindow,
             },
             tx
           );
@@ -376,12 +414,20 @@ export async function handleClaimNextWindow(
       }
     }
 
-    const [snapshot] = await tx<{ version_id: number | string | null }>`
+    // The run owns its bounds: creation may have ended a recovering window
+    // early, and completeWindow only accepts a token for the stored range.
+    const [snapshot] = await tx<{
+      version_id: number | string | null;
+      window_start: string;
+      window_end: string;
+    }>`
       SELECT CASE
                WHEN approved_input->>'version_id' ~ '^\\d+$'
                  THEN (approved_input->>'version_id')::bigint
                ELSE NULL
-             END AS version_id
+             END AS version_id,
+             approved_input->>'window_start' AS window_start,
+             approved_input->>'window_end' AS window_end
       FROM runs
       WHERE id = ${runId}
         AND automation_id = ${automationId}
@@ -391,13 +437,27 @@ export async function handleClaimNextWindow(
     return {
       skipped: false as const,
       runId,
-      windowStart,
-      windowEnd,
+      windowStart: snapshot ? new Date(snapshot.window_start) : windowStart,
+      windowEnd: snapshot ? new Date(snapshot.window_end) : windowEnd,
       leaseExpiresAt,
       templateVersionId: snapshot?.version_id == null ? null : Number(snapshot.version_id),
     };
   });
 
+  let claimedWindow = await claimInTransaction(null);
+  for (let round = 0; round < MAX_INSPECTION_ROUNDS && claimedWindow instanceof UninspectedWindow; round++) {
+    const { windowStart, windowEnd, configDigest, triggers } = claimedWindow;
+    const state = await inspectUnchangedWindow(
+      sql,
+      { id: automationId, triggers },
+      { windowStart, windowEnd }
+    );
+    claimedWindow = await claimInTransaction({ windowStart, windowEnd, configDigest, state });
+  }
+  // The mark, the horizon or the configuration kept moving between rounds.
+  if (claimedWindow instanceof UninspectedWindow) {
+    throw new ToolUserError(`Automation ${automationId} window was claimed concurrently.`, 409);
+  }
   if (claimedWindow instanceof ToolUserError) throw claimedWindow;
   if (claimedWindow.skipped) {
     return {

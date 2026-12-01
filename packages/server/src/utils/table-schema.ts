@@ -32,6 +32,9 @@ export interface ColumnDef {
   /** SQL expression to use in SELECT instead of the bare column name.
    *  When set, CTE generation emits `expr as "name"` (or `alias.expr as "name"`). */
   expr?: string;
+  /** Computed by the relation's CTE, with no physical column of this name;
+   *  `type` is its declared result type for information_schema discovery. */
+  derived?: true;
 }
 
 function cols(...columns: Array<string | ColumnDef>): ColumnDef[] {
@@ -329,7 +332,7 @@ export const QUERYABLE_SCHEMA = {
       name: 'entities',
       columns: cols(
         'id',
-        'entity_type',
+        { name: 'entity_type', type: 'text', derived: true },
         'entity_type_id',
         'parent_id',
         'name',
@@ -591,7 +594,10 @@ export const QUERYABLE_SCHEMA = {
         'created_at'
       ),
     },
-    // user (excludes: email, phoneNumber, phoneNumberVerified)
+    // user (excludes: email, phoneNumber, phoneNumberVerified).
+    // `member_entity_id` is derived, not physical: the id of the `$member`
+    // entity this login is paired with in the workspace (the `auth:signup`
+    // identity claim), or NULL for agents and unpaired logins.
     {
       name: 'user',
       columns: cols(
@@ -602,7 +608,8 @@ export const QUERYABLE_SCHEMA = {
         'createdAt',
         'updatedAt',
         'username',
-        'principal_kind'
+        'principal_kind',
+        { name: 'member_entity_id', type: 'bigint', derived: true }
       ),
     },
     // feeds (`config` is REDACTED, not excluded — see redactedConfigColumn).

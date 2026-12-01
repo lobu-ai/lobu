@@ -81,6 +81,7 @@ export function xGraphqlInterceptPattern(
 	operation:
 		| "Search"
 		| "UserTweets"
+		| "UserOriginals"
 		| "Bookmark"
 		| "DM"
 		| "Dm"
@@ -2434,7 +2435,12 @@ async function syncMyTweetsViaExtension(
 	return syncViaExtension({
 		ctx,
 		url: profileUrl,
-		interceptPatterns: [xGraphqlInterceptPattern("UserTweets")],
+		// The profile's Posts tab loads through UserOriginalsTimeline; older
+		// x.com builds used UserTweets.
+		interceptPatterns: [
+			xGraphqlInterceptPattern("UserOriginals"),
+			xGraphqlInterceptPattern("UserTweets"),
+		],
 		parseResponse: parseBrowserTimelineResponse,
 		maxScrolls,
 		checkpoint,

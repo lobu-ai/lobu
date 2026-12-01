@@ -543,6 +543,119 @@ async function queryContentData(
   };
 }
 
+/** The Automation's effective sources: a nonempty version list wins over the assignment's. */
+async function loadAutomationSourceSet(sql: DbClient, automationId: number) {
+  const rows = await sql`
+    SELECT w.organization_id, w.entity_ids, w.sources, w.created_by, v.version_sources
+    FROM automations w
+    LEFT JOIN automation_versions v ON v.id = w.current_version_id
+    WHERE w.id = ${automationId}
+    LIMIT 1
+  `;
+  const row = rows[0];
+  if (!row) throw new ToolUserError(`Automation ${automationId} not found`, 404);
+  const versionSources = parseJson(row.version_sources) || [];
+  const sources = (
+    versionSources.length > 0 ? versionSources : parseJson(row.sources) || []
+  ) as AutomationSource[];
+  const normalized = await normalizeAutomationSources(sql, String(row.organization_id), sources);
+  return { row, sources, normalized };
+}
+
+/**
+ * An arrival cutoff for [windowStart, windowEnd) that leaves at most about
+ * `rowLimit` matches in each of the Automation's own event sources.
+ * Undefined when no event source has more, or when it has no event source:
+ * context, metric and live feed sources do not consume stored arrivals.
+ *
+ * Reads with the same principal and scoping as `fingerprintAutomationSources`,
+ * so the count matches the rows the claim hands out.
+ */
+export async function automationEventSourceCutoff(args: {
+  sql: DbClient;
+  automationId: number;
+  windowStart: string;
+  windowEnd: string;
+  rowLimit: number;
+}): Promise<Date | undefined> {
+  const { row, normalized } = await loadAutomationSourceSet(args.sql, args.automationId);
+  const eventSources = normalized.filter((source) => source.kind === 'event');
+  if (eventSources.length === 0) return undefined;
+  const organizationId = String(row.organization_id);
+  const userId = row.created_by as string;
+  const canonicalNames = new Set(
+    eventSources.filter(hasCanonicalEventProjection).map((source) => source.name)
+  );
+  const queries = eventSources.map(({ name, query }) => ({ name, query }));
+  const entityIds = parsePgNumberArray(row.entity_ids);
+  const restrictions = await entityReadRestrictions(args.sql, { organizationId, userId });
+  // The arrival time of the first event past `rowLimit` matches in any source
+  // over [windowStart, windowEnd).
+  const firstOverflow = async (windowEnd: string): Promise<Date | undefined> => {
+    const results = await executeDataSources(
+      queries,
+      {
+        organizationId,
+        userId,
+        entityIds,
+        windowStart: args.windowStart,
+        windowEnd,
+        excludeProducedByAutomationId: args.automationId,
+      },
+      args.sql,
+      {
+        throwOnError: true,
+        entityReadRestrictions: restrictions,
+        wrapQuery: (scopedQuery, queryParams, sourceName) => {
+          // Custom event SQL is only required to project `id`; read it through
+          // to_jsonb unless the projection is canonical.
+          const idExpr = canonicalNames.has(sourceName)
+            ? '_automation_cut.id'
+            : `(to_jsonb(_automation_cut) ->> 'id')::bigint`;
+          const params = [...queryParams, organizationId, args.rowLimit];
+          return {
+            // security-allowed: scopedQuery is the validated, scoped source SQL;
+            // the organization and offset are bound parameters.
+            sql:
+              `SELECT _cut_event.created_at FROM (${scopedQuery}) AS _automation_cut ` +
+              `JOIN public.events _cut_event ON _cut_event.id = ${idExpr} ` +
+              `AND _cut_event.organization_id = $${params.length - 1} ` +
+              `ORDER BY _cut_event.created_at OFFSET $${params.length} LIMIT 1`,
+            params,
+          };
+        },
+      }
+    );
+    let cutoff: Date | undefined;
+    for (const rows of Object.values(results)) {
+      const createdAt = (rows[0] as { created_at?: string | Date } | undefined)?.created_at;
+      if (createdAt == null) continue;
+      const at = new Date(createdAt);
+      if (!cutoff || at < cutoff) cutoff = at;
+    }
+    return cutoff;
+  };
+
+  const cutoff = await firstOverflow(args.windowEnd);
+  if (!cutoff) return undefined;
+  // A source that orders and limits itself (newest first, say) selects other
+  // rows from a shorter range, so every cut is checked again. Halving an
+  // oversized range keeps such a source from shedding one page per read.
+  const startMs = Date.parse(args.windowStart);
+  const minimumEndMs = Math.min(startMs + 1, Date.parse(args.windowEnd));
+  let endMs = Math.max(minimumEndMs, cutoff.getTime());
+  while (endMs > minimumEndMs) {
+    const overflow = await firstOverflow(new Date(endMs).toISOString());
+    if (!overflow) break;
+    endMs = Math.max(
+      minimumEndMs,
+      Math.min(overflow.getTime(), startMs + Math.ceil((endMs - startMs) / 2))
+    );
+  }
+  // The millisecond mark cannot split arrivals that share one millisecond.
+  return new Date(endMs);
+}
+
 /**
  * Cheap-vs-LLM schedule gate: execute the same normalized sources used by
  * read_knowledge and fingerprint their JSON rows. No model is called.
@@ -555,20 +668,7 @@ export async function fingerprintAutomationSources(args: {
   windowStart: string;
   windowEnd: string;
 }): Promise<{ fingerprint: string | undefined; empty: boolean }> {
-  const rows = await args.sql`
-    SELECT w.organization_id, w.entity_ids, w.sources, w.created_by, v.version_sources
-    FROM automations w
-    LEFT JOIN automation_versions v ON v.id = w.current_version_id
-    WHERE w.id = ${args.automationId}
-    LIMIT 1
-  `;
-  const row = rows[0];
-  if (!row) throw new ToolUserError(`Automation ${args.automationId} not found`, 404);
-  const versionSources = parseJson(row.version_sources) || [];
-  const sources = (
-    versionSources.length > 0 ? versionSources : parseJson(row.sources) || []
-  ) as AutomationSource[];
-  const normalized = await normalizeAutomationSources(args.sql, String(row.organization_id), sources);
+  const { row, sources, normalized } = await loadAutomationSourceSet(args.sql, args.automationId);
   // An unqueried or partial live source never proves an unchanged window.
   if (normalized.some((source) => source.kind === 'feed')) return { fingerprint: undefined, empty: false };
   const result = await queryContentData(args.sql, {
@@ -648,14 +748,12 @@ export async function handleAutomationMode(
       409
     );
   }
+  // A verified run session reads its own run even when the caller omits
+  // run_id: prepared sources and the run's snapshot exist only on the run.
+  const boundRunId = args.run_id != null ? Number(args.run_id) : context.claimedWindow?.runId;
   const boundRun =
-    args.run_id != null
-      ? await loadBoundAutomationRun(
-          sql,
-          context.organizationId,
-          automationId,
-          Number(args.run_id)
-        )
+    boundRunId != null
+      ? await loadBoundAutomationRun(sql, context.organizationId, automationId, boundRunId)
       : null;
 
   if (
@@ -664,7 +762,7 @@ export async function handleAutomationMode(
     Number(args.template_version_id) !== boundRun.versionId
   ) {
     throw new ToolUserError(
-      `Automation run ${args.run_id} is pinned to template version ${boundRun.versionId}, not ${args.template_version_id}.`,
+      `Automation run ${boundRunId} is pinned to template version ${boundRun.versionId}, not ${args.template_version_id}.`,
       409
     );
   }
@@ -750,7 +848,7 @@ export async function handleAutomationMode(
     );
     if (unexpected.length > 0) {
       throw new ToolUserError(
-        `Automation run ${args.run_id} does not include trigger content id${unexpected.length === 1 ? '' : 's'} ${unexpected.join(', ')}.`,
+        `Automation run ${boundRunId} does not include trigger content id${unexpected.length === 1 ? '' : 's'} ${unexpected.join(', ')}.`,
         409
       );
     }
@@ -862,8 +960,7 @@ export async function handleAutomationMode(
       throw new ToolUserError('Pair source_name with source_cursor; do not mix source and event cursors.', 400);
     }
     const cursor = await verifyWindowToken(args.source_cursor, env);
-    const expectedRunId = context.claimedWindow?.runId ?? (boundRun ? Number(args.run_id) : undefined);
-    if (!expectedRunId || cursor.run_id !== expectedRunId || cursor.automation_id !== automationId ||
+    if (!boundRunId || cursor.run_id !== boundRunId || cursor.automation_id !== automationId ||
         cursor.window_start !== windowStartIso || cursor.window_end !== windowEndIso) {
       throw new ToolUserError('Source cursor does not belong to this Automation run/window.', 409);
     }
@@ -946,9 +1043,7 @@ export async function handleAutomationMode(
   // Claimed/internal execution tokens carry the run attempt and optional lease
   // fence. External run-bound reads carry the run whose snapshot supplied the
   // version, window, and content set. Interactive ad-hoc reads remain unbound.
-  const tokenRunId =
-    context.claimedWindow?.runId ??
-    (boundRun && args.run_id != null ? Number(args.run_id) : null);
+  const tokenRunId = boundRunId ?? null;
   const signWindow = () => generateWindowToken(
     {
       automation_id: automationId,

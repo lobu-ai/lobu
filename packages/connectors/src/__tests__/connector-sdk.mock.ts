@@ -231,7 +231,10 @@ export function connectorSdkMock() {
       };
       url: string;
       parseResponse: (url: string, json: unknown) => unknown[];
-      config?: { maxScrolls?: number };
+      config?: {
+        maxScrolls?: number;
+        interceptPatterns?: Array<string | { regex: string; flags?: string }>;
+      };
       triggerNextPage?: (
         tabId: number,
         dispatcher: {
@@ -247,10 +250,20 @@ export function connectorSdkMock() {
         network_intercept: true,
         url: opts.url,
       });
-      const responses =
+      // The extension buffers only responses whose URL matches a regex
+      // intercept pattern; responses without a URL stand for matched ones.
+      const regexes = (opts.config?.interceptPatterns ?? []).flatMap((p) =>
+        typeof p === 'string' ? [] : [new RegExp(p.regex, p.flags)],
+      );
+      const intercepted = (response: { url?: string }) =>
+        !response.url ||
+        regexes.length === 0 ||
+        regexes.some((regex) => regex.test(response.url as string));
+      const responses = (
         (observation?.result as {
           responses?: Array<{ body?: string; url?: string }>;
-        })?.responses ?? [];
+        })?.responses ?? []
+      ).filter(intercepted);
       const items: unknown[] = [];
       let apiCallCount = responses.length;
       for (const response of responses) {
@@ -270,10 +283,11 @@ export function connectorSdkMock() {
           const before = items.length;
           await opts.triggerNextPage(tabId, opts.dispatcher, 'test-network-session');
           const drained = await opts.dispatcher.dispatch('network_intercept_drain', {});
-          const nextResponses =
+          const nextResponses = (
             (drained?.result as {
               responses?: Array<{ body?: string; url?: string }>;
-            })?.responses ?? [];
+            })?.responses ?? []
+          ).filter(intercepted);
           apiCallCount += nextResponses.length;
           for (const response of nextResponses) {
             if (!response.body) continue;

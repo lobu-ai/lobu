@@ -230,8 +230,8 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   const message = blocked
     ? policy.reason === 'allowlist' && run.action_key
       ? allowlistRefusal(run.action_key)
-      : `Current policy blocks this operation${connectorPolicyNoteSuffix(policy) || '.'}`
-    : `Current policy requires human approval before this operation can run${connectorPolicyNoteSuffix(policy) || '.'}`;
+      : `Current policy blocks this operation${connectorPolicyNoteSuffix(policy)}`
+    : `Current policy requires human approval before this operation can run${connectorPolicyNoteSuffix(policy)}`;
   const [changed] = await sql`
     UPDATE runs SET approval_status = ${blocked ? 'rejected' : 'pending'},
       status = ${blocked ? 'cancelled' : 'pending'}, error_message = ${blocked ? message : null},

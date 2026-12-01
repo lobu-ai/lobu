@@ -611,7 +611,7 @@ function pendingApprovalMessage(
 	operationName: string,
 	policy: ConnectorPolicyExplanation | null,
 ): string {
-	return `Operation '${operationName}' requires approval${policy ? connectorPolicyNoteSuffix(policy) : ""}. Share the approval_url with the user to confirm.`;
+	return `Operation '${operationName}' requires approval${policy ? connectorPolicyNoteSuffix(policy) : "."} Share the approval_url with the user to confirm.`;
 }
 
 /** Return the durable approval card after admission or a policy change. */
@@ -676,7 +676,7 @@ async function pendingCheckResult(
 		run_id: runId,
 		status: "pending_check",
 		expires_at: new Date(run.expires_at).toISOString(),
-		message: `Operation '${operationName}' is held by a workspace check${connectorPolicyNoteSuffix(policy) || "."} If this action meets the rule, call operations.confirm({ run_id: ${runId}, statement }) with one sentence saying why. Otherwise call operations.cancel(${runId}) and try a corrected version.`,
+		message: `Operation '${operationName}' is held by a workspace check${connectorPolicyNoteSuffix(policy)} If this action meets the rule, call operations.confirm({ run_id: ${runId}, statement }) with one sentence saying why. Otherwise call operations.cancel(${runId}) and try a corrected version.`,
 		policy: requesterPolicyExplanation(policy),
 	};
 }
@@ -1054,7 +1054,7 @@ export async function handleExecute(
 	if (policy.effect === "deny") {
 		const refusal = policy.reason === "allowlist"
 			? allowlistRefusal(operation.operation_key)
-			: `Policy blocks '${operation.operation_key}' for this principal${connectorPolicyNoteSuffix(policy) || "."}`;
+			: `Policy blocks '${operation.operation_key}' for this principal${connectorPolicyNoteSuffix(policy)}`;
 		// A rule or allowed-actions list is lifted on the Policies page; an
 		// unresolved caller or unavailable operation is not a rule to edit.
 		const fix =

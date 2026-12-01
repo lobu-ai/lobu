@@ -19,7 +19,7 @@ import { generateCodeChallenge } from '../../../utils/pkce';
 import { initWorkspaceProvider } from '../../../workspace';
 import { listNotifications } from '../../../notifications/service';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { addUserToOrganization, createTestConnection, createTestConnectorDefinition, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
+import { addUserToOrganization, createTestConnection, createTestConnectorDefinition, createTestSession, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
 
 const KEY = 'synthetic.oauth-recovery';
 const BASE = 'account.read';
@@ -507,6 +507,51 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     expect(connected.connection.status).toBe('active');
     expect(connected.connection.auth_data.granted_scopes).toEqual(authorizedScopes);
     expect(connected.connection.auth_data.requested_scopes).toEqual(saved.auth_config.requestedScopes);
+  });
+
+  it('answers an expired link in a browser with a page, or the connection for a signed-in member', async () => {
+    const s = await seed();
+    const env = { ...process.env, BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only' } as unknown as Env;
+    const result = await s.client.reauthenticate({ connection_id: s.connection.id }) as { connect_url: string };
+    const token = new URL(result.connect_url).pathname.split('/').at(-3)!;
+    await getTestDb()`UPDATE connect_tokens SET expires_at = NOW() - INTERVAL '1 minute' WHERE token = ${token}`;
+    const html = { Accept: 'text/html,application/xhtml+xml' };
+    const open = (path: string, headers: Record<string, string> = {}) => connectRoutes.request(path, { headers }, env);
+
+    const api = await open(`/${token}/oauth/start`);
+    expect(api.status).toBe(404);
+    expect(api.headers.get('cache-control')).toBe('no-store');
+    expect(await api.json()).toEqual({ error: 'Invalid or expired connect token' });
+
+    for (const path of [`/${token}/oauth/start`, `/${token}`, `/oauth/callback?state=${token}&code=late`]) {
+      const anonymous = await open(path, html);
+      expect(anonymous.status).toBe(410);
+      expect(anonymous.headers.get('cache-control')).toBe('no-store');
+      const page = await anonymous.text();
+      expect(page).toContain('Link expired');
+      expect(page).toContain(`/auth/login?${new URLSearchParams({ callbackUrl: `/connect/${token}/oauth/start` })}`);
+    }
+
+    const member = await createTestSession(s.user.id);
+    const signedIn = await open(`/${token}/oauth/start`, { ...html, Cookie: member.cookieHeader });
+    expect(signedIn.status).toBe(302);
+    expect(signedIn.headers.get('cache-control')).toBe('no-store');
+    const location = new URL(signedIn.headers.get('location')!, 'https://app.example');
+    expect(location.pathname).toContain(`/connectors/${KEY}/`);
+    expect(location.pathname).toContain(String(s.connection.id));
+    expect(location.hash).toBe('#connection-auth');
+
+    const outsider = await createTestUser({ name: 'Synthetic outsider' });
+    const other = await createTestSession(outsider.id);
+    const refused = await open(`/${token}/oauth/start`, { ...html, Cookie: other.cookieHeader });
+    expect(refused.status).toBe(410);
+    const refusedPage = await refused.text();
+    expect(refusedPage).not.toContain('/auth/login');
+    expect(refusedPage).not.toContain('/connectors/');
+
+    const unknown = await open('/synthetic-unknown-token/oauth/start', html);
+    expect(unknown.status).toBe(404);
+    expect(await unknown.text()).toContain('Link expired');
   });
 
   it.each(['app', 'account', 'provider'] as const)('renews stale pending tokens after changing the selected %s', async (target) => {
@@ -1034,6 +1079,140 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
       expect(span?.attributes).toMatchObject({ 'lobu.org_id': s.org.id, 'user.id': s.user.id });
     } finally {
       await shutdownTracing();
+    }
+  });
+
+  it.each([
+    ['profile-owner', 200], ['profile-owner', 400],
+    ['grant-owner', 200], ['grant-owner', 400],
+    ['provider', 200], ['provider', 400],
+  ] as const)('refuses a %s mismatch before an expired grant refresh returning HTTP %i can mutate credentials', async (target, status) => {
+    const s = await seed();
+    const sql = getTestDb();
+    const other = await createTestUser({ name: 'Synthetic foreign grant owner' });
+    if (target === 'profile-owner') {
+      await sql`UPDATE auth_profiles SET created_by = ${other.id} WHERE id = ${s.profile.id}`;
+      await sql`UPDATE connections SET created_by = ${other.id} WHERE id = ${s.connection.id}`;
+    }
+    if (target !== 'provider') await sql`UPDATE account SET "userId" = ${other.id} WHERE id = ${s.profile.account_id}`;
+    if (target === 'provider') await sql`UPDATE account SET "providerId" = 'other-provider' WHERE id = ${s.profile.account_id}`;
+    await sql`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '90 days'
+      WHERE id = ${s.profile.account_id}`;
+    const before = await state(s.connection.id);
+    const accounts = await sql`SELECT * FROM account WHERE id = ${s.profile.account_id}`;
+    const profiles = await sql`SELECT * FROM auth_profiles WHERE id = ${s.profile.id}`;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url !== 'https://provider.example/token') return originalFetch(input, init);
+      return status === 200
+        ? Response.json({ access_token: 'synthetic-rotated-token', refresh_token: 'synthetic-rotated-refresh', expires_in: 3600 })
+        : Response.json({ error: 'invalid_grant' }, { status });
+    }) as typeof fetch;
+
+    await expect(s.client.connect({ connector_key: KEY, auth_profile_slug: s.profile.slug,
+      app_auth_profile_slug: s.app.slug })).rejects.toThrow();
+
+    expect(await sql`SELECT * FROM account WHERE id = ${s.profile.account_id}`).toEqual(accounts);
+    expect(await sql`SELECT * FROM auth_profiles WHERE id = ${s.profile.id}`).toEqual(profiles);
+    expect(await state(s.connection.id)).toEqual(before);
+    expect(await sql`SELECT id FROM connect_tokens WHERE connection_id = ${s.connection.id}`).toHaveLength(0);
+  });
+
+  it.each(['active', 'paused'])('asks which source to renew when a rejected grant backs several %s connections', async (initial) => {
+    const s = await seed();
+    const sql = getTestDb();
+    await sql`UPDATE connections SET status = ${initial} WHERE id = ${s.connection.id}`;
+    const second = await createTestConnection({ organization_id: s.org.id, connector_key: KEY,
+      created_by: s.user.id, visibility: 'private', createDefaultFeed: false });
+    await sql`UPDATE connections SET auth_profile_id = ${s.profile.id}, app_auth_profile_id = ${s.app.id}, status = ${initial}
+      WHERE id = ${second.id}`;
+    await sql`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '90 days'
+      WHERE id = ${s.profile.account_id}`;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === 'https://provider.example/token') return Response.json({ error: 'invalid_grant' }, { status: 400 });
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(s.client.connect({ connector_key: KEY })).rejects.toThrow(/multiple connections/);
+    }
+    expect(await sql`SELECT id FROM connections WHERE organization_id = ${s.org.id}`).toHaveLength(2);
+  });
+
+  it.each([
+    ['active', false], ['active', true], ['paused', false], ['paused', true],
+  ] as const)('renews a rejected ordinary grant on its original %s connection and feeds (select slug=%s)', async (initial, selectSlug) => {
+    const s = await seed();
+    const sql = getTestDb();
+    await sql`UPDATE connections SET status = ${initial} WHERE id = ${s.connection.id}`;
+    const before = await state(s.connection.id);
+    const [original] = await sql`SELECT slug FROM connections WHERE id = ${s.connection.id}`;
+    await sql`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '90 days'
+      WHERE id = ${s.profile.account_id}`;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === 'https://provider.example/token') {
+        if (new URLSearchParams(String(init?.body)).get('grant_type') === 'refresh_token') {
+          return Response.json({ error: 'invalid_grant' }, { status: 400 });
+        }
+        return Response.json({ access_token: 'synthetic-renewed-token', refresh_token: 'synthetic-renewed-refresh',
+          scope: [BASE, OLD].join(' '), expires_in: 3600 });
+      }
+      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-provider-user' });
+      return originalFetch(input, init);
+    }) as typeof fetch;
+    const request = { connector_key: KEY, ...(selectSlug ? { slug: original.slug } : {}) };
+    const result = await s.client.connect(request) as { connection_id: number; connect_url: string };
+    expect(result.connection_id).toBe(s.connection.id);
+    expect((await state(s.connection.id)).feeds).toEqual(before.feeds);
+    const retry = await s.client.connect(request) as { connection_id: number; connect_url: string };
+    expect(retry.connection_id).toBe(s.connection.id);
+    const token = new URL(retry.connect_url).pathname.split('/').at(-3)!;
+    const [pending] = await sql`SELECT auth_profile_id FROM connect_tokens WHERE token = ${token}`;
+    expect(pending.auth_profile_id).toBe(s.profile.id);
+
+    const response = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-renewal`, {}, {} as Env);
+
+    expect(response.headers.get('location')).toContain('auth_result=connected');
+    const after = await state(s.connection.id);
+    expect(after.connection).toMatchObject({ status: initial, auth_profile_id: s.profile.id,
+      app_auth_profile_id: s.app.id, account_id: s.profile.account_id, accessToken: 'synthetic-renewed-token' });
+    expect(after.feeds).toEqual(before.feeds);
+    expect(await sql`SELECT id FROM connections WHERE organization_id = ${s.org.id}`).toHaveLength(1);
+    expect(await sql`SELECT id FROM auth_profiles WHERE organization_id = ${s.org.id} AND profile_kind = 'oauth_account'`).toHaveLength(1);
+  });
+
+  it.each([
+    ['rejects', 'pending_auth', 400],
+    ['refreshes', 'active', 200],
+    ['is unavailable for', 'active', 503],
+  ] as const)('connect on a saved account whose provider %s its expired grant reports %s', async (_, expected, status) => {
+    const s = await seed();
+    const sql = getTestDb();
+    await sql`UPDATE connections SET deleted_at = NOW() WHERE id = ${s.connection.id}`;
+    await sql`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '90 days'
+      WHERE id = ${s.profile.account_id}`;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url !== 'https://provider.example/token') return originalFetch(input, init);
+      return status === 200
+        ? Response.json({ access_token: 'synthetic-refreshed-token', expires_in: 3600 })
+        : Response.json({ error: status === 400 ? 'invalid_grant' : 'temporarily_unavailable' }, { status });
+    }) as typeof fetch;
+
+    const result = await s.client.connect({ connector_key: KEY, app_auth_profile_slug: s.app.slug }) as
+      { connection_id: number; status: string; connect_url?: string };
+
+    expect(result.status).toBe(expected);
+    const [connection] = await sql`SELECT status, auth_profile_id FROM connections WHERE id = ${result.connection_id}`;
+    expect(connection.status).toBe(expected);
+    if (expected === 'pending_auth') {
+      expect(result.connect_url).toContain('/oauth/start');
+      const [profile] = await sql`SELECT status FROM auth_profiles WHERE id = ${s.profile.id}`;
+      expect(profile.status).toBe('revoked');
+    } else {
+      expect(connection.auth_profile_id).toBe(s.profile.id);
     }
   });
 

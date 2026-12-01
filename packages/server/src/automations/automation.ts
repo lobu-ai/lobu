@@ -21,6 +21,7 @@ import {
 	createAutomationRun,
 	createAutomationRunInTransaction,
 	type AutomationRunPayload,
+	type ExternalRecoveryWindow,
 } from "../runs/queue-service";
 import type { AutomationTrigger } from "../types/automations";
 import { materializeDueItems } from "../scheduled/due-materializer";
@@ -272,6 +273,7 @@ async function enqueueAutomationRunForRecord(
 	sourceFingerprint?: string,
 	tx?: DbClient,
 	inspectedWindow?: { windowStart: Date; windowEnd: Date },
+	recoveryWindow?: ExternalRecoveryWindow,
 ): Promise<QueueAutomationRunResult> {
 	if ((automation.status ?? "active") !== "active") {
 		throw new Error(`Automation ${automation.id} is not active.`);
@@ -314,6 +316,7 @@ async function enqueueAutomationRunForRecord(
 				executor.kind === "device" ? executor.agentKind : null,
 			sourceFingerprint,
 			expectedWindowStart: inspectedWindow?.windowStart.toISOString(),
+			recoveryWindow,
 		};
 	const queued = tx
 		? await createAutomationRunInTransaction(runParams, tx)
@@ -338,6 +341,7 @@ async function enqueueAutomationRunForAutomationWithClient(
 	dispatchSource: AutomationRunPayload["dispatch_source"],
 	sql: DbClient,
 	tx?: DbClient,
+	recoveryWindow?: ExternalRecoveryWindow,
 ): Promise<QueueAutomationRunResult> {
 	const automation = await loadAutomationForAutomation(sql, automationId);
 
@@ -351,6 +355,8 @@ async function enqueueAutomationRunForAutomationWithClient(
 		dispatchSource,
 		undefined,
 		tx,
+		undefined,
+		recoveryWindow,
 	);
 }
 
@@ -370,12 +376,15 @@ export async function enqueueAutomationRunForAutomationInTransaction(
 	automationId: number,
 	dispatchSource: AutomationRunPayload["dispatch_source"],
 	tx: DbClient,
+	/** Planned by `planExternalRecoveryWindow` before `tx` began. */
+	recoveryWindow?: ExternalRecoveryWindow,
 ): Promise<QueueAutomationRunResult> {
 	return enqueueAutomationRunForAutomationWithClient(
 		automationId,
 		dispatchSource,
 		tx,
 		tx,
+		recoveryWindow,
 	);
 }
 

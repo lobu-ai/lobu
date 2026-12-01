@@ -1375,7 +1375,7 @@ describe("operations.execute backend lifecycle", () => {
 				input: { value: "guardrail-blocked" },
 			}, {} as Env, { ...ctx, memberRole: "member" } as ToolContext);
 			expect(memberBlocked).toMatchObject({
-				error: `Policy blocks 'echo' for this principal: ${note}`,
+				error: `Policy blocks 'echo' for this principal: ${note}.`,
 				fix: { action: "ask_admin", who: "workspace_admin", workspace: slug },
 			});
 			// A person in the web app is not stopped by a rule, and the run records
