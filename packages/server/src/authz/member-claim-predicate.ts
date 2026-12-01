@@ -15,17 +15,19 @@ import type { DbClient, DbQuery } from "../db/client";
 
 /**
  * The claim lookup's FROM/WHERE body, without the org and user correlation.
+ * Tables are schema-qualified because query_sql composes this inside the
+ * caller's WITH clause, where a caller CTE may reuse these names.
  * Callers append `AND ei.organization_id = <org> AND ei.identifier = <user>`.
  * The live `$member` entity is aliased `e`, so a caller may also AND an
  * entity read-policy predicate compiled against `e`.
  */
 const MEMBER_CLAIM_FROM_WHERE = `
-      FROM entity_identities ei
-      JOIN entities e
+      FROM public.entity_identities ei
+      JOIN public.entities e
         ON e.id = ei.entity_id
        AND e.organization_id = ei.organization_id
        AND e.deleted_at IS NULL
-      JOIN entity_types et
+      JOIN public.entity_types et
         ON et.id = e.entity_type_id
        AND et.organization_id = e.organization_id
        AND et.slug = '$member'

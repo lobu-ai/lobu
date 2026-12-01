@@ -131,4 +131,35 @@ describe('query_sql user.member_entity_id', () => {
     expect(result.error).toBeUndefined();
     expect(result.rows).toEqual([{ id: pairedId, entity_type: '$member' }]);
   });
+  it('lists the column in information_schema with its bigint type', async () => {
+    const result = (await querySql(
+      {
+        sql:
+          "SELECT data_type FROM information_schema.columns " +
+          "WHERE table_name = 'user' AND column_name = 'member_entity_id'",
+      },
+      {} as never,
+      adminCtx(orgId, adminId)
+    )) as { rows?: Array<{ data_type: string }>; error?: string };
+
+    expect(result.error).toBeUndefined();
+    expect(result.rows).toEqual([{ data_type: 'bigint' }]);
+  });
+
+  it('resolves the pairing even when a caller CTE reuses the lookup table names', async () => {
+    const result = (await querySql(
+      {
+        sql:
+          'WITH RECURSIVE entity_types AS (SELECT 1 AS n), entity_identities AS (SELECT 1 AS n) ' +
+          'SELECT id, member_entity_id FROM "user" WHERE member_entity_id IS NOT NULL',
+      },
+      {} as never,
+      adminCtx(orgId, adminId)
+    )) as { rows?: Array<{ id: string; member_entity_id: unknown }>; error?: string };
+
+    expect(result.error).toBeUndefined();
+    expect(
+      (result.rows ?? []).map((row) => [row.id, Number(row.member_entity_id)])
+    ).toEqual([[pairedId, pairedMemberEntityId]]);
+  });
 });
