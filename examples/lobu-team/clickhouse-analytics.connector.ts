@@ -222,9 +222,25 @@ const SLOT_BUSY = "202";
  * dedicated status for, so these would read as a source failure and be
  * retried; they take the non-retryable caller-error path instead. A hint names
  * the fix where ClickHouse's own text does not. */
+const READ_CAP_HINT =
+  "the query read past the account's row or byte cap; narrow the Timestamp range or filter on the table's sort key, or read a pre-aggregated table";
 const CALLER_QUERY_CODES = new Map<string, string | null>([
-  ["158", null], // TOO_MANY_ROWS: read cap
-  ["307", null], // TOO_MANY_BYTES: read cap
+  [
+    "158", // TOO_MANY_ROWS: read cap
+    READ_CAP_HINT,
+  ],
+  [
+    "307", // TOO_MANY_BYTES: read cap
+    READ_CAP_HINT,
+  ],
+  [
+    "159", // TIMEOUT_EXCEEDED: the same statement would time out again
+    "the query ran past the account's execution time limit; narrow the Timestamp range, filter before joining or grouping, or read a pre-aggregated table",
+  ],
+  [
+    "456", // UNKNOWN_QUERY_PARAMETER
+    "{name} and {name:Type} are ClickHouse query parameters, which this connection cannot bind; write the value into the SQL as a literal",
+  ],
   ["42", null], // NUMBER_OF_ARGUMENTS_DOESNT_MATCH
   ["43", null], // ILLEGAL_TYPE_OF_ARGUMENT
   ["48", null], // NOT_IMPLEMENTED: unsupported query shape
@@ -364,7 +380,7 @@ export async function queryAnalytics(
     if (new TextEncoder().encode(statement).length > 65536)
       invalid("Wrapped SQL exceeds 65536 UTF-8 bytes");
     let response: Response;
-    // Concurrent readers share the account's query slot. Wait for it with
+    // Concurrent readers share the account's query slots. Wait for one with
     // jittered, capped backoff inside this query's own budget.
     for (let attempt = 0; ; attempt++) {
       try {
@@ -456,7 +472,7 @@ export default class ClickHouseAnalyticsConnector extends ConnectorRuntime<
   > = {
     key: "clickhouse.analytics",
     name: "ClickHouse analytics",
-    version: "2.0.4",
+    version: "2.0.5",
     description:
       "Run governed read-only SQL against an organization-owned ClickHouse analytics endpoint. Discover accessible tables and columns with SELECT from system.tables and system.columns; information_schema requires separate grants. A parameterized view (its create_table_query has {name:Type} placeholders) lists no columns; call it with arguments, e.g. SELECT * FROM db.view(name = 'value'). An alias is visible everywhere in the query, so never alias an aggregate with the name of a column it reads.",
     authSchema: {
