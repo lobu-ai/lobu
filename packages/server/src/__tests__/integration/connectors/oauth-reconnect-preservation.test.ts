@@ -1080,6 +1080,39 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
   });
 
   it.each([
+    ['rejects', 'pending_auth', 400],
+    ['refreshes', 'active', 200],
+    ['is unavailable for', 'active', 503],
+  ] as const)('connect on a saved account whose provider %s its expired grant reports %s', async (_, expected, status) => {
+    const s = await seed();
+    const sql = getTestDb();
+    await sql`UPDATE connections SET deleted_at = NOW() WHERE id = ${s.connection.id}`;
+    await sql`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '90 days'
+      WHERE id = ${s.profile.account_id}`;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url !== 'https://provider.example/token') return originalFetch(input, init);
+      return status === 200
+        ? Response.json({ access_token: 'synthetic-refreshed-token', expires_in: 3600 })
+        : Response.json({ error: status === 400 ? 'invalid_grant' : 'temporarily_unavailable' }, { status });
+    }) as typeof fetch;
+
+    const result = await s.client.connect({ connector_key: KEY, app_auth_profile_slug: s.app.slug }) as
+      { connection_id: number; status: string; connect_url?: string };
+
+    expect(result.status).toBe(expected);
+    const [connection] = await sql`SELECT status, auth_profile_id FROM connections WHERE id = ${result.connection_id}`;
+    expect(connection.status).toBe(expected);
+    if (expected === 'pending_auth') {
+      expect(result.connect_url).toContain('/oauth/start');
+      const [profile] = await sql`SELECT status FROM auth_profiles WHERE id = ${s.profile.id}`;
+      expect(profile.status).toBe('revoked');
+    } else {
+      expect(connection.auth_profile_id).toBe(s.profile.id);
+    }
+  });
+
+  it.each([
     ['invalid_grant', 400, 'revoked'],
     ['invalid_client', 401, 'active'],
     ['temporarily_unavailable', 503, 'active'],

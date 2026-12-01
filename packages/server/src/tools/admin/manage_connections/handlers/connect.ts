@@ -13,7 +13,10 @@ import { notifyConnectionPermissionRequest } from "../../../../notifications/tri
 import {
 	getPrimaryAuthProfileForKind,
 	getBrowserSessionReadiness,
+	normalizeAuthValues,
 } from "../../../../utils/auth-profiles";
+import { CredentialService } from "../../../../auth/credentials";
+import { resolveConnectorOAuthRefreshConfig } from "../../../../utils/execution-context";
 import {
   ConnectionSlugConflictError,
   connectionSlugFormatError,
@@ -266,7 +269,7 @@ async function handleConnectImpl(
     return 'error' in recovered ? Object.assign(recovered, { setup_url: setupUrl }) : recovered;
   }
 
-  let authSelection = await resolveConnectionAuthSelection({
+  const selectionRequest = {
     organizationId,
     connectorKey: args.connector_key,
     authSchema: connector.auth_schema,
@@ -274,7 +277,23 @@ async function handleConnectImpl(
     appAuthProfileSlug: args.app_auth_profile_slug,
     deviceWorkerId: deviceBinding.deviceWorkerId,
     oauthAccountCreatedBy: userId,
-  });
+  };
+  let authSelection = await resolveConnectionAuthSelection(selectionRequest);
+
+  // An account profile's `active` status only records that its grant worked
+  // when last used, which can be months ago. Check the grant the way a sync
+  // would before this connection is reported active on it. A grant the
+  // provider rejects is revoked by that check, and primary selection skips
+  // revoked grants, so selecting again starts a fresh authorization instead.
+  const selectedAccount = authSelection.authProfile;
+  if (selectedAccount?.profile_kind === 'oauth_account' && selectedAccount.status === 'active' &&
+      selectedAccount.account_id && authSelection.appAuthProfile?.profile_kind === 'oauth_app') {
+    const refreshConfig = await resolveConnectorOAuthRefreshConfig(organizationId, args.connector_key,
+      normalizeAuthValues(authSelection.appAuthProfile.auth_data ?? {}));
+    if (refreshConfig && !(await new CredentialService(sql).confirmGrantUsable(selectedAccount.account_id, refreshConfig))) {
+      authSelection = await resolveConnectionAuthSelection(selectionRequest);
+    }
+  }
 
   // Primary profile selection excludes revoked grants. A managed caller cannot
   // enter the lender to use reauthenticate, so select their existing account
