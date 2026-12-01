@@ -251,6 +251,32 @@ export class CredentialService {
   }
 
   /**
+   * Whether an account's stored grant still works, checked the way execution
+   * would use it: an expired access token is refreshed under the account lock.
+   * A provider rejection is handled exactly as on execution (tokens cleared,
+   * account profiles and live connections revoked) and returns false. A
+   * still-valid token or a transient refresh failure returns true; this never
+   * guesses a grant dead.
+   */
+  async confirmGrantUsable(
+    accountId: string,
+    oauthConfig: {
+      tokenUrl: string;
+      clientId: string;
+      clientSecret?: string;
+      authMethod?: 'client_secret_post' | 'client_secret_basic' | 'none';
+      resource?: string;
+    }
+  ): Promise<boolean> {
+    await this.refreshAccountUnderLock(accountId, oauthConfig);
+    const [account] = await this.sql`
+      SELECT "accessToken" IS NULL AND "refreshToken" IS NULL AS rejected
+      FROM "account" WHERE id = ${accountId}
+    `;
+    return !!account && !account.rejected;
+  }
+
+  /**
    * Refresh + persist an account's OAuth token under a per-account Postgres
    * advisory lock. The lock is held for the whole transaction; the stored
    * refresh token and expiry are RE-READ inside the lock so that if a
