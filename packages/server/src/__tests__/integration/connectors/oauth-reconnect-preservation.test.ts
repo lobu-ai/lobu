@@ -360,19 +360,6 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const own = await createTestConnection({ organization_id: s.org.id, connector_key: KEY, created_by: other.id, visibility: 'private', createDefaultFeed: false });
     const rebind = await manageConnections({ action: 'update', connection_id: own.id, auth_profile_slug: s.profile.slug }, {} as Env, ctx);
     expect(rebind).toHaveProperty('error');
-    await getTestDb()`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '90 days'
-      WHERE id = ${s.profile.account_id}`;
-    let tokenRequests = 0;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url !== 'https://provider.example/token') return originalFetch(input, init);
-      tokenRequests++;
-      return Response.json({ error: 'invalid_grant' }, { status: 400 });
-    }) as typeof fetch;
-    const connect = await manageConnections({ action: 'connect', connector_key: KEY, auth_profile_slug: s.profile.slug,
-      app_auth_profile_slug: s.app.slug }, {} as Env, ctx);
-    expect(connect).toHaveProperty('error');
-    expect(tokenRequests).toBe(0);
     const [count] = await getTestDb()`SELECT COUNT(*)::int AS count FROM connect_tokens WHERE auth_profile_id = ${s.profile.id}`;
     expect(count.count).toBe(0);
     expect(await state(s.connection.id)).toEqual(before);
@@ -1093,15 +1080,89 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
   });
 
   it.each([
-    ['rejects', 'pending_auth', 'a new', 400],
-    ['rejects', 'revoked', 'the existing', 400],
-    ['refreshes', 'active', 'a new', 200],
-    ['refreshes', 'active', 'the existing', 200],
-    ['is unavailable for', 'active', 'a new', 503],
-  ] as const)('connect on a saved account whose provider %s its expired grant reports %s on %s connection', async (_, expected, target, status) => {
+    ['profile-owner', 200], ['profile-owner', 400],
+    ['grant-owner', 200], ['grant-owner', 400],
+    ['provider', 200], ['provider', 400],
+  ] as const)('refuses a %s mismatch before an expired grant refresh returning HTTP %i can mutate credentials', async (target, status) => {
     const s = await seed();
     const sql = getTestDb();
-    if (target === 'a new') await sql`UPDATE connections SET deleted_at = NOW() WHERE id = ${s.connection.id}`;
+    const other = await createTestUser({ name: 'Synthetic foreign grant owner' });
+    if (target === 'profile-owner') {
+      await sql`UPDATE auth_profiles SET created_by = ${other.id} WHERE id = ${s.profile.id}`;
+      await sql`UPDATE connections SET created_by = ${other.id} WHERE id = ${s.connection.id}`;
+    }
+    if (target !== 'provider') await sql`UPDATE account SET "userId" = ${other.id} WHERE id = ${s.profile.account_id}`;
+    if (target === 'provider') await sql`UPDATE account SET "providerId" = 'other-provider' WHERE id = ${s.profile.account_id}`;
+    await sql`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '90 days'
+      WHERE id = ${s.profile.account_id}`;
+    const before = await state(s.connection.id);
+    const accounts = await sql`SELECT * FROM account WHERE id = ${s.profile.account_id}`;
+    const profiles = await sql`SELECT * FROM auth_profiles WHERE id = ${s.profile.id}`;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url !== 'https://provider.example/token') return originalFetch(input, init);
+      return status === 200
+        ? Response.json({ access_token: 'synthetic-rotated-token', refresh_token: 'synthetic-rotated-refresh', expires_in: 3600 })
+        : Response.json({ error: 'invalid_grant' }, { status });
+    }) as typeof fetch;
+
+    await expect(s.client.connect({ connector_key: KEY, auth_profile_slug: s.profile.slug,
+      app_auth_profile_slug: s.app.slug })).rejects.toThrow();
+
+    expect(await sql`SELECT * FROM account WHERE id = ${s.profile.account_id}`).toEqual(accounts);
+    expect(await sql`SELECT * FROM auth_profiles WHERE id = ${s.profile.id}`).toEqual(profiles);
+    expect(await state(s.connection.id)).toEqual(before);
+    expect(await sql`SELECT id FROM connect_tokens WHERE connection_id = ${s.connection.id}`).toHaveLength(0);
+  });
+
+  it.each([false, true])('renews a rejected ordinary grant on its original connection and feeds (select slug=%s)', async (selectSlug) => {
+    const s = await seed();
+    const sql = getTestDb();
+    const before = await state(s.connection.id);
+    const [original] = await sql`SELECT slug FROM connections WHERE id = ${s.connection.id}`;
+    await sql`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '90 days'
+      WHERE id = ${s.profile.account_id}`;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === 'https://provider.example/token') {
+        if (new URLSearchParams(String(init?.body)).get('grant_type') === 'refresh_token') {
+          return Response.json({ error: 'invalid_grant' }, { status: 400 });
+        }
+        return Response.json({ access_token: 'synthetic-renewed-token', refresh_token: 'synthetic-renewed-refresh',
+          scope: [BASE, OLD].join(' '), expires_in: 3600 });
+      }
+      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-provider-user' });
+      return originalFetch(input, init);
+    }) as typeof fetch;
+    const request = { connector_key: KEY, ...(selectSlug ? { slug: original.slug } : {}) };
+    const result = await s.client.connect(request) as { connection_id: number; connect_url: string };
+    expect(result.connection_id).toBe(s.connection.id);
+    expect((await state(s.connection.id)).feeds).toEqual(before.feeds);
+    const retry = await s.client.connect(request) as { connection_id: number; connect_url: string };
+    expect(retry.connection_id).toBe(s.connection.id);
+    const token = new URL(retry.connect_url).pathname.split('/').at(-3)!;
+    const [pending] = await sql`SELECT auth_profile_id FROM connect_tokens WHERE token = ${token}`;
+    expect(pending.auth_profile_id).toBe(s.profile.id);
+
+    const response = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-renewal`, {}, {} as Env);
+
+    expect(response.headers.get('location')).toContain('auth_result=connected');
+    const after = await state(s.connection.id);
+    expect(after.connection).toMatchObject({ status: 'active', auth_profile_id: s.profile.id,
+      app_auth_profile_id: s.app.id, account_id: s.profile.account_id, accessToken: 'synthetic-renewed-token' });
+    expect(after.feeds).toEqual(before.feeds);
+    expect(await sql`SELECT id FROM connections WHERE organization_id = ${s.org.id}`).toHaveLength(1);
+    expect(await sql`SELECT id FROM auth_profiles WHERE organization_id = ${s.org.id} AND profile_kind = 'oauth_account'`).toHaveLength(1);
+  });
+
+  it.each([
+    ['rejects', 'pending_auth', 400],
+    ['refreshes', 'active', 200],
+    ['is unavailable for', 'active', 503],
+  ] as const)('connect on a saved account whose provider %s its expired grant reports %s', async (_, expected, status) => {
+    const s = await seed();
+    const sql = getTestDb();
+    await sql`UPDATE connections SET deleted_at = NOW() WHERE id = ${s.connection.id}`;
     await sql`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '90 days'
       WHERE id = ${s.profile.account_id}`;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1118,13 +1179,8 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     expect(result.status).toBe(expected);
     const [connection] = await sql`SELECT status, auth_profile_id FROM connections WHERE id = ${result.connection_id}`;
     expect(connection.status).toBe(expected);
-    if (target === 'the existing') {
-      expect(result.connection_id).toBe(s.connection.id);
-      const [live] = await sql`SELECT COUNT(*)::int AS count FROM connections WHERE organization_id = ${s.org.id} AND deleted_at IS NULL`;
-      expect(live.count).toBe(1);
-    }
-    if (status === 400) {
-      expect(result.connect_url).toContain(target === 'a new' ? '/oauth/start' : '/connect/');
+    if (expected === 'pending_auth') {
+      expect(result.connect_url).toContain('/oauth/start');
       const [profile] = await sql`SELECT status FROM auth_profiles WHERE id = ${s.profile.id}`;
       expect(profile.status).toBe('revoked');
     } else {
