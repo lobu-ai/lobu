@@ -2,7 +2,8 @@ import { COMPILE_CONFIG_HASH } from '@lobu/connector-worker/compile';
 import { compileConnectorSource } from '../../../utils/connector-compiler';
 import { generateWindowToken, verifyWindowToken } from '../../../utils/jwt';
 import { fingerprintAutomationSources } from '../../../tools/get_content/automation-mode';
-import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as unchangedWindow from '../../../automations/unchanged-window';
 import { clearAuthCacheForTests } from '../../../auth';
 import { closeDbSingleton, pgBigintArray, type DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
@@ -569,13 +570,26 @@ describe('Automation window claim and recovery', () => {
     ).rejects.toThrow('claim_next_window requires an identified caller');
   });
 
-  it('loads claimed source context with a one-connection database pool', async () => {
+  // The claim transaction holds the only pool connection on a one-connection
+  // pool, so any read it starts on a second connection deadlocks the claim.
+  async function withOneConnectionPool<T>(body: () => Promise<T>): Promise<T> {
     const previousPoolMax = process.env.DB_POOL_MAX;
     await closeDbSingleton();
     clearAuthCacheForTests();
     process.env.DB_POOL_MAX = '1';
     try {
-      const claimed = (await manageAutomations(
+      return await body();
+    } finally {
+      await closeDbSingleton();
+      clearAuthCacheForTests();
+      if (previousPoolMax === undefined) delete process.env.DB_POOL_MAX;
+      else process.env.DB_POOL_MAX = previousPoolMax;
+    }
+  }
+
+  it('loads claimed source context with a one-connection database pool', async () => {
+    const claimed = (await withOneConnectionPool(() =>
+      manageAutomations(
         {
           action: 'claim_next_window',
           automation_id: String(automationId),
@@ -583,26 +597,89 @@ describe('Automation window claim and recovery', () => {
         },
         ENV,
         ctx
-      )) as ClaimResult;
-      // The point of this test is that the claim completes at all on a
-      // single-connection pool — the nested lock in `computePendingWindow` has
-      // deadlocked here before. The window starts at the live mark (a claim
-      // reads it, it does not move it) and reaches the horizon.
-      const [automation] = await sql`
-        SELECT next_window_start FROM automations WHERE id = ${automationId}
-      `;
-      expect(claimed.context.window_start).toBe(
-        new Date(automation.next_window_start as string).toISOString()
-      );
-      expect(
-        new Date(claimed.context.window_end).getTime()
-      ).toBeGreaterThan(new Date(claimed.context.window_start).getTime());
-    } finally {
-      await closeDbSingleton();
-      clearAuthCacheForTests();
-      if (previousPoolMax === undefined) delete process.env.DB_POOL_MAX;
-      else process.env.DB_POOL_MAX = previousPoolMax;
-    }
+      )
+    )) as ClaimResult;
+    // The nested lock in `computePendingWindow` has deadlocked here before.
+    // The window starts at the live mark (a claim reads it, it does not move
+    // it) and reaches the horizon.
+    const [automation] = await sql`
+      SELECT next_window_start FROM automations WHERE id = ${automationId}
+    `;
+    expect(claimed.context.window_start).toBe(
+      new Date(automation.next_window_start as string).toISOString()
+    );
+    expect(
+      new Date(claimed.context.window_end).getTime()
+    ).toBeGreaterThan(new Date(claimed.context.window_start).getTime());
+  });
+
+  it('books an unchanged scheduled window as a no-op with a one-connection database pool', async () => {
+    await sql`
+      UPDATE automations
+      SET triggers = '[{"kind":"schedule","cron":"0 9 * * *","skip_if_unchanged":true}]'::jsonb
+      WHERE id = ${automationId}
+    `;
+    // `skip_if_unchanged` fingerprints the window's sources, and those reads
+    // need their own connection: they must not run inside the claim transaction.
+    const skipped = (await withOneConnectionPool(() =>
+      manageAutomations(
+        { action: 'claim_next_window', automation_id: String(automationId) },
+        ENV,
+        ctx
+      )
+    )) as { status: string; skipped_unchanged?: boolean; run_id: number; window_end: string };
+    expect(skipped).toMatchObject({ status: 'completed', skipped_unchanged: true });
+    const [automation] = await sql`
+      SELECT next_window_start FROM automations WHERE id = ${automationId}
+    `;
+    expect(new Date(automation.next_window_start as string).toISOString()).toBe(skipped.window_end);
+  });
+
+  it('re-inspects an unchanged window when the Automation is edited before it is booked', async () => {
+    const versionWithSource = (semanticType: string) => api.automations.createVersion({
+      automation_id: String(automationId),
+      sources: [{
+        name: 'content',
+        query: `SELECT id, occurred_at, payload_text FROM events WHERE semantic_type = '${semanticType}' ORDER BY occurred_at DESC, id DESC`,
+      }],
+    });
+    await versionWithSource('unmatched');
+    await sql`
+      UPDATE automations
+      SET triggers = '[{"kind":"schedule","cron":"0 9 * * *","skip_if_unchanged":true}]'::jsonb
+      WHERE id = ${automationId}
+    `;
+    const event = await createTestEvent({
+      entity_id: entityId,
+      organization_id: orgId,
+      content: 'Arrived before the source edit.',
+      occurred_at: new Date(dayStart(1).getTime() + 3_600_000),
+    });
+    // The first inspection reads the old, empty source. The edit lands before
+    // the claim books that window, so the empty read no longer describes it.
+    const inspect = unchangedWindow.inspectUnchangedWindow;
+    let edited = false;
+    const staged = vi.spyOn(unchangedWindow, 'inspectUnchangedWindow').mockImplementationOnce(
+      async (...args) => {
+        const state = await inspect(...args);
+        await versionWithSource('content');
+        edited = true;
+        return state;
+      }
+    );
+    const [before] = await sql<{ next_window_start: string | Date }>`
+      SELECT next_window_start FROM automations WHERE id = ${automationId}
+    `;
+    const claimed = await claim().finally(() => staged.mockRestore()) as ClaimResult & {
+      skipped_unchanged?: boolean;
+    };
+    expect(edited).toBe(true);
+    expect(claimed.skipped_unchanged).toBeUndefined();
+    expect(claimed.context.content.map((row) => Number(row.id))).toContain(Number(event.id));
+    const [after] = await sql<{ next_window_start: string | Date }>`
+      SELECT next_window_start FROM automations WHERE id = ${automationId}
+    `;
+    expect(new Date(after.next_window_start).getTime()).toBe(new Date(before.next_window_start).getTime());
   });
 
   it('uses the pending run version snapshot after an Automation edit', async () => {
