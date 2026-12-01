@@ -300,6 +300,10 @@ The normal MCP surface is intentionally small. Flat administrative tools are not
 
 Search before create to avoid duplicates. Prefer a read or dry run before mutations, never fabricate returned URLs or identifiers, and never delete from `events`; supersede or tombstone instead.
 
+### Messages and due work
+
+MCP never wakes a client, so an external agent checks in on its own schedule: on startup, between tasks, and about once a minute while awake. For each workspace (`client.org(slug)`), read `client.notifications.list({ unread_only: true })` for messages and `client.automations.listDue()` for external Automation work due to this caller. Reading claims and acknowledges nothing. When the user has authorized Automation processing, follow a due item's `next_action` (`automations.claimNextWindow`), do the task in the claim's `context.instructions`, and always finish with `automations.completeWindow`, even with empty output; a 409 means refresh `listDue`. `operations.listActivity` is history, not a work queue. A direct MCP tool result may end with a `Lobu (<slug>):` line naming what is waiting; treat it as a prompt to run these reads, not as the reads themselves.
+
 ## Custom Views
 
 Before authoring UI, inspect available native entity/event pages, existing views (`client.views.list()` and `client.views.get({ key })`), and the project's shared components and overrides. Honor explicit user designs and reuse UI from the top down:
