@@ -8,7 +8,7 @@ import { clearAuthCacheForTests } from '../../../auth';
 import { closeDbSingleton, pgBigintArray, type DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
 import { runAutomationReactionTask } from '../../../automations/reaction-task';
-import { createAutomationRun } from '../../../runs/queue-service';
+import { createAutomationRun, planBoundedExternalWindow } from '../../../runs/queue-service';
 import { manageAutomations } from '../../../tools/admin/manage_automations';
 import { handleClaimNextWindow } from '../../../tools/admin/manage_automations/claim-next-window';
 import { computePendingWindow } from '../../../utils/window-utils';
@@ -1001,6 +1001,38 @@ describe('Automation window claim and recovery', () => {
     expect(retried.context.window_start).toBe(matched[40].toISOString());
     expect(retried.context.window_end).toBe(matched[80].toISOString());
     await expect(completeClaim(retried)).resolves.toMatchObject({ completed_now: true, content_linked: 40 });
+  }, 30_000);
+
+  it('refuses a ceiling bound planned under an older configuration and bounds the retry', async () => {
+    const matched = await seedRecoveryBacklog();
+    const setCeiling = async (max_window_events: number) => {
+      await api.automations.update({
+        automation_id: String(automationId),
+        triggers: [{ kind: 'schedule', cron: '0 9 * * *', skip_if_unchanged: false, max_window_events }],
+      });
+      await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '1 minute' WHERE id = ${automationId}`;
+    };
+    await setCeiling(40);
+    const stale = await planBoundedExternalWindow(orgId, automationId);
+    expect(stale).toMatchObject({ windowEnd: matched[40].toISOString(), truncated: true });
+    // The ceiling drops to one row after the bound was counted.
+    await setCeiling(1);
+    const admit = (boundedWindow: typeof stale) =>
+      createAutomationRun({
+        organizationId: orgId,
+        automationId,
+        agentId,
+        windowStart: stale!.windowStart,
+        windowEnd: new Date().toISOString(),
+        dispatchSource: 'scheduled',
+        boundedWindow,
+      });
+    await expect(admit(stale)).rejects.toMatchObject({ httpStatus: 409 });
+    // No plan at all is refused the same way: a ceiling never yields a whole window.
+    await expect(admit(undefined)).rejects.toMatchObject({ httpStatus: 409 });
+    const retried = await claim();
+    expect(retried.context.window_end).toBe(matched[1].toISOString());
+    await expect(completeClaim(retried)).resolves.toMatchObject({ completed_now: true, content_linked: 1 });
   }, 30_000);
 
   it('bounds a manual Run now that resumes a failed external window', async () => {

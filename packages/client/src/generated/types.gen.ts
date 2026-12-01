@@ -6238,6 +6238,10 @@ export type ManageAutomationsData = {
            * Book a due window with no new or changed source content as a no-op run instead of dispatching an agent. Applies to native dispatch and to external claimNextWindow, which returns a status 'completed' receipt for a skipped window.
            */
           skip_if_unchanged?: boolean;
+          /**
+           * Most rows one window claimed with claimNextWindow may hold from each stored-event source. A due range with more ends before the next row and the rest is due as soon as that window completes, so a burst drains in consecutive windows. Rows stored in the same millisecond stay in one window and can exceed it.
+           */
+          max_window_events?: number;
         }
     >;
     /**
@@ -6939,6 +6943,10 @@ export type GetAutomationResponses = {
              * Book a due window with no new or changed source content as a no-op run instead of dispatching an agent. Applies to native dispatch and to external claimNextWindow, which returns a status 'completed' receipt for a skipped window.
              */
             skip_if_unchanged?: boolean;
+            /**
+             * Most rows one window claimed with claimNextWindow may hold from each stored-event source. A due range with more ends before the next row and the rest is due as soon as that window completes, so a burst drains in consecutive windows. Rows stored in the same millisecond stay in one window and can exceed it.
+             */
+            max_window_events?: number;
           }
       >;
       next_run_at?: string | null;
