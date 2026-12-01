@@ -520,11 +520,13 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
 
     const api = await open(`/${token}/oauth/start`);
     expect(api.status).toBe(404);
+    expect(api.headers.get('cache-control')).toBe('no-store');
     expect(await api.json()).toEqual({ error: 'Invalid or expired connect token' });
 
     for (const path of [`/${token}/oauth/start`, `/${token}`, `/oauth/callback?state=${token}&code=late`]) {
       const anonymous = await open(path, html);
       expect(anonymous.status).toBe(410);
+      expect(anonymous.headers.get('cache-control')).toBe('no-store');
       const page = await anonymous.text();
       expect(page).toContain('Link expired');
       expect(page).toContain(`/auth/login?${new URLSearchParams({ callbackUrl: `/connect/${token}/oauth/start` })}`);
@@ -533,6 +535,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const member = await createTestSession(s.user.id);
     const signedIn = await open(`/${token}/oauth/start`, { ...html, Cookie: member.cookieHeader });
     expect(signedIn.status).toBe(302);
+    expect(signedIn.headers.get('cache-control')).toBe('no-store');
     const location = new URL(signedIn.headers.get('location')!, 'https://app.example');
     expect(location.pathname).toContain(`/connectors/${KEY}/`);
     expect(location.pathname).toContain(String(s.connection.id));
