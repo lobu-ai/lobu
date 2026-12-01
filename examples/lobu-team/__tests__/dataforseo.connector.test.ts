@@ -353,3 +353,91 @@ describe("DataForSEO actions", () => {
     expect(refused.error).toContain("blocked by synthetic proxy");
   });
 });
+
+describe("AI answer observations", () => {
+  const cited = { url: "https://cited.example.test/article" };
+  const cases = [
+    [
+      "chatgpt",
+      {
+        markdown: "Answer",
+        sources: [cited],
+        search_results: [{ url: "https://uncited.example.test" }],
+      },
+    ],
+    ["gemini", { markdown: "Answer", sources: [cited] }],
+    [
+      "google_ai_mode",
+      {
+        items: [
+          { type: "organic", markdown: "Ignore" },
+          {
+            type: "ai_overview",
+            markdown: "Answer",
+            items: [{ type: "ai_overview_element", references: [cited] }],
+          },
+        ],
+      },
+    ],
+    ...["claude", "perplexity"].map((engine) => [
+      engine,
+      {
+        items: [
+          { type: "reasoning", sections: [{ type: "text", text: "Ignore" }] },
+          {
+            type: "message",
+            sections: [
+              { type: "text", text: "Answer", annotations: [cited, cited] },
+            ],
+          },
+        ],
+      },
+    ]),
+  ] as const;
+  for (const [engine, result] of cases) {
+    it(`returns sourced answer text and cost from ${engine}`, async () => {
+      const connector = new DataForSeoConnector();
+      connector.fetchImpl = async () =>
+        Response.json({
+          status_code: 20000,
+          tasks: [{ status_code: 20000, result: [result], cost: 0.004 }],
+        });
+      const record = await connector.execute({
+        actionKey: "ai_answer",
+        config: credentials,
+        input: { engine, question: "Which tools work?" },
+      } as unknown as ActionContext);
+      expect(record).toMatchObject({
+        success: true,
+        output: {
+          status: "answered",
+          answer: "Answer",
+          citations: [cited.url],
+          cost: 0.004,
+        },
+      });
+    });
+  }
+  it("retains billed cost and task evidence for unavailable answers", async () => {
+    const connector = new DataForSeoConnector();
+    connector.fetchImpl = async () =>
+      Response.json({
+        status_code: 20000,
+        tasks: [
+          { id: "synthetic-id", status_code: 40102, result: null, cost: 0.002 },
+        ],
+      });
+    const record = await connector.execute({
+      actionKey: "ai_answer",
+      config: credentials,
+      input: { engine: "google_ai_mode", question: "Which tools work?" },
+    } as unknown as ActionContext);
+    expect(record.output).toMatchObject({
+      status: "unavailable",
+      answer: null,
+      provider_status: 40102,
+      provider_task_id: "synthetic-id",
+      cost: 0.002,
+    });
+  });
+});
