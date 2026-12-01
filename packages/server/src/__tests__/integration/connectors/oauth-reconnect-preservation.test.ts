@@ -1115,12 +1115,14 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     expect(await sql`SELECT id FROM connect_tokens WHERE connection_id = ${s.connection.id}`).toHaveLength(0);
   });
 
-  it('asks which source to renew when a rejected grant backs several connections', async () => {
+  it.each(['active', 'paused'])('asks which source to renew when a rejected grant backs several %s connections', async (initial) => {
     const s = await seed();
     const sql = getTestDb();
+    await sql`UPDATE connections SET status = ${initial} WHERE id = ${s.connection.id}`;
     const second = await createTestConnection({ organization_id: s.org.id, connector_key: KEY,
       created_by: s.user.id, visibility: 'private', createDefaultFeed: false });
-    await sql`UPDATE connections SET auth_profile_id = ${s.profile.id}, app_auth_profile_id = ${s.app.id} WHERE id = ${second.id}`;
+    await sql`UPDATE connections SET auth_profile_id = ${s.profile.id}, app_auth_profile_id = ${s.app.id}, status = ${initial}
+      WHERE id = ${second.id}`;
     await sql`UPDATE account SET "refreshToken" = 'synthetic-stored-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '90 days'
       WHERE id = ${s.profile.account_id}`;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1136,7 +1138,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
   });
 
   it.each([
-    ['active', false], ['active', true], ['paused', false],
+    ['active', false], ['active', true], ['paused', false], ['paused', true],
   ] as const)('renews a rejected ordinary grant on its original %s connection and feeds (select slug=%s)', async (initial, selectSlug) => {
     const s = await seed();
     const sql = getTestDb();
