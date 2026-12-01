@@ -100,17 +100,25 @@ async function activate(f: Awaited<ReturnType<typeof fixture>>, eventId: number,
 }
 
 /** Claim the due triage window the way an external MCP client does. */
-async function claimTriage(f: Awaited<ReturnType<typeof fixture>>) {
-  // Reports land after the window mark and behind the claim horizon, one
-  // submission after another.
-  await f.sql`UPDATE events e SET created_at = now() - interval '5 seconds' + arrival.position * interval '1 millisecond'
+async function claimTriage(f: Awaited<ReturnType<typeof fixture>>, arrival: 'spaced' | 'one-instant' = 'spaced') {
+  // Reports land after the window mark and behind the claim horizon: one
+  // submission after another, or all stored in the same instant.
+  const spacing = arrival === 'spaced' ? 1 : 0;
+  await f.sql`UPDATE events e SET created_at = now() - interval '5 seconds' + arrival.position * ${spacing} * interval '1 millisecond'
     FROM (SELECT id, row_number() OVER (ORDER BY id) AS position FROM events
       WHERE organization_id = ${f.receiver.org.id} AND semantic_type = 'product.issue') arrival
     WHERE e.id = arrival.id`;
   await f.sql`UPDATE automations SET next_window_start = now() - interval '1 hour',
     next_run_at = now() - interval '1 minute' WHERE id = ${f.triageId}`;
-  const claimed = await f.receiverSdk.automations.claimNextWindow({
-    automation_id: String(f.triageId) }) as AutomationClaimNextWindowResult;
+  const claim = () => f.receiverSdk.automations.claimNextWindow({
+    automation_id: String(f.triageId) }) as Promise<AutomationClaimNextWindowResult>;
+  let claimed = await claim();
+  // The empty range ahead of a shared arrival instant is booked as a no-op;
+  // the reports themselves are due at the next schedule slot.
+  if (claimed.status === 'completed' && arrival === 'one-instant') {
+    await f.sql`UPDATE automations SET next_run_at = now() - interval '1 minute' WHERE id = ${f.triageId}`;
+    claimed = await claim();
+  }
   if (claimed.status !== 'claimed') throw new Error('Expected a claimed triage window');
   const [run] = await f.sql`SELECT claimed_by FROM runs WHERE id = ${claimed.run_id}`;
   expect(String(run.claimed_by)).toMatch(/^external:/);
@@ -390,8 +398,12 @@ describe('published notification inbox end to end', () => {
     expect(evidence[0].linked_issue).toBe(true);
     const [unchanged] = await f.sql`SELECT metadata FROM entities WHERE id = ${issue.entity.id}`;
     expect(unchanged.metadata).toMatchObject({ seen_24h: 17, status: 'ongoing' });
+    // A decision outside the window, a missing one and a repeated one all
+    // leave the report with its one task.
     for (const reports of [[{ ...decision, report_id: receipt.id + 1000000 }], [], [decision, decision]])
-      await expect(triageIssueReport(triageContext(f, claimed, reports), client)).rejects.toThrow('every report in this window exactly once');
+      expect(await triageIssueReport(triageContext(f, claimed, reports), client)).toEqual(first);
+    expect(await f.sql`SELECT e.id FROM entities e JOIN entity_types t ON t.id = e.entity_type_id
+      WHERE e.organization_id = ${f.receiver.org.id} AND t.slug = 'task'`).toHaveLength(1);
     const wrongIssue = triageContext(f, claimed, [{ ...decision, issue_id: tasks[0].id }]);
     // An already persisted decision is replayed instead of rematched.
     expect(await triageIssueReport(wrongIssue, client)).toEqual(first);
@@ -445,9 +457,6 @@ describe('published notification inbox end to end', () => {
       idempotency_key: 'burst-late' })).receipt);
     const decide = (ids: number[]) => ids.map((report_id) => ({ report_id,
       summary: 'Synthetic user-reported failure; verification pending.', kind: 'bug' }));
-    const client = f.receiverSdk as unknown as ReactionClient;
-    await expect(triageIssueReport(triageContext(f, claimed, decide(receiptIds.slice(1))), client)).rejects.toThrow('exactly once');
-    await expect(triageIssueReport(triageContext(f, claimed, decide([...receiptIds, late])), client)).rejects.toThrow('exactly once');
     const completeAndReact = async (window: typeof claimed, ids: number[]) => {
       await f.receiverSdk.automations.completeWindow({ automation_id: String(f.triageId), run_id: window.run_id,
         window_token: window.context.window_token, extracted_data: { reports: decide(ids) } });
@@ -455,7 +464,12 @@ describe('published notification inbox end to end', () => {
       expect(await reactionTasks.runAutomationReactionTask({ organizationId: f.receiver.org.id, automationId: f.triageId,
         sourceRunId: window.run_id }, TEST_ENV, Number(reaction.id))).toEqual({ status: 'success' });
     };
-    await completeAndReact(claimed, receiptIds);
+    // The client skips the first report and decides one outside its window:
+    // the skipped report still gets a task and the late one waits its turn.
+    await completeAndReact(claimed, [...receiptIds.slice(1), late]);
+    const triaged = await f.sql`SELECT (payload_data->>'report_id')::bigint AS report_id FROM events
+      WHERE organization_id = ${f.receiver.org.id} AND metadata->>'_lobu_idempotency_key' LIKE 'issue-triage:%'`;
+    expect(triaged.map((row) => Number(row.report_id)).sort((a, b) => a - b)).toEqual([...receiptIds].sort((a, b) => a - b));
     // The late report is the next window's only arrival.
     await f.sql`UPDATE events SET created_at = ${claimed.context.window_end}::timestamptz + interval '1 millisecond' WHERE id = ${late}`;
     await f.sql`UPDATE automations SET next_run_at = now() - interval '1 minute' WHERE id = ${f.triageId}`;
@@ -505,4 +519,34 @@ describe('published notification inbox end to end', () => {
       WHERE e.organization_id = ${f.receiver.org.id} AND t.slug = 'task'`;
     expect(tasks).toHaveLength(receiptIds.length);
   });
+
+  it('keeps every report visible when one arrival instant outgrows the decision list', async () => {
+    const f = await fixture();
+    const limit = triageInput.properties.reports.maxItems;
+    const receiptIds: number[] = [];
+    for (let index = 0; index < limit + 6; index++) {
+      receiptIds.push(Number((await f.sdk.notifications.submit({ ...f.message, title: `Synthetic flood report ${index}`,
+        idempotency_key: `flood-${index}` })).receipt));
+    }
+    // Stored in one instant, the reports cannot be split across windows.
+    const claimed = await claimTriage(f, 'one-instant');
+    expect(claimed.context.sources?.reports).toHaveLength(receiptIds.length);
+    const decide = (ids: number[]) => ids.map((report_id) => ({ report_id,
+      summary: 'Synthetic user-reported failure; verification pending.', kind: 'bug' }));
+    const complete = (ids: number[]) => f.receiverSdk.automations.completeWindow({ automation_id: String(f.triageId),
+      run_id: claimed.run_id, window_token: claimed.context.window_token, extracted_data: { reports: decide(ids) } });
+    await expect(complete(receiptIds)).rejects.toThrow(/must NOT have more than 20 items/);
+    await complete(receiptIds.slice(0, limit));
+    const [reaction] = await f.sql`SELECT id FROM runs WHERE parent_run_id = ${claimed.run_id} AND action_key = 'automation-reaction'`;
+    expect(await reactionTasks.runAutomationReactionTask({ organizationId: f.receiver.org.id, automationId: f.triageId,
+      sourceRunId: claimed.run_id }, TEST_ENV, Number(reaction.id))).toEqual({ status: 'success' });
+    // Every decided report and four undecided ones get a task; one alert
+    // names the two the run had no call budget left for.
+    const tasks = await f.sql`SELECT e.id FROM entities e JOIN entity_types t ON t.id = e.entity_type_id
+      WHERE e.organization_id = ${f.receiver.org.id} AND t.slug = 'task'`;
+    expect(tasks).toHaveLength(limit + 4);
+    const [untriaged] = await f.sql`SELECT count(*)::int AS alerts FROM events WHERE organization_id = ${f.receiver.org.id}
+      AND metadata->>'_lobu_idempotency_key' = ${`issue-report-untriaged:${claimed.run_id}`}`;
+    expect(untriaged.alerts).toBe(1);
+  }, 60_000);
 });
