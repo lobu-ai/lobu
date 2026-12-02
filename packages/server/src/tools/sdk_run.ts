@@ -516,7 +516,7 @@ async function runSandbox(
         return {
           ...result.error,
           ...classification,
-          ...(fix ? { message: appendAccessFix(result.error.message, fix), fix } : {}),
+          ...(fix ? { message: appendAccessFix(result.error.message, fix, result.error.fix ? ctx.tokenType : undefined), fix } : {}),
         };
       })()
     : result.error;

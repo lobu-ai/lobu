@@ -91,8 +91,11 @@ export function accessFixOf(value: unknown): AccessFix | null {
   return Value.Check(AccessFixSchema, value) ? (value as AccessFix) : null;
 }
 
-export function operationFixInstruction(fix: OperationFix): string {
+export function operationFixInstruction(fix: OperationFix, tokenType?: TokenType): string {
   if (fix.action === 'raise_access') {
+    if (tokenType === 'pat') {
+      return 'Ask the user to create a personal access token with mcp:admin in Lobu settings. Use it to inspect and repair the connector.';
+    }
     return fix.url
       ? `Ask the user to grant this login admin access to inspect and repair the connector: ${fix.url}. Resume source diagnosis after consent.`
       : 'Ask the user to authorize admin access for source repair in this workspace. If the app does not offer admin access, inspect the connector from an authorized Lobu login.';
@@ -103,17 +106,20 @@ export function operationFixInstruction(fix: OperationFix): string {
 }
 
 /** The message with the fix's text form, for clients that only show text. */
-export function appendAccessFix(message: string, fix: AccessFix | null): string {
-  const text = fix ? describeAccessFix(fix) : '';
+export function appendAccessFix(message: string, fix: AccessFix | null, operationTokenType?: TokenType): string {
+  const text = fix ? describeAccessFix(fix, operationTokenType) : '';
   if (!text) return message;
   const ended = ['.', '!', '?'].includes(message.trimEnd().slice(-1));
   return `${message.trimEnd()}${ended ? '' : '.'}${text}`;
 }
 
-function describeAccessFix(fix: AccessFix): string {
+function describeAccessFix(fix: AccessFix, operationTokenType?: TokenType): string {
   const where = fix.workspace ? ` in ${fix.workspace}` : '';
   if (fix.action === 'ask_admin') return '';
-  if (fix.action === 'reconnect' || fix.action === 'wake_device') return ' ' + operationFixInstruction({ ...fix, action: fix.action });
+  // Only a raise_access from the failed operation is for connector repair.
+  if (fix.action === 'reconnect' || fix.action === 'wake_device' || (fix.action === 'raise_access' && operationTokenType)) {
+    return ' ' + operationFixInstruction({ ...fix, action: fix.action }, operationTokenType);
+  }
   if (!fix.url) return '';
   switch (fix.action) {
     case 'grant_workspace':

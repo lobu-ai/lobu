@@ -2274,29 +2274,36 @@ describe("operations.execute backend lifecycle", () => {
 				next_action: expect.not.stringContaining("getConnectorSource"),
 			});
 			const restricted = { ...ctx, scopes: ["mcp:read", "mcp:write"] };
-			const oauth = { ...restricted, tokenType: "oauth" as const, clientId: "test-repair-app" };
+			const oauth = { ...restricted, tokenType: "oauth" as const, clientId: "test-source-app" };
 			const login = await replay(oauth);
 			expect(login).toMatchObject({
 				run_id: failed.run_id,
-				fix: { action: "raise_access", who: "you", url: expect.stringContaining("/agents/connected/test-repair-app?grant=1&level=admin") },
+				fix: { action: "raise_access", who: "you", url: expect.stringContaining("/agents/connected/test-source-app?grant=1&level=admin") },
 			});
 			const url = login.fix?.url;
 			expect(login.next_action).toContain(url);
 			const { runSdkScript } = await import("../../tools/sdk_run");
-			const sdk = await runSdkScript({
+			const sdkReplay = (caller: ToolContext) => runSdkScript({
 				title: "Read failed run recovery",
 				script: `export default async (_, client) => client.operations.execute(${JSON.stringify({
 					...args, idempotency_key: "workspace-source-failure",
 				})})`,
-			}, {} as Env, oauth);
+			}, {} as Env, caller);
+			const sdk = await sdkReplay(oauth);
 			expect(sdk.error).toMatchObject({ fix: { action: "raise_access", who: "you", url } });
+			expect(sdk.error?.message).toContain(url);
+			expect(sdk.error?.message).toMatch(/repair/i);
 			const pat = await replay({ ...restricted, tokenType: "pat" });
 			expect(pat).toMatchObject({ fix: { action: "raise_access", who: "you" } });
 			expect(pat).not.toHaveProperty("fix.url");
 			expect(pat.next_action).toContain("mcp:admin");
+			const sdkPat = await sdkReplay({ ...restricted, tokenType: "pat" });
+			expect(sdkPat.error?.message).toContain("mcp:admin");
+			expect(sdkPat.error?.message).toMatch(/repair/i);
 			const unlinked = await replay({ ...oauth, clientId: null });
 			expect(unlinked).toMatchObject({ fix: { action: "raise_access", who: "you" } });
 			expect(unlinked).not.toHaveProperty("fix.url");
+			expect((await sdkReplay({ ...oauth, clientId: null })).error?.message).toMatch(/repair/i);
 			const limited = await replay({ ...oauth, adminTools: ["manage_agents"] });
 			expect(limited).not.toHaveProperty("fix");
 			expect(limited.next_action).toContain("manage_connections");
