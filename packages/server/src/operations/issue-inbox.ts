@@ -1,3 +1,5 @@
+import type { OperationFix } from "@lobu/core/contracts/tools/manage-operations";
+import { operationFixInstruction } from "../tools/access-fix";
 import { TOOL_ERRORS, type ToolErrorCode } from "@lobu/core";
 
 /**
@@ -39,6 +41,7 @@ export interface OperationFailureOutcome {
 	dependencyReason?: string;
 	mayHaveChangedTarget?: boolean;
 	repairVersion?: string;
+	fix?: OperationFix;
 	connectorKey?: string;
 	/**
 	 * A browser connector reported `page_unrecognized`: the page was not laid out
@@ -48,8 +51,9 @@ export interface OperationFailureOutcome {
 }
 
 function recoveryStep(outcome: OperationFailureOutcome): string {
+	if (outcome.fix) return operationFixInstruction(outcome.fix);
 	if (outcome.dependencyReason === "browser_offline") {
-		return "Ask the user to bring the paired browser online. Wait for it to reconnect before trying again.";
+		return "Check whether the paired browser has reconnected. If it is still offline, ask the user to bring the browser online before trying again.";
 	}
 	if (outcome.dependencyReason) {
 		return "Resolve the browser state described in the error before starting a new run.";

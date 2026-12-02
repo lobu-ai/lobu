@@ -509,7 +509,7 @@ async function runSandbox(
   // A failed run that hit an access denial carries the fix that would lift
   // it, in the message too for clients that only show text.
   const fix =
-    result.error && result.accessRemedy ? await buildAccessFix(result.accessRemedy, ctx) : null;
+    result.error?.fix ?? (result.error && result.accessRemedy ? await buildAccessFix(result.accessRemedy, ctx) : null);
   const error = result.error
     ? (() => {
         const classification = classifySdkScriptError(result.error);

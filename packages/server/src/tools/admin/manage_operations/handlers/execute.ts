@@ -1,3 +1,5 @@
+import type { OperationFix } from "@lobu/core/contracts/tools/manage-operations";
+import { DEVICE_ONLINE_WINDOW_SECONDS } from "../../../../utils/device-liveness";
 import { parseDependencyUnavailableError } from "../../../../connectors/dependency-unavailable";
 import { enforceActionAccess } from "../../action-router";
 import { authorizeRecoveryAction } from '../../../../lib/browser-recovery';
@@ -74,7 +76,7 @@ import {
 } from "../../../../utils/inline-attachments";
 import { insertEvent } from "../../../../utils/insert-event";
 import { stripNul, stripNulDeep } from "../../../../utils/strip-nul";
-import { buildResourcePermalink } from "../../../../utils/url-builder";
+import { buildConnectionAuthUrl, buildResourcePermalink } from "../../../../utils/url-builder";
 import { appendAccessFix, buildPolicyFix } from "../../../access-fix";
 import { trackAutomationReaction } from "../../../../utils/automation-reactions";
 import { executeConnectorOperation } from "../../../../operations/connector-delegation";
@@ -90,7 +92,7 @@ import {
 	deliverChatTransportSend,
 } from "../../../../operations/chat-transport-send";
 import { resolveRunInitiator } from "../../../initiator";
-import { isAutomationScriptCall } from "../../../access-control";
+import { AccessDeniedError, isAdminOrOwnerRole, isAutomationScriptCall } from "../../../access-control";
 import type { ToolContext } from "../../../registry";
 import { getOrgUrlContext } from "../../../view-urls";
 import { waitForDeviceActionRun } from "../../device-action-wait";
@@ -868,25 +870,68 @@ function reportedOutput(output: unknown): { output?: unknown } {
 	return { output };
 }
 
-/** Only a thrown isolate error in this workspace's own executable source qualifies. */
-async function editableFailureVersion(runId: number, connectorKey: string, ctx: ToolContext): Promise<string | undefined> {
-	if (findBundledConnectorFile(connectorKey)) return undefined;
+type FailureRecovery = { fix?: OperationFix; repairVersion?: string };
+
+/** Recheck the saved run, current connection and device ownership before generating a human link. */
+async function failureRecovery(
+	runId: number, connectorKey: string, ctx: ToolContext,
+	code: ToolErrorCode | null | undefined, dependencyReason: string | undefined, local: boolean,
+): Promise<FailureRecovery> {
+	const auth = code === "AUTH_MISSING" || code === "AUTH_INVALID";
+	const offline = dependencyReason === "browser_offline" || code === "UPSTREAM_UNAVAILABLE";
+	const source = local && !dependencyReason && (!code || code === "INTERNAL");
+	if (!auth && !offline && !source) return {};
+	const sql = getDb();
 	try {
-		await enforceActionAccess("manage_connections", "update_connector_source", ctx);
-		const [row] = await getDb()<{ version: string }>`
-			SELECT cv.version FROM runs r
-			JOIN connector_versions cv ON cv.organization_id = r.organization_id
-				AND cv.connector_key = r.connector_key AND cv.version = r.connector_version
+		if (source) {
+			if (findBundledConnectorFile(connectorKey)) return {};
+			const [row] = await sql<{ version: string }>`
+				SELECT cv.version FROM runs r JOIN connector_versions cv ON cv.organization_id = r.organization_id
+					AND cv.connector_key = r.connector_key AND cv.version = r.connector_version
+				WHERE r.organization_id = ${ctx.organizationId} AND r.id = ${runId}
+					AND starts_with(r.claimed_by, ${GATEWAY_INLINE_OWNER_PREFIX}) AND r.exit_reason = 'error_message'
+					AND cv.source_code IS NOT NULL AND cv.source_complete IS TRUE AND cv.compiled_code IS NOT NULL
+			`;
+			if (!row) return {};
+			try {
+				await enforceActionAccess("manage_connections", "update_connector_source", ctx);
+				return { repairVersion: row.version };
+			} catch (error) {
+				if (!(error instanceof AccessDeniedError)) throw error;
+				const { ownerSlug } = await getOrgUrlContext(ctx);
+				return { fix: { action: "ask_admin", who: "workspace_admin", workspace: ownerSlug } };
+			}
+		}
+		if (!ctx.userId) return {};
+		const visible = compileConnectionRowVisibility(authzScopeFromToolContext(ctx), "c");
+		const [row] = await sql`
+			SELECT c.id, c.created_by, ap.profile_kind, ap.status AS auth_status, c.status,
+				dw.id AS device_id, dw.user_id AS device_owner,
+				dw.last_seen_at > now() - make_interval(secs => ${DEVICE_ONLINE_WINDOW_SECONDS}) AS online
+			FROM runs r JOIN connections c ON c.id = r.connection_id AND c.organization_id = r.organization_id
+			LEFT JOIN auth_profiles ap ON ap.id = c.auth_profile_id AND ap.organization_id = c.organization_id
+			LEFT JOIN device_workers dw ON dw.id = c.device_worker_id AND dw.organization_id = c.organization_id
+				AND dw.id::text = COALESCE(r.run_metadata->'browser_binding'->>'device_worker_id', r.target_device_worker_id::text)
 			WHERE r.organization_id = ${ctx.organizationId} AND r.id = ${runId}
-				AND starts_with(r.claimed_by, ${GATEWAY_INLINE_OWNER_PREFIX})
-				AND r.exit_reason = 'error_message' AND cv.source_code IS NOT NULL
-				AND cv.source_complete IS TRUE AND cv.compiled_code IS NOT NULL
+				AND c.deleted_at IS NULL ${sql.unsafe(visible)}
 		`;
-		return row?.version;
+		if (!row) return {};
+		const { ownerSlug: workspace, baseUrl } = await getOrgUrlContext(ctx);
+		if (offline && row.device_id && row.device_owner === ctx.userId && row.online !== true) {
+			const url = workspace && baseUrl ? `${baseUrl}/${encodeURIComponent(workspace)}/connectors/device/${encodeURIComponent(row.device_id)}` : undefined;
+			return { fix: { action: "wake_device", who: "you", workspace, ...(url ? { url } : {}) } };
+		}
+		if (auth && ["oauth_account", "interactive"].includes(row.profile_kind) &&
+			(["revoked", "pending_auth"].includes(row.auth_status) || ["revoked", "pending_auth"].includes(row.status))) {
+			if (row.created_by !== ctx.userId && !isAdminOrOwnerRole(ctx.memberRole))
+				return { fix: { action: "ask_admin", who: "workspace_admin", workspace } };
+			const url = workspace && baseUrl ? buildConnectionAuthUrl(workspace, connectorKey, Number(row.id), baseUrl) : undefined;
+			return { fix: { action: "reconnect", who: "you", workspace, ...(url ? { url } : {}) } };
+		}
 	} catch {
-		// Optional recovery advice must never replace the original operation error.
-		return undefined;
+		// The original failure remains actionable even if optional recovery metadata is unavailable.
 	}
+	return {};
 }
 
 /**
@@ -910,15 +955,15 @@ async function failedExecuteResult(
 	const pageUnrecognized = operation.backend_config.backend === "local_action" &&
 		operation.backend_config.browser === true &&
 		(output as { code?: unknown } | null)?.code === "page_unrecognized";
-	const repairVersion = recorded && !dependency && !pageUnrecognized && (!errorCode || errorCode === "INTERNAL") &&
-		operation.backend === "local_action"
-		? await editableFailureVersion(runId, connectorKey, ctx)
-		: undefined;
+	const recovery = recorded && !pageUnrecognized
+		? await failureRecovery(runId, connectorKey, ctx, errorCode, dependency?.reason, operation.backend === "local_action")
+		: {};
 	const failed: ManageOperationsResult = {
 		action: "execute",
 		run_id: runId,
 		status: "failed",
 		error_message: dependency?.message ?? errorMessage,
+		...(recovery.fix ? { fix: recovery.fix } : {}),
 		...(recorded
 			? {
 					failure_fingerprint: describeOperationFailure({
@@ -936,7 +981,7 @@ async function failedExecuteResult(
 			dependencyReason: dependency?.reason,
 			mayHaveChangedTarget: recorded && operation.kind === "write",
 			connectorKey,
-			repairVersion,
+			...recovery,
 		}),
 		...reportedOutput(output),
 	};

@@ -1104,6 +1104,20 @@ describe("operations.execute backend lifecycle", () => {
 		expect((result as { next_action: string }).next_action).toMatch(/browser online/);
 		const read = await manageOperations({ action: "get_run", run_id: (result as { run_id: number }).run_id }, {} as Env, ctx);
 		expect(read).toMatchObject({ run: { error_message: (result as { error_message: string }).error_message } });
+		const { runSdkScript } = await import("../../tools/sdk_run");
+		const invoke = (body: string) => runSdkScript({
+			title: "Inspect browser failure", script: `export default async (_ctx, client) => { ${body} }`,
+		}, {} as Env, ctx);
+		const call = `await client.operations.execute({ connection_id: ${localConnectionId}, operation_key: "stage_browser",
+			input: { browser_connection_id: ${Number(browserConnection.id)} }, idempotency_key: "offline-browser-fix" })`;
+		const owner = await invoke(call);
+		expect(owner.error).toMatchObject({
+			fix: { action: "wake_device", who: "you", url: expect.stringContaining(`/connectors/device/${worker.id}`) },
+			details: { next_action: expect.stringContaining(`/connectors/device/${worker.id}`) },
+		});
+		const unrelated = await invoke(`try { ${call} } catch {} throw new Error("separate error");`);
+		expect(unrelated.error).not.toHaveProperty("fix");
+		expect(result).not.toHaveProperty("fix.url");
 	});
 
 	it("records an action under the code its Chrome step failed with", async () => {
@@ -2207,6 +2221,26 @@ describe("operations.execute backend lifecycle", () => {
 		expect(JSON.stringify(detail)).not.toContain("synthetic-test-value");
 	});
 
+	it("links to reauthorization only while the failed connection needs it", async () => {
+		const sql = getTestDb();
+		const args = { action: "execute" as const, connection_id: httpConnectionId, operation_key: "create_item",
+			input: { body: { value: "nul-failure" } }, idempotency_key: "revoked-auth-replay" };
+		const first = await manageOperations(args, {} as Env, ctx) as { run_id: number };
+		await sql`UPDATE runs SET run_metadata = run_metadata || '{"error_code":"AUTH_INVALID"}'::jsonb WHERE id = ${first.run_id}`;
+		const [profile] = await sql`SELECT ap.id, ap.status FROM auth_profiles ap
+			JOIN connections c ON c.auth_profile_id = ap.id WHERE c.id = ${httpConnectionId}`;
+		await sql`UPDATE auth_profiles SET status = 'revoked' WHERE id = ${profile.id}`;
+		try {
+			expect(await manageOperations(args, {} as Env, ctx)).toMatchObject({
+				fix: { action: "reconnect", who: "you", url: expect.stringContaining(`/${httpConnectionId}?settings=true#connection-auth`) },
+				next_action: expect.stringContaining("#connection-auth"),
+			});
+		} finally {
+			await sql`UPDATE auth_profiles SET status = ${profile.status} WHERE id = ${profile.id}`;
+		}
+		expect(await manageOperations(args, {} as Env, ctx)).not.toHaveProperty("fix");
+	});
+
 	it("limits source repair advice on a retained isolate failure to callers who can update its source", async () => {
 		const sql = getTestDb();
 		const args = {
@@ -2230,7 +2264,10 @@ describe("operations.execute backend lifecycle", () => {
 		`;
 		try {
 			expect((await replay(ctx)).next_action).toContain("getConnectorSource");
-			expect((await replay({ ...ctx, adminTools: ["manage_agents"] })).next_action).not.toContain("getConnectorSource");
+			expect(await replay({ ...ctx, adminTools: ["manage_agents"] })).toMatchObject({
+				fix: { action: "ask_admin", who: "workspace_admin" },
+				next_action: expect.not.stringContaining("getConnectorSource"),
+			});
 			expect((await replay({ ...ctx, scopes: ["mcp:read", "mcp:write"] })).next_action).not.toContain("getConnectorSource");
 			await sql`UPDATE runs SET claimed_by = 'synthetic-device-worker' WHERE id = ${failed.run_id}`;
 			expect((await replay(ctx)).next_action).not.toContain("getConnectorSource");

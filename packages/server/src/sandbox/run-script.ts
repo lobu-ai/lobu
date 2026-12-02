@@ -33,7 +33,7 @@ import { METHOD_METADATA, type MethodAccess } from "./method-metadata";
 import type { ToolAccessLevel } from "../auth/tool-access";
 import { enumerateSDKManifest, type SDKMode } from "./sdk-manifest";
 import { AccessDeniedError, CrossOrgAccessDenied, McpScopeRequiredError } from "../tools/access-control";
-import { type AccessRemedy, accessRemedyOf } from "../tools/access-fix";
+import { type AccessFix, accessFixOf, type AccessRemedy, accessRemedyOf } from "../tools/access-fix";
 import { getSdkPreflight } from "./sdk-preflight";
 import type { SourceCompileDiagnostic } from "../utils/compiler-core";
 import { ToolUserError } from "../utils/errors";
@@ -185,6 +185,7 @@ interface RunScriptResult {
 		message: string;
 		code?: ToolErrorCode;
 		retryable?: boolean;
+		fix?: AccessFix;
 		details?: unknown;
 		stack?: string;
 		line?: number;
@@ -324,6 +325,7 @@ function buildReturnPreview(
 }
 
 type TrustedErrorClassification = {
+	fix?: AccessFix;
 	code: ToolErrorCode;
 	retryable?: boolean;
 };
@@ -1113,10 +1115,12 @@ export async function runScript(
 	const trustErrorClassification = (
 		code: ToolErrorCode,
 		includeRetryability = true,
+		fix?: AccessFix | null,
 	): string => {
 		const token = randomUUID();
 		trustedErrorClassifications.set(token, {
 			code,
+			...(fix ? { fix } : {}),
 			...(includeRetryability ? { retryable: isRetryable(code) } : {}),
 		});
 		return token;
@@ -1278,7 +1282,7 @@ export async function runScript(
 
 	// Never reject a host Reference promise across a disposed isolate. Preserve
 	// typed SDK errors in envelopes, including failures during workspace lookup.
-	function sdkErrorEnvelope(error: unknown): string | null {
+	function sdkErrorEnvelope(error: unknown, path?: string): string | null {
 		if (terminated) return terminalEnvelope();
 		accessRemedy ??= accessRemedyOf(error);
 		if (error instanceof SandboxRuntimeFailure) {
@@ -1331,7 +1335,7 @@ export async function runScript(
 					name: error.name,
 					message: error.message,
 					details: safeErrorDetails(error.result),
-					classificationToken: trustErrorClassification(code),
+					classificationToken: trustErrorClassification(code, true, path === "operations.execute" ? accessFixOf(error.result.fix) : null),
 				},
 			});
 			return guardMessage(json) ? json : terminalEnvelope();
@@ -1689,7 +1693,7 @@ export async function runScript(
 					});
 					return guardMessage(json) ? json : terminalEnvelope();
 				} catch (error) {
-					return sdkErrorEnvelope(error);
+					return sdkErrorEnvelope(error, path);
 				}
 			}),
 		);
