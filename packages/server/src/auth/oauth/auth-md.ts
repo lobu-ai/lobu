@@ -3,8 +3,9 @@
  *
  * Served as Markdown at GET /auth.md. It tells an agent how to register on a
  * user's behalf against this Lobu deployment. We implement only the
- * "user_claimed" flow (email confirmation via magic link) on top of the
- * standard OAuth device-code grant — there is no ID-JAG "agent_verified" flow.
+ * "user_claimed" flow (the user approves a device code, optionally reaching it
+ * through an emailed sign-in link) on top of the standard OAuth device-code
+ * grant — there is no ID-JAG "agent_verified" flow.
  *
  * The document is generated from the deployment's base URL so the endpoint
  * examples are correct for self-hosted installs, not just lobu.ai.
@@ -16,8 +17,9 @@ This document tells an agent how to register on a user's behalf against this
 Lobu deployment. Resource server and authorization server are the same origin:
 \`${baseUrl}\`.
 
-We support one registration flow today: **user_claimed** — the agent supplies
-the user's email and the user confirms via a one-click magic link. There is no
+We support one registration flow today: **user_claimed** — the agent shows the
+user a short code and the user approves it while signed in to Lobu (optionally
+reaching the approval screen through an emailed sign-in link). There is no
 agent-attested (ID-JAG) zero-touch flow; do not attempt one.
 
 ## Discover
@@ -47,10 +49,30 @@ agent-attested (ID-JAG) zero-touch flow; do not attempt one.
    { "client_id": "<client_id>", "scope": "mcp:read mcp:write", "resource": "${baseUrl}/mcp" }
    \`\`\`
    \`resource\` (RFC 8707) is required for MCP device grants and binds the
-   token's audience to that MCP endpoint. Response includes \`device_code\`,
-   \`user_code\`, and a poll \`interval\`.
+   token's audience to that exact MCP endpoint. If you already know which
+   workspace the user means, use \`${baseUrl}/mcp/<workspace-slug>\`; the grant
+   is then limited to that workspace. Otherwise use \`${baseUrl}/mcp\` and the
+   user chooses which workspaces to grant when approving. Never guess a
+   workspace from a hostname: a workspace subdomain's \`/mcp\` is that
+   workspace's endpoint, so use it only when the user means that workspace.
 
-3. Deliver the request to the user by email:
+   Response:
+   \`\`\`json
+   { "device_code": "<device_code>", "user_code": "WDJB-MJHT", "verification_uri": "${baseUrl}/oauth/device", "verification_uri_complete": "${baseUrl}/oauth/device?user_code=WDJB-MJHT", "expires_in": 900, "interval": 5 }
+   \`\`\`
+   \`device_code\` is your secret for polling; never show it to anyone. The
+   request expires after \`expires_in\` seconds; poll no faster than
+   \`interval\` seconds.
+
+   **Always show the user the \`user_code\` and \`verification_uri\`**, e.g.
+   "Open ${baseUrl}/oauth/device and enter WDJB-MJHT." They can approve on any
+   device where they are signed in to Lobu (the page asks them to sign in
+   first if needed). You may also share \`verification_uri_complete\`, which
+   pre-fills the code. Neither URL carries a sign-in secret: a link preview
+   cannot use it up, and approving still requires the user's own session.
+
+3. Optionally, also email the user a link to the approval screen. This is in
+   addition to showing the code, never instead of it:
    \`\`\`http
    POST ${baseUrl}/oauth/device/email
    Content-Type: application/json
@@ -60,9 +82,14 @@ agent-attested (ID-JAG) zero-touch flow; do not attempt one.
    Returns \`202\` while the \`user_code\` is still pending and unclaimed; once
    someone has opened its consent screen the code is bound to them and this
    returns \`invalid_grant\`. The response never reveals whether the email
-   already has an account. Lobu emails the user a magic link; one click signs
-   them in (creating the account on first use) and lands them on the consent
-   screen for this request.
+   already has an account. Lobu emails the user a sign-in link that signs them
+   in (creating the account on first use) and lands them on the approval screen
+   for this request.
+
+   Never forward, paste, or relay that emailed sign-in link into a chat or any
+   other channel. It is a personal, single-use sign-in link meant only for the
+   recipient's inbox; anyone who opens it can use it up or sign in as the
+   recipient. Share the \`user_code\` and \`verification_uri\` instead.
 
 4. Poll the token endpoint until the user approves:
    \`\`\`http
@@ -90,6 +117,10 @@ token response arrives in secure storage that survives process restarts. Do not
 keep the credential only in memory, a temporary filesystem, or an ephemeral job
 container. If your runtime cannot retain it,
 tell the user before starting instead of asking for repeated approvals.
+
+Do not call \`${baseUrl}/oauth/revoke\` when a task or session ends. Revoke only
+when the user asks to disconnect; revoking at the end of each task forces the
+user to approve again every time.
 
 Serialize refreshes for each stored credential. Reload it before refreshing,
 then atomically replace both tokens after a successful response. If refresh
