@@ -41,6 +41,7 @@ export interface OperationFailureOutcome {
 	dependencyReason?: string;
 	mayHaveChangedTarget?: boolean;
 	repairVersion?: string;
+	repairAccessInstruction?: string;
 	fix?: OperationFix;
 	connectorKey?: string;
 	/**
@@ -51,6 +52,7 @@ export interface OperationFailureOutcome {
 }
 
 function recoveryStep(outcome: OperationFailureOutcome): string {
+	if (outcome.repairAccessInstruction) return outcome.repairAccessInstruction;
 	if (outcome.fix) return operationFixInstruction(outcome.fix);
 	if (outcome.dependencyReason === "browser_offline") {
 		return "Check whether the paired browser has reconnected. If it is still offline, ask the user to bring the browser online before trying again.";

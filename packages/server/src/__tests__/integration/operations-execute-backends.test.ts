@@ -2253,7 +2253,7 @@ describe("operations.execute backend lifecycle", () => {
 		expect(shared.next_action).not.toContain("getConnectorSource");
 		const replay = async (caller: ToolContext) => await manageOperations({
 			...args, idempotency_key: "workspace-source-failure",
-		}, {} as Env, caller) as { run_id: number; next_action: string };
+		}, {} as Env, caller) as { run_id: number; next_action: string; fix?: { url?: string } };
 		// Install this workspace's editable source at the exact version the run used.
 		const [owned] = await sql`
 			INSERT INTO connector_versions (organization_id, connector_key, version, compiled_code,
@@ -2269,11 +2269,37 @@ describe("operations.execute backend lifecycle", () => {
 			expect(await manageOperations(args, {} as Env, ctx)).toMatchObject({ next_action: shared.next_action });
 			const failed = await replay(ctx);
 			expect(failed.next_action).toContain("getConnectorSource");
-			expect(await replay({ ...ctx, adminTools: ["manage_agents"] })).toMatchObject({
+			expect(await replay({ ...ctx, memberRole: "member" })).toMatchObject({
 				fix: { action: "ask_admin", who: "workspace_admin" },
 				next_action: expect.not.stringContaining("getConnectorSource"),
 			});
-			expect((await replay({ ...ctx, scopes: ["mcp:read", "mcp:write"] })).next_action).not.toContain("getConnectorSource");
+			const restricted = { ...ctx, scopes: ["mcp:read", "mcp:write"] };
+			const oauth = { ...restricted, tokenType: "oauth" as const, clientId: "test-repair-app" };
+			const login = await replay(oauth);
+			expect(login).toMatchObject({
+				run_id: failed.run_id,
+				fix: { action: "raise_access", who: "you", url: expect.stringContaining("/agents/connected/test-repair-app?grant=1&level=admin") },
+			});
+			const url = login.fix?.url;
+			expect(login.next_action).toContain(url);
+			const { runSdkScript } = await import("../../tools/sdk_run");
+			const sdk = await runSdkScript({
+				title: "Read failed run recovery",
+				script: `export default async (_, client) => client.operations.execute(${JSON.stringify({
+					...args, idempotency_key: "workspace-source-failure",
+				})})`,
+			}, {} as Env, oauth);
+			expect(sdk.error).toMatchObject({ fix: { action: "raise_access", who: "you", url } });
+			const pat = await replay({ ...restricted, tokenType: "pat" });
+			expect(pat).toMatchObject({ fix: { action: "raise_access", who: "you" } });
+			expect(pat).not.toHaveProperty("fix.url");
+			expect(pat.next_action).toContain("mcp:admin");
+			const unlinked = await replay({ ...oauth, clientId: null });
+			expect(unlinked).toMatchObject({ fix: { action: "raise_access", who: "you" } });
+			expect(unlinked).not.toHaveProperty("fix.url");
+			const limited = await replay({ ...oauth, adminTools: ["manage_agents"] });
+			expect(limited).not.toHaveProperty("fix");
+			expect(limited.next_action).toContain("manage_connections");
 			await sql`UPDATE runs SET claimed_by = 'synthetic-device-worker' WHERE id = ${failed.run_id}`;
 			expect((await replay(ctx)).next_action).not.toContain("getConnectorSource");
 		} finally {

@@ -10,6 +10,7 @@ export const OperationFixSchema = Type.Object({
     Type.Literal("reconnect"),
     Type.Literal("wake_device"),
     Type.Literal("ask_admin"),
+    Type.Literal("raise_access"),
   ]),
   url: Type.Optional(Type.String()),
   who: Type.Union([Type.Literal("you"), Type.Literal("workspace_admin")]),

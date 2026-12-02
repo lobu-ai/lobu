@@ -666,12 +666,12 @@ export type QuerySdkResponses = {
       fix?: {
         action:
           | "grant_workspace"
-          | "raise_access"
           | "edit_rule"
           | "edit_allowlist"
           | "reconnect"
           | "wake_device"
-          | "ask_admin";
+          | "ask_admin"
+          | "raise_access";
         url?: string;
         who: "you" | "workspace_admin";
         workspace: string | null;
@@ -968,12 +968,12 @@ export type RunSdkResponses = {
       fix?: {
         action:
           | "grant_workspace"
-          | "raise_access"
           | "edit_rule"
           | "edit_allowlist"
           | "reconnect"
           | "wake_device"
-          | "ask_admin";
+          | "ask_admin"
+          | "raise_access";
         url?: string;
         who: "you" | "workspace_admin";
         workspace: string | null;
@@ -5608,7 +5608,7 @@ export type ManageOperationsResponses = {
         status: "failed";
         error_message: string;
         fix?: {
-          action: "reconnect" | "wake_device" | "ask_admin";
+          action: "reconnect" | "wake_device" | "ask_admin" | "raise_access";
           url?: string;
           who: "you" | "workspace_admin";
           workspace: string | null;
