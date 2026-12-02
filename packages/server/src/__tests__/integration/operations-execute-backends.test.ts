@@ -1048,30 +1048,55 @@ describe("operations.execute backend lifecycle", () => {
 		await sql`UPDATE connector_definitions SET browser = ${sql.json({ origins: ["https://example.test"] })} WHERE organization_id = ${orgId} AND key = ${LOCAL}`;
 		await sql`UPDATE connections SET device_worker_id = ${worker.id}::uuid WHERE id = ${localConnectionId}`;
 
-		const result = await manageOperations(
-			{
-				action: "execute",
-				connection_id: localConnectionId,
-				operation_key: "stage_browser",
-				input: { browser_connection_id: Number(browserConnection.id) },
-			},
-			{} as Env,
-			{
-				...ctx,
-				userId: null,
-				memberRole: null,
-				actingAutomationId: automationId,
-				actingRunId: sourceRunId,
-				sourceContext: { source: "automation-run" },
-			},
-		);
+		const execution = {
+			action: "execute",
+			connection_id: localConnectionId,
+			operation_key: "stage_browser",
+			input: { browser_connection_id: Number(browserConnection.id) },
+		};
+		const result = (await manageOperations(execution, {} as Env, {
+			...ctx,
+			userId: null,
+			memberRole: null,
+			actingAutomationId: automationId,
+			actingRunId: sourceRunId,
+			sourceContext: { source: "automation-run" },
+		})) as Record<string, unknown>;
 
+		// The offline browser is a typed, retryable failure for the caller and
+		// for anyone who reads the run later.
 		expect(result).toMatchObject({
 			status: "failed",
+			error_code: "UPSTREAM_UNAVAILABLE",
 			error_message: expect.stringContaining(
 				"The browser this action is set to open in is offline",
 			),
 		});
+		const [stored] = await sql`SELECT run_metadata->>'error_code' AS error_code FROM runs WHERE id = ${Number(result.run_id)}`;
+		expect(stored.error_code).toBe("UPSTREAM_UNAVAILABLE");
+		expect(
+			await manageOperations({ action: "get_run", run_id: Number(result.run_id) }, {} as Env, ctx),
+		).toMatchObject({ run: { status: "failed", error_code: "UPSTREAM_UNAVAILABLE" } });
+
+		// A person's own run is the one counted as an issue, and it stays under
+		// the reason it was already grouped by.
+		const write = vi.spyOn(process.stdout, "write");
+		let logged: string;
+		let direct: Record<string, unknown>;
+		try {
+			direct = (await manageOperations(execution, {} as Env, ctx)) as Record<string, unknown>;
+			logged = write.mock.calls.map(([line]) => String(line)).join("");
+		} finally {
+			write.mockRestore();
+		}
+		const recorded = logged
+			.split("\n")
+			.filter((line) => line.includes('"operation_failure"'))
+			.map((line) => JSON.parse(line.slice(line.indexOf("{"))));
+		expect(direct).toMatchObject({ status: "failed", error_code: "UPSTREAM_UNAVAILABLE" });
+		expect(recorded).toEqual([
+			expect.objectContaining({ run_id: direct.run_id, error_code: "browser_offline", error_kind: "dependency" }),
+		]);
 	});
 
 	it("records an action under the code its Chrome step failed with", async () => {

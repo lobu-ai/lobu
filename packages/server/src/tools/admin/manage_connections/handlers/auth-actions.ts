@@ -4,8 +4,7 @@
 
 import { connectionBrowserResource } from '../../../../connectors/browser-resource';
 import { verifyBrowserConnection } from '../../helpers/verify-browser-connection';
-import { parseDependencyUnavailableError } from '../../../../connectors/dependency-unavailable';
-import { getErrorMessage, isRetryable, type ToolErrorCode } from '@lobu/core';
+import { getErrorMessage, isRetryable, type ToolErrorCode, toToolErrorCode } from '@lobu/core';
 import { probeSlackConnectionIdentity } from '../../../../gateway/connections/chat-connection-service';
 import { getDb } from '../../../../db/client';
 import {
@@ -227,12 +226,9 @@ export async function handleTest(
     }
     const message = 'error' in result ? String(result.error)
       : 'error_message' in result && result.error_message ? String(result.error_message) : 'Browser verification requires completion.';
-    const reason = parseDependencyUnavailableError(message)?.reason;
-    const codes: Record<string, ToolErrorCode> = {
-      browser_offline: 'NETWORK', browser_login_required: 'AUTH_MISSING', browser_account_mismatch: 'AUTH_INVALID',
-      browser_setup_required: 'AUTH_MISSING', browser_upgrade_required: 'VALIDATION', browser_not_declared: 'VALIDATION', browser_binding_mismatch: 'VALIDATION',
-    };
-    const code = reason ? codes[reason] : 'status' in result && result.status === 'timeout' ? 'UPSTREAM_TIMEOUT' : undefined;
+    // The verification run already classified its own failure; report that code.
+    const code = toToolErrorCode((result as { error_code?: unknown }).error_code)
+      ?? ('status' in result && result.status === 'timeout' ? 'UPSTREAM_TIMEOUT' : undefined);
     return { action: 'test', status: 'warning', message, ...(code ? testErrorFields(code) : {}) };
   }
 

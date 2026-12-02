@@ -55,31 +55,35 @@ export function operationFailureScope(
 }
 
 /**
- * The failure as an error-shaped value. A typed code is carried as the error's
- * code and its kind follows from it; otherwise a dependency marker becomes the
- * code.
+ * The failure as an error-shaped value. A dependency marker names the failure
+ * more precisely than the catalog code its caller is given, so its reason is
+ * the error's code and the failure is a dependency's. Otherwise a typed code is
+ * carried as the error's code and its kind follows from it.
  */
 function operationFailureError(failure: OperationFailure) {
-	if (failure.errorCode) {
+	const dependency = parseDependencyUnavailableError(failure.errorMessage);
+	if (dependency) {
 		return {
 			error: {
 				name: "OperationFailed",
-				message: failure.errorMessage,
-				code: failure.errorCode,
+				message: dependency.message,
+				code: dependency.reason,
 			},
-			options: { scope: operationFailureScope(failure) },
+			options: {
+				scope: operationFailureScope(failure),
+				kind: "dependency" as const,
+			},
 		};
 	}
-	const dependency = parseDependencyUnavailableError(failure.errorMessage);
 	return {
 		error: {
 			name: "OperationFailed",
-			message: dependency?.message ?? failure.errorMessage,
-			...(dependency ? { code: dependency.reason } : {}),
+			message: failure.errorMessage,
+			...(failure.errorCode ? { code: failure.errorCode } : {}),
 		},
 		options: {
 			scope: operationFailureScope(failure),
-			kind: dependency ? ("dependency" as const) : ("system" as const),
+			...(failure.errorCode ? {} : { kind: "system" as const }),
 		},
 	};
 }

@@ -61,3 +61,16 @@ export function failedOperationNextAction(
 		? `${base} Then report it so the connector gets fixed: ${report} Put the controls you used, by their visible labels, in data.diagnosis.checked.`
 		: `${base} If Lobu itself looks broken, offer the user a Lobu issue report: ${report}`;
 }
+
+/**
+ * Guidance returned with a run whose wait ended before it reported a result.
+ * Whether anything had claimed the run decides it: an unclaimed run never
+ * started and, being terminal, never will, so running it again repeats nothing;
+ * a claimed run may have acted before the wait ended, and its late result is
+ * discarded, so only the target's own state says whether it did.
+ */
+export function timedOutOperationNextAction(claimed: boolean): string {
+	return claimed
+		? "This action started and the wait ended before it reported a result, so it may have taken effect; a result that arrives late is not recorded. Check the target's current state before running it again."
+		: "This run was never picked up, so the action did not run, and it will not start later. Run it again once its device is online and free (the error says what the device was doing); if it stays unavailable, tell the user which device needs attention.";
+}

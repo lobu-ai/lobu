@@ -348,4 +348,34 @@ describe("manage_operations get_run — internal runs", () => {
 		const card = activity.items.find((item) => Number(item.run_id) === id);
 		expect(card?.body).toBe("Execution timed out after 600000ms");
 	});
+
+	it("returns the typed code a connector run's terminal write stored", async () => {
+		const db = getTestDb();
+		const insert = async (metadata: Record<string, unknown>) => {
+			const [row] = (await db`
+        INSERT INTO runs (organization_id, run_type, action_key, status,
+          error_message, run_metadata, created_at, run_at)
+        VALUES (${orgId}, 'action', 'coded_action', 'failed',
+          'Upstream returned HTTP 429', ${db.json(metadata)}, now(), now())
+        RETURNING id
+      `) as unknown as Array<{ id: number }>;
+			return Number(row.id);
+		};
+		const coded = await insert({ error_code: "RATE_LIMITED" });
+		// Only a catalog code is a code; anything else stored there is not returned.
+		const unknown = await insert({ error_code: "not-a-catalog-code" });
+
+		expect(((await getRun(coded)).run as Record<string, unknown>).error_code).toBe("RATE_LIMITED");
+		expect(((await getRun(unknown)).run as Record<string, unknown>).error_code).toBeNull();
+
+		const listed = (await manageOperations(
+			{ action: "list_runs", operation_key: "coded_action" },
+			env,
+			ctx(),
+		)) as { runs: Array<Record<string, unknown>> };
+		const codeOf = (id: number) =>
+			listed.runs.find((run) => Number(run.id) === id)?.error_code;
+		expect(codeOf(coded)).toBe("RATE_LIMITED");
+		expect(codeOf(unknown)).toBeNull();
+	});
 });

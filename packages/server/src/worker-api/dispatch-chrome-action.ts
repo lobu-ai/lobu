@@ -36,7 +36,7 @@ import { notifyBrowserAuthExpired } from '../notifications/triggers';
 import { waitForDeviceActionRun } from '../tools/admin/device-action-wait';
 import { DEVICE_ONLINE_WINDOW_SECONDS } from '../utils/device-liveness';
 import { DEVICE_PIN_TOMBSTONE_MESSAGES } from '../utils/device-pin-tombstones';
-import { dependencyUnavailableError } from '../connectors/dependency-unavailable';
+import { dependencyUnavailableFailure } from '../connectors/dependency-unavailable';
 import { errorMessage } from '../utils/errors';
 import logger from '../utils/logger';
 import { isUniqueViolation } from '../utils/pg-errors';
@@ -683,22 +683,22 @@ export async function dispatchChromeActionToExtension(params: {
   }
   const browserResource = await connectionBrowserResource(organizationId, parent.connection_id, parent.connector_version);
   if (!browserResource) {
-    return { status: 'failed', error_message: dependencyUnavailableError('browser_not_declared', 'This connection has no declared browser resource for its selected authentication mode.') };
+    return dependencyUnavailableFailure('browser_not_declared', 'This connection has no declared browser resource for its selected authentication mode.');
   }
   if (!browserResource.deviceWorkerId || (browserResource.profileDeviceId && browserResource.profileDeviceId !== browserResource.deviceWorkerId)) {
-    return { status: 'failed', error_message: dependencyUnavailableError('browser_setup_required', 'Choose a paired Chrome browser for this connection before running it.') };
+    return dependencyUnavailableFailure('browser_setup_required', 'Choose a paired Chrome browser for this connection before running it.');
   }
   if (browserResource.online && !browserResource.supportsScopedOrigins) {
-    return { status: 'failed', error_message: dependencyUnavailableError('browser_upgrade_required', BROWSER_EXTENSION_UPDATE_REQUIRED) };
+    return dependencyUnavailableFailure('browser_upgrade_required', BROWSER_EXTENSION_UPDATE_REQUIRED);
   }
   if (parent.target_device_worker_id && parent.target_device_worker_id !== browserResource.deviceWorkerId) {
-    return { status: 'failed', error_message: dependencyUnavailableError('browser_binding_mismatch', 'The connection browser changed after this run was created. Start a new run.') };
+    return dependencyUnavailableFailure('browser_binding_mismatch', 'The connection browser changed after this run was created. Start a new run.');
   }
   const queuedBinding = parent.run_metadata?.browser_binding as Record<string, unknown> | undefined;
   if (queuedBinding && Object.entries(browserBindingSnapshot(browserResource)).some(([key, value]) => queuedBinding[key] !== value)) {
-    return { status: 'failed', error_message: dependencyUnavailableError('browser_binding_mismatch', 'The browser account binding changed after this run was created. Start a new run.') };
+    return dependencyUnavailableFailure('browser_binding_mismatch', 'The browser account binding changed after this run was created. Start a new run.');
   }
-  if (browserResource.profileStatus === 'revoked') return { status: 'failed', error_message: dependencyUnavailableError('browser_setup_required', 'This browser account was revoked. Reconnect it before continuing.') };
+  if (browserResource.profileStatus === 'revoked') return dependencyUnavailableFailure('browser_setup_required', 'This browser account was revoked. Reconnect it before continuing.');
   let scopedInput: Record<string, unknown>;
   try { scopedInput = constrainBrowserInput(browserResource.requirement, actionKey, actionInput); }
   catch (error) { return { status: 'failed', error_message: errorMessage(error) }; }
@@ -786,22 +786,19 @@ export async function dispatchChromeActionToExtension(params: {
   }
 
   if (preferredDeviceWorkerId !== browserResource.deviceWorkerId) {
-    return { status: 'failed', error_message: dependencyUnavailableError('browser_binding_mismatch', 'This operation targets a different browser than the connection. Use a connection bound to that browser account.') };
+    return dependencyUnavailableFailure('browser_binding_mismatch', 'This operation targets a different browser than the connection. Use a connection bound to that browser account.');
   }
   const chromeConnection = await resolveOnlineChromeConnection(organizationId, sql, {
     preferredDeviceWorkerId,
     failIfPreferredOffline: true,
   });
   if (!chromeConnection) {
-    return {
-      status: 'failed',
-      error_message: dependencyUnavailableError(
-        'browser_offline',
-        targetedBrowser
-          ? 'The browser this action is set to open in is offline. Open Chrome with the Owletto extension on that machine and try again.'
-          : 'The Chrome extension selected for this connection is offline. Open Owletto in that browser (and stay signed in) to continue.',
-      ),
-    };
+    return dependencyUnavailableFailure(
+      'browser_offline',
+      targetedBrowser
+        ? 'The browser this action is set to open in is offline. Open Chrome with the Owletto extension on that machine and try again.'
+        : 'The Chrome extension selected for this connection is offline. Open Owletto in that browser (and stay signed in) to continue.',
+    );
   }
 
   let sourceLease = sourceRead ? await sourceBrowserLease(organizationId, parentRunId) : undefined;
@@ -813,7 +810,7 @@ export async function dispatchChromeActionToExtension(params: {
     && verifiedBinding?.account_id === browserResource.accountId;
   if (!params.skipAccountProbe && probe && (!alreadyVerified || (sourceLease && actionKey === 'close_tab'))) {
     if (!browserResource.live || !browserResource.authProfileId) {
-      return { status: 'failed', error_message: dependencyUnavailableError('browser_setup_required', 'Connect this browser account before reading it.') };
+      return dependencyUnavailableFailure('browser_setup_required', 'Connect this browser account before reading it.');
     }
     const probeStep = (key: string, input: Record<string, unknown>) => dispatchChromeActionToExtension({
       ...params, actionKey: key, actionInput: input, skipAccountProbe: true,
@@ -860,12 +857,12 @@ export async function dispatchChromeActionToExtension(params: {
         await notifyBrowserAuthExpired({ orgId: organizationId, connectionId: Number(connection.id),
           connectorKey: connection.connector_key }).catch(error => logger.warn({ error }, 'Browser sign-in notification failed'));
       }
-      return { status: 'failed', interruption: { reason: accountMismatch ? 'account_mismatch' : 'login_required', message: accountMismatch ? 'Browser account changed.' : 'Browser sign-in is required.' }, error_message: accountMismatch
-        ? dependencyUnavailableError('browser_account_mismatch', 'The selected browser is signed into a different account. Restore the original login, then verify this connection again.')
-        : dependencyUnavailableError('browser_login_required', 'Sign in to the provider in the selected browser, then verify this connection again.') };
+      return { interruption: { reason: accountMismatch ? 'account_mismatch' : 'login_required', message: accountMismatch ? 'Browser account changed.' : 'Browser sign-in is required.' }, ...(accountMismatch
+        ? dependencyUnavailableFailure('browser_account_mismatch', 'The selected browser is signed into a different account. Restore the original login, then verify this connection again.')
+        : dependencyUnavailableFailure('browser_login_required', 'Sign in to the provider in the selected browser, then verify this connection again.')) };
     }
     if (!browserResource.accountId && parent.action_key !== BROWSER_VERIFY_OPERATION) {
-      return { status: 'failed', error_message: dependencyUnavailableError('browser_setup_required', 'Verify this browser account before reading it.') };
+      return dependencyUnavailableFailure('browser_setup_required', 'Verify this browser account before reading it.');
     }
     if (parent.action_key === BROWSER_VERIFY_OPERATION) {
       await sql.begin(async tx => {

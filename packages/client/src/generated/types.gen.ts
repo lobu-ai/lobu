@@ -5612,6 +5612,7 @@ export type ManageOperationsResponses = {
         run_id: number;
         status: "timeout";
         error_message: string;
+        next_action: string;
       }
     | {
         action: "list_runs";

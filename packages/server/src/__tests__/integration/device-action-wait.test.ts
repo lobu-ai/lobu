@@ -310,13 +310,15 @@ describe('waitForDeviceActionRun', () => {
 
     const out = await waitForDeviceActionRunWithOptions(runId, org.id, FAST_BUDGETS);
     expect(out.status).toBe('timeout');
+    expect(out.claimed).toBe(false);
 
     const sql = getTestDb();
     const rows = (await sql`
       SELECT status, error_message FROM runs WHERE id = ${runId}
     `) as Array<{ status: string; error_message: string }>;
     expect(rows[0].status).toBe('timeout');
-    expect(rows[0].error_message).toContain('no device claimed the run');
+    // A later getRun or keyed replay reads the stored copy: it says the same.
+    expect(rows[0].error_message).toBe(out.error_message);
   });
 
   it.each([
@@ -748,6 +750,7 @@ describe('waitForDeviceActionRun', () => {
     });
 
     expect(out.status).toBe('timeout');
+    expect(out.claimed).toBe(claimed);
     expect(out.error_message).toContain('caller cancelled the wait or reached its deadline after 8000ms');
     expect(out.error_message).toContain(
       claimed ? 'while the device was executing' : 'before any device claimed the run'
@@ -915,7 +918,7 @@ describe('createConnectorOperationRun — ephemeral expires_at semantics', () =>
     `;
     expect(queuedRows).toHaveLength(1);
     expect(queuedRows[0].status).toBe('timeout');
-    expect(String(queuedRows[0].error_message)).toContain('no device claimed the run');
+    expect(queuedRows[0].error_message).toBe(out.error_message);
     expect(String(queuedRows[0].error_message)).toContain(`device "Busy Chrome" is busy: run ${busy.id}`);
   });
 
@@ -1532,6 +1535,43 @@ describe('device action queued behind a busy device', () => {
     expect(out.status).toBe('timeout');
     expect(out.error_message).toContain(`run ${busyRunId} has been running for`);
     expect((await runRow(out.run_id)).status).toBe('timeout');
+  });
+
+  it('a timed-out execute says whether the action may have run, and a keyed replay says the same', async () => {
+    type TimedOut = { run_id: number; status: string; error_message: string; next_action: string };
+    const execute = (key: string, abortSignal?: AbortSignal) =>
+      manageOperations(
+        { action: 'execute', connection_id: connectionId, operation_key: 'echo', input: {}, idempotency_key: key },
+        {} as Env,
+        { ...toolCtx, abortSignal }
+      ) as Promise<TimedOut>;
+
+    // Never claimed: the wait ends while the run is still queued.
+    const aborted = new AbortController();
+    aborted.abort();
+    const unclaimed = await execute('timeout-unclaimed', aborted.signal);
+    expect(unclaimed.status).toBe('timeout');
+    expect(unclaimed.next_action).toEqual(expect.any(String));
+
+    // Claimed: the device takes the run, then the caller's wait ends mid-action.
+    const controller = new AbortController();
+    const pending = execute('timeout-claimed', controller.signal);
+    let claimedRunId: number | undefined;
+    for (let attempt = 0; attempt < 50 && claimedRunId == null; attempt++) {
+      claimedRunId = (await poll(1)).run_id;
+      if (claimedRunId == null) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(claimedRunId).toEqual(expect.any(Number));
+    controller.abort();
+    const claimed = await pending;
+    expect(claimed).toMatchObject({ run_id: claimedRunId, status: 'timeout' });
+    // The two phases call for opposite next steps, so the advice must differ.
+    expect(claimed.next_action).toEqual(expect.any(String));
+    expect(claimed.next_action).not.toBe(unclaimed.next_action);
+
+    // The same key replays the stored run, with the same message and advice.
+    expect(await execute('timeout-unclaimed')).toEqual(unclaimed);
+    expect(await execute('timeout-claimed')).toEqual(claimed);
   });
 
   it('a caller whose wait ends for an idle device keeps the plain abort message', async () => {
