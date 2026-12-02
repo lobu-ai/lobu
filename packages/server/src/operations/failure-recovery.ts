@@ -33,7 +33,7 @@ export async function failureRecovery(
 					AND cv.connector_key = r.connector_key AND cv.version = r.connector_version
 				WHERE r.organization_id = ${ctx.organizationId} AND r.id = ${runId}
 					AND starts_with(r.claimed_by, ${GATEWAY_INLINE_OWNER_PREFIX}) AND r.exit_reason = 'error_message'
-					AND cv.source_code IS NOT NULL AND cv.source_complete IS TRUE AND cv.compiled_code IS NOT NULL
+					AND cv.created_at <= r.created_at AND cv.source_code IS NOT NULL AND cv.source_complete IS TRUE AND cv.compiled_code IS NOT NULL
 			`;
 			if (!row) return {};
 			try {

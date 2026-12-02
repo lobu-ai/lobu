@@ -453,7 +453,8 @@ describe("operations.execute backend lifecycle", () => {
 							authorization: new Headers(init?.headers).get("authorization"),
 						});
 					}
-					if (body.value === "rate-limit") return new Response("Slow down", { status: 429 });
+					if (body.value === "auth-rejected") return new Response("Credential rejected", { status: 401 });
+				if (body.value === "rate-limit") return new Response("Slow down", { status: 429 });
 				if (body.value === "nul-failure") {
 						return new Response("upstream\u0000failed", { status: 500 });
 					}
@@ -2224,9 +2225,10 @@ describe("operations.execute backend lifecycle", () => {
 	it("links to reauthorization only while the failed connection needs it", async () => {
 		const sql = getTestDb();
 		const args = { action: "execute" as const, connection_id: httpConnectionId, operation_key: "create_item",
-			input: { body: { value: "nul-failure" } }, idempotency_key: "revoked-auth-replay" };
-		const first = await manageOperations(args, {} as Env, ctx) as { run_id: number };
-		await sql`UPDATE runs SET run_metadata = run_metadata || '{"error_code":"AUTH_INVALID"}'::jsonb WHERE id = ${first.run_id}`;
+			input: { body: { value: "auth-rejected" } }, idempotency_key: "revoked-auth-replay" };
+		const first = await manageOperations(args, {} as Env, ctx);
+		expect(first).toMatchObject({ status: "failed", error_code: "AUTH_INVALID" });
+		expect(first).not.toHaveProperty("fix");
 		const [profile] = await sql`SELECT ap.id, ap.status FROM auth_profiles ap
 			JOIN connections c ON c.auth_profile_id = ap.id WHERE c.id = ${httpConnectionId}`;
 		await sql`UPDATE auth_profiles SET status = 'revoked' WHERE id = ${profile.id}`;
@@ -2247,11 +2249,11 @@ describe("operations.execute backend lifecycle", () => {
 			action: "execute" as const, connection_id: localConnectionId, operation_key: "echo",
 			input: { value: "nul-error" }, idempotency_key: "retained-isolate-failure",
 		};
-		const failed = await manageOperations(args, {} as Env, ctx) as { run_id: number };
-		await sql`UPDATE runs SET exit_reason = 'error_message' WHERE id = ${failed.run_id}`;
-		const replay = async (caller: ToolContext) =>
-			await manageOperations(args, {} as Env, caller) as { next_action: string };
-		expect((await replay(ctx)).next_action).not.toContain("getConnectorSource");
+		const shared = await manageOperations(args, {} as Env, ctx) as { run_id: number; next_action: string };
+		expect(shared.next_action).not.toContain("getConnectorSource");
+		const replay = async (caller: ToolContext) => await manageOperations({
+			...args, idempotency_key: "workspace-source-failure",
+		}, {} as Env, caller) as { run_id: number; next_action: string };
 		// Install this workspace's editable source at the exact version the run used.
 		const [owned] = await sql`
 			INSERT INTO connector_versions (organization_id, connector_key, version, compiled_code,
@@ -2259,11 +2261,14 @@ describe("operations.execute backend lifecycle", () => {
 			SELECT ${orgId}, cv.connector_key, cv.version, cv.compiled_code, cv.compile_config_hash,
 				cv.compiled_code, true FROM connector_versions cv
 			JOIN runs r ON r.connector_key = cv.connector_key AND r.connector_version = cv.version
-			WHERE cv.organization_id IS NULL AND r.id = ${failed.run_id}
+			WHERE cv.organization_id IS NULL AND r.id = ${shared.run_id}
 			RETURNING id
 		`;
 		try {
-			expect((await replay(ctx)).next_action).toContain("getConnectorSource");
+			// A later install cannot turn the earlier shared run into an editable failure.
+			expect(await manageOperations(args, {} as Env, ctx)).toMatchObject({ next_action: shared.next_action });
+			const failed = await replay(ctx);
+			expect(failed.next_action).toContain("getConnectorSource");
 			expect(await replay({ ...ctx, adminTools: ["manage_agents"] })).toMatchObject({
 				fix: { action: "ask_admin", who: "workspace_admin" },
 				next_action: expect.not.stringContaining("getConnectorSource"),
