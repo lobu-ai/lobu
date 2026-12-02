@@ -29,7 +29,7 @@ function shouldWarn(error: unknown, ctx: ToolContext): boolean {
   return !ctx.abortSignal?.aborted && error instanceof ToolUserError;
 }
 
-async function enforceActionAccess(toolName: string, action: string, ctx: ToolContext): Promise<void> {
+export async function enforceActionAccess(toolName: string, action: string, ctx: ToolContext): Promise<void> {
   const requiredAccess = getRequiredAccessLevel(toolName, { action }, false);
   enforceAdminToolAllowlist(requiredAccess, toolName, ctx.adminTools);
   // Automation reactions and other in-process system calls historically run with

@@ -1,3 +1,5 @@
+import { parseDependencyUnavailableError } from "../../../../connectors/dependency-unavailable";
+import { enforceActionAccess } from "../../action-router";
 import { authorizeRecoveryAction } from '../../../../lib/browser-recovery';
 import { BROWSER_VERIFY_OPERATION } from '@lobu/connector-sdk';
 import { connectionBrowserGrant } from '../../../../connectors/browser-resource';
@@ -34,6 +36,7 @@ import { type ActionApprovalNotificationContext, notifyActionApprovalNeeded } fr
 import { resolveApprovalChatOrigin } from "../../approval-delivery";
 import { getOperationForConnection } from "../../../../operations/connector-operations";
 import {
+	GATEWAY_INLINE_OWNER_PREFIX,
 	keepInlineRunLeaseAlive,
 	LOST_LEASE_MESSAGE,
 } from "../../../../runs/run-lease";
@@ -831,6 +834,7 @@ async function replayExistingOperationRun(
 			: claim.errorMessage ?? `Run ${claim.runId} ended with status '${claim.status}'.`,
 		claim.actionOutput,
 		connectorKey,
+		ctx,
 		operation,
 		claim.status === "failed",
 		claim.errorCode,
@@ -864,27 +868,57 @@ function reportedOutput(output: unknown): { output?: unknown } {
 	return { output };
 }
 
+/** Only a thrown isolate error in this workspace's own executable source qualifies. */
+async function editableFailureVersion(runId: number, connectorKey: string, ctx: ToolContext): Promise<string | undefined> {
+	if (findBundledConnectorFile(connectorKey)) return undefined;
+	try {
+		await enforceActionAccess("manage_connections", "update_connector_source", ctx);
+		const [row] = await getDb()<{ version: string }>`
+			SELECT cv.version FROM runs r
+			JOIN connector_versions cv ON cv.organization_id = r.organization_id
+				AND cv.connector_key = r.connector_key AND cv.version = r.connector_version
+			WHERE r.organization_id = ${ctx.organizationId} AND r.id = ${runId}
+				AND starts_with(r.claimed_by, ${GATEWAY_INLINE_OWNER_PREFIX})
+				AND r.exit_reason = 'error_message' AND cv.source_code IS NOT NULL
+				AND cv.source_complete IS TRUE AND cv.compiled_code IS NOT NULL
+		`;
+		return row?.version;
+	} catch {
+		// Optional recovery advice must never replace the original operation error.
+		return undefined;
+	}
+}
+
 /**
  * A run that ended without a result, as the caller sees it. When `recorded`,
  * the terminal write logged it as an issue occurrence and `failure_fingerprint`
  * is the grouping key it used, so a report that cites it joins that issue.
  * `next_action` says what to do instead of retrying.
  */
-function failedExecuteResult(
+async function failedExecuteResult(
 	runId: number,
 	errorMessage: string,
 	output: unknown,
 	connectorKey: string,
+	ctx: ToolContext,
 	operation: OperationDescriptor,
 	recorded: boolean,
 	/** Why the run failed, when it recorded a typed code: an admission refusal, a device's report or an inline failure's structure. */
 	errorCode?: ToolErrorCode | null,
-): ManageOperationsResult {
+): Promise<ManageOperationsResult> {
+	const dependency = parseDependencyUnavailableError(errorMessage);
+	const pageUnrecognized = operation.backend_config.backend === "local_action" &&
+		operation.backend_config.browser === true &&
+		(output as { code?: unknown } | null)?.code === "page_unrecognized";
+	const repairVersion = recorded && !dependency && !pageUnrecognized && (!errorCode || errorCode === "INTERNAL") &&
+		operation.backend === "local_action"
+		? await editableFailureVersion(runId, connectorKey, ctx)
+		: undefined;
 	const failed: ManageOperationsResult = {
 		action: "execute",
 		run_id: runId,
 		status: "failed",
-		error_message: errorMessage,
+		error_message: dependency?.message ?? errorMessage,
 		...(recorded
 			? {
 					failure_fingerprint: describeOperationFailure({
@@ -897,10 +931,12 @@ function failedExecuteResult(
 			: {}),
 		next_action: failedOperationNextAction({
 			recorded,
-			pageUnrecognized:
-				operation.backend_config.backend === "local_action" &&
-				operation.backend_config.browser === true &&
-				(output as { code?: unknown } | null | undefined)?.code === "page_unrecognized",
+			pageUnrecognized,
+			errorCode,
+			dependencyReason: dependency?.reason,
+			mayHaveChangedTarget: recorded && operation.kind === "write",
+			connectorKey,
+			repairVersion,
 		}),
 		...reportedOutput(output),
 	};
@@ -1542,6 +1578,7 @@ export async function dispatchAdmittedRun(p: {
 			operationFailureMessage(runId, result.error_message),
 			result.output,
 			connection.connector_key,
+			ctx,
 			operation,
 			!result.cancelled,
 			result.error_code,
@@ -1557,6 +1594,7 @@ export async function dispatchAdmittedRun(p: {
 			"Inline execution requires a claimed run.",
 			undefined,
 			connection.connector_key,
+			ctx,
 			operation,
 			false,
 		);
@@ -1587,6 +1625,7 @@ export async function dispatchAdmittedRun(p: {
 		result.error_message,
 		result.output,
 		connection.connector_key,
+		ctx,
 		operation,
 		true,
 		result.error_code,

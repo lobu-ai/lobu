@@ -1,3 +1,4 @@
+import { parseDependencyUnavailableError } from "../../../../connectors/dependency-unavailable";
 import { deepRedactSecrets } from "@lobu/core";
 import {
 	GetRunAction,
@@ -90,8 +91,11 @@ function publicRunRecord(
 	row: Record<string, unknown>,
 	skillBodies: boolean,
 ): Record<string, unknown> {
+	const dependency = row.run_type === "action" && typeof row.error_message === "string"
+		? parseDependencyUnavailableError(row.error_message) : null;
 	const publicRecord: Record<string, unknown> = {
 		...row,
+		...(dependency ? { error_message: dependency.message } : {}),
 		input:
 			row.run_type === "internal" &&
 			ENTITY_CHANGE_ACTION_KEYS.some(
