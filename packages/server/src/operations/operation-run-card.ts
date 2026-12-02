@@ -5,6 +5,7 @@
  */
 
 import { deepRedactSecrets, isSecretKey, REDACTED_SENTINEL, type ToolErrorCode } from "@lobu/core";
+import type { ConnectorExecutionDiagnostics } from "@lobu/connector-worker/executor/interface";
 import { getDb } from "../db/client";
 import { ApprovalKind, approvalContext, highApprovalImpact, normalApprovalImpact } from "../utils/approval-context";
 import type { OperationDescriptor } from "./types";
@@ -52,6 +53,8 @@ export function autoOperationCardOriginId(runId: number): string {
 /** `metadata.status` on a dispatch card that needed no human decision. */
 export const AUTO_APPROVED_CARD_STATUS = "auto_approved";
 
+export type InlineFailureDiagnostics = Pick<ConnectorExecutionDiagnostics, "outputTail" | "exitReason">;
+
 export type InlineOperationTerminal =
 	| { status: "completed"; output: Record<string, unknown> }
 	| {
@@ -60,6 +63,7 @@ export type InlineOperationTerminal =
 			output?: Record<string, unknown> | null;
 			/** The typed cause, when the failure's structure names one. */
 			errorCode?: ToolErrorCode;
+			diagnostics?: InlineFailureDiagnostics;
 	  };
 
 /**
@@ -85,6 +89,7 @@ export async function terminalizeInlineOperationRun(
 	terminal: InlineOperationTerminal,
 ): Promise<boolean> {
 	const failed = await getDb().begin(async (tx) => {
+		const diagnostics = terminal.status === "failed" ? terminal.diagnostics : undefined;
 		const output = terminal.output ?? null;
 		const errorMessage =
 			terminal.status === "failed" ? terminal.errorMessage : null;
@@ -102,6 +107,7 @@ export async function terminalizeInlineOperationRun(
 			SET status = ${terminal.status},
 			    completed_at = NOW(),
 			    error_message = ${errorMessage}
+			    ${diagnostics ? tx`, output_tail = ${diagnostics.outputTail || null}, exit_reason = ${diagnostics.exitReason}` : tx``}
 			    ${output === null ? tx`` : tx`, action_output = ${tx.json(output)}`}
 			    ${errorCode ? tx`, run_metadata = COALESCE(run_metadata, '{}'::jsonb) || ${tx.json({ error_code: errorCode })}::jsonb` : tx``}
 			WHERE id = ${runId}

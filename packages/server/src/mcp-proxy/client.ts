@@ -548,7 +548,7 @@ export async function callTool(
   args: Record<string, unknown>,
   connectionId: number,
   options?: { signal?: AbortSignal; timeoutMs?: number }
-): Promise<{ content: unknown[]; isError: boolean; errorCode?: ToolErrorCode }> {
+): Promise<{ content: unknown[]; structuredContent?: Record<string, unknown>; isError: boolean; errorCode?: ToolErrorCode }> {
   let credentials = await resolveCredentialsByConnectionId(connectionId, orgId);
   let canRefreshAfter401 = true;
 
@@ -643,7 +643,7 @@ export async function callTool(
   return {
     content: response.result?.content ?? [],
     isError: response.result?.isError ?? false,
-    ...(response.result?.isError === true ? { errorCode: 'ACTION_FAILED' as const } : {}),
+    ...(response.result?.isError === true ? { errorCode: 'ACTION_FAILED' as const, structuredContent: response.result.structuredContent } : {}),
   };
 }
 

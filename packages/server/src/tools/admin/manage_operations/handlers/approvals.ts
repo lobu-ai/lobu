@@ -1600,6 +1600,7 @@ export async function handleApprove(
 			UPDATE runs SET status = 'failed', completed_at = NOW(),
 				action_output = ${result.output ? tx.json(result.output) : null},
 				error_message = ${result.error_message}
+				${result.diagnostics ? tx`, output_tail = ${result.diagnostics.outputTail || null}, exit_reason = ${result.diagnostics.exitReason}` : tx``}
 				${result.error_code ? tx`, run_metadata = COALESCE(run_metadata, '{}'::jsonb) || ${tx.json({ error_code: result.error_code })}::jsonb` : tx``}
 			WHERE id = ${args.run_id} AND organization_id = ${ctx.organizationId}
 			${runLeaseFence(tx, inlineOwner)}

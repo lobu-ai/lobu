@@ -1,3 +1,5 @@
+import { failedRunIdentity, redactTraceValue, safeErrorDetails } from "../utils/error-details";
+export { safeErrorDetails } from "../utils/error-details";
 /**
  * Compiles a TypeScript user-script via esbuild, runs it in a V8 isolate, and
  * bridges SDK calls back to the host. Output is bounded per-purpose: interactive
@@ -212,7 +214,6 @@ const DEFAULT_LIMITS: Required<RunLimits> = {
 export const MAX_SCRIPT_TIMEOUT_MS = 180_000;
 export const MAX_SLEEP_MS = 30_000;
 const MAX_TRACE_ARGS_BYTES = 8192;
-const MAX_ERROR_DETAILS_BYTES = 16_384;
 export const MAX_SCRIPT_ERROR_NAME_BYTES = 256;
 export const MAX_SCRIPT_ERROR_MESSAGE_BYTES = 16_384;
 export const MAX_SCRIPT_ERROR_STACK_BYTES = 32_768;
@@ -244,39 +245,9 @@ class SandboxRuntimeFailure extends Error {
 		this.name = reason;
 	}
 }
-const SENSITIVE_TRACE_KEY =
-	/(api[_-]?key|apikey|auth[_-]?data|auth[_-]?values|authorization|cookie|credential|password|private[_-]?key|secret|token)/i;
-
 function jsonBytes(value: unknown): number {
 	const json = JSON.stringify(value);
 	return json === undefined ? 0 : Buffer.byteLength(json, "utf8");
-}
-
-function redactTraceValue(
-	value: unknown,
-	depth = 0,
-	ancestors = new WeakSet<object>(),
-): unknown {
-	if (depth > 8) return "[truncated]";
-	if (typeof value === "bigint") return value.toString();
-	if (!value || typeof value !== "object") return value;
-	if (ancestors.has(value)) return "[circular]";
-	ancestors.add(value);
-	try {
-		if (Array.isArray(value)) {
-			return value.map((item) => redactTraceValue(item, depth + 1, ancestors));
-		}
-		return Object.fromEntries(
-			Object.entries(value as Record<string, unknown>).map(([key, child]) => [
-				key,
-				SENSITIVE_TRACE_KEY.test(key)
-					? "[redacted]"
-					: redactTraceValue(child, depth + 1, ancestors),
-			]),
-		);
-	} finally {
-		ancestors.delete(value);
-	}
 }
 
 function traceArgs(args: unknown[]): unknown[] {
@@ -286,59 +257,6 @@ function traceArgs(args: unknown[]): unknown[] {
 		return [{ truncated: true, bytes: Buffer.byteLength(json, "utf8") }];
 	}
 	return JSON.parse(json) as unknown[];
-}
-
-const ISSUE_FINGERPRINT = /^[0-9a-f]{32}$/;
-
-/**
- * The host-generated keys of a failed run, kept when its details are too large
- * to send: the caller still gets the run to inspect, and telemetry still knows
- * the failure was already recorded.
- */
-function failedRunIdentity(value: unknown): {
-	run_id?: number;
-	failure_fingerprint?: string;
-} {
-	if (value === null || typeof value !== "object") return {};
-	const { run_id: runId, failure_fingerprint: fingerprint } = value as Record<
-		string,
-		unknown
-	>;
-	return {
-		...(typeof runId === "number" && Number.isSafeInteger(runId)
-			? { run_id: runId }
-			: {}),
-		...(typeof fingerprint === "string" && ISSUE_FINGERPRINT.test(fingerprint)
-			? { failure_fingerprint: fingerprint }
-			: {}),
-	};
-}
-
-export function safeErrorDetails(value: unknown): unknown {
-	try {
-		const redacted = redactTraceValue(value);
-		const json = JSON.stringify(redacted);
-		if (typeof json !== "string") {
-			return {
-				truncated: true,
-				message: "Structured SDK error details were not JSON-serializable.",
-			};
-		}
-		if (Buffer.byteLength(json, "utf8") <= MAX_ERROR_DETAILS_BYTES) {
-			return redacted;
-		}
-		return {
-			truncated: true,
-			bytes: Buffer.byteLength(json, "utf8"),
-			message: "Structured SDK error details exceeded the transport limit.",
-			...failedRunIdentity(redacted),
-		};
-	} catch {
-		return {
-			truncated: true,
-			message: "Structured SDK error details could not be serialized safely.",
-		};
-	}
 }
 
 const MAX_RETURN_PREVIEW_BYTES = 262_144;
