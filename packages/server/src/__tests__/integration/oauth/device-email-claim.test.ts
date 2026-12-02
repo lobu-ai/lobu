@@ -13,8 +13,9 @@
  * returns the opaque 202.
  */
 
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { render } from '@react-email/render';
+import { clearAuthCacheForTests } from '../../../auth/index';
 import { MagicLinkEmail } from '../../../email/templates/magic-link';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import { createTestSession, createTestUser } from '../../setup/test-fixtures';
@@ -211,6 +212,72 @@ describe('POST /oauth/device/email — agent account claim', () => {
     });
     expect(junkInfo.status).toBe(200);
     expect(await junkInfo.json()).toMatchObject({ logo_uri: null, client_uri: null });
+  });
+});
+
+describe('emailed magic link', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    // The send callback closes over the env it was built with.
+    clearAuthCacheForTests();
+  });
+
+  // Delivers through the real Cloudflare send path with only the provider's
+  // HTTP endpoint answered locally, and returns the link the recipient got.
+  async function deliveredLink(userCode: string, email: string): Promise<URL> {
+    const realFetch = globalThis.fetch;
+    const sent: Array<{ text: string }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const target = input instanceof Request ? input.url : String(input);
+      if (!target.startsWith('https://api.cloudflare.com/')) return realFetch(input, init);
+      sent.push(JSON.parse(String(init?.body)));
+      return Response.json({
+        success: true,
+        errors: [],
+        messages: [],
+        result: {
+          delivered: [email],
+          message_id: 'synthetic-message',
+          permanent_bounces: [],
+          queued: [],
+          suppressed_recipients: [],
+        },
+      });
+    });
+    clearAuthCacheForTests();
+    const res = await post('/oauth/device/email', {
+      body: { user_code: userCode, email },
+      env: {
+        CLOUDFLARE_EMAIL_API_TOKEN: 'synthetic-email-token',
+        CLOUDFLARE_EMAIL_ACCOUNT_ID: 'synthetic-account',
+        EMAIL_FROM_AUTH: 'Lobu <auth@example.com>',
+      },
+    });
+    expect(res.status).toBe(202);
+    expect(sent).toHaveLength(1);
+    const link = sent[0].text.split(/\s+/).find((word) => word.includes('token='));
+    expect(link).toBeDefined();
+    return new URL(String(link));
+  }
+
+  it('opens the confirm page, which a crawler can fetch without consuming the token', async () => {
+    const userCode = await pendingUserCode();
+    const link = await deliveredLink(userCode, `confirm-${Date.now()}@example.com`);
+    const consentPath = `/oauth/device?user_code=${encodeURIComponent(userCode)}`;
+
+    expect(link.pathname).toBe('/auth/magic-link');
+    expect(link.searchParams.get('token')).toBeTruthy();
+    expect(link.searchParams.get('callbackURL')).toBe(consentPath);
+    expect(link.searchParams.get('newUserCallbackURL')).toBe(consentPath);
+
+    // A link-preview crawler opening the emailed URL.
+    await get(`${link.pathname}${link.search}`, { headers: { accept: 'text/html' } });
+
+    // The person's Continue click: the page's query, forwarded to verify.
+    const verify = await get(`/api/auth/magic-link/verify${link.search}`);
+    expect(verify.status).toBe(302);
+    expect(verify.headers.get('location')).toBe(`http://localhost${consentPath}`);
+    expect(verify.headers.get('set-cookie')).toContain('session_token=');
   });
 });
 
