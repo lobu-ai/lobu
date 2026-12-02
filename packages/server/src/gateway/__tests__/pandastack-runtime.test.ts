@@ -205,7 +205,11 @@ function fakeApi() {
       sandboxes.push(sb);
       return json(sb, 201);
     }
-    if (method === "PUT" && u.pathname.endsWith("/network")) return json(body);
+    if (method === "PUT" && u.pathname.endsWith("/network")) {
+      const id = u.pathname.split("/")[3];
+      if (!sandboxes.some((sb) => sb.id === id)) return json({ error: "sandbox not found" }, 404);
+      return json(body);
+    }
     if (method === "DELETE") return new Response(null, { status: 204 });
     if (method === "POST" && u.pathname.endsWith("/exec/stream")) {
       if (execStatus !== 200) {
@@ -363,15 +367,28 @@ describe("pandastack provider exec", () => {
     expect(r.meta?.id).toBe("sb-1");
   });
 
-  test("a sandbox gone since the last command (404) is created again, once", async () => {
+  test("an exec 404 drops the cached id and looks the sandbox up again, once", async () => {
     const api = fakeApi();
     useFake(api);
     await pandastackGatewayRuntimeProvider.exec(ctx);
-    api.sandboxes.splice(0); // reaped or deleted
     api.setExecStatus(404);
     const r = await pandastackGatewayRuntimeProvider.exec(ctx);
     expect(r.exitCode).toBe(0);
+    expect(r.meta?.id).toBe("sb-1");
+    // The retry listed the account's sandboxes instead of trusting the cache.
+    expect(api.calls.filter((c) => c.method === "GET")).toHaveLength(3);
+  });
+
+  test("a cached sandbox deleted since the last command is created again, not stuck", async () => {
+    const api = fakeApi();
+    useFake(api);
+    await pandastackGatewayRuntimeProvider.exec(ctx);
+    api.sandboxes.splice(0); // reaped or deleted: the network PUT answers 404
+    const r = await pandastackGatewayRuntimeProvider.exec(ctx);
+    expect(r.exitCode).toBe(0);
     expect(r.meta?.id).toBe("sb-2");
+    const again = await pandastackGatewayRuntimeProvider.exec(ctx);
+    expect(again.meta?.id).toBe("sb-2");
     const creates = api.calls.filter((c) => c.method === "POST" && c.path === "/v1/sandboxes");
     expect(creates).toHaveLength(2);
   });

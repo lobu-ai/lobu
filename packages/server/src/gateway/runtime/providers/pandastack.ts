@@ -474,7 +474,8 @@ async function findByName(client: PandaStackClient, name: string): Promise<Sandb
 async function sandboxForRequest(
   client: PandaStackClient,
   ctx: RuntimeExecContext,
-  network: PandaStackNetworkPolicy
+  network: PandaStackNetworkPolicy,
+  retryGone = true
 ): Promise<string> {
   const name = stableSandboxName(ctx);
   let id = idByName.get(name);
@@ -498,7 +499,20 @@ async function sandboxForRequest(
     }
   }
   remember(idByName, name, id);
-  if (!ruleSet) await client.setNetwork(id, network);
+  if (!ruleSet) {
+    try {
+      await client.setNetwork(id, network);
+    } catch (error) {
+      // The sandbox was deleted or reaped since it was cached or listed: drop
+      // it and look up or create the conversation's sandbox once more.
+      if (retryGone && error instanceof PandaStackApiError && error.status === 404) {
+        logger.warn({ id }, "PandaStack sandbox gone; looking it up again");
+        forget(name, id);
+        return sandboxForRequest(client, ctx, network, false);
+      }
+      throw error;
+    }
+  }
   return id;
 }
 
