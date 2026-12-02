@@ -5,6 +5,7 @@ import { authzScopeFromToolContext } from "../authz/scope";
 import { getDb } from "../db/client";
 import { GATEWAY_INLINE_OWNER_PREFIX } from "../runs/run-lease";
 import { AccessDeniedError } from "../tools/access-control";
+import { accessRemedyOf, loginGrantUrl } from "../tools/access-fix";
 import { enforceActionAccess } from "../tools/admin/action-router";
 import { callerIsAdmin } from "../tools/admin/helpers/db-helpers";
 import type { ToolContext } from "../tools/registry";
@@ -13,7 +14,7 @@ import { findBundledConnectorFile } from "../utils/connector-catalog";
 import { DEVICE_ONLINE_WINDOW_SECONDS } from "../utils/device-liveness";
 import { buildConnectionAuthUrl } from "../utils/url-builder";
 
-type FailureRecovery = { fix?: OperationFix; repairVersion?: string };
+type FailureRecovery = { fix?: OperationFix; repairVersion?: string; repairAccessInstruction?: string };
 
 /** Recheck the saved run, current connection and device ownership before generating a human link. */
 export async function failureRecovery(
@@ -41,8 +42,15 @@ export async function failureRecovery(
 				return { repairVersion: row.version };
 			} catch (error) {
 				if (!(error instanceof AccessDeniedError)) throw error;
-				const { ownerSlug } = await getOrgUrlContext(ctx);
-				return { fix: { action: "ask_admin", who: "workspace_admin", workspace: ownerSlug } };
+				const remedy = accessRemedyOf(error);
+				if (!remedy || remedy.kind === "grant_workspace") return { repairAccessInstruction: error.message };
+				const { ownerSlug: workspace } = await getOrgUrlContext(ctx);
+				if (remedy.kind === "ask_admin") return { fix: { action: "ask_admin", who: "workspace_admin", workspace } };
+				const url = workspace && loginGrantUrl(workspace, remedy.level, ctx);
+				return {
+					fix: { action: "raise_access", who: "you", workspace, ...(url ? { url } : {}) },
+					...(ctx.tokenType === "pat" ? { repairAccessInstruction: error.message } : {}),
+				};
 			}
 		}
 		if (!ctx.userId) return {};

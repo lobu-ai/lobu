@@ -22,7 +22,6 @@ export const AccessFixSchema = Type.Object(
     ...OperationFixSchema.properties,
     action: Type.Union([
       Type.Literal('grant_workspace'),
-      Type.Literal('raise_access'),
       Type.Literal('edit_rule'),
       Type.Literal('edit_allowlist'),
       OperationFixSchema.properties.action,
@@ -93,6 +92,11 @@ export function accessFixOf(value: unknown): AccessFix | null {
 }
 
 export function operationFixInstruction(fix: OperationFix): string {
+  if (fix.action === 'raise_access') {
+    return fix.url
+      ? `Ask the user to grant this login admin access to inspect and repair the connector: ${fix.url}. Resume source diagnosis after consent.`
+      : 'Ask the user to authorize admin access for source repair in this workspace. If the app does not offer admin access, inspect the connector from an authorized Lobu login.';
+  }
   if (fix.action === 'ask_admin') return 'Ask a workspace admin to resolve the connector failure before continuing.';
   const step = fix.action === 'wake_device' ? 'bring the paired device online' : 'reconnect the account';
   return `Ask the user to ${step}${fix.url ? ` using ${fix.url}` : ''}. Wait for confirmation before trying again.`;
