@@ -61,6 +61,9 @@ import { persistLoginChatIdentity } from "./subject-identities";
 import { AUTH_CLIENT_IP_HEADER, authAbuseProtection, authRateLimitStorage, withTrustedAuthIP } from "./abuse-protection";
 import { accountSecurity } from "./account-security";
 
+/** SPA page the magic-link email opens; it forwards to verify on click. */
+const MAGIC_LINK_CONFIRM_PATH = "/auth/magic-link";
+
 function gravatarUrl(email: string): string {
 	const hash = createHash("md5")
 		.update(email.trim().toLowerCase())
@@ -746,7 +749,7 @@ export async function createAuth(
 
 			// Magic link authentication
 			magicLink({
-				sendMagicLink: async ({ email, url }) => {
+				sendMagicLink: async ({ email, url: verifyUrl }) => {
 					// Carve-out: refuse magic-link for the synthetic install_operator
 					// row. Its synthetic install@<hostname> email is non-deliverable
 					// and admitting a magic-link would let any caller who can guess
@@ -765,6 +768,16 @@ export async function createAuth(
 								"Magic link is not available for the install operator. Use the install's ENCRYPTION_KEY to sign in.",
 						});
 					}
+
+					// Email the confirm page, never Better Auth's verify URL: verify
+					// consumes the single-use token and sets a session cookie on the
+					// first GET, so a link-preview crawler or mail scanner that opens
+					// the link burns it and walks away signed in as the recipient. The
+					// page (owletto src/app/auth/magic-link.tsx) carries the same query
+					// and navigates to verify only when the person clicks Continue.
+					const confirmUrl = new URL(verifyUrl);
+					confirmUrl.pathname = MAGIC_LINK_CONFIRM_PATH;
+					const url = confirmUrl.toString();
 
 					if ((!env.CLOUDFLARE_EMAIL_API_TOKEN || !env.CLOUDFLARE_EMAIL_ACCOUNT_ID) && runtimeNodeEnv !== "production") {
 						console.info(
@@ -805,10 +818,9 @@ export async function createAuth(
 				},
 				expiresIn: 60 * 15, // 15 minutes — time box for the link
 				// Single-use is enforced by better-auth: the token is consumed
-				// atomically on the first verify GET, so Gmail/Defender prefetch
-				// can burn the link before the user clicks. `allowedAttempts`
-				// is not honored in this better-auth version — do not re-add
-				// it. Long-term fix is POST-confirm or email OTP.
+				// atomically on the first verify GET. That is why the email links
+				// to the confirm page above rather than to verify. `allowedAttempts`
+				// is not honored in this better-auth version — do not re-add it.
 			}),
 
 			// Phone number authentication via WhatsApp
