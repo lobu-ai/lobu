@@ -178,6 +178,7 @@ describe("operations.execute backend lifecycle", () => {
 							return { success: true, output: { backend: 'local_action', tail: 'before\\u0000after' } };
 						}
 						if (ctx.input.value === 'nul-error') {
+							console.error('diagnostic checkpoint password=synthetic-test-value');
 							throw new Error('local\\u0000boom');
 						}
 						if (ctx.input.value === 'delivery-refused') {
@@ -557,7 +558,8 @@ describe("operations.execute backend lifecycle", () => {
 								jsonrpc: "2.0",
 								id: request.id,
 								result: {
-									content: [{ type: "text", text: "Synthetic tool refused the call" }],
+									content: [{ type: "text", text: "Synthetic tool refused the call" }, { type: "text", text: "Check record state" }],
+									structuredContent: { reason: "closed", access_token: "synthetic-test-value" },
 									isError: true,
 								},
 							});
@@ -1855,6 +1857,15 @@ describe("operations.execute backend lifecycle", () => {
 			.map((line) => JSON.parse(line.slice(line.indexOf("{"))));
 		expect(result).toMatchObject({ status: "failed" });
 		expect(result.error_code).toBe(code);
+		if (backend === "mcp" && "value" in input && input.value === "tool-error") {
+			expect(result.output).toEqual({
+				content: [
+					{ type: "text", text: "Synthetic tool refused the call" },
+					{ type: "text", text: "Check record state" },
+				],
+				structuredContent: { reason: "closed", access_token: "[redacted]" },
+			});
+		}
 		expect(recorded).toHaveLength(1);
 		expect(recorded[0]).toMatchObject({
 			run_id: result.run_id,
@@ -2176,11 +2187,17 @@ describe("operations.execute backend lifecycle", () => {
 			status: "failed",
 			error_message: "localboom",
 		});
-		const [run] = await getTestDb()`
-			SELECT error_message FROM runs
-			WHERE id = ${(result as { run_id: number }).run_id}
-		`;
-		expect(run.error_message).toBe("localboom");
+		const detail = await manageOperations(
+			{ action: "get_run", run_id: (result as { run_id: number }).run_id }, {} as Env, ctx,
+		);
+		expect(detail).toMatchObject({
+			run: {
+				error_message: "localboom",
+				exit_reason: "error_message",
+				output_tail: expect.stringContaining("diagnostic checkpoint"),
+			},
+		});
+		expect(JSON.stringify(detail)).not.toContain("synthetic-test-value");
 	});
 
 	it("lets the agent finish a browser connector's action in Chrome only when it did not recognize the page", async () => {

@@ -79,6 +79,7 @@ export interface JsonRpcResponse {
       };
     }>;
     content?: unknown[];
+    structuredContent?: Record<string, unknown>;
     isError?: boolean;
     instructions?: string;
     protocolVersion?: string;

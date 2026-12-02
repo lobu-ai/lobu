@@ -1,3 +1,4 @@
+import type { InlineFailureDiagnostics } from "../../../../operations/operation-run-card";
 import type { ToolErrorCode } from "@lobu/core";
 
 type InlineExecutionResult =
@@ -12,6 +13,7 @@ type InlineExecutionResult =
 			output?: Record<string, unknown>;
 			/** The typed cause, when the failure's structure names one. */
 			error_code?: ToolErrorCode;
+			diagnostics?: InlineFailureDiagnostics;
 	  }
 	| { status: "pending_approval" };
 

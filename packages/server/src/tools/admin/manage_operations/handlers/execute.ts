@@ -2,6 +2,9 @@ import { authorizeRecoveryAction } from '../../../../lib/browser-recovery';
 import { BROWSER_VERIFY_OPERATION } from '@lobu/connector-sdk';
 import { connectionBrowserGrant } from '../../../../connectors/browser-resource';
 import { connectorRunEnv } from "@lobu/connector-worker/env";
+import { ConnectorExecutionError } from "@lobu/connector-worker/executor/interface";
+import { redactOutput } from "@lobu/connector-sdk/redact";
+import { safeErrorDetails } from "../../../../utils/error-details";
 import { executeCompiledConnector } from "@lobu/connector-worker/executor/runtime";
 import { browserStepFailure, executionFailureCode, getErrorMessage, type ToolErrorCode } from "@lobu/core";
 import { ExecuteAction, type ManageOperationsResult } from "../schemas";
@@ -127,6 +130,7 @@ async function failRunInline(
 	claimedBy: string,
 	output?: Record<string, unknown>,
 	errorCode?: ToolErrorCode,
+	diagnostics?: Pick<ConnectorExecutionError, "outputTail" | "exitReason">,
 ): Promise<InlineExecutionResult> {
 	// Connector code, scraped pages and upstream MCP servers all reach here as
 	// raw text, so the message can carry NUL (0x00) that Postgres rejects (see
@@ -147,6 +151,7 @@ async function failRunInline(
 				errorMessage: message,
 				...(reported ? { output: reported } : {}),
 				...(errorCode ? { errorCode } : {}),
+				diagnostics,
 			},
 		);
 		if (!held) return { status: "failed", error_message: LOST_LEASE_MESSAGE };
@@ -156,6 +161,7 @@ async function failRunInline(
 		error_message: message,
 		...(reported ? { output: reported } : {}),
 		...(errorCode ? { error_code: errorCode } : {}),
+		...(diagnostics ? { diagnostics } : {}),
 	};
 }
 
@@ -377,6 +383,7 @@ async function executeLocalActionInline(
 			claimedBy,
 			undefined,
 			executionFailureCode(error),
+			error instanceof ConnectorExecutionError ? { outputTail: stripNul(error.outputTail), exitReason: error.exitReason } : undefined,
 		);
 	}
 }
@@ -422,21 +429,27 @@ async function executeMcpToolInline(
 		);
 	}
 
-  if (result.isError) {
-    const errorText =
-      (result.content as Array<{ type: string; text?: string }>).find(
-				(item) => item?.type === "text",
-			)?.text ?? "Upstream MCP error";
-    return failRunInline(
-      runId,
-      organizationId,
-      errorText,
-      deferTerminalWrite,
-      claimedBy,
-      undefined,
-      result.errorCode,
-    );
-  }
+	if (result.isError) {
+		const content = result.content.flatMap((item) => {
+			const block = item as { type?: unknown; text?: unknown } | null;
+			return block?.type === "text" && typeof block.text === "string"
+				? [{ type: "text", text: block.text }]
+				: [];
+		});
+		const output = safeErrorDetails({
+			content,
+			...(result.structuredContent ? { structuredContent: result.structuredContent } : {}),
+		}, redactOutput) as Record<string, unknown>;
+		return failRunInline(
+			runId,
+			organizationId,
+			redactOutput(content[0]?.text ?? "Upstream MCP error"),
+			deferTerminalWrite,
+			claimedBy,
+			output,
+			result.errorCode,
+		);
+	}
 
 	return completeRunInline(
 		runId,
