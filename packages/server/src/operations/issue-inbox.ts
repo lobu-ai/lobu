@@ -1,3 +1,7 @@
+import type { OperationFix } from "@lobu/core/contracts/tools/manage-operations";
+import { operationFixInstruction } from "../tools/access-fix";
+import { TOOL_ERRORS, type ToolErrorCode } from "@lobu/core";
+
 /**
  * Where agents report Lobu issues on this deployment: an organization's
  * published notification inbox, named by the operator in `LOBU_ISSUE_INBOX`
@@ -33,11 +37,39 @@ export function issueInboxCall(target: IssueInbox): string {
 export interface OperationFailureOutcome {
 	/** The terminal write logged it as an issue occurrence under its fingerprint. */
 	recorded: boolean;
+	errorCode?: ToolErrorCode | null;
+	dependencyReason?: string;
+	mayHaveChangedTarget?: boolean;
+	repairVersion?: string;
+	fix?: OperationFix;
+	connectorKey?: string;
 	/**
 	 * A browser connector reported `page_unrecognized`: the page was not laid out
 	 * the way it knows, found before it acted, so nothing changed.
 	 */
 	pageUnrecognized?: boolean;
+}
+
+function recoveryStep(outcome: OperationFailureOutcome): string {
+	if (outcome.fix) return operationFixInstruction(outcome.fix);
+	if (outcome.dependencyReason === "browser_offline") {
+		return "Check whether the paired browser has reconnected. If it is still offline, ask the user to bring the browser online before trying again.";
+	}
+	if (outcome.dependencyReason) {
+		return "Resolve the browser state described in the error before starting a new run.";
+	}
+	const code = outcome.errorCode;
+	if (code === "NOT_FOUND") return "Look up the target again and use the identifier returned by the connected service.";
+	if (code === "VALIDATION") return "Check the operation's input schema and correct the rejected argument.";
+	if (code === "AUTH_MISSING" || code === "AUTH_INVALID") return "Check the connection's authorization status and ask its owner to restore access if needed.";
+	if (code === "RATE_LIMITED") return "Back off until the upstream rate limit resets. Honor Retry-After when available.";
+	if (code && TOOL_ERRORS[code].retryable) return "Wait for the upstream service to recover before trying again.";
+	if (outcome.repairVersion && outcome.connectorKey) {
+		const source = JSON.stringify({ connector_key: outcome.connectorKey, version: outcome.repairVersion });
+		return `Inspect the failing run and read client.connections.getConnectorSource(${source}). If the source confirms a defect and you are authorized to change it, validate the change with client.connections.validateConnectorSource. Update with client.connections.updateConnectorSource using the version you inspected as expected_version. Re-read the source if the version changed.`;
+	}
+	if (code && code !== "INTERNAL") return TOOL_ERRORS[code].message;
+	return "Retrying the same input rarely helps unless the error says the failure is temporary.";
 }
 
 /**
@@ -54,7 +86,11 @@ export function failedOperationNextAction(
 	const recovery = outcome.recorded && outcome.pageUnrecognized;
 	const base = recovery
 		? "The connector did not recognize the page and stopped before acting, so nothing changed; do not retry it. If you can use this workspace's chrome connection, you may finish this same action once in the browser: open the same target, check the signed-in account and that it is the right person or item, act, then reload and confirm the result. Chrome operations keep their own approval policy. If you cannot, tell the user what failed."
-		: "Retrying the same input rarely helps unless the error says the failure is temporary. Do not substitute raw browser or shell steps for this operation without the user's consent; tell the user what failed.";
+		: [
+				outcome.mayHaveChangedTarget ? "Check the target's current state before repeating this write." : "",
+				recoveryStep(outcome),
+				"Do not substitute raw browser or shell steps for this operation without the user's consent. Tell the user what failed.",
+			].filter(Boolean).join(" ");
 	if (!outcome.recorded || !target) return base;
 	const report = `${issueInboxCall(target)} with data.evidence.failure_fingerprint and the run IDs; notifications.listInboxes({ organization: "${target.organization}" }) returns the report schema. Leave out other people's personal details.`;
 	return recovery

@@ -1,3 +1,5 @@
+import { failureRecovery } from "../../../../operations/failure-recovery";
+import { parseDependencyUnavailableError } from "../../../../connectors/dependency-unavailable";
 import { authorizeRecoveryAction } from '../../../../lib/browser-recovery';
 import { BROWSER_VERIFY_OPERATION } from '@lobu/connector-sdk';
 import { connectionBrowserGrant } from '../../../../connectors/browser-resource';
@@ -831,6 +833,7 @@ async function replayExistingOperationRun(
 			: claim.errorMessage ?? `Run ${claim.runId} ended with status '${claim.status}'.`,
 		claim.actionOutput,
 		connectorKey,
+		ctx,
 		operation,
 		claim.status === "failed",
 		claim.errorCode,
@@ -870,21 +873,30 @@ function reportedOutput(output: unknown): { output?: unknown } {
  * is the grouping key it used, so a report that cites it joins that issue.
  * `next_action` says what to do instead of retrying.
  */
-function failedExecuteResult(
+async function failedExecuteResult(
 	runId: number,
 	errorMessage: string,
 	output: unknown,
 	connectorKey: string,
+	ctx: ToolContext,
 	operation: OperationDescriptor,
 	recorded: boolean,
 	/** Why the run failed, when it recorded a typed code: an admission refusal, a device's report or an inline failure's structure. */
 	errorCode?: ToolErrorCode | null,
-): ManageOperationsResult {
+): Promise<ManageOperationsResult> {
+	const dependency = parseDependencyUnavailableError(errorMessage);
+	const pageUnrecognized = operation.backend_config.backend === "local_action" &&
+		operation.backend_config.browser === true &&
+		(output as { code?: unknown } | null)?.code === "page_unrecognized";
+	const recovery = recorded && !pageUnrecognized
+		? await failureRecovery(runId, connectorKey, ctx, errorCode, dependency?.reason, operation.backend === "local_action")
+		: {};
 	const failed: ManageOperationsResult = {
 		action: "execute",
 		run_id: runId,
 		status: "failed",
-		error_message: errorMessage,
+		error_message: dependency?.message ?? errorMessage,
+		...(recovery.fix ? { fix: recovery.fix } : {}),
 		...(recorded
 			? {
 					failure_fingerprint: describeOperationFailure({
@@ -897,10 +909,12 @@ function failedExecuteResult(
 			: {}),
 		next_action: failedOperationNextAction({
 			recorded,
-			pageUnrecognized:
-				operation.backend_config.backend === "local_action" &&
-				operation.backend_config.browser === true &&
-				(output as { code?: unknown } | null | undefined)?.code === "page_unrecognized",
+			pageUnrecognized,
+			errorCode,
+			dependencyReason: dependency?.reason,
+			mayHaveChangedTarget: recorded && operation.kind === "write",
+			connectorKey,
+			...recovery,
 		}),
 		...reportedOutput(output),
 	};
@@ -1542,6 +1556,7 @@ export async function dispatchAdmittedRun(p: {
 			operationFailureMessage(runId, result.error_message),
 			result.output,
 			connection.connector_key,
+			ctx,
 			operation,
 			!result.cancelled,
 			result.error_code,
@@ -1557,6 +1572,7 @@ export async function dispatchAdmittedRun(p: {
 			"Inline execution requires a claimed run.",
 			undefined,
 			connection.connector_key,
+			ctx,
 			operation,
 			false,
 		);
@@ -1587,6 +1603,7 @@ export async function dispatchAdmittedRun(p: {
 		result.error_message,
 		result.output,
 		connection.connector_key,
+		ctx,
 		operation,
 		true,
 		result.error_code,

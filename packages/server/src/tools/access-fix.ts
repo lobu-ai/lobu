@@ -1,4 +1,5 @@
-import { Type } from '@sinclair/typebox';
+import { OperationFixSchema, type OperationFix } from '@lobu/core/contracts/tools/manage-operations';
+import { type Static, Type } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import type { TokenType } from './registry';
 import { getOrganizationSlug, getPublicWebUrl } from '../utils/url-builder';
@@ -18,26 +19,19 @@ export type AccessRemedy =
 /** The wire shape at `structuredContent.error.fix` (MCP). */
 export const AccessFixSchema = Type.Object(
   {
+    ...OperationFixSchema.properties,
     action: Type.Union([
       Type.Literal('grant_workspace'),
       Type.Literal('raise_access'),
       Type.Literal('edit_rule'),
       Type.Literal('edit_allowlist'),
-      Type.Literal('ask_admin'),
+      OperationFixSchema.properties.action,
     ]),
-    url: Type.Optional(Type.String()),
-    who: Type.Union([Type.Literal('you'), Type.Literal('workspace_admin')]),
-    workspace: Type.Union([Type.String(), Type.Null()]),
   },
   { description: 'What would lift this denial and who can do it; `url` opens the page to do it.' }
 );
 
-export interface AccessFix {
-  action: 'grant_workspace' | 'raise_access' | 'edit_rule' | 'edit_allowlist' | 'ask_admin';
-  url?: string;
-  who: 'you' | 'workspace_admin';
-  workspace: string | null;
-}
+export type AccessFix = Static<typeof AccessFixSchema>;
 
 const REMEDY = Symbol('lobu.accessRemedy');
 
@@ -98,6 +92,12 @@ export function accessFixOf(value: unknown): AccessFix | null {
   return Value.Check(AccessFixSchema, value) ? (value as AccessFix) : null;
 }
 
+export function operationFixInstruction(fix: OperationFix): string {
+  if (fix.action === 'ask_admin') return 'Ask a workspace admin to resolve the connector failure before continuing.';
+  const step = fix.action === 'wake_device' ? 'bring the paired device online' : 'reconnect the account';
+  return `Ask the user to ${step}${fix.url ? ` using ${fix.url}` : ''}. Wait for confirmation before trying again.`;
+}
+
 /** The message with the fix's text form, for clients that only show text. */
 export function appendAccessFix(message: string, fix: AccessFix | null): string {
   const text = fix ? describeAccessFix(fix) : '';
@@ -109,6 +109,7 @@ export function appendAccessFix(message: string, fix: AccessFix | null): string 
 function describeAccessFix(fix: AccessFix): string {
   const where = fix.workspace ? ` in ${fix.workspace}` : '';
   if (fix.action === 'ask_admin') return '';
+  if (fix.action === 'reconnect' || fix.action === 'wake_device') return ' ' + operationFixInstruction({ ...fix, action: fix.action });
   if (!fix.url) return '';
   switch (fix.action) {
     case 'grant_workspace':

@@ -814,11 +814,11 @@ describe('compiled browser source reads', () => {
   });
 
   it.each([
-    ['create', 'different-account', 'browser_account_mismatch'],
-    ['connect', 'different-account', 'browser_account_mismatch'],
-    ['create', null, 'browser_login_required'],
-    ['connect', null, 'browser_login_required'],
-  ] as const)('%s preserves its verified account and notifies once for %s (%s)', async (action, identity, reason) => {
+    ['create', 'different-account', 'AUTH_INVALID'],
+    ['connect', 'different-account', 'AUTH_INVALID'],
+    ['create', null, 'AUTH_MISSING'],
+    ['connect', null, 'AUTH_MISSING'],
+  ] as const)('%s preserves its verified account and notifies once for %s (%s)', async (action, identity, code) => {
     const notify = vi.spyOn(notifications, 'notifyBrowserAuthExpired').mockResolvedValue();
     await liveDefinition();
     const sql = getTestDb();
@@ -836,7 +836,7 @@ describe('compiled browser source reads', () => {
       (${orgId}, ${connectionId}, 'archive', 'paused', '{}'::jsonb)`;
     const checking = manageConnections({action:'test',connection_id:connectionId}, {} as Env, context()) as Promise<Record<string,any>>;
     await answerBrowser(checking,true,identity);
-    expect(await checking).toMatchObject({status:'warning',message:expect.stringContaining(reason)});
+    expect(await checking).toMatchObject({status:'warning',error_code:code,retryable:false});
     expect(notify).toHaveBeenCalledExactlyOnceWith({ orgId, connectionId, connectorKey: SOURCE_KEY });
     const checkingAgain = manageConnections({action:'test',connection_id:connectionId}, {} as Env, context()) as Promise<Record<string,any>>;
     await answerBrowser(checkingAgain,true,identity);
@@ -883,7 +883,7 @@ describe('compiled browser source reads', () => {
     const creating = manageConnections({action,connector_key:SOURCE_KEY,device_worker_id:deviceId}, {} as Env, context()) as Promise<Record<string,any>>;
     await answerBrowser(creating,true,null);
     const result = await creating;
-    expect(result).toMatchObject({status:'setup_required',instructions:expect.stringContaining('browser_login_required')});
+    expect(result).toMatchObject({status:'setup_required',instructions:expect.stringMatching(/sign in/i)});
     const available = await handleListAvailable({action:'list_available',connection_id:result.connection_id},context());
     expect(available).toMatchObject({operations:expect.arrayContaining([expect.objectContaining({operation_key:'verify_browser',executable:true})])});
     const [saved] = await sql`SELECT status FROM connections WHERE id = ${result.connection_id}`;

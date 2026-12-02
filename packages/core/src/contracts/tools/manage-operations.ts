@@ -4,6 +4,19 @@ import type { ToolErrorCode } from "../../connector-query-errors";
 import type { ActionInput } from "./action-input";
 import { MAX_TOOL_PAGE_OFFSET, MAX_TOOL_PAGE_SIZE } from "./pagination";
 
+/** A confirmed recovery step that requires a person. */
+export const OperationFixSchema = Type.Object({
+  action: Type.Union([
+    Type.Literal("reconnect"),
+    Type.Literal("wake_device"),
+    Type.Literal("ask_admin"),
+  ]),
+  url: Type.Optional(Type.String()),
+  who: Type.Union([Type.Literal("you"), Type.Literal("workspace_admin")]),
+  workspace: Type.Union([Type.String(), Type.Null()]),
+});
+export type OperationFix = Static<typeof OperationFixSchema>;
+
 // manage_operations is flattened to one MCP object, so duplicate properties
 // must tell the truth for both actions instead of publishing one false default.
 const OperationsPaginationFields = {
@@ -559,6 +572,7 @@ export const ManageOperationsResultSchema = Type.Union([
     run_id: Type.Integer(),
     status: Type.Literal("failed"),
     error_message: Type.String(),
+    fix: Type.Optional(OperationFixSchema),
     /**
      * Issue grouping key of this failure; cite it when reporting the issue.
      * Absent when the run was cancelled or rejected rather than failed.

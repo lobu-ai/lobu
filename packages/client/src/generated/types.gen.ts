@@ -669,6 +669,8 @@ export type QuerySdkResponses = {
           | "raise_access"
           | "edit_rule"
           | "edit_allowlist"
+          | "reconnect"
+          | "wake_device"
           | "ask_admin";
         url?: string;
         who: "you" | "workspace_admin";
@@ -969,6 +971,8 @@ export type RunSdkResponses = {
           | "raise_access"
           | "edit_rule"
           | "edit_allowlist"
+          | "reconnect"
+          | "wake_device"
           | "ask_admin";
         url?: string;
         who: "you" | "workspace_admin";
@@ -5603,6 +5607,12 @@ export type ManageOperationsResponses = {
         run_id: number;
         status: "failed";
         error_message: string;
+        fix?: {
+          action: "reconnect" | "wake_device" | "ask_admin";
+          url?: string;
+          who: "you" | "workspace_admin";
+          workspace: string | null;
+        };
         failure_fingerprint?: string;
         next_action: string;
         output?: unknown;
