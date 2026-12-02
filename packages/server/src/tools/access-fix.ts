@@ -27,7 +27,6 @@ export const AccessFixSchema = Type.Object(
       Type.Literal('edit_allowlist'),
       OperationFixSchema.properties.action,
     ]),
-
   },
   { description: 'What would lift this denial and who can do it; `url` opens the page to do it.' }
 );
