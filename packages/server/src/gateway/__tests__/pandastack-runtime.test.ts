@@ -58,6 +58,14 @@ describe("pandastack networkPolicyFromDomains", () => {
     ).toEqual({ allow_out: ["registry.npmjs.org"] });
   });
 
+  test("a deny entry that cannot be expressed blocks all egress (fail closed)", () => {
+    expect(
+      networkPolicyFromDomains([".example.com"], ["/^secret\\.example\\.com$/"])
+    ).toEqual({ allow_out: [] });
+    expect(networkPolicyFromDomains(["github.com"], ["*"])).toEqual({ allow_out: [] });
+    expect(networkPolicyFromDomains(["*"], ["bad host"])).toEqual({ allow_out: [] });
+  });
+
   test("extra gateway-derived hosts are added", () => {
     expect(networkPolicyFromDomains([], [], ["cache.nixos.org"])).toEqual({
       allow_out: ["cache.nixos.org"],
@@ -135,6 +143,23 @@ describe("pandastack parseExecStream", () => {
     expect(r.exitCode).toBe(124);
   });
 
+  test("output past the cap is dropped with a notice; the exit code still arrives", async () => {
+    const max = __testOnly.MAX_STREAM_CHARS;
+    const big = "x".repeat(max - 2);
+    const r = await parseExecStream(
+      sse(
+        `event: stdout\ndata: ${JSON.stringify({ chunk: big })}\n\n`,
+        'event: stdout\ndata: {"chunk":"abcdef"}\n\n',
+        'event: stdout\ndata: {"chunk":"more"}\n\n',
+        'event: stderr\ndata: {"chunk":"warn\\n"}\n\n',
+        'event: exit\ndata: {"exit_code":0}\n\n'
+      )
+    );
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout.startsWith(`${big}ab\n[output truncated`)).toBe(true);
+    expect(r.stderr).toBe("warn\n");
+  });
+
   test("a stream cut before exit is an infrastructure error, outcome unknown", async () => {
     try {
       await parseExecStream(sse('event: stdout\ndata: {"chunk":"x"}\n\n'));
@@ -158,6 +183,9 @@ function fakeApi() {
   }[] = [];
   let n = 0;
   let execStatus = 200;
+  let execBody =
+    'event: stdout\ndata: {"chunk":"ok\\n"}\n\nevent: exit\ndata: {"exit_code":0}\n\n';
+  let createStatus = 201;
   const impl = (async (url: string | URL | Request, init?: RequestInit) => {
     const u = new URL(String(url));
     const method = init?.method ?? "GET";
@@ -167,6 +195,7 @@ function fakeApi() {
       new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
     if (method === "GET" && u.pathname === "/v1/sandboxes") return json(sandboxes);
     if (method === "POST" && u.pathname === "/v1/sandboxes") {
+      if (createStatus !== 201) return json({ error: "no capacity" }, createStatus);
       const sb = {
         id: `sb-${++n}`,
         status: "running",
@@ -179,11 +208,15 @@ function fakeApi() {
     if (method === "PUT" && u.pathname.endsWith("/network")) return json(body);
     if (method === "DELETE") return new Response(null, { status: 204 });
     if (method === "POST" && u.pathname.endsWith("/exec/stream")) {
-      if (execStatus !== 200) return json({ error: "sandbox not found" }, execStatus);
-      return new Response(
-        'event: stdout\ndata: {"chunk":"ok\\n"}\n\nevent: exit\ndata: {"exit_code":0}\n\n',
-        { status: 200, headers: { "content-type": "text/event-stream" } }
-      );
+      if (execStatus !== 200) {
+        const status = execStatus;
+        execStatus = 200; // one failure, then the next sandbox answers
+        return json({ error: "sandbox not found" }, status);
+      }
+      return new Response(execBody, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
     }
     return json({ error: "unexpected" }, 500);
   }) as typeof fetch;
@@ -193,6 +226,12 @@ function fakeApi() {
     sandboxes,
     setExecStatus(s: number) {
       execStatus = s;
+    },
+    setExecBody(body: string) {
+      execBody = body;
+    },
+    setCreateStatus(s: number) {
+      createStatus = s;
     },
   };
 }
@@ -217,6 +256,8 @@ describe("pandastack sandboxForRequest", () => {
     const client = new PandaStackClient("k", "https://ps.test", api.impl);
     const policy = networkPolicyFromDomains(ctx.allowedDomains);
     const id1 = await __testOnly.sandboxForRequest(client, ctx, policy);
+    // Created with the rule: no PUT.
+    expect(api.calls.some((c) => c.method === "PUT")).toBe(false);
     const id2 = await __testOnly.sandboxForRequest(client, ctx, policy);
     expect(id1).toBe(id2);
     const creates = api.calls.filter((c) => c.method === "POST" && c.path === "/v1/sandboxes");
@@ -225,7 +266,18 @@ describe("pandastack sandboxForRequest", () => {
     expect(createBody.network).toEqual({ allow_out: ["github.com"] });
     expect(createBody.persistent).toBe(true);
     expect(createBody.metadata["lobu.sandbox"]).toBe(stableSandboxName(ctx));
-    expect(api.calls.some((c) => c.method === "PUT")).toBe(false);
+  });
+
+  test("a reused sandbox gets its rule again, even when unchanged (another replica may have changed it)", async () => {
+    const api = fakeApi();
+    const client = new PandaStackClient("k", "https://ps.test", api.impl);
+    const policy = { allow_out: ["github.com"] };
+    await __testOnly.sandboxForRequest(client, ctx, policy);
+    await __testOnly.sandboxForRequest(client, ctx, policy);
+    await __testOnly.sandboxForRequest(client, ctx, policy);
+    const puts = api.calls.filter((c) => c.method === "PUT");
+    expect(puts).toHaveLength(2);
+    expect(puts[1]?.body).toEqual(policy);
   });
 
   test("a changed allow list is PUT to the existing sandbox", async () => {
@@ -293,6 +345,69 @@ describe("pandastack provider exec", () => {
     } catch (e) {
       expect(e).toBeInstanceOf(RuntimeInfrastructureError);
       expect((e as RuntimeInfrastructureError).outcome).toBe("not_started");
+    }
+  });
+
+  function useFake(api: ReturnType<typeof fakeApi>) {
+    __testOnly.setClientFactory(
+      (key) => new PandaStackClient(key, "https://ps.test", api.impl)
+    );
+  }
+
+  test("runs the command and returns its output", async () => {
+    const api = fakeApi();
+    useFake(api);
+    const r = await pandastackGatewayRuntimeProvider.exec(ctx);
+    expect(r.stdout).toBe("ok\n");
+    expect(r.exitCode).toBe(0);
+    expect(r.meta?.id).toBe("sb-1");
+  });
+
+  test("a sandbox gone since the last command (404) is created again, once", async () => {
+    const api = fakeApi();
+    useFake(api);
+    await pandastackGatewayRuntimeProvider.exec(ctx);
+    api.sandboxes.splice(0); // reaped or deleted
+    api.setExecStatus(404);
+    const r = await pandastackGatewayRuntimeProvider.exec(ctx);
+    expect(r.exitCode).toBe(0);
+    expect(r.meta?.id).toBe("sb-2");
+    const creates = api.calls.filter((c) => c.method === "POST" && c.path === "/v1/sandboxes");
+    expect(creates).toHaveLength(2);
+  });
+
+  test("a timeout returns exit 124 and says so on stderr", async () => {
+    const api = fakeApi();
+    api.setExecBody('event: error\ndata: {"error":"timeout after 3s","timed_out":true}\n\n');
+    useFake(api);
+    const r = await pandastackGatewayRuntimeProvider.exec({ ...ctx, timeoutMs: 3000 });
+    expect(r.exitCode).toBe(124);
+    expect(r.stderr).toContain("Command timed out after 3s and was stopped.");
+  });
+
+  test("a failed create is not_started", async () => {
+    const api = fakeApi();
+    api.setCreateStatus(503);
+    useFake(api);
+    try {
+      await pandastackGatewayRuntimeProvider.exec(ctx);
+      throw new Error("expected a throw");
+    } catch (e) {
+      expect(e).toBeInstanceOf(RuntimeInfrastructureError);
+      expect((e as RuntimeInfrastructureError).outcome).toBe("not_started");
+    }
+  });
+
+  test("a stream that breaks mid-command is unknown (it may have run)", async () => {
+    const api = fakeApi();
+    api.setExecBody('event: stdout\ndata: {"chunk":"partial"}\n\n');
+    useFake(api);
+    try {
+      await pandastackGatewayRuntimeProvider.exec(ctx);
+      throw new Error("expected a throw");
+    } catch (e) {
+      expect(e).toBeInstanceOf(RuntimeInfrastructureError);
+      expect((e as RuntimeInfrastructureError).outcome).toBe("unknown");
     }
   });
 

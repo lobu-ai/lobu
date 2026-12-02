@@ -28,6 +28,8 @@ const DEFAULT_API_URL = "https://api.pandastack.ai";
 const REMOTE_WORKSPACE_DIR = "/workspace";
 /** Metadata key that names the sandbox for (org, agent, conversation). */
 const NAME_KEY = "lobu.sandbox";
+/** Most characters of stdout (and of stderr) one command returns. */
+const MAX_STREAM_CHARS = 8 * 1024 * 1024;
 
 function apiUrl(): string {
   const raw = process.env.LOBU_PANDASTACK_API_URL?.trim();
@@ -114,6 +116,8 @@ function strings(value: unknown): string[] {
  *  - Deny ".x" covers its apex too (denylist semantics) → "x" and "*.x".
  *    PandaStack enforces deny_out itself, so an allow entry that overlaps a
  *    deny keeps everything the deny does not cover.
+ *  - A deny entry that cannot be expressed (regex, "*", garbage) → no
+ *    internet: dropping it would lift a restriction.
  */
 export function networkPolicyFromDomains(
   allowed: unknown,
@@ -121,9 +125,15 @@ export function networkPolicyFromDomains(
   extraAllowed: string[] = []
 ): PandaStackNetworkPolicy {
   const deny = new Set<string>();
+  let unexpressedDeny = false;
   for (const raw of strings(denied)) {
     const name = toPandaStackName(raw);
-    if (!name || name === "*") continue;
+    if (!name || name === "*") {
+      // A deny PandaStack cannot express (a regex, "*", garbage) must not
+      // widen access: dropping it would lift a restriction. Fail closed.
+      unexpressedDeny = true;
+      continue;
+    }
     if (name.startsWith("*.")) {
       deny.add(name.slice(2));
       deny.add(name);
@@ -135,6 +145,10 @@ export function networkPolicyFromDomains(
   for (const raw of [...strings(allowed), ...extraAllowed]) {
     const name = toPandaStackName(raw);
     if (name) allow.add(name);
+  }
+  if (unexpressedDeny) {
+    logger.warn("A denied domain cannot be expressed as a PandaStack rule; blocking all egress");
+    return { allow_out: [] };
   }
   if (allow.has("*")) {
     if (deny.size === 0) return { allow_out: ["*"] };
@@ -315,6 +329,27 @@ export async function parseExecStream(
   let buffer = "";
   let stdout = "";
   let stderr = "";
+  let stdoutCut = false;
+  let stderrCut = false;
+  // Keep at most MAX_STREAM_CHARS of each stream: a command like `yes` must
+  // not fill the gateway's memory. The rest is read and dropped, so the exit
+  // code still arrives.
+  const keep = (current: string, chunk: unknown): [string, boolean] => {
+    if (typeof chunk !== "string" || !chunk) return [current, false];
+    const room = MAX_STREAM_CHARS - current.length;
+    if (chunk.length <= room) return [current + chunk, false];
+    return [current + chunk.slice(0, Math.max(0, room)), true];
+  };
+  const notice = (text: string, cut: boolean) =>
+    cut
+      ? `${text}${text.endsWith("\n") || !text ? "" : "\n"}[output truncated at ${MAX_STREAM_CHARS} characters]\n`
+      : text;
+  const done = (exitCode: number, timedOut: boolean) => ({
+    stdout: notice(stdout, stdoutCut),
+    stderr: notice(stderr, stderrCut),
+    exitCode,
+    timedOut,
+  });
   const handle = (event: string, data: string) => {
     let payload: Record<string, unknown> = {};
     try {
@@ -323,23 +358,22 @@ export async function parseExecStream(
       return undefined;
     }
     switch (event) {
-      case "stdout":
-        stdout += typeof payload.chunk === "string" ? payload.chunk : "";
+      case "stdout": {
+        const [next, cut] = keep(stdout, payload.chunk);
+        stdout = next;
+        stdoutCut ||= cut;
         return undefined;
-      case "stderr":
-        stderr += typeof payload.chunk === "string" ? payload.chunk : "";
+      }
+      case "stderr": {
+        const [next, cut] = keep(stderr, payload.chunk);
+        stderr = next;
+        stderrCut ||= cut;
         return undefined;
+      }
       case "exit":
-        return {
-          stdout,
-          stderr,
-          exitCode: typeof payload.exit_code === "number" ? payload.exit_code : 1,
-          timedOut: false,
-        };
+        return done(typeof payload.exit_code === "number" ? payload.exit_code : 1, false);
       case "error": {
-        if (payload.timed_out === true) {
-          return { stdout, stderr, exitCode: 124, timedOut: true };
-        }
+        if (payload.timed_out === true) return done(124, true);
         const message = typeof payload.error === "string" ? payload.error : data;
         throw new RuntimeInfrastructureError(
           `PandaStack could not finish the command: ${message}`,
@@ -404,13 +438,12 @@ function asRuntimeInfrastructureError(
 }
 
 /**
- * Gateway-replica cache: sandbox name → id, and the network rule last applied
- * to each id. A cache only, never the source of truth: a miss lists the
- * account's sandboxes (another replica may have created it), and a stale id
- * is dropped when PandaStack answers 404.
+ * Gateway-replica cache: sandbox name → id. A cache only, never the source of
+ * truth: a miss lists the account's sandboxes (another replica may have
+ * created it), and a stale id is dropped when PandaStack answers 404. The
+ * network rule is NOT cached: another replica may have changed it since.
  */
 const idByName = new Map<string, string>();
-const appliedNetwork = new Map<string, string>();
 const CACHE_LIMIT = 5_000;
 
 function remember<K, V>(map: Map<K, V>, key: K, value: V): void {
@@ -444,35 +477,38 @@ async function sandboxForRequest(
   network: PandaStackNetworkPolicy
 ): Promise<string> {
   const name = stableSandboxName(ctx);
-  const wanted = JSON.stringify(network);
   let id = idByName.get(name);
   if (!id) {
     const found = await findByName(client, name);
     id = found?.id;
   }
+  // The rule is in force when this call created the sandbox with it; for any
+  // sandbox that already existed it is set again (PUT is idempotent), because
+  // another replica may have changed it since this one last did.
+  let ruleSet = false;
   if (!id) {
     const created = await client.create(name, network);
-    remember(appliedNetwork, created.id, wanted);
     const winner = await findByName(client, name);
     if (winner && winner.id !== created.id) {
       await client.delete(created.id).catch(() => {});
       id = winner.id;
     } else {
       id = created.id;
+      ruleSet = true;
     }
   }
   remember(idByName, name, id);
-  if (appliedNetwork.get(id) !== wanted) {
-    await client.setNetwork(id, network);
-    remember(appliedNetwork, id, wanted);
-  }
+  if (!ruleSet) await client.setNetwork(id, network);
   return id;
 }
 
 function forget(name: string, id: string): void {
   if (idByName.get(name) === id) idByName.delete(name);
-  appliedNetwork.delete(id);
 }
+
+type ClientFactory = (apiKey: string) => PandaStackClient;
+const defaultClientFactory: ClientFactory = (apiKey) => new PandaStackClient(apiKey);
+let clientFactory: ClientFactory = defaultClientFactory;
 
 export const __testOnly = {
   execLine,
@@ -481,9 +517,14 @@ export const __testOnly = {
   stableSandboxName,
   reset(): void {
     idByName.clear();
-    appliedNetwork.clear();
+    clientFactory = defaultClientFactory;
   },
   sandboxForRequest,
+  /** Make `exec` use this client (tests only; `reset` restores the default). */
+  setClientFactory(factory: ClientFactory): void {
+    clientFactory = factory;
+  },
+  MAX_STREAM_CHARS,
 };
 
 export const pandastackGatewayRuntimeProvider: GatewayRuntimeProvider = {
@@ -505,7 +546,7 @@ export const pandastackGatewayRuntimeProvider: GatewayRuntimeProvider = {
         outcome: "not_started",
       });
     }
-    const client = new PandaStackClient(apiKey);
+    const client = clientFactory(apiKey);
     // No ensurePackages yet, so the nix substituters are not added to the
     // rule: the route reports contributed packages as not provisioned.
     const network = networkPolicyFromDomains(ctx.allowedDomains, ctx.deniedDomains);
