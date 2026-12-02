@@ -5,7 +5,7 @@ import { authzScopeFromToolContext } from "../authz/scope";
 import { getDb } from "../db/client";
 import { GATEWAY_INLINE_OWNER_PREFIX } from "../runs/run-lease";
 import { AccessDeniedError } from "../tools/access-control";
-import { accessRemedyOf, loginGrantUrl } from "../tools/access-fix";
+import { accessRemedyOf, loginGrantUrl, operationFixInstruction } from "../tools/access-fix";
 import { enforceActionAccess } from "../tools/admin/action-router";
 import { callerIsAdmin } from "../tools/admin/helpers/db-helpers";
 import type { ToolContext } from "../tools/registry";
@@ -47,9 +47,10 @@ export async function failureRecovery(
 				const { ownerSlug: workspace } = await getOrgUrlContext(ctx);
 				if (remedy.kind === "ask_admin") return { fix: { action: "ask_admin", who: "workspace_admin", workspace } };
 				const url = workspace && loginGrantUrl(workspace, remedy.level, ctx);
+				const fix: OperationFix = { action: "raise_access", who: "you", workspace, ...(url ? { url } : {}) };
 				return {
-					fix: { action: "raise_access", who: "you", workspace, ...(url ? { url } : {}) },
-					...(ctx.tokenType === "pat" ? { repairAccessInstruction: error.message } : {}),
+					fix,
+					...(ctx.tokenType === "pat" ? { repairAccessInstruction: operationFixInstruction(fix, ctx.tokenType) } : {}),
 				};
 			}
 		}
