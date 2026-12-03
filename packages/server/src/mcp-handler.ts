@@ -736,7 +736,7 @@ function createServerForContext(
       const httpSignal = mcpRequestContext.getStore()?.signal;
       const callerSignal = httpSignal ? AbortSignal.any([extra.signal, httpSignal]) : extra.signal;
       const actedIn = new Map<string, string | null>();
-      const result = await executeTool(name, callArgs ?? {}, env, callAuthCtx, callerSignal, actedIn);
+      const result = await executeTool(name, callArgs ?? {}, env, callAuthCtx, callerSignal, actedIn, { acceptRetiredArgNames: true });
 
       if (authCtx.agentId && authCtx.organizationId) {
         await touchAgentLastUsed(authCtx.organizationId, authCtx.agentId);

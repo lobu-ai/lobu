@@ -224,6 +224,14 @@ describe('native capture over HTTP and Postgres', () => {
     expect((await records()).some((entry: { action: string }) => entry.action === 'sdk.run'), JSON.stringify(result)).toBe(true);
     const saved = await getTestDb()`SELECT id FROM events WHERE organization_id = ${org.id} AND payload_text IN ('capture only', 'SDK capture only')`;
     expect(saved).toHaveLength(0);
+    // A retired and a current target naming different workspaces is refused
+    // before capture could record the ambiguous call as a success.
+    const captured = (await records()).length;
+    const conflicting = await mcpCall(derived, session, 'save_memory', { content: 'conflicting capture only', org_slug: 'synthetic-other-workspace', workspace: org.slug });
+    const conflict = await conflicting.json();
+    expect(conflict.result?.isError, JSON.stringify(conflict)).toBe(true);
+    expect(conflict.result.structuredContent.error).toMatchObject({ code: 'VALIDATION' });
+    expect(await records()).toHaveLength(captured);
   });
 
   it('preserves capture through both internal MCP proxy entry points', async () => {
