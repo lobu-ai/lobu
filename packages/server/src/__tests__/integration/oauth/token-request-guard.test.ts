@@ -290,6 +290,81 @@ describe('OAuth token request guards', () => {
     expect(await after.json()).toMatchObject({ error: 'invalid_grant' });
   });
 
+  it('revokes access tokens minted by an in-flight confidential refresh', async () => {
+    vi.useRealTimers();
+    const { sql, client, refreshToken, provider } = await seedRefreshGrant('client_secret_post');
+    const app = appForPeer();
+    const refresh = () => post(app, TOKEN_PATHS[0], JSON.stringify({
+      grant_type: 'refresh_token', client_id: client.client_id,
+      client_secret: client.client_secret, refresh_token: refreshToken,
+    }));
+    const advisoryKey = 8272712;
+    await sql.unsafe(`
+      CREATE FUNCTION test_pause_token_revoke_refresh() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        PERFORM pg_advisory_xact_lock(${advisoryKey});
+        RETURN NEW;
+      END;
+      $$;
+      CREATE TRIGGER test_pause_token_revoke_refresh_trigger
+      BEFORE INSERT ON oauth_tokens FOR EACH ROW WHEN (NEW.token_type = 'access')
+      EXECUTE FUNCTION test_pause_token_revoke_refresh();
+    `);
+
+    let release!: () => void;
+    let ready!: (pid: number) => void;
+    const held = new Promise<number>((resolve) => { ready = resolve; });
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const holder = sql.begin(async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(${advisoryKey})`;
+      const [row] = await tx`SELECT pg_backend_pid() AS pid`;
+      ready(Number(row.pid));
+      await released;
+    });
+    const waitForBlocked = async (blockerPid: number): Promise<number> => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const [row] = await sql`
+          SELECT pid FROM pg_stat_activity
+          WHERE datname = current_database()
+            AND ${blockerPid}::int = ANY(pg_blocking_pids(pid))
+          LIMIT 1
+        `;
+        if (row) return Number(row.pid);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error(`Timed out waiting for a query blocked by backend ${blockerPid}`);
+    };
+    let refreshing: Promise<Response> | undefined;
+    let revoking: Promise<Response> | undefined;
+    try {
+      const holderPid = await held;
+      refreshing = refresh();
+      // The refresh has renewed its row but cannot insert or commit yet.
+      const refreshPid = await waitForBlocked(holderPid);
+      revoking = post(app, '/oauth/revoke', JSON.stringify({
+        token: refreshToken, client_id: client.client_id, client_secret: client.client_secret,
+      }));
+      await waitForBlocked(refreshPid);
+      release();
+      await holder;
+      const [refreshed, revoked] = await Promise.all([refreshing, revoking]);
+      expect(refreshed.status).toBe(200);
+      expect(revoked.status).toBe(200);
+      const tokens = await refreshed.json() as { access_token: string; refresh_token: string };
+      expect(tokens.refresh_token).toBe(refreshToken);
+      expect(await provider.verifyAccessToken(tokens.access_token)).toBeNull();
+      const after = await refresh();
+      expect(after.status).toBe(400);
+      expect(await after.json()).toMatchObject({ error: 'invalid_grant' });
+    } finally {
+      release();
+      await Promise.allSettled([holder, refreshing, revoking]);
+      await sql.unsafe('DROP TRIGGER test_pause_token_revoke_refresh_trigger ON oauth_tokens');
+      await sql.unsafe('DROP FUNCTION test_pause_token_revoke_refresh()');
+    }
+  });
+
   it('requires possession of a valid refresh token even for a registered public client', async () => {
     const { client } = await seedRefreshGrant();
     const response = await post(appForPeer(), TOKEN_PATHS[0], JSON.stringify({

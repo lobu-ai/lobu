@@ -768,29 +768,36 @@ export class OAuthProvider {
   async revokeToken(token: string, clientId: string): Promise<boolean> {
     const tokenHash = hashToken(token);
 
-    // Revoking a refresh token also revokes the access tokens minted from it;
-    // revoking an access token revokes only that token.
-    const [result] = await this.sql`
-      WITH revoked AS (
-        UPDATE oauth_tokens
-        SET revoked_at = NOW()
-        WHERE token_hash = ${tokenHash}
-          AND client_id = ${clientId}
-          AND revoked_at IS NULL
-        RETURNING id, token_type
-      ), minted_access AS (
-        -- Runs to completion although the result never reads it.
-        UPDATE oauth_tokens
-        SET revoked_at = NOW()
-        WHERE client_id = ${clientId}
-          AND token_type = 'access'
-          AND revoked_at IS NULL
-          AND parent_token_id IN (SELECT id FROM revoked WHERE token_type = 'refresh')
-      )
-      SELECT count(*)::int AS revoked FROM revoked
-    `;
+    return this.sql.begin(async (tx) => {
+      // Share refresh's client mutex, then take the revocation statement's
+      // snapshot so it includes access tokens committed by an in-flight refresh.
+      await tx`
+        SELECT id FROM oauth_clients WHERE id = ${clientId} FOR UPDATE
+      `;
+      // Revoking a refresh token also revokes the access tokens minted from it;
+      // revoking an access token revokes only that token.
+      const [result] = await tx`
+        WITH revoked AS (
+          UPDATE oauth_tokens
+          SET revoked_at = NOW()
+          WHERE token_hash = ${tokenHash}
+            AND client_id = ${clientId}
+            AND revoked_at IS NULL
+          RETURNING id, token_type
+        ), minted_access AS (
+          -- Runs to completion although the result never reads it.
+          UPDATE oauth_tokens
+          SET revoked_at = NOW()
+          WHERE client_id = ${clientId}
+            AND token_type = 'access'
+            AND revoked_at IS NULL
+            AND parent_token_id IN (SELECT id FROM revoked WHERE token_type = 'refresh')
+        )
+        SELECT count(*)::int AS revoked FROM revoked
+      `;
 
-    return (result as { revoked: number }).revoked > 0;
+      return (result as { revoked: number }).revoked > 0;
+    });
   }
 
   /**
