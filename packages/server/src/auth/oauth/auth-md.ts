@@ -37,9 +37,17 @@ agent-attested (ID-JAG) zero-touch flow; do not attempt one.
    POST ${baseUrl}/oauth/register
    Content-Type: application/json
 
-   { "client_name": "<your agent>", "grant_types": ["urn:ietf:params:oauth:grant-type:device_code", "refresh_token"] }
+   { "client_name": "<your agent>", "grant_types": ["urn:ietf:params:oauth:grant-type:device_code", "refresh_token"], "token_endpoint_auth_method": "client_secret_post" }
    \`\`\`
-   Response includes \`client_id\` (and \`client_secret\`).
+   Response includes \`client_id\`, \`client_secret\`, and
+   \`client_secret_expires_at\` (one year after registration).
+
+   Register with \`client_secret_post\` when you can store a secret durably.
+   Send \`client_secret\` on every call to \`${baseUrl}/oauth/token\`; it is
+   required and checked each time. Your refresh token then stays the same
+   across refreshes. If you cannot store a secret, register with
+   \`"token_endpoint_auth_method": "none"\` (the default) instead; you are then
+   a public client and your refresh token rotates on every refresh.
 
 2. Start a device authorization (RFC 8628):
    \`\`\`http
@@ -96,8 +104,9 @@ agent-attested (ID-JAG) zero-touch flow; do not attempt one.
    POST ${baseUrl}/oauth/token
    Content-Type: application/json
 
-   { "grant_type": "urn:ietf:params:oauth:grant-type:device_code", "device_code": "<device_code>", "client_id": "<client_id>", "resource": "${baseUrl}/mcp" }
+   { "grant_type": "urn:ietf:params:oauth:grant-type:device_code", "device_code": "<device_code>", "client_id": "<client_id>", "client_secret": "<client_secret>", "resource": "${baseUrl}/mcp" }
    \`\`\`
+   Omit \`client_secret\` only if you registered with \`none\`.
    The \`resource\` must repeat the exact value sent to
    \`/oauth/device_authorization\`; a mismatch is rejected.
    While pending you get \`{ "error": "authorization_pending" }\` (back off on
@@ -106,12 +115,20 @@ agent-attested (ID-JAG) zero-touch flow; do not attempt one.
 
 ## Use the credential
 
-Send \`Authorization: Bearer <access_token>\` to the API / MCP endpoint. Access
-tokens last 24 hours. Refresh tokens last 30 days; every successful refresh
-returns a new \`refresh_token\`, revokes the one you sent, and starts a new 30-day
-refresh-token lifetime.
+Send \`Authorization: Bearer <access_token>\` to the MCP endpoint you named in
+\`resource\`. The token is bound to that endpoint; REST API routes reject it.
+Access tokens last 24 hours; use the refresh token to get a new one.
 
-Persist \`client_id\`, \`client_secret\` (when returned), \`access_token\`,
+With \`client_secret_post\`, every refresh returns the same \`refresh_token\` and
+a new \`access_token\`. Each refresh extends the refresh token's life: it
+expires only after 90 days without a refresh for a device-flow grant (30 days
+for other grants). Keep \`client_id\`, \`client_secret\`, \`refresh_token\`,
+and \`resource\`; the refresh token does not change.
+
+With \`none\` (public client), every refresh returns a new \`refresh_token\` and
+revokes the one you sent, so always store the newest one.
+
+Persist \`client_id\`, \`client_secret\`, \`access_token\`,
 \`refresh_token\`, \`resource\`, and an absolute \`expires_at\` computed when the
 token response arrives in secure storage that survives process restarts. Do not
 keep the credential only in memory, a temporary filesystem, or an ephemeral job
@@ -122,10 +139,10 @@ Do not call \`${baseUrl}/oauth/revoke\` when a task or session ends. Revoke only
 when the user asks to disconnect; revoking at the end of each task forces the
 user to approve again every time.
 
-Serialize refreshes for each stored credential. Reload it before refreshing,
-then atomically replace both tokens after a successful response. If refresh
-returns \`invalid_grant\`, reload once in case another process already refreshed;
-if it is still invalid, start a new device flow.
+A public client must serialize refreshes for each stored credential. Reload it
+before refreshing, then atomically replace both tokens after a successful
+response. If refresh returns \`invalid_grant\`, reload once in case another
+process already refreshed; if it is still invalid, start a new device flow.
 
 Refresh with the standard \`refresh_token\` grant at \`${baseUrl}/oauth/token\`.
 
@@ -147,9 +164,11 @@ start a new device flow, bypass the security check, or retry in a loop.
 
 An app HTTP 400 JSON response from \`${baseUrl}/oauth/token\` is different:
 \`invalid_grant\` means the grant or refresh token is no longer valid;
-\`invalid_client\` means the client credentials are invalid. For \`invalid_grant\`,
-reload once, then reauthorize if it is still invalid. For \`invalid_client\`,
-reload once, then register a new client and start a new device flow.
+\`invalid_client\` means the client credentials are invalid, for example a
+\`client_secret\` that expired one year after registration. For
+\`invalid_grant\`, reload once, then reauthorize if it is still invalid. For
+\`invalid_client\`, reload once, then register a new client and start a new
+device flow.
 
 ## Errors
 
@@ -158,7 +177,7 @@ reload once, then register a new client and start a new device flow.
 | \`authorization_pending\` | token poll | user has not approved yet; keep polling |
 | \`slow_down\` | token poll | poll less often |
 | \`expired_token\` | token poll | the device_code expired; start over |
-| \`invalid_grant\` | device/email, token | invalid code or grant; refresh also uses it for a rotated/expired token or missing original \`resource\` |
+| \`invalid_grant\` | device/email, token | invalid code or grant; refresh also uses it for a revoked, rotated, or expired token or missing original \`resource\` |
 | \`invalid_client\` | token | invalid client credentials; reload, then register a new client and start a new device flow |
 | Cloudflare 403 / \`1010\` | edge | \`browser_signature_banned\`; keep the saved credential and surface the edge block |
 | \`access_denied\` | token poll | the user denied the request |

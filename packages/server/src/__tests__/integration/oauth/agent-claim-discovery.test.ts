@@ -15,10 +15,12 @@
 
 import { Hono } from 'hono';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { OAuthProvider } from '../../../auth/oauth/provider';
 import { oauthRoutes } from '../../../auth/oauth/routes';
+import { hashToken } from '../../../auth/oauth/utils';
 import type { Env } from '../../../index';
 import { initWorkspaceProvider } from '../../../workspace';
-import { cleanupTestDatabase } from '../../setup/test-db';
+import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
   createTestDeviceCode,
@@ -255,6 +257,114 @@ describe('user_claimed flow — full loop', () => {
     const tokens = (await tokenRes.json()) as { access_token: string; scope?: string };
     expect(tokens.access_token).toBeTruthy();
     expect((tokens.scope ?? '').split(' ')).toContain('mcp:read');
+  });
+});
+
+describe('user_claimed flow — confidential client', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const expectDaysFromNow = (value: Date, days: number) =>
+    expect(Math.abs(value.getTime() - (Date.now() + days * DAY_MS))).toBeLessThan(60_000);
+
+  it('requires the secret on every token call and keeps one sliding refresh token', async () => {
+    const app = buildApp();
+    const sql = getTestDb();
+    const org = await createTestOrganization({ name: 'Confidential Claim Org' });
+    const user = await createTestUser({ name: 'Confidential Claim User' });
+    await addUserToOrganization(user.id, org.id, 'owner');
+    const session = await createTestSession(user.id);
+    const resource = `${ORIGIN}/mcp/${org.slug}`;
+
+    const reg = await call(app, 'POST', '/oauth/register', {
+      body: {
+        client_name: 'Confidential Claim Agent',
+        grant_types: [DEVICE_GRANT, 'refresh_token'],
+        token_endpoint_auth_method: 'client_secret_post',
+      },
+    });
+    expect(reg.status).toBe(201);
+    const client = (await reg.json()) as { client_id: string; client_secret: string };
+
+    const da = await call(app, 'POST', '/oauth/device_authorization', {
+      body: { client_id: client.client_id, scope: 'mcp:read mcp:write', resource },
+    });
+    expect(da.status).toBe(200);
+    const { device_code, user_code } = (await da.json()) as {
+      device_code: string;
+      user_code: string;
+    };
+    await call(app, 'GET', `/oauth/device/info?user_code=${user_code}`, {
+      headers: { Cookie: session.cookieHeader },
+    });
+    const approve = await call(app, 'POST', '/oauth/device/approve', {
+      body: { user_code, approved: true },
+      headers: { Cookie: session.cookieHeader },
+    });
+    expect(approve.status).toBe(200);
+
+    const poll = { grant_type: DEVICE_GRANT, device_code, client_id: client.client_id, resource };
+    for (const secret of [undefined, 'wrong-secret']) {
+      const rejected = await call(app, 'POST', '/oauth/token', {
+        body: { ...poll, ...(secret ? { client_secret: secret } : {}) },
+      });
+      expect(rejected.status).toBe(400);
+      expect((await rejected.json()) as { error: string }).toMatchObject({ error: 'invalid_client' });
+    }
+    const tokenRes = await call(app, 'POST', '/oauth/token', {
+      body: { ...poll, client_secret: client.client_secret },
+    });
+    expect(tokenRes.status).toBe(200);
+    const tokens = (await tokenRes.json()) as { access_token: string; refresh_token: string };
+
+    // A device-flow refresh token lives 90 days from issue, and the access
+    // token issued with it is its child.
+    const [refreshRow] = await sql`
+      SELECT id, expires_at FROM oauth_tokens WHERE token_hash = ${hashToken(tokens.refresh_token)}
+    `;
+    expectDaysFromNow(refreshRow.expires_at as Date, 90);
+    const [accessRow] = await sql`
+      SELECT parent_token_id FROM oauth_tokens WHERE token_hash = ${hashToken(tokens.access_token)}
+    `;
+    expect(accessRow.parent_token_id).toBe(refreshRow.id);
+
+    // Refresh after a long idle gap: the same refresh token comes back and
+    // its expiry slides forward by the full idle window.
+    await sql`UPDATE oauth_tokens SET expires_at = NOW() + INTERVAL '1 day' WHERE id = ${refreshRow.id as string}`;
+    const refresh = {
+      grant_type: 'refresh_token',
+      refresh_token: tokens.refresh_token,
+      client_id: client.client_id,
+      resource,
+    };
+    const missingSecret = await call(app, 'POST', '/oauth/token', { body: refresh });
+    expect((await missingSecret.json()) as { error: string }).toMatchObject({ error: 'invalid_client' });
+    const refreshed = await call(app, 'POST', '/oauth/token', {
+      body: { ...refresh, client_secret: client.client_secret },
+    });
+    expect(refreshed.status).toBe(200);
+    const second = (await refreshed.json()) as { access_token: string; refresh_token: string };
+    expect(second.refresh_token).toBe(tokens.refresh_token);
+    expect(second.access_token).not.toBe(tokens.access_token);
+    const refreshRows = await sql`
+      SELECT expires_at, revoked_at FROM oauth_tokens
+      WHERE client_id = ${client.client_id} AND token_type = 'refresh'
+    `;
+    expect(refreshRows).toHaveLength(1);
+    expect(refreshRows[0].revoked_at).toBeNull();
+    expectDaysFromNow(refreshRows[0].expires_at as Date, 90);
+
+    // Revoking the refresh token revokes every access token minted from it.
+    const provider = new OAuthProvider(sql);
+    expect(await provider.verifyAccessToken(tokens.access_token)).not.toBeNull();
+    const revoke = await call(app, 'POST', '/oauth/revoke', {
+      body: { token: tokens.refresh_token, client_id: client.client_id, client_secret: client.client_secret },
+    });
+    expect(revoke.status).toBe(200);
+    expect(await provider.verifyAccessToken(tokens.access_token)).toBeNull();
+    expect(await provider.verifyAccessToken(second.access_token)).toBeNull();
+    const afterRevoke = await call(app, 'POST', '/oauth/token', {
+      body: { ...refresh, client_secret: client.client_secret },
+    });
+    expect((await afterRevoke.json()) as { error: string }).toMatchObject({ error: 'invalid_grant' });
   });
 });
 

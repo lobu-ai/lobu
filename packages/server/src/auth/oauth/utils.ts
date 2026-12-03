@@ -178,6 +178,34 @@ export const ACCESS_TOKEN_LIFETIME_SECONDS = 24 * 3600;
 /** Refresh token lifetime: 30 days */
 export const REFRESH_TOKEN_LIFETIME_SECONDS = 30 * 24 * 3600;
 
+/**
+ * A confidential client authenticates with its client secret at the token
+ * endpoint; a public client (`none`) does not.
+ */
+export function isConfidentialClient(client: {
+  token_endpoint_auth_method?: string | null;
+}): boolean {
+  return (
+    client.token_endpoint_auth_method === 'client_secret_post' ||
+    client.token_endpoint_auth_method === 'client_secret_basic'
+  );
+}
+
+/** Device-flow refresh token lifetime: 90 days */
+const DEVICE_REFRESH_TOKEN_LIFETIME_SECONDS = 90 * 24 * 3600;
+
+/**
+ * Lifetime of a refresh token from issue and, for a confidential client, its
+ * idle window: each refresh slides `expires_at` forward by this much.
+ */
+export function refreshTokenLifetimeSeconds(
+  authorizationGrantType: 'authorization_code' | 'device_code' | null
+): number {
+  return authorizationGrantType === 'device_code'
+    ? DEVICE_REFRESH_TOKEN_LIFETIME_SECONDS
+    : REFRESH_TOKEN_LIFETIME_SECONDS;
+}
+
 /** Authorization code lifetime: 10 minutes */
 export const AUTHORIZATION_CODE_LIFETIME_SECONDS = 600;
 
