@@ -803,10 +803,11 @@ async function handleConnectImpl(
 		});
 	}
 
-  if (selectedBrowserRequirement(connector.browser, connector.auth_schema,
-    authSelection.pendingLiveBrowser ? 'browser_session' : authSelection.authProfile?.profile_kind, false, args.config)) {
+  const browserRequirement = selectedBrowserRequirement(connector.browser, connector.auth_schema,
+    authSelection.pendingLiveBrowser ? 'browser_session' : authSelection.authProfile?.profile_kind, false, args.config);
+  if (browserRequirement) {
     const pending = await completeBrowserConnectionSetup({ action: 'connect', connectionId: Number(connection.id),
-      connectorKey: args.connector_key, slug: connection.slug, ctx, setupUrl });
+      connectorKey: args.connector_key, slug: connection.slug, ctx, setupUrl, origins: browserRequirement.origins });
     if (pending) return pending;
     // A browser check does not complete another pending method such as OAuth.
     const [verified] = await sql`SELECT status FROM connections WHERE id = ${connection.id} AND organization_id = ${organizationId}`;

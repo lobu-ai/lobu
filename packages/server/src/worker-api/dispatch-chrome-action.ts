@@ -37,6 +37,15 @@ import { waitForDeviceActionRun } from '../tools/admin/device-action-wait';
 import { DEVICE_ONLINE_WINDOW_SECONDS } from '../utils/device-liveness';
 import { DEVICE_PIN_TOMBSTONE_MESSAGES } from '../utils/device-pin-tombstones';
 import { dependencyUnavailableFailure } from '../connectors/dependency-unavailable';
+import {
+  BROWSER_SOURCE_TAB_KEY,
+  browserSourceOutput,
+  DUPLICATE_SOURCE_TABS_REASON,
+  duplicateSourceTabsMessage,
+  parseBrowserSourceTab,
+  pinBrowserSourceTab,
+  selectBrowserSourceTab,
+} from './browser-source-tab';
 import { errorMessage } from '../utils/errors';
 import logger from '../utils/logger';
 import { isUniqueViolation } from '../utils/pg-errors';
@@ -803,6 +812,40 @@ export async function dispatchChromeActionToExtension(params: {
 
   let sourceLease = sourceRead ? await sourceBrowserLease(organizationId, parentRunId) : undefined;
   if (sourceLease && sourceLease.state !== 'reading') return { status: 'failed', error_message: 'This source read has ended.' };
+  // A connector that declares a readiness probe never picks its own tab: the
+  // host chooses it once per run, before the account probe and before any
+  // verification can activate the connection, and every later step of the run
+  // uses that tab. An exact recovery lease or a page activation already names
+  // the tab, so neither is re-chosen.
+  const selectsSourceTab = !!browserResource.requirement.readinessProbe && !params.skipAccountProbe
+    && !sourceLease && !activatedDeviceWorkerId && activationTabId == null;
+  let sourceTab = selectsSourceTab ? parseBrowserSourceTab(parent.run_metadata?.[BROWSER_SOURCE_TAB_KEY]) : undefined;
+  if (selectsSourceTab && !sourceTab) {
+    const chosen = await selectBrowserSourceTab({
+      requirement: browserResource.requirement,
+      boundAccountId: browserResource.accountId,
+      waitForReady: actionKey === BROWSER_VERIFY_OPERATION,
+      step: (key, input, signal) => dispatchChromeActionToExtension({
+        ...params, actionKey: key, actionInput: input, skipAccountProbe: true, abortSignal: signal ?? abortSignal,
+      }),
+      signal: abortSignal,
+    });
+    if ('failure' in chosen) return chosen.failure;
+    if (!chosen.tab.ready && chosen.tab.matching_tabs > 1) {
+      // Several tabs and none usable: a person has to close one or let Lobu drive the ready one.
+      if (actionKey === BROWSER_VERIFY_OPERATION) {
+        return { status: 'completed', output: { browser_ready: false, account_verified: false,
+          source: { ...browserSourceOutput(chosen.tab), reason: DUPLICATE_SOURCE_TABS_REASON } } };
+      }
+      return dependencyUnavailableFailure(DUPLICATE_SOURCE_TABS_REASON,
+        duplicateSourceTabsMessage(chosen.tab, browserResource.requirement.origins));
+    }
+    sourceTab = await pinBrowserSourceTab(organizationId, parentRunId, chosen.tab);
+    if (!sourceTab) return { status: 'failed', error_message: 'The parent connector run is no longer authorized to execute.' };
+  }
+  if (sourceTab && typeof actionInput.tab_id === 'number' && actionInput.tab_id !== sourceTab.tab_id) {
+    return { status: 'failed', error_message: 'This operation is pinned to its selected source tab; it may not act in another tab on the source.' };
+  }
   const probe = browserResource.requirement.accountProbe;
   const verifiedBinding = parent.run_metadata?.browser_verified as Record<string, unknown> | undefined;
   const alreadyVerified = verifiedBinding?.device_worker_id === browserResource.deviceWorkerId
@@ -815,10 +858,11 @@ export async function dispatchChromeActionToExtension(params: {
     const probeStep = (key: string, input: Record<string, unknown>) => dispatchChromeActionToExtension({
       ...params, actionKey: key, actionInput: input, skipAccountProbe: true,
     });
-    // A leased read probes its exact source tab, not the probe URL.
-    const sourceTab = sourceLease?.tab;
-    const nav: ChromeActionDispatchResult = sourceTab
-      ? { status: 'completed', output: { tab_id: sourceTab.tab_id } }
+    // A leased read probes its exact source tab, and a selected source its
+    // chosen tab, not the probe URL.
+    const leasedTab = sourceLease?.tab;
+    const nav: ChromeActionDispatchResult = leasedTab ?? sourceTab
+      ? { status: 'completed', output: { tab_id: (leasedTab ?? sourceTab)!.tab_id } }
       : await probeStep('navigate', { url: probe.url, ...(sourceLease ? { new_tab: true } : { persistent: true }), wait_for_load: true });
     if (nav.status !== 'completed') return nav;
     const tabId = nav.output?.tab_id;
@@ -836,7 +880,7 @@ export async function dispatchChromeActionToExtension(params: {
     const identity = evaluated.output?.value as { accountId?: unknown; displayName?: unknown } | null;
     const accountId = typeof identity?.accountId === 'string' ? identity.accountId.trim() : '';
     const accountMismatch = !!accountId && !!browserResource.accountId && browserResource.accountId !== accountId;
-    if (sourceTab && (!accountId || accountId.length > 512)) {
+    if (leasedTab && (!accountId || accountId.length > 512)) {
       // A source page may not expose the probe URL's identity data. Reject the
       // read without inventing evidence that its saved login has expired.
       const message = 'The expected browser account could not be verified on the source page.';
@@ -864,7 +908,8 @@ export async function dispatchChromeActionToExtension(params: {
     if (!browserResource.accountId && parent.action_key !== BROWSER_VERIFY_OPERATION) {
       return dependencyUnavailableFailure('browser_setup_required', 'Verify this browser account before reading it.');
     }
-    if (parent.action_key === BROWSER_VERIFY_OPERATION) {
+    // A source tab that is not ready must not activate the connection.
+    if (parent.action_key === BROWSER_VERIFY_OPERATION && (!sourceTab || sourceTab.ready)) {
       await sql.begin(async tx => {
         const verified = await tx`UPDATE auth_profiles SET status = 'active',
           auth_data = jsonb_build_object('mode', 'live', 'account_id', ${accountId}::text, 'verified_at', now()), updated_at = now()
@@ -899,7 +944,7 @@ export async function dispatchChromeActionToExtension(params: {
   }
   if (actionKey === BROWSER_VERIFY_OPERATION) {
     if (parent.action_key !== BROWSER_VERIFY_OPERATION) return { status: 'failed', error_message: 'Browser verification requires its own authorized operation.' };
-    if (!probe) {
+    if (!probe && (!sourceTab || sourceTab.ready)) {
       // Public scrapers can recover their missing browser dependency without
       // completing an independent credential flow or resuming paused feeds.
       await sql`UPDATE connections c SET status = 'active', updated_at = now()
@@ -915,7 +960,15 @@ export async function dispatchChromeActionToExtension(params: {
             WHERE method->>'type' <> 'none'
           )`;
     }
-    return { status: 'completed', output: { browser_ready: true, account_verified: !!probe } };
+    const browserReady = !sourceTab || sourceTab.ready;
+    return { status: 'completed', output: { browser_ready: browserReady, account_verified: !!probe && browserReady,
+      ...(sourceTab ? { source: browserSourceOutput(sourceTab) } : {}) } };
+  }
+  // The connector's request for its persistent tab on the source is answered
+  // with the selected tab, which is never navigated away from its page.
+  if (sourceTab && actionKey === 'navigate' && scopedInput.persistent === true
+    && scopedInput.tab_id === undefined && scopedInput.new_tab !== true) {
+    return { status: 'completed', output: { tab_id: sourceTab.tab_id } };
   }
 
   const operationInput: Record<string, unknown> = { ...scopedInput };

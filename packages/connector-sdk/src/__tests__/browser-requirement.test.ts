@@ -20,6 +20,10 @@ describe('browser resource requirements', () => {
       expect(() => validateBrowserRequirement({ origins })).toThrow();
     }
     expect(() => validateBrowserRequirement({ origins: ['https://example.test'], accountProbe: { url: 'https://other.test', expression: 'null' } })).toThrow();
+    for (const readinessProbe of [null, {}, { expression: '' }, { expression: '  ' }, { expression: 42 }]) {
+      expect(() => validateBrowserRequirement({ origins: ['https://example.test'], readinessProbe })).toThrow();
+    }
+    expect(() => validateBrowserRequirement({ origins: ['https://example.test'], readinessProbe: { expression: '({ ready: true, state: "ready" })' } })).not.toThrow();
   });
 
   it('replaces caller-controlled origins and refuses out-of-scope navigation', () => {

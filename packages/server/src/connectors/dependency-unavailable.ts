@@ -22,6 +22,7 @@ const REASON_CODES = {
   browser_upgrade_required: "PRECONDITION_FAILED",
   browser_not_declared: "PRECONDITION_FAILED",
   browser_binding_mismatch: "PRECONDITION_FAILED",
+  browser_source_duplicate_tabs: "PRECONDITION_FAILED",
 } as const satisfies Record<string, ToolErrorCode>;
 
 /** A failed step blocked by an unavailable dependency: the marked message and its code. */

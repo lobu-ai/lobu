@@ -3,8 +3,8 @@
  */
 
 import { connectionBrowserResource } from '../../../../connectors/browser-resource';
-import { verifyBrowserConnection } from '../../helpers/verify-browser-connection';
-import { getErrorMessage, isRetryable, type ToolErrorCode, toToolErrorCode } from '@lobu/core';
+import { browserVerificationFailure, verifyBrowserConnection } from '../../helpers/verify-browser-connection';
+import { getErrorMessage, isRetryable, type ToolErrorCode } from '@lobu/core';
 import { probeSlackConnectionIdentity } from '../../../../gateway/connections/chat-connection-service';
 import { getDb } from '../../../../db/client';
 import {
@@ -220,16 +220,11 @@ export async function handleTest(
 
   const browserResource = await connectionBrowserResource(organizationId, args.connection_id);
   if (browserResource) {
-    const result = await verifyBrowserConnection(args.connection_id, ctx);
-    if ('status' in result && result.status === 'completed') {
+    const failure = browserVerificationFailure(await verifyBrowserConnection(args.connection_id, ctx), browserResource.requirement.origins);
+    if (!failure) {
       return { action: 'test', status: 'ok', message: browserResource.requirement.accountProbe ? 'Selected browser and account verified.' : 'Selected browser is available. This connector does not declare an account identity check.' };
     }
-    const message = 'error' in result ? String(result.error)
-      : 'error_message' in result && result.error_message ? String(result.error_message) : 'Browser verification requires completion.';
-    // The verification run already classified its own failure; report that code.
-    const code = toToolErrorCode((result as { error_code?: unknown }).error_code)
-      ?? ('status' in result && result.status === 'timeout' ? 'UPSTREAM_TIMEOUT' : undefined);
-    return { action: 'test', status: 'warning', message, ...(code ? testErrorFields(code) : {}) };
+    return { action: 'test', status: 'warning', message: failure.message, ...(failure.code ? testErrorFields(failure.code) : {}) };
   }
 
   if (conn.connector_key === 'slack' && conn.credential_mode) {
