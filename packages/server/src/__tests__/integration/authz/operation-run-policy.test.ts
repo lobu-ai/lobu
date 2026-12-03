@@ -5,6 +5,7 @@ import {
   CONNECTOR_PARENT_RUN_METADATA_KEY,
   resolveRunConnectorPolicy,
 } from '../../../authz/operation-run-policy';
+import { quotaCounterKey, type QuotaRule } from '../../../authz/operation-quota';
 import type { Env } from '../../../index';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
 import { getOperationForConnection } from '../../../operations/connector-operations';
@@ -585,16 +586,35 @@ describe('operation policy at durable dispatch', () => {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ worker_id: 'policy-dispatch-worker', capabilities: {}, wait_seconds: 0 }),
     }, {} as Env);
+    const budgetId = crypto.randomUUID();
+    const config = { budget_id: budgetId, per: 'pooled', max_calls: 1, window: { kind: 'fixed', seconds: 3600 },
+      targets: [{ operation_key: qualifiedOperationKey(connectorKey, 'perform') }], keep_call_history: true };
+    const [policy] = await sql`INSERT INTO write_approval_policies (organization_id, resource_class, hook, kind, condition)
+      VALUES (${organizationId}, 'connector_action', 'operation_quota', 'guardrail', ${sql.json([config])}) RETURNING id`;
+    await sql`INSERT INTO write_policy_action_effects(policy_id, action, effect) VALUES (${policy.id}, 'execute', 'deny')`;
     const response = await poll();
     expect(response.status).toBe(200);
     expect(await response.json()).not.toHaveProperty('run_id');
     expect(await state(id)).toMatchObject({ status: 'pending', approval_status: 'pending' });
     expect(await approvalNotifications()).toHaveLength(1);
     await sql`UPDATE runs SET approval_status = 'approved' WHERE id = ${id}`;
+    expect(await sql`SELECT outcome FROM operation_quota_decisions WHERE budget_id=${budgetId}`).toHaveLength(0);
     const approved = await poll();
     expect(approved.status).toBe(200);
     expect(await approved.json()).toMatchObject({ run_id: id, run_type: 'action' });
     expect(await state(id)).toMatchObject({ status: 'running', approval_status: 'approved', claimed_by: 'policy-dispatch-worker' });
+    const second = await run({ approval: 'approved' });
+    const totalsKey = quotaCounterKey(organizationId, { ...config, on_exceed: 'deny' } as QuotaRule, connectionId, 'used');
+    // A poll under contention leaves its approval intact for the next worker.
+    await sql.begin(async tx => {
+      await tx`SELECT key FROM rate_limits WHERE key=${totalsKey} FOR UPDATE`;
+      expect(await (await poll()).json()).not.toHaveProperty('run_id');
+      expect(await state(second)).toMatchObject({ status: 'pending', approval_status: 'approved', claimed_by: null });
+    });
+    expect(await (await poll()).json()).not.toHaveProperty('run_id');
+    expect(await state(second)).toMatchObject({ status: 'cancelled', approval_status: 'approved', claimed_by: null });
+    expect(await sql`SELECT outcome FROM operation_quota_decisions WHERE budget_id=${budgetId} ORDER BY id`)
+      .toEqual([{ outcome: 'admitted' }, { outcome: 'refused' }]);
   });
 
   it('returns pending approval to the device waiter even after its caller aborts', async () => {
