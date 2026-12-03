@@ -210,7 +210,7 @@ export const ResolveApprovalSchema = Type.Object({
 
 export const GetApprovalSchema = Type.Object({
   run_id: Type.Integer({ minimum: 1 }),
-  organization: Type.Optional(
+  workspace: Type.Optional(
     Type.String({
       minLength: 1,
       description:
@@ -921,8 +921,8 @@ const getApprovalImpl = async (
   env: Env,
   ctx: AccountToolContext
 ): Promise<LobuView> => {
-  const approvalCtx = args.organization
-    ? await resolveToolWorkspaceTarget(args.organization, ctx)
+  const approvalCtx = args.workspace
+    ? await resolveToolWorkspaceTarget(args.workspace, ctx)
     : requireWorkspaceContext(ctx);
   return buildApprovalView(args.run_id, env, approvalCtx);
 };

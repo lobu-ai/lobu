@@ -57,7 +57,7 @@ const SCRIPT_FIELDS = {
 export const RunSchema = Type.Object({
   ...SCRIPT_FIELDS,
   files: Type.Optional(McpHostFilesSchema),
-  file_organization: Type.Optional(Type.String({
+  file_workspace: Type.Optional(Type.String({
     minLength: 1,
     maxLength: 255,
     description: "Workspace slug or ID that will own attached files. Required with files on an account-scoped MCP connection. Files become ctx.files; pass a file directly to a connector field declaring x-lobu-file. Existing references need no re-upload.",
@@ -457,7 +457,7 @@ async function runSandbox(
     throw new ToolUserError('File uploads cannot run in preview mode. Upload once, then reuse the returned file references in dry-run scripts.', 400);
   }
   const files = hostFiles?.length
-    ? await ingestMcpFiles(hostFiles, "file_organization" in args ? args.file_organization : undefined, {
+    ? await ingestMcpFiles(hostFiles, "file_workspace" in args ? args.file_workspace : undefined, {
         ...ctx,
         abortSignal: ctx.abortSignal
           ? AbortSignal.any([ctx.abortSignal, AbortSignal.timeout(timeoutMs)])

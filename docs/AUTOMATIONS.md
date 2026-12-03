@@ -282,7 +282,7 @@ example `[{ "workspace": "acme", "automations_due": 1,
 "unread_notifications": 2 }]` (each count stops at 50); every advertised output
 schema declares it. Clients that read text get one extra block per workspace,
 for example `Lobu (acme): 1 Automation due, 2 unread notifications`. A bare
-account session gets it for the workspaces it reached through `org_slug` or
+account session gets it for the workspaces it reached through a tool's `workspace` argument or
 `client.org()`. Each server replica checks a client session's workspace about
 once a minute, so it repeats roughly that often however many calls the client
 makes. It always reflects current state; it is a hint, not a delivery record,

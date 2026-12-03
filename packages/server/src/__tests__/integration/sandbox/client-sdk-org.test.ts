@@ -220,7 +220,7 @@ describe("ClientSDK.org() accessor", () => {
       expect(projected.grantedOrganizationIds).toEqual([orgA.id]);
 
       await expect(executeTool(
-        "query_sql", { sql: "SELECT 1", org_slug: orgB.slug }, testEnv, rawAuth
+        "query_sql", { sql: "SELECT 1", workspace: orgB.slug }, testEnv, rawAuth
       )).rejects.toThrow(/not available/);
 
       const organizations = await buildClientSDK(projected, testEnv).organizations.list();

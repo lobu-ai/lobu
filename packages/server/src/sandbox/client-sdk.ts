@@ -233,8 +233,8 @@ async function resolveCrossOrgWorkspace(
 }
 
 /**
- * Resolve a workspace a caller named in a tool argument (`org_slug`,
- * `organization`, …). Naming the connection's own workspace, by id or slug,
+ * Resolve a workspace a caller named in a tool argument (`workspace`,
+ * `file_workspace`). Naming the connection's own workspace, by id or slug,
  * is the same as omitting it — never a switch — so a scoped `/mcp/{slug}` or
  * PAT connection accepts it although it cannot reach any other workspace.
  * Every other target goes through `resolveCrossOrgToolContext`, whose typed

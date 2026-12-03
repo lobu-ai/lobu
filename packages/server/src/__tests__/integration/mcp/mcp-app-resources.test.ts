@@ -1362,7 +1362,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
         method: 'tools/call',
         params: {
           name: 'get_approval',
-          arguments: { run_id: runId, organization: org.slug },
+          arguments: { run_id: runId, workspace: org.slug },
         },
       },
       headers: { 'mcp-session-id': sessionId },
@@ -1429,7 +1429,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
         method: 'tools/call',
         params: {
           name: 'get_approval',
-          arguments: { run_id: runId, organization: targetOrg.slug },
+          arguments: { run_id: runId, workspace: targetOrg.slug },
         },
       },
       headers: { 'mcp-session-id': sessionId },
@@ -1501,7 +1501,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
         method: 'tools/call',
         params: {
           name: 'get_approval',
-          arguments: { run_id: runId, organization: targetOrg.slug },
+          arguments: { run_id: runId, workspace: targetOrg.slug },
         },
       },
       headers: { 'mcp-session-id': scopedSessionId },

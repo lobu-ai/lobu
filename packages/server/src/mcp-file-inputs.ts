@@ -69,7 +69,7 @@ export async function ingestMcpFiles(
     }
   }
   if (!owner.organizationId || !owner.memberRole) {
-    throw new ToolUserError('Set file_organization to a granted workspace before uploading attachments.', 403);
+    throw new ToolUserError('Set file_workspace to a granted workspace before uploading attachments.', 403);
   }
   const store = getLobuCoreServices()?.getArtifactStore();
   if (!store) throw new ToolUserError('File storage is unavailable. Try again when the gateway is ready.', 503);

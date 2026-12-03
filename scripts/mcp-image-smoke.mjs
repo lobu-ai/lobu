@@ -106,9 +106,9 @@ protocol = initialized.protocolVersion;
 await rpc("notifications/initialized", {}, true);
 const { tools } = await rpc("tools/list", {});
 for (const [name, target] of [
-  ["save_memory", "org_slug"],
-  ["query_sql", "org_slug"],
-  ["get_approval", "organization"],
+  ["save_memory", "workspace"],
+  ["query_sql", "workspace"],
+  ["get_approval", "workspace"],
 ]) {
   assert(
     tools
@@ -130,7 +130,7 @@ for (const [title, name, args, code] of [
   [
     "denied",
     "query_sql",
-    { sql: "SELECT 1 AS ok", org_slug: denied },
+    { sql: "SELECT 1 AS ok", workspace: denied },
     "PERMISSION",
   ],
 ]) {
@@ -164,7 +164,7 @@ for (const [title, name, args, code] of [
 }
 const result = await rpc("tools/call", {
   name: "query_sql",
-  arguments: { sql: "SELECT 1 AS ok", org_slug: org, title: "explicit" },
+  arguments: { sql: "SELECT 1 AS ok", workspace: org, title: "explicit" },
 });
 assert.notEqual(result.isError, true, "explicit target must dispatch");
 assert.deepEqual(

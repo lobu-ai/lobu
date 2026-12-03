@@ -484,7 +484,7 @@ also work and obey the declared size and media-type limits.
 Clients can upload repeated multipart `files` fields to
 `POST /api/<workspace>/files` using their normal authenticated API session and
 write scope. The response contains a `files` array of references. ChatGPT can
-instead attach files directly to `run_sdk`; select `file_organization` on an
+instead attach files directly to `run_sdk`; select `file_workspace` on an
 account-scoped connection, then use `ctx.files` in the script. Upload references
 are also returned when the script fails, so retry with those references.
 

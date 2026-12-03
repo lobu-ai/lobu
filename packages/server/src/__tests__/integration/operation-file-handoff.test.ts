@@ -207,7 +207,7 @@ describe('multipart file → operation approval → connector execution', () => 
     try {
       const result = await mcpToolsCall('run_sdk', {
         files: [{ download_url: 'https://files.example.test/photo.png', file_id: 'file-handoff-fixture', file_name: 'host.png' }],
-        file_organization: orgSlug,
+        file_workspace: orgSlug,
         script: `export default async (ctx, client) => ({ file: ctx.files[0], operation: await client.operations.execute({ connection_id: ${connectionId}, operation_key: 'upload', input: { image: ctx.files[0] } }) })`,
       }, { token: principal === 'device' ? deviceToken : token, orgSlug });
       expect(result.success).toBe(true);

@@ -2058,7 +2058,7 @@ describe('MCP Authentication', () => {
         'query_sql',
         {
           sql: 'SELECT 1 AS ok',
-          org_slug: singletonOrg.slug,
+          workspace: singletonOrg.slug,
         },
         { token }
       );

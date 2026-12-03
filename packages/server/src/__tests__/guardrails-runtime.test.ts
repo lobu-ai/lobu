@@ -1383,8 +1383,8 @@ describe("Inbound MCP — app-targeted pre-tool guardrails on Lobu's own tools",
 
     // So is a workspace named by the tool argument, and a federated search
     // that would read B.
-    expectRan(await call('query_sql', { ...PROBE, org_slug: orgA.slug }));
-    expectBlocked(await call('query_sql', { ...PROBE, org_slug: orgB.slug }));
+    expectRan(await call('query_sql', { ...PROBE, workspace: orgA.slug }));
+    expectBlocked(await call('query_sql', { ...PROBE, workspace: orgB.slug }));
     expectBlocked(await call('search_memory', { query: 'inbound guardrail probe' }));
 
     await flushPendingGuardrailAudits();

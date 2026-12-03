@@ -36,7 +36,10 @@ const toolResult = fixture
   : {
       isError: true,
       content: [
-        { type: "text", text: "Pass an explicit workspace target (org_slug)." },
+        {
+          type: "text",
+          text: "Pass an explicit workspace target (workspace).",
+        },
       ],
     };
 const errors = [];

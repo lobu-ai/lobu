@@ -40,6 +40,7 @@ import { grantedWorkspaceTargetsHint, withGrantedWorkspaceTargets } from './work
 import { recordToolInvocationAudit, recordWorkspaceActivityAudit } from './audit';
 import { getAccountContent } from './get_content';
 import { enforceInboundPreToolGuardrails } from './inbound-guardrails';
+import { getArgsValidator } from './validate-args';
 import {
   getTool,
   isAuthorizationReadOnly,
@@ -257,8 +258,14 @@ export async function checkToolAccess(
   if (!tool) throw new ToolNotRegisteredError(toolName);
   const accountScope = tool.scope === 'account' || isAccountContentRead(toolName, authCtx);
   if (!accountScope && !authCtx.organizationId) {
+    // A misnamed target is not a missing one: report the arguments the tool
+    // rejects, with the ones it accepts, before asking for a binding.
+    getArgsValidator(tool.handler)?.(args);
+    const target = tool.workspaceTarget
+      ? `Pass \`${tool.workspaceTarget}\` with a granted workspace slug or id`
+      : 'Run it through await client.org(target) in query_sdk/run_sdk';
     throw new ToolUserError(
-      'This connection has no workspace binding. Pass the tool’s explicit workspace target (for example org_slug), or run it through await client.org(target) in query_sdk/run_sdk.' +
+      `This connection has no workspace binding. ${target}.` +
         (await grantedWorkspaceTargetsHint(authCtx)),
       400,
       'VALIDATION'

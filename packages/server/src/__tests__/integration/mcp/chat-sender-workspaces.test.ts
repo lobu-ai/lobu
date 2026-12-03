@@ -185,7 +185,7 @@ describe('chat turn: the sender\'s workspaces, reachable from a direct message o
     expect(selected.text).toContain(personal.id);
 
     const saved = await call('save_memory', {
-      org_slug: personal.slug,
+      workspace: personal.slug,
       content: 'Dentist on Friday at 10.',
       semantic_type: 'note',
       title: 'chat reach personal note',
@@ -249,7 +249,7 @@ describe('chat turn: the sender\'s workspaces, reachable from a direct message o
     const viaSdk = await call('query_sdk', sdk(`return (await client.org('${personal.slug}')).organizations.current();`));
     expect(viaSdk.text).toContain('Workspace is not available for this authorization');
     const viaSave = await call('save_memory', {
-      org_slug: personal.slug, content: 'late', semantic_type: 'note', title: 'chat reach removed', metadata: {},
+      workspace: personal.slug, content: 'late', semantic_type: 'note', title: 'chat reach removed', metadata: {},
     });
     expect(viaSave.isError).toBe(true);
     const rows = await getTestDb()`SELECT 1 FROM events WHERE title = 'chat reach removed'`;
@@ -284,7 +284,7 @@ describe('chat turn: the sender\'s workspaces, reachable from a direct message o
     });
 
     const group = call('save_memory', {
-      org_slug: personal.slug,
+      workspace: personal.slug,
       content: 'A group request must not write to a personal workspace.',
       semantic_type: 'note',
       title: 'concurrent group isolation probe',

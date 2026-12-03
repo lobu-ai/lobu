@@ -56,7 +56,7 @@ export const QuerySqlSchema = Type.Object({
         'Optional connection slug. When set, `sql` runs LIVE (read-only) against that connection’s external database via its connector (pushdown), and the internal org-scoping is skipped. When unset, the query runs over your org’s internal tables.',
     })
   ),
-  org_slug: Type.Optional(
+  workspace: Type.Optional(
     Type.String({
       description:
         'Optional. Only honored on the unscoped `/mcp` endpoint with OAuth auth. Rejected for PAT auth, browser-session auth, and scoped `/mcp/{slug}` connections — re-connect to the target workspace instead.',

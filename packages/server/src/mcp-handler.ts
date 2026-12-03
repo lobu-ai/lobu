@@ -1180,7 +1180,7 @@ async function buildSessionInstructions(authCtx: AuthContext): Promise<string | 
   const grantLine =
     `Granted workspaces: ${labels.join(', ')}. ` +
     (authCtx.directSearchFederation
-      ? 'Unqualified search searches all granted workspaces. Select each SDK target with await client.org(workspace). Pass org_slug to save_memory and query_sql, and organization to get_approval. Never infer a target from entity IDs or a previous call.'
+      ? 'Unqualified search searches all granted workspaces. Select each SDK target with await client.org(workspace). Pass workspace to save_memory, query_sql, get_approval and open_view, and file_workspace with run_sdk files. Never infer a target from entity IDs or a previous call.'
       : 'This connection operates in its explicitly bound workspace.');
   const accessLine =
     authCtx.tokenType === 'oauth'
