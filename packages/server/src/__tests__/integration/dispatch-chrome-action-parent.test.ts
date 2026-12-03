@@ -39,6 +39,7 @@ async function seedParentAuthority(organizationId: string, runId: number) {
     WHERE c.organization_id = ${organizationId} AND dw.organization_id = ${organizationId} AND c.connector_key = 'chrome' LIMIT 1`;
   if (!browser) {
     const owner = await createTestUser({ email: `browser-fixture-${runId}@example.test` });
+    await addUserToOrganization(owner.id, organizationId);
     [browser] = await sql`INSERT INTO device_workers (user_id, worker_id, platform, capabilities, organization_id, last_seen_at)
       VALUES (${owner.id}, ${`fixture-browser-${runId}`}, 'chrome-extension', '["browser.debugger"]'::jsonb, ${organizationId}, now() - interval '1 day') RETURNING id`;
   }

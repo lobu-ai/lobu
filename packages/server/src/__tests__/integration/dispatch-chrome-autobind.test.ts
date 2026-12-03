@@ -16,7 +16,7 @@ import {
   resolveOnlineChromeConnection,
 } from '../../worker-api/dispatch-chrome-action';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
-import { createTestOrganization, createTestUser } from '../setup/test-fixtures';
+import { addUserToOrganization, createTestOrganization, createTestUser } from '../setup/test-fixtures';
 
 const sql = getTestDb();
 const DEBUGGER_CAPS = ['browser.tabs', 'browser.scripting', 'browser.debugger'];
@@ -78,6 +78,7 @@ describe('resolveOnlineChromeConnection — self-healing chrome pin', () => {
     orgId = org.id;
     const user = await createTestUser({ email: 'chrome-autobind@test.com' });
     userId = user.id;
+    await addUserToOrganization(userId, orgId, 'member');
   });
 
   afterAll(async () => {

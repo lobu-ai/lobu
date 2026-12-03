@@ -5,13 +5,17 @@
  * visitor read-only filter.
  */
 
+import type { ListToolsResult } from '@modelcontextprotocol/sdk/types.js';
+import Ajv from 'ajv';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { getDb } from '../../../db/client';
 import { getTool } from '../../../tools/registry';
+import type { UnifiedSearchResult } from '../../../tools/search';
 import { cleanupTestDatabase } from '../../setup/test-db';
 import {
   addUserToOrganization,
   createTestAccessToken,
+  createTestEvent,
   createTestOAuthClient,
   createTestOrganization,
   createTestPAT,
@@ -282,6 +286,29 @@ describe('MCP query_sdk / run_sdk tool surface', () => {
     );
 
     expect(response.result?.structuredContent?.title).toBe('Missing company');
+  });
+
+  it('returns structured search_memory results for a text-only hit', async () => {
+    const query = 'Kestrel quay recall fixture';
+    const event = await createTestEvent({ organization_id: ownerOrgId, content: query });
+    const options = { token, orgSlug: ownerSlug, env: { EMBEDDINGS_SERVICE_URL: '' } };
+    const listed = await mcpRequest<ListToolsResult>('tools/list', {}, options);
+    const schema = listed.result?.tools.find((tool) => tool.name === 'search_memory')?.outputSchema;
+    expect(schema).toBeDefined();
+    const response = await mcpRequest<{ isError?: boolean; structuredContent?: UnifiedSearchResult }>(
+      'tools/call',
+      {
+        name: 'search_memory',
+        arguments: { query, include_content: true, include_public_catalogs: false },
+      },
+      options
+    );
+
+    expect(response.result?.isError).toBeFalsy();
+    const hit = response.result?.structuredContent?.content?.find((item) => item.id === event.id);
+    expect(hit).toMatchObject({ id: event.id, match_score: expect.any(Number) });
+    expect(hit).not.toHaveProperty('similarity');
+    expect(new Ajv({ strict: false }).validate(schema ?? false, response.result?.structuredContent)).toBe(true);
   });
 
   it('executes searched tableless CTEs without shifting parameter indexes', async () => {

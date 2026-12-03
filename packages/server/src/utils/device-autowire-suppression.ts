@@ -1,4 +1,5 @@
 import { parseJsonObject } from '@lobu/core';
+import type { DbClient } from '../db/client';
 
 /** Reserved connection-config key written only by an explicit user delete. */
 export const DEVICE_AUTOWIRE_SUPPRESSION_KEY =
@@ -141,4 +142,49 @@ export function hasDeviceAutowireSuppressionMarker(config: unknown): boolean {
 		parseJsonObject(config),
 		DEVICE_AUTOWIRE_SUPPRESSION_KEY,
 	);
+}
+
+/**
+ * Whether an explicit delete opted this device connector out of auto-wire in
+ * the workspace: a tombstone carrying the marker and no live auto-wired row.
+ * `teamPin` narrows the identity to one device's private connection, as team
+ * workspaces wire one per device; the personal fleet wires one unpinned row.
+ * Device reconciliation consults this before every wire; readers that report
+ * why a paired device has no connection consult the same rule.
+ */
+export async function isDeviceAutowireSuppressed(
+	db: DbClient,
+	params: {
+		organizationId: string;
+		connectorKey: string;
+		teamPin?: { deviceWorkerId: string; userId: string };
+	},
+): Promise<boolean> {
+	const identity = (alias: string) =>
+		params.teamPin
+			? db`AND ${db.unsafe(alias)}.device_worker_id = ${params.teamPin.deviceWorkerId}::uuid AND ${db.unsafe(alias)}.created_by = ${params.teamPin.userId}`
+			: db``;
+	const rows = (await db`
+		SELECT 1
+		FROM connections
+		WHERE organization_id = ${params.organizationId}
+			AND connector_key = ${params.connectorKey}
+			AND auth_profile_id IS NULL
+			AND app_auth_profile_id IS NULL
+			AND deleted_at IS NOT NULL
+			AND config->>${DEVICE_AUTOWIRE_SUPPRESSION_KEY} = 'true'
+			${identity('connections')}
+			AND NOT EXISTS (
+				SELECT 1
+				FROM connections live
+				WHERE live.organization_id = ${params.organizationId}
+					AND live.connector_key = ${params.connectorKey}
+					AND live.auth_profile_id IS NULL
+					AND live.app_auth_profile_id IS NULL
+					AND live.deleted_at IS NULL
+					${identity('live')}
+			)
+		LIMIT 1
+	`) as unknown as unknown[];
+	return rows.length > 0;
 }

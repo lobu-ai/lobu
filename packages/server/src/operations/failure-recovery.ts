@@ -12,6 +12,7 @@ import type { ToolContext } from "../tools/registry";
 import { getOrgUrlContext } from "../tools/view-urls";
 import { findBundledConnectorFile } from "../utils/connector-catalog";
 import { DEVICE_ONLINE_WINDOW_SECONDS } from "../utils/device-liveness";
+import { deviceServesWorkspaceSql } from "../utils/device-home";
 import { buildConnectionAuthUrl } from "../utils/url-builder";
 
 type FailureRecovery = { fix?: OperationFix; repairVersion?: string; repairAccessInstruction?: string };
@@ -62,7 +63,8 @@ export async function failureRecovery(
 				dw.last_seen_at > now() - make_interval(secs => ${DEVICE_ONLINE_WINDOW_SECONDS}) AS online
 			FROM runs r JOIN connections c ON c.id = r.connection_id AND c.organization_id = r.organization_id
 			LEFT JOIN auth_profiles ap ON ap.id = c.auth_profile_id AND ap.organization_id = c.organization_id
-			LEFT JOIN device_workers dw ON dw.id = c.device_worker_id AND dw.organization_id = c.organization_id
+			LEFT JOIN device_workers dw ON dw.id = c.device_worker_id
+				AND ${deviceServesWorkspaceSql(sql, sql`c.organization_id`)}
 				AND dw.id::text = COALESCE(r.run_metadata->'browser_binding'->>'device_worker_id', r.target_device_worker_id::text)
 			WHERE r.organization_id = ${ctx.organizationId} AND r.id = ${runId}
 				AND c.deleted_at IS NULL ${sql.unsafe(visible)}

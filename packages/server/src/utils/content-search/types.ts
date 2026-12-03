@@ -1,5 +1,5 @@
 /**
- * Shared types, interfaces, and cursor/pagination helpers for content search.
+ * Shared types and helpers for content search.
  */
 
 import type { ClassificationFilter } from '../content-query-filters';
@@ -198,7 +198,7 @@ export interface ContentSearchResult {
   metadata: any;
   classifications: any | null; // Only populated when include_classifications=true or filters applied
   created_at: string;
-  similarity?: number; // Vector similarity score (0-1)
+  similarity?: number | null; // Null when no comparable embedding exists
   text_rank?: number; // Full-text rank score
   combined_score: number; // Weighted combination of both
 
@@ -242,6 +242,12 @@ export interface ContentSearchResponse {
   query_embedding_unavailable?: true;
   /** Substring candidate retrieval was skipped or timed out. */
   partial_recall?: true;
+}
+
+export function toNumberOrUndefined(value: unknown): number | undefined {
+  if (value == null) return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 interface DateCursor {

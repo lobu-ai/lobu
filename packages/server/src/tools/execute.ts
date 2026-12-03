@@ -265,7 +265,7 @@ export async function checkToolAccess(
     getArgsValidator(tool.handler)?.(args);
     const target = tool.workspaceTarget
       ? `Pass \`${tool.workspaceTarget}\` with a granted workspace slug or id`
-      : 'Run it through await client.org(target) in query_sdk/run_sdk';
+      : 'Use a connection bound to a workspace';
     throw new ToolUserError(
       `This connection has no workspace binding. ${target}.` +
         (liveGrant ? workspaceTargetsHint(liveGrant) : await grantedWorkspaceTargetsHint(authCtx)),
@@ -353,7 +353,13 @@ const RETIRED_ARG_NAMES: Readonly<Record<string, Readonly<Record<string, string>
  * value of either name is dropped, so it behaves like omitting the name.
  * Both names with different non-null values is a conflict, never a guess.
  */
-function withCurrentArgNames(toolName: string, args: Record<string, unknown>, span: Span | null): Record<string, unknown> {
+function normalizeMcpWorkspaceArgs(toolName: string, args: Record<string, unknown>, span: Span | null): Record<string, unknown> {
+  // search_memory reads its workspace in the account handler, including the
+  // omitted-target case that searches the caller's live grant.
+  if (toolName === 'search_memory' && args.workspace === null) {
+    const { workspace: _workspace, ...rest } = args;
+    return rest;
+  }
   const renames = Object.hasOwn(RETIRED_ARG_NAMES, toolName) ? RETIRED_ARG_NAMES[toolName] : undefined;
   if (!renames) return args;
   let current = args;
@@ -519,7 +525,7 @@ async function executeToolInSpan(
     // target, so a retired explicit target still wins over the sole-grant
     // default and the account-tool validator sees the current names.
     if (acceptRetiredArgNames) {
-      args = withCurrentArgNames(getTool(toolName)?.name ?? toolName, args, span);
+      args = normalizeMcpWorkspaceArgs(getTool(toolName)?.name ?? toolName, args, span);
       inboundToolCall.arguments = args;
     }
     if (pinAuthContext) {

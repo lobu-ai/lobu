@@ -19,15 +19,21 @@
  */
 
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import type { DeviceConnectorManifest } from "@lobu/connector-sdk/device-manifest";
 import { pgTextArray } from "../../../db/client";
 import type { Env } from "../../../index";
 import { manageConnections } from "../../../tools/admin/manage_connections";
+import { DEVICE_AUTOWIRE_SUPPRESSION_KEY } from "../../../utils/device-autowire-suppression";
+import { deviceManifestHash } from "../../../worker-api/device-manifests";
+import { reconcileDeviceCapabilities } from "../../../worker-api/device-reconcile";
 import { initWorkspaceProvider } from "../../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	addUserToOrganization,
 	createTestAccessToken,
+	createTestConnection,
 	createTestConnectorDefinition,
+	createTestEntity,
 	createTestOAuthClient,
 	createTestOrganization,
 	createTestUser,
@@ -36,6 +42,107 @@ import {
 import { TestMcpClient } from "../../setup/test-mcp-client";
 
 const TEST_ENV = {} as Env;
+
+type RunSdkResult = {
+	success: boolean;
+	return_value?: Record<string, unknown>;
+	error?: { code?: string };
+};
+
+async function mcpClientFor(
+	userId: string,
+	organizationId: string,
+	orgSlug: string,
+): Promise<TestMcpClient> {
+	const oauthClient = await createTestOAuthClient();
+	const { token } = await createTestAccessToken(
+		userId,
+		organizationId,
+		oauthClient.client_id,
+		{ scope: "mcp:read mcp:write mcp:admin" },
+	);
+	return new TestMcpClient({ token, orgSlug });
+}
+
+/** Mark the workspace as the user's personal one, as signup leaves it. */
+async function makePersonalWorkspace(userId: string, organizationId: string) {
+	await getTestDb()`
+		UPDATE "organization"
+		SET metadata = ${JSON.stringify({ personal_org_for_user_id: userId })}
+		WHERE id = ${organizationId}
+	`;
+}
+
+/**
+ * A paired Chrome advertising the base connector. Without a home, it serves
+ * the owner's personal workspace.
+ */
+async function advertiseChrome(
+	userId: string,
+	workerId: string,
+	{ version = "0.0.1", workspaceId = null }: { version?: string; workspaceId?: string | null } = {},
+): Promise<string> {
+	const sql = getTestDb();
+	const manifest = {
+		key: "chrome",
+		version,
+		name: "Chrome",
+		description: "Paired Chrome profile with screenshot and navigation actions.",
+		required_capability: "browser.debugger",
+		runtime: { platforms: ["chrome-extension"] },
+		feeds_schema: { open_tabs: { name: "Open Tabs", operations: ["read"] } },
+	} as unknown as DeviceConnectorManifest;
+	const [device] = await sql`
+		INSERT INTO device_workers (
+			user_id, worker_id, platform, capabilities, organization_id,
+			connector_manifests, last_seen_at
+		) VALUES (
+			${userId}, ${workerId}, 'chrome-extension',
+			${sql.json(["browser.debugger"])}, ${workspaceId},
+			${sql.json({
+				chrome: {
+					manifest,
+					manifest_hash: deviceManifestHash(manifest),
+					received_at: new Date().toISOString(),
+				},
+			})},
+			NOW()
+		)
+		RETURNING id
+	`;
+	return String(device.id);
+}
+
+/** Execute a returned completion check through the SDK and evaluate it. */
+async function completionSatisfied(
+	client: TestMcpClient,
+	check: unknown,
+): Promise<boolean> {
+	const { call, success_when } = check as {
+		call: { sdk_method: string; arguments: unknown[] };
+		success_when: { path: string; equals: unknown };
+	};
+	const result = await client.runSdk<RunSdkResult>(
+		`export default async (_ctx, client) => client.${call.sdk_method}(...${JSON.stringify(call.arguments)});`,
+	);
+	return result.return_value?.[success_when.path] === success_when.equals;
+}
+
+/** Bare `connections.connect({ connector_key: 'chrome' })` through MCP run_sdk. */
+function connectChrome(client: TestMcpClient) {
+	return client.runSdk<RunSdkResult>(
+		`export default async (_ctx, client) => client.connections.connect({ connector_key: "chrome" });`,
+	);
+}
+
+/** The caller's live Chrome connections in the workspace. */
+function callerChromeRows(organizationId: string, userId: string) {
+	return getTestDb()`
+		SELECT id, device_worker_id FROM connections
+		WHERE organization_id = ${organizationId} AND connector_key = 'chrome'
+			AND created_by = ${userId} AND deleted_at IS NULL
+	`;
+}
 
 const CONNECTORS = {
 	appInstall: "demo.cont.appinstall.cont",
@@ -600,6 +707,329 @@ describe("connections.connect — setup_required continuation", () => {
 			expect(res.completion_check).toBeUndefined();
 		}
 	});
+
+	it("device app pairing: an unpaired caller gets the install step; a teammate's Chrome does not count", async () => {
+		const org = await createTestOrganization({ name: "Chrome Pairing Org" });
+		const user = await createTestUser({ email: "chrome-pairing@test.com" });
+		await addUserToOrganization(user.id, org.id, "owner");
+		const client = await mcpClientFor(user.id, org.id, org.slug);
+
+		const chromeLine = async () => {
+			const found = (await client.searchSdk({
+				query: "connect my chrome browser",
+			})) as { results: string[] };
+			return found.results.find((line) => line.startsWith("connector 'chrome'"));
+		};
+		const unpairedLine = await chromeLine();
+		expect(unpairedLine).toContain("connections.connect");
+
+		const assertPairingStep = async () => {
+			const result = await connectChrome(client);
+			expect(result).toMatchObject({ success: true });
+			const rv = result.return_value ?? {};
+			expect(rv).toMatchObject({
+				action: "connect",
+				status: "setup_required",
+				connector_key: "chrome",
+				setup_family: "browser",
+				next_action: "pair_browser",
+				completion_check: {
+					call: { sdk_method: "connections.connect", arguments: [{ connector_key: "chrome" }] },
+					success_when: { path: "status", equals: "active" },
+				},
+			});
+			expect(rv).not.toHaveProperty("error");
+			expect(rv.resume_call).toBeUndefined();
+			expect(
+				new URL(String(rv.setup_url)).pathname.startsWith(`/${org.slug}/connectors/app/`),
+			).toBe(true);
+			expect(new URL(String(rv.install_url)).hostname).toBe("chromewebstore.google.com");
+			expect(await completionSatisfied(client, rv.completion_check)).toBe(false);
+		};
+		await assertPairingStep();
+		expect(await callerChromeRows(org.id, user.id)).toHaveLength(0);
+
+		// An admin sees every connection; a teammate's active Chrome is not this
+		// owner's browser, for connect, its completion check, or discovery.
+		const teammate = await createTestUser({ email: "chrome-teammate@test.com" });
+		await addUserToOrganization(teammate.id, org.id, "member");
+		await createTestConnectorDefinition({
+			key: "chrome",
+			name: "Chrome",
+			organization_id: org.id,
+			auth_schema: { methods: [{ type: "none" }] },
+		});
+		await createTestConnection({
+			organization_id: org.id,
+			connector_key: "chrome",
+			status: "active",
+			created_by: teammate.id,
+			visibility: "private",
+			createDefaultFeed: false,
+		});
+		await assertPairingStep();
+		const teammateChromeLine = await chromeLine();
+		expect(teammateChromeLine).toContain("connections.connect");
+		expect(teammateChromeLine).not.toContain("connection_id");
+
+		// Sub-connectors also need an optional permission after pairing; they
+		// keep the normal path.
+		expect(
+			await client.runSdk<RunSdkResult>(
+				`export default async (_ctx, client) => client.connections.connect({ connector_key: "chrome.history" });`,
+			),
+		).toMatchObject({ success: false, error: { code: "NOT_FOUND" } });
+	});
+
+	it("device app pairing: a single personal Chrome with no workspace home is ready once reconciliation wires it", async () => {
+		const org = await createTestOrganization({ name: "Chrome Personal Org" });
+		const user = await createTestUser({ email: "chrome-personal@test.com" });
+		await addUserToOrganization(user.id, org.id, "owner");
+		await makePersonalWorkspace(user.id, org.id);
+		const client = await mcpClientFor(user.id, org.id, org.slug);
+		const check = (await connectChrome(client)).return_value?.completion_check;
+
+		await advertiseChrome(user.id, "synthetic-personal-chrome");
+		const pending = await connectChrome(client);
+		expect(pending).toMatchObject({
+			success: true,
+			return_value: { status: "setup_required", next_action: "pair_browser", completion_check: check },
+		});
+		expect(pending.return_value).not.toHaveProperty("install_url");
+		expect(await completionSatisfied(client, check)).toBe(false);
+		expect(await callerChromeRows(org.id, user.id)).toHaveLength(0);
+		await reconcileDeviceCapabilities(user.id);
+		const [wired] = await callerChromeRows(org.id, user.id);
+		expect(await completionSatisfied(client, check)).toBe(true);
+		expect(await connectChrome(client)).toMatchObject({
+			success: true,
+			return_value: { action: "connect", status: "active", connection_id: Number(wired.id) },
+		});
+		expect(await callerChromeRows(org.id, user.id)).toHaveLength(1);
+
+		// A saved pin is insufficient after the device moves to a different home.
+		const team = await createTestOrganization({ name: "Chrome Device New Home" });
+		await addUserToOrganization(user.id, team.id, "member");
+		await getTestDb()`UPDATE device_workers SET organization_id = ${team.id} WHERE id = ${wired.device_worker_id}::uuid`;
+		expect(await completionSatisfied(client, check)).toBe(false);
+		expect(await connectChrome(client)).toMatchObject({
+			success: true,
+			return_value: { status: "setup_required", next_action: "pair_browser" },
+		});
+	});
+
+	it("device app pairing: an unpinned Chrome connection asks for a device until one is chosen", async () => {
+		const org = await createTestOrganization({ name: "Chrome Two Browsers Org" });
+		const user = await createTestUser({ email: "chrome-two-browsers@test.com" });
+		await addUserToOrganization(user.id, org.id, "owner");
+		await makePersonalWorkspace(user.id, org.id);
+		const client = await mcpClientFor(user.id, org.id, org.slug);
+		const check = (await connectChrome(client)).return_value?.completion_check;
+
+		const first = await advertiseChrome(user.id, "synthetic-chrome-one");
+		await advertiseChrome(user.id, "synthetic-chrome-two");
+		await reconcileDeviceCapabilities(user.id);
+		const [wired] = await callerChromeRows(org.id, user.id);
+		expect(wired.device_worker_id).toBeNull();
+		expect(await connectChrome(client)).toMatchObject({
+			success: true,
+			return_value: { status: "setup_required", next_action: "connect_device" },
+		});
+		expect(await completionSatisfied(client, check)).toBe(false);
+
+		await getTestDb()`UPDATE connections SET device_worker_id = ${first}::uuid WHERE id = ${wired.id}`;
+		expect(await completionSatisfied(client, check)).toBe(true);
+		const discovery = (await client.searchSdk({
+			query: "take a screenshot",
+		})) as { results: string[] };
+		const chromeLine = discovery.results.find((line) => line.startsWith("connector 'chrome'"));
+		expect(chromeLine).toContain(`connection_id ${wired.id}`);
+		expect(chromeLine).toContain("client.operations.listAvailable");
+		expect(chromeLine).toContain("open_tabs");
+		expect(await connectChrome(client)).toMatchObject({
+			success: true,
+			return_value: { action: "connect", status: "active", connection_id: Number(wired.id) },
+		});
+	});
+
+	it("device app pairing: a deleted Chrome connection with a fresh device asks for a device, not an install", async () => {
+		const org = await createTestOrganization({ name: "Chrome Opt-out Org" });
+		const user = await createTestUser({ email: "chrome-opt-out@test.com" });
+		await addUserToOrganization(user.id, org.id, "owner");
+		await makePersonalWorkspace(user.id, org.id);
+		const client = await mcpClientFor(user.id, org.id, org.slug);
+		await advertiseChrome(user.id, "synthetic-opt-out-chrome");
+		await reconcileDeviceCapabilities(user.id);
+		const [wired] = await callerChromeRows(org.id, user.id);
+		expect(
+			await client.runSdk<RunSdkResult>(
+				`export default async (_ctx, client) => client.connections.delete(${Number(wired.id)});`,
+			),
+		).toMatchObject({ success: true });
+		// The delete is a durable opt-out: the next poll does not rewire it.
+		const [tombstone] = await getTestDb()`
+			SELECT config->>${DEVICE_AUTOWIRE_SUPPRESSION_KEY} AS suppressed
+			FROM connections WHERE id = ${wired.id}
+		`;
+		expect(tombstone.suppressed).toBe("true");
+		await reconcileDeviceCapabilities(user.id);
+		expect(await callerChromeRows(org.id, user.id)).toHaveLength(0);
+
+		const result = await connectChrome(client);
+		expect(result).toMatchObject({
+			success: true,
+			return_value: { status: "setup_required", next_action: "connect_device" },
+		});
+		expect(await completionSatisfied(client, {
+			call: { sdk_method: "connections.connect", arguments: [{ connector_key: "chrome" }] },
+			success_when: { path: "status", equals: "active" },
+		})).toBe(false);
+
+		expect(await client.runSdk<RunSdkResult>(
+			`export default async (_ctx, client) => client.connections.uninstallConnector("chrome");`,
+		)).toMatchObject({ success: true, return_value: { uninstalled: true } });
+		await reconcileDeviceCapabilities(user.id);
+		expect(await callerChromeRows(org.id, user.id)).toHaveLength(0);
+		const archived = await connectChrome(client);
+		expect(archived).toMatchObject({
+			success: true,
+			return_value: { status: "setup_required", next_action: "open_setup" },
+		});
+		expect(archived.return_value).not.toHaveProperty("completion_check");
+		expect(archived.return_value).not.toHaveProperty("install_url");
+	});
+
+	it("device app pairing: a team uses the current manifest advertisers to decide whether it can reconnect", async () => {
+		const team = await createTestOrganization({ name: "Chrome Team Opt-out" });
+		const user = await createTestUser({ email: "chrome-team-opt-out@test.com" });
+		await addUserToOrganization(user.id, team.id, "owner");
+		const client = await mcpClientFor(user.id, team.id, team.slug);
+		const newer = await advertiseChrome(user.id, "synthetic-chrome-newer", {
+			version: "0.0.2",
+			workspaceId: team.id,
+		});
+		await advertiseChrome(user.id, "synthetic-chrome-older", { workspaceId: team.id });
+		await reconcileDeviceCapabilities(user.id);
+		const rows = await callerChromeRows(team.id, user.id);
+		expect(rows).toMatchObject([{ device_worker_id: newer }]);
+		expect(await client.runSdk<RunSdkResult>(
+			`export default async (_ctx, client) => {
+				await client.connections.delete(${Number(rows[0].id)});
+				return client.connections.uninstallConnector("chrome");
+			};`,
+		)).toMatchObject({ success: true, return_value: { uninstalled: true } });
+		await reconcileDeviceCapabilities(user.id);
+		expect(await callerChromeRows(team.id, user.id)).toHaveLength(0);
+		const archived = await connectChrome(client);
+		expect(archived).toMatchObject({
+			success: true,
+			return_value: { status: "setup_required", next_action: "open_setup" },
+		});
+		expect(archived.return_value).not.toHaveProperty("completion_check");
+
+		const eligible = await advertiseChrome(user.id, "synthetic-chrome-current", {
+			version: "0.0.2",
+			workspaceId: team.id,
+		});
+		const pending = await connectChrome(client);
+		expect(pending).toMatchObject({
+			success: true,
+			return_value: { status: "setup_required", next_action: "pair_browser" },
+		});
+		await reconcileDeviceCapabilities(user.id);
+		expect(await callerChromeRows(team.id, user.id)).toMatchObject([{ device_worker_id: eligible }]);
+		expect(await completionSatisfied(client, pending.return_value?.completion_check)).toBe(true);
+	});
+
+	it("browser pairing: an explicit device uses normal binding validation instead of an older Chrome", async () => {
+		const { org, user, ctx } = await seedOwnerContext({ orgName: "Chrome Device Selection Org" });
+		const sql = getTestDb();
+		await createTestConnectorDefinition({
+			key: "chrome",
+			name: "Chrome",
+			organization_id: org.id,
+			auth_schema: { methods: [{ type: "none" }] },
+			feeds_schema: {},
+		});
+		await sql`
+			UPDATE connector_definitions SET required_capability = 'browser.debugger'
+			WHERE organization_id = ${org.id} AND key = 'chrome'
+		`;
+		const devices = await sql`
+			INSERT INTO device_workers (user_id, worker_id, platform, capabilities, organization_id, last_seen_at)
+			SELECT ${user.id}, worker_id, 'chrome-extension', ${sql.json(["browser.debugger"])}, ${org.id}, NOW()
+			FROM (VALUES ('synthetic-chrome-a'), ('synthetic-chrome-b')) AS workers(worker_id)
+			RETURNING id
+		`;
+		const older = await createTestConnection({
+			organization_id: org.id,
+			connector_key: "chrome",
+			created_by: user.id,
+			createDefaultFeed: false,
+		});
+		await sql`UPDATE connections SET device_worker_id = ${devices[0].id} WHERE id = ${older.id}`;
+		const selected = await manageConnections(
+			{ action: "connect", connector_key: "chrome", device_worker_id: devices[1].id as string },
+			TEST_ENV,
+			ctx,
+		);
+		expect(selected).toMatchObject({ action: "connect", status: "active" });
+		const selectedId = (selected as { connection_id: number }).connection_id;
+		expect(selectedId).not.toBe(older.id);
+		const [row] = await sql`SELECT device_worker_id FROM connections WHERE id = ${selectedId}`;
+		expect(row.device_worker_id).toBe(devices[1].id);
+
+		// An already pinned device keeps the normal duplicate validation, rather
+		// than claiming success against whichever caller-owned Chrome is oldest.
+		const duplicate = await manageConnections(
+			{ action: "connect", connector_key: "chrome", device_worker_id: devices[1].id as string },
+			TEST_ENV,
+			ctx,
+		);
+		expect(duplicate).toHaveProperty("error");
+		expect(duplicate).not.toHaveProperty("connection_id");
+	});
+
+	it.each(["slug", "config", "entity_ids", "display_name", "device_worker_id"] as const)(
+		"browser pairing: explicit %s is processed before reporting success",
+		async (setting) => {
+			const { org, user, ctx } = await seedOwnerContext({ orgName: `Chrome ${setting} Org` });
+			await createTestConnectorDefinition({
+				key: "chrome",
+				name: "Chrome",
+				organization_id: org.id,
+				auth_schema: { methods: [{ type: "none" }] },
+				feeds_schema: {},
+			});
+			const older = await createTestConnection({
+				organization_id: org.id,
+				connector_key: "chrome",
+				created_by: user.id,
+				createDefaultFeed: false,
+			});
+			const entity = await createTestEntity({ name: "Selected browser", organization_id: org.id });
+			const settings = {
+				slug: "selected-browser",
+				config: { label: "selected" },
+				entity_ids: [entity.id],
+				display_name: "Selected Chrome",
+				device_worker_id: null,
+			};
+			const selected = await manageConnections(
+				{ action: "connect", connector_key: "chrome", [setting]: settings[setting] },
+				TEST_ENV,
+				ctx,
+			);
+			expect(selected).toMatchObject({ action: "connect", status: "active" });
+			const selectedId = (selected as { connection_id: number }).connection_id;
+			expect(selectedId).not.toBe(older.id);
+			const [row] = await getTestDb()`
+				SELECT slug, config, array_to_json(entity_ids) AS entity_ids, display_name, device_worker_id
+				FROM connections WHERE id = ${selectedId}
+			`;
+			expect(row[setting]).toEqual(settings[setting]);
+		},
+	);
 
 	it("none (no-auth): connects active immediately, not a setup_required", async () => {
 		const { ctx } = await setupConnectorCase("None Cont Org");

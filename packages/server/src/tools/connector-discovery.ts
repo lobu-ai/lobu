@@ -32,6 +32,8 @@ import type { OrgInfo } from '../workspace/types';
 import { METHOD_METADATA } from '../sandbox/method-metadata';
 import { resolveSdkAccessGuidance } from '../sandbox/sdk-method-access';
 import { listLiveGrantedMemberWorkspaces } from '../auth/oauth/workspace-grants';
+import { DEVICE_APPS } from '@lobu/core';
+import { resolveDeviceAppReadiness, type DeviceAppReadiness } from '../connectors/device-app-readiness';
 
 export interface ConnectorDiscoveryDeps {
   manageCatalog: typeof manageCatalog;
@@ -114,6 +116,51 @@ function lifecycleForCaller(
     return `${lifecycle} ${guidance.instruction ?? ""}`.trim();
   }
   return guidance.instruction ?? lifecycle;
+}
+
+/** One discovery line for a device app's connector, from the caller's readiness. */
+function deviceAppLine(
+  connectorKey: string,
+  name: string,
+  description: string,
+  readiness: DeviceAppReadiness,
+  ctx: AccountToolContext
+): string {
+  const connect = `run_sdk → client.connections.connect({ connector_key: '${connectorKey}' })`;
+  switch (readiness.state) {
+    case 'ready':
+      return `connector '${connectorKey}' (${name}) — CONNECTED for this user (connection_id ${readiness.connection.id}). ${lifecycleForCaller(
+        ['operations.listAvailable', 'operations.execute'],
+        `Discover its operations via query_sdk → client.operations.listAvailable({ connector_key: '${connectorKey}' }) and run them with client.operations.execute.`,
+        ctx
+      )}`;
+    case 'not_paired':
+      return `connector '${connectorKey}' (${name}) — NOT PAIRED for this user in this workspace. ${description} ${lifecycleForCaller(
+        ['connections.connect'],
+        `Start with ${connect}: it returns status 'setup_required' with install_url and, when available, setup_url to give the user, plus a completion_check to repeat until the connection is active.`,
+        ctx
+      )}`;
+    case 'connector_pending':
+      return `connector '${connectorKey}' (${name}) — PAIRED, waiting for its connector to become available in this workspace. ${lifecycleForCaller(
+        ['connections.connect'],
+        `${connect} returns setup guidance for the paired app and a completion_check.`,
+        ctx
+      )}`;
+    case 'paired_suppressed':
+    case 'unpinned': {
+      const status = readiness.state === 'paired_suppressed'
+        ? 'automatic connection is turned off for this user in this workspace'
+        : `this user has no ${name} chosen to run it on in this workspace`;
+      const needsRestore = readiness.state === 'paired_suppressed' && !readiness.connectorInstalled;
+      return `connector '${connectorKey}' (${name}) — PAIRED, but ${status}. ${lifecycleForCaller(
+        ['connections.connect'],
+        needsRestore
+          ? `${connect} returns instructions to restore the connector before selecting the device.`
+          : `${connect} returns the device-selection step.`,
+        ctx
+      )}`;
+    }
+  }
 }
 
 /**
@@ -262,6 +309,27 @@ export async function searchLiveConnectors(
         : `${managed} Alternative local setup (if the user chooses their own app): ${line}`;
     };
 
+    // A device app's connectors are rendered from the caller's own readiness,
+    // the same resolver connect reads: another member's connection, or one with
+    // no device chosen, never reads as connected for this caller. They are
+    // matched like any connector, by key, name, and description.
+    const deviceAppKeys = new Set<string>();
+    for (const app of DEVICE_APPS) {
+      for (const connectorKey of app.pairingConnectorKeys) {
+        deviceAppKeys.add(connectorKey);
+        const definition = installed.find((item) => item.id === connectorKey);
+        if (!matchesQueryTokens(q, connectorKey, app.name, app.description, definition?.name, definition?.detail?.description)) continue;
+        const readiness = await resolveDeviceAppReadiness({
+          app,
+          connectorKey,
+          organizationId: workspaceCtx.organizationId,
+          userId: ctx.userId,
+        });
+        const line = deviceAppLine(connectorKey, app.name, app.description, readiness, ctx);
+        const feeds = feedKeysOf(definition?.detail);
+        lines.push(feeds ? `${line} Feed keys: ${feeds.join(', ')}.` : line);
+      }
+    }
     // Only the installed connectors that MATCH the query need a status — resolve
     // their connections. Two targeted probes per connector rather than a single
     // page: first ask "is there an ACTIVE connection?" (status filter, limit 1);
@@ -269,11 +337,13 @@ export async function searchLiveConnectors(
     // fully size-independent — an older active connection can't be hidden behind
     // a page of newer revoked ones.
     const matchedInstalled = installed.filter((i) =>
+      !deviceAppKeys.has(i.id) &&
       matchesQueryTokens(q, i.id, i.name, i.detail?.description)
-    ).slice(0, MAX_LINES);
+    ).slice(0, MAX_LINES - lines.length);
     const matchedCatalog = catalog.filter((c) =>
-      !installedIds.has(c.id) && matchesQueryTokens(q, c.id, c.name, c.description)
-    ).slice(0, MAX_LINES - matchedInstalled.length);
+      !installedIds.has(c.id) && !deviceAppKeys.has(c.id) &&
+      matchesQueryTokens(q, c.id, c.name, c.description)
+    ).slice(0, MAX_LINES - lines.length - matchedInstalled.length);
     const listConnections = async (connectorKey: string, status?: string) => {
       const res = (await manageConnections(
         { action: 'list', connector_key: connectorKey, ...(status ? { status } : {}), limit: 1 } as never,

@@ -43,6 +43,7 @@ import {
 import { entityLinkMatchSql, searchContentByText } from '../utils/content-search';
 import { INTERNAL_OPS_EXCLUSION_SQL, RECALL_BOOKKEEPING_EXCLUSION_SQL } from '../utils/content-search/sql-fragments';
 import { boundedQuery } from '../utils/bounded-read';
+import { toNumberOrUndefined } from '../utils/content-search/types';
 import { CONTENT_RECALL_SNIPPET_CHARS } from '../utils/content-read-bounds';
 import { resolveBoundChannelRows, stripPlatformPrefix } from '../gateway/channels/bound-channels';
 import { filterChannelsForRequester } from '../authz/channel-visibility';
@@ -1555,7 +1556,7 @@ async function fetchContentSnippets(
       source_url: c.source_url,
       platform,
       occurred_at: c.occurred_at,
-      similarity: c.similarity,
+      similarity: toNumberOrUndefined(c.similarity),
       // `combined_score` is the SQL ranking key; Postgres numeric arrives as a string.
       match_score: Number(c.combined_score ?? 0),
       entity_ids: Array.isArray(c.entity_ids) ? c.entity_ids.map(Number) : [],

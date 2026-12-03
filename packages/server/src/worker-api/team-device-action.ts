@@ -1,4 +1,4 @@
-import { compareSemverish } from './device-manifests';
+import { compareSemverish, type DeviceConnectorSource } from './device-manifests';
 
 export type TeamDeviceAction = 'install' | 'advance' | 'active' | 'behind';
 
@@ -31,4 +31,32 @@ export function teamDeviceAction(
   const order = compareSemverish(advertised, installed);
   if (order > 0) return 'advance';
   return order === 0 ? 'active' : 'behind';
+}
+
+/** Select each team's devices that can wire the workspace's target version. */
+export function selectTeamDeviceArtifacts(
+  artifacts: readonly DeviceConnectorSource[],
+  installedVersions: ReadonlyMap<string, string>
+): Array<{ deviceId: string; artifact: DeviceConnectorSource }> {
+  const newest = new Map<string, { deviceId: string; artifact: DeviceConnectorSource }>();
+  for (const artifact of artifacts) {
+    for (const deviceId of artifact.advertiserDeviceIds) {
+      const identity = `${artifact.key}\u0000${deviceId}`;
+      const current = newest.get(identity);
+      if (!current || compareSemverish(artifact.metadata.version, current.artifact.metadata.version) >= 0) {
+        newest.set(identity, { deviceId, artifact });
+      }
+    }
+  }
+
+  const target = new Map(installedVersions);
+  for (const { artifact } of newest.values()) {
+    const version = artifact.metadata.version;
+    const action = teamDeviceAction(target.get(artifact.key), version);
+    if (action === 'install' || action === 'advance') target.set(artifact.key, version);
+  }
+
+  return Array.from(newest.values()).filter(({ artifact }) =>
+    teamDeviceAction(target.get(artifact.key), artifact.metadata.version) === 'active'
+  );
 }
