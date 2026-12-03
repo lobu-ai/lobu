@@ -111,12 +111,14 @@ export async function selectBrowserSourceTab(params: {
   };
   const accountProbe = requirement.accountProbe;
   const accounts = new Map<number, boolean>();
-  const signedIntoBoundAccount = async (tabId: number, candidateDeadline: number): Promise<boolean> => {
+  const signedIntoBoundAccount = async (tabId: number, candidateDeadline: number): Promise<boolean | undefined> => {
     if (!accountProbe || !params.boundAccountId) return true;
     if (!accounts.has(tabId)) {
       const result = await step('evaluate', { tab_id: tabId, expression: accountProbe.expression, await_promise: true }, bounded(candidateDeadline));
+      // A failed probe did not observe a different account. Retry it within the remaining selection budget.
+      if (result.status !== 'completed') return result.error_code === 'PRECONDITION_FAILED' ? false : undefined;
       const accountId = (result.output?.value as { accountId?: unknown } | null | undefined)?.accountId;
-      accounts.set(tabId, result.status === 'completed' && accountId === params.boundAccountId);
+      accounts.set(tabId, accountId === params.boundAccountId);
     }
     return accounts.get(tabId)!;
   };
@@ -158,8 +160,9 @@ export async function selectBrowserSourceTab(params: {
       }
       if (tabId === warm) warmState = state;
       if (!state.ready) continue;
-      if (await signedIntoBoundAccount(tabId, candidateDeadline)) return { ...state, tab_id: tabId, matching_tabs: matching };
-      candidates = candidates.filter((candidate) => candidate !== tabId);
+      const accountMatches = await signedIntoBoundAccount(tabId, candidateDeadline);
+      if (accountMatches) return { ...state, tab_id: tabId, matching_tabs: matching };
+      if (accountMatches === false) candidates = candidates.filter((candidate) => candidate !== tabId);
     }
     return undefined;
   };

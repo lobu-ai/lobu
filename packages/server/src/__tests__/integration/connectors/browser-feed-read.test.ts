@@ -934,7 +934,7 @@ describe('compiled browser source reads', () => {
     const STALE: Readiness = { ready: false, state: 'hydrating', reason: 'collections_unavailable' };
     /** One page per tab: each answers its readiness states in order, then repeats the last. */
     type FakeTab = { readiness: Readiness[]; userOwned?: boolean; lastAccessed: number;
-      accountId?: string; unresponsive?: 'readiness' | 'account' };
+      accountId?: string; accountTimeoutOnce?: boolean; unresponsive?: 'readiness' | 'account' };
 
     async function readinessDefinition(account: 'active' | 'pending') {
       const sql = getTestDb();
@@ -961,6 +961,10 @@ describe('compiled browser source reads', () => {
         jobs.push(job);
         const input = job.action_input;
         const tab = typeof input.tab_id === 'number' ? tabs[input.tab_id] : undefined;
+        if (job.operation_key === 'evaluate' && input.expression === 'self_probe' && tab?.accountTimeoutOnce) {
+          tab.accountTimeoutOnce = false;
+          return undefined;
+        }
         if (job.operation_key === 'evaluate' &&
           ((tab?.unresponsive === 'readiness' && input.expression === READINESS) ||
             (tab?.unresponsive === 'account' && input.expression === 'self_probe'))) return undefined;
@@ -1055,6 +1059,36 @@ describe('compiled browser source reads', () => {
           source: { tab_id: 9, ready: true, matching_tabs: 2 } } });
       }
     });
+
+    it.each(['verify', 'read'] as const)('%s retries a ready tab after a transient account-probe timeout', async (action) => {
+      await readinessDefinition('active');
+      const sql = getTestDb();
+      if (action === 'verify') {
+        // Reverification retains the bound identity while the connection awaits recovery.
+        await sql`UPDATE auth_profiles SET status = 'pending_auth' WHERE id = (SELECT auth_profile_id FROM connections WHERE id = ${connectionId})`;
+        await sql`UPDATE connections SET status = 'pending_auth' WHERE id = ${connectionId}`;
+      }
+      const runId = action === 'verify' ? await verifyRun() : undefined;
+      const operation = action === 'read' ? read() : dispatchChromeActionToExtension({
+        organizationId: orgId, parentRunId: runId!, actionKey: 'verify_browser', actionInput: {},
+      });
+      await serveTabs(operation, action === 'verify' ? {
+        7: { readiness: [READY], accountTimeoutOnce: true, lastAccessed: 1 },
+      } : {
+        7: { readiness: [STALE], lastAccessed: 1 },
+        9: { readiness: [READY], accountTimeoutOnce: true, userOwned: true, lastAccessed: 2 },
+      }, true);
+      if (action === 'read') {
+        expect((await operation).results[0]).toMatchObject({ ok: true, rows: [{ id: 'read-in-tab-9' }] });
+        await expectScrubbed();
+      } else {
+        expect(await operation).toMatchObject({ status: 'completed', output: { browser_ready: true, account_verified: true,
+          source: { tab_id: 7, ready: true, matching_tabs: 1 } } });
+      }
+      const [saved] = await sql`SELECT c.status, ap.status AS profile_status, ap.auth_data FROM connections c
+        JOIN auth_profiles ap ON ap.id = c.auth_profile_id WHERE c.id = ${connectionId}`;
+      expect(saved).toMatchObject({ status: 'active', profile_status: 'active', auth_data: { account_id: 'fixture-account' } });
+    }, 60_000);
 
     it('reports duplicate tabs and leaves the connection pending when no tab is ready', async () => {
       await readinessDefinition('pending');
