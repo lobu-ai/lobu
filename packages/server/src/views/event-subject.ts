@@ -75,7 +75,7 @@ export async function resolveEventViewSubject(
   let current: EventViewSubject | null = null;
   for (let offset = 0; !current; offset += 100) {
     const read = await getContent({ content_ids: [eventId], limit: 100, offset }, env, ctx);
-    current = (read.content as EventViewSubject[]).find((row) => row.superseded_by == null) ?? null;
+    current = (read.content as unknown[] as EventViewSubject[]).find((row) => row.superseded_by == null) ?? null;
     if (!read.page?.has_more) break;
   }
   if (!current) throw new ToolUserError(`Event ${eventId} not found`, 404);

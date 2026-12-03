@@ -93,6 +93,43 @@ export function needsEmbeddingSql(eventAlias: string, model: string): string {
     WHERE emb.event_id = ${e}.id AND emb.embedding_model = ${literal} AND emb.chunk_index = 0)`;
 }
 
+/**
+ * SQL predicate: does the event aliased `eventAlias` carry payload text for the
+ * embed backfill to embed? The backfill queues only these rows, so a row without
+ * text is never indexed. Shared with `indexingStatusSql` so a reported
+ * 'not_applicable' always matches what the backfill skips.
+ */
+export function hasEmbeddableTextSql(eventAlias: string): string {
+  const e = eventAlias;
+  return `(${e}.payload_text IS NOT NULL AND ${e}.payload_text != '')`;
+}
+
+/**
+ * SQL expression: the semantic-index readiness of the event aliased
+ * `eventAlias` under `model`, as one of 'completed', 'pending',
+ * 'not_applicable' and, with `superseded: true`, 'superseded'.
+ *
+ * - superseded: a newer row replaced it; supersede deletes its vectors and the
+ *   backfill skips it, so it never returns to search.
+ * - completed: a representative vector exists under `model`.
+ * - not_applicable: no payload text, so the backfill never queues it.
+ * - pending: the backfill still has to embed it, including every row embedded
+ *   only under a previous model.
+ */
+export function indexingStatusSql(
+  eventAlias: string,
+  model: string,
+  options: { superseded: boolean }
+): string {
+  const e = eventAlias;
+  return `CASE
+    ${options.superseded ? `WHEN ${e}.superseded_by IS NOT NULL THEN 'superseded'` : ''}
+    WHEN NOT ${needsEmbeddingSql(e, model)} THEN 'completed'
+    WHEN NOT ${hasEmbeddableTextSql(e)} THEN 'not_applicable'
+    ELSE 'pending'
+  END`;
+}
+
 const DEFAULT_TIMEOUT_MS = 30000;
 
 function resolveEmbeddingServiceUrl(env: Env): string {

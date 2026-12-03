@@ -7,7 +7,11 @@
  */
 
 import { getDb } from '../db/client';
-import { getConfiguredEmbeddingModel, needsEmbeddingSql } from '../utils/embeddings';
+import {
+  getConfiguredEmbeddingModel,
+  hasEmbeddableTextSql,
+  needsEmbeddingSql,
+} from '../utils/embeddings';
 import type { Env } from '../index';
 import logger from '../utils/logger';
 import { isQueryCanceled, isUniqueViolation } from '../utils/pg-errors';
@@ -104,8 +108,7 @@ async function discoverBacklogOrgs(needsEmbedding: string): Promise<readonly Org
         FROM (
           SELECT e.organization_id
           FROM events e
-          WHERE e.payload_text IS NOT NULL
-            AND e.payload_text != ''
+          WHERE ${tx.unsafe(hasEmbeddableTextSql('e'))}
             AND e.organization_id IS NOT NULL
             AND ${tx.unsafe(needsEmbedding)}
             AND ${tx.unsafe(NOT_SUPERSEDED_PREDICATE)}
@@ -201,8 +204,7 @@ async function createBackfillRun(organizationId: string): Promise<boolean> {
         SELECT e.id
         FROM events e
         WHERE e.organization_id = ${organizationId}
-          AND e.payload_text IS NOT NULL
-          AND e.payload_text != ''
+          AND ${tx.unsafe(hasEmbeddableTextSql('e'))}
           AND ${tx.unsafe(needsEmbedding)}
           AND ${tx.unsafe(NOT_SUPERSEDED_PREDICATE)}
         ORDER BY e.created_at DESC

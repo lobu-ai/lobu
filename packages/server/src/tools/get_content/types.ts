@@ -13,19 +13,47 @@ import { SourceReadFailureSchema } from '@lobu/core/contracts/tools/manage-entit
 export type { ContentItem };
 
 /**
+ * Semantic-index readiness of one `read_knowledge` row, computed by
+ * `indexingStatusSql` (utils/embeddings.ts). Only 'completed' rows are
+ * searchable.
+ */
+export const IndexingStatusSchema = Type.Union([
+  Type.Literal('completed'),
+  Type.Literal('pending'),
+  Type.Literal('superseded'),
+  Type.Literal('not_applicable'),
+]);
+export type IndexingStatus = Static<typeof IndexingStatusSchema>;
+
+/**
+ * One `read_knowledge` content row: the opaque row body plus the
+ * index-readiness fields every read path stamps on it.
+ */
+const ContentRowSchema = Type.Object(
+  {
+    indexing_status: IndexingStatusSchema,
+    /** Mirror of `indexing_status === 'completed'`. */
+    searchable: Type.Boolean(),
+  },
+  { additionalProperties: true }
+);
+export type IndexingStatusFields = Static<typeof ContentRowSchema>;
+export type ReadKnowledgeItem = ContentItem & IndexingStatusFields;
+
+/**
  * Result of `read_knowledge`. TypeBox-first and the SINGLE source of truth:
  * `GetContentResult` is `Static<>`-derived from this schema, which is also the
  * tool's `outputSchema`. `ContentItem` (a 90-field type in
  * `@lobu/connector-sdk`, a published package) and the automation-mode
- * `UnprocessedRange` payloads are modeled as `unknown`
- * inline — they're opaque over the wire, and mirroring them here would be a
- * brittle second source that drifts from the SDK. The envelope (content list,
- * total, pagination, automation-mode flags) is precise.
+ * `UnprocessedRange` payloads are opaque over the wire, and mirroring them here
+ * would be a brittle second source that drifts from the SDK. A content row
+ * declares only the index-readiness fields every read path adds to it. The
+ * envelope (content list, total, pagination, automation-mode flags) is precise.
  */
 export const GetContentResultSchema = Type.Object({
   next_cursor: Type.Optional(Type.String()),
   resume_cursor: Type.Optional(Type.String()),
-  content: Type.Array(Type.Unknown()),
+  content: Type.Array(ContentRowSchema),
   /**
    * Reported match count (account activity reports page size; query rewrites
    * report the fetched candidate pool). null when `include_total: false`

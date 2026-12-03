@@ -468,7 +468,7 @@ export type SaveMemoryResponses = {
     supersedes_event_id?: number;
     view_url?: string;
     durable_at: string;
-    indexing_status: "pending" | "completed";
+    indexing_status: "pending" | "completed" | "not_applicable";
     searchable: boolean;
     created: boolean;
     metadata: {
@@ -7378,7 +7378,15 @@ export type ReadKnowledgeResponses = {
   200: {
     next_cursor?: string;
     resume_cursor?: string;
-    content: Array<unknown>;
+    content: Array<{
+      indexing_status:
+        | "completed"
+        | "pending"
+        | "superseded"
+        | "not_applicable";
+      searchable: boolean;
+      [key: string]: unknown;
+    }>;
     total: number | null;
     chain_total?: number;
     page: {

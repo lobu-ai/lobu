@@ -134,6 +134,10 @@ describe('Automation private-connection visibility', () => {
       until,
     });
     expect(contentIds(ownerRead)).toEqual([ownerPrivate.id, orgVisible.id].sort((a, b) => a - b));
+    // Neither row has a vector yet; the window rows carry the same per-row status.
+    for (const item of (ownerRead as { content: unknown[] }).content) {
+      expect(item).toMatchObject({ indexing_status: 'pending', searchable: false });
+    }
 
     const adminRead = await workspace.admin.knowledge.read({
       automation_id: automationId,

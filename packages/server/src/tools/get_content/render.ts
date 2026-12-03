@@ -12,10 +12,16 @@ import {
   eventArtifactBinding,
 } from '../../gateway/files/artifact-store';
 import { resolveEntityRender } from '../../utils/default-entity-template';
+import { getConfiguredEmbeddingModel, indexingStatusSql } from '../../utils/embeddings';
 import { resolveEventKindData, resolveEventKindDefinition } from '../../utils/event-kind-validation';
 import { buildResourcePermalink } from '../../utils/url-builder';
 import { AUDIT_SEMANTIC_TYPE } from '../constants';
-import type { ContentRow } from './types';
+import type {
+  ContentRow,
+  IndexingStatus,
+  IndexingStatusFields,
+  ReadKnowledgeItem,
+} from './types';
 import { parseRecordArray, toNullableScore, toNumberOrUndefined } from './types';
 
 /**
@@ -168,8 +174,42 @@ function withoutTokenName(metadata: Record<string, unknown>): Record<string, unk
 }
 
 /**
+ * Semantic-index readiness of events the caller has already read, keyed by id.
+ * It looks up only the given ids, and only in `organizationId` when one is in
+ * scope, so it reveals nothing the read itself did not return.
+ */
+export async function loadIndexingStatuses(
+  sql: DbClient,
+  eventIds: number[],
+  organizationId: string | null
+): Promise<Map<number, IndexingStatus>> {
+  const ids = [...new Set(eventIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
+  if (ids.length === 0) return new Map();
+  const status = indexingStatusSql('e', getConfiguredEmbeddingModel(), { superseded: true });
+  const rows = await sql`
+    SELECT e.id, ${sql.unsafe(status)} AS indexing_status
+    FROM events e
+    WHERE e.id = ANY(${pgBigintArray(ids)}::bigint[])
+      ${organizationId === null ? sql`` : sql`AND e.organization_id = ${organizationId}`}
+  `;
+  return new Map(rows.map((row) => [Number(row.id), row.indexing_status as IndexingStatus]));
+}
+
+/**
+ * The status fields for one row. A row with no stored event in scope has
+ * nothing the embed backfill would index.
+ */
+export function indexingStatusFields(
+  statuses: ReadonlyMap<number, IndexingStatus>,
+  eventId: number
+): IndexingStatusFields {
+  const status = statuses.get(eventId) ?? 'not_applicable';
+  return { indexing_status: status, searchable: status === 'completed' };
+}
+
+/**
  * Map raw query rows to the canonical content item shape used across the app,
- * batch-resolving client_name and parent_context first.
+ * batch-resolving client_name, parent_context and indexing status first.
  */
 export async function buildContentItems(opts: {
   sql: DbClient;
@@ -179,7 +219,7 @@ export async function buildContentItems(opts: {
   ownerSlug: string | null;
   baseUrl: string | undefined;
   includePrivateAttribution: boolean;
-}): Promise<ContentItem[]> {
+}): Promise<ReadKnowledgeItem[]> {
   const {
     sql,
     rawContent,
@@ -213,7 +253,7 @@ export async function buildContentItems(opts: {
     .map((f) => f.origin_parent_id as string);
   const uniqueParentIds = [...new Set(parentExternalIds)];
 
-  const [attributionRows, parentRows] = await Promise.all([
+  const [attributionRows, parentRows, indexingStatuses] = await Promise.all([
     organizationId !== null && idsNeedingAttribution.length > 0
       ? sql`
         SELECT
@@ -278,6 +318,11 @@ export async function buildContentItems(opts: {
         LIMIT ${uniqueParentIds.length}
       `
       : Promise.resolve([] as Array<Record<string, unknown>>),
+    loadIndexingStatuses(
+      sql,
+      rawContent.map((f) => Number(f.id)),
+      organizationId
+    ),
   ]);
 
   const attributionMap = new Map<number, ContentRow>();
@@ -299,7 +344,7 @@ export async function buildContentItems(opts: {
   }
 
   // Map to the canonical content item shape used across the app.
-  const contentItems: ContentItem[] = rawContent.map((f) => {
+  const contentItems: ReadKnowledgeItem[] = rawContent.map((f) => {
     const metadata = parseJsonObject(f.metadata);
     const classifications = parseJsonObject(f.classifications);
     const attribution = attributionMap.get(Number(f.id));
@@ -404,6 +449,7 @@ export async function buildContentItems(opts: {
         null,
       root_context: f.root_context as ContentItem['root_context'],
       permalink: buildResourcePermalink(ownerSlug, { kind: 'event', eventId: f.id }, baseUrl) ?? null,
+      ...indexingStatusFields(indexingStatuses, Number(f.id)),
     };
   });
 
