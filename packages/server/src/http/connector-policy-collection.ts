@@ -17,7 +17,7 @@ import {
 import { classifyConditionProblem, withClassifyModel } from "../authz/policy-classify";
 import { type PolicyCondition, parsePolicyConditions } from "../authz/policy-conditions";
 import { isPolicyHook, parsePolicyToolPatterns, type PolicyHook } from "../authz/policy-hooks";
-import { appKeyProblem, resolvePolicyPrincipal } from "../authz/policy-principal";
+import { appKeyProblem, resolvePolicyPrincipals } from "../authz/policy-principal";
 import { POLICY_WRITE_SCOPE } from "../auth/oauth/scopes";
 import { type DbClient, getDb } from "../db/client";
 import * as invalidationEmitter from "../events/emitter";
@@ -130,33 +130,40 @@ export async function readConnectorPolicyCollection(c: Context) {
   return c.json({ revision, rules });
 }
 
-/**
- * Every app and Automation with rules of its own. Each entry is exactly what that
- * caller's collection GET returns, so edits go through the collection PUT.
- */
+/** Ordinary reads list named apps and Automations. Hook reads include every nonempty scope. */
 export async function readConnectorPolicyCallers(c: Context) {
-  const denied = requireHumanWorkspaceAdmin(c, { acceptScopedToken: POLICY_WRITE_SCOPE });
+  const params = c.req.queries();
+  const requested = params.hook;
+  const denied = requireHumanWorkspaceAdmin(c, requested ? {} : { acceptScopedToken: POLICY_WRITE_SCOPE });
   if (denied) return denied;
-  if (Object.keys(c.req.queries()).length) return c.json({ error: "invalid_request", message: "This endpoint takes no query parameters." }, 400);
+  const value = requested?.[0];
+  if (Object.keys(params).some(key => key !== "hook") ||
+      (requested && (requested.length !== 1 || !isPolicyHook(value) || value === "operation"))) {
+    return c.json({ error: "invalid_request", message: "Only one message_in, reply_out or tool_call hook is supported." }, 400);
+  }
+  const hook = isPolicyHook(value) ? value : "operation";
   const org = c.get("organizationId")!;
-  const all = await listEntityApprovalPolicies(org, "connector_action");
-  const principals = new Map<string, { principalKind: "app" | "automation"; principalId: string }>();
+  const all = await listEntityApprovalPolicies(org, "connector_action", undefined, hook);
+  const groups = new Map<string, { principal: CollectionPrincipal; policies: EntityApprovalPolicy[] }>();
   for (const policy of all) {
     const { principalKind, principalId } = policy;
-    if ((principalKind === "app" || principalKind === "automation") && principalId !== null && policy.effects.execute !== undefined) {
-      principals.set(JSON.stringify([principalKind, principalId]), { principalKind, principalId });
-    }
+    if (policy.effects.execute === undefined) continue;
+    if (hook === "operation" && (principalId === null || (principalKind !== "app" && principalKind !== "automation"))) continue;
+    const key = JSON.stringify([principalKind, principalId]);
+    const group = groups.get(key);
+    if (group) group.policies.push(policy);
+    else groups.set(key, { principal: { principalKind, principalId }, policies: [policy] });
   }
-  const sql = getDb();
-  const callers = await Promise.all([...principals.values()].map(async principal => {
-    const { revision, rules } = snapshotOf(all, principal);
-    const { label } = await resolvePolicyPrincipal(sql, org, { kind: principal.principalKind, id: principal.principalId });
-    return { principal_kind: principal.principalKind, principal_id: principal.principalId, label, revision, rules };
-  }));
-  // A caller that is gone has no label; it is still listed so its rules can be cleared.
-  const sortName = (caller: { label: string | null; principal_id: string }) => (caller.label ?? caller.principal_id).toLowerCase();
-  callers.sort((a, b) => a.principal_kind.localeCompare(b.principal_kind) || sortName(a).localeCompare(sortName(b)) ||
-    a.principal_id.localeCompare(b.principal_id));
+  const scopes = [...groups.values()];
+  const names = await resolvePolicyPrincipals(getDb(), org,
+    scopes.map(({ principal }) => ({ kind: principal.principalKind, id: principal.principalId })), hook !== "operation");
+  const callers = scopes.map(({ principal, policies }, i) => {
+    const { revision, rules } = snapshotOf(policies, principal, hook);
+    return { principal_kind: principal.principalKind, principal_id: principal.principalId, label: names[i].label, revision, rules };
+  });
+  const sortName = (caller: typeof callers[number]) => (caller.label ?? caller.principal_id ?? "").toLowerCase();
+  callers.sort((a, b) => (a.principal_kind ?? "").localeCompare(b.principal_kind ?? "") ||
+    sortName(a).localeCompare(sortName(b)) || (a.principal_id ?? "").localeCompare(b.principal_id ?? ""));
   return c.json({ callers });
 }
 

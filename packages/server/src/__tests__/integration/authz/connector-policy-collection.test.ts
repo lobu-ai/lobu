@@ -583,6 +583,31 @@ describe("hook-scoped loop policy collections", () => {
     expect(await (await request("GET", reply)).json()).toEqual(emptyReply);
     expect((await update(tool, [], initial.revision)).status).toBe(409);
     expect(await (await update(tool, current.rules, current.revision)).json()).toEqual(current);
+    // Shared and named scopes use the same snapshots as their ordinary edit routes.
+    const index = path() + "/callers?hook=tool_call";
+    const expected = [{ principal_kind: "agent" as string | null, principal_id: agent as string | null, ...current }];
+    for (const [suffix, kind, id] of [
+      ["", null, null], ["&principal_kind=automation", "automation", null],
+      ["&principal_kind=app&principal_id=web:research.example", "app", "web:research.example"],
+    ] as const) {
+      const route = path() + "?hook=tool_call" + suffix;
+      const draft = await (await request("GET", route)).json();
+      const response = await update(route, [rule], draft.revision);
+      expect(response.status).toBe(200);
+      expected.push({ principal_kind: kind, principal_id: id, ...await response.json() });
+    }
+    const groups = await request("GET", index);
+    expect(groups.status).toBe(200);
+    const { callers } = await groups.json();
+    expect(callers).toHaveLength(expected.length);
+    for (const group of expected) expect(callers).toContainEqual(expect.objectContaining(group));
+    expect(await (await request("GET", path() + "/callers?hook=reply_out")).json()).toEqual({ callers: [] });
+    expect(await (await request("GET", path() + "/callers?hook=message_in")).json()).toEqual({ callers: [] });
+    expect((await request("GET", index, undefined, pat.token)).status).toBe(403);
+    expect((await fetch(baseUrl + index)).status).toBe(401);
+    for (const suffix of ["hook=operation", "hook=operation_quota", "hook=", "hook=tool_call&hook=reply_out", "hook=reply_out&extra=1"]) {
+      expect((await request("GET", path() + "/callers?" + suffix)).status).toBe(400);
+    }
     const withoutAgentId = await request("GET", `${path()}?hook=tool_call&principal_kind=agent`);
     expect(withoutAgentId.status).toBe(200);
     expect((await withoutAgentId.json()).rules).toEqual([]);
