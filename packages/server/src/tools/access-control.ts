@@ -39,6 +39,24 @@ export class WorkspaceSelectionRequired extends ToolUserError {
   }
 }
 
+/**
+ * Act in a granted workspace the caller is a live member of, with that
+ * membership's role. Shared by an explicit `client.org(target)` selection,
+ * a direct tool's sole-grant default and the root client's, so all bind the
+ * same way.
+ */
+export function bindGrantedWorkspace<T extends Pick<AccountToolContext, 'userId' | 'personalMemoryPrincipal'>>(
+  ctx: T,
+  workspace: { id: string; role: string }
+): T & { organizationId: string; memberRole: string; personalMemoryPrincipal: string | null } {
+  return {
+    ...ctx,
+    organizationId: workspace.id,
+    memberRole: workspace.role,
+    personalMemoryPrincipal: ctx.personalMemoryPrincipal === ctx.userId ? ctx.userId : null,
+  };
+}
+
 /** Narrow an account-dispatch context to a workspace-bound one, or reject. */
 export function requireWorkspaceContext(ctx: AccountToolContext): ToolContext {
   if (!ctx.organizationId) {

@@ -9,7 +9,7 @@ import { getDb } from "../db/client";
 import { entityReadRestrictions } from "../authz/entity-read-policy";
 import { validateAndScopeQuery } from "../utils/execute-data-sources";
 import { resolveWindowQueryContext } from "../automations/window-read-context";
-import { canReadWorkspaceIdentity, CrossOrgAccessDenied, isAdminOrOwnerRole, memberReadRole, requireWorkspaceContext } from "../tools/access-control";
+import { bindGrantedWorkspace, canReadWorkspaceIdentity, CrossOrgAccessDenied, isAdminOrOwnerRole, memberReadRole, requireWorkspaceContext, WorkspaceSelectionRequired } from "../tools/access-control";
 import { accessRemedyOf, withAccessRemedy } from "../tools/access-fix";
 import {
 	ADMIN_ONLY_QUERYABLE_TABLES,
@@ -25,7 +25,8 @@ import { isCompletePushdownResult, pushdownFailureError, runConnectorQuery } fro
 import { sourceCallerClass } from "../lib/source-admission";
 import { QUERY_SQL_STATEMENT_TIMEOUT_MS } from "../utils/content-read-bounds";
 import { METHOD_METADATA } from "./method-metadata";
-import { bindClientContext } from "./workspace-activity";
+import { bindClientContext, bindRootCallClient } from "./workspace-activity";
+import { pickSoleGrant, readDefaultableGrant, workspaceSelectionError } from "../tools/workspace-targets";
 import type { SDKMode } from "./sdk-manifest";
 
 /**
@@ -224,12 +225,7 @@ async function resolveCrossOrgWorkspace(
 			"Agent- and automation-bound sessions cannot change workspaces. Reconnect without that binding for cross-workspace access."
 		);
 	}
-	return {
-		...ctx,
-		organizationId: member.id,
-		memberRole: member.role,
-		personalMemoryPrincipal: ctx.personalMemoryPrincipal === ctx.userId ? ctx.userId : null,
-	};
+	return bindGrantedWorkspace(ctx, member);
 }
 
 /**
@@ -389,66 +385,70 @@ export function buildClientSDK(
 			});
 		},
 
-		async query(querySql, options) {
+		// A getter, like the workspace namespaces, so resolving `client.query` on an
+		// unselected account client is what reports that it needs a workspace.
+		get query() {
 			const workspaceCtx = requireWorkspaceContext(ctx);
-			// Read-tier parity with `query_sql` / `metric_series`: members may query
-			// operational tables; auth/identity tables stay admin-only per-query.
-			const isAdmin = isAdminOrOwnerRole(workspaceCtx.memberRole);
-			const optionKeys = ["window_token", "connection"] as const;
-			if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options) ||
-				Object.keys(options).some((key) => !(optionKeys as readonly string[]).includes(key)) ||
-				optionKeys.some((key) => options[key] !== undefined && (typeof options[key] !== "string" || !options[key])))) {
-				throw new ToolUserError("client.query options accept only a non-empty window_token or connection string.", 400, "VALIDATION");
-			}
-			if (options?.connection) {
-				if (options.window_token) {
-					throw new ToolUserError("client.query window_token cannot be combined with connection.", 400, "VALIDATION");
+			return async (querySql: string, options?: { window_token?: string; connection?: string }) => {
+				// Read-tier parity with `query_sql` / `metric_series`: members may query
+				// operational tables; auth/identity tables stay admin-only per-query.
+				const isAdmin = isAdminOrOwnerRole(workspaceCtx.memberRole);
+				const optionKeys = ["window_token", "connection"] as const;
+				if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options) ||
+					Object.keys(options).some((key) => !(optionKeys as readonly string[]).includes(key)) ||
+					optionKeys.some((key) => options[key] !== undefined && (typeof options[key] !== "string" || !options[key])))) {
+					throw new ToolUserError("client.query options accept only a non-empty window_token or connection string.", 400, "VALIDATION");
 				}
-				return queryConnection(workspaceCtx, isAdmin, options.connection, querySql);
-			}
-			const window = options?.window_token
-				? await resolveWindowQueryContext(options.window_token, env, workspaceCtx, getDb())
-				: undefined;
-			const readRestrictions = await entityReadRestrictions(getDb(), workspaceCtx);
-			// The callers here are user-authored code (run_sdk, Automation
-			// scripts), so the allowlisted columns always apply and member data
-			// follows the caller's role, or an Automation script's creator role.
-			const scoped = validateAndScopeQuery(querySql, workspaceCtx.organizationId, {
-				window,
-				includeCatalog: true,
-				userId: authzScopeFromToolContext(workspaceCtx).principal,
-				personalMemoryPrincipal: authzScopeFromToolContext(workspaceCtx).personalMemoryPrincipal,
-				safeColumns: SAFE_COLUMN_DEFS,
-				restrictedTables: isAdminOrOwnerRole(memberReadRole(workspaceCtx))
-					? undefined
-					: ADMIN_ONLY_QUERYABLE_TABLES,
-				// Workspace-identity audit rows are owner/admin-only; ordinary
-				// members running client.query must not surface them.
-				excludeWorkspaceAudit: !canReadWorkspaceIdentity(workspaceCtx),
-				// $member entity rows carry PII reserved by the manage_entity
-				// read policy; ordinary members must not bypass it via raw SQL.
-				excludeMemberEntities: !canReadWorkspaceIdentity(workspaceCtx),
-				// The calling agent's or Automation's record read blocks.
-				entityReadRestrictions: readRestrictions,
-			});
-			// Outer LIMIT caps rows at the source so a broad SELECT can't
-			// materialize an unbounded result set host-side.
-			const boundedSql = `SELECT * FROM (${scoped.sql.replace(/;\s*$/, "")}) AS __q LIMIT ${CLIENT_QUERY_MAX_ROWS}`;
-			let rows: Record<string, unknown>[];
-			try {
-				rows = await boundedQuery(getDb(), boundedSql, scoped.params as unknown[], {
-					signal: workspaceCtx.abortSignal,
-					statementTimeoutMs: QUERY_SQL_STATEMENT_TIMEOUT_MS,
-					fence: scoped.scope,
+				if (options?.connection) {
+					if (options.window_token) {
+						throw new ToolUserError("client.query window_token cannot be combined with connection.", 400, "VALIDATION");
+					}
+					return queryConnection(workspaceCtx, isAdmin, options.connection, querySql);
+				}
+				const window = options?.window_token
+					? await resolveWindowQueryContext(options.window_token, env, workspaceCtx, getDb())
+					: undefined;
+				const readRestrictions = await entityReadRestrictions(getDb(), workspaceCtx);
+				// The callers here are user-authored code (run_sdk, Automation
+				// scripts), so the allowlisted columns always apply and member data
+				// follows the caller's role, or an Automation script's creator role.
+				const scoped = validateAndScopeQuery(querySql, workspaceCtx.organizationId, {
+					window,
+					includeCatalog: true,
+					userId: authzScopeFromToolContext(workspaceCtx).principal,
+					personalMemoryPrincipal: authzScopeFromToolContext(workspaceCtx).personalMemoryPrincipal,
+					safeColumns: SAFE_COLUMN_DEFS,
+					restrictedTables: isAdminOrOwnerRole(memberReadRole(workspaceCtx))
+						? undefined
+						: ADMIN_ONLY_QUERYABLE_TABLES,
+					// Workspace-identity audit rows are owner/admin-only; ordinary
+					// members running client.query must not surface them.
+					excludeWorkspaceAudit: !canReadWorkspaceIdentity(workspaceCtx),
+					// $member entity rows carry PII reserved by the manage_entity
+					// read policy; ordinary members must not bypass it via raw SQL.
+					excludeMemberEntities: !canReadWorkspaceIdentity(workspaceCtx),
+					// The calling agent's or Automation's record read blocks.
+					entityReadRestrictions: readRestrictions,
 				});
-			} catch (error) {
-				// A caller that left keeps the abort reason `boundedQuery` threw.
-				if (workspaceCtx.abortSignal?.aborted) throw error;
-				// Same SQLSTATE mapping and message as `query_sql`.
-				const failure = classifyReadQueryFailure(error);
-				throw new ToolUserError(failure.message, toolErrorHttpStatus(failure.code), failure.code);
-			}
-			return rows.map((r) => ({ ...r }));
+				// Outer LIMIT caps rows at the source so a broad SELECT can't
+				// materialize an unbounded result set host-side.
+				const boundedSql = `SELECT * FROM (${scoped.sql.replace(/;\s*$/, "")}) AS __q LIMIT ${CLIENT_QUERY_MAX_ROWS}`;
+				let rows: Record<string, unknown>[];
+				try {
+					rows = await boundedQuery(getDb(), boundedSql, scoped.params as unknown[], {
+						signal: workspaceCtx.abortSignal,
+						statementTimeoutMs: QUERY_SQL_STATEMENT_TIMEOUT_MS,
+						fence: scoped.scope,
+					});
+				} catch (error) {
+					// A caller that left keeps the abort reason `boundedQuery` threw.
+					if (workspaceCtx.abortSignal?.aborted) throw error;
+					// Same SQLSTATE mapping and message as `query_sql`.
+					const failure = classifyReadQueryFailure(error);
+					throw new ToolUserError(failure.message, toolErrorHttpStatus(failure.code), failure.code);
+				}
+				return rows.map((r) => ({ ...r }));
+			};
 		},
 
 		log(message, data) {
@@ -458,6 +458,42 @@ export function buildClientSDK(
 	};
 
 	bindClientContext(sdk, ctx);
+	if (allowCrossOrg && !ctx.organizationId) {
+		// An unselected account client runs each workspace method through
+		// `client.org(<sole live grant>)`, resolved again per call so a removed
+		// membership or changed role applies to the very next one.
+		const accountCtx = ctx;
+		bindRootCallClient(sdk, async (path) => {
+			if (!rootPathNeedsWorkspace(sdk, path)) return null;
+			const liveGrant = await readDefaultableGrant(accountCtx);
+			if (!liveGrant) return null;
+			const sole = pickSoleGrant(accountCtx, liveGrant);
+			// No sole grant: the selection error names the grant just read.
+			if (!sole) throw workspaceSelectionError(accountCtx, liveGrant);
+			const targetCtx = bindGrantedWorkspace(accountCtx, sole);
+			await enforceInboundPreToolGuardrails(targetCtx);
+			return buildClientSDK(targetCtx, env, { mode, allowCrossOrg, abortSignal: accountCtx.abortSignal });
+		});
+	}
 	if (mode === "read") Object.freeze(sdk);
 	return sdk;
+}
+
+/**
+ * Whether `path` on an unselected account client acts in a workspace, read
+ * off the client itself: every workspace member (namespace getters, `query`)
+ * resolves through `requireWorkspaceContext`, which refuses before any work,
+ * while account members (`organizations`, `conversations.setTitle`, `log`)
+ * resolve without one.
+ */
+function rootPathNeedsWorkspace(client: ClientSDK, path: string): boolean {
+	const [member, method] = path.split(".");
+	try {
+		const resolved = (client as unknown as Record<string, Record<string, unknown> | undefined>)[member!];
+		if (method !== undefined) void resolved?.[method];
+		return false;
+	} catch (error) {
+		if (error instanceof WorkspaceSelectionRequired) return true;
+		throw error;
+	}
 }

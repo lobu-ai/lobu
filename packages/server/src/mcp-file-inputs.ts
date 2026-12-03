@@ -8,6 +8,7 @@ import { getLobuCoreServices } from './lobu/gateway';
 import { attachmentFromUrl, ingestInputFiles, MAX_INPUT_FILES } from './gateway/files/input-files';
 import { ToolUserError } from './utils/errors';
 import { resolvePublicGatewayUrl } from './utils/public-origin';
+import { recordWorkspaceActivity } from './sandbox/workspace-activity';
 
 /** OpenAI's host file envelope is normalized only at this MCP boundary. */
 export const McpHostFilesSchema = Type.Array(Type.Object({
@@ -73,8 +74,12 @@ export async function ingestMcpFiles(
   }
   const store = getLobuCoreServices()?.getArtifactStore();
   if (!store) throw new ToolUserError('File storage is unavailable. Try again when the gateway is ready.', 503);
-  return ingestInputFiles(files.map((file) => attachmentFromUrl(file.download_url, {
+  const stored = await ingestInputFiles(files.map((file) => attachmentFromUrl(file.download_url, {
     name: file.file_name,
     mimeType: file.mime_type,
   }, ctx.abortSignal)), owner, store, resolvePublicGatewayUrl(), ctx.abortSignal);
+  // Storing the attachments is work in the owning workspace, even when the
+  // script then makes no SDK call there.
+  recordWorkspaceActivity(ctx, owner.organizationId, 'ctx.files');
+  return stored;
 }

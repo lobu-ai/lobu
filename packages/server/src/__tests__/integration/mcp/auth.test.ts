@@ -2031,15 +2031,26 @@ describe('MCP Authentication', () => {
         WHERE token_hash = ${hashToken(token)}
       `;
 
-      // With no workspace selected, the error names the only granted target
-      // and the exact selection call.
+      // With no workspace selected, calls run in the only granted workspace.
       const unbound = await mcpToolsCall<any>(
         'query_sdk',
         { script: 'export default async (_ctx, client) => client.entities.list({ limit: 1 });' },
         { token }
       );
-      expect(unbound.success).toBe(false);
-      expect(unbound.error?.message).toContain(`client.org(${JSON.stringify(singletonOrg.slug)})`);
+      expect(unbound.success, JSON.stringify(unbound.error)).toBe(true);
+      const untargetedSave = await mcpToolsCall<any>(
+        'save_memory',
+        { semantic_type: 'note', content: 'Singleton untargeted note', title: 'Singleton note' },
+        { token }
+      );
+      const [untargetedEvent] = await getTestDb()`SELECT organization_id FROM events WHERE id = ${untargetedSave.id}`;
+      expect(untargetedEvent.organization_id).toBe(singletonOrg.id);
+      const untargetedSql = await mcpToolsCall<any>(
+        'query_sql',
+        { sql: `SELECT id FROM events WHERE id = ${untargetedSave.id}` },
+        { token }
+      );
+      expect(untargetedSql.rows.map((row: { id: unknown }) => String(row.id))).toEqual([String(untargetedSave.id)]);
 
       const sdk = await mcpToolsCall<any>(
         'run_sdk',
@@ -2083,6 +2094,7 @@ describe('MCP Authentication', () => {
           })
         ).json();
       const initBody = await initialize();
+      expect(initBody.result?.instructions).toContain(singletonOrg.slug);
       // The granted workspace has no connection yet, so the session leads
       // with first-source guidance; a visible connection removes it.
       expect(initBody.result?.instructions).toContain('connections.connect');

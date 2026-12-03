@@ -35,8 +35,9 @@ import { ToolNotRegisteredError, ToolUserError } from '../utils/errors';
 import { logToolCallFailure, toolErrorScope } from './tool-error-log';
 import { getConfiguredPublicOrigin } from '../utils/public-origin';
 import { enforcePublicReadLimit, getClientIP } from '../utils/rate-limiter';
-import { AccessDeniedError, enforceAdminToolAllowlist, enforceRoleScopeAccess, requireWorkspaceContext, scopeDenialMessage } from './access-control';
-import { grantedWorkspaceTargetsHint, withGrantedWorkspaceTargets } from './workspace-targets';
+import { AccessDeniedError, bindGrantedWorkspace, enforceAdminToolAllowlist, enforceRoleScopeAccess, requireWorkspaceContext, scopeDenialMessage } from './access-control';
+import { grantedWorkspaceTargetsHint, pickSoleGrant, readDefaultableGrant, withGrantedWorkspaceTargets, workspaceSelectionError, workspaceTargetsHint } from './workspace-targets';
+import type { LiveGrantMembership } from '../auth/oauth/workspace-grants';
 import { recordToolInvocationAudit, recordWorkspaceActivityAudit } from './audit';
 import { getAccountContent } from './get_content';
 import { enforceInboundPreToolGuardrails } from './inbound-guardrails';
@@ -252,7 +253,8 @@ function isAccountContentRead(toolName: string, authCtx: AuthContext): boolean {
 export async function checkToolAccess(
   toolName: string,
   args: unknown,
-  authCtx: AuthContext
+  authCtx: AuthContext,
+  liveGrant?: readonly LiveGrantMembership[]
 ): Promise<ToolAccessLevel> {
   const tool = getTool(toolName);
   if (!tool) throw new ToolNotRegisteredError(toolName);
@@ -266,7 +268,7 @@ export async function checkToolAccess(
       : 'Run it through await client.org(target) in query_sdk/run_sdk';
     throw new ToolUserError(
       `This connection has no workspace binding. ${target}.` +
-        (await grantedWorkspaceTargetsHint(authCtx)),
+        (liveGrant ? workspaceTargetsHint(liveGrant) : await grantedWorkspaceTargetsHint(authCtx)),
       400,
       'VALIDATION'
     );
@@ -505,11 +507,18 @@ async function executeToolInSpan(
   const inboundToolCall: InboundToolCall = { toolName, arguments: args, checkedWorkspaces: new Map() };
   let toolContext: AccountToolContext = { ...toAccountToolContext(authCtx), workspaceActivity, inboundToolCall };
   try {
+    // Retired argument names become current ones before anything reads the
+    // target, so a retired explicit target still wins over the sole-grant
+    // default and the account-tool validator sees the current names.
     if (acceptRetiredArgNames) {
       args = withCurrentArgNames(getTool(toolName)?.name ?? toolName, args, span);
       inboundToolCall.arguments = args;
     }
-    const field = getTool(toolName)?.workspaceTarget;
+    const definition = getTool(toolName);
+    const field = definition?.workspaceTarget;
+    // The live grant read for an untargeted workspace tool, reused by its
+    // selection error so a failing call reads it once.
+    let liveGrant: readonly LiveGrantMembership[] | undefined;
     const target = field ? args[field] : undefined;
     if (target !== undefined) {
       if (typeof target !== 'string' || !target.trim()) {
@@ -528,8 +537,23 @@ async function executeToolInSpan(
         memberRole: workspace.memberRole,
         agentId: workspace.agentId ?? null,
       };
+    } else if (definition && (field || definition.scope !== 'account') && !authCtx.organizationId) {
+      // A workspace tool that names no workspace runs in an account grant's
+      // sole live workspace, as if it had named it. Account tools stay
+      // account-level here; the SDK root client defaults per method instead.
+      const accountCtx = toAccountToolContext(authCtx);
+      liveGrant = (await readDefaultableGrant(accountCtx)) ?? undefined;
+      const sole = liveGrant && pickSoleGrant(accountCtx, liveGrant);
+      if (sole) authCtx = bindGrantedWorkspace(authCtx, sole);
+      // An account tool's selector is its only workspace: without one it
+      // fails, naming the workspaces from the grant just read. A misnamed
+      // selector is reported as such first, as for a missing binding.
+      else if (liveGrant && definition.scope === 'account') {
+        getArgsValidator(definition.handler)?.(args);
+        throw workspaceSelectionError(accountCtx, liveGrant);
+      }
     }
-    const requiredAccess = await checkToolAccess(toolName, args, authCtx);
+    const requiredAccess = await checkToolAccess(toolName, args, authCtx, liveGrant);
     // A requested target becomes trace identity only after access succeeds.
     if (authCtx.organizationId) span?.setAttribute('lobu.org_id', authCtx.organizationId);
     toolContext = {

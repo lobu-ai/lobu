@@ -245,7 +245,7 @@ export const searchSdk = <ThrowOnError extends boolean = false>(
 /**
  * Run capability-scoped, read-only TypeScript through the Lobu SDK
  *
- * Run capability-scoped, read-only TypeScript through the Lobu SDK. On bare OAuth /mcp, select a workspace with await client.org(target) before workspace methods.
+ * Run capability-scoped, read-only TypeScript through the Lobu SDK. On bare OAuth /mcp, select a workspace with await client.org(target) before workspace methods, unless the session has a single granted workspace.
  */
 export const querySdk = <ThrowOnError extends boolean = false>(
   options: Options<QuerySdkData, ThrowOnError>,
@@ -287,7 +287,7 @@ export const querySql = <ThrowOnError extends boolean = false>(
 /**
  * Execute a capability-scoped Lobu SDK script
  *
- * Execute a capability-scoped Lobu SDK script. On bare OAuth /mcp, select workspace operations with await client.org(target); account discovery and conversation titles require no target.
+ * Execute a capability-scoped Lobu SDK script. On bare OAuth /mcp, select workspace operations with await client.org(target), unless the session has a single granted workspace; account discovery and conversation titles require no target.
  */
 export const runSdk = <ThrowOnError extends boolean = false>(
   options: Options<RunSdkData, ThrowOnError>,

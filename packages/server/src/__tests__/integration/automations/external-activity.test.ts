@@ -10,6 +10,7 @@ import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import { addUserToOrganization, createTestAccessToken, createTestAgent, createTestEvent, createTestOAuthClient, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
 import { mcpRequest, mcpToolsCall } from '../../setup/test-helpers';
 import { createNotificationForUsers, markAsRead } from '../../../notifications/service';
+import * as workspaceGrants from '../../../auth/oauth/workspace-grants';
 import { TestApiClient } from '../../setup/test-mcp-client';
 import type { Env } from '../../../index';
 import { handleAutomationMode } from '../../../tools/get_content/automation-mode';
@@ -542,6 +543,31 @@ describe('external Automation activity', () => {
     expect(await attention(await mcpSession(ctx.userId!, { orgSlug: null }), { name: 'query_sdk', arguments: {
       script: `export default async (_ctx, client) => (await client.org(${JSON.stringify(orgSlug)})).query('SELECT 1 AS one')` } }))
       .toEqual(waiting(1, 1));
+  });
+
+  it('says nothing about a workspace the caller left during the call', async () => {
+    const member = await createTestUser({ name: 'Synthetic departing member' });
+    await addUserToOrganization(member.id, ctx.organizationId!, 'member');
+    await createNotificationForUsers([member.id], {
+      organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic departing notice' });
+    const account = await mcpSession(member.id, { orgSlug: null });
+    await mcpRequest('tools/list', {}, account);
+    // The script acts in the workspace, then loses the membership at its
+    // account-level organizations.list step, before the call's attention read.
+    const listGrant = workspaceGrants.listLiveGrantedMemberWorkspaces;
+    const leave = vi.spyOn(workspaceGrants, 'listLiveGrantedMemberWorkspaces').mockImplementation(async (args) => {
+      await sql`DELETE FROM "member" WHERE "organizationId" = ${ctx.organizationId!} AND "userId" = ${member.id}`;
+      return listGrant(args);
+    });
+    try {
+      const response = await mcpRequest('tools/call', { name: 'query_sdk', arguments: { script: `export default async (_ctx, client) => {
+        await (await client.org(${JSON.stringify(orgSlug)})).query('SELECT 1 AS one');
+        await client.organizations.list();
+        return 'done';
+      }` } }, account);
+      expect(response.result.structuredContent.return_value).toBe('done');
+      expect(response.result.structuredContent.attention ?? []).toEqual([]);
+    } finally { leave.mockRestore(); }
   });
 
   it("counts only the due work a client's agent binding can claim", async () => {

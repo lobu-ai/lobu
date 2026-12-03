@@ -9,6 +9,24 @@ export function bindClientContext(client: object, ctx: AccountToolContext): void
 	clientContexts.set(client, ctx);
 }
 
+/** Host-only: how an unselected account client picks the client a root call runs through. */
+const rootCallClients = new WeakMap<object, (path: string) => Promise<object | null>>();
+
+export function bindRootCallClient(client: object, select: (path: string) => Promise<object | null>): void {
+	rootCallClients.set(client, select);
+}
+
+/**
+ * The client a call to `path` on `client` itself (no `client.org(...)` in the
+ * script) dispatches through: the selection its builder registered, else
+ * `client`. An unselected account client with one live grant selects that
+ * workspace for workspace methods; everything else keeps `client`.
+ */
+export async function clientForRootCall<T extends object>(client: T, path: string): Promise<T> {
+	const select = rootCallClients.get(client);
+	return ((select && (await select(path))) as T | null) ?? client;
+}
+
 /**
  * Run one SDK method call on `client` attributed to the Automation its context
  * acts as, the same scope `executeTool` gives a direct tool call.

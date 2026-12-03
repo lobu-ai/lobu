@@ -1625,16 +1625,36 @@ function unreadSql(
 }
 
 /**
+ * A notification its reader may still see: one from a workspace the reader is
+ * a member of right now, or an invitation addressed to the reader, which
+ * arrives before membership. So a reader removed from a workspace stops
+ * seeing and counting its notices at once, wherever they are shown. Queries
+ * alias the target `t` and its event `e`.
+ */
+function reachableNotificationSql(sql: DbClient, userId: string) {
+	return sql`(
+		EXISTS (
+			SELECT 1 FROM public."member" reader
+			WHERE reader."organizationId" = e.organization_id
+			  AND reader."userId" = ${userId}
+		) OR (
+			e.metadata->>'notification_type' = 'invitation_received'
+			AND t.user_id = ${userId}
+		)
+	)`;
+}
+
+/**
  * What every unread notification read shares: the joins, the reader's
- * visibility, and "unread and still actionable". Queries alias the target
- * `t` and its event `e`.
+ * visibility (including {@link reachableNotificationSql}), and "unread and
+ * still actionable". Queries alias the target `t` and its event `e`.
  */
 export function unreadNotificationFilter(sql: DbClient, userId: string) {
 	const authorization = connectionAuthorizationSql(sql, userId);
 	const approval = approvalDecisionSql(sql, userId);
 	return {
 		join: sql`${authorization.join} ${approval.join}`,
-		visible: sql`(${authorization.visible})`,
+		visible: sql`(${authorization.visible}) AND ${reachableNotificationSql(sql, userId)}`,
 		unread: unreadSql(sql, authorization, approval),
 	};
 }
@@ -1874,6 +1894,7 @@ export async function listNotifications(opts: {
     WHERE e.organization_id = ${opts.organizationId}
       AND t.user_id = ${opts.userId}
       AND (${authorization.visible})
+      AND ${reachableNotificationSql(sql, opts.userId)}
       AND (${cursor}::bigint IS NULL OR e.id < ${cursor})
       AND (${!unreadOnly} OR ${unread})
       ${
