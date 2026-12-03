@@ -276,24 +276,94 @@ function classifyWhatsAppReadinessFailure(error: unknown): string | null {
 }
 
 /**
+ * WhatsApp keeps ONE tab connected per browser profile; every other tab on the
+ * origin shows "open in another window" and never hydrates its stores. Its
+ * own typed reason, so a caller tells "close a tab" from "wait for hydration"
+ * without reading the message.
+ */
+const DUPLICATE_TABS_PREFIX =
+  "[lobu:dependency_unavailable:browser_source_duplicate_tabs]";
+
+interface WhatsAppTabs {
+  /** Every open WhatsApp Web tab, including ones Lobu may not drive. */
+  open: number;
+  /** Other open tabs to probe, most recently used first. */
+  others: number[];
+}
+
+/**
+ * The paired browser's other open WhatsApp Web tabs. The bridge already
+ * filters `list_tabs` to the connector's declared origins. An extension that
+ * cannot list tabs leaves only the persistent tab to probe -- exactly the
+ * result before this existed -- so a listing failure is not fatal.
+ */
+async function otherWhatsAppTabs(
+  dispatcher: ChromeActionDispatcher,
+  persistentTab: number
+): Promise<WhatsAppTabs> {
+  const listing = await dispatcher
+    .dispatch<{
+      tabs?: Array<{
+        tab_id?: unknown;
+        url?: unknown;
+        discarded?: unknown;
+        last_accessed?: unknown;
+      }>;
+    }>("list_tabs", {})
+    .catch(() => ({ tabs: undefined }));
+  const tabs = (listing.tabs ?? []).filter((tab) => {
+    if (typeof tab.tab_id !== "number" || typeof tab.url !== "string") return false;
+    try {
+      return new URL(tab.url).origin === WHATSAPP_ORIGIN;
+    } catch {
+      return false;
+    }
+  });
+  const ids = new Set(tabs.map((tab) => tab.tab_id as number));
+  ids.add(persistentTab);
+  // A discarded tab has no live page to hold the connection, and reviving it
+  // just to probe it would reload a tab the user parked.
+  const others = tabs
+    .filter((tab) => tab.tab_id !== persistentTab && tab.discarded !== true)
+    .sort((a, b) => Number(b.last_accessed ?? 0) - Number(a.last_accessed ?? 0))
+    .map((tab) => tab.tab_id as number);
+  return { open: ids.size, others };
+}
+
+/** The extension refused to drive a user-owned tab without its tab grant. */
+function isRefusedTab(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "PRECONDITION_FAILED";
+}
+
+/**
  * Open the persistent tab, install the adapter, and poll `probe` until
  * WhatsApp's module graph has hydrated. A logged-out page is terminal — no
  * amount of waiting fixes it, and the message names the fix the user has to
  * perform in their own browser.
+ *
+ * When the persistent tab is not ready, every other open WhatsApp Web tab is
+ * probed as well and the first ready one wins: only one tab per profile can be
+ * connected, so a stale persistent tab never hydrates while the user's live tab
+ * already would serve the run. User tabs are driven only where the extension
+ * allows it, and none is ever closed or reloaded. If no tab becomes ready while
+ * several are open, the run fails with the duplicate-tabs reason instead of
+ * reporting an indefinite hydration.
  */
 async function readyWhatsAppTab(
   dispatcher: ChromeActionDispatcher,
   timeoutMs = READY_TIMEOUT_MS
 ): Promise<number> {
-  const tabId = await openWhatsAppTab(dispatcher);
+  const persistentTab = await openWhatsAppTab(dispatcher);
   const deadline = Date.now() + timeoutMs;
   let lastError: unknown = null;
   let reloaded = false;
+  let tabs: WhatsAppTabs | null = null;
+  let refused = 0;
   do {
     try {
-      await ensureAdapter(dispatcher, tabId);
-      await invokeAdapter(dispatcher, tabId, { op: "probe" });
-      return tabId;
+      await ensureAdapter(dispatcher, persistentTab);
+      await invokeAdapter(dispatcher, persistentTab, { op: "probe" });
+      return persistentTab;
     } catch (error) {
       lastError = error;
       // A persistent scrape-owned tab can keep its cached stores after its
@@ -306,7 +376,7 @@ async function readyWhatsAppTab(
         reloaded = true;
         await dispatcher
           .dispatch("evaluate", {
-            tab_id: tabId,
+            tab_id: persistentTab,
             expression:
               "(() => { setTimeout(() => location.reload(), 100); return true; })()",
             await_promise: false,
@@ -319,8 +389,34 @@ async function readyWhatsAppTab(
         );
       }
     }
+    // Listed once, only after the persistent tab missed: a ready tab -- the
+    // ordinary case -- costs no extra browser round trip.
+    tabs ??= await otherWhatsAppTabs(dispatcher, persistentTab);
+    for (const tabId of [...tabs.others]) {
+      try {
+        await ensureAdapter(dispatcher, tabId);
+        await invokeAdapter(dispatcher, tabId, { op: "probe" });
+        return tabId;
+      } catch (error) {
+        if (isRefusedTab(error)) {
+          refused += 1;
+          tabs.others = tabs.others.filter((other) => other !== tabId);
+        }
+      }
+    }
     await new Promise((resolve) => setTimeout(resolve, READY_POLL_INTERVAL_MS));
   } while (Date.now() < deadline);
+  if (tabs && tabs.open > 1) {
+    const state =
+      lastError instanceof Error ? ` (Lobu's tab: ${lastError.message})` : "";
+    const grant =
+      refused > 0
+        ? `, or allow "Manage open tabs" in Owletto Permissions so Lobu can use the connected one`
+        : "";
+    throw new Error(
+      `${DUPLICATE_TABS_PREFIX} WhatsApp Web is open in ${tabs.open} tabs in the paired Chrome; only one can be connected at a time. Close the extra WhatsApp tab(s)${grant}, then retry.${state}`
+    );
+  }
   const transient = classifyWhatsAppReadinessFailure(lastError);
   if (transient) throw new Error(transient);
   throw (
