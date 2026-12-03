@@ -127,10 +127,10 @@ async function handleConnectImpl(
       : undefined;
 
   // The base Chrome connector exists only once the user's extension pairs and
-  // advertises it: answer with the caller's wired connection or the pairing
-  // step, never "not found".
+  // advertises it: bare connects return the caller's wired connection or the
+  // pairing step. Explicit settings keep the normal validation/create path.
   const chromeResult = await chromeConnectResult({
-    connectorKey: args.connector_key,
+    args,
     organizationId,
     userId,
     ownerSlug,

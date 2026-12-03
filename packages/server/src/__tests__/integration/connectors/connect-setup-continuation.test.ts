@@ -32,6 +32,7 @@ import {
 	createTestAccessToken,
 	createTestConnection,
 	createTestConnectorDefinition,
+	createTestEntity,
 	createTestOAuthClient,
 	createTestOrganization,
 	createTestUser,
@@ -787,6 +788,96 @@ describe("connections.connect — setup_required continuation", () => {
 			await sql`SELECT id FROM connections WHERE organization_id = ${org.id} AND connector_key = 'chrome'`,
 		).toHaveLength(1);
 	});
+
+	it("browser pairing: an explicit device uses normal binding validation instead of an older Chrome", async () => {
+		const { org, user, ctx } = await seedOwnerContext({ orgName: "Chrome Device Selection Org" });
+		const sql = getTestDb();
+		await createTestConnectorDefinition({
+			key: "chrome",
+			name: "Chrome",
+			organization_id: org.id,
+			auth_schema: { methods: [{ type: "none" }] },
+			feeds_schema: {},
+		});
+		await sql`
+			UPDATE connector_definitions SET required_capability = 'browser.debugger'
+			WHERE organization_id = ${org.id} AND key = 'chrome'
+		`;
+		const devices = await sql`
+			INSERT INTO device_workers (user_id, worker_id, platform, capabilities, organization_id, last_seen_at)
+			SELECT ${user.id}, worker_id, 'chrome-extension', ${sql.json(["browser.debugger"])}, ${org.id}, NOW()
+			FROM (VALUES ('synthetic-chrome-a'), ('synthetic-chrome-b')) AS workers(worker_id)
+			RETURNING id
+		`;
+		const older = await createTestConnection({
+			organization_id: org.id,
+			connector_key: "chrome",
+			created_by: user.id,
+			createDefaultFeed: false,
+		});
+		await sql`UPDATE connections SET device_worker_id = ${devices[0].id} WHERE id = ${older.id}`;
+		const selected = await manageConnections(
+			{ action: "connect", connector_key: "chrome", device_worker_id: devices[1].id as string },
+			TEST_ENV,
+			ctx,
+		);
+		expect(selected).toMatchObject({ action: "connect", status: "active" });
+		const selectedId = (selected as { connection_id: number }).connection_id;
+		expect(selectedId).not.toBe(older.id);
+		const [row] = await sql`SELECT device_worker_id FROM connections WHERE id = ${selectedId}`;
+		expect(row.device_worker_id).toBe(devices[1].id);
+
+		// An already pinned device keeps the normal duplicate validation, rather
+		// than claiming success against whichever caller-owned Chrome is oldest.
+		const duplicate = await manageConnections(
+			{ action: "connect", connector_key: "chrome", device_worker_id: devices[1].id as string },
+			TEST_ENV,
+			ctx,
+		);
+		expect(duplicate).toHaveProperty("error");
+		expect(duplicate).not.toHaveProperty("connection_id");
+	});
+
+	it.each(["slug", "config", "entity_ids", "display_name", "device_worker_id"] as const)(
+		"browser pairing: explicit %s is processed before reporting success",
+		async (setting) => {
+			const { org, user, ctx } = await seedOwnerContext({ orgName: `Chrome ${setting} Org` });
+			await createTestConnectorDefinition({
+				key: "chrome",
+				name: "Chrome",
+				organization_id: org.id,
+				auth_schema: { methods: [{ type: "none" }] },
+				feeds_schema: {},
+			});
+			const older = await createTestConnection({
+				organization_id: org.id,
+				connector_key: "chrome",
+				created_by: user.id,
+				createDefaultFeed: false,
+			});
+			const entity = await createTestEntity({ name: "Selected browser", organization_id: org.id });
+			const settings = {
+				slug: "selected-browser",
+				config: { label: "selected" },
+				entity_ids: [entity.id],
+				display_name: "Selected Chrome",
+				device_worker_id: null,
+			};
+			const selected = await manageConnections(
+				{ action: "connect", connector_key: "chrome", [setting]: settings[setting] },
+				TEST_ENV,
+				ctx,
+			);
+			expect(selected).toMatchObject({ action: "connect", status: "active" });
+			const selectedId = (selected as { connection_id: number }).connection_id;
+			expect(selectedId).not.toBe(older.id);
+			const [row] = await getTestDb()`
+				SELECT slug, config, array_to_json(entity_ids) AS entity_ids, display_name, device_worker_id
+				FROM connections WHERE id = ${selectedId}
+			`;
+			expect(row[setting]).toEqual(settings[setting]);
+		},
+	);
 
 	it("none (no-auth): connects active immediately, not a setup_required", async () => {
 		const { ctx } = await setupConnectorCase("None Cont Org");

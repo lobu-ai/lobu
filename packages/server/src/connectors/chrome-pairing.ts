@@ -11,6 +11,7 @@
 
 import type {
   ConnectCompletionCheckType,
+  ConnectionsArgs,
   ManageConnectionsResult,
 } from '@lobu/core/contracts/tools/manage-connections';
 import { buildConnectionSetupContinuation } from '../tools/admin/helpers/connect-setup-continuation';
@@ -67,20 +68,26 @@ export function asksForChromePairing(query: string): boolean {
 }
 
 /**
- * The connect answer for the base Chrome connector: the caller's existing
+ * The bare connect answer for the base Chrome connector: the caller's existing
  * connection when pairing already wired one, otherwise the install-and-pair
- * continuation. Null for any other key or a caller with no user, which keep
- * the normal connect path. The `chrome.*` sub-connectors also need an optional
- * extension permission after pairing, so they are not answered here.
+ * continuation. Explicit connection settings keep the normal connect path,
+ * as do other keys and callers with no user. The `chrome.*` sub-connectors
+ * also need an optional extension permission after pairing, so they are not
+ * answered here.
  */
 export async function chromeConnectResult(params: {
-  connectorKey: string;
+  args: Extract<ConnectionsArgs, { action: 'connect' }>;
   organizationId: string;
   userId: string | null | undefined;
   ownerSlug: string | null | undefined;
   baseUrl: string | undefined;
 }): Promise<ManageConnectionsResult | null> {
-  if (params.connectorKey !== CHROME_CONNECTOR_KEY || !params.userId) return null;
+  if (params.args.connector_key !== CHROME_CONNECTOR_KEY || !params.userId) return null;
+  // Reusing an arbitrary paired Chrome must not bypass device binding,
+  // validation, or persistence of any explicitly supplied connection settings.
+  if (Object.entries(params.args).some(([key, value]) =>
+    key !== 'action' && key !== 'connector_key' && value !== undefined
+  )) return null;
   const existing = await findCallerChromeConnection(params.organizationId, params.userId);
   if (existing) {
     return {
