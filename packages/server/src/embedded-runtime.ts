@@ -512,9 +512,10 @@ export function ensureEmbeddedPgTraversal(
  * read: no `lsof`, or root without CAP_SYS_PTRACE (a default Docker container)
  * reading the `postgres` user's `/proc/<pid>/cwd`.
  *
- * Read only after PostgreSQL's own lock check has refused to start, so it
- * explains that refusal and never races a concurrent boot. Nothing here
- * removes or rewrites the lock: PostgreSQL clears a stale one itself.
+ * Read only after postgres has exited before accepting connections, so it
+ * explains that exit and never races a concurrent boot: PostgreSQL's own lock
+ * check is the atomic arbiter. Nothing here removes or rewrites the lock;
+ * PostgreSQL clears a stale one itself.
  */
 function postmasterLockHolder(
 	dataDir: string,
@@ -537,21 +538,18 @@ function postmasterLockHolder(
 		return null;
 	}
 	// `comm` is the executable: its full path on macOS, its name on Linux.
-	if (basename(psField(pid, "comm")) !== "postgres") return null;
+	const comm = spawnSync("ps", ["-ww", "-o", "comm=", "-p", String(pid)], {
+		encoding: "utf8",
+		timeout: 2_000,
+	});
+	if (comm.status !== 0 || basename(String(comm.stdout).trim()) !== "postgres") {
+		return null;
+	}
 	const cwd = processWorkingDirectory(pid);
 	if (cwd === null) return { pid, confirmed: false };
 	return cwd.dev === dataDirId.dev && cwd.ino === dataDirId.ino
 		? { pid, confirmed: true }
 		: null;
-}
-
-/** One `ps` field for `pid`, or "" when `ps` is unusable or the process is gone. */
-function psField(pid: number, field: "comm" | "command"): string {
-	const result = spawnSync("ps", ["-ww", "-o", `${field}=`, "-p", String(pid)], {
-		encoding: "utf8",
-		timeout: 2_000,
-	});
-	return result.status === 0 ? String(result.stdout).trim() : "";
 }
 
 /**
@@ -585,7 +583,9 @@ function processWorkingDirectory(pid: number): BigIntStats | null {
  * broken config) can coincide with a live holder. A confirmed live postmaster
  * on the data directory is an operator fix, not a crash. A live postgres whose
  * directory could not be confirmed gets no shutdown command, since a reused
- * PID can be another cluster: show what it runs so the operator can check.
+ * PID can be another cluster, and its command line is not copied into the
+ * error (it can carry secrets such as `-c primary_conninfo=...`): the operator
+ * gets the command to inspect it instead.
  */
 function postgresStartError(dataDir: string, output: string[]): Error {
 	const dir = resolve(dataDir);
@@ -608,9 +608,8 @@ function postgresStartError(dataDir: string, output: string[]): Error {
 	];
 	if (holder) {
 		lines.push(
-			`postmaster.pid names live postgres PID ${holder.pid}, but Lobu could not read its working directory to confirm it serves this data directory. It runs:`,
-			`  ${psField(holder.pid, "command") || "(command unavailable)"}`,
-			`Stop that process only if it serves exactly ${dir}.`,
+			`postmaster.pid names live postgres PID ${holder.pid}, but Lobu could not read its working directory to confirm it serves this data directory.`,
+			`Check it with \`ps -ww -o command= -p ${holder.pid}\`, and stop it only if it serves exactly ${dir}.`,
 		);
 	}
 	return new Error(lines.join("\n"));
