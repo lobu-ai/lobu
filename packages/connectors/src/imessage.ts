@@ -57,9 +57,10 @@ export function quoteShellArg(value: string): string {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
-// `-readonly` still lets a script run CLI dot-commands (.shell, .system,
-// .load, .open); `-safe` refuses them, along with ATTACH and file-touching
-// SQL functions. Every sqlite3 invocation starts with this prefix.
+// `-readonly` still lets the SQL script run CLI dot-commands (.shell,
+// .system), open other database files, and call readfile()/writefile();
+// `-safe` refuses all of them. Every sqlite3 invocation starts with this
+// prefix.
 const SQLITE_COMMAND = `${quoteShellArg(SQLITE_BINARY)} -readonly -safe -json ${CHAT_DB_PATH}`;
 
 /** A SQLite string literal. Values always travel on stdin, never in argv. */

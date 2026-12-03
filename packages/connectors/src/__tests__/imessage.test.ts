@@ -547,6 +547,15 @@ describe('iMessage connector over the existing shell operation', () => {
     const readCommand = read.requests[0]?.input.command ?? '';
     // sqlite3 runs before `&&` hands the send to osascript.
     const sentinelCommand = send.requests[0]?.input.command.split(' && ')[0] ?? '';
+    // Control: the extracted commands run sqlite3 and print a row, so the
+    // refusals below cannot come from a mangled or empty command.
+    const readControl = await runDeviceShell(readCommand, 'SELECT 1 AS one;\n');
+    const sentinelControl = await runDeviceShell(sentinelCommand, undefined);
+    expect(readControl.exitCode).toBe(0);
+    expect(JSON.parse(readControl.stdout)).toEqual([{ one: 1 }]);
+    expect(sentinelControl.exitCode).toBe(0);
+    expect(JSON.parse(sentinelControl.stdout)).toHaveLength(1);
+
     const readMarker = join(home, 'read-dot-command-marker');
     const sentinelMarker = join(home, 'sentinel-dot-command-marker');
 
