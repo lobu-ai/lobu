@@ -72,7 +72,7 @@ import {
 	SecretStoreRegistry,
 } from "../secrets/index.js";
 import { InMemoryAgentStore } from "../stores/in-memory-agent-store.js";
-import { sweepExpiredRateLimits } from "../utils/rate-limiter.js";
+import { sweepExpiredRateLimits, sweepExpiredQuotaHistory } from "../utils/rate-limiter.js";
 import { BedrockModelCatalog } from "./bedrock-model-catalog.js";
 import { BedrockOpenAIService } from "./bedrock-openai-service.js";
 import {
@@ -280,13 +280,14 @@ export class CoreServices {
 	 *  make this a hygiene task — running ~5 minutes apart is plenty. */
 	async sweepEphemeralTables(): Promise<void> {
 		try {
-			const [expiredOAuthStateCount, rate, grants, completedRuns, pendingIds] =
+			const [expiredOAuthStateCount, rate, grants, completedRuns, pendingIds, expiredQuotaHistory] =
 				await Promise.all([
 					sweepExpiredOAuthStates(),
 					sweepExpiredRateLimits(),
 					sweepExpiredGrants(),
 					sweepCompletedRuns(),
 					sweepStalePendingInteractions(),
+					sweepExpiredQuotaHistory(),
 				]);
 			const pendingInteractions = pendingIds.length;
 			if (
@@ -294,7 +295,7 @@ export class CoreServices {
 					rate +
 					grants +
 					completedRuns +
-					pendingInteractions >
+					expiredQuotaHistory + pendingInteractions >
 				0
 			) {
 				logger.debug("Ephemeral table sweeper processed expired rows");

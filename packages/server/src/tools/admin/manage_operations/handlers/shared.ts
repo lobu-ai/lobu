@@ -15,6 +15,7 @@ type InlineExecutionResult =
 			error_code?: ToolErrorCode;
 			diagnostics?: InlineFailureDiagnostics;
 	  }
+	| { status: "cancelled"; reason:"quota_exhausted"; retry_at:string }
 	| { status: "pending_approval" };
 
 type ConnectionRow = {

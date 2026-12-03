@@ -1,0 +1,142 @@
+import { Temporal } from "@js-temporal/polyfill";
+import { z } from "zod";
+import type { DbClient } from "../db/client";
+
+export const quotaBudgetId = z.string().uuid();
+const windowSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("fixed"), seconds: z.number().int().min(60).max(31536000) }).strict(),
+  z
+    .object({
+      kind: z.literal("calendar"),
+      unit: z.enum(["day", "week", "month"]),
+      timezone: z
+        .string()
+        .max(128)
+        .refine((zone) => {
+          if (!zone || /^[+-]/.test(zone)) return false;
+          try {
+            new Intl.DateTimeFormat("en", { timeZone: zone });
+            return true;
+          } catch {
+            return false;
+          }
+        }, "Expected an IANA timezone"),
+    })
+    .strict(),
+]);
+const targetSchema = z
+  .object({
+    operation_key: z
+      .string()
+      .max(512)
+      .regex(/^[^:\s\x00]+::[^:\s\x00]+$/),
+    connection_id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+  })
+  .strict();
+
+export const quotaConfig = z
+  .object({
+    budget_id: quotaBudgetId,
+    targets: z.array(targetSchema).min(1).max(50),
+    window: windowSchema,
+    max_calls: z.number().int().min(1).max(10000),
+    per: z.enum(["pooled", "connection"]),
+    keep_call_history: z.boolean(),
+  })
+  .strict();
+const mode = z.enum(["deny", "log"]);
+export type QuotaRule = z.infer<typeof quotaConfig> & { on_exceed: z.infer<typeof mode> };
+export type QuotaOutcome = "admitted" | "over" | "refused";
+
+export function quotaScopeKey(budgetId: string) {
+  return "operation_quota:" + budgetId;
+}
+
+export function matchesQuota(rule: QuotaRule, operationKey: string, connectionId?: number) {
+  return rule.targets.some(
+    (t) =>
+      t.operation_key === operationKey && (t.connection_id === undefined || t.connection_id === connectionId),
+  );
+}
+
+export function quotaWindow(window: QuotaRule["window"], now: Date) {
+  if (window.kind === "fixed") {
+    const width = window.seconds * 1000;
+    const start = Math.floor(now.getTime() / width) * width;
+    return { start: new Date(start).toISOString(), end: new Date(start + width).toISOString() };
+  }
+  const local = Temporal.Instant.fromEpochMilliseconds(now.getTime())
+    .toZonedDateTimeISO(window.timezone)
+    .toPlainDate();
+  const day =
+    window.unit === "month"
+      ? local.with({ day: 1 })
+      : window.unit === "week"
+        ? local.subtract({ days: local.dayOfWeek - 1 })
+        : local;
+  const next = day.add(
+    window.unit === "month" ? { months: 1 } : window.unit === "week" ? { weeks: 1 } : { days: 1 },
+  );
+  return {
+    start: day.toZonedDateTime(window.timezone).toInstant().toString(),
+    end: next.toZonedDateTime(window.timezone).toInstant().toString(),
+  };
+}
+
+export async function readQuotaRules(sql: DbClient, org: string): Promise<QuotaRule[]> {
+  const rows = await sql`SELECT p.condition, e.effect FROM write_approval_policies p
+    LEFT JOIN write_policy_action_effects e ON e.policy_id=p.id AND e.action='execute'
+    WHERE p.organization_id=${org} AND p.hook='operation_quota' ORDER BY p.scope_key`;
+  return rows.map((row) => ({ ...quotaConfig.parse(row.condition?.[0]), on_exceed: mode.parse(row.effect) }));
+}
+
+export type QuotaMetric = "used" | "refused" | "over";
+export function quotaCounterKey(
+  org: string,
+  rule: QuotaRule,
+  connectionId: number | null,
+  metric: QuotaMetric,
+) {
+  if (rule.per === "connection" && connectionId === null)
+    throw new Error("A connection is required for this allowance");
+  return (
+    "operation-quota:" +
+    JSON.stringify([1, org, rule.budget_id, rule.per === "pooled" ? "pooled" : connectionId, metric])
+  );
+}
+export type CounterRow = {
+  key: string;
+  count: number;
+  window_started_at: Date | string;
+  expires_at: Date | string;
+};
+export const maximumCounter = 2147483647;
+export function quotaUsage(
+  rule: QuotaRule,
+  org: string,
+  connectionId: number | null,
+  rows: Map<string, CounterRow>,
+  now: Date,
+) {
+  const counts = { used: 0, refused: 0, over: 0 };
+  const primary = rows.get(quotaCounterKey(org, rule, connectionId, "used"));
+  const active = primary && new Date(primary.expires_at) > now;
+  const atLeast: QuotaMetric[] = [];
+  if (active)
+    for (const metric of ["used", "refused", "over"] as const) {
+      const row = rows.get(quotaCounterKey(org, rule, connectionId, metric));
+      if (
+        row &&
+        +new Date(row.window_started_at) === +new Date(primary.window_started_at) &&
+        +new Date(row.expires_at) === +new Date(primary.expires_at)
+      )
+        counts[metric] = Number(row.count);
+      if (counts[metric] === maximumCounter) atLeast.push(metric);
+    }
+  return {
+    ...counts,
+    remaining: Math.max(0, rule.max_calls - counts.used),
+    reset_at: active ? new Date(primary.expires_at).toISOString() : quotaWindow(rule.window, now).end,
+    ...(atLeast.length ? { at_least: atLeast } : {}),
+  };
+}

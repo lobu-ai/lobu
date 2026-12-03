@@ -1,0 +1,188 @@
+import type { DbClient } from "../db/client";
+import { getDb, pgTextArray } from "../db/client";
+import { qualifiedOperationKey } from "../tools/admin/manage_operations/handlers/shared";
+import { supersedeActionEvent } from "../tools/admin/approval-events";
+import { insertEvent } from "../utils/insert-event";
+import logger from "../utils/logger";
+import {
+  type CounterRow,
+  matchesQuota,
+  quotaCounterKey,
+  type QuotaMetric,
+  type QuotaOutcome,
+  type QuotaRule,
+  quotaWindow,
+  readQuotaRules,
+} from "./operation-quota";
+
+export interface QuotaRun {
+  id: number;
+  connector_key: string | null;
+  connection_id: number | null;
+  action_key: string | null;
+  automation_id: number | null;
+  run_metadata: Record<string, unknown> | null;
+}
+export interface QuotaRefusal {
+  reason: "quota_exhausted";
+  retry_at: string;
+}
+export function quotaRefusal(
+  runId: number,
+  metadata: Record<string, unknown> | null | undefined,
+): QuotaRefusal | undefined {
+  const r = metadata?.operation_quota_receipt as
+    | { run_id?: number; retry_at?: string; reason?: string }
+    | undefined;
+  if (
+    metadata?.error_code === "RATE_LIMITED" &&
+    r?.run_id === runId &&
+    r.reason === "quota_exhausted" &&
+    typeof r.retry_at === "string"
+  )
+    return { reason: "quota_exhausted", retry_at: r.retry_at };
+  return undefined;
+}
+
+/** Only the public refusal fields leave the server. */
+export async function readQuotaRefusal(org: string, id: number) {
+  const [row] =
+    await getDb()`SELECT run_metadata FROM runs WHERE organization_id=${org} AND id=${id} AND status='cancelled'`;
+  return quotaRefusal(id, row?.run_metadata);
+}
+export function newDraftMetadata(metadata: Record<string, unknown> | null) {
+  if (!metadata || !("operation_quota_receipt" in metadata)) return metadata;
+  const clean = { ...metadata };
+  delete clean.operation_quota_receipt;
+  if (clean.error_code === "RATE_LIMITED") delete clean.error_code;
+  return clean;
+}
+
+type Delta = { key: string; start: string; end: string; increment: number };
+async function recordQuotaCard(sql: DbClient, org: string, run: QuotaRun, refusal: QuotaRefusal | undefined) {
+  const id = Number(run.id);
+  const status = refusal ? "cancelled" : "running";
+  const label = refusal ? "Blocked by limit" : "Over limit";
+  const content = refusal
+    ? "Call limit reached. Try again after " + refusal.retry_at + "."
+    : "This call continued above a soft usage limit.";
+  const metadata = { quota: { outcome: refusal ? "refused" : "over", ...refusal } };
+  const card = await supersedeActionEvent(
+    id,
+    org,
+    status,
+    (op) => op + " — " + label,
+    content,
+    metadata,
+    null,
+    sql,
+  );
+  if (card !== undefined) return;
+  await insertEvent(
+    {
+      organizationId: org,
+      entityIds: [],
+      runId: id,
+      semanticType: "operation",
+      interactionType: "approval",
+      interactionStatus: refusal ? "failed" : "pending",
+      connectorKey: run.connector_key,
+      connectionId: run.connection_id,
+      automationId: run.automation_id == null ? null : Number(run.automation_id),
+      title: (run.action_key ?? "Call") + " — " + label,
+      content,
+      originId: "run_" + id + "_usage_limit",
+      metadata: { ...metadata, run_id: id, status, action_key: run.action_key },
+    },
+    { sql },
+  );
+}
+
+/** Called only after permission on the locked run. The caller owns the claim transaction. */
+export async function admitOperationQuota(
+  sql: DbClient,
+  org: string,
+  run: QuotaRun,
+  deferEmpty?: () => void,
+): Promise<boolean> {
+  const id = Number(run.id);
+  const receipt = run.run_metadata?.operation_quota_receipt as
+    | { run_id?: number; reason?: string }
+    | undefined;
+  if (receipt?.run_id === id) return receipt.reason !== "quota_exhausted";
+  if (!run.connector_key || !run.action_key || run.connection_id == null)
+    throw new Error("Incomplete operation quota subject");
+  const conn = Number(run.connection_id);
+  const qualified = qualifiedOperationKey(run.connector_key, run.action_key);
+  const matches = (await readQuotaRules(sql, org)).filter((rule) => matchesQuota(rule, qualified, conn));
+  if (matches.length > 4)
+    logger.warn({ runId: id, count: matches.length }, "[operation-quota] More than four matching limits");
+  if (!matches.length) {
+    if (deferEmpty) deferEmpty();
+    else
+      await sql`UPDATE runs SET run_metadata=coalesce(run_metadata,'{}') || jsonb_build_object('operation_quota_receipt',jsonb_build_object('run_id',id,'decisions','[]'::jsonb)) WHERE id=${id} AND organization_id=${org}`;
+    return true;
+  }
+  const [{ previous }] =
+    await sql`SELECT current_setting('lock_timeout') AS previous, set_config('lock_timeout','250ms',true)`;
+  const key = (rule: QuotaRule, metric: QuotaMetric) => quotaCounterKey(org, rule, conn, metric);
+  // ON CONFLICT locks its target before evaluating WHERE. This takes every
+  // primary lock in order without rewriting an exhausted used row on refusal.
+  // Those locks survive the next SELECT, including races with expiry cleanup.
+  const keys = matches.map((rule) => key(rule, "used"));
+  await sql`INSERT INTO rate_limits AS r (key,count,window_started_at,expires_at)
+    SELECT k,0,'epoch','epoch' FROM unnest(${pgTextArray(keys)}::text[]) k ORDER BY k COLLATE "C"
+    ON CONFLICT (key) DO UPDATE SET key=EXCLUDED.key WHERE false`;
+  const locked =
+    await sql<CounterRow>`SELECT key,count,window_started_at,expires_at FROM rate_limits WHERE key=ANY(${pgTextArray(keys)}::text[])`;
+  const byKey = new Map(locked.map((row) => [row.key, row]));
+  const [{ now }] = await sql`SELECT clock_timestamp() AS now`;
+  const clock = new Date(now);
+  const buckets = matches.map((rule) => {
+    const used = byKey.get(key(rule, "used"))!;
+    const active = new Date(used.expires_at) > clock;
+    const period = active
+      ? {
+          start: new Date(used.window_started_at).toISOString(),
+          end: new Date(used.expires_at).toISOString(),
+        }
+      : quotaWindow(rule.window, clock);
+    return { rule, period, full: active && used.count >= rule.max_calls };
+  });
+  const vetoes = buckets.filter((b) => b.full && b.rule.on_exceed === "deny");
+  const retryAt = vetoes.reduce((max, b) => Math.max(max, Date.parse(b.period.end)), 0);
+  const refusal: QuotaRefusal | undefined = vetoes.length
+    ? { reason: "quota_exhausted", retry_at: new Date(retryAt).toISOString() }
+    : undefined;
+  const decisions: { budget_id: string; outcome: QuotaOutcome }[] = [];
+  const history: typeof decisions = [];
+  const deltas: Delta[] = [];
+  for (const { rule, period, full } of refusal ? vetoes : buckets) {
+    const outcome = refusal ? "refused" : full ? "over" : "admitted";
+    decisions.push({ budget_id: rule.budget_id, outcome });
+    if (rule.keep_call_history) history.push({ budget_id: rule.budget_id, outcome });
+    if (!refusal) deltas.push({ key: key(rule, "used"), ...period, increment: 1 });
+    if (outcome !== "admitted") deltas.push({ key: key(rule, outcome), ...period, increment: 1 });
+  }
+  // All primary locks precede secondary locks. Sorting every secondary key
+  // across all budgets keeps overlapping transactions in the same order.
+  await sql`INSERT INTO rate_limits AS r (key,count,window_started_at,expires_at,updated_at)
+    SELECT d.key,d.increment,d.start,d."end",${clock} FROM jsonb_to_recordset(${sql.json(deltas)}::jsonb)
+      AS d(key text, increment int, start timestamptz, "end" timestamptz) ORDER BY d.key COLLATE "C"
+    ON CONFLICT (key) DO UPDATE SET count=CASE WHEN r.window_started_at=excluded.window_started_at AND r.expires_at=excluded.expires_at
+      THEN LEAST(r.count::bigint+excluded.count,2147483647)::int ELSE excluded.count END,
+      window_started_at=excluded.window_started_at,expires_at=excluded.expires_at,updated_at=excluded.updated_at`;
+  if (history.length)
+    await sql`INSERT INTO operation_quota_decisions(organization_id,budget_id,run_id,outcome,decided_at)
+    SELECT ${org},d.budget_id,${id},d.outcome,${clock} FROM jsonb_to_recordset(${sql.json(history)}::jsonb) AS d(budget_id uuid,outcome text)`;
+  const metadata = {
+    operation_quota_receipt: { run_id: id, decided_at: clock.toISOString(), decisions, ...refusal },
+    ...(refusal ? { error_code: "RATE_LIMITED" } : {}),
+  };
+  await sql`UPDATE runs SET run_metadata=coalesce(run_metadata,'{}') || ${sql.json(metadata)}::jsonb
+    ${refusal ? sql`,status='cancelled',completed_at=clock_timestamp(),error_message='Blocked by usage limit'` : sql``}
+    WHERE organization_id=${org} AND id=${id}`;
+  if (refusal || decisions.some((d) => d.outcome === "over")) await recordQuotaCard(sql, org, run, refusal);
+  await sql`SELECT set_config('lock_timeout',${previous},true)`;
+  return !refusal;
+}

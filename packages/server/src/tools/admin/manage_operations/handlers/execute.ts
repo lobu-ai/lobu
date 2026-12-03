@@ -64,6 +64,7 @@ import { getAuthProfileById } from "../../../../utils/auth-profiles";
 import { isCloudMode } from "../../../../utils/cloud-mode";
 import { findBundledConnectorFile } from "../../../../utils/connector-catalog";
 import { resolveConnectorCodeForKey } from "../../../../utils/ensure-connector-installed";
+import { quotaRefusal, readQuotaRefusal, type QuotaRefusal } from "../../../../authz/operation-quota-admission";
 import { ToolUserError, withFailureCode } from "../../../../utils/errors";
 import { OPERATION_TARGET_NOT_FOUND_ERROR } from "../../helpers/connection-helpers";
 import { resolveExecutionAuth } from "../../../../utils/execution-context";
@@ -500,12 +501,20 @@ export async function executeOperationInline(
 	const destination = hasClassifiableDestination(operation)
 		? await classifyRunDestination(organizationId, runId)
 		: undefined;
-	const admitted = await getDb().begin((sql) => applyRunConnectorPolicyAtClaim({
-		organizationId, runId, sql, claimedBy: options.claimedBy, destination,
-	}));
+  let admitted: boolean;
+  try {
+    admitted = await getDb().begin(sql => applyRunConnectorPolicyAtClaim({
+      organizationId, runId, sql, claimedBy: options.claimedBy, destination,
+    }));
+  } catch (err) {
+    if ((err as {code?:string}).code !== "55P03") throw err;
+    return failRunInline(runId,organizationId,"Timed out reserving operation capacity.",!!options.deferTerminalWrite,options.claimedBy,undefined,"UPSTREAM_TIMEOUT");
+  }
 	if (!admitted) {
-		const [run] = await getDb()`SELECT approval_status FROM runs WHERE id = ${runId} AND organization_id = ${organizationId}`;
-		return run?.approval_status === "pending"
+		const [run] = await getDb()`SELECT approval_status, run_metadata FROM runs WHERE id = ${runId} AND organization_id = ${organizationId}`;
+    const refusal=quotaRefusal(runId,run?.run_metadata);
+    if (refusal) return {status:"cancelled",...refusal};
+    return run?.approval_status === "pending"
 			? { status: "pending_approval" }
 			: { status: "blocked", error_message: "Operation was blocked or is no longer available for execution." };
 	}
@@ -787,6 +796,11 @@ export async function insertDispatchCard(
 	return Number(event.id);
 }
 
+export function quotaRefusedResult(runId:number, refusal:QuotaRefusal) {
+  return {action:"execute" as const,status:"cancelled" as const,error:"Blocked by usage limit",
+    error_code:"RATE_LIMITED" as const,run_id:runId,reason:refusal.reason,retry_at:refusal.retry_at};
+}
+
 async function replayExistingOperationRun(
 	claim: Awaited<ReturnType<typeof createConnectorOperationRun>>,
 	connectorKey: string,
@@ -824,6 +838,10 @@ async function replayExistingOperationRun(
 			message: `Operation run ${claim.runId} is ${claim.status === "pending" ? "queued and waiting for execution" : "in progress"}. Read operations.getRun(${claim.runId}) for its result.`,
 		};
 	}
+  if (claim.status==="cancelled") {
+    const refusal=await readQuotaRefusal(ctx.organizationId,claim.runId);
+    if (refusal) return quotaRefusedResult(claim.runId,refusal);
+  }
 	// Only a run that failed was recorded as an issue occurrence; a cancelled
 	// or rejected run carries no fingerprint.
 	return failedExecuteResult(
@@ -1543,6 +1561,10 @@ export async function dispatchAdmittedRun(p: {
 			};
 		}
 		if (result.status === "pending_approval") return pendingApprovalResult(runId, operation.name, ctx);
+		if (result.cancelled && result.error_code==="RATE_LIMITED") {
+      const refusal=await readQuotaRefusal(ctx.organizationId,runId);
+      if (refusal) return quotaRefusedResult(runId,refusal);
+    }
 		if (result.status === "timeout") {
 			return timedOutExecuteResult(
 				runId,
@@ -1598,6 +1620,7 @@ export async function dispatchAdmittedRun(p: {
 		};
 	}
 	if (result.status === "pending_approval") return pendingApprovalResult(runId, operation.name, ctx);
+  if (result.status==="cancelled") return quotaRefusedResult(runId,result);
 	return failedExecuteResult(
 		runId,
 		result.error_message,

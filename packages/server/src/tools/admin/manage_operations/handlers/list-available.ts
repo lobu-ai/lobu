@@ -10,6 +10,8 @@ import {
 	readGrantedScopesFromAuthData,
 	readRequestedScopesFromAuthData,
 } from "../../../../auth/oauth/scopes";
+import { limitsForTargets } from "../../../../authz/operation-quota-usage";
+import { qualifiedOperationKey } from "./shared";
 import { isPersonInWebApp } from "../../../../auth/direct-user-context";
 import { resolveMaxAccessLevel, type ToolAccessLevel } from "../../../../auth/tool-access";
 import { resolveAutomationConnectionVisibilityUserId } from "../../../../authz/automation-connection-visibility";
@@ -66,6 +68,7 @@ type InternalExecutionTarget = ExecutionTarget & {
 };
 
 type OperationTargetRow = {
+  created_by: string|null;
   config: Record<string, unknown> | null;
 	browser: unknown;
 	auth_schema: unknown;
@@ -460,7 +463,7 @@ function buildAvailableOperation(args: {
 	sessionScopeReason: string;
 	policyFor: (operation: OperationDescriptor, connectionId: number | null, side?: UnknownConditionSide) => ConnectorPolicyResult;
 	hideBlocked: boolean;
-}): AvailableOperation & Record<string, unknown> {
+}) {
 	const { operation, internalTargets, includeInputSchema, viewUrl, callerMax, callerLacksMembership } = args;
 	const { backend_config: _privateBackendConfig, discovery_connection_ids: _discoveryConnections, ...publicOperation } =
 		operation;
@@ -604,7 +607,7 @@ async function loadVisibleOperationTargets(
 		"c",
 	);
 	return (await sql.unsafe(
-		`SELECT c.id,
+		`SELECT c.id,c.created_by,
 		        c.connector_key,
 		        c.slug,
 		        c.display_name,
@@ -835,9 +838,14 @@ export async function handleListAvailable(
 
   const offset = args.offset ?? 0;
 	const limit = args.limit ?? 100;
+  const page=publicOperations.slice(offset,offset+limit);
+  const subjects=page.flatMap(op=>op.execution_targets.map(t=>({key:qualifiedOperationKey(op.connector_key,op.operation_key),connectionId:t.connection_id})));
+  const owned=new Set(targetRows.filter(r=>visibilityUserId && r.created_by===visibilityUserId).map(r=>Number(r.id)));
+  const limits=await limitsForTargets(getDb(),ctx.organizationId,subjects,person?"owner":"restricted",owned);
+  let next=0;
   return {
-		action: "list_available",
-		operations: publicOperations.slice(offset, offset + limit),
+    action: "list_available",
+    operations:page.map(op=>({...op,execution_targets:op.execution_targets.map(target=>({...target,limits:limits[next++]}))})),
 		total: publicOperations.length,
     limit,
     offset,

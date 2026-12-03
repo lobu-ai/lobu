@@ -819,6 +819,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
   };
   let pollMetadata = await buildPollMetadata();
 
+  const lostClaim = new Error('Worker claim is no longer eligible');
   const claimNextPendingRun = async () =>
     sql.begin(async (tx) => {
       // Fleet slots are shared by every organization. Among already-eligible
@@ -1045,8 +1046,9 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
         turn_conversation_id: string | null;
       };
       const runId = Number(candidate.id);
+      let recordEmptyQuotaReceipt = false;
       if (candidate.run_type === 'action' && (!candidate.organization_id ||
-        !await applyRunConnectorPolicyAtClaim({ organizationId: candidate.organization_id, runId, sql: tx }))) {
+        !await applyRunConnectorPolicyAtClaim({ organizationId: candidate.organization_id, runId, sql: tx, deferEmptyQuotaReceipt: () => { recordEmptyQuotaReceipt = true; } }))) {
         return null;
       }
       if (candidate.run_type === 'agent_turn') {
@@ -1086,6 +1088,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
                 claimed_at = current_timestamp,
                 last_heartbeat_at = current_timestamp,
                 claimed_by = ${worker_id},
+                ${recordEmptyQuotaReceipt ? tx`run_metadata = COALESCE(run_metadata, '{}') || jsonb_build_object('operation_quota_receipt',jsonb_build_object('run_id',id,'decisions','[]'::jsonb)),` : tx``}
                 executed_by_device_worker_id = COALESCE(${deviceWorkerId ?? null}::uuid, executed_by_device_worker_id)
             WHERE id = ${runId}
               AND status = 'pending'
@@ -1113,7 +1116,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
           )
           SELECT id FROM claimed_run
         `;
-        if (claimed.length === 0) return null;
+        if (claimed.length === 0) throw lostClaim;
       }
 
       const rows = await tx`
@@ -1243,6 +1246,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
     try {
       return await withDbRetry('worker_poll_claim', claimNextPendingRun);
     } catch (err) {
+      if (err === lostClaim || (err as { code?: string }).code === '55P03') return null;
       incrementCounter('lobu_worker_claim_query_errors_total', {
         worker_kind: workerKind,
         platform: platformLabel,

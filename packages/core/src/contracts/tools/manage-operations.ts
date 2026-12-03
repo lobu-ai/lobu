@@ -523,6 +523,15 @@ export const ManageOperationsResultSchema = Type.Union([
     ),
   }),
   Type.Object({
+    action: Type.Literal("execute"),
+    run_id: Type.Integer(),
+    status: Type.Literal("cancelled"),
+    error: Type.String(),
+    error_code: Type.Literal("RATE_LIMITED"),
+    reason: Type.Literal("quota_exhausted"),
+    retry_at: Type.String(),
+  }),
+  Type.Object({
     action: Type.Literal("list_available"),
     // AvailableOperation is a typed descriptor; modeled as unknown so the
     // handler's typed array satisfies the schema without forcing an index
