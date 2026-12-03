@@ -4,7 +4,7 @@ import type { ToolContext } from '../../registry';
 import { selectedBrowserRequirement } from '../../../connectors/browser-resource';
 import { resolveDeviceBinding } from '../manage_connections/handlers/device-binding';
 import { buildConnectionSetupContinuation } from './connect-setup-continuation';
-import { CHROME_INSTALL_INSTRUCTIONS, CHROME_WEB_STORE_URL } from '../../../connectors/chrome-pairing';
+import { CHROME_INSTALL_INSTRUCTIONS, CHROME_WEB_STORE_URL } from '../../../connectors/chrome-extension';
 
 /** Shared by create and connect; a saved row cannot bypass the dependency. */
 export async function checkBrowserConnectionSetup(params: {

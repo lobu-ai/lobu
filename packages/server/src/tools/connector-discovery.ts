@@ -32,7 +32,8 @@ import type { OrgInfo } from '../workspace/types';
 import { METHOD_METADATA } from '../sandbox/method-metadata';
 import { resolveSdkAccessGuidance } from '../sandbox/sdk-method-access';
 import { listLiveGrantedMemberWorkspaces } from '../auth/oauth/workspace-grants';
-import { CHROME_DISCOVERY_TEXT } from '../connectors/chrome-pairing';
+import { asksForChromePairing, findCallerChromeConnection } from '../connectors/chrome-pairing';
+import { CHROME_CONNECTOR_KEY } from '../connectors/chrome-extension';
 
 export interface ConnectorDiscoveryDeps {
   manageCatalog: typeof manageCatalog;
@@ -263,12 +264,16 @@ export async function searchLiveConnectors(
         : `${managed} Alternative local setup (if the user chooses their own app): ${line}`;
     };
 
-    // Chrome is advertised by the paired extension, so before pairing it is in
-    // neither list. Point the caller at the connect call that returns the
-    // install and pairing links.
-    if (!installedIds.has('chrome') && matchesQueryTokens(q, 'chrome', CHROME_DISCOVERY_TEXT)) {
+    // Whether Chrome is ready is the caller's own wired connection, the signal
+    // connect reads; another member's install or connection says nothing about
+    // this user's browser. Until it exists, the org-level row is replaced by
+    // the connect call that returns the install and pairing links.
+    const chromeUnpaired =
+      asksForChromePairing(q) &&
+      !(await findCallerChromeConnection(workspaceCtx.organizationId, ctx.userId));
+    if (chromeUnpaired) {
       lines.push(
-        `connector 'chrome' (Chrome) — NOT PAIRED in this workspace yet; it lets agents read and act in the user's logged-in Chrome tabs. ${lifecycleForCaller(
+        `connector 'chrome' (Chrome) — this user's Chrome is NOT PAIRED to this workspace yet; once paired it lets agents read and act in the user's logged-in Chrome tabs. ${lifecycleForCaller(
           ['connections.connect'],
           "Start with run_sdk → client.connections.connect({ connector_key: 'chrome' }): it returns status 'setup_required' with install_url (the Lobu Chrome extension) and setup_url (this workspace's Chrome setup page). Give the user both links; pairing creates the Chrome connection.",
           ctx
@@ -282,6 +287,7 @@ export async function searchLiveConnectors(
     // fully size-independent — an older active connection can't be hidden behind
     // a page of newer revoked ones.
     const matchedInstalled = installed.filter((i) =>
+      !(chromeUnpaired && i.id === CHROME_CONNECTOR_KEY) &&
       matchesQueryTokens(q, i.id, i.name, i.detail?.description)
     ).slice(0, MAX_LINES - lines.length);
     const matchedCatalog = catalog.filter((c) =>

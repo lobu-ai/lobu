@@ -1,3 +1,4 @@
+import { CHROME_WEB_STORE_EXTENSION_ID } from "../connectors/chrome-extension";
 import { getConfiguredPublicOrigin, getSubdomainZone } from "./public-origin";
 
 /** Env bindings this boundary reads. `Env` and `process.env` both satisfy it. */
@@ -23,9 +24,6 @@ const LOCALHOST_HOSTNAMES = new Set([
 //     apps/mac/Owletto/OwlettoApp.swift). The store ID was previously missing
 //     from this list, so app.lobu.ai's frame-ancestors blocked the published
 //     sidepanel iframe even though local dev worked.
-/** The published extension's Chrome Web Store ID; also its store listing path. */
-export const CHROME_WEB_STORE_EXTENSION_ID = "jhgcecbdpnoehfnhpdfihlchjddapepi";
-
 const OWLETTO_EXTENSION_IDS = [
 	"amnnhclgmbldmfcfamonoggjhfidemmm", // dev/unpacked (manifest `key`)
 	CHROME_WEB_STORE_EXTENSION_ID, // Chrome Web Store (published)
