@@ -1599,6 +1599,7 @@ export class ChatInstanceManager {
       SELECT c.id, c.organization_id, c.connector_key, c.config, c.status
       FROM connections c
       WHERE c.id = ${connectionId}
+        AND c.credential_mode IS NULL
         AND c.deleted_at IS NULL
       LIMIT 1
     `;

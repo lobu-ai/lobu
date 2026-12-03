@@ -169,11 +169,30 @@ describe('canonical identity root list/search/count', () => {
     await getTestDb()`INSERT INTO entity_identities (organization_id, entity_id, namespace, identifier, scope_key)
       VALUES (${workspace.org.id}, ${c}, 'email', 'root@example.test', NULL)`;
     const rootScoped = await event(c, { entity_ids: [], metadata: { email: 'root@example.test' } });
+    // A second namespace on the same root exercises another identity probe.
+    await getTestDb()`INSERT INTO entity_identities (organization_id, entity_id, namespace, identifier, scope_key)
+      VALUES (${workspace.org.id}, ${c}, 'phone', '+15550100', NULL)`;
+    const rootPhone = await event(c, { entity_ids: [], metadata: { phone: '+15550100' } });
+    // Superseded rows are history, not content: only each successor counts.
+    const supersede = async (previous: { id: number }, next: { id: number }) => {
+      await getTestDb()`UPDATE events SET superseded_by = ${next.id} WHERE id = ${previous.id}`;
+      return previous;
+    };
+    const scopedMetadata = { email: 'group@example.test', [IDENTITY_SCOPE_BY_NAMESPACE_METADATA_KEY]: { email: 'source-a' } };
+    const directSuperseded = await event(a);
+    const directSuccessor = await event(a);
+    await supersede(directSuperseded, directSuccessor);
+    const scopedSuperseded = await event(b, { entity_ids: [], metadata: scopedMetadata });
+    const scopedSuccessor = await event(b, { entity_ids: [], metadata: scopedMetadata });
+    await supersede(scopedSuperseded, scopedSuccessor);
+    // An edgeless record with no history counts zero.
+    const empty = Number((await human.entities.create({ entity_type: 'contact-record', name: 'Delta' })).entity.id);
 
     // Separate roots exercise multiple batched count arms, including an
     // edgeless direct-only root and scoped/unscoped identity claims.
     for (const sort_by of ['name', 'created_at', 'domain', 'total_content']) {
       const page = await list({ sort_by });
+      expect(Number(page.entities.find(row => Number(row.id) === empty)?.total_content)).toBe(0);
       for (const id of [a, b, c]) {
         const history = await human.knowledge.read({ entity_id: id, limit: 100 });
         expect(Number(page.entities.find(row => Number(row.id) === id)?.total_content)).toBe(history.content.length);
@@ -181,18 +200,23 @@ describe('canonical identity root list/search/count', () => {
     }
     await link(a, b);
     const outer = await link(b, c);
-    const relevant = new Set([direct.id, root.id, hidden.id, failedSource.id, scoped.id, wrongScope.id, directAndScoped.id, hiddenScoped.id, rootScoped.id]);
+    const relevant = new Set([
+      direct.id, root.id, hidden.id, failedSource.id, scoped.id, wrongScope.id, directAndScoped.id, hiddenScoped.id, rootScoped.id,
+      rootPhone.id, directSuperseded.id, directSuccessor.id, scopedSuperseded.id, scopedSuccessor.id,
+    ]);
     let visibleCount = 0;
     for (const id of [a, b, c]) {
       for (const query of [undefined, 'group history fixture']) {
         const history = await human.knowledge.read({ entity_id: id, query, limit: 100 }) as { content: Array<{ id: number }> };
         if (query === undefined) visibleCount = history.content.length;
         expect(new Set(history.content.map(row => Number(row.id)).filter(id => relevant.has(id))))
-          .toEqual(new Set([direct.id, root.id, scoped.id, directAndScoped.id, rootScoped.id]));
+          .toEqual(new Set([direct.id, root.id, scoped.id, directAndScoped.id, rootScoped.id, rootPhone.id, directSuccessor.id, scopedSuccessor.id]));
       }
     }
     for (const sort_by of ['name', 'created_at', 'domain', 'total_content']) {
-      expect(Number((await list({ sort_by })).entities[0].total_content)).toBe(visibleCount);
+      const page = await list({ sort_by });
+      expect(Number(page.entities.find(row => Number(row.id) === c)?.total_content)).toBe(visibleCount);
+      expect(Number(page.entities.find(row => Number(row.id) === empty)?.total_content)).toBe(0);
     }
     const searched = await human.knowledge.search({ query: 'Bravo' }) as UnifiedSearchResult;
     expect(searched.matches[0].stats.content_count).toBe(visibleCount);

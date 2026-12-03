@@ -18,7 +18,7 @@ import { initWorkspaceProvider } from '../../../workspace';
 import * as connectionWrites from '../../../utils/connections';
 import * as notifications from '../../../notifications/triggers';
 import { createConnectorOperationRun } from '../../../runs/queue-service';
-import { dispatchChromeActionToExtension } from '../../../worker-api/dispatch-chrome-action';
+import { dispatchChromeActionToExtension, resolveOnlineChromeConnection, TARGET_BROWSER_CONNECTION_INPUT_KEY } from '../../../worker-api/dispatch-chrome-action';
 import { upsertConnectorDefinitionRecords } from '../../../utils/connector-definition-install';
 import { connectionBrowserResource } from '../../../connectors/browser-resource';
 import { handleListAvailable } from '../../../tools/admin/manage_operations/handlers/list-available';
@@ -200,6 +200,69 @@ describe('compiled browser source reads', () => {
   });
   afterAll(cleanupTestDatabase);
   afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    { home: 'legacy', targeted: false },
+    { home: 'legacy', targeted: true },
+    { home: 'departed', targeted: false },
+    { home: 'departed', targeted: true },
+  ])('executes a browser operation after selecting a $home personal-fleet device (targeted=$targeted)', async ({ home, targeted }) => {
+    const sql = getTestDb();
+    const departed = home === 'departed' ? await createTestOrganization({ name: 'Departed browser home' }) : null;
+    if (departed) {
+      await addUserToOrganization(userId, departed.id, 'member');
+      await sql`DELETE FROM member WHERE "organizationId" = ${departed.id} AND "userId" = ${userId}`;
+    }
+    await sql`UPDATE device_workers SET organization_id = ${departed?.id ?? null} WHERE id = ${deviceId}::uuid`;
+    await sql`UPDATE connections SET device_worker_id = NULL WHERE id = ${connectionId}`;
+    expect(await manageConnections({ action: 'update', connection_id: connectionId, device_worker_id: deviceId }, {} as Env, context()))
+      .toMatchObject({ connection: { device_worker_id: deviceId } });
+    const [chrome] = await sql`SELECT id FROM connections WHERE organization_id = ${orgId} AND connector_key = 'chrome'`;
+    if (departed) {
+      await sql`INSERT INTO connections
+        (organization_id, connector_key, slug, status, visibility, device_worker_id, created_by)
+        VALUES (${departed.id}, 'chrome', 'departed-chrome', 'active', 'private', ${deviceId}::uuid, ${userId})`;
+      expect(await resolveOnlineChromeConnection(departed.id, sql, { preferredDeviceWorkerId: deviceId })).toBeNull();
+    }
+    // Without an explicit target, exercise healing an unpinned Chrome lane as
+    // well as the data connection's selected browser dependency.
+    if (!targeted) await sql`UPDATE connections SET device_worker_id = NULL WHERE id = ${chrome.id}`;
+    const parent = await createConnectorOperationRun({ organizationId: orgId, connectionId, connectorKey: SOURCE_KEY,
+      operationKey: 'inspect', operationInput: {}, approvalMode: 'device', policyPrincipalKind: 'user', createdByUserId: userId });
+    expect(parent).toMatchObject({ status: 'pending', errorCode: null });
+    await sql`UPDATE runs SET status = 'running', claimed_by = 'synthetic-connector-worker', claimed_at = NOW() WHERE id = ${parent.runId}`;
+    const controller = new AbortController();
+    const operation = dispatchChromeActionToExtension({ organizationId: orgId, parentRunId: parent.runId,
+      actionKey: 'evaluate', actionInput: { expression: 'private query',
+        ...(targeted ? { [TARGET_BROWSER_CONNECTION_INPUT_KEY]: Number(chrome.id) } : {}) },
+      visibilityUserId: userId, abortSignal: controller.signal });
+    try {
+      // Wait before polling: a poll repairs legacy device homes, which would
+      // conceal execution checks that reject the device immediately after selection.
+      const child = await waitForChild();
+      expect(child.target_device_worker_id).toBe(deviceId);
+      expect(Number(child.connection_id)).toBe(Number(chrome.id));
+      expect(await answerBrowser(operation)).toBe(Number(child.id));
+      expect(await operation).toMatchObject({ status: 'completed', output: { rows: ROWS } });
+    } finally { controller.abort(); await operation; }
+  });
+
+  it.each(['team-home', 'foreign-owner'])('rejects a saved browser binding that now has a %s boundary', async (change) => {
+    const sql = getTestDb();
+    if (change === 'team-home') {
+      const team = await createTestOrganization({ name: 'Current browser team' });
+      await addUserToOrganization(userId, team.id, 'member');
+      await sql`UPDATE device_workers SET organization_id = ${team.id} WHERE id = ${deviceId}::uuid`;
+    } else {
+      const other = await createTestUser({ email: 'other-browser-owner@example.test' });
+      await sql`UPDATE device_workers SET user_id = ${other.id}, organization_id = NULL WHERE id = ${deviceId}::uuid`;
+    }
+    expect((await connectionBrowserResource(orgId, connectionId))?.deviceWorkerId).toBeNull();
+    expect(await resolveOnlineChromeConnection(orgId, sql, { preferredDeviceWorkerId: deviceId })).toBeNull();
+    const parent = await createConnectorOperationRun({ organizationId: orgId, connectionId, connectorKey: SOURCE_KEY,
+      operationKey: 'inspect', operationInput: {}, approvalMode: 'device', policyPrincipalKind: 'user', createdByUserId: userId });
+    expect(parent).toMatchObject({ status: 'failed', errorCode: 'PRECONDITION_FAILED' });
+  });
 
   it.each(['auto', 'approval', 'deny', 'archived', 'creator', 'ownership'])('rechecks scheduled source authority before any browser claim: %s', async (change) => {
     const sql = getTestDb();
@@ -1099,8 +1162,12 @@ describe('compiled browser source reads', () => {
         7: { readiness: [STALE], lastAccessed: 1 },
         9: { readiness: [READY], userOwned: true, lastAccessed: 2 },
       }, false);
-      expect(await verifying).toEqual({ status: 'completed', output: { browser_ready: false, account_verified: false,
-        source: { ready: false, state: 'hydrating', reason: 'browser_source_duplicate_tabs', tab_id: 7, matching_tabs: 2 } } });
+      const result = await verifying;
+      expect(result).toMatchObject({ status: 'completed', output: { browser_ready: false, account_verified: false,
+        source: { ready: false, reason: 'browser_source_duplicate_tabs', tab_id: 7, matching_tabs: 2 } } });
+      // A final probe can time out as the budget expires. A timed-out probe
+      // and a tab still hydrating both leave the duplicate-tab decision pending.
+      expect(['hydrating', 'unresponsive']).toContain((result.output?.source as { state?: string })?.state);
       // Readiness was polled, not sampled once, and the account probe never ran on an unready tab.
       expect(jobs.filter((job) => job.action_input.expression === READINESS && job.action_input.tab_id === 7).length).toBeGreaterThan(1);
       expect(jobs.some((job) => job.action_input.expression === 'self_probe')).toBe(false);

@@ -11,8 +11,8 @@
 
 export type { EntityIdentityScope } from './content-search/entity-link';
 export {
-  buildEntityLinkBranches,
   buildEntityLinkUnion,
+  correlatedEntityLinkBranches,
   entityLinkMatchSql,
   fetchEntityIdentityScopes,
   STANDARD_IDENTITY_NAMESPACES,

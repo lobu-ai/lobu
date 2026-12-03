@@ -265,7 +265,7 @@ export async function checkToolAccess(
     getArgsValidator(tool.handler)?.(args);
     const target = tool.workspaceTarget
       ? `Pass \`${tool.workspaceTarget}\` with a granted workspace slug or id`
-      : 'Run it through await client.org(target) in query_sdk/run_sdk';
+      : 'Use a connection bound to a workspace';
     throw new ToolUserError(
       `This connection has no workspace binding. ${target}.` +
         (liveGrant ? workspaceTargetsHint(liveGrant) : await grantedWorkspaceTargetsHint(authCtx)),
@@ -349,22 +349,33 @@ const RETIRED_ARG_NAMES: Readonly<Record<string, Readonly<Record<string, string>
 
 /**
  * Move each retired argument to its current name, and record on the span
- * which retired names a caller still sends. A null value counts as absent.
- * Both names with different values is a conflict, never a guess.
+ * which retired names a caller sends, null or not. For these tools a null
+ * value of either name is dropped, so it behaves like omitting the name.
+ * Both names with different non-null values is a conflict, never a guess.
  */
-function withCurrentArgNames(toolName: string, args: Record<string, unknown>, span: Span | null): Record<string, unknown> {
+function normalizeMcpWorkspaceArgs(toolName: string, args: Record<string, unknown>, span: Span | null): Record<string, unknown> {
+  // search_memory reads its workspace in the account handler, including the
+  // omitted-target case that searches the caller's live grant.
+  if (toolName === 'search_memory' && args.workspace === null) {
+    const { workspace: _workspace, ...rest } = args;
+    return rest;
+  }
   const renames = Object.hasOwn(RETIRED_ARG_NAMES, toolName) ? RETIRED_ARG_NAMES[toolName] : undefined;
   if (!renames) return args;
   let current = args;
   const used: string[] = [];
   for (const [retired, name] of Object.entries(renames)) {
-    if (!Object.hasOwn(current, retired)) continue;
-    const { [retired]: value, ...rest } = current;
+    if (Object.hasOwn(current, retired)) {
+      used.push(retired);
+      span?.setAttribute('lobu.retired_args', [...used]);
+    }
+    const { [retired]: value, [name]: currentValue, ...rest } = current;
     current = rest;
-    if (value == null) continue;
-    used.push(retired);
-    span?.setAttribute('lobu.retired_args', [...used]);
-    if (rest[name] != null && rest[name] !== value) {
+    if (value == null) {
+      if (currentValue != null) current = { ...rest, [name]: currentValue };
+      continue;
+    }
+    if (currentValue != null && currentValue !== value) {
       throw new ToolUserError(
         `Invalid arguments for ${toolName}: ${retired} and ${name} conflict. Pass only ${name}.`,
         400,
@@ -396,7 +407,10 @@ function withCurrentArgNames(toolName: string, args: Record<string, unknown>, sp
  * argument or `client.org()`.
  *
  * `acceptRetiredArgNames` is set only by MCP tools/call, the one surface
- * whose published schemas still carry `RETIRED_ARG_NAMES`.
+ * whose published schemas still carry `RETIRED_ARG_NAMES`. `pinAuthContext`,
+ * when given, returns the context the call runs under; it runs inside the
+ * audited dispatch, after argument names are settled and before any
+ * workspace target is resolved.
  */
 export async function executeTool(
   toolName: string,
@@ -405,7 +419,7 @@ export async function executeTool(
   authCtx: AuthContext,
   callerSignal?: AbortSignal,
   actedIn?: Map<string, string | null>,
-  options: { acceptRetiredArgNames?: boolean } = {}
+  options: { acceptRetiredArgNames?: boolean; pinAuthContext?: () => Promise<AuthContext> } = {}
 ): Promise<unknown> {
   // Use the registered name, never a caller-supplied unknown name or arguments.
   const name = getTool(toolName)?.name ?? 'unregistered';
@@ -421,7 +435,7 @@ export async function executeTool(
   const handlerRun: HandlerRun = { admitted: false };
   return runInSpanContext(span, async () => {
     try {
-      const result = await executeToolInSpan(toolName, args, env, authCtx, callerSignal, span, handlerRun, actedIn, options.acceptRetiredArgNames ?? false);
+      const result = await executeToolInSpan(toolName, args, env, authCtx, callerSignal, span, handlerRun, actedIn, options);
       // A read stopped because its caller left is not a failure: nobody was
       // waiting for the answer.
       if (handlerRun.signal?.aborted) return result;
@@ -490,7 +504,7 @@ async function executeToolInSpan(
   span: Span | null,
   handlerRun: HandlerRun,
   actedIn: Map<string, string | null> | undefined,
-  acceptRetiredArgNames: boolean,
+  { acceptRetiredArgNames, pinAuthContext }: { acceptRetiredArgNames?: boolean; pinAuthContext?: () => Promise<AuthContext> },
 ): Promise<unknown> {
   const startTime = Date.now();
 
@@ -511,8 +525,15 @@ async function executeToolInSpan(
     // target, so a retired explicit target still wins over the sole-grant
     // default and the account-tool validator sees the current names.
     if (acceptRetiredArgNames) {
-      args = withCurrentArgNames(getTool(toolName)?.name ?? toolName, args, span);
+      args = normalizeMcpWorkspaceArgs(getTool(toolName)?.name ?? toolName, args, span);
       inboundToolCall.arguments = args;
+    }
+    if (pinAuthContext) {
+      authCtx = await pinAuthContext();
+      toolContext = { ...toAccountToolContext(authCtx), workspaceActivity, inboundToolCall };
+      // A resolved pin is already authorized, so it is trace identity at once,
+      // matching the audit row if the call is refused later.
+      if (authCtx.organizationId) span?.setAttribute('lobu.org_id', authCtx.organizationId);
     }
     const definition = getTool(toolName);
     const field = definition?.workspaceTarget;

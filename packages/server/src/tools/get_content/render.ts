@@ -11,6 +11,7 @@ import {
   type ArtifactStore,
   eventArtifactBinding,
 } from '../../gateway/files/artifact-store';
+import { toNumberOrUndefined } from '../../utils/content-search/types';
 import { resolveEntityRender } from '../../utils/default-entity-template';
 import { getConfiguredEmbeddingModel, indexingStatusSql } from '../../utils/embeddings';
 import { resolveEventKindData, resolveEventKindDefinition } from '../../utils/event-kind-validation';
@@ -22,7 +23,7 @@ import type {
   IndexingStatusFields,
   ReadKnowledgeItem,
 } from './types';
-import { parseRecordArray, toNullableScore, toNumberOrUndefined } from './types';
+import { parseRecordArray, toNullableScore } from './types';
 
 /**
  * True when `url` is this deployment's own download link for `artifactId`.
