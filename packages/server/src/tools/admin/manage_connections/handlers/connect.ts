@@ -5,7 +5,7 @@
 import { completeBrowserConnectionSetup } from '../../helpers/verify-browser-connection';
 import { selectedBrowserRequirement } from '../../../../connectors/browser-resource';
 import { checkBrowserConnectionSetup } from '../../helpers/browser-connection-setup';
-import { chromeConnectResult } from '../../../../connectors/chrome-pairing';
+import { deviceAppConnectResult } from '../../../../connectors/device-app-readiness';
 import { getDb, pgBigintArray, type DbClient } from "../../../../db/client";
 import { OAUTH_ACCOUNT_BINDING_ERROR, oauthAccountOwnershipError } from '../../../../authz/oauth-account-ownership';
 import { connectionAccountStamp, lockOAuthAccountBinding } from '../../../../utils/oauth-connection-state';
@@ -126,17 +126,17 @@ async function handleConnectImpl(
         )
       : undefined;
 
-  // The base Chrome connector exists only once the user's extension pairs and
-  // advertises it: bare connects return the caller's wired connection or the
-  // pairing step. Explicit settings keep the normal validation/create path.
-  const chromeResult = await chromeConnectResult({
+  // A device app's connectors exist only once the caller's device pairs and
+  // advertises them: a bare connect returns the caller's ready connection or
+  // the pairing step. Anything else keeps the normal validation/create path.
+  const deviceAppResult = await deviceAppConnectResult({
     args,
     organizationId,
     userId,
     ownerSlug,
     baseUrl,
   });
-  if (chromeResult) return chromeResult;
+  if (deviceAppResult) return deviceAppResult;
 
   // Ensure connector is installed from bundled catalog if needed
 	await ensureConnectorInstalled({

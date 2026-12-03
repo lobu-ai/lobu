@@ -1,4 +1,4 @@
-import { CHROME_WEB_STORE_EXTENSION_ID } from "../connectors/chrome-extension";
+import { CHROME_WEB_STORE_EXTENSION_ID } from "@lobu/core";
 import { getConfiguredPublicOrigin, getSubdomainZone } from "./public-origin";
 
 /** Env bindings this boundary reads. `Env` and `process.env` both satisfy it. */

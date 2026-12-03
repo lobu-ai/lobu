@@ -91,6 +91,61 @@ const PLATFORM_ALLOWLIST: Record<string, readonly string[]> = {
   headless: HEADLESS_CAPABILITIES,
 };
 
+/** The published Lobu Chrome extension's Chrome Web Store ID (also its CORS/CSP identity). */
+export const CHROME_WEB_STORE_EXTENSION_ID = "jhgcecbdpnoehfnhpdfihlchjddapepi";
+
+/**
+ * A first-party Lobu app that pairs a device and, once paired, advertises
+ * connectors from its own manifest. Before pairing the gateway has no
+ * definition for those connectors, so this is what lets a connect or search
+ * hand back the app's install and pairing step instead of "not found".
+ */
+export interface DeviceApp {
+  /** The device platform the app registers as. */
+  platform: string;
+  /** Route id of the app's setup page: `/{workspace}/connectors/app/{appId}`. */
+  appId: string;
+  name: string;
+  /** What the app lets agents do; connector discovery matches against it. */
+  description: string;
+  installUrl: string;
+  /**
+   * Connectors that pairing alone wires. Connectors that also need an optional
+   * permission granted in the app after pairing are not listed.
+   */
+  pairingConnectorKeys: readonly string[];
+  setupFamily: "browser";
+  nextAction: "pair_browser";
+}
+
+export const DEVICE_APPS: readonly DeviceApp[] = [
+  {
+    platform: "chrome-extension",
+    appId: "owletto-chrome",
+    name: "Chrome",
+    description:
+      "Lobu Chrome extension: lets agents read the page you are on and act in your logged-in Chrome browser tabs.",
+    installUrl: `https://chromewebstore.google.com/detail/${CHROME_WEB_STORE_EXTENSION_ID}`,
+    pairingConnectorKeys: ["chrome"],
+    setupFamily: "browser",
+    nextAction: "pair_browser",
+  },
+];
+
+/** The device app whose pairing alone wires `connectorKey`, if any. */
+export function deviceAppForConnector(
+  connectorKey: string
+): DeviceApp | undefined {
+  return DEVICE_APPS.find((app) =>
+    app.pairingConnectorKeys.includes(connectorKey)
+  );
+}
+
+/** The device app that registers devices on `platform`, if any. */
+export function deviceAppForPlatform(platform: string): DeviceApp | undefined {
+  return DEVICE_APPS.find((app) => app.platform === platform);
+}
+
 export interface CapabilityAuthorizationResult {
   authorized: string[];
   dropped: string[];
