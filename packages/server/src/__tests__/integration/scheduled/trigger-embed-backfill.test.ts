@@ -700,10 +700,13 @@ describe('embed backfill drains continuously through the worker lane', () => {
     expect((await claimRun()).organizationId).toBe(orgA);
   });
 
-  it('walks every continuation within two minutes however many there are', async () => {
+  it.each([1, 2])('walks every continuation within two ticks at a %i-minute interval', async (interval) => {
     process.env.EMBED_BACKFILL_BATCH_SIZE = '1';
+    process.env.EMBED_BACKFILL_INTERVAL_MINUTES = String(interval);
     const sql = getTestDb();
-    const finished = await finishedOrgs(16);
+    // 31 continuations: the newest is always walked, the other 30 rotate
+    // through 15 walks per tick.
+    const finished = await finishedOrgs(30);
     const target = (await createTestOrganization({ name: 'Second most recent' })).id;
     const [pending] = (await sql`
       INSERT INTO events (organization_id, origin_id, payload_text, semantic_type, created_at)
@@ -734,18 +737,30 @@ describe('embed backfill drains continuously through the worker lane', () => {
     `;
     await finishedRun(finished[0]!);
 
+    // Two consecutive ticks, both off the dormant cadence, where the first
+    // rotation leaves the target unwalked: it sits last of the 30 rotating
+    // continuations, walked only when the offset is 15. A rotation keyed to
+    // the clock minute rather than the tick would stay at 0 on every tick of
+    // a 2-minute interval.
+    let minute = Math.floor(Date.UTC(2026, 11, 3, 15, 0) / 60_000);
+    while (
+      minute % interval !== 0 ||
+      (minute / interval) % 2 !== 0 ||
+      minute % 5 === 0 ||
+      (minute + interval) % 5 === 0
+    ) {
+      minute++;
+    }
     vi.useFakeTimers({ toFake: ['Date'] });
-    let created = 0;
     try {
-      for (const minute of ['2026-12-03T15:06:00Z', '2026-12-03T15:07:00Z']) {
-        vi.setSystemTime(new Date(minute));
-        created += (await triggerEmbedBackfill({} as Env)).runsCreated;
-        if (created > 0) break;
-      }
+      vi.setSystemTime(new Date(minute * 60_000));
+      expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(0);
+      vi.setSystemTime(new Date((minute + interval) * 60_000));
+      expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
     } finally {
       vi.useRealTimers();
+      delete process.env.EMBED_BACKFILL_INTERVAL_MINUTES;
     }
-    expect(created).toBe(1);
     const run = await claimRun();
     expect(run.organizationId).toBe(target);
     expect(run.eventIds).toEqual([pending!.id]);

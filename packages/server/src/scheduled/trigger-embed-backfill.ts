@@ -43,9 +43,13 @@ function embedBackfillBatchSize(): number {
  * clamped to [1, 60], default 1. The tick is discovery and failure recovery;
  * a backlog already being drained does not wait for it.
  */
-export function embedBackfillCron(): string {
+function embedBackfillIntervalMinutes(): number {
   const parsed = Number.parseInt(process.env.EMBED_BACKFILL_INTERVAL_MINUTES || '', 10);
-  const minutes = Number.isFinite(parsed) ? Math.min(60, Math.max(1, parsed)) : 1;
+  return Number.isFinite(parsed) ? Math.min(60, Math.max(1, parsed)) : 1;
+}
+
+export function embedBackfillCron(): string {
+  const minutes = embedBackfillIntervalMinutes();
   if (minutes === 1) return '* * * * *';
   if (minutes === 60) return '0 * * * *';
   return `*/${minutes} * * * *`;
@@ -129,9 +133,10 @@ const CONTINUATION_TTL_SECONDS = 20 * 60;
 // Continuations whose next rows must be walked for (one bounded window walk
 // under the dispatch lock each), per dispatch: always the one served most
 // recently (the org that just finished a full batch), then the others in a
-// rotation that moves by this many every minute, least recently served first,
-// so each is walked within a few minutes however many there are. A
-// continuation left unwalked keeps its found events.
+// rotation that moves by this many every scheduled interval, least recently
+// served first, so each is walked within a few intervals however many there
+// are. A continuation left unwalked keeps its found events, and the dormant
+// scan does not count it as served, so it can still reach the org's rows.
 const MAX_CONTINUATION_PROBES = 16;
 
 // The worker embeds `[title, payload_text].join(' ').trim()` and skips an
@@ -144,8 +149,8 @@ const MAX_CONTINUATION_PROBES = 16;
 // blank only by Unicode whitespace, or longer than the cap, is held back by
 // the completed-run check instead.
 const BLANK_CHECK_MAX_BYTES = 4096;
-// Postgres E'' strings have no \v escape (it reads as the letter v), so the
-// vertical tab is octal \013.
+// The vertical tab is spelled as octal \013: Postgres documents no \v escape
+// for E'' strings, even where a version accepts it.
 const ASCII_WHITESPACE = "E' \\t\\n\\r\\f\\013'";
 
 const BACKOFF_BASE_SECONDS = 30;
@@ -706,10 +711,9 @@ async function dispatchEmbedBackfill(trigger: DispatchTrigger): Promise<Backfill
       .filter((candidate) => candidate.continuation)
       .sort((a, b) => a.servedRank - b.servedRank);
     const others = continuing.slice(1).reverse();
-    const offset =
-      others.length === 0
-        ? 0
-        : (Math.floor(Date.now() / 60_000) * (MAX_CONTINUATION_PROBES - 1)) % others.length;
+    // One rotation step per scheduled interval, so every tick sees a new set.
+    const step = Math.floor(Date.now() / (embedBackfillIntervalMinutes() * 60_000));
+    const offset = others.length === 0 ? 0 : (step * (MAX_CONTINUATION_PROBES - 1)) % others.length;
     const walkOrder = [...continuing.slice(0, 1), ...others.slice(offset), ...others.slice(0, offset)];
     const toWalk = new Set(walkOrder.slice(0, MAX_CONTINUATION_PROBES).map((candidate) => candidate.organizationId));
     for (const candidate of continuing) {
@@ -736,17 +740,13 @@ async function dispatchEmbedBackfill(trigger: DispatchTrigger): Promise<Backfill
         ? new Date().getUTCMinutes() % DORMANT_SCAN_EVERY_MINUTES === 0
         : history[0]?.spans_dormant_boundary === true;
     if (dormantDue) {
-      // Orgs in flight or with a batch ready are being served (and an
-      // unprobed continuation may be); the scan looks past them for orgs the
-      // window cannot see, and for the older rows of orgs whose batch came up
-      // empty.
+      // Orgs in flight or with a batch ready are being served; the scan looks
+      // past them for orgs the window cannot see, and for the next rows of
+      // orgs whose batch came up empty or was not walked for.
       const busy = [
         ...activeOrgs,
         ...candidates
-          .filter((candidate) => {
-            const batch = batches.get(candidate.organizationId);
-            return batch === undefined || batch.length > 0;
-          })
+          .filter((candidate) => (batches.get(candidate.organizationId)?.length ?? 0) > 0)
           .map((candidate) => candidate.organizationId),
       ];
       const dormant = await scanDormantBacklog(tx, busy, skipped);
