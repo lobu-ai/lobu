@@ -11,10 +11,6 @@ import {
   type ArtifactStore,
   eventArtifactBinding,
 } from '../../gateway/files/artifact-store';
-import { compileConnectionFkVisibility } from '../../authz/connection-visibility';
-import { type EntityReadRestrictions, eventReadPolicySql } from '../../authz/entity-read-policy';
-import { compileResourceVisibility } from '../../authz/resource-visibility';
-import type { AuthzScope } from '../../authz/scope';
 import { resolveEntityRender } from '../../utils/default-entity-template';
 import { getConfiguredEmbeddingModel, indexingStatusSql } from '../../utils/embeddings';
 import { resolveEventKindData, resolveEventKindDefinition } from '../../utils/event-kind-validation';
@@ -178,46 +174,44 @@ function withoutTokenName(metadata: Record<string, unknown>): Record<string, unk
 }
 
 /**
- * The event visibility a status lookup applies itself, for ids that did not
- * come from rows read under that visibility (custom Automation event SQL may
- * project any id). Mirrors the event predicate of Automation data sources.
+ * A query whose `id` column lists the events a reader may read, with its bound
+ * params from `$1`. Built by `buildScopedQuery`, so it is the reader's own event
+ * predicate; needed when ids did not come from rows read under it (custom
+ * Automation event SQL may project any id).
  */
-export interface IndexingStatusReader {
-  scope: AuthzScope;
-  restrictions: EntityReadRestrictions;
-  excludeWorkspaceAudit: boolean;
+export interface ReadableEventIds {
+  sql: string;
+  params: unknown[];
 }
 
 /**
  * Semantic-index readiness of events, keyed by id. It looks up only the given
- * ids, only in `organizationId` when one is in scope, and only rows `reader`
- * may read when one is given, so it reveals nothing the caller cannot read.
+ * ids, only in `organizationId` when one is in scope, and only ids `readable`
+ * lists when it is given, so it reveals nothing the caller cannot read.
  */
 export async function loadIndexingStatuses(
   sql: DbClient,
   eventIds: number[],
   organizationId: string | null,
-  reader?: IndexingStatusReader
+  readable?: ReadableEventIds
 ): Promise<Map<number, IndexingStatus>> {
   const ids = [...new Set(eventIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
   if (ids.length === 0) return new Map();
-  const params: unknown[] = [pgBigintArray(ids)];
-  let where = 'e.id = ANY($1::bigint[])';
+  const params: unknown[] = [...(readable?.params ?? []), pgBigintArray(ids)];
+  const idsParam = `$${params.length}::bigint[]`;
+  let from = 'public.events e';
+  let where = `e.id = ANY(${idsParam})`;
+  if (readable) {
+    from = `(${readable.sql}) readable JOIN public.events e ON e.id = readable.id`;
+    where = `readable.id = ANY(${idsParam})`;
+  }
   if (organizationId !== null) {
     params.push(organizationId);
     where += ` AND e.organization_id = $${params.length}`;
   }
-  if (reader) {
-    const connection = compileConnectionFkVisibility(reader.scope, params.length + 1, 'e');
-    params.push(...connection.params);
-    const resource = compileResourceVisibility(reader.scope, params.length + 1, 'e');
-    params.push(...resource.params);
-    where += ` ${connection.sql} ${resource.sql} AND ${eventReadPolicySql(reader.restrictions, 'e', params)}`;
-    if (reader.excludeWorkspaceAudit) where += ` AND NOT (e.metadata ? '_lobu_workspace_audit')`;
-  }
   const status = indexingStatusSql('e', getConfiguredEmbeddingModel(), { superseded: true });
   const rows = await sql.unsafe(
-    `SELECT e.id, ${status} AS indexing_status FROM events e WHERE ${where}`,
+    `SELECT e.id, ${status} AS indexing_status FROM ${from} WHERE ${where}`,
     params as never[]
   );
   return new Map(rows.map((row) => [Number(row.id), row.indexing_status as IndexingStatus]));

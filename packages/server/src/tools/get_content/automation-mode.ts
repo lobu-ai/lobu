@@ -18,7 +18,7 @@ import { type DbClient, parsePgNumberArray, pgBigintArray } from '../../db/clien
 import type { Env } from '../../index';
 import type { Outputs, UnprocessedRange, AutomationSource } from '../../types/automations';
 import { ToolUserError } from '../../utils/errors';
-import { type DataSourceContext, executeDataSources, MAX_DATA_SOURCE_ROWS } from '../../utils/execute-data-sources';
+import { buildScopedQuery, type DataSourceContext, executeDataSources, MAX_DATA_SOURCE_ROWS } from '../../utils/execute-data-sources';
 import { AUTOMATION_READ_MAX_BYTES, finalizeDynamicQueryRows } from '../../utils/content-read-bounds';
 import logger from '../../utils/logger';
 import { runMetric } from '../../metrics/run-metric';
@@ -44,12 +44,12 @@ import {
 } from '../../automations/source-refs';
 import type { GetContentArgs } from './schema';
 import type { ToolContext } from '../registry';
-import { indexingStatusFields, loadIndexingStatuses } from './render';
+import { indexingStatusFields, loadIndexingStatuses, type ReadableEventIds } from './render';
 import type { GetContentResult, IndexingStatus, IndexingStatusFields } from './types';
 import { parseJson, parseRecordArray, toNullableScore } from './types';
 import { stableJson } from '../../utils/insert-event';
 import { sourceReadScopeFromToolContext } from '../../authz/scope';
-import { type EntityReadRestrictions, entityReadRestrictions } from '../../authz/entity-read-policy';
+import { entityReadRestrictions } from '../../authz/entity-read-policy';
 
 // ============================================
 // Content Query (inlined from automation-content-query)
@@ -193,7 +193,8 @@ async function queryContentData(
 ): Promise<{
   sourcesContent: Record<string, unknown[]>;
   eventSourceNames: ReadonlySet<string>;
-  readRestrictions: EntityReadRestrictions;
+  /** The events this read admits, under the same scope its event sources use. */
+  readableEvents: ReadableEventIds;
   page?: { has_more: boolean; next_cursor?: { occurred_at: string; id: number } };
   sourcesPage: Record<string, { returned: number; limit: number; has_more: boolean; next_cursor?: string; window_axis?: string; feed_id?: number }>;
   sourcePages: SourceWindowPage[];
@@ -547,7 +548,10 @@ async function queryContentData(
   return {
     sourcesContent: results as Record<string, unknown[]>,
     eventSourceNames,
-    readRestrictions,
+    readableEvents: buildScopedQuery('SELECT id FROM events', ['events'], queryContext, {
+      excludeWorkspaceAudit: params.excludeWorkspaceAudit,
+      entityReadRestrictions: readRestrictions,
+    }),
     sourcesPage,
     sourcePages,
     requiredSources,
@@ -1036,21 +1040,13 @@ export async function handleAutomationMode(
     sourcesPage,
   } = contentData;
   // Later passes only trim these event sources, so one lookup covers every
-  // normalization below. Custom event SQL may project any id, so the lookup
-  // applies the same event visibility the sources were read under.
+  // normalization below. Custom event SQL may project any id, so the lookup is
+  // limited to events this window read itself admits.
   const indexingStatuses = await loadIndexingStatuses(
     sql,
     eventSourceIds(sourcesContent, eventSourceNames),
     automation.organization_id as string,
-    {
-      scope: {
-        organizationId: automation.organization_id as string,
-        principal: visibilityUserId,
-        personalMemoryPrincipal: null,
-      },
-      restrictions: contentData.readRestrictions,
-      excludeWorkspaceAudit: context.excludeWorkspaceAudit === true,
-    }
+    contentData.readableEvents
   );
   let allContent = normalizeEventSources(sourcesContent, eventSourceNames, indexingStatuses);
 
