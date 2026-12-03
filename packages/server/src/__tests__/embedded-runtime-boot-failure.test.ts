@@ -131,6 +131,20 @@ describe.skipIf(process.getuid?.() === 0)(
 				// The live lock and the postmaster that owns it are left alone.
 				expect(lockPid(readFileSync(lockFile, "utf8"))).toBe(pid);
 				expect(() => process.kill(pid, 0)).not.toThrow();
+
+				// PostgreSQL reads its config before the lock check, so a broken
+				// config fails first; the holder is named but that reason stays.
+				const config = join(dataDir, "postgresql.conf");
+				const original = readFileSync(config, "utf8");
+				writeFileSync(config, `${original}\nnot a setting\n`);
+				try {
+					const configError = await bootRejection();
+					expect(configError).toBeInstanceOf(BootConfigError);
+					expect((configError as Error).message).toContain(`kill -INT ${pid}`);
+					expect((configError as Error).message).toContain("postgresql.conf");
+				} finally {
+					writeFileSync(config, original);
+				}
 			} finally {
 				await holder!.stop();
 			}

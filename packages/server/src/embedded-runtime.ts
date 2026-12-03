@@ -537,18 +537,21 @@ function postmasterLockHolder(
 		return null;
 	}
 	// `comm` is the executable: its full path on macOS, its name on Linux.
-	const comm = spawnSync("ps", ["-ww", "-o", "comm=", "-p", String(pid)], {
-		encoding: "utf8",
-		timeout: 2_000,
-	});
-	if (comm.status !== 0 || basename(String(comm.stdout).trim()) !== "postgres") {
-		return null;
-	}
+	if (basename(psField(pid, "comm")) !== "postgres") return null;
 	const cwd = processWorkingDirectory(pid);
 	if (cwd === null) return { pid, confirmed: false };
 	return cwd.dev === dataDirId.dev && cwd.ino === dataDirId.ino
 		? { pid, confirmed: true }
 		: null;
+}
+
+/** One `ps` field for `pid`, or "" when `ps` is unusable or the process is gone. */
+function psField(pid: number, field: "comm" | "command"): string {
+	const result = spawnSync("ps", ["-ww", "-o", `${field}=`, "-p", String(pid)], {
+		encoding: "utf8",
+		timeout: 2_000,
+	});
+	return result.status === 0 ? String(result.stdout).trim() : "";
 }
 
 /**
@@ -577,34 +580,37 @@ function processWorkingDirectory(pid: number): BigIntStats | null {
 }
 
 /**
- * The error for a postgres that exited before accepting connections. A
- * confirmed live postmaster on the data directory is an operator fix, not a
- * crash; otherwise carry PostgreSQL's own output, plus the recovery step when
- * the lock names a live postgres whose directory could not be confirmed.
+ * The error for a postgres that exited before accepting connections, always
+ * carrying PostgreSQL's own output: a failure it hits before its lock check (a
+ * broken config) can coincide with a live holder. A confirmed live postmaster
+ * on the data directory is an operator fix, not a crash. A live postgres whose
+ * directory could not be confirmed gets no shutdown command, since a reused
+ * PID can be another cluster: show what it runs so the operator can check.
  */
 function postgresStartError(dataDir: string, output: string[]): Error {
 	const dir = resolve(dataDir);
+	const postgresOutput = `PostgreSQL output:\n${output.join("\n") || "(none)"}`;
 	const holder = postmasterLockHolder(dataDir);
-	const stop = (pid: number) =>
-		`stop it with \`kill -INT ${pid}\` (PostgreSQL's fast shutdown), then start Lobu again.`;
 	if (holder?.confirmed) {
 		return new BootConfigError(
 			[
 				`Embedded PostgreSQL is already running on this data directory (PID ${holder.pid}).`,
 				`  data directory: ${dir}`,
 				"If another `lobu run` is still using this data directory, stop that one.",
-				`Otherwise a previous \`lobu run\` exited without stopping it: ${stop(holder.pid)}`,
+				`Otherwise a previous \`lobu run\` exited without stopping it: stop it with \`kill -INT ${holder.pid}\` (PostgreSQL's fast shutdown), then start Lobu again.`,
+				postgresOutput,
 			].join("\n"),
 		);
 	}
 	const lines = [
-		`Embedded PostgreSQL exited before accepting connections (data directory: ${dir}). PostgreSQL output:`,
-		output.join("\n") || "(none)",
+		`Embedded PostgreSQL exited before accepting connections (data directory: ${dir}).`,
+		postgresOutput,
 	];
 	if (holder) {
 		lines.push(
-			`postmaster.pid names postgres PID ${holder.pid}, but Lobu could not read its working directory to confirm it holds this data directory.`,
-			`If it is embedded PostgreSQL left over from a previous \`lobu run\`, ${stop(holder.pid)}`,
+			`postmaster.pid names live postgres PID ${holder.pid}, but Lobu could not read its working directory to confirm it serves this data directory. It runs:`,
+			`  ${psField(holder.pid, "command") || "(command unavailable)"}`,
+			`Stop that process only if it serves exactly ${dir}.`,
 		);
 	}
 	return new Error(lines.join("\n"));
