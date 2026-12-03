@@ -313,7 +313,7 @@ export function chatTurnAccessInstructions(
 function chatSenderWorkspacesText(homeWorkspaceSlug: string): string[] {
   return [
     `Your tools work in the ${JSON.stringify(homeWorkspaceSlug)} workspace by default.`,
-    "This person's other Lobu workspaces are reachable only when they ask for one: pass its slug as `workspace` to search_memory or `org_slug` to save_memory and query_sql, or use `await client.org(slug)` in query_sdk/run_sdk. Do not look in other workspaces unprompted.",
+    "This person's other Lobu workspaces are reachable only when they ask for one: pass its slug as `workspace` to search_memory, save_memory and query_sql, or use `await client.org(slug)` in query_sdk/run_sdk. Do not look in other workspaces unprompted.",
   ];
 }
 

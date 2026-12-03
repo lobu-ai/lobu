@@ -1085,7 +1085,7 @@ export function renderViewsLoaderShell(): string {
     select.addEventListener('change', function () {
       var selected = picker.workspaces.find(function (workspace) { return workspace.slug === select.value; });
       var restoreFocus = document.activeElement === select;
-      pickerCall(select.value ? { organization: select.value } : {}, function (next, result, done) {
+      pickerCall(select.value ? { workspace: select.value } : {}, function (next, result, done) {
         renderPicker(next);
         done();
         if (restoreFocus) document.getElementById('picker-workspace').focus();
@@ -1112,7 +1112,7 @@ export function renderViewsLoaderShell(): string {
           button.appendChild(element('strong', view.name));
           if (view.description) button.appendChild(element('span', view.description));
           button.addEventListener('click', function () {
-            var args = { organization: picker.organization, key: view.key };
+            var args = { workspace: picker.organization, key: view.key };
             pickerCall(args, function (opened, result, done) {
               var previousInput = toolInput;
               toolInput = args;
@@ -1188,7 +1188,7 @@ export function renderViewsLoaderShell(): string {
       return;
     }
     var uri = "ui://lobu/views/" + key;
-    if (toolInput && typeof toolInput.organization === 'string') uri += '?organization=' + encodeURIComponent(toolInput.organization);
+    if (toolInput && typeof toolInput.workspace === 'string') uri += '?organization=' + encodeURIComponent(toolInput.workspace);
     request("resources/read", { uri: uri }, function (err, result) {
       if (err) {
         onDone(err);

@@ -389,7 +389,7 @@ const LOBU_VIEW_MCP_META = {
 
 const SaveMemorySchema = Type.Object({
   ...SaveContentSchema.properties,
-  org_slug: Type.Optional(Type.String({ minLength: 1, description: 'Target workspace for a bare OAuth call. Required when the connection has no workspace binding.' })),
+  workspace: Type.Optional(Type.String({ minLength: 1, description: 'Target workspace for a bare OAuth call. Required when the connection has no workspace binding.' })),
 });
 
 /**
@@ -424,7 +424,7 @@ const AGENT_TOOLS: ToolDefinition[] = [
   },
   {
     name: 'save_memory',
-    workspaceTarget: 'org_slug',
+    workspaceTarget: 'workspace',
     description:
       'Save to the user\'s long-term memory in Lobu, so it persists for future conversations and their other AI apps. Use it when the user asks you to remember something, or confirms your offer to save a fact, preference, plan, or decision they shared; a mention alone is not permission to store personal details. Always search first to avoid duplicates. Storage is append-only — pass `supersedes_event_id` to replace an existing fact (the old event is hidden from future searches without losing history). Use a stable `idempotency_key` when a write may be retried. Optionally attach to records via `entity_ids`, by id or by exact full name; names that do not match exactly one record come back in `unlinked`. The returned id is immediately readable with `client.knowledge.read`; the result also echoes the bounded saved payload for inline display. Semantic search indexing is asynchronous and reported as `indexing_status`.',
     inputSchema: SaveMemorySchema,
@@ -433,7 +433,7 @@ const AGENT_TOOLS: ToolDefinition[] = [
     securityScopes: ['mcp:write'],
     mcpMeta: LOBU_VIEW_MCP_META,
     handler: withValidatedArgs('save_memory', SaveMemorySchema, (args: Static<typeof SaveMemorySchema>, env: Env, ctx: ToolContext) => {
-      const { org_slug: _target, ...content } = args;
+      const { workspace: _target, ...content } = args;
       return saveContent(content, env, ctx);
     }),
   },
@@ -466,10 +466,10 @@ const AGENT_TOOLS: ToolDefinition[] = [
   },
   {
     name: 'query_sql',
-    workspaceTarget: 'org_slug',
+    workspaceTarget: 'workspace',
     requestTitle: true,
     description:
-      'Run a paginated, sortable, searchable read-only SQL query (member-safe). Table references auto-scope to the bound org, or pass `connection` to push read-only SQL fully into an external database connector. Source-backed feeds are queried explicitly with query_sdk client.feeds.readMany. Prefer client.metrics.query for declared measures; use client.query in query_sdk for simple one-shot SQL. Do NOT use positional parameters ($1, $2, …). `org_slug` selects a granted workspace on bare OAuth /mcp and is required when the connection has no workspace binding. The query does not change workspace content or external systems, but Lobu appends a private audit/activity record for the invocation.',
+      'Run a paginated, sortable, searchable read-only SQL query (member-safe). Table references auto-scope to the bound org, or pass `connection` to push read-only SQL fully into an external database connector. Source-backed feeds are queried explicitly with query_sdk client.feeds.readMany. Prefer client.metrics.query for declared measures; use client.query in query_sdk for simple one-shot SQL. Do NOT use positional parameters ($1, $2, …). `workspace` selects a granted workspace on bare OAuth /mcp and is required when the connection has no workspace binding. The query does not change workspace content or external systems, but Lobu appends a private audit/activity record for the invocation.',
     inputSchema: QuerySqlSchema,
     outputSchema: QuerySqlResultSchema,
     annotations: { ...AUDITED_READ, title: 'Query SQL' },
@@ -500,7 +500,7 @@ const AGENT_TOOLS: ToolDefinition[] = [
     name: 'open_view',
     scope: 'account',
     description:
-      'Browse authorized workspaces and their workspace views, or open a specific Lobu view by key. Omit key to show the picker; pass organization to select an authorized workspace. Views for a record, collection, or event still require their scope. Frame-capable hosts render the UI; a keyed result also includes the matching web URL.',
+      'Browse authorized workspaces and their workspace views, or open a specific Lobu view by key. Omit key to show the picker; pass workspace to select an authorized workspace. Views for a record, collection, or event still require their scope. Frame-capable hosts render the UI; a keyed result also includes the matching web URL.',
     inputSchema: OpenViewSchema,
     outputSchema: OpenViewResultSchema,
     annotations: { ...READ_ONLY, title: 'Lobu' },
@@ -527,10 +527,10 @@ const AGENT_TOOLS: ToolDefinition[] = [
 const MCP_APP_TOOLS: ToolDefinition[] = [
   {
     name: 'get_approval',
-    workspaceTarget: 'organization',
+    workspaceTarget: 'workspace',
     scope: 'account',
     description:
-      'Get the server-authored review card for one approval run returned by a pending action. On an unscoped OAuth session, pass organization with the target workspace slug or id. The card reads the canonical durable approval, exposes in-card controls only when this OAuth app context can resolve it, and always includes a review link while pending. Reading does not change workspace content or external systems. OAuth and PAT calls append a private audit/activity record.',
+      'Get the server-authored review card for one approval run returned by a pending action. On an unscoped OAuth session, pass workspace with the target workspace slug or id. The card reads the canonical durable approval, exposes in-card controls only when this OAuth app context can resolve it, and always includes a review link while pending. Reading does not change workspace content or external systems. OAuth and PAT calls append a private audit/activity record.',
     inputSchema: GetApprovalSchema,
     outputSchema: LobuViewSchema,
     annotations: { ...AUDITED_READ, title: 'Get approval' },

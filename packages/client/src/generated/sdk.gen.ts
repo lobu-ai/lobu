@@ -304,7 +304,7 @@ export const runSdk = <ThrowOnError extends boolean = false>(
 /**
  * Browse authorized workspaces and their workspace views, or open a specific Lobu view by key
  *
- * Browse authorized workspaces and their workspace views, or open a specific Lobu view by key. Omit key to show the picker; pass organization to select an authorized workspace. Views for a record, collection, or event still require their scope.
+ * Browse authorized workspaces and their workspace views, or open a specific Lobu view by key. Omit key to show the picker; pass workspace to select an authorized workspace. Views for a record, collection, or event still require their scope.
  */
 export const openView = <ThrowOnError extends boolean = false>(
   options: Options<OpenViewData, ThrowOnError>,

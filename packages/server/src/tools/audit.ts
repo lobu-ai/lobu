@@ -295,7 +295,7 @@ function buildPayload(params: ToolInvocationAuditParams): Record<string, unknown
       sql_sha256: sql ? sha256(sql) : null,
       sql_preview_redacted: sql ? redactPreview(sql) : null,
       // The event stays in the bound org, so retain the requested target.
-      org_slug: typeof params.args.org_slug === 'string' ? params.args.org_slug : null,
+      workspace: typeof params.args.workspace === 'string' ? params.args.workspace : null,
       sort_by: typeof params.args.sort_by === 'string' ? params.args.sort_by : null,
       sort_order: params.args.sort_order === 'desc' ? 'desc' : 'asc',
       limit: typeof params.args.limit === 'number' ? params.args.limit : null,

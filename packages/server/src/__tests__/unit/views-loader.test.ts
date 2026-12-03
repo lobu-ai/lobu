@@ -91,7 +91,7 @@ describe("views loader shell", () => {
     const select = h.fakeDocument.getElementById('picker-workspace')!;
     select.value = 'sample'; select.handlers.change();
     const call = h.announced.at(-1) as any;
-    expect(call.params).toEqual({ name: 'open_view', arguments: { organization: 'sample' } });
+    expect(call.params).toEqual({ name: 'open_view', arguments: { workspace: 'sample' } });
     message(h.listeners, h.hostParent, { jsonrpc: '2.0', id: call.id, result: { structuredContent: {
       picker: { ...picker, organization: 'sample', views: [{ key: 'home', name: '<img src=x>', description: 'Saved project context' }] },
     } } });
@@ -100,14 +100,14 @@ describe("views loader shell", () => {
     const button = h.root.all().find(el => el.tag === 'li')!.children[0];
     button.handlers.click();
     const open = h.announced.at(-1) as any;
-    expect(open.params.arguments).toEqual({ organization: 'sample', key: 'home' });
+    expect(open.params.arguments).toEqual({ workspace: 'sample', key: 'home' });
     message(h.listeners, h.hostParent, { jsonrpc: '2.0', id: open.id, result: { structuredContent: { view: 'home' } } });
     const read = h.announced.at(-1) as any;
     expect(read.params.uri).toBe('ui://lobu/views/home?organization=sample');
     expect(h.fakeDocument.getElementById('picker-search')!.disabled).toBe(true);
     expect(h.fakeDocument.getElementById('picker-loading')!.textContent).toContain('Loading');
     message(h.listeners, h.hostParent, { jsonrpc: '2.0', id: read.id, result: { contents: [{ text: '<html><head></head><body>Home</body></html>' }] } });
-    expect(h.written[0]).toContain('"organization":"sample"');
+    expect(h.written[0]).toContain('"workspace":"sample"');
     // The opened result rides the handoff queue, as a host-driven open would.
     expect(h.written[0]).toContain('"method":"ui/notifications/tool-result"');
     expect(h.written[0]).toContain('"view":"home"');

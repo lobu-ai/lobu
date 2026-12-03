@@ -410,7 +410,7 @@ export type SaveMemoryData = {
     /**
      * Target workspace for a bare OAuth call. Required when the connection has no workspace binding.
      */
-    org_slug?: string;
+    workspace?: string;
   };
   path: {
     /**
@@ -753,7 +753,7 @@ export type QuerySqlData = {
     /**
      * Optional. Only honored on the unscoped `/mcp` endpoint with OAuth auth. Rejected for PAT auth, browser-session auth, and scoped `/mcp/{slug}` connections — re-connect to the target workspace instead.
      */
-    org_slug?: string;
+    workspace?: string;
     /**
      * Column name to sort by. Omit to return rows unordered (e.g. a view whose columns you don't know upfront).
      */
@@ -883,7 +883,7 @@ export type RunSdkData = {
     /**
      * Workspace slug or ID that will own attached files. Required with files on an account-scoped MCP connection. Files become ctx.files; pass a file directly to a connector field declaring x-lobu-file. Existing references need no re-upload.
      */
-    file_organization?: string;
+    file_workspace?: string;
     /**
      * Preview mode. Read SDK calls still execute, but write/admin/external SDK calls are canonicalized and validated, then skipped and returned in side_effect_preview without executing their handlers.
      */
@@ -1050,7 +1050,7 @@ export type OpenViewData = {
     /**
      * Authorized workspace slug or id. Omit key to browse that workspace's views; omit both to open the workspace picker.
      */
-    organization?: string;
+    workspace?: string;
     /**
      * Required unless the view is attached to the workspace. Pass scope.type, scope.entity, or scope.event to select its subject.
      */

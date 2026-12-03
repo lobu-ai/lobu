@@ -175,10 +175,10 @@ describe('tool invocation audit coverage', () => {
     expect(stale!.run_id).toBeNull();
   });
 
-  it('records the requested org_slug on query_sql audit rows', async () => {
+  it('records the requested workspace on query_sql audit rows', async () => {
     const result = (await executeTool(
       'query_sql',
-      { sql: 'SELECT id FROM events', sort_by: 'id', limit: 1, org_slug: orgSlug },
+      { sql: 'SELECT id FROM events', sort_by: 'id', limit: 1, workspace: orgSlug },
       {} as Env,
       authCtxFor('oauth')
     )) as { error?: string };
@@ -186,13 +186,13 @@ describe('tool invocation audit coverage', () => {
 
     const row = await latestAuditRow(orgId, 'query_sql');
     expect(row).not.toBeNull();
-    expect(row!.payload_data.org_slug).toBe(orgSlug);
+    expect(row!.payload_data.workspace).toBe(orgSlug);
     expect(row!.payload_data.request_status).toBe('complete');
     expect(row!.payload_data.request).toEqual({
       sql: 'SELECT id FROM events',
       sort_by: 'id',
       limit: 1,
-      org_slug: orgSlug,
+      workspace: orgSlug,
     });
     expect(row!.payload_data).not.toHaveProperty('response');
     expect(row!.metadata).toHaveProperty('mcp_session_id', null);
@@ -204,7 +204,7 @@ describe('tool invocation audit coverage', () => {
         sql: 'SELECT id FROM events',
         sort_by: 'id',
         limit: 1,
-        org_slug: orgSlug,
+        workspace: orgSlug,
       },
     });
   });

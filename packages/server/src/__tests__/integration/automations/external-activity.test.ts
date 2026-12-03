@@ -535,7 +535,7 @@ describe('external Automation activity', () => {
     const account = await mcpSession(ctx.userId!, { orgSlug: null });
     // Nothing named a workspace, so there is nothing to say yet.
     expect(await attention(account, { name: 'search_sdk', arguments: { query: 'automations' } })).toBeNull();
-    expect(await attention(account, { name: 'query_sql', arguments: { sql: 'SELECT 1 AS one', org_slug: orgSlug } }))
+    expect(await attention(account, { name: 'query_sql', arguments: { sql: 'SELECT 1 AS one', workspace: orgSlug } }))
       .toEqual(waiting(1, 0));
     await createNotificationForUsers([ctx.userId!], {
       organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic account notice' });

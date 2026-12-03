@@ -31,7 +31,7 @@ const ParamValueSchema = Type.Union([Type.String(), Type.Number(), Type.Boolean(
 export const OpenViewSchema = Type.Object(
 	{
 		key: Type.Optional(ViewKeySchema),
-		organization: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Authorized workspace slug or id. Omit key to browse that workspace's views; omit both to open the workspace picker." })),
+		workspace: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Authorized workspace slug or id. Omit key to browse that workspace's views; omit both to open the workspace picker." })),
 		scope: Type.Optional(ViewScopeSchema),
 		params: Type.Optional(
 			Type.Record(Type.String(), ParamValueSchema, {
@@ -75,8 +75,8 @@ export const OpenViewResultSchema = Type.Object({
 });
 
 /** Resolve explicit frame targets through the same live grant check as SDK reads. */
-export async function resolveViewWorkspace(ctx: AccountToolContext, organization?: string) {
-	return organization ? resolveToolWorkspaceTarget(organization, ctx) : requireWorkspaceContext(ctx);
+export async function resolveViewWorkspace(ctx: AccountToolContext, workspace?: string) {
+	return workspace ? resolveToolWorkspaceTarget(workspace, ctx) : requireWorkspaceContext(ctx);
 }
 
 async function openViewPicker(args: OpenViewArgs, ctx: AccountToolContext): Promise<Static<typeof OpenViewResultSchema>> {
@@ -84,7 +84,7 @@ async function openViewPicker(args: OpenViewArgs, ctx: AccountToolContext): Prom
 	if (args.scope !== undefined || args.params !== undefined) throw new ToolUserError("Pass a view key with scope or params.", 400);
 	const ids = ctx.allowCrossOrg ? ctx.grantedOrganizationIds ?? [] : ctx.organizationId ? [ctx.organizationId] : [];
 	const workspaces = await listLiveGrantedMemberWorkspaces({ userId: ctx.userId, grantedOrganizationIds: ids });
-	const selected = args.organization ? await resolveViewWorkspace(ctx, args.organization) : ctx.organizationId ? requireWorkspaceContext(ctx) : null;
+	const selected = args.workspace ? await resolveViewWorkspace(ctx, args.workspace) : ctx.organizationId ? requireWorkspaceContext(ctx) : null;
 	const workspace = selected ? workspaces.find(w => w.id === selected.organizationId) : undefined;
 	if (selected && !workspace) throw new ToolUserError("Workspace is not available for this authorization.", 403, "PERMISSION");
 	// Read only the catalog metadata needed for navigation. Never send the
@@ -276,7 +276,7 @@ async function openViewImpl(
 	ctx: AccountToolContext
 ): Promise<Static<typeof OpenViewResultSchema>> {
 	if (!args.key) return openViewPicker(args, ctx);
-	const target = await resolveViewWorkspace(ctx, args.organization);
+	const target = await resolveViewWorkspace(ctx, args.workspace);
 	const view = await getView(target.organizationId, args.key);
 	if (!view) {
 		throw new ToolUserError(`Unknown view: ${args.key}`, 404);
@@ -306,8 +306,8 @@ async function openViewImpl(
 		},
 		params,
 		url: `${origin}${pathname}${query ? `?${query}` : ""}`,
-		resource: viewResourceUri(args.key, args.organization ? orgSlug : undefined),
-		...(args.organization ? { organization: orgSlug } : {}),
+		resource: viewResourceUri(args.key, args.workspace ? orgSlug : undefined),
+		...(args.workspace ? { organization: orgSlug } : {}),
 	};
 }
 

@@ -321,16 +321,16 @@ describe('views resources + open_view + invoke_view_action', () => {
 		const result: any = await executeTool('open_view', {}, TEST_ENV, accountCtx);
 		expect(result.picker.workspaces).toEqual([{ slug: org.slug, name: org.name }]);
 		expect(result.picker.views).toEqual([]);
-		const selected: any = await executeTool('open_view', { organization: org.slug }, TEST_ENV, accountCtx);
+		const selected: any = await executeTool('open_view', { workspace: org.slug }, TEST_ENV, accountCtx);
 		expect(selected.picker.organization).toBe(org.slug);
-		await expect(executeTool('open_view', { organization: outside.slug }, TEST_ENV, accountCtx))
+		await expect(executeTool('open_view', { workspace: outside.slug }, TEST_ENV, accountCtx))
 			.rejects.toMatchObject({ httpStatus: 403 });
 		const sql = getTestDb();
 		await sql`DELETE FROM member WHERE "userId" = ${owner.id} AND "organizationId" = ${org.id}`;
 		try {
 			const revoked: any = await executeTool('open_view', {}, TEST_ENV, accountCtx);
 			expect(revoked.picker.workspaces).toEqual([]);
-			await expect(executeTool('open_view', { organization: org.slug }, TEST_ENV, accountCtx))
+			await expect(executeTool('open_view', { workspace: org.slug }, TEST_ENV, accountCtx))
 				.rejects.toMatchObject({ httpStatus: 403 });
 		} finally {
 			await addUserToOrganization(owner.id, org.id, 'owner');
@@ -351,7 +351,7 @@ describe('views resources + open_view + invoke_view_action', () => {
 		const listed = await mcpRequest('tools/list', {}, options);
 		const entry = listed.result.tools.find((t: { name: string }) => t.name === 'open_view');
 		expect(entry.inputSchema.required ?? []).toEqual([]);
-		const opened = await mcpRequest('tools/call', { name: 'open_view', arguments: { organization: org.slug, key: 'board', scope: { type: 'company' } } }, options);
+		const opened = await mcpRequest('tools/call', { name: 'open_view', arguments: { workspace: org.slug, key: 'board', scope: { type: 'company' } } }, options);
 		expect(opened.result.structuredContent.resource).toBe(`ui://lobu/views/board?organization=${org.slug}`);
 		const uri = opened.result.structuredContent.resource;
 		const resource = await mcpRequest('resources/read', { uri }, options);
@@ -390,7 +390,7 @@ describe('views resources + open_view + invoke_view_action', () => {
 		expect(openedAction.result.structuredContent.created).toBe(true);
 		const [event] = await sql`SELECT organization_id FROM events WHERE id = ${openedAction.result.structuredContent.event_id}`;
 		expect(event.organization_id).toBe(org.id);
-		const mismatch = await call(org.slug, 'query_sql', { ...query, org_slug: second.slug });
+		const mismatch = await call(org.slug, 'query_sql', { ...query, workspace: second.slug });
 		expect(mismatch.result.isError).toBe(true);
 		const unscoped = await mcpRequest('tools/call', { name: 'query_sql', arguments: query }, options);
 		expect(unscoped.result.isError).toBe(true);

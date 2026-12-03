@@ -51,15 +51,15 @@ describe('account MCP dispatch', () => {
         try { return await runInSpanContext(parent, () => mcpRequest('tools/call', { name, arguments: args }, { token: token.token })); }
         finally { parent?.end(); }
       };
-      const firstResult = await tracedCall('query_sql', { org_slug: first.slug, sql: 'SELECT 7 AS value' });
-      const secondResult = await tracedCall('query_sql', { org_slug: second.slug, sql: 'SELECT 8 AS value' });
+      const firstResult = await tracedCall('query_sql', { workspace: first.slug, sql: 'SELECT 7 AS value' });
+      const secondResult = await tracedCall('query_sql', { workspace: second.slug, sql: 'SELECT 8 AS value' });
       expect(firstResult.result.structuredContent.rows).toEqual([{ value: 7 }]);
       expect(secondResult.result.structuredContent.rows).toEqual([{ value: 8 }]);
-      const denied = await tracedCall('save_memory', { org_slug: 'private-unavailable-target', content: 'private-denied-body' });
+      const denied = await tracedCall('save_memory', { workspace: 'private-unavailable-target', content: 'private-denied-body' });
       expect(denied.result.isError).toBe(true);
       const missing = await tracedCall('save_memory', { content: 'private-missing-target-body' });
       expect(missing.result.isError).toBe(true);
-      const invalidSql = await tracedCall('query_sql', { org_slug: first.slug, sql: 'SELECT private_missing_column' });
+      const invalidSql = await tracedCall('query_sql', { workspace: first.slug, sql: 'SELECT private_missing_column' });
       expect(invalidSql.result.isError).toBe(true);
       const scriptFailure = await tracedCall('query_sdk', { script: 'export default async () => { function privateGuestFunction() { throw new Error("private-script-error"); } privateGuestFunction(); };' });
       expect(scriptFailure.result.isError ?? false).toBe(false);
@@ -102,7 +102,7 @@ describe('account MCP dispatch', () => {
           'mcp-protocol-version': MCP_PROTOCOL_VERSION, traceparent: `00-${item.traceId}-${item.parentId}-01`,
         },
         body: JSON.stringify({ jsonrpc: '2.0', id: index + 10, method: 'tools/call', params: {
-          name: 'query_sql', arguments: { org_slug: item.org.slug, sql: `SELECT ${item.value} AS value` },
+          name: 'query_sql', arguments: { workspace: item.org.slug, sql: `SELECT ${item.value} AS value` },
         } }),
       })));
       for (const [index, item] of cases.entries()) {
@@ -122,7 +122,7 @@ describe('account MCP dispatch', () => {
       exporter.reset();
       const cancelled = new AbortController();
       cancelled.abort();
-      const abandoned = await executeTool('query_sql', { org_slug: first.slug, sql: 'SELECT 11 AS value' }, {} as Env, { ...auth, mcpConversationId: 'abandoned-read' }, cancelled.signal);
+      const abandoned = await executeTool('query_sql', { workspace: first.slug, sql: 'SELECT 11 AS value' }, {} as Env, { ...auth, mcpConversationId: 'abandoned-read' }, cancelled.signal);
       expect(abandoned).toHaveProperty('error');
       const [abandonedSpan] = exporter.getFinishedSpans().filter((span) => span.attributes['lobu.tool_name'] === 'query_sql');
       expect(abandonedSpan?.status.code).toBe(SpanStatusCode.UNSET);
@@ -172,22 +172,22 @@ describe('account MCP dispatch', () => {
     // A search with nothing to search for is the caller's mistake in every
     // workspace, not a fan-out where each shard fails and the merge says 503.
     await expect(call('search_memory', {})).rejects.toMatchObject({ httpStatus: 400 });
-    await expect(call('save_memory', { content: 'No target' })).rejects.toThrow(/workspace|org_slug/i);
-    await expect(call('query_sql', { sql: 'SELECT 1' })).rejects.toThrow(/workspace|org_slug/i);
+    await expect(call('save_memory', { content: 'No target' })).rejects.toThrow(/`workspace`/);
+    await expect(call('query_sql', { sql: 'SELECT 1' })).rejects.toThrow(/`workspace`/);
   });
   it('targets direct saves and SQL with the selected workspace role and audit target', async () => {
-    const saved = await call('save_memory', { org_slug: second.slug, semantic_type: 'note', content: 'Explicit account memory', title: 'Targeted note' });
+    const saved = await call('save_memory', { workspace: second.slug, semantic_type: 'note', content: 'Explicit account memory', title: 'Targeted note' });
     expect(saved.id).toBeDefined();
     const [event] = await getDb()`SELECT organization_id FROM events WHERE id=${saved.id}`;
     expect(event.organization_id).toBe(second.id);
-    const queried = await call('query_sql', { org_slug: second.slug, sql: 'SELECT 7 AS value' });
+    const queried = await call('query_sql', { workspace: second.slug, sql: 'SELECT 7 AS value' });
     expect(queried.rows).toEqual([{ value: 7 }]);
     const [audit] = await getDb()`SELECT organization_id FROM events WHERE client_id=${auth.clientId} AND payload_data->>'tool_name'='query_sql' ORDER BY id DESC LIMIT 1`;
     expect(audit.organization_id).toBe(second.id);
     // The caller is a member of `second` — the grant just excludes it — so the
     // denial names the workspace with a re-consent hint (visible only to
     // members), not the indistinguishable answer for unknown targets.
-    const hinted = await call('save_memory', { org_slug: second.slug, content: 'Denied target' }, { ...auth, grantedOrganizationIds: [first.id] }).catch((e) => e);
+    const hinted = await call('save_memory', { workspace: second.slug, content: 'Denied target' }, { ...auth, grantedOrganizationIds: [first.id] }).catch((e) => e);
     expect(String(hinted.message)).toContain(second.slug);
     expect(String(hinted.message)).toContain('Reconnect');
   });
@@ -198,7 +198,7 @@ describe('account MCP dispatch', () => {
     });
     for (const orgSlug of [undefined, first.slug, undefined]) {
       const listed = await mcpRequest('tools/list', {}, { token: token.token, orgSlug });
-      for (const [name, field] of [['save_memory', 'org_slug'], ['query_sql', 'org_slug'], ['get_approval', 'organization']]) {
+      for (const [name, field] of [['save_memory', 'workspace'], ['query_sql', 'workspace'], ['get_approval', 'workspace']]) {
         const tool = listed.result.tools.find((item: any) => item.name === name);
         expect(tool, name).toBeDefined();
         // A required key absent from `properties` is an invalid schema hosts reject.
@@ -210,7 +210,7 @@ describe('account MCP dispatch', () => {
       name: 'save_memory', arguments: { content: 'Synthetic untargeted note', semantic_type: 'note' },
     }, { token: token.token });
     expect(failed.result.isError).toBe(true);
-    expect(failed.result.content[0].text).toMatch(/workspace|org_slug/i);
+    expect(failed.result.content[0].text).toMatch(/`workspace`/);
     expect(failed.result.structuredContent.error).toMatchObject({
       code: 'VALIDATION', retryable: false, call_id: expect.any(String),
     });
@@ -218,12 +218,49 @@ describe('account MCP dispatch', () => {
     // same correlated taxonomy rather than the SDK's untranslated typed error.
     const denied = await mcpRequest('tools/call', {
       name: 'save_memory',
-      arguments: { org_slug: 'unavailable-synthetic-workspace', content: 'Synthetic untargeted note', semantic_type: 'note' },
+      arguments: { workspace: 'unavailable-synthetic-workspace', content: 'Synthetic untargeted note', semantic_type: 'note' },
     }, { token: token.token });
     expect(denied.result.isError).toBe(true);
     expect(denied.result.structuredContent.error).toMatchObject({
       code: 'PERMISSION', retryable: false, call_id: expect.any(String),
     });
+  });
+
+  it('names every workspace target `workspace` and rejects a retired name with the accepted fields', async () => {
+    const token = await createTestAccessToken(auth.userId!, null, auth.clientId!, {
+      grantedOrganizationIds: [first.id, second.id], scope: 'mcp:read mcp:write',
+    });
+    const listed = await mcpRequest('tools/list', {}, { token: token.token });
+    for (const name of ['save_memory', 'query_sql', 'get_approval', 'open_view', 'search_memory']) {
+      const properties = listed.result.tools.find((item: any) => item.name === name)?.inputSchema.properties ?? {};
+      expect(Object.keys(properties), name).toContain('workspace');
+      expect(properties.org_slug, name).toBeUndefined();
+      expect(properties.organization, name).toBeUndefined();
+    }
+    const runSdk = listed.result.tools.find((item: any) => item.name === 'run_sdk');
+    expect(Object.keys(runSdk.inputSchema.properties)).toContain('file_workspace');
+    expect(runSdk.inputSchema.properties.file_organization).toBeUndefined();
+
+    const scoped = await createTestAccessToken(auth.userId!, first.id, auth.clientId!, {
+      resource: `http://localhost/mcp/${first.slug}`, grantedOrganizationIds: [first.id], scope: 'mcp:read mcp:write',
+    });
+    for (const [bearer, orgSlug] of [[token.token, undefined], [scoped.token, first.slug]] as const) {
+      for (const [name, args, retired, accepted] of [
+        ['save_memory', { org_slug: first.slug, semantic_type: 'note', content: 'Synthetic retired target note' }, 'org_slug', 'workspace'],
+        ['query_sql', { org_slug: first.slug, sql: 'SELECT 1' }, 'org_slug', 'workspace'],
+        ['get_approval', { run_id: 987654321, organization: first.slug }, 'organization', 'workspace'],
+        ['open_view', { organization: first.slug }, 'organization', 'workspace'],
+        ['run_sdk', { script: 'export default async () => 1;', file_organization: first.slug }, 'file_organization', 'file_workspace'],
+      ] as const) {
+        const failed = await mcpRequest('tools/call', { name, arguments: args }, { token: bearer, orgSlug });
+        const text = String(failed.result?.content?.[0]?.text ?? failed.error?.message);
+        expect(failed.result?.isError ?? true, `${name} ${JSON.stringify(failed)}`).toBe(true);
+        expect(text, name).toContain(`unknown argument(s): ${retired} — valid arguments are: `);
+        expect(text.split('valid arguments are: ')[1].split(', '), name).toContain(accepted);
+      }
+    }
+    const [saved] = await getDb()`SELECT count(*)::int AS n FROM events WHERE payload_text LIKE 'Synthetic retired target%'`;
+    expect(saved.n).toBe(0);
   });
 
   it('accepts the bound workspace as an explicit target on scoped /mcp/<slug> and still refuses another', async () => {
@@ -233,25 +270,25 @@ describe('account MCP dispatch', () => {
     const scopedCall = (name: string, args: Record<string, unknown>) =>
       mcpRequest('tools/call', { name, arguments: args }, { token: token.token, orgSlug: first.slug });
     for (const target of [first.slug, first.id]) {
-      const saved = await scopedCall('save_memory', { org_slug: target, semantic_type: 'note', content: 'Synthetic scoped self-target note', title: 'Scoped self target' });
+      const saved = await scopedCall('save_memory', { workspace: target, semantic_type: 'note', content: 'Synthetic scoped self-target note', title: 'Scoped self target' });
       expect(saved.result.isError ?? false, JSON.stringify(saved.result)).toBe(false);
       const [event] = await getDb()`SELECT organization_id FROM events WHERE id=${saved.result.structuredContent.id}`;
       expect(event.organization_id).toBe(first.id);
-      const queried = await scopedCall('query_sql', { org_slug: target, sql: 'SELECT 7 AS value' });
+      const queried = await scopedCall('query_sql', { workspace: target, sql: 'SELECT 7 AS value' });
       expect(queried.result.isError ?? false, JSON.stringify(queried.result)).toBe(false);
       expect(queried.result.structuredContent.rows).toEqual([{ value: 7 }]);
       const searched = await scopedCall('search_memory', { workspace: target, query: 'scoped self target' });
       expect(searched.result.isError ?? false, JSON.stringify(searched.result)).toBe(false);
       // No such run: the lookup must reach the bound workspace, not stop at a cross-org denial.
-      const approval = await scopedCall('get_approval', { run_id: 987654321, organization: target });
+      const approval = await scopedCall('get_approval', { run_id: 987654321, workspace: target });
       expect(approval.result.isError, JSON.stringify(approval.result)).toBe(true);
       expect(approval.result.content[0].text).toBe('Approval run 987654321 was not found');
     }
     // Naming another workspace — even one the user belongs to — is still a switch.
     for (const name of ['save_memory', 'query_sql'] as const) {
       const denied = await scopedCall(name, name === 'save_memory'
-        ? { org_slug: second.slug, semantic_type: 'note', content: 'Synthetic scoped cross-target note' }
-        : { org_slug: second.slug, sql: 'SELECT 1' });
+        ? { workspace: second.slug, semantic_type: 'note', content: 'Synthetic scoped cross-target note' }
+        : { workspace: second.slug, sql: 'SELECT 1' });
       expect(denied.result.isError, name).toBe(true);
       expect(denied.result.structuredContent.error, name).toMatchObject({ code: 'PERMISSION' });
     }
@@ -262,8 +299,8 @@ describe('account MCP dispatch', () => {
   it('audits early missing, invalid, and unauthorized targets privately without saving content', async () => {
     for (const args of [
       { content: 'Synthetic rejected note', semantic_type: 'note' },
-      { org_slug: '', content: 'Synthetic rejected note', semantic_type: 'note' },
-      { org_slug: 'unavailable-synthetic-workspace', content: 'Synthetic rejected note', semantic_type: 'note' },
+      { workspace: '', content: 'Synthetic rejected note', semantic_type: 'note' },
+      { workspace: 'unavailable-synthetic-workspace', content: 'Synthetic rejected note', semantic_type: 'note' },
     ]) {
       const [before] = await getDb()`SELECT count(*)::int AS n FROM events WHERE client_id=${auth.clientId} AND origin_type='tool_invocation'`;
       await expect(call('save_memory', args)).rejects.toThrow();

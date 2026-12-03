@@ -126,7 +126,7 @@ describe('Recent attributes account conversations to the workspaces they ran in'
   it('attributes a direct workspace-targeted call without a duplicate summary row', async () => {
     await executeTool(
       'save_memory',
-      { org_slug: second.slug, semantic_type: 'note', content: 'Direct targeted note' },
+      { workspace: second.slug, semantic_type: 'note', content: 'Direct targeted note' },
       {} as Env,
       { ...auth, mcpConversationId: 'direct-target' },
     );
