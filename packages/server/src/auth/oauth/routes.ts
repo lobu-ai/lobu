@@ -39,7 +39,15 @@ import {
   stripNonPublicOAuthScopes,
 } from './scopes';
 import type { AuthorizationParams, OAuthClientMetadata, TokenRequestParams } from './types';
-import { createOAuthError, deviceCodeCorrelationId, sanitizeClientAssetUrl, validateRedirectUri } from './utils';
+import {
+  createOAuthError,
+  deviceCodeCorrelationId,
+  isSupportedTokenEndpointAuthMethod,
+  readBasicClientCredentials,
+  sanitizeClientAssetUrl,
+  TOKEN_ENDPOINT_AUTH_METHODS,
+  validateRedirectUri,
+} from './utils';
 import {
   canonicalizeGrantedOrganizationIds,
   type GrantedMemberWorkspace,
@@ -569,6 +577,21 @@ oauthRoutes.post('/oauth/register', async (c) => {
     return c.json(createOAuthError('invalid_request', 'Invalid JSON body'), 400);
   }
 
+  // RFC 7591 §3.2.2: refuse a client authentication method the token endpoint
+  // does not implement, instead of storing a registration nothing can honour.
+  if (
+    metadata.token_endpoint_auth_method !== undefined &&
+    !isSupportedTokenEndpointAuthMethod(metadata.token_endpoint_auth_method)
+  ) {
+    return c.json(
+      createOAuthError(
+        'invalid_client_metadata',
+        `Unsupported token_endpoint_auth_method. Use one of: ${TOKEN_ENDPOINT_AUTH_METHODS.join(', ')}`
+      ),
+      400
+    );
+  }
+
   // Device flow clients don't require redirect_uris
   const hasDeviceGrant = metadata.grant_types?.includes(
     'urn:ietf:params:oauth:grant-type:device_code'
@@ -1072,7 +1095,20 @@ oauthRoutes.post('/oauth/device_authorization', async (c) => {
 
   const parsed = await parseRequestBody(c);
   if (parsed instanceof Response) return parsed;
-  const body = parsed as { client_id: string; scope?: string; resource?: string };
+  const body = parsed as {
+    client_id?: string;
+    client_secret?: string;
+    scope?: string;
+    resource?: string;
+  };
+  // RFC 8628 §3.1: a confidential client authenticates here as it does at the
+  // token endpoint, in the body or with HTTP Basic.
+  const basic = readBasicClientCredentials(c.req.header('authorization'));
+  if (basic?.clientId && !body.client_id) body.client_id = basic.clientId;
+  if (basic?.clientSecret && !body.client_secret) body.client_secret = basic.clientSecret;
+  if (typeof body.client_secret !== 'undefined' && typeof body.client_secret !== 'string') {
+    return c.json(createOAuthError('invalid_request', 'client_secret must be a string'), 400);
+  }
 
   if (!body.client_id) {
     return c.json(createOAuthError('invalid_request', 'client_id is required'), 400);
@@ -1128,6 +1164,7 @@ oauthRoutes.post('/oauth/device_authorization', async (c) => {
 
   const result = await provider.createDeviceAuthorization(
     body.client_id,
+    body.client_secret || undefined,
     body.scope || null,
     body.resource || null
   );
@@ -1599,17 +1636,9 @@ oauthRoutes.post('/oauth/token', async (c) => {
   if (parsed instanceof Response) return parsed;
   const params = parsed as unknown as TokenRequestParams;
 
-  // Support Basic auth for client credentials
-  if (authHeader?.startsWith('Basic ')) {
-    const decoded = Buffer.from(authHeader.slice(6), 'base64').toString();
-    const [clientId, clientSecret] = decoded.split(':');
-    if (clientId && !params.client_id) {
-      params.client_id = clientId;
-    }
-    if (clientSecret && !params.client_secret) {
-      params.client_secret = clientSecret;
-    }
-  }
+  const basic = readBasicClientCredentials(authHeader);
+  if (basic?.clientId && !params.client_id) params.client_id = basic.clientId;
+  if (basic?.clientSecret && !params.client_secret) params.client_secret = basic.clientSecret;
 
   const parameterError = validateTokenRequestParameters(parsed);
   if (parameterError) return parameterError;
@@ -1737,34 +1766,16 @@ oauthRoutes.post('/oauth/revoke', async (c) => {
   const parsed = await parseRequestBody(c);
   if (parsed instanceof Response) return parsed;
   const params = parsed as { token: string; client_id: string; client_secret?: string };
+  const basic = readBasicClientCredentials(c.req.header('authorization'));
+  if (basic?.clientId && !params.client_id) params.client_id = basic.clientId;
+  if (basic?.clientSecret && !params.client_secret) params.client_secret = basic.clientSecret;
 
   if (!params.token || !params.client_id) {
     return c.json(createOAuthError('invalid_request', 'token and client_id are required'), 400);
   }
 
-  // Look up the client to determine authentication requirements
-  const client = await provider.clientsStore.getClient(params.client_id);
-  if (!client) {
-    return c.json(createOAuthError('invalid_client', 'Unknown client'), 401);
-  }
-
-  // Confidential clients must authenticate with client_secret
-  const isConfidential = client.token_endpoint_auth_method !== 'none';
-  if (isConfidential) {
-    if (!params.client_secret) {
-      return c.json(
-        createOAuthError('invalid_client', 'client_secret is required for confidential clients'),
-        401
-      );
-    }
-    const isValid = await provider.clientsStore.verifyClientCredentials(
-      params.client_id,
-      params.client_secret
-    );
-    if (!isValid) {
-      return c.json(createOAuthError('invalid_client', 'Invalid client credentials'), 401);
-    }
-  }
+  const client = await provider.authenticateClient(params.client_id, params.client_secret);
+  if ('error' in client) return c.json(client, 401);
 
   await provider.revokeToken(params.token, params.client_id);
 
