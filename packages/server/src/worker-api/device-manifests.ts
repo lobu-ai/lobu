@@ -5,6 +5,7 @@ import {
 } from '@lobu/connector-sdk';
 import { deviceManifestHash } from '@lobu/connector-sdk/device-manifest-hash';
 import type { DbClient } from '../db/client';
+import { deviceServesWorkspaceSql } from '../utils/device-home';
 import type { ConnectorMetadata } from '../utils/connector-compiler';
 import {
   isChromeNamespaceConnectorKey,
@@ -161,10 +162,8 @@ export async function getDeviceManifestSourcesForUser(params: {
   /** Include every retained exact artifact instead of only one winner per key. */
   includeRetainedVersions?: boolean;
   /**
-   * Scope to one workspace's devices. `personal`: the user's personal fleet —
-   * every device of theirs NOT homed in a team workspace they belong to. A team
-   * workspace: the user's devices homed there. Omitted, the scope is the user's
-   * whole fleet, whatever its homes.
+   * Scope to the devices that serve one workspace ({@link deviceServesWorkspaceSql}).
+   * Omitted, the scope is the user's whole fleet, whatever its homes.
    */
   home?: { organizationId: string; personal: boolean };
 }): Promise<DeviceConnectorSource[]> {
@@ -179,20 +178,7 @@ export async function getDeviceManifestSourcesForUser(params: {
         ${params.connectorKey == null}
         OR dw.connector_manifests ? ${params.connectorKey ?? ''}
       )
-      AND ${
-        home?.personal
-          ? params.sql`NOT (
-              dw.organization_id IS NOT NULL
-              AND dw.organization_id <> ${home.organizationId}
-              AND EXISTS (
-                SELECT 1 FROM "member" m
-                WHERE m."organizationId" = dw.organization_id AND m."userId" = dw.user_id
-              )
-            )`
-          : home
-            ? params.sql`dw.organization_id = ${home.organizationId}`
-            : params.sql`TRUE`
-      }
+      AND ${home ? deviceServesWorkspaceSql(params.sql, home) : params.sql`TRUE`}
   `) as unknown as Array<{
     id: string;
     platform: string | null;

@@ -33,6 +33,7 @@ import {
   ORG_INSTALLED_CONNECTOR_ARTIFACT_SQL,
 } from '../utils/device-autowire-suppression';
 import { DEVICE_WORKER_FRESH_INTERVAL } from '../utils/device-liveness';
+import { deviceHomedInTeamSql } from '../utils/device-home';
 import { teamDeviceAction } from './team-device-action';
 import { errorMessage } from '../utils/errors';
 import logger from '../utils/logger';
@@ -1195,10 +1196,8 @@ export async function reconcileDeviceCapabilities(
     const rows = (await sql`
       SELECT dw.id, dw.organization_id
       FROM device_workers dw
-      JOIN "member" m ON m."organizationId" = dw.organization_id AND m."userId" = dw.user_id
-      JOIN "organization" o ON o.id = dw.organization_id
       WHERE dw.user_id = ${userId}
-        AND (o.metadata::jsonb)->>'personal_org_for_user_id' IS DISTINCT FROM ${userId}
+        AND ${deviceHomedInTeamSql(sql)}
         AND (
           dw.last_seen_at > now() - ${DEVICE_WORKER_FRESH_INTERVAL}::interval
           OR EXISTS (
@@ -1274,8 +1273,9 @@ async function reconcilePersonalFleet(
 
   // Every device not homed in a team workspace its owner belongs to serves the
   // personal workspace, whatever its stored home says (NULL, personal, or a
-  // team the owner has left). Team-homed devices are reconciled per workspace
-  // by `reconcileTeamHome`.
+  // team the owner has left) — `deviceServesWorkspaceSql`, the same rule an
+  // explicit device choice is checked against. Team-homed devices are
+  // reconciled per workspace by `reconcileTeamHome`.
   const personalOrg = await findExistingPersonalOrg(userId, sql);
   if (!personalOrg) {
     // No personal org → nothing to auto-wire. Don't touch team-org connectors

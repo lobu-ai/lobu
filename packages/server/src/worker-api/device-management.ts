@@ -27,6 +27,7 @@ import { errorMessage } from '../utils/errors';
 import { recordLifecycleEvent } from '../utils/insert-event';
 import logger from '../utils/logger';
 import { DEVICE_ONLINE_WINDOW_SECONDS } from '../utils/device-liveness';
+import { deviceHomedInTeamSql } from '../utils/device-home';
 import {
   DEVICE_MOVED_TOMBSTONE,
   DEVICE_REMOVED_TOMBSTONE,
@@ -140,16 +141,7 @@ export async function queryDeviceWorkers(
         WHERE cn.device_worker_id = dw.id AND cn.deleted_at IS NULL
       ) AS connectors,
       dw.connector_manifests,
-      -- Same team-home test the reconcile applies: a workspace the owner is a
-      -- member of that is not their personal one.
-      (
-        o.id IS NOT NULL
-        AND (o.metadata::jsonb)->>'personal_org_for_user_id' IS DISTINCT FROM dw.user_id
-        AND EXISTS (
-          SELECT 1 FROM "member" m
-          WHERE m."organizationId" = o.id AND m."userId" = dw.user_id
-        )
-      ) AS team_home,
+      ${deviceHomedInTeamSql(sql)} AS team_home,
       (
         SELECT coalesce(json_agg(json_build_object('key', cd.key, 'version', cd.version, 'name', cd.name)), '[]'::json)
         FROM connector_definitions cd

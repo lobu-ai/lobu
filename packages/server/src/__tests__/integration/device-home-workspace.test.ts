@@ -13,6 +13,8 @@
  *   - team work runs only on the device a connection is pinned to, and a
  *     device behind the workspace's version keeps using its own retained,
  *     validated contract; it never claims the newer contract's work.
+ *   - choosing a device for a connection (`connections.update`) accepts
+ *     exactly the devices reconciliation counts as serving that workspace.
  */
 
 import { Hono } from 'hono';
@@ -26,11 +28,13 @@ import {
   queryDeviceWorkers,
   updateDeviceWorkerOrg,
 } from '../../worker-api/device-management';
+import { deviceManifestHash } from '../../worker-api/device-manifests';
 import { reconcileDeviceCapabilities } from '../../worker-api/device-reconcile';
 import { activatePageRun } from '../../worker-api/page-activation';
 import { materializeDueFeeds, type DueFeedClaimContext } from '../../scheduled/check-due-feeds';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
 import { createTestConnection, createTestConnectorDefinition } from '../setup/test-fixtures';
+import { TestApiClient } from '../setup/test-mcp-client';
 import { post } from '../setup/test-helpers';
 
 const OS_SHELL_MANIFEST = (DEVICE_MANIFESTS_BY_PLATFORM.headless ?? []).find(
@@ -845,5 +849,149 @@ describe('device home workspace chosen at pairing', () => {
 
     expect(await activate(personalRun)).toEqual({ status: 'unavailable' });
     expect(await activate(teamRun)).toEqual({ status: 'activated' });
+  });
+});
+
+describe('choosing a device follows the reconciliation home rule', () => {
+  const KEY = 'chrome.test_device_choice';
+  const CAPABILITY = 'browser.scripting';
+  const chromeManifest = {
+    key: KEY,
+    version: '1.0.0',
+    name: 'Device choice browser',
+    description: 'Synthetic Chrome device connector for device selection.',
+    required_capability: CAPABILITY,
+    runtime: { platforms: ['chrome-extension'] },
+    auth_schema: { methods: [{ type: 'none' }] },
+    feeds_schema: { default: { key: 'default', name: 'Snapshots', operations: ['sync'] } },
+  };
+
+  beforeEach(async () => {
+    await cleanupTestDatabase();
+  });
+
+  async function seedChrome(userId: string, workerId: string, organizationId: string | null) {
+    const sql = getTestDb();
+    const [row] = (await sql`
+      INSERT INTO device_workers (
+        user_id, worker_id, platform, capabilities, connector_manifests, label, organization_id, last_seen_at
+      ) VALUES (
+        ${userId}, ${workerId}, 'chrome-extension', ${sql.json([CAPABILITY])},
+        ${sql.json({
+          [KEY]: {
+            manifest: chromeManifest,
+            manifest_hash: deviceManifestHash(chromeManifest),
+            received_at: new Date().toISOString(),
+          },
+        })},
+        ${workerId}, ${organizationId}, NOW()
+      ) RETURNING id
+    `) as unknown as Array<{ id: string }>;
+    return row.id;
+  }
+
+  async function connectionsFor(orgId: string) {
+    return (await getTestDb()`
+      SELECT id, device_worker_id::text AS device_worker_id FROM connections
+      WHERE organization_id = ${orgId} AND connector_key = ${KEY} AND deleted_at IS NULL
+    `) as unknown as Array<{ id: number; device_worker_id: string | null }>;
+  }
+
+  /** The rejection message, or null when the SDK accepted the device. */
+  async function chooseDevice(client: TestApiClient, connectionId: number, deviceWorkerId: string) {
+    try {
+      await client.connections.update({ connection_id: connectionId, device_worker_id: deviceWorkerId });
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  /** The owner's personal fleet advertises KEY twice, so reconciliation leaves it unpinned. */
+  async function unpinnedPersonalConnection(homes: [string | null, string | null]) {
+    const owner = await seedUser('Two Browsers');
+    const first = await seedChrome(owner.userId, 'browser-one', homes[0]);
+    const second = await seedChrome(owner.userId, 'browser-two', homes[1]);
+    await reconcileDeviceCapabilities(owner.userId);
+    const connections = await connectionsFor(owner.personalOrgId);
+    expect(connections).toEqual([{ id: expect.anything(), device_worker_id: null }]);
+    const client = await TestApiClient.for({
+      organizationId: owner.personalOrgId,
+      userId: owner.userId,
+      memberRole: 'owner',
+    });
+    const choose = (deviceWorkerId: string) =>
+      chooseDevice(client, Number(connections[0].id), deviceWorkerId);
+    return { ...owner, first, second, choose };
+  }
+
+  it('pins a NULL-home device the personal fleet left unpinned', async () => {
+    const personal = await unpinnedPersonalConnection([null, null]);
+
+    expect(await personal.choose(personal.second)).toBeNull();
+    expect(await connectionsFor(personal.personalOrgId)).toEqual([
+      { id: expect.anything(), device_worker_id: personal.second },
+    ]);
+  });
+
+  it('pins a device homed in a team the owner left', async () => {
+    const departedTeam = await seedTeamOrg();
+    const personal = await unpinnedPersonalConnection([null, departedTeam]);
+
+    expect(await personal.choose(personal.second)).toBeNull();
+    expect(await connectionsFor(personal.personalOrgId)).toEqual([
+      { id: expect.anything(), device_worker_id: personal.second },
+    ]);
+  });
+
+  it('refuses a device homed in a team the owner still belongs to', async () => {
+    const personal = await unpinnedPersonalConnection([null, null]);
+    const teamOrgId = await seedTeamOrg();
+    await addMember(teamOrgId, personal.userId, 'member');
+    const teamDevice = await seedChrome(personal.userId, 'team-browser', teamOrgId);
+
+    expect(await personal.choose(teamDevice)).toContain("isn't attached to this workspace");
+    expect(await connectionsFor(personal.personalOrgId)).toEqual([
+      { id: expect.anything(), device_worker_id: null },
+    ]);
+  });
+
+  it("refuses another user's NULL-home device", async () => {
+    const personal = await unpinnedPersonalConnection([null, null]);
+    const stranger = await seedUser('Stranger');
+    const strangerDevice = await seedChrome(stranger.userId, 'stranger-browser', null);
+
+    expect(await personal.choose(strangerDevice)).toContain('only pin a device you own');
+    expect(await connectionsFor(personal.personalOrgId)).toEqual([
+      { id: expect.anything(), device_worker_id: null },
+    ]);
+  });
+
+  it('requires a team workspace to be the device home', async () => {
+    const sql = getTestDb();
+    const { userId } = await seedUser('Team Chooser');
+    const teamOrgId = await seedTeamOrg();
+    await addMember(teamOrgId, userId, 'owner');
+    const nullHome = await seedChrome(userId, 'null-home-browser', null);
+    const teamHome = await seedChrome(userId, 'team-home-browser', teamOrgId);
+    await createTestConnectorDefinition({ key: KEY, name: 'Device choice browser', organization_id: teamOrgId });
+    await sql`
+      UPDATE connector_definitions SET required_capability = ${CAPABILITY}
+      WHERE key = ${KEY} AND organization_id = ${teamOrgId}
+    `;
+    const connection = await createTestConnection({
+      organization_id: teamOrgId,
+      connector_key: KEY,
+      created_by: userId,
+      createDefaultFeed: false,
+    });
+    const client = await TestApiClient.for({ organizationId: teamOrgId, userId, memberRole: 'owner' });
+    const choose = (deviceWorkerId: string) => chooseDevice(client, connection.id, deviceWorkerId);
+
+    expect(await choose(nullHome)).toContain("isn't attached to this workspace");
+    expect(await connectionsFor(teamOrgId)).toEqual([{ id: expect.anything(), device_worker_id: null }]);
+
+    expect(await choose(teamHome)).toBeNull();
+    expect(await connectionsFor(teamOrgId)).toEqual([{ id: expect.anything(), device_worker_id: teamHome }]);
   });
 });

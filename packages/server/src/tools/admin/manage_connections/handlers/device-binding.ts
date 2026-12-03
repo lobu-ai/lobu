@@ -2,6 +2,7 @@
  * Shared helpers for device-worker binding resolution and managed-connector detection.
  */
 
+import { findExistingPersonalOrg } from '../../../../auth/personal-org-provisioning';
 import { getDb } from '../../../../db/client';
 import { withFailureCode } from '../../../../utils/errors';
 import { describeNonDeviceWorkerId } from '../../../../utils/device-worker-id';
@@ -10,6 +11,7 @@ import {
   DEVICE_WORKER_FRESH_INTERVAL,
   describeDeviceLastSeen,
 } from '../../../../utils/device-liveness';
+import { deviceServesWorkspaceSql } from '../../../../utils/device-home';
 import type { ScopedConnectorDefinitionRow } from '../../../../catalog/connector-definitions';
 import { isManagedAuthLenderSlug } from '../../../../workspace/managed-auth-discovery';
 
@@ -67,8 +69,11 @@ export async function isManagedLenderConnect(params: {
  *  - A connector that declares `required_capability` MUST be pinned to a device,
  *    and that device must currently advertise the capability.
  *  - Any other connector may optionally be pinned to a device (run-on-device).
- *  - The requester may only pin a device they own, and only into the workspace
- *    that device is attached to (device_workers.organization_id).
+ *  - The requester may only pin a device they own, and only into a workspace
+ *    that device serves — the rule device reconciliation wires by
+ *    ({@link deviceServesWorkspaceSql}): its team home, or, for every other
+ *    device (NULL home, personal home, a team the owner left), the owner's
+ *    personal workspace.
  *  - The device must still be in the fleet freshness window. Every gate here
  *    answers "can this device actually serve this connector", and a device the
  *    fleet no longer contains cannot — see the freshness check below.
@@ -104,8 +109,16 @@ export async function resolveDeviceBinding(params: {
   const notADeviceId = await describeNonDeviceWorkerId(sql, deviceWorkerId, params.userId);
   if (notADeviceId) return withFailureCode({ error: notADeviceId }, 'VALIDATION');
 
+  // The personal workspace is resolved exactly as reconciliation resolves the
+  // one it wires the personal fleet into.
+  const personalOrg = params.userId ? await findExistingPersonalOrg(params.userId, sql) : null;
+  const workspace = {
+    organizationId: params.organizationId,
+    personal: personalOrg?.id === params.organizationId,
+  };
   const rows = (await sql`
-    SELECT dw.id, dw.user_id, dw.platform, dw.capabilities, dw.label, dw.organization_id,
+    SELECT dw.id, dw.user_id, dw.platform, dw.capabilities, dw.label,
+           ${deviceServesWorkspaceSql(sql, workspace)} AS serves_workspace,
            dw.last_seen_at, now() AS db_now,
            dw.last_seen_at > now() - ${DEVICE_WORKER_FRESH_INTERVAL}::interval AS fresh
     FROM device_workers dw
@@ -117,7 +130,7 @@ export async function resolveDeviceBinding(params: {
     platform: string;
     capabilities: unknown;
     label: string | null;
-    organization_id: string | null;
+    serves_workspace: boolean;
     // `device_workers.last_seen_at` is NOT NULL; `fresh` is computed from it.
     last_seen_at: Date | string;
     // Postgres' clock, so the age in the message agrees with the `fresh` verdict.
@@ -134,7 +147,7 @@ export async function resolveDeviceBinding(params: {
   if (params.browser && device.platform !== 'chrome-extension') {
     return withFailureCode({ error: 'This connection requires a paired Chrome browser.' }, 'VALIDATION');
   }
-  if (device.organization_id !== params.organizationId) {
+  if (!device.serves_workspace) {
     return withFailureCode({
       error: `Device '${device.label ?? deviceWorkerId}' isn't attached to this workspace. Re-attach it from Connect › Runtime first.`,
     }, 'VALIDATION');
