@@ -732,23 +732,30 @@ function entityIdNotFoundSuggestion(entityId: number): string {
 }
 
 /**
- * First-run guidance for a caller that can see no connection at all: a fresh
- * workspace answers every search empty, and the useful next step is a source,
- * not a broader query. Connecting is write-tier, so a read-only caller is told
- * who can do it instead of being handed a call that would deny.
+ * The whole suggestion for a search that found nothing where the caller can
+ * see no connection at all (hasNoVisibleConnections): a fresh workspace
+ * answers every search empty, so the useful move is one first step with the
+ * user, not a broader query. The generic miss guidance (source feeds, audit
+ * rows, relaxations) would only bury it. Saving and connecting are
+ * write-tier, so a read-only caller is told who can act instead of being
+ * handed calls that would deny.
  */
-function firstSourceSuggestion(isFederated: boolean, callerMax?: ToolAccessLevel): string {
+function emptyWorkspaceNextStep(isFederated: boolean, callerMax?: ToolAccessLevel): string {
   const where = isFederated ? 'in any workspace granted to this connection' : 'in this workspace';
-  const lead = `No sources are connected yet ${where}, so search can only find what was saved here directly.`;
+  const lead = `Nothing saved matched and no source is connected ${where} yet, so there is nothing to recall.`;
   if (callerMax === 'read') {
-    return `${lead} Connecting a source needs write access, which this caller does not have; ask a workspace member to connect one.`;
+    return `${lead} This caller has read-only access, so saving memory or connecting a source would be denied; tell the user a workspace member can connect a source.`;
   }
   const target = isFederated ? ' in the workspace you select with `client.org(workspace)`' : '';
-  return (
-    `${lead} To bring data in, find a connector with \`search_sdk\` (for example "gmail") or \`client.catalog.listCatalog({ kinds: ["connectors"] })\`, ` +
-    `then call \`run_sdk\` → \`client.connections.connect({ connector_key })\`${target}. ` +
-    'When it returns `status: "setup_required"` or `"pending_auth"`, show the user the returned setup or connect URL and follow `next_action`; never invent a URL.'
-  );
+  return [
+    lead,
+    'Next step: offer the user, once, a single way to start, and act only after they agree:',
+    'save something they shared in this conversation with `save_memory`,',
+    'or connect a source (for example Gmail) or their browser in Lobu.',
+    `To connect, find the connector with \`search_sdk\`, then call \`run_sdk\` → \`client.connections.connect({ connector_key })\`${target};`,
+    'when it returns `status: "setup_required"` or `"pending_auth"`, show the user the returned setup or connect URL and follow `next_action`; never invent a URL.',
+    'Do not ask the user to choose a record the search did not find. If they expected a saved match, retry once with other keywords.',
+  ].join(' ');
 }
 
 function buildEmptySearchSuggestion(
@@ -761,15 +768,13 @@ function buildEmptySearchSuggestion(
   if (args.entity_id) return entityIdNotFoundSuggestion(args.entity_id);
 
   const isFederated = coverage?.scope === 'all_granted';
+  if (noVisibleConnections) return emptyWorkspaceNextStep(isFederated, callerMax);
   const queryLabel = !isFederated && query ? ` for "${query}"` : '';
   const scopeLabel = isFederated
     ? 'in the currently accessible workspaces granted to this connection'
     : 'in saved workspace memory';
 
-  const lines: string[] = noVisibleConnections
-    ? [firstSourceSuggestion(isFederated, callerMax), '']
-    : [];
-  lines.push(`No matches found${queryLabel} ${scopeLabel}.`);
+  const lines: string[] = [`No matches found${queryLabel} ${scopeLabel}.`];
 
   lines.push('');
   lines.push('**Additional steps to read relevant data:**');

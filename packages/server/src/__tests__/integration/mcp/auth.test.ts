@@ -2031,6 +2031,16 @@ describe('MCP Authentication', () => {
         WHERE token_hash = ${hashToken(token)}
       `;
 
+      // With no workspace selected, the error names the only granted target
+      // and the exact selection call.
+      const unbound = await mcpToolsCall<any>(
+        'query_sdk',
+        { script: 'export default async (_ctx, client) => client.entities.list({ limit: 1 });' },
+        { token }
+      );
+      expect(unbound.success).toBe(false);
+      expect(unbound.error?.message).toContain(`client.org(${JSON.stringify(singletonOrg.slug)})`);
+
       const sdk = await mcpToolsCall<any>(
         'run_sdk',
         {
@@ -2152,6 +2162,15 @@ describe('MCP Authentication', () => {
         { token }
       );
       expect(discovery.match_count).toBe(1);
+
+      const unbound = await mcpToolsCall<any>(
+        'run_sdk',
+        { script: 'export default async (_ctx, client) => client.automations.listDue();' },
+        { token }
+      );
+      expect(unbound.success).toBe(false);
+      expect(unbound.error?.message).toContain(otherGrantedOrg.slug);
+      expect(unbound.error?.message).toContain(targetOrg.slug);
 
       const result = await mcpToolsCall<any>(
         'run_sdk',

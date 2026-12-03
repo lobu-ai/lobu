@@ -8,19 +8,78 @@
 
 import type { ToolErrorCode } from '@lobu/core';
 import { type AccessRemedy, withAccessRemedy } from './access-fix';
+import { listLiveGrantedMemberWorkspaces } from '../auth/oauth/workspace-grants';
 import { hasRequiredMcpScope, type ToolAccessLevel } from '../auth/tool-access';
 import { AUTOMATION_RUN_SOURCE } from '../gateway/automation-run-session';
 import { ToolUserError } from '../utils/errors';
+import logger from '../utils/logger';
 import { getOrganizationSlug } from '../utils/url-builder';
 import type { AccountToolContext, AutomationReadMemberRole, TokenType, ToolContext } from './registry';
+
+interface WorkspaceGrant {
+  userId: string | null;
+  grantedOrganizationIds: readonly string[] | null;
+}
+
+const MAX_NAMED_WORKSPACE_TARGETS = 10;
+
+/**
+ * Name the workspaces an unbound caller may target, and the exact selection
+ * call when there is only one. The list comes from the caller's own grant
+ * joined to its live memberships, so it reveals nothing the caller could not
+ * already select. Runs only on the error path; a failed lookup drops the hint.
+ */
+export async function grantedWorkspaceTargetsHint({ userId, grantedOrganizationIds }: WorkspaceGrant): Promise<string> {
+  if (!userId || !grantedOrganizationIds?.length) return '';
+  try {
+    const slugs = (await listLiveGrantedMemberWorkspaces({ userId, grantedOrganizationIds })).map(
+      (workspace) => workspace.slug
+    );
+    if (slugs.length === 0) return '';
+    if (slugs.length === 1) {
+      return ` The one workspace this connection can target is ${slugs[0]}: call await client.org(${JSON.stringify(slugs[0])}) and use the client it returns.`;
+    }
+    const named = slugs.slice(0, MAX_NAMED_WORKSPACE_TARGETS).join(', ');
+    const more = slugs.length > MAX_NAMED_WORKSPACE_TARGETS ? ` and ${slugs.length - MAX_NAMED_WORKSPACE_TARGETS} more` : '';
+    return ` Workspaces this connection can target: ${named}${more}. Select one with await client.org("<slug>").`;
+  } catch (error) {
+    logger.warn({ error }, '[mcp] granted workspace lookup failed for an unbound tool call');
+    return '';
+  }
+}
+
+/**
+ * An account-scoped call reached a workspace-only surface with no workspace
+ * selected. Its throw sites include synchronous SDK namespace getters, so it
+ * carries the caller's grant and an async boundary names the selectable
+ * workspaces through {@link withGrantedWorkspaceTargets}.
+ */
+class WorkspaceSelectionRequired extends ToolUserError {
+  readonly #grant: WorkspaceGrant;
+
+  constructor(grant: WorkspaceGrant) {
+    super('Select a workspace with await client.org(target), or supply the tool’s explicit workspace target.', 400);
+    this.#grant = grant;
+  }
+
+  async withTargets(): Promise<ToolUserError> {
+    const hint = await grantedWorkspaceTargetsHint(this.#grant);
+    return hint ? new ToolUserError(this.message + hint, this.httpStatus, this.code) : this;
+  }
+}
+
+/** Name the selectable workspaces on a missing-selection error; others pass through. */
+export async function withGrantedWorkspaceTargets<T>(error: T): Promise<T | ToolUserError> {
+  return error instanceof WorkspaceSelectionRequired ? error.withTargets() : error;
+}
 
 /** Narrow an account-dispatch context to a workspace-bound one, or reject. */
 export function requireWorkspaceContext(ctx: AccountToolContext): ToolContext {
   if (!ctx.organizationId) {
-    throw new ToolUserError(
-      'Select a workspace with await client.org(target), or supply the tool’s explicit workspace target.',
-      400
-    );
+    throw new WorkspaceSelectionRequired({
+      userId: ctx.userId,
+      grantedOrganizationIds: ctx.grantedOrganizationIds,
+    });
   }
   return { ...ctx, organizationId: ctx.organizationId };
 }

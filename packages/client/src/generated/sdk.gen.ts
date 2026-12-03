@@ -180,9 +180,9 @@ export type Options<
 };
 
 /**
- * Search local saved workspace memory: entities, facts, decisions, preferences, observations, notes, and authorized channel transcripts
+ * Search the user's long-term memory in Lobu, shared across their AI apps
  *
- * Search local saved workspace memory: entities, facts, decisions, preferences, observations, notes, and authorized channel transcripts. To open a known memory, event, or content ID, pass query: "memory 1234" and include_content: true. entity_id is only for entity records, never memory IDs.
+ * Search the user's long-term memory in Lobu, shared across their AI apps. Call it whenever the user asks what you remember or know about them, refers to something from an earlier conversation (a plan, preference, person, project, or decision), or when past context would improve your answer.
  */
 export const searchMemory = <ThrowOnError extends boolean = false>(
   options: Options<SearchMemoryData, ThrowOnError>,
@@ -201,9 +201,9 @@ export const searchMemory = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Save user-shared facts, preferences, decisions, observations, and notes to workspace memory
+ * Save to the user's long-term memory in Lobu, so it persists for future conversations and their other AI apps
  *
- * Save user-shared facts, preferences, decisions, observations, and notes to workspace memory. The returned id is immediately readable with `client.knowledge.read`; the result also echoes the bounded saved payload for inline display.
+ * Save to the user's long-term memory in Lobu, so it persists for future conversations and their other AI apps.
  */
 export const saveMemory = <ThrowOnError extends boolean = false>(
   options: Options<SaveMemoryData, ThrowOnError>,
