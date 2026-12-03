@@ -1,5 +1,6 @@
 import { getDb, type DbClient } from '../db/client';
 import { createAuthProfile, type AuthProfileRow } from './auth-profiles';
+import { deviceServesWorkspaceSql } from './device-home';
 
 export interface LiveBrowserProfileParams {
   organizationId: string; connectorKey: string; deviceWorkerId: string; userId: string | null | undefined;
@@ -18,9 +19,9 @@ export async function findLiveBrowserProfile(params: LiveBrowserProfileParams, s
  */
 export async function ensureLiveBrowserProfile(params: LiveBrowserProfileParams, transaction?: DbClient): Promise<AuthProfileRow> {
   const provision = async (tx: DbClient) => {
-    const [device] = await tx`SELECT id FROM device_workers WHERE id = ${params.deviceWorkerId}::uuid
-      AND organization_id = ${params.organizationId} AND user_id = ${params.userId ?? null}
-      AND platform = 'chrome-extension' AND capabilities @> '["browser.debugger"]'::jsonb FOR UPDATE`;
+    const [device] = await tx`SELECT dw.id FROM device_workers dw WHERE dw.id = ${params.deviceWorkerId}::uuid
+      AND ${deviceServesWorkspaceSql(tx, params.organizationId)} AND dw.user_id = ${params.userId ?? null}
+      AND dw.platform = 'chrome-extension' AND dw.capabilities @> '["browser.debugger"]'::jsonb FOR UPDATE`;
     if (!device) throw new Error('Choose your own paired Chrome browser with browser access enabled.');
     const existing = await findLiveBrowserProfile(params, tx);
     if (existing) return existing;

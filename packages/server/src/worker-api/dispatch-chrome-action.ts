@@ -31,6 +31,7 @@ import { compileConnectionRowVisibility } from '../authz/connection-visibility';
 import { resolveActingPrincipal, resolveStoredActingPrincipal } from '../authz/entity-policy';
 import { applyRunConnectorPolicyAtClaim, CONNECTOR_PARENT_RUN_METADATA_KEY } from '../authz/operation-run-policy';
 import { getDb, parsePgTextArray, pgTextArray } from '../db/client';
+import { deviceServesWorkspaceSql } from '../utils/device-home';
 import type { Env } from '../index';
 import { notifyBrowserAuthExpired } from '../notifications/triggers';
 import { waitForDeviceActionRun } from '../tools/admin/device-action-wait';
@@ -163,7 +164,7 @@ export async function resolveOnlineChromeConnection(
     FROM connections con
     LEFT JOIN device_workers pinned
       ON pinned.id = con.device_worker_id
-     AND pinned.organization_id = con.organization_id
+     AND ${deviceServesWorkspaceSql(sql, sql`con.organization_id`, 'pinned')}
      AND pinned.platform = 'chrome-extension'
      AND pinned.capabilities::jsonb @> '["browser.debugger"]'::jsonb
      AND pinned.last_seen_at > now() - make_interval(secs => ${DEVICE_ONLINE_WINDOW_SECONDS})
@@ -179,7 +180,7 @@ export async function resolveOnlineChromeConnection(
   const onlineWorkers = (await sql`
     SELECT dw.id
     FROM device_workers dw
-    WHERE dw.organization_id = ${organizationId}
+    WHERE ${deviceServesWorkspaceSql(sql, organizationId)}
       AND dw.platform = 'chrome-extension'
       AND dw.capabilities::jsonb @> '["browser.debugger"]'::jsonb
       AND dw.last_seen_at > now() - make_interval(secs => ${DEVICE_ONLINE_WINDOW_SECONDS})
@@ -500,7 +501,7 @@ export async function resolveOnlineChromeConnection(
   const unownedOnline = (await sql`
     SELECT dw.id
     FROM device_workers dw
-    WHERE dw.organization_id = ${organizationId}
+    WHERE ${deviceServesWorkspaceSql(sql, organizationId)}
       AND dw.platform = 'chrome-extension'
       AND dw.capabilities::jsonb @> '["browser.debugger"]'::jsonb
       AND dw.last_seen_at > now() - make_interval(secs => ${DEVICE_ONLINE_WINDOW_SECONDS})
@@ -577,7 +578,7 @@ async function resolveTargetBrowserWorker(
     SELECT dw.id
     FROM connections con
     JOIN device_workers dw ON dw.id = con.device_worker_id
-      AND dw.organization_id = con.organization_id
+      AND ${deviceServesWorkspaceSql(sql, sql`con.organization_id`)}
       AND dw.user_id = con.created_by
     WHERE con.id = ${targetId}
       AND con.organization_id = ${organizationId}
