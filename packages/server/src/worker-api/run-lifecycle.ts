@@ -64,6 +64,7 @@ import {
 import { toSecretRefAuthData } from "../utils/auth-credential-secrets";
 import { nextRunAt as nextRunAtFromCron } from "../utils/cron";
 import {
+	dequeueEmbeddedEvent,
 	getConfiguredEmbeddingModel,
 	needsEmbeddingSql,
 } from "../utils/embeddings";
@@ -2391,6 +2392,9 @@ export async function completeEmbeddings(c: Context<{ Bindings: Env }>) {
                VALUES ($1, $2, $3::vector, $4)`,
 							[eventId, item.chunk_index ?? 0, vectorStr, model]
 						);
+					}
+					if (items.some((item) => (item.chunk_index ?? 0) === 0)) {
+						await dequeueEmbeddedEvent(tx, eventId, model);
 					}
 				});
 				updated++;

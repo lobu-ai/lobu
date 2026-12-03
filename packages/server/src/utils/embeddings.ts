@@ -9,6 +9,7 @@
  */
 
 import { getErrorMessage } from '@lobu/core';
+import type { DbClient } from '../db/client';
 import { incrementCounter } from '../gateway/metrics/prometheus';
 import type { Env } from '../index';
 import logger from '../utils/logger';
@@ -91,6 +92,43 @@ export function needsEmbeddingSql(eventAlias: string, model: string): string {
   const e = eventAlias;
   return `NOT EXISTS (SELECT 1 FROM event_embeddings emb
     WHERE emb.event_id = ${e}.id AND emb.embedding_model = ${literal} AND emb.chunk_index = 0)`;
+}
+
+// The worker embeds `[title, payload_text].join(' ').trim()` and skips an
+// event whose text is empty once trimmed, so such an event never gets a vector
+// and must never be selected: each completion would queue it again. The check
+// trims ASCII whitespace, which does not depend on the database encoding. It
+// runs only on values up to BLANK_CHECK_MAX_BYTES (octet_length reads the
+// stored size), so a long text is never fetched or decompressed for it; values
+// between roughly 2 KiB and that cap may be fetched from TOAST. Text that is
+// blank only by Unicode whitespace, or longer than the cap, is held back by
+// the completed-run check instead.
+const BLANK_CHECK_MAX_BYTES = 4096;
+// The vertical tab is spelled as octal \013: Postgres documents no \v escape
+// for E'' strings, even where a version accepts it.
+const ASCII_WHITESPACE = "E' \\t\\n\\r\\f\\013'";
+
+/** The event has text the worker would embed (see BLANK_CHECK_MAX_BYTES). */
+export function embeddableEventTextSql(alias: string): string {
+  const blank = (column: string) =>
+    `CASE WHEN octet_length(${alias}.${column}) > ${BLANK_CHECK_MAX_BYTES} THEN false
+          ELSE btrim(${alias}.${column}, ${ASCII_WHITESPACE}) = '' END`;
+  return `NOT (${blank('payload_text')} AND (${alias}.title IS NULL OR ${blank('title')}))`;
+}
+
+/**
+ * Clear pending work in the vector writer's transaction, after locking the
+ * event. During a model switch the old generation may still report results.
+ */
+export async function dequeueEmbeddedEvent(tx: DbClient, eventId: number, model: string): Promise<void> {
+  if (model !== getConfiguredEmbeddingModel()) return;
+  await tx`
+    DELETE FROM event_embedding_outbox
+    WHERE event_id = ${eventId}
+      AND NOT EXISTS (
+        SELECT 1 FROM event_embedding_reconcile WHERE embedding_model <> ${model}
+      )
+  `;
 }
 
 const DEFAULT_TIMEOUT_MS = 30000;

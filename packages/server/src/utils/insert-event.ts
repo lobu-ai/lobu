@@ -36,6 +36,7 @@ import {
   lookupGeoEnrichment,
   mergeEnrichedMetadata,
 } from './geo-enrichment';
+import { dequeueEmbeddedEvent } from './embeddings';
 import logger from './logger';
 import { isUniqueViolation } from './pg-errors';
 import { stripNul, stripNulDeep } from './strip-nul';
@@ -552,6 +553,7 @@ async function upsertEmbedding(
       INSERT INTO event_embeddings (event_id, chunk_index, embedding, embedding_model)
       VALUES (${eventId}, 0, ${vectorLiteral}::vector, ${embeddingModel})
     `;
+    await dequeueEmbeddedEvent(activeSql, eventId, embeddingModel);
   };
 
   // Existing insertEvent supersede/dedup callers already pass a transaction
