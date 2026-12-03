@@ -43,6 +43,7 @@ import { canSeeMemberList } from '../utils/member-entity-type';
 import { getOrganizationSlug } from '../utils/url-builder';
 import { resolveEventViewSubject } from './event-subject';
 import { getView } from './views';
+import { publicHomeHref } from './public-home';
 
 /** Reads the resolver runs at once: a document holds up to 5,000 targets, and
  *  `get_navigation` is a public read, so per-target checks share the pool in
@@ -322,10 +323,11 @@ export async function resolveNavigation(
   config: NavigationConfig | null,
   ctx: ToolContext,
   env: Env
-): Promise<ResolvedNavigationSection[]> {
+): Promise<{ sections: ResolvedNavigationSection[]; publicHomeHref?: string }> {
   const lookup = await buildLookup(config, ctx, env);
-  if (config === null) return defaultSections(lookup);
-  return config.sections.flatMap((section) => {
+  if (config === null) return { sections: defaultSections(lookup) };
+  const href = config.publicHomeViewKey && await publicHomeHref(lookup.orgSlug, config.publicHomeViewKey);
+  const sections = config.sections.flatMap((section) => {
     const items = resolveItems(section.items, lookup);
     return items.length > 0
       ? [
@@ -338,6 +340,7 @@ export async function resolveNavigation(
         ]
       : [];
   });
+  return { sections, ...(href ? { publicHomeHref: href } : {}) };
 }
 
 /**
@@ -348,6 +351,9 @@ export async function resolveNavigation(
 export async function unresolvedTargets(config: NavigationConfig, ctx: ToolContext, env: Env): Promise<string[]> {
   const lookup = await buildLookup(config, ctx, env);
   const missing: string[] = [];
+  if (config.publicHomeViewKey && !await publicHomeHref(lookup.orgSlug, config.publicHomeViewKey)) {
+    missing.push('publicHomeViewKey');
+  }
   for (const section of config.sections) {
     walk(section.items, (item) => {
       if (item.target && !resolveTarget(item.target, lookup)) missing.push(item.id);

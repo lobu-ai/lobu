@@ -164,6 +164,7 @@ export interface NavigationSection {
 export const NavigationConfigSchema = Type.Object(
   {
     schemaVersion: Type.Literal(1),
+    publicHomeViewKey: Type.Optional(ViewKeySchema),
     sections: Type.Array(NavigationSectionSchema, {
       maxItems: NAVIGATION_MAX_SECTIONS,
     }),
@@ -171,11 +172,12 @@ export const NavigationConfigSchema = Type.Object(
   {
     additionalProperties: false,
     description:
-      "{ schemaVersion: 1, sections: [{ id, label?, placement?, items: [{ id, label?, icon?, target?, children? }] }] }. An item without a target is a labeled group; with both, the label opens the target and a separate control expands the children. A section's placement is 'sidebar' (default) or 'footer'.",
+      "{ schemaVersion: 1, publicHomeViewKey?, sections: [{ id, label?, placement?, items: [{ id, label?, icon?, target?, children? }] }] }. An item without a target is a labeled group; with both, the label opens the target and a separate control expands the children. A section's placement is 'sidebar' (default) or 'footer'.",
   }
 );
 export interface NavigationConfig {
   schemaVersion: 1;
+  publicHomeViewKey?: string;
   sections: NavigationSection[];
 }
 

@@ -102,6 +102,7 @@ import {
 	PUBLIC_XML_CACHE,
 	injectRuntimeConfig,
 	legacyWorkspaceViewRedirect,
+	publicWorkspaceHomeRedirect,
 	renderPublicPageTemplate,
 } from "./public-pages";
 import {
@@ -1929,6 +1930,12 @@ app.get("*", async (c) => {
 		}
 		let publicPageModel: Awaited<ReturnType<typeof buildPublicPageModel>>;
 		try {
+			const home = await publicWorkspaceHomeRedirect(requestPath, c.get("subdomainOrg"));
+			if (home) {
+				c.header("Cache-Control", "private, no-store");
+				c.header("Vary", "Accept, Cookie");
+				return c.redirect(home + new URL(c.req.url).search, 302);
+			}
 			publicPageModel = await buildPublicPageModel(
 				requestPath,
 				c.env,

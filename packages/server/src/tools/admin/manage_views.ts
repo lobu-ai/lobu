@@ -431,12 +431,12 @@ async function handleGetNavigation(
   env: Env
 ): Promise<ManageViewsResult> {
   const state = await readNavigation(ctx.organizationId);
-  const sections = await resolveNavigation(state.config, ctx, env);
+  const navigation = await resolveNavigation(state.config, ctx, env);
   return {
     action: 'get_navigation',
     revision: state.revision,
     ...(resolveMaxAccessLevel(ctx.memberRole, ctx.scopes) === 'admin' ? { config: state.config } : {}),
-    sections,
+    ...navigation,
   };
 }
 
