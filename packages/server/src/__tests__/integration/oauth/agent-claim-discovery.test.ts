@@ -254,9 +254,34 @@ describe('user_claimed flow — full loop', () => {
       },
     });
     expect(tokenRes.status).toBe(200);
-    const tokens = (await tokenRes.json()) as { access_token: string; scope?: string };
+    const tokens = (await tokenRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+      scope?: string;
+    };
     expect(tokens.access_token).toBeTruthy();
     expect((tokens.scope ?? '').split(' ')).toContain('mcp:read');
+
+    // 7. A public client's refresh rotates, and the rotated device-flow
+    // refresh token keeps the 90-day device idle window.
+    const refreshRes = await call(app, 'POST', '/oauth/token', {
+      body: {
+        grant_type: 'refresh_token',
+        refresh_token: tokens.refresh_token,
+        client_id: client.client_id,
+        resource: `${ORIGIN}/mcp/${org.slug}`,
+      },
+    });
+    expect(refreshRes.status).toBe(200);
+    const rotated = (await refreshRes.json()) as { refresh_token: string };
+    expect(rotated.refresh_token).not.toBe(tokens.refresh_token);
+    const [rotatedRow] = await getTestDb()`
+      SELECT expires_at FROM oauth_tokens WHERE token_hash = ${hashToken(rotated.refresh_token)}
+    `;
+    const ninetyDaysMs = 90 * 24 * 60 * 60 * 1000;
+    expect(
+      Math.abs((rotatedRow.expires_at as Date).getTime() - (Date.now() + ninetyDaysMs))
+    ).toBeLessThan(60_000);
   });
 });
 

@@ -51,7 +51,6 @@ import {
   isConfidentialClient,
   type OAuthError,
   parseScopes,
-  REFRESH_TOKEN_LIFETIME_SECONDS,
   refreshTokenLifetimeSeconds,
   verifyCodeChallenge,
 } from './utils';
@@ -313,7 +312,6 @@ export class OAuthProvider {
     const accessTokenId = generateId();
     const refreshTokenId = generateId();
     const accessExpiresAt = calculateExpiry(ACCESS_TOKEN_LIFETIME_SECONDS);
-    const refreshExpiresAt = calculateExpiry(REFRESH_TOKEN_LIFETIME_SECONDS);
 
     // Consume (public) or renew (confidential) the refresh token and issue
     // the new access token atomically
@@ -374,12 +372,16 @@ export class OAuthProvider {
         scope = requestedScopes.join(' ');
       }
 
+      // Device-flow logins idle out after 90 days, other grants after 30: a
+      // rotated successor and a renewed confidential token get the same window.
+      const refreshExpiresAt = calculateExpiry(
+        refreshTokenLifetimeSeconds(liveRefreshToken.authorization_grant_type)
+      );
+
       if (!rotates) {
         const renewed = await tx`
           UPDATE oauth_tokens
-          SET expires_at = ${calculateExpiry(
-            refreshTokenLifetimeSeconds(liveRefreshToken.authorization_grant_type)
-          )}
+          SET expires_at = ${refreshExpiresAt}
           WHERE id = ${oldRefreshToken.id}
             AND revoked_at IS NULL AND expires_at > NOW()
           RETURNING id

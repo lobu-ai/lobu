@@ -176,7 +176,7 @@ export function verifyCodeChallenge(
 export const ACCESS_TOKEN_LIFETIME_SECONDS = 24 * 3600;
 
 /** Refresh token lifetime: 30 days */
-export const REFRESH_TOKEN_LIFETIME_SECONDS = 30 * 24 * 3600;
+const REFRESH_TOKEN_LIFETIME_SECONDS = 30 * 24 * 3600;
 
 /**
  * A confidential client authenticates with its client secret at the token
