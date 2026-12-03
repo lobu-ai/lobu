@@ -206,6 +206,8 @@ describe('resolveSlackHomeUserInbox team_id scoping (cross-workspace isolation)'
         .toEqual([expect.objectContaining({ resource_url: '/auth/accept-invitation?invitationId=inv-home-inbox' })]);
     }
     expect((await listNotifications({ organizationId: departed.id, userId, attentionOnly: true })).notifications).toEqual([]);
+    expect((await listNotifications({ organizationId: inviting.id, userId, attentionOnly: true })).notifications)
+      .toEqual([expect.objectContaining({ resource_url: '/auth/accept-invitation?invitationId=inv-home-inbox' })]);
     const inbox = await resolveSlackHomeUserInbox(COLLIDING_SLACK_USER_ID, 'T_AAA');
     expect(inbox).not.toBeNull();
     expect(inbox!.unreadCount).toBe(2);
