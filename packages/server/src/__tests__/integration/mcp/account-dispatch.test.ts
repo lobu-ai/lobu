@@ -1,11 +1,20 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { createSpan, initTracing, MCP_PROTOCOL_VERSION, runInSpanContext, shutdownTracing, SpanKind, SpanStatusCode } from '@lobu/core';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-node';
+import * as egress from '@lobu/connector-worker/egress';
+import { ArtifactStore } from '../../../gateway/files/artifact-store';
+import { inputArtifactId } from '../../../gateway/files/input-files';
+import * as gateway from '../../../lobu/gateway';
 import { initWorkspaceProvider } from '../../../workspace';
 import { getDb } from '../../../db/client';
 import { app, type Env } from '../../../index';
+import { proposeEntityCreate } from '../../../tools/admin/entity-field-approval';
 import { type AuthContext, executeTool } from '../../../tools/execute';
-import { ensureMcpSession, get, post, mcpRequest } from '../../setup/test-helpers';
+import type { ToolContext } from '../../../tools/registry';
+import { ensureMcpSession, get, post, mcpRequest, mcpToolsCall } from '../../setup/test-helpers';
 import { cleanupTestDatabase } from '../../setup/test-db';
 import { addUserToOrganization, createTestAccessToken, createTestSession, createTestOAuthClient, createTestOrganization, createTestUser, seedSystemEntityTypes } from '../../setup/test-fixtures';
 
@@ -135,6 +144,12 @@ describe('account MCP dispatch', () => {
       const [writeSpan] = exporter.getFinishedSpans().filter((span) => span.attributes['lobu.tool_name'] === 'save_memory');
       expect(writeSpan?.status.code).toBe(SpanStatusCode.ERROR);
       expect(writeSpan?.attributes['exception.type']).toBe('ToolUserError');
+      // A retired argument name is evidence of a client on an old published schema.
+      exporter.reset();
+      const legacy = await tracedCall('query_sql', { org_slug: first.slug, sql: 'SELECT 12 AS value' });
+      expect(legacy.result.structuredContent.rows).toEqual([{ value: 12 }]);
+      const [legacySpan] = exporter.getFinishedSpans().filter((span) => span.attributes['lobu.tool_name'] === 'query_sql');
+      expect(legacySpan?.attributes['lobu.retired_args']).toEqual(['org_slug']);
     } finally {
       await shutdownTracing();
     }
@@ -226,7 +241,7 @@ describe('account MCP dispatch', () => {
     });
   });
 
-  it('names every workspace target `workspace` and rejects a retired name with the accepted fields', async () => {
+  it('accepts the workspace names published ChatGPT schemas still send without advertising them', async () => {
     const token = await createTestAccessToken(auth.userId!, null, auth.clientId!, {
       grantedOrganizationIds: [first.id, second.id], scope: 'mcp:read mcp:write',
     });
@@ -241,26 +256,90 @@ describe('account MCP dispatch', () => {
     expect(Object.keys(runSdk.inputSchema.properties)).toContain('file_workspace');
     expect(runSdk.inputSchema.properties.file_organization).toBeUndefined();
 
-    const scoped = await createTestAccessToken(auth.userId!, first.id, auth.clientId!, {
-      resource: `http://localhost/mcp/${first.slug}`, grantedOrganizationIds: [first.id], scope: 'mcp:read mcp:write',
+    const bare = (name: string, args: Record<string, unknown>) => mcpRequest('tools/call', { name, arguments: args }, { token: token.token });
+    const ok = (response: any, label: string) => {
+      expect(response.result?.isError ?? false, `${label} ${JSON.stringify(response)}`).toBe(false);
+      return response.result.structuredContent;
+    };
+    const saved = ok(await bare('save_memory', { org_slug: second.slug, semantic_type: 'note', content: 'Synthetic legacy target note' }), 'save_memory');
+    const [event] = await getDb()`SELECT organization_id FROM events WHERE id=${saved.id}`;
+    expect(event.organization_id).toBe(second.id);
+    const sql = `SELECT id FROM events WHERE id = ${saved.id}`;
+    const legacyRows = ok(await bare('query_sql', { org_slug: second.slug, sql }), 'query_sql').rows;
+    expect(legacyRows).toHaveLength(1);
+    expect(legacyRows).toEqual(ok(await bare('query_sql', { workspace: second.slug, sql }), 'query_sql').rows);
+    expect(ok(await bare('query_sql', { org_slug: first.slug, sql }), 'query_sql').rows).toEqual([]);
+    const nullCurrent = ok(await bare('save_memory', { org_slug: second.slug, workspace: null, semantic_type: 'note', content: 'Synthetic null current target note' }), 'save_memory');
+    const [nullCurrentEvent] = await getDb()`SELECT organization_id FROM events WHERE id=${nullCurrent.id}`;
+    expect(nullCurrentEvent.organization_id).toBe(second.id);
+    const { runId } = await proposeEntityCreate({
+      organizationId: second.id, userId: null, memberRole: null, agentId: 'account-dispatch-agent', isAuthenticated: true,
+      clientId: null, scopes: ['mcp:read', 'mcp:write'], tokenType: 'oauth', scopedToOrg: true, allowCrossOrg: false,
+    } as unknown as ToolContext, {
+      entity_data: { entity_type: '$member', name: 'Synthetic invitee', organization_id: second.id, created_by: auth.userId!, metadata: { email: 'legacy-invitee@example.test', role: 'member' } },
+      proposal: { entity_type: '$member', name: 'Synthetic invitee' },
+      attribution: 'agent',
     });
-    for (const [bearer, orgSlug] of [[token.token, undefined], [scoped.token, first.slug]] as const) {
-      for (const [name, args, retired, accepted] of [
-        ['save_memory', { org_slug: first.slug, semantic_type: 'note', content: 'Synthetic retired target note' }, 'org_slug', 'workspace'],
-        ['query_sql', { org_slug: first.slug, sql: 'SELECT 1' }, 'org_slug', 'workspace'],
-        ['get_approval', { run_id: 987654321, organization: first.slug }, 'organization', 'workspace'],
-        ['open_view', { organization: first.slug }, 'organization', 'workspace'],
-        ['run_sdk', { script: 'export default async () => 1;', file_organization: first.slug }, 'file_organization', 'file_workspace'],
-      ] as const) {
-        const failed = await mcpRequest('tools/call', { name, arguments: args }, { token: bearer, orgSlug });
-        const text = String(failed.result?.content?.[0]?.text ?? failed.error?.message);
-        expect(failed.result?.isError ?? true, `${name} ${JSON.stringify(failed)}`).toBe(true);
-        expect(text, name).toContain(`unknown argument(s): ${retired} — valid arguments are: `);
-        expect(text.split('valid arguments are: ')[1].split(', '), name).toContain(accepted);
-      }
+    const approval = ok(await bare('get_approval', { run_id: runId, organization: second.slug }), 'get_approval');
+    const review = new URL(approval.actions.find((action: { href?: string }) => action.href).href);
+    expect([review.pathname.split('/')[1], review.searchParams.get('run_ids')]).toEqual([second.slug, String(runId)]);
+    expect(approval).toEqual(ok(await bare('get_approval', { run_id: runId, workspace: second.slug }), 'get_approval'));
+    const picker = ok(await bare('open_view', { organization: second.slug }), 'open_view');
+    expect(picker.picker.organization).toBe(second.slug);
+    expect(picker).toEqual(ok(await bare('open_view', { workspace: second.slug }), 'open_view'));
+
+    const directory = await mkdtemp(join(tmpdir(), 'lobu-account-dispatch-files-'));
+    const store = new ArtifactStore(directory);
+    const services = vi.spyOn(gateway, 'getLobuCoreServices').mockReturnValue({ getArtifactStore: () => store } as any);
+    const download = vi.spyOn(egress, 'fetchPublicUrl').mockImplementation(async () => new Response('legacy-bytes', { headers: { 'content-type': 'text/plain' } }));
+    try {
+      const uploadedBinding = async (args: Record<string, unknown>) => {
+        const result = await mcpToolsCall('run_sdk', {
+          files: [{ download_url: 'https://files.example.test/legacy.txt', file_id: 'legacy-file-fixture', file_name: 'legacy.txt' }],
+          script: 'export default async (ctx) => ctx.files.length;',
+          ...args,
+        }, { token: token.token });
+        expect(result.success, JSON.stringify(result)).toBe(true);
+        return (await store.inspect(inputArtifactId(result.files[0])!))?.binding;
+      };
+      const legacyBinding = await uploadedBinding({ file_organization: second.slug });
+      expect(legacyBinding).toBeDefined();
+      expect(legacyBinding).toBe(await uploadedBinding({ file_workspace: second.slug }));
+      expect(legacyBinding).not.toBe(await uploadedBinding({ file_workspace: first.slug }));
+    } finally {
+      services.mockRestore();
+      download.mockRestore();
+      await rm(directory, { recursive: true, force: true });
     }
-    const [saved] = await getDb()`SELECT count(*)::int AS n FROM events WHERE payload_text LIKE 'Synthetic retired target%'`;
-    expect(saved.n).toBe(0);
+
+    // Naming both with the same value is one target; different values are
+    // refused before either target is resolved, and the refusal is audited.
+    ok(await bare('save_memory', { org_slug: second.slug, workspace: second.slug, semantic_type: 'note', content: 'Synthetic agreeing target note' }), 'save_memory');
+    const conflictingScript = `export default async (ctx, client) => (await client.org('${second.slug}')).knowledge.save({ content: 'Synthetic conflicting target note' });`;
+    for (const [name, args] of [
+      ['save_memory', { org_slug: first.slug, workspace: second.slug, semantic_type: 'note', content: 'Synthetic conflicting target note' }],
+      ['save_memory', { org_slug: first.slug, workspace: 'unavailable-synthetic-workspace', semantic_type: 'note', content: 'Synthetic conflicting target note' }],
+      ['query_sql', { org_slug: first.slug, workspace: second.slug, sql: 'SELECT 1' }],
+      ['get_approval', { run_id: runId, organization: first.slug, workspace: second.slug }],
+      ['open_view', { organization: first.slug, workspace: second.slug }],
+      ['run_sdk', { script: conflictingScript, file_organization: first.slug, file_workspace: second.slug }],
+    ] as const) {
+      const [before] = await getDb()`SELECT count(*)::int AS n FROM events WHERE client_id=${auth.clientId} AND origin_type='tool_invocation' AND payload_data->>'tool_name'=${name}`;
+      const failed = await bare(name, args);
+      expect(failed.result?.isError, `${name} ${JSON.stringify(failed)}`).toBe(true);
+      expect(failed.result.structuredContent.error, name).toMatchObject({ code: 'VALIDATION' });
+      const audits = await getDb()`SELECT payload_data->>'success' AS success FROM events WHERE client_id=${auth.clientId} AND origin_type='tool_invocation' AND payload_data->>'tool_name'=${name} ORDER BY id DESC`;
+      expect(audits, name).toHaveLength(before.n + 1);
+      expect(audits[0].success, name).toBe('false');
+    }
+    const [conflicting] = await getDb()`SELECT count(*)::int AS n FROM events WHERE payload_text = 'Synthetic conflicting target note'`;
+    expect(conflicting.n).toBe(0);
+
+    // The published contract is MCP's: REST keeps the renamed arguments only.
+    const session = await createTestSession(auth.userId!);
+    const restSql = (body: Record<string, unknown>) => post(`/api/${first.slug}/query_sql`, { cookie: session.cookieHeader, body });
+    expect((await restSql({ sql: 'SELECT 1 AS value' })).status).toBe(200);
+    expect((await restSql({ sql: 'SELECT 1 AS value', org_slug: first.slug })).status).toBe(400);
   });
 
   it('accepts the bound workspace as an explicit target on scoped /mcp/<slug> and still refuses another', async () => {
