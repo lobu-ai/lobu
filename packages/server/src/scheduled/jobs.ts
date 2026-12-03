@@ -62,7 +62,7 @@ import {
   WORKSPACE_PURGE_TASK,
   WAKE_AGENT_TASK,
 } from './task-definitions';
-import { triggerEmbedBackfill } from './trigger-embed-backfill';
+import { embedBackfillCron, triggerEmbedBackfill } from './trigger-embed-backfill';
 import { logInstallTelemetryNotice, sendInstallPing } from '../telemetry/install-ping';
 import { runMemberClaimDriftCheck } from './member-claim-drift';
 import { runReapStaleDeviceWorkers } from './reap-stale-device-workers';
@@ -268,6 +268,8 @@ function registerMaintenanceTasks(
     { cron: '*/5 * * * *' },
   );
 
+  // Discovery and failure recovery only: a draining backlog queues its next
+  // batch from each completion (see trigger-embed-backfill.ts).
   scheduler.register(
     'trigger-embed-backfill',
     async () => {
@@ -276,7 +278,7 @@ function registerMaintenanceTasks(
         logger.info({ ...result }, '[task] trigger-embed-backfill enqueued runs');
       }
     },
-    { cron: '*/5 * * * *' },
+    { cron: embedBackfillCron() },
   );
 
   // Connection health — keeps connections.status honest now that boot

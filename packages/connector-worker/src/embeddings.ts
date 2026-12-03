@@ -13,6 +13,12 @@ import {
 import { pathToFileURL } from 'node:url';
 import { MAX_EMBEDDING_TEXT_BYTES, truncateToBytes } from './embeddings-text.js';
 import { resolveServiceModel } from './embeddings-model.js';
+import {
+  PartialEmbeddingError,
+  embeddingRequestPauseMs,
+  embeddingRequestTimeoutMs,
+  planEmbeddingRequests,
+} from './embeddings-requests.js';
 
 const DEFAULT_BATCH_SIZE = 32;
 const DEFAULT_TIMEOUT_MS = 30000;
@@ -44,16 +50,18 @@ function getTimeoutMs(): number {
   return Number.isFinite(parsed) ? parsed : DEFAULT_TIMEOUT_MS;
 }
 
-async function fetchEmbeddingsFromService(texts: string[]): Promise<EmbeddingResult> {
+async function fetchEmbeddingsFromService(texts: string[], timeoutMs: number): Promise<EmbeddingResult> {
   const baseUrl = process.env.EMBEDDINGS_SERVICE_URL;
   if (!baseUrl) {
     throw new Error('EMBEDDINGS_SERVICE_URL is required for service backend');
   }
 
   const url = baseUrl.replace(/\/+$/, '');
-  const timeoutMs = getTimeoutMs();
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  const timeout = setTimeout(
+    () => controller.abort(new Error(`Embeddings service request timed out after ${timeoutMs}ms (${texts.length} texts)`)),
+    timeoutMs
+  );
 
   try {
     const headers: Record<string, string> = {
@@ -106,9 +114,48 @@ async function fetchEmbeddingsFromService(texts: string[]): Promise<EmbeddingRes
     }
 
     return { embeddings: payload.embeddings, model };
+  } catch (error) {
+    // Only the timeout aborts this request. Report it as the timeout, not as
+    // whatever AbortError shape the runtime's fetch rejects with.
+    if (controller.signal.aborted && controller.signal.reason instanceof Error) {
+      throw controller.signal.reason;
+    }
+    throw error;
   } finally {
     clearTimeout(timeout);
   }
+}
+
+/**
+ * Send `texts` to the service as consecutive requests within the count and
+ * byte budgets, each with a timeout sized to its texts. Requests are serial,
+ * so one batch never stacks work on the single embeddings service, and a slow
+ * response paces the next request. A request failing after earlier ones
+ * succeeded throws {@link PartialEmbeddingError} carrying the vectors so far.
+ */
+async function embedThroughService(texts: string[]): Promise<EmbeddingResult> {
+  const embeddings: number[][] = [];
+  let model = getExpectedEmbeddingModel();
+  const requests = planEmbeddingRequests(texts);
+  for (const { start, end } of requests) {
+    const timeoutMs = embeddingRequestTimeoutMs(end - start, getTimeoutMs());
+    const startedAt = Date.now();
+    let result: EmbeddingResult;
+    try {
+      result = await fetchEmbeddingsFromService(texts.slice(start, end), timeoutMs);
+    } catch (error) {
+      if (embeddings.length === 0) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      throw new PartialEmbeddingError(message, embeddings, model);
+    }
+    embeddings.push(...result.embeddings);
+    model = result.model;
+    // Also after the last request: the run reports completion later, so the
+    // next batch is dispatched later too.
+    const pauseMs = embeddingRequestPauseMs(Date.now() - startedAt, timeoutMs);
+    if (pauseMs > 0) await new Promise((resolve) => setTimeout(resolve, pauseMs));
+  }
+  return { embeddings, model };
 }
 
 export async function batchGenerateEmbeddings(
@@ -126,7 +173,7 @@ export async function batchGenerateEmbeddings(
   const clamped = texts.map((t) => truncateToBytes(t, MAX_EMBEDDING_TEXT_BYTES));
 
   if (process.env.EMBEDDINGS_SERVICE_URL) {
-    return fetchEmbeddingsFromService(clamped);
+    return embedThroughService(clamped);
   }
 
   // The launcher prepares the ONNX component before the worker claims jobs.
