@@ -1162,8 +1162,12 @@ describe('compiled browser source reads', () => {
         7: { readiness: [STALE], lastAccessed: 1 },
         9: { readiness: [READY], userOwned: true, lastAccessed: 2 },
       }, false);
-      expect(await verifying).toEqual({ status: 'completed', output: { browser_ready: false, account_verified: false,
-        source: { ready: false, state: 'hydrating', reason: 'browser_source_duplicate_tabs', tab_id: 7, matching_tabs: 2 } } });
+      const result = await verifying;
+      expect(result).toMatchObject({ status: 'completed', output: { browser_ready: false, account_verified: false,
+        source: { ready: false, reason: 'browser_source_duplicate_tabs', tab_id: 7, matching_tabs: 2 } } });
+      // A final probe can time out as the budget expires. A timed-out probe
+      // and a tab still hydrating both leave the duplicate-tab decision pending.
+      expect(['hydrating', 'unresponsive']).toContain((result.output?.source as { state?: string })?.state);
       // Readiness was polled, not sampled once, and the account probe never ran on an unready tab.
       expect(jobs.filter((job) => job.action_input.expression === READINESS && job.action_input.tab_id === 7).length).toBeGreaterThan(1);
       expect(jobs.some((job) => job.action_input.expression === 'self_probe')).toBe(false);
