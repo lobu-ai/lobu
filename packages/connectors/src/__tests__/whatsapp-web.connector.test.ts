@@ -852,6 +852,154 @@ describe("readiness over the generic chrome bridge", () => {
   });
 });
 
+// ── several WhatsApp Web tabs in one browser ───────────────────────────
+
+/**
+ * WhatsApp keeps ONE tab per browser profile connected; every other tab shows
+ * "open in another window" and never hydrates. One page per tab: its own
+ * adapter answers, and a user-owned tab refuses evaluation the way the
+ * extension does without its "Manage open tabs" grant.
+ */
+interface FakeTab {
+  probe: unknown;
+  read_messages?: unknown;
+  send_message?: unknown;
+  active?: boolean;
+  userOwned?: boolean;
+  discarded?: boolean;
+}
+
+const STALE = {
+  ok: false,
+  error: { state: "hydrating", reason: "collections_unavailable" },
+};
+
+function makeTabsDispatcher(
+  persistentTab: number,
+  tabs: Record<number, FakeTab>,
+  { manageTabsGranted = false }: { manageTabsGranted?: boolean } = {},
+) {
+  const installed = new Set<number>();
+  const dispatch = async (action: string, input: Record<string, unknown>) => {
+    input = constrainBrowserInput(connector.definition.browser, action, input);
+    if (action === "navigate") return { tab_id: persistentTab, current_url: input.url };
+    if (action === "list_tabs") {
+      return {
+        tabs: [
+          ...Object.entries(tabs).map(([id, tab]) => ({
+            tab_id: Number(id), url: "https://web.whatsapp.com/", active: tab.active === true,
+            discarded: tab.discarded === true, last_accessed: Number(id),
+          })),
+        ],
+      };
+    }
+    if (action !== "evaluate") return {};
+    const tabId = Number(input.tab_id);
+    const tab = tabs[tabId];
+    if (!tab) throw new Error(`No tab with id: ${tabId}`);
+    if (tab.userOwned && !manageTabsGranted && tabId !== persistentTab) {
+      throw Object.assign(
+        new Error(`evaluate: tab ${tabId} is the user's tab.`),
+        { code: "PRECONDITION_FAILED" },
+      );
+    }
+    const expression = String(input.expression ?? "");
+    if (expression.includes("a.version ===")) return { value: installed.has(tabId) };
+    const match = expression.match(/a\.invoke\((\{[\s\S]*\})\);/);
+    if (!match?.[1]) {
+      installed.add(tabId);
+      return { value: undefined };
+    }
+    const request = JSON.parse(match[1]) as { op: keyof FakeTab };
+    return {
+      value: tab[request.op] ?? {
+        ok: false, error: { state: "unsupported_operation", reason: request.op },
+      },
+    };
+  };
+  return { dispatch } as never;
+}
+
+describe("several WhatsApp Web tabs in the paired browser", () => {
+  it("reads from the connected tab, not the stale persistent one", async () => {
+    const dispatcher = makeTabsDispatcher(7, {
+      7: { probe: STALE, active: true, read_messages: readResponse([message("from-stale")]) },
+      9: { probe: READY, read_messages: readResponse([message("from-live")]) },
+    });
+    const result = await liveRead(dispatcher);
+    expect(result.rows.map((row) => row.id)).toEqual(["from-live"]);
+  });
+
+  it("sends through the connected tab when the user granted tab management", async () => {
+    const dispatcher = makeTabsDispatcher(
+      7,
+      {
+        7: { probe: STALE, active: true },
+        9: {
+          probe: READY, userOwned: true,
+          send_message: { ok: true, sent: true, chat_jid: "1@s.whatsapp.net", message_id: "3EBLIVE" },
+        },
+      },
+      { manageTabsGranted: true },
+    );
+    const result = await connector.execute({
+      actionKey: "send_message",
+      input: { chat_jid: "1@s.whatsapp.net", text: "hi" },
+      credentials: null,
+      sessionState: { account_id: "15550000001@c.us" },
+      config: {},
+      browser: dispatcher,
+    } as never);
+    expect(result).toMatchObject({ success: true, output: { message_id: "3EBLIVE" } });
+  });
+
+  it("names the extra tabs as a typed reason when no tab is connected", async () => {
+    const realNow = Date.now;
+    const start = realNow();
+    let probes = 0;
+    const dispatcher = makeTabsDispatcher(7, {
+      7: {
+        get probe() {
+          // Jump past the readiness budget once the loop has looked around.
+          if (++probes === 2) Date.now = () => start + 10 * 60_000;
+          return STALE;
+        },
+        active: true,
+      },
+      9: { probe: READY, userOwned: true },
+      11: { probe: STALE, discarded: true },
+    });
+    try {
+      await expect(liveRead(dispatcher)).rejects.toThrow(
+        /^\[lobu:dependency_unavailable:browser_source_duplicate_tabs\] WhatsApp Web is open in 3 tabs in the paired Chrome; only one can be connected at a time\. Close the extra WhatsApp tab\(s\), or allow "Manage open tabs".*collections_unavailable/,
+      );
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  it("keeps the hydration reason when the persistent tab is the only one", async () => {
+    const realNow = Date.now;
+    const start = realNow();
+    let probes = 0;
+    const dispatcher = makeTabsDispatcher(7, {
+      7: {
+        get probe() {
+          if (++probes === 2) Date.now = () => start + 10 * 60_000;
+          return STALE;
+        },
+      },
+    });
+    try {
+      await expect(liveRead(dispatcher)).rejects.toThrow(
+        /^\[lobu:dependency_unavailable:browser_source_hydrating\] WhatsApp Web hydrating: collections_unavailable/,
+      );
+    } finally {
+      Date.now = realNow;
+    }
+  });
+});
+
 // ── the action table ───────────────────────────────────────────────────
 
 describe("actions", () => {
