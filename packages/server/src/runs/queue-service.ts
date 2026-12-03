@@ -1843,46 +1843,31 @@ export async function createConnectorOperationRun(params: {
       prior.run_metadata && typeof prior.run_metadata === 'object'
         ? prior.run_metadata.browser_context
         : null;
+    // The browser context says who the run's tabs belong to, not what was
+    // requested. A keyed retry from another MCP session or conversation is the
+    // same request from the same principal, so it replays the original run and
+    // keeps its owner; rejecting it would push the caller to a fresh key and a
+    // second external side effect.
     const requestedBrowserContext = params.runMetadata?.browser_context ?? null;
-    // A browser context's identity is its flow and kind. The title is display
-    // only (the same flow may re-request with a new subject), and runs stored
-    // before the context lost its `id` still carry one.
-    const browserIdentity = (context: unknown) => {
-      const { flow_id, kind } = context as Record<string, unknown>;
-      return stableJson({ flow_id, kind });
-    };
-    const compatibleBrowserContext =
-      priorBrowserContext == null ||
-      requestedBrowserContext == null ||
-      browserIdentity(priorBrowserContext) === browserIdentity(requestedBrowserContext);
     const compatibleProvenance =
       (priorAutomationId == null || priorAutomationId === requestedAutomationId) &&
       (priorParentRunId == null || priorParentRunId === requestedParentRunId);
-    if (!sameRequest || !sameActivation || !compatibleProvenance || !compatibleBrowserContext) {
+    if (!sameRequest || !sameActivation || !compatibleProvenance) {
       throw new ToolUserError(
         `Action idempotency key '${params.idempotencyKey}' is already bound to a different request.`,
         409
       );
     }
     // Runs missing trusted provenance can be hydrated on an exact idempotent
-    // replay. The UPDATE repeats the compatibility checks atomically: another
+    // replay. The UPDATE repeats the provenance checks atomically: another
     // replica may stamp the row after the read above, and a conflicting winner
-    // must turn this replay into a 409 instead of being overwritten.
+    // must turn this replay into a 409 instead of being overwritten. A browser
+    // context is only filled when absent, so a concurrent stamp wins.
     if (
       (priorAutomationId == null && requestedAutomationId != null) ||
       (priorParentRunId == null && requestedParentRunId != null) ||
       (priorBrowserContext == null && requestedBrowserContext != null)
     ) {
-      const browserContextGuard =
-        requestedBrowserContext == null
-          ? sql`TRUE`
-          : sql`(
-              run_metadata->'browser_context' IS NULL
-              OR (
-                run_metadata->'browser_context'->'flow_id' = ${sql.json(requestedBrowserContext)}::jsonb->'flow_id'
-                AND run_metadata->'browser_context'->'kind' = ${sql.json(requestedBrowserContext)}::jsonb->'kind'
-              )
-            )`;
       const hydrated = await sql`
         UPDATE runs
         SET automation_id = COALESCE(automation_id, ${requestedAutomationId}),
@@ -1902,7 +1887,6 @@ export async function createConnectorOperationRun(params: {
           AND organization_id = ${params.organizationId}
           AND (automation_id IS NULL OR automation_id = ${requestedAutomationId})
           AND (parent_run_id IS NULL OR parent_run_id = ${requestedParentRunId})
-          AND ${browserContextGuard}
         RETURNING id
       `;
       if (hydrated.length === 0) {

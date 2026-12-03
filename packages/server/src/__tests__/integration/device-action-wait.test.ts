@@ -1055,14 +1055,20 @@ describe('createConnectorOperationRun — ephemeral expires_at semantics', () =>
     const { id: _retiredId, ...withoutId } = browserContext;
     expect((await createConnectorOperationRun({ ...request, runMetadata: { browser_context: withoutId } })).runId).toBe(first.runId);
 
+    // A retry from another flow replays the run and never takes over its owner.
     for (const different of [
       { ...withoutId, flow_id: 'conversation:different' },
       { ...withoutId, kind: 'mcp' },
     ]) {
-      await expect(
-        createConnectorOperationRun({ ...request, runMetadata: { browser_context: different } })
-      ).rejects.toThrow(/already bound to a different request/);
+      expect(
+        (await createConnectorOperationRun({ ...request, runMetadata: { browser_context: different } })).runId
+      ).toBe(first.runId);
     }
+    const [kept] = await sql`SELECT run_metadata FROM runs WHERE id = ${first.runId}`;
+    expect(kept.run_metadata.browser_context).toEqual(browserContext);
+    await expect(
+      createConnectorOperationRun({ ...request, operationInput: { url: 'https://different.example' } })
+    ).rejects.toThrow(/already bound to a different request/);
   });
 
   it.each([false, true])('replays a bare SDK operation without adopting its owner (legacy=%s)', async (legacy) => {
@@ -1109,7 +1115,7 @@ describe('createConnectorOperationRun — ephemeral expires_at semantics', () =>
     expect(row.run_metadata.browser_context).toEqual(contexts[winner]);
   });
 
-  it.each(['flow', 'kind', 'title', 'retired-id'] as const)('checks browser identity atomically during hydration (%s)', async (change) => {
+  it.each(['flow', 'kind', 'title', 'retired-id'] as const)('hydrates one browser owner atomically when keyed replays race (%s)', async (change) => {
     const org = await createTestOrganization();
     await insertChromeConnector(org.id);
     const connId = await insertChromeConnection(org.id);
@@ -1183,9 +1189,8 @@ describe('createConnectorOperationRun — ephemeral expires_at semantics', () =>
       }),
     ]);
 
-    const compatible = change === 'title' || change === 'retired-id';
-    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(compatible ? 2 : 1);
-    expect(results.filter((result) => result.status === 'rejected')).toHaveLength(compatible ? 0 : 1);
+    // Both replays converge on the run; the first stamp is never overwritten.
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(2);
     const [row] = await sql`
       SELECT run_metadata FROM runs
       WHERE organization_id = ${org.id}
