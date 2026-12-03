@@ -12,7 +12,7 @@
  *   - the batch is collected newest-first (created_at DESC)
  */
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../../index';
 import { triggerEmbedBackfill } from '../../../scheduled/trigger-embed-backfill';
 import { insertEvent } from '../../../utils/insert-event';
@@ -24,6 +24,7 @@ import {
   createTestOrganization,
   seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
+import { post } from '../../setup/test-helpers';
 
 const MODEL = 'Xenova/bge-base-en-v1.5';
 const DIM = 768;
@@ -187,10 +188,11 @@ describe('triggerEmbedBackfill query rewrite', () => {
   });
 
   it('re-enqueues the still-unembedded backlog after its run failed', async () => {
-    // A failed run is terminal; it must not dead-end the backlog.
+    // A failed run is terminal; it must not dead-end the backlog. It failed
+    // long enough ago that the failure backoff has elapsed.
     const sql = getTestDb();
     await sql`
-      UPDATE runs SET status = 'failed'
+      UPDATE runs SET status = 'failed', completed_at = now() - interval '1 hour'
       WHERE organization_id = ${orgId} AND run_type = 'embed_backfill' AND status = 'pending'
     `;
     const result = await triggerEmbedBackfill({} as Env);
@@ -271,5 +273,238 @@ describe('triggerEmbedBackfill org-per-tick cap (serialize)', () => {
     process.env.EMBED_BACKFILL_MAX_ORGS_PER_TICK = '2';
     const result = await triggerEmbedBackfill({} as Env);
     expect(result.runsCreated).toBe(2);
+  });
+});
+
+const FLEET_TOKEN = 'test-fleet-token';
+const WORKER_ID = 'fleet-embed-drain';
+
+/** Bulk-insert `count` unembedded memory events for an org, `ageSeconds` old, oldest first. */
+async function seedBacklog(
+  organizationId: string,
+  count: number,
+  label: string,
+  ageSeconds = 0
+): Promise<void> {
+  const sql = getTestDb();
+  await sql`
+    INSERT INTO events (organization_id, origin_id, title, payload_text, semantic_type, created_at)
+    SELECT ${organizationId}, ${label} || '-' || g, ${label} || ' ' || g,
+           ${label} || ' memory number ' || g, 'note',
+           clock_timestamp() - make_interval(secs => ${ageSeconds}::int) + g * interval '1 microsecond'
+    FROM generate_series(1, ${count}) AS g
+  `;
+}
+
+async function unembeddedCount(organizationId: string): Promise<number> {
+  const [row] = (await getTestDb()`
+    SELECT count(*)::int AS n
+    FROM events e
+    WHERE e.organization_id = ${organizationId}
+      AND NOT EXISTS (
+        SELECT 1 FROM event_embeddings emb
+        WHERE emb.event_id = e.id AND emb.embedding_model = ${MODEL} AND emb.chunk_index = 0
+      )
+  `) as unknown as Array<{ n: number }>;
+  return row!.n;
+}
+
+async function activeRuns(): Promise<Array<{ id: number; organization_id: string }>> {
+  return (await getTestDb()`
+    SELECT id::int AS id, organization_id FROM runs
+    WHERE run_type = 'embed_backfill' AND status IN ('pending', 'claimed', 'running')
+    ORDER BY id
+  `) as unknown as Array<{ id: number; organization_id: string }>;
+}
+
+interface ClaimedRun {
+  runId: number;
+  organizationId: string;
+  eventIds: number[];
+}
+
+/** Claim the next embed_backfill run through the real fleet poll lane. */
+async function claimRun(): Promise<ClaimedRun> {
+  const response = await post('/api/workers/poll', {
+    body: { worker_id: WORKER_ID, capabilities: {} },
+    token: FLEET_TOKEN,
+    env: { WORKER_API_TOKEN: FLEET_TOKEN },
+  });
+  expect(response.status).toBe(200);
+  const job = await response.json();
+  expect(job.run_type).toBe('embed_backfill');
+  const input = typeof job.action_input === 'string' ? JSON.parse(job.action_input) : job.action_input;
+  const [run] = (await getTestDb()`
+    SELECT organization_id FROM runs WHERE id = ${job.run_id}
+  `) as unknown as Array<{ organization_id: string }>;
+  return { runId: job.run_id, organizationId: run!.organization_id, eventIds: input.event_ids };
+}
+
+/**
+ * Finish a claimed run the way the worker does: fetch the batch's text, then
+ * report vectors for the first `embedCount` events (default: all), with an
+ * optional error for the rest.
+ */
+async function completeRun(
+  run: ClaimedRun,
+  options: { embedCount?: number; errorMessage?: string } = {}
+): Promise<void> {
+  const fetched = await post('/api/workers/fetch-events', {
+    body: { event_ids: run.eventIds },
+    token: FLEET_TOKEN,
+    env: { WORKER_API_TOKEN: FLEET_TOKEN },
+  });
+  expect(fetched.status).toBe(200);
+  const { events } = (await fetched.json()) as { events: Array<{ id: number }> };
+  const embedded = events.slice(0, options.embedCount ?? events.length);
+  await post('/api/workers/complete-embeddings', {
+    body: {
+      run_id: run.runId,
+      worker_id: WORKER_ID,
+      embeddings: embedded.map((event) => ({
+        event_id: event.id,
+        chunk_index: 0,
+        embedding: vec(),
+        embedding_model: MODEL,
+      })),
+      ...(options.errorMessage ? { error_message: options.errorMessage } : {}),
+    },
+    token: FLEET_TOKEN,
+    env: { WORKER_API_TOKEN: FLEET_TOKEN },
+  });
+}
+
+/** The completion queues the next batch asynchronously; wait for it. */
+async function waitForActiveRun(): Promise<void> {
+  await vi.waitFor(
+    async () => {
+      expect(await activeRuns()).toHaveLength(1);
+    },
+    { timeout: 15_000, interval: 50 }
+  );
+}
+
+describe('embed backfill drains continuously through the worker lane', () => {
+  let originalModel: string | undefined;
+  let originalBatch: string | undefined;
+  let orgA: string;
+  let orgB: string;
+
+  beforeEach(async () => {
+    originalModel = process.env.EMBEDDINGS_MODEL;
+    originalBatch = process.env.EMBED_BACKFILL_BATCH_SIZE;
+    process.env.EMBEDDINGS_MODEL = MODEL;
+    await cleanupTestDatabase();
+    orgA = (await createTestOrganization({ name: 'Drain Org A' })).id;
+    orgB = (await createTestOrganization({ name: 'Drain Org B' })).id;
+  });
+
+  afterEach(() => {
+    if (originalModel === undefined) delete process.env.EMBEDDINGS_MODEL;
+    else process.env.EMBEDDINGS_MODEL = originalModel;
+    if (originalBatch === undefined) delete process.env.EMBED_BACKFILL_BATCH_SIZE;
+    else process.env.EMBED_BACKFILL_BATCH_SIZE = originalBatch;
+  });
+
+  it('chains each next batch from the completion, clamps the batch to 256, and drains past one batch', async () => {
+    process.env.EMBED_BACKFILL_BATCH_SIZE = '1000';
+    await seedBacklog(orgA, 600, 'bulk');
+
+    // The only scheduled tick in this test: every later batch is queued by
+    // the previous batch's completion.
+    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+
+    const batches: number[] = [];
+    while ((await activeRuns()).length > 0) {
+      const run = await claimRun();
+      batches.push(run.eventIds.length);
+      await completeRun(run);
+      if ((await unembeddedCount(orgA)) > 0) await waitForActiveRun();
+    }
+
+    expect(batches).toEqual([256, 256, 88]);
+    expect(await unembeddedCount(orgA)).toBe(0);
+  });
+
+  it('serves a newly arrived org between batches of a large backlog', async () => {
+    process.env.EMBED_BACKFILL_BATCH_SIZE = '256';
+    await seedBacklog(orgA, 600, 'large');
+    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+
+    const first = await claimRun();
+    expect(first.organizationId).toBe(orgA);
+    // A small backlog lands while the large one is mid-drain.
+    await seedBacklog(orgB, 3, 'small');
+    await completeRun(first);
+
+    const order: string[] = [first.organizationId];
+    while ((await unembeddedCount(orgA)) + (await unembeddedCount(orgB)) > 0) {
+      await waitForActiveRun();
+      const run = await claimRun();
+      order.push(run.organizationId);
+      await completeRun(run);
+    }
+
+    expect(order).toEqual([orgA, orgB, orgA, orgA]);
+  });
+
+  it('backs off after an embedding failure, then retries the batch it did not finish', async () => {
+    process.env.EMBED_BACKFILL_BATCH_SIZE = '256';
+    await seedBacklog(orgA, 10, 'flaky');
+    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+
+    const failed = await claimRun();
+    // Six vectors land before the embeddings service errors on the rest.
+    await completeRun(failed, {
+      embedCount: 6,
+      errorMessage: 'Embeddings service error (503): overloaded',
+    });
+
+    const sql = getTestDb();
+    const [run] = (await sql`
+      SELECT status FROM runs WHERE id = ${failed.runId}
+    `) as unknown as Array<{ status: string }>;
+    expect(run!.status).toBe('failed');
+    expect(await unembeddedCount(orgA)).toBe(4);
+
+    // No hot retry: neither the failed completion nor a tick inside the
+    // backoff window queues another run.
+    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(0);
+    expect(await activeRuns()).toHaveLength(0);
+
+    await sql`
+      UPDATE runs SET completed_at = now() - interval '1 hour' WHERE id = ${failed.runId}
+    `;
+    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+    const retry = await claimRun();
+    expect(retry.eventIds).toHaveLength(4);
+    expect(failed.eventIds).toEqual(expect.arrayContaining(retry.eventIds));
+    await completeRun(retry);
+    expect(await unembeddedCount(orgA)).toBe(0);
+  });
+
+  it('finds an org whose only backlog is older than the recent window on the five-minute dormant scan', async () => {
+    await seedBacklog(orgB, 3, 'dormant', 3600);
+    // 5,000 newer text events, all embedded, push org B's rows below the window.
+    await seedBacklog(orgA, 5000, 'recent');
+    await getTestDb()`
+      INSERT INTO event_embeddings (event_id, chunk_index, embedding, embedding_model)
+      SELECT e.id, 0, array_fill(0.1::real, ARRAY[${DIM}::int])::vector, ${MODEL}
+      FROM events e WHERE e.organization_id = ${orgA}
+    `;
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-03T15:04:00Z'));
+      expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(0);
+
+      vi.setSystemTime(new Date('2026-12-03T15:05:00Z'));
+      expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+    const run = await claimRun();
+    expect(run.organizationId).toBe(orgB);
+    expect(run.eventIds).toHaveLength(3);
   });
 });

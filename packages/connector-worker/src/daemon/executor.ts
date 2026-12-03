@@ -25,6 +25,7 @@ import { reportTerminalFailure } from './terminal-failure.js';
 import { completeActionOnce, completeSyncOnce } from './terminal-delivery.js';
 import type { SyncExecutor, ExecutorResult } from '../executor/interface.js';
 import { envelopeToContentItem } from '../executor/runtime.js';
+import { PartialEmbeddingError } from '../embeddings-requests.js';
 import { withoutDeploymentProviderKeys } from '../env.js';
 
 /**
@@ -912,12 +913,7 @@ async function executeEmbedBackfillRun(
       embedding_model: string;
     }> = [];
     let batchError: string | undefined;
-    try {
-      // Dynamic: the headless shell package ships without the embeddings
-      // provider stack, so a static import would pull it into every daemon
-      // bundle. Loaded only when a feed actually has text to embed.
-      const { batchGenerateEmbeddings } = await import('../embeddings.js');
-      const { embeddings, model } = await batchGenerateEmbeddings(pending.map((p) => p.text));
+    const collect = (embeddings: number[][], model: string) => {
       for (let i = 0; i < pending.length; i++) {
         const embedding = embeddings[i];
         if (embedding) {
@@ -929,28 +925,37 @@ async function executeEmbedBackfillRun(
           });
         }
       }
+    };
+    try {
+      // Dynamic: the headless shell package ships without the embeddings
+      // provider stack, so a static import would pull it into every daemon
+      // bundle. Loaded only when a feed actually has text to embed.
+      const { batchGenerateEmbeddings } = await import('../embeddings.js');
+      const { embeddings, model } = await batchGenerateEmbeddings(pending.map((p) => p.text));
+      collect(embeddings, model);
     } catch (err) {
-      // Do NOT swallow this into a "completed with 0" run. A batch failure here
-      // (e.g. the service rejecting an oversized text, or a transient outage)
-      // must mark the run FAILED so the same events get re-queued and the
-      // failure is visible — otherwise the batch is silently dropped forever.
+      // Do NOT swallow this into a "completed" run. A batch failure here (e.g.
+      // the service rejecting an oversized text, timing out, or a transient
+      // outage) must mark the run FAILED so the rest get re-queued, the
+      // dispatcher backs off, and the failure is visible. Vectors from the
+      // requests that succeeded before the failure are still submitted.
+      if (err instanceof PartialEmbeddingError) collect(err.embeddings, err.model);
       batchError = err instanceof Error ? err.message : String(err);
       log.debug(`[executor] Batch embedding failed for run ${run_id}:`, err);
     }
 
-    // Submit embeddings back to the API. When the batch produced nothing because
-    // it errored, forward the error so the run is finalized as `failed`
-    // (completeEmbeddings marks it failed when given an error_message + empty
-    // embeddings) rather than as a no-op success.
+    // Submit embeddings back to the API with any error, so completeEmbeddings
+    // keeps the vectors it got and finalizes the run as `failed` rather than
+    // as a success.
     await client.completeEmbeddings({
       run_id,
       worker_id: client.id,
       embeddings: results,
-      ...(results.length === 0 && batchError ? { error_message: batchError } : {}),
+      ...(batchError ? { error_message: batchError } : {}),
     });
 
-    if (results.length === 0 && batchError) {
-      return { itemsCollected: 0, error: batchError };
+    if (batchError) {
+      return { itemsCollected: results.length, error: batchError };
     }
 
     log.info(
