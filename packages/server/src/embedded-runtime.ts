@@ -25,8 +25,9 @@ import {
 	mkdirSync,
 	readFileSync,
 	realpathSync,
+	statSync,
 } from "node:fs";
-import type { Stats } from "node:fs";
+import type { BigIntStats, Stats } from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -505,24 +506,29 @@ export function ensureEmbeddedPgTraversal(
  * embedded Postgres running on the data directory. A second postmaster then
  * fails PostgreSQL's own lock check, so boot names the holder instead.
  *
- * Reports a PID only when it is alive AND `ps` shows a postgres executable
- * started with `-D <dataDir>`, which is how embedded-postgres starts the
- * postmaster. Every other case is left to PostgreSQL:
+ * Reports a PID only when it is alive, is a postgres executable, and its
+ * working directory is this data directory (same device and inode). The
+ * postmaster changes into its data directory before it writes the lock, so
+ * this holds whatever path spelling started it (relative, symlinked, with
+ * spaces) and never matches a cluster on another directory. Every other case
+ * is left to PostgreSQL:
  *   - no lock file: a clean stop removes it;
  *   - a PID that is gone (ESRCH) or belongs to another user (EPERM, which
  *     cannot be this user's cluster): PostgreSQL treats the lock as stale,
  *     removes it itself, and starts;
- *   - a live PID that the OS has reused for another process, or no usable
- *     `ps`: PostgreSQL refuses with its own "lock file already exists" reason,
- *     which the start wrapper carries into the boot error.
+ *   - a live PID the OS has reused for another process, or no usable `ps` or
+ *     working-directory lookup: PostgreSQL refuses with its own "lock file
+ *     already exists" reason, which the start wrapper carries into the error.
  * Nothing here removes or rewrites the lock.
  */
 function livePostmasterPid(dataDir: string): number | null {
 	let pid: number;
+	let dataDirId: BigIntStats;
 	try {
 		pid = Number(
 			readFileSync(join(dataDir, "postmaster.pid"), "utf8").split("\n", 1)[0],
 		);
+		dataDirId = statSync(dataDir, { bigint: true });
 	} catch {
 		return null;
 	}
@@ -533,22 +539,41 @@ function livePostmasterPid(dataDir: string): number | null {
 	} catch {
 		return null;
 	}
-	const ps = (field: string): string => {
-		const result = spawnSync("ps", ["-ww", "-o", `${field}=`, "-p", String(pid)], {
+	// `comm` is the executable: its full path on macOS, its name on Linux.
+	const comm = spawnSync("ps", ["-ww", "-o", "comm=", "-p", String(pid)], {
+		encoding: "utf8",
+		timeout: 2_000,
+	});
+	if (comm.status !== 0 || basename(String(comm.stdout).trim()) !== "postgres") {
+		return null;
+	}
+	const cwd = processWorkingDirectory(pid);
+	return cwd !== null && cwd.dev === dataDirId.dev && cwd.ino === dataDirId.ino
+		? pid
+		: null;
+}
+
+/**
+ * Device and inode of `pid`'s working directory, or null when it cannot be
+ * read. Linux exposes it as `/proc/<pid>/cwd`; elsewhere (macOS) `lsof`
+ * reports its path, on the line that `-F n` prefixes with `n`.
+ */
+function processWorkingDirectory(pid: number): BigIntStats | null {
+	try {
+		if (process.platform === "linux") {
+			return statSync(`/proc/${pid}/cwd`, { bigint: true });
+		}
+		const lsof = spawnSync("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-F", "n"], {
 			encoding: "utf8",
 			timeout: 2_000,
 		});
-		return result.status === 0 && typeof result.stdout === "string"
-			? result.stdout.trim()
-			: "";
-	};
-	// `comm` is the executable: its full path on macOS, its name on Linux.
-	if (basename(ps("comm")) !== "postgres") return null;
-	// Space-delimited, so `pgdata` cannot match a `pgdata2` argument.
-	const command = ` ${ps("command")} `;
-	return [dataDir, resolve(dataDir)].some((dir) => command.includes(` -D ${dir} `))
-		? pid
-		: null;
+		const name = lsof.status === 0
+			? String(lsof.stdout).split("\n").find((line) => line.startsWith("n"))
+			: undefined;
+		return name ? statSync(name.slice(1), { bigint: true }) : null;
+	} catch {
+		return null;
+	}
 }
 
 function livePostmasterError(pid: number, dataDir: string): BootConfigError {
@@ -556,9 +581,8 @@ function livePostmasterError(pid: number, dataDir: string): BootConfigError {
 		[
 			`Embedded PostgreSQL is already running on this data directory (PID ${pid}).`,
 			`  data directory: ${resolve(dataDir)}`,
-			"A previous `lobu run` exited without stopping it, or another `lobu run` is still using it.",
-			`Stop it with \`kill -INT ${pid}\` (PostgreSQL's fast shutdown), then start Lobu again.`,
-			"If another `lobu run` is still using it, stop that one instead.",
+			"If another `lobu run` is still using this data directory, stop that one.",
+			`Otherwise a previous \`lobu run\` exited without stopping it: stop it with \`kill -INT ${pid}\` (PostgreSQL's fast shutdown), then start Lobu again.`,
 		].join("\n"),
 	);
 }
@@ -573,6 +597,10 @@ const POSTGRES_OUTPUT_LINES = 20;
 export async function startEmbeddedRuntime(): Promise<EmbeddedRuntime> {
 	const dataRoot = resolveDataRoot();
 	const pgDataDir = join(dataRoot, ".lobu", "pgdata");
+	// Before any boot side effect (pgvector staging, root traversal grants), so
+	// refusing leaves nothing to undo.
+	const livePid = livePostmasterPid(pgDataDir);
+	if (livePid !== null) throw livePostmasterError(livePid, pgDataDir);
 
 	// Embedded-only env defaults. Single-user mode: the embedded runner spawns
 	// its own DB, seeds one bootstrap user, and is used by exactly one operator
@@ -674,8 +702,6 @@ export async function startEmbeddedRuntime(): Promise<EmbeddedRuntime> {
 	let embeddingsChild: ChildProcess | null = null;
 	let postgresStarted = false;
 	try {
-		const livePid = livePostmasterPid(pgDataDir);
-		if (livePid !== null) throw livePostmasterError(livePid, pgDataDir);
 		// initdb refuses a non-empty datadir; skip it when the cluster already
 		// exists so restarts reuse the same data instead of erroring.
 		if (!existsSync(join(pgDataDir, "PG_VERSION"))) {

@@ -210,6 +210,7 @@ describe("reportBootFailure", () => {
 	it.each([
 		["undefined", undefined, "undefined"],
 		["a string", "pg exited", "pg exited"],
+		["a whitespace-only string", "\n", "string"],
 		["an empty-message error with a code", Object.assign(new Error(""), { code: "ECONNREFUSED" }), "ECONNREFUSED"],
 	])("names the failure when boot rejects with %s", async (_label, rejection, expected) => {
 		const { reportBootFailure } = await import("../server-lifecycle");

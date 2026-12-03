@@ -213,19 +213,22 @@ export function serializeBootError(err: unknown): Record<string, unknown> {
  */
 function describeBootError(serialized: Record<string, unknown>): string {
 	if (!("message" in serialized)) {
-		const value = String(serialized.value);
+		const value = String(serialized.value).trim();
 		// Only null and undefined serialize without a `type`.
 		if (serialized.type === undefined) return `boot rejected with ${value} instead of an error`;
 		return value || `empty ${serialized.type}`;
 	}
 	const message = String(serialized.message).trim();
 	const code = serialized.code === undefined ? "" : String(serialized.code);
-	const name = code && !message.includes(code)
-		? `${serialized.type} [${code}]`
-		: String(serialized.type);
+	// An anonymous error class serializes an empty constructor name.
+	const type = String(serialized.type || "Error");
+	const name = code && !message.includes(code) ? `${type} [${code}]` : type;
 	if (message) return `${name}: ${message}`;
-	const cause = serialized.cause as Record<string, unknown> | undefined;
-	return cause ? `${name}: ${describeBootError(cause)}` : `${name} with no message`;
+	const nested = serialized.cause ??
+		(Array.isArray(serialized.errors) ? serialized.errors[0] : undefined);
+	return nested
+		? `${name}: ${describeBootError(nested as Record<string, unknown>)}`
+		: `${name} with no message`;
 }
 
 /**
