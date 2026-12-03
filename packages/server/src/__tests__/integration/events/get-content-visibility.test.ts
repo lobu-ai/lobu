@@ -1472,11 +1472,13 @@ describe('getContent > per-row indexing_status', () => {
       args: () => ({ query: 'indexingprobe', limit: 100 }),
       returns: () => [completedId, previousModelId, pendingId, headId],
     },
-  ])('$branch: every row carries the status the exact read reports', async ({ args, returns }) => {
+  ])('$branch: every row carries the status the exact read reports', async ({ branch, args, returns }) => {
     const result = await getContent(args() as never, {} as never, memberCtx(aliceUser.id));
     const statuses = statusOf(result.content);
     for (const id of returns()) expect(statuses.has(id)).toBe(true);
     expect(statuses.has(bobPrivateId)).toBe(false);
+    // Only the superseded-history listing may return the replaced row.
+    expect(statuses.has(supersededId)).toBe(branch === 'include_superseded');
     for (const [id, status] of statuses) {
       expect(expected.has(id)).toBe(true);
       expect(status).toEqual(asStatus(expected.get(id)!));
