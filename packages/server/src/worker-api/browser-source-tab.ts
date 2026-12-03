@@ -65,7 +65,7 @@ export const DUPLICATE_SOURCE_TABS_REASON = 'browser_source_duplicate_tabs' as c
 export function duplicateSourceTabsMessage(tab: Pick<BrowserSourceTab, 'state' | 'matching_tabs'>, origins: string[]): string {
   const site = origins.map((origin) => new URL(origin).host).join(' / ');
   return `${site} is open in ${tab.matching_tabs} tabs in the paired Chrome and none of them is ready (Lobu's tab: ${tab.state}). `
-    + `Close the extra ${site} tabs, or allow "Manage open tabs" in Owletto Permissions so Lobu can use the one that is ready, then retry.`;
+    + `Close the extra ${site} tabs, or allow "Manage open tabs" in the Lobu extension's Permissions so Lobu can use the one that is ready, then retry.`;
 }
 
 /**

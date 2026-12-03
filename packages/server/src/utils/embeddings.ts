@@ -99,9 +99,31 @@ export function needsEmbeddingSql(eventAlias: string, model: string): string {
  * text is never indexed. Shared with `indexingStatusSql` so a reported
  * 'not_applicable' always matches what the backfill skips.
  */
+// The worker embeds `[title, payload_text].join(' ').trim()` and skips an
+// event whose text is empty once trimmed, so such an event never gets a vector
+// and must never be selected: each completion would queue it again. The check
+// trims ASCII whitespace, which does not depend on the database encoding. It
+// runs only on values up to BLANK_CHECK_MAX_BYTES (octet_length reads the
+// stored size), so a long text is never fetched or decompressed for it; values
+// between roughly 2 KiB and that cap may be fetched from TOAST. Text that is
+// blank only by Unicode whitespace, or longer than the cap, is held back by
+// the completed-run check instead.
+const BLANK_CHECK_MAX_BYTES = 4096;
+// The vertical tab is spelled as octal \013: Postgres documents no \v escape
+// for E'' strings, even where a version accepts it.
+const ASCII_WHITESPACE = "E' \\t\\n\\r\\f\\013'";
+
+/** The event has text the worker would embed (see BLANK_CHECK_MAX_BYTES). */
+function containsEmbeddingTextSql(alias: string): string {
+  const blank = (column: string) =>
+    `CASE WHEN octet_length(${alias}.${column}) > ${BLANK_CHECK_MAX_BYTES} THEN false
+          ELSE btrim(${alias}.${column}, ${ASCII_WHITESPACE}) = '' END`;
+  return `NOT (${blank('payload_text')} AND (${alias}.title IS NULL OR ${blank('title')}))`;
+}
+
 export function hasEmbeddableTextSql(eventAlias: string): string {
   const e = eventAlias;
-  return `(${e}.payload_text IS NOT NULL AND ${e}.payload_text != '')`;
+  return `(${e}.payload_text IS NOT NULL AND ${e}.payload_text != '' AND ${containsEmbeddingTextSql(e)})`;
 }
 
 /**
@@ -112,7 +134,7 @@ export function hasEmbeddableTextSql(eventAlias: string): string {
  *
  * - superseded: a newer row replaced it; supersede deletes its vectors and the
  *   backfill skips it, so it never returns to search.
- * - not_applicable: no payload text, so the backfill never queues it.
+ * - not_applicable: the backfill skips empty or blank text.
  * - completed: a representative vector exists under `model`.
  * - pending: the backfill still has to embed it, including every row embedded
  *   only under a previous model.

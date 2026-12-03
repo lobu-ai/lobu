@@ -5,6 +5,7 @@
 import { completeBrowserConnectionSetup } from '../../helpers/verify-browser-connection';
 import { selectedBrowserRequirement } from '../../../../connectors/browser-resource';
 import { checkBrowserConnectionSetup } from '../../helpers/browser-connection-setup';
+import { deviceAppConnectResult } from '../../../../connectors/device-app-readiness';
 import { getDb, pgBigintArray, type DbClient } from "../../../../db/client";
 import { OAUTH_ACCOUNT_BINDING_ERROR, oauthAccountOwnershipError } from '../../../../authz/oauth-account-ownership';
 import { connectionAccountStamp, lockOAuthAccountBinding } from '../../../../utils/oauth-connection-state';
@@ -124,6 +125,18 @@ async function handleConnectImpl(
 					opts?.install ? { install: opts.install } : undefined,
         )
       : undefined;
+
+  // A device app's connectors exist only once the caller's device pairs and
+  // advertises them: a bare connect returns the caller's ready connection or
+  // the pairing step. Anything else keeps the normal validation/create path.
+  const deviceAppResult = await deviceAppConnectResult({
+    args,
+    organizationId,
+    userId,
+    ownerSlug,
+    baseUrl,
+  });
+  if (deviceAppResult) return deviceAppResult;
 
   // Ensure connector is installed from bundled catalog if needed
 	await ensureConnectorInstalled({

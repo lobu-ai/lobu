@@ -105,6 +105,7 @@ import {
 import { authorizeRunForWorker } from "./shared";
 import { classifyRunOutcome } from "../runs/run-outcome";
 import { runLeaseFence, runOwnerFence } from "../runs/run-lease";
+import { dispatchNextEmbedBackfill } from "../scheduled/trigger-embed-backfill";
 import { redactedFailure, routeFailure } from '../diagnostics';
 
 type DbClient = ReturnType<typeof getDb>;
@@ -2317,30 +2318,32 @@ export async function completeEmbeddings(c: Context<{ Bindings: Env }>) {
 		if (denied) return denied;
 
 		const sql = getDb();
+		// Worker-reported text, so strip NUL first (see streamContent).
+		const workerError = req.error_message ? stripNul(req.error_message) : undefined;
 
 		if (!req.embeddings || req.embeddings.length === 0) {
-			if (req.error_message) {
+			if (workerError) {
 				// Guarded terminal transition (the status='running' AND claimed_by guard
 				// inside finalizeRun won't resurrect a reaped run). Ownership is already
-				// enforced by authorizeRunForWorker above. The message is worker-
-				// reported text, so strip NUL first (see streamContent).
-				req.error_message = stripNul(req.error_message);
+				// enforced by authorizeRunForWorker above.
 				await finalizeRun(sql, {
 					runId: req.run_id,
 					workerId: req.worker_id,
 					status: "failed",
 					extraSet: sql`,
-              error_message = ${req.error_message}`,
+              error_message = ${workerError}`,
 				});
-				return c.json({ success: false, error: req.error_message }, 400);
+				return c.json({ success: false, error: workerError }, 400);
 			}
-			// Empty batch means all events already had embeddings — mark completed
-			// (best-effort; the guard makes it a no-op on an already-finalized run).
+			// Empty batch: the events already had embeddings, or none had text to
+			// embed — mark completed (best-effort; the guard makes it a no-op on
+			// an already-finalized run).
 			await finalizeRun(sql, {
 				runId: req.run_id,
 				workerId: req.worker_id,
 				status: "completed",
 			});
+			dispatchNextEmbedBackfill({ emptyRunId: req.run_id });
 			return c.json({ success: true, updated: 0 });
 		}
 
@@ -2402,16 +2405,23 @@ export async function completeEmbeddings(c: Context<{ Bindings: Env }>) {
 
 		// Finalize AFTER the writes, and only as completed if nothing failed — a
 		// failed write must not be hidden behind a "completed" run; mark the run
-		// failed so the events get re-queued and the failure is visible. Headless
-		// backfills (run_id=-1) make finalizeRun a harmless no-op either way.
+		// failed so the events get re-queued and the failure is visible. The same
+		// holds when the worker stopped early on an embeddings error and reports
+		// only the vectors it got: those are kept, and the failed run makes the
+		// dispatcher back off and retry the rest. Headless backfills (run_id=-1)
+		// make finalizeRun a harmless no-op either way.
+		const failureMessages = [
+			...(workerError ? [workerError] : []),
+			...(failed > 0 ? [`${failed}/${byEventModel.size} event embedding writes failed`] : []),
+		];
 		await finalizeRun(sql, {
 			runId: req.run_id,
 			workerId: req.worker_id,
-			status: failed > 0 ? "failed" : "completed",
-			...(failed > 0
+			status: failureMessages.length > 0 ? "failed" : "completed",
+			...(failureMessages.length > 0
 				? {
 						extraSet: sql`,
-              error_message = ${`${failed}/${byEventModel.size} event embedding writes failed`}`,
+              error_message = ${failureMessages.join("; ")}`,
 					}
 				: {}),
 		});
@@ -2428,7 +2438,8 @@ export async function completeEmbeddings(c: Context<{ Bindings: Env }>) {
 			"Embedding backfill completed"
 		);
 
-		return c.json({ success: failed === 0, updated, failed });
+		if (failureMessages.length === 0) dispatchNextEmbedBackfill();
+		return c.json({ success: failureMessages.length === 0, updated, failed });
 	} catch (err: unknown) {
 		throw routeFailure(c, c.json({ error: errorMessage(err) }, 500), err, "[completeEmbeddings] Error");
 	}

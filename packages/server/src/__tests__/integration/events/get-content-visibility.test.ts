@@ -1304,6 +1304,8 @@ describe('getContent > per-row indexing_status', () => {
   let previousModelId: number;
   let pendingId: number;
   let noTextId: number;
+  let blankTextId: number;
+  let blankPayloadWithTitleId: number;
   let noTextWithVectorId: number;
   let supersededId: number;
   let headId: number;
@@ -1371,6 +1373,8 @@ describe('getContent > per-row indexing_status', () => {
     });
     pendingId = await row('indexingprobe awaiting the embed backfill');
     noTextId = await row('');
+    blankTextId = await row(' \t', { title: ' ' });
+    blankPayloadWithTitleId = await row(' \t', { title: 'indexingprobe usable title' });
     // A vector supplied inline does not change the contract: no text is not_applicable.
     noTextWithVectorId = await row('', { embedding: vector(5) });
     bobPrivateId = await row('indexingprobe bob private embedded row', {
@@ -1410,6 +1414,8 @@ describe('getContent > per-row indexing_status', () => {
       [previousModelId, 'pending'],
       [pendingId, 'pending'],
       [noTextId, 'not_applicable'],
+      [blankTextId, 'not_applicable'],
+      [blankPayloadWithTitleId, 'pending'],
       [noTextWithVectorId, 'not_applicable'],
       [supersededId, 'superseded'],
       [headId, 'pending'],
@@ -1433,6 +1439,8 @@ describe('getContent > per-row indexing_status', () => {
           previousModelId,
           pendingId,
           noTextId,
+          blankTextId,
+          blankPayloadWithTitleId,
           noTextWithVectorId,
           supersededId,
           bobPrivateId,
@@ -1454,7 +1462,7 @@ describe('getContent > per-row indexing_status', () => {
 
   // Rows each branch must return, so a branch cannot pass by dropping the row
   // whose status it is meant to prove.
-  const current = () => [completedId, previousModelId, pendingId, noTextId, noTextWithVectorId, headId];
+  const current = () => [completedId, previousModelId, pendingId, noTextId, blankTextId, blankPayloadWithTitleId, noTextWithVectorId, headId];
   it.each([
     { branch: 'date listing', args: () => ({ entity_id: entity.id, limit: 100 }), returns: current },
     {
