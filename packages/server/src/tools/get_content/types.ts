@@ -5,6 +5,7 @@
 import { type Static, Type } from '@sinclair/typebox';
 import type { ContentItem } from '@lobu/connector-sdk';
 import { SourceReadFailureSchema } from '@lobu/core/contracts/tools/manage-entity';
+import { toNumberOrUndefined } from '../../utils/content-search/types';
 
 // ============================================
 // Type Definitions
@@ -260,15 +261,9 @@ export function parseJson(value: unknown): any {
   return value;
 }
 
-export function toNumberOrUndefined(value: unknown): number | undefined {
-  return value != null ? Number(value) : undefined;
-}
-
 /** Preserve missing scores while parsing numeric database values. */
 export function toNullableScore(value: unknown): number | null {
-  if (value == null) return null;
-  const score = Number(value);
-  return Number.isFinite(score) ? score : null;
+  return toNumberOrUndefined(value) ?? null;
 }
 
 export function parseRecordArray(value: unknown): Record<string, unknown>[] {

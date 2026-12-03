@@ -311,8 +311,12 @@ async function main() {
   secrets.push(cookie);
   const sessionHeaders = { cookie, origin };
   mcp = await connect(bootstrap.device_token);
+  let searchOutputSchema;
   await check("MCP handshake, tools discovery and authentication", async () => {
     const { tools } = await mcp.listTools();
+    searchOutputSchema = tools.find(
+      (tool) => tool.name === "search_memory"
+    )?.outputSchema;
     for (const name of [
       "run_sdk",
       "query_sdk",
@@ -393,8 +397,18 @@ async function main() {
         include_public_catalogs: false,
         content_limit: 5,
       });
-      // Search's public MCP result is text. Match the event ID and unique
-      // payload in one record section, rather than across different hits.
+      // The smoke can also target releases that only advertised text results.
+      if (searchOutputSchema) {
+        const hit = recalled.structuredContent?.content?.find(
+          (row) => row.id === savedMemory.id
+        );
+        assert.ok(
+          hit?.text_content.includes(memoryMarker),
+          "A fresh MCP session could not recall the saved memory in structuredContent"
+        );
+        assert.equal(Object.hasOwn(hit, "similarity"), false);
+      }
+
       const records = recalled.content
         ?.filter((block) => block.type === "text")
         .flatMap((block) => block.text.split(/^#{1,6} /m));
@@ -404,7 +418,7 @@ async function main() {
             record.includes(`**Lobu event ID**: ${savedMemory.id}\n`) &&
             record.includes(memoryMarker)
         ),
-        "A fresh MCP session could not recall the saved memory"
+        "A fresh MCP session could not recall the saved memory in text"
       );
     }
   );
