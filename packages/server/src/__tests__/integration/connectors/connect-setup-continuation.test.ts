@@ -89,7 +89,7 @@ async function advertisePersonalChrome(
 		description: "Paired Chrome profile with screenshot and navigation actions.",
 		required_capability: "browser.debugger",
 		runtime: { platforms: ["chrome-extension"] },
-		feeds_schema: {},
+		feeds_schema: { open_tabs: { name: "Open Tabs", operations: ["read"] } },
 	} as unknown as DeviceConnectorManifest;
 	const [device] = await sql`
 		INSERT INTO device_workers (
@@ -767,7 +767,9 @@ describe("connections.connect — setup_required continuation", () => {
 			createDefaultFeed: false,
 		});
 		await assertPairingStep();
-		expect(await chromeLine()).toBe(unpairedLine);
+		const teammateChromeLine = await chromeLine();
+		expect(teammateChromeLine).toContain("connections.connect");
+		expect(teammateChromeLine).not.toContain("connection_id");
 
 		// Sub-connectors also need an optional permission after pairing; they
 		// keep the normal path.
@@ -842,6 +844,7 @@ describe("connections.connect — setup_required continuation", () => {
 		const chromeLine = discovery.results.find((line) => line.startsWith("connector 'chrome'"));
 		expect(chromeLine).toContain(`connection_id ${wired.id}`);
 		expect(chromeLine).toContain("client.operations.listAvailable");
+		expect(chromeLine).toContain("open_tabs");
 		expect(await connectChrome(client)).toMatchObject({
 			success: true,
 			return_value: { action: "connect", status: "active", connection_id: Number(wired.id) },
@@ -880,6 +883,19 @@ describe("connections.connect — setup_required continuation", () => {
 			call: { sdk_method: "connections.connect", arguments: [{ connector_key: "chrome" }] },
 			success_when: { path: "status", equals: "active" },
 		})).toBe(false);
+
+		expect(await client.runSdk<RunSdkResult>(
+			`export default async (_ctx, client) => client.connections.uninstallConnector("chrome");`,
+		)).toMatchObject({ success: true, return_value: { uninstalled: true } });
+		await reconcileDeviceCapabilities(user.id);
+		expect(await callerChromeRows(org.id, user.id)).toHaveLength(0);
+		const archived = await connectChrome(client);
+		expect(archived).toMatchObject({
+			success: true,
+			return_value: { status: "setup_required", next_action: "open_setup" },
+		});
+		expect(archived.return_value).not.toHaveProperty("completion_check");
+		expect(archived.return_value).not.toHaveProperty("install_url");
 	});
 
 	it("browser pairing: an explicit device uses normal binding validation instead of an older Chrome", async () => {

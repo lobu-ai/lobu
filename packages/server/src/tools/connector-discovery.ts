@@ -151,9 +151,12 @@ function deviceAppLine(
       const status = readiness.state === 'paired_suppressed'
         ? 'automatic connection is turned off for this user in this workspace'
         : `this user has no ${name} chosen to run it on in this workspace`;
+      const needsRestore = readiness.state === 'paired_suppressed' && !readiness.connectorInstalled;
       return `connector '${connectorKey}' (${name}) — PAIRED, but ${status}. ${lifecycleForCaller(
         ['connections.connect'],
-        `${connect} returns the device-selection step.`,
+        needsRestore
+          ? `${connect} returns instructions to restore the connector before selecting the device.`
+          : `${connect} returns the device-selection step.`,
         ctx
       )}`;
     }
@@ -322,7 +325,9 @@ export async function searchLiveConnectors(
           organizationId: workspaceCtx.organizationId,
           userId: ctx.userId,
         });
-        lines.push(deviceAppLine(connectorKey, app.name, app.description, readiness, ctx));
+        const line = deviceAppLine(connectorKey, app.name, app.description, readiness, ctx);
+        const feeds = feedKeysOf(definition?.detail);
+        lines.push(feeds ? `${line} Feed keys: ${feeds.join(', ')}.` : line);
       }
     }
     // Only the installed connectors that MATCH the query need a status — resolve

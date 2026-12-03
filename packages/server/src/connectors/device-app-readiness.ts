@@ -33,7 +33,7 @@ export type DeviceAppReadiness =
   /** A device serves it, but the workspace has no active connector definition yet. */
   | { state: 'connector_pending' }
   /** The caller opted out of automatic connection for all eligible devices. */
-  | { state: 'paired_suppressed' }
+  | { state: 'paired_suppressed'; connectorInstalled: boolean }
   /** A device serves it, but no runnable connection is chosen yet. */
   | { state: 'unpinned' }
   | { state: 'ready'; connection: { id: number; slug: string } };
@@ -74,14 +74,15 @@ export async function resolveDeviceAppReadiness(params: {
     return { state: 'ready', connection: { id: Number(ready.connection_id), slug: ready.slug } };
   }
   if (devices.length === 0) return { state: 'not_paired' };
-  if (!devices[0].connector_installed) return { state: 'connector_pending' };
+  const connectorInstalled = devices[0].connector_installed;
   const suppressionTargets = devices.some((device) => device.team_home)
     ? devices.map((device) => ({ deviceWorkerId: device.id, userId }))
     : [undefined];
   const suppressed = await Promise.all(suppressionTargets.map((teamPin) =>
     isDeviceAutowireSuppressed(sql, { organizationId, connectorKey, teamPin })
   ));
-  return suppressed.every(Boolean) ? { state: 'paired_suppressed' } : { state: 'unpinned' };
+  if (suppressed.every(Boolean)) return { state: 'paired_suppressed', connectorInstalled };
+  return connectorInstalled ? { state: 'unpinned' } : { state: 'connector_pending' };
 }
 
 /** Repeat the same bare connect until it reports the connection ready. */
@@ -131,6 +132,17 @@ export async function deviceAppConnectResult(params: {
         : undefined,
     };
   }
+  const setupUrl = ownerSlug && baseUrl ? buildConnectorAppUrl(ownerSlug, app.appId, baseUrl) : undefined;
+  if (readiness.state === 'paired_suppressed' && !readiness.connectorInstalled) {
+    return buildConnectionSetupContinuation({
+      action: 'connect',
+      connectorKey: args.connector_key,
+      setupFamily: app.setupFamily,
+      nextAction: 'open_setup',
+      instructions: `Automatic connection for ${app.name} is turned off and its workspace connector was removed. Ask Lobu support to restore the connector definition, then select the paired device in this workspace.`,
+      setupUrl,
+    });
+  }
   if (readiness.state !== 'not_paired' && readiness.state !== 'connector_pending') return null;
   const needsInstall = readiness.state === 'not_paired';
   return buildConnectionSetupContinuation({
@@ -142,7 +154,7 @@ export async function deviceAppConnectResult(params: {
       ? `This user has no ${app.name} paired to this workspace yet. Give the user the links: install the app from install_url, then sign in to Lobu in it to pair (setup_url, when present, shows this workspace's setup page). Pairing creates the connection; completion_check confirms it.`
       : `This user's ${app.name} is paired, but its connector is not available in this workspace yet. Ask the user to open the paired app and check setup_url when present. Use completion_check to confirm when the connection is active.`,
     installUrl: needsInstall ? app.installUrl : undefined,
-    setupUrl: ownerSlug && baseUrl ? buildConnectorAppUrl(ownerSlug, app.appId, baseUrl) : undefined,
+    setupUrl,
     completionCheck: repeatConnectUntilActive(args.connector_key),
   });
 }
