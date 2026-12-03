@@ -230,9 +230,12 @@ function createDbClient(connectionString: string, maxConnections?: number): Crea
     // own idle/lifetime settings; recycling every 20s on the client side
     // forces every spotty-traffic burst to pay a ~1s TCP+TLS handshake.
     idle_timeout: 0,
-    // Cap connection lifetime so long-lived sockets survive a finite duration
-    // (defends against PG-side state drift, certificate rotations, etc.).
-    max_lifetime: 60 * 30,
+    // max_lifetime stays at the postgres.js default: a random 30-60 minutes
+    // per pool slot. A fixed value expires every slot at once; PgBouncer
+    // (session mode) retires at most one server per server_lifetime/pool_size
+    // on release, so a synchronized reconnect hands the other backends to the
+    // new clients and they never recycle. Staggered expiry lets each release
+    // retire its backend, bounding the heap a long-lived backend retains.
     connection: {
       application_name: 'server',
     },
@@ -380,8 +383,8 @@ function getReadinessDb(): Sql {
       max: 1,
       // Keep the one connection warm between probes; only the first probe
       // after a connect or a max_lifetime recycle pays the handshake.
+      // max_lifetime: postgres.js default, see createDbClient.
       idle_timeout: 0,
-      max_lifetime: 60 * 30,
       connect_timeout: READINESS_CHECK_TIMEOUT_MS / 1000,
       // No statement_timeout startup GUC: PgBouncer rejects unsupported startup
       // parameters (see getLockDb). checkDatabaseReadiness bounds the round
@@ -460,9 +463,8 @@ export function getLockDb(): Sql {
     }
     lockDbSingleton = postgres(url, {
       max: 3,
-      // Match the main pool: keep connections; PG owns eviction.
+      // Match the main pool: keep connections, default staggered max_lifetime.
       idle_timeout: 0,
-      max_lifetime: 60 * 30,
       connection: {
         application_name: 'server-locks',
         // Do NOT set lock_timeout here as a startup GUC — Neon/PgBouncer and
