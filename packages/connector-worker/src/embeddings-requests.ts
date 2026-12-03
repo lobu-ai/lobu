@@ -14,7 +14,11 @@
  */
 export const MAX_TEXTS_PER_EMBEDDING_REQUEST = 64;
 
-/** Request body budget: at most 16 texts at the per-text cap (`MAX_EMBEDDING_TEXT_BYTES`). */
+/**
+ * Request body budget, measured as JSON-encoded text: at most 16 plain texts
+ * at the per-text cap (`MAX_EMBEDDING_TEXT_BYTES`), fewer when escaping
+ * (quotes, control characters, backslashes) inflates them.
+ */
 export const MAX_BYTES_PER_EMBEDDING_REQUEST = 512 * 1024;
 
 /**
@@ -24,7 +28,7 @@ export const MAX_BYTES_PER_EMBEDDING_REQUEST = 512 * 1024;
  */
 const TEXTS_PER_TIMEOUT_BUDGET = 32;
 
-/** Consecutive `[start, end)` slices of `texts`, each within the count and byte budgets. */
+/** Consecutive `[start, end)` slices of `texts`, each within the count and JSON byte budgets. */
 export function planEmbeddingRequests(
   texts: readonly string[],
   maxTexts = MAX_TEXTS_PER_EMBEDDING_REQUEST,
@@ -34,7 +38,7 @@ export function planEmbeddingRequests(
   let start = 0;
   let bytes = 0;
   for (let i = 0; i < texts.length; i++) {
-    const size = Buffer.byteLength(texts[i]!, 'utf8');
+    const size = Buffer.byteLength(JSON.stringify(texts[i]!), 'utf8');
     // A slice always takes at least one text, so a single text over the byte
     // budget still goes out (alone) instead of looping forever.
     if (i > start && (i - start >= maxTexts || bytes + size > maxBytes)) {
@@ -54,10 +58,10 @@ export function embeddingRequestTimeoutMs(textCount: number, baseTimeoutMs: numb
 }
 
 /**
- * Pause before the next request of a batch. A request that used more than
- * half its timeout means the service is congested (other batches, live
- * queries, a constrained CPU): wait as long as it took, so the batch at most
- * halves its share of the service until latency recovers.
+ * Pause after a request of a batch. A request that used more than half its
+ * timeout means the service is congested (other batches, live queries, a
+ * constrained CPU): wait as long as it took, so backfill at most halves its
+ * share of the service until latency recovers.
  */
 export function embeddingRequestPauseMs(elapsedMs: number, timeoutMs: number): number {
   return elapsedMs > timeoutMs / 2 ? elapsedMs : 0;

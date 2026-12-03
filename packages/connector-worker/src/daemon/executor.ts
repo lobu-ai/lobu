@@ -887,7 +887,6 @@ async function executeEmbedBackfillRun(
         run_id,
         worker_id: client.id,
         embeddings: [],
-        error_message: 'All events already have embeddings',
       });
       return { itemsCollected: 0 };
     }

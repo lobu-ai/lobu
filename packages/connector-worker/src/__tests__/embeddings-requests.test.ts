@@ -40,6 +40,16 @@ describe('planEmbeddingRequests', () => {
     expect(sizes(slices)).toEqual([16, 16, 8]);
   });
 
+  test('counts JSON escaping against the byte budget', () => {
+    const quoted = '"'.repeat(MAX_EMBEDDING_TEXT_BYTES);
+    const slices = planEmbeddingRequests(Array.from({ length: 16 }, () => quoted));
+    for (const { start, end } of slices) {
+      const body = JSON.stringify(Array.from({ length: end - start }, () => quoted));
+      expect(Buffer.byteLength(body, 'utf8')).toBeLessThanOrEqual(MAX_BYTES_PER_EMBEDDING_REQUEST + end - start);
+    }
+    expect(sizes(slices)).toEqual([8, 8]);
+  });
+
   test('sends a single text over the byte budget on its own instead of dropping or looping', () => {
     const slices = planEmbeddingRequests(['a', 'x'.repeat(MAX_BYTES_PER_EMBEDDING_REQUEST + 1), 'b']);
     expect(slices).toEqual([

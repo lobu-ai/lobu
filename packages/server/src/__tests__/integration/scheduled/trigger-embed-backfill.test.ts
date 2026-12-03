@@ -483,28 +483,96 @@ describe('embed backfill drains continuously through the worker lane', () => {
     expect(await unembeddedCount(orgA)).toBe(0);
   });
 
-  it('finds an org whose only backlog is older than the recent window on the five-minute dormant scan', async () => {
+  it('ends a backlog of an exact batch multiple without hiding older backlog from the dormant scan', async () => {
+    process.env.EMBED_BACKFILL_BATCH_SIZE = '256';
     await seedBacklog(orgB, 3, 'dormant', 3600);
-    // 5,000 newer text events, all embedded, push org B's rows below the window.
-    await seedBacklog(orgA, 5000, 'recent');
+    // 5,000 embedded text events push org B's rows below the recent window.
+    await seedBacklog(orgA, 5000, 'filler', 1800);
     await getTestDb()`
       INSERT INTO event_embeddings (event_id, chunk_index, embedding, embedding_model)
       SELECT e.id, 0, array_fill(0.1::real, ARRAY[${DIM}::int])::vector, ${MODEL}
       FROM events e WHERE e.organization_id = ${orgA}
     `;
+    await seedBacklog(orgA, 512, 'exact');
 
+    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+    const batches: number[] = [];
+    while ((await activeRuns()).length > 0) {
+      const run = await claimRun();
+      expect(run.organizationId).toBe(orgA);
+      batches.push(run.eventIds.length);
+      await completeRun(run);
+      if ((await unembeddedCount(orgA)) > 0) await waitForActiveRun();
+    }
+    expect(batches).toEqual([256, 256]);
+
+    // Org A's last full batch now continues into nothing. That must not keep
+    // the dormant scan from finding org B.
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       vi.setSystemTime(new Date('2026-12-03T15:04:00Z'));
       expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(0);
-
       vi.setSystemTime(new Date('2026-12-03T15:05:00Z'));
-      expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+      await triggerEmbedBackfill({} as Env);
     } finally {
       vi.useRealTimers();
     }
+    await waitForActiveRun();
     const run = await claimRun();
     expect(run.organizationId).toBe(orgB);
+    expect(run.eventIds).toHaveLength(3);
+  });
+
+  it('finds an org buried below the window by another org bulk write while that org drains', async () => {
+    process.env.EMBED_BACKFILL_BATCH_SIZE = '256';
+    await seedBacklog(orgB, 3, 'buried', 60);
+    await seedBacklog(orgA, 5300, 'bulk');
+    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+
+    const first = await claimRun();
+    expect(first.organizationId).toBe(orgA);
+    // The run spans a dormant-scan cadence boundary, so the dispatch its
+    // completion triggers looks past org A for orgs the window cannot see.
+    await getTestDb()`UPDATE runs SET created_at = created_at - interval '5 minutes' WHERE id = ${first.runId}`;
+    await completeRun(first);
+
+    await waitForActiveRun();
+    const next = await claimRun();
+    expect(next.organizationId).toBe(orgB);
+    expect(next.eventIds).toHaveLength(3);
+  });
+
+  it('does not re-queue an event its completed run could not embed', async () => {
+    const sql = getTestDb();
+    await sql`
+      INSERT INTO events (organization_id, origin_id, payload_text, semantic_type)
+      VALUES (${orgA}, 'blank', '   ', 'note')
+    `;
+    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+    const run = await claimRun();
+    // The worker drops text that is empty once trimmed and reports no vectors.
+    await completeRun(run, { embedCount: 0 });
+
+    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(await activeRuns()).toHaveLength(0);
+    const [{ n }] = (await sql`
+      SELECT count(*)::int AS n FROM runs WHERE run_type = 'embed_backfill'
+    `) as unknown as Array<{ n: number }>;
+    expect(n).toBe(1);
+  });
+
+  it('does not back off for a run reaped before any worker claimed it', async () => {
+    await seedBacklog(orgA, 3, 'unclaimed');
+    const sql = getTestDb();
+    await sql`
+      INSERT INTO runs (organization_id, run_type, status, approval_status, action_input, created_at, completed_at, error_message)
+      SELECT ${orgA}, 'embed_backfill', 'timeout', 'auto',
+             jsonb_build_object('event_ids', jsonb_agg(e.id)), now(), now(), 'never claimed'
+      FROM events e WHERE e.organization_id = ${orgA}
+    `;
+    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+    const run = await claimRun();
     expect(run.eventIds).toHaveLength(3);
   });
 });

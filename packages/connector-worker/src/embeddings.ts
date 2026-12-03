@@ -137,7 +137,7 @@ async function embedThroughService(texts: string[]): Promise<EmbeddingResult> {
   const embeddings: number[][] = [];
   let model = getExpectedEmbeddingModel();
   const requests = planEmbeddingRequests(texts);
-  for (const [index, { start, end }] of requests.entries()) {
+  for (const { start, end } of requests) {
     const timeoutMs = embeddingRequestTimeoutMs(end - start, getTimeoutMs());
     const startedAt = Date.now();
     let result: EmbeddingResult;
@@ -150,10 +150,10 @@ async function embedThroughService(texts: string[]): Promise<EmbeddingResult> {
     }
     embeddings.push(...result.embeddings);
     model = result.model;
+    // Also after the last request: the run reports completion later, so the
+    // next batch is dispatched later too.
     const pauseMs = embeddingRequestPauseMs(Date.now() - startedAt, timeoutMs);
-    if (pauseMs > 0 && index < requests.length - 1) {
-      await new Promise((resolve) => setTimeout(resolve, pauseMs));
-    }
+    if (pauseMs > 0) await new Promise((resolve) => setTimeout(resolve, pauseMs));
   }
   return { embeddings, model };
 }
