@@ -10,8 +10,8 @@ CREATE TABLE public.event_embedding_outbox (
 );
 
 -- squawk-ignore require-concurrent-index-creation -- the outbox is empty in this transaction
-CREATE INDEX event_embedding_outbox_organization_enqueued_idx
-  ON public.event_embedding_outbox (organization_id, enqueued_at DESC);
+CREATE INDEX event_embedding_outbox_organization_due_idx
+  ON public.event_embedding_outbox (organization_id, next_attempt_at, enqueued_at, event_id);
 
 CREATE TABLE public.event_embedding_reconcile (
   embedding_model text PRIMARY KEY,

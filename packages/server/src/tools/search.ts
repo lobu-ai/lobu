@@ -1,4 +1,4 @@
-import { type EntityReadRestrictions, entityReadPolicySql, entityReadRestrictions, filterEntityReadRows } from "../authz/entity-read-policy";
+import { type EntityReadRestrictions, eventReadPolicySql, entityReadPolicySql, entityReadRestrictions, filterEntityReadRows } from "../authz/entity-read-policy";
 /**
  * Tool: search_memory
  *
@@ -41,12 +41,14 @@ import {
   connectionLinkedToBusinessEntitySql,
 } from '../authz/channel-about';
 import { entityLinkMatchSql, searchContentByText } from '../utils/content-search';
+import { INTERNAL_OPS_EXCLUSION_SQL, RECALL_BOOKKEEPING_EXCLUSION_SQL } from '../utils/content-search/sql-fragments';
+import { boundedQuery } from '../utils/bounded-read';
 import { CONTENT_RECALL_SNIPPET_CHARS } from '../utils/content-read-bounds';
 import { resolveBoundChannelRows, stripPlatformPrefix } from '../gateway/channels/bound-channels';
 import { filterChannelsForRequester } from '../authz/channel-visibility';
 import { redactConnectionRows } from '../utils/connection-config-redaction';
 import { toVectorLiteral } from '../utils/entity-management';
-import { generateQueryEmbedding } from '../utils/embeddings';
+import { embeddableEventTextSql, generateQueryEmbedding, getConfiguredEmbeddingModel, needsEmbeddingSql } from '../utils/embeddings';
 import { ToolUserError } from '../utils/errors';
 import { raceAbort } from '../utils/race-abort';
 import logger from '../utils/logger';
@@ -260,6 +262,16 @@ const sourceEntityCoverageFields = {
   more_source_entity_types: Type.Optional(Type.Boolean()),
 };
 
+const semanticPendingFields = {
+  semantic_pending: Type.Optional(Type.Integer({
+    minimum: 0,
+    description: 'Readable events awaiting the configured semantic index, within the recall scope. Omitted while the backlog is being reconciled or the bounded count is unavailable.',
+  })),
+  semantic_pending_capped: Type.Optional(Type.Boolean({
+    description: 'The pending count is a lower bound when true.',
+  })),
+};
+
 const WorkspaceCoverageSchema = Type.Object({
   workspace_slug: Type.String(),
   status: Type.Union([
@@ -276,6 +288,7 @@ const WorkspaceCoverageSchema = Type.Object({
   source_feeds: Type.Array(SourceFeedCoverageSchema),
   more_source_feeds: Type.Boolean(),
   ...sourceEntityCoverageFields,
+  ...semanticPendingFields,
 });
 type WorkspaceCoverage = Static<typeof WorkspaceCoverageSchema>;
 
@@ -301,6 +314,7 @@ const SearchCoverageSchema = Type.Object({
   source_feeds: Type.Array(SourceFeedCoverageSchema),
   more_source_feeds: Type.Boolean(),
   ...sourceEntityCoverageFields,
+  ...semanticPendingFields,
   workspaces: Type.Optional(Type.Array(WorkspaceCoverageSchema)),
 });
 type SearchCoverage = Static<typeof SearchCoverageSchema>;
@@ -616,6 +630,7 @@ function asWorkspaceCoverage(
     workspace_slug: workspace.slug,
     status: coverage?.status ?? 'complete',
     ...(coverage?.reason ? { reason: coverage.reason } : {}),
+    ...semanticPendingFieldsFrom(coverage),
     local_sources: coverage?.local_sources ?? [],
     source_queried: false,
     source_feed_discovery: coverage?.source_feed_discovery ?? 'complete',
@@ -1327,6 +1342,7 @@ export function mergeFederatedSearchResults(
           ),
         }
       : {}),
+    ...(workspaceCoverage.length === 1 ? semanticPendingFieldsFrom(workspaceCoverage[0]) : {}),
     workspaces: workspaceCoverage,
   };
 
@@ -1959,6 +1975,64 @@ async function coverageForLocalSources(
   return buildCoverage(workspaceSlug, local_sources, discovered);
 }
 
+type SemanticPendingCoverage = Pick<SearchCoverage, 'semantic_pending' | 'semantic_pending_capped'>;
+
+const SEMANTIC_PENDING_LIMIT = 1_000;
+const SEMANTIC_PENDING_TIMEOUT_MS = 200;
+
+function semanticPendingFieldsFrom(coverage?: SemanticPendingCoverage): SemanticPendingCoverage {
+  return coverage?.semantic_pending === undefined ? {} : {
+    semantic_pending: coverage.semantic_pending,
+    semantic_pending_capped: coverage.semantic_pending_capped,
+  };
+}
+
+/** Bound the count to queued work. Publish it only after the current model's history is reconciled. */
+async function countSemanticPending(gate: AuthzScope, ctx: RecallContext): Promise<SemanticPendingCoverage> {
+  const restrictions = ctx.sourceEntityTypes?.readRestrictions;
+  if (!restrictions) return {};
+  const model = getConfiguredEmbeddingModel();
+  const params: unknown[] = [gate.organizationId, model, ctx.contentAgentId ?? null];
+  const visibility = buildConnectionVisibilityClause({
+    organizationId: gate.organizationId,
+    userId: gate.principal,
+    personalMemoryPrincipal: gate.personalMemoryPrincipal,
+    baseParamIndex: params.length + 1,
+  });
+  params.push(...visibility.params);
+  const entityPredicate = ctx.entityId == null ? '' : `AND ${entityLinkMatchSql(`$${params.push(ctx.entityId)}::bigint`)}`;
+  const readPredicate = eventReadPolicySql(restrictions, 'f', params);
+  const timeout = AbortSignal.timeout(SEMANTIC_PENDING_TIMEOUT_MS);
+  const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout;
+  try {
+    const [row] = await boundedQuery<{ count: number }>(getDb(), `
+      SELECT (SELECT count(*)::int FROM (
+        SELECT 1 FROM event_embedding_outbox q
+        JOIN events f ON f.id = q.event_id AND f.organization_id = q.organization_id
+        WHERE q.organization_id = $1 AND f.superseded_by IS NULL
+          AND ($3::text IS NULL OR f.metadata->>'agent_id' = $3::text)
+          AND f.payload_text <> '' AND ${embeddableEventTextSql('f')}
+          AND ${needsEmbeddingSql('f', model)}
+          AND ${INTERNAL_OPS_EXCLUSION_SQL}
+          AND ${RECALL_BOOKKEEPING_EXCLUSION_SQL}
+          AND ${readPredicate}
+          ${ctx.excludeWorkspaceAudit ? `AND NOT (f.metadata ? '_lobu_workspace_audit')` : ''}
+          ${visibility.sql}
+          ${entityPredicate}
+        LIMIT ${SEMANTIC_PENDING_LIMIT + 1}
+      ) visible) AS count
+      FROM event_embedding_reconcile
+      WHERE embedding_model = $2 AND completed_at IS NOT NULL
+    `, params, { signal, statementTimeoutMs: SEMANTIC_PENDING_TIMEOUT_MS });
+    return row ? {
+      semantic_pending: Math.min(row.count, SEMANTIC_PENDING_LIMIT),
+      semantic_pending_capped: row.count > SEMANTIC_PENDING_LIMIT,
+    } : {};
+  } catch {
+    return {};
+  }
+}
+
 /**
  * Report a local store that failed while the search still answered from the
  * rest. The caller gets partial coverage and no error reaches a span, so this
@@ -2016,12 +2090,13 @@ export async function gatherLocalRecall(
     ctx.sourceEntityTypes && ctx.entityId == null
       ? discoverSourceEntityTypes(gate, ctx.workspaceSlug, ctx.sourceEntityTypes)
       : null;
-  const [contentResult, conversationResult, sourceFeedsResult, sourceEntityTypesResult] =
+  const [contentResult, conversationResult, sourceFeedsResult, sourceEntityTypesResult, semanticPending] =
     await Promise.allSettled([
       contentPromise,
       conversationPromise,
       coveragePromise,
       sourceEntityTypesPromise,
+      countSemanticPending(gate, ctx),
     ]);
   ctx.signal?.throwIfAborted();
 
@@ -2058,6 +2133,9 @@ export async function gatherLocalRecall(
       ? (sourceEntityTypesResult as PromiseSettledResult<SourceEntityTypeDiscovery>)
       : undefined
   );
+  if (contentResult.status === 'fulfilled' && semanticPending.status === 'fulfilled') {
+    Object.assign(result.coverage, semanticPending.value);
+  }
   return result;
 }
 
