@@ -794,6 +794,16 @@ describe("connections.connect — setup_required continuation", () => {
 			return_value: { action: "connect", status: "active", connection_id: Number(wired.id) },
 		});
 		expect(await callerChromeRows(org.id, user.id)).toHaveLength(1);
+
+		// A saved pin is insufficient after the device moves to a different home.
+		const team = await createTestOrganization({ name: "Chrome Device New Home" });
+		await addUserToOrganization(user.id, team.id, "member");
+		await getTestDb()`UPDATE device_workers SET organization_id = ${team.id} WHERE id = ${wired.device_worker_id}::uuid`;
+		expect(await completionSatisfied(client, check)).toBe(false);
+		expect(await connectChrome(client)).toMatchObject({
+			success: true,
+			return_value: { status: "setup_required", next_action: "pair_browser" },
+		});
 	});
 
 	it("device app pairing: an unpinned Chrome connection asks for a device until one is chosen", async () => {

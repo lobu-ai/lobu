@@ -9,9 +9,8 @@
  * already apply rather than a definition of its own:
  *   - a connection is the caller's when they created it (reconciliation wires
  *     it as the device owner);
- *   - it is runnable when `describeMissingBrowserExecutionPin` accepts it;
- *   - a device serves this workspace under reconciliation's home rule
- *     (`readTeamDeviceHomes`; any other home serves the personal workspace);
+ *   - its pin must name one of the caller's devices serving this workspace;
+ *   - a device serves this workspace under the shared device-home rule;
  *   - an explicit delete opts the connector out (`isDeviceAutowireSuppressed`).
  */
 
@@ -21,14 +20,12 @@ import type {
   ConnectionsArgs,
   ManageConnectionsResult,
 } from '@lobu/core/contracts/tools/manage-connections';
-import { findExistingPersonalOrg } from '../auth/personal-org-provisioning';
 import { getDb } from '../db/client';
 import { buildConnectionSetupContinuation } from '../tools/admin/helpers/connect-setup-continuation';
-import { describeMissingBrowserExecutionPin } from '../utils/connector-execution-placement';
 import { isDeviceAutowireSuppressed } from '../utils/device-autowire-suppression';
+import { deviceHomedInTeamSql, deviceServesWorkspaceSql } from '../utils/device-home';
 import { DEVICE_WORKER_FRESH_INTERVAL } from '../utils/device-liveness';
 import { buildConnectionUrl, buildConnectorAppUrl } from '../utils/url-builder';
-import { readTeamDeviceHomes } from '../worker-api/device-reconcile';
 
 export type DeviceAppReadiness =
   /** No device of the app serves this workspace for the caller. */
@@ -47,43 +44,37 @@ export async function resolveDeviceAppReadiness(params: {
 }): Promise<DeviceAppReadiness> {
   const { app, connectorKey, organizationId, userId } = params;
   const sql = getDb();
-  const connections = (await sql`
-    SELECT id, slug, status, device_worker_id FROM connections
-    WHERE organization_id = ${organizationId}
-      AND connector_key = ${connectorKey}
-      AND created_by = ${userId}
-      AND deleted_at IS NULL
-    ORDER BY status = 'active' DESC, device_worker_id IS NULL, id ASC
-  `) as unknown as Array<{ id: number; slug: string; status: string; device_worker_id: string | null }>;
-  const runnable = connections.find((row) =>
-    row.status === 'active' &&
-    describeMissingBrowserExecutionPin(connectorKey, row.device_worker_id) === null
-  );
-  if (runnable) {
-    return { state: 'ready', connection: { id: Number(runnable.id), slug: runnable.slug } };
+  const devices = await sql<{
+    id: string;
+    team_home: boolean;
+    connection_id: number | null;
+    slug: string | null;
+  }>`
+    SELECT dw.id, ${deviceHomedInTeamSql(sql)} AS team_home, c.id AS connection_id, c.slug
+    FROM device_workers dw
+    LEFT JOIN connector_definitions cd
+      ON cd.organization_id = ${organizationId}
+      AND cd.key = ${connectorKey} AND cd.status = 'active'
+    LEFT JOIN connections c
+      ON c.organization_id = cd.organization_id AND c.connector_key = cd.key
+      AND c.created_by = dw.user_id AND c.device_worker_id = dw.id
+      AND c.status = 'active' AND c.deleted_at IS NULL
+      AND dw.last_seen_at > now() - ${DEVICE_WORKER_FRESH_INTERVAL}::interval
+      AND (cd.required_capability IS NULL OR dw.capabilities ? cd.required_capability)
+    WHERE dw.user_id = ${userId} AND dw.platform = ${app.platform}
+      AND ${deviceServesWorkspaceSql(sql, organizationId)}
+    ORDER BY c.id NULLS LAST, dw.id
+  `;
+  const ready = devices.find((device) => device.connection_id !== null && device.slug !== null);
+  if (ready?.connection_id != null && ready.slug != null) {
+    return { state: 'ready', connection: { id: Number(ready.connection_id), slug: ready.slug } };
   }
-  if (connections.length > 0) return { state: 'unpinned' };
-
-  const [teamHomes, personalOrg, devices] = await Promise.all([
-    readTeamDeviceHomes(userId),
-    findExistingPersonalOrg(userId, sql),
-    sql`
-      SELECT id FROM device_workers
-      WHERE user_id = ${userId}
-        AND platform = ${app.platform}
-        AND last_seen_at > now() - ${DEVICE_WORKER_FRESH_INTERVAL}::interval
-    ` as unknown as Promise<Array<{ id: string }>>,
-  ]);
-  const serving = devices
-    .map((device) => String(device.id))
-    .filter((deviceId) => (teamHomes.get(deviceId) ?? personalOrg?.id) === organizationId);
-  if (serving.length === 0) return { state: 'not_paired' };
-  const suppressed = await Promise.all(serving.map((deviceId) =>
-    isDeviceAutowireSuppressed(sql, {
-      organizationId,
-      connectorKey,
-      teamPin: teamHomes.has(deviceId) ? { deviceWorkerId: deviceId, userId } : undefined,
-    })
+  if (devices.length === 0) return { state: 'not_paired' };
+  const suppressionTargets = devices.some((device) => device.team_home)
+    ? devices.map((device) => ({ deviceWorkerId: device.id, userId }))
+    : [undefined];
+  const suppressed = await Promise.all(suppressionTargets.map((teamPin) =>
+    isDeviceAutowireSuppressed(sql, { organizationId, connectorKey, teamPin })
   ));
   return suppressed.some(Boolean) ? { state: 'paired_suppressed' } : { state: 'unpinned' };
 }
