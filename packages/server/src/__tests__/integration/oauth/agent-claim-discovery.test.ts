@@ -309,6 +309,44 @@ describe('user_claimed flow — confidential client', () => {
     expect(reg.status).toBe(201);
     const client = (await reg.json()) as { client_id: string; client_secret: string };
 
+    // Registration refuses an authentication method the token endpoint lacks.
+    const unsupported = await call(app, 'POST', '/oauth/register', {
+      body: {
+        client_name: 'Unsupported Auth Agent',
+        grant_types: [DEVICE_GRANT, 'refresh_token'],
+        token_endpoint_auth_method: 'private_key_jwt',
+      },
+    });
+    expect(unsupported.status).toBe(400);
+    expect((await unsupported.json()) as { error: string }).toMatchObject({
+      error: 'invalid_client_metadata',
+    });
+    const [{ count: unsupportedRows }] = await sql`
+      SELECT count(*)::int AS count FROM oauth_clients WHERE client_name = 'Unsupported Auth Agent'
+    `;
+    expect(unsupportedRows).toBe(0);
+
+    // Device authorization verifies a presented secret (body or HTTP Basic)
+    // and still accepts a client_id alone; the token endpoint requires it.
+    const basic = (secret: string) =>
+      `Basic ${Buffer.from(`${client.client_id}:${secret}`).toString('base64')}`;
+    const deviceBody = { scope: 'mcp:read mcp:write', resource };
+    const wrongBody = await call(app, 'POST', '/oauth/device_authorization', {
+      body: { ...deviceBody, client_id: client.client_id, client_secret: 'wrong-secret' },
+    });
+    expect(wrongBody.status).toBe(400);
+    expect((await wrongBody.json()) as { error: string }).toMatchObject({ error: 'invalid_client' });
+    const wrongBasic = await call(app, 'POST', '/oauth/device_authorization', {
+      body: deviceBody,
+      headers: { Authorization: basic('wrong-secret') },
+    });
+    expect((await wrongBasic.json()) as { error: string }).toMatchObject({ error: 'invalid_client' });
+    const withBasic = await call(app, 'POST', '/oauth/device_authorization', {
+      body: deviceBody,
+      headers: { Authorization: basic(client.client_secret) },
+    });
+    expect(withBasic.status).toBe(200);
+
     const da = await call(app, 'POST', '/oauth/device_authorization', {
       body: { client_id: client.client_id, scope: 'mcp:read mcp:write', resource },
     });
@@ -380,8 +418,15 @@ describe('user_claimed flow — confidential client', () => {
     // Revoking the refresh token revokes every access token minted from it.
     const provider = new OAuthProvider(sql);
     expect(await provider.verifyAccessToken(tokens.access_token)).not.toBeNull();
+    const wrongRevoke = await call(app, 'POST', '/oauth/revoke', {
+      body: { token: tokens.refresh_token },
+      headers: { Authorization: basic('wrong-secret') },
+    });
+    expect(wrongRevoke.status).toBe(401);
+    expect(await provider.verifyAccessToken(tokens.access_token)).not.toBeNull();
     const revoke = await call(app, 'POST', '/oauth/revoke', {
-      body: { token: tokens.refresh_token, client_id: client.client_id, client_secret: client.client_secret },
+      body: { token: tokens.refresh_token },
+      headers: { Authorization: basic(client.client_secret) },
     });
     expect(revoke.status).toBe(200);
     expect(await provider.verifyAccessToken(tokens.access_token)).toBeNull();

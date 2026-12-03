@@ -135,7 +135,7 @@ describe("connected-app workspace grant revocation", () => {
 				response_type: "code", code_challenge: challenge, code_challenge_method: "S256",
 				scope, resource,
 			}, user.id, null, grants));
-			const device = await provider.createDeviceAuthorization(client.client_id, scope, resource ?? null);
+			const device = await provider.createDeviceAuthorization(client.client_id, undefined, scope, resource ?? null);
 			if ("error" in device) throw new Error(device.error);
 			expect(await provider.claimDeviceCodeForUser(device.user_code, user.id)).toBeTruthy();
 			expect(await provider.approveDeviceCode(device.user_code, user.id, null, scope, grants)).toBe(

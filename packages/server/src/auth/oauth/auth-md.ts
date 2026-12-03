@@ -44,10 +44,13 @@ agent-attested (ID-JAG) zero-touch flow; do not attempt one.
 
    Register with \`client_secret_post\` when you can store a secret durably.
    Send \`client_secret\` on every call to \`${baseUrl}/oauth/token\`; it is
-   required and checked each time. Your refresh token then stays the same
-   across refreshes. If you cannot store a secret, register with
-   \`"token_endpoint_auth_method": "none"\` (the default) instead; you are then
-   a public client and your refresh token rotates on every refresh.
+   required and checked each time. Send it in the request body, or as HTTP
+   Basic credentials if you registered with \`client_secret_basic\`. Your
+   refresh token then stays the same across refreshes. If you cannot store a
+   secret, register with \`"token_endpoint_auth_method": "none"\` (the
+   default) instead; you are then a public client and your refresh token
+   rotates on every refresh. Any other method is rejected with
+   \`invalid_client_metadata\`.
 
 2. Start a device authorization (RFC 8628):
    \`\`\`http
@@ -56,6 +59,8 @@ agent-attested (ID-JAG) zero-touch flow; do not attempt one.
 
    { "client_id": "<client_id>", "scope": "mcp:read mcp:write", "resource": "${baseUrl}/mcp" }
    \`\`\`
+   A confidential client may include \`client_secret\` here too; a wrong one
+   is rejected with \`invalid_client\`.
    \`resource\` (RFC 8707) is required for MCP device grants and binds the
    token's audience to that exact MCP endpoint. If you already know which
    workspace the user means, use \`${baseUrl}/mcp/<workspace-slug>\`; the grant
