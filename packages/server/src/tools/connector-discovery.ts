@@ -140,12 +140,23 @@ function deviceAppLine(
         `Start with ${connect}: it returns status 'setup_required' with install_url and, when available, setup_url to give the user, plus a completion_check to repeat until the connection is active.`,
         ctx
       )}`;
-    default:
-      return `connector '${connectorKey}' (${name}) — PAIRED, but this user has no ${name} chosen to run it on in this workspace. ${lifecycleForCaller(
+    case 'connector_pending':
+      return `connector '${connectorKey}' (${name}) — PAIRED, waiting for its connector to become available in this workspace. ${lifecycleForCaller(
+        ['connections.connect'],
+        `${connect} returns setup guidance for the paired app and a completion_check.`,
+        ctx
+      )}`;
+    case 'paired_suppressed':
+    case 'unpinned': {
+      const status = readiness.state === 'paired_suppressed'
+        ? 'automatic connection is turned off for this user in this workspace'
+        : `this user has no ${name} chosen to run it on in this workspace`;
+      return `connector '${connectorKey}' (${name}) — PAIRED, but ${status}. ${lifecycleForCaller(
         ['connections.connect'],
         `${connect} returns the device-selection step.`,
         ctx
       )}`;
+    }
   }
 }
 
@@ -303,7 +314,8 @@ export async function searchLiveConnectors(
     for (const app of DEVICE_APPS) {
       for (const connectorKey of app.pairingConnectorKeys) {
         deviceAppKeys.add(connectorKey);
-        if (!matchesQueryTokens(q, connectorKey, app.name, app.description)) continue;
+        const definition = installed.find((item) => item.id === connectorKey);
+        if (!matchesQueryTokens(q, connectorKey, app.name, app.description, definition?.name, definition?.detail?.description)) continue;
         const readiness = await resolveDeviceAppReadiness({
           app,
           connectorKey,

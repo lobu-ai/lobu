@@ -27,9 +27,9 @@ import {
   clearDevicePinTombstoneIfPinned,
 } from '../utils/device-pin-tombstones';
 import {
-  DEVICE_AUTOWIRE_SUPPRESSION_KEY,
   DEVICE_CONNECTOR_ARTIFACT_SQL,
   IS_DEVICE_CONNECTOR_SQL,
+  isDeviceAutowireSuppressed,
   ORG_INSTALLED_CONNECTOR_ARTIFACT_SQL,
 } from '../utils/device-autowire-suppression';
 import { DEVICE_WORKER_FRESH_INTERVAL } from '../utils/device-liveness';
@@ -461,29 +461,11 @@ async function ensureDeviceConnectorWired(
       // clear the opt-out without mutating the tombstone during heartbeat
       // reconciliation. Only `handleDelete` writes this reserved marker;
       // system retirement paths may tombstone rows but never create an opt-out.
-      const suppressed = (await tx`
-        SELECT 1
-        FROM connections
-        WHERE organization_id = ${organizationId}
-          AND connector_key = ${connectorKey}
-          AND auth_profile_id IS NULL
-          AND app_auth_profile_id IS NULL
-          AND deleted_at IS NOT NULL
-          AND config->>${DEVICE_AUTOWIRE_SUPPRESSION_KEY} = 'true'
-          ${connectionIdentity(tx, 'connections')}
-          AND NOT EXISTS (
-            SELECT 1
-            FROM connections live
-            WHERE live.organization_id = ${organizationId}
-              AND live.connector_key = ${connectorKey}
-              AND live.auth_profile_id IS NULL
-              AND live.app_auth_profile_id IS NULL
-              AND live.deleted_at IS NULL
-              ${connectionIdentity(tx, 'live')}
-          )
-        LIMIT 1
-      `) as unknown as Array<{ '?column?': number }>;
-      if (suppressed.length > 0) return null;
+      if (await isDeviceAutowireSuppressed(tx, {
+        organizationId,
+        connectorKey,
+        teamPin: teamPin ? { deviceWorkerId: teamPin, userId } : undefined,
+      })) return null;
 
       // Auto-wire writes on nobody's behalf, so it has to ask whether this org
       // already installed the key with its OWN code. A device-manifest write

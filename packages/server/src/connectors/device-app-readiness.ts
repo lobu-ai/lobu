@@ -30,7 +30,9 @@ import { buildConnectionUrl, buildConnectorAppUrl } from '../utils/url-builder';
 export type DeviceAppReadiness =
   /** No device of the app serves this workspace for the caller. */
   | { state: 'not_paired' }
-  /** A device serves it, but the caller deleted the connection (auto-wire opt-out). */
+  /** A device serves it, but the workspace has no active connector definition yet. */
+  | { state: 'connector_pending' }
+  /** The caller opted out of automatic connection for all eligible devices. */
   | { state: 'paired_suppressed' }
   /** A device serves it, but no runnable connection is chosen yet. */
   | { state: 'unpinned' }
@@ -46,11 +48,13 @@ export async function resolveDeviceAppReadiness(params: {
   const sql = getDb();
   const devices = await sql<{
     id: string;
+    connector_installed: boolean;
     team_home: boolean;
     connection_id: number | null;
     slug: string | null;
   }>`
-    SELECT dw.id, ${deviceHomedInTeamSql(sql)} AS team_home, c.id AS connection_id, c.slug
+    SELECT dw.id, (cd.key IS NOT NULL) AS connector_installed,
+      ${deviceHomedInTeamSql(sql)} AS team_home, c.id AS connection_id, c.slug
     FROM device_workers dw
     LEFT JOIN connector_definitions cd
       ON cd.organization_id = ${organizationId}
@@ -70,13 +74,14 @@ export async function resolveDeviceAppReadiness(params: {
     return { state: 'ready', connection: { id: Number(ready.connection_id), slug: ready.slug } };
   }
   if (devices.length === 0) return { state: 'not_paired' };
+  if (!devices[0].connector_installed) return { state: 'connector_pending' };
   const suppressionTargets = devices.some((device) => device.team_home)
     ? devices.map((device) => ({ deviceWorkerId: device.id, userId }))
     : [undefined];
   const suppressed = await Promise.all(suppressionTargets.map((teamPin) =>
     isDeviceAutowireSuppressed(sql, { organizationId, connectorKey, teamPin })
   ));
-  return suppressed.some(Boolean) ? { state: 'paired_suppressed' } : { state: 'unpinned' };
+  return suppressed.every(Boolean) ? { state: 'paired_suppressed' } : { state: 'unpinned' };
 }
 
 /** Repeat the same bare connect until it reports the connection ready. */
@@ -92,8 +97,8 @@ function repeatConnectUntilActive(connectorKey: string): ConnectCompletionCheckT
 /**
  * The connect answer for a device app's pairing connector, or null to keep the
  * normal connect path. Only a bare connect is answered: explicit settings must
- * be validated and persisted normally. A paired caller whose connection is not
- * runnable also keeps the normal path, which asks for the device to use.
+ * be validated and persisted normally. Once the connector is installed, a caller
+ * without a runnable connection follows the normal device-selection path.
  */
 export async function deviceAppConnectResult(params: {
   args: Extract<ConnectionsArgs, { action: 'connect' }>;
@@ -126,15 +131,17 @@ export async function deviceAppConnectResult(params: {
         : undefined,
     };
   }
-  if (readiness.state !== 'not_paired') return null;
+  if (readiness.state !== 'not_paired' && readiness.state !== 'connector_pending') return null;
+  const needsInstall = readiness.state === 'not_paired';
   return buildConnectionSetupContinuation({
     action: 'connect',
     connectorKey: args.connector_key,
     setupFamily: app.setupFamily,
     nextAction: app.nextAction,
-    instructions:
-      `This user has no ${app.name} paired to this workspace yet. Give the user the links: install the app from install_url, then sign in to Lobu in it to pair (setup_url, when present, shows this workspace's setup page). Pairing creates the connection; completion_check confirms it.`,
-    installUrl: app.installUrl,
+    instructions: needsInstall
+      ? `This user has no ${app.name} paired to this workspace yet. Give the user the links: install the app from install_url, then sign in to Lobu in it to pair (setup_url, when present, shows this workspace's setup page). Pairing creates the connection; completion_check confirms it.`
+      : `This user's ${app.name} is paired, but its connector is not available in this workspace yet. Ask the user to open the paired app and check setup_url when present. Use completion_check to confirm when the connection is active.`,
+    installUrl: needsInstall ? app.installUrl : undefined,
     setupUrl: ownerSlug && baseUrl ? buildConnectorAppUrl(ownerSlug, app.appId, baseUrl) : undefined,
     completionCheck: repeatConnectUntilActive(args.connector_key),
   });

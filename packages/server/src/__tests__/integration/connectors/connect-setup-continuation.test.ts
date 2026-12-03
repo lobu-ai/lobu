@@ -86,6 +86,7 @@ async function advertisePersonalChrome(
 		key: "chrome",
 		version: "0.0.1",
 		name: "Chrome",
+		description: "Paired Chrome profile with screenshot and navigation actions.",
 		required_capability: "browser.debugger",
 		runtime: { platforms: ["chrome-extension"] },
 		feeds_schema: {},
@@ -786,6 +787,14 @@ describe("connections.connect — setup_required continuation", () => {
 		const check = (await connectChrome(client)).return_value?.completion_check;
 
 		await advertisePersonalChrome(user.id, "synthetic-personal-chrome");
+		const pending = await connectChrome(client);
+		expect(pending).toMatchObject({
+			success: true,
+			return_value: { status: "setup_required", next_action: "pair_browser", completion_check: check },
+		});
+		expect(pending.return_value).not.toHaveProperty("install_url");
+		expect(await completionSatisfied(client, check)).toBe(false);
+		expect(await callerChromeRows(org.id, user.id)).toHaveLength(0);
 		await reconcileDeviceCapabilities(user.id);
 		const [wired] = await callerChromeRows(org.id, user.id);
 		expect(await completionSatisfied(client, check)).toBe(true);
@@ -827,6 +836,12 @@ describe("connections.connect — setup_required continuation", () => {
 
 		await getTestDb()`UPDATE connections SET device_worker_id = ${first}::uuid WHERE id = ${wired.id}`;
 		expect(await completionSatisfied(client, check)).toBe(true);
+		const discovery = (await client.searchSdk({
+			query: "take a screenshot",
+		})) as { results: string[] };
+		const chromeLine = discovery.results.find((line) => line.startsWith("connector 'chrome'"));
+		expect(chromeLine).toContain(`connection_id ${wired.id}`);
+		expect(chromeLine).toContain("client.operations.listAvailable");
 		expect(await connectChrome(client)).toMatchObject({
 			success: true,
 			return_value: { action: "connect", status: "active", connection_id: Number(wired.id) },
