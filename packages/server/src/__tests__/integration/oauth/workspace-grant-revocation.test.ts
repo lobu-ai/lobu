@@ -291,7 +291,9 @@ describe("connected-app workspace grant revocation", () => {
         WHERE client_id = ${client.client_id}
           AND revoked_at IS NULL
       `;
-			expect(rows).toHaveLength(2);
+			// The presented refresh token stays live beside its new pair until
+			// that successor is used; all three lost the removed workspace.
+			expect(rows).toHaveLength(3);
 			for (const row of rows) {
 				expect(
 					parsePgTextArray(row.granted_organization_ids as string | null),

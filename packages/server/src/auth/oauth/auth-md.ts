@@ -106,10 +106,14 @@ agent-attested (ID-JAG) zero-touch flow; do not attempt one.
 
 ## Use the credential
 
-Send \`Authorization: Bearer <access_token>\` to the API / MCP endpoint. Access
-tokens last 24 hours. Refresh tokens last 30 days; every successful refresh
-returns a new \`refresh_token\`, revokes the one you sent, and starts a new 30-day
-refresh-token lifetime.
+Send \`Authorization: Bearer <access_token>\` to the MCP endpoint you named in
+\`resource\`. The token is bound to that endpoint; REST API routes reject it.
+Access tokens last 24 hours. Refresh tokens last 30 days from issue; every
+successful refresh returns a new \`refresh_token\` with its own 30-day lifetime.
+The refresh token you sent stays valid until you use the new one, so a refresh
+whose response was lost can be retried with the same token. Always store the
+newest refresh token: once its successor has been used, an older one returns
+\`invalid_grant\`.
 
 Persist \`client_id\`, \`client_secret\` (when returned), \`access_token\`,
 \`refresh_token\`, \`resource\`, and an absolute \`expires_at\` computed when the
@@ -158,7 +162,7 @@ reload once, then register a new client and start a new device flow.
 | \`authorization_pending\` | token poll | user has not approved yet; keep polling |
 | \`slow_down\` | token poll | poll less often |
 | \`expired_token\` | token poll | the device_code expired; start over |
-| \`invalid_grant\` | device/email, token | invalid code or grant; refresh also uses it for a rotated/expired token or missing original \`resource\` |
+| \`invalid_grant\` | device/email, token | invalid code or grant; refresh also uses it for a superseded/expired token or missing original \`resource\` |
 | \`invalid_client\` | token | invalid client credentials; reload, then register a new client and start a new device flow |
 | Cloudflare 403 / \`1010\` | edge | \`browser_signature_banned\`; keep the saved credential and surface the edge block |
 | \`access_denied\` | token poll | the user denied the request |

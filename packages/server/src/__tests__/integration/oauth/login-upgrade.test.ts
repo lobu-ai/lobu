@@ -133,7 +133,8 @@ describe('login upgrade links', () => {
       UPDATE oauth_tokens SET scope = 'mcp:read mcp:write mcp:admin'
       WHERE client_id = ${client.client_id}
     `;
-    const refreshed = await new OAuthProvider(sql, undefined, true).refreshAccessToken({
+    const provider = new OAuthProvider(sql, undefined, true);
+    const refreshed = await provider.refreshAccessToken({
       grant_type: 'refresh_token',
       client_id: client.client_id,
       client_secret: client.client_secret,
@@ -141,11 +142,19 @@ describe('login upgrade links', () => {
       scope: 'mcp:read',
     });
     expect(refreshed).toMatchObject({ scope: 'mcp:read' });
+    // Using the narrowed successor retires the admin refresh row it came from.
+    const next = await provider.refreshAccessToken({
+      grant_type: 'refresh_token',
+      client_id: client.client_id,
+      client_secret: client.client_secret,
+      refresh_token: (refreshed as { refresh_token: string }).refresh_token,
+    });
+    expect(next).toMatchObject({ scope: 'mcp:read' });
     const view = await get(`/api/me/logins/${client.client_id}`, { cookie, env: MULTI });
     expect(view.status).toBe(200);
     expect(await view.json()).toMatchObject({ level: 'admin', workspaces: [{ id: home.id }] });
 
-    // The consumed admin refresh row is revoked; only its older bearer still carries admin.
+    // The superseded admin refresh row is revoked; only its older bearer still carries admin.
     await sql`UPDATE oauth_tokens SET expires_at = NOW() - INTERVAL '1 second' WHERE id = 'upgrade-access'`;
     const afterExpiry = await get(`/api/me/logins/${client.client_id}`, { cookie, env: MULTI });
     expect(await afterExpiry.json()).toMatchObject({ level: 'read' });

@@ -251,12 +251,16 @@ export class OAuthProvider {
   }
 
   /**
-   * Refresh access token (with token rotation)
+   * Refresh access token (with deferred-revocation rotation)
    *
-   * Implements refresh token rotation for security:
-   * - Old refresh token is revoked after use
-   * - New refresh token is issued with each refresh
-   * - Prevents token replay attacks
+   * Every refresh issues a new refresh token whose `parent_token_id` is the
+   * token presented. The presented token is NOT revoked here: it stays valid
+   * until one of its own children is presented. Presenting a token proves the
+   * client stored it, so that is when its parent and its siblings (other
+   * children of the same parent) are revoked. A response lost before the
+   * client persisted it, or two concurrent refreshes of one token, therefore
+   * never strand the client, while a token whose successor has been used is
+   * rejected with `invalid_grant`.
    */
   async refreshAccessToken(params: TokenRequestParams): Promise<OAuthTokenResponse | OAuthError> {
     if (!params.refresh_token) {
@@ -287,6 +291,7 @@ export class OAuthProvider {
     `;
 
     if (tokenResult.length === 0) {
+      await this.logSupersededRefreshToken(tokenHash);
       return createOAuthError('invalid_grant', 'Invalid or expired refresh token');
     }
 
@@ -309,29 +314,39 @@ export class OAuthProvider {
     const accessExpiresAt = calculateExpiry(ACCESS_TOKEN_LIFETIME_SECONDS);
     const refreshExpiresAt = calculateExpiry(REFRESH_TOKEN_LIFETIME_SECONDS);
 
-    // Revoke old refresh token and issue new tokens atomically
-    return this.sql.begin(async (tx) => {
+    // Retire the presented token's predecessors and issue new tokens atomically
+    let presentedTokenRetired = false;
+    const result = await this.sql.begin(async (tx) => {
       // Registration-row mutex shared with connected-app revoke and every
       // token-issuing grant path. Waiting here completes before the token claim
       // starts, so all later statements observe the revoke's committed grant.
       await tx`
         SELECT id FROM oauth_clients WHERE id = ${oldRefreshToken.client_id} FOR UPDATE
       `;
-      // Read all authority under the client mutex, before consuming the row.
-      // Scope validation failures must leave the refresh token usable.
+      // Read all authority under the client mutex, before touching the chain.
+      // Scope validation failures must leave every refresh token usable. The
+      // row lock makes a concurrent /oauth/revoke of this token either fail
+      // this refresh or wait until its tokens are issued.
       const liveRows = await tx`
-        SELECT granted_organization_ids, organization_id, authorization_grant_type, scope
+        SELECT granted_organization_ids, organization_id, authorization_grant_type, scope,
+               parent_token_id
         FROM oauth_tokens
         WHERE id = ${oldRefreshToken.id}
           AND revoked_at IS NULL
           AND expires_at > NOW()
+        FOR UPDATE
       `;
       if (liveRows.length === 0) {
+        presentedTokenRetired = true;
         return createOAuthError('invalid_grant', 'Invalid or expired refresh token');
       }
       const liveRefreshToken = liveRows[0] as Pick<
         StoredOAuthToken,
-        'granted_organization_ids' | 'organization_id' | 'authorization_grant_type' | 'scope'
+        | 'granted_organization_ids'
+        | 'organization_id'
+        | 'authorization_grant_type'
+        | 'scope'
+        | 'parent_token_id'
       >;
       const grantedOrganizationIds = normalizeStoredGrantedOrganizationIds(
         liveRefreshToken.granted_organization_ids
@@ -367,14 +382,32 @@ export class OAuthProvider {
         scope = requestedScopes.join(' ');
       }
 
-      const claimed = await tx`
-        UPDATE oauth_tokens SET revoked_at = NOW()
-        WHERE id = ${oldRefreshToken.id}
-          AND revoked_at IS NULL AND expires_at > NOW()
-        RETURNING id
-      `;
-      if (claimed.length === 0) {
-        return createOAuthError('invalid_grant', 'Invalid or expired refresh token');
+      // The client has stored this token, so the parent it was minted from and
+      // any sibling minted from that same parent (a lost response or a
+      // concurrent refresh) are superseded, together with the access tokens
+      // minted alongside those siblings. The presented token and its own
+      // access token stay valid until one of its children is used. A token
+      // issued directly by a grant has no parent, so nothing is retired.
+      const parentTokenId = liveRefreshToken.parent_token_id;
+      if (parentTokenId) {
+        await tx`
+          WITH retired AS (
+            UPDATE oauth_tokens SET revoked_at = NOW()
+            WHERE client_id = ${oldRefreshToken.client_id}
+              AND token_type = 'refresh'
+              AND revoked_at IS NULL
+              AND (
+                id = ${parentTokenId}
+                OR (parent_token_id = ${parentTokenId} AND id <> ${oldRefreshToken.id})
+              )
+            RETURNING id
+          )
+          UPDATE oauth_tokens SET revoked_at = NOW()
+          WHERE client_id = ${oldRefreshToken.client_id}
+            AND token_type = 'access'
+            AND revoked_at IS NULL
+            AND parent_token_id IN (SELECT id FROM retired WHERE id <> ${parentTokenId})
+        `;
       }
 
       await tx`
@@ -403,6 +436,51 @@ export class OAuthProvider {
         ...(resource ? { resource } : {}),
       };
     });
+    if (presentedTokenRetired) await this.logSupersededRefreshToken(tokenHash);
+    return result;
+  }
+
+  /**
+   * Log a rejected refresh token that rotation superseded: a successor of it,
+   * or of a sibling minted from the same parent, has been used. This is a
+   * client that kept or reloaded a stale token (or a copy racing another
+   * copy); it is surfaced for diagnosis only and revokes nothing else.
+   */
+  private async logSupersededRefreshToken(tokenHash: string): Promise<void> {
+    try {
+      const rows = await this.sql`
+        SELECT t.id, t.client_id, t.user_id
+        FROM oauth_tokens t
+        WHERE t.token_hash = ${tokenHash}
+          AND t.token_type = 'refresh'
+          AND t.revoked_at IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM oauth_tokens used
+            WHERE used.token_type = 'refresh'
+              AND used.parent_token_id IN (
+                SELECT t.id
+                UNION ALL
+                SELECT sibling.id FROM oauth_tokens sibling
+                WHERE sibling.parent_token_id = t.parent_token_id
+                  AND sibling.token_type = 'refresh'
+              )
+          )
+      `;
+      if (rows.length === 0) return;
+      const row = rows[0] as { id: string; client_id: string; user_id: string };
+      logger.info(
+        {
+          event: 'oauth.refresh.superseded_token_presented',
+          clientId: row.client_id,
+          userId: row.user_id,
+          refreshRowId: row.id,
+        },
+        'Superseded refresh token presented'
+      );
+    } catch (error) {
+      // Diagnostics only: the caller still answers invalid_grant.
+      logger.warn({ error }, 'Superseded refresh token lookup failed');
+    }
   }
 
   /**
