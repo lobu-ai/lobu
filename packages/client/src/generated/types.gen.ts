@@ -7947,6 +7947,10 @@ export type ManageViewsData = {
          */
         config: {
           schemaVersion: 1;
+          /**
+           * View key, e.g. 'pipeline'.
+           */
+          publicHomeViewKey?: string;
           sections: Array<{
             /**
              * Stable id, unique across the whole document (sections and items). It names the menu entry, not its destination: two entries may open the same page.
@@ -8466,9 +8470,14 @@ export type ManageViewsResponses = {
       }
     | {
         action: "get_navigation";
+        publicHomeHref?: string;
         revision: number;
         config?: {
           schemaVersion: 1;
+          /**
+           * View key, e.g. 'pipeline'.
+           */
+          publicHomeViewKey?: string;
           sections: Array<{
             /**
              * Stable id, unique across the whole document (sections and items). It names the menu entry, not its destination: two entries may open the same page.
@@ -8583,6 +8592,10 @@ export type ManageViewsResponses = {
         revision: number;
         config: {
           schemaVersion: 1;
+          /**
+           * View key, e.g. 'pipeline'.
+           */
+          publicHomeViewKey?: string;
           sections: Array<{
             /**
              * Stable id, unique across the whole document (sections and items). It names the menu entry, not its destination: two entries may open the same page.
