@@ -20,6 +20,10 @@ assert(
 const suffix = randomBytes(8).toString("hex");
 const user = `smoke_user_${suffix}`;
 const org = `smoke_org_${suffix}`;
+// A second granted workspace keeps this session multi-grant, so discovery and
+// untargeted calls exercise the explicit-target contract. A single live grant
+// would default untargeted calls to that workspace instead.
+const second = `smoke_second_${suffix}`;
 const denied = `smoke_denied_${suffix}`;
 const token = randomBytes(32).toString("hex");
 const hash = createHash("sha256").update(token).digest("hex");
@@ -36,14 +40,17 @@ const sql = (query) =>
 sql(`BEGIN;
 INSERT INTO organization (id, name, slug, visibility, "createdAt") VALUES
 ('${org}', 'MCP smoke workspace', '${org}', 'private', now()),
+('${second}', 'MCP smoke second workspace', '${second}', 'private', now()),
 ('${denied}', 'MCP smoke denied workspace', '${denied}', 'private', now());
 INSERT INTO "user" (id, name, email, username, "emailVerified", "createdAt", "updatedAt")
 VALUES ('${user}', 'MCP smoke', '${user}@example.test', '${user}', true, now(), now());
-INSERT INTO member (id, "userId", "organizationId", role, "createdAt") VALUES ('${suffix}', '${user}', '${org}', 'owner', now());
+INSERT INTO member (id, "userId", "organizationId", role, "createdAt") VALUES
+('${suffix}', '${user}', '${org}', 'owner', now()),
+('${suffix}_2', '${user}', '${second}', 'owner', now());
 INSERT INTO oauth_clients (id, redirect_uris, grant_types, response_types, token_endpoint_auth_method, client_name, created_at, updated_at)
 VALUES ('${suffix}', ARRAY['http://localhost/callback'], ARRAY['authorization_code'], ARRAY['code'], 'none', 'MCP image smoke', now(), now());
 INSERT INTO oauth_tokens (id, token_type, token_hash, client_id, user_id, organization_id, granted_organization_ids, scope, expires_at, created_at)
-VALUES ('${suffix}', 'access', '${hash}', '${suffix}', '${user}', NULL, ARRAY['${org}'], 'mcp:read mcp:write', now() + interval '10 minutes', now());
+VALUES ('${suffix}', 'access', '${hash}', '${suffix}', '${user}', NULL, ARRAY['${org}', '${second}'], 'mcp:read mcp:write', now() + interval '10 minutes', now());
 COMMIT;`);
 // Matches @lobu/core's MCP_PROTOCOL_VERSION; this image job has no workspace
 // install. Subsequent requests use the version negotiated by the gateway.
