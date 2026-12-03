@@ -232,6 +232,32 @@ describe("views loader shell", () => {
     );
   });
 
+  it.each([
+    { input: { organization: "legacy-workspace" }, workspace: "legacy-workspace" },
+    { input: { workspace: "current-workspace" }, workspace: "current-workspace" },
+    { input: { organization: "legacy-workspace", workspace: "current-workspace" }, workspace: "current-workspace" },
+  ])("preserves the workspace when replaying host input $input", ({ input, workspace }) => {
+    const h = runLoader();
+    const args = { key: "board", params: { q: "saved" }, ...input };
+    message(h.listeners, h.hostParent, {
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-input",
+      params: { arguments: args },
+    });
+    const read = h.announced.at(-1) as any;
+    expect(read.params.uri).toBe(`ui://lobu/views/board?organization=${workspace}`);
+    message(h.listeners, h.hostParent, {
+      jsonrpc: "2.0",
+      id: read.id,
+      result: { contents: [{ text: "<html><head></head><body>Board</body></html>" }] },
+    });
+    const html = h.written[0];
+    const prefix = "window.__lobuViewHandoff=";
+    const handoff = JSON.parse(html.slice(html.indexOf(prefix) + prefix.length, html.indexOf(";</script>")));
+    expect(handoff.toolInput).toEqual({ key: "board", params: { q: "saved" }, workspace });
+    expect(args).toEqual({ key: "board", params: { q: "saved" }, ...input });
+  });
+
   it("hands input, context, queue and request state to the mounted guest", () => {
     const { listeners, hostParent, announced, written } = runLoader();
     const init = announced[0] as Record<string, unknown>;

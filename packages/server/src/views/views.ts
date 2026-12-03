@@ -1234,6 +1234,13 @@ export function renderViewsLoaderShell(): string {
     // mounted guest seeds scope and params from it either way.
     if (data.method === "ui/notifications/tool-input") {
       var args = params.arguments && typeof params.arguments === "object" ? params.arguments : {};
+      // Reads card input a host already stored in a transcript, from before
+      // open_view's \`organization\` became \`workspace\`. Not an accepted tool
+      // argument: open_view itself rejects \`organization\`.
+      if (typeof args.organization === "string") {
+        args = Object.assign({}, args, { workspace: typeof args.workspace === "string" ? args.workspace : args.organization });
+        delete args.organization;
+      }
       toolInput = args;
       if (typeof args.key === "string" && args.key) {
         readViewBundle(args.key, function (err, html) {
