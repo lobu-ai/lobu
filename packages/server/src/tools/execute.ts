@@ -349,9 +349,9 @@ const RETIRED_ARG_NAMES: Readonly<Record<string, Readonly<Record<string, string>
 
 /**
  * Move each retired argument to its current name, and record on the span
- * which retired names a caller still sends. A null value of either name
- * counts as absent, so both null is the same as omitting them. Both names
- * with different values is a conflict, never a guess.
+ * which retired names a caller sends, null or not. For these tools a null
+ * value of either name is dropped, so it behaves like omitting the name.
+ * Both names with different non-null values is a conflict, never a guess.
  */
 function withCurrentArgNames(toolName: string, args: Record<string, unknown>, span: Span | null): Record<string, unknown> {
   const renames = Object.hasOwn(RETIRED_ARG_NAMES, toolName) ? RETIRED_ARG_NAMES[toolName] : undefined;
@@ -359,9 +359,10 @@ function withCurrentArgNames(toolName: string, args: Record<string, unknown>, sp
   let current = args;
   const used: string[] = [];
   for (const [retired, name] of Object.entries(renames)) {
-    if (!Object.hasOwn(current, retired)) continue;
-    used.push(retired);
-    span?.setAttribute('lobu.retired_args', [...used]);
+    if (Object.hasOwn(current, retired)) {
+      used.push(retired);
+      span?.setAttribute('lobu.retired_args', [...used]);
+    }
     const { [retired]: value, [name]: currentValue, ...rest } = current;
     current = rest;
     if (value == null) {
@@ -524,6 +525,9 @@ async function executeToolInSpan(
     if (pinAuthContext) {
       authCtx = await pinAuthContext();
       toolContext = { ...toAccountToolContext(authCtx), workspaceActivity, inboundToolCall };
+      // A resolved pin is already authorized, so it is trace identity at once,
+      // matching the audit row if the call is refused later.
+      if (authCtx.organizationId) span?.setAttribute('lobu.org_id', authCtx.organizationId);
     }
     const definition = getTool(toolName);
     const field = definition?.workspaceTarget;

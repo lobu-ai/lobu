@@ -157,6 +157,26 @@ describe('account MCP dispatch', () => {
       expect(nullLegacy.result.structuredContent.rows).toEqual([{ value: 13 }]);
       const [nullLegacySpan] = exporter.getFinishedSpans().filter((span) => span.attributes['lobu.tool_name'] === 'query_sql');
       expect(nullLegacySpan?.attributes['lobu.retired_args']).toEqual(['org_slug']);
+      // A null current name alone is omission on MCP: the bound workspace, and no retired name.
+      exporter.reset();
+      const scopedToken = await createTestAccessToken(auth.userId!, first.id, auth.clientId!, {
+        resource: `http://localhost/mcp/${first.slug}`, grantedOrganizationIds: [first.id], scope: 'mcp:read mcp:write',
+      });
+      const nullCurrent = await mcpRequest('tools/call', { name: 'query_sql', arguments: { workspace: null, sql: 'SELECT 14 AS value' } }, { token: scopedToken.token, orgSlug: first.slug });
+      expect(nullCurrent.result.structuredContent?.rows, JSON.stringify(nullCurrent.result)).toEqual([{ value: 14 }]);
+      const [nullCurrentSpan] = exporter.getFinishedSpans().filter((span) => span.attributes['lobu.tool_name'] === 'query_sql');
+      expect(nullCurrentSpan?.attributes['lobu.retired_args']).toBeUndefined();
+      // A resolved view pin is trace and audit identity even when the call is then refused.
+      exporter.reset();
+      const pinnedRefusal = await mcpRequest('tools/call', {
+        name: 'save_memory', arguments: { workspace: second.slug, semantic_type: 'note', content: 'Synthetic pinned refusal note' },
+        _meta: { 'lobu/view-workspace': first.slug },
+      }, { token: token.token });
+      expect(pinnedRefusal.result.isError, JSON.stringify(pinnedRefusal.result)).toBe(true);
+      const [pinnedSpan] = exporter.getFinishedSpans().filter((span) => span.attributes['lobu.tool_name'] === 'save_memory');
+      expect(pinnedSpan?.attributes['lobu.org_id']).toBe(first.id);
+      const [pinnedAudit] = await getDb()`SELECT organization_id, payload_data->>'success' AS success FROM events WHERE client_id=${auth.clientId} AND origin_type='tool_invocation' AND payload_data->>'tool_name'='save_memory' ORDER BY id DESC LIMIT 1`;
+      expect(pinnedAudit).toEqual({ organization_id: first.id, success: 'false' });
     } finally {
       await shutdownTracing();
     }
@@ -487,6 +507,12 @@ describe('account MCP dispatch', () => {
     // A view pin is resolved inside the audited dispatch: conflicting names
     // are refused before an unavailable pin, and a bad pin alone is audited too.
     const unavailablePin = { 'lobu/view-workspace': 'unavailable-synthetic-workspace' };
+    const pinnedLegacy = await mcpRequest('tools/call', {
+      name: 'save_memory', arguments: { org_slug: second.slug, semantic_type: 'note', content: 'Synthetic pinned legacy note' },
+      _meta: { 'lobu/view-workspace': second.slug },
+    }, { token: token.token });
+    const [pinnedLegacyEvent] = await getDb()`SELECT organization_id FROM events WHERE id=${ok(pinnedLegacy, 'save_memory').id}`;
+    expect(pinnedLegacyEvent.organization_id).toBe(second.id);
     for (const [args, code] of [
       [{ org_slug: first.slug, workspace: second.slug, semantic_type: 'note', content: 'Synthetic conflicting target note' }, 'VALIDATION'],
       [{ workspace: second.slug, semantic_type: 'note', content: 'Synthetic conflicting target note' }, 'PERMISSION'],
