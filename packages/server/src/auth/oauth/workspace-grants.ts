@@ -55,11 +55,50 @@ export function normalizeStoredGrantedOrganizationIds(value: unknown): string[] 
 	return canonicalizeGrantedOrganizationIds(parsed);
 }
 
+/** A granted workspace the user is a member of right now, with that role. */
+export interface LiveGrantMembership {
+	id: string;
+	slug: string;
+	name: string;
+	role: string;
+}
+
 /**
  * Return only grant entries for which membership is live right now.  The
  * unnest join preserves consent order and deliberately bypasses membership
- * caches so removal takes effect on every replica immediately.
+ * caches so removal takes effect on every replica immediately. Dispatch reads
+ * this directly; display callers use {@link listLiveGrantedMemberWorkspaces}.
  */
+export async function listLiveGrantMemberships({
+	sql = getDb(),
+	userId,
+	grantedOrganizationIds,
+}: {
+	sql?: DbClient;
+	userId: string;
+	grantedOrganizationIds: readonly string[];
+}): Promise<LiveGrantMembership[]> {
+	const ids = canonicalizeGrantedOrganizationIds(grantedOrganizationIds);
+	if (ids.length === 0 || ids.length > MAX_GRANTED_ORGANIZATIONS) return [];
+	const rows = await sql`
+      SELECT o.id, o.slug, o.name, m.role
+      FROM unnest(${pgTextArray(ids)}::text[]) WITH ORDINALITY AS grant_row(id, position)
+      JOIN organization o ON o.id = grant_row.id
+      JOIN member m
+        ON m."organizationId" = o.id
+       AND m."userId" = ${userId}
+      WHERE ${sql.unsafe(organizationLiveSql("o"))}
+      ORDER BY grant_row.position ASC
+    `;
+	return rows.map((row) => ({
+		id: String(row.id),
+		slug: String(row.slug),
+		name: String(row.name),
+		role: String(row.role),
+	}));
+}
+
+/** {@link listLiveGrantMemberships} marked with which entry is the user's personal workspace. */
 export async function listLiveGrantedMemberWorkspaces({
 	sql = getDb(),
 	userId,
@@ -71,27 +110,13 @@ export async function listLiveGrantedMemberWorkspaces({
 }): Promise<GrantedMemberWorkspace[]> {
 	const ids = canonicalizeGrantedOrganizationIds(grantedOrganizationIds);
 	if (ids.length === 0 || ids.length > MAX_GRANTED_ORGANIZATIONS) return [];
-
-	const [rows, personalOrg] = await Promise.all([
-		sql`
-      SELECT o.id, o.slug, o.name, m.role
-      FROM unnest(${pgTextArray(ids)}::text[]) WITH ORDINALITY AS grant_row(id, position)
-      JOIN organization o ON o.id = grant_row.id
-      JOIN member m
-        ON m."organizationId" = o.id
-       AND m."userId" = ${userId}
-      WHERE ${sql.unsafe(organizationLiveSql("o"))}
-      ORDER BY grant_row.position ASC
-    `,
+	const [memberships, personalOrg] = await Promise.all([
+		listLiveGrantMemberships({ sql, userId, grantedOrganizationIds: ids }),
 		findExistingPersonalOrg(userId, sql),
 	]);
-
-	return rows.map((row) => ({
-		id: String(row.id),
-		slug: String(row.slug),
-		name: String(row.name),
-		role: String(row.role),
-		personal: personalOrg?.id === String(row.id),
+	return memberships.map((membership) => ({
+		...membership,
+		personal: personalOrg?.id === membership.id,
 	}));
 }
 

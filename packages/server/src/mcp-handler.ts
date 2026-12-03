@@ -73,6 +73,7 @@ import {
   toToolContext,
 } from './tools/execute';
 import { resolveViewWorkspace } from './tools/open_view';
+import { pickSoleGrant, resolveSoleGrant } from './tools/workspace-targets';
 import { VIEW_WORKSPACE_META_KEY } from '@lobu/core/contracts/tools/view-runtime';
 import { getMcpResultContent } from './tools/mcp-result-content';
 import { getMcpResultMeta } from './tools/mcp-result-meta';
@@ -471,7 +472,7 @@ function createServerForContext(
     const publicOnly = !!authCtx.organizationId && !effectiveCrossOrg && !authCtx.memberRole;
     const maxAccessLevel = resolveMaxAccessLevel(authCtx.memberRole, authCtx.scopes, effectiveCrossOrg);
     const allTools = getMcpTools({
-      requireWorkspaceTarget: !authCtx.organizationId,
+      requireWorkspaceTarget: !authCtx.organizationId && !(await listsAsSoleGrant(authCtx)),
       publicOnly,
       maxAccessLevel,
       adminScopeEligible: effectiveCrossOrg || isAdminOrOwnerRole(authCtx.memberRole),
@@ -1112,6 +1113,20 @@ async function readAttentionFor(
   return entries;
 }
 
+/**
+ * Whether tools/list may present workspace selectors as optional: only for a
+ * sole live grant. A failed lookup keeps them required rather than failing
+ * the listing, which only costs the model a selector it could have omitted.
+ */
+async function listsAsSoleGrant(authCtx: AuthContext): Promise<boolean> {
+  try {
+    return (await resolveSoleGrant(toAccountToolContext(authCtx))) !== null;
+  } catch (err) {
+    logger.warn({ err }, '[mcp] live grant lookup failed for tools/list; keeping workspace selectors required');
+    return false;
+  }
+}
+
 async function buildSessionInstructions(authCtx: AuthContext): Promise<string | undefined> {
   // Only verified worker-originated requests carry sourceContext. A client may
   // request an agent binding in initialize metadata, but that must not grant it
@@ -1177,9 +1192,12 @@ async function buildSessionInstructions(authCtx: AuthContext): Promise<string | 
       ? `${workspace.slug} (${qualifiers.join(', ')})`
       : workspace.slug;
   });
+  const soleGrant = pickSoleGrant(toAccountToolContext(authCtx), workspaces);
   const grantLine =
     `Granted workspaces: ${labels.join(', ')}. ` +
-    (authCtx.directSearchFederation
+    (soleGrant
+      ? `Calls that name no workspace run in ${soleGrant.slug}: query_sdk and run_sdk use client directly, and save_memory, query_sql, get_approval and run_sdk files may omit their workspace argument. Views still need an explicit workspace: pass workspace to open_view.`
+      : authCtx.directSearchFederation
       ? 'Unqualified search searches all granted workspaces. Select each SDK target with await client.org(workspace). Pass workspace to save_memory, query_sql, get_approval and open_view, and file_workspace with run_sdk files. Never infer a target from entity IDs or a previous call.'
       : 'This connection operates in its explicitly bound workspace.');
   const accessLine =
@@ -1234,7 +1252,7 @@ async function recoverSessionAuthContext(
   const persisted = await mcpSessionStore.getSession(sessionId);
   if (!persisted) return null;
 
-  const authCtx = await resolveAuthWithInstructions(c);
+  const authCtx = await resolveSessionAuth(c);
 
   // OAuth sessions are identifiable by their persisted client FK. A missing
   // (or non-OAuth) bearer is an authentication failure, not evidence that the
@@ -1304,7 +1322,6 @@ async function recoverSessionAuthContext(
     return null;
   }
   restrictBoundIdentityWorkspaceAccess(authCtx);
-  authCtx.instructions = await buildSessionInstructions(authCtx);
 
   return authCtx;
 }
@@ -1591,7 +1608,7 @@ async function handleTransportRequest(
 // Session bootstrapping helpers
 // ---------------------------------------------------------------------------
 
-async function resolveAuthWithInstructions(
+async function resolveSessionAuth(
   c: Context<{ Bindings: Env }>,
   req?: Request
 ): Promise<SessionAuthContext> {
@@ -1608,7 +1625,6 @@ async function resolveAuthWithInstructions(
     // initialize metadata used by ordinary MCP clients when auth has none.
     authCtx.requestedAgentId = authCtx.requestedAgentId ?? initialize?.requestedAgentId ?? null;
   }
-  authCtx.instructions = await buildSessionInstructions(authCtx);
   return authCtx;
 }
 
@@ -1903,13 +1919,12 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
           );
         }
       }
-      requestAuthCtx.instructions = await buildSessionInstructions(requestAuthCtx);
     }
 
     await recordMcpClientActivity(c.env, requestAuthCtx, req);
 
     // An older request must not undo an identity upgrade published while it
-    // awaited instructions. Persist the current session binding, while tools
+    // awaited its membership and activity writes. Persist the current session binding, while tools
     // keep this request's isolated authority. Update-only preserves revocation.
     if (!(await refreshSessionState(sessionId, {
       ...requestAuthCtx,
@@ -2025,7 +2040,7 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
   // New session (initialize request)
   if (req.method === 'POST') {
     const initialize = await readInitializeRequest(req);
-    const authCtx = await resolveAuthWithInstructions(c, req);
+    const authCtx = await resolveSessionAuth(c, req);
 
     // Anonymous on the unscoped `/mcp` endpoint has no workspace context —
     // there's nothing meaningful to serve. Return 401 + WWW-Authenticate so
@@ -2064,6 +2079,8 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
     // before the session is created/persisted — extractAuthContext leaves it
     // null, which would deny role-gated actions to a real owner/admin.
     await hydrateScopedMemberRole(c.env, authCtx);
+    // Instructions reach the client only in this initialize response, so they
+    // are built here and nowhere else.
     authCtx.instructions = await buildSessionInstructions(authCtx);
     await recordMcpClientActivity(c.env, authCtx, req, initialize);
     authCtx.supportsMcpApps = supportsMcpApps(initialize?.capabilities);

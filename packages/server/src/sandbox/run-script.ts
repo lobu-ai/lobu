@@ -20,7 +20,7 @@ export { safeErrorDetails } from "../utils/error-details";
 
 import { randomUUID } from "node:crypto";
 import type { ClientSDK } from "./client-sdk";
-import { recordWorkspaceSdkCall, runAsClientActor } from "./workspace-activity";
+import { clientForRootCall, recordWorkspaceSdkCall, runAsClientActor } from "./workspace-activity";
 import {
 	classifyToolError,
 	isRetryable,
@@ -1562,6 +1562,10 @@ export async function runScript(
 						target = await raceAbort(target.org(slug), abortController.signal);
 						assertActive();
 					}
+					if (orgPath.length === 0) {
+						target = await raceAbort(clientForRootCall(target, path), abortController.signal);
+						assertActive();
+					}
 
 					// Set only when a real method dispatches: `log` and dry-run skips
 					// did no work in the target workspace.
@@ -1674,8 +1678,9 @@ export async function runScript(
 							return Promise.resolve(namespace[method](...args));
 						};
 						// An Automation acts only in its own workspace, so a call
-						// through `client.org(...)` stays unattributed.
-						return orgPath.length === 0
+						// through `client.org(...)` (or the sole-grant selection
+						// standing in for it) stays unattributed.
+						return target === baseSdk
 							? runAsClientActor(target, args[0], call)
 							: call();
 					})();

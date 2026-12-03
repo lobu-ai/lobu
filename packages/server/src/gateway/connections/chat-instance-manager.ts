@@ -252,7 +252,9 @@ export async function resolveSlackHomeUserInbox(
           (t.read_at IS NOT NULL) AS is_read
         FROM notification_targets t
         JOIN events e ON e.id = t.event_id
+        ${unread.join}
         WHERE t.user_id = ${lobuUserId}
+          AND ${unread.visible}
         ORDER BY e.id DESC
         LIMIT ${SLACK_HOME_NOTIFICATION_LIMIT}
       `,

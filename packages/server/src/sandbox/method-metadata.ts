@@ -829,14 +829,14 @@ export default async (_ctx, client) => {
 };`,
 	},
 	"connections.setupOptions": {
-    summary: "Discover verified managed OAuth, hosted cloud chat, and local setup before requesting app credentials. Read-only; returned options are not connected accounts. cloud_status unavailable means discovery failed, not that no offer exists. Open the returned URL for human consent and follow its local bootstrap instructions. On account-scoped MCP first select an authorized workspace with client.org.",
+    summary: "Discover verified managed OAuth, hosted cloud chat, and local setup before requesting app credentials. Read-only; returned options are not connected accounts. cloud_status unavailable means discovery failed, not that no offer exists. Open the returned URL for human consent and follow its local bootstrap instructions. On account-scoped MCP first select an authorized workspace with client.org, unless the session has a single granted workspace.",
     access: "read",
     signature: "connections.setupOptions(input: { connector_key: string }): Promise<ConnectionSetupOptions>",
     example: "await client.connections.setupOptions({ connector_key: 'google.gmail' });",
   },
 	"connections.connectManaged": {
 		summary:
-			"Run against the cloud runtime with a live managed OAuth offer from organizations.list. On account-scoped /mcp, first select an authorized home workspace with const home = await client.org(homeSlug), then call home.connections.connectManaged. The lender org belongs in managed_by_org; the caller does not join it and it does not need to be selectable by this MCP authorization. Validates the live offer and returns a consent URL plus the grant's `slug`. The cloud keeps only the caller-owned consent grant with zero feeds. Call again with the same arguments to check progress (status 'active' means ready), then declare the local connection with `managedBy: { org: <managed_by_org>, connectionSlug: <slug> }` and run `lobu apply` so data access runs locally.",
+			"Run against the cloud runtime with a live managed OAuth offer from organizations.list. On account-scoped /mcp, first select an authorized home workspace with const home = await client.org(homeSlug), then call home.connections.connectManaged (a session with a single granted workspace may call client.connections.connectManaged directly). The lender org belongs in managed_by_org; the caller does not join it and it does not need to be selectable by this MCP authorization. Validates the live offer and returns a consent URL plus the grant's `slug`. The cloud keeps only the caller-owned consent grant with zero feeds. Call again with the same arguments to check progress (status 'active' means ready), then declare the local connection with `managedBy: { org: <managed_by_org>, connectionSlug: <slug> }` and run `lobu apply` so data access runs locally.",
 		access: "write",
 		signature:
 			"connections.connectManaged(input: { managed_by_org: string; connector_key: string; display_name?: string; slug?: string; config?: object }): Promise<unknown>",
@@ -1361,7 +1361,7 @@ export default async (_ctx, client) => {
 	},
 	org: {
 		summary:
-			"Select a granted workspace and return its SDK (OAuth on bare /mcp only). Required before workspace methods on an account client. Enforces current membership and the consent grant; scoped endpoints and PATs retain their bound client.",
+			"Select a granted workspace and return its SDK (OAuth on bare /mcp only). Required before workspace methods on an account client, unless its live grant holds a single workspace, where workspace methods run there on the root client. Enforces current membership and the consent grant; scoped endpoints and PATs retain their bound client.",
 		access: "read",
 		example:
 			"const otherSdk = await client.org('acme'); const rows = await otherSdk.entities.list();",

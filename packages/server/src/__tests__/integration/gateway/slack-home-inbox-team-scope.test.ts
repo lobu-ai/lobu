@@ -36,6 +36,8 @@ import {
   resolveSlackHomeContext,
   resolveSlackHomeUserInbox,
 } from '../../../gateway/connections/chat-instance-manager';
+import { getUnreadCount, listNotifications, markAllAsRead } from '../../../notifications/service';
+import { notifyInvitationReceived } from '../../../notifications/triggers';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
@@ -161,6 +163,63 @@ describe('resolveSlackHomeUserInbox team_id scoping (cross-workspace isolation)'
     // Right Slack user, wrong workspace → no linked identity → setup prompt.
     const inbox = await resolveSlackHomeUserInbox(COLLIDING_SLACK_USER_ID, 'T_NONEXISTENT');
     expect(inbox).toBeNull();
+  });
+
+  it('counts addressed invitations before membership while excluding notices from a departed workspace', async () => {
+    const { userId } = await seedWorkspaceUser({
+      teamId: 'T_AAA',
+      orgSlug: 'workspace-home',
+      notifTitle: 'Home notice',
+      resourceUrl: '/workspace-home/items/1',
+    });
+    const inviting = await createTestOrganization({ slug: 'workspace-inviting' });
+    await notifyInvitationReceived({
+      orgId: inviting.id,
+      orgName: inviting.name,
+      userId,
+      invitationId: 'inv-home-inbox',
+    });
+    const otherUser = await createTestUser();
+    await notifyInvitationReceived({
+      orgId: inviting.id,
+      orgName: inviting.name,
+      userId: otherUser.id,
+      invitationId: 'inv-other-user',
+    });
+
+    const departed = await createTestOrganization({ slug: 'workspace-departed' });
+    await addUserToOrganization(userId, departed.id, 'member');
+    await seedNotification({
+      organizationId: departed.id,
+      userId,
+      title: 'Departed workspace notice',
+      resourceUrl: '/workspace-departed/items/1',
+    });
+    await getTestDb()`DELETE FROM "member" WHERE "organizationId" = ${departed.id} AND "userId" = ${userId}`;
+
+    expect(await getUnreadCount(departed.id, userId)).toBe(0);
+    expect(await getUnreadCount(inviting.id, userId)).toBe(1);
+    // The workspace listing returns what its count counts, unread-only or not.
+    for (const unreadOnly of [false, true]) {
+      expect((await listNotifications({ organizationId: departed.id, userId, unreadOnly })).notifications).toEqual([]);
+      expect((await listNotifications({ organizationId: inviting.id, userId, unreadOnly })).notifications)
+        .toEqual([expect.objectContaining({ resource_url: '/auth/accept-invitation?invitationId=inv-home-inbox' })]);
+    }
+    expect((await listNotifications({ organizationId: departed.id, userId, attentionOnly: true })).notifications).toEqual([]);
+    const inbox = await resolveSlackHomeUserInbox(COLLIDING_SLACK_USER_ID, 'T_AAA');
+    expect(inbox).not.toBeNull();
+    expect(inbox!.unreadCount).toBe(2);
+    expect(inbox!.items).toContainEqual(expect.objectContaining({
+      url: '/auth/accept-invitation?invitationId=inv-home-inbox',
+      isRead: false,
+    }));
+    expect(inbox!.items.map((item) => item.url)).not.toContain('/auth/accept-invitation?invitationId=inv-other-user');
+    // The listing agrees with the count: the departed workspace's notice is gone from both.
+    expect(inbox!.items.map((item) => item.url)).not.toContain('/workspace-departed/items/1');
+
+    expect(await markAllAsRead(inviting.id, userId)).toBe(1);
+    expect(await getUnreadCount(inviting.id, userId)).toBe(0);
+    expect((await resolveSlackHomeUserInbox(COLLIDING_SLACK_USER_ID, 'T_AAA'))!.unreadCount).toBe(1);
   });
 });
 

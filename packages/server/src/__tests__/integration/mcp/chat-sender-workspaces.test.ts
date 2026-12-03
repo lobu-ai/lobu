@@ -22,7 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
 import { provisionMemberAndCoreIdentities } from '../../../auth/subject-identities';
 import { mintTurnToken } from '../../../gateway/orchestration/agent-turn-producer';
-import * as workspaceInstructions from '../../../utils/workspace-instructions';
+import { McpSessionStore } from '../../../mcp-session-store';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
@@ -269,18 +269,20 @@ describe('chat turn: the sender\'s workspaces, reachable from a direct message o
     const groupToken = await gatewayToken(home.id, SENDER_PLATFORM_ID, { isDirect: false });
     const dmToken = await gatewayToken(home.id, SENDER_PLATFORM_ID, { isDirect: true });
     const call = await openTurnSession(home.slug, groupToken);
-    const buildInstructions = workspaceInstructions.buildWorkspaceInstructions;
+    const refreshSession = McpSessionStore.prototype.refreshSession;
     let paused = false;
     let resume!: () => void;
     const gate = new Promise<void>(resolve => { resume = resolve; });
-    // Hold one real HTTP request at the async instruction read, after its
-    // credential was verified and before the MCP transport dispatches it.
-    vi.spyOn(workspaceInstructions, 'buildWorkspaceInstructions').mockImplementation(async (...args) => {
+    // Hold one real HTTP request right after its session-state write: its
+    // credential is verified and its authority resolved, and the MCP transport
+    // has not dispatched it yet.
+    vi.spyOn(McpSessionStore.prototype, 'refreshSession').mockImplementation(async function (this: McpSessionStore, ...args) {
+      const refreshed = await refreshSession.apply(this, args);
       if (!paused) {
         paused = true;
         await gate;
       }
-      return buildInstructions(...args);
+      return refreshed;
     });
 
     const group = call('save_memory', {

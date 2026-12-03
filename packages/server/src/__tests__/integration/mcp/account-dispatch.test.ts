@@ -14,6 +14,7 @@ import { app, type Env } from '../../../index';
 import { proposeEntityCreate } from '../../../tools/admin/entity-field-approval';
 import { type AuthContext, executeTool } from '../../../tools/execute';
 import type { ToolContext } from '../../../tools/registry';
+import * as workspaceGrants from '../../../auth/oauth/workspace-grants';
 import { ensureMcpSession, get, post, mcpRequest, mcpToolsCall } from '../../setup/test-helpers';
 import { cleanupTestDatabase } from '../../setup/test-db';
 import { addUserToOrganization, createTestAccessToken, createTestSession, createTestOAuthClient, createTestOrganization, createTestUser, seedSystemEntityTypes } from '../../setup/test-fixtures';
@@ -174,6 +175,8 @@ describe('account MCP dispatch', () => {
     const missing = await call('query_sdk', { script: 'export default async (ctx, client) => client.entities.list({});' });
     expect(missing.success).toBe(false);
     expect(missing.error.message).toMatch(/client\.org/);
+    expect(missing.error.message).toContain(first.slug);
+    expect(missing.error.message).toContain(second.slug);
     const selected = await call('query_sdk', { script: `export default async (ctx, client) => { const a = await client.org('${first.slug}'); const b = await client.org('${second.slug}'); return [(await a.organizations.current()).id, (await b.organizations.current()).id]; };` });
     expect(selected.success, JSON.stringify(selected.error)).toBe(true);
     expect(selected).toMatchObject({ success: true, return_value: [first.id, second.id] });
@@ -187,8 +190,48 @@ describe('account MCP dispatch', () => {
     // A search with nothing to search for is the caller's mistake in every
     // workspace, not a fan-out where each shard fails and the merge says 503.
     await expect(call('search_memory', {})).rejects.toMatchObject({ httpStatus: 400 });
-    await expect(call('save_memory', { content: 'No target' })).rejects.toThrow(/`workspace`/);
-    await expect(call('query_sql', { sql: 'SELECT 1' })).rejects.toThrow(/`workspace`/);
+    for (const [name, args] of [['save_memory', { content: 'No target' }], ['query_sql', { sql: 'SELECT 1' }]] as const) {
+      const error = await call(name, args).then(() => null, (e) => e);
+      expect(error?.message, name).toMatch(/`workspace`/);
+      expect(error?.message, name).toContain(first.slug);
+      expect(error?.message, name).toContain(second.slug);
+    }
+  });
+
+  it('runs untargeted calls in the sole live granted workspace and keeps every other workspace explicit', async () => {
+    const sole = { ...auth, grantedOrganizationIds: [first.id] };
+    const saved = await call('save_memory', { semantic_type: 'note', content: 'Sole grant memory', title: 'Sole grant note' }, sole);
+    const [event] = await getDb()`SELECT organization_id FROM events WHERE id=${saved.id}`;
+    expect(event.organization_id).toBe(first.id);
+    const elsewhere = await call('save_memory', { workspace: second.slug, semantic_type: 'note', content: 'Other workspace memory', title: 'Other note' });
+    const visible = `SELECT id FROM events WHERE id IN (${saved.id}, ${elsewhere.id})`;
+    const queried = await call('query_sql', { sql: visible }, sole);
+    expect(queried.rows.map((row: { id: unknown }) => String(row.id))).toEqual([String(saved.id)]);
+    const sdk = await call('query_sdk', { script: `export default async (ctx, client) => ({ rows: await client.query('${visible}'), entities: Array.isArray((await client.entities.list({ limit: 1 })).entities) });` }, sole);
+    expect(sdk.success, JSON.stringify(sdk.error)).toBe(true);
+    expect(sdk.return_value.rows.map((row: { id: unknown }) => String(row.id))).toEqual([String(saved.id)]);
+    expect(sdk.return_value.entities).toBe(true);
+    // The caller belongs to `second`, but this grant does not name it.
+    const ungranted = await call('query_sdk', { script: `export default async (ctx, client) => (await client.org('${second.slug}')).organizations.current();` }, sole);
+    expect(ungranted.success).toBe(false);
+    await expect(call('query_sql', { workspace: second.slug, sql: 'SELECT 1' }, sole)).rejects.toMatchObject({ httpStatus: 403 });
+
+    // The grant is read live: a granted workspace the caller has since left
+    // does not count, so the one that remains is the sole grant, and none
+    // remaining is the selection error again.
+    const left = await createTestOrganization({ slug: 'account-dispatch-left' });
+    await addUserToOrganization(auth.userId!, left.id, 'owner');
+    await getDb()`DELETE FROM "member" WHERE "organizationId"=${left.id} AND "userId"=${auth.userId}`;
+    const remaining = await call('query_sql', { sql: visible }, { ...auth, grantedOrganizationIds: [left.id, first.id] });
+    expect(remaining.rows.map((row: { id: unknown }) => String(row.id))).toEqual([String(saved.id)]);
+    const revoked = { ...auth, grantedOrganizationIds: [left.id] };
+    const unbound = await call('query_sdk', { script: 'export default async (ctx, client) => client.entities.list({ limit: 1 });' }, revoked);
+    expect(unbound.success).toBe(false);
+    expect(unbound.error.code).toBe('VALIDATION');
+    expect(unbound.error.message).not.toContain(left.slug);
+    await expect(call('save_memory', { content: 'Revoked grant memory' }, revoked)).rejects.toMatchObject({ httpStatus: 400 });
+    const [leaked] = await getDb()`SELECT count(*)::int AS n FROM events WHERE organization_id=${left.id}`;
+    expect(leaked.n).toBe(0);
   });
   it('targets direct saves and SQL with the selected workspace role and audit target', async () => {
     const saved = await call('save_memory', { workspace: second.slug, semantic_type: 'note', content: 'Explicit account memory', title: 'Targeted note' });
@@ -207,20 +250,117 @@ describe('account MCP dispatch', () => {
     expect(String(hinted.message)).toContain('Reconnect');
   });
 
-  it('advertises required workspace targets only on account MCP and returns actionable errors', async () => {
-    const token = await createTestAccessToken(auth.userId!, null, auth.clientId!, {
+  it('re-resolves the sole grant for every root SDK call and keeps account methods account-level', async () => {
+    const org = await createTestOrganization({ slug: 'account-dispatch-sole-live' });
+    const user = await createTestUser({});
+    await addUserToOrganization(user.id, org.id, 'owner');
+    const sole = { ...auth, userId: user.id, grantedOrganizationIds: [org.id], mcpConversationId: 'sole-live-conversation' };
+
+    // Account methods stay on the account: no workspace selected, no activity.
+    const account = await call('run_sdk', { script: 'export default async (ctx, client) => { await client.conversations.setTitle({ title: "Sole account" }); return { current: await client.organizations.current(), count: (await client.organizations.list()).length }; };' }, sole);
+    expect(account).toMatchObject({ success: true, return_value: { current: null } });
+    expect(await getDb()`SELECT 1 FROM events WHERE organization_id=${org.id}`).toHaveLength(0);
+
+    // A workspace method on the root client records activity where it ran.
+    const workspaceCall = await call('query_sdk', { script: 'export default async (ctx, client) => client.query("SELECT 1 AS ok");' }, sole);
+    expect(workspaceCall).toMatchObject({ success: true, return_value: [{ ok: 1 }] });
+    const [activity] = await getDb()`SELECT payload_data FROM events WHERE organization_id=${org.id} AND metadata->>'event_type'='tool_invocation.workspace_activity' ORDER BY id DESC LIMIT 1`;
+    expect(activity?.payload_data.sdk_methods).toEqual(['query']);
+
+    // Runs `probe`, then an account-level organizations.list step where the
+    // test lands `change`, then `probe` again and a plain member read. The
+    // script's own step orders the change, not timing or read counts.
+    const afterChange = async (probe: string, change: () => Promise<unknown>) => {
+      const listGrant = workspaceGrants.listLiveGrantedMemberWorkspaces;
+      const hook = vi.spyOn(workspaceGrants, 'listLiveGrantedMemberWorkspaces').mockImplementation(async (args) => {
+        await change();
+        return listGrant(args);
+      });
+      try {
+        const run = await call('run_sdk', { script: `export default async (ctx, client) => {
+          const ok = async (sql) => { try { await client.query(sql); return true; } catch { return false; } };
+          if (!(await ok(${JSON.stringify(probe)}))) throw new Error('probe failed before the change');
+          await client.organizations.list();
+          return { probe: await ok(${JSON.stringify(probe)}), memberRead: await ok('SELECT 1 AS ok') };
+        };` }, sole);
+        expect(run.success, JSON.stringify(run.error)).toBe(true);
+        return run.return_value;
+      } finally { hook.mockRestore(); }
+    };
+    // An owner downgraded mid-script loses admin-only reads on the next call
+    // but keeps member reads.
+    expect(await afterChange('SELECT count(*) AS n FROM oauth_tokens',
+      () => getDb()`UPDATE "member" SET role='member' WHERE "organizationId"=${org.id} AND "userId"=${user.id}`))
+      .toEqual({ probe: false, memberRead: true });
+    // A membership removed mid-script leaves no workspace to default to.
+    expect(await afterChange('SELECT 1 AS ok',
+      () => getDb()`DELETE FROM "member" WHERE "organizationId"=${org.id} AND "userId"=${user.id}`))
+      .toEqual({ probe: false, memberRead: false });
+  });
+
+  it('runs flat workspace tools on bare /mcp in a sole live grant only', async () => {
+    const single = await createTestAccessToken(auth.userId!, null, auth.clientId!, {
+      grantedOrganizationIds: [first.id], scope: 'mcp:read mcp:write',
+    });
+    const several = await createTestAccessToken(auth.userId!, null, auth.clientId!, {
       grantedOrganizationIds: [first.id, second.id], scope: 'mcp:read mcp:write',
     });
-    for (const orgSlug of [undefined, first.slug, undefined]) {
-      const listed = await mcpRequest('tools/list', {}, { token: token.token, orgSlug });
+    const listed = await mcpRequest('tools/call', { name: 'list_metrics', arguments: {} }, { token: single.token });
+    expect(listed.result.isError ?? false, JSON.stringify(listed.result)).toBe(false);
+    // The saved-memory card carries the role in the workspace the call ran in.
+    const saved = await mcpRequest('tools/call', { name: 'save_memory', arguments: { semantic_type: 'note', content: 'Sole grant card note', title: 'Sole card' } }, { token: single.token });
+    expect(saved.result.isError ?? false, JSON.stringify(saved.result)).toBe(false);
+    expect(saved.result._meta?.['lobu/member-role']).toBe('owner');
+    // Views stay explicit: an untargeted view action is refused before it acts.
+    const [before] = await getDb()`SELECT count(*)::int AS n FROM events WHERE organization_id=${first.id}`;
+    // A defaulted call would reach the view lookup (404 for this key); the
+    // untargeted one stops at workspace selection (400).
+    await expect(call('invoke_view_action', { view: 'sole-grant-view', action: 'approve', interaction_id: 'sole-grant-interaction' },
+      { ...auth, grantedOrganizationIds: [first.id] })).rejects.toMatchObject({ httpStatus: 400 });
+    const [after] = await getDb()`SELECT count(*)::int AS n FROM events WHERE organization_id=${first.id}`;
+    expect(after.n).toBe(before.n);
+    // A failing membership reader keeps selectors required on an existing
+    // session instead of failing the listing.
+    const failure = new Error('synthetic membership read failure');
+    const readers = [
+      vi.spyOn(workspaceGrants, 'listLiveGrantMemberships').mockRejectedValue(failure),
+      vi.spyOn(workspaceGrants, 'listLiveGrantedMemberWorkspaces').mockRejectedValue(failure),
+    ];
+    try {
+      const fallback = await mcpRequest('tools/list', {}, { token: single.token });
+      const saveMemory = fallback.result.tools.find((tool: any) => tool.name === 'save_memory');
+      expect(saveMemory.inputSchema.required).toContain('workspace');
+    } finally { for (const reader of readers) reader.mockRestore(); }
+    const refused = await mcpRequest('tools/call', { name: 'list_metrics', arguments: {} }, { token: several.token });
+    expect(refused.result.isError).toBe(true);
+    expect(refused.result.content[0].text).toContain(first.slug);
+    expect(refused.result.content[0].text).toContain(second.slug);
+  });
+
+  it('advertises workspace targets only when no bound or sole live grant exists and returns actionable errors', async () => {
+    const user = await createTestUser({});
+    await addUserToOrganization(user.id, first.id, 'owner');
+    await addUserToOrganization(user.id, second.id, 'member');
+    const token = await createTestAccessToken(user.id, null, auth.clientId!, {
+      grantedOrganizationIds: [first.id, second.id], scope: 'mcp:read mcp:write',
+    });
+    const singleton = await createTestAccessToken(user.id, null, auth.clientId!, {
+      grantedOrganizationIds: [first.id], scope: 'mcp:read mcp:write',
+    });
+    const checkSelectors = async (bearer: string, required: boolean, orgSlug?: string) => {
+      const listed = await mcpRequest('tools/list', {}, { token: bearer, orgSlug });
       for (const [name, field] of [['save_memory', 'workspace'], ['query_sql', 'workspace'], ['get_approval', 'workspace']]) {
         const tool = listed.result.tools.find((item: any) => item.name === name);
         expect(tool, name).toBeDefined();
         // A required key absent from `properties` is an invalid schema hosts reject.
         expect(tool.inputSchema.properties?.[field!], name).toBeDefined();
-        expect(tool.inputSchema.required?.includes(field) ?? false, name).toBe(!orgSlug);
+        expect(tool.inputSchema.required?.includes(field) ?? false, name).toBe(required);
       }
-    }
+    };
+    await checkSelectors(token.token, true);
+    await checkSelectors(token.token, false, first.slug);
+    await checkSelectors(singleton.token, false);
+    await checkSelectors(token.token, true);
     const failed = await mcpRequest('tools/call', {
       name: 'save_memory', arguments: { content: 'Synthetic untargeted note', semantic_type: 'note' },
     }, { token: token.token });
@@ -239,6 +379,12 @@ describe('account MCP dispatch', () => {
     expect(denied.result.structuredContent.error).toMatchObject({
       code: 'PERMISSION', retryable: false, call_id: expect.any(String),
     });
+    // Reuse the session while live memberships change, without changing the
+    // token's two-workspace snapshot or caching the initial requirements.
+    await getDb()`DELETE FROM "member" WHERE "organizationId"=${second.id} AND "userId"=${user.id}`;
+    await checkSelectors(token.token, false);
+    await getDb()`DELETE FROM "member" WHERE "organizationId"=${first.id} AND "userId"=${user.id}`;
+    await checkSelectors(token.token, true);
   });
 
   it('accepts the workspace names published ChatGPT schemas still send without advertising them', async () => {
@@ -340,6 +486,30 @@ describe('account MCP dispatch', () => {
     const restSql = (body: Record<string, unknown>) => post(`/api/${first.slug}/query_sql`, { cookie: session.cookieHeader, body });
     expect((await restSql({ sql: 'SELECT 1 AS value' })).status).toBe(200);
     expect((await restSql({ sql: 'SELECT 1 AS value', org_slug: first.slug })).status).toBe(400);
+  });
+
+  it('lets a retired explicit target win over a sole-grant default and refuses a conflicting pair', async () => {
+    const sole = await createTestAccessToken(auth.userId!, null, auth.clientId!, {
+      grantedOrganizationIds: [first.id], scope: 'mcp:read mcp:write',
+    });
+    const callSole = (name: string, args: Record<string, unknown>) =>
+      mcpRequest('tools/call', { name, arguments: args }, { token: sole.token });
+    // A retired name naming the sole workspace is that target.
+    const saved = await callSole('save_memory', { org_slug: first.slug, semantic_type: 'note', content: 'Synthetic sole retired note' });
+    expect(saved.result.isError ?? false, JSON.stringify(saved.result)).toBe(false);
+    const [event] = await getDb()`SELECT organization_id FROM events WHERE id=${saved.result.structuredContent.id}`;
+    expect(event.organization_id).toBe(first.id);
+    // A retired name naming another workspace is a target too: it is refused
+    // for this grant rather than defaulted into the sole workspace.
+    const elsewhere = await callSole('save_memory', { org_slug: second.slug, semantic_type: 'note', content: 'Synthetic sole retired elsewhere note' });
+    expect(elsewhere.result.isError).toBe(true);
+    expect(elsewhere.result.structuredContent.error).toMatchObject({ code: 'PERMISSION' });
+    // A retired and a current name that disagree are refused before either resolves.
+    const conflicting = await callSole('save_memory', { org_slug: first.slug, workspace: second.slug, semantic_type: 'note', content: 'Synthetic sole retired elsewhere note' });
+    expect(conflicting.result.isError).toBe(true);
+    expect(conflicting.result.structuredContent.error).toMatchObject({ code: 'VALIDATION' });
+    const [leaked] = await getDb()`SELECT count(*)::int AS n FROM events WHERE payload_text = 'Synthetic sole retired elsewhere note'`;
+    expect(leaked.n).toBe(0);
   });
 
   it('accepts the bound workspace as an explicit target on scoped /mcp/<slug> and still refuses another', async () => {

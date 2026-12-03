@@ -222,6 +222,35 @@ describe('multipart file → operation approval → connector execution', () => 
     } finally { download.mockRestore(); }
   });
 
+  it('files host attachments under an account grant\'s sole live workspace when no file_workspace is named', async () => {
+    const download = vi.spyOn(egress, 'fetchPublicUrl').mockImplementation(async () => new Response('host-photo', { headers: { 'content-type': 'image/png' } }));
+    const otherOrg = await createTestOrganization({ name: 'File handoff second grant' });
+    await addUserToOrganization(ctx.userId!, otherOrg.id, 'member');
+    const oauthClient = await createTestOAuthClient();
+    const accountToken = async (grantedOrganizationIds: string[]) => (await createTestAccessToken(ctx.userId!, null, oauthClient.client_id, {
+      grantedOrganizationIds, scope: 'mcp:read mcp:write',
+    })).token;
+    const args = {
+      files: [{ download_url: 'https://files.example.test/photo.png', file_id: 'file-handoff-sole-grant', file_name: 'sole.png' }],
+      script: 'export default async (ctx) => ctx.files.length',
+    };
+    try {
+      const sole = await mcpToolsCall('run_sdk', args, { token: await accountToken([ctx.organizationId]) });
+      expect(sole.success, JSON.stringify(sole.error)).toBe(true);
+      expect(sole.files).toHaveLength(1);
+      expect(sole.return_value).toBe(1);
+      // Storing the files is the run's only work there, and it is attributed.
+      const [activity] = await getTestDb()`
+        SELECT payload_data FROM events
+        WHERE organization_id = ${ctx.organizationId} AND metadata->>'event_type' = 'tool_invocation.workspace_activity'
+        ORDER BY id DESC LIMIT 1`;
+      expect(activity?.payload_data).toMatchObject({ tool_name: 'run_sdk', sdk_methods: ['ctx.files'] });
+      // Two live grants and no file_workspace still have no owner.
+      await expect(mcpToolsCall('run_sdk', args, { token: await accountToken([ctx.organizationId, otherOrg.id]) }))
+        .rejects.toThrow(/file_workspace/);
+    } finally { download.mockRestore(); }
+  });
+
   it('denies a device-worker token access to human uploads while preserving session-to-OAuth reuse', async () => {
     const { files } = await (await upload()).json();
     const args = { script: `export default async (ctx, client) => await client.operations.execute(${JSON.stringify({
