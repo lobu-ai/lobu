@@ -241,7 +241,7 @@ Run `lobu connect --url <mcp-url>` without a client id to choose interactively. 
 
 ## Browser-Authenticated Connectors
 
-For connectors that need a signed-in browser, pair the Owletto Chrome extension
+For connectors that need a signed-in browser, pair the Lobu Chrome extension
 and sign in on the source site in that browser. Browser operations run through
 that paired device; external remote-debugging endpoints and CLI browser-auth
 capture are no longer supported.

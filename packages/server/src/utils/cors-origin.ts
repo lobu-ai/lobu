@@ -1,3 +1,4 @@
+import { CHROME_WEB_STORE_EXTENSION_ID } from "@lobu/core";
 import { getConfiguredPublicOrigin, getSubdomainZone } from "./public-origin";
 
 /** Env bindings this boundary reads. `Env` and `process.env` both satisfy it. */
@@ -25,7 +26,7 @@ const LOCALHOST_HOSTNAMES = new Set([
 //     sidepanel iframe even though local dev worked.
 const OWLETTO_EXTENSION_IDS = [
 	"amnnhclgmbldmfcfamonoggjhfidemmm", // dev/unpacked (manifest `key`)
-	"jhgcecbdpnoehfnhpdfihlchjddapepi", // Chrome Web Store (published)
+	CHROME_WEB_STORE_EXTENSION_ID, // Chrome Web Store (published)
 ] as const;
 
 const CHROME_EXTENSION_ID_RE = /^[a-p]{32}$/;

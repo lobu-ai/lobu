@@ -27,20 +27,19 @@ import {
   clearDevicePinTombstoneIfPinned,
 } from '../utils/device-pin-tombstones';
 import {
-  DEVICE_AUTOWIRE_SUPPRESSION_KEY,
   DEVICE_CONNECTOR_ARTIFACT_SQL,
   IS_DEVICE_CONNECTOR_SQL,
+  isDeviceAutowireSuppressed,
   ORG_INSTALLED_CONNECTOR_ARTIFACT_SQL,
 } from '../utils/device-autowire-suppression';
 import { DEVICE_WORKER_FRESH_INTERVAL } from '../utils/device-liveness';
 import { deviceHomedInTeamSql } from '../utils/device-home';
-import { teamDeviceAction } from './team-device-action';
+import { selectTeamDeviceArtifacts, teamDeviceAction } from './team-device-action';
 import { errorMessage } from '../utils/errors';
 import logger from '../utils/logger';
 import { feedBackoff } from '../connectors/feed-backoff';
 import {
   attestDeviceManifestArtifacts,
-  compareSemverish,
   getDeviceManifestClaimAuthorizationsForDevice,
   getDeviceManifestSourcesForUser,
   sortJson,
@@ -461,29 +460,11 @@ async function ensureDeviceConnectorWired(
       // clear the opt-out without mutating the tombstone during heartbeat
       // reconciliation. Only `handleDelete` writes this reserved marker;
       // system retirement paths may tombstone rows but never create an opt-out.
-      const suppressed = (await tx`
-        SELECT 1
-        FROM connections
-        WHERE organization_id = ${organizationId}
-          AND connector_key = ${connectorKey}
-          AND auth_profile_id IS NULL
-          AND app_auth_profile_id IS NULL
-          AND deleted_at IS NOT NULL
-          AND config->>${DEVICE_AUTOWIRE_SUPPRESSION_KEY} = 'true'
-          ${connectionIdentity(tx, 'connections')}
-          AND NOT EXISTS (
-            SELECT 1
-            FROM connections live
-            WHERE live.organization_id = ${organizationId}
-              AND live.connector_key = ${connectorKey}
-              AND live.auth_profile_id IS NULL
-              AND live.app_auth_profile_id IS NULL
-              AND live.deleted_at IS NULL
-              ${connectionIdentity(tx, 'live')}
-          )
-        LIMIT 1
-      `) as unknown as Array<{ '?column?': number }>;
-      if (suppressed.length > 0) return null;
+      if (await isDeviceAutowireSuppressed(tx, {
+        organizationId,
+        connectorKey,
+        teamPin: teamPin ? { deviceWorkerId: teamPin, userId } : undefined,
+      })) return null;
 
       // Auto-wire writes on nobody's behalf, so it has to ask whether this org
       // already installed the key with its OWN code. A device-manifest write
@@ -1063,7 +1044,7 @@ async function reconcileTeamHome(
     ReturnType<typeof getDeviceManifestClaimAuthorizationsForDevice>
   > = [];
   let artifacts: DeviceConnectorSource[];
-  let installed: Map<string, { version: string }>;
+  let installed: Map<string, string>;
   try {
     if (pollingDeviceId) {
       pollingDeviceAuthorizations = await getDeviceManifestClaimAuthorizationsForDevice({
@@ -1090,7 +1071,7 @@ async function reconcileTeamHome(
           SELECT key, version FROM connector_definitions
           WHERE organization_id = ${organizationId} AND status = 'active'
         `) as unknown as Array<{ key: string; version: string }>
-      ).map((row) => [row.key, row])
+      ).map((row) => [row.key, row.version])
     );
   } catch (err) {
     // A failed read must never be taken as "nothing is installed" and install.
@@ -1101,36 +1082,9 @@ async function reconcileTeamHome(
     return [];
   }
 
-  // `${key}\0${deviceId}` → the newest artifact that device advertises (V).
-  const newest = new Map<string, DeviceConnectorSource>();
-  for (const artifact of artifacts) {
-    for (const deviceId of artifact.advertiserDeviceIds) {
-      const identity = `${artifact.key}\u0000${deviceId}`;
-      const current = newest.get(identity);
-      if (!current || compareSemverish(artifact.metadata.version, current.metadata.version) >= 0) {
-        newest.set(identity, artifact);
-      }
-    }
-  }
-  // key → the version this workspace runs after this member's reconcile: the
-  // installed D, or the member's newest V when that installs or advances it.
-  const target = new Map<string, string>();
-  for (const artifact of newest.values()) {
-    const current = target.get(artifact.key) ?? installed.get(artifact.key)?.version;
-    const action = teamDeviceAction(current, artifact.metadata.version);
-    target.set(
-      artifact.key,
-      action === 'install' || action === 'advance' ? artifact.metadata.version : (current as string)
-    );
-  }
-
   const activeKeysForPoller = new Set<string>();
   const wires: Array<Promise<ManifestClaimAuthorization | null>> = [];
-  for (const [identity, artifact] of newest) {
-    const deviceId = identity.slice(artifact.key.length + 1);
-    const workspaceVersion = target.get(artifact.key) as string;
-    // A device behind the workspace's version is left alone (row 4).
-    if (teamDeviceAction(workspaceVersion, artifact.metadata.version) !== 'active') continue;
+  for (const { deviceId, artifact } of selectTeamDeviceArtifacts(artifacts, installed)) {
     if (deviceId === pollingDeviceId) activeKeysForPoller.add(artifact.key);
     wires.push(
       ensureDeviceConnectorWired(
