@@ -203,20 +203,13 @@ export function buildEntityLinkUnion(opts: {
 /**
  * The standalone `SELECT e2.id ...` branches behind {@link buildEntityLinkUnion}:
  * always the direct `entity_ids` branch, plus one indexed probe per pre-fetched
- * identity scope. Batch counts apply org/liveness/visibility filters to each
- * branch before deduplication, avoiding an outer scan of the event table.
+ * identity scope.
  */
-export function buildEntityLinkBranches(opts: {
+function buildEntityLinkBranches(opts: {
   /** Already-validated entity id, will be inlined as `<id>::bigint`. */
   entityIdLiteral: number;
   scopes: EntityIdentityScope[];
   baseParamIndex: number;
-  /**
-   * Override for the direct branch's member array. Defaults to the recursive
-   * identity-members CTE; pass `` `ARRAY[<id>]` `` when the entity provably
-   * has no identity edges (its own whole group) to skip graph traversal.
-   */
-  directMembersSql?: string;
   /**
    * The organization reading the timeline, bound as the first param. Pass it
    * when the reader is workspace-scoped and the entity may belong elsewhere (a
@@ -237,8 +230,7 @@ export function buildEntityLinkBranches(opts: {
     paramIndex += 1;
   }
   const direct = directEntityLinkBranch(
-    opts.directMembersSql ??
-      `ARRAY(\n      ${identityMemberIdsSql(`${opts.entityIdLiteral}::bigint`)}\n    )`,
+    `ARRAY(\n      ${identityMemberIdsSql(`${opts.entityIdLiteral}::bigint`)}\n    )`,
     ownerOrgSql
   );
 
@@ -258,4 +250,34 @@ export function buildEntityLinkBranches(opts: {
   }
 
   return { branches: [direct, ...scopeBranches], params };
+}
+
+/**
+ * Linked-event branches correlated to one row of a page relation, so one
+ * statement can count many entities with SQL text and planning cost that do
+ * not grow with the page. `<page>.members` is the row's identity group
+ * (`bigint[]`) and `<page>.scopes` its pre-fetched claims as a jsonb array of
+ * `{ namespace, identifier, scope_key }`.
+ *
+ * Every branch is a parameterized index probe executed per page row: the
+ * direct branch probes the `entity_ids` GIN index, and each standard namespace
+ * gets one branch that probes its `idx_events_metadata_<ns>` expression index
+ * once per claim. The namespace list is a fixed constant, and a row without a
+ * claim in a namespace never reaches that branch's probe.
+ *
+ * The owner check stays an `|| ''` filter on every branch (see
+ * {@link directEntityLinkBranch}): the probe values are run-time params here,
+ * so the planner cannot see how selective they are and would otherwise AND in
+ * a bitmap of the organization's whole history.
+ */
+export function correlatedEntityLinkBranches(page: string, orgSql: string): string[] {
+  const direct = directEntityLinkBranch(`${page}.members`, orgSql);
+  const scopeBranches = STANDARD_IDENTITY_NAMESPACES.map(
+    (ns) => `SELECT e2.id FROM jsonb_to_recordset(${page}.scopes) scope(namespace text, identifier text, scope_key text)
+    JOIN events e2 ON e2.metadata ? '${ns}' AND e2.metadata->>'${ns}' = scope.identifier
+    WHERE scope.namespace = '${ns}'
+      AND e2.organization_id || '' = ${orgSql}
+      AND COALESCE((e2.metadata->'${IDENTITY_SCOPE_BY_NAMESPACE_METADATA_KEY}')->>'${ns}', '${ORGANIZATION_SCOPE_PROJECTION}') = COALESCE(scope.scope_key, '${ORGANIZATION_SCOPE_PROJECTION}')`
+  );
+  return [direct, ...scopeBranches];
 }

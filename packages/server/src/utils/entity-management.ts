@@ -50,10 +50,9 @@ import { canReadWorkspaceIdentity, memberReadRole } from "../tools/access-contro
 import { querySqlImpl } from "../tools/admin/query_sql";
 import type { ToolContext } from "../tools/registry";
 import {
-	buildEntityLinkBranches,
+	correlatedEntityLinkBranches,
 	entityLinkMatchSql,
 	STANDARD_IDENTITY_NAMESPACES,
-	type EntityIdentityScope,
 } from "./content-search";
 import { buildConnectionVisibilityClause } from "./content-search/visibility";
 import {
@@ -2376,9 +2375,17 @@ export async function deleteEntity(
 }
 
 /**
- * Count a page's linked content with org/liveness/visibility filters on each
- * indexed event probe. UNION deduplicates direct and identity attribution
- * before counting, without an outer event-table scan for every listed entity.
+ * Count a page's linked content. Org and liveness filters ride on each indexed
+ * event probe, UNION deduplicates direct and identity attribution, and only
+ * the surviving candidates are checked for visibility, without an outer
+ * event-table scan for every listed entity.
+ *
+ * Every statement here has one fixed shape whatever the page size: the page's
+ * ids, identity groups and claims travel as bound array/jsonb params, and each
+ * listed entity runs the same correlated index probes. Inlining a branch per
+ * entity made the SQL text, parse tree and plan grow with the page: a
+ * 155-entity page was ~1MB of SQL that took ~290MB of planner memory before
+ * executing, and that peak stays in each pooled backend's heap.
  */
 async function batchTotalContentCounts(
 	db: DbClient,
@@ -2394,79 +2401,86 @@ async function batchTotalContentCounts(
 	const counts = new Map<number, number>();
 	const entityIds = opts.entityIds;
 	if (entityIds.length === 0) return counts;
+	const pageIds = pgBigintArray(entityIds);
 
 	// Conservative edge check: an entity with no live relationship at all is
 	// its own whole identity group. Anything with an edge walks the identity
 	// graph so ordinary relationships cannot group unrelated records.
 	const edgedRows = await cancellable(db.unsafe<{ id: number | string }>(
-		`SELECT v.id FROM (VALUES ${entityIds.map((eid) => `(${eid})`).join(',')}) v(id)
+		`SELECT v.id FROM unnest($1::bigint[]) v(id)
      WHERE EXISTS (SELECT 1 FROM entity_relationships ir WHERE ir.from_entity_id = v.id AND ir.deleted_at IS NULL)
         OR EXISTS (SELECT 1 FROM entity_relationships ir WHERE ir.to_entity_id = v.id AND ir.deleted_at IS NULL)`,
+		[pageIds],
 	), opts.signal);
 	// Resolve each edged entity's group once and reuse it for claims and events.
-	// A literal member array exposes its values to the planner; ARRAY(<walk>)
-	// can instead lead to an org-wide bitmap alongside the entity GIN probe.
 	const edgedIds = edgedRows.map((row) => Number(row.id));
 	const membersByEntity = new Map<number, number[]>(entityIds.map((eid) => [eid, [eid]]));
 	for (const eid of edgedIds) membersByEntity.set(eid, []);
 	if (edgedIds.length > 0) {
 		const memberRows = await cancellable(db.unsafe<{ eid: number | string; member_id: number | string }>(
-			edgedIds
-				.map((eid) => `SELECT ${eid}::bigint AS eid, members.id AS member_id FROM (${identityMemberIdsSql(`${eid}::bigint`)}) members`)
-				.join('\nUNION ALL\n'),
+			`SELECT v.eid, members.id AS member_id FROM unnest($1::bigint[]) v(eid)
+     CROSS JOIN LATERAL (${identityMemberIdsSql('v.eid')}) members`,
+			[pgBigintArray(edgedIds)],
 		), opts.signal);
 		for (const row of memberRows) membersByEntity.get(Number(row.eid))?.push(Number(row.member_id));
 	}
-	const membersSql = (eid: number) => `'${pgBigintArray(membersByEntity.get(eid) ?? [eid])}'::bigint[]`;
+	const groupRoots: number[] = [];
+	const groupMembers: number[] = [];
+	for (const eid of entityIds) {
+		for (const member of membersByEntity.get(eid) ?? [eid]) {
+			groupRoots.push(eid);
+			groupMembers.push(member);
+		}
+	}
 
 	// Claims live on any group member, not just the listed root, attributed
 	// to the root.
 	const scopeRows = await cancellable(db.unsafe<{ eid: number | string; namespace: unknown; identifier: unknown; scope_key: unknown }>(
-		entityIds
-			.map(
-				(eid) => `SELECT ${eid}::bigint AS eid, identity.namespace, identity.identifier, identity.scope_key
-     FROM entity_identities identity
-     WHERE identity.entity_id = ANY(${membersSql(eid)})
-       AND identity.deleted_at IS NULL
-       AND identity.namespace = ANY('${pgTextArray([...STANDARD_IDENTITY_NAMESPACES])}'::text[])`,
-			)
-			.join('\nUNION ALL\n'),
+		`SELECT m.eid, identity.namespace, identity.identifier, identity.scope_key
+     FROM unnest($1::bigint[], $2::bigint[]) m(eid, member_id)
+     JOIN entity_identities identity ON identity.entity_id = m.member_id
+     WHERE identity.deleted_at IS NULL
+       AND identity.namespace = ANY($3::text[])`,
+		[pgBigintArray(groupRoots), pgBigintArray(groupMembers), pgTextArray([...STANDARD_IDENTITY_NAMESPACES])],
 	), opts.signal);
-	const scopesByEntity = new Map<number, EntityIdentityScope[]>();
+	const scopesByEntity = new Map<number, Array<{ namespace: string; identifier: string; scope_key: string | null }>>();
 	for (const row of scopeRows) {
 		const eid = Number(row.eid);
 		const list = scopesByEntity.get(eid) ?? [];
 		list.push({
 			namespace: String(row.namespace),
 			identifier: String(row.identifier),
-			scopeKey: row.scope_key == null ? null : String(row.scope_key),
+			scope_key: row.scope_key == null ? null : String(row.scope_key),
 		});
 		scopesByEntity.set(eid, list);
 	}
 
-	const params: unknown[] = [opts.organizationId];
+	const page = entityIds.map((eid) => ({
+		eid,
+		members: membersByEntity.get(eid) ?? [eid],
+		scopes: scopesByEntity.get(eid) ?? [],
+	}));
+	const params: unknown[] = [opts.organizationId, JSON.stringify(page)];
 	const orgParam = "$1::text";
 	const visibility = buildConnectionVisibilityClause({
 		organizationId: opts.organizationId, userId: opts.userId, personalMemoryPrincipal: opts.personalMemoryPrincipal, baseParamIndex: params.length + 1,
 	}, 'e2');
 	params.push(...visibility.params);
-	const arms: string[] = [];
-	for (const eid of entityIds) {
-		const { branches, params: branchParams } = buildEntityLinkBranches({
-			entityIdLiteral: eid,
-			scopes: scopesByEntity.get(eid) ?? [],
-			baseParamIndex: params.length + 1,
-			directMembersSql: membersSql(eid),
-		});
-		params.push(...branchParams);
-		const probed = branches
-			.map((branch) => `${branch} AND e2.organization_id = ${orgParam} AND e2.superseded_by IS NULL ${visibility.sql}`)
-			.join('\n    UNION\n    ');
-		arms.push(`SELECT ${eid}::bigint AS eid, COUNT(*) AS cnt FROM (\n    ${probed}\n  ) u`);
-	}
+	const probed = correlatedEntityLinkBranches('page', orgParam)
+		.map((branch) => `${branch} AND e2.superseded_by IS NULL`)
+		.join('\n      UNION\n      ');
 
+	// Visibility is checked once per deduplicated candidate (a primary-key
+	// probe) rather than inside every branch: its subqueries are most of the
+	// statement, and copying them into each branch multiplied planning memory.
+	// Identity probes stay inside the entity's organization, so a listed
+	// entity owned elsewhere counts nothing (the caller defaults it to 0).
 	const rows = await cancellable(db.unsafe<{ eid: number | string; cnt: number | string }>(
-		arms.join('\nUNION ALL\n'),
+		`SELECT page.eid, (SELECT COUNT(*) FROM (
+      ${probed}
+    ) u JOIN events e2 ON e2.id = u.id WHERE true ${visibility.sql}) AS cnt
+    FROM jsonb_to_recordset($2::text::jsonb) page(eid bigint, members bigint[], scopes jsonb)
+    JOIN entities owner ON owner.id = page.eid AND owner.organization_id = ${orgParam}`,
 		params,
 	), opts.signal);
 	for (const row of rows) counts.set(Number(row.eid), Number(row.cnt));
