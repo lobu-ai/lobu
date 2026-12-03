@@ -1,3 +1,4 @@
+import { createSpan } from '@lobu/core';
 import { admitOperationQuota } from './operation-quota-admission';
 import { BROWSER_VERIFY_OPERATION } from '@lobu/connector-sdk';
 import { resolveAutomationConnectionVisibilityUserId } from './automation-connection-visibility';
@@ -228,7 +229,19 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   if (policy === null) return true;
   if (runClearedHold(policy.effect, run)) {
     if (policy.reason === 'parent_approval' || run.dry_run) return true;
-    return admitOperationQuota(sql, organizationId, run, params.deferEmptyQuotaReceipt);
+    const span = createSpan('operation.quota.admission', {
+      'lobu.operation.claim_path': params.claimedBy ? 'inline' : 'worker',
+    });
+    try {
+      const admitted = await admitOperationQuota(sql, organizationId, run, params.deferEmptyQuotaReceipt, span);
+      span?.setAttribute('lobu.operation.admitted', admitted);
+      return admitted;
+    } catch (err) {
+      span?.setAttribute('lobu.operation.lock_timeout', (err as { code?: string }).code === '55P03');
+      throw err;
+    } finally {
+      span?.end();
+    }
   }
   // An unconfirmed Check reaching a claim was admitted under a laxer policy.
   // Its requester is no longer in the loop, so it parks for a person.

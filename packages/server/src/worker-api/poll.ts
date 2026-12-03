@@ -1095,7 +1095,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
               AND (
                 run_type <> 'action'
                 OR expires_at IS NULL
-                OR expires_at > now()
+                OR expires_at > clock_timestamp()
               )
             RETURNING id, run_type, feed_id, dry_run
           ), marked_feed AS (

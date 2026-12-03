@@ -1,0 +1,209 @@
+import { randomUUID } from "node:crypto";
+import type { Context } from "hono";
+import { z } from "zod";
+import { compileConnectionRowVisibility } from "../authz/connection-visibility";
+import { withConnectorPolicyTransaction } from "../authz/entity-policy";
+import {
+  matchesQuota,
+  quotaConfig,
+  quotaScopeKey,
+  type QuotaRule,
+  readQuotaRules,
+} from "../authz/operation-quota";
+import { getDb } from "../db/client";
+import { emit } from "../events/emitter";
+import { listOperations } from "../operations/connector-operations";
+import { qualifiedOperationKey } from "../tools/admin/manage_operations/handlers/shared";
+import { insertConfigChangeEventInTransaction } from "../utils/insert-event";
+import { quotaCollectionAccess, quotaRevision, quotaSnapshot } from "./operation-quota";
+
+const ruleInput = quotaConfig
+  .partial({ budget_id: true, per: true, keep_call_history: true })
+  .extend({ on_exceed: z.enum(["deny", "log"]).optional() });
+const put = z
+  .object({ revision: z.string().regex(/^[0-9a-f]{64}$/), rules: z.array(ruleInput).max(64) })
+  .strict();
+type Target = QuotaRule["targets"][number];
+const targetKey = (target: Target) => JSON.stringify([target.operation_key, target.connection_id ?? null]);
+
+function resolveRules(inputs: z.infer<typeof ruleInput>[], existing: QuotaRule[]) {
+  const old = new Map(existing.map((r) => [r.budget_id, r]));
+  const seen = new Set<string>();
+  const scopes = new Map<string, Set<number | undefined>>();
+  const rules = inputs.map((input) => {
+    const saved = input.budget_id ? old.get(input.budget_id) : undefined;
+    if (input.budget_id && (!saved || seen.has(input.budget_id)))
+      throw Error("Unknown or duplicate budget ID.");
+    if (saved && input.per !== undefined && input.per !== saved.per)
+      throw Error("Create a new limit to change how calls are grouped.");
+    const targets = [...input.targets].sort((a, b) => targetKey(a).localeCompare(targetKey(b)));
+    const named = new Map<string, Set<number | undefined>>();
+    for (const { operation_key, connection_id } of targets) {
+      const ids = named.get(operation_key) ?? new Set();
+      if (ids.has(connection_id) || ids.has(undefined) || (connection_id === undefined && ids.size))
+        throw Error("Duplicate or overlapping targets in the same limit.");
+      ids.add(connection_id);
+      named.set(operation_key, ids);
+      const all = scopes.get(operation_key) ?? new Set();
+      all.add(connection_id);
+      scopes.set(operation_key, all);
+    }
+    const budget_id = saved?.budget_id ?? randomUUID();
+    seen.add(budget_id);
+    return {
+      ...quotaConfig.parse({
+        budget_id,
+        targets,
+        window: input.window,
+        max_calls: input.max_calls,
+        per: input.per ?? saved?.per ?? "pooled",
+        keep_call_history: input.keep_call_history ?? saved?.keep_call_history ?? false,
+      }),
+      on_exceed: input.on_exceed ?? saved?.on_exceed ?? "deny",
+    };
+  });
+  return { rules, scopes };
+}
+
+async function validateTargets(org: string, editor: string, rules: QuotaRule[], existing: QuotaRule[]) {
+  const sql = getDb();
+  const visible = compileConnectionRowVisibility({ organizationId: org, principal: editor }, "c");
+  const old = new Map(existing.map((r) => [r.budget_id, new Set(r.targets.map(targetKey))]));
+  const groups = new Map<string, { connector: string; connectionId?: number; targets: Set<string> }>();
+  for (const rule of rules)
+    for (const t of rule.targets) {
+      if (old.get(rule.budget_id)?.has(targetKey(t))) continue;
+      const connector = t.operation_key.split("::")[0]!;
+      const key = JSON.stringify([connector, t.connection_id ?? null]);
+      const group = groups.get(key) ?? {
+        connector,
+        connectionId: t.connection_id,
+        targets: new Set<string>(),
+      };
+      group.targets.add(t.operation_key);
+      groups.set(key, group);
+    }
+  for (const group of groups.values()) {
+    if (group.connectionId !== undefined) {
+      const rows =
+        await sql`SELECT c.id FROM connections c JOIN connector_definitions d ON d.organization_id=c.organization_id AND d.key=c.connector_key
+        WHERE c.organization_id=${org} AND c.id=${group.connectionId} AND c.connector_key=${group.connector} AND c.deleted_at IS NULL
+        AND d.status='active' ${sql.unsafe(visible)} LIMIT 1`;
+      if (!rows.length) return "Action or connection unavailable.";
+    }
+    const catalog = await listOperations({
+      organizationId: org,
+      discoveryUserId: editor,
+      connectorKey: group.connector,
+      connectionId: group.connectionId,
+      includeInputSchema: false,
+      includeOutputSchema: false,
+      limit: Number.MAX_SAFE_INTEGER,
+    });
+    const available = new Set(
+      catalog.operations.map((op) => qualifiedOperationKey(op.connector_key, op.operation_key)),
+    );
+    if ([...group.targets].some((t) => !available.has(t))) return "Action or connection unavailable.";
+  }
+  return null;
+}
+
+function auditState(rule: QuotaRule | undefined, revision: string) {
+  if (!rule) return null;
+  // A configuration change is workspace-visible; never disclose names or IDs of private targets.
+  const { targets, ...config } = rule;
+  return { ...config, target_count: targets.length, revision };
+}
+export async function replaceQuotaCollection(c: Context) {
+  const denied = quotaCollectionAccess(c);
+  if (denied) return denied;
+  const org = c.get("organizationId")!;
+  const editor = c.get("user")!.id;
+  const invalid = (message: string) => c.json({ error: "invalid_request", message }, 400);
+  const conflict = () =>
+    c.json({ error: "policy_conflict", message: "Policies changed. Reload and review your draft." }, 409);
+  let body: z.infer<typeof put>;
+  try {
+    body = put.parse(await c.req.json());
+  } catch (err) {
+    return invalid((err as Error).message);
+  }
+  const sql = getDb();
+  const existing = await readQuotaRules(sql, org);
+  if (body.revision !== quotaRevision(existing)) return conflict();
+  let desired: ReturnType<typeof resolveRules>;
+  try {
+    desired = resolveRules(body.rules, existing);
+  } catch (err) {
+    return invalid((err as Error).message);
+  }
+  const problem = await validateTargets(org, editor, desired.rules, existing);
+  if (problem) return invalid(problem);
+  for (const [operation, connections] of desired.scopes)
+    for (const connectionId of connections) {
+      const matched = desired.rules.filter((r) => matchesQuota(r, operation, connectionId));
+      if (matched.length <= 4) continue;
+      if (connectionId !== undefined) {
+        const visible = compileConnectionRowVisibility({ organizationId: org, principal: editor }, "c");
+        if (
+          !(
+            await sql`SELECT c.id FROM connections c WHERE c.organization_id=${org} AND c.id=${connectionId} AND c.deleted_at IS NULL ${sql.unsafe(visible)}`
+          ).length
+        )
+          return invalid("More than four limits overlap on an unavailable connection.");
+      }
+      return invalid(
+        "More than four limits match " +
+          operation +
+          " on " +
+          (connectionId === undefined ? "all connections" : "connection " + connectionId) +
+          ": " +
+          matched.map((r) => r.budget_id).join(", "),
+      );
+    }
+  const result = await withConnectorPolicyTransaction(org, async (tx) => {
+    const before = await readQuotaRules(tx, org);
+    if (body.revision !== quotaRevision(before)) return conflict();
+    const old = new Map(before.map((rule) => [rule.budget_id, rule]));
+    const next = new Map(desired.rules.map((rule) => [rule.budget_id, rule]));
+    const changes = [] as { previous?: QuotaRule; current?: QuotaRule }[];
+    for (const [id, current] of next) {
+      const previous = old.get(id);
+      if (JSON.stringify(previous) === JSON.stringify(current)) continue;
+      const { on_exceed, ...config } = current;
+      const [row] =
+        await tx`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+        VALUES(${org},'connector_action','guardrail','operation_quota',${tx.json([config])}::jsonb)
+        ON CONFLICT (organization_id,scope_key) DO UPDATE SET condition=excluded.condition,updated_at=now() RETURNING id`;
+      await tx`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${row.id},'execute',${on_exceed})
+        ON CONFLICT(policy_id,action) DO UPDATE SET effect=excluded.effect`;
+      changes.push({ previous, current });
+    }
+    for (const [id, previous] of old)
+      if (!next.has(id)) {
+        await tx`DELETE FROM write_approval_policies WHERE organization_id=${org} AND hook='operation_quota' AND scope_key=${quotaScopeKey(id)}`;
+        changes.push({ previous });
+      }
+    const saved = await quotaSnapshot(tx, org);
+    for (const { current, previous } of changes) {
+      const op = current ? (previous ? "updated" : "created") : "deleted";
+      await insertConfigChangeEventInTransaction(
+        {
+          organizationId: org,
+          resourceKind: "guardrail",
+          resourceId: (current ?? previous)!.budget_id,
+          createdBy: editor,
+          op,
+          summary: "Usage limit " + op,
+          action: "operation_quota",
+          before: auditState(previous, body.revision),
+          state: auditState(current, saved.revision),
+        },
+        tx,
+      );
+    }
+    return c.json(saved);
+  });
+  if (result.status === 200) emit(org, { keys: ["write-permissions", "agent-permissions"] });
+  return result;
+}

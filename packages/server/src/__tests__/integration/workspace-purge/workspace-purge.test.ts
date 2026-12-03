@@ -709,7 +709,7 @@ describe("workspace purge", () => {
 				grant.primary,
 				grant.granted,
 			);
-			const device = await provider.createDeviceAuthorization(shared.client_id, "mcp:read", "http://localhost/mcp");
+			const device = await provider.createDeviceAuthorization(shared.client_id, undefined, "mcp:read", "http://localhost/mcp");
 			if ("error" in device) throw new Error(device.error);
 			expect(await provider.claimDeviceCodeForUser(device.user_code, target.userId)).toBeTruthy();
 			expect(

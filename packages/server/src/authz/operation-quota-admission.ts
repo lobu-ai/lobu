@@ -1,3 +1,4 @@
+import type { Span } from "@lobu/core";
 import type { DbClient } from "../db/client";
 import { getDb, pgTextArray } from "../db/client";
 import { qualifiedOperationKey } from "../tools/admin/manage_operations/handlers/shared";
@@ -85,7 +86,7 @@ async function recordQuotaCard(sql: DbClient, org: string, run: QuotaRun, refusa
       runId: id,
       semanticType: "operation",
       interactionType: "approval",
-      interactionStatus: refusal ? "failed" : "pending",
+      interactionStatus: refusal ? "failed" : "approved",
       connectorKey: run.connector_key,
       connectionId: run.connection_id,
       automationId: run.automation_id == null ? null : Number(run.automation_id),
@@ -104,6 +105,7 @@ export async function admitOperationQuota(
   org: string,
   run: QuotaRun,
   deferEmpty?: () => void,
+  span?: Span | null,
 ): Promise<boolean> {
   const id = Number(run.id);
   const receipt = run.run_metadata?.operation_quota_receipt as
@@ -114,7 +116,8 @@ export async function admitOperationQuota(
     throw new Error("Incomplete operation quota subject");
   const conn = Number(run.connection_id);
   const qualified = qualifiedOperationKey(run.connector_key, run.action_key);
-  const matches = (await readQuotaRules(sql, org)).filter((rule) => matchesQuota(rule, qualified, conn));
+  const matches = (await readQuotaRules(sql, org, qualified)).filter((rule) => matchesQuota(rule, qualified, conn));
+  span?.setAttribute("lobu.quota.match_count", matches.length);
   if (matches.length > 4)
     logger.warn({ runId: id, count: matches.length }, "[operation-quota] More than four matching limits");
   if (!matches.length) {
@@ -130,14 +133,17 @@ export async function admitOperationQuota(
   // primary lock in order without rewriting an exhausted used row on refusal.
   // Those locks survive the next SELECT, including races with expiry cleanup.
   const keys = matches.map((rule) => key(rule, "used"));
+  const waitStarted = performance.now();
   await sql`INSERT INTO rate_limits AS r (key,count,window_started_at,expires_at)
     SELECT k,0,'epoch','epoch' FROM unnest(${pgTextArray(keys)}::text[]) k ORDER BY k COLLATE "C"
     ON CONFLICT (key) DO UPDATE SET key=EXCLUDED.key WHERE false`;
-  const locked =
-    await sql<CounterRow>`SELECT key,count,window_started_at,expires_at FROM rate_limits WHERE key=ANY(${pgTextArray(keys)}::text[])`;
+  span?.setAttribute("lobu.quota.primary_lock_ms", performance.now() - waitStarted);
+  const locked = await sql<CounterRow & { observed_at: Date }>
+    `WITH observed AS MATERIALIZED (SELECT clock_timestamp() AS observed_at)
+     SELECT r.key,r.count,r.window_started_at,r.expires_at,observed.observed_at
+     FROM rate_limits r CROSS JOIN observed WHERE r.key=ANY(${pgTextArray(keys)}::text[])`;
   const byKey = new Map(locked.map((row) => [row.key, row]));
-  const [{ now }] = await sql`SELECT clock_timestamp() AS now`;
-  const clock = new Date(now);
+  const clock = new Date(locked[0]!.observed_at);
   const buckets = matches.map((rule) => {
     const used = byKey.get(key(rule, "used"))!;
     const active = new Date(used.expires_at) > clock;
@@ -164,25 +170,28 @@ export async function admitOperationQuota(
     if (!refusal) deltas.push({ key: key(rule, "used"), ...period, increment: 1 });
     if (outcome !== "admitted") deltas.push({ key: key(rule, outcome), ...period, increment: 1 });
   }
-  // All primary locks precede secondary locks. Sorting every secondary key
-  // across all budgets keeps overlapping transactions in the same order.
-  await sql`INSERT INTO rate_limits AS r (key,count,window_started_at,expires_at,updated_at)
-    SELECT d.key,d.increment,d.start,d."end",${clock} FROM jsonb_to_recordset(${sql.json(deltas)}::jsonb)
-      AS d(key text, increment int, start timestamptz, "end" timestamptz) ORDER BY d.key COLLATE "C"
-    ON CONFLICT (key) DO UPDATE SET count=CASE WHEN r.window_started_at=excluded.window_started_at AND r.expires_at=excluded.expires_at
-      THEN LEAST(r.count::bigint+excluded.count,2147483647)::int ELSE excluded.count END,
-      window_started_at=excluded.window_started_at,expires_at=excluded.expires_at,updated_at=excluded.updated_at`;
-  if (history.length)
-    await sql`INSERT INTO operation_quota_decisions(organization_id,budget_id,run_id,outcome,decided_at)
-    SELECT ${org},d.budget_id,${id},d.outcome,${clock} FROM jsonb_to_recordset(${sql.json(history)}::jsonb) AS d(budget_id uuid,outcome text)`;
   const metadata = {
     operation_quota_receipt: { run_id: id, decided_at: clock.toISOString(), decisions, ...refusal },
     ...(refusal ? { error_code: "RATE_LIMITED" } : {}),
   };
-  await sql`UPDATE runs SET run_metadata=coalesce(run_metadata,'{}') || ${sql.json(metadata)}::jsonb
+  // All primary locks precede secondary locks. Sorting every secondary key
+  // across all budgets keeps overlapping transactions in the same order.
+  await sql`WITH charged AS (
+    INSERT INTO rate_limits AS r (key,count,window_started_at,expires_at,updated_at)
+    SELECT d.key,d.increment,d.start,d."end",${clock} FROM jsonb_to_recordset(${sql.json(deltas)}::jsonb)
+      AS d(key text, increment int, start timestamptz, "end" timestamptz) ORDER BY d.key COLLATE "C"
+    ON CONFLICT (key) DO UPDATE SET count=CASE WHEN r.window_started_at=excluded.window_started_at AND r.expires_at=excluded.expires_at
+      THEN LEAST(r.count::bigint+excluded.count,2147483647)::int ELSE excluded.count END,
+      window_started_at=excluded.window_started_at,expires_at=excluded.expires_at,updated_at=excluded.updated_at
+    ), recorded AS (
+      INSERT INTO operation_quota_decisions(organization_id,budget_id,run_id,outcome,decided_at)
+      SELECT ${org},d.budget_id,${id},d.outcome,${clock} FROM jsonb_to_recordset(${sql.json(history)}::jsonb)
+      AS d(budget_id uuid,outcome text)
+    )
+    UPDATE runs SET run_metadata=coalesce(run_metadata,'{}') || ${sql.json(metadata)}::jsonb
     ${refusal ? sql`,status='cancelled',completed_at=clock_timestamp(),error_message='Blocked by usage limit'` : sql``}
     WHERE organization_id=${org} AND id=${id}`;
-  if (refusal || decisions.some((d) => d.outcome === "over")) await recordQuotaCard(sql, org, run, refusal);
   await sql`SELECT set_config('lock_timeout',${previous},true)`;
+  if (refusal || decisions.some((d) => d.outcome === "over")) await recordQuotaCard(sql, org, run, refusal);
   return !refusal;
 }

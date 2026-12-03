@@ -179,6 +179,35 @@ export const ACCESS_TOKEN_LIFETIME_SECONDS = 24 * 3600;
 const REFRESH_TOKEN_LIFETIME_SECONDS = 30 * 24 * 3600;
 
 /**
+ * The token endpoint client authentication methods this server implements.
+ * Discovery advertises exactly these, and registration rejects any other.
+ */
+export const TOKEN_ENDPOINT_AUTH_METHODS = [
+  'client_secret_post',
+  'client_secret_basic',
+  'none',
+] as const;
+
+export function isSupportedTokenEndpointAuthMethod(
+  method: unknown
+): method is (typeof TOKEN_ENDPOINT_AUTH_METHODS)[number] {
+  return (TOKEN_ENDPOINT_AUTH_METHODS as readonly unknown[]).includes(method);
+}
+
+/**
+ * Client credentials sent with HTTP Basic (RFC 6749 §2.3.1), or null when the
+ * header carries no Basic credentials.
+ */
+export function readBasicClientCredentials(
+  authorizationHeader: string | undefined
+): { clientId?: string; clientSecret?: string } | null {
+  if (!authorizationHeader?.startsWith('Basic ')) return null;
+  const decoded = Buffer.from(authorizationHeader.slice(6), 'base64').toString();
+  const [clientId, clientSecret] = decoded.split(':');
+  return { clientId: clientId || undefined, clientSecret: clientSecret || undefined };
+}
+
+/**
  * A confidential client authenticates with its client secret at the token
  * endpoint; a public client (`none`) does not.
  */
@@ -295,6 +324,7 @@ export type OAuthErrorCode =
   | 'human_session_required'
   | 'invalid_request'
   | 'invalid_client'
+  | 'invalid_client_metadata'
   | 'invalid_grant'
   | 'unauthorized_client'
   | 'unsupported_grant_type'

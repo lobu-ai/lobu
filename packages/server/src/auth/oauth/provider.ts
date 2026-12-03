@@ -49,6 +49,7 @@ import {
   generateUserCode,
   hashToken,
   isConfidentialClient,
+  TOKEN_ENDPOINT_AUTH_METHODS,
   type OAuthError,
   parseScopes,
   refreshTokenLifetimeSeconds,
@@ -155,7 +156,7 @@ export class OAuthProvider {
       return createOAuthError('invalid_request', 'Missing code or code_verifier');
     }
 
-    const clientValidation = await this.validateClientTokenAuthentication(
+    const clientValidation = await this.authenticateClient(
       params.client_id,
       params.client_secret
     );
@@ -267,7 +268,7 @@ export class OAuthProvider {
       return createOAuthError('invalid_request', 'Missing refresh_token');
     }
 
-    const clientValidation = await this.validateClientTokenAuthentication(
+    const clientValidation = await this.authenticateClient(
       params.client_id,
       params.client_secret
     );
@@ -504,9 +505,17 @@ export class OAuthProvider {
     };
   }
 
-  private async validateClientTokenAuthentication(
+  /**
+   * Authenticate a client at a token-family endpoint. A confidential client's
+   * secret is always verified when presented; `secretRequired: false` lets the
+   * device authorization endpoint accept a confidential client that sends only
+   * its client_id, because the device code it receives is redeemable only at
+   * the token endpoint, which does require the secret.
+   */
+  async authenticateClient(
     clientId: string,
-    clientSecret: string | undefined
+    clientSecret: string | undefined,
+    { secretRequired = true }: { secretRequired?: boolean } = {}
   ): Promise<OAuthClient | OAuthError> {
     const client = await this.clientsStore.getClient(clientId);
     if (!client) {
@@ -515,7 +524,7 @@ export class OAuthProvider {
 
     const requiresSecret = isConfidentialClient(client);
 
-    if (requiresSecret && !clientSecret) {
+    if (requiresSecret && secretRequired && !clientSecret) {
       return createOAuthError('invalid_client', 'client_secret is required for this client');
     }
 
@@ -802,20 +811,6 @@ export class OAuthProvider {
     });
   }
 
-  /**
-   * Revoke all tokens for a user
-   */
-  async revokeAllUserTokens(userId: string): Promise<number> {
-    const result = await this.sql`
-      UPDATE oauth_tokens
-      SET revoked_at = NOW()
-      WHERE user_id = ${userId}
-        AND revoked_at IS NULL
-      RETURNING id
-    `;
-
-    return result.length;
-  }
 
   // ============================================
   // Client Validation
@@ -861,13 +856,14 @@ export class OAuthProvider {
    */
   async createDeviceAuthorization(
     clientId: string,
+    clientSecret: string | undefined,
     scope: string | null,
     resource: string | null
   ): Promise<DeviceAuthorizationResponse | OAuthError> {
-    const client = await this.clientsStore.getClient(clientId);
-    if (!client) {
-      return createOAuthError('invalid_client', 'Unknown client_id');
-    }
+    const client = await this.authenticateClient(clientId, clientSecret, {
+      secretRequired: false,
+    });
+    if ('error' in client) return client;
 
     if (!client.grant_types?.includes('urn:ietf:params:oauth:grant-type:device_code')) {
       return createOAuthError('unauthorized_client', 'Client does not support device_code grant');
@@ -1069,7 +1065,7 @@ export class OAuthProvider {
     // `params.device_code`, and both log sites must share one correlation key.
     const deviceCodeRef = deviceCodeCorrelationId(params.device_code);
 
-    const clientValidation = await this.validateClientTokenAuthentication(
+    const clientValidation = await this.authenticateClient(
       params.client_id,
       params.client_secret
     );
@@ -1227,7 +1223,7 @@ export class OAuthProvider {
         'refresh_token',
         'urn:ietf:params:oauth:grant-type:device_code',
       ],
-      token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic', 'none'],
+      token_endpoint_auth_methods_supported: [...TOKEN_ENDPOINT_AUTH_METHODS],
       code_challenge_methods_supported: ['S256'],
       userinfo_endpoint: `${this.baseUrl}/oauth/userinfo`,
       service_documentation: `${this.baseUrl}/docs`,

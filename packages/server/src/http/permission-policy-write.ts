@@ -324,12 +324,13 @@ export async function writePermissionPolicy(c: Context) {
 /** Metadata stays inspectable even when policy blocks execution. */
 export async function permissionPolicyCatalog(organizationId: string, discoveryUserId: string | null) {
 	const sql = getDb();
+	const visible = compileConnectionRowVisibility({organizationId,principal:discoveryUserId},"c");
 	const [catalog, connectors, connections] = await Promise.all([
 		listOperations({ organizationId, discoveryUserId, includeInputSchema: false, includeOutputSchema: false, limit: Number.MAX_SAFE_INTEGER }),
 		sql<{ key: string; name: string }>`SELECT key, name FROM connector_definitions
       WHERE organization_id = ${organizationId} AND status = 'active' ORDER BY name, key`,
-		sql<{ id: number; connector_key: string; display_name: string | null }>`SELECT id, connector_key, display_name FROM connections
-      WHERE organization_id = ${organizationId} AND deleted_at IS NULL ORDER BY id`,
+		sql<{ id: number; connector_key: string; display_name: string | null }>`SELECT c.id, c.connector_key, c.display_name FROM connections c
+      WHERE c.organization_id = ${organizationId} AND c.deleted_at IS NULL ${sql.unsafe(visible)} ORDER BY c.id`,
 	]);
 	return {
 		connector_operations: catalog.operations.map((op) => ({

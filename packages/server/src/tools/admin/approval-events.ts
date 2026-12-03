@@ -178,7 +178,7 @@ export async function supersedeActionEvent(
 			runId,
 			interactionType: "approval",
 			interactionStatus:
-				status === "confirmed"
+				(status === "confirmed" || (status === "running" && extraMetadata.quota !== undefined))
 					? "approved"
 					: status === "rejected"
 						? "rejected"
