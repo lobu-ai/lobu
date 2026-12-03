@@ -3,6 +3,7 @@ import { browserAuthMethod, resolveBrowserRequirement, type ConnectorBrowserRequ
 import { getDb, type DbClient } from '../db/client';
 import { compareSemverish } from '../worker-api/device-manifests';
 import { getManagedByOrg } from '../utils/connector-auth';
+import { deviceServesWorkspaceSql } from '../utils/device-home';
 
 export const BROWSER_EXTENSION_UPDATE_REQUIRED = 'Update the Lobu Chrome extension to version 0.9.2 or newer, then reload it and retry setup.';
 /** Gateway-only child metadata; account probes use scratch tabs, not draft activation. */
@@ -42,7 +43,8 @@ export async function connectionBrowserResource(organizationId: string, connecti
       AND cd.key = c.connector_key AND cd.status = 'active'
       AND (${connectorVersion ?? null}::text IS NULL OR cd.version = ${connectorVersion ?? null})
     LEFT JOIN auth_profiles ap ON ap.id = c.auth_profile_id AND ap.organization_id = c.organization_id
-    LEFT JOIN device_workers dw ON dw.id = c.device_worker_id AND dw.organization_id = c.organization_id
+    LEFT JOIN device_workers dw ON dw.id = c.device_worker_id
+      AND ${deviceServesWorkspaceSql(sql, sql`c.organization_id`)}
     WHERE c.id = ${connectionId} AND c.organization_id = ${organizationId} AND c.deleted_at IS NULL
     LIMIT 1
   `;

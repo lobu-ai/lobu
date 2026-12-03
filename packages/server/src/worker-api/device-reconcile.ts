@@ -96,7 +96,6 @@ async function ensureDeviceConnectorWired(
   teamPin?: string
 ): Promise<ManifestClaimAuthorization | null> {
   const sql = getDb();
-  const home = { organizationId, personal: !teamPin };
   const connectionIdentity = (db: typeof sql, alias: string) =>
     teamPin
       ? db`AND ${db.unsafe(alias)}.device_worker_id = ${teamPin}::uuid AND ${db.unsafe(alias)}.created_by = ${userId}`
@@ -153,7 +152,7 @@ async function ensureDeviceConnectorWired(
     if (!source) return null;
     const current = (
       await getDeviceManifestSourcesForUser({
-        sql: db, userId, connectorKey, home, includeRetainedVersions: Boolean(teamPin),
+        sql: db, userId, connectorKey, workspaceId: organizationId, includeRetainedVersions: Boolean(teamPin),
       })
     ).find(
       (candidate) =>
@@ -1082,7 +1081,7 @@ async function reconcileTeamHome(
     artifacts = await getDeviceManifestSourcesForUser({
       sql,
       userId,
-      home: { organizationId, personal: false },
+      workspaceId: organizationId,
       includeRetainedVersions: true,
     });
     installed = new Map(
@@ -1344,7 +1343,7 @@ async function reconcilePersonalFleet(
     manifestSources = await getDeviceManifestSourcesForUser({
       sql,
       userId,
-      home: { organizationId: personalOrgId, personal: true },
+      workspaceId: personalOrgId,
     });
   } catch (err) {
     logger.warn(

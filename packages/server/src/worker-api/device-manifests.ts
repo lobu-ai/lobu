@@ -165,9 +165,8 @@ export async function getDeviceManifestSourcesForUser(params: {
    * Scope to the devices that serve one workspace ({@link deviceServesWorkspaceSql}).
    * Omitted, the scope is the user's whole fleet, whatever its homes.
    */
-  home?: { organizationId: string; personal: boolean };
+  workspaceId?: string;
 }): Promise<DeviceConnectorSource[]> {
-  const home = params.home;
   const rows = (await params.sql`
     SELECT dw.id, dw.platform, dw.capabilities, dw.connector_manifests,
            dw.last_seen_at > now() - make_interval(secs => ${DEVICE_ONLINE_WINDOW_SECONDS}) AS online
@@ -178,7 +177,7 @@ export async function getDeviceManifestSourcesForUser(params: {
         ${params.connectorKey == null}
         OR dw.connector_manifests ? ${params.connectorKey ?? ''}
       )
-      AND ${home ? deviceServesWorkspaceSql(params.sql, home) : params.sql`TRUE`}
+      AND ${params.workspaceId ? deviceServesWorkspaceSql(params.sql, params.workspaceId) : params.sql`TRUE`}
   `) as unknown as Array<{
     id: string;
     platform: string | null;

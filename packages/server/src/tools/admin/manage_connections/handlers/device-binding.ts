@@ -2,7 +2,6 @@
  * Shared helpers for device-worker binding resolution and managed-connector detection.
  */
 
-import { findExistingPersonalOrg } from '../../../../auth/personal-org-provisioning';
 import { getDb } from '../../../../db/client';
 import { withFailureCode } from '../../../../utils/errors';
 import { describeNonDeviceWorkerId } from '../../../../utils/device-worker-id';
@@ -109,16 +108,9 @@ export async function resolveDeviceBinding(params: {
   const notADeviceId = await describeNonDeviceWorkerId(sql, deviceWorkerId, params.userId);
   if (notADeviceId) return withFailureCode({ error: notADeviceId }, 'VALIDATION');
 
-  // The personal workspace is resolved exactly as reconciliation resolves the
-  // one it wires the personal fleet into.
-  const personalOrg = params.userId ? await findExistingPersonalOrg(params.userId, sql) : null;
-  const workspace = {
-    organizationId: params.organizationId,
-    personal: personalOrg?.id === params.organizationId,
-  };
   const rows = (await sql`
     SELECT dw.id, dw.user_id, dw.platform, dw.capabilities, dw.label,
-           ${deviceServesWorkspaceSql(sql, workspace)} AS serves_workspace,
+           ${deviceServesWorkspaceSql(sql, params.organizationId)} AS serves_workspace,
            dw.last_seen_at, now() AS db_now,
            dw.last_seen_at > now() - ${DEVICE_WORKER_FRESH_INTERVAL}::interval AS fresh
     FROM device_workers dw
