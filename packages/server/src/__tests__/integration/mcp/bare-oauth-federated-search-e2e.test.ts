@@ -209,6 +209,16 @@ describe('bare OAuth /mcp federated search end to end', () => {
     expect(allGranted.matches.map((match) => match.id)).not.toContain(entityC.id);
     expect(JSON.stringify(allGranted)).not.toContain(workspaceC.slug);
 
+    const nullTarget = await mcpToolsCall<SearchResult>(
+      'search_memory',
+      { ...searchArgs, workspace: null },
+      { token: accessToken }
+    );
+    expect(nullTarget.matches.map((match) => match.id).sort()).toEqual(
+      [entityA.id, entityB.id].sort()
+    );
+    expect(nullTarget.coverage?.scope).toBe('all_granted');
+
     const narrowed = await mcpToolsCall<SearchResult>(
       'search_memory',
       { ...searchArgs, workspace: workspaceB.slug },

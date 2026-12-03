@@ -165,7 +165,8 @@ describe('account MCP dispatch', () => {
       const nullCurrent = await mcpRequest('tools/call', { name: 'query_sql', arguments: { workspace: null, sql: 'SELECT 14 AS value' } }, { token: scopedToken.token, orgSlug: first.slug });
       expect(nullCurrent.result.structuredContent?.rows, JSON.stringify(nullCurrent.result)).toEqual([{ value: 14 }]);
       const [nullCurrentSpan] = exporter.getFinishedSpans().filter((span) => span.attributes['lobu.tool_name'] === 'query_sql');
-      expect(nullCurrentSpan?.attributes['lobu.retired_args']).toBeUndefined();
+      expect(nullCurrentSpan).toBeDefined();
+      expect(nullCurrentSpan!.attributes['lobu.retired_args']).toBeUndefined();
       // A resolved view pin is trace and audit identity even when the call is then refused.
       exporter.reset();
       const pinnedRefusal = await mcpRequest('tools/call', {

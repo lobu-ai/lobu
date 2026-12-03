@@ -27,6 +27,8 @@ const second = `smoke_second_${suffix}`;
 const denied = `smoke_denied_${suffix}`;
 const token = randomBytes(32).toString("hex");
 const hash = createHash("sha256").update(token).digest("hex");
+const soleGrantToken = randomBytes(32).toString("hex");
+const soleGrantHash = createHash("sha256").update(soleGrantToken).digest("hex");
 const sql = (query) =>
   execFileSync("psql", [db.href, "-X", "-qAt", "-v", "ON_ERROR_STOP=1"], {
     input: query,
@@ -50,7 +52,9 @@ INSERT INTO member (id, "userId", "organizationId", role, "createdAt") VALUES
 INSERT INTO oauth_clients (id, redirect_uris, grant_types, response_types, token_endpoint_auth_method, client_name, created_at, updated_at)
 VALUES ('${suffix}', ARRAY['http://localhost/callback'], ARRAY['authorization_code'], ARRAY['code'], 'none', 'MCP image smoke', now(), now());
 INSERT INTO oauth_tokens (id, token_type, token_hash, client_id, user_id, organization_id, granted_organization_ids, scope, expires_at, created_at)
-VALUES ('${suffix}', 'access', '${hash}', '${suffix}', '${user}', NULL, ARRAY['${org}', '${second}'], 'mcp:read mcp:write', now() + interval '10 minutes', now());
+VALUES
+  ('${suffix}', 'access', '${hash}', '${suffix}', '${user}', NULL, ARRAY['${org}', '${second}'], 'mcp:read mcp:write', now() + interval '10 minutes', now()),
+  ('${suffix}_sole', 'access', '${soleGrantHash}', '${suffix}', '${user}', NULL, ARRAY['${org}'], 'mcp:read mcp:write', now() + interval '10 minutes', now());
 COMMIT;`);
 // Matches @lobu/core's MCP_PROTOCOL_VERSION; this image job has no workspace
 // install. Subsequent requests use the version negotiated by the gateway.
@@ -58,12 +62,13 @@ const PROTOCOL_VERSION = "2025-11-25";
 let session;
 let protocol;
 let id = 0;
+let activeToken = token;
 async function rpc(method, params, notification = false) {
   const response = await fetch(new URL("/mcp", base), {
     method: "POST",
     signal: AbortSignal.timeout(20000),
     headers: {
-      Authorization: `Bearer ${token}`,
+      Authorization: `Bearer ${activeToken}`,
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
       ...(protocol ? { "MCP-Protocol-Version": protocol } : {}),
@@ -92,7 +97,7 @@ async function rpc(method, params, notification = false) {
   assert(body && !body.error, `${method}: JSON-RPC error`);
   return body.result;
 }
-const initialized = await rpc("initialize", {
+const initializeParams = {
   protocolVersion: PROTOCOL_VERSION,
   capabilities: {
     extensions: {
@@ -102,7 +107,8 @@ const initialized = await rpc("initialize", {
     },
   },
   clientInfo: { name: "mcp-image-smoke", version: "1.0.0" },
-});
+};
+const initialized = await rpc("initialize", initializeParams);
 assert(session, "initialize must create a session");
 assert(
   typeof initialized.protocolVersion === "string" &&
@@ -200,6 +206,38 @@ assert.equal(
 );
 console.log(
   "ok — explicit target query succeeds; current and cached MCP App resources resolve"
+);
+activeToken = soleGrantToken;
+session = undefined;
+protocol = undefined;
+protocol = (await rpc("initialize", initializeParams)).protocolVersion;
+assert(session, "sole-grant initialize must create a session");
+await rpc("notifications/initialized", {}, true);
+const soleDiscovery = await rpc("tools/list", {});
+const soleQuery = soleDiscovery.tools.find((tool) => tool.name === "query_sql");
+assert(soleQuery, "sole-grant discovery must include query_sql");
+assert(
+  !soleQuery.inputSchema.required?.includes("workspace"),
+  "sole grant makes workspace optional"
+);
+const soleResult = await rpc("tools/call", {
+  name: "query_sql",
+  arguments: { sql: "SELECT 2 AS ok", title: "sole grant" },
+});
+assert.notEqual(
+  soleResult.isError,
+  true,
+  "sole grant must dispatch without a target"
+);
+assert.deepEqual(soleResult.structuredContent?.rows, [{ ok: 2 }]);
+assert.equal(
+  sql(`SELECT organization_id FROM events WHERE created_by = '${user}'
+  AND origin_type = 'tool_invocation' AND payload_data->>'tool_name' = 'query_sql'
+  AND payload_data->'request'->>'title' = 'sole grant';`),
+  org
+);
+console.log(
+  "ok — a bare-account sole grant dispatches without a target and audits in that workspace"
 );
 if (process.argv[3])
   writeFileSync(
