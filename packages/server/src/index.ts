@@ -7,6 +7,7 @@
 
 import fs from "node:fs/promises";
 import path from "node:path";
+import { readQuotaCalls } from "./http/operation-quota";
 import { fileURLToPath } from "node:url";
 import type { Env } from "@lobu/connector-sdk";
 import type { Context, Next } from "hono";
@@ -1318,6 +1319,7 @@ app.get("/api/:orgSlug/write-permissions", mcpAuth, async (c) => {
 
 app.get("/api/:orgSlug/write-permissions/explain", mcpAuth, explainPermissionPolicy);
 app.on(["GET", "PUT", "DELETE"], "/api/:orgSlug/write-permissions/allowlists/:kind/:id", mcpAuth, callerActionAllowlist);
+app.get("/api/:orgSlug/write-permissions/connector-actions/:budgetId/calls", mcpAuth, readQuotaCalls);
 app.get("/api/:orgSlug/write-permissions/connector-actions", mcpAuth, readConnectorPolicyCollection);
 app.put("/api/:orgSlug/write-permissions/connector-actions", mcpAuth, replaceConnectorPolicyCollection);
 app.get("/api/:orgSlug/write-permissions/connector-actions/callers", mcpAuth, readConnectorPolicyCallers);

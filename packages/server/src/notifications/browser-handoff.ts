@@ -1,3 +1,4 @@
+import { newDraftMetadata } from '../authz/operation-quota-admission';
 import { compileConnectionRowVisibility } from "../authz/connection-visibility";
 import { getDb, parsePgTextArray } from "../db/client";
 import { emit } from "../events/emitter";
@@ -230,7 +231,7 @@ export async function recreateBrowserHandoff(
 			policyPrincipalId: source.policy_principal_id,
 			automationId: source.automation_id,
 			parentRunId: source.parent_run_id,
-			runMetadata: source.run_metadata,
+			runMetadata: newDraftMetadata(source.run_metadata),
 			idempotencyKey: `notification-browser-handoff:${eventId}:retry:${source.browser_run_id}`,
 			db: tx,
 		});

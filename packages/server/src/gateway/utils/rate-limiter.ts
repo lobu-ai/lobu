@@ -17,3 +17,12 @@ export async function sweepExpiredRateLimits(): Promise<number> {
   `;
   return Number((rows[0] as { count?: number } | undefined)?.count ?? 0);
 }
+
+/** The Activity reader applies the same cutoff even if a sweep falls behind. */
+export async function sweepExpiredQuotaHistory(): Promise<number> {
+  const rows = await getDb()`DELETE FROM operation_quota_decisions WHERE id IN (
+    SELECT id FROM operation_quota_decisions WHERE decided_at <= now() - interval '30 days'
+    ORDER BY decided_at,id LIMIT 5000 FOR UPDATE SKIP LOCKED
+  )`;
+  return rows.count;
+}

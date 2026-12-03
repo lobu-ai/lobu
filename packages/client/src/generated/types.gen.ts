@@ -5524,6 +5524,15 @@ export type ManageOperationsResponses = {
         reason?: "not_pending_check" | "check_expired" | "policy_changed";
       }
     | {
+        action: "execute";
+        run_id: number;
+        status: "cancelled";
+        error: string;
+        error_code: "RATE_LIMITED";
+        reason: "quota_exhausted";
+        retry_at: string;
+      }
+    | {
         action: "list_available";
         operations: Array<unknown>;
         total: number;

@@ -184,7 +184,7 @@ export async function supersedeActionEvent(
 						? "rejected"
 						: status === "completed"
 							? "completed"
-							: status === "failed"
+							: status === "failed" || status === "cancelled"
 								? "failed"
 								: "pending",
 			interactionInputSchema:

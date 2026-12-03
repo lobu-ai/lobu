@@ -78,7 +78,7 @@ import { newGatewayInlineOwner, runLeaseFence } from "../../../../runs/run-lease
 import { approvalDeadlineOpen, settleLapsedApprovalDeadline } from "../../../../runs/approval-expiry";
 import { queueApprovalNotificationCardRefresh } from "../../../../notifications/service";
 import { ToolUserError, withFailureCode } from "../../../../utils/errors";
-import { executeOperationInline } from "./execute";
+import { quotaRefusedResult, executeOperationInline } from "./execute";
 import { heldRunContractError, loadHeldOperationRun } from "./held-run";
 /**
  * Durably persist a claimed run's apply/execution output in its OWN
@@ -1548,6 +1548,7 @@ export async function handleApprove(
 		{ deferTerminalWrite: true, claimedBy: inlineOwner, runMetadata: run.run_metadata },
 	);
 
+	if (result.status === "cancelled") return quotaRefusedResult(args.run_id,result);
 	if (result.status === "pending_approval" || result.status === "blocked") {
 		return withFailureCode({ error: "Policy or run state changed before execution. Refresh the run to review its current status." }, "VALIDATION");
 	}

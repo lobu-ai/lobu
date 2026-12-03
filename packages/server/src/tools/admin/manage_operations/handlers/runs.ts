@@ -1,3 +1,4 @@
+import { quotaRefusal } from "../../../../authz/operation-quota-admission";
 import { parseDependencyUnavailableError } from "../../../../connectors/dependency-unavailable";
 import { deepRedactSecrets } from "@lobu/core";
 import {
@@ -332,6 +333,7 @@ export async function handleGetRun(
            r.approval_status, r.status, r.error_message, r.run_type,
            r.run_metadata->>'error_code' AS stored_error_code,
            r.created_at, r.completed_at,
+           r.run_metadata->'operation_quota_receipt' AS quota_receipt,
            -- The run's deadline: an ask's answer-by time
            -- (notifications.send expires_at), or a lease/activation window.
            r.expires_at,
@@ -355,12 +357,13 @@ export async function handleGetRun(
     LIMIT 1
   `;
 	if (rows.length === 0) return withFailureCode({ error: "Run not found" }, "NOT_FOUND");
-	const { stored_error_code, ...row } = rows[0] as Record<string, unknown>;
+	const { stored_error_code, quota_receipt, ...row } = rows[0] as Record<string, unknown>;
 	return {
 		action: "get_run",
 		run: publicRunRecord(
 			{
 				...row,
+        ...quotaRefusal(Number(row.id),{error_code:stored_error_code,operation_quota_receipt:quota_receipt}),
 				expires_at: row.expires_at == null ? null : new Date(row.expires_at as string | Date).toISOString(),
 				error_code: runFailureCode(row.run_type, row.error_message, stored_error_code),
 			},

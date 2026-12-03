@@ -1,3 +1,4 @@
+import { admitOperationQuota } from './operation-quota-admission';
 import { BROWSER_VERIFY_OPERATION } from '@lobu/connector-sdk';
 import { resolveAutomationConnectionVisibilityUserId } from './automation-connection-visibility';
 import { connectionBrowserGrant } from '../connectors/browser-resource';
@@ -38,6 +39,7 @@ export function storedPolicyPatPrincipal(metadata: Record<string, unknown> | nul
 }
 
 type PolicyRun = {
+  dry_run: boolean;
   id: number;
   run_type: string;
   status: string;
@@ -63,7 +65,7 @@ const unavailable = (): ConnectorPolicyResult => ({
 
 async function loadPolicyRun(sql: DbClient, organizationId: string, runId: number, lock = false): Promise<PolicyRun | null> {
   const [run] = await sql<PolicyRun>`
-    SELECT id, run_type, status, approval_status, claimed_by, connection_id, connector_key,
+    SELECT id, dry_run, run_type, status, approval_status, claimed_by, connection_id, connector_key,
            action_key, action_input, policy_principal_kind, policy_principal_id,
            created_by_user_id, automation_id, parent_run_id, run_metadata, feed_id, expires_at > clock_timestamp() AS unexpired
     FROM runs WHERE id = ${runId} AND organization_id = ${organizationId}
@@ -212,6 +214,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   sql: DbClient;
   /** Inline runs were claimed on creation; only that same owner may park them. */
   claimedBy?: string;
+  deferEmptyQuotaReceipt?: () => void;
   /** From {@link classifyRunDestination}; never a live lookup inside the lock. */
   destination?: DestinationLookup;
 }): Promise<boolean> {
@@ -222,7 +225,11 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   if (!['auto', 'approved'].includes(run.approval_status)) return false;
   // The run's row is locked: replay what was classified before, never call out.
   const policy = await resolveRunConnectorPolicy({ ...params, destination: { live: false, seen: params.destination?.seen ?? [] } });
-  if (policy === null || runClearedHold(policy.effect, run)) return true;
+  if (policy === null) return true;
+  if (runClearedHold(policy.effect, run)) {
+    if (policy.reason === 'parent_approval' || run.dry_run) return true;
+    return admitOperationQuota(sql, organizationId, run, params.deferEmptyQuotaReceipt);
+  }
   // An unconfirmed Check reaching a claim was admitted under a laxer policy.
   // Its requester is no longer in the loop, so it parks for a person.
 

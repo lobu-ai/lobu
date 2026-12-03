@@ -22,6 +22,8 @@ import { isLegalActionEffect, isWriteEffect, type WriteAction } from "../authz/w
 import { getDb } from "../db/client";
 import * as invalidationEmitter from "../events/emitter";
 import { getOperationForConnection, listOperations } from "../operations/connector-operations";
+import { limitsForTargets } from "../authz/operation-quota-usage";
+import { compileConnectionRowVisibility } from "../authz/connection-visibility";
 import { qualifiedOperationKey } from "../tools/admin/manage_operations/handlers/shared";
 
 export function serializeEntityApprovalPolicy(policy: EntityApprovalPolicy) {
@@ -368,6 +370,10 @@ export async function explainPermissionPolicy(c: Context) {
 		return invalid(c, "Specify connection_id and operation_key, with at most one agent_id, automation_id or app_key.");
 	const appKeyError = appKey ? appKeyProblem(appKey, "app_key") : null;
 	if (appKeyError) return invalid(c, appKeyError);
+  const sql=getDb();
+  const visibility=compileConnectionRowVisibility({organizationId,principal:c.get("user")?.id??null},"c");
+  const visible=await sql`SELECT c.id FROM connections c WHERE c.organization_id=${organizationId} AND c.id=${connectionId} AND c.deleted_at IS NULL ${sql.unsafe(visibility)}`;
+  if (!visible.length) return c.json({error:"not_found",message:"Operation not found on this connection."},404);
 	const resolved = await getOperationForConnection(organizationId, connectionId, operationKey);
 	if (!resolved) return c.json({ error: "not_found", message: "Operation not found on this connection." }, 404);
 	const actor = await resolveActingPrincipal(getDb(), {
@@ -378,5 +384,6 @@ export async function explainPermissionPolicy(c: Context) {
 		appId: appKey,
 	});
 	const result = await resolveConnectorPolicy({ organizationId, connectionId, operation: resolved.operation, actor });
-	return c.json({ effect: result.effect, rule_ids: result.ruleIds, reason: result.reason });
+	const [limits]=await limitsForTargets(sql,organizationId,[{key:qualifiedOperationKey(resolved.connection.connector_key,resolved.operation.operation_key),connectionId}],"manager");
+	return c.json({ effect: result.effect, rule_ids: result.ruleIds, reason: result.reason, limits });
 }

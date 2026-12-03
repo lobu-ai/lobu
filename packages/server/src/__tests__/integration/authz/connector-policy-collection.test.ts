@@ -69,6 +69,100 @@ beforeEach(async () => {
 });
 
 describe("connector policy collection", () => {
+  it("reads the empty workspace quota collection and keeps writes disabled during rollout", async () => {
+    const route = path() + "?hook=operation_quota";
+    const response = await request("GET", route);
+    expect(response.status).toBe(200);
+    const { revision, rules, usage } = await response.json();
+    expect({ rules, usage }).toEqual({rules:[],usage:{}});
+    expect((await request("PUT", route, {revision,rules:[]})).status).toBe(400);
+    expect((await request("GET",route+"&principal_kind=agent")).status).toBe(400);
+  });
+
+  it("shares one provider call across two connectors and returns the same refusal through the SDK, Activity and replay",async()=>{
+    const sql=getTestDb();
+    const keys=["quota-provider-one","quota-provider-two"];
+    const ids:number[]=[];
+    const budget_id=crypto.randomUUID();
+    let delivered=0;
+    let failProvider=false;
+    const fixture=createServer((req,res)=>{
+      res.setHeader("Content-Type","application/json");
+      if (req.url==="/spec") {
+        res.end(JSON.stringify({openapi:"3.0.0",paths:{"/search":{get:{operationId:"search",responses:{"200":{description:"ok"}}}}}}));
+      } else if (req.url==="/search") {delivered++;res.statusCode=failProvider?503:200;res.end(JSON.stringify({delivered}));}
+      else {res.statusCode=404;res.end();}
+    });
+    await new Promise<void>(resolve=>fixture.listen(0,"127.0.0.1",resolve));
+    const fixtureUrl="http://127.0.0.1:"+(fixture.address() as AddressInfo).port;
+    const fetchOutsideFixture=globalThis.fetch;
+    const transport=vi.spyOn(globalThis,"fetch").mockImplementation((url,opts)=>{
+      if (!String(url).startsWith("https://quota-provider.example.test/")) return fetchOutsideFixture(url,opts);
+      return fetchOutsideFixture(fixtureUrl+new URL(String(url)).pathname,{method:opts?.method});
+    });
+    try {
+      for (const key of keys) {
+        await createTestConnectorDefinition({key,name:"Quota test provider",organization_id:org.id,auth_schema:{methods:[{type:"none"}]}});
+        await sql`UPDATE connector_definitions SET openapi_config=${sql.json({specUrl:"https://quota-provider.example.test/spec",serverUrl:"https://quota-provider.example.test"})} WHERE organization_id=${org.id} AND key=${key}`;
+        ids.push((await createTestConnection({organization_id:org.id,connector_key:key,created_by:owner.id,visibility:"private"})).id);
+      }
+      const config={budget_id,per:"pooled",targets:keys.map(k=>({operation_key:k+"::search"})),max_calls:1,window:{kind:"fixed",seconds:3600},keep_call_history:true};
+      const [row]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+        VALUES(${org.id},'connector_action','guardrail','operation_quota',${sql.json([config])}) RETURNING id`;
+      await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${row.id},'execute','deny')`;
+      const callers=await Promise.all(keys.map(async()=>{
+        const pat=await createTestPAT(owner.id,org.id,{scope:"mcp:read mcp:write"});
+        const agent=await createTestAgent({organizationId:org.id,ownerUserId:owner.id});
+        return {token:pat.token,agentId:agent.agentId,orgSlug:org.slug};
+      }));
+      const sdk=(expression:string,caller=0)=>mcpToolsCall("run_sdk",{script:"export default async (_ctx,client)=>"+expression},callers[caller]);
+      const execute=(index:number)=>sdk("client.operations.execute("+JSON.stringify({connection_id:ids[index],operation_key:"search",input:{},idempotency_key:"quota-search-"+index})+")",index);
+      const outcomes=await Promise.all([execute(0),execute(1)]);
+      const blocked=outcomes.findIndex(r=>r.success===false);
+      expect(outcomes.filter(r=>r.success).map(r=>r.return_value),JSON.stringify(outcomes)).toMatchObject([{status:"completed"}]);
+      expect(delivered).toBe(1);
+      const failure=outcomes[blocked].error;
+      expect(failure).toMatchObject({code:"RATE_LIMITED",details:{error_code:"RATE_LIMITED",reason:"quota_exhausted",run_id:expect.any(Number),retry_at:expect.any(String)}});
+      const repeat=await execute(blocked);
+      expect(repeat.error).toMatchObject(failure);
+      const run=await sdk("client.operations.getRun("+failure.details.run_id+")");
+      expect(run.return_value.run).toMatchObject({status:"cancelled",reason:"quota_exhausted",retry_at:failure.details.retry_at,error_code:"RATE_LIMITED"});
+      const list=await sdk("client.operations.listAvailable({connection_id:"+ids[blocked]+"})");
+      expect(list.return_value.operations[0].execution_targets[0].limits).toEqual([{on_exceed:"deny",exhausted:true,reset_at:failure.details.retry_at}]);
+      const calls=await (await request("GET",path()+"/"+budget_id+"/calls")).json();
+      expect(calls.calls.map((c:{outcome:string})=>c.outcome).sort()).toEqual(["admitted","refused"]);
+      expect((await (await request("GET",path()+"?hook=operation_quota")).json()).usage[budget_id]).toMatchObject({used:1,remaining:0,over:0,refused:1});
+      expect(delivered).toBe(1);
+      const other=await createTestUser();
+      await addUserToOrganization(other.id,org.id,"admin");
+      const otherPat=await createTestPAT(other.id,org.id,{scope:"mcp:read mcp:write policies:write"});
+      expect((await (await request("GET",path()+"/"+budget_id+"/calls",undefined,otherPat.token)).json()).calls).toEqual([]);
+      expect((await request("GET","/api/"+org.slug+"/write-permissions/explain?connection_id="+ids[blocked]+"&operation_key=search",undefined,otherPat.token)).status).not.toBe(200);
+      // Pooled totals are a workspace management metric; no private run data crosses that boundary.
+      expect((await (await request("GET",path()+"?hook=operation_quota",undefined,otherPat.token)).json()).usage[budget_id].used).toBe(1);
+      const page=await (await request("GET",path()+"/"+budget_id+"/calls?limit=1")).json();
+      expect(page.calls).toHaveLength(1);
+      const nextUrl=path()+"/"+budget_id+"/calls?cursor="+encodeURIComponent(page.next_cursor);
+      expect((await (await request("GET",nextUrl)).json()).calls[0].run_id).not.toBe(page.calls[0].run_id);
+      expect((await request("GET",nextUrl,undefined,otherPat.token)).status).toBe(400);
+      await sql`UPDATE write_policy_action_effects SET effect='log' WHERE policy_id=${row.id}`;
+      failProvider=true;
+      const failed=await sdk("client.operations.execute("+JSON.stringify({connection_id:ids[0],operation_key:"search",input:{},idempotency_key:"quota-provider-failure"})+")");
+      expect(failed.success).toBe(false);
+      expect(delivered).toBe(2);
+      const [overCard]=await sql`SELECT metadata FROM current_event_records WHERE organization_id=${org.id}
+        AND run_id=${failed.error.details.run_id} AND semantic_type='operation'`;
+      expect(overCard.metadata).toMatchObject({status:"failed",quota:{outcome:"over"}});
+      const totals=(await (await request("GET",path()+"?hook=operation_quota")).json()).usage[budget_id];
+      expect(totals).toMatchObject({used:2,over:1,refused:1});
+      await sql`UPDATE operation_quota_decisions SET decided_at=now()-interval '31 days' WHERE budget_id=${budget_id}`;
+      expect((await (await request("GET",path()+"/"+budget_id+"/calls")).json()).calls).toEqual([]);
+    } finally {
+      transport.mockRestore();
+      await new Promise<void>(resolve=>fixture.close(()=>resolve()));
+    }
+  });
+
   it("replaces only org connector rules, keeps delivery and IDs, and is idempotent", async () => {
     await createTestAgent({ organizationId: org.id, agentId: "policy-owner-fixture" });
     await upsertEntityApprovalPolicy(org.id, { resourceClass: "entity", effects: { update: "approval" } });

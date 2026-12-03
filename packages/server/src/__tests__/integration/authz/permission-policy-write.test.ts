@@ -456,12 +456,12 @@ describe("permission policy HTTP writes", () => {
 		expect((await saved.json()).rules).toEqual([{ id: policy.id, connection_id: connection.id, operation_category: "write", effect: "auto" }]);
 		const input = { connection_id: String(connection.id), operation_key: "classify", agent_id: agentId };
 		const inspect = () => request("GET", input, { explain: true });
-		expect(await (await inspect()).json()).toEqual({ effect: "auto", rule_ids: [policy.id], reason: "matched_rule" });
+		expect(await (await inspect()).json()).toEqual({ effect: "auto", rule_ids: [policy.id], reason: "matched_rule", limits: [] });
 		expect((await request("PUT", { ...scope, effects: { execute: "deny" } }, { agent: agentId })).status).toBe(200);
 		expect(await (await inspect()).json()).toMatchObject({ effect: "deny", reason: "matched_rule" });
 		expect(await (await request("DELETE", scope, { agent: agentId })).json()).toEqual({ deleted: true });
 		expect((await orgRules([])).status).toBe(200);
-		expect(await (await inspect()).json()).toEqual({ effect: "auto", rule_ids: [], reason: "default_auto" });
+		expect(await (await inspect()).json()).toEqual({ effect: "auto", rule_ids: [], reason: "default_auto", limits: [] });
 	});
 
 	it("rejects foreign connections, invalid scope combinations, and mismatched operation targets", async () => {

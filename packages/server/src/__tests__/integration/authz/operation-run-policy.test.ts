@@ -82,6 +82,56 @@ async function state(runId: number) {
 }
 
 describe('operation policy at durable dispatch', () => {
+  it('arbitrates the last slot across public runs, preserves human approval and replays each decision once',async()=>{
+    const budget_id=crypto.randomUUID();
+    const config={budget_id,targets:[{operation_key:qualifiedOperationKey(connectorKey,"perform")}],per:"pooled",max_calls:1,window:{kind:"fixed",seconds:900},keep_call_history:true};
+    const [row]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,hook,kind,condition)
+      VALUES(${organizationId},'connector_action','operation_quota','guardrail',${sql.json([config])}) RETURNING id`;
+    await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${row.id},'execute','deny')`;
+    const ids=await Promise.all([run({approval:"approved"}),run({approval:"approved"})]);
+    const attempts=await Promise.all(ids.map(id=>admit(id)));
+    expect(attempts.filter(Boolean)).toHaveLength(1);
+    expect(await admit(ids[attempts.indexOf(true)]!)).toBe(true);
+    const refused=ids[attempts.indexOf(false)]!;
+    expect(await state(refused)).toMatchObject({status:"cancelled",approval_status:"approved"});
+    const [receipt]=await sql`SELECT run_metadata FROM runs WHERE id=${refused}`;
+    expect(receipt.run_metadata).toMatchObject({error_code:"RATE_LIMITED",operation_quota_receipt:{run_id:refused,reason:"quota_exhausted",retry_at:expect.any(String)}});
+    expect(await sql`SELECT outcome FROM operation_quota_decisions WHERE budget_id=${budget_id} ORDER BY outcome`).toEqual([{outcome:"admitted"},{outcome:"refused"}]);
+    expect(await sql`SELECT count FROM rate_limits WHERE key LIKE ${("%"+budget_id+"%")} ORDER BY key`).toEqual([{count:1},{count:1}]);
+    // An opt-out applies to future decisions, including overages. Existing history stays readable.
+    await sql`UPDATE write_approval_policies SET condition=${sql.json([{...config,keep_call_history:false}])} WHERE id=${row.id}`;
+    await sql`UPDATE write_policy_action_effects SET effect='log' WHERE policy_id=${row.id}`;
+    const over=await run({approval:"approved"});
+    expect(await admit(over)).toBe(true);
+    const [card]=await sql`SELECT metadata FROM current_event_records WHERE run_id=${over} AND semantic_type='operation'`;
+    expect(card.metadata.quota).toEqual({outcome:"over"});
+    expect(await sql`SELECT id FROM operation_quota_decisions WHERE budget_id=${budget_id}`).toHaveLength(2);
+  });
+  it('counts wildcard targets per actual connection and retains the active window across edits',async()=>{
+    const budget_id=crypto.randomUUID();
+    const targets=[{operation_key:qualifiedOperationKey(connectorKey,"perform")}];
+    const config={budget_id,targets,per:"connection",max_calls:1,window:{kind:"fixed",seconds:86400},keep_call_history:false};
+    const [p]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+      VALUES(${organizationId},'connector_action','guardrail','operation_quota',${sql.json([config])}) RETURNING id`;
+    await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${p.id},'execute','deny')`;
+    const a=connectionId;
+    const first=await run({approval:"approved"});
+    expect(await admit(first)).toBe(true);
+    const [used]=await sql`SELECT key,expires_at FROM rate_limits WHERE key LIKE ${("%"+budget_id+"%")}`;
+    await sql`UPDATE write_approval_policies SET condition=${sql.json([{...config,max_calls:2,window:{kind:"fixed",seconds:60}}])} WHERE id=${p.id}`;
+    expect(await admit(await run({approval:"approved"}))).toBe(true);
+    expect((await sql`SELECT count,expires_at FROM rate_limits WHERE key=${used.key}`)[0]).toMatchObject({count:2,expires_at:used.expires_at});
+    const veto=await run({approval:"approved"});
+    expect(await admit(veto)).toBe(false);
+    connectionId=(await createTestConnection({organization_id:organizationId,connector_key:connectorKey,createDefaultFeed:false})).id;
+    expect(await admit(await run({approval:"approved"}))).toBe(true);
+    connectionId=a;
+    await sql`DELETE FROM rate_limits WHERE key=${used.key}`;
+    const afterSweep=await Promise.all([run({approval:"approved"}),run({approval:"approved"}),run({approval:"approved"})]);
+    const results=await Promise.all(afterSweep.map(id=>admit(id)));
+    expect(results.filter(Boolean)).toHaveLength(2);
+    expect(await sql`SELECT id FROM operation_quota_decisions WHERE budget_id=${budget_id}`).toHaveLength(0);
+  });
   beforeAll(initWorkspaceProvider);
   beforeEach(async () => {
     await cleanupTestDatabase();

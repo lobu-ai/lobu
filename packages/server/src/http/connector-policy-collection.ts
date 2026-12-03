@@ -1,3 +1,4 @@
+import { readQuotaCollection } from "./operation-quota";
 import { createHash } from "node:crypto";
 import type { Context } from "hono";
 import type { ConnectorPolicyKind } from "../authz/connector-policy";
@@ -120,6 +121,7 @@ async function readSnapshot(org: string, principal: CollectionPrincipal, hook: P
 
 /** Saved rules only: catalog metadata belongs to the existing inspection endpoint. */
 export async function readConnectorPolicyCollection(c: Context) {
+  if (c.req.query("hook")==="operation_quota") return readQuotaCollection(c);
   const selection = await collectionSelection(c);
   if (selection instanceof Response) return selection;
   const { org, principal, hook } = selection;
