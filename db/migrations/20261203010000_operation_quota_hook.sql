@@ -1,6 +1,6 @@
 -- migrate:up
 -- lobu:no-quiesce -- existing hooks keep their scope keys; quota writers are enabled separately
-ALTER TABLE write_approval_policies DROP CONSTRAINT write_approval_policies_hook_check;
+ALTER TABLE write_approval_policies DROP CONSTRAINT IF EXISTS write_approval_policies_hook_check;
 ALTER TABLE write_approval_policies
   -- squawk-ignore prefer-robust-stmts -- transactional migration
   ADD CONSTRAINT write_approval_policies_hook_check CHECK (
@@ -59,7 +59,7 @@ DO $$ BEGIN
     RAISE EXCEPTION 'Remove active usage limits explicitly before rolling back';
   END IF;
 END $$;
-ALTER TABLE write_approval_policies DROP CONSTRAINT write_approval_policies_hook_check;
+ALTER TABLE write_approval_policies DROP CONSTRAINT IF EXISTS write_approval_policies_hook_check;
 ALTER TABLE write_approval_policies
   -- squawk-ignore prefer-robust-stmts -- transactional migration
   ADD CONSTRAINT write_approval_policies_hook_check CHECK (

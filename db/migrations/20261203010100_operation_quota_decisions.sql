@@ -1,6 +1,6 @@
 -- migrate:up
 -- lobu:no-quiesce -- empty lookup for opt-in history, no backfill
-CREATE TABLE public.operation_quota_decisions (
+CREATE TABLE IF NOT EXISTS public.operation_quota_decisions (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   organization_id text NOT NULL REFERENCES public.organization(id) ON DELETE CASCADE,
   budget_id uuid NOT NULL,
@@ -10,10 +10,10 @@ CREATE TABLE public.operation_quota_decisions (
   UNIQUE (run_id, budget_id)
 );
 -- squawk-ignore require-concurrent-index-creation -- new table in the same transaction
-CREATE INDEX operation_quota_decisions_rule_page_idx
+CREATE INDEX IF NOT EXISTS operation_quota_decisions_rule_page_idx
   ON public.operation_quota_decisions (organization_id, budget_id, id DESC);
 -- squawk-ignore require-concurrent-index-creation -- new table in the same transaction
-CREATE INDEX operation_quota_decisions_expiry_idx ON public.operation_quota_decisions (decided_at, id);
+CREATE INDEX IF NOT EXISTS operation_quota_decisions_expiry_idx ON public.operation_quota_decisions (decided_at, id);
 
 -- migrate:down
 DO $$ BEGIN
@@ -23,4 +23,4 @@ DO $$ BEGIN
   END IF;
 END $$;
 -- squawk-ignore ban-drop-table -- guard above protects retained decisions
-DROP TABLE public.operation_quota_decisions;
+DROP TABLE IF EXISTS public.operation_quota_decisions;
