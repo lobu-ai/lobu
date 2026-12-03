@@ -63,6 +63,53 @@ async function mcpClientFor(
 	return new TestMcpClient({ token, orgSlug });
 }
 
+/** Mark the workspace as the user's personal one, as signup leaves it. */
+async function makePersonalWorkspace(userId: string, organizationId: string) {
+	await getTestDb()`
+		UPDATE "organization"
+		SET metadata = ${JSON.stringify({ personal_org_for_user_id: userId })}
+		WHERE id = ${organizationId}
+	`;
+}
+
+/**
+ * A paired Chrome advertising the base `chrome` connector with no workspace
+ * home, which device reconciliation treats as the owner's personal fleet.
+ */
+async function advertisePersonalChrome(
+	userId: string,
+	workerId: string,
+): Promise<string> {
+	const sql = getTestDb();
+	const manifest = {
+		key: "chrome",
+		version: "0.0.1",
+		name: "Chrome",
+		required_capability: "browser.debugger",
+		runtime: { platforms: ["chrome-extension"] },
+		feeds_schema: {},
+	} as unknown as DeviceConnectorManifest;
+	const [device] = await sql`
+		INSERT INTO device_workers (
+			user_id, worker_id, platform, capabilities, organization_id,
+			connector_manifests, last_seen_at
+		) VALUES (
+			${userId}, ${workerId}, 'chrome-extension',
+			${sql.json(["browser.debugger"])}, NULL,
+			${sql.json({
+				chrome: {
+					manifest,
+					manifest_hash: deviceManifestHash(manifest),
+					received_at: new Date().toISOString(),
+				},
+			})},
+			NOW()
+		)
+		RETURNING id
+	`;
+	return String(device.id);
+}
+
 /** Run a returned `connections[].<field> includes` completion check through the SDK. */
 async function completionSatisfied(
 	client: TestMcpClient,
@@ -725,37 +772,8 @@ describe("connections.connect — setup_required continuation", () => {
 		const user = await createTestUser({ email: "chrome-personal@test.com" });
 		await addUserToOrganization(user.id, org.id, "owner");
 		const sql = getTestDb();
-		await sql`
-			UPDATE "organization"
-			SET metadata = ${JSON.stringify({ personal_org_for_user_id: user.id })}
-			WHERE id = ${org.id}
-		`;
-		const manifest = {
-			key: "chrome",
-			version: "0.0.1",
-			name: "Chrome",
-			required_capability: "browser.debugger",
-			runtime: { platforms: ["chrome-extension"] },
-			feeds_schema: {},
-		} as unknown as DeviceConnectorManifest;
-		// A NULL home serves the owner's personal workspace (device-reconcile).
-		await sql`
-			INSERT INTO device_workers (
-				user_id, worker_id, platform, capabilities, organization_id,
-				connector_manifests, last_seen_at
-			) VALUES (
-				${user.id}, 'synthetic-personal-chrome', 'chrome-extension',
-				${sql.json(["browser.debugger"])}, NULL,
-				${sql.json({
-					chrome: {
-						manifest,
-						manifest_hash: deviceManifestHash(manifest),
-						received_at: new Date().toISOString(),
-					},
-				})},
-				NOW()
-			)
-		`;
+		await makePersonalWorkspace(user.id, org.id);
+		await advertisePersonalChrome(user.id, "synthetic-personal-chrome");
 		const client = await mcpClientFor(user.id, org.id, org.slug);
 		const connect = () =>
 			client.runSdk<RunSdkResult>(
@@ -787,6 +805,46 @@ describe("connections.connect — setup_required continuation", () => {
 		expect(
 			await sql`SELECT id FROM connections WHERE organization_id = ${org.id} AND connector_key = 'chrome'`,
 		).toHaveLength(1);
+	});
+
+	it("browser pairing: a Chrome connection no browser is pinned to is not ready until one is chosen", async () => {
+		const org = await createTestOrganization({ name: "Chrome Two Browsers Org" });
+		const user = await createTestUser({ email: "chrome-two-browsers@test.com" });
+		await addUserToOrganization(user.id, org.id, "owner");
+		const sql = getTestDb();
+		await makePersonalWorkspace(user.id, org.id);
+		const first = await advertisePersonalChrome(user.id, "synthetic-chrome-one");
+		await advertisePersonalChrome(user.id, "synthetic-chrome-two");
+		const client = await mcpClientFor(user.id, org.id, org.slug);
+		const connect = () =>
+			client.runSdk<RunSdkResult>(
+				`export default async (_ctx, client) => client.connections.connect({ connector_key: "chrome" });`,
+			);
+
+		const unpaired = (await connect()).return_value ?? {};
+		expect(unpaired).toMatchObject({ next_action: "pair_browser" });
+		const poll = unpaired.completion_check;
+
+		// Two advertisers: reconciliation wires the connection without a pin.
+		await reconcileDeviceCapabilities(user.id);
+		const [wired] = await sql`
+			SELECT id, device_worker_id FROM connections
+			WHERE organization_id = ${org.id} AND connector_key = 'chrome'
+				AND created_by = ${user.id} AND status = 'active'
+		`;
+		expect(wired.device_worker_id).toBeNull();
+		expect(await connect()).toMatchObject({
+			success: true,
+			return_value: { status: "setup_required", next_action: "connect_device" },
+		});
+		expect(await completionSatisfied(client, poll)).toBe(false);
+
+		await sql`UPDATE connections SET device_worker_id = ${first}::uuid WHERE id = ${wired.id}`;
+		expect(await completionSatisfied(client, poll)).toBe(true);
+		expect(await connect()).toMatchObject({
+			success: true,
+			return_value: { action: "connect", status: "active", connection_id: Number(wired.id) },
+		});
 	});
 
 	it("browser pairing: an explicit device uses normal binding validation instead of an older Chrome", async () => {
