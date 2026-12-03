@@ -38,7 +38,7 @@ const toolResult = fixture
       content: [
         {
           type: "text",
-          text: "Pass an explicit workspace target (workspace).",
+          text: "This connection has no workspace binding. Pass `workspace` with a granted workspace slug or id.",
         },
       ],
     };
@@ -196,7 +196,7 @@ try {
     assert.match(
       await alert.innerText(),
       scenario === "error"
-        ? /explicit workspace/
+        ? /Pass `workspace`/
         : scenario === "cancelled"
           ? /cancelled/i
           : /unavailable|could not connect/i,
