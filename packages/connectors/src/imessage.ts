@@ -57,6 +57,11 @@ export function quoteShellArg(value: string): string {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
+// `-readonly` still lets a script run CLI dot-commands (.shell, .system,
+// .load, .open); `-safe` refuses them, along with ATTACH and file-touching
+// SQL functions. Every sqlite3 invocation starts with this prefix.
+const SQLITE_COMMAND = `${quoteShellArg(SQLITE_BINARY)} -readonly -safe -json ${CHAT_DB_PATH}`;
+
 /** A SQLite string literal. Values always travel on stdin, never in argv. */
 export function sqlStringLiteral(value: string): string {
   if (value.includes('\0')) throw new Error('Expected a string without NUL bytes');
@@ -554,7 +559,7 @@ async function runSql(
   const result = await runShell(
     ctx,
     connectionId,
-    `${quoteShellArg(SQLITE_BINARY)} -readonly -json ${CHAT_DB_PATH}`,
+    SQLITE_COMMAND,
     sql,
     READ_TIMEOUT_MS,
     idempotencyKey,
@@ -849,7 +854,7 @@ export default class IMessageConnector extends ConnectorRuntime {
     // the actual send. sqlite3 takes its constant SQL as an argument and never
     // reads stdin, which leaves the AppleScript on stdin for osascript.
     const command = [
-      `${quoteShellArg(SQLITE_BINARY)} -readonly -json ${CHAT_DB_PATH} ${quoteShellArg(outgoingSentinelSql())}`,
+      `${SQLITE_COMMAND} ${quoteShellArg(outgoingSentinelSql())}`,
       [
         OSASCRIPT_BINARY,
         '-',

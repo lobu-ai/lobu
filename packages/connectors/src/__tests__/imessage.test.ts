@@ -225,6 +225,21 @@ const completed = (output: unknown) => ({
   output,
 });
 
+async function runDeviceShell(
+  command: string,
+  stdin: string | undefined,
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const child = Bun.spawn(['bash', '--noprofile', '--norc', '-c', command], {
+    env: { ...process.env, HOME: home } as Record<string, string>,
+    stdin: stdin === undefined ? 'ignore' : new Blob([stdin]),
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  const stdout = await new Response(child.stdout).text();
+  const stderr = await new Response(child.stderr).text();
+  return { exitCode: await child.exited, stdout, stderr };
+}
+
 async function invoke(
   actionKey: string,
   input: Record<string, unknown>,
@@ -247,18 +262,7 @@ async function invoke(
           quoteShellArg(OSASCRIPT),
           quoteShellArg(osascriptStub),
         );
-        const child = Bun.spawn(['bash', '--noprofile', '--norc', '-c', command], {
-          env: { ...process.env, HOME: home } as Record<string, string>,
-          stdin:
-            request.input.stdin === undefined
-              ? 'ignore'
-              : new Blob([request.input.stdin]),
-          stdout: 'pipe',
-          stderr: 'pipe',
-        });
-        const stdout = await new Response(child.stdout).text();
-        const stderr = await new Response(child.stderr).text();
-        const exitCode = await child.exited;
+        const { exitCode, stdout, stderr } = await runDeviceShell(command, request.input.stdin);
         if (isSend && exitCode === 0) options.onSend?.();
         return completed({
           exit_code: exitCode,
@@ -530,6 +534,37 @@ describe('iMessage connector over the existing shell operation', () => {
 
     const stillThere = await invoke('list_chats', {});
     expect(stillThere.result.success).toBe(true);
+  });
+
+  it('refuses sqlite3 dot-commands in the read and pre-send invocations', async () => {
+    const receipt = { action: 'execute', status: 'pending_approval', run_id: 458 };
+    const read = await invoke('list_chats', {}, { receipt });
+    const send = await invoke(
+      'send_message',
+      { chat_guid: 'iMessage;-;+15550001001', text: 'synthetic' },
+      { receipt },
+    );
+    const readCommand = read.requests[0]?.input.command ?? '';
+    // sqlite3 runs before `&&` hands the send to osascript.
+    const sentinelCommand = send.requests[0]?.input.command.split(' && ')[0] ?? '';
+    const readMarker = join(home, 'read-dot-command-marker');
+    const sentinelMarker = join(home, 'sentinel-dot-command-marker');
+
+    const fromStdin = await runDeviceShell(
+      readCommand,
+      `.shell touch ${quoteShellArg(readMarker)}\nSELECT 1 AS one;\n`,
+    );
+    const fromArgv = await runDeviceShell(
+      `${sentinelCommand} ${quoteShellArg(`.shell touch ${quoteShellArg(sentinelMarker)}`)}`,
+      undefined,
+    );
+
+    expect({ read: existsSync(readMarker), sentinel: existsSync(sentinelMarker) }).toEqual({
+      read: false,
+      sentinel: false,
+    });
+    expect(fromStdin.exitCode).not.toBe(0);
+    expect(fromArgv.exitCode).not.toBe(0);
   });
 
   it('returns a pending approval receipt without inventing a result', async () => {
