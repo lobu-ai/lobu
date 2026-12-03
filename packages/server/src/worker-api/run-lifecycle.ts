@@ -2335,14 +2335,16 @@ export async function completeEmbeddings(c: Context<{ Bindings: Env }>) {
 				});
 				return c.json({ success: false, error: workerError }, 400);
 			}
-			// Empty batch means all events already had embeddings — mark completed
-			// (best-effort; the guard makes it a no-op on an already-finalized run).
+			// Empty batch: the events already had embeddings, or none had text to
+			// embed — mark completed (best-effort; the guard makes it a no-op on
+			// an already-finalized run). A run that embedded nothing does not
+			// queue the next one; the scheduled tick does, so an event that can
+			// never be embedded costs at most one run per tick.
 			await finalizeRun(sql, {
 				runId: req.run_id,
 				workerId: req.worker_id,
 				status: "completed",
 			});
-			dispatchNextEmbedBackfill();
 			return c.json({ success: true, updated: 0 });
 		}
 

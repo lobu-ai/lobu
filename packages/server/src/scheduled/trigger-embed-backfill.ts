@@ -126,10 +126,23 @@ const CONTINUATION_TTL_SECONDS = 20 * 60;
 // out: the worker fails a run when the embeddings service errors or exceeds
 // its timeout. A run reaped before any worker claimed it says nothing about
 // the embeddings service and does not count.
-// Batches that come back empty (a continuation with nothing below it, found
-// ids already embedded) are skipped, but each costs a bounded query under the
-// dispatch lock; this many per dispatch at most.
-const MAX_EMPTY_BATCHES_PER_DISPATCH = 16;
+// Continuations probed per dispatch, each one bounded window walk under the
+// dispatch lock. Probed most recently served first, so the org that just
+// finished a full batch is always reached however many older continuations
+// ended empty.
+const MAX_CONTINUATION_PROBES = 16;
+
+// The worker embeds `[title, payload_text].join(' ').trim()` and skips an
+// event whose text is empty once trimmed, so such an event never gets a vector
+// and must never be selected: each completion would queue it again. The
+// pattern is ASCII whitespace, which does not depend on the database
+// encoding. It is checked only on values up to BLANK_CHECK_MAX_BYTES
+// (octet_length reads the stored size without detoasting), so long texts are
+// never decompressed for it. Text that is blank only by Unicode whitespace,
+// or longer than the cap, is held back by the completed-run check instead,
+// and a run that embeds nothing never queues the next one.
+const BLANK_CHECK_MAX_BYTES = 4096;
+const BLANK_PATTERN = '^[[:space:]]*$';
 
 const BACKOFF_BASE_SECONDS = 30;
 const BACKOFF_MAX_SECONDS = 15 * 60;
@@ -168,8 +181,6 @@ interface Candidate {
   /** Unembedded events already found for the org (window or dormant scan), newest first. */
   foundIds: number[];
   continuation?: Continuation;
-  /** The org's runs that completed within CONTINUATION_TTL_SECONDS. */
-  completedRunIds: number[];
 }
 
 // A row needs (re)embedding when it has no representative (chunk 0) vector for
@@ -179,6 +190,14 @@ interface Candidate {
 // drained by a worker reading the same env var.
 function needsEmbeddingPredicate(alias: string): string {
   return needsEmbeddingSql(alias, getConfiguredEmbeddingModel());
+}
+
+/** The event has text the worker would embed (see BLANK_PATTERN). */
+function embeddableSql(alias: string): string {
+  const blank = (column: string) =>
+    `CASE WHEN octet_length(${alias}.${column}) > ${BLANK_CHECK_MAX_BYTES} THEN false
+          ELSE ${alias}.${column} ~ '${BLANK_PATTERN}' END`;
+  return `NOT (${blank('payload_text')} AND (${alias}.title IS NULL OR ${blank('title')}))`;
 }
 
 /** Run `fn` in a savepoint; a cancelled statement yields null instead of aborting the transaction. */
@@ -233,7 +252,7 @@ async function scanRecentWindow(budget: number): Promise<Map<string, number[]> |
       return await tx<{ id: string | number; organization_id: string }>`
         SELECT w.id, w.organization_id
         FROM (
-          SELECT e.id, e.organization_id, e.created_at, e.superseded_by
+          SELECT e.id, e.organization_id, e.created_at, e.superseded_by, e.payload_text, e.title
           FROM events e
           WHERE e.payload_text IS NOT NULL
             AND e.payload_text != ''
@@ -243,6 +262,7 @@ async function scanRecentWindow(budget: number): Promise<Map<string, number[]> |
         WHERE w.organization_id IS NOT NULL
           AND w.superseded_by IS NULL
           AND ${tx.unsafe(needsEmbeddingPredicate('w'))}
+          AND ${tx.unsafe(embeddableSql('w'))}
         ORDER BY w.created_at DESC, w.id DESC
       `;
     });
@@ -266,8 +286,14 @@ async function scanRecentWindow(budget: number): Promise<Map<string, number[]> |
 async function scanDormantBacklog(tx: DbClient, busy: readonly string[]): Promise<Map<string, number[]>> {
   const found: Array<{ id: string | number; organization_id: string }> = [];
   const deadline = Date.now() + DORMANT_SCAN_BUDGET_MS;
+  const [{ base_ms }] = await tx<{ base_ms: string | number }>`
+    SELECT setting::int AS base_ms FROM pg_settings WHERE name = 'statement_timeout'
+  `;
   let lastId: number | undefined;
   while (found.length < DORMANT_SCAN_LIMIT && Date.now() < deadline) {
+    // Each chunk may only use what is left of the budget.
+    const chunkMs = Math.max(1, Math.min(Number(base_ms), deadline - Date.now()));
+    await tx`SELECT set_config('statement_timeout', ${String(chunkMs)}, true)`;
     const chunk = await bounded(tx, 'dormant-scan', (sp) => sp<{
       id: string | number;
       organization_id: string;
@@ -276,7 +302,7 @@ async function scanDormantBacklog(tx: DbClient, busy: readonly string[]): Promis
       examined: string | number;
     }>`
       WITH w AS (
-        SELECT e.id, e.organization_id, e.created_at, e.superseded_by
+        SELECT e.id, e.organization_id, e.created_at, e.superseded_by, e.payload_text, e.title
         FROM events e
         WHERE e.payload_text IS NOT NULL
           AND e.payload_text != ''
@@ -288,7 +314,8 @@ async function scanDormantBacklog(tx: DbClient, busy: readonly string[]): Promis
                (w.organization_id IS NOT NULL
                  AND w.organization_id <> ALL(${pgTextArray([...busy])}::text[])
                  AND w.superseded_by IS NULL
-                 AND ${sp.unsafe(needsEmbeddingPredicate('w'))}) AS qualifies,
+                 AND ${sp.unsafe(needsEmbeddingPredicate('w'))}
+                 AND ${sp.unsafe(embeddableSql('w'))}) AS qualifies,
                row_number() OVER (ORDER BY w.created_at ASC, w.id ASC) = 1 AS is_last,
                count(*) OVER () AS examined
         FROM w
@@ -308,6 +335,7 @@ async function scanDormantBacklog(tx: DbClient, busy: readonly string[]): Promis
     if (!last || Number(last.examined) < RECENT_WINDOW) break;
     lastId = Number(last.id);
   }
+  await tx`SELECT set_config('statement_timeout', ${String(base_ms)}, true)`;
   return groupByOrg(found);
 }
 
@@ -366,22 +394,21 @@ interface OrgHistory {
   /** Position of the org's latest run in history (0 = served most recently). */
   rank: number;
   run: HistoryRow;
-  completedRunIds: number[];
 }
 
 function historyByOrg(history: readonly HistoryRow[]): Map<string, OrgHistory> {
   const byOrg = new Map<string, OrgHistory>();
   history.forEach((run, rank) => {
-    let entry = byOrg.get(run.organization_id);
-    if (!entry) {
-      entry = { rank, run, completedRunIds: [] };
-      byOrg.set(run.organization_id, entry);
-    }
-    if (run.status === 'completed' && run.age_seconds <= CONTINUATION_TTL_SECONDS) {
-      entry.completedRunIds.push(run.id);
-    }
+    if (!byOrg.has(run.organization_id)) byOrg.set(run.organization_id, { rank, run });
   });
   return byOrg;
+}
+
+/** Runs completed within CONTINUATION_TTL_SECONDS: their unembeddable events are held back. */
+function recentlyCompleted(history: readonly HistoryRow[]): number[] {
+  return history
+    .filter((run) => run.status === 'completed' && run.age_seconds <= CONTINUATION_TTL_SECONDS)
+    .map((run) => run.id);
 }
 
 function candidateFor(
@@ -391,8 +418,8 @@ function candidateFor(
   foundIds: number[]
 ): Candidate {
   const entry = byOrg.get(organizationId);
-  if (!entry) return { organizationId, servedRank: Number.POSITIVE_INFINITY, foundIds, completedRunIds: [] };
-  const { rank, run, completedRunIds } = entry;
+  if (!entry) return { organizationId, servedRank: Number.POSITIVE_INFINITY, foundIds };
+  const { rank, run } = entry;
   // The org's latest run decides whether to continue it: a full completed
   // batch means more is likely below it; a failed one is retried.
   const recent = run.age_seconds <= CONTINUATION_TTL_SECONDS;
@@ -402,7 +429,6 @@ function candidateFor(
     organizationId,
     servedRank: rank,
     foundIds,
-    completedRunIds,
     ...(recent && (failed || full) ? { continuation: { previousRunId: run.id, retry: failed } } : {}),
   };
 }
@@ -439,7 +465,7 @@ function rankCandidates(
 // re-check of found ids, so all read the batch exactly as the run recorded it.
 function previousBatch(tx: DbClient, runId: number) {
   return tx`
-    SELECT e.id, e.created_at, e.superseded_by
+    SELECT e.id, e.created_at, e.superseded_by, e.payload_text, e.title
     FROM runs r
     CROSS JOIN LATERAL jsonb_array_elements_text(
       CASE WHEN jsonb_typeof(r.action_input->'event_ids') = 'array'
@@ -461,24 +487,22 @@ function previousBatchEdge(tx: DbClient, runId: number, edge: 'newest' | 'oldest
 }
 
 /**
- * Of `ids` found earlier (possibly before the lock), the ones that still need
- * embedding, newest first. An event that one of `skippedRunIds` (the org's
- * recently completed runs) carried and that still has no vector under any
- * model was skipped by the worker (its text is blank once trimmed), so it is
- * held back; queueing it again would chain each completion into the next. An
- * event that has a vector under another model is not held back: after a model
- * change it legitimately needs the configured one.
+ * Of the ids the scans found (possibly before the lock), the ones that can
+ * still be dispatched, newest first, grouped by org. An event that one of
+ * `skippedRunIds` (recently completed runs) carried and that still has no
+ * vector under any model was skipped by the worker, so it is held back. An
+ * event with a vector under another model is not held back: after a model
+ * change it legitimately needs the configured one. One query for all orgs.
  */
-async function stillFound(
+async function dispatchableFound(
   tx: DbClient,
-  organizationId: string,
-  ids: readonly number[],
-  limit: number,
-  options: { skippedRunIds: readonly number[]; newerThanRunId?: number }
-): Promise<number[]> {
-  if (ids.length === 0) return [];
+  found: ReadonlyMap<string, readonly number[]>,
+  skippedRunIds: readonly number[]
+): Promise<Map<string, number[]>> {
+  const ids = [...found.values()].flat();
+  if (ids.length === 0) return new Map();
   const skipped =
-    options.skippedRunIds.length === 0
+    skippedRunIds.length === 0
       ? tx``
       : tx`AND NOT (
           e.id IN (
@@ -488,21 +512,33 @@ async function stillFound(
               CASE WHEN jsonb_typeof(r.action_input->'event_ids') = 'array'
                    THEN r.action_input->'event_ids' ELSE '[]'::jsonb END
             ) AS batch(event_id)
-            WHERE r.id = ANY(${pgBigintArray([...options.skippedRunIds])}::bigint[])
+            WHERE r.id = ANY(${pgBigintArray([...skippedRunIds])}::bigint[])
           )
           AND NOT EXISTS (SELECT 1 FROM event_embeddings any_model WHERE any_model.event_id = e.id)
         )`;
+  const rows = await tx<{ id: string | number; organization_id: string }>`
+    SELECT e.id, e.organization_id
+    FROM events e
+    WHERE e.id = ANY(${pgBigintArray(ids)}::bigint[])
+      AND e.organization_id IS NOT NULL
+      AND e.superseded_by IS NULL
+      AND ${tx.unsafe(needsEmbeddingPredicate('e'))}
+      AND ${tx.unsafe(embeddableSql('e'))}
+      ${skipped}
+    ORDER BY e.created_at DESC, e.id DESC
+  `;
+  return groupByOrg(rows);
+}
+
+/** Of dispatchable `ids`, those newer than the previous batch, newest first. */
+async function newerThanPrevious(tx: DbClient, ids: readonly number[], previousRunId: number): Promise<number[]> {
+  if (ids.length === 0) return [];
   const rows = await tx<{ id: string | number }>`
     SELECT e.id
     FROM events e
     WHERE e.id = ANY(${pgBigintArray([...ids])}::bigint[])
-      AND e.organization_id = ${organizationId}
-      AND e.superseded_by IS NULL
-      AND ${tx.unsafe(needsEmbeddingPredicate('e'))}
-      ${skipped}
-      ${options.newerThanRunId === undefined ? tx`` : tx`AND (e.created_at, e.id) > ${previousBatchEdge(tx, options.newerThanRunId, 'newest')}`}
+      AND (e.created_at, e.id) > ${previousBatchEdge(tx, previousRunId, 'newest')}
     ORDER BY e.created_at DESC, e.id DESC
-    LIMIT ${limit}
   `;
   return rows.map((row) => Number(row.id));
 }
@@ -517,7 +553,7 @@ async function collectBelow(tx: DbClient, organizationId: string, previousRunId:
   const rows = await tx<{ id: string | number }>`
     SELECT w.id
     FROM (
-      SELECT e.id, e.organization_id, e.created_at, e.superseded_by
+      SELECT e.id, e.organization_id, e.created_at, e.superseded_by, e.payload_text, e.title
       FROM events e
       WHERE e.payload_text IS NOT NULL
         AND e.payload_text != ''
@@ -528,6 +564,7 @@ async function collectBelow(tx: DbClient, organizationId: string, previousRunId:
     WHERE w.organization_id = ${organizationId}
       AND w.superseded_by IS NULL
       AND ${tx.unsafe(needsEmbeddingPredicate('w'))}
+      AND ${tx.unsafe(embeddableSql('w'))}
     ORDER BY w.created_at DESC, w.id DESC
     LIMIT ${limit}
   `;
@@ -541,34 +578,26 @@ async function stillUnembedded(tx: DbClient, previousRunId: number): Promise<num
     FROM (${previousBatch(tx, previousRunId)}) b
     WHERE b.superseded_by IS NULL
       AND ${tx.unsafe(needsEmbeddingPredicate('b'))}
+      AND ${tx.unsafe(embeddableSql('b'))}
     ORDER BY b.created_at DESC, b.id DESC
   `;
   return rows.map((row) => Number(row.id));
 }
 
 /**
- * The next batch for one org, newest first. Every source is bounded: ids a
- * scan already found, the previous batch itself, and one window of rows below
- * the previous batch.
- *
- * New or finished org: the found events that still need embedding, minus
- * events its recent completed runs could not embed.
- *
- * Continuing org: the failed run's leftovers, then found events newer than the
- * previous batch, then the next ones older than it. The older part walks down
- * from the previous batch, so a deep backlog drains in linear time instead of
- * re-reading everything already embedded above it.
+ * The next batch of a continuing org, newest first: the failed run's
+ * leftovers, then its dispatchable found events newer than the previous batch,
+ * then the next ones older than it. The older part walks down from the
+ * previous batch, so a deep backlog drains in linear time instead of
+ * re-reading everything already embedded above it. Every source is bounded.
  */
-async function buildBatch(tx: DbClient, candidate: Candidate, batchSize: number): Promise<number[]> {
-  const { organizationId, continuation, foundIds } = candidate;
-  if (!continuation) {
-    return (
-      (await bounded(tx, 'found', (sp) =>
-        stillFound(sp, organizationId, foundIds, batchSize, { skippedRunIds: candidate.completedRunIds })
-      )) ?? []
-    );
-  }
-
+async function buildContinuation(
+  tx: DbClient,
+  candidate: Candidate,
+  continuation: Continuation,
+  dispatchable: readonly number[],
+  batchSize: number
+): Promise<number[]> {
   const ids: number[] = [];
   const add = (more: readonly number[] | null) => {
     for (const id of more ?? []) {
@@ -578,19 +607,12 @@ async function buildBatch(tx: DbClient, candidate: Candidate, batchSize: number)
   };
   const previous = continuation.previousRunId;
   if (continuation.retry) add(await bounded(tx, 'retry', (sp) => stillUnembedded(sp, previous)));
-  if (ids.length < batchSize) {
-    add(
-      await bounded(tx, 'newer', (sp) =>
-        stillFound(sp, organizationId, foundIds, batchSize, {
-          skippedRunIds: candidate.completedRunIds,
-          newerThanRunId: previous,
-        })
-      )
-    );
-  }
+  if (ids.length < batchSize) add(await bounded(tx, 'newer', (sp) => newerThanPrevious(sp, dispatchable, previous)));
   // A full limit, not just the room left: rows already taken above are
   // deduplicated, and a short result is what ends the drain.
-  if (ids.length < batchSize) add(await bounded(tx, 'older', (sp) => collectBelow(sp, organizationId, previous, batchSize)));
+  if (ids.length < batchSize) {
+    add(await bounded(tx, 'older', (sp) => collectBelow(sp, candidate.organizationId, previous, batchSize)));
+  }
   return ids;
 }
 
@@ -644,32 +666,76 @@ async function dispatchEmbedBackfill(trigger: DispatchTrigger): Promise<Backfill
 
     const activeOrgs = new Set(active);
     const candidates = rankCandidates(history, fresh, activeOrgs, batchSize);
+    const skipped = recentlyCompleted(history);
+    const batches = new Map<string, number[]>();
+    const found = new Map(candidates.map((candidate) => [candidate.organizationId, candidate.foundIds]));
+    const dispatchable = (await bounded(tx, 'found', (sp) => dispatchableFound(sp, found, skipped))) ?? new Map();
+
+    // Continuations first, most recently served first (see
+    // MAX_CONTINUATION_PROBES); every other candidate's batch is its
+    // dispatchable found events.
+    const continuing = candidates
+      .filter((candidate) => candidate.continuation)
+      .sort((a, b) => a.servedRank - b.servedRank)
+      .slice(0, MAX_CONTINUATION_PROBES);
+    for (const candidate of continuing) {
+      batches.set(
+        candidate.organizationId,
+        await buildContinuation(
+          tx,
+          candidate,
+          candidate.continuation!,
+          dispatchable.get(candidate.organizationId) ?? [],
+          batchSize
+        )
+      );
+    }
+    for (const candidate of candidates) {
+      if (!candidate.continuation) {
+        batches.set(candidate.organizationId, (dispatchable.get(candidate.organizationId) ?? []).slice(0, batchSize));
+      }
+    }
+
     const dormantDue =
       trigger === 'tick'
         ? new Date().getUTCMinutes() % DORMANT_SCAN_EVERY_MINUTES === 0
         : history[0]?.spans_dormant_boundary === true;
     if (dormantDue) {
-      // Orgs in flight or already in line are being served; the scan looks
-      // past them for orgs the window cannot see.
-      const busy = [...activeOrgs, ...candidates.map((candidate) => candidate.organizationId)];
+      // Orgs in flight or with a batch ready are being served (and an
+      // unprobed continuation may be); the scan looks past them for orgs the
+      // window cannot see, and for the older rows of orgs whose batch came up
+      // empty.
+      const busy = [
+        ...activeOrgs,
+        ...candidates
+          .filter((candidate) => {
+            const batch = batches.get(candidate.organizationId);
+            return batch === undefined || batch.length > 0;
+          })
+          .map((candidate) => candidate.organizationId),
+      ];
       const dormant = await scanDormantBacklog(tx, busy);
+      const usable = (await bounded(tx, 'found', (sp) => dispatchableFound(sp, dormant, skipped))) ?? new Map();
       const byOrg = historyByOrg(history);
-      for (const [organizationId, ids] of dormant) {
-        candidates.push(candidateFor(organizationId, byOrg, batchSize, ids));
+      for (const [organizationId, ids] of usable) {
+        // The org's newest dispatchable rows, so taking them leaves none of
+        // its rows above them.
+        batches.set(organizationId, ids.slice(0, batchSize));
+        if (!candidates.some((candidate) => candidate.organizationId === organizationId)) {
+          candidates.push(candidateFor(organizationId, byOrg, batchSize, ids));
+        }
       }
-      candidates.sort(byServiceOrder);
     }
 
+    // Least recently served first among the orgs with a batch ready.
+    const ready = candidates
+      .filter((candidate) => (batches.get(candidate.organizationId)?.length ?? 0) > 0)
+      .sort(byServiceOrder);
     let runsCreated = 0;
     let totalEvents = 0;
-    let emptyBatches = 0;
-    for (const candidate of candidates) {
-      if (active.length + runsCreated >= budget || emptyBatches >= MAX_EMPTY_BATCHES_PER_DISPATCH) break;
-      const eventIds = await buildBatch(tx, candidate, batchSize);
-      if (eventIds.length === 0) {
-        emptyBatches++;
-        continue;
-      }
+    for (const candidate of ready) {
+      if (active.length + runsCreated >= budget) break;
+      const eventIds = batches.get(candidate.organizationId)!;
       if (!(await insertRun(tx, candidate.organizationId, eventIds))) continue;
       runsCreated++;
       totalEvents += eventIds.length;

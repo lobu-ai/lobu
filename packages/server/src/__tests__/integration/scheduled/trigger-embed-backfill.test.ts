@@ -547,45 +547,123 @@ describe('embed backfill drains continuously through the worker lane', () => {
     expect(next.eventIds).toHaveLength(3);
   });
 
-  it('does not re-queue an event its completed run could not embed', async () => {
+  it('never selects an event whose text the worker would trim to nothing', async () => {
     const sql = getTestDb();
+    const [titled] = (await sql`
+      INSERT INTO events (organization_id, origin_id, title, payload_text, semantic_type)
+      VALUES (${orgA}, 'blank-titled', 'Quarterly plan', '   ', 'note')
+      RETURNING id::int AS id
+    `) as unknown as Array<{ id: number }>;
     await sql`
-      INSERT INTO events (organization_id, origin_id, payload_text, semantic_type)
-      VALUES (${orgA}, 'blank', '   ', 'note')
+      INSERT INTO events (organization_id, origin_id, title, payload_text, semantic_type)
+      VALUES (${orgA}, 'blank-spaces', NULL, '   ', 'note'),
+             (${orgA}, 'blank-both', ${' \t'}, ${'\n\r '}, 'note')
     `;
     expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
     const run = await claimRun();
-    // The worker drops text that is empty once trimmed and reports no vectors.
-    await completeRun(run, { embedCount: 0 });
+    // A blank payload with a real title is embeddable: the worker embeds the title.
+    expect(run.eventIds).toEqual([titled!.id]);
+  });
 
-    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(0);
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    expect(await activeRuns()).toHaveLength(0);
+  it('holds back a long blank event: a run that embeds nothing queues no other', async () => {
+    process.env.EMBED_BACKFILL_BATCH_SIZE = '1';
+    const sql = getTestDb();
+    // Over the SQL blank check's size cap, so only the worker sees it is blank.
+    await sql`
+      INSERT INTO events (organization_id, origin_id, payload_text, semantic_type, created_at)
+      VALUES (${orgA}, 'long-blank-old', repeat(' ', 5000), 'note', now() - interval '1 second'),
+             (${orgA}, 'long-blank-new', repeat(' ', 5000), 'note', now())
+    `;
+    // Ticks drive everything: a completion that embedded nothing queues nothing.
+    for (let tick = 0; tick < 4; tick++) {
+      await triggerEmbedBackfill({} as Env);
+      if ((await activeRuns()).length === 0) continue;
+      const run = await claimRun();
+      await completeRun(run, { embedCount: 0 });
+      expect(await activeRuns()).toHaveLength(0);
+    }
     const [{ n }] = (await sql`
       SELECT count(*)::int AS n FROM runs WHERE run_type = 'embed_backfill'
     `) as unknown as Array<{ n: number }>;
-    expect(n).toBe(1);
+    expect(n).toBe(2);
   });
 
-  it('does not chain completions through events the worker cannot embed', async () => {
+  it('finds an older valid event of an org whose only recent event is held back', async () => {
+    const sql = getTestDb();
+    const [valid] = (await sql`
+      INSERT INTO events (organization_id, origin_id, title, payload_text, semantic_type, created_at)
+      VALUES (${orgA}, 'older-valid', 'older', 'an older memory that needs a vector', 'note', now() - interval '1 hour')
+      RETURNING id::int AS id
+    `) as unknown as Array<{ id: number }>;
+    await seedBacklog(orgA, 5000, 'filler', 1800);
+    await sql`
+      INSERT INTO event_embeddings (event_id, chunk_index, embedding, embedding_model)
+      SELECT e.id, 0, array_fill(0.1::real, ARRAY[${DIM}::int])::vector, ${MODEL}
+      FROM events e WHERE e.organization_id = ${orgA} AND e.origin_id LIKE 'filler-%'
+    `;
+    await sql`
+      INSERT INTO events (organization_id, origin_id, payload_text, semantic_type)
+      VALUES (${orgA}, 'recent-long-blank', repeat(' ', 5000), 'note')
+    `;
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-03T15:04:00Z'));
+      expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+      await completeRun(await claimRun(), { embedCount: 0 });
+      expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(0);
+      vi.setSystemTime(new Date('2026-12-03T15:05:00Z'));
+      expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect((await claimRun()).eventIds).toEqual([valid!.id]);
+  });
+
+  it('reaches a draining org however many older continuations ended empty', async () => {
     process.env.EMBED_BACKFILL_BATCH_SIZE = '1';
     const sql = getTestDb();
-    await sql`
-      INSERT INTO events (organization_id, origin_id, payload_text, semantic_type, created_at)
-      VALUES (${orgA}, 'blank-old', '   ', 'note', now() - interval '1 second'),
-             (${orgA}, 'blank-new', ' ', 'note', now())
-    `;
-    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
-    let runs = 0;
-    while ((await activeRuns()).length > 0 && runs < 5) {
-      const run = await claimRun();
-      runs++;
-      await completeRun(run, { embedCount: 0 });
-      // Give the completion's dispatch time to queue a follow-up, if any.
-      await new Promise((resolve) => setTimeout(resolve, 500));
+    // Seventeen orgs whose last full run (batch size 1) continues into
+    // nothing, all served before the draining org.
+    const finished = [orgB];
+    for (let i = 0; i < 16; i++) finished.push((await createTestOrganization({ name: `Finished ${i}` })).id);
+    for (const org of finished) {
+      await sql`
+        WITH ev AS (
+          INSERT INTO events (organization_id, origin_id, payload_text, semantic_type, created_at)
+          VALUES (${org}, 'done', 'already embedded', 'note', now() - interval '10 minutes')
+          RETURNING id
+        ), emb AS (
+          INSERT INTO event_embeddings (event_id, chunk_index, embedding, embedding_model)
+          SELECT id, 0, array_fill(0.1::real, ARRAY[${DIM}::int])::vector, ${MODEL} FROM ev
+        )
+        INSERT INTO runs (organization_id, run_type, status, approval_status, action_input, created_at, claimed_at, completed_at)
+        SELECT ${org}, 'embed_backfill', 'completed', 'auto', jsonb_build_object('event_ids', jsonb_build_array(id)), now(), now(), now()
+        FROM ev
+      `;
     }
-    expect(runs).toBe(2);
-    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(0);
+    // The draining org: its newest event was just embedded by a full run, two older ones remain.
+    await seedBacklog(orgA, 3, 'draining', 300);
+    await sql`
+      WITH newest AS (
+        SELECT id FROM events WHERE organization_id = ${orgA} ORDER BY created_at DESC, id DESC LIMIT 1
+      ), emb AS (
+        INSERT INTO event_embeddings (event_id, chunk_index, embedding, embedding_model)
+        SELECT id, 0, array_fill(0.1::real, ARRAY[${DIM}::int])::vector, ${MODEL} FROM newest
+      )
+      INSERT INTO runs (organization_id, run_type, status, approval_status, action_input, created_at, claimed_at, completed_at)
+      SELECT ${orgA}, 'embed_backfill', 'completed', 'auto', jsonb_build_object('event_ids', jsonb_build_array(id)), now(), now(), now()
+      FROM newest
+    `;
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-03T15:04:00Z'));
+      expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect((await claimRun()).organizationId).toBe(orgA);
   });
 
   it('re-embeds events a completed run embedded under a model that is no longer configured', async () => {
