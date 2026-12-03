@@ -933,7 +933,8 @@ describe('compiled browser source reads', () => {
     const SETTLING: Readiness = { ready: false, state: 'hydrating', reason: 'stores_settling' };
     const STALE: Readiness = { ready: false, state: 'hydrating', reason: 'collections_unavailable' };
     /** One page per tab: each answers its readiness states in order, then repeats the last. */
-    type FakeTab = { readiness: Readiness[]; userOwned?: boolean; lastAccessed: number };
+    type FakeTab = { readiness: Readiness[]; userOwned?: boolean; lastAccessed: number;
+      accountId?: string; unresponsive?: 'readiness' | 'account' };
 
     async function readinessDefinition(account: 'active' | 'pending') {
       const sql = getTestDb();
@@ -960,6 +961,9 @@ describe('compiled browser source reads', () => {
         jobs.push(job);
         const input = job.action_input;
         const tab = typeof input.tab_id === 'number' ? tabs[input.tab_id] : undefined;
+        if (job.operation_key === 'evaluate' &&
+          ((tab?.unresponsive === 'readiness' && input.expression === READINESS) ||
+            (tab?.unresponsive === 'account' && input.expression === 'self_probe'))) return undefined;
         let completion: Record<string, unknown> = { status: 'success', action_output: {} };
         if (job.operation_key === 'navigate') completion.action_output = { tab_id: 7, current_url: input.url };
         else if (job.operation_key === 'list_tabs') completion.action_output = { tabs: Object.entries(tabs).map(([id, entry]) => ({
@@ -971,7 +975,7 @@ describe('compiled browser source reads', () => {
         } else if (job.operation_key === 'evaluate' && input.expression === READINESS) {
           completion.action_output = { value: tab!.readiness.length > 1 ? tab!.readiness.shift() : tab!.readiness[0] };
         } else if (job.operation_key === 'evaluate' && input.expression === 'self_probe') {
-          completion.action_output = { value: { accountId: 'fixture-account' } };
+          completion.action_output = { value: { accountId: tab?.accountId ?? 'fixture-account' } };
         } else if (job.operation_key === 'evaluate') {
           completion.action_output = { rows: [{ id: `read-in-tab-${input.tab_id}` }] };
         }
@@ -1009,6 +1013,47 @@ describe('compiled browser source reads', () => {
       }, true);
       expect(await verifying).toEqual({ status: 'completed', output: { browser_ready: true, account_verified: true,
         source: { ready: true, state: 'ready', tab_id: 9, matching_tabs: 2 } } });
+    });
+
+    it('keeps the bound account selected for a read after verification with a ready wrong-account warm tab', async () => {
+      await readinessDefinition('active');
+      const sql = getTestDb();
+      const tabs = {
+        7: { readiness: [READY], accountId: 'different-account', lastAccessed: 1 },
+        9: { readiness: [READY], userOwned: true, lastAccessed: 2 },
+      };
+      const runId = await verifyRun();
+      const verifying = dispatchChromeActionToExtension({ organizationId: orgId, parentRunId: runId, actionKey: 'verify_browser', actionInput: {} });
+      await serveTabs(verifying, tabs, true);
+      expect(await verifying).toMatchObject({ status: 'completed', output: { browser_ready: true, account_verified: true,
+        source: { tab_id: 9, ready: true, matching_tabs: 2 } } });
+
+      const reading = read();
+      await serveTabs(reading, tabs, true);
+      expect((await reading).results[0]).toMatchObject({ ok: true, rows: [{ id: 'read-in-tab-9' }] });
+      const [saved] = await sql`SELECT c.status, ap.status AS profile_status, ap.auth_data FROM connections c
+        JOIN auth_profiles ap ON ap.id = c.auth_profile_id WHERE c.id = ${connectionId}`;
+      expect(saved).toMatchObject({ status: 'active', profile_status: 'active', auth_data: { account_id: 'fixture-account' } });
+    });
+
+    it.each([
+      ['read', 'readiness'], ['read', 'account'], ['verify', 'readiness'], ['verify', 'account'],
+    ] as const)('%s uses a ready alternative when the warm tab %s probe is unresponsive', async (action, unresponsive) => {
+      await readinessDefinition('active');
+      const operation = action === 'read' ? read() : dispatchChromeActionToExtension({
+        organizationId: orgId, parentRunId: await verifyRun(), actionKey: 'verify_browser', actionInput: {},
+      });
+      await serveTabs(operation, {
+        7: { readiness: [READY], unresponsive, lastAccessed: 1 },
+        9: { readiness: [READY], userOwned: true, lastAccessed: 2 },
+      }, true);
+      if (action === 'read') {
+        expect((await operation).results[0]).toMatchObject({ ok: true, rows: [{ id: 'read-in-tab-9' }] });
+        await expectScrubbed();
+      } else {
+        expect(await operation).toMatchObject({ status: 'completed', output: { browser_ready: true, account_verified: true,
+          source: { tab_id: 9, ready: true, matching_tabs: 2 } } });
+      }
     });
 
     it('reports duplicate tabs and leaves the connection pending when no tab is ready', async () => {

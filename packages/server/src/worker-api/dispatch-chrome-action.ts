@@ -820,6 +820,8 @@ export async function dispatchChromeActionToExtension(params: {
   const selectsSourceTab = !!browserResource.requirement.readinessProbe && !params.skipAccountProbe
     && !sourceLease && !activatedDeviceWorkerId && activationTabId == null;
   let sourceTab = selectsSourceTab ? parseBrowserSourceTab(parent.run_metadata?.[BROWSER_SOURCE_TAB_KEY]) : undefined;
+  /** The bound account the choice already read off the chosen tab, so the account probe below does not repeat it. */
+  let selectedAccountId: string | undefined;
   if (selectsSourceTab && !sourceTab) {
     const chosen = await selectBrowserSourceTab({
       requirement: browserResource.requirement,
@@ -842,6 +844,7 @@ export async function dispatchChromeActionToExtension(params: {
     }
     sourceTab = await pinBrowserSourceTab(organizationId, parentRunId, chosen.tab);
     if (!sourceTab) return { status: 'failed', error_message: 'The parent connector run is no longer authorized to execute.' };
+    if (chosen.accountVerified && sourceTab.tab_id === chosen.tab.tab_id) selectedAccountId = browserResource.accountId ?? undefined;
   }
   if (sourceTab && typeof actionInput.tab_id === 'number' && actionInput.tab_id !== sourceTab.tab_id) {
     return { status: 'failed', error_message: 'This operation is pinned to its selected source tab; it may not act in another tab on the source.' };
@@ -873,7 +876,9 @@ export async function dispatchChromeActionToExtension(params: {
       const focused = await probeStep('focus_tab', { tab_id: tabId, draw_attention: true });
       if (focused.status !== 'completed') return focused;
     }
-    const evaluated = await probeStep('evaluate', { tab_id: tabId, expression: probe.expression, await_promise: true });
+    const evaluated: ChromeActionDispatchResult = selectedAccountId !== undefined && tabId === sourceTab?.tab_id
+      ? { status: 'completed', output: { value: { accountId: selectedAccountId } } }
+      : await probeStep('evaluate', { tab_id: tabId, expression: probe.expression, await_promise: true });
     if (evaluated.status !== 'completed') return evaluated;
     const interruption = browserPageInterruption(evaluated.output?.value);
     if (interruption) return { status: 'failed', interruption, error_message: interruption.message };

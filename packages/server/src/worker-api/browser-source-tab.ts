@@ -17,6 +17,8 @@ import type { ChromeActionDispatchResult } from './dispatch-chrome-action';
 export const BROWSER_SOURCE_TAB_KEY = 'browser_source_tab';
 /** How long a choice waits for a tab to report ready. */
 const SOURCE_READINESS_DEADLINE_MS = 30_000;
+/** Leave room for discovery and another tab even on the ordinary read's shorter budget. */
+const SOURCE_READINESS_CANDIDATE_MS = 5_000;
 const SOURCE_READINESS_POLL_MS = 500;
 
 interface BrowserSourceTab extends BrowserSourceReadiness {
@@ -77,7 +79,8 @@ export function duplicateSourceTabsMessage(tab: Pick<BrowserSourceTab, 'state' |
  * Readiness is polled to a deadline: verify_browser waits for its tab to be
  * ready, an operation waits only while there is a choice to make. With no
  * ready tab the warm tab is returned with its last state; the caller decides
- * what several unready tabs mean.
+ * what several unready tabs mean. `accountVerified` says the chosen tab's
+ * account probe already matched the bound account during this choice.
  */
 export async function selectBrowserSourceTab(params: {
   requirement: ConnectorBrowserRequirement;
@@ -85,7 +88,7 @@ export async function selectBrowserSourceTab(params: {
   waitForReady: boolean;
   step: BrowserStep;
   signal?: AbortSignal;
-}): Promise<{ tab: BrowserSourceTab } | { failure: ChromeActionDispatchResult }> {
+}): Promise<{ tab: BrowserSourceTab; accountVerified: boolean } | { failure: ChromeActionDispatchResult }> {
   const { requirement, step, signal } = params;
   const expression = requirement.readinessProbe!.expression;
   const deadline = Date.now() + SOURCE_READINESS_DEADLINE_MS;
@@ -96,22 +99,22 @@ export async function selectBrowserSourceTab(params: {
   const warm = nav.output?.tab_id;
   if (typeof warm !== 'number') return { failure: { status: 'failed', error_message: 'Chrome did not return the source tab.' } };
 
-  // One evaluation never outlives the choice's own deadline.
-  const bounded = () => AbortSignal.any([
-    AbortSignal.timeout(Math.max(1, deadline - Date.now())), ...(signal ? [signal] : []),
+  // A candidate's readiness and identity share a slice of the choice's deadline.
+  const bounded = (candidateDeadline: number) => AbortSignal.any([
+    AbortSignal.timeout(Math.max(1, candidateDeadline - Date.now())), ...(signal ? [signal] : []),
   ]);
-  const probe = async (tabId: number): Promise<Probed> => {
-    const result = await step('evaluate', { tab_id: tabId, expression, await_promise: true }, bounded());
+  const probe = async (tabId: number, candidateDeadline: number): Promise<Probed> => {
+    const result = await step('evaluate', { tab_id: tabId, expression, await_promise: true }, bounded(candidateDeadline));
     if (result.status === 'completed') return readiness(result.output?.value);
     if (result.error_code === 'PRECONDITION_FAILED') return { refused: true };
     return { ready: false, state: 'unresponsive', ...(result.error_code ? { reason: result.error_code } : {}) };
   };
   const accountProbe = requirement.accountProbe;
   const accounts = new Map<number, boolean>();
-  const signedIntoBoundAccount = async (tabId: number): Promise<boolean> => {
+  const signedIntoBoundAccount = async (tabId: number, candidateDeadline: number): Promise<boolean> => {
     if (!accountProbe || !params.boundAccountId) return true;
     if (!accounts.has(tabId)) {
-      const result = await step('evaluate', { tab_id: tabId, expression: accountProbe.expression, await_promise: true }, bounded());
+      const result = await step('evaluate', { tab_id: tabId, expression: accountProbe.expression, await_promise: true }, bounded(candidateDeadline));
       const accountId = (result.output?.value as { accountId?: unknown } | null | undefined)?.accountId;
       accounts.set(tabId, result.status === 'completed' && accountId === params.boundAccountId);
     }
@@ -142,15 +145,20 @@ export async function selectBrowserSourceTab(params: {
   let warmState: BrowserSourceReadiness = { ready: false, state: 'unresponsive' };
   /** Probe `tabs` in order; the first ready one signed into the bound account wins. */
   const firstReady = async (tabs: number[]): Promise<BrowserSourceTab | undefined> => {
-    for (const tabId of tabs) {
-      const state = await probe(tabId);
+    for (const [index, tabId] of tabs.entries()) {
+      if (Date.now() >= deadline || signal?.aborted) break;
+      // Before discovery, reserve a share for an alternative we do not know yet.
+      const remainingCandidates = tabs.length - index + (listed ? 0 : 1);
+      const candidateDeadline = Date.now() + Math.min(SOURCE_READINESS_CANDIDATE_MS,
+        Math.floor((deadline - Date.now()) / remainingCandidates));
+      const state = await probe(tabId, candidateDeadline);
       if ('refused' in state) {
         candidates = candidates.filter((candidate) => candidate !== tabId);
         continue;
       }
       if (tabId === warm) warmState = state;
       if (!state.ready) continue;
-      if (matching === 1 || await signedIntoBoundAccount(tabId)) return { ...state, tab_id: tabId, matching_tabs: matching };
+      if (await signedIntoBoundAccount(tabId, candidateDeadline)) return { ...state, tab_id: tabId, matching_tabs: matching };
       candidates = candidates.filter((candidate) => candidate !== tabId);
     }
     return undefined;
@@ -158,18 +166,18 @@ export async function selectBrowserSourceTab(params: {
   for (;;) {
     // Warm tab first, then most recently used.
     const chosen = await firstReady([...candidates]);
-    if (chosen) return { tab: chosen };
+    if (chosen) return { tab: chosen, accountVerified: accounts.get(chosen.tab_id) === true };
     if (!listed) {
       // Listed only once the warm tab missed: the ordinary ready case costs no extra step.
       const others = await listOthers();
       candidates = [...candidates, ...others];
       const other = await firstReady(others);
-      if (other) return { tab: other };
+      if (other) return { tab: other, accountVerified: accounts.get(other.tab_id) === true };
     }
     if (!(params.waitForReady || matching > 1) || Date.now() >= deadline || signal?.aborted) break;
     await new Promise((resolve) => setTimeout(resolve, Math.min(SOURCE_READINESS_POLL_MS, Math.max(0, deadline - Date.now()))));
   }
-  return { tab: { ...warmState, ready: false, tab_id: warm, matching_tabs: matching } };
+  return { tab: { ...warmState, ready: false, tab_id: warm, matching_tabs: matching }, accountVerified: false };
 }
 
 /**
