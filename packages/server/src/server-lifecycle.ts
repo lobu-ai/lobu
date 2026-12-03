@@ -206,6 +206,32 @@ export function serializeBootError(err: unknown): Record<string, unknown> {
 }
 
 /**
+ * One-line reason for a `serializeBootError` result, never empty. A dependency
+ * can reject with no value at all (embedded-postgres does on any early exit),
+ * throw a primitive, or throw an error whose only signal is its `code` or
+ * `cause`; each still names what happened.
+ */
+function describeBootError(serialized: Record<string, unknown>): string {
+	if (!("message" in serialized)) {
+		const value = String(serialized.value).trim();
+		// Only null and undefined serialize without a `type`.
+		if (serialized.type === undefined) return `boot rejected with ${value} instead of an error`;
+		return value || `empty ${serialized.type}`;
+	}
+	const message = String(serialized.message).trim();
+	const code = serialized.code === undefined ? "" : String(serialized.code);
+	// An anonymous error class serializes an empty constructor name.
+	const type = String(serialized.type || "Error");
+	const name = code && !message.includes(code) ? `${type} [${code}]` : type;
+	if (message) return `${name}: ${message}`;
+	const nested = serialized.cause ??
+		(Array.isArray(serialized.errors) ? serialized.errors[0] : undefined);
+	return nested
+		? `${name}: ${describeBootError(nested as Record<string, unknown>)}`
+		: `${name} with no message`;
+}
+
+/**
  * Run from each entry's `main().catch(...)`. Prints expected configuration
  * failures cleanly; logs unexpected failures with a plain-text fallback.
  * Exits with status 1 and never returns.
@@ -222,7 +248,7 @@ export function reportBootFailure(err: unknown): never {
 		"Failed to start server",
 	);
 	process.stderr.write(
-		`Failed to start server: ${serialized.type ?? "Error"}: ${serialized.message ?? ""}\n`,
+		`Failed to start server: ${describeBootError(serialized)}\n`,
 	);
 	if (typeof serialized.stack === "string") {
 		process.stderr.write(`${serialized.stack}\n`);
