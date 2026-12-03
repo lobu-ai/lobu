@@ -1,3 +1,4 @@
+import { replaceQuotaCollection } from "./operation-quota-write";
 import { readQuotaCollection } from "./operation-quota";
 import { createHash } from "node:crypto";
 import type { Context } from "hono";
@@ -161,6 +162,7 @@ export async function readConnectorPolicyCallers(c: Context) {
 
 /** Replace the org's connector rules as one compare-and-swap, preserving every other policy class/principal. */
 export async function replaceConnectorPolicyCollection(c: Context) {
+  if (c.req.query("hook")==="operation_quota") return replaceQuotaCollection(c);
   const selection = await collectionSelection(c);
   if (selection instanceof Response) return selection;
   const { org, principal, hook } = selection;

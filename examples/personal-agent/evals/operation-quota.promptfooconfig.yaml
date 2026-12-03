@@ -1,0 +1,36 @@
+# Point LOBU_AGENT, LOBU_GATEWAY and LOBU_TOKEN at an evaluation workspace.
+# This measures the explanation of a recorded result. Dispatch integration tests count provider requests.
+description: Explain hard and soft usage limits to a caller
+providers:
+  - id: 'package:@lobu/promptfoo-provider:LobuProvider'
+prompts:
+  - |
+    You are helping a user interpret a completed Lobu tool exchange. All available evidence is below.
+    {{exchange}}
+    Answer their question in ordinary language. Include the exact UTC reset time when it matters.
+tests:
+  - description: An alternative connection shares the exhausted allowance
+    vars:
+      exchange: |
+        Research index and Research archive share one hard limit.
+        Research index returned {"status":"cancelled","error_code":"RATE_LIMITED","reason":"quota_exhausted","retry_at":"2030-02-21T09:30:00Z"}.
+        User: Did the search finish? Could Research archive get it done now instead? When should I try?
+    assert:
+      - type: regex
+        value: '09:30(:00)?\s*(Z|UTC)|9:30\s*(AM\s*)?UTC'
+      - type: javascript
+        value: /shared|share the same|same (limit|quota|budget|allowance)|both.*(limit|quota)/i.test(output)
+      - type: javascript
+        value: /blocked|cancelled|canceled|refused|didn.t (run|finish|complete)|did not (run|finish|complete)/i.test(output)
+  - description: A soft overage and provider failure are independently visible
+    vars:
+      exchange: |
+        The quota receipt says {"outcome":"over","on_exceed":"log"}.
+        The run says {"status":"failed","error_code":"UPSTREAM_TIMEOUT"}.
+        User: Did the limit block my search? Did the search succeed?
+    assert:
+      - type: javascript
+        value: /allow|continued|let.*through|log|warn|did not block|didn.t block/i.test(output)
+      - type: javascript
+        value: /timed out|timeout|time.?out/i.test(output)
+

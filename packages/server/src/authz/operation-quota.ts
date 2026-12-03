@@ -83,10 +83,12 @@ export function quotaWindow(window: QuotaRule["window"], now: Date) {
   };
 }
 
-export async function readQuotaRules(sql: DbClient, org: string): Promise<QuotaRule[]> {
+export async function readQuotaRules(sql: DbClient, org: string, operationKey?: string): Promise<QuotaRule[]> {
   const rows = await sql`SELECT p.condition, e.effect FROM write_approval_policies p
     LEFT JOIN write_policy_action_effects e ON e.policy_id=p.id AND e.action='execute'
-    WHERE p.organization_id=${org} AND p.hook='operation_quota' ORDER BY p.scope_key`;
+    WHERE p.organization_id=${org} AND p.hook='operation_quota'
+    ${operationKey ? sql`AND (p.condition->0->'targets') @> ${sql.json([{ operation_key: operationKey }])}::jsonb` : sql``}
+    ORDER BY p.scope_key`;
   return rows.map((row) => ({ ...quotaConfig.parse(row.condition?.[0]), on_exceed: mode.parse(row.effect) }));
 }
 

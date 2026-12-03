@@ -1,3 +1,4 @@
+import { quotaCounterKey } from "../../../authz/operation-quota";
 import { serve } from "@hono/node-server";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -69,14 +70,48 @@ beforeEach(async () => {
 });
 
 describe("connector policy collection", () => {
-  it("reads the empty workspace quota collection and keeps writes disabled during rollout", async () => {
+  it("saves an opt-in quota without resetting its stable identity or ordinary permissions", async () => {
+    const ordinaryBefore = await snapshot();
+    const connectorKey = "quota-example";
+    await createTestConnectorDefinition({ key: connectorKey, name: "Quota fixture", organization_id: org.id });
+    await getTestDb()`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
     const route = path() + "?hook=operation_quota";
-    const response = await request("GET", route);
-    expect(response.status).toBe(200);
-    const { revision, rules, usage } = await response.json();
-    expect({ rules, usage }).toEqual({rules:[],usage:{}});
-    expect((await request("PUT", route, {revision,rules:[]})).status).toBe(400);
+    const before = await request("GET", route);
+    expect(before.status).toBe(200);
+    const { revision } = await before.json();
+    const rule = { max_calls: 2, targets: [{ operation_key: connectorKey + "::lookup" }], window: { kind: "fixed", seconds: 900 } };
+    const create = await request("PUT", route, { revision, rules: [rule] });
+    expect(create.status).toBe(200);
+    const saved = await create.json();
+    expect(saved.rules[0]).toMatchObject({ ...rule, per: "pooled", on_exceed: "deny", keep_call_history: false });
+    const id = saved.rules[0].budget_id;
+    expect(saved.usage[id]).toMatchObject({ used: 0, remaining: 2, refused: 0, over: 0 });
+    const [original] = await getTestDb()`SELECT id FROM write_approval_policies WHERE organization_id=${org.id} AND scope_key=${"operation_quota:"+id}`;
+    const usedKey = quotaCounterKey(org.id, saved.rules[0], null, "used");
+    await getTestDb()`INSERT INTO rate_limits(key,count,window_started_at,expires_at) VALUES(${usedKey},1,now(),now()+interval '15 minutes')`;
+    const change = await request("PUT", route, { revision: saved.revision, rules: [{ ...rule, budget_id: id, max_calls: 1, keep_call_history: true }] });
+    expect(change.status).toBe(200);
+    const edited = await change.json();
+    expect(edited.rules).toEqual([{ ...saved.rules[0], max_calls: 1, keep_call_history: true }]);
+    expect(edited.usage[id]).toMatchObject({ used: 1, remaining: 0 });
+    expect((await request("PUT", route, { revision, rules: [] })).status).toBe(409);
+    expect(await snapshot()).toEqual(ordinaryBefore);
+    const [stored]=await getTestDb()`SELECT id,scope_key FROM write_approval_policies WHERE organization_id=${org.id} AND hook='operation_quota'`;
+    expect(stored).toEqual({ id: original.id, scope_key: "operation_quota:"+id });
+    const [audit]=await getTestDb()`SELECT count(*)::int AS n FROM events WHERE organization_id=${org.id} AND metadata->>'resource_kind'='guardrail' AND metadata->>'resource_id'=${id} AND created_by=${owner.id}`;
+    expect(audit.n).toBe(2);
+    const routeWithId=await (await request("GET",route)).json();
+    const repeated=await request("PUT",route,{revision:routeWithId.revision,rules:routeWithId.rules});
+    expect((await repeated.json()).revision).toBe(routeWithId.revision);
+    expect((await request("PUT",route,{revision:routeWithId.revision,rules:[{...rule,budget_id:id,per:"connection"}]})).status).toBe(400);
+    const five=await request("PUT",route,{revision:routeWithId.revision,rules:Array(5).fill(rule)});
+    expect(five.status).toBe(400);
+    expect((await five.json()).message).toContain(connectorKey+"::lookup");
     expect((await request("GET",route+"&principal_kind=agent")).status).toBe(400);
+    const removed=await request("PUT",route,{revision:routeWithId.revision,rules:[]});
+    expect((await removed.json()).rules).toEqual([]);
+    expect((await request("GET",path()+"/"+id+"/calls")).status).toBe(200);
   });
 
   it("shares one provider call across two connectors and returns the same refusal through the SDK, Activity and replay",async()=>{

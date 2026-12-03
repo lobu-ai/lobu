@@ -11,7 +11,10 @@ export async function sweepExpiredRateLimits(): Promise<number> {
   const sql = getDb();
   const rows = await sql`
     WITH deleted AS (
-      DELETE FROM rate_limits WHERE expires_at <= now() RETURNING key
+      DELETE FROM rate_limits WHERE key IN (
+        SELECT key FROM rate_limits WHERE expires_at <= now()
+        ORDER BY expires_at, key LIMIT 5000 FOR UPDATE SKIP LOCKED
+      ) RETURNING key
     )
     SELECT count(*)::int AS count FROM deleted
   `;
