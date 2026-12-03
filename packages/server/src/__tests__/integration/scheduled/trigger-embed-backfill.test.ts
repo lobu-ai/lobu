@@ -399,7 +399,14 @@ describe('embed backfill drains continuously through the worker lane', () => {
     orgB = (await createTestOrganization({ name: 'Drain Org B' })).id;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // A completion's dispatch runs after the response. Let one still in flight
+    // finish (it holds the dispatch lock) before the next test truncates the
+    // tables under it.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await getTestDb().begin(
+      (tx) => tx`SELECT pg_advisory_xact_lock(hashtext('lobu:embed_backfill'), hashtext('dispatch'))`
+    );
     if (originalModel === undefined) delete process.env.EMBEDDINGS_MODEL;
     else process.env.EMBEDDINGS_MODEL = originalModel;
     if (originalBatch === undefined) delete process.env.EMBED_BACKFILL_BATCH_SIZE;
@@ -507,7 +514,8 @@ describe('embed backfill drains continuously through the worker lane', () => {
           // Org A's last full batch now continues into nothing. That must not
           // keep the dormant scan (due at :05) from finding org B.
           vi.setSystemTime(new Date('2026-12-03T15:05:00Z'));
-          expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+          await triggerEmbedBackfill({} as Env);
+          await waitForActiveRun();
         }
         const run = await claimRun();
         served[run.organizationId]!.push(run.eventIds.length);
@@ -620,31 +628,27 @@ describe('embed backfill drains continuously through the worker lane', () => {
     expect((await claimRun()).eventIds).toEqual([valid!.id]);
   });
 
-  it('reaches a draining org however many older continuations ended empty', async () => {
-    process.env.EMBED_BACKFILL_BATCH_SIZE = '1';
-    const sql = getTestDb();
-    // Seventeen orgs whose last full run (batch size 1) continues into
-    // nothing, all served before the draining org.
-    const finished = [orgB];
-    for (let i = 0; i < 16; i++) finished.push((await createTestOrganization({ name: `Finished ${i}` })).id);
-    for (const org of finished) {
-      await sql`
-        WITH ev AS (
-          INSERT INTO events (organization_id, origin_id, payload_text, semantic_type, created_at)
-          VALUES (${org}, 'done', 'already embedded', 'note', now() - interval '10 minutes')
-          RETURNING id
-        ), emb AS (
-          INSERT INTO event_embeddings (event_id, chunk_index, embedding, embedding_model)
-          SELECT id, 0, array_fill(0.1::real, ARRAY[${DIM}::int])::vector, ${MODEL} FROM ev
-        )
-        INSERT INTO runs (organization_id, run_type, status, approval_status, action_input, created_at, claimed_at, completed_at)
-        SELECT ${org}, 'embed_backfill', 'completed', 'auto', jsonb_build_object('event_ids', jsonb_build_array(id)), now(), now(), now()
-        FROM ev
-      `;
-    }
-    // The draining org: its newest event was just embedded by a full run, two older ones remain.
+  /** A completed full run (batch size 1) for `org` whose one event is embedded and that continues into nothing. */
+  async function finishedRun(org: string): Promise<void> {
+    await getTestDb()`
+      WITH ev AS (
+        INSERT INTO events (organization_id, origin_id, payload_text, semantic_type, created_at)
+        VALUES (${org}, 'done', 'already embedded', 'note', now() - interval '10 minutes')
+        RETURNING id
+      ), emb AS (
+        INSERT INTO event_embeddings (event_id, chunk_index, embedding, embedding_model)
+        SELECT id, 0, array_fill(0.1::real, ARRAY[${DIM}::int])::vector, ${MODEL} FROM ev
+      )
+      INSERT INTO runs (organization_id, run_type, status, approval_status, action_input, created_at, claimed_at, completed_at)
+      SELECT ${org}, 'embed_backfill', 'completed', 'auto', jsonb_build_object('event_ids', jsonb_build_array(id)), now(), now(), now()
+      FROM ev
+    `;
+  }
+
+  /** Org A: its newest event was embedded by a full run (batch size 1); two older ones remain. */
+  async function drainingRun(): Promise<void> {
     await seedBacklog(orgA, 3, 'draining', 300);
-    await sql`
+    await getTestDb()`
       WITH newest AS (
         SELECT id FROM events WHERE organization_id = ${orgA} ORDER BY created_at DESC, id DESC LIMIT 1
       ), emb AS (
@@ -655,15 +659,86 @@ describe('embed backfill drains continuously through the worker lane', () => {
       SELECT ${orgA}, 'embed_backfill', 'completed', 'auto', jsonb_build_object('event_ids', jsonb_build_array(id)), now(), now(), now()
       FROM newest
     `;
+  }
 
+  async function finishedOrgs(count: number): Promise<string[]> {
+    const orgs = [orgB];
+    for (let i = 1; i < count; i++) orgs.push((await createTestOrganization({ name: `Finished ${i}` })).id);
+    return orgs;
+  }
+
+  async function tickOffCadence(): Promise<number> {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       vi.setSystemTime(new Date('2026-12-03T15:04:00Z'));
+      return (await triggerEmbedBackfill({} as Env)).runsCreated;
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it('reaches a draining org served last however many older continuations ended empty', async () => {
+    process.env.EMBED_BACKFILL_BATCH_SIZE = '1';
+    for (const org of await finishedOrgs(17)) await finishedRun(org);
+    await drainingRun();
+    expect(await tickOffCadence()).toBe(1);
+    expect((await claimRun()).organizationId).toBe(orgA);
+  });
+
+  it('reaches a draining org served first however many newer continuations ended empty', async () => {
+    process.env.EMBED_BACKFILL_BATCH_SIZE = '1';
+    const finished = await finishedOrgs(17);
+    await drainingRun();
+    for (const org of finished) await finishedRun(org);
+    expect(await tickOffCadence()).toBe(1);
+    expect((await claimRun()).organizationId).toBe(orgA);
+  });
+
+  it('does not let held-back rows fill the dormant scan', async () => {
+    const sql = getTestDb();
+    const [valid] = (await sql`
+      INSERT INTO events (organization_id, origin_id, title, payload_text, semantic_type, created_at)
+      VALUES (${orgB}, 'buried-valid', 'buried', 'a memory below the held rows', 'note', now() - interval '1 hour')
+      RETURNING id::int AS id
+    `) as unknown as Array<{ id: number }>;
+    // 5,000 long blank events of org A, each carried by a recently completed run.
+    await sql`
+      INSERT INTO events (organization_id, origin_id, payload_text, semantic_type, created_at)
+      SELECT ${orgA}, 'held-' || g, repeat(' ', 4097), 'note', clock_timestamp()
+      FROM generate_series(1, 5000) AS g
+    `;
+    await sql`
+      INSERT INTO runs (organization_id, run_type, status, approval_status, action_input, created_at, claimed_at, completed_at)
+      SELECT ${orgA}, 'embed_backfill', 'completed', 'auto', jsonb_build_object('event_ids', jsonb_agg(id)), now(), now(), now()
+      FROM (SELECT id, (row_number() OVER (ORDER BY id) - 1) / 250 AS chunk FROM events WHERE organization_id = ${orgA}) held
+      GROUP BY chunk
+    `;
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-03T15:05:00Z'));
       expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
     } finally {
       vi.useRealTimers();
     }
-    expect((await claimRun()).organizationId).toBe(orgA);
+    expect((await claimRun()).eventIds).toEqual([valid!.id]);
+  });
+
+  it('keeps draining when a batch was embedded elsewhere before the worker fetched it', async () => {
+    process.env.EMBED_BACKFILL_BATCH_SIZE = '1';
+    await seedBacklog(orgA, 2, 'raced');
+    expect(await tickOffCadence()).toBe(1);
+    const first = await claimRun();
+    await getTestDb()`
+      INSERT INTO event_embeddings (event_id, chunk_index, embedding, embedding_model)
+      VALUES (${first.eventIds[0]!}, 0, array_fill(0.1::real, ARRAY[${DIM}::int])::vector, ${MODEL})
+    `;
+    // The worker finds nothing left to embed and reports an empty success.
+    await completeRun(first);
+    await waitForActiveRun();
+    const second = await claimRun();
+    expect(second.eventIds).toHaveLength(1);
+    expect(second.eventIds[0]).not.toBe(first.eventIds[0]);
   });
 
   it('re-embeds events a completed run embedded under a model that is no longer configured', async () => {
@@ -674,7 +749,10 @@ describe('embed backfill drains continuously through the worker lane', () => {
     expect(await unembeddedCount(orgA)).toBe(0);
 
     process.env.EMBEDDINGS_MODEL = 'Xenova/bge-small-en-v1.5';
-    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+    // Either this tick or the completion's own dispatch, if still running,
+    // queues the run.
+    await triggerEmbedBackfill({} as Env);
+    await waitForActiveRun();
     const swapped = await claimRun();
     expect([...swapped.eventIds].sort((a, b) => a - b)).toEqual([...run.eventIds].sort((a, b) => a - b));
   });

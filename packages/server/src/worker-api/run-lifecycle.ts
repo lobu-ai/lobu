@@ -2337,14 +2337,13 @@ export async function completeEmbeddings(c: Context<{ Bindings: Env }>) {
 			}
 			// Empty batch: the events already had embeddings, or none had text to
 			// embed — mark completed (best-effort; the guard makes it a no-op on
-			// an already-finalized run). A run that embedded nothing does not
-			// queue the next one; the scheduled tick does, so an event that can
-			// never be embedded costs at most one run per tick.
+			// an already-finalized run).
 			await finalizeRun(sql, {
 				runId: req.run_id,
 				workerId: req.worker_id,
 				status: "completed",
 			});
+			dispatchNextEmbedBackfill({ emptyRunId: req.run_id });
 			return c.json({ success: true, updated: 0 });
 		}
 

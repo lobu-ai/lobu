@@ -126,23 +126,25 @@ const CONTINUATION_TTL_SECONDS = 20 * 60;
 // out: the worker fails a run when the embeddings service errors or exceeds
 // its timeout. A run reaped before any worker claimed it says nothing about
 // the embeddings service and does not count.
-// Continuations probed per dispatch, each one bounded window walk under the
-// dispatch lock. Probed most recently served first, so the org that just
-// finished a full batch is always reached however many older continuations
-// ended empty.
+// Continuations whose next rows must be walked for (one bounded window walk
+// under the dispatch lock each), per dispatch: always the one served most
+// recently (the org that just finished a full batch), then the least recently
+// served. A continuation whose found events already fill its batch needs no
+// walk; one left unwalked keeps its found events and is walked on a later
+// dispatch.
 const MAX_CONTINUATION_PROBES = 16;
 
 // The worker embeds `[title, payload_text].join(' ').trim()` and skips an
 // event whose text is empty once trimmed, so such an event never gets a vector
-// and must never be selected: each completion would queue it again. The
-// pattern is ASCII whitespace, which does not depend on the database
-// encoding. It is checked only on values up to BLANK_CHECK_MAX_BYTES
-// (octet_length reads the stored size without detoasting), so long texts are
-// never decompressed for it. Text that is blank only by Unicode whitespace,
-// or longer than the cap, is held back by the completed-run check instead,
-// and a run that embeds nothing never queues the next one.
+// and must never be selected: each completion would queue it again. The check
+// trims ASCII whitespace, which does not depend on the database encoding. It
+// runs only on values up to BLANK_CHECK_MAX_BYTES (octet_length reads the
+// stored size), so a long text is never fetched or decompressed for it; values
+// between roughly 2 KiB and that cap may be fetched from TOAST. Text that is
+// blank only by Unicode whitespace, or longer than the cap, is held back by
+// the completed-run check instead.
 const BLANK_CHECK_MAX_BYTES = 4096;
-const BLANK_PATTERN = '^[[:space:]]*$';
+const ASCII_WHITESPACE = "E' \\t\\n\\r\\f\\v'";
 
 const BACKOFF_BASE_SECONDS = 30;
 const BACKOFF_MAX_SECONDS = 15 * 60;
@@ -192,21 +194,27 @@ function needsEmbeddingPredicate(alias: string): string {
   return needsEmbeddingSql(alias, getConfiguredEmbeddingModel());
 }
 
-/** The event has text the worker would embed (see BLANK_PATTERN). */
+/** The event has text the worker would embed (see BLANK_CHECK_MAX_BYTES). */
 function embeddableSql(alias: string): string {
   const blank = (column: string) =>
     `CASE WHEN octet_length(${alias}.${column}) > ${BLANK_CHECK_MAX_BYTES} THEN false
-          ELSE ${alias}.${column} ~ '${BLANK_PATTERN}' END`;
+          ELSE btrim(${alias}.${column}, ${ASCII_WHITESPACE}) = '' END`;
   return `NOT (${blank('payload_text')} AND (${alias}.title IS NULL OR ${blank('title')}))`;
 }
 
 /** Run `fn` in a savepoint; a cancelled statement yields null instead of aborting the transaction. */
-async function bounded<T>(tx: DbClient, step: string, fn: (sp: DbClient) => Promise<T>): Promise<T | null> {
+async function bounded<T>(
+  tx: DbClient,
+  step: string,
+  fn: (sp: DbClient) => Promise<T>,
+  options: { expected?: boolean } = {}
+): Promise<T | null> {
   try {
     return await tx.savepoint(fn);
   } catch (error) {
     if (!isQueryCanceled(error)) throw error;
-    logger.warn(
+    // A dormant-scan chunk is expected to be cut off when its budget ends.
+    (options.expected ? logger.debug.bind(logger) : logger.warn.bind(logger))(
       { timeout: STATEMENT_TIMEOUT, step },
       '[EmbedBackfill] Statement exceeded statement_timeout — step skipped to protect DB CPU'
     );
@@ -283,7 +291,11 @@ async function scanRecentWindow(budget: number): Promise<Map<string, number[]> |
  * found when it stops early (see DORMANT_SCAN_BUDGET_MS). Each chunk's lower
  * bound is the previous chunk's last event, compared in SQL.
  */
-async function scanDormantBacklog(tx: DbClient, busy: readonly string[]): Promise<Map<string, number[]>> {
+async function scanDormantBacklog(
+  tx: DbClient,
+  busy: readonly string[],
+  skippedRunIds: readonly number[]
+): Promise<Map<string, number[]>> {
   const found: Array<{ id: string | number; organization_id: string }> = [];
   const deadline = Date.now() + DORMANT_SCAN_BUDGET_MS;
   const [{ base_ms }] = await tx<{ base_ms: string | number }>`
@@ -291,8 +303,10 @@ async function scanDormantBacklog(tx: DbClient, busy: readonly string[]): Promis
   `;
   let lastId: number | undefined;
   while (found.length < DORMANT_SCAN_LIMIT && Date.now() < deadline) {
-    // Each chunk may only use what is left of the budget.
-    const chunkMs = Math.max(1, Math.min(Number(base_ms), deadline - Date.now()));
+    // Each chunk may only use what is left of the budget (and never more than
+    // the configured deadline; 0 means none is configured).
+    const left = Math.max(1, deadline - Date.now());
+    const chunkMs = Number(base_ms) > 0 ? Math.min(Number(base_ms), left) : left;
     await tx`SELECT set_config('statement_timeout', ${String(chunkMs)}, true)`;
     const chunk = await bounded(tx, 'dormant-scan', (sp) => sp<{
       id: string | number;
@@ -315,7 +329,8 @@ async function scanDormantBacklog(tx: DbClient, busy: readonly string[]): Promis
                  AND w.organization_id <> ALL(${pgTextArray([...busy])}::text[])
                  AND w.superseded_by IS NULL
                  AND ${sp.unsafe(needsEmbeddingPredicate('w'))}
-                 AND ${sp.unsafe(embeddableSql('w'))}) AS qualifies,
+                 AND ${sp.unsafe(embeddableSql('w'))}
+                 ${heldBackSql(sp, 'w', skippedRunIds)}) AS qualifies,
                row_number() OVER (ORDER BY w.created_at ASC, w.id ASC) = 1 AS is_last,
                count(*) OVER () AS examined
         FROM w
@@ -324,7 +339,7 @@ async function scanDormantBacklog(tx: DbClient, busy: readonly string[]): Promis
       FROM marked
       WHERE qualifies OR is_last
       ORDER BY created_at DESC, id DESC
-    `);
+    `, { expected: true });
     if (!chunk || chunk.length === 0) break;
     const truthy = (value: boolean | string) => value === true || value === 't';
     for (const row of chunk) {
@@ -487,12 +502,32 @@ function previousBatchEdge(tx: DbClient, runId: number, edge: 'newest' | 'oldest
 }
 
 /**
- * Of the ids the scans found (possibly before the lock), the ones that can
- * still be dispatched, newest first, grouped by org. An event that one of
- * `skippedRunIds` (recently completed runs) carried and that still has no
- * vector under any model was skipped by the worker, so it is held back. An
+ * `AND NOT (...)`: excludes events one of `skippedRunIds` (recently completed
+ * runs) carried that still have no vector under any model. The worker skipped
+ * them, so queueing them again would chain each completion into the next. An
  * event with a vector under another model is not held back: after a model
- * change it legitimately needs the configured one. One query for all orgs.
+ * change it legitimately needs the configured one.
+ */
+function heldBackSql(tx: DbClient, alias: string, skippedRunIds: readonly number[]) {
+  if (skippedRunIds.length === 0) return tx``;
+  return tx`AND NOT (
+    ${tx.unsafe(alias)}.id IN (
+      SELECT batch.event_id::bigint
+      FROM runs r
+      CROSS JOIN LATERAL jsonb_array_elements_text(
+        CASE WHEN jsonb_typeof(r.action_input->'event_ids') = 'array'
+             THEN r.action_input->'event_ids' ELSE '[]'::jsonb END
+      ) AS batch(event_id)
+      WHERE r.id = ANY(${pgBigintArray([...skippedRunIds])}::bigint[])
+    )
+    AND NOT EXISTS (SELECT 1 FROM event_embeddings any_model WHERE any_model.event_id = ${tx.unsafe(alias)}.id)
+  )`;
+}
+
+/**
+ * Of the ids the scans found (possibly before the lock), the ones that can
+ * still be dispatched, newest first, grouped by org, minus held-back events
+ * (see heldBackSql). One query for all orgs.
  */
 async function dispatchableFound(
   tx: DbClient,
@@ -501,21 +536,6 @@ async function dispatchableFound(
 ): Promise<Map<string, number[]>> {
   const ids = [...found.values()].flat();
   if (ids.length === 0) return new Map();
-  const skipped =
-    skippedRunIds.length === 0
-      ? tx``
-      : tx`AND NOT (
-          e.id IN (
-            SELECT batch.event_id::bigint
-            FROM runs r
-            CROSS JOIN LATERAL jsonb_array_elements_text(
-              CASE WHEN jsonb_typeof(r.action_input->'event_ids') = 'array'
-                   THEN r.action_input->'event_ids' ELSE '[]'::jsonb END
-            ) AS batch(event_id)
-            WHERE r.id = ANY(${pgBigintArray([...skippedRunIds])}::bigint[])
-          )
-          AND NOT EXISTS (SELECT 1 FROM event_embeddings any_model WHERE any_model.event_id = e.id)
-        )`;
   const rows = await tx<{ id: string | number; organization_id: string }>`
     SELECT e.id, e.organization_id
     FROM events e
@@ -524,23 +544,10 @@ async function dispatchableFound(
       AND e.superseded_by IS NULL
       AND ${tx.unsafe(needsEmbeddingPredicate('e'))}
       AND ${tx.unsafe(embeddableSql('e'))}
-      ${skipped}
+      ${heldBackSql(tx, 'e', skippedRunIds)}
     ORDER BY e.created_at DESC, e.id DESC
   `;
   return groupByOrg(rows);
-}
-
-/** Of dispatchable `ids`, those newer than the previous batch, newest first. */
-async function newerThanPrevious(tx: DbClient, ids: readonly number[], previousRunId: number): Promise<number[]> {
-  if (ids.length === 0) return [];
-  const rows = await tx<{ id: string | number }>`
-    SELECT e.id
-    FROM events e
-    WHERE e.id = ANY(${pgBigintArray([...ids])}::bigint[])
-      AND (e.created_at, e.id) > ${previousBatchEdge(tx, previousRunId, 'newest')}
-    ORDER BY e.created_at DESC, e.id DESC
-  `;
-  return rows.map((row) => Number(row.id));
 }
 
 /**
@@ -586,17 +593,21 @@ async function stillUnembedded(tx: DbClient, previousRunId: number): Promise<num
 
 /**
  * The next batch of a continuing org, newest first: the failed run's
- * leftovers, then its dispatchable found events newer than the previous batch,
- * then the next ones older than it. The older part walks down from the
- * previous batch, so a deep backlog drains in linear time instead of
- * re-reading everything already embedded above it. Every source is bounded.
+ * leftovers, then its dispatchable found events, then (when `walk` is set and
+ * there is room) the next rows below the previous batch. The found events are
+ * a newest-first prefix of the org's dispatchable rows in the window, and the
+ * walk continues from the previous batch's oldest row, so the batch leaves no
+ * gap above its oldest event. Walking down from the previous batch drains a
+ * deep backlog in linear time instead of re-reading everything already
+ * embedded above it.
  */
 async function buildContinuation(
   tx: DbClient,
   candidate: Candidate,
   continuation: Continuation,
   dispatchable: readonly number[],
-  batchSize: number
+  batchSize: number,
+  walk: boolean
 ): Promise<number[]> {
   const ids: number[] = [];
   const add = (more: readonly number[] | null) => {
@@ -607,10 +618,10 @@ async function buildContinuation(
   };
   const previous = continuation.previousRunId;
   if (continuation.retry) add(await bounded(tx, 'retry', (sp) => stillUnembedded(sp, previous)));
-  if (ids.length < batchSize) add(await bounded(tx, 'newer', (sp) => newerThanPrevious(sp, dispatchable, previous)));
+  add(dispatchable);
   // A full limit, not just the room left: rows already taken above are
   // deduplicated, and a short result is what ends the drain.
-  if (ids.length < batchSize) {
+  if (walk && ids.length < batchSize) {
     add(await bounded(tx, 'older', (sp) => collectBelow(sp, candidate.organizationId, previous, batchSize)));
   }
   return ids;
@@ -626,7 +637,9 @@ async function insertRun(tx: DbClient, organizationId: string, eventIds: number[
     ) VALUES (
       ${organizationId}, 'embed_backfill', 'pending',
       'auto', ${tx.json({ event_ids: eventIds })},
-      current_timestamp
+      -- The insert time, not the transaction start: the reaper ages a pending
+      -- run from created_at, and the walks above may take seconds.
+      clock_timestamp()
     )
     ON CONFLICT DO NOTHING
     RETURNING id
@@ -671,24 +684,26 @@ async function dispatchEmbedBackfill(trigger: DispatchTrigger): Promise<Backfill
     const found = new Map(candidates.map((candidate) => [candidate.organizationId, candidate.foundIds]));
     const dispatchable = (await bounded(tx, 'found', (sp) => dispatchableFound(sp, found, skipped))) ?? new Map();
 
-    // Continuations first, most recently served first (see
-    // MAX_CONTINUATION_PROBES); every other candidate's batch is its
-    // dispatchable found events.
+    // Continuations take their leftovers and found events; up to
+    // MAX_CONTINUATION_PROBES of those with room also walk below their previous
+    // batch: the most recently served, then the least recently served. An
+    // unwalked continuation with nothing found has no known batch yet.
     const continuing = candidates
       .filter((candidate) => candidate.continuation)
-      .sort((a, b) => a.servedRank - b.servedRank)
-      .slice(0, MAX_CONTINUATION_PROBES);
+      .sort((a, b) => a.servedRank - b.servedRank);
+    const walkOrder = continuing.length > 0 ? [continuing[0]!, ...continuing.slice(1).reverse()] : [];
+    const toWalk = new Set(walkOrder.slice(0, MAX_CONTINUATION_PROBES).map((candidate) => candidate.organizationId));
     for (const candidate of continuing) {
-      batches.set(
-        candidate.organizationId,
-        await buildContinuation(
-          tx,
-          candidate,
-          candidate.continuation!,
-          dispatchable.get(candidate.organizationId) ?? [],
-          batchSize
-        )
+      const walk = toWalk.has(candidate.organizationId);
+      const batch = await buildContinuation(
+        tx,
+        candidate,
+        candidate.continuation!,
+        dispatchable.get(candidate.organizationId) ?? [],
+        batchSize,
+        walk
       );
+      if (walk || batch.length > 0) batches.set(candidate.organizationId, batch);
     }
     for (const candidate of candidates) {
       if (!candidate.continuation) {
@@ -714,7 +729,7 @@ async function dispatchEmbedBackfill(trigger: DispatchTrigger): Promise<Backfill
           })
           .map((candidate) => candidate.organizationId),
       ];
-      const dormant = await scanDormantBacklog(tx, busy);
+      const dormant = await scanDormantBacklog(tx, busy, skipped);
       const usable = (await bounded(tx, 'found', (sp) => dispatchableFound(sp, dormant, skipped))) ?? new Map();
       const byOrg = historyByOrg(history);
       for (const [organizationId, ids] of usable) {
@@ -766,9 +781,28 @@ export async function triggerEmbedBackfill(_env: Env): Promise<BackfillResult> {
  * Queue the next batch after a run completed successfully. Fire-and-forget:
  * the worker's completion is acknowledged without waiting, and a dispatch that
  * fails here is retried by the next scheduled tick.
+ *
+ * `emptyRunId`: the run completed without vectors. That is a healthy drain
+ * when its events were embedded elsewhere first, so the next batch follows;
+ * when some still have none, the worker skipped them as blank, and the next
+ * batch waits for the scheduled tick so such events cost at most one run per
+ * tick, never a completion loop.
  */
-export function dispatchNextEmbedBackfill(): void {
-  dispatchEmbedBackfill('completion').catch((error: unknown) => {
+export function dispatchNextEmbedBackfill(options: { emptyRunId?: number } = {}): void {
+  const dispatch = async () => {
+    if (options.emptyRunId !== undefined) {
+      const [{ skipped }] = await getDb()<{ skipped: boolean | string }>`
+        SELECT EXISTS (
+          SELECT 1 FROM (${previousBatch(getDb(), options.emptyRunId)}) b
+          WHERE b.superseded_by IS NULL
+            AND ${getDb().unsafe(needsEmbeddingPredicate('b'))}
+        ) AS skipped
+      `;
+      if (skipped === true || skipped === 't') return;
+    }
+    await dispatchEmbedBackfill('completion');
+  };
+  dispatch().catch((error: unknown) => {
     logger.error({ error }, '[EmbedBackfill] Dispatch after completion failed; the next tick retries');
   });
 }
