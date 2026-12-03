@@ -332,6 +332,38 @@ interface HandlerRun {
 }
 
 /**
+ * Argument names a tool still accepts on input but no longer advertises, by
+ * tool: retired name -> current name. OpenAI's published ChatGPT tool schemas
+ * still send these names. Delete this table once OpenAI publishes the renamed
+ * schemas and open_view/run_sdk are no longer held by its review.
+ */
+const RETIRED_ARG_NAMES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  save_memory: { org_slug: 'workspace' },
+  query_sql: { org_slug: 'workspace' },
+  get_approval: { organization: 'workspace' },
+  open_view: { organization: 'workspace' },
+  run_sdk: { file_organization: 'file_workspace' },
+};
+
+/**
+ * Move each retired argument to its current name. When both are supplied
+ * with different values the retired one stays, so the tool's validator
+ * rejects it as unknown instead of choosing between them.
+ */
+function withCurrentArgNames(toolName: string, args: Record<string, unknown>): Record<string, unknown> {
+  const renames = Object.hasOwn(RETIRED_ARG_NAMES, toolName) ? RETIRED_ARG_NAMES[toolName] : undefined;
+  if (!renames) return args;
+  let current = args;
+  for (const [retired, name] of Object.entries(renames)) {
+    if (!Object.hasOwn(current, retired)) continue;
+    if (current[name] !== undefined && current[name] !== current[retired]) continue;
+    const { [retired]: value, ...rest } = current;
+    current = { ...rest, [name]: value };
+  }
+  return current;
+}
+
+/**
  * Execute a tool by name with access control and operational error logging.
  * Returns the raw tool result (caller decides formatting).
  *
@@ -360,6 +392,7 @@ export async function executeTool(
 ): Promise<unknown> {
   // Use the registered name, never a caller-supplied unknown name or arguments.
   const name = getTool(toolName)?.name ?? 'unregistered';
+  args = withCurrentArgNames(name, args);
   const scope = toolErrorScope(toolName);
   const span = createSpan(scope, {
     'lobu.tool_name': name,
