@@ -19,6 +19,22 @@ export interface ConnectorBrowserRequirement {
     /** Page expression returning { accountId, displayName? }, or null when signed out. */
     expression: string;
   };
+  /**
+   * Connector-owned, read-only readiness probe for a page on a declared origin.
+   * Page expression returning { ready: boolean, state: string, reason?: string }.
+   * When declared, the host picks the source tab for verify_browser and every
+   * operation (see BrowserSourceReadiness) and pins it for that operation.
+   */
+  readinessProbe?: {
+    expression: string;
+  };
+}
+
+/** What a readiness probe reports for one tab. */
+export interface BrowserSourceReadiness {
+  ready: boolean;
+  state: string;
+  reason?: string;
 }
 
 export function validateBrowserRequirement(value: unknown): asserts value is ConnectorBrowserRequirement {
@@ -36,6 +52,10 @@ export function validateBrowserRequirement(value: unknown): asserts value is Con
   }
   if (browser.accountProbe && (!browser.origins.includes(new URL(browser.accountProbe.url).origin) || typeof browser.accountProbe.expression !== 'string' || !browser.accountProbe.expression.trim())) {
     throw new Error('Browser account probe must target a declared origin and provide an expression');
+  }
+  if (browser.readinessProbe !== undefined && (!browser.readinessProbe || typeof browser.readinessProbe !== 'object'
+    || typeof browser.readinessProbe.expression !== 'string' || !browser.readinessProbe.expression.trim())) {
+    throw new Error('Browser readiness probe must provide an expression');
   }
 }
 

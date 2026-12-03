@@ -540,7 +540,20 @@ availability check cannot complete a separate pending OAuth grant.
 The connector-owned probe returns
 only the current account identity; it must not read messages, contacts or history.
 `verify_browser` is a reserved, policy-governed read operation used by setup and
-`connections.test`. A changed account fails closed and requires restoring the original
+`connections.test`.
+
+A site that keeps only one tab live per browser profile (WhatsApp Web) can also
+declare `readinessProbe: { expression }`: a read-only page expression returning
+`{ ready, state, reason? }`. The host then chooses the source tab for
+`verify_browser` and every operation: the extension's warm tab if it is ready,
+else the most recently used ready tab it may drive (the user's own tabs only with
+"Manage open tabs"), skipping tabs signed into another account. It polls readiness
+to a deadline and pins the choice on the run; the connector's persistent
+`navigate` on its origin answers with that tab, and other tabs on the source are
+refused for the rest of the run. `verify_browser` reports
+`{ browser_ready, account_verified, source: { ready, state, reason?, tab_id, matching_tabs } }`
+and does not activate the connection while the tab is not ready. Several open tabs
+with none ready fail with the `browser_source_duplicate_tabs` reason. A changed account fails closed and requires restoring the original
 login. Checks do not grant approval for subsequent reads or writes. Verification
 does not resume paused feeds or enable stored imports; it only restores account
 readiness. Revoke the live profile to stop access, and use a separate connection

@@ -1435,10 +1435,12 @@ export async function handleCreate(
 		});
 	}
 
-  if (selectedBrowserRequirement(connector.browser, connector.auth_schema,
-    authSelection?.pendingLiveBrowser ? 'browser_session' : authSelection?.authProfile?.profile_kind, false, incomingConfig)) {
+  const browserRequirement = selectedBrowserRequirement(connector.browser, connector.auth_schema,
+    authSelection?.pendingLiveBrowser ? 'browser_session' : authSelection?.authProfile?.profile_kind, false, incomingConfig);
+  if (browserRequirement) {
     const pending = await completeBrowserConnectionSetup({ action: 'create', connectionId: Number(inserted[0].id),
-      connectorKey: args.connector_key, slug: String(inserted[0].slug), ctx, setupUrl: await buildViewUrl(ctx, args.connector_key) });
+      connectorKey: args.connector_key, slug: String(inserted[0].slug), ctx, setupUrl: await buildViewUrl(ctx, args.connector_key),
+      origins: browserRequirement.origins });
     if (pending) return pending;
     // Report the stored status: a browser check does not complete another pending method.
     const [verified] = await sql`SELECT status FROM connections WHERE id = ${inserted[0].id} AND organization_id = ${organizationId}`;

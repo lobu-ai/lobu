@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { whatsAppWebAdapterProgram } from "../whatsapp-web-adapter.js";
+import WhatsAppWebConnector from "../whatsapp_web.js";
 import {
   WHATSAPP_ADAPTER_INSTALL,
   WHATSAPP_ADAPTER_VERSION,
@@ -486,6 +487,46 @@ describe("whatsAppWebAdapterProgram connection readiness", () => {
       },
     });
     expect(await page.settle()).toMatchObject({ ok: true });
+  });
+
+  /**
+   * The platform chooses the source tab by evaluating the declared readiness
+   * probe in each candidate page, so the probe must report the adapter's own
+   * verdict -- including the settling window a freshly installed adapter
+   * reports before its stores hold still -- not a second copy of its rules.
+   */
+  it("declares the adapter's readiness verdict as the platform readiness probe", async () => {
+    const expression = new WhatsAppWebConnector().definition.browser?.readinessProbe?.expression;
+    expect(expression).toBeString();
+    let now = 1_000;
+    let signedIn = true;
+    const modules: Record<string, unknown> = {
+      WAWebCollections: { Chat: { _models: [{}] }, Msg: { _models: [] } },
+      WAWebUserPrefsMeUser: {
+        getMaybeMePnUser: () => (signedIn ? { _serialized: "self@c.us" } : null),
+      },
+      WAWebSocketModel: {
+        Socket: { state: "CONNECTED", stream: "CONNECTED", hasSynced: true },
+      },
+    };
+    const globals: Record<string, any> = {};
+    const probe = () => new Function(
+      "globalThis",
+      "window",
+      "document",
+      "Date",
+      `return ${expression};`,
+    )(
+      globals,
+      { require: (name: string) => modules[name] ?? null },
+      { querySelector: () => (signedIn ? null : {}) },
+      { now: () => now },
+    );
+    expect(await probe()).toEqual({ ready: false, state: "hydrating", reason: "stores_settling" });
+    now += 501;
+    expect(await probe()).toEqual({ ready: true, state: "ready" });
+    signedIn = false;
+    expect(await probe()).toEqual({ ready: false, state: "logged_out", reason: "qr_code_visible" });
   });
 
   it("does not claim readiness when connection modules disappear", async () => {
