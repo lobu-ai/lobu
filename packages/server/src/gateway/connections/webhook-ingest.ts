@@ -683,6 +683,20 @@ export async function handleWebhookIngest(
 					);
 				}
 				automationConnectionId = Number(automationConnection.id);
+				if (overrides.automationConnectionId == null) {
+					// The old numeric alias could store this slug-owned connection's
+					// delivery under its row id. Require the connection FK too, since
+					// an unrelated legacy runtime id can have the same numeric value.
+					const [previous] = await tx<{ id: number }>`
+						SELECT id FROM events
+						WHERE connection_id = ${automationConnectionId}
+						  AND origin_id = ${originId}
+						  AND organization_id = ${organizationId}
+						  AND connector_key = ${`webhook:${automationConnectionId}`}
+						LIMIT 1
+					`;
+					if (previous) return { eventId: previous.id, activationRuns: null };
+				}
 			}
 
 			// A concurrent duplicate trips the delivery-unique index → 23505 →
@@ -732,6 +746,9 @@ export async function handleWebhookIngest(
 			}
 			return { eventId: inserted.id, activationRuns };
 		});
+		if (landed.activationRuns === null) {
+			return json(202, { ok: true, id: landed.eventId, duplicate: true });
+		}
 		// The committed run rows are authoritative. Wake dispatch for low latency,
 		// but never hold the sender's acknowledgement open on agent/session HTTP.
 		// The periodic Automation tick recovers a pending run if this pod exits.

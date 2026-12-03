@@ -1029,6 +1029,9 @@ describe("ChatInstanceManager webhook wiring", () => {
 			"../../lobu/stores/connections-projection.js"
 		);
 		const { getDb } = await import("../../db/client.js");
+		const { createConnectionWebhookRoutes } = await import(
+			"../routes/public/connections.js"
+		);
 		const { manager } = await buildManager();
 
 		const created = await orgContext.run({ organizationId: ORG }, () =>
@@ -1036,6 +1039,7 @@ describe("ChatInstanceManager webhook wiring", () => {
 				platform: "webhook",
 				semanticType: "alert",
 				titlePath: "/title",
+				dedupeHeader: "x-delivery-id",
 			}),
 		);
 		const token = created.config.token as string;
@@ -1054,8 +1058,9 @@ describe("ChatInstanceManager webhook wiring", () => {
 			connectionId: Number(connection.id),
 		});
 
-		const makeRequest = () =>
-			new Request(`http://gateway.test/api/v1/webhooks/${created.id}`, {
+		const app = createConnectionWebhookRoutes(manager);
+		const makeRequest = (routeId: string, deliveryId: string) =>
+			new Request(`http://gateway.test/api/v1/webhooks/${routeId}`, {
 				method: "POST",
 				body: JSON.stringify({
 					title: "Database unavailable",
@@ -1064,12 +1069,16 @@ describe("ChatInstanceManager webhook wiring", () => {
 				headers: {
 					"content-type": "application/json",
 					authorization: `Bearer ${token}`,
+					"x-delivery-id": deliveryId,
 				},
 			});
+		const numericAlias = await app.fetch(
+			makeRequest(String(connection.id), "new-delivery"),
+		);
+		expect(numericAlias.status).toBe(404);
+
 		const concurrent = await Promise.all(
-			Array.from({ length: 6 }, () =>
-				manager.handleIngestWebhook(created.id, makeRequest()),
-			),
+			Array.from({ length: 6 }, () => app.fetch(makeRequest(created.id, "new-delivery"))),
 		);
 		expect(concurrent.every((response) => response.status === 202)).toBe(true);
 		const concurrentBodies = (await Promise.all(
@@ -1151,6 +1160,17 @@ describe("ChatInstanceManager webhook wiring", () => {
 				severity: "critical",
 			},
 		});
+
+		// A sender switching to the slug can still retry a delivery the old
+		// numeric alias already accepted for this connection.
+		const [legacyEvent] = await sql<{ id: number }>`
+			INSERT INTO events (organization_id, connection_id, connector_key, origin_id, semantic_type)
+			VALUES (${ORG}, ${connection.id}, ${`webhook:${connection.id}`}, 'old-delivery', 'alert')
+			RETURNING id
+		`;
+		const replay = await app.fetch(makeRequest(created.id, "old-delivery"));
+		expect(replay.status).toBe(202);
+		expect(await replay.json()).toEqual({ ok: true, id: legacyEvent.id, duplicate: true });
 
 		const [{ count }] = await sql<{ count: number }>`
 			SELECT count(*)::int AS count FROM runs
