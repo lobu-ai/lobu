@@ -74,17 +74,18 @@ async function makePersonalWorkspace(userId: string, organizationId: string) {
 }
 
 /**
- * A paired Chrome advertising the base `chrome` connector with no workspace
- * home, which device reconciliation treats as the owner's personal fleet.
+ * A paired Chrome advertising the base connector. Without a home, it serves
+ * the owner's personal workspace.
  */
-async function advertisePersonalChrome(
+async function advertiseChrome(
 	userId: string,
 	workerId: string,
+	{ version = "0.0.1", workspaceId = null }: { version?: string; workspaceId?: string | null } = {},
 ): Promise<string> {
 	const sql = getTestDb();
 	const manifest = {
 		key: "chrome",
-		version: "0.0.1",
+		version,
 		name: "Chrome",
 		description: "Paired Chrome profile with screenshot and navigation actions.",
 		required_capability: "browser.debugger",
@@ -97,7 +98,7 @@ async function advertisePersonalChrome(
 			connector_manifests, last_seen_at
 		) VALUES (
 			${userId}, ${workerId}, 'chrome-extension',
-			${sql.json(["browser.debugger"])}, NULL,
+			${sql.json(["browser.debugger"])}, ${workspaceId},
 			${sql.json({
 				chrome: {
 					manifest,
@@ -788,7 +789,7 @@ describe("connections.connect — setup_required continuation", () => {
 		const client = await mcpClientFor(user.id, org.id, org.slug);
 		const check = (await connectChrome(client)).return_value?.completion_check;
 
-		await advertisePersonalChrome(user.id, "synthetic-personal-chrome");
+		await advertiseChrome(user.id, "synthetic-personal-chrome");
 		const pending = await connectChrome(client);
 		expect(pending).toMatchObject({
 			success: true,
@@ -825,8 +826,8 @@ describe("connections.connect — setup_required continuation", () => {
 		const client = await mcpClientFor(user.id, org.id, org.slug);
 		const check = (await connectChrome(client)).return_value?.completion_check;
 
-		const first = await advertisePersonalChrome(user.id, "synthetic-chrome-one");
-		await advertisePersonalChrome(user.id, "synthetic-chrome-two");
+		const first = await advertiseChrome(user.id, "synthetic-chrome-one");
+		await advertiseChrome(user.id, "synthetic-chrome-two");
 		await reconcileDeviceCapabilities(user.id);
 		const [wired] = await callerChromeRows(org.id, user.id);
 		expect(wired.device_worker_id).toBeNull();
@@ -857,7 +858,7 @@ describe("connections.connect — setup_required continuation", () => {
 		await addUserToOrganization(user.id, org.id, "owner");
 		await makePersonalWorkspace(user.id, org.id);
 		const client = await mcpClientFor(user.id, org.id, org.slug);
-		await advertisePersonalChrome(user.id, "synthetic-opt-out-chrome");
+		await advertiseChrome(user.id, "synthetic-opt-out-chrome");
 		await reconcileDeviceCapabilities(user.id);
 		const [wired] = await callerChromeRows(org.id, user.id);
 		expect(
@@ -896,6 +897,48 @@ describe("connections.connect — setup_required continuation", () => {
 		});
 		expect(archived.return_value).not.toHaveProperty("completion_check");
 		expect(archived.return_value).not.toHaveProperty("install_url");
+	});
+
+	it("device app pairing: a team uses the current manifest advertisers to decide whether it can reconnect", async () => {
+		const team = await createTestOrganization({ name: "Chrome Team Opt-out" });
+		const user = await createTestUser({ email: "chrome-team-opt-out@test.com" });
+		await addUserToOrganization(user.id, team.id, "owner");
+		const client = await mcpClientFor(user.id, team.id, team.slug);
+		const newer = await advertiseChrome(user.id, "synthetic-chrome-newer", {
+			version: "0.0.2",
+			workspaceId: team.id,
+		});
+		await advertiseChrome(user.id, "synthetic-chrome-older", { workspaceId: team.id });
+		await reconcileDeviceCapabilities(user.id);
+		const rows = await callerChromeRows(team.id, user.id);
+		expect(rows).toMatchObject([{ device_worker_id: newer }]);
+		expect(await client.runSdk<RunSdkResult>(
+			`export default async (_ctx, client) => {
+				await client.connections.delete(${Number(rows[0].id)});
+				return client.connections.uninstallConnector("chrome");
+			};`,
+		)).toMatchObject({ success: true, return_value: { uninstalled: true } });
+		await reconcileDeviceCapabilities(user.id);
+		expect(await callerChromeRows(team.id, user.id)).toHaveLength(0);
+		const archived = await connectChrome(client);
+		expect(archived).toMatchObject({
+			success: true,
+			return_value: { status: "setup_required", next_action: "open_setup" },
+		});
+		expect(archived.return_value).not.toHaveProperty("completion_check");
+
+		const eligible = await advertiseChrome(user.id, "synthetic-chrome-current", {
+			version: "0.0.2",
+			workspaceId: team.id,
+		});
+		const pending = await connectChrome(client);
+		expect(pending).toMatchObject({
+			success: true,
+			return_value: { status: "setup_required", next_action: "pair_browser" },
+		});
+		await reconcileDeviceCapabilities(user.id);
+		expect(await callerChromeRows(team.id, user.id)).toMatchObject([{ device_worker_id: eligible }]);
+		expect(await completionSatisfied(client, pending.return_value?.completion_check)).toBe(true);
 	});
 
 	it("browser pairing: an explicit device uses normal binding validation instead of an older Chrome", async () => {

@@ -26,6 +26,8 @@ import { isDeviceAutowireSuppressed } from '../utils/device-autowire-suppression
 import { deviceHomedInTeamSql, deviceServesWorkspaceSql } from '../utils/device-home';
 import { DEVICE_WORKER_FRESH_INTERVAL } from '../utils/device-liveness';
 import { buildConnectionUrl, buildConnectorAppUrl } from '../utils/url-builder';
+import { getDeviceManifestSourcesForUser } from '../worker-api/device-manifests';
+import { selectTeamDeviceArtifacts } from '../worker-api/team-device-action';
 
 export type DeviceAppReadiness =
   /** No device of the app serves this workspace for the caller. */
@@ -48,12 +50,12 @@ export async function resolveDeviceAppReadiness(params: {
   const sql = getDb();
   const devices = await sql<{
     id: string;
-    connector_installed: boolean;
+    connector_version: string | null;
     team_home: boolean;
     connection_id: number | null;
     slug: string | null;
   }>`
-    SELECT dw.id, (cd.key IS NOT NULL) AS connector_installed,
+    SELECT dw.id, cd.version AS connector_version,
       ${deviceHomedInTeamSql(sql)} AS team_home, c.id AS connection_id, c.slug
     FROM device_workers dw
     LEFT JOIN connector_definitions cd
@@ -74,14 +76,25 @@ export async function resolveDeviceAppReadiness(params: {
     return { state: 'ready', connection: { id: Number(ready.connection_id), slug: ready.slug } };
   }
   if (devices.length === 0) return { state: 'not_paired' };
-  const connectorInstalled = devices[0].connector_installed;
-  const suppressionTargets = devices.some((device) => device.team_home)
-    ? devices.map((device) => ({ deviceWorkerId: device.id, userId }))
-    : [undefined];
+  const connectorVersion = devices[0].connector_version;
+  const connectorInstalled = connectorVersion !== null;
+  const teamDeviceIds = new Set(devices.filter((device) => device.team_home).map((device) => device.id));
+  let suppressionTargets: Array<{ deviceWorkerId: string; userId: string } | undefined> = [undefined];
+  if (teamDeviceIds.size > 0) {
+    const artifacts = await getDeviceManifestSourcesForUser({
+      sql, userId, connectorKey, workspaceId: organizationId, includeRetainedVersions: true,
+    });
+    const installed = new Map(connectorVersion === null ? [] : [[connectorKey, connectorVersion]]);
+    suppressionTargets = selectTeamDeviceArtifacts(
+      artifacts.filter((artifact) => artifact.key === connectorKey),
+      installed
+    ).filter(({ deviceId }) => teamDeviceIds.has(deviceId))
+      .map(({ deviceId }) => ({ deviceWorkerId: deviceId, userId }));
+  }
   const suppressed = await Promise.all(suppressionTargets.map((teamPin) =>
     isDeviceAutowireSuppressed(sql, { organizationId, connectorKey, teamPin })
   ));
-  if (suppressed.every(Boolean)) return { state: 'paired_suppressed', connectorInstalled };
+  if (suppressed.length > 0 && suppressed.every(Boolean)) return { state: 'paired_suppressed', connectorInstalled };
   return connectorInstalled ? { state: 'unpinned' } : { state: 'connector_pending' };
 }
 
