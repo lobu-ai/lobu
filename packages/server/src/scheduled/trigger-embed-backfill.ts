@@ -128,10 +128,10 @@ const CONTINUATION_TTL_SECONDS = 20 * 60;
 // the embeddings service and does not count.
 // Continuations whose next rows must be walked for (one bounded window walk
 // under the dispatch lock each), per dispatch: always the one served most
-// recently (the org that just finished a full batch), then the least recently
-// served. A continuation whose found events already fill its batch needs no
-// walk; one left unwalked keeps its found events and is walked on a later
-// dispatch.
+// recently (the org that just finished a full batch), then the others in a
+// rotation that moves by this many every minute, least recently served first,
+// so each is walked within a few minutes however many there are. A
+// continuation left unwalked keeps its found events.
 const MAX_CONTINUATION_PROBES = 16;
 
 // The worker embeds `[title, payload_text].join(' ').trim()` and skips an
@@ -144,7 +144,9 @@ const MAX_CONTINUATION_PROBES = 16;
 // blank only by Unicode whitespace, or longer than the cap, is held back by
 // the completed-run check instead.
 const BLANK_CHECK_MAX_BYTES = 4096;
-const ASCII_WHITESPACE = "E' \\t\\n\\r\\f\\v'";
+// Postgres E'' strings have no \v escape (it reads as the letter v), so the
+// vertical tab is octal \013.
+const ASCII_WHITESPACE = "E' \\t\\n\\r\\f\\013'";
 
 const BACKOFF_BASE_SECONDS = 30;
 const BACKOFF_MAX_SECONDS = 15 * 60;
@@ -556,7 +558,13 @@ async function dispatchableFound(
  * the same statement so it keeps Postgres' microsecond precision (a bound read
  * back into JS loses it and skips rows).
  */
-async function collectBelow(tx: DbClient, organizationId: string, previousRunId: number, limit: number): Promise<number[]> {
+async function collectBelow(
+  tx: DbClient,
+  organizationId: string,
+  previousRunId: number,
+  limit: number,
+  skippedRunIds: readonly number[]
+): Promise<number[]> {
   const rows = await tx<{ id: string | number }>`
     SELECT w.id
     FROM (
@@ -572,6 +580,7 @@ async function collectBelow(tx: DbClient, organizationId: string, previousRunId:
       AND w.superseded_by IS NULL
       AND ${tx.unsafe(needsEmbeddingPredicate('w'))}
       AND ${tx.unsafe(embeddableSql('w'))}
+      ${heldBackSql(tx, 'w', skippedRunIds)}
     ORDER BY w.created_at DESC, w.id DESC
     LIMIT ${limit}
   `;
@@ -607,7 +616,8 @@ async function buildContinuation(
   continuation: Continuation,
   dispatchable: readonly number[],
   batchSize: number,
-  walk: boolean
+  walk: boolean,
+  skippedRunIds: readonly number[]
 ): Promise<number[]> {
   const ids: number[] = [];
   const add = (more: readonly number[] | null) => {
@@ -622,7 +632,11 @@ async function buildContinuation(
   // A full limit, not just the room left: rows already taken above are
   // deduplicated, and a short result is what ends the drain.
   if (walk && ids.length < batchSize) {
-    add(await bounded(tx, 'older', (sp) => collectBelow(sp, candidate.organizationId, previous, batchSize)));
+    add(
+      await bounded(tx, 'older', (sp) =>
+        collectBelow(sp, candidate.organizationId, previous, batchSize, skippedRunIds)
+      )
+    );
   }
   return ids;
 }
@@ -691,7 +705,12 @@ async function dispatchEmbedBackfill(trigger: DispatchTrigger): Promise<Backfill
     const continuing = candidates
       .filter((candidate) => candidate.continuation)
       .sort((a, b) => a.servedRank - b.servedRank);
-    const walkOrder = continuing.length > 0 ? [continuing[0]!, ...continuing.slice(1).reverse()] : [];
+    const others = continuing.slice(1).reverse();
+    const offset =
+      others.length === 0
+        ? 0
+        : (Math.floor(Date.now() / 60_000) * (MAX_CONTINUATION_PROBES - 1)) % others.length;
+    const walkOrder = [...continuing.slice(0, 1), ...others.slice(offset), ...others.slice(0, offset)];
     const toWalk = new Set(walkOrder.slice(0, MAX_CONTINUATION_PROBES).map((candidate) => candidate.organizationId));
     for (const candidate of continuing) {
       const walk = toWalk.has(candidate.organizationId);
@@ -701,7 +720,8 @@ async function dispatchEmbedBackfill(trigger: DispatchTrigger): Promise<Backfill
         candidate.continuation!,
         dispatchable.get(candidate.organizationId) ?? [],
         batchSize,
-        walk
+        walk,
+        skipped
       );
       if (walk || batch.length > 0) batches.set(candidate.organizationId, batch);
     }
@@ -791,13 +811,18 @@ export async function triggerEmbedBackfill(_env: Env): Promise<BackfillResult> {
 export function dispatchNextEmbedBackfill(options: { emptyRunId?: number } = {}): void {
   const dispatch = async () => {
     if (options.emptyRunId !== undefined) {
-      const [{ skipped }] = await getDb()<{ skipped: boolean | string }>`
-        SELECT EXISTS (
-          SELECT 1 FROM (${previousBatch(getDb(), options.emptyRunId)}) b
-          WHERE b.superseded_by IS NULL
-            AND ${getDb().unsafe(needsEmbeddingPredicate('b'))}
-        ) AS skipped
-      `;
+      const runId = options.emptyRunId;
+      const [{ skipped }] = await getDb().begin(async (tx) => {
+        await tx`SET TRANSACTION READ ONLY`;
+        await tx.unsafe(`SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT}'`);
+        return await tx<{ skipped: boolean | string }>`
+          SELECT EXISTS (
+            SELECT 1 FROM (${previousBatch(tx, runId)}) b
+            WHERE b.superseded_by IS NULL
+              AND ${tx.unsafe(needsEmbeddingPredicate('b'))}
+          ) AS skipped
+        `;
+      });
       if (skipped === true || skipped === 't') return;
     }
     await dispatchEmbedBackfill('completion');

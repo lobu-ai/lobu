@@ -403,7 +403,7 @@ describe('embed backfill drains continuously through the worker lane', () => {
     // A completion's dispatch runs after the response. Let one still in flight
     // finish (it holds the dispatch lock) before the next test truncates the
     // tables under it.
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await new Promise((resolve) => setTimeout(resolve, 500));
     await getTestDb().begin(
       (tx) => tx`SELECT pg_advisory_xact_lock(hashtext('lobu:embed_backfill'), hashtext('dispatch'))`
     );
@@ -565,12 +565,18 @@ describe('embed backfill drains continuously through the worker lane', () => {
     await sql`
       INSERT INTO events (organization_id, origin_id, title, payload_text, semantic_type)
       VALUES (${orgA}, 'blank-spaces', NULL, '   ', 'note'),
-             (${orgA}, 'blank-both', ${' \t'}, ${'\n\r '}, 'note')
+             (${orgA}, 'blank-both', ${' \t'}, ${'\n\r \v\f'}, 'note')
     `;
+    const [letters] = (await sql`
+      INSERT INTO events (organization_id, origin_id, title, payload_text, semantic_type)
+      VALUES (${orgA}, 'letters', NULL, 'vv', 'note')
+      RETURNING id::int AS id
+    `) as unknown as Array<{ id: number }>;
     expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
     const run = await claimRun();
-    // A blank payload with a real title is embeddable: the worker embeds the title.
-    expect(run.eventIds).toEqual([titled!.id]);
+    // A blank payload with a real title is embeddable: the worker embeds the
+    // title. So is text made of letters that escape sequences spell.
+    expect([...run.eventIds].sort((a, b) => a - b)).toEqual([titled!.id, letters!.id].sort((a, b) => a - b));
   });
 
   it('holds back a long blank event: a run that embeds nothing queues no other', async () => {
@@ -692,6 +698,57 @@ describe('embed backfill drains continuously through the worker lane', () => {
     for (const org of finished) await finishedRun(org);
     expect(await tickOffCadence()).toBe(1);
     expect((await claimRun()).organizationId).toBe(orgA);
+  });
+
+  it('walks every continuation within two minutes however many there are', async () => {
+    process.env.EMBED_BACKFILL_BATCH_SIZE = '1';
+    const sql = getTestDb();
+    const finished = await finishedOrgs(16);
+    const target = (await createTestOrganization({ name: 'Second most recent' })).id;
+    const [pending] = (await sql`
+      INSERT INTO events (organization_id, origin_id, payload_text, semantic_type, created_at)
+      VALUES (${target}, 'pending', 'still needs a vector', 'note', now() - interval '61 minutes')
+      RETURNING id::int AS id
+    `) as unknown as Array<{ id: number }>;
+    // 5,000 newer embedded text events keep the pending row out of the window.
+    await seedBacklog(orgA, 5000, 'filler', 1800);
+    await sql`
+      INSERT INTO event_embeddings (event_id, chunk_index, embedding, embedding_model)
+      SELECT e.id, 0, array_fill(0.1::real, ARRAY[${DIM}::int])::vector, ${MODEL}
+      FROM events e WHERE e.organization_id = ${orgA}
+    `;
+    for (const org of finished.slice(1)) await finishedRun(org);
+    // The target's last full batch sits just above its pending row.
+    await sql`
+      WITH ev AS (
+        INSERT INTO events (organization_id, origin_id, payload_text, semantic_type, created_at)
+        VALUES (${target}, 'done', 'embedded', 'note', now() - interval '60 minutes')
+        RETURNING id
+      ), emb AS (
+        INSERT INTO event_embeddings (event_id, chunk_index, embedding, embedding_model)
+        SELECT id, 0, array_fill(0.1::real, ARRAY[${DIM}::int])::vector, ${MODEL} FROM ev
+      )
+      INSERT INTO runs (organization_id, run_type, status, approval_status, action_input, created_at, claimed_at, completed_at)
+      SELECT ${target}, 'embed_backfill', 'completed', 'auto', jsonb_build_object('event_ids', jsonb_build_array(id)), now(), now(), now()
+      FROM ev
+    `;
+    await finishedRun(finished[0]!);
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    let created = 0;
+    try {
+      for (const minute of ['2026-12-03T15:06:00Z', '2026-12-03T15:07:00Z']) {
+        vi.setSystemTime(new Date(minute));
+        created += (await triggerEmbedBackfill({} as Env)).runsCreated;
+        if (created > 0) break;
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(created).toBe(1);
+    const run = await claimRun();
+    expect(run.organizationId).toBe(target);
+    expect(run.eventIds).toEqual([pending!.id]);
   });
 
   it('does not let held-back rows fill the dormant scan', async () => {
