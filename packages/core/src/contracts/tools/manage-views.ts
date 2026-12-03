@@ -410,6 +410,7 @@ export const ManageViewsResultSchema = Type.Union([
   }),
   Type.Object({
     action: Type.Literal("get_navigation"),
+    publicHomeHref: Type.Optional(Type.String()),
     revision: Type.Integer(),
     config: Type.Optional(Type.Union([NavigationConfigSchema, Type.Null()])),
     sections: Type.Array(ResolvedNavigationSectionSchema),

@@ -23,7 +23,8 @@ import {
 	createTestSession,
 	createTestUser,
 } from "../../setup/test-fixtures";
-import { post } from "../../setup/test-helpers";
+import { publicWorkspaceHomeRedirect } from "../../../public-pages";
+import { get, post } from "../../setup/test-helpers";
 import { executeTool, type AuthContext } from "../../../tools/execute";
 import { useViewValidator } from "../../setup/view-validator";
 import { viewModule } from "./view-module";
@@ -129,6 +130,31 @@ describe("workspace navigation", () => {
 
 	afterAll(async () => {
 		await cleanupTestDatabase();
+	});
+
+	it("sets a publicly readable workspace view as the signed-out landing page", async () => {
+		const config = { schemaVersion: 1, sections: [], publicHomeViewKey: "pipeline" };
+		expect((await write(0, { ...config, publicHomeViewKey: "deal-card" })).status).toBe(400);
+		expect((await write(0, config)).status).toBe(200);
+		expect((await write(0, config)).status).toBe(409);
+		expect((await read()).json).toMatchObject({ publicHomeHref: "/nav-org/pipeline" });
+		const landing = await get("/nav-org", { headers: { accept: "text/html" } });
+		expect(landing.status).toBe(302);
+		expect(landing.headers.get("location")).toBe("/nav-org/pipeline");
+		expect(landing.headers.get("cache-control")).toContain("no-store");
+		expect(await publicWorkspaceHomeRedirect("/", org.slug)).toBe("/pipeline");
+		expect(await publicWorkspaceHomeRedirect("/account/settings", org.slug)).toBeUndefined();
+
+		const signedIn = await get("/nav-org", { cookie: ownerCookie, headers: { accept: "text/html" } });
+		expect(signedIn.headers.get("location")).toBeNull();
+		const db = getTestDb();
+		await db`UPDATE organization SET visibility = 'private' WHERE id = ${org.id}`;
+		expect((await read(ownerCookie)).json).not.toHaveProperty("publicHomeHref");
+		expect((await write(1, config)).status).toBe(400);
+		await db`UPDATE organization SET visibility = 'public' WHERE id = ${org.id}`;
+		await call({ action: "remove", key: "pipeline" }, ownerCookie);
+		expect((await read()).json).not.toHaveProperty("publicHomeHref");
+		expect((await get("/nav-org")).headers.get("location")).toBeNull();
 	});
 
 	const curated = {

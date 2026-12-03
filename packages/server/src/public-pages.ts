@@ -1,4 +1,5 @@
 import { publicVisitorContext } from './authz/public-browse-context';
+import { publicHomeHref } from './views/public-home';
 import { getDb } from './db/client';
 import type { Env } from './index';
 import type { ToolContext } from './tools/registry';
@@ -1142,6 +1143,15 @@ function applyBootstrapStrip<T extends PublicPageModel>(model: T, sub: string | 
     ...model,
     bootstrap: { ...model.bootstrap, path: stripSubdomainPrefix(model.bootstrap.path, sub) },
   };
+}
+
+/** Only an anonymous document request for a workspace root can opt into a landing view. */
+export async function publicWorkspaceHomeRedirect(path: string, sub?: string | null): Promise<string | undefined> {
+  const segments = path.split('/').filter(Boolean);
+  const owner = sub ? (segments.length === 0 ? sub : undefined) : (segments.length === 1 ? segments[0] : undefined);
+  if (!owner || owner.startsWith('@') || RESERVED_PATHS_SET.has(owner)) return;
+  const href = await publicHomeHref(owner);
+  return href && stripSubdomainPrefix(href, sub);
 }
 
 export async function buildPublicPageModel(

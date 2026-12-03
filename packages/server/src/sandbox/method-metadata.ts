@@ -1293,7 +1293,7 @@ export default async (_ctx, client) => {
 
 	"views.getNavigation": {
 		summary:
-			"Read the workspace sidebar navigation: { revision, config, sections }. config is the stored document (null = automatic: every workspace view), returned only to owner/admin callers with admin access; sections is what the sidebar renders for the caller, with unresolvable or unreadable targets dropped. Pass revision to setNavigation.",
+			"Read the workspace sidebar navigation: { revision, config, sections, publicHomeHref? }. The optional publicHomeHref resolves a public workspace landing view. config is the stored document (null = automatic: every workspace view), returned only to owner/admin callers with admin access; sections is what the sidebar renders for the caller, with unresolvable or unreadable targets dropped. Pass revision to setNavigation.",
 		access: "read",
 		signature: "views.getNavigation(): Promise<unknown>",
 		example: "const nav = await client.views.getNavigation({});",
