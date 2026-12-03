@@ -204,6 +204,20 @@ describe("reportBootFailure", () => {
 		expect(out).toMatch(/\n\s+at /);
 		expect(error).toHaveBeenCalledOnce();
 	});
+
+	// A dependency that rejects with no value (embedded-postgres on any early
+	// exit) or throws a message-less error must still leave a reason to act on.
+	it.each([
+		["undefined", undefined, "undefined"],
+		["a string", "pg exited", "pg exited"],
+		["an empty-message error with a code", Object.assign(new Error(""), { code: "ECONNREFUSED" }), "ECONNREFUSED"],
+	])("names the failure when boot rejects with %s", async (_label, rejection, expected) => {
+		const { reportBootFailure } = await import("../server-lifecycle");
+		const reason = captureStderr(() => reportBootFailure(rejection))
+			.split("\n", 1)[0]
+			.replace("Failed to start server:", "");
+		expect(reason).toContain(expected);
+	});
 });
 
 describe("buildWrapperApp", () => {

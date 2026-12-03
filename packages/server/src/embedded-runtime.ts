@@ -9,7 +9,12 @@
  * `server.ts` hands to the shared `createServerLifecycle()` spine.
  */
 
-import { type ChildProcess, execFileSync, fork } from "node:child_process";
+import {
+	type ChildProcess,
+	execFileSync,
+	fork,
+	spawnSync,
+} from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -18,13 +23,14 @@ import {
 	existsSync,
 	lstatSync,
 	mkdirSync,
+	readFileSync,
 	realpathSync,
 } from "node:fs";
 import type { Stats } from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import postgres from "postgres";
 import {
@@ -33,6 +39,7 @@ import {
 	loadMigrationUp,
 } from "./db/migration-loader";
 import { buildLocalBootstrapHooks } from "./local-bootstrap";
+import { BootConfigError } from "./utils/errors";
 import logger from "./utils/logger";
 
 const APP_ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..");
@@ -491,6 +498,75 @@ export function ensureEmbeddedPgTraversal(
 }
 
 /**
+ * PID of the live postmaster that holds `dataDir`, read from its
+ * `postmaster.pid`, or null when there is none to report.
+ *
+ * A server that dies without teardown (a heap OOM, SIGKILL) can leave its
+ * embedded Postgres running on the data directory. A second postmaster then
+ * fails PostgreSQL's own lock check, so boot names the holder instead.
+ *
+ * Reports a PID only when it is alive AND `ps` shows a postgres executable
+ * started with `-D <dataDir>`, which is how embedded-postgres starts the
+ * postmaster. Every other case is left to PostgreSQL:
+ *   - no lock file: a clean stop removes it;
+ *   - a PID that is gone (ESRCH) or belongs to another user (EPERM, which
+ *     cannot be this user's cluster): PostgreSQL treats the lock as stale,
+ *     removes it itself, and starts;
+ *   - a live PID that the OS has reused for another process, or no usable
+ *     `ps`: PostgreSQL refuses with its own "lock file already exists" reason,
+ *     which the start wrapper carries into the boot error.
+ * Nothing here removes or rewrites the lock.
+ */
+function livePostmasterPid(dataDir: string): number | null {
+	let pid: number;
+	try {
+		pid = Number(
+			readFileSync(join(dataDir, "postmaster.pid"), "utf8").split("\n", 1)[0],
+		);
+	} catch {
+		return null;
+	}
+	// A single-user backend records its PID negated; it is not a postmaster.
+	if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+	try {
+		process.kill(pid, 0);
+	} catch {
+		return null;
+	}
+	const ps = (field: string): string => {
+		const result = spawnSync("ps", ["-ww", "-o", `${field}=`, "-p", String(pid)], {
+			encoding: "utf8",
+			timeout: 2_000,
+		});
+		return result.status === 0 && typeof result.stdout === "string"
+			? result.stdout.trim()
+			: "";
+	};
+	// `comm` is the executable: its full path on macOS, its name on Linux.
+	if (basename(ps("comm")) !== "postgres") return null;
+	// Space-delimited, so `pgdata` cannot match a `pgdata2` argument.
+	const command = ` ${ps("command")} `;
+	return [dataDir, resolve(dataDir)].some((dir) => command.includes(` -D ${dir} `))
+		? pid
+		: null;
+}
+
+function livePostmasterError(pid: number, dataDir: string): BootConfigError {
+	return new BootConfigError(
+		[
+			`Embedded PostgreSQL is already running on this data directory (PID ${pid}).`,
+			`  data directory: ${resolve(dataDir)}`,
+			"A previous `lobu run` exited without stopping it, or another `lobu run` is still using it.",
+			`Stop it with \`kill -INT ${pid}\` (PostgreSQL's fast shutdown), then start Lobu again.`,
+			"If another `lobu run` is still using it, stop that one instead.",
+		].join("\n"),
+	);
+}
+
+/** Recent postgres log lines kept to explain an early exit. */
+const POSTGRES_OUTPUT_LINES = 20;
+
+/**
  * Spawn an embedded PostgreSQL (with pgvector staged), set process.env.DATABASE_URL
  * to its TCP URL, fork the embeddings child, and return the lifecycle hooks.
  */
@@ -581,20 +657,38 @@ export async function startEmbeddedRuntime(): Promise<EmbeddedRuntime> {
 		};
 		process.once("exit", exitRestore);
 	}
-	const pg = new EmbeddedPostgres(
-		embeddedPgOptions(pgDataDir, pgPort, pgvector.postgresFlags),
-	);
+	// embedded-postgres rejects start() with no value when postgres exits before
+	// accepting connections (a held lock, a port collision, a bad flag) and only
+	// logs the reason. Keep the recent lines so boot can say why. Every message
+	// still goes to console.log, the dependency's default sink.
+	const postgresOutput: string[] = [];
+	const pg = new EmbeddedPostgres({
+		...embeddedPgOptions(pgDataDir, pgPort, pgvector.postgresFlags),
+		onLog: (message: string) => {
+			console.log(message);
+			postgresOutput.push(...message.split("\n").filter((line) => line.trim()));
+			postgresOutput.splice(0, postgresOutput.length - POSTGRES_OUTPUT_LINES);
+		},
+	});
 
 	let embeddingsChild: ChildProcess | null = null;
 	let postgresStarted = false;
 	try {
+		const livePid = livePostmasterPid(pgDataDir);
+		if (livePid !== null) throw livePostmasterError(livePid, pgDataDir);
 		// initdb refuses a non-empty datadir; skip it when the cluster already
 		// exists so restarts reuse the same data instead of erroring.
 		if (!existsSync(join(pgDataDir, "PG_VERSION"))) {
 			logger.info({ pgDataDir }, "Initialising embedded PostgreSQL cluster");
 			await pg.initialise();
 		}
-		await pg.start();
+		postgresOutput.length = 0;
+		await pg.start().catch((cause: unknown) => {
+			if (cause instanceof Error) throw cause;
+			throw new Error(
+				`Embedded PostgreSQL exited before accepting connections (data directory: ${resolve(pgDataDir)}). PostgreSQL output:\n${postgresOutput.join("\n") || "(none)"}`,
+			);
+		});
 		postgresStarted = true;
 
 		const databaseUrl = `postgresql://postgres:postgres@127.0.0.1:${pgPort}/postgres?sslmode=disable`;
