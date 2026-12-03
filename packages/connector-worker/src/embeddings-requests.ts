@@ -28,7 +28,10 @@ export const MAX_BYTES_PER_EMBEDDING_REQUEST = 512 * 1024;
  */
 const TEXTS_PER_TIMEOUT_BUDGET = 32;
 
-/** Consecutive `[start, end)` slices of `texts`, each within the count and JSON byte budgets. */
+/** `{"texts":[]}`: the request body around the texts. */
+const REQUEST_ENVELOPE_BYTES = Buffer.byteLength(JSON.stringify({ texts: [] }), 'utf8');
+
+/** Consecutive `[start, end)` slices of `texts`, each within the count and request-body byte budgets. */
 export function planEmbeddingRequests(
   texts: readonly string[],
   maxTexts = MAX_TEXTS_PER_EMBEDDING_REQUEST,
@@ -36,15 +39,16 @@ export function planEmbeddingRequests(
 ): Array<{ start: number; end: number }> {
   const slices: Array<{ start: number; end: number }> = [];
   let start = 0;
-  let bytes = 0;
+  let bytes = REQUEST_ENVELOPE_BYTES;
   for (let i = 0; i < texts.length; i++) {
-    const size = Buffer.byteLength(JSON.stringify(texts[i]!), 'utf8');
+    // The text as JSON plus its separating comma.
+    const size = Buffer.byteLength(JSON.stringify(texts[i]!), 'utf8') + 1;
     // A slice always takes at least one text, so a single text over the byte
     // budget still goes out (alone) instead of looping forever.
     if (i > start && (i - start >= maxTexts || bytes + size > maxBytes)) {
       slices.push({ start, end: i });
       start = i;
-      bytes = 0;
+      bytes = REQUEST_ENVELOPE_BYTES;
     }
     bytes += size;
   }

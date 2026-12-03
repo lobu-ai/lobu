@@ -495,39 +495,44 @@ describe('embed backfill drains continuously through the worker lane', () => {
     `;
     await seedBacklog(orgA, 512, 'exact');
 
-    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
-    const batches: number[] = [];
-    while ((await activeRuns()).length > 0) {
-      const run = await claimRun();
-      expect(run.organizationId).toBe(orgA);
-      batches.push(run.eventIds.length);
-      await completeRun(run);
-      if ((await unembeddedCount(orgA)) > 0) await waitForActiveRun();
-    }
-    expect(batches).toEqual([256, 256]);
-
-    // Org A's last full batch now continues into nothing. That must not keep
-    // the dormant scan from finding org B.
+    const served: Record<string, number[]> = { [orgA]: [], [orgB]: [] };
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
+      // Off the dormant cadence: only the window can find work.
       vi.setSystemTime(new Date('2026-12-03T15:04:00Z'));
-      expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(0);
-      vi.setSystemTime(new Date('2026-12-03T15:05:00Z'));
-      await triggerEmbedBackfill({} as Env);
+      expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+      for (;;) {
+        if ((await activeRuns()).length === 0) {
+          if (served[orgB]!.length > 0) break;
+          // Org A's last full batch now continues into nothing. That must not
+          // keep the dormant scan (due at :05) from finding org B.
+          vi.setSystemTime(new Date('2026-12-03T15:05:00Z'));
+          expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+        }
+        const run = await claimRun();
+        served[run.organizationId]!.push(run.eventIds.length);
+        await completeRun(run);
+        if ((await unembeddedCount(orgA)) > 0) await waitForActiveRun();
+      }
     } finally {
       vi.useRealTimers();
     }
-    await waitForActiveRun();
-    const run = await claimRun();
-    expect(run.organizationId).toBe(orgB);
-    expect(run.eventIds).toHaveLength(3);
+    expect(served[orgA]).toEqual([256, 256]);
+    expect(served[orgB]).toEqual([3]);
   });
 
   it('finds an org buried below the window by another org bulk write while that org drains', async () => {
     process.env.EMBED_BACKFILL_BATCH_SIZE = '256';
     await seedBacklog(orgB, 3, 'buried', 60);
     await seedBacklog(orgA, 5300, 'bulk');
-    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      // Off the dormant cadence, so the first tick sees only the window.
+      vi.setSystemTime(new Date('2026-12-03T15:04:00Z'));
+      expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
 
     const first = await claimRun();
     expect(first.organizationId).toBe(orgA);
@@ -560,6 +565,40 @@ describe('embed backfill drains continuously through the worker lane', () => {
       SELECT count(*)::int AS n FROM runs WHERE run_type = 'embed_backfill'
     `) as unknown as Array<{ n: number }>;
     expect(n).toBe(1);
+  });
+
+  it('does not chain completions through events the worker cannot embed', async () => {
+    process.env.EMBED_BACKFILL_BATCH_SIZE = '1';
+    const sql = getTestDb();
+    await sql`
+      INSERT INTO events (organization_id, origin_id, payload_text, semantic_type, created_at)
+      VALUES (${orgA}, 'blank-old', '   ', 'note', now() - interval '1 second'),
+             (${orgA}, 'blank-new', ' ', 'note', now())
+    `;
+    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+    let runs = 0;
+    while ((await activeRuns()).length > 0 && runs < 5) {
+      const run = await claimRun();
+      runs++;
+      await completeRun(run, { embedCount: 0 });
+      // Give the completion's dispatch time to queue a follow-up, if any.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    expect(runs).toBe(2);
+    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(0);
+  });
+
+  it('re-embeds events a completed run embedded under a model that is no longer configured', async () => {
+    await seedBacklog(orgA, 3, 'swap');
+    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+    const run = await claimRun();
+    await completeRun(run);
+    expect(await unembeddedCount(orgA)).toBe(0);
+
+    process.env.EMBEDDINGS_MODEL = 'Xenova/bge-small-en-v1.5';
+    expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+    const swapped = await claimRun();
+    expect([...swapped.eventIds].sort((a, b) => a - b)).toEqual([...run.eventIds].sort((a, b) => a - b));
   });
 
   it('does not back off for a run reaped before any worker claimed it', async () => {

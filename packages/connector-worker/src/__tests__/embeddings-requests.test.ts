@@ -40,14 +40,20 @@ describe('planEmbeddingRequests', () => {
     expect(sizes(slices)).toEqual([16, 16, 8]);
   });
 
-  test('counts JSON escaping against the byte budget', () => {
-    const quoted = '"'.repeat(MAX_EMBEDDING_TEXT_BYTES);
-    const slices = planEmbeddingRequests(Array.from({ length: 16 }, () => quoted));
-    for (const { start, end } of slices) {
-      const body = JSON.stringify(Array.from({ length: end - start }, () => quoted));
-      expect(Buffer.byteLength(body, 'utf8')).toBeLessThanOrEqual(MAX_BYTES_PER_EMBEDDING_REQUEST + end - start);
-    }
-    expect(sizes(slices)).toEqual([8, 8]);
+  test('keeps every request body, escaping and envelope included, within the byte budget', () => {
+    const bodyBytes = (texts: string[], { start, end }: { start: number; end: number }) =>
+      Buffer.byteLength(JSON.stringify({ texts: texts.slice(start, end) }), 'utf8');
+
+    const quoted = Array.from({ length: 16 }, () => '"'.repeat(MAX_EMBEDDING_TEXT_BYTES));
+    const quotedSlices = planEmbeddingRequests(quoted);
+    for (const slice of quotedSlices) expect(bodyBytes(quoted, slice)).toBeLessThanOrEqual(MAX_BYTES_PER_EMBEDDING_REQUEST);
+    expect(sizes(quotedSlices)).toEqual([8, 8]);
+
+    // 64 texts whose JSON strings alone sum to exactly the budget.
+    const exact = Array.from({ length: 64 }, () => 'x'.repeat(8190));
+    const exactSlices = planEmbeddingRequests(exact);
+    for (const slice of exactSlices) expect(bodyBytes(exact, slice)).toBeLessThanOrEqual(MAX_BYTES_PER_EMBEDDING_REQUEST);
+    expect(exactSlices.length).toBe(2);
   });
 
   test('sends a single text over the byte budget on its own instead of dropping or looping', () => {
