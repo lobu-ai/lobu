@@ -31,13 +31,12 @@ import { workspacesActedIn } from '../sandbox/workspace-activity';
 import { parseApplyId } from '../utils/apply-context';
 import { assertDeploymentsNotPaused } from '../utils/deployment-pause';
 import { asReadTimeout } from '../utils/bounded-read';
-import logger from '../utils/logger';
-import { listLiveGrantedMemberWorkspaces } from '../auth/oauth/workspace-grants';
 import { ToolNotRegisteredError, ToolUserError } from '../utils/errors';
 import { logToolCallFailure, toolErrorScope } from './tool-error-log';
 import { getConfiguredPublicOrigin } from '../utils/public-origin';
 import { enforcePublicReadLimit, getClientIP } from '../utils/rate-limiter';
 import { AccessDeniedError, enforceAdminToolAllowlist, enforceRoleScopeAccess, requireWorkspaceContext, scopeDenialMessage } from './access-control';
+import { grantedWorkspaceTargetsHint, withGrantedWorkspaceTargets } from './workspace-targets';
 import { recordToolInvocationAudit, recordWorkspaceActivityAudit } from './audit';
 import { getAccountContent } from './get_content';
 import { enforceInboundPreToolGuardrails } from './inbound-guardrails';
@@ -244,27 +243,6 @@ function denialSubject(toolName: string, args: unknown): string {
 
 function isAccountContentRead(toolName: string, authCtx: AuthContext): boolean {
   return toolName === 'read_knowledge' && new URL(authCtx.requestUrl).pathname === ACCOUNT_CONTENT_PATH;
-}
-
-/**
- * Name the workspaces an unbound caller may target. The list comes from the
- * caller's own grant joined to its live memberships, so it reveals nothing the
- * caller could not already select. A failed lookup only drops the hint.
- */
-async function grantedWorkspaceTargetsHint(authCtx: AuthContext): Promise<string> {
-  const grantedOrganizationIds = authCtx.grantedOrganizationIds ?? [];
-  if (!authCtx.userId || grantedOrganizationIds.length === 0) return '';
-  try {
-    const workspaces = await listLiveGrantedMemberWorkspaces({
-      userId: authCtx.userId,
-      grantedOrganizationIds,
-    });
-    if (workspaces.length === 0) return '';
-    return ` Workspaces this connection can target: ${workspaces.map((workspace) => workspace.slug).join(', ')}.`;
-  } catch (error) {
-    logger.warn({ error }, '[mcp] granted workspace lookup failed for an unbound tool call');
-    return '';
-  }
 }
 
 /**
@@ -584,7 +562,7 @@ async function executeToolInSpan(
     }
     return result;
   } catch (thrown) {
-    const error = asReadTimeout(thrown);
+    const error = await withGrantedWorkspaceTargets(asReadTimeout(thrown));
     // Stamp the correlation id onto typed errors so the response boundaries can
     // surface `call_id` alongside the structured `code`/`retryable`.
     if (error instanceof ToolError || error instanceof ToolUserError) {

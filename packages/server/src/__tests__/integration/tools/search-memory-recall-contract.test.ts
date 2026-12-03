@@ -634,9 +634,11 @@ describe('search_memory > recall contract', () => {
     expect(suggestion).toContain('client.feeds.readMany({ reads: [{ feed_id }] })');
   });
 
-  // The first-source lead keys on connections the CALLER can see: another
-  // member's private connection must neither suppress it nor reveal itself.
-  it('leads an empty result with source setup only while the caller sees no connection', async () => {
+  // An empty workspace answers with one first step (save or connect) instead
+  // of the generic miss guidance. It keys on connections the CALLER can see:
+  // another member's private connection must neither suppress it nor reveal
+  // itself, and a recalled memory means the workspace is not empty.
+  it('turns an empty workspace result into a first step only while the caller sees no connection', async () => {
     const emptyOrg = await createTestOrganization({ name: 'Recall First Source Org' });
     const emptyUser = await createTestUser({ email: 'recall-first-source@example.com' });
     const otherUser = await createTestUser({ email: 'recall-first-source-other@example.com' });
@@ -647,13 +649,30 @@ describe('search_memory > recall contract', () => {
       userId: emptyUser.id,
       tokenType: 'session',
       memberRole: 'owner',
+      isAuthenticated: true,
+      scopes: ['*'],
     } as ToolContext;
-    const offersFirstSource = async () =>
-      ((await search({ query: 'zzzz-first-source-probe' }, env, emptyCtx)).suggestion ?? '').includes(
-        'connections.connect'
-      );
+    const suggestionFor = async (query: string) =>
+      (await search({ query, include_content: true }, env, emptyCtx)).suggestion ?? '';
+    const offersFirstStep = async () =>
+      (await suggestionFor('zzzz-first-source-probe')).includes('connections.connect');
 
-    expect(await offersFirstSource()).toBe(true);
+    const empty = await suggestionFor('zzzz-first-source-probe');
+    expect(empty).toContain('save_memory');
+    expect(empty).toContain('connections.connect');
+    // The generic miss steps (audit SQL, feed reads) have nothing to read yet.
+    expect(empty).not.toContain('query_sql');
+    expect(empty).not.toContain('client.feeds.readMany');
+
+    const saved = await saveContent(
+      { content: 'Quasar trip to Lisbon planned for the spring', semantic_type: 'observation' },
+      env,
+      emptyCtx
+    );
+    expect(saved.id).toBeGreaterThan(0);
+    const recalled = await search({ query: 'Quasar trip to Lisbon', include_content: true }, env, emptyCtx);
+    expect(recalled.content?.map((c) => c.id)).toContain(saved.id);
+    expect(recalled.suggestion ?? '').not.toContain('connections.connect');
 
     await createTestConnectorDefinition({
       key: 'first-source-connector',
@@ -667,7 +686,7 @@ describe('search_memory > recall contract', () => {
       visibility: 'private',
       createDefaultFeed: false,
     });
-    expect(await offersFirstSource()).toBe(true);
+    expect(await offersFirstStep()).toBe(true);
 
     await createTestConnection({
       organization_id: emptyOrg.id,
@@ -676,7 +695,9 @@ describe('search_memory > recall contract', () => {
       visibility: 'org',
       createDefaultFeed: false,
     });
-    expect(await offersFirstSource()).toBe(false);
+    const connected = await suggestionFor('zzzz-first-source-probe');
+    expect(connected).not.toContain('connections.connect');
+    expect(connected).not.toBe(empty);
   });
 
   // ── Tier-aware persist guidance ─────────────────────────────────────────

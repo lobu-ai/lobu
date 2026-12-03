@@ -33,6 +33,7 @@ import { METHOD_METADATA, type MethodAccess } from "./method-metadata";
 import type { ToolAccessLevel } from "../auth/tool-access";
 import { enumerateSDKManifest, type SDKMode } from "./sdk-manifest";
 import { AccessDeniedError, CrossOrgAccessDenied, McpScopeRequiredError } from "../tools/access-control";
+import { withGrantedWorkspaceTargets } from "../tools/workspace-targets";
 import { type AccessFix, accessFixOf, type AccessRemedy, accessRemedyOf } from "../tools/access-fix";
 import { getSdkPreflight } from "./sdk-preflight";
 import type { SourceCompileDiagnostic } from "../utils/compiler-core";
@@ -1693,7 +1694,7 @@ export async function runScript(
 					});
 					return guardMessage(json) ? json : terminalEnvelope();
 				} catch (error) {
-					return sdkErrorEnvelope(error, path);
+					return sdkErrorEnvelope(await withGrantedWorkspaceTargets(error), path);
 				}
 			}),
 		);

@@ -14,13 +14,38 @@ import { ToolUserError } from '../utils/errors';
 import { getOrganizationSlug } from '../utils/url-builder';
 import type { AccountToolContext, AutomationReadMemberRole, TokenType, ToolContext } from './registry';
 
+export interface WorkspaceGrant {
+  userId: string | null;
+  grantedOrganizationIds: readonly string[] | null;
+}
+
+/**
+ * An account-scoped call reached a workspace-only surface with no workspace
+ * selected. Its throw sites include synchronous SDK namespace getters, so it
+ * carries the caller's grant and an async boundary names the selectable
+ * workspaces (`withGrantedWorkspaceTargets` in `workspace-targets.ts`, kept
+ * out of this module so its grant lookup's imports stay off this one).
+ */
+export class WorkspaceSelectionRequired extends ToolUserError {
+  readonly #grant: WorkspaceGrant;
+
+  constructor(grant: WorkspaceGrant) {
+    super('Select a workspace with await client.org(target), or supply the tool’s explicit workspace target.', 400);
+    this.#grant = grant;
+  }
+
+  get grant(): WorkspaceGrant {
+    return this.#grant;
+  }
+}
+
 /** Narrow an account-dispatch context to a workspace-bound one, or reject. */
 export function requireWorkspaceContext(ctx: AccountToolContext): ToolContext {
   if (!ctx.organizationId) {
-    throw new ToolUserError(
-      'Select a workspace with await client.org(target), or supply the tool’s explicit workspace target.',
-      400
-    );
+    throw new WorkspaceSelectionRequired({
+      userId: ctx.userId,
+      grantedOrganizationIds: ctx.grantedOrganizationIds,
+    });
   }
   return { ...ctx, organizationId: ctx.organizationId };
 }
