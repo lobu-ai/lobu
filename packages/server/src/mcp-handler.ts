@@ -713,31 +713,37 @@ function createServerForContext(
     let uiMemberRoleMeta: { 'lobu/member-role': string | null } | undefined = tool?.mcpMeta?.ui
       ? { 'lobu/member-role': callAuthCtx.memberRole }
       : undefined;
+    // A view's workspace pin is resolved inside the audited dispatch, so a
+    // bad pin is audited like any other refused call.
+    const viewMeta = request.params._meta;
+    const pinAuthContext = viewMeta && Object.hasOwn(viewMeta, VIEW_WORKSPACE_META_KEY)
+      ? async () => {
+          const target = viewMeta[VIEW_WORKSPACE_META_KEY];
+          if (typeof target !== 'string' || !target.trim() || target.length > 256) {
+            throw new ToolUserError('View workspace must be a workspace slug or id.', 400, 'VALIDATION');
+          }
+          const workspace = await resolveViewWorkspace(toAccountToolContext(callAuthCtx), target);
+          // Pin only this invocation. Never mutate the reusable MCP session or
+          // widen its authority: explicit SDK/tool targets can select this one
+          // live grant, while an untagged caller retains its original context.
+          callAuthCtx = {
+            ...callAuthCtx,
+            organizationId: workspace.organizationId,
+            memberRole: workspace.memberRole,
+            grantedOrganizationIds: callAuthCtx.grantedOrganizationIds === null ? null : [workspace.organizationId],
+            directSearchFederation: false,
+          };
+          if (uiMemberRoleMeta) uiMemberRoleMeta = { 'lobu/member-role': workspace.memberRole };
+          return callAuthCtx;
+        }
+      : undefined;
     // Regular tool execution
     try {
-      if (request.params._meta && Object.hasOwn(request.params._meta, VIEW_WORKSPACE_META_KEY)) {
-        const target = request.params._meta[VIEW_WORKSPACE_META_KEY];
-        if (typeof target !== 'string' || !target.trim() || target.length > 256) {
-          throw new ToolUserError('View workspace must be a workspace slug or id.', 400, 'VALIDATION');
-        }
-        const workspace = await resolveViewWorkspace(toAccountToolContext(callAuthCtx), target);
-        // Pin only this invocation. Never mutate the reusable MCP session or
-        // widen its authority: explicit SDK/tool targets can select this one
-        // live grant, while an untagged caller retains its original context.
-        callAuthCtx = {
-          ...callAuthCtx,
-          organizationId: workspace.organizationId,
-          memberRole: workspace.memberRole,
-          grantedOrganizationIds: callAuthCtx.grantedOrganizationIds === null ? null : [workspace.organizationId],
-          directSearchFederation: false,
-        };
-        if (uiMemberRoleMeta) uiMemberRoleMeta = { 'lobu/member-role': workspace.memberRole };
-      }
       // The call ends when the client cancels it or its HTTP request closes.
       const httpSignal = mcpRequestContext.getStore()?.signal;
       const callerSignal = httpSignal ? AbortSignal.any([extra.signal, httpSignal]) : extra.signal;
       const actedIn = new Map<string, string | null>();
-      const result = await executeTool(name, callArgs ?? {}, env, callAuthCtx, callerSignal, actedIn, { acceptRetiredArgNames: true });
+      const result = await executeTool(name, callArgs ?? {}, env, callAuthCtx, callerSignal, actedIn, { acceptRetiredArgNames: true, pinAuthContext });
 
       if (authCtx.agentId && authCtx.organizationId) {
         await touchAgentLastUsed(authCtx.organizationId, authCtx.agentId);

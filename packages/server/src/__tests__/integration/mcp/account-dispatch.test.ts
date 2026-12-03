@@ -151,6 +151,12 @@ describe('account MCP dispatch', () => {
       expect(legacy.result.structuredContent.rows).toEqual([{ value: 12 }]);
       const [legacySpan] = exporter.getFinishedSpans().filter((span) => span.attributes['lobu.tool_name'] === 'query_sql');
       expect(legacySpan?.attributes['lobu.retired_args']).toEqual(['org_slug']);
+      // A null retired name is still a client on the old schema.
+      exporter.reset();
+      const nullLegacy = await tracedCall('query_sql', { org_slug: null, workspace: first.slug, sql: 'SELECT 13 AS value' });
+      expect(nullLegacy.result.structuredContent.rows).toEqual([{ value: 13 }]);
+      const [nullLegacySpan] = exporter.getFinishedSpans().filter((span) => span.attributes['lobu.tool_name'] === 'query_sql');
+      expect(nullLegacySpan?.attributes['lobu.retired_args']).toEqual(['org_slug']);
     } finally {
       await shutdownTracing();
     }
@@ -478,6 +484,21 @@ describe('account MCP dispatch', () => {
       expect(audits, name).toHaveLength(before.n + 1);
       expect(audits[0].success, name).toBe('false');
     }
+    // A view pin is resolved inside the audited dispatch: conflicting names
+    // are refused before an unavailable pin, and a bad pin alone is audited too.
+    const unavailablePin = { 'lobu/view-workspace': 'unavailable-synthetic-workspace' };
+    for (const [args, code] of [
+      [{ org_slug: first.slug, workspace: second.slug, semantic_type: 'note', content: 'Synthetic conflicting target note' }, 'VALIDATION'],
+      [{ workspace: second.slug, semantic_type: 'note', content: 'Synthetic conflicting target note' }, 'PERMISSION'],
+    ] as const) {
+      const [before] = await getDb()`SELECT count(*)::int AS n FROM events WHERE client_id=${auth.clientId} AND origin_type='tool_invocation' AND payload_data->>'tool_name'='save_memory'`;
+      const failed = await mcpRequest('tools/call', { name: 'save_memory', arguments: args, _meta: unavailablePin }, { token: token.token });
+      expect(failed.result?.isError, JSON.stringify(failed)).toBe(true);
+      expect(failed.result.structuredContent.error).toMatchObject({ code });
+      const audits = await getDb()`SELECT payload_data->>'success' AS success FROM events WHERE client_id=${auth.clientId} AND origin_type='tool_invocation' AND payload_data->>'tool_name'='save_memory' ORDER BY id DESC`;
+      expect(audits).toHaveLength(before.n + 1);
+      expect(audits[0].success).toBe('false');
+    }
     const [conflicting] = await getDb()`SELECT count(*)::int AS n FROM events WHERE payload_text = 'Synthetic conflicting target note'`;
     expect(conflicting.n).toBe(0);
 
@@ -533,6 +554,10 @@ describe('account MCP dispatch', () => {
       expect(approval.result.isError, JSON.stringify(approval.result)).toBe(true);
       expect(approval.result.content[0].text).toBe('Approval run 987654321 was not found');
     }
+    // Both names sent as null behave like omitting them: the bound workspace.
+    const omitted = await scopedCall('query_sql', { org_slug: null, workspace: null, sql: 'SELECT 7 AS value' });
+    expect(omitted.result.isError ?? false, JSON.stringify(omitted.result)).toBe(false);
+    expect(omitted.result.structuredContent.rows).toEqual([{ value: 7 }]);
     // Naming another workspace — even one the user belongs to — is still a switch.
     for (const name of ['save_memory', 'query_sql'] as const) {
       const denied = await scopedCall(name, name === 'save_memory'

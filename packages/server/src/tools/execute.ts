@@ -349,8 +349,9 @@ const RETIRED_ARG_NAMES: Readonly<Record<string, Readonly<Record<string, string>
 
 /**
  * Move each retired argument to its current name, and record on the span
- * which retired names a caller still sends. A null value counts as absent.
- * Both names with different values is a conflict, never a guess.
+ * which retired names a caller still sends. A null value of either name
+ * counts as absent, so both null is the same as omitting them. Both names
+ * with different values is a conflict, never a guess.
  */
 function withCurrentArgNames(toolName: string, args: Record<string, unknown>, span: Span | null): Record<string, unknown> {
   const renames = Object.hasOwn(RETIRED_ARG_NAMES, toolName) ? RETIRED_ARG_NAMES[toolName] : undefined;
@@ -359,12 +360,15 @@ function withCurrentArgNames(toolName: string, args: Record<string, unknown>, sp
   const used: string[] = [];
   for (const [retired, name] of Object.entries(renames)) {
     if (!Object.hasOwn(current, retired)) continue;
-    const { [retired]: value, ...rest } = current;
-    current = rest;
-    if (value == null) continue;
     used.push(retired);
     span?.setAttribute('lobu.retired_args', [...used]);
-    if (rest[name] != null && rest[name] !== value) {
+    const { [retired]: value, [name]: currentValue, ...rest } = current;
+    current = rest;
+    if (value == null) {
+      if (currentValue != null) current = { ...rest, [name]: currentValue };
+      continue;
+    }
+    if (currentValue != null && currentValue !== value) {
       throw new ToolUserError(
         `Invalid arguments for ${toolName}: ${retired} and ${name} conflict. Pass only ${name}.`,
         400,
@@ -396,7 +400,10 @@ function withCurrentArgNames(toolName: string, args: Record<string, unknown>, sp
  * argument or `client.org()`.
  *
  * `acceptRetiredArgNames` is set only by MCP tools/call, the one surface
- * whose published schemas still carry `RETIRED_ARG_NAMES`.
+ * whose published schemas still carry `RETIRED_ARG_NAMES`. `pinAuthContext`,
+ * when given, returns the context the call runs under; it runs inside the
+ * audited dispatch, after argument names are settled and before any
+ * workspace target is resolved.
  */
 export async function executeTool(
   toolName: string,
@@ -405,7 +412,7 @@ export async function executeTool(
   authCtx: AuthContext,
   callerSignal?: AbortSignal,
   actedIn?: Map<string, string | null>,
-  options: { acceptRetiredArgNames?: boolean } = {}
+  options: { acceptRetiredArgNames?: boolean; pinAuthContext?: () => Promise<AuthContext> } = {}
 ): Promise<unknown> {
   // Use the registered name, never a caller-supplied unknown name or arguments.
   const name = getTool(toolName)?.name ?? 'unregistered';
@@ -421,7 +428,7 @@ export async function executeTool(
   const handlerRun: HandlerRun = { admitted: false };
   return runInSpanContext(span, async () => {
     try {
-      const result = await executeToolInSpan(toolName, args, env, authCtx, callerSignal, span, handlerRun, actedIn, options.acceptRetiredArgNames ?? false);
+      const result = await executeToolInSpan(toolName, args, env, authCtx, callerSignal, span, handlerRun, actedIn, options);
       // A read stopped because its caller left is not a failure: nobody was
       // waiting for the answer.
       if (handlerRun.signal?.aborted) return result;
@@ -490,7 +497,7 @@ async function executeToolInSpan(
   span: Span | null,
   handlerRun: HandlerRun,
   actedIn: Map<string, string | null> | undefined,
-  acceptRetiredArgNames: boolean,
+  { acceptRetiredArgNames, pinAuthContext }: { acceptRetiredArgNames?: boolean; pinAuthContext?: () => Promise<AuthContext> },
 ): Promise<unknown> {
   const startTime = Date.now();
 
@@ -513,6 +520,10 @@ async function executeToolInSpan(
     if (acceptRetiredArgNames) {
       args = withCurrentArgNames(getTool(toolName)?.name ?? toolName, args, span);
       inboundToolCall.arguments = args;
+    }
+    if (pinAuthContext) {
+      authCtx = await pinAuthContext();
+      toolContext = { ...toAccountToolContext(authCtx), workspaceActivity, inboundToolCall };
     }
     const definition = getTool(toolName);
     const field = definition?.workspaceTarget;
