@@ -806,8 +806,8 @@ export async function dispatchChromeActionToExtension(params: {
     return dependencyUnavailableFailure(
       'browser_offline',
       targetedBrowser
-        ? 'The browser this action is set to open in is offline. Open Chrome with the Owletto extension on that machine and try again.'
-        : 'The Chrome extension selected for this connection is offline. Open Owletto in that browser (and stay signed in) to continue.',
+        ? 'The browser this action is set to open in is offline. Open Chrome with the Lobu extension on that machine and try again.'
+        : 'The Chrome extension selected for this connection is offline. Open the Lobu extension in that browser (and stay signed in) to continue.',
     );
   }
 

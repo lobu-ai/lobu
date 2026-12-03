@@ -23,9 +23,12 @@ const LOCALHOST_HOSTNAMES = new Set([
 //     apps/mac/Owletto/OwlettoApp.swift). The store ID was previously missing
 //     from this list, so app.lobu.ai's frame-ancestors blocked the published
 //     sidepanel iframe even though local dev worked.
+/** The published extension's Chrome Web Store ID; also its store listing path. */
+export const CHROME_WEB_STORE_EXTENSION_ID = "jhgcecbdpnoehfnhpdfihlchjddapepi";
+
 const OWLETTO_EXTENSION_IDS = [
 	"amnnhclgmbldmfcfamonoggjhfidemmm", // dev/unpacked (manifest `key`)
-	"jhgcecbdpnoehfnhpdfihlchjddapepi", // Chrome Web Store (published)
+	CHROME_WEB_STORE_EXTENSION_ID, // Chrome Web Store (published)
 ] as const;
 
 const CHROME_EXTENSION_ID_RE = /^[a-p]{32}$/;

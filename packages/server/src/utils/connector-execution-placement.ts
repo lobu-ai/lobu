@@ -89,7 +89,7 @@ export function assertChromeNamespaceInstallIsDeviceManifest(facts: {
   if (isDeviceManifestIdentity && !carriesCode) return;
   throw new Error(
     `Connector key '${facts.connectorKey}' is in the reserved 'chrome.*' namespace, which is ` +
-      'only installable from an Owletto device manifest. A connector that ships its own code ' +
+      'only installable from a Chrome extension device manifest. A connector that ships its own code ' +
       'cannot live there: the gateway withholds the bundle from a native connector and the ' +
       'extension cannot dispatch a key it does not implement. Use a key outside the namespace ' +
       'and pin the connection to a chrome-extension device for browser access.'

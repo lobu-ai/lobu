@@ -32,6 +32,7 @@ import type { OrgInfo } from '../workspace/types';
 import { METHOD_METADATA } from '../sandbox/method-metadata';
 import { resolveSdkAccessGuidance } from '../sandbox/sdk-method-access';
 import { listLiveGrantedMemberWorkspaces } from '../auth/oauth/workspace-grants';
+import { CHROME_DISCOVERY_TEXT } from '../connectors/chrome-pairing';
 
 export interface ConnectorDiscoveryDeps {
   manageCatalog: typeof manageCatalog;
@@ -262,6 +263,18 @@ export async function searchLiveConnectors(
         : `${managed} Alternative local setup (if the user chooses their own app): ${line}`;
     };
 
+    // Chrome is advertised by the paired extension, so before pairing it is in
+    // neither list. Point the caller at the connect call that returns the
+    // install and pairing links.
+    if (!installedIds.has('chrome') && matchesQueryTokens(q, 'chrome', CHROME_DISCOVERY_TEXT)) {
+      lines.push(
+        `connector 'chrome' (Chrome) — NOT PAIRED in this workspace yet; it lets agents read and act in the user's logged-in Chrome tabs. ${lifecycleForCaller(
+          ['connections.connect'],
+          "Start with run_sdk → client.connections.connect({ connector_key: 'chrome' }): it returns status 'setup_required' with install_url (the Lobu Chrome extension) and setup_url (this workspace's Chrome setup page). Give the user both links; pairing creates the Chrome connection.",
+          ctx
+        )}`
+      );
+    }
     // Only the installed connectors that MATCH the query need a status — resolve
     // their connections. Two targeted probes per connector rather than a single
     // page: first ask "is there an ACTIVE connection?" (status filter, limit 1);
@@ -270,10 +283,10 @@ export async function searchLiveConnectors(
     // a page of newer revoked ones.
     const matchedInstalled = installed.filter((i) =>
       matchesQueryTokens(q, i.id, i.name, i.detail?.description)
-    ).slice(0, MAX_LINES);
+    ).slice(0, MAX_LINES - lines.length);
     const matchedCatalog = catalog.filter((c) =>
       !installedIds.has(c.id) && matchesQueryTokens(q, c.id, c.name, c.description)
-    ).slice(0, MAX_LINES - matchedInstalled.length);
+    ).slice(0, MAX_LINES - lines.length - matchedInstalled.length);
     const listConnections = async (connectorKey: string, status?: string) => {
       const res = (await manageConnections(
         { action: 'list', connector_key: connectorKey, ...(status ? { status } : {}), limit: 1 } as never,

@@ -5,6 +5,7 @@
 import { completeBrowserConnectionSetup } from '../../helpers/verify-browser-connection';
 import { selectedBrowserRequirement } from '../../../../connectors/browser-resource';
 import { checkBrowserConnectionSetup } from '../../helpers/browser-connection-setup';
+import { chromePairingContinuation } from '../../../../connectors/chrome-pairing';
 import { getDb, pgBigintArray, type DbClient } from "../../../../db/client";
 import { OAUTH_ACCOUNT_BINDING_ERROR, oauthAccountOwnershipError } from '../../../../authz/oauth-account-ownership';
 import { connectionAccountStamp, lockOAuthAccountBinding } from '../../../../utils/oauth-connection-state';
@@ -124,6 +125,17 @@ async function handleConnectImpl(
 					opts?.install ? { install: opts.install } : undefined,
         )
       : undefined;
+
+  // The Chrome family exists only once the user's extension pairs and
+  // advertises it, so the step to hand back is pairing, not "not found".
+  const chromePairing = await chromePairingContinuation({
+    connectorKey: args.connector_key,
+    organizationId,
+    userId,
+    ownerSlug,
+    baseUrl,
+  });
+  if (chromePairing) return chromePairing;
 
   // Ensure connector is installed from bundled catalog if needed
 	await ensureConnectorInstalled({

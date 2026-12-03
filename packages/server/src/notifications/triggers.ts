@@ -717,7 +717,7 @@ export async function notifyBrowserAuthExpired(params: {
 			status: "Session expired — syncing stopped",
 			fix: params.authProfileSlug
 				? `Refresh auth profile ${params.authProfileSlug} using the connector’s authorization instructions.`
-				: `Open ${params.connectorKey} in the browser where your Owletto extension runs and sign in.`,
+				: `Open ${params.connectorKey} in the browser where your Lobu Chrome extension runs and sign in.`,
 		},
 		resourceType: "connection",
 		resourceId: String(params.connectionId),

@@ -405,6 +405,18 @@ export function buildConnectionsUrl(
   );
 }
 
+/** A first-party app's setup page: `/{ownerSlug}/connectors/app/{appId}`. */
+export function buildConnectorAppUrl(
+  ownerSlug: string,
+  appId: string,
+  baseUrl?: string
+): string {
+  return withBaseUrl(
+    normalizeBaseUrl(baseUrl),
+    `/${encodeURIComponent(ownerSlug)}/connectors/app/${encodeURIComponent(appId)}`
+  );
+}
+
 /** Build the exact installed-connection detail route. */
 export function buildConnectionUrl(
   ownerSlug: string,

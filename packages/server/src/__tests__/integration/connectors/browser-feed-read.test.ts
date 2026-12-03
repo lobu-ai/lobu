@@ -729,6 +729,7 @@ describe('compiled browser source reads', () => {
     const sql = getTestDb();
     const result = await manageConnections({action,connector_key:SOURCE_KEY}, {} as Env, context());
     expect(result).toMatchObject({status:'setup_required',setup_family:'browser',next_action:'pair_browser'});
+    expect(new URL(String((result as Record<string, unknown>).install_url)).hostname).toBe('chromewebstore.google.com');
     expect(await sql`SELECT id FROM auth_profiles WHERE organization_id = ${orgId}`).toHaveLength(0);
     expect(await sql`SELECT id FROM connections WHERE organization_id = ${orgId} AND connector_key = ${SOURCE_KEY}`).toHaveLength(1);
   });
