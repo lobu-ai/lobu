@@ -499,29 +499,26 @@ export function ensureEmbeddedPgTraversal(
 }
 
 /**
- * PID of the live postmaster that holds `dataDir`, read from its
- * `postmaster.pid`, or null when there is none to report.
+ * The live postgres process named by `dataDir`'s `postmaster.pid`, or null
+ * when there is none: no lock, a PID that is gone (ESRCH) or belongs to another
+ * user (EPERM, which cannot be this user's cluster), a process that is not
+ * postgres, or a postgres whose working directory is another directory (a
+ * reused PID).
  *
- * A server that dies without teardown (a heap OOM, SIGKILL) can leave its
- * embedded Postgres running on the data directory. A second postmaster then
- * fails PostgreSQL's own lock check, so boot names the holder instead.
+ * `confirmed` means its working directory is this data directory (same device
+ * and inode). The postmaster changes into its data directory before it writes
+ * the lock, so this holds whatever path spelling started it (relative,
+ * symlinked, with spaces). It is false when the working directory cannot be
+ * read: no `lsof`, or root without CAP_SYS_PTRACE (a default Docker container)
+ * reading the `postgres` user's `/proc/<pid>/cwd`.
  *
- * Reports a PID only when it is alive, is a postgres executable, and its
- * working directory is this data directory (same device and inode). The
- * postmaster changes into its data directory before it writes the lock, so
- * this holds whatever path spelling started it (relative, symlinked, with
- * spaces) and never matches a cluster on another directory. Every other case
- * is left to PostgreSQL:
- *   - no lock file: a clean stop removes it;
- *   - a PID that is gone (ESRCH) or belongs to another user (EPERM, which
- *     cannot be this user's cluster): PostgreSQL treats the lock as stale,
- *     removes it itself, and starts;
- *   - a live PID the OS has reused for another process, or no usable `ps` or
- *     working-directory lookup: PostgreSQL refuses with its own "lock file
- *     already exists" reason, which the start wrapper carries into the error.
- * Nothing here removes or rewrites the lock.
+ * Read only after PostgreSQL's own lock check has refused to start, so it
+ * explains that refusal and never races a concurrent boot. Nothing here
+ * removes or rewrites the lock: PostgreSQL clears a stale one itself.
  */
-function livePostmasterPid(dataDir: string): number | null {
+function postmasterLockHolder(
+	dataDir: string,
+): { pid: number; confirmed: boolean } | null {
 	let pid: number;
 	let dataDirId: BigIntStats;
 	try {
@@ -548,25 +545,28 @@ function livePostmasterPid(dataDir: string): number | null {
 		return null;
 	}
 	const cwd = processWorkingDirectory(pid);
-	return cwd !== null && cwd.dev === dataDirId.dev && cwd.ino === dataDirId.ino
-		? pid
+	if (cwd === null) return { pid, confirmed: false };
+	return cwd.dev === dataDirId.dev && cwd.ino === dataDirId.ino
+		? { pid, confirmed: true }
 		: null;
 }
 
 /**
  * Device and inode of `pid`'s working directory, or null when it cannot be
  * read. Linux exposes it as `/proc/<pid>/cwd`; elsewhere (macOS) `lsof`
- * reports its path, on the line that `-F n` prefixes with `n`.
+ * reports its path, on the line that `-F n` prefixes with `n`. `-b` keeps
+ * lsof off kernel calls that can block on a hung mount.
  */
 function processWorkingDirectory(pid: number): BigIntStats | null {
 	try {
 		if (process.platform === "linux") {
 			return statSync(`/proc/${pid}/cwd`, { bigint: true });
 		}
-		const lsof = spawnSync("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-F", "n"], {
-			encoding: "utf8",
-			timeout: 2_000,
-		});
+		const lsof = spawnSync(
+			"lsof",
+			["-b", "-w", "-a", "-p", String(pid), "-d", "cwd", "-F", "n"],
+			{ encoding: "utf8", timeout: 2_000 },
+		);
 		const name = lsof.status === 0
 			? String(lsof.stdout).split("\n").find((line) => line.startsWith("n"))
 			: undefined;
@@ -576,15 +576,38 @@ function processWorkingDirectory(pid: number): BigIntStats | null {
 	}
 }
 
-function livePostmasterError(pid: number, dataDir: string): BootConfigError {
-	return new BootConfigError(
-		[
-			`Embedded PostgreSQL is already running on this data directory (PID ${pid}).`,
-			`  data directory: ${resolve(dataDir)}`,
-			"If another `lobu run` is still using this data directory, stop that one.",
-			`Otherwise a previous \`lobu run\` exited without stopping it: stop it with \`kill -INT ${pid}\` (PostgreSQL's fast shutdown), then start Lobu again.`,
-		].join("\n"),
-	);
+/**
+ * The error for a postgres that exited before accepting connections. A
+ * confirmed live postmaster on the data directory is an operator fix, not a
+ * crash; otherwise carry PostgreSQL's own output, plus the recovery step when
+ * the lock names a live postgres whose directory could not be confirmed.
+ */
+function postgresStartError(dataDir: string, output: string[]): Error {
+	const dir = resolve(dataDir);
+	const holder = postmasterLockHolder(dataDir);
+	const stop = (pid: number) =>
+		`stop it with \`kill -INT ${pid}\` (PostgreSQL's fast shutdown), then start Lobu again.`;
+	if (holder?.confirmed) {
+		return new BootConfigError(
+			[
+				`Embedded PostgreSQL is already running on this data directory (PID ${holder.pid}).`,
+				`  data directory: ${dir}`,
+				"If another `lobu run` is still using this data directory, stop that one.",
+				`Otherwise a previous \`lobu run\` exited without stopping it: ${stop(holder.pid)}`,
+			].join("\n"),
+		);
+	}
+	const lines = [
+		`Embedded PostgreSQL exited before accepting connections (data directory: ${dir}). PostgreSQL output:`,
+		output.join("\n") || "(none)",
+	];
+	if (holder) {
+		lines.push(
+			`postmaster.pid names postgres PID ${holder.pid}, but Lobu could not read its working directory to confirm it holds this data directory.`,
+			`If it is embedded PostgreSQL left over from a previous \`lobu run\`, ${stop(holder.pid)}`,
+		);
+	}
+	return new Error(lines.join("\n"));
 }
 
 /** Recent postgres log lines kept to explain an early exit. */
@@ -597,10 +620,6 @@ const POSTGRES_OUTPUT_LINES = 20;
 export async function startEmbeddedRuntime(): Promise<EmbeddedRuntime> {
 	const dataRoot = resolveDataRoot();
 	const pgDataDir = join(dataRoot, ".lobu", "pgdata");
-	// Before any boot side effect (pgvector staging, root traversal grants), so
-	// refusing leaves nothing to undo.
-	const livePid = livePostmasterPid(pgDataDir);
-	if (livePid !== null) throw livePostmasterError(livePid, pgDataDir);
 
 	// Embedded-only env defaults. Single-user mode: the embedded runner spawns
 	// its own DB, seeds one bootstrap user, and is used by exactly one operator
@@ -688,7 +707,9 @@ export async function startEmbeddedRuntime(): Promise<EmbeddedRuntime> {
 	// embedded-postgres rejects start() with no value when postgres exits before
 	// accepting connections (a held lock, a port collision, a bad flag) and only
 	// logs the reason. Keep the recent lines so boot can say why. Every message
-	// still goes to console.log, the dependency's default sink.
+	// still goes to console.log, the dependency's default sink. A live
+	// postmaster on the data directory is diagnosed only after PostgreSQL's own
+	// lock check refuses: that check is atomic, a preflight would race it.
 	const postgresOutput: string[] = [];
 	const pg = new EmbeddedPostgres({
 		...embeddedPgOptions(pgDataDir, pgPort, pgvector.postgresFlags),
@@ -710,10 +731,9 @@ export async function startEmbeddedRuntime(): Promise<EmbeddedRuntime> {
 		}
 		postgresOutput.length = 0;
 		await pg.start().catch((cause: unknown) => {
-			if (cause instanceof Error) throw cause;
-			throw new Error(
-				`Embedded PostgreSQL exited before accepting connections (data directory: ${resolve(pgDataDir)}). PostgreSQL output:\n${postgresOutput.join("\n") || "(none)"}`,
-			);
+			throw cause instanceof Error
+				? cause
+				: postgresStartError(pgDataDir, postgresOutput);
 		});
 		postgresStarted = true;
 
