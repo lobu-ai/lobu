@@ -133,6 +133,9 @@ describe('login upgrade links', () => {
       UPDATE oauth_tokens SET scope = 'mcp:read mcp:write mcp:admin'
       WHERE client_id = ${client.client_id}
     `;
+    // A public client's narrowing refresh rotates the admin refresh row away;
+    // a confidential client would keep it.
+    await sql`UPDATE oauth_clients SET token_endpoint_auth_method = 'none' WHERE id = ${client.client_id}`;
     const refreshed = await new OAuthProvider(sql, undefined, true).refreshAccessToken({
       grant_type: 'refresh_token',
       client_id: client.client_id,

@@ -48,9 +48,10 @@ import {
   generateRefreshToken,
   generateUserCode,
   hashToken,
+  isConfidentialClient,
   type OAuthError,
   parseScopes,
-  REFRESH_TOKEN_LIFETIME_SECONDS,
+  refreshTokenLifetimeSeconds,
   verifyCodeChallenge,
 } from './utils';
 
@@ -251,12 +252,15 @@ export class OAuthProvider {
   }
 
   /**
-   * Refresh access token (with token rotation)
+   * Refresh access token
    *
-   * Implements refresh token rotation for security:
-   * - Old refresh token is revoked after use
-   * - New refresh token is issued with each refresh
-   * - Prevents token replay attacks
+   * Public clients (`token_endpoint_auth_method: none`) get strict rotation:
+   * the presented refresh token is revoked and a new one is issued.
+   *
+   * Confidential clients authenticate with their client secret on every
+   * call, so their refresh token is not rotated: the same value is returned,
+   * a new access token is issued from it, and its `expires_at` slides forward
+   * by the grant's idle lifetime (90 days for device-flow grants, otherwise 30).
    */
   async refreshAccessToken(params: TokenRequestParams): Promise<OAuthTokenResponse | OAuthError> {
     if (!params.refresh_token) {
@@ -301,15 +305,16 @@ export class OAuthProvider {
     }
 
     const resource = oldRefreshToken.resource || params.resource || null;
+    const rotates = !isConfidentialClient(client);
     // Generate new tokens
     const accessToken = generateAccessToken();
     const newRefreshToken = generateRefreshToken();
     const accessTokenId = generateId();
     const refreshTokenId = generateId();
     const accessExpiresAt = calculateExpiry(ACCESS_TOKEN_LIFETIME_SECONDS);
-    const refreshExpiresAt = calculateExpiry(REFRESH_TOKEN_LIFETIME_SECONDS);
 
-    // Revoke old refresh token and issue new tokens atomically
+    // Consume (public) or renew (confidential) the refresh token and issue
+    // the new access token atomically
     return this.sql.begin(async (tx) => {
       // Registration-row mutex shared with connected-app revoke and every
       // token-issuing grant path. Waiting here completes before the token claim
@@ -365,6 +370,45 @@ export class OAuthProvider {
           return createOAuthError('invalid_scope', 'Requested scope exceeds originally granted scope');
         }
         scope = requestedScopes.join(' ');
+      }
+
+      // Device-flow logins idle out after 90 days, other grants after 30: a
+      // rotated successor and a renewed confidential token get the same window.
+      const refreshExpiresAt = calculateExpiry(
+        refreshTokenLifetimeSeconds(liveRefreshToken.authorization_grant_type)
+      );
+
+      if (!rotates) {
+        const renewed = await tx`
+          UPDATE oauth_tokens
+          SET expires_at = ${refreshExpiresAt}
+          WHERE id = ${oldRefreshToken.id}
+            AND revoked_at IS NULL AND expires_at > NOW()
+          RETURNING id
+        `;
+        if (renewed.length === 0) {
+          return createOAuthError('invalid_grant', 'Invalid or expired refresh token');
+        }
+        await tx`
+          INSERT INTO oauth_tokens (
+            id, token_type, token_hash,
+            client_id, user_id, organization_id, granted_organization_ids,
+            authorization_grant_type, scope, resource, parent_token_id, expires_at
+          ) VALUES
+            (${accessTokenId}, 'access', ${hashToken(accessToken)},
+             ${oldRefreshToken.client_id}, ${oldRefreshToken.user_id}, ${oldRefreshToken.organization_id},
+             ${pgTextArray(grantedOrganizationIds)}::text[],
+             ${liveRefreshToken.authorization_grant_type},
+             ${scope}, ${resource}, ${oldRefreshToken.id}, ${accessExpiresAt})
+        `;
+        return {
+          access_token: accessToken,
+          token_type: 'Bearer' as const,
+          expires_in: ACCESS_TOKEN_LIFETIME_SECONDS,
+          refresh_token: params.refresh_token,
+          scope: scope || undefined,
+          ...(resource ? { resource } : {}),
+        };
       }
 
       const claimed = await tx`
@@ -428,23 +472,24 @@ export class OAuthProvider {
     const refreshTokenId = generateId();
 
     const accessExpiresAt = calculateExpiry(ACCESS_TOKEN_LIFETIME_SECONDS);
-    const refreshExpiresAt = calculateExpiry(REFRESH_TOKEN_LIFETIME_SECONDS);
+    const refreshExpiresAt = calculateExpiry(refreshTokenLifetimeSeconds(authorizationGrantType));
 
-    // Insert both tokens
+    // Insert both tokens. The access token's parent is its refresh token, so
+    // revoking that refresh token also revokes it.
     await sql`
       INSERT INTO oauth_tokens (
         id, token_type, token_hash,
         client_id, user_id, organization_id, granted_organization_ids,
-        authorization_grant_type, scope, resource, expires_at
+        authorization_grant_type, scope, resource, parent_token_id, expires_at
       ) VALUES
         (${accessTokenId}, 'access', ${hashToken(accessToken)},
          ${clientId}, ${userId}, ${organizationId},
          ${pgTextArray([...grantedOrganizationIds])}::text[],
-         ${authorizationGrantType}, ${scope}, ${resource}, ${accessExpiresAt}),
+         ${authorizationGrantType}, ${scope}, ${resource}, ${refreshTokenId}, ${accessExpiresAt}),
         (${refreshTokenId}, 'refresh', ${hashToken(refreshToken)},
          ${clientId}, ${userId}, ${organizationId},
          ${pgTextArray([...grantedOrganizationIds])}::text[],
-         ${authorizationGrantType}, ${scope}, ${resource}, ${refreshExpiresAt})
+         ${authorizationGrantType}, ${scope}, ${resource}, NULL, ${refreshExpiresAt})
     `;
 
     return {
@@ -468,9 +513,7 @@ export class OAuthProvider {
       return createOAuthError('invalid_client', 'Unknown client_id');
     }
 
-    const authMethod = client.token_endpoint_auth_method ?? 'none';
-    const requiresSecret =
-      authMethod === 'client_secret_post' || authMethod === 'client_secret_basic';
+    const requiresSecret = isConfidentialClient(client);
 
     if (requiresSecret && !clientSecret) {
       return createOAuthError('invalid_client', 'client_secret is required for this client');
@@ -727,16 +770,36 @@ export class OAuthProvider {
   async revokeToken(token: string, clientId: string): Promise<boolean> {
     const tokenHash = hashToken(token);
 
-    const result = await this.sql`
-      UPDATE oauth_tokens
-      SET revoked_at = NOW()
-      WHERE token_hash = ${tokenHash}
-        AND client_id = ${clientId}
-        AND revoked_at IS NULL
-      RETURNING id
-    `;
+    return this.sql.begin(async (tx) => {
+      // Share refresh's client mutex, then take the revocation statement's
+      // snapshot so it includes access tokens committed by an in-flight refresh.
+      await tx`
+        SELECT id FROM oauth_clients WHERE id = ${clientId} FOR UPDATE
+      `;
+      // Revoking a refresh token also revokes the access tokens minted from it;
+      // revoking an access token revokes only that token.
+      const [result] = await tx`
+        WITH revoked AS (
+          UPDATE oauth_tokens
+          SET revoked_at = NOW()
+          WHERE token_hash = ${tokenHash}
+            AND client_id = ${clientId}
+            AND revoked_at IS NULL
+          RETURNING id, token_type
+        ), minted_access AS (
+          -- Runs to completion although the result never reads it.
+          UPDATE oauth_tokens
+          SET revoked_at = NOW()
+          WHERE client_id = ${clientId}
+            AND token_type = 'access'
+            AND revoked_at IS NULL
+            AND parent_token_id IN (SELECT id FROM revoked WHERE token_type = 'refresh')
+        )
+        SELECT count(*)::int AS revoked FROM revoked
+      `;
 
-    return result.length > 0;
+      return (result as { revoked: number }).revoked > 0;
+    });
   }
 
   /**
