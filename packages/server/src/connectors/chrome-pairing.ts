@@ -12,7 +12,6 @@
 import type { ManageConnectionsResult } from '@lobu/core/contracts/tools/manage-connections';
 import { buildConnectionSetupContinuation } from '../tools/admin/helpers/connect-setup-continuation';
 import { getDb } from '../db/client';
-import { isChromeNamespaceConnectorKey } from '../utils/connector-execution-placement';
 import { CHROME_WEB_STORE_EXTENSION_ID } from '../utils/cors-origin';
 import { DEVICE_WORKER_FRESH_INTERVAL } from '../utils/device-liveness';
 import { buildConnectorAppUrl } from '../utils/url-builder';
@@ -26,20 +25,19 @@ export const CHROME_INSTALL_INSTRUCTIONS =
   'If no Chrome browser is paired yet, have the user install the Lobu Chrome extension from install_url and sign in to Lobu in it to pair the browser.';
 
 /**
- * The extension-advertised connector a requested key means, or null when the
- * key is not part of the Chrome family. The catalog app id resolves to the
- * base `chrome` connector, which is what pairing creates.
+ * Pairing alone creates only the base `chrome` connection. The `chrome.*`
+ * sub-connectors (history, bookmarks, downloads) also need an optional
+ * extension permission granted after install, so they keep the normal path.
  */
-function chromeConnectorKey(requestedKey: string): string | null {
-  if (requestedKey === CHROME_APP_ID) return 'chrome';
-  return isChromeNamespaceConnectorKey(requestedKey) ? requestedKey : null;
+function isBaseChromeRequest(requestedKey: string): boolean {
+  return requestedKey === 'chrome' || requestedKey === CHROME_APP_ID;
 }
 
 /** Words a connector-discovery query can match to surface Chrome pairing. */
 export const CHROME_DISCOVERY_TEXT = 'Chrome browser extension tabs';
 
 /**
- * The pairing continuation for a Chrome-family connect by a user with no
+ * The pairing continuation for a base Chrome connect by a user with no
  * Chrome browser paired to this workspace, or null when the normal connect
  * path applies (another key, a service caller, or a browser already paired).
  */
@@ -50,8 +48,7 @@ export async function chromePairingContinuation(params: {
   ownerSlug: string | null | undefined;
   baseUrl: string | undefined;
 }): Promise<ManageConnectionsResult | null> {
-  const connectorKey = chromeConnectorKey(params.connectorKey);
-  if (!connectorKey || !params.userId) return null;
+  if (!isBaseChromeRequest(params.connectorKey) || !params.userId) return null;
   const sql = getDb();
   const [paired] = await sql`
     SELECT 1 FROM device_workers
@@ -64,7 +61,7 @@ export async function chromePairingContinuation(params: {
   if (paired) return null;
   return buildConnectionSetupContinuation({
     action: 'connect',
-    connectorKey,
+    connectorKey: 'chrome',
     setupFamily: 'browser',
     nextAction: 'pair_browser',
     instructions:
@@ -76,11 +73,13 @@ export async function chromePairingContinuation(params: {
     completionCheck: {
       call: {
         sdk_method: 'connections.list',
-        arguments: [{ connector_key: connectorKey, status: 'active' }],
+        // The caller's own row: an admin's list also returns teammates'
+        // Chrome connections, which say nothing about this user's pairing.
+        arguments: [{ connector_key: 'chrome', status: 'active', created_by: params.userId }],
       },
-      success_when: { path: 'connections[].connector_key', includes: connectorKey },
+      success_when: { path: 'connections[].connector_key', includes: 'chrome' },
       poll_interval_ms: 5000,
-      description: 'Poll until pairing creates an active Chrome connection.',
+      description: "Poll until pairing creates this user's active Chrome connection.",
     },
   });
 }

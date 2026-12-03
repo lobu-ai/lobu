@@ -126,7 +126,7 @@ async function handleConnectImpl(
         )
       : undefined;
 
-  // The Chrome family exists only once the user's extension pairs and
+  // The base Chrome connector exists only once the user's extension pairs and
   // advertises it, so the step to hand back is pairing, not "not found".
   const chromePairing = await chromePairingContinuation({
     connectorKey: args.connector_key,
