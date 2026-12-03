@@ -110,5 +110,5 @@ export function failedOperationNextAction(
 export function timedOutOperationNextAction(claimed: boolean): string {
 	return claimed
 		? "This action started and the wait ended before it reported a result, so it may have taken effect; a result that arrives late is not recorded. Check the target's current state before running it again."
-		: "This run was never picked up, so the action did not run, and it will not start later. Run it again once its device is online and free (the error says what the device was doing); if it stays unavailable, tell the user which device needs attention.";
+		: "This run was never picked up, so the action did not run, and it will not start later. Run it again with a new idempotency_key (the same key replays this timeout) once its device is online and free (the error says what the device was doing); if it stays unavailable, tell the user which device needs attention.";
 }

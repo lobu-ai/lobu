@@ -877,6 +877,41 @@ describe("operations.execute backend lifecycle", () => {
 		expect(runs).toHaveLength(1);
 	});
 
+	it("replays a keyed run_sdk execute retried from a new MCP session instead of rejecting it", async () => {
+		// An external agent whose first call ended ambiguously usually retries
+		// from a reconnected MCP session or a new conversation. Same principal,
+		// same input, same key: it must get the original run back, not a 409
+		// that invites it to mint a fresh key and send twice.
+		const { runSdkScript } = await import("../../tools/sdk_run");
+		const key = "operation-backend-test:cross-session-replay";
+		const script = `export default async (ctx, client) => client.operations.execute({
+			connection_id: ${localConnectionId}, operation_key: 'echo',
+			input: { value: 'cross-session-once' }, idempotency_key: '${key}'
+		})`;
+		const run = (mcpSessionId: string) =>
+			runSdkScript({ script, title: "Send once" }, {} as Env, { ...ctx, mcpSessionId }) as Promise<{
+				success: boolean;
+				return_value?: { run_id: number; status: string };
+				error?: unknown;
+			}>;
+
+		const first = await run("synthetic-session-first");
+		const retry = await run("synthetic-session-retry");
+
+		expect(first.return_value?.status).toBe("completed");
+		expect(retry.error).toBeUndefined();
+		expect(retry.return_value).toMatchObject({ status: "completed", run_id: first.return_value?.run_id });
+		const runs = await getTestDb()`
+			SELECT run_metadata->'browser_context'->>'flow_id' AS flow_id FROM runs
+			WHERE organization_id = ${orgId}
+			  AND run_type = 'action'
+			  AND action_idempotency_key = ${key}
+		`;
+		expect(runs).toHaveLength(1);
+		// The replay keeps the original run's browser owner.
+		expect(runs[0].flow_id).toMatch(/^mcp:/);
+	});
+
 	it("binds an action and its feedback record to the trusted Automation window", async () => {
 		const execute = () =>
 			manageOperations(
