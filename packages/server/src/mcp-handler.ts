@@ -841,6 +841,9 @@ function createServerForContext(
           };
         }
       }
+      if (tool?.outputSchema && !softError) {
+        logger.error({ tool_name: name }, '[mcp] Tool result did not match its output schema');
+      }
       return {
         content: [{ type: 'text' as const, text }, ...attachedContent, ...noticeContent],
         _meta: resultMeta,

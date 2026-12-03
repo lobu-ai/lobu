@@ -28,11 +28,12 @@
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';
-import { search } from '../../../tools/search';
+import { search, UnifiedSearchResultSchema } from '../../../tools/search';
 import { saveContent } from '../../../tools/save_content';
 import { getDb } from '../../../db/client';
 import type { Env } from '../../../index';
 import type { ToolContext } from '../../../tools/registry';
+import { validateToolResult } from '../../../tools/validate-args';
 import {
   SUBSTRING_RECALL_LOCK_NAMESPACE,
   SUBSTRING_RECALL_SLOTS,
@@ -219,7 +220,11 @@ describe('search_memory > recall contract', () => {
 
     const result = await search(args, env, ctx);
     expect(result.coverage?.status).toBe('complete');
-    expect(result.content?.map((row) => row.id)).toContain(substringOnly.id);
+    const textHit = result.content?.find((row) => row.id === substringOnly.id);
+    expect(textHit).toBeDefined();
+    expect(textHit?.similarity).toBeUndefined();
+    expect(result.content?.find((row) => row.id === strongIds[0])?.similarity).toBeCloseTo(STRONG_SIM);
+    expect(validateToolResult(UnifiedSearchResultSchema, result)).not.toBeNull();
   });
 
   it('opens an exact content id from reviewer-style "memory <id>" language', async () => {
