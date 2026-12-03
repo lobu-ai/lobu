@@ -49,7 +49,7 @@ import type { GetContentResult, IndexingStatus, IndexingStatusFields } from './t
 import { parseJson, parseRecordArray, toNullableScore } from './types';
 import { stableJson } from '../../utils/insert-event';
 import { sourceReadScopeFromToolContext } from '../../authz/scope';
-import { entityReadRestrictions } from '../../authz/entity-read-policy';
+import { type EntityReadRestrictions, entityReadRestrictions } from '../../authz/entity-read-policy';
 
 // ============================================
 // Content Query (inlined from automation-content-query)
@@ -193,6 +193,7 @@ async function queryContentData(
 ): Promise<{
   sourcesContent: Record<string, unknown[]>;
   eventSourceNames: ReadonlySet<string>;
+  readRestrictions: EntityReadRestrictions;
   page?: { has_more: boolean; next_cursor?: { occurred_at: string; id: number } };
   sourcesPage: Record<string, { returned: number; limit: number; has_more: boolean; next_cursor?: string; window_axis?: string; feed_id?: number }>;
   sourcePages: SourceWindowPage[];
@@ -546,6 +547,7 @@ async function queryContentData(
   return {
     sourcesContent: results as Record<string, unknown[]>,
     eventSourceNames,
+    readRestrictions,
     sourcesPage,
     sourcePages,
     requiredSources,
@@ -1034,11 +1036,21 @@ export async function handleAutomationMode(
     sourcesPage,
   } = contentData;
   // Later passes only trim these event sources, so one lookup covers every
-  // normalization below.
+  // normalization below. Custom event SQL may project any id, so the lookup
+  // applies the same event visibility the sources were read under.
   const indexingStatuses = await loadIndexingStatuses(
     sql,
     eventSourceIds(sourcesContent, eventSourceNames),
-    automation.organization_id as string
+    automation.organization_id as string,
+    {
+      scope: {
+        organizationId: automation.organization_id as string,
+        principal: visibilityUserId,
+        personalMemoryPrincipal: null,
+      },
+      restrictions: contentData.readRestrictions,
+      excludeWorkspaceAudit: context.excludeWorkspaceAudit === true,
+    }
   );
   let allContent = normalizeEventSources(sourcesContent, eventSourceNames, indexingStatuses);
 

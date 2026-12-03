@@ -10,6 +10,7 @@ import type { ToolContext } from '../registry';
 import { ToolUserError } from '../../utils/errors';
 import { readArrivalHorizon } from '../../utils/window-utils';
 import { getJwtSecret } from '../../utils/jwt';
+import { indexingStatusFields, loadIndexingStatuses } from './render';
 import type { GetContentArgs } from './schema';
 import type { GetContentResult } from './types';
 
@@ -144,9 +145,11 @@ export async function readAutomationChanges(sql: DbClient, args: GetContentArgs,
     resource_type: row.metadata?.resource_type ?? undefined, delivery_id: row.origin_id,
     label: row.title ?? '', input_text: '',
   }).length > 0).map(({ position: _position, ...row }) => ({ ...row, id: Number(row.id), connection_id: Number(row.connection_id), feed_id: Number(row.feed_id) }));
+  const indexingStatuses = await loadIndexingStatuses(sql, content.map(row => row.id), ctx.organizationId);
   const last = scanned.at(-1);
   return {
-    content, total: null, page: { limit, offset: 0, has_more: hasMore },
+    content: content.map(row => ({ ...row, ...indexingStatusFields(indexingStatuses, row.id) })),
+    total: null, page: { limit, offset: 0, has_more: hasMore },
     ...(hasMore && last ? { next_cursor: encodeCursor({ fingerprint, start, end,
       // Lossless PG text, not JS Date: several arrivals can share a millisecond.
       after: { at: last.position, id: Number(last.id) } }, env) } : {

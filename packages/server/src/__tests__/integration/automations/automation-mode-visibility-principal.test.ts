@@ -7,6 +7,7 @@ import {
   handleAutomationMode,
 } from '../../../tools/get_content/automation-mode';
 import { getContent } from '../../../tools/get_content/handler';
+import { getConfiguredEmbeddingModel } from '../../../utils/embeddings';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   createTestAgent,
@@ -138,6 +139,34 @@ describe('Automation private-connection visibility', () => {
     for (const item of (ownerRead as { content: unknown[] }).content) {
       expect(item).toMatchObject({ indexing_status: 'pending', searchable: false });
     }
+
+    // Custom event SQL can project any id. A row the owner may read that names
+    // the admin's private event must not reveal that event's status.
+    const model = getConfiguredEmbeddingModel();
+    const vector = `[${Array.from({ length: 768 }, (_, i) => (i === 0 ? 1 : 0)).join(',')}]`;
+    await sql`
+      INSERT INTO event_embeddings (event_id, chunk_index, embedding, embedding_model)
+      VALUES (${adminPrivate.id}, 0, ${vector}::vector, ${model})
+    `;
+    const projected = (await workspace.owner.automations.create({
+      entity_id: entity.id,
+      slug: 'automation-visibility-projected-id',
+      name: 'Automation Visibility Projected Id',
+      prompt: 'Summarize the visible content.',
+      managed_agent_id: agent.agentId,
+      sources: [{
+        name: 'content',
+        query: `SELECT ${adminPrivate.id}::bigint AS id, occurred_at, created_at, payload_text FROM events WHERE id = ${orgVisible.id}`,
+      }],
+    })) as { automation_id: string };
+    const projectedRead = (await workspace.owner.knowledge.read({
+      automation_id: Number(projected.automation_id),
+      since,
+      until,
+    })) as { content: Array<{ id: number }> };
+    expect(projectedRead.content).toEqual([
+      expect.objectContaining({ id: adminPrivate.id, indexing_status: 'not_applicable', searchable: false }),
+    ]);
 
     const adminRead = await workspace.admin.knowledge.read({
       automation_id: automationId,

@@ -1304,6 +1304,7 @@ describe('getContent > per-row indexing_status', () => {
   let previousModelId: number;
   let pendingId: number;
   let noTextId: number;
+  let noTextWithVectorId: number;
   let supersededId: number;
   let headId: number;
   let bobPrivateId: number;
@@ -1370,6 +1371,8 @@ describe('getContent > per-row indexing_status', () => {
     });
     pendingId = await row('indexingprobe awaiting the embed backfill');
     noTextId = await row('');
+    // A vector supplied inline does not change the contract: no text is not_applicable.
+    noTextWithVectorId = await row('', { embedding: vector(5) });
     bobPrivateId = await row('indexingprobe bob private embedded row', {
       connection_id: bobPrivate.id,
       embedding: vector(3),
@@ -1407,6 +1410,7 @@ describe('getContent > per-row indexing_status', () => {
       [previousModelId, 'pending'],
       [pendingId, 'pending'],
       [noTextId, 'not_applicable'],
+      [noTextWithVectorId, 'not_applicable'],
       [supersededId, 'superseded'],
       [headId, 'pending'],
     ]);
@@ -1424,7 +1428,15 @@ describe('getContent > per-row indexing_status', () => {
   it('content_ids: one row per status for a member; an id the member cannot read stays absent', async () => {
     const result = await getContent(
       {
-        content_ids: [completedId, previousModelId, pendingId, noTextId, supersededId, bobPrivateId],
+        content_ids: [
+          completedId,
+          previousModelId,
+          pendingId,
+          noTextId,
+          noTextWithVectorId,
+          supersededId,
+          bobPrivateId,
+        ],
         limit: 100,
       } as never,
       {} as never,
@@ -1440,15 +1452,31 @@ describe('getContent > per-row indexing_status', () => {
     expect(validateToolResult(GetContentResultSchema, result)).not.toBeNull();
   });
 
+  // Rows each branch must return, so a branch cannot pass by dropping the row
+  // whose status it is meant to prove.
+  const current = () => [completedId, previousModelId, pendingId, noTextId, noTextWithVectorId, headId];
   it.each([
-    { branch: 'date listing', args: () => ({ entity_id: entity.id, limit: 100 }) },
-    { branch: 'score listing', args: () => ({ entity_id: entity.id, sort_by: 'score', limit: 100 }) },
-    { branch: 'include_superseded', args: () => ({ entity_id: entity.id, include_superseded: true, limit: 100 }) },
-    { branch: 'text query', args: () => ({ query: 'indexingprobe', limit: 100 }) },
-  ])('$branch: every row carries the status the exact read reports', async ({ args }) => {
+    { branch: 'date listing', args: () => ({ entity_id: entity.id, limit: 100 }), returns: current },
+    {
+      branch: 'score listing',
+      args: () => ({ entity_id: entity.id, sort_by: 'score', limit: 100 }),
+      returns: current,
+    },
+    {
+      branch: 'include_superseded',
+      args: () => ({ entity_id: entity.id, include_superseded: true, limit: 100 }),
+      returns: () => [...current(), supersededId],
+    },
+    {
+      branch: 'text query',
+      args: () => ({ query: 'indexingprobe', limit: 100 }),
+      returns: () => [completedId, previousModelId, pendingId, headId],
+    },
+  ])('$branch: every row carries the status the exact read reports', async ({ args, returns }) => {
     const result = await getContent(args() as never, {} as never, memberCtx(aliceUser.id));
     const statuses = statusOf(result.content);
-    expect(statuses.size).toBeGreaterThan(0);
+    for (const id of returns()) expect(statuses.has(id)).toBe(true);
+    expect(statuses.has(bobPrivateId)).toBe(false);
     for (const [id, status] of statuses) {
       expect(expected.has(id)).toBe(true);
       expect(status).toEqual(asStatus(expected.get(id)!));

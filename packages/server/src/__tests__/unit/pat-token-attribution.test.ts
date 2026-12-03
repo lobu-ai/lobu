@@ -8,7 +8,7 @@ async function render(
   includePrivateAttribution: boolean
 ) {
   const [item] = await buildContentItems({
-    sql: Object.assign(async () => [], { unsafe: () => '' }) as unknown as DbClient,
+    sql: Object.assign(async () => [], { unsafe: async () => [] }) as unknown as DbClient,
     rawContent: [{
       id: 1,
       semantic_type: 'audit',

@@ -107,12 +107,13 @@ export function hasEmbeddableTextSql(eventAlias: string): string {
 /**
  * SQL expression: the semantic-index readiness of the event aliased
  * `eventAlias` under `model`, as one of 'completed', 'pending',
- * 'not_applicable' and, with `superseded: true`, 'superseded'.
+ * 'not_applicable' and, with `superseded: true`, 'superseded'. Checked in
+ * this order:
  *
  * - superseded: a newer row replaced it; supersede deletes its vectors and the
  *   backfill skips it, so it never returns to search.
- * - completed: a representative vector exists under `model`.
  * - not_applicable: no payload text, so the backfill never queues it.
+ * - completed: a representative vector exists under `model`.
  * - pending: the backfill still has to embed it, including every row embedded
  *   only under a previous model.
  */
@@ -124,8 +125,8 @@ export function indexingStatusSql(
   const e = eventAlias;
   return `CASE
     ${options.superseded ? `WHEN ${e}.superseded_by IS NOT NULL THEN 'superseded'` : ''}
-    WHEN NOT ${needsEmbeddingSql(e, model)} THEN 'completed'
     WHEN NOT ${hasEmbeddableTextSql(e)} THEN 'not_applicable'
+    WHEN NOT ${needsEmbeddingSql(e, model)} THEN 'completed'
     ELSE 'pending'
   END`;
 }
