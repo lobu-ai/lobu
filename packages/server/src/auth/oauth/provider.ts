@@ -454,16 +454,22 @@ export class OAuthProvider {
         WHERE t.token_hash = ${tokenHash}
           AND t.token_type = 'refresh'
           AND t.revoked_at IS NOT NULL
-          AND EXISTS (
-            SELECT 1 FROM oauth_tokens used
-            WHERE used.token_type = 'refresh'
-              AND used.parent_token_id IN (
-                SELECT t.id
-                UNION ALL
-                SELECT sibling.id FROM oauth_tokens sibling
-                WHERE sibling.parent_token_id = t.parent_token_id
-                  AND sibling.token_type = 'refresh'
-              )
+          AND (
+            EXISTS (
+              SELECT 1 FROM oauth_tokens used
+              WHERE used.parent_token_id = t.id
+                AND used.token_type = 'refresh'
+            )
+            OR EXISTS (
+              SELECT 1 FROM oauth_tokens sibling
+              WHERE sibling.parent_token_id = t.parent_token_id
+                AND sibling.token_type = 'refresh'
+                AND EXISTS (
+                  SELECT 1 FROM oauth_tokens used
+                  WHERE used.parent_token_id = sibling.id
+                    AND used.token_type = 'refresh'
+                )
+            )
           )
       `;
       if (rows.length === 0) return;
