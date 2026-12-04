@@ -509,7 +509,7 @@ esac
 SHIM
 chmod +x "$workflow_tmp/bin/gh"
 export POLICY_STATE="$workflow_tmp"
-for scenario in docs pending runtime self-exempt superseded workflow-run workflow-run-empty; do
+for scenario in docs pending runtime self-exempt superseded missing-pr; do
   new_repo
   mkdir -p "$tmp_repo/scripts/lib"
   cp "$repo_root/scripts/lib/review-skip.sh" "$tmp_repo/scripts/lib/"
@@ -529,11 +529,10 @@ for scenario in docs pending runtime self-exempt superseded workflow-run workflo
   unset POLICY_LATEST_HEAD
   [ "$scenario" != pending ] || POLICY_GREEN=false
   [ "$scenario" != superseded ] || export POLICY_LATEST_HEAD="$POLICY_BASE"
-  if [[ "$scenario" == workflow-run* ]]; then
-    jq -n --arg h "$POLICY_HEAD" --arg scenario "$scenario" '{workflow_run:{head_sha:$h,pull_requests:(if $scenario == "workflow-run-empty" then [] else [{number:1}] end)}}' > "$workflow_tmp/event.json"
-  else
-    jq -n --arg h "$POLICY_HEAD" '{pull_request:{number:1,head:{sha:$h}}}' > "$workflow_tmp/event.json"
-  fi
+  pull_requests='[{"number":1}]'
+  [ "$scenario" != missing-pr ] || pull_requests='[]'
+  jq -n --arg h "$POLICY_HEAD" --argjson prs "$pull_requests" \
+    '{workflow_run:{head_sha:$h,pull_requests:$prs}}' > "$workflow_tmp/event.json"
   git -C "$tmp_repo" remote add origin "$tmp_repo"
   git -C "$tmp_repo" checkout -q --detach main
   : > "$workflow_tmp/posts"
@@ -543,7 +542,7 @@ for scenario in docs pending runtime self-exempt superseded workflow-run workflo
     bash "$workflow_tmp/run.sh") > "$workflow_tmp/output" 2>&1 || {
       cat "$workflow_tmp/output" >&2; fail "policy workflow failed: $scenario";
     }
-  if [ "$scenario" = docs ] || [[ "$scenario" == workflow-run* ]]; then
+  if [ "$scenario" = docs ] || [ "$scenario" = missing-pr ]; then
     [ "$(wc -l < "$workflow_tmp/posts" | tr -d ' ')" = 1 ] || fail "safe CI-green diff did not auto-pass: $scenario"
   else
     [ ! -s "$workflow_tmp/posts" ] || fail "unsafe, stale or CI-pending diff auto-passed: $scenario"
