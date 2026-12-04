@@ -13,6 +13,12 @@
 import { type Static, Type } from "@sinclair/typebox";
 
 export const GetContentSchema = Type.Object({
+  indexing_status: Type.Optional(
+    Type.Literal("pending", {
+      description:
+        "List stored content awaiting semantic indexing. Requires agent_id, entity_id, or content_ids. Supports date order, limit, offset, and include_total. Total is null above 10,000 matches. While the current model's queue is being reconciled, retry after a 503. For a readiness check, request limit: 1 and check that content is empty.",
+    })
+  ),
   view: Type.Optional(
     Type.Literal("changes", {
       description:

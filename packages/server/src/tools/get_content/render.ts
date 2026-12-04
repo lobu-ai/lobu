@@ -242,6 +242,8 @@ export async function buildContentItems(opts: {
   ownerSlug: string | null;
   baseUrl: string | undefined;
   includePrivateAttribution: boolean;
+  /** Status already checked by the same snapshot that selected every row. */
+  indexingStatus?: IndexingStatus;
 }): Promise<ReadKnowledgeItem[]> {
   const {
     sql,
@@ -250,6 +252,7 @@ export async function buildContentItems(opts: {
     ownerSlug,
     baseUrl,
     includePrivateAttribution,
+    indexingStatus,
   } = opts;
 
   // Score and text-search paths intentionally return slimmer rows than exact
@@ -341,11 +344,9 @@ export async function buildContentItems(opts: {
         LIMIT ${uniqueParentIds.length}
       `
       : Promise.resolve([] as Array<Record<string, unknown>>),
-    loadIndexingStatuses(
-      sql,
-      rawContent.map((f) => Number(f.id)),
-      organizationId
-    ),
+    indexingStatus
+      ? new Map(rawContent.map((f) => [Number(f.id), indexingStatus]))
+      : loadIndexingStatuses(sql, rawContent.map((f) => Number(f.id)), organizationId),
   ]);
 
   const attributionMap = new Map<number, ContentRow>();
