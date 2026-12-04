@@ -1,6 +1,6 @@
 {
   "name": "@lobu/promptfoo-provider",
-  "version": "25.0.0",
+  "version": "26.0.0",
   "description": "promptfoo custom provider for running evals against a Lobu agent",
   "type": "module",
   "main": "dist/index.js",
