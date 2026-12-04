@@ -1,26 +1,27 @@
 -- migrate:up
 -- lobu:no-quiesce -- additive derived queue and trigger; existing event writers keep the same contract
 
-CREATE TABLE public.event_embedding_outbox (
+CREATE TABLE IF NOT EXISTS public.event_embedding_outbox (
   event_id bigint PRIMARY KEY REFERENCES public.events(id) ON DELETE CASCADE,
   organization_id text NOT NULL,
   enqueued_at timestamptz NOT NULL DEFAULT now(),
+  -- squawk-ignore prefer-bigint-over-int -- a per-event retry counter that increments at most once per minute
   attempts int NOT NULL DEFAULT 0,
   next_attempt_at timestamptz NOT NULL DEFAULT now()
 );
 
 -- squawk-ignore require-concurrent-index-creation -- the outbox is empty in this transaction
-CREATE INDEX event_embedding_outbox_organization_due_idx
+CREATE INDEX IF NOT EXISTS event_embedding_outbox_organization_due_idx
   ON public.event_embedding_outbox (organization_id, next_attempt_at, enqueued_at, event_id);
 
-CREATE TABLE public.event_embedding_reconcile (
+CREATE TABLE IF NOT EXISTS public.event_embedding_reconcile (
   embedding_model text PRIMARY KEY,
   cursor_created_at timestamptz,
   cursor_id bigint,
   completed_at timestamptz
 );
 
-CREATE FUNCTION public.sync_event_embedding_outbox()
+CREATE OR REPLACE FUNCTION public.sync_event_embedding_outbox()
   RETURNS trigger
   LANGUAGE plpgsql
   SET search_path = pg_catalog
@@ -39,7 +40,7 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_sync_event_embedding_outbox
+CREATE OR REPLACE TRIGGER trg_sync_event_embedding_outbox
   AFTER INSERT OR UPDATE OF superseded_by ON public.events
   FOR EACH ROW EXECUTE FUNCTION public.sync_event_embedding_outbox();
 
