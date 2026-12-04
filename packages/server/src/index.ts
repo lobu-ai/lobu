@@ -18,7 +18,7 @@ import { HTTPException } from "hono/http-exception";
 import { LOBU_LOGO_PNG_BASE64 } from "./assets/logo";
 import { createAuth } from "./auth";
 import { withAuthClientIP } from "./auth/abuse-protection";
-import { resolveBaseUrl } from "./auth/base-url";
+import { resolveBaseUrl, safeParseUrl } from "./auth/base-url";
 import { getAuthConfig as getAuthConfigFromEnv } from "./auth/config";
 import { mcpAuth } from "./auth/middleware";
 import { oauthRoutes } from "./auth/oauth/routes";
@@ -2031,11 +2031,17 @@ app.get("*", async (c) => {
 	// Behind the TLS-terminating proxy the request URL is plain http, so read
 	// the served origin the way OAuth discovery does. The serving host is kept
 	// (no PUBLIC_GATEWAY_URL override): a workspace host advertises itself.
-	const baseUrl = resolveBaseUrl({
-		header: c.req.header.bind(c.req),
-		url: c.req.url,
-		skipEnvOverride: true,
-	});
+	const resolvedBaseUrl = safeParseUrl(
+		resolveBaseUrl({
+			header: c.req.header.bind(c.req),
+			url: c.req.url,
+			skipEnvOverride: true,
+		}),
+	);
+	const baseUrl =
+		resolvedBaseUrl?.protocol === "http:" || resolvedBaseUrl?.protocol === "https:"
+			? resolvedBaseUrl
+			: c.req.url;
 	// Unknown paths fall through to this discovery blob. Browsers hit it for
 	// `/favicon.ico`, `/apple-touch-icon.png`, etc. before those assets exist —
 	// without `no-store` a CDN caches the JSON for that path and keeps serving it
