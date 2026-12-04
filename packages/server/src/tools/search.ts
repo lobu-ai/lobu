@@ -2005,21 +2005,29 @@ async function countSemanticPending(gate: AuthzScope, ctx: RecallContext): Promi
   const readPredicate = eventReadPolicySql(restrictions, 'f', params);
   const timeout = AbortSignal.timeout(SEMANTIC_PENDING_TIMEOUT_MS);
   const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout;
+  // LIMIT inside the lateral lookup keeps the workspace queue on the outside
+  // of the join. Stale statistics can otherwise put all historical events first.
   try {
     const [row] = await boundedQuery<{ count: number }>(getDb(), `
       SELECT (SELECT count(*)::int FROM (
         SELECT 1 FROM event_embedding_outbox q
-        JOIN events f ON f.id = q.event_id AND f.organization_id = q.organization_id
-        WHERE q.organization_id = $1 AND f.superseded_by IS NULL
-          AND ($3::text IS NULL OR f.metadata->>'agent_id' = $3::text)
-          AND ${hasEmbeddableTextSql('f')}
-          AND ${needsEmbeddingSql('f', model)}
-          AND ${INTERNAL_OPS_EXCLUSION_SQL}
-          AND ${RECALL_BOOKKEEPING_EXCLUSION_SQL}
-          AND ${readPredicate}
-          ${ctx.excludeWorkspaceAudit ? `AND NOT (f.metadata ? '_lobu_workspace_audit')` : ''}
-          ${visibility.sql}
-          ${entityPredicate}
+        JOIN LATERAL (
+          SELECT 1 FROM events f
+          WHERE f.id = q.event_id AND f.organization_id = q.organization_id
+            AND f.superseded_by IS NULL
+            AND ($3::text IS NULL OR f.metadata->>'agent_id' = $3::text)
+            AND ${hasEmbeddableTextSql('f')}
+            AND ${needsEmbeddingSql('f', model)}
+            AND ${INTERNAL_OPS_EXCLUSION_SQL}
+            AND ${RECALL_BOOKKEEPING_EXCLUSION_SQL}
+            AND ${readPredicate}
+            ${ctx.excludeWorkspaceAudit ? `AND NOT (f.metadata ? '_lobu_workspace_audit')` : ''}
+            ${visibility.sql}
+            ${entityPredicate}
+          LIMIT 1
+        ) visible_event ON true
+        WHERE q.organization_id = $1
+        ORDER BY q.next_attempt_at, q.enqueued_at, q.event_id
         LIMIT ${SEMANTIC_PENDING_LIMIT + 1}
       ) visible) AS count
       FROM event_embedding_reconcile
