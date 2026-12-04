@@ -6,11 +6,14 @@ import {
 } from "@lobu/connector-sdk";
 import { macDeviceConnectorSpecs } from "./mac-definitions.js";
 import { osShellDeviceConnector } from "./os-shell.js";
+import { sqliteFileDeviceConnector } from "./sqlite-file.js";
 
 export const macDeviceConnectorDefinitions = defineDeviceConnector(
-  [...macDeviceConnectorSpecs, osShellDeviceConnector].sort((left, right) =>
-    left.key.localeCompare(right.key)
-  )
+  [
+    ...macDeviceConnectorSpecs,
+    osShellDeviceConnector,
+    sqliteFileDeviceConnector,
+  ].sort((left, right) => left.key.localeCompare(right.key))
 ) as readonly DeviceConnectorDefinition[];
 
 export const macDeviceConnectorRegistry = Object.freeze(

@@ -7,6 +7,11 @@ import {
   runPackagedCliSupervisor,
 } from './daemon/automation-process.js';
 import {
+  configurePackagedSqliteChild,
+  INTERNAL_SQLITE_QUERY_ARG,
+  runPackagedSqliteChild,
+} from './daemon/builtins/sqlite-file.js';
+import {
   INTERNAL_ACP_ADAPTER_ARG,
   MAC_DAEMON_CREDENTIAL_REJECTED_EXIT,
   macDeviceDaemonExitCode,
@@ -151,6 +156,10 @@ async function main(): Promise<void> {
 }
 
 async function start(): Promise<void> {
+  if (process.argv[2] === INTERNAL_SQLITE_QUERY_ARG) {
+    runPackagedSqliteChild();
+    return;
+  }
   if (process.argv[2] === INTERNAL_CLI_SUPERVISOR_ARG) {
     runPackagedCliSupervisor(process.argv.slice(3));
     return;
@@ -180,6 +189,7 @@ async function start(): Promise<void> {
     throw new Error(`unknown internal ACP adapter '${agentKind ?? ''}'`);
   }
   configureCliSupervisorCommand(process.execPath, packagedDaemonArgs(INTERNAL_CLI_SUPERVISOR_ARG));
+  configurePackagedSqliteChild(packagedDaemonArgs(INTERNAL_SQLITE_QUERY_ARG));
   await main();
 }
 

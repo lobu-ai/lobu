@@ -1,3 +1,4 @@
+import { deviceQueryAction } from "../../../../lib/device-query-contract";
 /**
  * Connect action handler: create connection + OAuth flow in one call.
  */
@@ -158,6 +159,12 @@ async function handleConnectImpl(
   }
 
   const setupUrl = buildSetupUrl({ connectorKey: args.connector_key });
+
+  if (deviceQueryAction(connector.options_schema)) {
+    return withFailureCode({
+      error: "Use connections.create in a device-owner web session to bind the SQLite file and its approval policy.",
+    }, "VALIDATION");
+  }
 
   // Reject a direct connect of an UNBOUND app_installation connection (no
   // installation_ref AND no other auth intent) — those are created only by the

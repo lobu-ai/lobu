@@ -4,6 +4,7 @@ import {
   type DeviceConnectorManifest,
 } from '@lobu/connector-sdk';
 import { deviceManifestHash } from '@lobu/connector-sdk/device-manifest-hash';
+import { deviceQueryOptions } from '../lib/device-query-contract';
 import type { DbClient } from '../db/client';
 import { deviceServesWorkspaceSql } from '../utils/device-home';
 import type { ConnectorMetadata } from '../utils/connector-compiler';
@@ -73,7 +74,9 @@ export function deviceManifestToConnectorMetadata(manifest: DeviceConnectorManif
     feeds: manifest.feeds_schema ?? {},
     actions: manifest.actions_schema ?? null,
     automationEvents: null,
-    optionsSchema: manifest.options_schema ?? null,
+    optionsSchema: manifest.query_action
+      ? deviceQueryOptions(manifest.options_schema, manifest.query_action)
+      : manifest.options_schema ?? null,
     faviconDomain: manifest.favicon_domain ?? null,
     mcpConfig: null,
     openapiConfig: null,
@@ -411,6 +414,14 @@ function normalizeManifest(raw: unknown): DeviceConnectorManifest {
   rejectRemovedEntityLinks(feedsSchema);
   const actionsSchema = optionalRecord(raw, 'actions_schema');
   rejectReservedActionKeys(actionsSchema);
+  const queryAction = optionalStringField(raw, 'query_action');
+  if (queryAction != null) {
+    const action = actionsSchema?.[queryAction];
+    if (!isRecord(action) || action.kind !== 'read' || action.key !== queryAction ||
+        (isRecord(action.annotations) && action.annotations.destructiveHint === true)) {
+      throw new Error('query_action must reference a declared read action');
+    }
+  }
   return {
     key,
     version,
@@ -426,6 +437,7 @@ function normalizeManifest(raw: unknown): DeviceConnectorManifest {
     feeds_schema: feedsSchema,
     actions_schema: actionsSchema,
     options_schema: optionalRecord(raw, 'options_schema'),
+    query_action: queryAction,
     manifest_hash: optionalStringField(raw, 'manifest_hash'),
   };
 }
@@ -542,7 +554,7 @@ function connectorKeyAllowedForPlatform(platform: string, key: string): boolean 
       // `local.directory`; one disallowed key rejects the whole manifest
       // payload. Drop this once MIN_CLIENT_VERSION excludes those builds.
       key === 'local.directory' ||
-      key === 'os.shell'
+      key === 'os.shell' || key === 'sqlite.file'
     );
   }
   if (platform === 'chrome-extension') {
@@ -556,7 +568,7 @@ function connectorKeyAllowedForPlatform(platform: string, key: string): boolean 
   // executes `bash --noprofile --norc -c` and returns structured output.
   // Keep this list tight - nothing browser/OS-UI based.
   if (platform === 'headless') {
-    return key === 'os.shell';
+    return key === 'os.shell' || key === 'sqlite.file';
   }
   return false;
 }

@@ -5,6 +5,7 @@ import {
   type DeviceConnectorManifest,
 } from "@lobu/connector-sdk";
 import { osShellDeviceConnector } from "./os-shell.js";
+import { sqliteFileDeviceConnector } from "./sqlite-file.js";
 
 /**
  * Device connectors a headless endpoint (`lobu daemon` on a server, VM, pod, or
@@ -15,6 +16,7 @@ import { osShellDeviceConnector } from "./os-shell.js";
  */
 export const headlessDeviceConnectorDefinitions = defineDeviceConnector([
   osShellDeviceConnector,
+  sqliteFileDeviceConnector,
 ]) as readonly DeviceConnectorDefinition[];
 
 export const headlessDeviceConnectorManifests: readonly DeviceConnectorManifest[] =

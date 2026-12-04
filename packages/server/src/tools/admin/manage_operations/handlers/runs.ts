@@ -1,3 +1,5 @@
+import { DEVICE_QUERY_RESULT_KEY } from "../../../../lib/device-query-contract";
+import { consumeDeviceQueryResult } from "../../../../lib/device-query-result";
 import { quotaRefusal } from "../../../../authz/operation-quota-admission";
 import { parseDependencyUnavailableError } from "../../../../connectors/dependency-unavailable";
 import { deepRedactSecrets } from "@lobu/core";
@@ -256,7 +258,8 @@ export async function handleListRuns(
   }
   const query = sql`
     SELECT r.id, r.run_type, r.automation_id AS automation_id, r.parent_run_id, r.connection_id, r.feed_id, r.connector_key, r.connector_version,
-           r.action_key AS operation_key, r.action_input AS input, r.action_output AS output,
+           r.action_key AS operation_key, r.action_input AS input,
+           CASE WHEN r.run_metadata->>${DEVICE_QUERY_RESULT_KEY} = 'true' THEN NULL ELSE r.action_output END AS output,
            r.approval_status, r.status, r.error_message, r.items_collected, r.checkpoint,
            r.run_metadata->>'error_code' AS stored_error_code,
            r.created_at, r.completed_at,
@@ -329,8 +332,10 @@ export async function handleGetRun(
   // transport lane (the list's default exclusion) stays unfetchable.
   const rows = await sql`
     SELECT r.id, r.automation_id AS automation_id, r.parent_run_id, r.connection_id, r.connector_key,
-           r.action_key AS operation_key, r.action_input AS input, r.action_output AS output,
+           r.action_key AS operation_key, r.action_input AS input,
+           CASE WHEN r.run_metadata->>${DEVICE_QUERY_RESULT_KEY} = 'true' THEN NULL ELSE r.action_output END AS output,
            r.approval_status, r.status, r.error_message, r.run_type,
+           r.run_metadata->>${DEVICE_QUERY_RESULT_KEY} = 'true' AS temporary_query,
            r.run_metadata->>'error_code' AS stored_error_code,
            r.created_at, r.completed_at,
            r.run_metadata->'operation_quota_receipt' AS quota_receipt,
@@ -357,7 +362,10 @@ export async function handleGetRun(
     LIMIT 1
   `;
 	if (rows.length === 0) return withFailureCode({ error: "Run not found" }, "NOT_FOUND");
-	const { stored_error_code, quota_receipt, ...row } = rows[0] as Record<string, unknown>;
+	const { stored_error_code, quota_receipt, temporary_query: temporaryQuery, ...row } = rows[0] as Record<string, unknown>;
+  if (temporaryQuery && row.status === "completed" && ctx.userId) {
+    row.output = await consumeDeviceQueryResult(Number(row.id), ctx.organizationId, { userId: ctx.userId });
+  }
 	return {
 		action: "get_run",
 		run: publicRunRecord(

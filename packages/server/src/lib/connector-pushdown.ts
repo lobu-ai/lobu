@@ -1,3 +1,7 @@
+import { deviceQueryAction } from './device-query-contract';
+import { readDeviceQueryResult } from './device-query-result';
+import type { ToolContext } from '../tools/registry';
+import type { Env } from '../index';
 /**
  * Pushdown: run a read-only query LIVE against a connection's source by invoking
  * its connector in `query` mode — no copy, no events. Used by query_sql when a
@@ -72,6 +76,7 @@ interface ConnectorQueryParams {
   signal?: AbortSignal;
   /** Admission class (`lib/source-admission.ts`): public visitors leave members a slot. */
   callerClass: SourceCallerClass;
+  deviceContext?: ToolContext;
 }
 
 interface QueryConnection {
@@ -80,12 +85,14 @@ interface QueryConnection {
   auth_profile_id: number | null;
   app_auth_profile_id: number | null;
   config: Record<string, unknown> | null;
+  device_query_options: unknown;
 }
 
 interface ConnectorQueryResult {
   rows: Record<string, unknown>[];
   columns: { name: string; type: string }[];
   total?: number;
+  truncated?: boolean;
 }
 
 /**
@@ -144,7 +151,11 @@ export async function runConnectorQuery(p: ConnectorQueryParams): Promise<Connec
     ? sql``
     : sql`${sql.unsafe(compileConnectionRowVisibility(p.scope, 'connections'))}`;
   const connRows = await sql`
-    SELECT id, connector_key, auth_profile_id, app_auth_profile_id, config
+    SELECT id, connector_key, auth_profile_id, app_auth_profile_id, config,
+      (SELECT cd.options_schema FROM connector_definitions cd
+       WHERE cd.organization_id = connections.organization_id AND cd.key = connections.connector_key
+         AND cd.status = 'active' AND cd.runtime IS NOT NULL
+       ORDER BY cd.updated_at DESC LIMIT 1) AS device_query_options
     FROM connections
     WHERE organization_id = ${p.scope.organizationId}
       AND slug = ${p.connectionSlug}
@@ -160,6 +171,8 @@ export async function runConnectorQuery(p: ConnectorQueryParams): Promise<Connec
     );
   }
   const conn = connRows[0] as QueryConnection;
+  const queryAction = deviceQueryAction(conn.device_query_options);
+  if (queryAction) return runDeviceQuery(p, Number(conn.id), queryAction, deadlineAt);
 
   // Identical concurrent reads in the same admission class share one run.
   // Members must not inherit an anonymous caller's queued slot or deadline.
@@ -180,6 +193,47 @@ export async function runConnectorQuery(p: ConnectorQueryParams): Promise<Connec
       slot.release({ rateLimited });
     }
   });
+}
+
+/** Device queries carry the original principal all the way through policy admission. */
+async function runDeviceQuery(
+  p: ConnectorQueryParams,
+  connectionId: number,
+  operationKey: string,
+  deadlineAt: number,
+): Promise<ConnectorQueryResult> {
+  if (!p.deviceContext?.userId) throw new ToolError('PERMISSION', 'A device query requires a signed-in caller.');
+  if (p.offset || p.sort || p.selection || p.exactMatch || p.config) {
+    throw new ToolError('VALIDATION', 'Use SQL for filtering and ordering a SQLite query. Device queries accept limit without offset or sort.');
+  }
+  const deadline = AbortSignal.timeout(resolvePushdownTimeoutMs(deadlineAt));
+  const signal = p.signal ? AbortSignal.any([p.signal, deadline]) : deadline;
+  const slot = await sourceAdmission.acquire(connectionId, { callerClass: p.callerClass, deadlineAt, signal });
+  try {
+    signal.throwIfAborted();
+    const { handleExecute } = await import('../tools/admin/manage_operations/handlers/execute');
+    const result = await handleExecute({
+      action: 'execute',
+      connection_id: connectionId,
+      operation_key: operationKey,
+      input: { sql: p.query, ...(p.limit !== undefined && { max_rows: p.limit }) },
+    }, { ...p.deviceContext, abortSignal: signal }, {} as Env, undefined, undefined, true);
+    const outcome = result as { status?: string; output?: unknown; error?: string; error_code?: ToolErrorCode };
+    if (outcome.status !== 'completed') {
+      if (deadline.aborted) throw new ToolError('UPSTREAM_TIMEOUT', 'The device query exceeded its deadline.');
+      const code = outcome.error_code ?? (outcome.status === 'timeout' ? 'UPSTREAM_TIMEOUT' : 'ACTION_FAILED');
+      throw new ToolError(code, outcome.error ?? 'The device query failed.');
+    }
+    const value = readDeviceQueryResult(outcome.output);
+    if (!value) throw new ToolError('ACTION_FAILED', 'The device query returned an invalid result.');
+    return {
+      rows: value.rows.map((row) => Object.fromEntries(value.columns.map((name, i) => [name, row[i]]))),
+      columns: value.columns.map((name) => ({ name, type: 'unknown' })),
+      truncated: value.truncated,
+    };
+  } finally {
+    slot.release({ rateLimited: false });
+  }
 }
 
 /** The admitted run: resolve code and credentials, then query once plus one recovery attempt. */

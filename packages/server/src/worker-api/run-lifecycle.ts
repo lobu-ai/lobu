@@ -9,6 +9,8 @@
 
 import { extendHeartbeatedTurnMarker, isStaleAgentTurnReport, lockAgentTurnRun, pendingAgentTurnInputs, recordAgentTurnCredentialProven } from '../runs/agent-turn-inputs';
 import { isSourceFeedRead } from '../lib/device-feed-read-protocol';
+import { DEVICE_QUERY_RESULT_KEY } from '../lib/device-query-contract';
+import { readDeviceQueryResult } from '../lib/device-query-result';
 import type {
 	CompleteActionRequest,
 	CompleteAuthRequest,
@@ -165,13 +167,14 @@ async function finalizeRun(
 async function readRunCompletionFlags(
 	sql: DbClient,
 	runId: number
-): Promise<{ browser: boolean; sourceRead: boolean; agentTurn: boolean }> {
+): Promise<{ browser: boolean; sourceRead: boolean; temporaryQuery: boolean; agentTurn: boolean }> {
 	const rows = (await sql`
     SELECT connector_key, run_metadata, run_type = 'agent_turn' AS agent_turn FROM runs WHERE id = ${runId} LIMIT 1
   `) as unknown as Array<{ connector_key: string | null; run_metadata: Record<string, unknown> | null; agent_turn: boolean }>;
 	return {
 		browser: isBrowserConnectorKey(rows[0]?.connector_key),
 		sourceRead: isSourceFeedRead(rows[0]?.run_metadata),
+		temporaryQuery: rows[0]?.run_metadata?.[DEVICE_QUERY_RESULT_KEY] === true,
 		agentTurn: rows[0]?.agent_turn === true,
 	};
 }
@@ -2689,7 +2692,7 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 		if (req.error_message) req.error_message = stripNul(req.error_message);
 		// Only a failure carries a code, and only one the catalog knows: a worker
 		// on a newer catalog must not fail its own completion over it.
-		const errorCode = req.status === "failed" ? toToolErrorCode(req.error_code) : undefined;
+		let errorCode = req.status === "failed" ? toToolErrorCode(req.error_code) : undefined;
 
 		// Same ownership check as the other /complete endpoints — a worker
 		// can only finalize runs it claimed. Without this, a leaked worker
@@ -2698,12 +2701,12 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 		if (denied) return denied;
 
 		const sql = getDb();
-		const { browser: isBrowserAction, sourceRead } = await readRunCompletionFlags(sql, req.run_id);
+		const { browser: isBrowserAction, sourceRead, temporaryQuery } = await readRunCompletionFlags(sql, req.run_id);
 		if (isBrowserAction) {
 			req.action_output = sanitizeBrowserActionOutput(req.action_output);
 			req.error_message = sanitizeBrowserText(req.error_message) ?? undefined;
 		}
-		const materializedActionOutput = req.action_output && !sourceRead
+		const materializedActionOutput = req.action_output && !sourceRead && !temporaryQuery
 			? await materializeActionOutputAttachments(req.run_id, req.action_output, {
 					outputFiles: Array.isArray(req.action_output.attachments)
 						? await readRunActionOutputFiles(sql, req.run_id)
@@ -2712,7 +2715,20 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 			: undefined;
 		// Source rows travel through the run to its waiter; attachments must not
 		// become durable artifacts before the transient payload is scrubbed.
-		const actionOutput = sourceRead ? req.action_output : materializedActionOutput?.output;
+    const queryOutput = temporaryQuery && req.status === "success"
+      ? readDeviceQueryResult(req.action_output) : null;
+    if (temporaryQuery && req.status === "success" && !queryOutput) {
+      req.status = "failed";
+      req.error_message = "The device returned an invalid SQLite query result.";
+      errorCode = "ACTION_FAILED";
+    }
+		const actionOutput = temporaryQuery ? queryOutput
+      : sourceRead ? req.action_output : materializedActionOutput?.output;
+    const cardOutput = queryOutput ? {
+      row_count: queryOutput.rows.length,
+      bytes: Buffer.byteLength(JSON.stringify(queryOutput)),
+      truncated: queryOutput.truncated,
+    } : actionOutput;
 		publishedActionArtifactIds =
 			materializedActionOutput?.publishedArtifactIds ?? [];
 
@@ -2760,7 +2776,7 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 							? `Action completed: ${operation}`
 							: `Action failed: ${operation}${req.error_message ? ` — ${req.error_message}` : ""}`,
 					req.status === "success"
-						? { action_output: actionOutput }
+						? { action_output: cardOutput }
 						: { error_message: req.error_message },
 					null,
 					tx

@@ -16,6 +16,8 @@ export interface DeviceConnectorManifest {
   feeds_schema: Record<string, unknown>;
   actions_schema?: Record<string, unknown> | null;
   options_schema?: DeviceManifestSchema | null;
+  /** Public read action used by connection SQL pushdown. */
+  query_action?: string | null;
   manifest_hash?: string | null;
 }
 
@@ -66,6 +68,7 @@ export interface DeviceConnectorDefinition {
   feeds?: Record<string, DeviceFeedDefinition>;
   actions?: Record<string, DeviceActionDefinition>;
   optionsSchema?: DeviceManifestSchema;
+  queryAction?: string;
 }
 
 export type DeviceConnectorSpec = DeviceConnectorDefinition;
@@ -91,6 +94,7 @@ export function canonicalDeviceManifestJson(manifest: DeviceConnectorManifest): 
     'auth_schema',
     'actions_schema',
     'options_schema',
+    'query_action',
   ] as const) {
     if (payload[key] == null) delete payload[key];
   }
@@ -121,6 +125,7 @@ export function serializeDeviceConnector(definition: DeviceConnectorDefinition):
     feeds_schema: definition.feeds ?? {},
     actions_schema: definition.actions,
     options_schema: definition.optionsSchema,
+    query_action: definition.queryAction,
   };
   return removeUndefined(manifest) as DeviceConnectorManifest;
 }

@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 // Drive one device Automation run through the shipped executable rather than
 // importing runCli into Node/Bun: a compiled Bun artifact cannot re-enter its
@@ -22,6 +30,16 @@ if (!process.argv[2]) {
 const artifact = resolve(process.argv[2]);
 const work = await mkdtemp(join(tmpdir(), "lobu-packaged-automation-"));
 const bin = join(work, "bin");
+const sqlitePath = join(await realpath(work), "fixture.sqlite");
+const db = new DatabaseSync(sqlitePath);
+db.exec(
+  "CREATE TABLE sample (value TEXT); INSERT INTO sample VALUES ('fixture')"
+);
+db.close();
+const originalSqlite = await readFile(sqlitePath);
+const metadata = JSON.parse(
+  execFileSync(artifact, ["--version"], { encoding: "utf8", env: {} })
+);
 await mkdir(bin);
 await writeFile(
   join(bin, "pi"),
@@ -32,6 +50,11 @@ await writeFile(
   { mode: 0o755 }
 );
 let claimed = false;
+let claimedSqlite = false;
+let completeSqlite;
+const sqliteCompleted = new Promise((settle) => {
+  completeSqlite = settle;
+});
 let complete;
 const completed = new Promise((settle) => {
   complete = settle;
@@ -75,6 +98,25 @@ const server = createServer(async (req, res) => {
       JSON.stringify({ ok: true, status: body.error ? "failed" : "completed" })
     );
     complete(body);
+  } else if (req.url === "/api/workers/poll" && !claimedSqlite) {
+    claimedSqlite = true;
+    res.end(
+      JSON.stringify({
+        run_id: 92,
+        run_type: "action",
+        organization_id: "org-synthetic",
+        connector_key: "sqlite.file",
+        action_key: "query",
+        config: { path: sqlitePath },
+        action_input: {
+          sql: "SELECT value FROM sample WHERE value = ?",
+          params: ["fixture"],
+        },
+      })
+    );
+  } else if (req.url === "/api/workers/complete-action" && body.run_id === 92) {
+    res.end(JSON.stringify({ ok: true }));
+    completeSqlite(body);
   } else {
     res.end(JSON.stringify({ next_poll_seconds: 1 }));
   }
@@ -95,6 +137,7 @@ try {
       "synthetic-device",
       "--default-agent-kind",
       "pi",
+      "--supervised-stdio",
       "--poll-interval-ms",
       "50",
     ],
@@ -106,15 +149,35 @@ try {
         WORKER_API_TOKEN: `owl_pat_${"x".repeat(32)}`,
         ARG_LOG: join(work, "args"),
       },
-      stdio: ["ignore", "ignore", "pipe"],
+      stdio: ["pipe", "ignore", "pipe"],
     }
   );
+  const hello = Buffer.from(
+    JSON.stringify({
+      version: 2,
+      kind: "hello",
+      request_id: "test-hello",
+      payload: {
+        protocol: metadata.protocol,
+        protocol_version: 2,
+        app_build: "synthetic-app",
+        daemon_build: metadata.version,
+        worker_id: "synthetic-device",
+        nonce: "synthetic-nonce",
+        capabilities: { "sqlite.read": true },
+        connector_manifests: [{ key: "sqlite.file" }],
+      },
+    })
+  );
+  const length = Buffer.alloc(4);
+  length.writeUInt32LE(hello.length);
+  child.stdin.write(Buffer.concat([length, hello]));
   const exited = once(child, "exit");
   child.stderr.on("data", (chunk) => {
     stderr = (stderr + chunk).slice(-4000);
   });
-  const report = await Promise.race([
-    completed,
+  const [report, sqliteReport] = await Promise.race([
+    Promise.all([completed, sqliteCompleted]),
     exited.then(([code]) => {
       throw new Error(`Daemon exited ${code}: ${stderr}`);
     }),
@@ -129,11 +192,17 @@ try {
   assert.equal(report.exit_code, 0);
   assert.equal(report.exit_reason, "ok");
   assert.equal(report.output.trim(), "COMPILED_DEVICE_AUTOMATION_OK");
+  assert.equal(sqliteReport.status, "success", JSON.stringify(sqliteReport));
+  assert.deepEqual(sqliteReport.action_output.rows, [["fixture"]]);
+  assert.deepEqual(await readFile(sqlitePath), originalSqlite);
   const args = await readFile(join(work, "args"), "utf8");
   assert.match(args, /^--thinking\nxhigh$/m);
   assert.match(args, /^synthetic-model$/m);
   console.log(
     "Compiled device Automation: poll → supervised CLI → completion passed"
+  );
+  console.log(
+    "Compiled device SQLite: poll → read-only query → completion passed"
   );
 } finally {
   clearTimeout(timeout);
