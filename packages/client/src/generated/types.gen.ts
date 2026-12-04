@@ -280,6 +280,14 @@ export type SearchMemoryResponses = {
       }>;
       source_entity_discovery?: "complete" | "partial" | "unavailable";
       more_source_entity_types?: boolean;
+      /**
+       * Readable events awaiting the configured semantic index, within the recall scope. Omitted while the backlog is being reconciled or the bounded count is unavailable.
+       */
+      semantic_pending?: number;
+      /**
+       * The pending count is a lower bound when true.
+       */
+      semantic_pending_capped?: boolean;
       workspaces?: Array<{
         workspace_slug: string;
         status: "complete" | "partial" | "unavailable";
@@ -307,6 +315,14 @@ export type SearchMemoryResponses = {
         }>;
         source_entity_discovery?: "complete" | "partial" | "unavailable";
         more_source_entity_types?: boolean;
+        /**
+         * Readable events awaiting the configured semantic index, within the recall scope. Omitted while the backlog is being reconciled or the bounded count is unavailable.
+         */
+        semantic_pending?: number;
+        /**
+         * The pending count is a lower bound when true.
+         */
+        semantic_pending_capped?: boolean;
       }>;
     };
     discovery_status?: "not_found" | "complete" | "discovering";

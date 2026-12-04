@@ -44,6 +44,11 @@
  * 30-day retention).
  */
 
+import {
+  EMBEDDING_OUTBOX_RETRY_ALERT_THRESHOLD,
+  EMBEDDING_OUTBOX_RETRY_ASSIGNMENTS,
+  recordEmbeddingOutboxRetriesAtThreshold,
+} from './embedding-outbox-retry';
 import type { ReservedSql } from 'postgres';
 import { intervals } from '../config/intervals';
 import {
@@ -468,7 +473,23 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
           RETURNING r.id, r.run_type, r.feed_id, r.connection_id, r.connector_key,
                     r.connector_version, r.organization_id, r.dry_run, r.created_at,
                     r.connector_artifact_hash, r.target_device_worker_id,
-                    r.action_key, c.stale_status, c.stale_approval_status
+                    r.action_key, r.action_input, c.stale_status, c.stale_approval_status
+        ),
+        charged_embedding_events AS (
+          UPDATE public.event_embedding_outbox pending
+          SET ${reserved.unsafe(EMBEDDING_OUTBOX_RETRY_ASSIGNMENTS)}
+          FROM timed_out t
+          CROSS JOIN LATERAL jsonb_array_elements_text(
+            CASE WHEN t.run_type = 'embed_backfill'
+              AND jsonb_typeof(t.action_input->'event_ids') = 'array'
+              THEN t.action_input->'event_ids' END
+          ) event_id
+          WHERE t.run_type = 'embed_backfill'
+            AND t.stale_status IN ('claimed', 'running')
+            AND pending.organization_id = t.organization_id
+            AND pending.event_id = CASE WHEN pg_input_is_valid(event_id.value, 'bigint')
+              THEN event_id.value::bigint END
+          RETURNING pending.attempts
         ),
         lost_syncs AS (
           SELECT feed_id, id AS run_id
@@ -590,6 +611,8 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
         SELECT
           (SELECT count(*)::int FROM timed_out) AS reaped,
           (SELECT count(*)::int FROM retries) AS retries_created,
+          (SELECT count(*)::int FROM charged_embedding_events
+            WHERE attempts >= ${EMBEDDING_OUTBOX_RETRY_ALERT_THRESHOLD}) AS high_embedding_retries,
           (SELECT count(*)::int FROM charged_feeds
             WHERE consecutive_failures = 1
               AND status = 'active'
@@ -642,6 +665,7 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
       `) as unknown as Array<{
         reaped: number;
         retries_created: number;
+        high_embedding_retries: number;
         sync_eligible: number;
         charged_feeds: unknown;
         dispatch_failures: unknown;
@@ -655,6 +679,7 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
         (reapedRow?.reaped ?? 0);
       const retriesCreated = reapedRow?.retries_created ?? 0;
       const syncEligible = reapedRow?.sync_eligible ?? 0;
+      recordEmbeddingOutboxRetriesAtThreshold(reapedRow?.high_embedding_retries ?? 0);
 
       if (reapedCount === 0) {
         return { acquired: true, reaped: 0, retriesCreated: 0, dispatchFailures: [] };

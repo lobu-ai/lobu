@@ -8,6 +8,8 @@
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';
+import { gatherLocalRecall } from '../../../tools/search';
+import { getConfiguredEmbeddingModel } from '../../../utils/embeddings';
 import { searchContentByText } from '../../../utils/content-search';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -177,5 +179,39 @@ describe('searchContentByText > org-scope visibility', () => {
     expect(ids.has(directOrgEventId)).toBe(false);
     expect(ids.has(entityBridgeEventId)).toBe(false);
     expect(ids.has(connectionBridgeEventId)).toBe(false);
+  });
+  it('counts visible semantic backlog only after reconciliation and reports the cap', async () => {
+    const sql = getTestDb();
+    const owner = await createTestUser({ email: 'private-backlog@example.com' });
+    const connection = await createTestConnection({
+      organization_id: callerOrg.id,
+      connector_key: 'orgscope-test-connector',
+      visibility: 'private',
+      created_by: owner.id,
+    });
+    await createTestEvent({
+      organization_id: callerOrg.id, connection_id: connection.id, content: 'Private backlog item',
+    });
+    const recall = (principal: string | null) => gatherLocalRecall({ organizationId: callerOrg.id, principal }, {
+      query: 'backlog', workspaceSlug: callerOrg.slug, contentLimit: 5,
+      contentAgentId: undefined, sourceEntityTypes: { readRestrictions: [] },
+    });
+
+    const model = getConfiguredEmbeddingModel();
+    await sql`
+      INSERT INTO event_embedding_reconcile (embedding_model) VALUES (${model})
+      ON CONFLICT (embedding_model) DO UPDATE SET completed_at = NULL
+    `;
+    expect((await recall(owner.id)).coverage).not.toHaveProperty('semantic_pending');
+    await sql`UPDATE event_embedding_reconcile SET completed_at = now() WHERE embedding_model = ${model}`;
+    expect((await recall(owner.id)).coverage).toMatchObject({ semantic_pending: 4, semantic_pending_capped: false });
+    expect((await recall(null)).coverage).toMatchObject({ semantic_pending: 3, semantic_pending_capped: false });
+
+    await sql`
+      INSERT INTO events (organization_id, origin_id, payload_text, semantic_type)
+      SELECT ${callerOrg.id}, 'private-bulk-' || i, 'Pending memory', 'note'
+      FROM generate_series(1, 1001) AS i
+    `;
+    expect((await recall(null)).coverage).toMatchObject({ semantic_pending: 1000, semantic_pending_capped: true });
   });
 });

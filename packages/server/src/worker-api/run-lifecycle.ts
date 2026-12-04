@@ -64,6 +64,7 @@ import {
 import { toSecretRefAuthData } from "../utils/auth-credential-secrets";
 import { nextRunAt as nextRunAtFromCron } from "../utils/cron";
 import {
+	dequeueEmbeddedEvent,
 	getConfiguredEmbeddingModel,
 	needsEmbeddingSql,
 } from "../utils/embeddings";
@@ -105,6 +106,11 @@ import {
 import { authorizeRunForWorker } from "./shared";
 import { classifyRunOutcome } from "../runs/run-outcome";
 import { runLeaseFence, runOwnerFence } from "../runs/run-lease";
+import {
+	EMBEDDING_OUTBOX_RETRY_ALERT_THRESHOLD,
+	EMBEDDING_OUTBOX_RETRY_ASSIGNMENTS,
+	recordEmbeddingOutboxRetriesAtThreshold,
+} from "../scheduled/embedding-outbox-retry";
 import { dispatchNextEmbedBackfill } from "../scheduled/trigger-embed-backfill";
 import { redactedFailure, routeFailure } from '../diagnostics';
 
@@ -2301,6 +2307,52 @@ export async function fetchEventsForEmbedding(c: Context<{ Bindings: Env }>) {
 	}
 }
 
+/** Settle only the claimed run, and defer any unfinished queue rows atomically. */
+async function finishEmbeddingRun(
+	sql: DbClient,
+	runId: number,
+	workerId: string,
+	errorMessage?: string
+): Promise<boolean> {
+	const remaining = await sql.begin(async (tx) => {
+		const rows = await finalizeRun(tx, {
+			runId,
+			workerId,
+			status: errorMessage ? "failed" : "completed",
+			...(errorMessage ? { extraSet: tx`, error_message = ${errorMessage}` } : {}),
+			returning: tx`run_type`,
+		});
+		if (rows[0]?.run_type !== "embed_backfill") return null;
+		const assignments = errorMessage
+			? tx.unsafe(EMBEDDING_OUTBOX_RETRY_ASSIGNMENTS)
+			: tx`next_attempt_at = GREATEST(pending.next_attempt_at, now() + interval '20 minutes')`;
+		return tx<{ attempts: number }>`
+			UPDATE event_embedding_outbox pending
+			SET ${assignments}
+			FROM runs r
+			CROSS JOIN LATERAL jsonb_array_elements_text(
+				CASE WHEN jsonb_typeof(r.action_input->'event_ids') = 'array'
+					THEN r.action_input->'event_ids' END
+			) event_id
+			JOIN events e ON e.id = CASE WHEN pg_input_is_valid(event_id.value, 'bigint')
+				THEN event_id.value::bigint END
+			WHERE r.id = ${runId}
+			  AND pending.organization_id = r.organization_id
+			  AND pending.event_id = e.id
+			  AND ${tx.unsafe(needsEmbeddingSql('e', getConfiguredEmbeddingModel()))}
+			RETURNING pending.attempts
+		`;
+	});
+	if (errorMessage && remaining) {
+		recordEmbeddingOutboxRetriesAtThreshold(
+			remaining.filter((row) => row.attempts >= EMBEDDING_OUTBOX_RETRY_ALERT_THRESHOLD).length
+		);
+	}
+	// A successful empty run that skipped blank text must not trigger
+	// another run in a loop. Empty work completed elsewhere can drain on.
+	return remaining?.length === 0;
+}
+
 /**
  * POST /api/workers/complete-embeddings
  *
@@ -2326,24 +2378,13 @@ export async function completeEmbeddings(c: Context<{ Bindings: Env }>) {
 				// Guarded terminal transition (the status='running' AND claimed_by guard
 				// inside finalizeRun won't resurrect a reaped run). Ownership is already
 				// enforced by authorizeRunForWorker above.
-				await finalizeRun(sql, {
-					runId: req.run_id,
-					workerId: req.worker_id,
-					status: "failed",
-					extraSet: sql`,
-              error_message = ${workerError}`,
-				});
+				await finishEmbeddingRun(sql, req.run_id, req.worker_id, workerError);
 				return c.json({ success: false, error: workerError }, 400);
 			}
 			// Empty batch: the events already had embeddings, or none had text to
 			// embed — mark completed (best-effort; the guard makes it a no-op on
 			// an already-finalized run).
-			await finalizeRun(sql, {
-				runId: req.run_id,
-				workerId: req.worker_id,
-				status: "completed",
-			});
-			dispatchNextEmbedBackfill({ emptyRunId: req.run_id });
+			if (await finishEmbeddingRun(sql, req.run_id, req.worker_id)) dispatchNextEmbedBackfill();
 			return c.json({ success: true, updated: 0 });
 		}
 
@@ -2392,6 +2433,9 @@ export async function completeEmbeddings(c: Context<{ Bindings: Env }>) {
 							[eventId, item.chunk_index ?? 0, vectorStr, model]
 						);
 					}
+					if (items.some((item) => (item.chunk_index ?? 0) === 0)) {
+						await dequeueEmbeddedEvent(tx, eventId, model);
+					}
 				});
 				updated++;
 			} catch (err) {
@@ -2414,17 +2458,7 @@ export async function completeEmbeddings(c: Context<{ Bindings: Env }>) {
 			...(workerError ? [workerError] : []),
 			...(failed > 0 ? [`${failed}/${byEventModel.size} event embedding writes failed`] : []),
 		];
-		await finalizeRun(sql, {
-			runId: req.run_id,
-			workerId: req.worker_id,
-			status: failureMessages.length > 0 ? "failed" : "completed",
-			...(failureMessages.length > 0
-				? {
-						extraSet: sql`,
-              error_message = ${failureMessages.join("; ")}`,
-					}
-				: {}),
-		});
+		await finishEmbeddingRun(sql, req.run_id, req.worker_id, failureMessages.join("; ") || undefined);
 
 		await sql`
       UPDATE runs

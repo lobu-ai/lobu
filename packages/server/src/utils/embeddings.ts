@@ -9,6 +9,7 @@
  */
 
 import { getErrorMessage } from '@lobu/core';
+import type { DbClient } from '../db/client';
 import { incrementCounter } from '../gateway/metrics/prometheus';
 import type { Env } from '../index';
 import logger from '../utils/logger';
@@ -151,6 +152,21 @@ export function indexingStatusSql(
     WHEN NOT ${needsEmbeddingSql(e, model)} THEN 'completed'
     ELSE 'pending'
   END`;
+}
+
+/**
+ * Clear pending work in the vector writer's transaction, after locking the
+ * event. During a model switch the old generation may still report results.
+ */
+export async function dequeueEmbeddedEvent(tx: DbClient, eventId: number, model: string): Promise<void> {
+  if (model !== getConfiguredEmbeddingModel()) return;
+  await tx`
+    DELETE FROM event_embedding_outbox
+    WHERE event_id = ${eventId}
+      AND NOT EXISTS (
+        SELECT 1 FROM event_embedding_reconcile WHERE embedding_model <> ${model}
+      )
+  `;
 }
 
 const DEFAULT_TIMEOUT_MS = 30000;

@@ -123,6 +123,17 @@ spec:
             description: "No authorized fleet-worker poll was observed for roughly 10m. Cloud connector work cannot be admitted or claimed. Check worker pods, /api/worker/poll traffic, app ingress, and DB availability."
     - name: lobu-recall
       rules:
+        - alert: LobuEmbeddingOutboxRetryThreshold
+          expr: |
+            sum(increase(lobu_embedding_outbox_high_retry_total{namespace="{{ .Release.Namespace }}"}[15m])) by (namespace) > 0
+          for: 0m
+          keep_firing_for: 30m
+          labels:
+            severity: warning
+            service: lobu
+          annotations:
+            summary: "Lobu event embedding has reached eight failed attempts"
+            description: "One or more events reached at least eight failed attempts and remain in the outbox for retry. Check the embeddings service and event_embedding_outbox rows where attempts >= 8."
         # Query embedding failures degrade recall to text-only ranking without
         # failing requests (lobu#4190). Hold for 30m after the condition clears
         # to bridge gaps in search traffic; Alertmanager controls notifications.

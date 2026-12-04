@@ -388,7 +388,7 @@ async function main() {
     }
   );
   await check(
-    "fresh CLI MCP session finds the saved memory by text",
+    "fresh CLI MCP session finds the saved memory from a text query",
     async () => {
       const recalled = memoryRun("search_memory", {
         query: memoryMarker,
@@ -406,7 +406,10 @@ async function main() {
           hit?.text_content.includes(memoryMarker),
           "A fresh MCP session could not recall the saved memory in structuredContent"
         );
-        assert.equal(Object.hasOwn(hit, "similarity"), false);
+        // Continuous indexing can finish before this fresh session searches.
+        if (Object.hasOwn(hit, "similarity")) {
+          assert.ok(Number.isFinite(hit.similarity));
+        }
       }
 
       const records = recalled.content
