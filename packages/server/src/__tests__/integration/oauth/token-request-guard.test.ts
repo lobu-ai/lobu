@@ -95,6 +95,29 @@ describe('OAuth token request guards', () => {
     vi.unstubAllEnvs();
   });
 
+  it('returns the same replacement for concurrent public refreshes across both token endpoints', async () => {
+    const { client, refreshToken, provider } = await seedRefreshGrant();
+    const body = JSON.stringify({
+      grant_type: 'refresh_token',
+      client_id: client.client_id,
+      refresh_token: refreshToken,
+    });
+
+    const responses = await Promise.all(
+      TOKEN_PATHS.map((path) => post(appForPeer(), path, body))
+    );
+    expect(responses.map((response) => response.status)).toEqual([200, 200]);
+    const [first, second] = await Promise.all(responses.map((response) => response.json()));
+    expect(first.refresh_token).not.toBe(refreshToken);
+    expect(second.refresh_token).toBe(first.refresh_token);
+    expect(second.access_token).not.toBe(first.access_token);
+    for (const token of [first.access_token, second.access_token]) {
+      expect(await provider.verifyAccessToken(token)).toMatchObject({
+        clientId: client.client_id,
+      });
+    }
+  });
+
   it('shares the IP budget across both mounts and survives a fresh replica cache', async () => {
     vi.stubEnv('TRUSTED_PROXY', '2');
     const app = appForPeer('10.0.0.2');
@@ -250,6 +273,26 @@ describe('OAuth token request guards', () => {
     expect(tokens.refresh_token).not.toBe(refreshToken);
     expect(await provider.revokeToken(tokens.refresh_token, client.client_id)).toBe(true);
     expect(await provider.verifyAccessToken(tokens.access_token)).toBeNull();
+  });
+
+  it('closes the retry window when the public client explicitly revokes the old token', async () => {
+    const { client, refreshToken } = await seedRefreshGrant();
+    const app = appForPeer();
+    const body = JSON.stringify({
+      grant_type: 'refresh_token',
+      client_id: client.client_id,
+      refresh_token: refreshToken,
+    });
+
+    expect((await post(app, TOKEN_PATHS[0], body)).status).toBe(200);
+    const revoke = await post(app, '/oauth/revoke', JSON.stringify({
+      client_id: client.client_id,
+      token: refreshToken,
+    }));
+    expect(revoke.status).toBe(200);
+    const retry = await post(app, TOKEN_PATHS[1], body);
+    expect(retry.status).toBe(400);
+    expect(await retry.json()).toMatchObject({ error: 'invalid_grant' });
   });
 
   it('keeps a confidential client\'s refresh token, slides it 30 days, and revokes it with the client', async () => {
