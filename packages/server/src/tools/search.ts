@@ -49,7 +49,7 @@ import { resolveBoundChannelRows, stripPlatformPrefix } from '../gateway/channel
 import { filterChannelsForRequester } from '../authz/channel-visibility';
 import { redactConnectionRows } from '../utils/connection-config-redaction';
 import { toVectorLiteral } from '../utils/entity-management';
-import { embeddableEventTextSql, generateQueryEmbedding, getConfiguredEmbeddingModel, needsEmbeddingSql } from '../utils/embeddings';
+import { hasEmbeddableTextSql, generateQueryEmbedding, getConfiguredEmbeddingModel, needsEmbeddingSql } from '../utils/embeddings';
 import { ToolUserError } from '../utils/errors';
 import { raceAbort } from '../utils/race-abort';
 import logger from '../utils/logger';
@@ -1442,7 +1442,7 @@ async function recallExactContentId(
   workspaceSlug: string
 ): Promise<UnifiedSearchResult | null> {
   const exact = await getContent({ content_ids: [contentId], limit: 50 }, env, ctx);
-  const exactItems = (Array.isArray(exact.content) ? exact.content : []) as ContentItem[];
+  const exactItems = (Array.isArray(exact.content) ? exact.content : []) as unknown[] as ContentItem[];
   const content = exactItems
     .filter((item) => Number(item.id) === contentId)
     .map((item) => toExactContentSnippet(item, workspaceSlug))
@@ -2012,7 +2012,7 @@ async function countSemanticPending(gate: AuthzScope, ctx: RecallContext): Promi
         JOIN events f ON f.id = q.event_id AND f.organization_id = q.organization_id
         WHERE q.organization_id = $1 AND f.superseded_by IS NULL
           AND ($3::text IS NULL OR f.metadata->>'agent_id' = $3::text)
-          AND f.payload_text <> '' AND ${embeddableEventTextSql('f')}
+          AND ${hasEmbeddableTextSql('f')}
           AND ${needsEmbeddingSql('f', model)}
           AND ${INTERNAL_OPS_EXCLUSION_SQL}
           AND ${RECALL_BOOKKEEPING_EXCLUSION_SQL}

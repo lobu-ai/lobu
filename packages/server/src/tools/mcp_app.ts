@@ -812,7 +812,7 @@ async function findApprovalRow(
       env,
       ctx
     );
-    const row = exact.content.find(
+    const row = (exact.content as unknown[]).find(
       (item): item is ApprovalContentItem =>
         isApprovalContentItem(item, runId) && item.id === listedRow.id
     );

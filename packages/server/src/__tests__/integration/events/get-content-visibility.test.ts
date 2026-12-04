@@ -33,8 +33,10 @@
 
 import { beforeAll, describe, expect, it } from 'vitest';
 import { getDb } from '../../../db/client';
-import { type ContentItem, getContent } from '../../../tools/get_content';
+import { type ContentItem, GetContentResultSchema, getContent } from '../../../tools/get_content';
 import type { ToolContext } from '../../../tools/registry';
+import { validateToolResult } from '../../../tools/validate-args';
+import { getConfiguredEmbeddingModel } from '../../../utils/embeddings';
 import { insertEvent } from '../../../utils/insert-event';
 import {
   __resetPublicOriginCachesForTests,
@@ -1285,5 +1287,210 @@ describe('getContent > source attribution fields across query branches', () => {
     // name, never a bare id label.
     expect(item!.automation_name).toBe('Attribution Automation');
     expect(item!.automation_name).not.toContain('automation');
+  });
+});
+
+describe('getContent > per-row indexing_status', () => {
+  // A same-dimension model the deployment is NOT configured for: a vector under
+  // it is what every row carries right after a model change.
+  const PREVIOUS_MODEL = 'Xenova/some-other-768d-model';
+  const vector = (axis: number) => Array.from({ length: 768 }, (_, i) => (i === axis ? 1 : 0));
+
+  let org: Awaited<ReturnType<typeof createTestOrganization>>;
+  let aliceUser: Awaited<ReturnType<typeof createTestUser>>;
+  let entity: Awaited<ReturnType<typeof createTestEntity>>;
+  let expected: Map<number, string>;
+  let completedId: number;
+  let previousModelId: number;
+  let pendingId: number;
+  let noTextId: number;
+  let blankTextId: number;
+  let blankPayloadWithTitleId: number;
+  let noTextWithVectorId: number;
+  let supersededId: number;
+  let headId: number;
+  let bobPrivateId: number;
+
+  function memberCtx(userId: string): ToolContext {
+    return {
+      organizationId: org.id,
+      userId,
+      memberRole: 'member',
+      isAuthenticated: true,
+      tokenType: 'oauth',
+      scopedToOrg: false,
+      allowCrossOrg: true,
+      scopes: ['mcp:read'],
+    };
+  }
+
+  beforeAll(async () => {
+    await initWorkspaceProvider();
+    await cleanupTestDatabase();
+    await seedSystemEntityTypes();
+
+    org = await createTestOrganization({ name: 'Indexing Status Org' });
+    aliceUser = await createTestUser({ email: 'alice-indexing@example.com' });
+    const bobUser = await createTestUser({ email: 'bob-indexing@example.com' });
+    await addUserToOrganization(aliceUser.id, org.id, 'member');
+    await addUserToOrganization(bobUser.id, org.id, 'member');
+    entity = await createTestEntity({ name: 'Indexing Status Entity', organization_id: org.id });
+
+    await createTestConnectorDefinition({
+      key: 'indexing-status-connector',
+      name: 'Indexing Status',
+      organization_id: org.id,
+    });
+    const orgConn = await createTestConnection({
+      organization_id: org.id,
+      connector_key: 'indexing-status-connector',
+      entity_ids: [entity.id],
+      visibility: 'org',
+      created_by: aliceUser.id,
+    });
+    const bobPrivate = await createTestConnection({
+      organization_id: org.id,
+      connector_key: 'indexing-status-connector',
+      entity_ids: [entity.id],
+      visibility: 'private',
+      created_by: bobUser.id,
+    });
+
+    const row = (content: string, extra: Partial<Parameters<typeof createTestEvent>[0]> = {}) =>
+      createTestEvent({
+        organization_id: org.id,
+        entity_id: entity.id,
+        connection_id: orgConn.id,
+        connector_key: 'indexing-status-connector',
+        content,
+        ...extra,
+      }).then((event) => event.id);
+
+    completedId = await row('indexingprobe embedded row', { embedding: vector(1) });
+    previousModelId = await row('indexingprobe embedded under the previous model', {
+      embedding: vector(2),
+      embedding_model: PREVIOUS_MODEL,
+    });
+    pendingId = await row('indexingprobe awaiting the embed backfill');
+    noTextId = await row('');
+    blankTextId = await row(' \t', { title: ' ' });
+    blankPayloadWithTitleId = await row(' \t', { title: 'indexingprobe usable title' });
+    // A vector supplied inline does not change the contract: no text is not_applicable.
+    noTextWithVectorId = await row('', { embedding: vector(5) });
+    bobPrivateId = await row('indexingprobe bob private embedded row', {
+      connection_id: bobPrivate.id,
+      embedding: vector(3),
+    });
+
+    // A real supersede: insertEvent stamps superseded_by and deletes the old
+    // row's vectors in the same transaction.
+    const original = await insertEvent({
+      entityIds: [entity.id],
+      organizationId: org.id,
+      originId: 'indexing-status-original',
+      title: 'original',
+      content: 'indexingprobe original version',
+      occurredAt: new Date(),
+      semanticType: 'content',
+      embedding: vector(4),
+      embeddingModel: getConfiguredEmbeddingModel(),
+    });
+    const head = await insertEvent({
+      entityIds: [entity.id],
+      organizationId: org.id,
+      originId: 'indexing-status-head',
+      title: 'head',
+      content: 'indexingprobe current version',
+      occurredAt: new Date(),
+      semanticType: 'content',
+      supersedesEventId: original.id,
+    });
+    supersededId = original.id;
+    headId = head.id;
+
+    expected = new Map([
+      [completedId, 'completed'],
+      // After a model change a row reads pending until it is re-embedded.
+      [previousModelId, 'pending'],
+      [pendingId, 'pending'],
+      [noTextId, 'not_applicable'],
+      [blankTextId, 'not_applicable'],
+      [blankPayloadWithTitleId, 'pending'],
+      [noTextWithVectorId, 'not_applicable'],
+      [supersededId, 'superseded'],
+      [headId, 'pending'],
+    ]);
+  });
+
+  const statusOf = (content: unknown[]) =>
+    new Map(
+      (content as Array<{ id: number; indexing_status: string; searchable: boolean }>).map((c) => [
+        c.id,
+        { indexing_status: c.indexing_status, searchable: c.searchable },
+      ])
+    );
+  const asStatus = (status: string) => ({ indexing_status: status, searchable: status === 'completed' });
+
+  it('content_ids: one row per status for a member; an id the member cannot read stays absent', async () => {
+    const result = await getContent(
+      {
+        content_ids: [
+          completedId,
+          previousModelId,
+          pendingId,
+          noTextId,
+          blankTextId,
+          blankPayloadWithTitleId,
+          noTextWithVectorId,
+          supersededId,
+          bobPrivateId,
+        ],
+        limit: 100,
+      } as never,
+      {} as never,
+      memberCtx(aliceUser.id)
+    );
+
+    // The superseded id resolves its whole chain, so its live head comes back too.
+    expect(statusOf(result.content)).toEqual(
+      new Map([...expected].map(([id, status]) => [id, asStatus(status)]))
+    );
+    expect(statusOf(result.content).has(bobPrivateId)).toBe(false);
+    // The rows satisfy the declared output schema, so MCP hosts still get structuredContent.
+    expect(validateToolResult(GetContentResultSchema, result)).not.toBeNull();
+  });
+
+  // Rows each branch must return, so a branch cannot pass by dropping the row
+  // whose status it is meant to prove.
+  const current = () => [completedId, previousModelId, pendingId, noTextId, blankTextId, blankPayloadWithTitleId, noTextWithVectorId, headId];
+  it.each([
+    { branch: 'date listing', args: () => ({ entity_id: entity.id, limit: 100 }), returns: current },
+    {
+      branch: 'score listing',
+      args: () => ({ entity_id: entity.id, sort_by: 'score', limit: 100 }),
+      returns: current,
+    },
+    {
+      branch: 'include_superseded',
+      args: () => ({ entity_id: entity.id, include_superseded: true, limit: 100 }),
+      returns: () => [...current(), supersededId],
+    },
+    {
+      branch: 'text query',
+      args: () => ({ query: 'indexingprobe', limit: 100 }),
+      returns: () => [completedId, previousModelId, pendingId, headId],
+    },
+  ])('$branch: every row carries the status the exact read reports', async ({ branch, args, returns }) => {
+    const result = await getContent(args() as never, {} as never, memberCtx(aliceUser.id));
+    const statuses = statusOf(result.content);
+    for (const id of returns()) expect(statuses.has(id)).toBe(true);
+    expect(statuses.has(bobPrivateId)).toBe(false);
+    // Only the superseded-history listing may return the replaced row.
+    expect(statuses.has(supersededId)).toBe(branch === 'include_superseded');
+    for (const [id, status] of statuses) {
+      expect(expected.has(id)).toBe(true);
+      expect(status).toEqual(asStatus(expected.get(id)!));
+    }
+    expect(validateToolResult(GetContentResultSchema, result)).not.toBeNull();
   });
 });

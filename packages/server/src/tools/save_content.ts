@@ -31,7 +31,7 @@ import { INTERACTIVE_EVENT_CARD_REFRESH_TASK } from '../scheduled/task-definitio
 import { enqueueTasksInTransaction } from '../scheduled/task-scheduler';
 import { ToolUserError } from '../utils/errors';
 import { validateSaveContentSemanticType } from '../utils/event-kind-validation';
-import { getConfiguredEmbeddingModel, needsEmbeddingSql } from '../utils/embeddings';
+import { getConfiguredEmbeddingModel, indexingStatusSql } from '../utils/embeddings';
 import { eventArtifactBinding } from '../gateway/files/artifact-store';
 import {
   deleteMaterializedArtifacts,
@@ -163,7 +163,11 @@ export const SaveContentResultSchema = Type.Object({
   supersedes_event_id: Type.Optional(Type.Integer()),
   view_url: Type.Optional(Type.String()),
   durable_at: Type.String(),
-  indexing_status: Type.Union([Type.Literal('pending'), Type.Literal('completed')]),
+  indexing_status: Type.Union([
+    Type.Literal('pending'),
+    Type.Literal('completed'),
+    Type.Literal('not_applicable'),
+  ]),
   searchable: Type.Boolean(),
   created: Type.Boolean(),
   metadata: Type.Record(Type.String(), Type.Unknown()),
@@ -202,10 +206,11 @@ interface SaveContentResult {
    * Semantic-index readiness for THIS content, probed at save time (not a fixed
    * literal): 'completed' when a current-model embedding already exists (e.g. an
    * embedding was supplied inline), 'pending' when the async embed backfill still
-   * has to produce one. While 'pending', semantic search may not yet return this
+   * has to produce one, 'not_applicable' when there is no text to embed so the
+   * backfill never will. While 'pending', semantic search may not yet return this
    * content — an exact read by id always works.
    */
-  indexing_status: 'pending' | 'completed';
+  indexing_status: 'pending' | 'completed' | 'not_applicable';
   /** Convenience mirror of `indexing_status === 'completed'`. */
   searchable: boolean;
   /** True only for the call that appended the event; false on an idempotent replay. */
@@ -842,8 +847,9 @@ async function saveContentImpl(
   // echoed back to the surface that displays it. What still opts out is a
   // nested SDK save inside `run_sdk`, which mounts no card of its own — see
   // `headlessResult`. The per-column CASE keeps that a single round trip.
-  // `needsEmbeddingSql` is the same predicate the embed backfill and worker use,
-  // so callers can never disagree with the pipeline on what "indexed" means.
+  // `indexingStatusSql` is built from the predicates the embed backfill and
+  // worker use, so callers can never disagree with the pipeline on what
+  // "indexed" means, and `read_knowledge` reports the same status for the row.
   // Embeddings are usually produced by the async backfill (so this is 'pending'),
   // but when one is supplied inline the row is already searchable.
   const savedId = Number(row.id);
@@ -856,13 +862,18 @@ async function saveContentImpl(
       CASE WHEN ${shouldReadInlinePayload} THEN e.payload_template END AS payload_template,
       CASE WHEN ${shouldReadInlinePayload} THEN e.attachments END AS attachments,
       CASE WHEN ${shouldReadInlinePayload} THEN e.source_url END AS source_url,
-      ${sql.unsafe(needsEmbeddingSql('e', getConfiguredEmbeddingModel()))} AS needs_embedding
+      ${sql.unsafe(
+        indexingStatusSql('e', getConfiguredEmbeddingModel(), { superseded: false })
+      )} AS indexing_status
     FROM events e WHERE e.id = ${savedId}
   `;
   // The row is already committed, so a read-back miss must never fail the call:
   // reporting an error for a durable write invites a retry that appends a
   // duplicate. Degrade to "not searchable yet" and no inline payload instead.
-  const searchable = savedEvent ? !savedEvent.needs_embedding : false;
+  const indexingStatus: SaveContentResult['indexing_status'] = savedEvent
+    ? (savedEvent.indexing_status as SaveContentResult['indexing_status'])
+    : 'pending';
+  const searchable = indexingStatus === 'completed';
 
   const inlinePayload =
     shouldReadInlinePayload && savedEvent
@@ -903,7 +914,7 @@ async function saveContentImpl(
     created_at: String(row.created_at),
     // Row is committed by now; exact reads by id are available from this instant.
     durable_at: String(row.created_at),
-    indexing_status: searchable ? 'completed' : 'pending',
+    indexing_status: indexingStatus,
     searchable,
     created: inserted,
     metadata: persistedMetadata,

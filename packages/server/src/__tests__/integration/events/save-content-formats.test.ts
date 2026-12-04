@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it } from 'vitest';
+import { getContent } from '../../../tools/get_content';
 import { saveContent } from '../../../tools/save_content';
 import type { ToolContext } from '../../../tools/registry';
 import { getConfiguredEmbeddingModel } from '../../../utils/embeddings';
@@ -322,6 +323,33 @@ describe('saveContent supported event formats', () => {
         ) AS needs_embedding
       `;
       expect(probe.needs_embedding).toBe(false);
+    });
+
+    it('reports not_applicable, never pending, for a save with no text to index', async () => {
+      const result = await saveContent(
+        {
+          payload_type: 'empty',
+          semantic_type: 'note',
+          title: 'metadata-only note',
+          payload_data: { score: 7 },
+          metadata: {},
+        } as never,
+        {} as never,
+        ctx
+      );
+      // The embed backfill skips rows without payload text, so 'pending' would
+      // never resolve.
+      expect(result.indexing_status).toBe('not_applicable');
+      expect(result.searchable).toBe(false);
+
+      const read = await getContent({ content_ids: [result.id] } as never, {} as never, ctx);
+      expect(read.content).toEqual([
+        expect.objectContaining({
+          id: result.id,
+          indexing_status: 'not_applicable',
+          searchable: false,
+        }),
+      ]);
     });
   });
 

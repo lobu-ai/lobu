@@ -1,5 +1,5 @@
 import { type DbClient, getDb } from '../db/client';
-import { embeddableEventTextSql, getConfiguredEmbeddingModel } from '../utils/embeddings';
+import { hasEmbeddableTextSql, getConfiguredEmbeddingModel } from '../utils/embeddings';
 import logger from '../utils/logger';
 import { isQueryCanceled } from '../utils/pg-errors';
 
@@ -66,7 +66,7 @@ async function reconcilePage(db: DbClient, model: string, limit: number): Promis
         WHERE e.id = ANY(${bigintArray(page.map((row) => row.id))}::bigint[])
           AND e.organization_id IS NOT NULL
           AND e.superseded_by IS NULL
-          AND ${tx.unsafe(embeddableEventTextSql('e'))}
+          AND ${tx.unsafe(hasEmbeddableTextSql('e'))}
         ORDER BY e.id
         FOR NO KEY UPDATE OF e
       `;

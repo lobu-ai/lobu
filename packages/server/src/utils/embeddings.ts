@@ -9,7 +9,6 @@
  */
 
 import { getErrorMessage } from '@lobu/core';
-import type { DbClient } from '../db/client';
 import { incrementCounter } from '../gateway/metrics/prometheus';
 import type { Env } from '../index';
 import logger from '../utils/logger';
@@ -94,6 +93,12 @@ export function needsEmbeddingSql(eventAlias: string, model: string): string {
     WHERE emb.event_id = ${e}.id AND emb.embedding_model = ${literal} AND emb.chunk_index = 0)`;
 }
 
+/**
+ * SQL predicate: does the event aliased `eventAlias` carry payload text for the
+ * embed backfill to embed? The backfill queues only these rows, so a row without
+ * text is never indexed. Shared with `indexingStatusSql` so a reported
+ * 'not_applicable' always matches what the backfill skips.
+ */
 // The worker embeds `[title, payload_text].join(' ').trim()` and skips an
 // event whose text is empty once trimmed, so such an event never gets a vector
 // and must never be selected: each completion would queue it again. The check
@@ -109,11 +114,43 @@ const BLANK_CHECK_MAX_BYTES = 4096;
 const ASCII_WHITESPACE = "E' \\t\\n\\r\\f\\013'";
 
 /** The event has text the worker would embed (see BLANK_CHECK_MAX_BYTES). */
-export function embeddableEventTextSql(alias: string): string {
+function containsEmbeddingTextSql(alias: string): string {
   const blank = (column: string) =>
     `CASE WHEN octet_length(${alias}.${column}) > ${BLANK_CHECK_MAX_BYTES} THEN false
           ELSE btrim(${alias}.${column}, ${ASCII_WHITESPACE}) = '' END`;
   return `NOT (${blank('payload_text')} AND (${alias}.title IS NULL OR ${blank('title')}))`;
+}
+
+export function hasEmbeddableTextSql(eventAlias: string): string {
+  const e = eventAlias;
+  return `(${e}.payload_text IS NOT NULL AND ${e}.payload_text != '' AND ${containsEmbeddingTextSql(e)})`;
+}
+
+/**
+ * SQL expression: the semantic-index readiness of the event aliased
+ * `eventAlias` under `model`, as one of 'completed', 'pending',
+ * 'not_applicable' and, with `superseded: true`, 'superseded'. Checked in
+ * this order:
+ *
+ * - superseded: a newer row replaced it; supersede deletes its vectors and the
+ *   backfill skips it, so it never returns to search.
+ * - not_applicable: the backfill skips empty or blank text.
+ * - completed: a representative vector exists under `model`.
+ * - pending: the backfill still has to embed it, including every row embedded
+ *   only under a previous model.
+ */
+export function indexingStatusSql(
+  eventAlias: string,
+  model: string,
+  options: { superseded: boolean }
+): string {
+  const e = eventAlias;
+  return `CASE
+    ${options.superseded ? `WHEN ${e}.superseded_by IS NOT NULL THEN 'superseded'` : ''}
+    WHEN NOT ${hasEmbeddableTextSql(e)} THEN 'not_applicable'
+    WHEN NOT ${needsEmbeddingSql(e, model)} THEN 'completed'
+    ELSE 'pending'
+  END`;
 }
 
 /**

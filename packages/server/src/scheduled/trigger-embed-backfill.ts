@@ -18,7 +18,7 @@
 import { getDb, pgTextArray } from '../db/client';
 import type { DbClient } from '../db/client';
 import type { Env } from '../index';
-import { embeddableEventTextSql, getConfiguredEmbeddingModel, needsEmbeddingSql } from '../utils/embeddings';
+import { hasEmbeddableTextSql, getConfiguredEmbeddingModel, needsEmbeddingSql } from '../utils/embeddings';
 import logger from '../utils/logger';
 import { isQueryCanceled } from '../utils/pg-errors';
 import { ACTIVE_RUN_STATUSES, runStatusLiteral } from '../utils/run-statuses';
@@ -168,8 +168,8 @@ async function dueBatch(tx: DbClient, organizationId: string, limit: number, mod
       SELECT p.event_id, p.next_attempt_at, p.enqueued_at
       FROM pending p
       JOIN events e ON e.id = p.event_id AND e.organization_id = ${organizationId}
-      WHERE e.superseded_by IS NULL AND e.payload_text <> ''
-        AND ${tx.unsafe(embeddableEventTextSql('e'))}
+      WHERE e.superseded_by IS NULL
+        AND ${tx.unsafe(hasEmbeddableTextSql('e'))}
         AND ${tx.unsafe(needsEmbeddingSql('e', model))}
     ), removed AS (
       DELETE FROM event_embedding_outbox outbox

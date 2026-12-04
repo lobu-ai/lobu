@@ -15,7 +15,8 @@ import { manageFeeds } from '../../tools/admin/manage_feeds';
 import type { Env } from '../../index';
 import type { ToolContext } from '../../tools/registry';
 import { feedBackoff } from '../../connectors/feed-backoff';
-import { getContent } from '../../tools/get_content';
+import { getContent, GetContentResultSchema } from '../../tools/get_content';
+import { validateToolResult } from '../../tools/validate-args';
 import { AUTOMATION_RUN_SOURCE } from '../../gateway/automation-run-session';
 import { verifyWindowToken } from '../../utils/jwt';
 import { TestApiClient, TestMcpClient } from '../setup/test-mcp-client';
@@ -132,6 +133,8 @@ describe('source feed notifications', () => {
     const after = afterResponse.return_value;
     expect(after.content).toHaveLength(1);
     expect(after.content[0].metadata.observation_id).toBe('message-1');
+    expect(validateToolResult(GetContentResultSchema, after)).not.toBeNull();
+    expect(after.content[0]).toMatchObject({ indexing_status: 'not_applicable', searchable: false });
     expect(after).not.toHaveProperty('window_token');
     const retainedHealth = await api.automations.get({ automation_id: created.automation_id });
     expect(retainedHealth.automation?.health).toBe('healthy');

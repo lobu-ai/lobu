@@ -7,6 +7,7 @@ import {
   handleAutomationMode,
 } from '../../../tools/get_content/automation-mode';
 import { getContent } from '../../../tools/get_content/handler';
+import { getConfiguredEmbeddingModel } from '../../../utils/embeddings';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   createTestAgent,
@@ -134,6 +135,76 @@ describe('Automation private-connection visibility', () => {
       until,
     });
     expect(contentIds(ownerRead)).toEqual([ownerPrivate.id, orgVisible.id].sort((a, b) => a - b));
+    // Neither row has a vector yet; the window rows carry the same per-row status.
+    for (const item of (ownerRead as { content: unknown[] }).content) {
+      expect(item).toMatchObject({ indexing_status: 'pending', searchable: false });
+    }
+
+    // Custom event SQL can project any id. The status of a projected id is
+    // reported only when this window read itself admits that event: not the
+    // admin's private event, not a readable event outside the window, and not
+    // one outside the Automation's entity. Each carries a current-model vector,
+    // so a leaked status would read 'completed'.
+    const otherEntity = await createTestEntity({
+      name: 'Automation Visibility Other Entity',
+      organization_id: workspace.org.id,
+      created_by: workspace.users.owner.id,
+    });
+    const outsideWindow = await createTestEvent({
+      entity_id: entity.id,
+      organization_id: workspace.org.id,
+      connection_id: orgConnection.id,
+      connector_key: 'slack',
+      content: 'Organization-visible content from an earlier window',
+      occurred_at: new Date('2026-07-20T12:00:00.000Z'),
+      created_at: new Date('2026-07-20T12:00:00.000Z'),
+    });
+    const otherEntityEvent = await createTestEvent({
+      entity_id: otherEntity.id,
+      organization_id: workspace.org.id,
+      connection_id: orgConnection.id,
+      connector_key: 'slack',
+      content: 'Organization-visible content on another record',
+      occurred_at: occurredAt,
+      created_at: occurredAt,
+    });
+    const model = getConfiguredEmbeddingModel();
+    const vector = `[${Array.from({ length: 768 }, (_, i) => (i === 0 ? 1 : 0)).join(',')}]`;
+    for (const eventId of [adminPrivate.id, outsideWindow.id, otherEntityEvent.id, orgVisible.id]) {
+      await sql`
+        INSERT INTO event_embeddings (event_id, chunk_index, embedding, embedding_model)
+        VALUES (${eventId}, 0, ${vector}::vector, ${model})
+      `;
+    }
+    const projectAs = (eventId: number) =>
+      `SELECT ${eventId}::bigint AS id, occurred_at, created_at, payload_text FROM events WHERE id = ${orgVisible.id}`;
+    const projected = (await workspace.owner.automations.create({
+      entity_id: entity.id,
+      slug: 'automation-visibility-projected-id',
+      name: 'Automation Visibility Projected Id',
+      prompt: 'Summarize the visible content.',
+      managed_agent_id: agent.agentId,
+      sources: [{
+        name: 'content',
+        query: [adminPrivate.id, outsideWindow.id, otherEntityEvent.id, orgVisible.id]
+          .map(projectAs)
+          .join(' UNION ALL '),
+      }],
+    })) as { automation_id: string };
+    const projectedRead = (await workspace.owner.knowledge.read({
+      automation_id: Number(projected.automation_id),
+      since,
+      until,
+    })) as { content: Array<{ id: number; indexing_status: string; searchable: boolean }> };
+    expect(
+      Object.fromEntries(projectedRead.content.map((row) => [row.id, [row.indexing_status, row.searchable]]))
+    ).toEqual({
+      [adminPrivate.id]: ['not_applicable', false],
+      [outsideWindow.id]: ['not_applicable', false],
+      [otherEntityEvent.id]: ['not_applicable', false],
+      // The window admits the real row, so its status is still reported.
+      [orgVisible.id]: ['completed', true],
+    });
 
     const adminRead = await workspace.admin.knowledge.read({
       automation_id: automationId,
