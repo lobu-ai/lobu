@@ -19,7 +19,7 @@
 import { getDb, pgBigintArray, pgTextArray } from '../db/client';
 import type { DbClient } from '../db/client';
 import type { Env } from '../index';
-import { getConfiguredEmbeddingModel, needsEmbeddingSql } from '../utils/embeddings';
+import { getConfiguredEmbeddingModel, hasEmbeddableTextSql, needsEmbeddingSql } from '../utils/embeddings';
 import logger from '../utils/logger';
 import { isQueryCanceled } from '../utils/pg-errors';
 import { ACTIVE_RUN_STATUSES, runStatusLiteral } from '../utils/run-statuses';
@@ -139,20 +139,6 @@ const CONTINUATION_TTL_SECONDS = 20 * 60;
 // scan does not count it as served, so it can still reach the org's rows.
 const MAX_CONTINUATION_PROBES = 16;
 
-// The worker embeds `[title, payload_text].join(' ').trim()` and skips an
-// event whose text is empty once trimmed, so such an event never gets a vector
-// and must never be selected: each completion would queue it again. The check
-// trims ASCII whitespace, which does not depend on the database encoding. It
-// runs only on values up to BLANK_CHECK_MAX_BYTES (octet_length reads the
-// stored size), so a long text is never fetched or decompressed for it; values
-// between roughly 2 KiB and that cap may be fetched from TOAST. Text that is
-// blank only by Unicode whitespace, or longer than the cap, is held back by
-// the completed-run check instead.
-const BLANK_CHECK_MAX_BYTES = 4096;
-// The vertical tab is spelled as octal \013: Postgres documents no \v escape
-// for E'' strings, even where a version accepts it.
-const ASCII_WHITESPACE = "E' \\t\\n\\r\\f\\013'";
-
 const BACKOFF_BASE_SECONDS = 30;
 const BACKOFF_MAX_SECONDS = 15 * 60;
 
@@ -199,14 +185,6 @@ interface Candidate {
 // drained by a worker reading the same env var.
 function needsEmbeddingPredicate(alias: string): string {
   return needsEmbeddingSql(alias, getConfiguredEmbeddingModel());
-}
-
-/** The event has text the worker would embed (see BLANK_CHECK_MAX_BYTES). */
-function embeddableSql(alias: string): string {
-  const blank = (column: string) =>
-    `CASE WHEN octet_length(${alias}.${column}) > ${BLANK_CHECK_MAX_BYTES} THEN false
-          ELSE btrim(${alias}.${column}, ${ASCII_WHITESPACE}) = '' END`;
-  return `NOT (${blank('payload_text')} AND (${alias}.title IS NULL OR ${blank('title')}))`;
 }
 
 /** Run `fn` in a savepoint; a cancelled statement yields null instead of aborting the transaction. */
@@ -277,7 +255,7 @@ async function scanRecentWindow(budget: number): Promise<Map<string, number[]> |
         WHERE w.organization_id IS NOT NULL
           AND w.superseded_by IS NULL
           AND ${tx.unsafe(needsEmbeddingPredicate('w'))}
-          AND ${tx.unsafe(embeddableSql('w'))}
+          AND ${tx.unsafe(hasEmbeddableTextSql('w'))}
         ORDER BY w.created_at DESC, w.id DESC
       `;
     });
@@ -336,7 +314,7 @@ async function scanDormantBacklog(
                  AND w.organization_id <> ALL(${pgTextArray([...busy])}::text[])
                  AND w.superseded_by IS NULL
                  AND ${sp.unsafe(needsEmbeddingPredicate('w'))}
-                 AND ${sp.unsafe(embeddableSql('w'))}
+                 AND ${sp.unsafe(hasEmbeddableTextSql('w'))}
                  ${heldBackSql(sp, 'w', skippedRunIds)}) AS qualifies,
                row_number() OVER (ORDER BY w.created_at ASC, w.id ASC) = 1 AS is_last,
                count(*) OVER () AS examined
@@ -550,7 +528,7 @@ async function dispatchableFound(
       AND e.organization_id IS NOT NULL
       AND e.superseded_by IS NULL
       AND ${tx.unsafe(needsEmbeddingPredicate('e'))}
-      AND ${tx.unsafe(embeddableSql('e'))}
+      AND ${tx.unsafe(hasEmbeddableTextSql('e'))}
       ${heldBackSql(tx, 'e', skippedRunIds)}
     ORDER BY e.created_at DESC, e.id DESC
   `;
@@ -584,7 +562,7 @@ async function collectBelow(
     WHERE w.organization_id = ${organizationId}
       AND w.superseded_by IS NULL
       AND ${tx.unsafe(needsEmbeddingPredicate('w'))}
-      AND ${tx.unsafe(embeddableSql('w'))}
+      AND ${tx.unsafe(hasEmbeddableTextSql('w'))}
       ${heldBackSql(tx, 'w', skippedRunIds)}
     ORDER BY w.created_at DESC, w.id DESC
     LIMIT ${limit}
@@ -599,7 +577,7 @@ async function stillUnembedded(tx: DbClient, previousRunId: number): Promise<num
     FROM (${previousBatch(tx, previousRunId)}) b
     WHERE b.superseded_by IS NULL
       AND ${tx.unsafe(needsEmbeddingPredicate('b'))}
-      AND ${tx.unsafe(embeddableSql('b'))}
+      AND ${tx.unsafe(hasEmbeddableTextSql('b'))}
     ORDER BY b.created_at DESC, b.id DESC
   `;
   return rows.map((row) => Number(row.id));

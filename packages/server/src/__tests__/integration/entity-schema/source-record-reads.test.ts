@@ -200,6 +200,10 @@ describe('source-backed record reads', () => {
     const before = await counts();
     const first = await getContent({ record: { type: 'company', key: 'c1' }, limit: 2 }, {} as Env, owner);
     expect(first.content.map((item) => (item as { origin_id: string }).origin_id)).toEqual(['e4', 'e2']);
+    // Live rows are never stored, so there is nothing to index.
+    for (const item of first.content) {
+      expect(item).toMatchObject({ indexing_status: 'not_applicable', searchable: false });
+    }
     expect(first.page.has_more).toBe(true);
     expect(first.record_failures).toBeUndefined();
 

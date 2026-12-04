@@ -69,6 +69,8 @@ describe('actor-owned MCP audit reads', () => {
       expect(item.payload_data).not.toHaveProperty('request');
       expect(item.payload_data).not.toHaveProperty('request_bytes');
       expect(item.permalink).toContain('/me/events?content_ids=');
+      // Audit rows are metadata-only: no text for the embed backfill.
+      expect(item).toMatchObject({ indexing_status: 'not_applicable', searchable: false });
     }
   });
 

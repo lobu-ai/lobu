@@ -64,7 +64,7 @@ import {
   refreshEventArtifactDownloadUrls,
 } from './render';
 import { GetContentSchema, type GetContentArgs, getIncludeSupersededValidationErrors } from './schema';
-import type { ContentRow, GetContentResult, IdRow } from './types';
+import type { ContentRow, GetContentResult, IdRow, ReadKnowledgeItem } from './types';
 import { handleAutomationMode } from './automation-mode';
 import { readAutomationChanges } from './changes';
 import { resolveMcpActivitySessionIds } from './mcp-activity-filter';
@@ -872,7 +872,7 @@ async function getContentImpl(
     }
 
     // Map to the canonical content item shape used across the app.
-    const contentItems: ContentItem[] = await buildContentItems({
+    const contentItems: ReadKnowledgeItem[] = await buildContentItems({
       sql,
       rawContent,
       organizationId: ctx.organizationId,
@@ -1030,7 +1030,12 @@ async function readRecordContent(args: GetContentArgs, ctx: ToolContext): Promis
     automationId: ctx.actingAutomationId,
   });
   return {
-    content: result.events,
+    // Live rows are never stored, so the embed backfill never indexes them.
+    content: result.events.map((event) => ({
+      ...event,
+      indexing_status: 'not_applicable' as const,
+      searchable: false,
+    })),
     total: result.events.length,
     page: { limit: pageLimit, offset: 0, has_more: Boolean(result.next_cursor) },
     ...(result.next_cursor ? { record_cursor: result.next_cursor } : {}),

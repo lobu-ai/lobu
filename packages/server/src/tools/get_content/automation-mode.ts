@@ -18,7 +18,7 @@ import { type DbClient, parsePgNumberArray, pgBigintArray } from '../../db/clien
 import type { Env } from '../../index';
 import type { Outputs, UnprocessedRange, AutomationSource } from '../../types/automations';
 import { ToolUserError } from '../../utils/errors';
-import { type DataSourceContext, executeDataSources, MAX_DATA_SOURCE_ROWS } from '../../utils/execute-data-sources';
+import { buildScopedQuery, type DataSourceContext, executeDataSources, MAX_DATA_SOURCE_ROWS } from '../../utils/execute-data-sources';
 import { AUTOMATION_READ_MAX_BYTES, finalizeDynamicQueryRows } from '../../utils/content-read-bounds';
 import logger from '../../utils/logger';
 import { runMetric } from '../../metrics/run-metric';
@@ -44,7 +44,8 @@ import {
 } from '../../automations/source-refs';
 import type { GetContentArgs } from './schema';
 import type { ToolContext } from '../registry';
-import type { GetContentResult } from './types';
+import { indexingStatusFields, loadIndexingStatuses, type ReadableEventIds } from './render';
+import type { GetContentResult, IndexingStatus, IndexingStatusFields } from './types';
 import { parseJson, parseRecordArray, toNullableScore } from './types';
 import { stableJson } from '../../utils/insert-event';
 import { sourceReadScopeFromToolContext } from '../../authz/scope';
@@ -118,10 +119,11 @@ function hasCanonicalEventProjection(source: NormalizedAutomationSource): boolea
 // duplicate event identities that appear in more than one authored source.
 function normalizeEventSources(
   results: Record<string, unknown[]>,
-  eventSourceNames: ReadonlySet<string>
-): unknown[] {
+  eventSourceNames: ReadonlySet<string>,
+  indexingStatuses: ReadonlyMap<number, IndexingStatus>
+): Array<Record<string, unknown> & IndexingStatusFields> {
   const seen = new Set<number>();
-  const allContent: unknown[] = [];
+  const allContent: Array<Record<string, unknown> & IndexingStatusFields> = [];
 
   for (const [sourceName, rows] of Object.entries(results)) {
     if (!eventSourceNames.has(sourceName)) continue;
@@ -162,6 +164,7 @@ function normalizeEventSources(
           origin_parent_id: rec.origin_parent_id ?? null,
           root_origin_id: rec.origin_id as string,
           depth: 0,
+          ...indexingStatusFields(indexingStatuses, id),
         });
       }
     }
@@ -170,13 +173,28 @@ function normalizeEventSources(
   return allContent;
 }
 
+/** Every event id the event sources returned, for one status lookup. */
+function eventSourceIds(
+  results: Record<string, unknown[]>,
+  eventSourceNames: ReadonlySet<string>
+): number[] {
+  return [
+    ...new Set(
+      Object.entries(results)
+        .filter(([sourceName]) => eventSourceNames.has(sourceName))
+        .flatMap(([, rows]) => rows.map((row) => Number((row as Record<string, unknown>).id)))
+    ),
+  ];
+}
+
 async function queryContentData(
   sql: DbClient,
   params: ContentQueryParams
 ): Promise<{
   sourcesContent: Record<string, unknown[]>;
   eventSourceNames: ReadonlySet<string>;
-  allContent: unknown[];
+  /** The events this read admits, under the same scope its event sources use. */
+  readableEvents: ReadableEventIds;
   page?: { has_more: boolean; next_cursor?: { occurred_at: string; id: number } };
   sourcesPage: Record<string, { returned: number; limit: number; has_more: boolean; next_cursor?: string; window_axis?: string; feed_id?: number }>;
   sourcePages: SourceWindowPage[];
@@ -527,15 +545,16 @@ async function queryContentData(
     }
   }
 
-  const allContent = normalizeEventSources(results, eventSourceNames);
-
   return {
     sourcesContent: results as Record<string, unknown[]>,
     eventSourceNames,
+    readableEvents: buildScopedQuery('SELECT id FROM events', ['events'], queryContext, {
+      excludeWorkspaceAudit: params.excludeWorkspaceAudit,
+      entityReadRestrictions: readRestrictions,
+    }),
     sourcesPage,
     sourcePages,
     requiredSources,
-    allContent,
     page: pageResult,
     totalCount,
     totalCountChars,
@@ -1017,10 +1036,19 @@ export async function handleAutomationMode(
   const { eventSourceNames, totalCount, totalCountChars } = contentData;
   let {
     sourcesContent,
-    allContent,
     page: contentPage,
     sourcesPage,
   } = contentData;
+  // Later passes only trim these event sources, so one lookup covers every
+  // normalization below. Custom event SQL may project any id, so the lookup is
+  // limited to events this window read itself admits.
+  const indexingStatuses = await loadIndexingStatuses(
+    sql,
+    eventSourceIds(sourcesContent, eventSourceNames),
+    automation.organization_id as string,
+    contentData.readableEvents
+  );
+  let allContent = normalizeEventSources(sourcesContent, eventSourceNames, indexingStatuses);
 
   for (const [name, rows] of Object.entries(preparationSources)) {
     if (args.source_name && args.source_name !== name) continue;
@@ -1170,7 +1198,7 @@ export async function handleAutomationMode(
   }
 
   const response = (): GetContentResult => ({
-    content: allContent as ContentItem[],
+    content: allContent,
     total: contentIds.length,
     page: {
       limit: contentLimit,
@@ -1223,7 +1251,7 @@ export async function handleAutomationMode(
   // Include their normalized event representations as well as their raw rows.
   const primaryRows = eventSourceNames.has('content') ? sourcesContent.content ?? [] : [];
   const auxiliarySources = { ...sourcesContent, content: [] };
-  const auxiliaryContent = normalizeEventSources(auxiliarySources, eventSourceNames);
+  const auxiliaryContent = normalizeEventSources(auxiliarySources, eventSourceNames, indexingStatuses);
   const fixedEnvelope = { ...initial, sources: auxiliarySources, content: auxiliaryContent };
   // The existing token contains the full ID set, so it already bounds the ID
   // claim. Reserve room for a newly introduced next cursor, its signed claims,
@@ -1266,7 +1294,7 @@ export async function handleAutomationMode(
   const lastId = Number(last.id);
   if (!last.occurred_at || !Number.isFinite(lastId)) throw cannotFit();
   sourcesContent = { ...sourcesContent, content: keptRows };
-  allContent = normalizeEventSources(sourcesContent, eventSourceNames);
+  allContent = normalizeEventSources(sourcesContent, eventSourceNames, indexingStatuses);
   contentIds = allContent.map(item => Math.trunc(Number((item as Record<string, unknown>).id)))
     .filter(id => Number.isFinite(id) && id > 0);
   contentPage = {

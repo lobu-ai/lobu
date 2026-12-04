@@ -1426,7 +1426,7 @@ async function recallExactContentId(
   workspaceSlug: string
 ): Promise<UnifiedSearchResult | null> {
   const exact = await getContent({ content_ids: [contentId], limit: 50 }, env, ctx);
-  const exactItems = (Array.isArray(exact.content) ? exact.content : []) as ContentItem[];
+  const exactItems = (Array.isArray(exact.content) ? exact.content : []) as unknown[] as ContentItem[];
   const content = exactItems
     .filter((item) => Number(item.id) === contentId)
     .map((item) => toExactContentSnippet(item, workspaceSlug))
