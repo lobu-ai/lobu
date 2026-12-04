@@ -477,7 +477,7 @@ export async function querySqlImpl(
         deadlineAt: earliestDeadline(options?.deadlineAt, ctx.deadlineAt),
         signal: ctx.abortSignal,
         callerClass: sourceCallerClass(ctx),
-        deviceContext: { ...ctx, organizationId: targetOrgId },
+        deviceContext: ctx,
         limit,
         offset,
         sort: args.sort_by
