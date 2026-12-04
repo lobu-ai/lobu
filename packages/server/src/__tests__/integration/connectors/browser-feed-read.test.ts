@@ -949,6 +949,10 @@ describe('compiled browser source reads', () => {
     await answerBrowser(creating,true,null);
     const result = await creating;
     expect(result).toMatchObject({status:'setup_required',instructions:expect.stringMatching(/sign in/i)});
+    // The person acting on this needs to know which site to sign in to.
+    const [definition] = await sql`SELECT name FROM connector_definitions WHERE organization_id = ${orgId} AND key = ${SOURCE_KEY} AND status = 'active'`;
+    expect(result.instructions).toContain(definition.name);
+    expect(result.instructions).toContain(new URL(PROBE_URL).host);
     const available = await handleListAvailable({action:'list_available',connection_id:result.connection_id},context());
     expect(available).toMatchObject({operations:expect.arrayContaining([expect.objectContaining({operation_key:'verify_browser',executable:true})])});
     const [saved] = await sql`SELECT status FROM connections WHERE id = ${result.connection_id}`;

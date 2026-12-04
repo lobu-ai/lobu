@@ -907,9 +907,11 @@ export async function dispatchChromeActionToExtension(params: {
         await notifyBrowserAuthExpired({ orgId: organizationId, connectionId: Number(connection.id),
           connectorKey: connection.connector_key }).catch(error => logger.warn({ error }, 'Browser sign-in notification failed'));
       }
+      // An assistant relays this sentence as is, so it names the site and the browser to act in.
+      const site = `${browserResource.connectorName} at ${new URL(probe.url).host}`;
       return { interruption: { reason: accountMismatch ? 'account_mismatch' : 'login_required', message: accountMismatch ? 'Browser account changed.' : 'Browser sign-in is required.' }, ...(accountMismatch
-        ? dependencyUnavailableFailure('browser_account_mismatch', 'The selected browser is signed into a different account. Restore the original login, then verify this connection again.')
-        : dependencyUnavailableFailure('browser_login_required', 'Sign in to the provider in the selected browser, then verify this connection again.')) };
+        ? dependencyUnavailableFailure('browser_account_mismatch', `The Chrome browser paired with Lobu is signed in to a different account on ${site}. Restore the original login, then verify this connection again.`)
+        : dependencyUnavailableFailure('browser_login_required', `Sign in to ${site} in the Chrome browser paired with Lobu, then verify this connection again.`)) };
     }
     if (!browserResource.accountId && parent.action_key !== BROWSER_VERIFY_OPERATION) {
       return dependencyUnavailableFailure('browser_setup_required', 'Verify this browser account before reading it.');
