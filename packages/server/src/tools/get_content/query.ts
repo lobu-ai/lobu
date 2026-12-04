@@ -4,6 +4,7 @@
  * stats aggregation).
  */
 
+import { type EntityReadRestrictions, eventReadPolicySql } from '../../authz/entity-read-policy';
 import { type DbClient, pgBigintArray, pgTextArray } from '../../db/client';
 import { automationNameColumn, automationNameJoin } from '../../utils/automation-attribution-sql';
 import {
@@ -16,10 +17,12 @@ import {
 import { buildClassificationOrderSql } from '../../utils/content-search/classification';
 import { buildSemanticTypeFilterSql } from '../../utils/content-search/params';
 import { buildEventResourceFilterClause } from '../../utils/content-search/resource-filter';
-import { operationalTrailExclusionSql } from '../../utils/content-search/sql-fragments';
+import { INTERNAL_OPS_EXCLUSION_SQL, operationalTrailExclusionSql } from '../../utils/content-search/sql-fragments';
 import logger from '../../utils/logger';
 import { validateNumericId } from '../../utils/sql-validation';
-import { boundedQuery } from '../../utils/bounded-read';
+import { boundedQuery, boundedRead, cancellable } from '../../utils/bounded-read';
+import { getConfiguredEmbeddingModel, hasEmbeddableTextSql, needsEmbeddingSql } from '../../utils/embeddings';
+import { ToolUserError } from '../../utils/errors';
 import {
   CONTENT_READ_STATEMENT_TIMEOUT_MS,
   boundedAttachmentsSql,
@@ -146,7 +149,7 @@ function buildContentQuery(opts: {
   const attachments = boundAgentContent
     ? boundedAttachmentsSql(a)
     : `${a}.attachments, false AS attachments_truncated, NULL::int AS attachments_bytes`;
-  // The only bounded caller is fetchIncludeSuperseded. Select its page first,
+  // For bounded reads, select the page first,
   // then run octet_length/json replacement in the outer projection so large
   // JSON cells outside the page are never measured. Exact-ID reads stay on the
   // original direct query below because they are intentionally full fidelity.
@@ -427,6 +430,114 @@ export async function fetchByContentIds(opts: {
       has_more: offset + rawContent.length < total,
     },
   };
+}
+
+const PENDING_TOTAL_LIMIT = 10_000;
+
+export async function fetchPendingContent(opts: {
+  args: GetContentArgs;
+  sql: DbClient;
+  visibilityScope: VisibilityScope;
+  excludeWorkspaceAudit: boolean;
+  excludeOperationalTrail: boolean;
+  restrictions: EntityReadRestrictions;
+  limit: number;
+  offset: number;
+  signal?: AbortSignal;
+}): Promise<Omit<ListPageResult, 'total'> & { total: number | null }> {
+  const { args, sql, visibilityScope, limit, offset, signal } = opts;
+  const model = getConfiguredEmbeddingModel();
+  const exact = Boolean(args.content_ids?.length);
+  const params: unknown[] = [
+    visibilityScope.organizationId,
+    args.agent_id || null,
+    exact ? pgBigintArray(args.content_ids!) : null,
+  ];
+  const scope = await buildExactIdScopeWhere(sql, {
+    organizationId: visibilityScope.organizationId,
+    visibilityScope,
+    entityId: args.entity_id,
+    excludeWorkspaceAudit: opts.excludeWorkspaceAudit,
+    excludeOperationalTrail: opts.excludeOperationalTrail,
+    baseParamIndex: params.length + 1,
+  });
+  params.push(...scope.params);
+  const policy = eventReadPolicySql(opts.restrictions, 'f', params);
+  // The lateral lookup keeps the workspace queue on the outside of the join.
+  // A plan driven by historical events could scan far beyond the pending work.
+  const matches = (select: string) => `
+    SELECT readable.*
+    FROM event_embedding_outbox q
+    JOIN LATERAL (
+      SELECT ${select}
+      FROM events f
+      WHERE f.id = q.event_id AND f.organization_id = q.organization_id
+        AND f.superseded_by IS NULL
+        AND ($2::text IS NULL OR f.metadata->>'agent_id' = $2::text)
+        AND ${hasEmbeddableTextSql('f')}
+        AND ${needsEmbeddingSql('f', model)}
+        AND ${policy}
+        ${scope.sql}
+        ${exact ? '' : buildFutureOccurredAtClause(null, null).sql}
+        ${!exact && opts.excludeWorkspaceAudit ? `AND ${INTERNAL_OPS_EXCLUSION_SQL}` : ''}
+      LIMIT 1
+    ) readable ON true
+    WHERE q.organization_id = $1
+      AND ($3::bigint[] IS NULL OR q.event_id = ANY($3::bigint[]))
+  `;
+  const direction = args.sort_order === 'asc' ? 'ASC' : 'DESC';
+  const orderBy = `COALESCE(f.occurred_at, f.created_at) ${direction}, f.id ${direction}`;
+  return boundedRead(sql, { signal, statementTimeoutMs: CONTENT_READ_STATEMENT_TIMEOUT_MS }, async (tx) => {
+    // The ready marker, page, and bounded total must agree during concurrent
+    // reconciliation and embedding completion.
+    await tx`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`;
+    const [ready] = await cancellable(tx`
+      SELECT 1
+      FROM event_embedding_reconcile
+      WHERE embedding_model = ${model} AND completed_at IS NOT NULL
+    `, signal);
+    if (!ready) {
+      throw new ToolUserError(
+        "The current embedding model's queue is still reconciling. Retry shortly.",
+        503,
+        'UPSTREAM_UNAVAILABLE'
+      );
+    }
+
+    const rows = await cancellable(tx.unsafe<ContentRow>(`
+      WITH pending_page AS MATERIALIZED (
+        ${matches('f.id, COALESCE(f.occurred_at, f.created_at) AS sort_at')}
+        ORDER BY readable.sort_at ${direction}, readable.id ${direction}
+        LIMIT ${limit + 1} OFFSET ${offset}
+      )
+      ${buildContentQuery({
+        table: 'events',
+        alias: 'f',
+        join: 'JOIN pending_page page ON page.id = f.id',
+        where: 'TRUE',
+        orderBy,
+        limit: limit + 1,
+        offset: 0,
+        boundAgentContent: !exact,
+      })}
+    `, params), signal);
+    let total: number | null = null;
+    if (args.include_total !== false) {
+      const [count] = await cancellable(tx.unsafe<{ count: number }>(`
+        SELECT count(*)::int AS count
+        FROM (${matches('1')}
+          ORDER BY q.next_attempt_at, q.enqueued_at, q.event_id
+          LIMIT ${PENDING_TOTAL_LIMIT + 1}
+        ) visible
+      `, params), signal);
+      if (count.count <= PENDING_TOTAL_LIMIT) total = count.count;
+    }
+    return {
+      rawContent: rows.slice(0, limit),
+      total,
+      pageInfo: { limit, offset, has_more: rows.length > limit },
+    };
+  });
 }
 
 /**

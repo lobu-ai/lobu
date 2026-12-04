@@ -7154,6 +7154,10 @@ export type GetAutomationResponse =
 export type ReadKnowledgeData = {
   body: {
     /**
+     * List stored content awaiting semantic indexing. Requires agent_id, entity_id, or content_ids. Supports date order, limit, offset, and include_total. Total is null above 10,000 matches. While the current model's queue is being reconciled, retry after a 503. For a readiness check, request limit: 1 and check that content is empty.
+     */
+    indexing_status?: "pending";
+    /**
      * Read retained source-reference observations for an Automation with capture=references, without a run or processing checkpoint. Without cursor, starts at retained history; drain next_cursor, then poll resume_cursor. No source bodies or live provider scan.
      */
     view?: "changes";

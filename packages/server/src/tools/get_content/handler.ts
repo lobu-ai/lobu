@@ -7,7 +7,7 @@
  */
 
 import { resolveAutomationConnectionVisibilityUserId } from '../../authz/automation-connection-visibility';
-import { entityReadRestrictions, filterEntityReadRows } from '../../authz/entity-read-policy';
+import { type EntityReadRestrictions, entityReadRestrictions, filterEntityReadRows } from '../../authz/entity-read-policy';
 import type { ContentItem } from '@lobu/connector-sdk';
 import {
   resolveActingPrincipal,
@@ -57,6 +57,7 @@ import {
   fetchByContentIds,
   fetchClassificationStats,
   fetchIncludeSuperseded,
+  fetchPendingContent,
 } from './query';
 import {
   buildContentItems,
@@ -72,6 +73,35 @@ import { withValidatedArgs } from '../validate-args';
 import { revealSkillApprovalProposals } from '../admin/manage_skills';
 
 const MAX_EXACT_CONTENT_IDS = 2000;
+const PENDING_READ_FIELDS = new Set<keyof GetContentArgs>([
+  'indexing_status', 'agent_id', 'entity_id', 'content_ids',
+  'limit', 'offset', 'include_total', 'sort_by', 'sort_order', 'include_superseded',
+]);
+
+function validatePendingRead(args: GetContentArgs): void {
+  const unsupported: string[] = (Object.keys(args) as Array<keyof GetContentArgs>)
+    .filter((key) => args[key] !== undefined && !PENDING_READ_FIELDS.has(key));
+  if (args.include_superseded) unsupported.push('include_superseded');
+  if (args.sort_by === 'score') unsupported.push('sort_by=score');
+  if (unsupported.length) {
+    throw new ToolUserError(`indexing_status=pending cannot be combined with ${unsupported.join(', ')}.`, 400);
+  }
+  if (args.agent_id !== undefined && !args.agent_id.trim()) {
+    throw new ToolUserError('agent_id must not be blank.', 400);
+  }
+  if (!args.agent_id && !args.entity_id && !args.content_ids?.length) {
+    throw new ToolUserError('indexing_status=pending requires agent_id, entity_id, or content_ids.', 400);
+  }
+  if (args.content_ids?.some((id) => !Number.isSafeInteger(id) || id < 1)) {
+    throw new ToolUserError('content_ids must contain positive integer event IDs.', 400);
+  }
+  if (args.limit != null && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 2000)) {
+    throw new ToolUserError('limit must be an integer between 1 and 2000.', 400);
+  }
+  if (args.offset != null && (!Number.isSafeInteger(args.offset) || args.offset < 0)) {
+    throw new ToolUserError('offset must be a non-negative integer.', 400);
+  }
+}
 
 function interactiveEventIds(items: ContentItem[]): number[] {
   return items.flatMap((item) => {
@@ -253,6 +283,12 @@ async function getContentImpl(
   const sql = getDb();
   const baseUrl = getPublicWebUrl(ctx.requestUrl, ctx.baseUrl);
 
+  const pendingOnly = args.indexing_status === 'pending';
+  if (pendingOnly) {
+    validatePendingRead(args);
+    await requireOrgReadAccess(pgSql, ctx);
+  }
+
   const resourceFiltered = args.resource_kind !== undefined || args.resource_id !== undefined;
   const eventFiltered = resourceFiltered || args.event_category !== undefined;
   if ((args.resource_kind === undefined) !== (args.resource_id === undefined)) {
@@ -314,6 +350,7 @@ async function getContentImpl(
 
   // Agent/automation: entity read policy (same envelope as manage_entity /
   // search_memory). Humans skip — role ACL is separate.
+  let pendingReadRestrictions: EntityReadRestrictions = [];
   if (ctx.agentId || ctx.actingAutomationId) {
     const actor = await resolveActingPrincipal(getDb(), {
       organizationId: ctx.organizationId,
@@ -323,6 +360,7 @@ async function getContentImpl(
     });
     if (actor.kind !== 'user') {
       const restrictions = await entityReadRestrictions(sql, ctx, actor);
+      if (pendingOnly) pendingReadRestrictions = restrictions;
       const assertReadable = async (records: Array<{ id: number | string }>) => {
         if ((await filterEntityReadRows(sql, records, restrictions)).length !== records.length) {
           throw new ToolUserError('Policy denies reading one or more requested entities for this principal.', 403);
@@ -627,7 +665,12 @@ async function getContentImpl(
     // bound can never drift from the branch it is supposed to describe.
     const isExactIdRead = Boolean(args.content_ids?.length);
 
-    if (isExactIdRead) {
+    if (pendingOnly) {
+      ({ rawContent, total, pageInfo } = await fetchPendingContent({
+        args, sql, visibilityScope, excludeWorkspaceAudit, excludeOperationalTrail,
+        restrictions: pendingReadRestrictions, limit, offset, signal: ctx.abortSignal,
+      }));
+    } else if (isExactIdRead) {
       ({ rawContent, total, chainTotal, pageInfo } = await fetchByContentIds({
         args,
         sql,
@@ -879,6 +922,7 @@ async function getContentImpl(
       ownerSlug,
       baseUrl,
       includePrivateAttribution: ctx.memberRole != null,
+      ...(pendingOnly && { indexingStatus: 'pending' }),
     });
     refreshEventArtifactDownloadUrls({
       items: contentItems,
