@@ -4,7 +4,7 @@
  * Token generation, hashing, PKCE validation, and other OAuth utilities.
  */
 
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, hkdfSync, randomBytes } from 'node:crypto';
 import { generateCodeChallenge } from '../../utils/pkce';
 import { AVAILABLE_SCOPES, DEFAULT_SCOPES } from './scopes';
 
@@ -57,6 +57,22 @@ export function generateAccessToken(): string {
  */
 export function generateRefreshToken(): string {
   return generateSecureToken(48);
+}
+
+/**
+ * Reproduce a rotated refresh token for a retry without storing token plaintext.
+ * The database has the successor ID and token hashes. Derivation additionally
+ * requires the installation key and the raw predecessor presented by the client.
+ */
+export function deriveRotatedRefreshToken(predecessor: string, successorId: string): string {
+  const installationKey = process.env.ENCRYPTION_KEY;
+  if (!installationKey) {
+    throw new Error('ENCRYPTION_KEY is required for OAuth refresh token rotation');
+  }
+  const key = Buffer.from(hkdfSync('sha256', installationKey, '', 'lobu/oauth/refresh-rotation/v1', 32));
+  return createHmac('sha384', key)
+    .update(JSON.stringify([successorId, predecessor]))
+    .digest('base64url');
 }
 
 /**

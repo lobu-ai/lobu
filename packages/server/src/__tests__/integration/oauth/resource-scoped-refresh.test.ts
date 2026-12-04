@@ -90,15 +90,17 @@ describe("resource-scoped refresh grant", () => {
 			resource: RESOURCE,
 		});
 		expect(second).not.toHaveProperty("error");
+
+		const stale = await provider.refreshAccessToken({
+			grant_type: "refresh_token",
+			client_id: client.client_id,
+			refresh_token: "rt-with-resource",
+			resource: RESOURCE,
+		});
+		expect(stale).toMatchObject({ error: "invalid_grant" });
 	});
 
-	/**
-	 * #3625 copied the same grant to a second machine. Rotation is one-time by
-	 * design, so the second copy's refresh MUST fail — but the access token it
-	 * already holds has to keep working until its own expiry, otherwise a copy
-	 * silently dies hours before its advertised lifetime.
-	 */
-	it("keeps an already-issued access token valid after another copy rotates the grant", async () => {
+	it("rejects and observes a late replay without revoking the replacement", async () => {
 		const { sql, client } = await seedResourceScopedGrant("rt-shared-copy");
 		const provider = new OAuthProvider(sql);
 
@@ -110,7 +112,10 @@ describe("resource-scoped refresh grant", () => {
 		})) as { access_token: string; refresh_token: string };
 		expect(first).not.toHaveProperty("error");
 
-		// Copy B still holds the pre-rotation refresh token.
+		await sql`
+			UPDATE oauth_tokens SET rotated_at = statement_timestamp() - INTERVAL '31 seconds'
+			WHERE token_hash = ${hashToken("rt-shared-copy")}
+		`;
 		const stale = await provider.refreshAccessToken({
 			grant_type: "refresh_token",
 			client_id: client.client_id,
@@ -118,12 +123,49 @@ describe("resource-scoped refresh grant", () => {
 			resource: RESOURCE,
 		});
 		expect(stale).toMatchObject({ error: "invalid_grant" });
+		expect(await provider.verifyAccessToken(first.access_token)).toMatchObject({ resource: RESOURCE });
 
-		// Copy A's access token must remain usable for its full lifetime — a
-		// stale sibling refresh must not invalidate it.
-		const authInfo = await provider.verifyAccessToken(first.access_token);
-		expect(authInfo).not.toBeNull();
-		expect(authInfo?.resource).toBe(RESOURCE);
+		const current = await provider.refreshAccessToken({
+			grant_type: "refresh_token",
+			client_id: client.client_id,
+			refresh_token: first.refresh_token,
+			resource: RESOURCE,
+		});
+		expect(current).not.toHaveProperty("error");
+	});
+
+	it("rejects a retry from before a workspace grant change", async () => {
+		const { sql, client, user } = await seedResourceScopedGrant("rt-before-widen");
+		const provider = new OAuthProvider(sql, "https://app.lobu.ai", true);
+		const refresh = {
+			grant_type: "refresh_token" as const,
+			client_id: client.client_id,
+			refresh_token: "rt-before-widen",
+			resource: RESOURCE,
+		};
+		const first = await provider.refreshAccessToken(refresh);
+		expect(first).not.toHaveProperty("error");
+		if ("error" in first) throw new Error(first.error);
+
+		const secondOrg = await createTestOrganization({ name: "Added workspace" });
+		await addUserToOrganization(user.id, secondOrg.id, "owner");
+		const widened = await provider.clientsStore.widenLogin({
+			clientId: client.client_id,
+			userId: user.id,
+			organizationId: secondOrg.id,
+			level: null,
+			maxWorkspaces: 10,
+		});
+		expect(widened).toMatchObject({ status: "ok" });
+
+		expect(await provider.refreshAccessToken(refresh)).toMatchObject({
+			error: "invalid_grant",
+		});
+		const current = await provider.refreshAccessToken({
+			...refresh,
+			refresh_token: first.refresh_token,
+		});
+		expect(current).not.toHaveProperty("error");
 	});
 
 	it("rejects a refresh that omits the resource indicator", async () => {

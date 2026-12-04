@@ -38,6 +38,7 @@ import {
   AUTHORIZATION_CODE_LIFETIME_SECONDS,
   calculateExpiry,
   createOAuthError,
+  deriveRotatedRefreshToken,
   deviceCodeCorrelationId,
   DEVICE_CODE_LIFETIME_SECONDS,
   DEVICE_CODE_POLL_INTERVAL_SECONDS,
@@ -75,6 +76,8 @@ interface UserInfo {
     personal: boolean;
   }[];
 }
+
+const PUBLIC_REFRESH_RETRY_SECONDS = 30;
 
 class OAuthTransactionRollback extends Error {
   constructor(readonly response: OAuthError) {
@@ -255,108 +258,96 @@ export class OAuthProvider {
   /**
    * Refresh access token
    *
-   * Public clients (`token_endpoint_auth_method: none`) get strict rotation:
-   * the presented refresh token is revoked and a new one is issued.
-   *
-   * Confidential clients authenticate with their client secret on every
-   * call, so their refresh token is not rotated: the same value is returned,
-   * a new access token is issued from it, and its `expires_at` slides forward
-   * by the grant's idle lifetime (90 days for device-flow grants, otherwise 30).
+   * Public clients rotate once and can retrieve the same successor on a
+   * matching retry for 30 seconds. Confidential clients renew in place.
    */
   async refreshAccessToken(params: TokenRequestParams): Promise<OAuthTokenResponse | OAuthError> {
-    if (!params.refresh_token) {
+    const presentedToken = params.refresh_token;
+    if (!presentedToken) {
       return createOAuthError('invalid_request', 'Missing refresh_token');
     }
 
-    const clientValidation = await this.authenticateClient(
-      params.client_id,
-      params.client_secret
-    );
-    if ('error' in clientValidation) {
-      return clientValidation;
+    const client = await this.authenticateClient(params.client_id, params.client_secret);
+    if ('error' in client) {
+      return client;
     }
-    const client = clientValidation;
     if (!client.grant_types?.includes('refresh_token')) {
       return createOAuthError('unauthorized_client', 'Client does not support refresh_token');
     }
 
-    const tokenHash = hashToken(params.refresh_token);
-
-    // Fetch and validate refresh token
-    const tokenResult = await this.sql`
-      SELECT * FROM oauth_tokens
-      WHERE token_hash = ${tokenHash}
+    const rotates = !isConfidentialClient(client);
+    const invalidGrant = createOAuthError('invalid_grant', 'Invalid or expired refresh token');
+    const [match] = await this.sql`
+      SELECT id, client_id FROM oauth_tokens
+      WHERE token_hash = ${hashToken(presentedToken)}
         AND token_type = 'refresh'
-        AND revoked_at IS NULL
-        AND expires_at > NOW()
+        AND (
+          (revoked_at IS NULL AND expires_at > statement_timestamp())
+          OR (${rotates} AND rotated_at IS NOT NULL)
+        )
     `;
-
-    if (tokenResult.length === 0) {
-      return createOAuthError('invalid_grant', 'Invalid or expired refresh token');
+    if (!match) {
+      return invalidGrant;
     }
-
-    const oldRefreshToken = tokenResult[0] as StoredOAuthToken;
-    // Validate client_id matches
-    if (oldRefreshToken.client_id !== params.client_id) {
+    if (match.client_id !== params.client_id) {
       return createOAuthError('invalid_grant', 'Client ID mismatch');
     }
 
-    if (oldRefreshToken.resource && params.resource !== oldRefreshToken.resource) {
-      return createOAuthError('invalid_grant', 'Refresh request resource must match the original resource');
-    }
-
-    const resource = oldRefreshToken.resource || params.resource || null;
-    const rotates = !isConfidentialClient(client);
-    // Generate new tokens
-    const accessToken = generateAccessToken();
-    const newRefreshToken = generateRefreshToken();
-    const accessTokenId = generateId();
-    const refreshTokenId = generateId();
-    const accessExpiresAt = calculateExpiry(ACCESS_TOKEN_LIFETIME_SECONDS);
-
-    // Consume (public) or renew (confidential) the refresh token and issue
-    // the new access token atomically
     return this.sql.begin(async (tx) => {
-      // Registration-row mutex shared with connected-app revoke and every
-      // token-issuing grant path. Waiting here completes before the token claim
-      // starts, so all later statements observe the revoke's committed grant.
+      // Share the registration-row lock with the grant issuance, scope upgrade
+      // and disconnect paths. Read the grant and retry timing after taking it.
       await tx`
-        SELECT id FROM oauth_clients WHERE id = ${oldRefreshToken.client_id} FOR UPDATE
+        SELECT id FROM oauth_clients WHERE id = ${params.client_id} FOR UPDATE
       `;
-      // Read all authority under the client mutex, before consuming the row.
-      // Scope validation failures must leave the refresh token usable.
-      const liveRows = await tx`
-        SELECT granted_organization_ids, organization_id, authorization_grant_type, scope
-        FROM oauth_tokens
-        WHERE id = ${oldRefreshToken.id}
-          AND revoked_at IS NULL
-          AND expires_at > NOW()
+      const [current] = await tx<StoredOAuthToken & {
+        unexpired: boolean;
+        rotation_age_seconds: number | null;
+      }>`
+        SELECT *, expires_at > statement_timestamp() AS unexpired,
+          EXTRACT(EPOCH FROM (statement_timestamp() - rotated_at))::double precision
+            AS rotation_age_seconds
+        FROM oauth_tokens WHERE id = ${match.id}
       `;
-      if (liveRows.length === 0) {
-        return createOAuthError('invalid_grant', 'Invalid or expired refresh token');
+      if (!current) {
+        return invalidGrant;
       }
-      const liveRefreshToken = liveRows[0] as Pick<
-        StoredOAuthToken,
-        'granted_organization_ids' | 'organization_id' | 'authorization_grant_type' | 'scope'
-      >;
+
+      const rotationAge = rotates ? current.rotation_age_seconds : null;
+      if (rotationAge === null && (current.revoked_at || !current.unexpired)) {
+        return invalidGrant;
+      }
+      if (current.resource && params.resource !== current.resource) {
+        return createOAuthError('invalid_grant', 'Refresh request resource must match the original resource');
+      }
+      const resource = current.resource || params.resource || null;
+      if (rotationAge !== null && rotationAge >= PUBLIC_REFRESH_RETRY_SECONDS) {
+        logger.info({
+          event: 'oauth.refresh.reuse_observed',
+          clientId: params.client_id,
+          rotationRowId: current.id,
+          secondsSinceRotation: Math.floor(rotationAge),
+        }, 'OAuth public refresh token reused after retry window');
+        return invalidGrant;
+      }
+
       const grantedOrganizationIds = normalizeStoredGrantedOrganizationIds(
-        liveRefreshToken.granted_organization_ids
+        current.granted_organization_ids
       );
       if (grantedOrganizationIds.length > 1 && !this.multiWorkspaceGrantIssuanceEnabled) {
         return createOAuthError('invalid_grant', 'Multiple-workspace authorization is not enabled');
       }
 
       // Legacy grants with device-only scopes need known device provenance.
-      const originalScopes = parseScopes(liveRefreshToken.scope);
+      const originalScopes = parseScopes(current.scope);
       const hasNonPublicScope = originalScopes.some((scope) =>
         (NON_PUBLIC_OAUTH_SCOPES as readonly string[]).includes(scope)
       );
-      if (hasNonPublicScope && liveRefreshToken.authorization_grant_type !== 'device_code') {
+      if (hasNonPublicScope && current.authorization_grant_type !== 'device_code') {
         return createOAuthError('invalid_grant', 'Re-authorization required');
       }
 
-      // Explicit narrowing remains allowed, against the current grant.
-      let scope = liveRefreshToken.scope;
+      // Scope validation failures leave an active refresh token usable.
+      let scope = current.scope;
       if (params.scope !== undefined) {
         if (params.scope.trim().length === 0) {
           return createOAuthError('invalid_scope', 'Requested scope must not be empty');
@@ -373,77 +364,98 @@ export class OAuthProvider {
         scope = requestedScopes.join(' ');
       }
 
-      // Device-flow logins idle out after 90 days, other grants after 30: a
-      // rotated successor and a renewed confidential token get the same window.
-      const refreshExpiresAt = calculateExpiry(
-        refreshTokenLifetimeSeconds(liveRefreshToken.authorization_grant_type)
-      );
-
-      if (!rotates) {
-        const renewed = await tx`
-          UPDATE oauth_tokens
-          SET expires_at = ${refreshExpiresAt}
-          WHERE id = ${oldRefreshToken.id}
-            AND revoked_at IS NULL AND expires_at > NOW()
-          RETURNING id
+      let refreshToken = presentedToken;
+      let accessParentId = current.id;
+      if (rotationAge !== null) {
+        const [successor] = await tx<StoredOAuthToken>`
+          SELECT * FROM oauth_tokens
+          WHERE parent_token_id = ${current.id}
+            AND token_type = 'refresh'
+            AND client_id = ${current.client_id}
+            AND user_id = ${current.user_id}
+            AND revoked_at IS NULL
+            AND expires_at > statement_timestamp()
+          LIMIT 1
         `;
-        if (renewed.length === 0) {
-          return createOAuthError('invalid_grant', 'Invalid or expired refresh token');
+        if (
+          !successor ||
+          successor.organization_id !== current.organization_id ||
+          successor.authorization_grant_type !== current.authorization_grant_type ||
+          successor.resource !== resource ||
+          successor.scope !== scope ||
+          JSON.stringify(normalizeStoredGrantedOrganizationIds(successor.granted_organization_ids)) !==
+            JSON.stringify(grantedOrganizationIds)
+        ) {
+          return invalidGrant;
         }
-        await tx`
-          INSERT INTO oauth_tokens (
-            id, token_type, token_hash,
-            client_id, user_id, organization_id, granted_organization_ids,
-            authorization_grant_type, scope, resource, parent_token_id, expires_at
-          ) VALUES
-            (${accessTokenId}, 'access', ${hashToken(accessToken)},
-             ${oldRefreshToken.client_id}, ${oldRefreshToken.user_id}, ${oldRefreshToken.organization_id},
-             ${pgTextArray(grantedOrganizationIds)}::text[],
-             ${liveRefreshToken.authorization_grant_type},
-             ${scope}, ${resource}, ${oldRefreshToken.id}, ${accessExpiresAt})
-        `;
-        return {
-          access_token: accessToken,
-          token_type: 'Bearer' as const,
-          expires_in: ACCESS_TOKEN_LIFETIME_SECONDS,
-          refresh_token: params.refresh_token,
-          scope: scope || undefined,
-          ...(resource ? { resource } : {}),
-        };
+
+        refreshToken = deriveRotatedRefreshToken(presentedToken, successor.id);
+        if (hashToken(refreshToken) !== successor.token_hash) {
+          return invalidGrant;
+        }
+        accessParentId = successor.id;
+      } else {
+        const refreshExpiresAt = calculateExpiry(
+          refreshTokenLifetimeSeconds(current.authorization_grant_type)
+        );
+        if (rotates) {
+          const [consumed] = await tx`
+            UPDATE oauth_tokens
+            SET revoked_at = statement_timestamp(), rotated_at = statement_timestamp()
+            WHERE id = ${current.id}
+              AND revoked_at IS NULL AND expires_at > statement_timestamp()
+            RETURNING id
+          `;
+          if (!consumed) {
+            return invalidGrant;
+          }
+
+          accessParentId = generateId();
+          refreshToken = deriveRotatedRefreshToken(presentedToken, accessParentId);
+          await tx`
+            INSERT INTO oauth_tokens (
+              id, token_type, token_hash,
+              client_id, user_id, organization_id, granted_organization_ids,
+              authorization_grant_type, scope, resource, parent_token_id, expires_at
+            ) VALUES (
+              ${accessParentId}, 'refresh', ${hashToken(refreshToken)},
+              ${current.client_id}, ${current.user_id}, ${current.organization_id},
+              ${pgTextArray(grantedOrganizationIds)}::text[], ${current.authorization_grant_type},
+              ${scope}, ${resource}, ${current.id}, ${refreshExpiresAt}
+            )
+          `;
+        } else {
+          const [renewed] = await tx`
+            UPDATE oauth_tokens SET expires_at = ${refreshExpiresAt}
+            WHERE id = ${current.id}
+              AND revoked_at IS NULL AND expires_at > statement_timestamp()
+            RETURNING id
+          `;
+          if (!renewed) {
+            return invalidGrant;
+          }
+        }
       }
 
-      const claimed = await tx`
-        UPDATE oauth_tokens SET revoked_at = NOW()
-        WHERE id = ${oldRefreshToken.id}
-          AND revoked_at IS NULL AND expires_at > NOW()
-        RETURNING id
-      `;
-      if (claimed.length === 0) {
-        return createOAuthError('invalid_grant', 'Invalid or expired refresh token');
-      }
-
+      const accessToken = generateAccessToken();
       await tx`
         INSERT INTO oauth_tokens (
           id, token_type, token_hash,
           client_id, user_id, organization_id, granted_organization_ids,
           authorization_grant_type, scope, resource, parent_token_id, expires_at
-        ) VALUES
-          (${accessTokenId}, 'access', ${hashToken(accessToken)},
-           ${oldRefreshToken.client_id}, ${oldRefreshToken.user_id}, ${oldRefreshToken.organization_id},
-           ${pgTextArray(grantedOrganizationIds)}::text[],
-           ${liveRefreshToken.authorization_grant_type},
-           ${scope}, ${resource}, ${refreshTokenId}, ${accessExpiresAt}),
-          (${refreshTokenId}, 'refresh', ${hashToken(newRefreshToken)},
-           ${oldRefreshToken.client_id}, ${oldRefreshToken.user_id}, ${oldRefreshToken.organization_id},
-           ${pgTextArray(grantedOrganizationIds)}::text[],
-           ${liveRefreshToken.authorization_grant_type},
-           ${scope}, ${resource}, ${oldRefreshToken.id}, ${refreshExpiresAt})
+        ) VALUES (
+          ${generateId()}, 'access', ${hashToken(accessToken)},
+          ${current.client_id}, ${current.user_id}, ${current.organization_id},
+          ${pgTextArray(grantedOrganizationIds)}::text[], ${current.authorization_grant_type},
+          ${scope}, ${resource}, ${accessParentId},
+          ${calculateExpiry(ACCESS_TOKEN_LIFETIME_SECONDS)}
+        )
       `;
       return {
         access_token: accessToken,
         token_type: 'Bearer' as const,
         expires_in: ACCESS_TOKEN_LIFETIME_SECONDS,
-        refresh_token: newRefreshToken,
+        refresh_token: refreshToken,
         scope: scope || undefined,
         ...(resource ? { resource } : {}),
       };
@@ -785,10 +797,20 @@ export class OAuthProvider {
       await tx`
         SELECT id FROM oauth_clients WHERE id = ${clientId} FOR UPDATE
       `;
-      // Revoking a refresh token also revokes the access tokens minted from it;
-      // revoking an access token revokes only that token.
+      // Explicit revocation also ends any remaining retry window for the
+      // presented token. Its already-issued successor is a separate token.
+      // Revoking an active refresh token also revokes its direct access tokens.
       const [result] = await tx`
-        WITH revoked AS (
+        WITH retry_revoked AS (
+          UPDATE oauth_tokens
+          SET rotated_at = NULL
+          WHERE token_hash = ${tokenHash}
+            AND client_id = ${clientId}
+            AND token_type = 'refresh'
+            AND revoked_at IS NOT NULL
+            AND rotated_at > statement_timestamp() - ${PUBLIC_REFRESH_RETRY_SECONDS} * INTERVAL '1 second'
+          RETURNING id
+        ), revoked AS (
           UPDATE oauth_tokens
           SET revoked_at = NOW()
           WHERE token_hash = ${tokenHash}
@@ -804,10 +826,10 @@ export class OAuthProvider {
             AND revoked_at IS NULL
             AND parent_token_id IN (SELECT id FROM revoked WHERE token_type = 'refresh')
         )
-        SELECT count(*)::int AS revoked FROM revoked
+        SELECT EXISTS (SELECT 1 FROM revoked UNION ALL SELECT 1 FROM retry_revoked) AS revoked
       `;
 
-      return (result as { revoked: number }).revoked > 0;
+      return (result as { revoked: boolean }).revoked;
     });
   }
 
