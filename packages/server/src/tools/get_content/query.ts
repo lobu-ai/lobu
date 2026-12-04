@@ -466,10 +466,10 @@ export async function fetchPendingContent(opts: {
   // The lateral lookup keeps the workspace queue on the outside of the join.
   // A plan driven by historical events could scan far beyond the pending work.
   const matches = (select: string) => `
-    SELECT ${select}
+    SELECT readable.*
     FROM event_embedding_outbox q
     JOIN LATERAL (
-      SELECT f.*
+      SELECT ${select}
       FROM events f
       WHERE f.id = q.event_id AND f.organization_id = q.organization_id
         AND f.superseded_by IS NULL
@@ -505,14 +505,19 @@ export async function fetchPendingContent(opts: {
     }
 
     const rows = await cancellable(tx.unsafe<ContentRow>(`
-      WITH pending_events AS (${matches('readable.*')})
+      WITH pending_page AS MATERIALIZED (
+        ${matches('f.id, COALESCE(f.occurred_at, f.created_at) AS sort_at')}
+        ORDER BY readable.sort_at ${direction}, readable.id ${direction}
+        LIMIT ${limit + 1} OFFSET ${offset}
+      )
       ${buildContentQuery({
-        table: 'pending_events',
+        table: 'events',
         alias: 'f',
+        join: 'JOIN pending_page page ON page.id = f.id',
         where: 'TRUE',
         orderBy,
         limit: limit + 1,
-        offset,
+        offset: 0,
         boundAgentContent: !exact,
       })}
     `, params), signal);

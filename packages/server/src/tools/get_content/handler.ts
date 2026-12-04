@@ -86,7 +86,10 @@ function validatePendingRead(args: GetContentArgs): void {
   if (unsupported.length) {
     throw new ToolUserError(`indexing_status=pending cannot be combined with ${unsupported.join(', ')}.`, 400);
   }
-  if (!args.agent_id?.trim() && !args.entity_id && !args.content_ids?.length) {
+  if (args.agent_id !== undefined && !args.agent_id.trim()) {
+    throw new ToolUserError('agent_id must not be blank.', 400);
+  }
+  if (!args.agent_id && !args.entity_id && !args.content_ids?.length) {
     throw new ToolUserError('indexing_status=pending requires agent_id, entity_id, or content_ids.', 400);
   }
   if (args.content_ids?.some((id) => !Number.isSafeInteger(id) || id < 1)) {

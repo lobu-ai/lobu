@@ -46,6 +46,7 @@ describe('read_knowledge pending indexing filter', () => {
       { include_superseded: true },
       { query: 'keyword' },
       { sort_by: 'score' as const },
+      { agent_id: '   ', entity_id: entityId },
     ]) {
       await expect(getContent({ ...pending, ...invalid }, env, ctx))
         .rejects.toMatchObject({ httpStatus: 400 });
