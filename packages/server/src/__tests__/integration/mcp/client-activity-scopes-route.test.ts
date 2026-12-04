@@ -277,6 +277,14 @@ describe('client activity scopes route', () => {
     expect(body.mcp_endpoint).toEqual(expect.any(String));
   });
 
+  it('advertises the MCP endpoint on the origin the proxy served', async () => {
+    const response = await get('/llms.txt', {
+      headers: { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'workspace.example.test' },
+    });
+    const body = (await response.json()) as { mcp_endpoint: string };
+    expect(new URL(body.mcp_endpoint).origin).toBe('https://workspace.example.test');
+  });
+
   it('rejects unauthenticated activity reads', async () => {
     const response = await get(`/api/me/clients/activity-scopes`);
     expect(response.status).toBe(401);
