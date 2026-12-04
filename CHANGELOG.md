@@ -26,6 +26,91 @@ upgrading. Find them with `list_feeds` (`status: "paused"`) and resume each one
 you want with `update_feed` (`status: "active"`). Re-entering credentials
 through a connect link needs at least one enabled feed on the connection.
 
+## [26.0.0](https://github.com/lobu-ai/lobu/compare/lobu-v25.0.0...lobu-v26.0.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* **mcp:** save_memory/query_sql `org_slug`, get_approval/open_view `organization`, and run_sdk `file_organization` are no longer accepted.
+
+### Features
+
+* **automations:** add automations.listDue for external due work ([#5270](https://github.com/lobu-ai/lobu/issues/5270)) ([44b1831](https://github.com/lobu-ai/lobu/commit/44b1831dfc4fdada25b7031fcc443ab98866c33e))
+* **automations:** let a schedule cap every external window with max_window_events ([#5293](https://github.com/lobu-ai/lobu/issues/5293)) ([37b04ad](https://github.com/lobu-ai/lobu/commit/37b04ad02fb683697a9fbf98562e92e9276dca76))
+* **browser:** choose and pin the source tab on the platform via a readiness probe ([#5310](https://github.com/lobu-ai/lobu/issues/5310)) ([969d57a](https://github.com/lobu-ai/lobu/commit/969d57a371ac70a9a17712e93430cd71d281471e))
+* enforce workspace operation quotas at dispatch ([#5311](https://github.com/lobu-ai/lobu/issues/5311)) ([20409bb](https://github.com/lobu-ai/lobu/commit/20409bb881592c2e2bd9b9b834ef67c411f5d5e8))
+* **knowledge:** report per-row indexing status on read_knowledge ([#5331](https://github.com/lobu-ai/lobu/issues/5331)) ([e43f6bf](https://github.com/lobu-ai/lobu/commit/e43f6bf1b323d9de3ddc7a6b2df3da3e1cb16617))
+* **linkedin:** send_message can message a 1st-degree connection by profile URL ([#5259](https://github.com/lobu-ai/lobu/issues/5259)) ([1bda18b](https://github.com/lobu-ai/lobu/commit/1bda18b3962d453382115be727de6204ab3675bd))
+* **lobu-team:** measure sourced AI answers with DataForSEO ([#5294](https://github.com/lobu-ai/lobu/issues/5294)) ([925e786](https://github.com/lobu-ai/lobu/commit/925e786c9857b5501c12b6440925190f21c9fa5b))
+* **managed-auth:** lend OAuth apps without joining the lender ([#5250](https://github.com/lobu-ai/lobu/issues/5250)) ([dda8383](https://github.com/lobu-ai/lobu/commit/dda83835b1e89389fbee836f73ff433019e38fc6))
+* **mcp:** return what is waiting as structuredContent.attention ([#5274](https://github.com/lobu-ai/lobu/issues/5274)) ([c33dfbe](https://github.com/lobu-ai/lobu/commit/c33dfbe537ec0071acb49b6ebf89b633381ee56b))
+* **mcp:** run untargeted calls in an account grant's sole workspace ([#5309](https://github.com/lobu-ai/lobu/issues/5309)) ([42896b4](https://github.com/lobu-ai/lobu/commit/42896b4935ffaa7442c11ec162752677d2677129))
+* **mcp:** tell direct clients once when work becomes due or a notification arrives ([#5271](https://github.com/lobu-ai/lobu/issues/5271)) ([10be1a0](https://github.com/lobu-ai/lobu/commit/10be1a097da565b394e6d9559458b4754d4ee136))
+* **notifications:** let an ask carry a decision deadline ([#5263](https://github.com/lobu-ai/lobu/issues/5263)) ([0905188](https://github.com/lobu-ai/lobu/commit/090518812f77f80e0c769edef5b4c0e908bec5d9))
+* **notifications:** let an ask say what happens at its deadline with on_expire ([#5280](https://github.com/lobu-ai/lobu/issues/5280)) ([a0e663c](https://github.com/lobu-ai/lobu/commit/a0e663cc52e7ad0e59443c2ccc2f72891d6b57a8))
+* **notifications:** make an ask whose every field has a default one-click ([#5265](https://github.com/lobu-ai/lobu/issues/5265)) ([1b587cd](https://github.com/lobu-ai/lobu/commit/1b587cdeab9b89a456664ec47ae2d75c60aabc9c))
+* **oauth:** stable refresh tokens for confidential clients ([#5307](https://github.com/lobu-ai/lobu/issues/5307)) ([0b1df9f](https://github.com/lobu-ai/lobu/commit/0b1df9f1554629a4e869a1ecbd801b42e2793e65))
+* **operations:** guide recovery and return verified human fixes ([#5296](https://github.com/lobu-ai/lobu/issues/5296)) ([0f9cce8](https://github.com/lobu-ai/lobu/commit/0f9cce82f6355652b642d1702a55f0a3b6d474a3))
+* **policies:** let workspace managers configure operation limits ([#5313](https://github.com/lobu-ai/lobu/issues/5313)) ([c2c50a5](https://github.com/lobu-ai/lobu/commit/c2c50a5b0b25cea445d4903eec4bf48335346888))
+* **policies:** list saved caller scopes by trigger ([#5319](https://github.com/lobu-ai/lobu/issues/5319)) ([fd1b007](https://github.com/lobu-ai/lobu/commit/fd1b007ffc4aab97786d491bc1024095b739e01a))
+* **query:** expose user.member_entity_id from the sign-up member pairing ([#5277](https://github.com/lobu-ai/lobu/issues/5277)) ([880d08a](https://github.com/lobu-ai/lobu/commit/880d08a637de0aab599db6f777788543d00ad845))
+* **views:** support a public workspace landing view ([#5318](https://github.com/lobu-ai/lobu/issues/5318)) ([005944a](https://github.com/lobu-ai/lobu/commit/005944aa6564289988035482ab8ff356e33335ac))
+
+
+### Bug Fixes
+
+* **asks:** let an Automation withdraw the question it asked ([#5261](https://github.com/lobu-ai/lobu/issues/5261)) ([d2ef4fb](https://github.com/lobu-ai/lobu/commit/d2ef4fb26c2a4761c5f4c64a973b2e194bf22877))
+* **auth:** email a confirm page instead of the magic-link verify URL ([#5301](https://github.com/lobu-ai/lobu/issues/5301)) ([8519a76](https://github.com/lobu-ai/lobu/commit/8519a76f03ed057c2d5d6afb94e46fd36d3d30ef))
+* **automations:** bind an Automation run session's knowledge.read to its own run ([#5283](https://github.com/lobu-ai/lobu/issues/5283)) ([c53f0e3](https://github.com/lobu-ai/lobu/commit/c53f0e3e3fa05e6045a25a766bd67205921491d3))
+* **automations:** drain a recovering external window in bounded chunks ([#5279](https://github.com/lobu-ai/lobu/issues/5279)) ([7fe1d8b](https://github.com/lobu-ai/lobu/commit/7fe1d8bae4a8c774a8884a6ac98d5af143c9982c))
+* **automations:** inspect an unchanged external window outside the claim transaction ([#5287](https://github.com/lobu-ai/lobu/issues/5287)) ([fafc978](https://github.com/lobu-ai/lobu/commit/fafc97809df366be49a435efbd4c3597bdea5001))
+* **ci:** give the app-image MCP smoke a multi-workspace grant ([#5332](https://github.com/lobu-ai/lobu/issues/5332)) ([ef98b05](https://github.com/lobu-ai/lobu/commit/ef98b05653cac3d51dfed597907efda7f927ffd3))
+* **ci:** match the renamed missing-workspace notice in the MCP App smoke ([#5320](https://github.com/lobu-ai/lobu/issues/5320)) ([d525a75](https://github.com/lobu-ai/lobu/commit/d525a75bd6fd97c6aafb99a205e647357e41c952))
+* **ci:** run Review Policy after PR CI ([9a8a787](https://github.com/lobu-ai/lobu/commit/9a8a7875fd3a0550db469f37405de1b764fbc890))
+* **connections:** check a saved OAuth grant before connect reports it active ([#5286](https://github.com/lobu-ai/lobu/issues/5286)) ([9fcfb9f](https://github.com/lobu-ai/lobu/commit/9fcfb9f4cebad7a02dd0cbed0939d5b0a55a5734))
+* **connections:** hand back Chrome install and pairing links when no browser is paired ([#5308](https://github.com/lobu-ai/lobu/issues/5308)) ([26feb03](https://github.com/lobu-ai/lobu/commit/26feb03065c8bb3513d61b3be3850ed23333639b))
+* **connections:** tell users how to disconnect a grant and not to reconnect one they revoked ([#5260](https://github.com/lobu-ai/lobu/issues/5260)) ([8d1361f](https://github.com/lobu-ai/lobu/commit/8d1361f4b1b3308f0bb8b81b553b872faeae6ec4))
+* **connect:** keep shared caches from serving one visitor's connect-link answer to the next ([#5288](https://github.com/lobu-ai/lobu/issues/5288)) ([c6280d9](https://github.com/lobu-ai/lobu/commit/c6280d95e57eafb56a845bd05570d3f2d4cde4d0))
+* **connectors:** capture X profile posts from UserOriginalsTimeline ([#5278](https://github.com/lobu-ai/lobu/issues/5278)) ([953283e](https://github.com/lobu-ai/lobu/commit/953283e53620da02df64b8e34495d778a67751a8))
+* **connectors:** give Google action failures a typed error_code ([#5240](https://github.com/lobu-ai/lobu/issues/5240)) ([447e7b9](https://github.com/lobu-ai/lobu/commit/447e7b92e5667683ae94c7ff500c26fc6cb57546))
+* **connectors:** run iMessage sqlite3 reads in safe mode ([#5329](https://github.com/lobu-ai/lobu/issues/5329)) ([509012f](https://github.com/lobu-ai/lobu/commit/509012fc158291b3600d59732fd7053db3538bd5))
+* **connect:** send a member whose expired link names a deleted connection to the connector's list ([#5291](https://github.com/lobu-ai/lobu/issues/5291)) ([1af447b](https://github.com/lobu-ai/lobu/commit/1af447b67f3d4487e42669b336371edb0b6a4e0e))
+* **connect:** show an expired connect link as a page or the connection, not JSON ([#5285](https://github.com/lobu-ai/lobu/issues/5285)) ([cf6b0a3](https://github.com/lobu-ai/lobu/commit/cf6b0a36ce8760433c26f2f2f4e252ca9f88f274))
+* **db:** stagger pool connection lifetimes so PgBouncer recycles backends ([#5324](https://github.com/lobu-ai/lobu/issues/5324)) ([7cad1c5](https://github.com/lobu-ai/lobu/commit/7cad1c5c126999e68ecac338d1e463b04d659b5a))
+* **embeddings:** drain the embedding backfill continuously with bounded discovery ([#5330](https://github.com/lobu-ai/lobu/issues/5330)) ([a7b3fbb](https://github.com/lobu-ai/lobu/commit/a7b3fbb9ea19aba0b0b7cc5a0939a6bb134d6446))
+* **entities:** keep links to deleted records out of a list_links page ([#5254](https://github.com/lobu-ai/lobu/issues/5254)) ([b527e51](https://github.com/lobu-ai/lobu/commit/b527e519409847a885ee53310d61ff92d816f978))
+* **lobu-team:** treat ClickHouse timeouts and unbound parameters as caller errors ([#5289](https://github.com/lobu-ai/lobu/issues/5289)) ([7a67d6a](https://github.com/lobu-ai/lobu/commit/7a67d6a76a7c25eda1d1c4d3e219b7e1a429f2ae))
+* **lobu-team:** triage issue reports through external MCP clients ([#5290](https://github.com/lobu-ai/lobu/issues/5290)) ([9709124](https://github.com/lobu-ai/lobu/commit/97091243be59fb5ff93cc7d522c16319d78f3588))
+* **managed-auth:** continue to account authorization without an extra click ([#5257](https://github.com/lobu-ai/lobu/issues/5257)) ([ecfa197](https://github.com/lobu-ai/lobu/commit/ecfa197d806d4372d1db192eadb909105eef5c05))
+* **mcp:** accept the workspace argument names published ChatGPT schemas still send ([#5321](https://github.com/lobu-ai/lobu/issues/5321)) ([3e96862](https://github.com/lobu-ai/lobu/commit/3e96862c138b9abad34e0a92223ae9734e9283a9))
+* **mcp:** audit view-pin failures and treat null workspace names as omitted ([#5323](https://github.com/lobu-ai/lobu/issues/5323)) ([b782d68](https://github.com/lobu-ai/lobu/commit/b782d68f39a43996157df973cad427e8e38d1084))
+* **mcp:** handle omitted search targets consistently ([#5335](https://github.com/lobu-ai/lobu/issues/5335)) ([7f716a0](https://github.com/lobu-ai/lobu/commit/7f716a06b0ac27f9d72485b2d5934c9e5dc90c6d))
+* **mcp:** name the workspace argument `workspace` on every tool ([#5317](https://github.com/lobu-ai/lobu/issues/5317)) ([b7b7747](https://github.com/lobu-ai/lobu/commit/b7b774774bb8a1dc40eaecd777bb8d311ea2b1d9))
+* **mcp:** preserve structured memory recall without embeddings ([#5337](https://github.com/lobu-ai/lobu/issues/5337)) ([a68b24b](https://github.com/lobu-ai/lobu/commit/a68b24b3f9c8ae52d19daa31ee6030406cfd3fb5))
+* **mcp:** route memory requests to Lobu and give empty workspaces a next step ([#5303](https://github.com/lobu-ai/lobu/issues/5303)) ([a31754a](https://github.com/lobu-ai/lobu/commit/a31754ae5f72b23ff543eb40e4f570ada70eb62b))
+* **notifications:** repair a repeated ask's feedback edge on the run that created it ([#5267](https://github.com/lobu-ai/lobu/issues/5267)) ([9ce2712](https://github.com/lobu-ai/lobu/commit/9ce2712e1fb6acd1573cd42cb1f6023ed5483373))
+* **notifications:** stop the duplicate finish-authorizing notice for a pending managed grant ([#5258](https://github.com/lobu-ai/lobu/issues/5258)) ([e62ccc3](https://github.com/lobu-ai/lobu/commit/e62ccc3d17d0338356a37ddba78d085995c4ce5c))
+* **notifications:** tell non-member managed grant owners when a grant needs reauthorization ([#5255](https://github.com/lobu-ai/lobu/issues/5255)) ([ab2f3c2](https://github.com/lobu-ai/lobu/commit/ab2f3c20d7f56277abe8c294669719e223e5ab90))
+* **oauth:** recover public client refresh retries ([#5341](https://github.com/lobu-ai/lobu/issues/5341)) ([9405345](https://github.com/lobu-ai/lobu/commit/9405345c6530938d81b5e3fbe587ec5fd9e752d9))
+* **oauth:** verify a confidential client's secret at device authorization and refuse unsupported auth methods ([#5314](https://github.com/lobu-ai/lobu/issues/5314)) ([bb4f0b9](https://github.com/lobu-ai/lobu/commit/bb4f0b97fcbcd13f59f24557bf90c4cf319c345d))
+* **operations:** keep a failed operation's typed code and say whether a timed-out action ran ([#5292](https://github.com/lobu-ai/lobu/issues/5292)) ([5f8e549](https://github.com/lobu-ai/lobu/commit/5f8e5499e60ae4930acb080ac6bbe931feb43b2a))
+* **operations:** preserve the caller’s source-repair access remedy ([#5299](https://github.com/lobu-ai/lobu/issues/5299)) ([51da269](https://github.com/lobu-ai/lobu/commit/51da269dac98348c66e67ca3357ccc902b6bfac9))
+* **operations:** replay a keyed execute retried from a new MCP session ([#5315](https://github.com/lobu-ai/lobu/issues/5315)) ([a0a1088](https://github.com/lobu-ai/lobu/commit/a0a1088ac693858ebf38087b9cd5ca3c54cefefe))
+* **operations:** retain inline connector failure diagnostics ([#5295](https://github.com/lobu-ai/lobu/issues/5295)) ([f9a3fab](https://github.com/lobu-ai/lobu/commit/f9a3fab085b8c1a54120fe590a83f7d8ac2e3bbc))
+* **operations:** stop an inline connector action when its caller cancels ([#5272](https://github.com/lobu-ai/lobu/issues/5272)) ([45de98c](https://github.com/lobu-ai/lobu/commit/45de98cebb3f8247205cac34daf530c94c86609a))
+* **policy:** end connector policy messages with exactly one period ([#5282](https://github.com/lobu-ai/lobu/issues/5282)) ([029747e](https://github.com/lobu-ai/lobu/commit/029747e3fbef7f7933dc26e5f5e68a0257d7554f))
+* **public-pages:** mark unlisted public workspaces noindex ([#5269](https://github.com/lobu-ai/lobu/issues/5269)) ([726f4ea](https://github.com/lobu-ai/lobu/commit/726f4eada3caae60c4bd2dbd4adcdd8bb7ee2f20))
+* **sdk:** explain source repair in text-only access guidance ([#5300](https://github.com/lobu-ai/lobu/issues/5300)) ([718c601](https://github.com/lobu-ai/lobu/commit/718c601de784cbd22494a32ed13753ace4f12ac0))
+* **search:** match substring punctuation literally ([#5247](https://github.com/lobu-ai/lobu/issues/5247)) ([ed97f27](https://github.com/lobu-ai/lobu/commit/ed97f275c33e817e3c6d63fde0d059387ceb2e73))
+* **search:** preserve hybrid results when substring recall stalls ([#5253](https://github.com/lobu-ai/lobu/issues/5253)) ([07b78b5](https://github.com/lobu-ai/lobu/commit/07b78b57e56a4f633b975e2809ed44e868fdd7d3))
+* **server:** count entity list content with a fixed-shape statement ([#5325](https://github.com/lobu-ai/lobu/issues/5325)) ([ac08dfd](https://github.com/lobu-ai/lobu/commit/ac08dfd3c0b4dcd13dd535eadf70baa4a7205e75))
+* **server:** let device choice accept every device the personal fleet wires ([#5333](https://github.com/lobu-ai/lobu/issues/5333)) ([a0f2cff](https://github.com/lobu-ai/lobu/commit/a0f2cff405a6a7c2f2b6a068a0722ffa19054a1f))
+* **server:** name a live embedded Postgres instead of an empty boot error ([#5326](https://github.com/lobu-ai/lobu/issues/5326)) ([b1b778c](https://github.com/lobu-ai/lobu/commit/b1b778c8f15c62a5aed6246582b86a02f0948a71))
+* **webhooks:** reserve numeric URLs for connector callbacks ([#5336](https://github.com/lobu-ai/lobu/issues/5336)) ([511a337](https://github.com/lobu-ai/lobu/commit/511a33721064570b86f6d0a874c9d37e4da17c63))
+* **whatsapp:** resolve a chat by the name the adapter reports for it ([#5273](https://github.com/lobu-ai/lobu/issues/5273)) ([a9c88dc](https://github.com/lobu-ai/lobu/commit/a9c88dc56bdd029a287e439035395064415b369d))
+* **whatsapp:** use the connected tab when WhatsApp Web is open in several ([#5304](https://github.com/lobu-ai/lobu/issues/5304)) ([6618992](https://github.com/lobu-ai/lobu/commit/661899254a744c60b6db93f197716eab03159b04))
+* **worker-api:** stop a fleet worker's browser step when its run is cancelled ([#5276](https://github.com/lobu-ai/lobu/issues/5276)) ([f5f7139](https://github.com/lobu-ai/lobu/commit/f5f71395478b8499b8d904362162fb4375037976))
+
 ## [25.0.0](https://github.com/lobu-ai/lobu/compare/lobu-v24.15.0...lobu-v25.0.0) (2026-11-29)
 
 
