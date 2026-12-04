@@ -353,12 +353,9 @@ async function serveStaticFile(
 	const isHtml = extension === ".html";
 
 	c.header("Content-Type", getContentTypeForStaticFile(filePath));
-	c.header(
-		"Cache-Control",
-		isHtml
-			? "public, max-age=0, s-maxage=60, stale-while-revalidate=300"
-			: "public, max-age=31536000, immutable",
-	);
+	// The HTML references assets from the current image. After a rollout, an
+	// older entry page can point to chunks that no longer exist at the origin.
+	c.header("Cache-Control", isHtml ? "no-store" : "public, max-age=31536000, immutable");
 	if (isHtml) {
 		return c.html(injectRuntimeConfig(body.toString("utf-8")));
 	}

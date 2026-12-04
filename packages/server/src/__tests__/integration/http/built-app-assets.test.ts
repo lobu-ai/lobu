@@ -95,12 +95,19 @@ describe('built web app assets', () => {
     expect(response.headers.get('content-type') ?? '').not.toContain('text/html');
   });
 
-  it('keeps the SPA fallback for client routes', async () => {
-    const response = await app.request('http://localhost/some-workspace/settings', {
+  it.each(['/', '/some-workspace/settings'])('serves fresh app HTML at %s', async (route) => {
+    const response = await app.request(`http://localhost${route}`, {
       headers: { accept: 'text/html', cookie: 'better-auth.session_token=synthetic' },
     }, getEnvFromProcess());
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')?.split(';')[0]).toBe('text/html');
+    expect(response.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('keeps fingerprinted scripts immutable', async () => {
+    const response = await app.request('http://localhost/assets/index-abc.js');
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
   });
 
   // On an org subdomain host the first segment is an entity type, so
