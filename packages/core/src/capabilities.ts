@@ -60,6 +60,7 @@ export const MAC_DEVICE_CAPABILITIES = [
   // once MIN_CLIENT_VERSION excludes those builds.
   "system_audio",
   "computer_use",
+  "sqlite.read",
 ] as const;
 
 // A server/VM with no UI or browser (the herdr box, a CI node, a k8s pod).
@@ -77,6 +78,7 @@ export const MAC_DEVICE_CAPABILITIES = [
 export const HEADLESS_CAPABILITIES = [
   "os.shell",
   "os.files",
+  "sqlite.read",
   "automations.execute",
 ] as const;
 

@@ -365,7 +365,7 @@ export class WorkerClient implements ExecutorClient {
    */
   private advertisedCapabilities(): WorkerCapabilities {
     if (this.platform !== 'headless') return this.capabilities;
-    return { ...this.capabilities, 'automations.execute': true };
+    return { 'sqlite.read': true, ...this.capabilities, 'automations.execute': true };
   }
 
   private authHeaders(): Record<string, string> {

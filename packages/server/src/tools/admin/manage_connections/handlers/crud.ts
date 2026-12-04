@@ -1,3 +1,6 @@
+import { deviceQueryAction } from "../../../../lib/device-query-contract";
+import { upsertEntityApprovalPolicy } from "../../../../authz/entity-policy";
+import { isPersonInWebApp } from "../../../../auth/direct-user-context";
 /**
  * CRUD action handlers: list, get, create, update, delete.
  */
@@ -827,6 +830,18 @@ export async function handleCreate(
 			error: `Connector '${args.connector_key}' not found or not active`,
 		}, "NOT_FOUND");
 	}
+  const queryAction = deviceQueryAction(connector.options_schema);
+  if (queryAction) {
+    if (!callerIsAdmin || !isPersonInWebApp(ctx) || effectiveCreatedBy !== userId) {
+      return withFailureCode({ error: "The device owner must bind this file in the web app as a workspace admin or owner." }, "PERMISSION");
+    }
+    const path = args.config?.path;
+    if (typeof path !== "string" || !path.startsWith("/") || path.includes("\0") ||
+        Object.keys(args.config ?? {}).some((key) => key !== "path") ||
+        args.auth_profile_slug || args.app_auth_profile_slug) {
+      return withFailureCode({ error: "Set config.path to a canonical absolute SQLite path. This connection uses no credentials." }, "VALIDATION");
+    }
+  }
 	// Schema-declared secret config keys for this connector — used to redact the
 	// `RETURNING *` row before it is serialized back to the caller.
 	const createSecretKeys = connectorSecretKeysFromSchemas({
@@ -1202,7 +1217,7 @@ export async function handleCreate(
     string,
     FeedDefinition
   > | null;
-  const mergedConfig = {
+  const mergedConfig = queryAction ? args.config! : {
     ...((connector.default_connection_config as Record<string, unknown>) ?? {}),
     ...(args.config ?? {}),
   };
@@ -1324,6 +1339,7 @@ export async function handleCreate(
 		authProfileId: number | null,
 		useSavepoint: boolean,
 	) => {
+    if (queryAction) await db`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
     if (authSelection?.authProfile?.profile_kind === 'oauth_account' &&
       !await lockOAuthAccountBinding(db, { organizationId, authProfileId: authSelection.authProfile.id,
         appAuthProfileId: authSelection.appAuthProfile?.id ?? null, ownerUserId: effectiveCreatedBy, reservePending: true })) {
@@ -1354,7 +1370,7 @@ export async function handleCreate(
               AND organization_id = ${organizationId} AND NOT ${connectionConfigToInsert?.consent_only === true})` })},
             ${connectionConfigToInsert ? db.json(connectionConfigToInsert) : null},
           ${effectiveCreatedBy},
-          ${visibility},
+          ${queryAction ? "private" : visibility},
           ${effectiveDeviceWorkerId},
           ${entityIdsValue}::bigint[]
         )
@@ -1363,6 +1379,14 @@ export async function handleCreate(
 				return useSavepoint ? db.savepoint(insert) : insert();
 			},
 		});
+    if (queryAction) {
+      await upsertEntityApprovalPolicy(organizationId, {
+        resourceClass: "connector_action",
+        connectionId: Number(rows[0].id),
+        operationCategory: "read",
+        effects: { execute: "approval" },
+      }, db);
+    }
     await insertToolConfigChange(ctx, { resourceKind: "connection", resourceId: Number(rows[0].id), op: "created", summary: `Connection '${displayName}' created`, before: null, state: rows[0] as Record<string, unknown> }, db);
     return rows;
   };
@@ -1564,6 +1588,14 @@ export async function handleUpdate(
     device_worker_id: string | null;
   };
 
+  if (deviceQueryAction(existing.options_schema) && (
+    (args.config !== undefined && (args.config?.path !== existing.config?.path ||
+      Object.keys(args.config ?? {}).some((key) => key !== "path"))) ||
+    (args.device_worker_id !== undefined && args.device_worker_id !== existing.device_worker_id) ||
+    args.auth_profile_slug !== undefined || args.app_auth_profile_slug !== undefined || args.agent_id !== undefined
+  )) {
+    return withFailureCode({ error: "Create a new connection to change the bound SQLite file or device." }, "VALIDATION");
+  }
 	const hasAuthProfileArg = Object.hasOwn(args, "auth_profile_slug");
 	const hasAppAuthProfileArg = Object.hasOwn(args, "app_auth_profile_slug");
 	const hasDeviceWorkerArg = Object.hasOwn(args, "device_worker_id");

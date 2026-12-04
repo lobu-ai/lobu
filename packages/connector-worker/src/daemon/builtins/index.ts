@@ -11,6 +11,7 @@ import {
   runShellBuiltin,
   shellTimeoutMs,
 } from './os-shell.js';
+import { runSqliteBuiltin, SqliteQueryError } from './sqlite-file.js';
 
 export type DaemonBuiltinErrorCode =
   | 'invalid_operation_input'
@@ -89,15 +90,30 @@ function describeShellFailure(output: ShellRunOutput, timeoutMs: number): string
  * could not be offered by a second endpoint. Routing is local; the contract is
  * shared.
  */
-const DAEMON_BUILTINS: Record<
-  string,
-  (
-    input: Record<string, unknown>,
-    shutdownSignal: AbortSignal | undefined,
-    platform: ShellPlatform
-  ) => Promise<ShellRunOutput>
-> = {
-  'os.shell/run': runShellBuiltin,
+interface BuiltinInvocation {
+  input: Record<string, unknown>;
+  config?: Record<string, unknown>;
+  shutdownSignal?: AbortSignal;
+  platform?: ShellPlatform;
+}
+
+const DAEMON_BUILTINS: Record<string, (request: BuiltinInvocation) => Promise<DaemonBuiltinResult>> = {
+  'os.shell/run': async ({ input, shutdownSignal, platform = 'headless' }) => {
+    const output = await runShellBuiltin(input, shutdownSignal, platform);
+    if (output.success) return { ok: true, output: { ...output } };
+    const errorCode = shellFailureCode(output);
+    return {
+      ok: false,
+      code: 'operation_execution_failed',
+      error: describeShellFailure(output, shellTimeoutMs(input.timeout_ms)),
+      output: { ...output },
+      ...(errorCode ? { errorCode } : {}),
+    };
+  },
+  'sqlite.file/query': async ({ input, config = {}, shutdownSignal }) => ({
+    ok: true,
+    output: await runSqliteBuiltin(input, config, shutdownSignal),
+  }),
 };
 
 function builtinId(connectorKey: string, actionKey: string): string {
@@ -120,12 +136,9 @@ export function hasDaemonBuiltinConnector(connectorKey: string): boolean {
   return Object.keys(DAEMON_BUILTINS).some((id) => id.startsWith(prefix));
 }
 
-export async function executeDaemonBuiltin(params: {
+export async function executeDaemonBuiltin(params: BuiltinInvocation & {
   connectorKey: string;
   actionKey: string;
-  input: Record<string, unknown>;
-  shutdownSignal?: AbortSignal;
-  platform?: ShellPlatform;
 }): Promise<DaemonBuiltinResult> {
   const builtin = DAEMON_BUILTINS[builtinId(params.connectorKey, params.actionKey)];
   if (!builtin) {
@@ -137,29 +150,20 @@ export async function executeDaemonBuiltin(params: {
   }
 
   try {
-    const output = await builtin(params.input, params.shutdownSignal, params.platform ?? 'headless');
-    if (!output.success) {
-      const errorCode = shellFailureCode(output);
-      return {
-        ok: false,
-        code: 'operation_execution_failed',
-        error: describeShellFailure(output, shellTimeoutMs(params.input.timeout_ms)),
-        output: { ...output },
-        ...(errorCode ? { errorCode } : {}),
-      };
-    }
-    return { ok: true, output: { ...output } };
+    return await builtin(params);
   } catch (error) {
     // Only the builtin's own argument checks are input faults. Anything else
     // reaching here -- a spawn failure, an ENOTDIR on a cwd that turned out to
     // be a file -- is an execution fault, and reporting it as bad input would
     // send the caller off to fix a payload that was fine.
-    const inputFault = error instanceof ShellInputError;
+    const errorCode = error instanceof SqliteQueryError ? error.code
+      : error instanceof ShellInputError ? 'VALIDATION' : undefined;
+    const inputFault = errorCode === 'VALIDATION';
     return {
       ok: false,
       code: inputFault ? 'invalid_operation_input' : 'operation_execution_failed',
       error: error instanceof Error ? error.message : String(error),
-      ...(inputFault ? { errorCode: 'VALIDATION' as const } : {}),
+      ...(errorCode ? { errorCode } : {}),
     };
   }
 }
@@ -193,6 +197,7 @@ export async function executeDaemonBuiltinActionRun(
       connectorKey: connector_key,
       actionKey: action_key,
       input: (action_input ?? {}) as Record<string, unknown>,
+      config: job.config,
       shutdownSignal: monitor.signal,
       ...(cfg.platform ? { platform: cfg.platform } : {}),
     });

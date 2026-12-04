@@ -1,3 +1,4 @@
+import { sweepAbandonedDeviceQueryResults } from '../lib/device-query-result';
 /**
  * Stale-run reaper for the connector lanes.
  *
@@ -303,6 +304,13 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
           { error: String(err) },
           '[reaper] Failed to scrub abandoned device feed-read runs'
         );
+      }
+
+      try {
+        const scrubbed = await sweepAbandonedDeviceQueryResults(reserved);
+        if (scrubbed > 0) logger.warn({ scrubbed }, '[reaper] Cleared abandoned SQLite results');
+      } catch (err) {
+        logger.error({ error: String(err) }, '[reaper] Failed to clear abandoned SQLite results');
       }
 
       const heartbeatErrorMessage = 'worker_heartbeat_lost';

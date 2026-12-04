@@ -856,6 +856,7 @@ type ConnectionConnectorRow = ConnectorRow & {
 	connector_runtime: Record<string, unknown> | null;
 	connector_manifest_backed: boolean;
 	connector_manifest_hash: string | null;
+	device_query_action: string | null;
 	connector_artifact_source_path: string | null;
 };
 
@@ -886,6 +887,7 @@ async function readConnectionConnectorRow(
       COALESCE(selected_contract.manifest->'runtime', cd.runtime) AS connector_runtime,
       COALESCE(cv.manifest_backed, false) AS connector_manifest_backed,
       CASE WHEN cv.manifest_backed THEN cv.artifact_hash ELSE NULL END AS connector_manifest_hash,
+      selected_contract.manifest->>'query_action' AS device_query_action,
       cv.artifact_source_path AS connector_artifact_source_path
     FROM connections c
     JOIN connector_definitions cd
@@ -950,6 +952,7 @@ export async function getOperationForConnection(
 		connector_runtime: Record<string, unknown> | null;
 		connector_manifest_backed: boolean;
 		connector_manifest_hash: string | null;
+	device_query_action: string | null;
 		connector_artifact_source_path: string | null;
 		name: string;
 	};
@@ -989,6 +992,7 @@ export async function getOperationForConnection(
 			connector_runtime: row.connector_runtime,
 			connector_manifest_backed: row.connector_manifest_backed,
 			connector_manifest_hash: row.connector_manifest_hash,
+			device_query_action: row.device_query_action,
 			connector_artifact_source_path: row.connector_artifact_source_path,
 			name: row.name,
 		},

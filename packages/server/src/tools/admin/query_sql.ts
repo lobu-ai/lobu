@@ -477,6 +477,7 @@ export async function querySqlImpl(
         deadlineAt: earliestDeadline(options?.deadlineAt, ctx.deadlineAt),
         signal: ctx.abortSignal,
         callerClass: sourceCallerClass(ctx),
+        deviceContext: ctx,
         limit,
         offset,
         sort: args.sort_by
@@ -492,7 +493,7 @@ export async function querySqlImpl(
           // A source that reports no total leaves it absent; the page size is
           // not a total, and has_more still drives pagination.
           ...(r.total !== undefined ? { total_count: r.total } : {}),
-          has_more: r.total !== undefined ? offset + limit < r.total : r.rows.length >= limit,
+          has_more: r.truncated ?? (r.total !== undefined ? offset + limit < r.total : r.rows.length >= limit),
           execution_time_ms: Date.now() - startTime,
         },
         options?.maxSerializedResultBytes

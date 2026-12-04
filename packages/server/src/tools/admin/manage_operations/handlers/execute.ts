@@ -1,3 +1,5 @@
+import { DEVICE_QUERY_INLINE_KEY, DEVICE_QUERY_RESULT_KEY } from "../../../../lib/device-query-contract";
+import { consumeDeviceQueryResult } from "../../../../lib/device-query-result";
 import { failureRecovery } from "../../../../operations/failure-recovery";
 import { parseDependencyUnavailableError } from "../../../../connectors/dependency-unavailable";
 import { authorizeRecoveryAction } from '../../../../lib/browser-recovery';
@@ -15,7 +17,7 @@ import { readGrantedScopesFromAuthData } from "../../../../auth/oauth/scopes";
 import { leasedAutomationId } from "../../../../automations/automation-source";
 import { resolveAutomationConnectionVisibilityUserId } from "../../../../authz/automation-connection-visibility";
 import { compileConnectionRowVisibility } from "../../../../authz/connection-visibility";
-import { allowlistRefusal, type ConnectorPolicyExplanation, type ConnectorPolicyPrincipal, type ConnectorPolicyResult, connectorPolicyNoteSuffix, explainConnectorPolicy, requesterPolicyExplanation } from "../../../../authz/connector-policy";
+import { allowlistRefusal, type ConnectorPolicyExplanation, type ConnectorPolicyPrincipal, type ConnectorPolicyResult, connectorPolicyNoteSuffix, explainConnectorPolicy, requesterPolicyExplanation, runsWithoutHold } from "../../../../authz/connector-policy";
 import { type ActingPrincipal, resolveActingPrincipal, resolveConnectorPolicy } from "../../../../authz/entity-policy";
 import { POLICY_CLASSIFY_METADATA_KEY, type PolicyClassifyLookup } from "../../../../authz/policy-classify";
 import { applyRunConnectorPolicyAtClaim, classifyRunDestination, POLICY_PAT_PRINCIPAL_METADATA_KEY, POLICY_PERSON_METADATA_KEY, resolveRunConnectorPolicy } from "../../../../authz/operation-run-policy";
@@ -806,6 +808,7 @@ async function replayExistingOperationRun(
 	connectorKey: string,
 	operation: OperationDescriptor,
 	ctx: ToolContext,
+  temporaryQuery = false,
 ): Promise<ManageOperationsResult> {
 	const operationName = operation.name;
 	if (claim.approvalStatus === "pending" && claim.status === "pending") {
@@ -816,11 +819,17 @@ async function replayExistingOperationRun(
 	}
 
 	if (claim.status === "completed") {
+		let output = claim.actionOutput;
+		if (temporaryQuery) {
+			output = ctx.userId
+				? await consumeDeviceQueryResult(claim.runId, ctx.organizationId, { userId: ctx.userId })
+				: null;
+		}
 		return {
 			action: "execute",
 			run_id: claim.runId,
 			status: "completed",
-			output: claim.actionOutput ?? {},
+			output: output ?? {},
 		};
 	}
 	if (claim.status === "timeout") {
@@ -954,6 +963,8 @@ export async function handleExecute(
 	 * a `chat_transport` run. No other caller can run such an operation.
 	 */
 	chatTransport?: ChatTransportRunMetadata,
+  /** A synchronous SQL read can only dispatch without a human hold. */
+  synchronousQuery = false,
 ): Promise<ManageOperationsResult> {
 	const sql = getDb();
 	const browserContext = deriveBrowserActionContext(ctx);
@@ -1010,6 +1021,17 @@ export async function handleExecute(
 	}
 
 	const { connection, operation } = resolved;
+  const temporaryQuery = connection.device_worker_id !== null &&
+    connection.connector_manifest_backed &&
+    connection.device_query_action === operation.operation_key;
+  if (synchronousQuery && (!temporaryQuery || operation.kind !== "read" || connection.status !== "active")) {
+    return withFailureCode({ error: "The device connection has no active SQL query action." }, "NOT_FOUND");
+  }
+  if (temporaryQuery) {
+    if (args.activation) return withFailureCode({ error: "SQLite queries cannot use page activation." }, "VALIDATION");
+    runMetadata = { ...runMetadata, [DEVICE_QUERY_RESULT_KEY]: true,
+      ...(synchronousQuery && { [DEVICE_QUERY_INLINE_KEY]: true }) };
+  }
 	if (operation.backend === "chat_transport") {
 		if (!chatTransport || delegation) {
 			return withFailureCode({
@@ -1154,6 +1176,11 @@ export async function handleExecute(
 	if (deviceAccess === "refuse") {
 		return withFailureCode({ error: DEVICE_ACCESS_REFUSED }, "PERMISSION");
 	}
+  if (synchronousQuery && (deviceAccess !== "run" || !runsWithoutHold(policy.effect))) {
+    return withFailureCode({
+      error: "This SQLite query requires approval. Use operations.execute to request approval from the device owner.",
+    }, "PERMISSION");
+  }
 	// Denied operations must not publish a copy of an adopted run artifact.
 	await preparedFiles.publishAdoptions();
 	const notificationContext: ActionApprovalNotificationContext = {
@@ -1364,7 +1391,7 @@ export async function handleExecute(
 		});
 		if (!claim.created) {
 			await trackOperationReaction(claim.runId);
-			return replayExistingOperationRun(claim, connection.connector_key, operation, ctx);
+			return replayExistingOperationRun(claim, connection.connector_key, operation, ctx, temporaryQuery);
 		}
 		if (eventId == null) {
 			throw new Error("Created approval action run has no approval event.");
@@ -1412,7 +1439,7 @@ export async function handleExecute(
 			});
 		});
 		await trackOperationReaction(claim.runId);
-		if (!claim.created) return replayExistingOperationRun(claim, connection.connector_key, operation, ctx);
+		if (!claim.created) return replayExistingOperationRun(claim, connection.connector_key, operation, ctx, temporaryQuery);
 		return pendingCheckResult(claim.runId, operation.name, ctx, policyExplanation);
 	}
 
@@ -1424,6 +1451,7 @@ export async function handleExecute(
 	// nothing recording that it ran.
 	const claim = await sql.begin(async (tx) => {
 		await delegation?.assertActive(tx);
+		if (synchronousQuery) ctx.abortSignal?.throwIfAborted();
 		const createdRun = await createConnectorOperationRun({
 			organizationId: ctx.organizationId,
 			connectionId: connection.id,
@@ -1460,7 +1488,7 @@ export async function handleExecute(
 	});
 	if (!claim.created) {
 		await trackOperationReaction(claim.runId);
-		return replayExistingOperationRun(claim, connection.connector_key, operation, ctx);
+		return replayExistingOperationRun(claim, connection.connector_key, operation, ctx, temporaryQuery);
 	}
 	return dispatchAdmittedRun({
 		claim, ctx, connection, operation, input, visibilityUserId, runMetadata,
@@ -1524,7 +1552,7 @@ export async function dispatchAdmittedRun(p: {
 				parentRunId: ctx.actingRunId,
 			});
 			await trackOperationReaction(runId);
-			return replayExistingOperationRun(claim, connection.connector_key, operation, ctx);
+			return replayExistingOperationRun(claim, connection.connector_key, operation, ctx, runMetadata?.[DEVICE_QUERY_RESULT_KEY] === true);
 		}
 		if (background) {
 			await trackOperationReaction(runId);
@@ -1535,7 +1563,7 @@ export async function dispatchAdmittedRun(p: {
 						status: "in_progress",
 						message: `Operation run ${runId} is queued and waiting for ${connection.device_worker_id ? "the selected device" : "an eligible device"}. Read operations.getRun(${runId}) for its result.`,
 					}
-				: replayExistingOperationRun(claim, connection.connector_key, operation, ctx);
+				: replayExistingOperationRun(claim, connection.connector_key, operation, ctx, runMetadata?.[DEVICE_QUERY_RESULT_KEY] === true);
 		}
 		// A script deadline that lands mid-wait reports this run and its phase
 		// (run_sdk reads ctx.deviceWaits at the deadline).
@@ -1553,11 +1581,17 @@ export async function dispatchAdmittedRun(p: {
 		}
 		await trackOperationReaction(runId);
 		if (result.status === "completed") {
+      const output = runMetadata?.[DEVICE_QUERY_RESULT_KEY] === true
+        ? await consumeDeviceQueryResult(runId, ctx.organizationId, { waiter: true })
+        : result.output;
+      if (runMetadata?.[DEVICE_QUERY_RESULT_KEY] === true && output == null) {
+        return withFailureCode({ error: "The temporary SQLite result has already been delivered or expired." }, "NOT_FOUND");
+      }
 			return {
 				action: "execute",
 				run_id: runId,
 				status: "completed",
-				output: result.output ?? {},
+				output: output ?? {},
 			};
 		}
 		if (result.status === "pending_approval") return pendingApprovalResult(runId, operation.name, ctx);

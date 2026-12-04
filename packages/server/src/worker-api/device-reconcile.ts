@@ -1,3 +1,4 @@
+import { deviceQueryAction } from '../lib/device-query-contract';
 /**
  * Device-connector reconciliation.
  *
@@ -99,6 +100,7 @@ async function ensureDeviceConnectorWired(
     teamPin
       ? db`AND ${db.unsafe(alias)}.device_worker_id = ${teamPin}::uuid AND ${db.unsafe(alias)}.created_by = ${userId}`
       : db``;
+  const requiresBoundPath = deviceQueryAction(source?.metadata.optionsSchema) !== undefined;
   /** Serialize this wire; false when a team device is no longer homed here. */
   const lockWire = async (db: typeof sql): Promise<boolean> => {
     if (!teamPin) {
@@ -225,6 +227,9 @@ async function ensureDeviceConnectorWired(
   };
 
   try {
+    if (requiresBoundPath && source && await selectedArtifactMatches(sql, source)) {
+      return claimAuthorization(source);
+    }
     // Fast path: definition + version + connection + EVERY declared feed active
     // → nothing to repair or re-activate. The feed list comes from the bundled
     // catalog source, not the installed DB row, so adding a new bundled feed
@@ -526,6 +531,8 @@ async function ensureDeviceConnectorWired(
         // points at the shared on-disk catalog → shared row.
         versionScope: source ? 'organization' : 'shared',
       });
+      // SQL device connectors need a file selected explicitly by their owner.
+      if (requiresBoundPath) return claimAuthorization(currentSource);
       // Seed new/repaired auto-wired connections from the org's definition
       // default, exactly like manage_connections create/connect merge
       // `default_connection_config` into the new row's config — auto-wire is

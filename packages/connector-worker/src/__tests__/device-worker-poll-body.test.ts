@@ -146,11 +146,9 @@ describe("device worker poll body", () => {
     ]);
   });
 
-  test("a headless device advertises automations.execute without being told to", async () => {
-    // The gateway's Automation claim lane matches this exact string, so the
-    // build — not the operator's --capabilities flag — is what opts a headless
-    // daemon in. Without it, every headless device silently stops claiming
-    // Automation runs.
+  test("a headless device advertises its built-in Automation and SQLite capabilities", async () => {
+    // The gateway matches these capabilities by name when routing Automation
+    // runs and SQLite queries. The headless daemon supplies both by default.
     const { calls } = capturePoll();
     await new WorkerClient({
       apiUrl: "https://app.example.com",
@@ -163,6 +161,7 @@ describe("device worker poll body", () => {
       "os.shell": true,
       "os.files": true,
       "automations.execute": true,
+      "sqlite.read": true,
     });
   });
 
