@@ -260,13 +260,13 @@ describe('QUERYABLE_SCHEMA vs database (drift detection)', () => {
     // connections.config, and nothing needs it to pin an Automation.
     device_workers: new Set(['user_id', 'connector_manifests']),
     oauth_clients: new Set(['client_secret', 'client_secret_expires_at']),
-    // granted_organization_ids / authorization_grant_type: internal grant
-    // snapshot and issuing-flow provenance (migrations 20260827110000/-02):
-    // enforcement inputs for the typed OAuth verifier, not a user query surface.
+    // Keep the grant snapshot, issuing-flow provenance, and retry timestamp
+    // internal to OAuth enforcement.
     oauth_tokens: new Set([
       'token_hash',
       'granted_organization_ids',
       'authorization_grant_type',
+      'rotated_at',
     ]),
     feeds: new Set(['checkpoint']),
     // next_window_start is internal scheduler coordination state, exposed through
