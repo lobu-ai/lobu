@@ -1,11 +1,8 @@
 name: Review Policy
 
-# Privileged entrypoints always use the default branch's classifier. PR files
-# are inspected as Git data, never executed with this token.
+# Use the default branch's classifier when CI finishes. PR files are
+# inspected as Git data, never executed with this token.
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, synchronize, reopened]
   workflow_run:
     workflows: [CI]
     types: [completed]
@@ -19,9 +16,8 @@ permissions:
 jobs:
   safe-change:
     if: >-
-      github.event_name == 'pull_request_target' ||
-      (github.event.workflow_run.event == 'pull_request' &&
-       github.event.workflow_run.conclusion == 'success')
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -36,8 +32,8 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          event_sha="$(jq -r '.pull_request.head.sha // .workflow_run.head_sha' "$GITHUB_EVENT_PATH")"
-          pr="$(jq -r '.pull_request.number // .workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")"
+          event_sha="$(jq -r '.workflow_run.head_sha' "$GITHUB_EVENT_PATH")"
+          pr="$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")"
           if [ -z "$pr" ]; then
             pr="$(gh api "repos/$REPO/commits/$event_sha/pulls?per_page=100" \
               --jq '[.[] | select(.state == "open" and .base.ref == "main")][0].number // empty')"
