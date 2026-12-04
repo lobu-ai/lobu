@@ -9,6 +9,7 @@
  */
 
 import { getErrorMessage } from '@lobu/core';
+import type { DbClient } from '../db/client';
 import { incrementCounter } from '../gateway/metrics/prometheus';
 import type { Env } from '../index';
 import logger from '../utils/logger';

@@ -2326,7 +2326,7 @@ async function finishEmbeddingRun(
 		const assignments = errorMessage
 			? tx.unsafe(EMBEDDING_OUTBOX_RETRY_ASSIGNMENTS)
 			: tx`next_attempt_at = GREATEST(pending.next_attempt_at, now() + interval '20 minutes')`;
-		return tx<{ attempts: number }[]>`
+		return tx<{ attempts: number }>`
 			UPDATE event_embedding_outbox pending
 			SET ${assignments}
 			FROM runs r
