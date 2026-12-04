@@ -26,6 +26,14 @@ upgrading. Find them with `list_feeds` (`status: "paused"`) and resume each one
 you want with `update_feed` (`status: "active"`). Re-entering credentials
 through a connect link needs at least one enabled feed on the connection.
 
+## [26.0.1](https://github.com/lobu-ai/lobu/compare/lobu-v26.0.0...lobu-v26.0.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **connectors:** name the site in the browser sign-in failure ([#5344](https://github.com/lobu-ai/lobu/issues/5344)) ([7091158](https://github.com/lobu-ai/lobu/commit/7091158abef5cbf30bc5145871f30cd583b6cde0))
+* **server:** advertise the discovery MCP endpoint on the served scheme ([#5345](https://github.com/lobu-ai/lobu/issues/5345)) ([473a7bb](https://github.com/lobu-ai/lobu/commit/473a7bb9a56c8727afd3354dd22d5d286759fbb8))
+
 ## [26.0.0](https://github.com/lobu-ai/lobu/compare/lobu-v25.0.0...lobu-v26.0.0) (2026-12-04)
 
 
