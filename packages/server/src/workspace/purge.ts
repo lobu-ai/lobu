@@ -55,6 +55,8 @@ const PURGE_BATCH_DELETES = {
     'DELETE FROM deployment_pause WHERE ctid IN (SELECT ctid FROM deployment_pause WHERE organization_id = $1 LIMIT $2)',
   device_workers:
     'DELETE FROM device_workers WHERE ctid IN (SELECT ctid FROM device_workers WHERE organization_id = $1 LIMIT $2)',
+  event_embedding_outbox:
+    'DELETE FROM event_embedding_outbox WHERE ctid IN (SELECT ctid FROM event_embedding_outbox WHERE organization_id = $1 LIMIT $2)',
   grants:
     'DELETE FROM grants WHERE ctid IN (SELECT ctid FROM grants WHERE organization_id = $1 LIMIT $2)',
   inference_providers:
@@ -91,6 +93,7 @@ export const WORKSPACE_PURGE_UNLINKED_TABLES = [
   'connector_versions',
   'deployment_pause',
   'device_workers',
+  'event_embedding_outbox',
   'grants',
   'inference_providers',
   'sandboxes',
