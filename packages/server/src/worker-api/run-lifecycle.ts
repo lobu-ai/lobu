@@ -106,7 +106,11 @@ import {
 import { authorizeRunForWorker } from "./shared";
 import { classifyRunOutcome } from "../runs/run-outcome";
 import { runLeaseFence, runOwnerFence } from "../runs/run-lease";
-import { EMBEDDING_OUTBOX_RETRY_ASSIGNMENTS } from "../scheduled/embedding-outbox-retry";
+import {
+	EMBEDDING_OUTBOX_RETRY_ALERT_THRESHOLD,
+	EMBEDDING_OUTBOX_RETRY_ASSIGNMENTS,
+	recordEmbeddingOutboxRetriesAtThreshold,
+} from "../scheduled/embedding-outbox-retry";
 import { dispatchNextEmbedBackfill } from "../scheduled/trigger-embed-backfill";
 import { redactedFailure, routeFailure } from '../diagnostics';
 
@@ -2310,7 +2314,7 @@ async function finishEmbeddingRun(
 	workerId: string,
 	errorMessage?: string
 ): Promise<boolean> {
-	return sql.begin(async (tx) => {
+	const remaining = await sql.begin(async (tx) => {
 		const rows = await finalizeRun(tx, {
 			runId,
 			workerId,
@@ -2318,11 +2322,11 @@ async function finishEmbeddingRun(
 			...(errorMessage ? { extraSet: tx`, error_message = ${errorMessage}` } : {}),
 			returning: tx`run_type`,
 		});
-		if (rows[0]?.run_type !== "embed_backfill") return false;
+		if (rows[0]?.run_type !== "embed_backfill") return null;
 		const assignments = errorMessage
 			? tx.unsafe(EMBEDDING_OUTBOX_RETRY_ASSIGNMENTS)
 			: tx`next_attempt_at = GREATEST(pending.next_attempt_at, now() + interval '20 minutes')`;
-		const remaining = await tx`
+		return tx<{ attempts: number }[]>`
 			UPDATE event_embedding_outbox pending
 			SET ${assignments}
 			FROM runs r
@@ -2330,17 +2334,23 @@ async function finishEmbeddingRun(
 				CASE WHEN jsonb_typeof(r.action_input->'event_ids') = 'array'
 					THEN r.action_input->'event_ids' END
 			) event_id
-			JOIN events e ON e.id = event_id.value::bigint
+			JOIN events e ON e.id = CASE WHEN pg_input_is_valid(event_id.value, 'bigint')
+				THEN event_id.value::bigint END
 			WHERE r.id = ${runId}
 			  AND pending.organization_id = r.organization_id
 			  AND pending.event_id = e.id
 			  AND ${tx.unsafe(needsEmbeddingSql('e', getConfiguredEmbeddingModel()))}
-			RETURNING pending.event_id
+			RETURNING pending.attempts
 		`;
-		// A successful empty run that skipped blank text must not trigger
-		// another run in a loop. Empty work completed elsewhere can drain on.
-		return remaining.length === 0;
 	});
+	if (errorMessage && remaining) {
+		recordEmbeddingOutboxRetriesAtThreshold(
+			remaining.filter((row) => row.attempts >= EMBEDDING_OUTBOX_RETRY_ALERT_THRESHOLD).length
+		);
+	}
+	// A successful empty run that skipped blank text must not trigger
+	// another run in a loop. Empty work completed elsewhere can drain on.
+	return remaining?.length === 0;
 }
 
 /**

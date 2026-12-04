@@ -1,6 +1,7 @@
 /** Exercise the outbox dispatcher and worker HTTP lane against Postgres. */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getMetricsText } from '../../../gateway/metrics/prometheus';
 import type { Env } from '../../../index';
 import { reapStaleRuns } from '../../../scheduled/check-stalled-executions';
 import { triggerEmbedBackfill } from '../../../scheduled/trigger-embed-backfill';
@@ -681,21 +682,30 @@ describe('embed backfill drains continuously through the worker lane', () => {
     expect([...swapped.eventIds].sort((a, b) => a - b)).toEqual([...run.eventIds].sort((a, b) => a - b));
   });
 
-  it('defers a stale claimed batch once', async () => {
+  it('defers a stale claimed batch once and exposes retries that reach eight attempts', async () => {
     const sql = getTestDb();
     await seedBacklog(orgA, 2, 'heartbeat-lost');
     expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
     const run = await claimRun();
     await sql`
-      UPDATE runs SET last_heartbeat_at = now() - interval '1 hour' WHERE id = ${run.runId}
+      UPDATE event_embedding_outbox SET attempts = 7 WHERE event_id = ${run.eventIds[0]}
     `;
+    await sql`
+      UPDATE runs
+      SET last_heartbeat_at = now() - interval '1 hour',
+          action_input = jsonb_set(action_input, '{event_ids}', (action_input->'event_ids') || '["invalid"]'::jsonb)
+      WHERE id = ${run.runId}
+    `;
+    const highRetries = () => Number(getMetricsText().match(/^lobu_embedding_outbox_high_retry_total (\d+)$/m)?.[1]);
+    const initialRetries = highRetries();
     expect((await reapStaleRuns()).reaped).toBe(1);
     expect((await reapStaleRuns()).reaped).toBe(0);
     const pending = await sql<{ attempts: number; deferred: boolean }[]>`
       SELECT attempts, next_attempt_at > now() AS deferred
-      FROM event_embedding_outbox WHERE organization_id = ${orgA}
+      FROM event_embedding_outbox WHERE organization_id = ${orgA} ORDER BY attempts
     `;
-    expect(pending).toEqual([{ attempts: 1, deferred: true }, { attempts: 1, deferred: true }]);
+    expect(pending).toEqual([{ attempts: 1, deferred: true }, { attempts: 8, deferred: true }]);
+    expect(highRetries()).toBe(initialRetries + 1);
   });
 
   it('does not back off for a run reaped before any worker claimed it', async () => {

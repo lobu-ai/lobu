@@ -74,6 +74,11 @@ function initializeMetrics() {
     "counter"
   );
   registerMetric(
+    "lobu_embedding_outbox_high_retry_total",
+    "Embedding outbox retries whose event has reached at least eight failed attempts",
+    "counter"
+  );
+  registerMetric(
     "lobu_worker_dispatch_failures_total",
     "Connector runs that timed out before any worker claimed them, by run type and bounded reason",
     "counter"
