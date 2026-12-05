@@ -171,7 +171,7 @@ ARG SKIP_WEB_BUILD=false
 RUN if [ "$SKIP_WEB_BUILD" = "false" ] && [ -f packages/owletto/package.json ]; then \
       cd packages/owletto && bun run build && bun run build:mcp-apps; \
     else \
-      mkdir -p /app/packages/owletto/dist; \
+      mkdir -p /app/packages/owletto/dist /app/packages/owletto/dist-mcp-apps; \
     fi
 
 # Source maps are private: Vite emits them hidden (no sourceMappingURL), and
@@ -249,7 +249,12 @@ COPY --from=builder /app/packages/server ./packages/server
 # hoisted /app/node_modules, so a symlink onto PATH is all it needs.
 COPY --from=builder /app/packages/cli ./packages/cli
 RUN ln -s /app/packages/cli/bin/lobu.js /usr/local/bin/lobu
-COPY --from=builder /app/packages/owletto ./packages/owletto
+# The frontend submodule is private and this image is public: ship its compiled
+# output only, never the checkout. The server reads exactly these two
+# directories (resolveWebDistDirectory, utils/mcp-app-bundle.ts), and
+# scripts/app-image-smoke.sh fails promotion if anything else is present.
+COPY --from=builder /app/packages/owletto/dist ./packages/owletto/dist
+COPY --from=builder /app/packages/owletto/dist-mcp-apps ./packages/owletto/dist-mcp-apps
 COPY --from=builder /app/scripts/image-browser-tooling.mjs ./scripts/image-browser-tooling.mjs
 RUN node scripts/image-browser-tooling.mjs --check /app
 
