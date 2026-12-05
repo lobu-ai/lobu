@@ -201,6 +201,27 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# 6. Only compiled frontend output ships. The frontend submodule is private and
+#    this image is public, so a whole-directory copy would publish the checkout
+#    with every image. Allow-list the two directories the server reads, so a
+#    new sibling fails here instead of shipping.
+# ---------------------------------------------------------------------------
+note "frontend ships compiled output only"
+if frontend_extra=$(docker exec "$CID" find /app/packages/owletto \
+  -mindepth 1 -maxdepth 1 ! -name dist ! -name dist-mcp-apps 2>&1); then
+  frontend_maps=$(docker exec "$CID" find /app/packages/owletto -name '*.map' 2>&1)
+  if [ -n "$frontend_extra" ]; then
+    bad "image carries more than the compiled frontend: $(printf '%s' "$frontend_extra" | tr '\n' ' ')"
+  elif [ -n "$frontend_maps" ]; then
+    bad "image carries frontend source maps: $(printf '%s' "$frontend_maps" | tr '\n' ' ')"
+  else
+    ok "/app/packages/owletto holds only dist and dist-mcp-apps"
+  fi
+else
+  bad "could not list /app/packages/owletto: ${frontend_extra}"
+fi
+
+# ---------------------------------------------------------------------------
 # 7. Authenticated MCP, end to end. The unauthenticated probe above only proves
 #    the route is mounted; this authenticates as a synthetic bare-account grant
 #    in the disposable database and fails promotion on a discovery, dispatch,
