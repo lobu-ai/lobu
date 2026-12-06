@@ -134,6 +134,101 @@ describe('operation policy at durable dispatch', () => {
     expect(results.filter(Boolean)).toHaveLength(2);
     expect(await sql`SELECT id FROM operation_quota_decisions WHERE budget_id=${budget_id}`).toHaveLength(0);
   });
+  it('keeps every counter and receipt for pooled, per-connection, Log, overlapping and edited limits',async()=>{
+    const labels=['P','C','L','O'] as const;
+    const budget=(label:typeof labels[number])=>'00000000-0000-4000-8000-00000000000'+(labels.indexOf(label)+1);
+    const perform=[{operation_key:qualifiedOperationKey(connectorKey,'perform')}];
+    // Long windows whose boundaries never meet, so no claim straddles a reset.
+    const c1=connectionId;
+    const c2=(await createTestConnection({organization_id:organizationId,connector_key:connectorKey,createDefaultFeed:false})).id;
+    const configs={
+      P:{budget_id:budget('P'),targets:perform,per:'pooled',max_calls:2,window:{kind:'fixed',seconds:31536000},keep_call_history:true},
+      C:{budget_id:budget('C'),targets:perform,per:'connection',max_calls:1,window:{kind:'fixed',seconds:2592000},keep_call_history:false},
+      L:{budget_id:budget('L'),targets:[{operation_key:qualifiedOperationKey(connectorKey,'scroll')}],per:'pooled',max_calls:1,window:{kind:'fixed',seconds:31536000},keep_call_history:true},
+      O:{budget_id:budget('O'),targets:[{operation_key:qualifiedOperationKey(connectorKey,'scroll'),connection_id:c1}],per:'connection',max_calls:2,window:{kind:'calendar',unit:'week',timezone:'Asia/Tokyo'},keep_call_history:true},
+    };
+    const policyIds:Record<string,number>={};
+    for (const label of labels) {
+      const [p]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+        VALUES(${organizationId},'connector_action','guardrail','operation_quota',${sql.json([configs[label]])}) RETURNING id`;
+      await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${p.id},'execute',${label==='L'?'log':'deny'})`;
+      policyIds[label]=Number(p.id);
+    }
+    const claims:{step:string;id:number;admitted:boolean}[]=[];
+    const claim=async(step:string,operation:string,connection:number,dry=false)=>{
+      connectionId=connection;
+      const id=await run({approval:'approved',operation});
+      connectionId=c1;
+      if (dry) await sql`UPDATE runs SET dry_run=true WHERE id=${id}`;
+      claims.push({step,id,admitted:await admit(id)});
+    };
+    const label=(id:string)=>labels.find(l=>budget(l)===id) ?? id;
+    const counters=async()=>(await sql<{key:string;count:number;window_started_at:Date;expires_at:Date}>
+      `SELECT key,count,window_started_at,expires_at FROM rate_limits WHERE key LIKE ${'operation-quota:%'+organizationId+'%'} ORDER BY key COLLATE "C"`)
+      .map(row=>{
+        const [version,org,id,scope,metric]=JSON.parse(row.key.slice('operation-quota:'.length));
+        expect([version,org]).toEqual([1,organizationId]);
+        return {counter:[label(id),scope==='pooled'?'pooled':scope===c1?'c1':scope===c2?'c2':scope,metric].join(':'),count:row.count,
+          seconds:(+new Date(row.expires_at)-+new Date(row.window_started_at))/1000,expires_at:new Date(row.expires_at).toISOString()};
+      });
+    await claim('perform c1','perform',c1);
+    await claim('perform c1, per-connection full','perform',c1);
+    await claim('perform c2','perform',c2);
+    await claim('perform c2, both full','perform',c2);
+    await claim('scroll c1','scroll',c1);
+    await claim('scroll c1, Log over','scroll',c1);
+    await claim('scroll c1, overlapping Block full','scroll',c1);
+    await claim('scroll c2, only Log matches','scroll',c2);
+    const beforeEdit=await counters();
+    await sql`UPDATE write_approval_policies SET condition=${sql.json([{...configs.P,max_calls:4,window:{kind:'fixed',seconds:604800}}])} WHERE id=${policyIds.P}`;
+    await sql`UPDATE write_approval_policies SET condition=${sql.json([{...configs.C,max_calls:2}])} WHERE id=${policyIds.C}`;
+    await claim('perform c1 after edits','perform',c1);
+    await claim('perform c1 dry run','perform',c1,true);
+    const after=await counters();
+    // An edit keeps the active window: the pooled counter still ends where it did.
+    expect(after.find(c=>c.counter==='P:pooled:used')!.expires_at).toBe(beforeEdit.find(c=>c.counter==='P:pooled:used')!.expires_at);
+    const ends=new Map(after.filter(c=>c.counter.endsWith(':used')).map(c=>[c.expires_at,c.counter.split(':')[0]]));
+    // Every refusal retries at the end of the fullest vetoing window.
+    const receipts=[];
+    for (const {step,id,admitted} of claims) {
+      const [row]=await sql`SELECT status,error_message,run_metadata FROM runs WHERE id=${id}`;
+      const receipt=row.run_metadata.operation_quota_receipt;
+      const [card]=await sql`SELECT metadata->'quota' AS quota FROM current_event_records WHERE run_id=${id} AND semantic_type='operation'`;
+      receipts.push({step,admitted,status:row.status,error_message:row.error_message,error_code:row.run_metadata.error_code ?? null,
+        receipt:receipt && {run_id:receipt.run_id===id,decisions:receipt.decisions.map((d:{budget_id:string;outcome:string})=>[label(d.budget_id),d.outcome]),
+          ...(receipt.reason ? {reason:receipt.reason,retry_at:'end of '+ends.get(new Date(receipt.retry_at).toISOString())} : {})},
+        card:card?.quota ? {...card.quota,...(card.quota.retry_at ? {retry_at:'end of '+ends.get(new Date(card.quota.retry_at).toISOString())} : {})} : null});
+    }
+    const history=(await sql`SELECT d.budget_id,d.outcome,d.run_id FROM operation_quota_decisions d WHERE organization_id=${organizationId} ORDER BY d.id`)
+      .map(d=>[label(d.budget_id),d.outcome,claims.find(c=>c.id===Number(d.run_id))!.step]);
+    // Captured from the bespoke quota code before the policy runner replaced it.
+    expect(after.map(({counter,count,seconds})=>[counter,count,seconds])).toEqual([
+      ['P:pooled:refused',1,31536000],['P:pooled:used',3,31536000],
+      ['C:c1:refused',1,2592000],['C:c1:used',2,2592000],['C:c2:refused',1,2592000],['C:c2:used',1,2592000],
+      ['L:pooled:over',2,31536000],['L:pooled:used',3,31536000],
+      ['O:c1:refused',1,604800],['O:c1:used',2,604800],
+    ]);
+    const admittedRun={admitted:true,status:'pending',error_message:null,error_code:null};
+    const refusedRun={admitted:false,status:'cancelled',error_message:'Blocked by usage limit',error_code:'RATE_LIMITED'};
+    const refusal=(end:string)=>({reason:'quota_exhausted',retry_at:'end of '+end});
+    expect(receipts).toEqual([
+      {step:'perform c1',...admittedRun,receipt:{run_id:true,decisions:[['P','admitted'],['C','admitted']]},card:null},
+      {step:'perform c1, per-connection full',...refusedRun,receipt:{run_id:true,decisions:[['C','refused']],...refusal('C')},card:{outcome:'refused',...refusal('C')}},
+      {step:'perform c2',...admittedRun,receipt:{run_id:true,decisions:[['P','admitted'],['C','admitted']]},card:null},
+      {step:'perform c2, both full',...refusedRun,receipt:{run_id:true,decisions:[['P','refused'],['C','refused']],...refusal('C')},card:{outcome:'refused',...refusal('C')}},
+      {step:'scroll c1',...admittedRun,receipt:{run_id:true,decisions:[['L','admitted'],['O','admitted']]},card:null},
+      {step:'scroll c1, Log over',...admittedRun,receipt:{run_id:true,decisions:[['L','over'],['O','admitted']]},card:{outcome:'over'}},
+      {step:'scroll c1, overlapping Block full',...refusedRun,receipt:{run_id:true,decisions:[['O','refused']],...refusal('O')},card:{outcome:'refused',...refusal('O')}},
+      {step:'scroll c2, only Log matches',...admittedRun,receipt:{run_id:true,decisions:[['L','over']]},card:{outcome:'over'}},
+      {step:'perform c1 after edits',...admittedRun,receipt:{run_id:true,decisions:[['P','admitted'],['C','admitted']]},card:null},
+      {step:'perform c1 dry run',...admittedRun,receipt:undefined,card:null},
+    ]);
+    expect(history).toEqual([
+      ['P','admitted','perform c1'],['P','admitted','perform c2'],['P','refused','perform c2, both full'],
+      ['L','admitted','scroll c1'],['O','admitted','scroll c1'],['L','over','scroll c1, Log over'],['O','admitted','scroll c1, Log over'],
+      ['O','refused','scroll c1, overlapping Block full'],['L','over','scroll c2, only Log matches'],['P','admitted','perform c1 after edits'],
+    ]);
+  });
   it('fails closed only on the targets an unreadable limit names, and reads a valid one with unknown keys',async()=>{
     const quota=async(condition:Record<string,unknown>,effect:string|null)=>{
       const [p]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)

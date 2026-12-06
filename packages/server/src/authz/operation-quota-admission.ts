@@ -5,15 +5,17 @@ import { qualifiedOperationKey } from "../tools/admin/manage_operations/handlers
 import { approvalCardInteractionStatus, supersedeActionEvent } from "../tools/admin/approval-events";
 import { insertEvent } from "../utils/insert-event";
 import logger from "../utils/logger";
+import type { PolicyCall, PolicyLimit } from "../policies/policy";
+import { usageLimit } from "../policies/usage-limit";
 import {
   type CounterRow,
+  limitCounterKey,
   matchesQuota,
   maximumCounter,
   maxOverlappingQuotas,
-  quotaCounterKey,
-  type QuotaBudget,
   type QuotaMetric,
   type QuotaOutcome,
+  type QuotaRule,
   quotaWindow,
   readQuotaRules,
 } from "./operation-quota";
@@ -24,6 +26,9 @@ export interface QuotaRun {
   connection_id: number | null;
   action_key: string | null;
   automation_id: number | null;
+  action_input: Record<string, unknown> | null;
+  policy_principal_kind: string | null;
+  policy_principal_id: string | null;
   run_metadata: Record<string, unknown> | null;
 }
 export interface QuotaRefusal {
@@ -72,6 +77,8 @@ export function withEmptyQuotaReceipt(sql: DbClient) {
 }
 
 type Delta = { key: string; start: string; end: string; increment: number };
+/** One matched entry's counter for this call, with the entry's own Block/Log and history choice. */
+type ChargedLimit = Pick<QuotaRule, "budget_id" | "on_exceed" | "keep_call_history"> & PolicyLimit;
 async function recordQuotaCard(sql: DbClient, org: string, run: QuotaRun, refusal: QuotaRefusal | undefined) {
   const id = Number(run.id);
   const status = refusal ? "cancelled" : "running";
@@ -113,8 +120,10 @@ async function recordQuotaCard(sql: DbClient, org: string, run: QuotaRun, refusa
 
 /**
  * Called only after permission on the locked run. The caller owns the claim
- * transaction. A matching limit this version cannot read returns its refusal
- * message for the caller to settle the run as blocked.
+ * transaction. Each entry whose targets match asks its policy for at most one
+ * counter; the counters are then charged together. A matching limit this
+ * version cannot read returns its refusal message for the caller to settle the
+ * run as blocked.
  */
 export async function admitOperationQuota(
   sql: DbClient,
@@ -128,11 +137,18 @@ export async function admitOperationQuota(
   if (receipt) return receipt.reason !== "quota_exhausted";
   if (!run.connector_key || !run.action_key || run.connection_id == null)
     throw new Error("Incomplete operation quota subject");
-  const conn = Number(run.connection_id);
+  const call: PolicyCall = {
+    connector: run.connector_key,
+    operation: run.action_key,
+    connection_id: Number(run.connection_id),
+    input: run.action_input ?? {},
+    caller: { kind: run.policy_principal_kind, id: run.policy_principal_id },
+    now: new Date(),
+  };
   const qualified = qualifiedOperationKey(run.connector_key, run.action_key);
   const { rules, invalid } = await readQuotaRules(sql, org, qualified);
   // A limit this version cannot read still guards the targets it names.
-  const unreadable = invalid.filter((rule) => matchesQuota(rule, qualified, conn));
+  const unreadable = invalid.filter((rule) => matchesQuota(rule, qualified, call.connection_id));
   if (unreadable.length)
     return {
       unreadable:
@@ -140,32 +156,38 @@ export async function admitOperationQuota(
         unreadable.map((r) => r.budget_id).join(", ") +
         " cannot be read, so this operation is blocked. A workspace admin must fix or delete the limit.",
     };
-  const matches = rules.filter((rule) => matchesQuota(rule, qualified, conn));
+  const matches = rules.filter((rule) => matchesQuota(rule, qualified, call.connection_id));
   span?.setAttribute("lobu.quota.match_count", matches.length);
   if (matches.length > maxOverlappingQuotas)
     logger.warn({ runId: id, count: matches.length }, "[operation-quota] More than four matching limits");
-  if (!matches.length) {
+  // Every stored entry is a built-in usage limit.
+  const limits = matches.flatMap((entry): ChargedLimit[] => {
+    const limit = usageLimit(call, entry);
+    return limit
+      ? [{ budget_id: entry.budget_id, on_exceed: entry.on_exceed, keep_call_history: entry.keep_call_history, ...limit }]
+      : [];
+  });
+  if (!limits.length) {
     if (deferEmpty) deferEmpty();
     else
       await sql`UPDATE runs SET run_metadata=${withEmptyQuotaReceipt(sql)} WHERE id=${id} AND organization_id=${org}`;
     return true;
   }
-  return chargeOperationBudgets(sql, org, run, conn, matches, span);
+  return chargeOperationBudgets(sql, org, run, limits, span);
 }
 
-/** Applies the selected budgets together, in the same transaction as the claim. */
+/** Applies the selected counters together, in the same transaction as the claim. */
 async function chargeOperationBudgets(
   sql: DbClient,
   org: string,
   run: QuotaRun,
-  connectionId: number,
-  budgets: readonly QuotaBudget[],
+  budgets: readonly ChargedLimit[],
   span?: Span | null,
 ): Promise<boolean> {
   const id = Number(run.id);
   const [{ previous }] =
     await sql`SELECT current_setting('lock_timeout') AS previous, set_config('lock_timeout','250ms',true)`;
-  const key = (budget: QuotaBudget, metric: QuotaMetric) => quotaCounterKey(org, budget, connectionId, metric);
+  const key = (budget: ChargedLimit, metric: QuotaMetric) => limitCounterKey(org, budget.budget_id, budget.key, metric);
   // ON CONFLICT locks its target before evaluating WHERE. This takes every
   // primary lock in order without rewriting an exhausted used row on refusal.
   // Those locks survive the next SELECT, including races with expiry cleanup.
@@ -190,7 +212,7 @@ async function chargeOperationBudgets(
           end: new Date(used.expires_at).toISOString(),
         }
       : quotaWindow(rule.window, clock);
-    return { rule, period, full: active && used.count >= rule.max_calls };
+    return { rule, period, full: active && used.count >= rule.max };
   });
   const vetoes = buckets.filter((b) => b.full && b.rule.on_exceed === "deny");
   const retryAt = vetoes.reduce((max, b) => Math.max(max, Date.parse(b.period.end)), 0);

@@ -4,12 +4,14 @@ import { POLICY_WRITE_SCOPE } from "../auth/oauth/scopes";
 import { compileRunConnectionVisibility } from "../authz/connection-visibility";
 import { quotaBudgetId, quotaScopeKey, readQuotaRules } from "../authz/operation-quota";
 import { loadQuotaUsage } from "../authz/operation-quota-usage";
+import { usageLimit } from "../policies/usage-limit";
 import { type DbClient, getDb } from "../db/client";
 import { requireHumanWorkspaceAdmin } from "./permission-policy-write";
 
 export async function quotaSnapshot(sql: DbClient, org: string) {
   const { rules, invalid, revision } = await readQuotaRules(sql, org);
-  const pooled = rules.filter((r) => r.per === "pooled");
+  // Without a connection, only an entry's shared counter exists.
+  const pooled = rules.filter((r) => usageLimit({ connection_id: null }, r) !== null);
   const usage = await loadQuotaUsage(
     sql,
     org,
