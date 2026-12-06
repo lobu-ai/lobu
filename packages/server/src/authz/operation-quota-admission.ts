@@ -111,14 +111,18 @@ async function recordQuotaCard(sql: DbClient, org: string, run: QuotaRun, refusa
   );
 }
 
-/** Called only after permission on the locked run. The caller owns the claim transaction. */
+/**
+ * Called only after permission on the locked run. The caller owns the claim
+ * transaction. A matching limit this version cannot read returns its refusal
+ * message for the caller to settle the run as blocked.
+ */
 export async function admitOperationQuota(
   sql: DbClient,
   org: string,
   run: QuotaRun,
   deferEmpty?: () => void,
   span?: Span | null,
-): Promise<boolean> {
+): Promise<boolean | { unreadable: string }> {
   const id = Number(run.id);
   const receipt = receiptForRun(id, run.run_metadata);
   if (receipt) return receipt.reason !== "quota_exhausted";
@@ -130,9 +134,12 @@ export async function admitOperationQuota(
   // A limit this version cannot read still guards the targets it names.
   const unreadable = invalid.filter((rule) => matchesQuota(rule, qualified, conn));
   if (unreadable.length)
-    throw new Error(
-      "Usage limit " + unreadable.map((r) => r.budget_id).join(", ") + " cannot be read; an admin must fix or delete it",
-    );
+    return {
+      unreadable:
+        "Usage limit " +
+        unreadable.map((r) => r.budget_id).join(", ") +
+        " cannot be read, so this operation is blocked. A workspace admin must fix or delete the limit.",
+    };
   const matches = rules.filter((rule) => matchesQuota(rule, qualified, conn));
   span?.setAttribute("lobu.quota.match_count", matches.length);
   if (matches.length > maxOverlappingQuotas)

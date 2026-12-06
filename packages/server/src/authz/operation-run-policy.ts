@@ -227,6 +227,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   // The run's row is locked: replay what was classified before, never call out.
   const policy = await resolveRunConnectorPolicy({ ...params, destination: { live: false, seen: params.destination?.seen ?? [] } });
   if (policy === null) return true;
+  let unreadableQuota: string | undefined;
   if (runClearedHold(policy.effect, run)) {
     if (policy.reason === 'parent_approval' || run.dry_run) return true;
     const span = createSpan('operation.quota.admission', {
@@ -234,8 +235,9 @@ export async function applyRunConnectorPolicyAtClaim(params: {
     });
     try {
       const admitted = await admitOperationQuota(sql, organizationId, run, params.deferEmptyQuotaReceipt, span);
-      span?.setAttribute('lobu.operation.admitted', admitted);
-      return admitted;
+      span?.setAttribute('lobu.operation.admitted', admitted === true);
+      if (typeof admitted === 'boolean') return admitted;
+      unreadableQuota = admitted.unreadable;
     } catch (err) {
       span?.setAttribute('lobu.operation.lock_timeout', (err as { code?: string }).code === '55P03');
       throw err;
@@ -246,12 +248,13 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   // An unconfirmed Check reaching a claim was admitted under a laxer policy.
   // Its requester is no longer in the loop, so it parks for a person.
 
-  const blocked = policy.effect === 'deny';
-  const message = blocked
+  // An unreadable usage limit settles the run like a Block, never retried by the next claim.
+  const blocked = policy.effect === 'deny' || unreadableQuota !== undefined;
+  const message = unreadableQuota ?? (blocked
     ? policy.reason === 'allowlist' && run.action_key
       ? allowlistRefusal(run.action_key)
       : `Current policy blocks this operation${connectorPolicyNoteSuffix(policy)}`
-    : `Current policy requires human approval before this operation can run${connectorPolicyNoteSuffix(policy)}`;
+    : `Current policy requires human approval before this operation can run${connectorPolicyNoteSuffix(policy)}`);
   const [changed] = await sql`
     UPDATE runs SET approval_status = ${blocked ? 'rejected' : 'pending'},
       status = ${blocked ? 'cancelled' : 'pending'}, error_message = ${blocked ? message : null},
@@ -274,7 +277,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   const status = blocked ? 'rejected' : 'pending_approval';
   const title = (operation: string) => `${operation} — ${blocked ? 'blocked by policy' : 'pending approval'}`;
   const metadata = {
-    policy: explainConnectorPolicy(policy, await resolvePolicyPrincipal(sql, organizationId,
+    policy: explainConnectorPolicy(unreadableQuota ? { ...policy, effect: 'deny' } : policy, await resolvePolicyPrincipal(sql, organizationId,
       { kind: run.policy_principal_kind, id: run.policy_principal_id })),
     ...(resolved ? connectorApprovalMetadata(connectionName, resolved.operation, run.action_input ?? {}) : {}),
   };

@@ -147,8 +147,34 @@ describe('operation policy at durable dispatch', () => {
     await quota({budget_id:unreadable,targets:perform,per:"pooled",max_calls:5,window:{kind:"rolling",seconds:60},keep_call_history:false},'deny');
     // Unknown keys and a missing effect: read as a Block limit.
     await quota({budget_id:crypto.randomUUID(),targets:scroll,per:"pooled",max_calls:1,window:{kind:"fixed",seconds:900},keep_call_history:false,future_field:1},null);
-    await expect(admit(await run({approval:"approved"}))).rejects.toThrow(unreadable);
-    expect(await admit(await run({approval:"approved",operation:"scroll"}))).toBe(true);
+    const blocked=async(id:number)=>{
+      const [row]=await sql`SELECT status,approval_status,error_message FROM runs WHERE id=${id}`;
+      expect(row).toMatchObject({status:'cancelled',approval_status:'rejected'});
+      expect(row.error_message).toContain(unreadable);
+      const [card]=await sql`SELECT interaction_status FROM current_event_records WHERE run_id=${id} AND semantic_type='operation'`;
+      expect(card.interaction_status).toBe('rejected');
+    };
+    // Settled at claim like a Block, so it never comes back to the next claim.
+    const claimed=await run({approval:"approved"});
+    expect(await admit(claimed)).toBe(false);
+    await blocked(claimed);
+    expect(await admit(claimed)).toBe(false);
+    const resolved=await getOperationForConnection(organizationId,connectionId,'perform');
+    const inline=await run({status:'running',approval:'approved',claimedBy:'inline-unreadable-owner'});
+    expect(await executeOperationInline(inline,organizationId,resolved!.connection,resolved!.operation,
+      {},ownerId,undefined,{runMetadata:undefined,claimedBy:'inline-unreadable-owner'})).toMatchObject({status:'blocked'});
+    await blocked(inline);
+    const app=new Hono<{ Bindings: Env }>();
+    app.use('*',async(c,next)=>{c.set('workerAuthMode','trusted');c.set('workerUserId',null);c.set('workerOrgIds',null);await next();});
+    app.post('/poll',pollWorkerJob);
+    const poll=async()=>(await app.request('/poll',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({worker_id:'policy-unreadable-worker',capabilities:{},wait_seconds:0})},{} as Env)).json();
+    const queued=await run({approval:"approved"});
+    expect(await poll()).not.toHaveProperty('run_id');
+    await blocked(queued);
+    // The lane moves on: the next poll claims other work instead of reselecting the blocked run.
+    const other=await run({approval:"approved",operation:"scroll"});
+    expect(await poll()).toMatchObject({run_id:other});
     expect(await admit(await run({approval:"approved",operation:"scroll"}))).toBe(false);
   });
   it('retries a locked usage-limit counter in a fresh transaction, then leaves the run queued with its approval',async()=>{

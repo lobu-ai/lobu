@@ -1638,7 +1638,7 @@ export async function handleApprove(
 	}
 	// The deferred write is this run's only terminal write, so it records the
 	// failure; an execute replay of the run returns the same fingerprint.
-	recordOperationFailure({
+	if (result.record_issue !== false) recordOperationFailure({
 		runId: args.run_id,
 		organizationId: ctx.organizationId,
 		connectorKey: resolved.connection.connector_key,

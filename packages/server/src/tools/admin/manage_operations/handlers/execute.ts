@@ -136,6 +136,7 @@ async function failRunInline(
 	output?: Record<string, unknown>,
 	errorCode?: ToolErrorCode,
 	diagnostics?: Pick<ConnectorExecutionError, "outputTail" | "exitReason">,
+	recordIssue = true,
 ): Promise<InlineExecutionResult> {
 	// Connector code, scraped pages and upstream MCP servers all reach here as
 	// raw text, so the message can carry NUL (0x00) that Postgres rejects (see
@@ -157,6 +158,7 @@ async function failRunInline(
 				...(reported ? { output: reported } : {}),
 				...(errorCode ? { errorCode } : {}),
 				diagnostics,
+				recordIssue,
 			},
 		);
 		if (!held) return { status: "failed", error_message: LOST_LEASE_MESSAGE };
@@ -167,6 +169,7 @@ async function failRunInline(
 		...(reported ? { output: reported } : {}),
 		...(errorCode ? { error_code: errorCode } : {}),
 		...(diagnostics ? { diagnostics } : {}),
+		...(recordIssue ? {} : { record_issue: false as const }),
 	};
 }
 
@@ -496,7 +499,8 @@ const ADMISSION_LOCK_RETRIES = 3;
  * Busy usage-limit counters are workspace contention, not a connector failure.
  * A `local_action` run goes back to `pending` with its approval intact, for a
  * worker to claim and admit again, as an approved one does. Gateway-executed
- * backends have no later claimant, so they still fail as a timeout.
+ * backends have no later claimant, so they still fail as a timeout, but are
+ * not recorded as a connector issue.
  */
 async function deferInlineAdmission(
 	runId: number,
@@ -514,7 +518,7 @@ async function deferInlineAdmission(
 		`;
 		return released ? { status: "deferred" } : { status: "failed", error_message: LOST_LEASE_MESSAGE };
 	}
-	return failRunInline(runId, organizationId, "Timed out reserving operation capacity.", !!options.deferTerminalWrite, options.claimedBy, undefined, "UPSTREAM_TIMEOUT");
+	return failRunInline(runId, organizationId, "Timed out reserving operation capacity.", !!options.deferTerminalWrite, options.claimedBy, undefined, "UPSTREAM_TIMEOUT", undefined, false);
 }
 
 export async function executeOperationInline(
@@ -1704,7 +1708,7 @@ export async function dispatchAdmittedRun(p: {
 		connection.connector_key,
 		ctx,
 		operation,
-		true,
+		result.record_issue !== false,
 		result.error_code,
 	);
 }
