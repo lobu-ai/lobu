@@ -192,6 +192,41 @@ describe("connector policy collection", () => {
       expect(totals).toMatchObject({used:2,over:1,refused:1});
       await sql`UPDATE operation_quota_decisions SET decided_at=now()-interval '31 days' WHERE budget_id=${budget_id}`;
       expect((await (await request("GET",path()+"/"+budget_id+"/calls")).json()).calls).toEqual([]);
+
+      const quotaPath = path() + "?hook=operation_quota";
+      const current = await (await request("GET", quotaPath)).json();
+      const hard = {
+        targets: [{ operation_key: keys[0] + "::search" }],
+        max_calls: 1,
+        window: { kind: "fixed", seconds: 3600 },
+        keep_call_history: true,
+      };
+      const overlapping = await request("PUT", quotaPath, {
+        revision: current.revision,
+        rules: [...current.rules, hard, hard],
+      });
+      expect(overlapping.status).toBe(200);
+      const { rules } = await overlapping.json();
+      const [short, long] = rules.filter((rule: { on_exceed: string }) => rule.on_exceed === "deny");
+      const shortReset = new Date(Date.now() + 600_000).toISOString();
+      const longReset = new Date(Date.now() + 1_200_000).toISOString();
+      await sql`INSERT INTO rate_limits (key, count, window_started_at, expires_at)
+        VALUES (${quotaCounterKey(org.id, short, null, "used")}, 1, now(), ${shortReset}),
+               (${quotaCounterKey(org.id, long, null, "used")}, 1, now(), ${longReset})`;
+      const tryOverlap = () => sdk("client.operations.execute(" + JSON.stringify({
+        connection_id: ids[0], operation_key: "search", input: {}, idempotency_key: "quota-overlap",
+      }) + ")");
+      const overlap = await tryOverlap();
+      expect(overlap.error).toMatchObject({ code: "RATE_LIMITED", details: { retry_at: longReset } });
+      expect((await tryOverlap()).error).toEqual(overlap.error);
+      expect(delivered).toBe(2);
+      const overlapSnapshot = await (await request("GET", quotaPath)).json();
+      for (const { budget_id: veto } of [short, long]) {
+        expect(overlapSnapshot.usage[veto]).toMatchObject({ used: 1, refused: 1, over: 0 });
+        expect((await (await request("GET", path() + "/" + veto + "/calls")).json()).calls)
+          .toMatchObject([{ run_id: overlap.error.details.run_id, outcome: "refused" }]);
+      }
+      expect(overlapSnapshot.usage[budget_id]).toMatchObject({ used: 2, refused: 1, over: 1 });
     } finally {
       transport.mockRestore();
       await new Promise<void>(resolve=>fixture.close(()=>resolve()));
