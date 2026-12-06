@@ -19,7 +19,7 @@ export async function quotaSnapshot(sql: DbClient, org: string) {
     rules,
     revision,
     usage: Object.fromEntries(pooled.map((r) => [r.budget_id, usage(r, null)])),
-    // A stored limit this version cannot read. Omitting it from a replacement deletes it.
+    // A stored limit this version cannot read. It stays until a replacement names it in delete_invalid.
     ...(invalid.length ? { invalid: invalid.map(({ budget_id, error }) => ({ budget_id, error })) } : {}),
   };
 }

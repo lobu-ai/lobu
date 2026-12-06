@@ -5,6 +5,7 @@ import { compileConnectionRowVisibility } from "../authz/connection-visibility";
 import { withConnectorPolicyTransaction } from "../authz/entity-policy";
 import {
   matchesQuota,
+  quotaBudgetId,
   maxOverlappingQuotas,
   quotaConfig,
   quotaMode,
@@ -23,7 +24,12 @@ const ruleInput = quotaConfig
   .partial({ budget_id: true, per: true, keep_call_history: true })
   .extend({ on_exceed: quotaMode.optional() });
 const put = z
-  .object({ revision: z.string().regex(/^[0-9a-f]{64}$/), rules: z.array(ruleInput).max(64) })
+  .object({
+    revision: z.string().regex(/^[0-9a-f]{64}$/),
+    rules: z.array(ruleInput).max(64),
+    // Unreadable limits stay, failing closed, until named here.
+    delete_invalid: z.array(quotaBudgetId).max(64).optional(),
+  })
   .strict();
 type Target = QuotaRule["targets"][number];
 const targetKey = (target: Target) => JSON.stringify([target.operation_key, target.connection_id ?? null]);
@@ -131,8 +137,14 @@ export async function replaceQuotaCollection(c: Context) {
     return invalid((err as Error).message);
   }
   const sql = getDb();
-  const { rules: existing, revision } = await readQuotaRules(sql, org);
+  const { rules: existing, invalid: unreadable, revision } = await readQuotaRules(sql, org);
   if (body.revision !== revision) return conflict();
+  const deleteInvalid = new Set(body.delete_invalid);
+  if (
+    deleteInvalid.size !== (body.delete_invalid?.length ?? 0) ||
+    [...deleteInvalid].some((id) => !unreadable.some((r) => r.budget_id === id))
+  )
+    return invalid("delete_invalid may only name each unreadable limit once.");
   let desired: ReturnType<typeof resolveRules>;
   try {
     desired = resolveRules(body.rules, existing);
@@ -164,7 +176,7 @@ export async function replaceQuotaCollection(c: Context) {
       );
     }
   const result = await withConnectorPolicyTransaction(org, async (tx) => {
-    const { rules: before, invalid, revision: current } = await readQuotaRules(tx, org);
+    const { rules: before, revision: current } = await readQuotaRules(tx, org);
     if (body.revision !== current) return conflict();
     const old = new Map(before.map((rule) => [rule.budget_id, rule]));
     const next = new Map(desired.rules.map((rule) => [rule.budget_id, rule]));
@@ -186,8 +198,8 @@ export async function replaceQuotaCollection(c: Context) {
         await tx`DELETE FROM write_approval_policies WHERE organization_id=${org} AND hook='operation_quota' AND scope_key=${quotaScopeKey(id)}`;
         changes.push({ previous });
       }
-    // An unreadable limit is kept only by including it, which this version cannot do.
-    for (const { budget_id } of invalid) {
+    // The revision covers stored rows, so these are still the unreadable ones named.
+    for (const budget_id of deleteInvalid) {
       await tx`DELETE FROM write_approval_policies WHERE organization_id=${org} AND hook='operation_quota' AND scope_key=${quotaScopeKey(budget_id)}`;
       await insertConfigChangeEventInTransaction(
         {

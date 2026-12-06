@@ -114,7 +114,7 @@ describe("connector policy collection", () => {
     expect((await request("GET",path()+"/"+id+"/calls")).status).toBe(200);
   });
 
-  it("lists an unreadable limit by id instead of failing discovery and the collection, and deletes it on save",async()=>{
+  it("lists an unreadable limit by id instead of failing discovery and the collection, and deletes it only when named",async()=>{
     const sql=getTestDb();
     const connectorKey="quota-unreadable";
     await createTestConnectorDefinition({ key: connectorKey, name: "Quota fixture", organization_id: org.id });
@@ -137,12 +137,27 @@ describe("connector policy collection", () => {
     const agent=await createTestAgent({organizationId:org.id,ownerUserId:owner.id});
     const list=await mcpToolsCall("run_sdk",{script:"export default async (_ctx,client)=>client.operations.listAvailable({connection_id:"+connection.id+"})"},{token:pat.token,agentId:agent.agentId,orgSlug:org.slug});
     expect(list.return_value.operations[0].execution_targets[0].limits).toEqual([{ on_exceed: "deny", exhausted: false, reset_at: expect.any(String) }]);
-    const saved=await request("PUT",route,{ revision: current.revision, rules: current.rules });
+    // An ordinary save keeps the unreadable limit, and it still blocks its target.
+    const toggled=await request("PUT",route,{ revision: current.revision, rules: [{ ...current.rules[0], keep_call_history: true }] });
+    expect(toggled.status).toBe(200);
+    const kept=await toggled.json();
+    expect(kept.invalid).toEqual(current.invalid);
+    const execute=await mcpToolsCall("run_sdk",{script:"export default async (_ctx,client)=>client.operations.execute({connection_id:"+connection.id+",operation_key:'lookup',input:{}})"},{token:pat.token,agentId:agent.agentId,orgSlug:org.slug});
+    expect(execute.success).toBe(false);
+    const [blockedRun]=await sql`SELECT status,approval_status,error_message FROM runs WHERE organization_id=${org.id} AND action_key='lookup' ORDER BY id DESC LIMIT 1`;
+    expect(blockedRun).toMatchObject({ status: "cancelled", approval_status: "rejected", error_message: expect.stringContaining(unreadable) });
+    // Only an explicit delete_invalid naming a currently unreadable limit removes it.
+    for (const id of [crypto.randomUUID(), kept.rules[0].budget_id, unreadable+"x"])
+      expect((await request("PUT",route,{ revision: kept.revision, rules: kept.rules, delete_invalid: [id] })).status).toBe(400);
+    expect((await request("PUT",route,{ revision: kept.revision, rules: kept.rules, delete_invalid: [unreadable, unreadable] })).status).toBe(400);
+    const saved=await request("PUT",route,{ revision: kept.revision, rules: kept.rules, delete_invalid: [unreadable] });
     expect(saved.status).toBe(200);
     const after=await saved.json();
-    expect(after.rules).toEqual(created.rules);
+    expect(after.rules).toEqual(kept.rules);
     expect(after).not.toHaveProperty("invalid");
     expect(await sql`SELECT id FROM write_approval_policies WHERE id=${row.id}`).toHaveLength(0);
+    const [audit]=await sql`SELECT count(*)::int AS n FROM events WHERE organization_id=${org.id} AND metadata->>'resource_kind'='guardrail' AND metadata->>'resource_id'=${unreadable}`;
+    expect(audit.n).toBe(1);
   });
 
   it("shares one provider call across two connectors and returns the same refusal through the SDK, Activity and replay",async()=>{
