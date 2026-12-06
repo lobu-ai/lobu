@@ -839,23 +839,42 @@ export async function notifyDeviceGrantNeeded(params: {
 }): Promise<void> {
 	const sql = getDb();
 	const [device] = await sql`
-		SELECT dw.id, dw.user_id
+		SELECT dw.id, dw.user_id, c.id AS connection_id, c.status AS connection_status,
+			c.connector_key, c.display_name
 		FROM runs r
 		-- The device that claimed the run is the one missing the grant; the
 		-- connection's pin can move to another device while it runs.
 		JOIN device_workers dw ON dw.id = r.executed_by_device_worker_id
 		JOIN "member" m ON m."organizationId" = r.organization_id AND m."userId" = dw.user_id
+		LEFT JOIN connections c
+			ON c.id = r.connection_id AND c.organization_id = r.organization_id AND c.deleted_at IS NULL
 		WHERE r.id = ${params.runId} AND r.organization_id = ${params.orgId}
 	`;
 	if (!device?.user_id) return;
 	const host = new URL(params.grant.subject).host;
-	await sendNotification(params.orgId, [device.user_id], {
-		type: "generic",
+	const base = {
+		type: "generic" as const,
 		title: `Allow Lobu on ${host}`,
-		body: `An agent tried to open ${host} in your browser, but Lobu doesn't have access to that site yet. Click the Lobu notification in Chrome, or allow the site in the Lobu side panel, then ask the agent to try again.`,
 		ownerUserId: device.user_id,
+		idempotencyKey: deviceGrantNotificationKey(String(device.id), params.grant),
+	};
+	// An unfinished connection is set up from the connection itself, not by an
+	// agent retrying the run, so the owner is sent where the check runs again.
+	if (device.connection_id && device.connection_status === "pending_auth") {
+		const orgSlug = await getOrgSlug(params.orgId);
+		await sendNotification(params.orgId, [device.user_id], {
+			...base,
+			body: `Lobu needs access to ${host} in your browser to finish setting up ${device.display_name ?? "this connection"}. Click the Lobu notification in Chrome, or allow the site in the Lobu side panel, then open the connection in Lobu and verify it again.`,
+			resourceType: "connection",
+			resourceId: String(device.connection_id),
+			resourceUrl: connectionDetailUrl(orgSlug, device.connector_key, device.connection_id),
+		});
+		return;
+	}
+	await sendNotification(params.orgId, [device.user_id], {
+		...base,
+		body: `An agent tried to open ${host} in your browser, but Lobu doesn't have access to that site yet. Click the Lobu notification in Chrome, or allow the site in the Lobu side panel, then ask the agent to try again.`,
 		resourceType: "run",
 		resourceId: String(params.runId),
-		idempotencyKey: deviceGrantNotificationKey(String(device.id), params.grant),
 	});
 }
