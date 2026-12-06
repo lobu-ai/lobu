@@ -15,6 +15,7 @@ import type { Env } from "../../index";
 import * as dbClient from "../../db/client";
 import { createAutomationRun } from "../../runs/queue-service";
 import { BROWSER_GROUP_TITLE_PREFIX } from "../../worker-api/browser-action-context";
+import { manageConnections } from "../../tools/admin/manage_connections";
 import { manageOperations } from "../../tools/admin/manage_operations";
 import type { ToolContext } from "../../tools/registry";
 import { createAuthProfile } from "../../utils/auth-profiles";
@@ -103,6 +104,8 @@ describe("operations.execute backend lifecycle", () => {
 				auth_schema: { methods: [{ type: "oauth", provider: "test" }] },
 			});
 		}
+		// The paired browser's own connector, which browser steps run through.
+		await createTestConnectorDefinition({ key: "chrome", name: "Chrome", organization_id: orgId });
 
 		const sql = getTestDb();
 		const [automation] = await sql`
@@ -1154,12 +1157,66 @@ describe("operations.execute backend lifecycle", () => {
 		const unrelated = await invoke(`try { ${call} } catch {} throw new Error("separate error");`);
 		expect(unrelated.error).not.toHaveProperty("fix");
 		expect(result).not.toHaveProperty("fix.url");
+
+		// The user re-pairs Chrome, so another browser of theirs comes online. It
+		// may be a different profile signed in to other accounts: the run still
+		// fails closed, and the guidance offers it as the user's choice next to
+		// waking the bound browser.
+		const repairedWorkerId = "automation-repaired-browser";
+		const [repaired] = await sql`
+			INSERT INTO device_workers (
+				user_id, worker_id, platform, app_version, capabilities, label,
+				organization_id, last_seen_at
+			) VALUES (
+				${userId}, ${repairedWorkerId}, 'chrome-extension', '9.9.0',
+				${sql.json(["browser.tabs", "browser.debugger"])}, 'Repaired Browser',
+				${orgId}, NOW()
+			)
+			RETURNING id
+		`;
+		await sql`UPDATE connector_definitions SET actions_schema = ${sql.json({ navigate: { name: "Navigate", kind: "write" } })}
+			WHERE organization_id = ${orgId} AND key = 'chrome'`;
+		const choice = (await manageOperations(execution, {} as Env, ctx)) as Record<string, unknown>;
+		expect(choice).toMatchObject({ status: "failed", error_code: "UPSTREAM_UNAVAILABLE" });
+		expect(choice).not.toHaveProperty("fix");
+		expect(choice.next_action).toEqual(expect.stringContaining(repaired.id));
+		expect(choice.next_action).toEqual(expect.stringContaining(`/connectors/device/${worker.id}`));
+		expect((await sql`SELECT device_worker_id FROM connections WHERE id = ${localConnectionId}`)[0].device_worker_id).toBe(worker.id);
+
+		// Once the user confirms, the named call moves both pins and the same
+		// operation runs in the chosen browser.
+		try {
+			for (const connectionId of [localConnectionId, Number(browserConnection.id)]) {
+				expect(await manageConnections({ action: "update", connection_id: connectionId, device_worker_id: repaired.id }, {} as Env, ctx))
+					.toMatchObject({ action: "update", connection: { device_worker_id: repaired.id } });
+			}
+			const executing = manageOperations(execution, {} as Env, ctx) as Promise<Record<string, unknown>>;
+			const navigated = await serveWorkerJobs<boolean>({
+				until: executing,
+				deadlineMs: 15_000,
+				poll: async () => (await post("/api/workers/poll", { body: {
+					worker_id: repairedWorkerId, platform: "chrome-extension", app_version: "9.9.0",
+					capabilities: { "browser.debugger": true, "browser.tabs": true },
+				} })).json(),
+				handle: async (job) => {
+					expect(job.operation_key).toBe("navigate");
+					const completion = await post("/api/workers/complete-action", { body: {
+						run_id: job.run_id, worker_id: repairedWorkerId, status: "success", action_output: { tab_id: 1 },
+					} });
+					expect(completion.status).toBe(200);
+					return { done: true };
+				},
+			});
+			expect(navigated).toBe(true);
+			expect(await executing).toMatchObject({ status: "completed" });
+		} finally {
+			await sql`UPDATE device_workers SET last_seen_at = NOW() - INTERVAL '1 day' WHERE id = ${repaired.id}`;
+		}
 	});
 
 	it("records an action under the code its Chrome step failed with", async () => {
 		const sql = getTestDb();
 		const workerId = "coded-step-browser";
-		await createTestConnectorDefinition({ key: "chrome", name: "Chrome", organization_id: orgId });
 		await sql`UPDATE connector_definitions SET actions_schema = ${sql.json({ navigate: { name: "Navigate", kind: "write" } })}
 			WHERE organization_id = ${orgId} AND key = 'chrome'`;
 		const [worker] = await sql`

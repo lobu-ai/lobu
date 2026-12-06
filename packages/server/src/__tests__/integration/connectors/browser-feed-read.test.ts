@@ -116,9 +116,9 @@ async function read(ctx = context(), query = 'private query'): Promise<Record<st
   return manageFeeds({ action: 'read_feeds', reads: [{ feed_id: feedId, query, limit: 2 }], timeout_ms: READ_TIMEOUT_MS }, {} as Env, ctx) as Promise<Record<string, any>>;
 }
 
-function pollBrowser(appVersion = '9.9.0'): Promise<Record<string, any> | null> {
+function pollBrowser(appVersion = '9.9.0', workerId = WORKER_ID): Promise<Record<string, any> | null> {
   return post('/api/workers/poll', { body: {
-    worker_id: WORKER_ID, platform: 'chrome-extension', app_version: appVersion,
+    worker_id: workerId, platform: 'chrome-extension', app_version: appVersion,
     capabilities: { 'browser.debugger': true, 'browser.tabs': true },
   } }).then((response) => {
     expect(response.status).toBe(200);
@@ -127,15 +127,15 @@ function pollBrowser(appVersion = '9.9.0'): Promise<Record<string, any> | null> 
 }
 
 /** The real worker poll/complete routes carry observations across DB connections. */
-async function answerBrowser(reading: Promise<Record<string, any>>, answer = true, identity: string | null = 'fixture-account'): Promise<number | undefined> {
-  return serveWorkerJobs<number>({ until: reading, deadlineMs: READ_TIMEOUT_MS, poll: () => pollBrowser(), handle: async (job) => {
+async function answerBrowser(reading: Promise<Record<string, any>>, answer = true, identity: string | null = 'fixture-account', workerId = WORKER_ID): Promise<number | undefined> {
+  return serveWorkerJobs<number>({ until: reading, deadlineMs: READ_TIMEOUT_MS, poll: () => pollBrowser(undefined, workerId), handle: async (job) => {
     if (!['evaluate', 'navigate', 'focus_tab'].includes(job.operation_key)) return undefined;
     const probe = job.operation_key !== 'evaluate' || job.action_input.expression === 'self_probe';
     if (job.operation_key === 'focus_tab') expect(job.action_input).toMatchObject({ tab_id: 77, draw_attention: true });
     if (!probe) expect(job.action_input).toMatchObject({ expression: 'private query' });
     if (!answer) return { done: job.run_id };
     const completion = await post('/api/workers/complete-action', { body: {
-      run_id: job.run_id, worker_id: WORKER_ID, status: 'success', action_output: job.operation_key === 'navigate' ? {tab_id: 77} : job.operation_key === 'focus_tab' ? {focused: true, tab_id: 77} : probe ? {value: identity ? {accountId: identity} : null} : {
+      run_id: job.run_id, worker_id: workerId, status: 'success', action_output: job.operation_key === 'navigate' ? {tab_id: 77} : job.operation_key === 'focus_tab' ? {focused: true, tab_id: 77} : probe ? {value: identity ? {accountId: identity} : null} : {
         rows: ROWS, attachments: [{ filename: 'private.txt', data: Buffer.from('private bytes').toString('base64'), mime_type: 'text/plain' }],
       },
     } });
@@ -1389,6 +1389,49 @@ describe('compiled browser source reads', () => {
     expect(saved.auth_profile_id).toBe(original.id);
     expect(saved.display_name).not.toBe('Must not persist');
     expect((await sql`SELECT status FROM feeds WHERE id = ${feedId}`)[0].status).toBe('active');
+  });
+
+  it.each(['fixture-account', 'other-account'])('keeps an account-bound connection on its offline browser when another is online (%s there)', async (signedIn) => {
+    await liveDefinition();
+    const sql = getTestDb();
+    const profile = await ensureLiveBrowserProfile({ organizationId: orgId, connectorKey: SOURCE_KEY, deviceWorkerId: deviceId, userId });
+    await sql`UPDATE auth_profiles SET status = 'active', auth_data = ${sql.json({ mode: 'live', account_id: 'fixture-account', verified_at: new Date().toISOString() })} WHERE id = ${profile.id}`;
+    await sql`UPDATE connections SET auth_profile_id = ${profile.id} WHERE id = ${connectionId}`;
+    await sql`UPDATE device_workers SET last_seen_at = NOW() - interval '1 day' WHERE id = ${deviceId}::uuid`;
+    const repairedWorkerId = 'synthetic-repaired-browser';
+    const [repaired] = await sql`INSERT INTO device_workers
+      (user_id, worker_id, platform, app_version, capabilities, label, organization_id, last_seen_at, connector_manifests)
+      SELECT user_id, ${repairedWorkerId}, platform, app_version, capabilities, 'Repaired browser', organization_id, NOW(), connector_manifests
+      FROM device_workers WHERE id = ${deviceId}::uuid RETURNING id`;
+    const bound = { device_worker_id: deviceId, auth_profile_id: profile.id, status: 'active' };
+
+    // The bound browser is offline, so the account check fails closed. The
+    // guidance names the other browser as a user choice, never as a re-pin.
+    const failed = await verifyBrowserConnection(connectionId, context()) as Record<string, any>;
+    expect(failed).toMatchObject({ status: 'failed', error_code: 'UPSTREAM_UNAVAILABLE' });
+    expect(failed).not.toHaveProperty('fix');
+    expect(failed.next_action).toEqual(expect.stringContaining(repaired.id));
+    expect(failed.next_action).toEqual(expect.stringContaining('connections.create'));
+    expect(failed.next_action).toEqual(expect.stringContaining(`/connectors/device/${deviceId}`));
+    expect(failed.next_action).not.toContain('connections.update');
+
+    // The account binding refuses to follow a browser change.
+    expect(await manageConnections({ action: 'update', connection_id: connectionId, device_worker_id: repaired.id }, {} as Env, context()))
+      .toMatchObject({ error: expect.any(String) });
+    expect((await sql`SELECT device_worker_id, auth_profile_id, status FROM connections WHERE id = ${connectionId}`)[0]).toMatchObject(bound);
+
+    // The named path, once the user confirms: a separate connection, verified
+    // for whatever account that browser is signed in to. A different account
+    // there never reaches the original connection or its account.
+    const creating = manageConnections({ action: 'create', connector_key: SOURCE_KEY, device_worker_id: repaired.id }, {} as Env, context()) as Promise<Record<string, any>>;
+    await answerBrowser(creating, true, signedIn, repairedWorkerId);
+    const created = await creating;
+    expect(created).toMatchObject({ connection: { status: 'active', device_worker_id: repaired.id } });
+    const [verified] = await sql`SELECT ap.auth_data->>'account_id' AS account_id, ap.device_worker_id FROM connections c
+      JOIN auth_profiles ap ON ap.id = c.auth_profile_id WHERE c.id = ${created.connection.id}`;
+    expect(verified).toEqual({ account_id: signedIn, device_worker_id: repaired.id });
+    expect((await sql`SELECT device_worker_id, auth_profile_id, status FROM connections WHERE id = ${connectionId}`)[0]).toMatchObject(bound);
+    expect((await sql`SELECT auth_data->>'account_id' AS account_id FROM auth_profiles WHERE id = ${profile.id}`)[0].account_id).toBe('fixture-account');
   });
 
   it('freezes the verified account with the queued browser run and refuses a changed identity', async () => {

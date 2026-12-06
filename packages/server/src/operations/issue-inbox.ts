@@ -43,7 +43,8 @@ export interface OperationFailureOutcome {
 	dependencyReason?: string;
 	mayHaveChangedTarget?: boolean;
 	repairVersion?: string;
-	repairAccessInstruction?: string;
+	/** The next step in words, when no `fix` expresses it; it replaces the fix rendering. */
+	recoveryInstruction?: string;
 	fix?: OperationFix;
 	connectorKey?: string;
 	/**
@@ -55,7 +56,7 @@ export interface OperationFailureOutcome {
 
 function recoveryStep(outcome: OperationFailureOutcome): string {
 	if (outcome.notStarted) return "This run did not start, so nothing changed. Run it again with a new idempotency_key; the same key replays this failure.";
-	if (outcome.repairAccessInstruction) return outcome.repairAccessInstruction;
+	if (outcome.recoveryInstruction) return outcome.recoveryInstruction;
 	if (outcome.fix) return operationFixInstruction(outcome.fix);
 	if (outcome.dependencyReason === "browser_offline") {
 		return "Check whether the paired browser has reconnected. If it is still offline, ask the user to bring the browser online before trying again.";
