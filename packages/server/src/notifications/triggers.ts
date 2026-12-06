@@ -846,8 +846,12 @@ export async function notifyDeviceGrantNeeded(params: {
 		-- connection's pin can move to another device while it runs.
 		JOIN device_workers dw ON dw.id = r.executed_by_device_worker_id
 		JOIN "member" m ON m."organizationId" = r.organization_id AND m."userId" = dw.user_id
+		-- Browser steps run on the transport connection; their parent retains
+		-- the source connection whose setup needs the grant.
+		LEFT JOIN runs parent ON parent.id = r.parent_run_id AND parent.organization_id = r.organization_id
 		LEFT JOIN connections c
-			ON c.id = r.connection_id AND c.organization_id = r.organization_id AND c.deleted_at IS NULL
+			ON c.id = COALESCE(parent.connection_id, r.connection_id)
+			AND c.organization_id = r.organization_id AND c.deleted_at IS NULL
 		WHERE r.id = ${params.runId} AND r.organization_id = ${params.orgId}
 	`;
 	if (!device?.user_id) return;
