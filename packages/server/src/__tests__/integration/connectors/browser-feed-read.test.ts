@@ -1407,13 +1407,13 @@ describe('compiled browser source reads', () => {
 
     // The bound browser is offline, so the account check fails closed. The
     // guidance names the other browser as a user choice, never as a re-pin.
-    const failed = await verifyBrowserConnection(connectionId, context()) as Record<string, any>;
+    const failed = await verifyBrowserConnection(connectionId, { ...context(), baseUrl: 'https://gateway.test/lobu' }) as Record<string, any>;
     expect(failed).toMatchObject({ status: 'failed', error_code: 'UPSTREAM_UNAVAILABLE' });
     expect(failed).not.toHaveProperty('fix');
     expect(failed.next_action).toEqual(expect.stringContaining(repaired.id));
     expect(failed.next_action).toEqual(expect.stringContaining('connections.create'));
     expect(failed.next_action).toEqual(expect.stringContaining(`/connectors/device/${deviceId}`));
-    expect(failed.next_action).not.toContain('connections.update');
+    expect(failed.next_action).not.toContain(`connection_id: ${connectionId}`);
 
     // The account binding refuses to follow a browser change.
     expect(await manageConnections({ action: 'update', connection_id: connectionId, device_worker_id: repaired.id }, {} as Env, context()))

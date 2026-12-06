@@ -1212,6 +1212,64 @@ describe("operations.execute backend lifecycle", () => {
 		} finally {
 			await sql`UPDATE device_workers SET last_seen_at = NOW() - INTERVAL '1 day' WHERE id = ${repaired.id}`;
 		}
+
+		// Re-paired again, onto a browser that already has its own Chrome
+		// connection. The old Chrome connection cannot move there, so the
+		// guidance names the browser's own one as the explicit target.
+		const occupiedWorkerId = "automation-occupied-browser";
+		const [occupied] = await sql`
+			INSERT INTO device_workers (
+				user_id, worker_id, platform, app_version, capabilities, label,
+				organization_id, last_seen_at
+			) VALUES (
+				${userId}, ${occupiedWorkerId}, 'chrome-extension', '9.9.0',
+				${sql.json(["browser.tabs", "browser.debugger"])}, 'Occupied Browser',
+				${orgId}, NOW()
+			)
+			RETURNING id
+		`;
+		const [occupiedChrome] = await sql`
+			INSERT INTO connections (
+				organization_id, connector_key, slug, display_name, status,
+				created_by, visibility, device_worker_id, created_at, updated_at
+			) VALUES (
+				${orgId}, 'chrome', 'automation-occupied-browser', 'Occupied Browser', 'active',
+				${userId}, 'private', ${occupied.id}::uuid, NOW(), NOW()
+			)
+			RETURNING id
+		`;
+		try {
+			const occupiedChoice = (await manageOperations(execution, {} as Env, ctx)) as Record<string, unknown>;
+			expect(occupiedChoice).toMatchObject({ status: "failed", error_code: "UPSTREAM_UNAVAILABLE" });
+			expect(occupiedChoice).not.toHaveProperty("fix");
+			expect(occupiedChoice.next_action).toEqual(expect.stringContaining(`Chrome connection ${occupiedChrome.id}`));
+			expect(await manageConnections({ action: "update", connection_id: Number(browserConnection.id), device_worker_id: occupied.id }, {} as Env, ctx))
+				.toMatchObject({ error: expect.stringContaining("already assigned to that device") });
+			expect(await manageConnections({ action: "update", connection_id: localConnectionId, device_worker_id: occupied.id }, {} as Env, ctx))
+				.toMatchObject({ action: "update", connection: { device_worker_id: occupied.id } });
+			const retargeted = { ...execution, input: { browser_connection_id: Number(occupiedChrome.id) } };
+			const executing = manageOperations(retargeted, {} as Env, ctx) as Promise<Record<string, unknown>>;
+			const navigated = await serveWorkerJobs<boolean>({
+				until: executing,
+				deadlineMs: 15_000,
+				poll: async () => (await post("/api/workers/poll", { body: {
+					worker_id: occupiedWorkerId, platform: "chrome-extension", app_version: "9.9.0",
+					capabilities: { "browser.debugger": true, "browser.tabs": true },
+				} })).json(),
+				handle: async (job) => {
+					expect(job.operation_key).toBe("navigate");
+					const completion = await post("/api/workers/complete-action", { body: {
+						run_id: job.run_id, worker_id: occupiedWorkerId, status: "success", action_output: { tab_id: 1 },
+					} });
+					expect(completion.status).toBe(200);
+					return { done: true };
+				},
+			});
+			expect(navigated).toBe(true);
+			expect(await executing).toMatchObject({ status: "completed" });
+		} finally {
+			await sql`UPDATE device_workers SET last_seen_at = NOW() - INTERVAL '1 day' WHERE id = ${occupied.id}`;
+		}
 	});
 
 	it("records an action under the code its Chrome step failed with", async () => {

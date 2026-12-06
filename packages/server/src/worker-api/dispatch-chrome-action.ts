@@ -547,6 +547,45 @@ export async function resolveOnlineChromeConnection(
 export const TARGET_BROWSER_CONNECTION_INPUT_KEY = 'target_browser_connection_id';
 
 /**
+ * The chrome connections an explicit browser target may name, joined to their
+ * browser as `dw`. Applies the same org/private boundary used by discovery and
+ * execution: a headless run has no principal and can therefore target
+ * org-visible rows only; a user may additionally target their own private browser.
+ */
+function targetableBrowserConnectionsSql(sql: ReturnType<typeof getDb>, organizationId: string, visibilityUserId: string | null) {
+  const visibility = sql.unsafe(
+    compileConnectionRowVisibility({ organizationId, principal: visibilityUserId }, 'con')
+  );
+  return sql`
+    FROM connections con
+    JOIN device_workers dw ON dw.id = con.device_worker_id
+      AND ${deviceServesWorkspaceSql(sql, sql`con.organization_id`)}
+      AND dw.user_id = con.created_by
+    WHERE con.organization_id = ${organizationId}
+      AND con.connector_key = 'chrome'
+      AND con.status = 'active'
+      AND con.deleted_at IS NULL
+      ${visibility}
+      AND dw.platform = 'chrome-extension'`;
+}
+
+/** The chrome connection an explicit browser target would name to run in this browser, if any. */
+export async function targetableBrowserConnectionForWorker(
+  organizationId: string,
+  visibilityUserId: string | null,
+  deviceWorkerId: string,
+  sql = getDb()
+): Promise<number | null> {
+  const [row] = (await sql`
+    SELECT con.id ${targetableBrowserConnectionsSql(sql, organizationId, visibilityUserId)}
+      AND dw.id = ${deviceWorkerId}::uuid
+    ORDER BY con.id
+    LIMIT 1
+  `) as Array<{ id: number | string }>;
+  return row ? Number(row.id) : null;
+}
+
+/**
  * Resolve the chrome-extension worker paired with an explicitly requested chrome
  * connection. Returns `{ error }` rather than falling back: an interactive action
  * that silently retargets is the defect we are fixing, and a wrong browser can
@@ -565,28 +604,9 @@ async function resolveTargetBrowserWorker(
     };
   }
 
-  // Apply the same org/private boundary used by discovery and execution. A
-  // headless run has no principal and can therefore target org-visible rows
-  // only; a user may additionally target their own private browser.
-  const visibility = sql`${sql.unsafe(
-    compileConnectionRowVisibility(
-      { organizationId, principal: visibilityUserId },
-      'con'
-    )
-  )}`;
   const rows = (await sql`
-    SELECT dw.id
-    FROM connections con
-    JOIN device_workers dw ON dw.id = con.device_worker_id
-      AND ${deviceServesWorkspaceSql(sql, sql`con.organization_id`)}
-      AND dw.user_id = con.created_by
-    WHERE con.id = ${targetId}
-      AND con.organization_id = ${organizationId}
-      AND con.connector_key = 'chrome'
-      AND con.status = 'active'
-      AND con.deleted_at IS NULL
-      ${visibility}
-      AND dw.platform = 'chrome-extension'
+    SELECT dw.id ${targetableBrowserConnectionsSql(sql, organizationId, visibilityUserId)}
+      AND con.id = ${targetId}
     LIMIT 1
   `) as Array<{ id: string }>;
 

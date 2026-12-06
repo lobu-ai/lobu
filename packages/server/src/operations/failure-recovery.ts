@@ -15,6 +15,7 @@ import { DEVICE_ONLINE_WINDOW_SECONDS } from "../utils/device-liveness";
 import { deviceServesWorkspaceSql } from "../utils/device-home";
 import { buildConnectionAuthUrl } from "../utils/url-builder";
 import { connectionBrowserResource } from "../connectors/browser-resource";
+import { targetableBrowserConnectionForWorker } from "../worker-api/dispatch-chrome-action";
 
 /** `recoveryInstruction` is the next step in words, when no {@link OperationFix} expresses it. */
 type FailureRecovery = { fix?: OperationFix; repairVersion?: string; recoveryInstruction?: string };
@@ -27,6 +28,8 @@ interface OtherBrowser {
 	label: string | null;
 	/** A connection for the same connector already on this browser; another one cannot be moved there. */
 	connection_id: number | null;
+	/** The Chrome connection an explicit browser target names to run in this browser; another one cannot be moved there. */
+	browser_connection_id?: number | null;
 }
 
 /** Recheck the saved run, current connection and device ownership before generating a human link. */
@@ -120,7 +123,7 @@ export async function failureRecovery(
 async function otherOnlineBrowsers(connectionId: number, offlineDeviceId: string, connectorKey: string, ctx: ToolContext): Promise<OtherBrowser[]> {
 	const sql = getDb();
 	const visible = compileConnectionRowVisibility(authzScopeFromToolContext(ctx), "other");
-	return sql<OtherBrowser>`
+	const browsers = await sql<OtherBrowser>`
 		SELECT dw.id, dw.label, (
 			SELECT other.id FROM connections other
 			WHERE other.organization_id = ${ctx.organizationId} AND other.connector_key = ${connectorKey}
@@ -136,6 +139,10 @@ async function otherOnlineBrowsers(connectionId: number, offlineDeviceId: string
 		ORDER BY dw.last_seen_at DESC, dw.id
 		LIMIT ${OTHER_BROWSER_LIMIT}
 	`;
+	return Promise.all(browsers.map(async (browser) => ({
+		...browser,
+		browser_connection_id: await targetableBrowserConnectionForWorker(ctx.organizationId, ctx.userId ?? null, browser.id, sql),
+	})));
 }
 
 /**
@@ -147,14 +154,18 @@ function otherBrowserInstruction(input: {
 	connectionId: number; connectorKey: string; browsers: OtherBrowser[]; wakeUrl?: string; accountBound: boolean;
 }): string {
 	const named = input.browsers.map((browser) => `${browser.label ? `${JSON.stringify(browser.label)} ` : ""}(device_worker_id ${browser.id}${
-		browser.connection_id != null ? `, already used by connection ${browser.connection_id} for this connector` : ""})`).join(", ");
+		browser.connection_id != null ? `, already used by connection ${browser.connection_id} for this connector` : ""}${
+		browser.browser_connection_id != null ? `, Chrome connection ${browser.browser_connection_id}` : ""})`).join(", ");
+	// An explicit browser target must name the chosen browser's own Chrome
+	// connection, or the run fails closed as a binding mismatch.
+	const target = "If the operation's input names a Chrome connection, name the chosen browser's Chrome connection listed above instead; only if that browser has none, move the named Chrome connection to it with client.connections.update the same way.";
 	const wake = `bring the bound browser online${input.wakeUrl ? ` using ${input.wakeUrl}` : ""}`;
 	const taken = input.browsers.some((browser) => browser.connection_id != null)
 		? " A browser that already has a connection for this connector cannot take this one; with the user's confirmation, run the operation on that connection instead."
 		: "";
 	const intro = `The browser this connection is bound to is offline. The user also has another browser online in this workspace: ${named}. It may be a different Chrome profile signed in to different accounts, so it is not a substitute and nothing moves on its own.`;
 	if (input.accountBound) {
-		return `${intro} This connection's account is bound to the offline browser and cannot be moved to another browser. Ask the user to ${wake}, then try again. If the user instead wants to use one of the other browsers, that is a new account binding: only after the user confirms, create a connection there with client.connections.create({ connector_key: ${JSON.stringify(input.connectorKey)}, device_worker_id: "<chosen id>" }), have the user sign in to the intended account in that browser, verify it with client.connections.test(<new connection_id>), and confirm with the user that the verified account is the one they meant before running the operation on the new connection.${taken}`;
+		return `${intro} This connection's account is bound to the offline browser and cannot be moved to another browser. Ask the user to ${wake}, then try again. If the user instead wants to use one of the other browsers, that is a new account binding: only after the user confirms, create a connection there with client.connections.create({ connector_key: ${JSON.stringify(input.connectorKey)}, device_worker_id: "<chosen id>" }), have the user sign in to the intended account in that browser, verify it with client.connections.test(<new connection_id>), and confirm with the user that the verified account is the one they meant before running the operation on the new connection. ${target}${taken}`;
 	}
-	return `${intro} Ask the user whether to ${wake}, or to move this connection to one of those browsers. Only after the user confirms the browser, move it with client.connections.update({ connection_id: ${input.connectionId}, device_worker_id: "<chosen id>" }) and run the operation again; if the operation's input names a Chrome connection, move that connection the same way.${taken}`;
+	return `${intro} Ask the user whether to ${wake}, or to move this connection to one of those browsers. Only after the user confirms the browser, move it with client.connections.update({ connection_id: ${input.connectionId}, device_worker_id: "<chosen id>" }) and run the operation again. ${target}${taken}`;
 }
