@@ -187,8 +187,8 @@ describe('operation policy at durable dispatch', () => {
     const after=await counters();
     // An edit keeps the active window: the pooled counter still ends where it did.
     expect(after.find(c=>c.counter==='P:pooled:used')!.expires_at).toBe(beforeEdit.find(c=>c.counter==='P:pooled:used')!.expires_at);
-    const ends=new Map(after.filter(c=>c.counter.endsWith(':used')).map(c=>[c.expires_at,c.counter.split(':')[0]]));
-    // Every refusal retries at the end of the fullest vetoing window.
+    const ends=new Map(after.filter(c=>c.counter.endsWith(':used')).map(c=>[c.counter,Date.parse(c.expires_at)]));
+    // Every refusal retries at the latest expiry among its vetoing counters.
     const receipts=[];
     for (const {step,id,admitted} of claims) {
       const [row]=await sql`SELECT status,error_message,run_metadata FROM runs WHERE id=${id}`;
@@ -196,8 +196,8 @@ describe('operation policy at durable dispatch', () => {
       const [card]=await sql`SELECT metadata->'quota' AS quota FROM current_event_records WHERE run_id=${id} AND semantic_type='operation'`;
       receipts.push({step,admitted,status:row.status,error_message:row.error_message,error_code:row.run_metadata.error_code ?? null,
         receipt:receipt && {run_id:receipt.run_id===id,decisions:receipt.decisions.map((d:{budget_id:string;outcome:string})=>[label(d.budget_id),d.outcome]),
-          ...(receipt.reason ? {reason:receipt.reason,retry_at:'end of '+ends.get(new Date(receipt.retry_at).toISOString())} : {})},
-        card:card?.quota ? {...card.quota,...(card.quota.retry_at ? {retry_at:'end of '+ends.get(new Date(card.quota.retry_at).toISOString())} : {})} : null});
+          ...(receipt.reason ? {reason:receipt.reason,retry_at:Date.parse(receipt.retry_at)} : {})},
+        card:card?.quota ? {...card.quota,...(card.quota.retry_at ? {retry_at:Date.parse(card.quota.retry_at)} : {})} : null});
     }
     const history=(await sql`SELECT d.budget_id,d.outcome,d.run_id FROM operation_quota_decisions d WHERE organization_id=${organizationId} ORDER BY d.id`)
       .map(d=>[label(d.budget_id),d.outcome,claims.find(c=>c.id===Number(d.run_id))!.step]);
@@ -210,15 +210,15 @@ describe('operation policy at durable dispatch', () => {
     ]);
     const admittedRun={admitted:true,status:'pending',error_message:null,error_code:null};
     const refusedRun={admitted:false,status:'cancelled',error_message:'Blocked by usage limit',error_code:'RATE_LIMITED'};
-    const refusal=(end:string)=>({reason:'quota_exhausted',retry_at:'end of '+end});
+    const refusal=(...counters:string[])=>({reason:'quota_exhausted',retry_at:Math.max(...counters.map(counter=>ends.get(counter)!))});
     expect(receipts).toEqual([
       {step:'perform c1',...admittedRun,receipt:{run_id:true,decisions:[['P','admitted'],['C','admitted']]},card:null},
-      {step:'perform c1, per-connection full',...refusedRun,receipt:{run_id:true,decisions:[['C','refused']],...refusal('C')},card:{outcome:'refused',...refusal('C')}},
+      {step:'perform c1, per-connection full',...refusedRun,receipt:{run_id:true,decisions:[['C','refused']],...refusal('C:c1:used')},card:{outcome:'refused',...refusal('C:c1:used')}},
       {step:'perform c2',...admittedRun,receipt:{run_id:true,decisions:[['P','admitted'],['C','admitted']]},card:null},
-      {step:'perform c2, both full',...refusedRun,receipt:{run_id:true,decisions:[['P','refused'],['C','refused']],...refusal('C')},card:{outcome:'refused',...refusal('C')}},
+      {step:'perform c2, both full',...refusedRun,receipt:{run_id:true,decisions:[['P','refused'],['C','refused']],...refusal('P:pooled:used','C:c2:used')},card:{outcome:'refused',...refusal('P:pooled:used','C:c2:used')}},
       {step:'scroll c1',...admittedRun,receipt:{run_id:true,decisions:[['L','admitted'],['O','admitted']]},card:null},
       {step:'scroll c1, Log over',...admittedRun,receipt:{run_id:true,decisions:[['L','over'],['O','admitted']]},card:{outcome:'over'}},
-      {step:'scroll c1, overlapping Block full',...refusedRun,receipt:{run_id:true,decisions:[['O','refused']],...refusal('O')},card:{outcome:'refused',...refusal('O')}},
+      {step:'scroll c1, overlapping Block full',...refusedRun,receipt:{run_id:true,decisions:[['O','refused']],...refusal('O:c1:used')},card:{outcome:'refused',...refusal('O:c1:used')}},
       {step:'scroll c2, only Log matches',...admittedRun,receipt:{run_id:true,decisions:[['L','over']]},card:{outcome:'over'}},
       {step:'perform c1 after edits',...admittedRun,receipt:{run_id:true,decisions:[['P','admitted'],['C','admitted']]},card:null},
       {step:'perform c1 dry run',...admittedRun,receipt:undefined,card:null},
