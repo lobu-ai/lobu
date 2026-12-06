@@ -2,7 +2,7 @@
 	"name": "@lobu/server",
 	"version": "26.0.0",
 	"private": true,
-	"license": "BUSL-1.1",
+	"license": "Apache-2.0",
 	"type": "module",
 	"description": "Lobu memory backend — Hono HTTP server, MCP handler, REST API, in-process Lobu gateway",
 	"engines": {

@@ -186,7 +186,7 @@ export async function buildRuntimeComponents() {
       name: component.name,
       version: component.version,
       type: "module",
-      license: "BUSL-1.1",
+      license: "Apache-2.0",
       repository: { type: cli.repository.type, url: cli.repository.url },
       files: ["dist", "vendor", "prebuilt", "npm-shrinkwrap.json"],
       engines: cli.engines,

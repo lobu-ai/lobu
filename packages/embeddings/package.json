@@ -1,7 +1,7 @@
 {
   "name": "@lobu/embeddings",
   "version": "26.0.0",
-  "license": "BUSL-1.1",
+  "license": "Apache-2.0",
   "type": "module",
   "description": "Embeddings HTTP service for Lobu memory",
   "main": "dist/index.js",
