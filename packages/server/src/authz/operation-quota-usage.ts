@@ -1,5 +1,6 @@
 import type { OperationTargetLimit } from "@lobu/core/contracts/tools/manage-operations";
 import { type DbClient, pgTextArray } from "../db/client";
+import { usageLimit } from "../policies/usage-limit";
 import {
   type CounterRow,
   matchesQuota,
@@ -44,10 +45,9 @@ export async function limitsForTargets(
     group.map((rule) => {
       const connectionId = targets[i]!.connectionId;
       const totals = usage(rule, connectionId);
-      if (
-        authority === "manager" ||
-        (authority === "owner" && rule.per === "connection" && owned.has(connectionId))
-      ) {
+      // An owner sees the full limit when its counter is their own connection's.
+      const scope = usageLimit({ connection_id: connectionId }, rule)?.key;
+      if (authority === "manager" || (authority === "owner" && typeof scope === "number" && owned.has(scope))) {
         const { budget_id, per, window, max_calls, on_exceed } = rule;
         const { refused, over, at_least, ...publicTotals } = totals;
         return {

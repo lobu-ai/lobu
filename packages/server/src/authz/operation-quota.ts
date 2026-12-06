@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { Temporal } from "@js-temporal/polyfill";
 import { z } from "zod";
 import type { DbClient } from "../db/client";
+import type { PolicyLimit } from "../policies/policy";
+import { type UsageLimitConfig, usageLimit } from "../policies/usage-limit";
 
 export const quotaBudgetId = z.string().uuid();
 // Reads strip keys a newer writer may have added; writes stay strict.
@@ -52,7 +54,6 @@ export const quotaMode = z.enum(["deny", "log"]);
 export type QuotaRule = z.infer<typeof quotaConfig> & { on_exceed: z.infer<typeof quotaMode> };
 /** A stored limit this version cannot read. Its readable targets still fail closed. */
 export type InvalidQuotaRule = { budget_id: string; error: string; targets: QuotaRule["targets"] };
-export type QuotaBudget = Omit<QuotaRule, "targets">;
 export type QuotaOutcome = "admitted" | "over" | "refused";
 export const maxOverlappingQuotas = 4;
 
@@ -67,7 +68,7 @@ export function matchesQuota(rule: Pick<QuotaRule, "targets">, operationKey: str
   );
 }
 
-export function quotaWindow(window: QuotaBudget["window"], now: Date) {
+export function quotaWindow(window: QuotaRule["window"], now: Date) {
   if (window.kind === "fixed") {
     const width = window.seconds * 1000;
     const start = Math.floor(now.getTime() / width) * width;
@@ -143,18 +144,20 @@ export async function readQuotaRules(
 
 export const quotaMetrics = ["used", "refused", "over"] as const;
 export type QuotaMetric = (typeof quotaMetrics)[number];
+/** A counter's stored identity: every live balance is keyed by these exact bytes. */
+export function limitCounterKey(org: string, budgetId: string, scope: PolicyLimit["key"], metric: QuotaMetric) {
+  return "operation-quota:" + JSON.stringify([1, org, budgetId, scope, metric]);
+}
+/** A usage limit's counter for a connection, or its shared counter when there is none. */
 export function quotaCounterKey(
   org: string,
-  rule: QuotaBudget,
+  rule: Pick<QuotaRule, "budget_id"> & UsageLimitConfig,
   connectionId: number | null,
   metric: QuotaMetric,
 ) {
-  if (rule.per === "connection" && connectionId === null)
-    throw new Error("A connection is required for this allowance");
-  return (
-    "operation-quota:" +
-    JSON.stringify([1, org, rule.budget_id, rule.per === "pooled" ? "pooled" : connectionId, metric])
-  );
+  const limit = usageLimit({ connection_id: connectionId }, rule);
+  if (!limit) throw new Error("A connection is required for this allowance");
+  return limitCounterKey(org, rule.budget_id, limit.key, metric);
 }
 export type CounterRow = {
   key: string;
@@ -164,7 +167,7 @@ export type CounterRow = {
 };
 export const maximumCounter = 2147483647;
 export function quotaUsage(
-  rule: QuotaBudget,
+  rule: Pick<QuotaRule, "budget_id"> & UsageLimitConfig,
   org: string,
   connectionId: number | null,
   rows: Map<string, CounterRow>,
