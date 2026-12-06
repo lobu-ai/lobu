@@ -20,14 +20,10 @@
  * `validateEntityRowPatch` is already batch-shaped (`ids: number[]`), so this
  * matches a shape the seam already had.
  *
- * A rule needs no ClientSDK: `deny` and `escalate` are pure control flow and
- * live entirely guest-side (see {@link RULE_RUNNER}), so nothing crosses an
- * `ivm.Reference`. The stub below stands in for an `sdkMode: "none"` that does
- * not exist yet — `SDKMode` is `"read" | "full"` — which is also what would make
- * a read budget enforceable by construction rather than by convention.
+ * Write rules run without an SDK bridge. They inspect the row values supplied
+ * by the host and produce verdicts with guest-side `deny` and `escalate`.
  */
 
-import type { ClientSDK } from "../sandbox/client-sdk";
 import { runScript } from "../sandbox/run-script";
 import { compileSource } from "../utils/compiler-core";
 
@@ -231,13 +227,9 @@ export async function runEntityRules(
 		return out;
 	}
 
-	// Placeholder for `sdkMode: "none"`. A rule declares no reads, so nothing
-	// behind this stub is reachable from the guest.
-	const noSdk = { log: () => undefined } as unknown as ClientSDK;
-
 	const result = await runScript({
 		source: batch.compiled,
-		sdk: noSdk,
+		sdk: null,
 		context: { rows: batch.rows, op: batch.op },
 		limits: { timeoutMs: batch.timeoutMs ?? RULE_BATCH_TIMEOUT_MS },
 	});

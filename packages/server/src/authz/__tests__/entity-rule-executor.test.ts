@@ -42,6 +42,30 @@ export default (row) => {
 `;
 
 describe("compileEntityRule + runEntityRules", () => {
+	it("evaluates write rules without an SDK capability", async () => {
+		const compiled = await compileEntityRule(`
+			const hasSdk = typeof client !== "undefined";
+			export default (row) => {
+				if (hasSdk) row.deny("SDK exposed to a write rule");
+				if (row.next.status !== "draft") row.deny("draft required");
+			};
+		`);
+
+		const verdicts = await runEntityRules({
+			compiled,
+			op: "create",
+			rows: [
+				{ committed: {}, patch: { status: "draft" } },
+				{ committed: {}, patch: { status: "posted" } },
+			],
+		});
+
+		expect(verdicts).toEqual([
+			{ outcome: "allow" },
+			{ outcome: "deny", reason: "draft required" },
+		]);
+	});
+
 	it("runs a compiled rule and returns one verdict per row, positionally", async () => {
 		const compiled = await compileEntityRule(STATUS_RULE);
 
