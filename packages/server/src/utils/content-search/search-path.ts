@@ -582,12 +582,18 @@ export async function searchContentBySingleQuery(
           AND ${standardFiltersSQL}`;
 
   // Text relevance in [0, 1]: half substring match, half full-text rank.
-  // Normalization 32 maps rank to rank / (rank + 1), so repeated terms
-  // cannot overwhelm cosine similarity (which ranges from -1 to 1).
+  // For hybrid search, discount repeated matches in long documents before
+  // bounding the rank with rank / (rank + 1). Use the same length adjustment
+  // before the full-text candidate cap so focused matches reach this blend.
+  const lengthNormalization = 1; // Divide by 1 + log(document length).
+  const boundedNormalization = 32;
+  const rankNormalization = hasEmbedding
+    ? lengthNormalization | boundedNormalization
+    : boundedNormalization;
   const rankedSubstringMatch = hasEmbedding ? 'fi.substring_match' : substringMatchFor('fi');
   const textRankExpr = `
     (CASE WHEN LENGTH($1) > 0 AND ${rankedSubstringMatch} THEN 0.5 ELSE 0.0 END)
-    + CASE WHEN LENGTH($1) > 0 THEN 0.5 * COALESCE(ts_rank_cd(${resultDocumentExpr}, ${queryTsquery}, 32), 0) ELSE 0 END
+    + CASE WHEN LENGTH($1) > 0 THEN 0.5 * COALESCE(ts_rank_cd(${resultDocumentExpr}, ${queryTsquery}, ${rankNormalization}), 0) ELSE 0 END
   `;
   let similarityExpr: string;
   let combinedScoreExpr: string;
@@ -770,7 +776,7 @@ export async function searchContentBySingleQuery(
         branches.push(textCandidates(
           'f.id',
           `f.search_tsv @@ to_tsquery('english', $${tsqueryParamIdx})`,
-          `ts_rank_cd(f.search_tsv, to_tsquery('english', $${tsqueryParamIdx})) DESC, f.id + 0 DESC`
+          `ts_rank_cd(f.search_tsv, to_tsquery('english', $${tsqueryParamIdx}), ${lengthNormalization}) DESC, f.id + 0 DESC`
         ));
       }
       // trigram GIN — preserves the payload substring match (exact strings, ids).
