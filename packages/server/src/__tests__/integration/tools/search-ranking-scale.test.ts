@@ -12,6 +12,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { ToolContext } from '../../../tools/registry';
 import { search } from '../../../tools/search';
 import { searchContentByText } from '../../../utils/content-search';
+import { CANDIDATE_VECTOR_LIMIT } from '../../../utils/content-search/fts';
 import { insertEvent } from '../../../utils/insert-event';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
@@ -106,6 +107,15 @@ describe('content search ranking scale', () => {
     const sameText = 'Status update about quillback.';
     await seed('embedded', 'Embedded update', sameText, vec({ 2: 0.5, 3: Math.sqrt(0.75) }));
     await seed('unembedded', 'Unembedded update', sameText);
+
+    // The focused result is older and has fewer matches than every transcript.
+    // A two-word query avoids the substring arm and these rows have no vectors,
+    // so only the full-text arm can recover the result before the candidate cap.
+    await seed('focused', 'Storage note', 'The copperwing tag is in drawer seven.');
+    const transcript = `copperwing ${'miscellaneous archive entry '.repeat(64)} copperwing`;
+    for (let i = 0; i < CANDIDATE_VECTOR_LIMIT; i++) {
+      await seed(`archive-${i}`, 'Archive transcript', transcript);
+    }
   });
 
   afterAll(() => {
@@ -152,6 +162,14 @@ describe('content search ranking scale', () => {
         Number(byId.get(ids.embedded!)!.text_rank),
         6
       );
+    }
+  );
+
+  it.each([false, true])(
+    'ranks concentrated matches above longer transcripts (candidate=%s)',
+    async (candidate) => {
+      const rows = await rank('copperwing tripod', vec({ 4: 1 }), candidate);
+      expect(Number(rows[0]?.id)).toBe(ids.focused);
     }
   );
 
