@@ -1,6 +1,7 @@
 import { resolveRunConnectorPolicy } from '../../../authz/operation-run-policy';
 import * as browserResources from '../../../connectors/browser-resource';
 import { handleExecute } from '../../../tools/admin/manage_operations/handlers/execute';
+import { verifyBrowserConnection } from '../../../tools/admin/helpers/verify-browser-connection';
 import { deriveBrowserActionContext } from '../../../worker-api/browser-action-context';
 import { authorizeRecoveryAction, claimSourceBrowser, finishSourceBrowser, saveSourceBrowserTab, sourceRecoveryHash, SOURCE_BROWSER_RETENTION_MS } from '../../../lib/browser-recovery';
 import * as browserRecovery from '../../../lib/browser-recovery';
@@ -699,6 +700,53 @@ describe('compiled browser source reads', () => {
       WHERE organization_id = ${orgId} AND key = ${SOURCE_KEY}`;
     await upsertEntityApprovalPolicy(orgId, { resourceClass:'connector_action',connectorKey:SOURCE_KEY,effects:{execute:'auto'} });
   }
+
+  it.each([
+    { status: 'pending_auth', rebind: false },
+    { status: 'pending_auth', rebind: true },
+    { status: 'active', rebind: false },
+  ])('routes a delegated site-access reminder for a $status source (rebind=$rebind)', async ({ status, rebind }) => {
+    await liveDefinition();
+    const sql = getTestDb();
+    const profile = await ensureLiveBrowserProfile({ organizationId: orgId, connectorKey: SOURCE_KEY, deviceWorkerId: deviceId, userId });
+    await sql`UPDATE auth_profiles SET status = ${status},
+      auth_data = ${sql.json(status === 'active' ? { mode: 'live', account_id: 'fixture-account' } : { mode: 'live' })}
+      WHERE id = ${profile.id}`;
+    await sql`UPDATE connections SET status = ${status}, auth_profile_id = ${profile.id} WHERE id = ${connectionId}`;
+    const checking = verifyBrowserConnection(connectionId, context());
+    const childId = await serveWorkerJobs<number>({ until: checking, deadlineMs: READ_TIMEOUT_MS, poll: () => pollBrowser(), handle: async (job) => {
+      const [run] = await sql`SELECT c.connector_key, c.status, parent.connection_id AS source_connection_id,
+        parent.action_key, r.executed_by_device_worker_id
+        FROM runs r JOIN connections c ON c.id = r.connection_id
+        JOIN runs parent ON parent.id = r.parent_run_id WHERE r.id = ${job.run_id}`;
+      expect(run).toMatchObject({ connector_key: 'chrome', status: 'active', source_connection_id: connectionId,
+        action_key: 'verify_browser', executed_by_device_worker_id: deviceId });
+      if (rebind) {
+        const otherOwner = await createTestUser({ email: 'other-browser-owner@example.test' });
+        await addUserToOrganization(otherOwner.id, orgId, 'member');
+        const [otherDevice] = await sql`INSERT INTO device_workers (user_id, worker_id, platform, capabilities, organization_id)
+          VALUES (${otherOwner.id}, 'other-browser-worker', 'chrome-extension', '["browser.debugger"]'::jsonb, ${orgId}) RETURNING id`;
+        await sql`UPDATE connections SET device_worker_id = ${otherDevice.id}::uuid WHERE organization_id = ${orgId}`;
+      }
+      const response = await post('/api/workers/complete-action', { body: {
+        run_id: job.run_id, worker_id: WORKER_ID, status: 'failed', error_code: 'PRECONDITION_FAILED',
+        action_output: { device_grant: { kind: 'site_access', subject: 'https://source.example' } },
+      } });
+      expect(response.status).toBe(200);
+      return { done: job.run_id };
+    } });
+    expect(childId).toBeDefined();
+    expect(await checking).toMatchObject({ status: 'failed' });
+    const reminders = await sql`SELECT nt.user_id, e.metadata->>'resource_type' AS resource_type,
+      e.metadata->>'resource_id' AS resource_id, e.metadata->>'resource_url' AS resource_url
+      FROM events e JOIN notification_targets nt ON nt.event_id = e.id
+      WHERE e.organization_id = ${orgId} AND e.metadata->>'_lobu_idempotency_key' LIKE 'device_grant:%'`;
+    expect(reminders).toEqual([expect.objectContaining({ user_id: userId,
+      resource_type: status === 'pending_auth' ? 'connection' : 'run',
+      resource_id: String(status === 'pending_auth' ? connectionId : childId),
+      ...(status === 'pending_auth' ? { resource_url: expect.stringContaining(`/connectors/${SOURCE_KEY}/${connectionId}`) } : {}),
+    })]);
+  });
 
   it('verifies a pending browser connection without a custom action handler', async () => {
     await liveDefinition();

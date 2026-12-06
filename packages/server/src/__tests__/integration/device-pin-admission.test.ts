@@ -609,6 +609,59 @@ describe('manifest-backed device pin admission', () => {
     ]);
   });
 
+  // An agent's action on a working connection is retried by the agent, so its
+  // reminder points at the failed run. A connection whose setup is still
+  // waiting on that grant is finished from the connection itself, so its
+  // reminder points there instead of at a run nobody will retry.
+  it('points a grant reminder at the connection while its setup is unfinished', async () => {
+    const fixture = await seedFixture();
+    // Only the setup check itself runs on an unfinished connection, so the
+    // fixture action is claimed first and the connection is left unfinished
+    // while it runs.
+    const completeFailed = async (subject: string, connectionStatus?: string) => {
+      const run = await queueOperation(fixture);
+      expect((await pollDevice(fixture.device, fixture.selected)).run_id).toBe(run.runId);
+      if (connectionStatus) {
+        await getTestDb()`UPDATE connections SET status = ${connectionStatus} WHERE id = ${fixture.connection.id}`;
+      }
+      const completion = await post('/api/workers/complete-action', {
+        body: {
+          run_id: run.runId,
+          worker_id: fixture.device.workerId,
+          status: 'failed',
+          error_code: 'PRECONDITION_FAILED',
+          action_output: { device_grant: { kind: 'site_access', subject } },
+        },
+      });
+      expect(completion.status).toBe(200);
+      return run.runId;
+    };
+    const reminderFor = async (host: string) => {
+      const [row] = await getTestDb()<{ resource_type: string; resource_id: string; resource_url: string | null }[]>`
+        SELECT e.metadata->>'resource_type' AS resource_type,
+               e.metadata->>'resource_id' AS resource_id,
+               e.metadata->>'resource_url' AS resource_url
+        FROM events e
+        WHERE e.organization_id = ${fixture.org.id} AND e.title = ${`Allow Lobu on ${host}`}
+      `;
+      return row;
+    };
+
+    const activeRunId = await completeFailed('https://working.example.test');
+    expect(await reminderFor('working.example.test')).toMatchObject({
+      resource_type: 'run',
+      resource_id: String(activeRunId),
+    });
+
+    await completeFailed('https://setup.example.test', 'pending_auth');
+    const setupReminder = await reminderFor('setup.example.test');
+    expect(setupReminder).toMatchObject({
+      resource_type: 'connection',
+      resource_id: String(fixture.connection.id),
+    });
+    expect(setupReminder.resource_url).toContain(`/${fixture.connection.id}`);
+  });
+
   it('admits a compatible operation only to the exact pinned device', async () => {
     const fixture = await seedFixture();
     const other = await seedDevice(fixture.user.id, fixture.org.id, fixture.selected);
