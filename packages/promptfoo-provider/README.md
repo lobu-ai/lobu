@@ -117,4 +117,4 @@ For non-retrieval tools the provider still records the call (name + input) so `j
 
 ## License
 
-BUSL-1.1
+Apache-2.0. See the repository [LICENSE](../../LICENSE).

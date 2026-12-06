@@ -2,7 +2,7 @@
   "name": "@lobu/connectors",
   "version": "9.2.0",
   "private": true,
-  "license": "BUSL-1.1",
+  "license": "Apache-2.0",
   "type": "module",
   "description": "Lobu memory connectors \u2014 third-party integration implementations built on @lobu/connector-sdk",
   "scripts": {

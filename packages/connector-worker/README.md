@@ -74,4 +74,4 @@ Generated locally via `@xenova/transformers` with `bge-base-en-v1.5` (768 dimens
 
 ## License
 
-BUSL-1.1. See the repository [LICENSE](../../LICENSE).
+Apache-2.0. See the repository [LICENSE](../../LICENSE).

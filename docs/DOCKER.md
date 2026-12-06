@@ -73,7 +73,7 @@ The Dockerfile lives at `docker/app/Dockerfile`. Three notable details:
 
 1. **Single process.** Gateway, embedded worker runtime, admin SPA, and embeddings all run in one Node process. Workers spawn as `child_process.spawn` subprocesses on the same host. There's no separate worker container.
 2. **Built artifact**, not a workspace install at runtime. The image bundles `dist/server.bundle.mjs` produced by esbuild — fast cold-start, no `bun install` at boot.
-3. **No SPA bundled in the public image by default.** The admin SPA sources live in a private submodule (`packages/owletto`); the public image stubs them out so external contributors can build the backend without owletto access. To run the SPA, build from a checkout that has the submodule initialized, or use Lobu Cloud.
+3. **Compiled web UI only.** The web UI is built from a private submodule (`packages/owletto`). The published image ships its compiled output (`dist` and `dist-mcp-apps`) and none of its source. A build from a checkout without the submodule stubs it out, so external contributors can build the backend, but that image serves no web UI.
 
 ## Fleet worker image
 
