@@ -114,6 +114,37 @@ describe("connector policy collection", () => {
     expect((await request("GET",path()+"/"+id+"/calls")).status).toBe(200);
   });
 
+  it("lists an unreadable limit by id instead of failing discovery and the collection, and deletes it on save",async()=>{
+    const sql=getTestDb();
+    const connectorKey="quota-unreadable";
+    await createTestConnectorDefinition({ key: connectorKey, name: "Quota fixture", organization_id: org.id });
+    await sql`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    const connection=await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
+    const route=path()+"?hook=operation_quota";
+    const rule={ max_calls: 2, targets: [{ operation_key: connectorKey + "::lookup" }], window: { kind: "fixed", seconds: 900 } };
+    const created=await (await request("PUT",route,{ revision: (await (await request("GET",route)).json()).revision, rules: [rule] })).json();
+    const unreadable=crypto.randomUUID();
+    const [row]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+      VALUES(${org.id},'connector_action','guardrail','operation_quota',${sql.json([{ ...rule, budget_id: unreadable, per: "pooled", keep_call_history: false, window: { kind: "rolling", seconds: 60 } }])}) RETURNING id`;
+    await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${row.id},'execute','deny')`;
+    const listed=await request("GET",route);
+    expect(listed.status).toBe(200);
+    const current=await listed.json();
+    expect(current.rules).toEqual(created.rules);
+    expect(current.invalid).toEqual([{ budget_id: unreadable, error: expect.stringContaining("window") }]);
+    expect(current.revision).not.toBe(created.revision);
+    const pat=await createTestPAT(owner.id,org.id,{scope:"mcp:read mcp:write"});
+    const agent=await createTestAgent({organizationId:org.id,ownerUserId:owner.id});
+    const list=await mcpToolsCall("run_sdk",{script:"export default async (_ctx,client)=>client.operations.listAvailable({connection_id:"+connection.id+"})"},{token:pat.token,agentId:agent.agentId,orgSlug:org.slug});
+    expect(list.return_value.operations[0].execution_targets[0].limits).toEqual([{ on_exceed: "deny", exhausted: false, reset_at: expect.any(String) }]);
+    const saved=await request("PUT",route,{ revision: current.revision, rules: current.rules });
+    expect(saved.status).toBe(200);
+    const after=await saved.json();
+    expect(after.rules).toEqual(created.rules);
+    expect(after).not.toHaveProperty("invalid");
+    expect(await sql`SELECT id FROM write_approval_policies WHERE id=${row.id}`).toHaveLength(0);
+  });
+
   it("shares one provider call across two connectors and returns the same refusal through the SDK, Activity and replay",async()=>{
     const sql=getTestDb();
     const keys=["quota-provider-one","quota-provider-two"];

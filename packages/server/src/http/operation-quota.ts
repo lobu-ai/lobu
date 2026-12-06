@@ -1,20 +1,14 @@
-import { createHash } from "node:crypto";
 import { decrypt, encrypt } from "@lobu/core";
 import type { Context } from "hono";
 import { POLICY_WRITE_SCOPE } from "../auth/oauth/scopes";
 import { compileRunConnectionVisibility } from "../authz/connection-visibility";
-import { quotaBudgetId, quotaScopeKey, type QuotaRule, readQuotaRules } from "../authz/operation-quota";
+import { quotaBudgetId, quotaScopeKey, readQuotaRules } from "../authz/operation-quota";
 import { loadQuotaUsage } from "../authz/operation-quota-usage";
 import { type DbClient, getDb } from "../db/client";
 import { requireHumanWorkspaceAdmin } from "./permission-policy-write";
 
-export function quotaRevision(rules: QuotaRule[]) {
-  return createHash("sha256")
-    .update(JSON.stringify(["operation_quota", rules]))
-    .digest("hex");
-}
 export async function quotaSnapshot(sql: DbClient, org: string) {
-  const rules = await readQuotaRules(sql, org);
+  const { rules, invalid, revision } = await readQuotaRules(sql, org);
   const pooled = rules.filter((r) => r.per === "pooled");
   const usage = await loadQuotaUsage(
     sql,
@@ -23,8 +17,10 @@ export async function quotaSnapshot(sql: DbClient, org: string) {
   );
   return {
     rules,
-    revision: quotaRevision(rules),
+    revision,
     usage: Object.fromEntries(pooled.map((r) => [r.budget_id, usage(r, null)])),
+    // A stored limit this version cannot read. Omitting it from a replacement deletes it.
+    ...(invalid.length ? { invalid: invalid.map(({ budget_id, error }) => ({ budget_id, error })) } : {}),
   };
 }
 export function quotaCollectionAccess(c: Context) {

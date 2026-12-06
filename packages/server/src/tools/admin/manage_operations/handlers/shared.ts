@@ -16,7 +16,9 @@ type InlineExecutionResult =
 			diagnostics?: InlineFailureDiagnostics;
 	  }
 	| { status: "cancelled"; reason:"quota_exhausted"; retry_at:string }
-	| { status: "pending_approval" };
+	| { status: "pending_approval" }
+	/** Admission could not lock its usage-limit counters; a worker claims the run later. */
+	| { status: "deferred" };
 
 type ConnectionRow = {
 	id: number;

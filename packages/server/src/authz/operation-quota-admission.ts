@@ -2,7 +2,7 @@ import type { Span } from "@lobu/core";
 import type { DbClient } from "../db/client";
 import { getDb, pgTextArray } from "../db/client";
 import { qualifiedOperationKey } from "../tools/admin/manage_operations/handlers/shared";
-import { supersedeActionEvent } from "../tools/admin/approval-events";
+import { approvalCardInteractionStatus, supersedeActionEvent } from "../tools/admin/approval-events";
 import { insertEvent } from "../utils/insert-event";
 import logger from "../utils/logger";
 import {
@@ -98,7 +98,7 @@ async function recordQuotaCard(sql: DbClient, org: string, run: QuotaRun, refusa
       runId: id,
       semanticType: "operation",
       interactionType: "approval",
-      interactionStatus: refusal ? "failed" : "approved",
+      interactionStatus: approvalCardInteractionStatus(status, metadata),
       connectorKey: run.connector_key,
       connectionId: run.connection_id,
       automationId: run.automation_id == null ? null : Number(run.automation_id),
@@ -126,7 +126,14 @@ export async function admitOperationQuota(
     throw new Error("Incomplete operation quota subject");
   const conn = Number(run.connection_id);
   const qualified = qualifiedOperationKey(run.connector_key, run.action_key);
-  const matches = (await readQuotaRules(sql, org, qualified)).filter((rule) => matchesQuota(rule, qualified, conn));
+  const { rules, invalid } = await readQuotaRules(sql, org, qualified);
+  // A limit this version cannot read still guards the targets it names.
+  const unreadable = invalid.filter((rule) => matchesQuota(rule, qualified, conn));
+  if (unreadable.length)
+    throw new Error(
+      "Usage limit " + unreadable.map((r) => r.budget_id).join(", ") + " cannot be read; an admin must fix or delete it",
+    );
+  const matches = rules.filter((rule) => matchesQuota(rule, qualified, conn));
   span?.setAttribute("lobu.quota.match_count", matches.length);
   if (matches.length > maxOverlappingQuotas)
     logger.warn({ runId: id, count: matches.length }, "[operation-quota] More than four matching limits");

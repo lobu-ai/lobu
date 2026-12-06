@@ -303,6 +303,7 @@ export async function buildWorkspaceInstructions(
         'When readiness is disconnected, call the returned `next_action`. `connections.connect` / `connections.create` may return `status: "setup_required"`: show its resolved setup/install URL, follow `next_action`, then invoke `resume_call` or poll `completion_check` exactly as returned. When the result carries `self_install_url` (e.g. a Slack app when no hosted app is configured), offer that deep link to the user to create and install their own app and paste back the bot token / signing secret.',
         'When an existing operation or feed reports `setup_required`, show its `reason` / `attention_reason`, ask the user to finish setup on the paired device, then retry the original call. Do not repeatedly retry while setup is still required.',
         'Execution may be policy-gated: a gated op returns `status: "pending_approval"` and a `run_id` queued for a human. Call `get_approval` with that run id to show the canonical review card; treat it as waiting, not failed.',
+        'Usage limits: each `execution_targets` entry from `operations.listAvailable` lists its `limits`. A call a limit refuses returns `error_code: "RATE_LIMITED"` with `retry_at` (also on `operations.getRun`); retry after `retry_at` with a new `idempotency_key`, because the same key replays the refusal.',
         PENDING_CHECK_INSTRUCTION
       );
       for (const conn of operationConnections) {

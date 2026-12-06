@@ -17,7 +17,7 @@ import { emit } from "../events/emitter";
 import { listOperations } from "../operations/connector-operations";
 import { qualifiedOperationKey } from "../tools/admin/manage_operations/handlers/shared";
 import { insertConfigChangeEventInTransaction } from "../utils/insert-event";
-import { quotaCollectionAccess, quotaRevision, quotaSnapshot } from "./operation-quota";
+import { quotaCollectionAccess, quotaSnapshot } from "./operation-quota";
 
 const ruleInput = quotaConfig
   .partial({ budget_id: true, per: true, keep_call_history: true })
@@ -131,8 +131,8 @@ export async function replaceQuotaCollection(c: Context) {
     return invalid((err as Error).message);
   }
   const sql = getDb();
-  const existing = await readQuotaRules(sql, org);
-  if (body.revision !== quotaRevision(existing)) return conflict();
+  const { rules: existing, revision } = await readQuotaRules(sql, org);
+  if (body.revision !== revision) return conflict();
   let desired: ReturnType<typeof resolveRules>;
   try {
     desired = resolveRules(body.rules, existing);
@@ -164,8 +164,8 @@ export async function replaceQuotaCollection(c: Context) {
       );
     }
   const result = await withConnectorPolicyTransaction(org, async (tx) => {
-    const before = await readQuotaRules(tx, org);
-    if (body.revision !== quotaRevision(before)) return conflict();
+    const { rules: before, invalid, revision: current } = await readQuotaRules(tx, org);
+    if (body.revision !== current) return conflict();
     const old = new Map(before.map((rule) => [rule.budget_id, rule]));
     const next = new Map(desired.rules.map((rule) => [rule.budget_id, rule]));
     const changes = [] as { previous?: QuotaRule; current?: QuotaRule }[];
@@ -186,6 +186,24 @@ export async function replaceQuotaCollection(c: Context) {
         await tx`DELETE FROM write_approval_policies WHERE organization_id=${org} AND hook='operation_quota' AND scope_key=${quotaScopeKey(id)}`;
         changes.push({ previous });
       }
+    // An unreadable limit is kept only by including it, which this version cannot do.
+    for (const { budget_id } of invalid) {
+      await tx`DELETE FROM write_approval_policies WHERE organization_id=${org} AND hook='operation_quota' AND scope_key=${quotaScopeKey(budget_id)}`;
+      await insertConfigChangeEventInTransaction(
+        {
+          organizationId: org,
+          resourceKind: "guardrail",
+          resourceId: budget_id,
+          createdBy: editor,
+          op: "deleted",
+          summary: "Usage limit deleted",
+          action: "operation_quota",
+          before: { invalid: true, revision: body.revision },
+          state: null,
+        },
+        tx,
+      );
+    }
     const saved = await quotaSnapshot(tx, org);
     for (const { current, previous } of changes) {
       const op = current ? (previous ? "updated" : "created") : "deleted";

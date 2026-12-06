@@ -1549,6 +1549,15 @@ export async function handleApprove(
 	);
 
 	if (result.status === "cancelled") return quotaRefusedResult(args.run_id,result);
+	if (result.status === "deferred") {
+		return {
+			action: "approve",
+			approved: true,
+			run_id: args.run_id,
+			event_id: eventId,
+			message: "Operation approved and queued, waiting for execution.",
+		};
+	}
 	if (result.status === "pending_approval" || result.status === "blocked") {
 		return withFailureCode({ error: "Policy or run state changed before execution. Refresh the run to review its current status." }, "VALIDATION");
 	}

@@ -8,6 +8,11 @@ import { insertEvent } from "../../utils/insert-event";
  * into every event of the post-decision chain so each state records who
  * authorized it. `null` denotes a later system-driven transition.
  */
+function quotaRefusalRetryAt(quota: unknown): string | undefined {
+	const refusal = quota as { outcome?: unknown; retry_at?: unknown } | undefined;
+	return refusal?.outcome === "refused" && typeof refusal.retry_at === "string" ? refusal.retry_at : undefined;
+}
+
 export interface ApprovalReviewer {
 	userId: string;
 	name: string | null;
@@ -115,6 +120,19 @@ export async function terminalizeApprovalRunCompleted(
 }
 
 /**
+ * The `interaction_status` an approval card carries for a run `status`. Shared
+ * with writers that insert a card for a run that had none, so both agree.
+ */
+export function approvalCardInteractionStatus(
+	status: string,
+	extraMetadata: Record<string, unknown>,
+): "approved" | "rejected" | "completed" | "failed" | "pending" {
+	if (status === "confirmed" || (status === "running" && extraMetadata.quota !== undefined)) return "approved";
+	if (status === "rejected" || status === "completed") return status;
+	return status === "failed" || status === "cancelled" ? "failed" : "pending";
+}
+
+/**
  * Append the next durable state of an approval card, optionally on the
  * caller's transaction handle. Returns undefined when the run has no current
  * approval card so managed transitions can fail closed before committing the
@@ -177,16 +195,7 @@ export async function supersedeActionEvent(
 			semanticType: "operation",
 			runId,
 			interactionType: "approval",
-			interactionStatus:
-				(status === "confirmed" || (status === "running" && extraMetadata.quota !== undefined))
-					? "approved"
-					: status === "rejected"
-						? "rejected"
-						: status === "completed"
-							? "completed"
-							: status === "failed" || status === "cancelled"
-								? "failed"
-								: "pending",
+			interactionStatus: approvalCardInteractionStatus(status, extraMetadata),
 			interactionInputSchema:
 				(orig.interaction_input_schema as Record<string, unknown> | null) ??
 				null,
@@ -236,6 +245,7 @@ export async function supersedeActionEvent(
 				? priorMetadata.connection_name
 				: null,
 		output: extraMetadata.output ?? extraMetadata.action_output ?? null,
+		usageLimitRetryAt: status === "cancelled" ? quotaRefusalRetryAt(extraMetadata.quota) : undefined,
 		reason: String(
 			extraMetadata.error_message ??
 				extraMetadata.reject_reason ??

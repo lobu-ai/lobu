@@ -7,6 +7,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
+import { quotaCounterKey, type QuotaRule } from "../../authz/operation-quota";
 import type { Env } from "../../index";
 import {
 	operationOutcomeFollowupKey,
@@ -322,6 +323,40 @@ describe("operation outcome follow-up turn", () => {
 		expect(tasks).toHaveLength(1);
 		expect(tasks[0].action_input.payload.prompt).toContain("was rejected");
 		expect(tasks[0].action_input.payload.prompt).toContain("Reason: not today");
+	});
+
+	it("reports an approved operation a usage limit stopped at dispatch, without calling it rejected", async () => {
+		const sql = getTestDb();
+		const { runId, workerId, connectionId } = await queueGated(turnCtx, "limited");
+		const rule: QuotaRule = {
+			budget_id: crypto.randomUUID(),
+			targets: [{ operation_key: `${CONNECTOR}::echo`, connection_id: connectionId }],
+			window: { kind: "fixed", seconds: 3600 },
+			max_calls: 1,
+			per: "pooled",
+			keep_call_history: false,
+			on_exceed: "deny",
+		};
+		const { on_exceed: _effect, ...config } = rule;
+		const [policy] = await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+			VALUES(${orgId},'connector_action','guardrail','operation_quota',${sql.json([config])}) RETURNING id`;
+		await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${policy.id},'execute','deny')`;
+		await sql`INSERT INTO rate_limits(key,count,window_started_at,expires_at)
+			VALUES(${quotaCounterKey(orgId, rule, null, "used")},1,now(),now()+interval '1 hour')`;
+
+		expect(
+			await manageOperations({ action: "approve", run_id: runId }, {} as Env, ownerCtx),
+		).toMatchObject({ approved: true });
+		expect(await claim(workerId)).toBeUndefined();
+
+		const [run] = await sql`SELECT status, approval_status, run_metadata FROM runs WHERE id = ${runId}`;
+		expect(run).toMatchObject({ status: "cancelled", approval_status: "approved" });
+		const retryAt = run.run_metadata.operation_quota_receipt.retry_at;
+		const tasks = await followupTasks(runId);
+		expect(tasks).toHaveLength(1);
+		const prompt = tasks[0].action_input.payload.prompt;
+		expect(prompt).toContain(`was approved, then stopped by a usage limit until ${retryAt}`);
+		expect(prompt).not.toContain("rejected");
 	});
 
 	it("does not follow up an operation that never waited for approval", async () => {
