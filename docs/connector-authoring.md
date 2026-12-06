@@ -522,9 +522,16 @@ connector's action, not separately. Manage the workspace's limits as one
 collection at `/api/<workspace>/write-permissions/connector-actions?hook=operation_quota`,
 with the same access as the rule collection. `GET` returns
 `{ rules, revision, usage }`, where `usage` holds the current counts of shared
-limits by `budget_id`. `PUT { revision, rules }` replaces the collection
-(at most 64 limits; omitted limits are removed), and a stale revision returns
-HTTP 409. Each limit has:
+limits by `budget_id`. If stored limits cannot be read, the response also
+includes `invalid: [{ budget_id, error }]`.
+
+`PUT { revision, rules }` replaces the readable limits (at most 64 in `rules`),
+removing omitted readable limits. Unreadable limits survive replacement and
+continue blocking matching calls. To remove them, include the optional
+`delete_invalid` array in the PUT body with their `budget_id` values from
+`invalid`. It accepts at most 64 IDs, each naming a currently unreadable limit
+once; duplicate IDs, unknown IDs and IDs of readable limits return HTTP 400.
+A stale revision returns HTTP 409. Each readable limit has:
 
 - `targets`: 1–50 `{ operation_key: "connector::action", connection_id? }`;
   without `connection_id` a target matches every connection of the connector.
