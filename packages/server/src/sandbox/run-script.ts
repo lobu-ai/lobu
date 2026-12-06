@@ -112,8 +112,9 @@ export interface RunScriptOptions {
 	 * AbortSignal so handlers can race their work against the timeout and
 	 * unblock the awaiting caller (postgres connections aren't cancelled —
 	 * see `ToolContext.abortSignal`). Prefer the builder form for sandbox MCP tools.
+	 * Pass null for validators that run with context data alone and need no SDK bridge.
 	 */
-	sdk: ClientSDK | ((signal: AbortSignal) => ClientSDK);
+	sdk: ClientSDK | ((signal: AbortSignal) => ClientSDK) | null;
 	sdkMode?: SDKMode;
 	/** Whether `client.org` is reachable inside the guest. Defaults to false. */
 	allowCrossOrg?: boolean;
@@ -763,14 +764,16 @@ function guestPreamble(
 const { client, ctx, takeErrorToken: ${errorTokenReader}, isReferenceError: ${referenceErrorCheck} } = (() => {
 const __referenceErrorPrototype = ReferenceError.prototype;
 const __hasPrototype = Function.prototype.call.bind(Object.prototype.isPrototypeOf);
-const __hostSdkDispatch = __sdk_dispatch;
+const __hostSdkDispatch = globalThis.__sdk_dispatch;
 const __hostSleep = __sleep;
 const __hostFail = __fail;
 delete globalThis.__fail;
-try {
-  globalThis.__sdk_dispatch = undefined;
-  delete globalThis.__sdk_dispatch;
-} catch {}
+if (__hostSdkDispatch !== undefined) {
+  try {
+    globalThis.__sdk_dispatch = undefined;
+    delete globalThis.__sdk_dispatch;
+  } catch {}
+}
 const __parseJson = JSON.parse.bind(JSON);
 const __trustedErrors = new WeakMap();
 const __rememberTrustedError = WeakMap.prototype.set.bind(__trustedErrors);
@@ -780,15 +783,15 @@ const __permissionToken = ${JSON.stringify(permissionToken)};
 const __validationToken = ${JSON.stringify(validationToken)};
 const __ctxMisuseMessage = ${JSON.stringify(CTX_IS_NOT_CLIENT_MESSAGE)};
 const __manifest = __parseJson(__sdk_manifest_json);
-const __namespaceMethods = __manifest.byNamespace;
-const __topLevelKeys = new Set(__manifest.topLevel);
+const __namespaceMethods = __manifest?.byNamespace ?? {};
+const __topLevelKeys = new Set(__manifest?.topLevel);
 const __namespaceKeys = new Set(Object.keys(__namespaceMethods));
 // Namespaces that EXIST in the SDK but are hidden by the current mode/tier
 // (e.g. \`agents\` when running below admin). Accessing one should throw a
 // structured "not available in this mode" error, not return undefined and fail
 // later with the opaque "Cannot read properties of undefined (reading 'list')".
 const __hiddenNamespaceKeys = new Set(
-  (__manifest.allNamespaces || []).filter((ns) => !__namespaceKeys.has(ns))
+  (__manifest?.allNamespaces ?? []).filter((ns) => !__namespaceKeys.has(ns))
 );
 
 // Skip awaitable/coercion probes (\`then\`, \`toJSON\`, etc.) before they hit the
@@ -909,7 +912,9 @@ function __makeClient(orgPath) {
 // Context data can share SDK names (e.g. reaction entities). Only missing
 // SDK keys indicate mistaken parameter order.
 function __makeCtx(values) {
-  return new Proxy(Object.freeze(values), {
+  const frozen = Object.freeze(values);
+  if (!__manifest) return frozen;
+  return new Proxy(frozen, {
     get(target, key) {
       if (__isReservedKey(key) || key in target) return target[key];
       const k = String(key);
@@ -925,7 +930,7 @@ function __makeCtx(values) {
 }
 
 return {
-  client: __makeClient([]),
+  client: __manifest ? __makeClient([]) : undefined,
   ctx: __makeCtx({
     ...__parseJson(__ctx_json),
     fail: (message) => {
@@ -1072,7 +1077,7 @@ export async function runScript(
 	const limits = clampLimits(options.limits);
 	const sdkMode: SDKMode = options.sdkMode ?? "full";
 	const allowCrossOrg = options.allowCrossOrg ?? false;
-	const manifest = enumerateSDKManifest(sdkMode, {
+	const manifest = options.sdk === null ? null : enumerateSDKManifest(sdkMode, {
 		allowCrossOrg,
 		maxAccessLevel: options.maxAccessLevel,
 	});
@@ -1082,8 +1087,8 @@ export async function runScript(
 	// method directly — the guest-side Proxy filter is the friendly path, this is
 	// the security backstop. `org` is a guest-side construct (re-walks `orgPath`),
 	// never a dispatch path, so it isn't in this set.
-	const allowedDispatchPaths = new Set<string>(["log", "query"]);
-	for (const [ns, methods] of Object.entries(manifest.byNamespace)) {
+	const allowedDispatchPaths = new Set<string>(manifest ? ["log", "query"] : []);
+	for (const [ns, methods] of Object.entries(manifest?.byNamespace ?? {})) {
 		for (const method of methods) allowedDispatchPaths.add(`${ns}.${method}`);
 	}
 	const FORBIDDEN_ORG_SLUGS = new Set([
@@ -1097,7 +1102,7 @@ export async function runScript(
 	const deadline = started + limits.timeoutMs;
 	const timeoutMessage = `TimeoutError: script exceeded ${limits.timeoutMs}ms wall-clock budget`;
 	const abortController = new AbortController();
-	let baseSdk: ClientSDK;
+	let baseSdk: ClientSDK | null;
 	let finished = false;
 	const logs: LogEntry[] = [];
 	const sdkCallTrace: SdkCallTraceEntry[] = [];
@@ -1515,9 +1520,9 @@ export async function runScript(
 		const jail = context.global;
 		await jail.set("global", jail.derefInto());
 
-		await jail.set(
-			"__sdk_dispatch",
-			new ivm.Reference(async (path: string, payloadJson: string) => {
+		if (baseSdk !== null) {
+			const sdk = baseSdk;
+			await jail.set("__sdk_dispatch", new ivm.Reference(async (path: string, payloadJson: string) => {
 				try {
 					assertActive();
 					sdkCalls++;
@@ -1550,7 +1555,7 @@ export async function runScript(
 						);
 					}
 
-					let target: ClientSDK = baseSdk;
+					let target: ClientSDK = sdk;
 					for (const slug of orgPath) {
 						if (
 							typeof slug !== "string" ||
@@ -1680,7 +1685,7 @@ export async function runScript(
 						// An Automation acts only in its own workspace, so a call
 						// through `client.org(...)` (or the sole-grant selection
 						// standing in for it) stays unattributed.
-						return target === baseSdk
+						return target === sdk
 							? runAsClientActor(target, args[0], call)
 							: call();
 					})();
@@ -1701,8 +1706,8 @@ export async function runScript(
 				} catch (error) {
 					return sdkErrorEnvelope(await withGrantedWorkspaceTargets(error), path);
 				}
-			}),
-		);
+			}));
+		}
 
 		await jail.set(
 			"__console_call",
