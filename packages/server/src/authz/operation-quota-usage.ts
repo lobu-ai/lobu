@@ -3,6 +3,7 @@ import {
   type CounterRow,
   matchesQuota,
   quotaCounterKey,
+  quotaMetrics,
   type QuotaRule,
   quotaUsage,
   readQuotaRules,
@@ -12,7 +13,7 @@ type Subject = { rule: QuotaRule; connectionId: number | null };
 export async function loadQuotaUsage(sql: DbClient, org: string, subjects: Subject[]) {
   const keys = new Set<string>();
   for (const { rule, connectionId } of subjects)
-    for (const metric of ["used", "over", "refused"] as const)
+    for (const metric of quotaMetrics)
       keys.add(quotaCounterKey(org, rule, connectionId, metric));
   const [snapshot] = keys.size
     ? await sql`SELECT statement_timestamp() AS now, COALESCE(jsonb_agg(to_jsonb(r)), '[]') AS balances
