@@ -50,7 +50,6 @@ export * from "./credentials";
 export * from "./classify-error";
 export * from "./errors";
 export * from "./provider-auth-hints";
-// Guardrail primitive (type + registry + parallel runner + no-op builtin)
 // Shared base for InstructionProvider implementations (server + worker)
 export { BaseInstructionProvider } from "./instruction-provider";
 // Integration types

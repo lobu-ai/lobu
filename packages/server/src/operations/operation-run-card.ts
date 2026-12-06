@@ -64,6 +64,8 @@ export type InlineOperationTerminal =
 			/** The typed cause, when the failure's structure names one. */
 			errorCode?: ToolErrorCode;
 			diagnostics?: InlineFailureDiagnostics;
+			/** False when the failure is Lobu's own contention, not the connector's. */
+			recordIssue?: boolean;
 	  };
 
 /**
@@ -137,7 +139,7 @@ export async function terminalizeInlineOperationRun(
 		return rows[0];
 	});
 	if (!failed) return false;
-	if (terminal.status === "failed" && failed.connector_key && failed.action_key) {
+	if (terminal.status === "failed" && terminal.recordIssue !== false && failed.connector_key && failed.action_key) {
 		recordOperationFailure({
 			runId,
 			organizationId,

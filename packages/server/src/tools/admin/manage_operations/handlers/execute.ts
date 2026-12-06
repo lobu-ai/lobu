@@ -136,6 +136,7 @@ async function failRunInline(
 	output?: Record<string, unknown>,
 	errorCode?: ToolErrorCode,
 	diagnostics?: Pick<ConnectorExecutionError, "outputTail" | "exitReason">,
+	recordIssue = true,
 ): Promise<InlineExecutionResult> {
 	// Connector code, scraped pages and upstream MCP servers all reach here as
 	// raw text, so the message can carry NUL (0x00) that Postgres rejects (see
@@ -157,6 +158,7 @@ async function failRunInline(
 				...(reported ? { output: reported } : {}),
 				...(errorCode ? { errorCode } : {}),
 				diagnostics,
+				recordIssue,
 			},
 		);
 		if (!held) return { status: "failed", error_message: LOST_LEASE_MESSAGE };
@@ -167,6 +169,7 @@ async function failRunInline(
 		...(reported ? { output: reported } : {}),
 		...(errorCode ? { error_code: errorCode } : {}),
 		...(diagnostics ? { diagnostics } : {}),
+		...(recordIssue ? {} : { record_issue: false as const }),
 	};
 }
 
@@ -489,6 +492,35 @@ interface InlineExecutionOptions {
 	claimedBy: string;
 }
 
+/** Lock timeouts on usage-limit counters retried before an inline run is deferred. */
+const ADMISSION_LOCK_RETRIES = 3;
+
+/**
+ * Busy usage-limit counters are workspace contention, not a connector failure.
+ * A `local_action` run goes back to `pending` with its approval intact, for a
+ * worker to claim and admit again, as an approved one does. Gateway-executed
+ * backends have no later claimant, so they still fail as a timeout, but are
+ * not recorded as a connector issue.
+ */
+async function deferInlineAdmission(
+	runId: number,
+	organizationId: string,
+	operation: OperationDescriptor,
+	options: InlineExecutionOptions,
+): Promise<InlineExecutionResult> {
+	if (operation.backend === "local_action") {
+		const [released] = await getDb()`
+			UPDATE runs SET status = 'pending', claimed_by = NULL, claimed_at = NULL,
+				last_heartbeat_at = NULL, run_at = current_timestamp
+			WHERE id = ${runId} AND organization_id = ${organizationId}
+				AND status = 'running' AND claimed_by = ${options.claimedBy}
+			RETURNING id
+		`;
+		return released ? { status: "deferred" } : { status: "failed", error_message: LOST_LEASE_MESSAGE };
+	}
+	return failRunInline(runId, organizationId, "Timed out reserving operation capacity.", !!options.deferTerminalWrite, options.claimedBy, undefined, "UPSTREAM_TIMEOUT", undefined, false);
+}
+
 export async function executeOperationInline(
 	runId: number,
 	organizationId: string,
@@ -503,14 +535,19 @@ export async function executeOperationInline(
 	const destination = hasClassifiableDestination(operation)
 		? await classifyRunDestination(organizationId, runId)
 		: undefined;
-  let admitted: boolean;
-  try {
-    admitted = await getDb().begin(sql => applyRunConnectorPolicyAtClaim({
-      organizationId, runId, sql, claimedBy: options.claimedBy, destination,
-    }));
-  } catch (err) {
-    if ((err as {code?:string}).code !== "55P03") throw err;
-    return failRunInline(runId,organizationId,"Timed out reserving operation capacity.",!!options.deferTerminalWrite,options.claimedBy,undefined,"UPSTREAM_TIMEOUT");
+  let admitted: boolean | undefined;
+  for (let attempt = 0; admitted === undefined; attempt++) {
+    try {
+      admitted = await getDb().begin(sql => applyRunConnectorPolicyAtClaim({
+        organizationId, runId, sql, claimedBy: options.claimedBy, destination,
+      }));
+    } catch (err) {
+      // A usage-limit counter stayed locked past its lock_timeout. Nothing
+      // was charged or run; the next attempt starts a fresh transaction.
+      if ((err as {code?:string}).code !== "55P03") throw err;
+      if (attempt === ADMISSION_LOCK_RETRIES) return deferInlineAdmission(runId, organizationId, operation, options);
+      await new Promise((resolve) => setTimeout(resolve, 50 + Math.random() * 150));
+    }
   }
 	if (!admitted) {
 		const [run] = await getDb()`SELECT approval_status, run_metadata FROM runs WHERE id = ${runId} AND organization_id = ${organizationId}`;
@@ -799,7 +836,8 @@ export async function insertDispatchCard(
 }
 
 export function quotaRefusedResult(runId:number, refusal:QuotaRefusal) {
-  return {action:"execute" as const,status:"cancelled" as const,error:"Blocked by usage limit",
+  return {action:"execute" as const,status:"cancelled" as const,
+    error:`Blocked by a usage limit until ${refusal.retry_at}. Retry after retry_at with a new idempotency_key: the same key replays this refusal.`,
     error_code:"RATE_LIMITED" as const,run_id:runId,reason:refusal.reason,retry_at:refusal.retry_at};
 }
 
@@ -1655,6 +1693,14 @@ export async function dispatchAdmittedRun(p: {
 	}
 	if (result.status === "pending_approval") return pendingApprovalResult(runId, operation.name, ctx);
   if (result.status==="cancelled") return quotaRefusedResult(runId,result);
+	if (result.status === "deferred") {
+		return {
+			action: "execute",
+			run_id: runId,
+			status: "in_progress",
+			message: `Operation run ${runId} is queued and waiting for execution. Read operations.getRun(${runId}) for its result.`,
+		};
+	}
 	return failedExecuteResult(
 		runId,
 		result.error_message,
@@ -1662,7 +1708,7 @@ export async function dispatchAdmittedRun(p: {
 		connection.connector_key,
 		ctx,
 		operation,
-		true,
+		result.record_issue !== false,
 		result.error_code,
 	);
 }

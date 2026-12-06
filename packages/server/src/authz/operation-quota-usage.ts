@@ -1,3 +1,4 @@
+import type { OperationTargetLimit } from "@lobu/core/contracts/tools/manage-operations";
 import { type DbClient, pgTextArray } from "../db/client";
 import {
   type CounterRow,
@@ -31,8 +32,8 @@ export async function limitsForTargets(
   targets: { key: string; connectionId: number }[],
   authority: "manager" | "restricted" | "owner",
   owned: ReadonlySet<number> = new Set(),
-) {
-  const rules = targets.length ? await readQuotaRules(sql, org) : [];
+): Promise<OperationTargetLimit[][]> {
+  const rules = targets.length ? (await readQuotaRules(sql, org)).rules : [];
   const matches = targets.map((t) => rules.filter((r) => matchesQuota(r, t.key, t.connectionId)));
   const usage = await loadQuotaUsage(
     sql,

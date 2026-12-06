@@ -509,6 +509,58 @@ export type OperationPolicyExplanation = Static<
   typeof OperationPolicyExplanationSchema
 >;
 
+/**
+ * One usage limit on an `operations.listAvailable` execution target
+ * (`execution_targets[].limits[]`). A workspace manager, or the owner of a
+ * per-connection limit's connection, sees the budget and its usage; any other
+ * caller sees only whether a blocking limit is exhausted and when it resets.
+ */
+export const OperationTargetLimitSchema = Type.Union([
+  Type.Object({
+    budget_id: Type.String(),
+    per: Type.Union([Type.Literal("pooled"), Type.Literal("connection")]),
+    window: Type.Union([
+      Type.Object({ kind: Type.Literal("fixed"), seconds: Type.Integer() }),
+      Type.Object({
+        kind: Type.Literal("calendar"),
+        unit: Type.Union([
+          Type.Literal("day"),
+          Type.Literal("week"),
+          Type.Literal("month"),
+        ]),
+        timezone: Type.String(),
+      }),
+    ]),
+    max_calls: Type.Integer(),
+    on_exceed: Type.Union([Type.Literal("deny"), Type.Literal("log")]),
+    used: Type.Integer(),
+    remaining: Type.Integer(),
+    reset_at: Type.String(),
+    /** Managers only. */
+    refused: Type.Optional(Type.Integer()),
+    /** Managers only. */
+    over: Type.Optional(Type.Integer()),
+    /** Counters that reached their ceiling: the true value is at least the one shown. */
+    at_least: Type.Optional(
+      Type.Array(
+        Type.Union([
+          Type.Literal("used"),
+          Type.Literal("refused"),
+          Type.Literal("over"),
+        ])
+      )
+    ),
+  }),
+  Type.Object({ on_exceed: Type.Literal("log") }),
+  Type.Object({
+    on_exceed: Type.Literal("deny"),
+    exhausted: Type.Boolean(),
+    reset_at: Type.String(),
+  }),
+]);
+
+export type OperationTargetLimit = Static<typeof OperationTargetLimitSchema>;
+
 export const ManageOperationsResultSchema = Type.Union([
   Type.Object({
     error: Type.String(),

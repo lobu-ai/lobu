@@ -1549,6 +1549,15 @@ export async function handleApprove(
 	);
 
 	if (result.status === "cancelled") return quotaRefusedResult(args.run_id,result);
+	if (result.status === "deferred") {
+		return {
+			action: "approve",
+			approved: true,
+			run_id: args.run_id,
+			event_id: eventId,
+			message: "Operation approved and queued, waiting for execution.",
+		};
+	}
 	if (result.status === "pending_approval" || result.status === "blocked") {
 		return withFailureCode({ error: "Policy or run state changed before execution. Refresh the run to review its current status." }, "VALIDATION");
 	}
@@ -1629,7 +1638,7 @@ export async function handleApprove(
 	}
 	// The deferred write is this run's only terminal write, so it records the
 	// failure; an execute replay of the run returns the same fingerprint.
-	recordOperationFailure({
+	if (result.record_issue !== false) recordOperationFailure({
 		runId: args.run_id,
 		organizationId: ctx.organizationId,
 		connectorKey: resolved.connection.connector_key,

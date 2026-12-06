@@ -14,9 +14,13 @@ type InlineExecutionResult =
 			/** The typed cause, when the failure's structure names one. */
 			error_code?: ToolErrorCode;
 			diagnostics?: InlineFailureDiagnostics;
+			/** False when the failure is Lobu's own contention: no connector issue is recorded. */
+			record_issue?: false;
 	  }
 	| { status: "cancelled"; reason:"quota_exhausted"; retry_at:string }
-	| { status: "pending_approval" };
+	| { status: "pending_approval" }
+	/** Admission could not lock its usage-limit counters; a worker claims the run later. */
+	| { status: "deferred" };
 
 type ConnectionRow = {
 	id: number;

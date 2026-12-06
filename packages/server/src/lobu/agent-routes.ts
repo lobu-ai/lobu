@@ -1381,6 +1381,7 @@ routes.get("/:agentId/guardrail-trips", async (c) => {
 			guardrail?: string;
 			reason?: string | null;
 			conversation_id?: string | null;
+			guardrail_metadata?: { effect?: unknown } | null;
 		};
 		const occurredAt =
 			row.occurred_at instanceof Date
@@ -1395,6 +1396,8 @@ routes.get("/:agentId/guardrail-trips", async (c) => {
 			...(agentName ? { agentName } : {}),
 			stage: metadata.stage,
 			guardrailName: metadata.guardrail,
+			// Only a Log rule records "log"; every older trip blocked its call.
+			effect: metadata.guardrail_metadata?.effect === "log" ? "log" : "deny",
 			...(metadata.reason ? { reason: metadata.reason } : {}),
 			...(metadata.conversation_id
 				? { conversationId: metadata.conversation_id }

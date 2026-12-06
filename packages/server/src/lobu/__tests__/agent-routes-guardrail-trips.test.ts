@@ -62,6 +62,7 @@ async function insertTrip(params: {
   guardrail: string;
   reason: string | null;
   occurredAt: Date;
+  guardrailMetadata?: Record<string, unknown>;
 }): Promise<void> {
   const { getDb } = await import('../../db/client.js');
   const sql = getDb();
@@ -81,6 +82,7 @@ async function insertTrip(params: {
         agent_id: params.agentId,
         user_id: null,
         conversation_id: null,
+        ...(params.guardrailMetadata ? { guardrail_metadata: params.guardrailMetadata } : {}),
       })},
       ${params.occurredAt}
     )
@@ -284,6 +286,43 @@ describe('GET /agents/:agentId/guardrail-trips', () => {
     const body = (await res.json()) as { trips: Array<Record<string, unknown>> };
     expect(body.trips).toHaveLength(1);
     expect(body.trips[0]).toMatchObject({ guardrailName: 'pii-scan' });
+  });
+
+  test('reports whether a policy rule only logged its trip; older trips blocked', async () => {
+    await insertTrip({
+      organizationId: ORG,
+      agentId: AGENT,
+      stage: 'pre-tool',
+      guardrail: 'policy-rule-1',
+      reason: 'Matched workspace policy.',
+      occurredAt: new Date('2026-06-24T10:00:00.000Z'),
+      guardrailMetadata: { policy_rule_id: 1, effect: 'log' },
+    });
+    await insertTrip({
+      organizationId: ORG,
+      agentId: AGENT,
+      stage: 'pre-tool',
+      guardrail: 'policy-rule-2',
+      reason: 'Blocked by workspace policy.',
+      occurredAt: new Date('2026-06-24T10:01:00.000Z'),
+      guardrailMetadata: { policy_rule_id: 2, effect: 'deny' },
+    });
+    await insertTrip({
+      organizationId: ORG,
+      agentId: AGENT,
+      stage: 'output',
+      guardrail: 'secret-scan',
+      reason: null,
+      occurredAt: new Date('2026-06-24T10:02:00.000Z'),
+    });
+    const app = await importAgentRoutes();
+    const res = await app.request(`/${AGENT}/guardrail-trips`);
+    const body = (await res.json()) as { trips: Array<Record<string, unknown>> };
+    expect(body.trips.map((t) => [t.guardrailName, t.effect])).toEqual([
+      ['secret-scan', 'deny'],
+      ['policy-rule-2', 'deny'],
+      ['policy-rule-1', 'log'],
+    ]);
   });
 
   test('clamps the limit so a hand-crafted query cannot ask for an unbounded scan', async () => {

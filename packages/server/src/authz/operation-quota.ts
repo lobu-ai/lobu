@@ -1,51 +1,57 @@
+import { createHash } from "node:crypto";
 import { Temporal } from "@js-temporal/polyfill";
 import { z } from "zod";
 import type { DbClient } from "../db/client";
 
 export const quotaBudgetId = z.string().uuid();
-const windowSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("fixed"), seconds: z.number().int().min(60).max(31536000) }).strict(),
-  z
-    .object({
-      kind: z.literal("calendar"),
-      unit: z.enum(["day", "week", "month"]),
-      timezone: z
-        .string()
-        .max(128)
-        .refine((zone) => {
-          if (!zone || /^[+-]/.test(zone)) return false;
-          try {
-            new Intl.DateTimeFormat("en", { timeZone: zone });
-            return true;
-          } catch {
-            return false;
-          }
-        }, "Expected an IANA timezone"),
-    })
-    .strict(),
-]);
-const targetSchema = z
-  .object({
-    operation_key: z
-      .string()
-      .max(512)
-      .regex(/^[^:\s\x00]+::[^:\s\x00]+$/),
-    connection_id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
-  })
-  .strict();
+// Reads strip keys a newer writer may have added; writes stay strict.
+const fixedWindow = z.object({ kind: z.literal("fixed"), seconds: z.number().int().min(60).max(31536000) });
+const calendarWindow = z.object({
+  kind: z.literal("calendar"),
+  unit: z.enum(["day", "week", "month"]),
+  timezone: z
+    .string()
+    .max(128)
+    .refine((zone) => {
+      if (!zone || /^[+-]/.test(zone)) return false;
+      try {
+        new Intl.DateTimeFormat("en", { timeZone: zone });
+        return true;
+      } catch {
+        return false;
+      }
+    }, "Expected an IANA timezone"),
+});
+const target = z.object({
+  operation_key: z
+    .string()
+    .max(512)
+    .regex(/^[^:\s\x00]+::[^:\s\x00]+$/),
+  connection_id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+});
+const configFields = {
+  budget_id: quotaBudgetId,
+  max_calls: z.number().int().min(1).max(10000),
+  per: z.enum(["pooled", "connection"]),
+  keep_call_history: z.boolean(),
+};
 
 export const quotaConfig = z
   .object({
-    budget_id: quotaBudgetId,
-    targets: z.array(targetSchema).min(1).max(50),
-    window: windowSchema,
-    max_calls: z.number().int().min(1).max(10000),
-    per: z.enum(["pooled", "connection"]),
-    keep_call_history: z.boolean(),
+    ...configFields,
+    targets: z.array(target.strict()).min(1).max(50),
+    window: z.discriminatedUnion("kind", [fixedWindow.strict(), calendarWindow.strict()]),
   })
   .strict();
+const storedQuotaConfig = z.object({
+  ...configFields,
+  targets: z.array(target).min(1).max(50),
+  window: z.discriminatedUnion("kind", [fixedWindow, calendarWindow]),
+});
 export const quotaMode = z.enum(["deny", "log"]);
 export type QuotaRule = z.infer<typeof quotaConfig> & { on_exceed: z.infer<typeof quotaMode> };
+/** A stored limit this version cannot read. Its readable targets still fail closed. */
+export type InvalidQuotaRule = { budget_id: string; error: string; targets: QuotaRule["targets"] };
 export type QuotaBudget = Omit<QuotaRule, "targets">;
 export type QuotaOutcome = "admitted" | "over" | "refused";
 export const maxOverlappingQuotas = 4;
@@ -54,7 +60,7 @@ export function quotaScopeKey(budgetId: string) {
   return "operation_quota:" + budgetId;
 }
 
-export function matchesQuota(rule: QuotaRule, operationKey: string, connectionId?: number) {
+export function matchesQuota(rule: Pick<QuotaRule, "targets">, operationKey: string, connectionId?: number) {
   return rule.targets.some(
     (t) =>
       t.operation_key === operationKey && (t.connection_id === undefined || t.connection_id === connectionId),
@@ -85,13 +91,54 @@ export function quotaWindow(window: QuotaBudget["window"], now: Date) {
   };
 }
 
-export async function readQuotaRules(sql: DbClient, org: string, operationKey?: string): Promise<QuotaRule[]> {
-  const rows = await sql`SELECT p.condition, e.effect FROM write_approval_policies p
+function quotaIssues(error: z.ZodError, prefix?: string) {
+  return error.issues
+    .slice(0, 3)
+    .map((issue) => [prefix, ...issue.path].filter((p) => p !== undefined).join(".") + ": " + issue.message)
+    .join("; ");
+}
+
+/**
+ * Every stored limit, parsed per row. A row this version cannot read is
+ * returned in `invalid` instead of failing every reader; `revision` covers the
+ * stored rows, so pods that parse differently still agree on it.
+ */
+export async function readQuotaRules(
+  sql: DbClient,
+  org: string,
+  operationKey?: string,
+): Promise<{ rules: QuotaRule[]; invalid: InvalidQuotaRule[]; revision: string }> {
+  const rows = await sql<{ condition: unknown; effect: string | null }>`SELECT p.condition, e.effect FROM write_approval_policies p
     LEFT JOIN write_policy_action_effects e ON e.policy_id=p.id AND e.action='execute'
     WHERE p.organization_id=${org} AND p.hook='operation_quota'
     ${operationKey ? sql`AND (p.condition->0->'targets') @> ${sql.json([{ operation_key: operationKey }])}::jsonb` : sql``}
     ORDER BY p.scope_key`;
-  return rows.map((row) => ({ ...quotaConfig.parse(row.condition?.[0]), on_exceed: quotaMode.parse(row.effect) }));
+  const rules: QuotaRule[] = [];
+  const invalid: InvalidQuotaRule[] = [];
+  for (const row of rows) {
+    const stored = (row.condition as Record<string, unknown>[])[0]!;
+    const config = storedQuotaConfig.safeParse(stored);
+    const mode = quotaMode.safeParse(row.effect ?? "deny");
+    if (config.success && mode.success) {
+      rules.push({ ...config.data, on_exceed: mode.data });
+      continue;
+    }
+    invalid.push({
+      // The table's check constraint guarantees a UUID budget_id on every row.
+      budget_id: String(stored.budget_id),
+      error: [config.error && quotaIssues(config.error), mode.error && quotaIssues(mode.error, "on_exceed")]
+        .filter(Boolean)
+        .join("; "),
+      targets: (Array.isArray(stored.targets) ? stored.targets : []).flatMap((t) => {
+        const parsed = target.safeParse(t);
+        return parsed.success ? [parsed.data] : [];
+      }),
+    });
+  }
+  const revision = createHash("sha256")
+    .update(JSON.stringify(["operation_quota", rows.map((row) => [row.condition, row.effect])]))
+    .digest("hex");
+  return { rules, invalid, revision };
 }
 
 export const quotaMetrics = ["used", "refused", "over"] as const;

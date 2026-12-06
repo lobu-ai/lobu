@@ -114,6 +114,52 @@ describe("connector policy collection", () => {
     expect((await request("GET",path()+"/"+id+"/calls")).status).toBe(200);
   });
 
+  it("lists an unreadable limit by id instead of failing discovery and the collection, and deletes it only when named",async()=>{
+    const sql=getTestDb();
+    const connectorKey="quota-unreadable";
+    await createTestConnectorDefinition({ key: connectorKey, name: "Quota fixture", organization_id: org.id });
+    await sql`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    const connection=await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
+    const route=path()+"?hook=operation_quota";
+    const rule={ max_calls: 2, targets: [{ operation_key: connectorKey + "::lookup" }], window: { kind: "fixed", seconds: 900 } };
+    const created=await (await request("PUT",route,{ revision: (await (await request("GET",route)).json()).revision, rules: [rule] })).json();
+    const unreadable=crypto.randomUUID();
+    const [row]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+      VALUES(${org.id},'connector_action','guardrail','operation_quota',${sql.json([{ ...rule, budget_id: unreadable, per: "pooled", keep_call_history: false, window: { kind: "rolling", seconds: 60 } }])}) RETURNING id`;
+    await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${row.id},'execute','deny')`;
+    const listed=await request("GET",route);
+    expect(listed.status).toBe(200);
+    const current=await listed.json();
+    expect(current.rules).toEqual(created.rules);
+    expect(current.invalid).toEqual([{ budget_id: unreadable, error: expect.stringContaining("window") }]);
+    expect(current.revision).not.toBe(created.revision);
+    const pat=await createTestPAT(owner.id,org.id,{scope:"mcp:read mcp:write"});
+    const agent=await createTestAgent({organizationId:org.id,ownerUserId:owner.id});
+    const list=await mcpToolsCall("run_sdk",{script:"export default async (_ctx,client)=>client.operations.listAvailable({connection_id:"+connection.id+"})"},{token:pat.token,agentId:agent.agentId,orgSlug:org.slug});
+    expect(list.return_value.operations[0].execution_targets[0].limits).toEqual([{ on_exceed: "deny", exhausted: false, reset_at: expect.any(String) }]);
+    // An ordinary save keeps the unreadable limit, and it still blocks its target.
+    const toggled=await request("PUT",route,{ revision: current.revision, rules: [{ ...current.rules[0], keep_call_history: true }] });
+    expect(toggled.status).toBe(200);
+    const kept=await toggled.json();
+    expect(kept.invalid).toEqual(current.invalid);
+    const execute=await mcpToolsCall("run_sdk",{script:"export default async (_ctx,client)=>client.operations.execute({connection_id:"+connection.id+",operation_key:'lookup',input:{}})"},{token:pat.token,agentId:agent.agentId,orgSlug:org.slug});
+    expect(execute.success).toBe(false);
+    const [blockedRun]=await sql`SELECT status,approval_status,error_message FROM runs WHERE organization_id=${org.id} AND action_key='lookup' ORDER BY id DESC LIMIT 1`;
+    expect(blockedRun).toMatchObject({ status: "cancelled", approval_status: "rejected", error_message: expect.stringContaining(unreadable) });
+    // Only an explicit delete_invalid naming a currently unreadable limit removes it.
+    for (const id of [crypto.randomUUID(), kept.rules[0].budget_id, unreadable+"x"])
+      expect((await request("PUT",route,{ revision: kept.revision, rules: kept.rules, delete_invalid: [id] })).status).toBe(400);
+    expect((await request("PUT",route,{ revision: kept.revision, rules: kept.rules, delete_invalid: [unreadable, unreadable] })).status).toBe(400);
+    const saved=await request("PUT",route,{ revision: kept.revision, rules: kept.rules, delete_invalid: [unreadable] });
+    expect(saved.status).toBe(200);
+    const after=await saved.json();
+    expect(after.rules).toEqual(kept.rules);
+    expect(after).not.toHaveProperty("invalid");
+    expect(await sql`SELECT id FROM write_approval_policies WHERE id=${row.id}`).toHaveLength(0);
+    const [audit]=await sql`SELECT count(*)::int AS n FROM events WHERE organization_id=${org.id} AND metadata->>'resource_kind'='guardrail' AND metadata->>'resource_id'=${unreadable}`;
+    expect(audit.n).toBe(1);
+  });
+
   it("shares one provider call across two connectors and returns the same refusal through the SDK, Activity and replay",async()=>{
     const sql=getTestDb();
     const keys=["quota-provider-one","quota-provider-two"];

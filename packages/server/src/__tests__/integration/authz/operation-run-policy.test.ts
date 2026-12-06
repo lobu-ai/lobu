@@ -18,6 +18,7 @@ import { supersedeActionEvent } from '../../../tools/admin/approval-events';
 import { waitForDeviceActionRunWithOptions } from '../../../tools/admin/device-action-wait';
 import { encodeExternalAutomationClaimOwner } from '../../../automations/external-claim-owner';
 import { executeOperationInline, handleExecute } from '../../../tools/admin/manage_operations/handlers/execute';
+import { sweepExpiredQuotaHistory, sweepExpiredRateLimits } from '../../../gateway/utils/rate-limiter';
 import { qualifiedOperationKey } from '../../../tools/admin/manage_operations/handlers/shared';
 import type { ToolContext } from '../../../tools/registry';
 import { insertEvent } from '../../../utils/insert-event';
@@ -132,6 +133,93 @@ describe('operation policy at durable dispatch', () => {
     const results=await Promise.all(afterSweep.map(id=>admit(id)));
     expect(results.filter(Boolean)).toHaveLength(2);
     expect(await sql`SELECT id FROM operation_quota_decisions WHERE budget_id=${budget_id}`).toHaveLength(0);
+  });
+  it('fails closed only on the targets an unreadable limit names, and reads a valid one with unknown keys',async()=>{
+    const quota=async(condition:Record<string,unknown>,effect:string|null)=>{
+      const [p]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+        VALUES(${organizationId},'connector_action','guardrail','operation_quota',${sql.json([condition])}) RETURNING id`;
+      if (effect) await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${p.id},'execute',${effect})`;
+    };
+    const perform=[{operation_key:qualifiedOperationKey(connectorKey,"perform")}];
+    const scroll=[{operation_key:qualifiedOperationKey(connectorKey,"scroll"),future_target_field:true}];
+    // A window kind this version does not know: the row cannot be read.
+    const unreadable=crypto.randomUUID();
+    await quota({budget_id:unreadable,targets:perform,per:"pooled",max_calls:5,window:{kind:"rolling",seconds:60},keep_call_history:false},'deny');
+    // Unknown keys and a missing effect: read as a Block limit.
+    await quota({budget_id:crypto.randomUUID(),targets:scroll,per:"pooled",max_calls:1,window:{kind:"fixed",seconds:900},keep_call_history:false,future_field:1},null);
+    const blocked=async(id:number)=>{
+      const [row]=await sql`SELECT status,approval_status,error_message FROM runs WHERE id=${id}`;
+      expect(row).toMatchObject({status:'cancelled',approval_status:'rejected'});
+      expect(row.error_message).toContain(unreadable);
+      const [card]=await sql`SELECT interaction_status FROM current_event_records WHERE run_id=${id} AND semantic_type='operation'`;
+      expect(card.interaction_status).toBe('rejected');
+    };
+    // Settled at claim like a Block, so it never comes back to the next claim.
+    const claimed=await run({approval:"approved"});
+    expect(await admit(claimed)).toBe(false);
+    await blocked(claimed);
+    expect(await admit(claimed)).toBe(false);
+    const resolved=await getOperationForConnection(organizationId,connectionId,'perform');
+    const inline=await run({status:'running',approval:'approved',claimedBy:'inline-unreadable-owner'});
+    expect(await executeOperationInline(inline,organizationId,resolved!.connection,resolved!.operation,
+      {},ownerId,undefined,{runMetadata:undefined,claimedBy:'inline-unreadable-owner'})).toMatchObject({status:'blocked'});
+    await blocked(inline);
+    const app=new Hono<{ Bindings: Env }>();
+    app.use('*',async(c,next)=>{c.set('workerAuthMode','trusted');c.set('workerUserId',null);c.set('workerOrgIds',null);await next();});
+    app.post('/poll',pollWorkerJob);
+    const poll=async()=>(await app.request('/poll',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({worker_id:'policy-unreadable-worker',capabilities:{},wait_seconds:0})},{} as Env)).json();
+    const queued=await run({approval:"approved"});
+    expect(await poll()).not.toHaveProperty('run_id');
+    await blocked(queued);
+    // The lane moves on: the next poll claims other work instead of reselecting the blocked run.
+    const other=await run({approval:"approved",operation:"scroll"});
+    expect(await poll()).toMatchObject({run_id:other});
+    expect(await admit(await run({approval:"approved",operation:"scroll"}))).toBe(false);
+  });
+  it('retries a locked usage-limit counter in a fresh transaction, then leaves the run queued with its approval',async()=>{
+    const config={budget_id:crypto.randomUUID(),targets:[{operation_key:qualifiedOperationKey(connectorKey,"perform")}],per:"pooled" as const,max_calls:5,window:{kind:"fixed" as const,seconds:900},keep_call_history:false};
+    const [p]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+      VALUES(${organizationId},'connector_action','guardrail','operation_quota',${sql.json([config])}) RETURNING id`;
+    await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${p.id},'execute','deny')`;
+    const used=quotaCounterKey(organizationId,{...config,on_exceed:"deny"},null,"used");
+    await sql`INSERT INTO rate_limits(key,count,window_started_at,expires_at) VALUES(${used},0,'epoch','epoch')`;
+    const resolved=await getOperationForConnection(organizationId,connectionId,'perform');
+    const inline=(id:number)=>executeOperationInline(id,organizationId,resolved!.connection,resolved!.operation,
+      {},ownerId,undefined,{runMetadata:undefined,claimedBy:'inline-quota-owner'});
+    // Another claim holds the counter until released.
+    const holdCounter=()=>new Promise<()=>Promise<void>>(locked=>{
+      const done=sql.begin(async tx=>{
+        await tx`SELECT key FROM rate_limits WHERE key=${used} FOR UPDATE`;
+        await new Promise<void>(resolve=>locked(async()=>{resolve();await done;}));
+      });
+    });
+    const briefly=await run({status:'running',approval:'approved',claimedBy:'inline-quota-owner'});
+    const releaseSoon=await holdCounter();
+    setTimeout(()=>void releaseSoon(),400);
+    expect(await inline(briefly)).not.toMatchObject({error_message:'Timed out reserving operation capacity.'});
+    expect((await sql`SELECT count FROM rate_limits WHERE key=${used}`)[0].count).toBe(1);
+    const stuck=await run({status:'running',approval:'approved',claimedBy:'inline-quota-owner'});
+    const release=await holdCounter();
+    try {
+      expect(await inline(stuck)).toEqual({status:'deferred'});
+    } finally {
+      await release();
+    }
+    const [row]=await sql`SELECT status,approval_status,claimed_by,run_metadata FROM runs WHERE id=${stuck}`;
+    expect(row).toMatchObject({status:'pending',approval_status:'approved',claimed_by:null});
+    expect(row.run_metadata).not.toHaveProperty('error_code');
+  },15_000);
+  it('sweeps every expired counter and history row, not one batch per tick',async()=>{
+    await sql`INSERT INTO rate_limits(key,count,window_started_at,expires_at)
+      SELECT 'sweep-test:'||g,1,now()-interval '2 hours',now()-interval '1 hour' FROM generate_series(1,5001) g`;
+    expect(await sweepExpiredRateLimits()).toBeGreaterThanOrEqual(5001);
+    expect(await sql`SELECT key FROM rate_limits WHERE key LIKE 'sweep-test:%'`).toHaveLength(0);
+    const id=await run();
+    await sql`INSERT INTO operation_quota_decisions(organization_id,budget_id,run_id,outcome,decided_at)
+      SELECT ${organizationId},gen_random_uuid(),${id},'admitted',now()-interval '31 days' FROM generate_series(1,5001)`;
+    expect(await sweepExpiredQuotaHistory()).toBe(5001);
+    expect(await sql`SELECT id FROM operation_quota_decisions WHERE run_id=${id}`).toHaveLength(0);
   });
   beforeAll(initWorkspaceProvider);
   beforeEach(async () => {
