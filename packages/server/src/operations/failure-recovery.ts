@@ -15,7 +15,7 @@ import { DEVICE_ONLINE_WINDOW_SECONDS } from "../utils/device-liveness";
 import { deviceServesWorkspaceSql } from "../utils/device-home";
 import { buildConnectionAuthUrl } from "../utils/url-builder";
 import { connectionBrowserResource } from "../connectors/browser-resource";
-import { targetableBrowserConnectionForWorker } from "../worker-api/dispatch-chrome-action";
+import { browserConnectionSlot } from "../worker-api/dispatch-chrome-action";
 
 /** `recoveryInstruction` is the next step in words, when no {@link OperationFix} expresses it. */
 type FailureRecovery = { fix?: OperationFix; repairVersion?: string; recoveryInstruction?: string };
@@ -29,7 +29,7 @@ interface OtherBrowser {
 	/** A connection for the same connector already on this browser; another one cannot be moved there. */
 	connection_id: number | null;
 	/** The Chrome connection an explicit browser target names to run in this browser; another one cannot be moved there. */
-	browser_connection_id?: number | null;
+	browser_connection_id: number | null;
 }
 
 /** Recheck the saved run, current connection and device ownership before generating a human link. */
@@ -123,7 +123,7 @@ export async function failureRecovery(
 async function otherOnlineBrowsers(connectionId: number, offlineDeviceId: string, connectorKey: string, ctx: ToolContext): Promise<OtherBrowser[]> {
 	const sql = getDb();
 	const visible = compileConnectionRowVisibility(authzScopeFromToolContext(ctx), "other");
-	const browsers = await sql<OtherBrowser>`
+	const browsers = await sql<Omit<OtherBrowser, "browser_connection_id">>`
 		SELECT dw.id, dw.label, (
 			SELECT other.id FROM connections other
 			WHERE other.organization_id = ${ctx.organizationId} AND other.connector_key = ${connectorKey}
@@ -139,10 +139,14 @@ async function otherOnlineBrowsers(connectionId: number, offlineDeviceId: string
 		ORDER BY dw.last_seen_at DESC, dw.id
 		LIMIT ${OTHER_BROWSER_LIMIT}
 	`;
-	return Promise.all(browsers.map(async (browser) => ({
-		...browser,
-		browser_connection_id: await targetableBrowserConnectionForWorker(ctx.organizationId, ctx.userId ?? null, browser.id, sql),
-	})));
+	// A browser whose Chrome slot is held by a connection no operation can
+	// target (a paused one, for instance) can take neither an explicit target
+	// nor a moved Chrome connection, so it is not offered.
+	const slotted = await Promise.all(browsers.map(async (browser) => {
+		const slot = await browserConnectionSlot(ctx.organizationId, ctx.userId ?? null, browser.id, sql);
+		return slot ? { ...browser, browser_connection_id: slot.connectionId } : null;
+	}));
+	return slotted.filter((browser): browser is OtherBrowser => browser !== null);
 }
 
 /**

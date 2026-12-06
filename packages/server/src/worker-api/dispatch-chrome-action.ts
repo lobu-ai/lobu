@@ -569,20 +569,35 @@ function targetableBrowserConnectionsSql(sql: ReturnType<typeof getDb>, organiza
       AND dw.platform = 'chrome-extension'`;
 }
 
-/** The chrome connection an explicit browser target would name to run in this browser, if any. */
-export async function targetableBrowserConnectionForWorker(
+/**
+ * This browser's chrome connection slot, as an explicit browser target sees it:
+ * the connection to name (`connectionId`), an empty slot (`connectionId: null`)
+ * another chrome connection may move into, or `null` when a connection that
+ * cannot be targeted (paused, for instance) holds it. Every live row reserves
+ * the device in `idx_connections_org_connector_device_live`, whatever its status.
+ */
+export async function browserConnectionSlot(
   organizationId: string,
   visibilityUserId: string | null,
   deviceWorkerId: string,
   sql = getDb()
-): Promise<number | null> {
-  const [row] = (await sql`
+): Promise<{ connectionId: number | null } | null> {
+  const [target] = (await sql`
     SELECT con.id ${targetableBrowserConnectionsSql(sql, organizationId, visibilityUserId)}
       AND dw.id = ${deviceWorkerId}::uuid
     ORDER BY con.id
     LIMIT 1
   `) as Array<{ id: number | string }>;
-  return row ? Number(row.id) : null;
+  if (target) return { connectionId: Number(target.id) };
+  const held = await sql`
+    SELECT 1 FROM connections
+    WHERE organization_id = ${organizationId}
+      AND connector_key = 'chrome'
+      AND device_worker_id = ${deviceWorkerId}::uuid
+      AND deleted_at IS NULL
+    LIMIT 1
+  `;
+  return held.length > 0 ? null : { connectionId: null };
 }
 
 /**

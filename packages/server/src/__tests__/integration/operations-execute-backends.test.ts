@@ -1270,6 +1270,42 @@ describe("operations.execute backend lifecycle", () => {
 		} finally {
 			await sql`UPDATE device_workers SET last_seen_at = NOW() - INTERVAL '1 day' WHERE id = ${occupied.id}`;
 		}
+
+		// A browser whose Chrome slot is held by a paused connection can take
+		// neither an explicit target nor a moved Chrome connection: it is not
+		// offered, and the owner is sent to wake the bound browser as before.
+		const [held] = await sql`
+			INSERT INTO device_workers (
+				user_id, worker_id, platform, app_version, capabilities, label,
+				organization_id, last_seen_at
+			) VALUES (
+				${userId}, 'automation-held-browser', 'chrome-extension', '9.9.0',
+				${sql.json(["browser.tabs", "browser.debugger"])}, 'Held Browser',
+				${orgId}, NOW()
+			)
+			RETURNING id
+		`;
+		await sql`
+			INSERT INTO connections (
+				organization_id, connector_key, slug, display_name, status,
+				created_by, visibility, device_worker_id, created_at, updated_at
+			) VALUES (
+				${orgId}, 'chrome', 'automation-held-browser', 'Held Browser', 'paused',
+				${userId}, 'private', ${held.id}::uuid, NOW(), NOW()
+			)
+		`;
+		try {
+			const onOccupied = { ...execution, input: { browser_connection_id: Number(occupiedChrome.id) } };
+			const heldChoice = (await manageOperations(onOccupied, {} as Env, ctx)) as Record<string, unknown>;
+			expect(heldChoice).toMatchObject({
+				status: "failed",
+				error_code: "UPSTREAM_UNAVAILABLE",
+				fix: { action: "wake_device", url: expect.stringContaining(`/connectors/device/${occupied.id}`) },
+			});
+			expect(heldChoice.next_action).not.toContain(held.id);
+		} finally {
+			await sql`UPDATE device_workers SET last_seen_at = NOW() - INTERVAL '1 day' WHERE id = ${held.id}`;
+		}
 	});
 
 	it("records an action under the code its Chrome step failed with", async () => {
