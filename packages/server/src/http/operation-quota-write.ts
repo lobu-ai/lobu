@@ -5,7 +5,9 @@ import { compileConnectionRowVisibility } from "../authz/connection-visibility";
 import { withConnectorPolicyTransaction } from "../authz/entity-policy";
 import {
   matchesQuota,
+  maxOverlappingQuotas,
   quotaConfig,
+  quotaMode,
   quotaScopeKey,
   type QuotaRule,
   readQuotaRules,
@@ -19,7 +21,7 @@ import { quotaCollectionAccess, quotaRevision, quotaSnapshot } from "./operation
 
 const ruleInput = quotaConfig
   .partial({ budget_id: true, per: true, keep_call_history: true })
-  .extend({ on_exceed: z.enum(["deny", "log"]).optional() });
+  .extend({ on_exceed: quotaMode.optional() });
 const put = z
   .object({ revision: z.string().regex(/^[0-9a-f]{64}$/), rules: z.array(ruleInput).max(64) })
   .strict();
@@ -142,7 +144,7 @@ export async function replaceQuotaCollection(c: Context) {
   for (const [operation, connections] of desired.scopes)
     for (const connectionId of connections) {
       const matched = desired.rules.filter((r) => matchesQuota(r, operation, connectionId));
-      if (matched.length <= 4) continue;
+      if (matched.length <= maxOverlappingQuotas) continue;
       if (connectionId !== undefined) {
         const visible = compileConnectionRowVisibility({ organizationId: org, principal: editor }, "c");
         if (

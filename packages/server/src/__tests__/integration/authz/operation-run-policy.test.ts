@@ -615,6 +615,14 @@ describe('operation policy at durable dispatch', () => {
     expect(await state(second)).toMatchObject({ status: 'cancelled', approval_status: 'approved', claimed_by: null });
     expect(await sql`SELECT outcome FROM operation_quota_decisions WHERE budget_id=${budgetId} ORDER BY id`)
       .toEqual([{ outcome: 'admitted' }, { outcome: 'refused' }]);
+
+    const unmatched = await run({ operation: 'scroll', approval: 'approved', metadata: { retained: true } });
+    expect(await (await poll()).json()).toMatchObject({ run_id: unmatched, run_type: 'action' });
+    const [claimed] = await sql`SELECT run_metadata FROM runs WHERE id = ${unmatched}`;
+    expect(claimed.run_metadata).toMatchObject({
+      retained: true,
+      operation_quota_receipt: { run_id: unmatched, decisions: [] },
+    });
   });
 
   it('returns pending approval to the device waiter even after its caller aborts', async () => {

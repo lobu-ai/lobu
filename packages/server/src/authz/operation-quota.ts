@@ -44,9 +44,11 @@ export const quotaConfig = z
     keep_call_history: z.boolean(),
   })
   .strict();
-const mode = z.enum(["deny", "log"]);
-export type QuotaRule = z.infer<typeof quotaConfig> & { on_exceed: z.infer<typeof mode> };
+export const quotaMode = z.enum(["deny", "log"]);
+export type QuotaRule = z.infer<typeof quotaConfig> & { on_exceed: z.infer<typeof quotaMode> };
+export type QuotaBudget = Omit<QuotaRule, "targets">;
 export type QuotaOutcome = "admitted" | "over" | "refused";
+export const maxOverlappingQuotas = 4;
 
 export function quotaScopeKey(budgetId: string) {
   return "operation_quota:" + budgetId;
@@ -59,7 +61,7 @@ export function matchesQuota(rule: QuotaRule, operationKey: string, connectionId
   );
 }
 
-export function quotaWindow(window: QuotaRule["window"], now: Date) {
+export function quotaWindow(window: QuotaBudget["window"], now: Date) {
   if (window.kind === "fixed") {
     const width = window.seconds * 1000;
     const start = Math.floor(now.getTime() / width) * width;
@@ -89,13 +91,14 @@ export async function readQuotaRules(sql: DbClient, org: string, operationKey?: 
     WHERE p.organization_id=${org} AND p.hook='operation_quota'
     ${operationKey ? sql`AND (p.condition->0->'targets') @> ${sql.json([{ operation_key: operationKey }])}::jsonb` : sql``}
     ORDER BY p.scope_key`;
-  return rows.map((row) => ({ ...quotaConfig.parse(row.condition?.[0]), on_exceed: mode.parse(row.effect) }));
+  return rows.map((row) => ({ ...quotaConfig.parse(row.condition?.[0]), on_exceed: quotaMode.parse(row.effect) }));
 }
 
-export type QuotaMetric = "used" | "refused" | "over";
+export const quotaMetrics = ["used", "refused", "over"] as const;
+export type QuotaMetric = (typeof quotaMetrics)[number];
 export function quotaCounterKey(
   org: string,
-  rule: QuotaRule,
+  rule: QuotaBudget,
   connectionId: number | null,
   metric: QuotaMetric,
 ) {
@@ -114,7 +117,7 @@ export type CounterRow = {
 };
 export const maximumCounter = 2147483647;
 export function quotaUsage(
-  rule: QuotaRule,
+  rule: QuotaBudget,
   org: string,
   connectionId: number | null,
   rows: Map<string, CounterRow>,
@@ -125,7 +128,7 @@ export function quotaUsage(
   const active = primary && new Date(primary.expires_at) > now;
   const atLeast: QuotaMetric[] = [];
   if (active)
-    for (const metric of ["used", "refused", "over"] as const) {
+    for (const metric of quotaMetrics) {
       const row = rows.get(quotaCounterKey(org, rule, connectionId, metric));
       if (
         row &&

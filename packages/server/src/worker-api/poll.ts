@@ -38,6 +38,7 @@ import {
   type RecordedFeedSyncFailure,
 } from '../connectors/feed-sync-failure';
 import { resolveOperationFiles } from '../operations/file-inputs';
+import { withEmptyQuotaReceipt } from '../authz/operation-quota-admission';
 import { applyRunConnectorPolicyAtClaim } from '../authz/operation-run-policy';
 import type { Outputs } from '../types/automations';
 import { deriveAutomationExtractionSchema } from '../utils/automation-extraction-schema';
@@ -1088,7 +1089,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
                 claimed_at = current_timestamp,
                 last_heartbeat_at = current_timestamp,
                 claimed_by = ${worker_id},
-                ${recordEmptyQuotaReceipt ? tx`run_metadata = COALESCE(run_metadata, '{}') || jsonb_build_object('operation_quota_receipt',jsonb_build_object('run_id',id,'decisions','[]'::jsonb)),` : tx``}
+                ${recordEmptyQuotaReceipt ? tx`run_metadata = ${withEmptyQuotaReceipt(tx)},` : tx``}
                 executed_by_device_worker_id = COALESCE(${deviceWorkerId ?? null}::uuid, executed_by_device_worker_id)
             WHERE id = ${runId}
               AND status = 'pending'
