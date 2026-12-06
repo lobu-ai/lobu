@@ -549,8 +549,9 @@ admitted action are not counted. A new `max_calls` applies at once; a new
 window applies from the next period, after the current one resets.
 
 A blocked call returns
-`{ status: "cancelled", error: "Blocked by usage limit", error_code: "RATE_LIMITED", reason: "quota_exhausted", retry_at }`,
-where `retry_at` is when the blocking limit resets. The run stays cancelled:
+`{ status: "cancelled", error, error_code: "RATE_LIMITED", reason: "quota_exhausted", retry_at }`,
+where `retry_at` is when the blocking limit resets and `error` says the same in
+words. Branch on `error_code` and `reason`, not on the text. The run stays cancelled:
 retrying with the same `idempotency_key` returns it again, so retry after
 `retry_at` with a new key. Discovery shows limits before a call: each
 `operations.listAvailable` execution target carries `limits`, one entry per
