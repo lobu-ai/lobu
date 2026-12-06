@@ -252,7 +252,7 @@ export default async (_ctx, client) => {
 };
 ```
 
-Docs: [Agent workspace](https://lobu.ai/guides/agent-prompts/) · [Guardrails](https://lobu.ai/guides/guardrails/) · [Security](https://lobu.ai/guides/security/)
+Docs: [Agent workspace](https://lobu.ai/guides/agent-prompts/) · [Policies](https://lobu.ai/guides/policies/) · [Security](https://lobu.ai/guides/security/)
 
 ### Automations
 
@@ -303,7 +303,7 @@ Permissions and audit stay on Lobu's gateway. Lobu MCP servers and the credentia
 
 The built-in `just-bash` and embedded execution modes are policy and convenience boundaries, not VMs for hostile code. Use a remote sandbox provider when the workload needs a stronger isolation boundary.
 
-Docs: [Security](https://lobu.ai/guides/security/) · [Secret proxy](https://lobu.ai/guides/secret-proxy/) · [Guardrails](https://lobu.ai/guides/guardrails/) · [Threat model](docs/SECURITY.md)
+Docs: [Security](https://lobu.ai/guides/security/) · [Secret proxy](https://lobu.ai/guides/secret-proxy/) · [Policies](https://lobu.ai/guides/policies/) · [Threat model](docs/SECURITY.md)
 
 ## Design partners
 
