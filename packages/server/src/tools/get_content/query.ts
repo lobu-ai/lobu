@@ -465,25 +465,29 @@ export async function fetchPendingContent(opts: {
   const policy = eventReadPolicySql(opts.restrictions, 'f', params);
   // The lateral lookup keeps the workspace queue on the outside of the join.
   // A plan driven by historical events could scan far beyond the pending work.
+  // LIMIT 1 fences the lookup so its only predicate is the primary key: queued
+  // rows are fresh writes the planner's statistics have rarely seen, and with
+  // the filters inside it probed idx_events_live_org_agent instead, walking
+  // every live row of the agent once per queued row.
   const matches = (select: string) => `
-    SELECT readable.*
+    SELECT ${select}
     FROM event_embedding_outbox q
-    JOIN LATERAL (
-      SELECT ${select}
-      FROM events f
-      WHERE f.id = q.event_id AND f.organization_id = q.organization_id
-        AND f.superseded_by IS NULL
-        AND ($2::text IS NULL OR f.metadata->>'agent_id' = $2::text)
-        AND ${hasEmbeddableTextSql('f')}
-        AND ${needsEmbeddingSql('f', model)}
-        AND ${policy}
-        ${scope.sql}
-        ${exact ? '' : buildFutureOccurredAtClause(null, null).sql}
-        ${!exact && opts.excludeWorkspaceAudit ? `AND ${INTERNAL_OPS_EXCLUSION_SQL}` : ''}
+    CROSS JOIN LATERAL (
+      SELECT e.*
+      FROM events e
+      WHERE e.id = q.event_id AND e.organization_id = q.organization_id
       LIMIT 1
-    ) readable ON true
+    ) f
     WHERE q.organization_id = $1
       AND ($3::bigint[] IS NULL OR q.event_id = ANY($3::bigint[]))
+      AND f.superseded_by IS NULL
+      AND ($2::text IS NULL OR f.metadata->>'agent_id' = $2::text)
+      AND ${hasEmbeddableTextSql('f')}
+      AND ${needsEmbeddingSql('f', model)}
+      AND ${policy}
+      ${scope.sql}
+      ${exact ? '' : buildFutureOccurredAtClause(null, null).sql}
+      ${!exact && opts.excludeWorkspaceAudit ? `AND ${INTERNAL_OPS_EXCLUSION_SQL}` : ''}
   `;
   const direction = args.sort_order === 'asc' ? 'ASC' : 'DESC';
   const orderBy = `COALESCE(f.occurred_at, f.created_at) ${direction}, f.id ${direction}`;
@@ -507,7 +511,7 @@ export async function fetchPendingContent(opts: {
     const rows = await cancellable(tx.unsafe<ContentRow>(`
       WITH pending_page AS MATERIALIZED (
         ${matches('f.id, COALESCE(f.occurred_at, f.created_at) AS sort_at')}
-        ORDER BY readable.sort_at ${direction}, readable.id ${direction}
+        ORDER BY sort_at ${direction}, f.id ${direction}
         LIMIT ${limit + 1} OFFSET ${offset}
       )
       ${buildContentQuery({
