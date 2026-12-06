@@ -364,15 +364,29 @@ This bridge supports action implementations and pinned native device manifests.
 Browser operations continue through `ctx.browser`, which additionally enforces
 declared origins, account binding and interactive page activation.
 
-The organization chooses what happens through its connector policies. Auto runs
-the action. Log runs it and records the run. Check holds it at `pending_check`
-until the calling agent confirms it meets the rule's note with
-`operations.confirm`; a caller that cannot confirm gets Ask instead. Ask holds
-it at `pending_approval` for a person. Block refuses it. Unmatched actions run
-automatically (Auto). To hold or block an action, add a rule. Rules apply to
-agents, connected apps and Automations, never to a person acting in the web
-app. Declaring an action as destructive does not hold it: holds come only from
-policy. OpenAPI-imported POST operations remain writes, even for
+The organization chooses what happens through its connector policies. Each rule
+picks one of five modes (`effect` in the API):
+
+- Auto (`auto`) runs the action.
+- Log only (`log`) runs it like Auto and records the deciding rule on the run's
+  card in Activity.
+- Check (`check`) holds it at `pending_check` with the rule's `note` and an
+  `expires_at` ten minutes out. Only the caller that started the run can release
+  it, with `operations.confirm({ run_id, statement })` and a 1–280 character
+  sentence saying why the action meets the note, or withdraw it with
+  `operations.cancel`. Confirming re-checks policy: a rule that now blocks
+  refuses the run, and one that now asks first withdraws it. An unconfirmed hold
+  times out, and a late confirm returns `check_expired`. Callers that cannot
+  confirm (Automation scripts, delegated steps, chat sends during an Automation
+  turn) get Ask first instead. A person never sees a Check.
+- Ask first (`approval`) holds it at `pending_approval` for a person.
+- Block (`deny`) refuses it.
+
+Unmatched actions run automatically (Auto). To hold or block an action, add a
+rule. Rules apply to agents, connected apps and Automations, never to a person
+acting in the web app. Usage limits, below, are the exception: they count a
+person's calls too. Declaring an action as destructive does not hold it: holds
+come only from policy. OpenAPI-imported POST operations remain writes, even for
 side-effect-free APIs such as classification.
 
 Manage organization connector rules as a collection at
@@ -440,6 +454,17 @@ allow never lifts Ask there. Approvers see the condition on the approval card
 and in Activity; the caller gets only the rule's `note`. Only this collection
 accepts `when`.
 
+A classifier condition is `{ classify, field, is, model? }`: it runs the
+workspace classifier named by `classify` on the text at `field` and holds when
+the predicted label is one of `is`. A rule takes at most two classifier
+conditions. An omitted `model` is filled in with the workspace default when the
+rule is saved, and saving checks the classifier and its labels. All classifier
+conditions on one action share a 3-second budget; a timeout, an error or an
+abstention counts as unknown. On a connector rule, unknown never lets an
+action through: it can't satisfy an `auto` rule, and a guardrail still
+applies. On the message, reply and tool-call hooks, unknown applies the rule.
+Discovery never calls the model.
+
 App and Automation collections hold guardrails. Their one grant is Always allow:
 an `auto` rule with a `principal_id`, one `connection_id` and one
 `operation_key`. It lifts Ask for that caller, including workspace Ask rules,
@@ -447,6 +472,19 @@ and never lifts Block, Check, Log or an allowed-actions list. An agent's Always
 allow also lifts Ask for the Automations it owns, except an Ask rule set for that
 Automation. A `local:`
 app key cannot be allowed; add a workspace rule instead.
+
+An agent or a personal access token can also carry an allowed-actions list,
+shown on the Policies page as "Only these". It limits which writes that caller
+may make: every write must be on the list, and reads are unaffected. Manage it
+at `/api/<workspace>/write-permissions/allowlists/<agent|pat>/<id>` (a token by
+its numeric ID) with `GET`, `PUT { revision, entries }` and
+`DELETE { revision }`; a stale revision returns HTTP 409. Only an owner/admin web
+session can manage it. A list holds up to 100 entries, each
+`{ action: "connector.execute", connection_id, operation_key, effect }` with
+`effect` `auto`, `log`, `check` or `approval`, or
+`{ action: "entity.update", entity_id }`. When several lists bind one call (an
+Automation's owning agent and a token, say), a write missing from any of them
+is refused and the strictest listed effect applies.
 
 Execute results carry `policy: { reason, rules, principal }`. `principal` names
 who the decision was made for (`kind`, `id`, `label`). `reason: "allowlist"`
@@ -456,8 +494,9 @@ Collection access requires a human owner/admin web session or an organization-
 bound PAT with the explicit `policies:write` scope. Only an owner/admin web
 session can mint that scope through the existing token-creation API. Ordinary
 OAuth/MCP admin tokens cannot grant it, and worker/agent identities cannot use
-it. Policy tokens do not approve pending operation runs. `lobu.config.js` and
-`lobu apply` do not yet manage this collection.
+it. Policy tokens do not approve pending operation runs. `lobu.config.ts` and
+`lobu apply` do not manage connector rules, guardrails or usage limits; they
+manage record write rules (`rulesFromFile`, see `docs/SECURITY.md`).
 
 The collection defaults to `hook=operation`. Add `hook=message_in`,
 `hook=reply_out`, or `hook=tool_call` to manage one agent loop hook. Each
@@ -473,6 +512,53 @@ inspect `/arguments`, and only tool-call rules accept `tools`, an optional
 list of 1–50 exact names or namespace wildcards such as `github__*`. An
 omitted `tools` list matches every tool. Invalid selections or rules return
 HTTP 400, and unauthorized requests return HTTP 403.
+
+#### Usage limits
+
+A usage limit counts calls to one or more actions over a period and decides
+what happens past its maximum. It counts calls made through Lobu, including a
+person's; browser steps a connector takes on its own count against the
+connector's action, not separately. Manage the workspace's limits as one
+collection at `/api/<workspace>/write-permissions/connector-actions?hook=operation_quota`,
+with the same access as the rule collection. `GET` returns
+`{ rules, revision, usage }`, where `usage` holds the current counts of shared
+limits by `budget_id`. `PUT { revision, rules }` replaces the collection
+(at most 64 limits; omitted limits are removed), and a stale revision returns
+HTTP 409. Each limit has:
+
+- `targets`: 1–50 `{ operation_key: "connector::action", connection_id? }`;
+  without `connection_id` a target matches every connection of the connector.
+- `max_calls`: a whole number from 1 to 10,000.
+- `per`: `pooled` (default) counts all targets together; `connection` keeps a
+  separate count for each connection. It can't change on a saved limit.
+- `window`: `{ kind: "calendar", unit: "day" | "week" | "month", timezone }`
+  with an IANA timezone (weeks start on Monday), or
+  `{ kind: "fixed", seconds }` from 60 to 31,536,000.
+- `on_exceed`: `deny` (default) blocks extra calls; `log` lets them run and
+  counts them as over the limit.
+- `keep_call_history`: when true (default false), each governed call is kept
+  for 30 days. Read it with
+  `GET .../connector-actions/<budget_id>/calls?limit=&cursor=`, which returns
+  `{ calls: [{ run_id, outcome, decided_at }], next_cursor }` for runs the
+  reader can see; `outcome` is `admitted`, `over` or `refused`.
+
+More than four limits on one action and connection are rejected. A call is
+counted once, when its run is claimed for dispatch after policy admits it, so
+an approved run counts when it runs. Dry runs and browser steps inside an
+admitted action are not counted. A new `max_calls` applies at once; a new
+window applies from the next period, after the current one resets.
+
+A blocked call returns
+`{ status: "cancelled", error: "Blocked by usage limit", error_code: "RATE_LIMITED", reason: "quota_exhausted", retry_at }`,
+where `retry_at` is when the blocking limit resets. The run stays cancelled:
+retrying with the same `idempotency_key` returns it again, so retry after
+`retry_at` with a new key. Discovery shows limits before a call: each
+`operations.listAvailable` execution target carries `limits`, one entry per
+matching limit, `{ on_exceed: "log" }` or
+`{ on_exceed: "deny", exhausted, reset_at }`. A person signed in to the web app
+instead gets the full entry (`budget_id`, `per`, `window`, `max_calls`,
+`on_exceed`, `used`, `remaining`, `reset_at`) for a per-connection limit on a
+connection they created.
 
 For binary inputs, use `fileInputSchema` from `@lobu/connector-sdk` on the
 file-valued field, for example `image: fileInputSchema({ maxBytes: 5 * 1024 *
