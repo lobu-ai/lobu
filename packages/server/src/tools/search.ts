@@ -2007,26 +2007,29 @@ async function countSemanticPending(gate: AuthzScope, ctx: RecallContext): Promi
   const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout;
   // LIMIT inside the lateral lookup keeps the workspace queue on the outside
   // of the join. Stale statistics can otherwise put all historical events first.
+  // It also fences the lookup so its only predicate is the primary key: with
+  // the filters inside, fresh queued rows led the planner to probe
+  // idx_events_live_org_agent, walking the agent's live rows per queued row.
   try {
     const [row] = await boundedQuery<{ count: number }>(getDb(), `
       SELECT (SELECT count(*)::int FROM (
         SELECT 1 FROM event_embedding_outbox q
-        JOIN LATERAL (
-          SELECT 1 FROM events f
-          WHERE f.id = q.event_id AND f.organization_id = q.organization_id
-            AND f.superseded_by IS NULL
-            AND ($3::text IS NULL OR f.metadata->>'agent_id' = $3::text)
-            AND ${hasEmbeddableTextSql('f')}
-            AND ${needsEmbeddingSql('f', model)}
-            AND ${INTERNAL_OPS_EXCLUSION_SQL}
-            AND ${RECALL_BOOKKEEPING_EXCLUSION_SQL}
-            AND ${readPredicate}
-            ${ctx.excludeWorkspaceAudit ? `AND NOT (f.metadata ? '_lobu_workspace_audit')` : ''}
-            ${visibility.sql}
-            ${entityPredicate}
+        CROSS JOIN LATERAL (
+          SELECT e.* FROM events e
+          WHERE e.id = q.event_id AND e.organization_id = q.organization_id
           LIMIT 1
-        ) visible_event ON true
+        ) f
         WHERE q.organization_id = $1
+          AND f.superseded_by IS NULL
+          AND ($3::text IS NULL OR f.metadata->>'agent_id' = $3::text)
+          AND ${hasEmbeddableTextSql('f')}
+          AND ${needsEmbeddingSql('f', model)}
+          AND ${INTERNAL_OPS_EXCLUSION_SQL}
+          AND ${RECALL_BOOKKEEPING_EXCLUSION_SQL}
+          AND ${readPredicate}
+          ${ctx.excludeWorkspaceAudit ? `AND NOT (f.metadata ? '_lobu_workspace_audit')` : ''}
+          ${visibility.sql}
+          ${entityPredicate}
         ORDER BY q.next_attempt_at, q.enqueued_at, q.event_id
         LIMIT ${SEMANTIC_PENDING_LIMIT + 1}
       ) visible) AS count
