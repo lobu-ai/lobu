@@ -8,9 +8,14 @@ import { scanForPii, scanForSecret } from "../utils/sensitive-content-scan";
  * - `{ field, op, value? }` compares the value at a JSON pointer.
  * - `{ scan, field }` runs the shared secret or PII detector on it.
  * - `{ classify, field, is, model }` asks a workspace classifier (a model call)
- *   whether the value at the pointer is one of `is`. Field and scan conditions
- *   are pure and re-run wherever the evaluator runs; a classify result is
- *   computed once at admission and handed in by the caller (`classified`).
+ *   whether the value at the pointer is one of `is`.
+ * - `{ code }` runs a policy file whose default export gets the call (its
+ *   input, caller, person and conversation) and returns true or false. Only
+ *   permission rules on connector actions carry one.
+ *
+ * Field and scan conditions are pure and re-run wherever the evaluator runs; a
+ * classify or code result is computed outside any lock and handed in by the
+ * caller (`classified`).
  */
 
 const POLICY_CONDITION_OPS = [
@@ -30,6 +35,8 @@ type PolicyConditionScan = (typeof POLICY_CONDITION_SCANS)[number];
 
 const MAX_POLICY_CONDITIONS = 8;
 const MAX_CLASSIFY_CONDITIONS = 2;
+/** The same bound as a custom usage-limit file (`policies/custom.ts`). */
+const MAX_CODE_SOURCE_BYTES = 16 * 1024;
 const MAX_POINTER_LENGTH = 512;
 const MAX_VALUE_BYTES = 4096;
 
@@ -41,12 +48,19 @@ export type PolicyClassifyCondition = {
 	model?: string;
 };
 
+/** A policy file deciding the condition for the call, as its source. */
+export type PolicyCodeCondition = { code: string };
+
 export type PolicyCondition =
 	| { field: string; op: PolicyConditionOp; value?: unknown }
 	| { scan: PolicyConditionScan; field: string }
-	| PolicyClassifyCondition;
+	| PolicyClassifyCondition
+	| PolicyCodeCondition;
 
-/** A classify condition's result for one operation input. */
+/** A condition the evaluator cannot decide itself: its result is handed in. */
+export type DeferredPolicyCondition = PolicyClassifyCondition | PolicyCodeCondition;
+
+/** A classify or code condition's result for one call. */
 export type ClassifyOutcome = "holds" | "not" | "unknown";
 
 /** A rule's conditions as stored: a 1-8 element array, or null for none. */
@@ -116,8 +130,17 @@ function needsValue(op: PolicyConditionOp): "array" | "string" | "json" | null {
  * One condition from a request, validated. Throws an error whose message names
  * the offending field (`when[1].op`), so a PUT can answer 400 with it.
  */
-function parseCondition(raw: unknown, path: string): PolicyCondition {
+function parseCondition(raw: unknown, path: string, allowCode: boolean): PolicyCondition {
 	if (!isRecord(raw)) throw new Error(`${path} must be an object.`);
+	if ("code" in raw) {
+		if (!allowCode) throw new Error(`${path}.code: code conditions are only accepted on connector permission rules.`);
+		const extra = Object.keys(raw).find((key) => key !== "code");
+		if (extra) throw new Error(`${path}.${extra} is not accepted on a code condition (code).`);
+		if (typeof raw.code !== "string" || raw.code.trim() === "" || Buffer.byteLength(raw.code) > MAX_CODE_SOURCE_BYTES) {
+			throw new Error(`${path}.code must be a policy file's source of at most ${MAX_CODE_SOURCE_BYTES / 1024} KB.`);
+		}
+		return { code: raw.code };
+	}
 	if (typeof raw.field !== "string" || pointerTokens(raw.field) === null) {
 		throw new Error(
 			`${path}.field must be a JSON pointer such as "/to" (at most ${MAX_POINTER_LENGTH} characters).`,
@@ -187,7 +210,7 @@ function parseCondition(raw: unknown, path: string): PolicyCondition {
 
 /** A canonical copy, so equal conditions compare and store identically. */
 function canonicalCondition(condition: PolicyCondition): PolicyCondition {
-	if ("classify" in condition) return condition;
+	if ("classify" in condition || "code" in condition) return condition;
 	if ("scan" in condition) return { scan: condition.scan, field: condition.field };
 	return condition.value === undefined
 		? { field: condition.field, op: condition.op }
@@ -196,15 +219,19 @@ function canonicalCondition(condition: PolicyCondition): PolicyCondition {
 
 /**
  * A rule's `when` from a request: 1-8 conditions, all of which must hold.
- * Throws an error naming the offending field.
+ * Throws an error naming the offending field. `code` admits a code condition,
+ * which only connector permission rules may carry.
  */
-export function parsePolicyConditions(raw: unknown, path = "when"): PolicyCondition[] {
+export function parsePolicyConditions(raw: unknown, path = "when", options: { code?: boolean } = {}): PolicyCondition[] {
 	if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_POLICY_CONDITIONS) {
 		throw new Error(`${path} must list 1-${MAX_POLICY_CONDITIONS} conditions.`);
 	}
-	const conditions = raw.map((item, index) => canonicalCondition(parseCondition(item, `${path}[${index}]`)));
+	const conditions = raw.map((item, index) => canonicalCondition(parseCondition(item, `${path}[${index}]`, options.code === true)));
 	if (conditions.filter((condition) => "classify" in condition).length > MAX_CLASSIFY_CONDITIONS) {
 		throw new Error(`${path} may hold at most ${MAX_CLASSIFY_CONDITIONS} classify conditions.`);
+	}
+	if (conditions.filter((condition) => "code" in condition).length > 1) {
+		throw new Error(`${path} may hold at most one code condition.`);
 	}
 	return conditions;
 }
@@ -275,20 +302,20 @@ function scanHolds(scan: PolicyConditionScan, value: unknown): boolean {
 /**
  * Whether every stored condition holds for `input`. "unknown" when the input
  * is not known (discovery), a stored condition cannot be read, or a classify
- * condition has no known result; the caller then decides strictly, so an
- * unknown condition never grants. A condition that is false wins over an
- * unknown one. `classified` answers a classify condition by its index in the
- * stored list; without it every classify condition is unknown.
+ * or code condition has no known result; the caller then decides strictly, so
+ * an unknown condition never grants. A condition that is false wins over an
+ * unknown one. `classified` answers a classify or code condition by its index
+ * in the stored list; without it every such condition is unknown.
  */
 export function policyConditionsHold(
 	conditions: StoredPolicyConditions,
 	input: Record<string, unknown> | null | undefined,
-	classified?: (index: number, condition: PolicyClassifyCondition) => ClassifyOutcome,
+	classified?: (index: number, condition: DeferredPolicyCondition) => ClassifyOutcome,
 ): boolean | "unknown" {
 	if (conditions == null) return true;
 	let parsed: PolicyCondition[];
 	try {
-		parsed = parsePolicyConditions(conditions);
+		parsed = parsePolicyConditions(conditions, "when", { code: true });
 	} catch {
 		return "unknown";
 	}
@@ -296,6 +323,10 @@ export function policyConditionsHold(
 	const document = input ?? {};
 	const pending: number[] = [];
 	for (const [index, condition] of parsed.entries()) {
+		if ("code" in condition) {
+			pending.push(index);
+			continue;
+		}
 		const tokens = pointerTokens(condition.field);
 		const value = tokens === null ? undefined : resolvePointer(document, tokens);
 		if ("classify" in condition) {
@@ -309,7 +340,7 @@ export function policyConditionsHold(
 	}
 	let result: boolean | "unknown" = true;
 	for (const index of pending) {
-		const outcome = classified?.(index, parsed[index] as PolicyClassifyCondition) ?? "unknown";
+		const outcome = classified?.(index, parsed[index] as DeferredPolicyCondition) ?? "unknown";
 		if (outcome === "not") return false;
 		if (outcome === "unknown") result = "unknown";
 	}

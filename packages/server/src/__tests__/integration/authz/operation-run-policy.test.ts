@@ -3,10 +3,11 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import {
   applyRunConnectorPolicyAtClaim,
   CONNECTOR_PARENT_RUN_METADATA_KEY,
+  evaluateRunPolicies,
   resolveRunConnectorPolicy,
 } from '../../../authz/operation-run-policy';
 import { quotaCounterKey, type QuotaRule } from '../../../authz/operation-quota';
-import { evaluateRunPolicies, quotaRefusalMessage } from '../../../authz/operation-quota-admission';
+import { quotaRefusalMessage } from '../../../authz/operation-quota-admission';
 import { PolicyEvaluationNeeded } from '../../../policies/custom';
 import type { Env } from '../../../index';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
@@ -88,6 +89,55 @@ async function state(runId: number) {
 }
 
 describe('operation policy at durable dispatch', () => {
+  it.each(['permission', 'custom limit'] as const)('revalidates conversation facts after concurrent %s claims serialize', async (kind) => {
+    const agent = await createTestAgent({ organizationId, ownerUserId: ownerId });
+    const conversation = { agent_id: agent.agentId, platform: 'slack', conversation_id: 'slack:concurrent-policy', kind: 'platform' };
+    const operationKey = qualifiedOperationKey(connectorKey, 'perform');
+    if (kind === 'permission') {
+      await upsertEntityApprovalPolicy(organizationId, {
+        resourceClass: 'connector_action', kind: 'guardrail', connectorKey, operationKey,
+        effects: { execute: 'deny' },
+        condition: [{ code: `export default ({ conversation }) => conversation.operations.includes(${JSON.stringify(operationKey)});` }],
+      });
+    }
+    const budgetId = crypto.randomUUID();
+    const limit = kind === 'permission'
+      ? { per: 'pooled', max_calls: 10, window: { kind: 'fixed', seconds: 3600 }, keep_call_history: true }
+      : { policy: 'custom', config: {}, source: 'export default ({ call }) => ({ key: String(call.conversation.operations.length), max: 10, window: { kind: "fixed", seconds: 3600 } });' };
+    const [quota] = await sql`INSERT INTO write_approval_policies (organization_id, resource_class, kind, hook, condition)
+      VALUES (${organizationId}, 'connector_action', 'guardrail', 'operation_quota',
+        ${sql.json([{ budget_id: budgetId, targets: [{ operation_key: operationKey }], ...limit }])}) RETURNING id`;
+    await sql`INSERT INTO write_policy_action_effects (policy_id, action, effect) VALUES (${quota.id}, 'execute', 'deny')`;
+    const ids = await Promise.all([0, 1].map(() => run({ approval: 'approved', principalKind: 'agent', principalId: agent.agentId,
+      metadata: { policy_conversation: conversation } })));
+    for (const id of ids) await evaluateRunPolicies(organizationId, id);
+    let secondPid: number | undefined;
+    let second!: Promise<{ admitted?: boolean; error?: unknown }>;
+    // The first claim has recorded the operation but not committed it. The
+    // second reads empty history, then waits on the same admission locks.
+    await sql.begin(async tx => {
+      expect(await applyRunConnectorPolicyAtClaim({ organizationId, runId: ids[0]!, sql: tx })).toBe(true);
+      second = sql.begin(async other => {
+        secondPid = (await other`SELECT pg_backend_pid() AS pid`)[0]!.pid;
+        return applyRunConnectorPolicyAtClaim({ organizationId, runId: ids[1]!, sql: other });
+      }).then(admitted => ({ admitted }), error => ({ error }));
+      await expect.poll(async () => secondPid !== undefined &&
+        (await sql`SELECT wait_event_type FROM pg_stat_activity WHERE pid = ${secondPid}`)[0]?.wait_event_type === 'Lock',
+      { interval: 5, timeout: 200 }).toBe(true);
+    });
+    expect((await second).error).toBeInstanceOf(PolicyEvaluationNeeded);
+    expect(await state(ids[1]!)).toMatchObject({ status: 'pending', approval_status: 'approved' });
+    expect((await sql`SELECT run_metadata FROM runs WHERE id = ${ids[1]!}`)[0]!.run_metadata).not.toHaveProperty('operation_quota_receipt');
+    expect(await sql`SELECT count FROM rate_limits WHERE key LIKE ${'%' + budgetId + '%"used"%'}`).toEqual([{ count: 1 }]);
+    await evaluateRunPolicies(organizationId, ids[1]!);
+    expect(await admit(ids[1]!)).toBe(kind !== 'permission');
+    expect((await sql`SELECT policy_operations FROM public.conversations WHERE organization_id = ${organizationId}
+      AND agent_id = ${agent.agentId} AND platform = 'slack' AND conversation_id = ${conversation.conversation_id}`)[0]!.policy_operations)
+      .toEqual({ [operationKey]: ids[0] });
+    expect(await sql`SELECT count FROM rate_limits WHERE key LIKE ${'%' + budgetId + '%"used"%'}`)
+      .toEqual(kind === 'permission' ? [{ count: 1 }] : [{ count: 1 }, { count: 1 }]);
+  });
+
   it('arbitrates the last slot across public runs, preserves human approval and replays each decision once',async()=>{
     const budget_id=crypto.randomUUID();
     const config={budget_id,targets:[{operation_key:qualifiedOperationKey(connectorKey,"perform")}],per:"pooled",max_calls:1,window:{kind:"fixed",seconds:900},keep_call_history:true};

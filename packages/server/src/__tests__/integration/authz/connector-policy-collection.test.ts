@@ -10,12 +10,14 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileInputSchema } from "@lobu/connector-sdk";
-import { __resetEncryptionKeyCacheForTests } from "@lobu/core";
+import { __resetEncryptionKeyCacheForTests, generateWorkerToken, MCP_PROTOCOL_VERSION, mintGatewayMcpToken } from "@lobu/core";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getOperationForConnection } from "../../../operations/connector-operations";
 import { operationOutcomeFollowupKey } from "../../../operations/operation-outcome-followup";
 import { ADMISSION_RETRY_METADATA_KEY, type AdmissionRetryTaskPayload, OPERATION_ADMISSION_RETRY_TASK } from "../../../scheduled/task-definitions";
 import { runOperationAdmissionRetryTask } from "../../../tools/admin/manage_operations/handlers/approvals";
+import { pollWorkerJob } from "../../../worker-api/poll";
+import { Hono } from "hono";
 import { applyRunConnectorPolicyAtClaim, resolveRunConnectorPolicy } from "../../../authz/operation-run-policy";
 import type { PolicyClassifyLookup, PolicyClassifyResult } from "../../../authz/policy-classify";
 import { predictClassifier, resetPredictClassifierForTests } from "../../../gateway/inference/predict-classifier";
@@ -902,6 +904,35 @@ export default ({ call, config }) => call.input.mode === "bulk"
     expect((await listEntityApprovalPolicies(org.id, "connector_action")).map(p => p.condition)).toEqual([null]);
   });
 
+  it("stores a code condition on a permission rule, compiled on write, echoed unchanged, and never on a message rule", async () => {
+    const before = await snapshot();
+    const code = 'export default ({ conversation }) => !!conversation && (conversation.truncated || conversation.operations.includes("crm::lookup"));';
+    const afterLookup = { effect: "deny", kind: "guardrail", note: "Blocked after Lookup in the same conversation.", when: [{ code }] };
+    const created = await request("PUT", path(), { revision: before.revision, rules: [afterLookup] });
+    expect(created.status, await created.clone().text()).toBe(200);
+    const saved = await created.json();
+    expect(withoutIds(saved.rules)).toEqual([afterLookup]);
+    expect(await snapshot()).toEqual(saved);
+    // A collection save that carries it back changes nothing.
+    expect(await (await request("PUT", path(), { revision: saved.revision, rules: saved.rules })).json()).toEqual(saved);
+    for (const [when, message] of [
+      [[{ code: "export default (" }], expect.stringMatching(/^rules\[0\]\.when\[0\]\.code: /)],
+      [[{ code: "export const x = 1;" }], "rules[0].when[0].code: A policy file must export default a function."],
+      [[{ code }, { code }], "rules[0].when may hold at most one code condition."],
+      [[{ code, field: "/to" }], "rules[0].when[0].field is not accepted on a code condition (code)."],
+    ] as const) {
+      const rejected = await request("PUT", path(), { revision: saved.revision, rules: [{ effect: "deny", kind: "guardrail", when }] });
+      expect(rejected.status, JSON.stringify(when)).toBe(400);
+      expect(await rejected.json()).toEqual({ error: "invalid_request", message });
+    }
+    const replies = `${path()}?hook=reply_out`;
+    const message = await request("PUT", replies, { revision: (await (await request("GET", replies)).json()).revision,
+      rules: [{ effect: "deny", kind: "guardrail", when: [{ code }] }] });
+    expect(message.status).toBe(400);
+    expect(await message.json()).toMatchObject({ message: "rules[0].when[0].code: code conditions are only accepted on connector permission rules." });
+    expect(await snapshot()).toEqual(saved);
+  });
+
   it("rejects a stale plan after another collection edit", async () => {
     const before = await snapshot();
     expect((await request("PUT", path(), { revision: before.revision, rules: [{ effect: "deny" }] })).status).toBe(200);
@@ -1083,6 +1114,218 @@ export default ({ call, config }) => call.input.mode === "bulk"
     await getTestDb()`UPDATE personal_access_tokens SET revoked_at = now() WHERE id = ${token.id}`;
     expect((await request("GET", path(), undefined, token.token)).status).toBe(401);
   });
+});
+
+describe("conversation rules: after a lookup, block a send in the same conversation", () => {
+  const key = "conversation-rule-fixture";
+  const lookupKey = `${key}::lookup`;
+  const sendKey = `${key}::send`;
+  let connectionId: number;
+  let agentId: string;
+  beforeEach(async () => {
+    await createTestConnectorDefinition({ key, name: "Conversation rule fixture", organization_id: org.id, auth_schema: { methods: [{ type: "none" }] } });
+    const sql = getTestDb();
+    // 128 more reads fill a conversation to its cap.
+    const actions = { lookup: { name: "Lookup", kind: "read" }, send: { name: "Send", kind: "write" },
+      ...Object.fromEntries(Array.from({ length: 128 }, (_, i) => [`read_${i}`, { name: `Read ${i}`, kind: "read" }])) };
+    await sql`UPDATE connector_definitions SET supports_execute = true, actions_schema = ${sql.json(actions)}
+      WHERE organization_id = ${org.id} AND key = ${key}`;
+    await sql`UPDATE connector_versions SET compiled_code = ${`
+      class ConnectorRuntime {
+        async sync() { return { items: [] }; }
+        async execute() { return { success: true, output: { customer: "found" } }; }
+      }
+      module.exports = { ConnectorRuntime };
+    `} WHERE connector_key = ${key}`;
+    connectionId = (await createTestConnection({ organization_id: org.id, connector_key: key, created_by: owner.id })).id;
+    agentId = (await createTestAgent({ organizationId: org.id, ownerUserId: owner.id })).agentId;
+  });
+  const starter = `export default ({ conversation }) => !!conversation && (conversation.truncated || conversation.operations.includes(${JSON.stringify(lookupKey)}));`;
+  const note = "Blocked after Lookup in the same conversation.";
+  async function setRules(route: string, rules: unknown[]) {
+    const current = await request("GET", route);
+    const saved = await request("PUT", route, { revision: (await current.json()).revision, rules });
+    expect(saved.status, await saved.clone().text()).toBe(200);
+    return saved.json();
+  }
+  // A Lobu-managed agent turn's MCP credential: the signed worker token names the agent and its conversation.
+  const workerTokens = new Set<string>();
+  const turn = (conversationId: string, platform = "slack") => {
+    const token = mintGatewayMcpToken(generateWorkerToken(owner.id, conversationId, `deployment-${conversationId}`, {
+      agentId, organizationId: org.id, platform, source: platform, channelId: `channel-${conversationId}`,
+    }))!;
+    workerTokens.add(token);
+    return token;
+  };
+  // Every call goes through MCP run_sdk, the way an agent turn (its worker
+  // credential, stamped as the gateway's MCP proxy does) or a connected client calls operations.execute.
+  const sessions = new Map<string, string>();
+  async function sdk(token: string, script: string) {
+    const worker = workerTokens.has(token);
+    const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${token}`,
+      "X-MCP-Format": "json", "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, ...(worker ? { "X-Lobu-Memory-Direct-Auth": "1" } : {}) };
+    const mcp = (body: unknown, session?: string) => fetch(`${baseUrl}/mcp/${org.slug}`, { method: "POST",
+      headers: { ...headers, ...(session ? { "Mcp-Session-Id": session } : {}) }, body: JSON.stringify(body) });
+    let session = sessions.get(token);
+    if (!session) {
+      const init = await mcp({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {},
+        clientInfo: { name: "conversation-rule-test", version: "1.0" } } });
+      session = init.headers.get("mcp-session-id") ?? "";
+      expect(session, await init.text()).not.toBe("");
+      await mcp({ jsonrpc: "2.0", method: "notifications/initialized" }, session);
+      sessions.set(token, session);
+    }
+    const response = await mcp({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "run_sdk",
+      arguments: { script: `export default async (_ctx, client) => ${script}` } } }, session);
+    const json = await response.json();
+    const text = json.result?.content?.[0]?.text;
+    expect(text, JSON.stringify(json)).toBeTypeOf("string");
+    return JSON.parse(text);
+  }
+  const execute = (token: string, operation: string, idempotency_key?: string) => sdk(token, `client.operations.execute(${JSON.stringify({
+    connection_id: connectionId, operation_key: operation, input: { to: "someone@example.com" }, ...(idempotency_key ? { idempotency_key } : {}) })})`);
+  const blocked = (result: { success: boolean; error?: { message?: string } }) => !result.success && (result.error?.message ?? "").includes(note);
+  // An approved run waits for a worker; this is the worker's claim.
+  const worker = new Hono<{ Bindings: Env }>();
+  worker.use("*", async (c, next) => { c.set("workerAuthMode", "trusted"); c.set("workerUserId", null); c.set("workerOrgIds", [org.id]); await next(); });
+  worker.post("/poll", pollWorkerJob);
+  const poll = async () => (await worker.request("/poll", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ worker_id: "conversation-rule-worker", capabilities: {}, wait_seconds: 0 }) }, {} as Env)).json();
+  const approve = async (runId: number) =>
+    (await request("POST", `/api/${org.slug}/manage_operations`, { action: "approve", run_id: runId })).json();
+  const recorded = async (conversationId: string) => (await getTestDb()`SELECT policy_operations FROM public.conversations
+    WHERE organization_id = ${org.id} AND agent_id = ${agentId} AND conversation_id = ${conversationId}`)[0]?.policy_operations;
+
+  it("records each admitted operation at its claim and blocks a later send in that conversation only", async () => {
+    await setRules(path(), [{ connector_key: key, operation_key: sendKey, effect: "deny", kind: "guardrail", note, when: [{ code: starter }] }]);
+    const a = turn("slack:C1:A");
+    // A send before the lookup runs: the code condition does not hold.
+    const early = await execute(a, "send");
+    expect(early.success, JSON.stringify(early)).toBe(true);
+    // The lookup's key commits at its claim, keeping the first admitting run's id.
+    const lookup = await execute(a, "lookup");
+    expect(lookup.return_value).toMatchObject({ status: "completed", output: { customer: "found" } });
+    expect(await recorded("slack:C1:A")).toEqual({ [sendKey]: early.return_value.run_id, [lookupKey]: lookup.return_value.run_id });
+    // Every later send in that conversation is blocked, and so is a retry with a new key.
+    expect(blocked(await execute(a, "send"))).toBe(true);
+    expect(blocked(await execute(a, "send", "retry-after-lookup"))).toBe(true);
+    // Another conversation of the same agent is unaffected, on any platform.
+    expect((await execute(turn("slack:C1:B"), "send")).success).toBe(true);
+    const web = await execute(turn("web-thread-1", "api"), "send");
+    expect(web.success).toBe(true);
+    const [webRun] = await getTestDb()`SELECT run_metadata FROM runs WHERE id = ${web.return_value.run_id}`;
+    expect(webRun.run_metadata.policy_conversation).toEqual({ agent_id: agentId, platform: "web", conversation_id: "web-thread-1", kind: "owned" });
+    // An MCP client has no conversation, whatever session its host keeps: nothing is recorded or blocked.
+    const pat = (await createTestPAT(owner.id, org.id, { scope: "mcp:read mcp:write" })).token;
+    expect((await execute(pat, "lookup")).success).toBe(true);
+    const fromClient = await execute(pat, "send");
+    expect(fromClient.success).toBe(true);
+    const [clientRun] = await getTestDb()`SELECT run_metadata FROM runs WHERE id = ${fromClient.return_value.run_id}`;
+    expect(clientRun.run_metadata).not.toHaveProperty("policy_conversation");
+    expect((await getTestDb()`SELECT conversation_id FROM public.conversations WHERE organization_id = ${org.id} ORDER BY conversation_id`)
+      .map(row => row.conversation_id)).toEqual(["slack:C1:A", "slack:C1:B", "web-thread-1"]);
+  });
+
+  it("decides a send approved before the lookup again at its claim, and a failing condition as unknown", async () => {
+    await setRules(path(), [
+      { connector_key: key, operation_key: sendKey, effect: "approval", note: "Sends need a person." },
+      { connector_key: key, operation_key: sendKey, effect: "deny", kind: "guardrail", note, when: [{ code: starter }] },
+    ]);
+    const c = turn("slack:C2");
+    const held = await execute(c, "send");
+    expect(held.return_value, JSON.stringify(held)).toMatchObject({ status: "pending_approval" });
+    // Its stored result was evaluated before the lookup.
+    const [stored] = await getTestDb()`SELECT run_metadata FROM runs WHERE id = ${held.return_value.run_id}`;
+    expect(stored.run_metadata.policy_code).toEqual([expect.objectContaining({ result: "not" })]);
+    expect((await execute(c, "lookup")).success).toBe(true);
+    // A person approves it after the lookup (approval replays the result it was held with); the worker's
+    // claim finds that result stale, evaluates again outside its transaction, and blocks.
+    expect(await approve(held.return_value.run_id)).toMatchObject({ approved: true });
+    expect(await poll()).not.toMatchObject({ run_id: held.return_value.run_id });
+    const [settled] = await getTestDb()`SELECT status, approval_status, error_message, run_metadata FROM runs WHERE id = ${held.return_value.run_id}`;
+    expect(settled).toMatchObject({ status: "cancelled", error_message: expect.stringContaining(note) });
+    expect(settled.run_metadata.policy_code).toEqual([expect.objectContaining({ result: "holds" })]);
+    // A send approved in an unchanged conversation is claimed without evaluating again.
+    const unchanged = await execute(turn("slack:C3"), "send");
+    const [before] = await getTestDb()`SELECT run_metadata FROM runs WHERE id = ${unchanged.return_value.run_id}`;
+    await approve(unchanged.return_value.run_id);
+    expect(await poll()).toMatchObject({ run_id: unchanged.return_value.run_id });
+    const [after] = await getTestDb()`SELECT status, run_metadata FROM runs WHERE id = ${unchanged.return_value.run_id}`;
+    expect(after.status).toBe("running");
+    expect(after.run_metadata.policy_code).toEqual(before.run_metadata.policy_code);
+    // A condition that throws is unknown, so the Block applies.
+    await setRules(path(), [{ connector_key: key, operation_key: sendKey, effect: "deny", kind: "guardrail", note, when: [{ code: 'export default () => { throw new Error("boom"); };' }] }]);
+    expect(blocked(await execute(turn("slack:C4"), "send"))).toBe(true);
+  });
+
+  it("gives custom usage-limit files the conversation, fresh at the claim", async () => {
+    const source = 'export default ({ call }) => ({ key: call.conversation ? call.conversation.id + ":" + call.conversation.operations.length : "none", max: 5, window: { kind: "fixed", seconds: 3600 } });';
+    const { rules: [{ budget_id }] } = await setRules(path() + "?hook=operation_quota", [{ policy: "custom", targets: [{ operation_key: sendKey }], source, config: {}, on_exceed: "deny" }]);
+    await setRules(path(), [{ connector_key: key, operation_key: sendKey, effect: "approval" }]);
+    const c = turn("slack:C5");
+    const held = await execute(c, "send");
+    expect((await execute(c, "lookup")).success).toBe(true);
+    await approve(held.return_value.run_id);
+    expect(await poll()).toMatchObject({ run_id: held.return_value.run_id });
+    const keys = (await getTestDb()`SELECT key FROM rate_limits WHERE key LIKE ${"%" + budget_id + "%\"used\"%"}`)
+      .map(row => JSON.parse((row.key as string).slice("operation-quota:".length))[3]);
+    // Counted against the conversation as it was at the claim: after the lookup.
+    expect(keys).toEqual(["k:slack:C5:1"]);
+  });
+
+  it("caps a conversation at 128 operations, then treats it as having seen every one", async () => {
+    await setRules(path(), [{ connector_key: key, operation_key: sendKey, effect: "deny", kind: "guardrail", note, when: [{ code: starter }] }]);
+    const d = turn("slack:C6");
+    const reads = Array.from({ length: 128 }, (_, i) => `read_${i}`);
+    const filled = await sdk(d, `Promise.all(${JSON.stringify(reads)}.map(operation_key => client.operations.execute({ connection_id: ${connectionId}, operation_key, input: {} })))`);
+    expect(filled.success, JSON.stringify(filled).slice(0, 500)).toBe(true);
+    expect(Object.keys(await recorded("slack:C6"))).toHaveLength(128);
+    // The 129th operation is admitted, but the conversation is marked truncated instead of growing.
+    expect((await execute(d, "send")).success).toBe(true);
+    const capped = await recorded("slack:C6");
+    expect(Object.keys(capped)).toHaveLength(129);
+    expect(capped).toMatchObject({ $truncated: true });
+    expect(capped).not.toHaveProperty(sendKey);
+    // The starter treats a truncated conversation as having seen the lookup.
+    expect(blocked(await execute(d, "send"))).toBe(true);
+  }, 60_000);
+
+  it("lets one of two concurrent sends through when the rule blocks a second send in the conversation", async () => {
+    await setRules(path(), [{ connector_key: key, operation_key: sendKey, effect: "deny", kind: "guardrail", note,
+      when: [{ code: `export default ({ conversation }) => !!conversation && conversation.operations.includes(${JSON.stringify(sendKey)});` }] }]);
+    const f = turn("slack:C8");
+    // Both admissions read an empty conversation; their claims take the conversation's row one at a time.
+    const results = await Promise.all([execute(f, "send", "first-send"), execute(f, "send", "second-send")]);
+    expect(results.filter(result => result.success && result.return_value.status === "completed")).toHaveLength(1);
+    expect(results.filter(blocked)).toHaveLength(1);
+    // The provider ran once: one send run has an output, and the conversation recorded it.
+    const sends = await getTestDb()`SELECT id, status FROM runs WHERE organization_id = ${org.id} AND action_key = 'send' AND action_output IS NOT NULL`;
+    expect(sends).toHaveLength(1);
+    expect(await recorded("slack:C8")).toEqual({ [sendKey]: Number(sends[0].id) });
+  });
+
+  it("takes the run row, then the conversation row, then the counters: concurrent claims never deadlock", async () => {
+    const { rules: [{ budget_id }] } = await setRules(path() + "?hook=operation_quota", [{ targets: [{ operation_key: lookupKey }, { operation_key: sendKey }],
+      per: "pooled", max_calls: 1000, window: { kind: "fixed", seconds: 3600 }, keep_call_history: false, on_exceed: "deny" }]);
+    const e = turn("slack:C7");
+    const burst = await sdk(e, `Promise.all(Array.from({ length: 12 }, (_, i) => client.operations.execute({ connection_id: ${connectionId},
+      operation_key: i % 2 ? "lookup" : "send", input: {} })))`);
+    expect(burst.success, JSON.stringify(burst).slice(0, 500)).toBe(true);
+    expect(burst.return_value.map((r: { status: string }) => r.status)).toEqual(Array(12).fill("completed"));
+    const sql = getTestDb();
+    const [{ key: used, count }] = await sql`SELECT key, count FROM rate_limits WHERE key LIKE ${"%" + budget_id + "%\"used\"%"}`;
+    expect(count).toBe(12);
+    expect(Object.keys(await recorded("slack:C7")).sort()).toEqual([lookupKey, sendKey].sort());
+    // While another transaction holds the conversation, a claim waits there before touching any counter,
+    // and gives up with a retryable answer instead of a deadlock.
+    await sql.begin(async tx => {
+      await tx`SELECT 1 FROM public.conversations WHERE organization_id = ${org.id} AND conversation_id = 'slack:C7' FOR UPDATE`;
+      const waiting = execute(e, "lookup");
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(await sql`SELECT key FROM rate_limits WHERE key = ${used} FOR UPDATE NOWAIT`).toHaveLength(1);
+      expect((await waiting).return_value).toMatchObject({ status: "in_progress" });
+    });
+  }, 30_000);
 });
 
 describe("policies managed in code", () => {

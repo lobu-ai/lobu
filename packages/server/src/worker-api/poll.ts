@@ -39,8 +39,7 @@ import {
 } from '../connectors/feed-sync-failure';
 import { resolveOperationFiles } from '../operations/file-inputs';
 import { withEmptyQuotaReceipt } from '../authz/operation-quota-admission';
-import { applyRunConnectorPolicyAtClaim } from '../authz/operation-run-policy';
-import { evaluateRunPolicies } from '../authz/operation-quota-admission';
+import { applyRunConnectorPolicyAtClaim, evaluateRunPolicies } from '../authz/operation-run-policy';
 import { isAdmissionRetry, PolicyEvaluationNeeded } from '../policies/custom';
 import type { Outputs } from '../types/automations';
 import { deriveAutomationExtractionSchema } from '../utils/automation-extraction-schema';

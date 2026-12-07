@@ -4,6 +4,8 @@ import { z } from "zod";
 import { type CustomQuotaRule, quotaWindowInput } from "../authz/operation-quota";
 import { runScript } from "../sandbox/run-script";
 import { compileSource, SourceCompileError } from "../utils/compiler-core";
+import { codeConditionHash, type PolicyCallFacts, type PolicyCodeRequest, type PolicyCodeResult } from "../authz/policy-code";
+import logger from "../utils/logger";
 import type { PolicyCall } from "./policy";
 
 /**
@@ -330,6 +332,66 @@ export function policyEvaluationHash(
 ): string {
   return createHash("sha256")
     .update(JSON.stringify([1, entry.budget_id, entry.source, entry.config, call.connector, call.operation,
-      call.connection_id, call.input, call.caller, call.person]))
+      call.connection_id, call.input, call.caller, call.person, call.conversation]))
     .digest("hex");
+}
+
+/** A code condition's answer for one call: whether it holds, or why it could not say. */
+export type PolicyConditionResult = { holds: boolean } | { error: string };
+
+/**
+ * Run a permission rule's code condition (`when: [{ code }]`) for one call. The
+ * file is a policy file whose default export receives the call itself and
+ * returns true or false. A throw, a timeout or any other return is its error,
+ * which the rule treats as unknown; only an unavailable isolate throws.
+ */
+export async function runPolicyCondition(source: string, call: PolicyCall): Promise<PolicyConditionResult> {
+  let artifact: string;
+  try {
+    artifact = await compilePolicy(source);
+  } catch (err) {
+    if (err instanceof PolicySourceError) return { error: err.message };
+    throw err;
+  }
+  const result = await runScript({ source: artifact, sdk: null, context: { ...call, now: call.now.toISOString() }, limits });
+  if (!result.success) {
+    const error = result.error ?? { name: "Error", message: "condition did not complete" };
+    if (isRuntimeFault(error)) throw new PolicyRuntimeUnavailable(describeFailure(error));
+    return { error: describeFailure(error) };
+  }
+  const envelope = result.returnValue as { invalid?: unknown; value?: unknown } | undefined;
+  if (!result.didReturnValue || typeof envelope !== "object" || envelope === null)
+    return { error: "The condition did not complete." };
+  if (typeof envelope.invalid === "string") return { error: envelope.invalid };
+  if (typeof envelope.value !== "boolean") return { error: "The condition must return true or false." };
+  return { holds: envelope.value };
+}
+
+/**
+ * Run the requested code conditions in parallel, outside any lock. A failing
+ * file is unknown; an unavailable isolate leaves its condition unanswered, so
+ * a claim keeps sending it back.
+ */
+export async function evaluatePolicyCodeConditions(
+  organizationId: string,
+  requests: readonly PolicyCodeRequest[],
+  facts: PolicyCallFacts,
+): Promise<PolicyCodeResult[]> {
+  const now = new Date();
+  const answered = await Promise.all(
+    requests.map(async ({ rule, index, condition }): Promise<PolicyCodeResult | null> => {
+      const base = { rule: rule.id, condition: index, hash: codeConditionHash(condition, facts), evaluated_at: now.toISOString() };
+      try {
+        const outcome = await runPolicyCondition(condition.code, { ...facts, now });
+        if ("holds" in outcome) return { ...base, result: outcome.holds ? "holds" : "not" };
+        logger.info({ organizationId, ruleId: rule.id, error: outcome.error }, "[policy-code] Code condition is unknown");
+        return { ...base, result: "unknown", error: outcome.error };
+      } catch (err) {
+        if (!(err instanceof PolicyRuntimeUnavailable)) throw err;
+        logger.warn({ organizationId, ruleId: rule.id, error: err.message }, "[policy-code] Code condition could not run");
+        return null;
+      }
+    }),
+  );
+  return answered.filter((result): result is PolicyCodeResult => result !== null);
 }

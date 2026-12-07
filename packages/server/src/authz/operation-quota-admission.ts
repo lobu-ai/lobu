@@ -8,6 +8,7 @@ import logger from "../utils/logger";
 import { type CustomPolicyResult, PolicyEvaluationNeeded, policyEvaluationHash, runCustomPolicy } from "../policies/custom";
 import type { PolicyCall, PolicyLimit } from "../policies/policy";
 import { usageLimit } from "../policies/usage-limit";
+import { readPolicyConversation, storedPolicyConversation } from "./policy-conversation";
 import { storedPolicyPerson } from "./policy-person";
 import {
   type CounterRow,
@@ -53,8 +54,11 @@ const POLICY_EVALUATIONS_METADATA_KEY = "policy_evaluations";
 type StoredEvaluation = CustomPolicyResult & { hash: string; evaluated_at: string };
 type PolicyFailure = { budget_id: string; error: string };
 
-/** The facts a policy sees, all read from the stored run. */
-function policyCall(run: QuotaRun): PolicyCall {
+/**
+ * The facts a policy sees, all read from the stored run and, for its
+ * conversation, from `conversations` as of this read.
+ */
+export async function runPolicyCall(sql: DbClient, org: string, run: QuotaRun): Promise<PolicyCall> {
   return {
     connector: run.connector_key!,
     operation: run.action_key!,
@@ -62,6 +66,7 @@ function policyCall(run: QuotaRun): PolicyCall {
     input: run.action_input ?? {},
     caller: { kind: run.policy_principal_kind, id: run.policy_principal_id },
     person: storedPolicyPerson(run.run_metadata),
+    conversation: await readPolicyConversation(sql, org, storedPolicyConversation(run.run_metadata)),
     now: new Date(),
   };
 }
@@ -75,11 +80,11 @@ const RUN_POLICY_COLUMNS = (sql: DbClient) =>
  * checks that a stored result is still fresh. Throws `PolicyRuntimeUnavailable`
  * when the isolate cannot run.
  */
-export async function evaluateRunPolicies(org: string, runId: number): Promise<void> {
+export async function evaluateRunQuotaPolicies(org: string, runId: number): Promise<void> {
   const sql = getDb();
   const [run] = await sql<QuotaRun>`SELECT ${RUN_POLICY_COLUMNS(sql)} FROM runs WHERE id=${runId} AND organization_id=${org}`;
   if (!run?.connector_key || !run.action_key || run.connection_id == null) return;
-  const call = policyCall(run);
+  const call = await runPolicyCall(sql, org, run);
   const qualified = qualifiedOperationKey(run.connector_key, run.action_key);
   const stored = (run.run_metadata?.[POLICY_EVALUATIONS_METADATA_KEY] ?? {}) as Record<string, StoredEvaluation>;
   const results: Record<string, StoredEvaluation> = {};
@@ -198,7 +203,9 @@ export async function admitOperationQuota(
   if (receipt) return receipt.reason === undefined;
   if (!run.connector_key || !run.action_key || run.connection_id == null)
     throw new Error("Incomplete operation quota subject");
-  const call = policyCall(run);
+  // The claim already holds the conversation's row (lock order: run,
+  // conversation, counters), so this read is what the claim records against.
+  const call = await runPolicyCall(sql, org, run);
   const qualified = qualifiedOperationKey(run.connector_key, run.action_key);
   const { rules, invalid } = await readQuotaRules(sql, org, qualified);
   // A limit this version cannot read still guards the targets it names.

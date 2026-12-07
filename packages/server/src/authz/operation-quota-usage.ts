@@ -53,7 +53,8 @@ export async function limitsForTargets(
       for (const entry of group) {
         if (!isCustomQuota(entry)) continue;
         const [connector, operation] = targets[i]!.key.split("::") as [string, string];
-        const call = { connector, operation, connection_id: targets[i]!.connectionId, ...sample, person, now: new Date() };
+        // A sample is not made in a conversation.
+        const call = { connector, operation, connection_id: targets[i]!.connectionId, ...sample, person, conversation: null, now: new Date() };
         evaluations.set(`${i}:${entry.budget_id}`, await runCustomPolicy(entry, call).catch((err) => {
           if (err instanceof PolicyRuntimeUnavailable) return { error: err.message };
           throw err;

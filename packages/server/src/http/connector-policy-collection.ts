@@ -17,6 +17,7 @@ import {
 } from "../authz/entity-policy";
 import { classifyConditionProblem, withClassifyModel } from "../authz/policy-classify";
 import { type PolicyCondition, parsePolicyConditions } from "../authz/policy-conditions";
+import { describeCustomPolicy, PolicyRuntimeUnavailable, PolicySourceError } from "../policies/custom";
 import { isPolicyHook, parsePolicyToolPatterns, type PolicyHook } from "../authz/policy-hooks";
 import { appKeyProblem, resolvePolicyPrincipals } from "../authz/policy-principal";
 import {
@@ -198,6 +199,21 @@ export async function readConnectorPolicyCallers(c: Context) {
   return c.json({ callers });
 }
 
+/**
+ * Why a code condition's source is not a policy file, naming the field; null
+ * when it compiles and exports a default function. Throws
+ * `PolicyRuntimeUnavailable` when it cannot be checked now.
+ */
+async function codeConditionProblem(source: string, path: string): Promise<string | null> {
+  try {
+    await describeCustomPolicy(source);
+    return null;
+  } catch (err) {
+    if (err instanceof PolicySourceError) return `${path}: ${err.message}`;
+    throw err;
+  }
+}
+
 /** Replace the org's connector rules as one compare-and-swap, preserving every other policy class/principal. */
 export async function replaceConnectorPolicyCollection(c: Context) {
   if (c.req.query("hook")==="operation_quota") return replaceQuotaCollection(c);
@@ -239,7 +255,9 @@ export async function replaceConnectorPolicyCollection(c: Context) {
       const checked = validatePolicyKindAndNote({ ...parsed, kind: hook === "operation" ? kind as ConnectorPolicyKind | undefined : "guardrail", note: (note ?? null) as string | null });
       if (principal.principalKind !== null && checked.kind !== "guardrail") callerGrantProblem(principal, parsed);
       // A classify condition runs on the model that was the workspace default when it was written.
-      const condition = when == null ? null : await withClassifyModel(org, parsePolicyConditions(when, `rules[${index}].when`));
+      // Only a permission rule on connector actions may carry a code condition.
+      const condition = when == null ? null : await withClassifyModel(org,
+        parsePolicyConditions(when, `rules[${index}].when`, { code: hook === "operation" }));
       const policy = { ...parsed, ...principal, kind: checked.kind, note: checked.note ?? null, condition, hook, toolPatterns, configKey };
       const key = policyScopeKey(policy);
       if (scopes.has(key)) throw new Error(configKey === null ? "Duplicate policy scope." : `Duplicate config_key "${configKey}".`);
@@ -270,8 +288,14 @@ export async function replaceConnectorPolicyCollection(c: Context) {
   for (const [index, policy] of policies.entries()) {
     if (unchanged.get(policyCoverageKey(policy)) === policy.effects?.execute) continue;
     for (const [at, condition] of ((policy.condition ?? []) as PolicyCondition[]).entries()) {
-      if (!("classify" in condition)) continue;
-      const problem = await classifyConditionProblem(org, condition, `rules[${index}].when[${at}]`);
+      let problem: string | null = null;
+      try {
+        if ("classify" in condition) problem = await classifyConditionProblem(org, condition, `rules[${index}].when[${at}]`);
+        else if ("code" in condition) problem = await codeConditionProblem(condition.code, `rules[${index}].when[${at}].code`);
+      } catch (err) {
+        if (!(err instanceof PolicyRuntimeUnavailable)) throw err;
+        return c.json({ error: "policy_runtime_unavailable", message: "Policy files cannot be checked right now. Try again." }, 503);
+      }
       if (problem) return c.json({ error: "invalid_request", message: problem }, 400);
     }
     if (hook === "operation") {
