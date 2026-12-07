@@ -41,6 +41,7 @@ function stubContexts() {
       stale: { url: "https://app.lobu.example/api/v1" },
       dead: { url: "https://app.lobu.example/api/v1" },
       revoked: { url: "https://app.lobu.example/api/v1" },
+      limited: { url: "https://app.lobu.example/api/v1" },
       local: { url: "http://localhost:8787" },
     },
   });
@@ -56,6 +57,8 @@ function stubContexts() {
         return { accessToken: "dead-token", expiresAt: now - HOUR };
       case "revoked":
         return oauthCreds("revoked-token", now + HOUR);
+      case "limited":
+        return { accessToken: "owl_pat_limited" };
       case "local":
         return { accessToken: "local-token" };
       default:
@@ -83,6 +86,22 @@ function stubContexts() {
           { id: "org-2", slug: "team" },
         ],
       });
+    }
+    // A valid personal access token minted without profile:read.
+    if (auth === "Bearer owl_pat_limited") {
+      return Response.json(
+        {
+          error: "insufficient_scope",
+          error_description: "Access token lacks the profile:read scope",
+        },
+        {
+          status: 403,
+          headers: {
+            "WWW-Authenticate":
+              'Bearer error="insufficient_scope", scope="profile:read"',
+          },
+        }
+      );
     }
     return Response.json({ error: "invalid_token" }, { status: 401 });
   }) as typeof fetch);
@@ -154,6 +173,13 @@ describe("context list", () => {
           access: { state: "rejected", status: 401 },
         },
         {
+          name: "limited",
+          url: "https://app.lobu.example/api/v1",
+          current: false,
+          loggedIn: true,
+          access: { state: "scope_limited" },
+        },
+        {
           name: "local",
           url: "http://localhost:8787",
           current: false,
@@ -172,6 +198,7 @@ describe("context list", () => {
     ]);
     expect(sent.sort()).toEqual([
       ["http://localhost:8787/oauth/userinfo", "Bearer local-token"],
+      ["https://app.lobu.example/oauth/userinfo", "Bearer owl_pat_limited"],
       ["https://app.lobu.example/oauth/userinfo", "Bearer revoked-token"],
       ["https://app.lobu.example/oauth/userinfo", "Bearer work-token"],
     ]);
@@ -188,10 +215,18 @@ describe("context list", () => {
       lines[lines.findIndex((line) => line.includes(` ${name} `)) + 1]!;
     expect(lines.find((line) => line.includes(" work "))).toMatch(/\*.* work/);
     expect(stateLineOf("work")).toContain("home, team");
-    const unknownStates = ["side", "stale", "dead", "revoked", "local"].map(
-      stateLineOf
-    );
-    expect(new Set(unknownStates).size).toBe(5);
+    const unknownStates = [
+      "side",
+      "stale",
+      "dead",
+      "revoked",
+      "limited",
+      "local",
+    ].map(stateLineOf);
+    expect(new Set(unknownStates).size).toBe(6);
+    // A token without profile:read is valid: it is not reported as rejected.
+    expect(stateLineOf("limited")).not.toContain("rejected");
+    expect(stateLineOf("limited")).toContain("profile:read");
     expect(stateLineOf("dead")).toContain("lobu login -c dead");
     for (const line of unknownStates) expect(line).not.toContain("workspaces:");
   });

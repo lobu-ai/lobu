@@ -120,6 +120,19 @@ describe("project dependency policy", () => {
     expect(npm.calls()).toHaveLength(0);
     expect(existsSync(join(root, "package.json.lock"))).toBe(false);
   });
+  test("a project that declares no dependencies applies without a lockfile or an install", async () => {
+    const root = project();
+    const npm = installer();
+    // Bun deletes an empty lockfile, so a dependency-free project has none.
+    rmSync(join(root, "package-lock.json"));
+    let compiled = false;
+    await frozen(root, new Map(), async () => {
+      compiled = true;
+    });
+    expect(compiled).toBe(true);
+    expect(npm.calls()).toHaveLength(0);
+    expect(existsSync(join(root, "package-lock.json"))).toBe(false);
+  });
   test("read-only inspection never calls an installer", async () => {
     const root = project();
     const npm = installer();
@@ -229,6 +242,7 @@ describe("project dependency policy", () => {
     const root = project();
     const npm = installer();
     rmSync(join(root, "package-lock.json"));
+    json(join(root, "package.json"), { dependencies: { left: "1.0.0" } });
     await expect(frozen(root)).rejects.toThrow("Missing lockfile");
     expect(npm.calls()).toHaveLength(0);
   });
