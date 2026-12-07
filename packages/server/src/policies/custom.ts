@@ -330,6 +330,37 @@ export function policyEvaluationHash(
 ): string {
   return createHash("sha256")
     .update(JSON.stringify([1, entry.budget_id, entry.source, entry.config, call.connector, call.operation,
-      call.connection_id, call.input, call.caller, call.person]))
+      call.connection_id, call.input, call.caller, call.person, call.conversation]))
     .digest("hex");
+}
+
+/** A code condition's answer for one call: whether it holds, or why it could not say. */
+export type PolicyConditionResult = { holds: boolean } | { error: string };
+
+/**
+ * Run a permission rule's code condition (`when: [{ code }]`) for one call. The
+ * file is a policy file whose default export receives the call itself and
+ * returns true or false. A throw, a timeout or any other return is its error,
+ * which the rule treats as unknown; only an unavailable isolate throws.
+ */
+export async function runPolicyCondition(source: string, call: PolicyCall): Promise<PolicyConditionResult> {
+  let artifact: string;
+  try {
+    artifact = await compilePolicy(source);
+  } catch (err) {
+    if (err instanceof PolicySourceError) return { error: err.message };
+    throw err;
+  }
+  const result = await runScript({ source: artifact, sdk: null, context: { ...call, now: call.now.toISOString() }, limits });
+  if (!result.success) {
+    const error = result.error ?? { name: "Error", message: "condition did not complete" };
+    if (isRuntimeFault(error)) throw new PolicyRuntimeUnavailable(describeFailure(error));
+    return { error: describeFailure(error) };
+  }
+  const envelope = result.returnValue as { invalid?: unknown; value?: unknown } | undefined;
+  if (!result.didReturnValue || typeof envelope !== "object" || envelope === null)
+    return { error: "The condition did not complete." };
+  if (typeof envelope.invalid === "string") return { error: envelope.invalid };
+  if (typeof envelope.value !== "boolean") return { error: "The condition must return true or false." };
+  return { holds: envelope.value };
 }

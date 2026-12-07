@@ -3,10 +3,11 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import {
   applyRunConnectorPolicyAtClaim,
   CONNECTOR_PARENT_RUN_METADATA_KEY,
+  evaluateRunPolicies,
   resolveRunConnectorPolicy,
 } from '../../../authz/operation-run-policy';
 import { quotaCounterKey, type QuotaRule } from '../../../authz/operation-quota';
-import { evaluateRunPolicies, quotaRefusalMessage } from '../../../authz/operation-quota-admission';
+import { quotaRefusalMessage } from '../../../authz/operation-quota-admission';
 import { PolicyEvaluationNeeded } from '../../../policies/custom';
 import type { Env } from '../../../index';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';

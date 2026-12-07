@@ -589,6 +589,28 @@ limit on a connection they created, and every caller gets it for a limit kept
 per person, with their own counts. An idle gap reports `remaining: 1` and a
 `reset_at` of now.
 
+#### Code conditions
+
+A connector permission rule (`hook=operation`) may carry one code condition in
+its `when`: `{ code }`, the source of a policy file whose default export gets
+the `call` described under custom policy files and returns `true` or `false`.
+It is compiled on `PUT` (HTTP 400 with the compiler's reason; message, reply and
+tool-call rules refuse it) and combines with the rule's other conditions. This
+Block rule, the "After an action, block actions in the same conversation"
+starter, stops a send once the conversation has seen a lookup:
+
+```ts
+export default ({ conversation }) => !!conversation &&
+  (conversation.truncated || conversation.operations.includes("crm::lookup"));
+```
+
+The file runs like a custom policy file (V8 isolate, no SDK, 50 ms): at
+admission and, when its stored result no longer matches the call's facts
+(including the conversation's operations), again before the claim. A throw, a
+timeout or any return other than `true` or `false` leaves the condition
+unknown, so a restricting rule applies; discovery has no call, so the same holds
+there. Agents see the rule's note, never its source.
+
 #### Custom policy files
 
 A rule in the same collection with `policy: "custom"` is a custom policy file:
@@ -606,8 +628,16 @@ export default ({ call, config }) => call.input.mode === "bulk"
 ```
 
 `call` is `{ connector, operation, connection_id, input, caller: { kind, id },
-person, now }`, all read from the stored run; `now` is an ISO string and
-`person` is the verified person's user id, or `null` when the call has none.
+person, conversation, now }`, all read from the stored run; `now` is an ISO
+string and `person` is the verified person's user id, or `null` when the call
+has none. `conversation` is `{ id, operations, truncated }` for a call made
+inside a Lobu-managed agent turn on any platform (web included), identified
+from the verified turn, and `null` for MCP clients, people and Automation runs.
+`operations` lists the `connector::operation` keys admitted in that
+conversation so far; a conversation keeps at most 128 and is then
+`truncated: true`, which a policy should treat as having seen every operation.
+An operation joins its conversation at its claim, before its output exists, so
+any later call that could carry that output sees it.
 The file returns at most one `{ key, max, window, once? }` (a `key` of 1–128
 characters, `max` and a fixed or calendar `window` as for a usage limit) or
 `null` to leave the call uncounted. Each `key` is its own counter within the

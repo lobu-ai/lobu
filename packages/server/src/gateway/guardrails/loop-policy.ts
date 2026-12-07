@@ -66,8 +66,9 @@ export async function evaluateLoopPolicy(ctx: LoopPolicyContext): Promise<{ guar
     .filter(rule => ctx.hook !== "tool_call" || policyToolMatches(rule.toolPatterns, ctx.toolNames ?? []));
   const wanted: PolicyClassifyRequest[] = [];
   for (const rule of rules) {
+    // Message rules never carry a code condition; a stored one stays unknown.
     policyConditionsHold(rule.condition, ctx.input, (index, condition) => {
-      wanted.push({ rule, index, condition });
+      if ("classify" in condition) wanted.push({ rule, index, condition });
       return "unknown";
     });
   }
@@ -77,7 +78,8 @@ export async function evaluateLoopPolicy(ctx: LoopPolicyContext): Promise<{ guar
   );
   let blocked: { guardrail: string; reason: string } | null = null;
   for (const rule of rules) {
-    if (policyConditionsHold(rule.condition, ctx.input, (index, condition) => classified(rule, index, condition)) === false) continue;
+    if (policyConditionsHold(rule.condition, ctx.input,
+      (index, condition) => "classify" in condition ? classified(rule, index, condition) : "unknown") === false) continue;
     const effect = rule.effects.execute === "log" ? "log" : "deny";
     const match = {
       guardrail: `policy-rule-${rule.id}`,

@@ -1,4 +1,5 @@
 import type { QuotaRule } from "../authz/operation-quota";
+import type { PolicyConversation } from "../authz/policy-conversation";
 
 /** Facts the server derives about one call at claim. Nothing here comes from the worker. */
 export interface PolicyCall {
@@ -13,6 +14,12 @@ export interface PolicyCall {
    * (`resolvePolicyPerson`), or null when there is none.
    */
   person: string | null;
+  /**
+   * The Lobu-managed agent turn's conversation, stamped on the run at
+   * admission (`resolvePolicyConversation`) and read from `conversations`
+   * when the policy runs; null for MCP clients, people and Automation scripts.
+   */
+  conversation: PolicyConversation | null;
   now: Date;
 }
 

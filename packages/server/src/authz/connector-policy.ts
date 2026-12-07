@@ -5,7 +5,7 @@ import { allowedConnectorEffect, type AllowedAction } from "./caller-action-allo
 import type { ActingPrincipal, EntityApprovalPolicy, EntityPolicyPrincipalKind } from "./entity-policy";
 import {
 	type ClassifyOutcome,
-	type PolicyClassifyCondition,
+	type DeferredPolicyCondition,
 	policyConditionsHold,
 } from "./policy-conditions";
 import { principalMatches } from "./principal-matches";
@@ -270,13 +270,14 @@ export function evaluateConnectorPolicy(args: {
 	input?: Record<string, unknown> | null;
 	unknownConditions?: UnknownConditionSide;
 	/**
-	 * A rule's classify condition result for this input, computed at admission
-	 * (`policy-classify.ts`). Absent, or "unknown": decided per `unknownConditions`.
+	 * A rule's classify or code condition result for this call, computed
+	 * outside any lock (`policy-classify.ts`, `policy-code.ts`). Absent, or
+	 * "unknown": decided per `unknownConditions`.
 	 */
 	classified?: (
 		rule: EntityApprovalPolicy,
 		index: number,
-		condition: PolicyClassifyCondition,
+		condition: DeferredPolicyCondition,
 	) => ClassifyOutcome;
 }): ConnectorPolicyResult {
 	if (!args.actor.ownerResolved) {

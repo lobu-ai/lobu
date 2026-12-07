@@ -44,7 +44,14 @@ import {
 	type PolicyClassifyLookup,
 	type PolicyClassifyRequest,
 } from "./policy-classify";
+import {
+	evaluatePolicyCodeConditions,
+	knownCodeResult,
+	type PolicyCodeLookup,
+	type PolicyCodeRequest,
+} from "./policy-code";
 import { parsePolicyConditions, policyConditionsKey, type StoredPolicyConditions } from "./policy-conditions";
+import { PolicyEvaluationNeeded } from "../policies/custom";
 import { parsePolicyToolPatterns, type PolicyHook } from "./policy-hooks";
 import { resolveEntityCreator } from "../utils/resolve-entity-creator";
 import {
@@ -1368,7 +1375,9 @@ export async function upsertEntityApprovalPolicy(
 ): Promise<EntityApprovalPolicy> {
 	const scope = policyScope({
 		...input,
-		condition: input.condition == null ? null : parsePolicyConditions(input.condition),
+		condition: input.condition == null ? null : parsePolicyConditions(input.condition, "when", {
+			code: input.resourceClass === "connector_action" && (input.hook ?? "operation") === "operation",
+		}),
 	});
 	const { note } = validatePolicyKindAndNote({ ...input, resourceClass: scope.resource_class });
 	const effectSet = actionEffectSetForInput(scope.resource_class, input);
@@ -1455,6 +1464,12 @@ export async function deleteEntityApprovalPolicy(
 /** Every audience a decision can see: none to classify, then narrowest to widest. */
 const AUDIENCES = [undefined, "private", "workspace", "external", "unknown"] as const;
 
+/** Whether a stored rule carries a code condition. */
+function hasCodeCondition(rule: EntityApprovalPolicy): boolean {
+	return Array.isArray(rule.condition) &&
+		rule.condition.some((condition) => typeof condition === "object" && condition !== null && "code" in condition);
+}
+
 /** Connector decisions share one evaluator across admission, discovery and inspection. */
 export async function resolveConnectorPolicy(
 	args: Omit<
@@ -1475,6 +1490,8 @@ export async function resolveConnectorPolicy(
 		destination?: DestinationLookup;
 		/** How rules' classify conditions may be answered; absent = unknown. */
 		classify?: PolicyClassifyLookup;
+		/** How rules' code conditions may be answered; absent = unknown. */
+		code?: PolicyCodeLookup;
 	},
 ) {
 	const [policies, allowlists] = await Promise.all([
@@ -1482,32 +1499,58 @@ export async function resolveConnectorPolicy(
 		args.skipCallerAllowlists ? [] : loadCallerActionAllowlists(args.organizationId, args.actor, args.appPrincipalId, args.sql),
 	]);
 	const evaluation = { ...args, policies, allowlists };
-	// Classify first: which rules hold decides whether the audience matters.
+	// Classify and code conditions first: which rules hold decides whether the audience matters.
 	const lookup = args.classify;
-	if (lookup?.live && args.input) {
+	const code = args.code;
+	// A code condition's facts (its conversation is a query) are read only when
+	// deciding fresh and some rule has one.
+	const facts = code && code.mode !== "replay" && policies.some(hasCodeCondition) ? await code.facts() : null;
+	const known = code ? knownCodeResult(code, facts) : null;
+	const answer = (): NonNullable<Parameters<typeof evaluateConnectorPolicy>[0]["classified"]> => {
+		const classified = lookup && classifiedFrom(lookup.results, args.input);
+		return (rule, index, condition) =>
+			"code" in condition
+				? (known?.(rule, index, condition) ?? "unknown")
+				: (classified?.(rule, index, condition) ?? "unknown");
+	};
+	const askModel = !!lookup?.live && !!args.input;
+	const runCode = facts !== null;
+	if (askModel || runCode) {
 		const wanted: PolicyClassifyRequest[] = [];
-		const stored = classifiedFrom(lookup.results, args.input);
+		const wantedCode: PolicyCodeRequest[] = [];
+		const stored = answer();
 		// The widest audience reaches every rule, so this collects every unanswered condition.
 		evaluateConnectorPolicy({
 			...evaluation,
 			destinationAudience: "unknown",
 			classified: (rule, index, condition) => {
 				const outcome = stored(rule, index, condition);
-				if (outcome === "unknown") wanted.push({ rule, index, condition });
+				if ("code" in condition) {
+					if (runCode && known!(rule, index, condition) === undefined) wantedCode.push({ rule, index, condition });
+				} else if (askModel && outcome === "unknown") wanted.push({ rule, index, condition });
 				return outcome;
 			},
 		});
-		// Ask the model only when an answer could change the decision for some audience.
-		const couldChange = AUDIENCES.some((destinationAudience) => {
+		// Evaluate only when an answer could change the decision for some audience.
+		const couldChange = (wanted.length > 0 || wantedCode.length > 0) && AUDIENCES.some((destinationAudience) => {
 			const at = { ...evaluation, destinationAudience, classified: stored };
 			return evaluateConnectorPolicy({ ...at, unknownConditions: "strict" }).effect !==
 				evaluateConnectorPolicy({ ...at, unknownConditions: "lenient" }).effect;
 		});
-		if (wanted.length > 0 && couldChange) {
-			lookup.results.push(...(await classifyPolicyConditions(args.organizationId, wanted, args.input)));
+		if (couldChange) {
+			// A claim holds the run's lock: never run code under it. The caller evaluates outside and claims again.
+			if (wantedCode.length > 0 && code!.mode === "claim") {
+				throw new PolicyEvaluationNeeded(args.organizationId, code!.runId!);
+			}
+			const [classifiedResults, codeResults] = await Promise.all([
+				wanted.length > 0 ? classifyPolicyConditions(args.organizationId, wanted, args.input!) : [],
+				wantedCode.length > 0 ? evaluatePolicyCodeConditions(args.organizationId, wantedCode, facts!) : [],
+			]);
+			lookup?.results.push(...classifiedResults);
+			code?.results.push(...codeResults);
 		}
 	}
-	const classified = { ...evaluation, classified: lookup && classifiedFrom(lookup.results, args.input) };
+	const classified = { ...evaluation, classified: lookup || known ? answer() : undefined };
 	// Ask the connector only when an audience rule could change the result.
 	const destinationAudience = destinationAudienceMatters(classified)
 		? await classifyDestination({

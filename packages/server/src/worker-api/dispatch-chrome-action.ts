@@ -29,7 +29,10 @@ import type { Context } from 'hono';
 import { resolveAutomationConnectionVisibilityUserId } from '../authz/automation-connection-visibility';
 import { compileConnectionRowVisibility } from '../authz/connection-visibility';
 import { resolveActingPrincipal, resolveStoredActingPrincipal } from '../authz/entity-policy';
-import { applyRunConnectorPolicyAtClaim, CONNECTOR_PARENT_RUN_METADATA_KEY } from '../authz/operation-run-policy';
+import { applyRunConnectorPolicyAtClaim, CONNECTOR_PARENT_RUN_METADATA_KEY, evaluateStepCodeConditions } from '../authz/operation-run-policy';
+import { POLICY_CODE_METADATA_KEY } from '../authz/policy-code';
+import { POLICY_CONVERSATION_METADATA_KEY, readPolicyConversation, storedPolicyConversation } from '../authz/policy-conversation';
+import { PolicyEvaluationNeeded } from '../policies/custom';
 import { getDb, parsePgTextArray, pgTextArray } from '../db/client';
 import { deviceServesWorkspaceSql } from '../utils/device-home';
 import type { Env } from '../index';
@@ -1033,9 +1036,19 @@ export async function dispatchChromeActionToExtension(params: {
   delete operationInput.holder_run_id;
   delete operationInput.parent_run_id;
 
+  // The step is made in its parent's conversation. Its code conditions run
+  // here, before the transaction that creates and claims it.
+  const conversation = storedPolicyConversation(parent.run_metadata);
+  const evaluateStep = async () => evaluateStepCodeConditions({
+    organizationId, connectionId: chromeConnection.connectionId, actionKey, actor,
+    facts: { connector: 'chrome', operation: actionKey, connection_id: chromeConnection.connectionId, input: operationInput,
+      caller: { kind: actor.kind, id: actor.id }, person: null,
+      conversation: await readPolicyConversation(sql, organizationId, conversation) },
+  });
   let runId: number;
   try {
-    const claim = await sql.begin(async (tx) => {
+    let policyCode = await evaluateStep();
+    const createAndClaim = () => sql.begin(async (tx) => {
       // Fence every browser step, including probes, syncs and connector actions.
       // Acquisition and enqueue share the profile-before-run lock order.
       if (browserResource.authProfileId && await browserAccountHeldByOtherRun(organizationId, browserResource.authProfileId, parentRunId, tx)) {
@@ -1074,6 +1087,8 @@ export async function dispatchChromeActionToExtension(params: {
           [CONNECTOR_PARENT_RUN_METADATA_KEY]: parentRunId,
           ...(params.skipAccountProbe ? { [BROWSER_ACCOUNT_PROBE_METADATA_KEY]: true } : {}),
           ...(sourceRead ? { [SOURCE_FEED_READ_METADATA_KEY]: true } : {}),
+          ...(conversation ? { [POLICY_CONVERSATION_METADATA_KEY]: conversation } : {}),
+          ...(policyCode.length ? { [POLICY_CODE_METADATA_KEY]: policyCode } : {}),
         },
         db: tx,
       });
@@ -1083,6 +1098,18 @@ export async function dispatchChromeActionToExtension(params: {
       }
       return child;
     });
+    let claim: Awaited<ReturnType<typeof createAndClaim>>;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        claim = await createAndClaim();
+        break;
+      } catch (err) {
+        // The conversation changed between evaluation and claim: nothing was
+        // created, so evaluate again and retry.
+        if (!(err instanceof PolicyEvaluationNeeded) || attempt >= 2) throw err;
+        policyCode = await evaluateStep();
+      }
+    }
     if (claim === null) {
       logger.info(
         { parent_run_id: parentRunId, action_key: actionKey },
