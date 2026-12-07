@@ -120,12 +120,14 @@ function resolveObject(schema: SchemaNode): { node: SchemaNode; baseline: Record
 describe('MCP tool surface > schema-driven input fuzz: no tool leaks an engine error', () => {
   let org: Awaited<ReturnType<typeof createTestOrganization>>;
   let entityId: number;
+  let userId: string;
   const env = { ENVIRONMENT: 'test' } as Env;
 
   function ctx(): ToolContext {
     return {
       organizationId: org.id,
-      userId: 'fuzz-user',
+      // The real member: a write that reaches its insert stamps created_by.
+      userId,
       memberRole: 'owner',
       isAuthenticated: true,
       tokenType: 'oauth',
@@ -142,6 +144,7 @@ describe('MCP tool surface > schema-driven input fuzz: no tool leaks an engine e
     org = await createTestOrganization({ name: 'Schema Fuzz Org' });
     const user = await createTestUser({ email: 'schema-fuzz@example.com' });
     await addUserToOrganization(user.id, org.id, 'owner');
+    userId = user.id;
     entityId = (await createTestEntity({ name: 'Fuzz Entity', organization_id: org.id })).id;
   });
 
