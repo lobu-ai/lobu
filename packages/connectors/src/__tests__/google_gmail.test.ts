@@ -25,6 +25,9 @@ interface FakeMessage {
   listId?: string;
   precedence?: string;
   date?: string;
+  subject?: string;
+  /** Extra raw headers, e.g. Message-ID / References / Reply-To. */
+  headers?: Record<string, string>;
 }
 
 interface FakeThread {
@@ -107,13 +110,14 @@ function toThreadResponse(thread: FakeThread | undefined) {
         mimeType: 'text/plain',
         ...(m.body ? { body: { data: Buffer.from(m.body).toString('base64url') } } : {}),
         headers: [
-          { name: 'Subject', value: `subject ${thread.id}` },
+          { name: 'Subject', value: m.subject ?? `subject ${thread.id}` },
           { name: 'From', value: m.from ?? 'Some One <someone@example.com>' },
           ...(m.to ? [{ name: 'To', value: m.to }] : []),
           ...(m.cc ? [{ name: 'Cc', value: m.cc }] : []),
           ...(m.listId ? [{ name: 'List-Id', value: m.listId }] : []),
           ...(m.precedence ? [{ name: 'Precedence', value: m.precedence }] : []),
           { name: 'Date', value: m.date ?? '2026-07-01T10:00:00Z' },
+          ...Object.entries(m.headers ?? {}).map(([name, value]) => ({ name, value })),
         ],
       },
     })),
@@ -715,6 +719,202 @@ describe('Gmail write scope', () => {
       expect(actions[key]).toBeDefined();
       expect(actions[key].key).toBe(key);
     }
+  });
+});
+
+describe('Gmail drafts and threaded replies', () => {
+  const credentials = { accessToken: 'synthetic-token' };
+
+  /** An incoming exchange, the owner's sent reply, and an unsent draft. */
+  const conversation = (subject: string): FakeThread => ({
+    id: 'reply-thread',
+    messages: [
+      {
+        id: 'in-1',
+        labelIds: ['INBOX'],
+        from: 'Ada <ada@example.com>',
+        subject,
+        date: '2026-07-01T10:00:00Z',
+        headers: { 'Message-ID': '<m1@example.com>', References: '<root@example.com>' },
+      },
+      {
+        id: 'in-2',
+        labelIds: ['INBOX', 'UNREAD'],
+        from: 'Ada <ada@example.com>',
+        subject,
+        date: '2026-07-01T11:00:00Z',
+        headers: {
+          'Message-Id': '<m2@example.com>',
+          References: '<root@example.com>\r\n <m1@example.com>',
+          'Reply-To': 'Ada Desk <desk@example.com>',
+        },
+      },
+      {
+        id: 'sent-1',
+        labelIds: ['SENT'],
+        from: 'Owner <owner@example.com>',
+        subject,
+        date: '2026-07-01T12:00:00Z',
+        headers: { 'Message-ID': '<s1@example.com>', References: '<root@example.com> <m1@example.com> <m2@example.com>' },
+      },
+      { id: 'draft-1', labelIds: ['DRAFT'], from: 'Owner <owner@example.com>', subject, date: '2026-07-01T13:00:00Z' },
+    ],
+  });
+
+  /** Serves thread reads from fixtures and records every compose POST Gmail receives. */
+  function compose(threads: FakeThread[]) {
+    const posts: Array<{ url: string; body: { raw?: string; threadId?: string; message?: { raw: string; threadId?: string } } }> = [];
+    const reads = fakeHttp(threads);
+    const connector = new GmailConnector();
+    connector.createClient = () => fakeClient({
+      raw: async (url: string, init?: RequestInit) => {
+        if (init?.method !== 'POST') return reads.raw(url);
+        const body = JSON.parse(String(init.body));
+        posts.push({ url, body });
+        const threadId = body.message?.threadId ?? body.threadId ?? 'new-thread';
+        return {
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({ id: 'created-1', threadId, message: { id: 'created-message', threadId } }),
+        } as unknown as Response;
+      },
+    });
+    const run = (actionKey: string, input: Record<string, unknown>) => connector.execute({ actionKey, input, credentials });
+    /** The single POSTed message, as unfolded headers plus its body. */
+    const sent = () => {
+      expect(posts).toHaveLength(1);
+      const encoded = posts[0].body.message?.raw ?? posts[0].body.raw ?? '';
+      const mime = Buffer.from(encoded, 'base64url').toString('utf-8');
+      const split = mime.indexOf('\r\n\r\n');
+      const headers = new Map<string, string>();
+      for (const line of mime.slice(0, split).replace(/\r\n[ \t]/g, ' ').split('\r\n')) {
+        const colon = line.indexOf(':');
+        headers.set(line.slice(0, colon).toLowerCase(), line.slice(colon + 1).trim());
+      }
+      return { headers, rawHeaders: mime.slice(0, split), body: mime.slice(split + 4), post: posts[0] };
+    };
+    return { run, sent, posts };
+  }
+
+  test('get_thread labels every message and marks an unsent draft as a draft, not a reply', async () => {
+    const { run } = compose([conversation('Contract')]);
+    const result = await run('get_thread', { thread_id: 'reply-thread' });
+    expect(result.success).toBe(true);
+    expect(
+      result.output.messages.map((m: Record<string, unknown>) => ({ id: m.id, labels: m.labels, is_draft: m.is_draft, received_at: m.received_at }))
+    ).toEqual([
+      { id: 'in-1', labels: ['INBOX'], is_draft: false, received_at: '2026-07-01T10:00:00.000Z' },
+      { id: 'in-2', labels: ['INBOX', 'UNREAD'], is_draft: false, received_at: '2026-07-01T11:00:00.000Z' },
+      { id: 'sent-1', labels: ['SENT'], is_draft: false, received_at: '2026-07-01T12:00:00.000Z' },
+      { id: 'draft-1', labels: ['DRAFT'], is_draft: true, received_at: null },
+    ]);
+  });
+
+  test('search rows carry labels so a draft is distinguishable', async () => {
+    const thread = toThreadResponse(conversation('Contract'));
+    const connector = new GmailConnector();
+    connector.createClient = () => fakeClient({
+      raw: async (url: string) => ({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => new URL(url).pathname.endsWith('/messages')
+          ? { messages: [{ id: 'in-2', threadId: thread.id }, { id: 'draft-1', threadId: thread.id }] }
+          : threadResource(url, thread),
+      }),
+    });
+    const result = await connector.execute({ actionKey: 'search', input: { query: 'Contract' }, credentials });
+    expect(
+      result.output.messages.map((m: Record<string, unknown>) => ({ id: m.id, labels: m.labels, is_draft: m.is_draft }))
+    ).toEqual([
+      { id: 'in-2', labels: ['INBOX', 'UNREAD'], is_draft: false },
+      { id: 'draft-1', labels: ['DRAFT'], is_draft: true },
+    ]);
+  });
+
+  test.each([
+    ['Contract', 'Re: Contract'],
+    ['RE: Contract', 'RE: Contract'],
+  ])('create_draft with only thread_id replies to the newest incoming message (subject %s)', async (subject, expected) => {
+    const { run, sent } = compose([conversation(subject)]);
+    const result = await run('create_draft', { thread_id: 'reply-thread', body: 'Thanks, signed copy attached.' });
+    expect(result.success).toBe(true);
+    expect(result.output.thread_id).toBe('reply-thread');
+    const { headers, body, post } = sent();
+    expect(post.body.message?.threadId).toBe('reply-thread');
+    expect(headers.get('to')).toBe('Ada Desk <desk@example.com>');
+    expect(headers.get('subject')).toBe(expected);
+    expect(headers.get('in-reply-to')).toBe('<m2@example.com>');
+    expect(headers.get('references')).toBe('<root@example.com> <m1@example.com> <m2@example.com>');
+    expect(headers.get('mime-version')).toBe('1.0');
+    expect(body).toBe('Thanks, signed copy attached.');
+  });
+
+  test('reply threads on the newest incoming message and preserves its References chain', async () => {
+    const { run, sent } = compose([conversation('Contract')]);
+    const result = await run('reply', { thread_id: 'reply-thread', body: 'Confirmed.' });
+    expect(result.success).toBe(true);
+    const { headers, post } = sent();
+    expect(post.body.threadId).toBe('reply-thread');
+    expect(headers.get('to')).toBe('Ada Desk <desk@example.com>');
+    expect(headers.get('subject')).toBe('Re: Contract');
+    expect(headers.get('in-reply-to')).toBe('<m2@example.com>');
+    expect(headers.get('references')).toBe('<root@example.com> <m1@example.com> <m2@example.com>');
+  });
+
+  test.each(['create_draft', 'reply'])('%s folds a long References chain so no header line exceeds the RFC 5322 limit', async (actionKey) => {
+    const chain = Array.from({ length: 40 }, (_, i) => `<long-conversation-message-${i}@mail.example.com>`);
+    const thread = conversation('Contract');
+    thread.messages[1].headers = { ...thread.messages[1].headers, References: chain.join('\r\n ') };
+    const { run, sent } = compose([thread]);
+    expect((await run(actionKey, { thread_id: 'reply-thread', body: 'Confirmed.' })).success).toBe(true);
+    const { headers, rawHeaders } = sent();
+    expect(headers.get('references')).toBe([...chain, '<m2@example.com>'].join(' '));
+    for (const line of rawHeaders.split('\r\n')) expect(line.length).toBeLessThanOrEqual(78);
+  });
+
+  const unicodeSubject = 'Teklif güncellemesi: sözleşme imzalandı, ödeme planı ve teslim tarihleri 🚀 ekte';
+  test.each([
+    ['create_draft', { thread_id: 'reply-thread', to: 'Bob <bob@example.com>', subject: unicodeSubject, body: 'Merhaba' }],
+    ['create_draft', { to: 'Bob <bob@example.com>', subject: unicodeSubject, body: 'Merhaba' }],
+    ['send_email', { to: 'Bob <bob@example.com>', subject: unicodeSubject, body: 'Merhaba' }],
+  ])('%s encodes a non-ASCII subject as RFC 2047 words and keeps explicit inputs', async (actionKey, input) => {
+    const { run, sent } = compose([conversation('Contract')]);
+    expect((await run(actionKey, input)).success).toBe(true);
+    const { headers, rawHeaders } = sent();
+    expect(headers.get('to')).toBe('Bob <bob@example.com>');
+    expect([...rawHeaders].every((char) => char.charCodeAt(0) < 128)).toBe(true);
+    const words = (headers.get('subject') ?? '').split(' ');
+    for (const word of words) {
+      expect(word.startsWith('=?UTF-8?B?') && word.endsWith('?=')).toBe(true);
+      expect(word.length).toBeLessThanOrEqual(75);
+    }
+    const decoded = words.map((word) => Buffer.from(word.slice(10, -2), 'base64').toString('utf-8')).join('');
+    expect(decoded).toBe(unicodeSubject);
+  });
+
+  test('create_draft without thread_id still requires a recipient and subject', async () => {
+    const { run, posts } = compose([]);
+    const result = await run('create_draft', { subject: 'Hello', body: 'Hi' });
+    expect(result.success).toBe(false);
+    expect(posts).toHaveLength(0);
+  });
+
+  test('a threaded draft with no incoming message needs an explicit recipient', async () => {
+    const outbound: FakeThread = {
+      id: 'outbound-thread',
+      messages: [{ id: 'sent-only', labelIds: ['SENT'], from: 'Owner <owner@example.com>', headers: { 'Message-ID': '<o1@example.com>' } }],
+    };
+    const { run, posts, sent } = compose([outbound]);
+    expect((await run('create_draft', { thread_id: 'outbound-thread', body: 'Following up' })).success).toBe(false);
+    expect(posts).toHaveLength(0);
+
+    expect((await run('create_draft', { thread_id: 'outbound-thread', to: 'ada@example.com', body: 'Following up' })).success).toBe(true);
+    const { headers } = sent();
+    expect(headers.get('to')).toBe('ada@example.com');
+    expect(headers.get('subject')).toBe('Re: subject outbound-thread');
+    expect(headers.get('in-reply-to')).toBe('<o1@example.com>');
   });
 });
 

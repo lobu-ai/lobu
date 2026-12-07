@@ -8,7 +8,7 @@
  * `HttpClient` boundary (the connector's single egress seam), so this is
  * deterministic and needs no network or DB. It verifies:
  *  - configured and caller Gmail queries are AND-composed;
- *  - the stable column set + row shape (id, thread_id, subject, from fields, date, snippet, url);
+ *  - the stable column set + row shape (id, thread_id, subject, from fields, date, snippet, url, labels, is_draft);
  *  - the limit is clamped and passed as maxResults, capping the id list;
  *  - the provider continuation token is returned and reused without re-walking;
  *  - an unsupported sort is rejected (Gmail is always date-desc), and no total is reported;
@@ -26,6 +26,7 @@ interface FakeMessage {
   id: string;
   threadId: string;
   snippet: string;
+  labelIds?: string[];
   headers: Record<string, string>;
 }
 
@@ -40,6 +41,7 @@ const MESSAGES: FakeMessage[] = [
     id: 'm2',
     threadId: 't2',
     snippet: 'Lunch?',
+    labelIds: ['DRAFT'],
     headers: { Subject: 'lunch tomorrow', From: 'bob@acme.com', Date: 'Wed, 02 Jul 2026 09:00:00 +0000' },
   },
   {
@@ -102,6 +104,7 @@ function fakeClient(
           id: msg.id,
           threadId: msg.threadId,
           snippet: msg.snippet,
+          ...(msg.labelIds ? { labelIds: msg.labelIds } : {}),
           payload: { headers: Object.entries(msg.headers).map(([name, value]) => ({ name, value })) },
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
@@ -152,7 +155,7 @@ describe('Gmail feed source read', () => {
 
     expect(cap.listQueries).toEqual(['in:inbox newer_than:30d']);
     expect(res.columns.map((col) => col.name)).toEqual([
-      'id', 'thread_id', 'subject', 'from', 'from_name', 'from_email', 'date', 'received_at', 'snippet', 'url',
+      'id', 'thread_id', 'subject', 'from', 'from_name', 'from_email', 'date', 'received_at', 'snippet', 'url', 'labels', 'is_draft',
     ]);
     expect(res.rows).toHaveLength(3);
     expect(res.rows[0]).toMatchObject({
@@ -164,6 +167,8 @@ describe('Gmail feed source read', () => {
       from_email: 'alice@acme.com',
       url: 'https://mail.google.com/mail/u/0/#inbox/t1',
     });
+    // labels pass through so an unsent draft is distinguishable from sent mail
+    expect(res.rows.map((r) => [r.labels, r.is_draft])).toEqual([[[], false], [['DRAFT'], true], [[], false]]);
     // header-less message falls back cleanly
     expect(res.rows[2]).toMatchObject({ subject: '(no subject)', from_name: null, from_email: null });
   });

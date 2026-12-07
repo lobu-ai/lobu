@@ -165,6 +165,8 @@ const GMAIL_SEARCH_COLUMNS = [
   { name: 'received_at', type: 'string' },
   { name: 'snippet', type: 'string' },
   { name: 'url', type: 'string' },
+  { name: 'labels', type: 'json' },
+  { name: 'is_draft', type: 'boolean' },
 ];
 
 // ---------------------------------------------------------------------------
@@ -377,19 +379,29 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
       create_draft: {
         key: 'create_draft',
         name: 'Create Draft',
-        description: 'Create a draft email in Gmail.',
+        description:
+          'Create a draft email in Gmail. With `thread_id` the draft is a threaded reply to the thread\'s newest incoming message.',
         inputSchema: {
           type: 'object',
-          required: ['to', 'subject', 'body'],
+          required: ['body'],
           properties: {
-            to: { type: 'string', description: 'Recipient email address.' },
-            subject: { type: 'string', description: 'Email subject line.' },
+            to: {
+              type: 'string',
+              description:
+                'Recipient email address. Required without `thread_id`; with it, defaults to the Reply-To (else From) of the newest incoming message.',
+            },
+            subject: {
+              type: 'string',
+              description:
+                'Email subject line. Required without `thread_id`; with it, defaults to "Re: <original subject>".',
+            },
             body: { type: 'string', description: 'Email body (plain text).', 'x-multiline': true },
             cc: { type: 'string', description: 'CC recipients (comma-separated).' },
             bcc: { type: 'string', description: 'BCC recipients (comma-separated).' },
             thread_id: {
               type: 'string',
-              description: 'Thread ID to attach the draft to (for replies).',
+              description:
+                'Thread ID to reply in. Sets In-Reply-To and References from the newest incoming message so Gmail threads the draft.',
             },
           },
         },
@@ -436,7 +448,8 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
         key: 'get_thread',
 		kind: 'read',
         name: 'Get Thread',
-        description: 'Read full thread content.',
+        description:
+          'Read full thread content. Each message lists its Gmail `labels`; `is_draft` marks an unsent draft (its `received_at` is null), which is not a sent reply.',
         inputSchema: {
           type: 'object',
           required: ['thread_id'],
@@ -826,6 +839,8 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
         received_at: Number.isFinite(Number(msg.internalDate)) ? new Date(Number(msg.internalDate)).toISOString() : null,
         snippet: msg.snippet || '',
         url: `https://mail.google.com/mail/u/0/#inbox/${msg.threadId}`,
+        labels: msg.labelIds ?? [],
+        is_draft: isDraftMessage(msg),
       });
     }
     return rows;
@@ -846,20 +861,9 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
       return { success: false, error: 'to, subject, and body are required.' };
     }
 
-    // Build RFC 2822 message
-    const messageParts: string[] = [`To: ${to}`, `Subject: ${subject}`];
-    if (cc) messageParts.push(`Cc: ${cc}`);
-    if (bcc) messageParts.push(`Bcc: ${bcc}`);
-    messageParts.push('Content-Type: text/plain; charset=utf-8');
-    messageParts.push('');
-    messageParts.push(body);
-
-    const rawMessage = messageParts.join('\r\n');
-    const encoded = this.base64UrlEncode(rawMessage);
-
     const sendUrl = `${this.BASE_URL}/messages/send`;
     const result = await http.post<{ id: string; threadId: string; labelIds: string[] }>(sendUrl, {
-      raw: encoded,
+      raw: this.buildRawMessage({ to, subject, body, cc, bcc }),
     });
 
     return {
@@ -876,23 +880,22 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     http: HttpClient,
     input: Record<string, unknown>
   ): Promise<ActionResult> {
-    const to = input.to as string;
-    const subject = input.subject as string;
+    const to = input.to as string | undefined;
+    const subject = input.subject as string | undefined;
     const body = input.body as string;
     const cc = input.cc as string | undefined;
     const bcc = input.bcc as string | undefined;
     const threadId = input.thread_id as string | undefined;
 
-    if (!to || !subject || !body) {
-      return { success: false, error: 'to, subject, and body are required.' };
+    if (!body) return { success: false, error: 'body is required.' };
+    if (!threadId && (!to || !subject)) {
+      return { success: false, error: 'to and subject are required unless thread_id is given.' };
     }
 
-    const messageParts: string[] = [`To: ${to}`, `Subject: ${subject}`];
-    if (cc) messageParts.push(`Cc: ${cc}`);
-    if (bcc) messageParts.push(`Bcc: ${bcc}`);
-    messageParts.push('Content-Type: text/plain; charset=utf-8', '', body);
-
-    const raw = this.base64UrlEncode(messageParts.join('\r\n'));
+    const headers = threadId
+      ? this.replyHeaders(await this.loadReplyThread(http, threadId), { to, subject })
+      : { to: to as string, subject: subject as string };
+    const raw = this.buildRawMessage({ ...headers, body, cc, bcc });
     const draftBody: { message: { raw: string; threadId?: string } } = { message: { raw } };
     if (threadId) draftBody.message.threadId = threadId;
 
@@ -923,26 +926,10 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
       return { success: false, error: 'thread_id and body are required.' };
     }
 
-    // Fetch the thread to get the last message's headers
-    const thread = await http.json<{ messages: GmailMessage[] }>(
-      `${this.BASE_URL}/threads/${threadId}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Message-ID`
-    );
-    const lastMsg = thread.messages[thread.messages.length - 1];
-    const subject = this.getHeader(lastMsg, 'Subject') || '';
-    const from = this.getHeader(lastMsg, 'From') || '';
-    const messageId = this.getHeader(lastMsg, 'Message-ID') || '';
-    const to = (input.to as string) || from;
-
-    const messageParts: string[] = [
-      `To: ${to}`,
-      `Subject: ${subject.startsWith('Re:') ? subject : `Re: ${subject}`}`,
-      `In-Reply-To: ${messageId}`,
-      `References: ${messageId}`,
-    ];
-    if (cc) messageParts.push(`Cc: ${cc}`);
-    messageParts.push('Content-Type: text/plain; charset=utf-8', '', body);
-
-    const raw = this.base64UrlEncode(messageParts.join('\r\n'));
+    const headers = this.replyHeaders(await this.loadReplyThread(http, threadId), {
+      to: input.to as string | undefined,
+    });
+    const raw = this.buildRawMessage({ ...headers, body, cc });
 
     const result = await http.post<{ id: string; threadId: string }>(`${this.BASE_URL}/messages/send`, {
       raw,
@@ -989,6 +976,8 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
       from: string;
       date: string;
       url: string;
+      labels: string[];
+      is_draft: boolean;
     }> = [];
 
     for (const msg of listData.messages) {
@@ -1004,6 +993,8 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
         from: this.getHeader(msgData, 'From') || 'Unknown',
         date: this.getHeader(msgData, 'Date') || '',
         url: `https://mail.google.com/mail/u/0/#inbox/${msgData.threadId}`,
+        labels: msgData.labelIds ?? [],
+        is_draft: isDraftMessage(msgData),
       });
     }
 
@@ -1023,11 +1014,15 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
 
     const messages = [];
     for (const msg of thread.messages) {
+      const isDraft = isDraftMessage(msg);
       messages.push({
         id: msg.id,
         from: this.getHeader(msg, 'From') || 'Unknown',
         date: this.getHeader(msg, 'Date') || '',
-        received_at: Number.isFinite(Number(msg.internalDate)) ? new Date(Number(msg.internalDate)).toISOString() : null,
+        labels: msg.labelIds ?? [],
+        // A draft was never received or sent: its internalDate is the last edit.
+        is_draft: isDraft,
+        received_at: !isDraft && Number.isFinite(Number(msg.internalDate)) ? new Date(Number(msg.internalDate)).toISOString() : null,
         snippet: msg.snippet,
         body: await this.extractBody(msg.payload, http, msg.id),
         // Without this an agent can see that a mail HAS an attachment and
@@ -1052,6 +1047,78 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
   // -------------------------------------------------------------------------
   // Helpers
   // -------------------------------------------------------------------------
+
+  /** The thread's messages with just the headers a reply is derived from. */
+  private async loadReplyThread(http: HttpClient, threadId: string): Promise<GmailMessage[]> {
+    const params = new URLSearchParams({ format: 'metadata' });
+    for (const header of ['Subject', 'From', 'Reply-To', 'Message-ID', 'References', 'In-Reply-To']) {
+      params.append('metadataHeaders', header);
+    }
+    const thread = await http.json<GmailThreadGetResponse>(
+      `${this.BASE_URL}/threads/${encodeURIComponent(threadId)}?${params}`
+    );
+    if (!thread.messages?.length) throw new Error('Gmail returned a thread without messages');
+    return thread.messages;
+  }
+
+  /**
+   * Reply headers for a new message in a thread, derived from its newest
+   * incoming message (neither DRAFT nor SENT) so Gmail and the recipient's
+   * client thread it: In-Reply-To names that message and References extends
+   * its chain (RFC 5322 3.6.4). A thread the mailbox only wrote to threads on
+   * its newest sent message, but then has nobody to default the recipient to.
+   * Explicit `to`/`subject` win over the derived ones.
+   */
+  private replyHeaders(
+    messages: GmailMessage[],
+    explicit: { to?: string; subject?: string }
+  ): { to: string; subject: string; inReplyTo?: string; references?: string[] } {
+    const delivered = [...messages]
+      .filter((message) => !isDraftMessage(message))
+      .sort((a, b) => Number(a.internalDate) - Number(b.internalDate));
+    const incoming = delivered.filter((message) => !isSentMessage(message)).at(-1);
+    const parent = incoming ?? delivered.at(-1);
+
+    const to = explicit.to || (incoming && (this.getHeader(incoming, 'Reply-To') || this.getHeader(incoming, 'From')));
+    if (!to) throw new Error('The thread has no incoming message to reply to; pass `to` explicitly.');
+
+    // Gmail's API returns payload header values already RFC 2047-decoded and
+    // unfolded (a raw folded `=?UTF-8?B?...?=` Subject arrives as one line of
+    // plain text), so the inherited subject needs no decoding before re-encoding.
+    const original = (parent && this.getHeader(parent, 'Subject')) || '';
+    const subject = explicit.subject
+      || (original.trim().slice(0, 3).toLowerCase() === 're:' ? original : `Re: ${original}`);
+
+    const messageId = parent && this.getHeader(parent, 'Message-ID');
+    if (!messageId) return { to, subject };
+    // A parent without References but with a single In-Reply-To id starts the chain from it.
+    const prior = this.getHeader(parent, 'References') || this.getHeader(parent, 'In-Reply-To') || '';
+    // Message-IDs in References are whitespace-separated and may arrive folded.
+    const chain = new Set([...prior.split(/\s+/), messageId].filter(Boolean));
+    return { to, subject, inReplyTo: messageId, references: [...chain] };
+  }
+
+  /** A base64url RFC 5322 plain-text message, as Gmail's `raw` field takes it. */
+  private buildRawMessage(mail: {
+    to: string;
+    subject: string;
+    body: string;
+    cc?: string;
+    bcc?: string;
+    inReplyTo?: string;
+    references?: string[];
+  }): string {
+    const lines = ['MIME-Version: 1.0', `To: ${mail.to}`];
+    if (mail.cc) lines.push(`Cc: ${mail.cc}`);
+    if (mail.bcc) lines.push(`Bcc: ${mail.bcc}`);
+    lines.push(`Subject: ${encodeHeaderText(mail.subject)}`);
+    if (mail.inReplyTo) lines.push(`In-Reply-To: ${mail.inReplyTo}`);
+    // One id per folded line: a long conversation's chain would otherwise pass
+    // the 998-character line limit (RFC 5322 2.1.1).
+    if (mail.references?.length) lines.push(`References: ${mail.references.join('\r\n ')}`);
+    lines.push('Content-Type: text/plain; charset=utf-8', '', mail.body);
+    return this.base64UrlEncode(lines.join('\r\n'));
+  }
 
   /** Keep each HTTP response bounded by one message, even for long threads. */
   private async loadThread(http: HttpClient, threadId: string): Promise<GmailThreadGetResponse | null> {
@@ -1459,6 +1526,27 @@ const isSentMessage = (message: GmailMessage): boolean =>
   (message.labelIds ?? []).includes('SENT');
 const isDraftMessage = (message: GmailMessage): boolean =>
   (message.labelIds ?? []).includes('DRAFT');
+
+/**
+ * Header text as RFC 2047 `=?UTF-8?B?...?=` words unless it is printable
+ * ASCII. Each word holds at most 45 UTF-8 bytes (72 characters encoded, under
+ * the 75 limit) and never splits a character, since decoders read each word
+ * on its own; words are folded onto continuation lines.
+ */
+function encodeHeaderText(text: string): string {
+  if ([...text].every((char) => char >= ' ' && char <= '~')) return text;
+  const words: string[] = [];
+  let word = '';
+  for (const char of text) {
+    if (word && Buffer.byteLength(word + char, 'utf-8') > 45) {
+      words.push(word);
+      word = '';
+    }
+    word += char;
+  }
+  if (word) words.push(word);
+  return words.map((part) => `=?UTF-8?B?${Buffer.from(part, 'utf-8').toString('base64')}?=`).join('\r\n ');
+}
 const normalizeEmail = (email: string | null | undefined): string =>
   (email ?? '').trim().toLowerCase();
 /**
