@@ -187,6 +187,25 @@ describe("connector policy collection", () => {
     const calls=await (await request("GET",path()+"/"+budget_id+"/calls")).json();
     expect(calls.calls).toEqual([{run_id:Number(run.id),outcome:"refused",decided_at:expect.any(String)}]);
   });
+  it("lists each unreadable limit with its own readable targets",async()=>{
+    const sql=getTestDb();
+    const route=path()+"?hook=operation_quota";
+    const unreadable=async(targets:unknown)=>{
+      const budget_id=crypto.randomUUID();
+      const [row]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+        VALUES(${org.id},'connector_action','guardrail','operation_quota',${sql.json([{ budget_id, max_calls: 1, per: "pooled", keep_call_history: false, targets, window: { kind: "rolling", seconds: 60 } }])}) RETURNING id`;
+      await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${row.id},'execute','deny')`;
+      return budget_id;
+    };
+    const mixed=await unreadable([{ operation_key: "quota-a::lookup", connection_id: 7 }, { operation_key: 42 }]);
+    const other=await unreadable([{ operation_key: "quota-b::send" }]);
+    const none=await unreadable("not a list");
+    const listed=await (await request("GET",route)).json();
+    const byId=new Map(listed.invalid.map((limit:{budget_id:string})=>[limit.budget_id,limit]));
+    expect(byId.get(mixed)).toMatchObject({ targets: [{ operation_key: "quota-a::lookup", connection_id: 7 }] });
+    expect(byId.get(other)).toMatchObject({ targets: [{ operation_key: "quota-b::send" }] });
+    expect(byId.get(none)).toMatchObject({ targets: [] });
+  });
   it("lists an unreadable limit by id instead of failing discovery and the collection, and deletes it only when named",async()=>{
     const sql=getTestDb();
     const connectorKey="quota-unreadable";
@@ -204,7 +223,7 @@ describe("connector policy collection", () => {
     expect(listed.status).toBe(200);
     const current=await listed.json();
     expect(current.rules).toEqual(created.rules);
-    expect(current.invalid).toEqual([{ budget_id: unreadable, error: expect.stringContaining("window") }]);
+    expect(current.invalid).toEqual([{ budget_id: unreadable, error: expect.stringContaining("window"), targets: [{ operation_key: connectorKey + "::lookup" }] }]);
     expect(current.revision).not.toBe(created.revision);
     const pat=await createTestPAT(owner.id,org.id,{scope:"mcp:read mcp:write"});
     const agent=await createTestAgent({organizationId:org.id,ownerUserId:owner.id});
@@ -533,8 +552,10 @@ export default ({ call, config }) => call.input.mode === "bulk"
       const [blockedRun]=await sql`SELECT status,run_metadata FROM runs WHERE id=${blocked.error.details.run_id}`;
       expect(blockedRun.status).toBe("cancelled");
       expect(blockedRun.run_metadata.operation_quota_receipt).toMatchObject({reason:"policy_error",errors:[{budget_id,error:"ScriptError: no mode"}]});
-      const [blockedCard]=await sql`SELECT payload_text AS content FROM current_event_records WHERE run_id=${blocked.error.details.run_id} AND semantic_type='operation'`;
+      const [blockedCard]=await sql`SELECT payload_text AS content, metadata FROM current_event_records WHERE run_id=${blocked.error.details.run_id} AND semantic_type='operation'`;
       expect(blockedCard.content).toContain("ScriptError: no mode");
+      // The refusal card names the limit and the file's error in the same shape a Log failure uses.
+      expect(blockedCard.metadata.quota).toEqual({limit:`"${budget_id}"`,errors:[{budget_id,error:"ScriptError: no mode"}]});
       expect((await history())[0]).toEqual({run_id:blocked.error.details.run_id,outcome:"refused",decided_at:expect.any(String),error:"ScriptError: no mode"});
       expect(delivered).toBe(3);
       expect((await put([{...current,source:throwing,config:{},on_exceed:"log"}])).status).toBe(200);
@@ -1599,7 +1620,7 @@ describe("policies managed in code", () => {
     await sql`UPDATE write_approval_policies SET condition = jsonb_set(condition, '{0,window}', '{"kind":"rolling","seconds":60}'::jsonb) WHERE id = ${row.id}`;
     const unreadable = await (await request("GET", route)).json();
     expect(unreadable.rules).toEqual([]);
-    expect(unreadable.invalid).toEqual([{ budget_id: budgetId, config_key: keyed.config_key, error: expect.any(String) }]);
+    expect(unreadable.invalid).toEqual([{ budget_id: budgetId, config_key: keyed.config_key, error: expect.any(String), targets: keyed.targets }]);
     const overlap = await request("PUT", route, { revision: unreadable.revision, rules: [keyed], delete_invalid: [budgetId] }, pat);
     expect(overlap.status).toBe(400);
     expect(await (await request("GET", route)).json()).toEqual(unreadable);

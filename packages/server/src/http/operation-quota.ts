@@ -37,7 +37,8 @@ export async function quotaSnapshot(sql: DbClient, org: string) {
     // Each custom file's live counters, by budget_id: one per key its calls returned, in its current window.
     ...(Object.keys(counters).length ? { custom_usage: counters } : {}),
     // A stored limit this version cannot read. It stays until a replacement names it in delete_invalid.
-    ...(invalid.length ? { invalid: invalid.map(({ budget_id, error, config_key }) => ({ budget_id, error, ...(config_key ? { config_key } : {}) })) } : {}),
+    // `targets` are the ones its row could be read for: the actions it still blocks, possibly none.
+    ...(invalid.length ? { invalid: invalid.map(({ budget_id, error, targets, config_key }) => ({ budget_id, error, targets, ...(config_key ? { config_key } : {}) })) } : {}),
   };
 }
 /** A stored file that no longer loads still lists, so it can be fixed or deleted. */

@@ -46,6 +46,16 @@ export interface QuotaRefusal {
   limit?: string;
 }
 
+/**
+ * A matching limit settles the run as blocked. `quota` is set when a custom
+ * file failed: the card metadata naming the limit and each file's error, in
+ * the shape a Log failure's card uses.
+ */
+export interface QuotaBlock {
+  refused: string;
+  quota?: { limit: string; errors: PolicyFailure[] };
+}
+
 function receiptForRun(runId: number, metadata: Record<string, unknown> | null | undefined) {
   const receipt = metadata?.operation_quota_receipt as
     | { reason?: QuotaRefusal["reason"] | "policy_error" | "no_person"; retry_at?: string; run_id?: number; limit?: unknown }
@@ -232,7 +242,7 @@ export async function admitOperationQuota(
   run: QuotaRun,
   deferEmpty?: () => void,
   span?: Span | null,
-): Promise<boolean | { refused: string }> {
+): Promise<boolean | QuotaBlock> {
   const id = Number(run.id);
   const receipt = receiptForRun(id, run.run_metadata);
   if (receipt) return receipt.reason === undefined;
@@ -299,6 +309,7 @@ export async function admitOperationQuota(
       WHERE id=${id} AND organization_id=${org}`;
     return {
       refused: `Usage limit ${entryName(blocking.entry)} failed (${blocking.error}), so this operation is blocked. A workspace admin must fix its policy file or set it to Log.`,
+      quota: { limit: entryName(blocking.entry), errors },
     };
   }
   // Retrying cannot add a person, so a Block limit kept per person refuses the call outright.
