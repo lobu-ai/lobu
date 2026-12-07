@@ -36,7 +36,7 @@ export async function connectionBrowserResource(organizationId: string, connecti
   const [row] = await sql`
     SELECT cd.browser, cd.auth_schema, cd.name AS connector_name, ap.profile_kind, ap.auth_data, ap.auth_data->>'account_id' AS browser_account_id,
            ap.status AS profile_status, ap.id AS auth_profile_id, ap.device_worker_id AS profile_device_id,
-           c.device_worker_id, c.created_by, c.status, c.config, dw.platform, dw.app_version,
+           c.device_worker_id, c.created_by, c.status, c.config, dw.platform, dw.app_version, dw.label AS device_label,
            dw.last_seen_at > now() - make_interval(secs => ${DEVICE_ONLINE_WINDOW_SECONDS}) AS online
     FROM connections c
     JOIN connector_definitions cd ON cd.organization_id = c.organization_id
@@ -52,6 +52,7 @@ export async function connectionBrowserResource(organizationId: string, connecti
   const requirement = selectedBrowserRequirement(row.browser, row.auth_schema, row.profile_kind, !!row.device_worker_id, row.config);
   if (!requirement) return null;
   return { requirement, connectorName: row.connector_name as string, deviceWorkerId: row.platform === 'chrome-extension' ? row.device_worker_id as string : null,
+    deviceLabel: row.platform === 'chrome-extension' ? row.device_label as string | null : null,
     profileDeviceId: row.profile_device_id as string | null, authProfileId: row.auth_profile_id as number | null,
     accountId: row.browser_account_id as string | null, online: row.online === true, status: row.status as string,
     supportsScopedOrigins: browserExtensionSupportsOrigins(row.app_version as string | null),

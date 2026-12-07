@@ -1408,8 +1408,10 @@ describe('compiled browser source reads', () => {
     // The bound browser is offline, so the account check fails closed. The
     // guidance names the other browser as a user choice, never as a re-pin.
     const failed = await verifyBrowserConnection(connectionId, { ...context(), baseUrl: 'https://gateway.test/lobu' }) as Record<string, any>;
-    expect(failed).toMatchObject({ status: 'failed', error_code: 'UPSTREAM_UNAVAILABLE' });
-    expect(failed).not.toHaveProperty('fix');
+    expect(failed).toMatchObject({ status: 'failed', error_code: 'UPSTREAM_UNAVAILABLE',
+      error_message: expect.stringContaining('source.example'), fix: { action: 'wake_device' } });
+    expect(failed.next_action.indexOf('source.example')).toBeLessThan(failed.next_action.indexOf(repaired.id));
+    expect(failed.next_action).not.toContain('connections.test');
     expect(failed.next_action).toEqual(expect.stringContaining(repaired.id));
     expect(failed.next_action).toEqual(expect.stringContaining('connections.create'));
     expect(failed.next_action).toEqual(expect.stringContaining(`/connectors/device/${deviceId}`));
@@ -1432,6 +1434,69 @@ describe('compiled browser source reads', () => {
     expect(verified).toEqual({ account_id: signedIn, device_worker_id: repaired.id });
     expect((await sql`SELECT device_worker_id, auth_profile_id, status FROM connections WHERE id = ${connectionId}`)[0]).toMatchObject(bound);
     expect((await sql`SELECT auth_data->>'account_id' AS account_id FROM auth_profiles WHERE id = ${profile.id}`)[0].account_id).toBe('fixture-account');
+  });
+
+  it('offers another browser only when its connection for this connector holds the same account', async () => {
+    await liveDefinition();
+    const sql = getTestDb();
+    const bound = await ensureLiveBrowserProfile({ organizationId: orgId, connectorKey: SOURCE_KEY, deviceWorkerId: deviceId, userId });
+    await sql`UPDATE auth_profiles SET status = 'active', auth_data = ${sql.json({ mode: 'live', account_id: 'fixture-account', verified_at: new Date().toISOString() })} WHERE id = ${bound.id}`;
+    await sql`UPDATE connections SET auth_profile_id = ${bound.id} WHERE id = ${connectionId}`;
+    await sql`UPDATE device_workers SET last_seen_at = NOW() - interval '1 day' WHERE id = ${deviceId}::uuid`;
+    const [repaired] = await sql`INSERT INTO device_workers
+      (user_id, worker_id, platform, app_version, capabilities, label, organization_id, last_seen_at, connector_manifests)
+      SELECT user_id, 'synthetic-other-account-browser', platform, app_version, capabilities, 'Other account browser', organization_id, NOW(), connector_manifests
+      FROM device_workers WHERE id = ${deviceId}::uuid RETURNING id`;
+    const other = await ensureLiveBrowserProfile({ organizationId: orgId, connectorKey: SOURCE_KEY, deviceWorkerId: repaired.id, userId });
+    await sql`UPDATE auth_profiles SET status = 'active', auth_data = ${sql.json({ mode: 'live', account_id: 'other-account', verified_at: new Date().toISOString() })} WHERE id = ${other.id}`;
+    const [occupant] = await sql`INSERT INTO connections
+      (organization_id, connector_key, slug, status, visibility, device_worker_id, created_by, auth_profile_id)
+      VALUES (${orgId}, ${SOURCE_KEY}, 'synthetic-other-account', 'active', 'private', ${repaired.id}::uuid, ${userId}, ${other.id}) RETURNING id`;
+
+    // Signed in to a different account there: not offered, and no move is scripted.
+    const differs = await verifyBrowserConnection(connectionId, context()) as Record<string, any>;
+    expect(differs).toMatchObject({ status: 'failed', fix: { action: 'wake_device' } });
+    expect(differs.next_action).not.toContain(repaired.id);
+    expect(differs.next_action).not.toContain('connections.create');
+
+    // The same account there: offered, pointing at the connection that already holds it.
+    await sql`UPDATE auth_profiles SET auth_data = auth_data || ${sql.json({ account_id: 'fixture-account' })} WHERE id = ${other.id}`;
+    const same = await verifyBrowserConnection(connectionId, context()) as Record<string, any>;
+    expect(same).toMatchObject({ status: 'failed', fix: { action: 'wake_device' } });
+    expect(same.next_action).toEqual(expect.stringContaining(repaired.id));
+    expect(same.next_action).toEqual(expect.stringContaining(`connection ${occupant.id}`));
+  });
+
+  it('leads with reopening the bound browser on feed reads and connection setup', async () => {
+    const sql = getTestDb();
+    await sql`UPDATE device_workers SET last_seen_at = NOW() - interval '1 day' WHERE id = ${deviceId}::uuid`;
+    const reading = await read();
+    expect(reading.results[0]).toMatchObject({ ok: false, error: expect.stringContaining('source.example') });
+    expect(reading.results[0].error).toMatch(/^The browser this connection uses is offline/);
+
+    await liveDefinition();
+    await sql`DELETE FROM feeds WHERE id = ${feedId}`;
+    await sql`DELETE FROM connections WHERE id = ${connectionId}`;
+    const setup = await manageConnections({ action: 'create', connector_key: SOURCE_KEY, device_worker_id: deviceId }, {} as Env, context()) as Record<string, any>;
+    expect(setup).toMatchObject({ status: 'setup_required' });
+    expect(JSON.stringify(setup)).toContain('open Chrome in the profile where they use source.example');
+  });
+
+  it('lets a member finish a pending browser setup through its resume_call', async () => {
+    await liveDefinition();
+    const sql = getTestDb();
+    await sql`DELETE FROM feeds WHERE id = ${feedId}`;
+    await sql`DELETE FROM connections WHERE id = ${connectionId}`;
+    await sql`UPDATE member SET role = 'member' WHERE "organizationId" = ${orgId} AND "userId" = ${userId}`;
+    const member = { ...context(), memberRole: 'member' as const };
+    const creating = manageConnections({ action: 'create', connector_key: SOURCE_KEY, device_worker_id: deviceId }, {} as Env, member) as Promise<Record<string, any>>;
+    await answerBrowser(creating, true, null);
+    const pending = await creating;
+    expect(pending).toMatchObject({ status: 'setup_required', resume_call: { sdk_method: 'operations.execute' } });
+    const verifying = handleExecute({ action: 'execute', ...pending.resume_call.arguments[0] }, member, {} as Env) as Promise<Record<string, any>>;
+    await answerBrowser(verifying);
+    expect(await verifying).toMatchObject({ status: 'completed' });
+    expect((await sql`SELECT status FROM connections WHERE id = ${Number(pending.connection_id)}`)[0].status).toBe('active');
   });
 
   it('freezes the verified account with the queued browser run and refuses a changed identity', async () => {

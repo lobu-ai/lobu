@@ -1140,7 +1140,7 @@ describe("operations.execute backend lifecycle", () => {
 			expect.objectContaining({ run_id: direct.run_id, error_code: "browser_offline", error_kind: "dependency" }),
 		]);
 		expect((result as { error_message: string }).error_message).not.toContain("[lobu:");
-		expect((result as { next_action: string }).next_action).toMatch(/browser online/);
+		expect((result as { next_action: string }).next_action).toMatch(/open Chrome/);
 		const read = await manageOperations({ action: "get_run", run_id: (result as { run_id: number }).run_id }, {} as Env, ctx);
 		expect(read).toMatchObject({ run: { error_message: (result as { error_message: string }).error_message } });
 		const { runSdkScript } = await import("../../tools/sdk_run");
@@ -1177,8 +1177,15 @@ describe("operations.execute backend lifecycle", () => {
 		await sql`UPDATE connector_definitions SET actions_schema = ${sql.json({ navigate: { name: "Navigate", kind: "write" } })}
 			WHERE organization_id = ${orgId} AND key = 'chrome'`;
 		const choice = (await manageOperations(execution, {} as Env, ctx)) as Record<string, unknown>;
-		expect(choice).toMatchObject({ status: "failed", error_code: "UPSTREAM_UNAVAILABLE" });
-		expect(choice).not.toHaveProperty("fix");
+		// The structured wake fix stays; the text leads with reopening the bound
+		// browser, named by its site, and offers the other one second.
+		expect(choice).toMatchObject({
+			status: "failed",
+			error_code: "UPSTREAM_UNAVAILABLE",
+			error_message: expect.stringContaining("example.test"),
+			fix: { action: "wake_device", url: expect.stringContaining(`/connectors/device/${worker.id}`) },
+		});
+		expect(String(choice.next_action).indexOf("example.test")).toBeLessThan(String(choice.next_action).indexOf(repaired.id));
 		expect(choice.next_action).toEqual(expect.stringContaining(repaired.id));
 		expect(choice.next_action).toEqual(expect.stringContaining(`/connectors/device/${worker.id}`));
 		expect((await sql`SELECT device_worker_id FROM connections WHERE id = ${localConnectionId}`)[0].device_worker_id).toBe(worker.id);
@@ -1240,8 +1247,7 @@ describe("operations.execute backend lifecycle", () => {
 		`;
 		try {
 			const occupiedChoice = (await manageOperations(execution, {} as Env, ctx)) as Record<string, unknown>;
-			expect(occupiedChoice).toMatchObject({ status: "failed", error_code: "UPSTREAM_UNAVAILABLE" });
-			expect(occupiedChoice).not.toHaveProperty("fix");
+			expect(occupiedChoice).toMatchObject({ status: "failed", error_code: "UPSTREAM_UNAVAILABLE", fix: { action: "wake_device" } });
 			expect(occupiedChoice.next_action).toEqual(expect.stringContaining(`Chrome connection ${occupiedChrome.id}`));
 			expect(await manageConnections({ action: "update", connection_id: Number(browserConnection.id), device_worker_id: occupied.id }, {} as Env, ctx))
 				.toMatchObject({ error: expect.stringContaining("already assigned to that device") });
@@ -1303,6 +1309,7 @@ describe("operations.execute backend lifecycle", () => {
 				fix: { action: "wake_device", url: expect.stringContaining(`/connectors/device/${occupied.id}`) },
 			});
 			expect(heldChoice.next_action).not.toContain(held.id);
+			expect(heldChoice.next_action).not.toContain("client.connections.update");
 		} finally {
 			await sql`UPDATE device_workers SET last_seen_at = NOW() - INTERVAL '1 day' WHERE id = ${held.id}`;
 		}

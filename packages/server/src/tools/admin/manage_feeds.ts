@@ -108,6 +108,7 @@ import {
   resolveFeedDisplayName,
   validateFeedConfig,
 } from './helpers/feed-helpers';
+import { parseDependencyUnavailableError } from '../../connectors/dependency-unavailable';
 
 /** Feed columns safe to expose through the management API. Keep this explicit:
  * sync cursors and retired/internal physical columns must never leak through a
@@ -615,7 +616,8 @@ async function handleReadFeeds(
         return {
           feed_id: read.feed_id,
           ok: false as const,
-          error: getErrorMessage(err),
+          // A dependency failure's marker is internal; the caller reads its message.
+          error: parseDependencyUnavailableError(getErrorMessage(err))?.message ?? getErrorMessage(err),
           error_code,
           retryable: isRetryable(error_code),
           ...(err instanceof BrowserInterruptionError ? { interruption: { reason: err.reason, ...(err.recovery ? { recovery: err.recovery } : {}) } } : {}),

@@ -1,5 +1,6 @@
 import type { OperationFix } from "@lobu/core/contracts/tools/manage-operations";
 import { operationFixInstruction } from "../tools/access-fix";
+import { browserReopenInstruction } from "../connectors/browser-reopen";
 import { TOOL_ERRORS, type ToolErrorCode } from "@lobu/core";
 
 /**
@@ -59,7 +60,7 @@ function recoveryStep(outcome: OperationFailureOutcome): string {
 	if (outcome.recoveryInstruction) return outcome.recoveryInstruction;
 	if (outcome.fix) return operationFixInstruction(outcome.fix);
 	if (outcome.dependencyReason === "browser_offline") {
-		return "Check whether the paired browser has reconnected. If it is still offline, ask the user to bring the browser online before trying again.";
+		return browserReopenInstruction({ who: "the connection's owner" });
 	}
 	if (outcome.dependencyReason) {
 		return "Resolve the browser state described in the error before starting a new run.";

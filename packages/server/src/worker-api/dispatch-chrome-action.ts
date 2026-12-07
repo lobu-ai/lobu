@@ -38,6 +38,7 @@ import { waitForDeviceActionRun } from '../tools/admin/device-action-wait';
 import { DEVICE_ONLINE_WINDOW_SECONDS } from '../utils/device-liveness';
 import { DEVICE_PIN_TOMBSTONE_MESSAGES } from '../utils/device-pin-tombstones';
 import { dependencyUnavailableFailure } from '../connectors/dependency-unavailable';
+import { browserReopenInstruction } from '../connectors/browser-reopen';
 import {
   BROWSER_SOURCE_TAB_KEY,
   browserSourceOutput,
@@ -840,9 +841,8 @@ export async function dispatchChromeActionToExtension(params: {
   if (!chromeConnection) {
     return dependencyUnavailableFailure(
       'browser_offline',
-      targetedBrowser
-        ? 'The browser this action is set to open in is offline. Open Chrome with the Lobu extension on that machine and try again.'
-        : 'The Chrome extension selected for this connection is offline. Open the Lobu extension in that browser (and stay signed in) to continue.',
+      browserReopenInstruction({ origins: browserResource.requirement.origins,
+        label: browserResource.deviceLabel, targeted: targetedBrowser }),
     );
   }
 
