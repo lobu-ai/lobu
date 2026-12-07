@@ -153,25 +153,35 @@ describe("connector policy collection", () => {
     const { revision }=await (await request("GET",route)).json();
     const limit={targets:[{operation_key:connectorKey+"::lookup"}],per:"person",max_calls:3,window:{kind:"fixed",seconds:3600},
       count_by:{field:"/customer_id"},keep_call_history:true};
-    const saved=await (await request("PUT",route,{revision,rules:[limit]})).json();
-    const budget_id=saved.rules[0].budget_id;
+    // A second per-person Block limit on the same action, without call history.
+    const plain={...limit,max_calls:10,count_by:undefined,keep_call_history:false};
+    const saved=await (await request("PUT",route,{revision,rules:[limit,plain]})).json();
+    const budget_id=saved.rules.find((r:{keep_call_history:boolean})=>r.keep_call_history).budget_id;
+    const other=saved.rules.find((r:{keep_call_history:boolean})=>!r.keep_call_history).budget_id;
     // An Automation whose creator is no longer a member has no person to count against.
     const former=await createTestUser();
     await sql`INSERT INTO automations (id, automation_group_id, organization_id, created_by, name, slug)
       VALUES (7301, 7301, ${org.id}, ${former.id}, 'Personless fixture', 'personless-fixture')`;
     const explain=async(query:string)=>(await (await request("GET",`/api/${org.slug}/write-permissions/explain?connection_id=${connection.id}&operation_key=lookup${query}`)).json()).limits;
     const config={budget_id,per:"person",window:limit.window,max_calls:3,on_exceed:"deny",count_by:limit.count_by};
-    expect(await explain("&automation_id=7301")).toEqual([{...config,no_person:true}]);
+    const otherConfig={budget_id:other,per:"person",window:limit.window,max_calls:10,on_exceed:"deny"};
+    expect(await explain("&automation_id=7301")).toEqual(expect.arrayContaining([{...config,no_person:true},{...otherConfig,no_person:true}]));
     // The admin asking is a person, so they see their own counter.
-    expect(await explain("")).toEqual([expect.objectContaining({...config,used:0,remaining:3})]);
+    expect(await explain("")).toEqual(expect.arrayContaining([expect.objectContaining({...config,used:0,remaining:3})]));
     // A personless call refused by the Block limit is kept in its call history.
     const [run]=await sql<{id:number}>`INSERT INTO runs (organization_id, run_type, connection_id, connector_key, connector_version,
       action_key, action_input, status, approval_status, policy_principal_kind, policy_principal_id, automation_id)
       VALUES (${org.id}, 'action', ${connection.id}, ${connectorKey}, '1.0.0', 'lookup', ${sql.json({customer_id:"c1"})}, 'pending', 'approved',
         'automation', 'automation:7301', 7301) RETURNING id`;
     expect(await sql.begin(tx=>applyRunConnectorPolicyAtClaim({organizationId:org.id,runId:Number(run.id),sql:tx}))).toBe(false);
-    expect((await sql`SELECT status,run_metadata FROM runs WHERE id=${run.id}`)[0]).toMatchObject({status:"cancelled",
-      run_metadata:{operation_quota_receipt:{reason:"no_person",decisions:[{budget_id,outcome:"refused"}]}}});
+    const [refused]=await sql`SELECT status,run_metadata FROM runs WHERE id=${run.id}`;
+    expect(refused.status).toBe("cancelled");
+    // Every matching per-person limit records its decision; only the one keeping history has a row.
+    expect(refused.run_metadata.operation_quota_receipt).toMatchObject({reason:"no_person"});
+    expect(refused.run_metadata.operation_quota_receipt.decisions).toEqual(expect.arrayContaining([
+      {budget_id,outcome:"refused"},{budget_id:other,outcome:"refused"}]));
+    expect(refused.run_metadata.operation_quota_receipt.decisions).toHaveLength(2);
+    expect(await sql`SELECT budget_id FROM operation_quota_decisions WHERE run_id=${run.id}`).toEqual([{budget_id}]);
     const calls=await (await request("GET",path()+"/"+budget_id+"/calls")).json();
     expect(calls.calls).toEqual([{run_id:Number(run.id),outcome:"refused",decided_at:expect.any(String)}]);
   });

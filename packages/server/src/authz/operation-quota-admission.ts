@@ -259,17 +259,25 @@ export async function admitOperationQuota(
     };
   }
   // Retrying cannot add a person, so a Block limit kept per person refuses the call outright.
-  const personless = unattributed.find((entry) => entry.on_exceed === "deny");
-  if (personless) {
-    const receipt = { run_id: id, decided_at: call.now.toISOString(), reason: "no_person",
-      decisions: [{ budget_id: personless.budget_id, outcome: "refused" }], ...(errors.length ? { errors } : {}) };
-    await sql`UPDATE runs SET run_metadata=coalesce(run_metadata,'{}') || ${sql.json({ operation_quota_receipt: receipt })}::jsonb
+  // Every matching per-person entry records its own decision: refused under Block, over under Log.
+  if (unattributed.some((entry) => entry.on_exceed === "deny")) {
+    const decisions = unattributed.map((entry) => ({
+      budget_id: entry.budget_id,
+      outcome: entry.on_exceed === "deny" ? "refused" : "over",
+    }));
+    const history = unattributed.flatMap((entry, i) => (entry.keep_call_history ? [decisions[i]!] : []));
+    const receipt = { run_id: id, decided_at: call.now.toISOString(), reason: "no_person", decisions,
+      ...(errors.length ? { errors } : {}) };
+    await sql`WITH recorded AS (
+      INSERT INTO operation_quota_decisions(organization_id,budget_id,run_id,outcome,decided_at)
+      SELECT ${org},d.budget_id,${id},d.outcome,${call.now} FROM jsonb_to_recordset(${sql.json(history)}::jsonb)
+      AS d(budget_id uuid,outcome text)
+    )
+    UPDATE runs SET run_metadata=coalesce(run_metadata,'{}') || ${sql.json({ operation_quota_receipt: receipt })}::jsonb
       WHERE id=${id} AND organization_id=${org}`;
-    if (personless.keep_call_history)
-      await sql`INSERT INTO operation_quota_decisions(organization_id,budget_id,run_id,outcome,decided_at)
-        VALUES(${org},${personless.budget_id},${id},'refused',${call.now})`;
+    const names = unattributed.filter((entry) => entry.on_exceed === "deny").map(entryName);
     return {
-      refused: `Usage limit ${entryName(personless)} counts each person, and this call has no verified person, so it is blocked.`,
+      refused: `${names.length > 1 ? "Usage limits" : "Usage limit"} ${names.join(", ")} ${names.length > 1 ? "count" : "counts"} each person, and this call has no verified person, so it is blocked.`,
     };
   }
   if (!limits.length && !unattributed.length) {
