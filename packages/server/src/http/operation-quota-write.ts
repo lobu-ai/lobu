@@ -54,7 +54,7 @@ const usageLimitInput = quotaConfig
   .extend({ on_exceed: quotaMode.optional(), config_key: configKey });
 const customInput = customQuotaConfig
   .partial({ budget_id: true, config: true })
-  .extend({ on_exceed: quotaMode.optional(), config_key: configKey });
+  .extend({ on_exceed: quotaMode.optional(), config_key: configKey, keep_call_history: z.boolean().optional() });
 /** A rule with `policy: "custom"` is a custom policy file; one without is a usage limit. */
 const ruleInput = z.custom<z.input<typeof usageLimitInput> | z.input<typeof customInput>>().transform((rule, ctx) => {
   const kind = typeof rule === "object" && rule !== null && "policy" in rule ? customInput : usageLimitInput;
@@ -110,12 +110,15 @@ function resolveRules(org: string, inputs: RuleInput[], existing: QuotaEntry[]) 
     seen.add(budget_id);
     const on_exceed = input.on_exceed ?? saved?.on_exceed ?? "deny";
     const keyed = input.config_key === undefined ? {} : { config_key: input.config_key };
-    if (custom)
+    if (custom) {
+      const keep = input.keep_call_history ?? (saved && isCustomQuota(saved) ? saved.keep_call_history === true : false);
       return {
-        ...customQuotaConfig.parse({ budget_id, policy: "custom", targets, source: input.source, config: input.config ?? {} }),
+        ...customQuotaConfig.parse({ budget_id, policy: "custom", targets, source: input.source, config: input.config ?? {},
+          ...(keep ? { keep_call_history: true } : {}) }),
         on_exceed,
         ...keyed,
       };
+    }
     const previous = saved && !isCustomQuota(saved) ? saved : undefined;
     const rule = quotaConfig.parse({
       budget_id,
@@ -137,9 +140,10 @@ function resolveRules(org: string, inputs: RuleInput[], existing: QuotaEntry[]) 
  * A custom entry's file must fit, compile, export a policy, and accept its
  * config. Returns the first problem, with the compiler's message.
  */
-async function customPolicyProblem(rule: QuotaEntry): Promise<string | null> {
+async function customPolicyProblem(rule: QuotaEntry, index: number): Promise<string | null> {
   if (!isCustomQuota(rule)) return null;
-  const name = `Policy file ${rule.config_key ? `"${rule.config_key}"` : rule.budget_id}`;
+  // A new entry's budget_id is minted for this request, so name it by its place (and key).
+  const name = entryLabel(rule, index);
   if (Buffer.byteLength(rule.source, "utf8") > MAX_POLICY_SOURCE_BYTES)
     return `${name}: source is larger than ${MAX_POLICY_SOURCE_BYTES / 1024} KB.`;
   if (Buffer.byteLength(JSON.stringify(rule.config), "utf8") > MAX_POLICY_CONFIG_BYTES)
@@ -198,6 +202,11 @@ async function validateTargets(org: string, editor: string, rules: QuotaEntry[],
   return null;
 }
 
+/** How a write error names an entry: its place in the request, and its config key when it has one. */
+function entryLabel(rule: QuotaEntry, index: number) {
+  return `rules[${index}]${rule.config_key ? ` ("${rule.config_key}")` : ""}`;
+}
+
 function auditState(rule: QuotaEntry | undefined, revision: string) {
   if (!rule) return null;
   // A configuration change is workspace-visible; never disclose names or IDs of private targets,
@@ -252,8 +261,8 @@ export async function replaceQuotaCollection(c: Context) {
     if (touched !== null) return managedInCode(c, touched);
   }
   try {
-    for (const rule of desired.rules) {
-      const problem = await customPolicyProblem(rule);
+    for (const [index, rule] of desired.rules.entries()) {
+      const problem = await customPolicyProblem(rule, index);
       if (problem) return invalid(problem);
     }
   } catch (err) {
@@ -281,7 +290,7 @@ export async function replaceQuotaCollection(c: Context) {
           " on " +
           (connectionId === undefined ? "all connections" : "connection " + connectionId) +
           ": " +
-          matched.map((r) => r.budget_id).join(", "),
+          matched.map((r) => entryLabel(r, desired.rules.indexOf(r))).join(", "),
       );
     }
   const result = await withConnectorPolicyTransaction(org, async (tx) => {

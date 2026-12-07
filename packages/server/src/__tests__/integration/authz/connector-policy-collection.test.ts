@@ -210,6 +210,10 @@ describe("connector policy collection", () => {
     const agent=await createTestAgent({organizationId:org.id,ownerUserId:owner.id});
     const list=await mcpToolsCall("run_sdk",{script:"export default async (_ctx,client)=>client.operations.listAvailable({connection_id:"+connection.id+"})"},{token:pat.token,agentId:agent.agentId,orgSlug:org.slug});
     expect(list.return_value.operations[0].execution_targets[0].limits).toEqual([{ on_exceed: "deny", exhausted: false, reset_at: expect.any(String) }]);
+    // Every call is refused while the limit is unreadable, so discovery shows the action blocked, not ready.
+    expect(list.return_value.operations[0].execution_targets[0]).toMatchObject({ status: "blocked", executable: false,
+      reason: "A usage limit on this action can't be read; an admin must fix or delete it." });
+    expect(list.return_value.operations[0]).toMatchObject({ executable: false });
     // An ordinary save keeps the unreadable limit, and it still blocks its target.
     const toggled=await request("PUT",route,{ revision: current.revision, rules: [{ ...current.rules[0], keep_call_history: true }] });
     expect(toggled.status).toBe(200);
@@ -217,10 +221,18 @@ describe("connector policy collection", () => {
     expect(kept.invalid).toEqual(current.invalid);
     const execute=await mcpToolsCall("run_sdk",{script:"export default async (_ctx,client)=>client.operations.execute({connection_id:"+connection.id+",operation_key:'lookup',input:{}})"},{token:pat.token,agentId:agent.agentId,orgSlug:org.slug});
     expect(execute.success).toBe(false);
-    // The caller sees the stored reason the claim settled the run with, not a generic block.
-    expect(execute.error.message, JSON.stringify(execute.error)).toContain(unreadable);
-    const [blockedRun]=await sql`SELECT status,approval_status,error_message FROM runs WHERE organization_id=${org.id} AND action_key='lookup' ORDER BY id DESC LIMIT 1`;
-    expect(blockedRun).toMatchObject({ status: "cancelled", approval_status: "rejected", error_message: expect.stringContaining(unreadable) });
+    // The caller sees the stored reason the claim settled the run with, as a policy refusal like the
+    // run it settled (cancelled and rejected), never a failed run with generic advice.
+    expect(execute.error, JSON.stringify(execute.error)).toMatchObject({ code: "PERMISSION",
+      message: `A usage limit on this action can't be read ("${unreadable}"); an admin must fix or delete it.` });
+    expect(execute.error.details).not.toHaveProperty("status");
+    expect(JSON.stringify(execute.error)).not.toContain("Not permitted in this organization scope");
+    const [blockedRun]=await sql`SELECT id,status,approval_status,error_message FROM runs WHERE organization_id=${org.id} AND action_key='lookup' ORDER BY id DESC LIMIT 1`;
+    expect(blockedRun).toMatchObject({ status: "cancelled", approval_status: "rejected", error_message: execute.error.message });
+    // A replay of the same key answers the same way.
+    const replayed=await mcpToolsCall("run_sdk",{script:"export default async (_ctx,client)=>client.operations.execute({connection_id:"+connection.id+",operation_key:'lookup',input:{},idempotency_key:'unreadable-replay'})"},{token:pat.token,agentId:agent.agentId,orgSlug:org.slug});
+    expect((await mcpToolsCall("run_sdk",{script:"export default async (_ctx,client)=>client.operations.execute({connection_id:"+connection.id+",operation_key:'lookup',input:{},idempotency_key:'unreadable-replay'})"},{token:pat.token,agentId:agent.agentId,orgSlug:org.slug})).error)
+      .toMatchObject({ code: "PERMISSION", message: replayed.error.message });
     // Only an explicit delete_invalid naming a currently unreadable limit removes it.
     for (const id of [crypto.randomUUID(), kept.rules[0].budget_id, unreadable+"x"])
       expect((await request("PUT",route,{ revision: kept.revision, rules: kept.rules, delete_invalid: [id] })).status).toBe(400);
@@ -341,6 +353,8 @@ describe("connector policy collection", () => {
       }) + ")");
       const overlap = await tryOverlap();
       expect(overlap.error).toMatchObject({ code: "RATE_LIMITED", details: { retry_at: longReset } });
+      // With several limits on the action, the refusal names the one that set retry_at: by its actions and cap.
+      expect(overlap.error.message).toContain(`Blocked by usage limit "${keys[0]}::search: 1 call per 3600s" until ${longReset}.`);
       expect((await tryOverlap()).error).toEqual(overlap.error);
       expect(delivered).toBe(2);
       const overlapSnapshot = await (await request("GET", quotaPath)).json();
@@ -436,11 +450,15 @@ export default ({ call, config }) => call.input.mode === "bulk"
       const refusedWith=async(rules:unknown[],message:string)=>{
         const response=await put(rules);
         expect(response.status).toBe(400);
-        expect((await response.json()).message).toContain(message);
+        const text=(await response.json()).message;
+        expect(text).toContain(message);
+        // A new entry is named by its place in the request, and the server's temp path never shows.
+        expect(text).toMatch(/^rules\[0\]: /);
+        expect(text).not.toContain(".policy-compile-");
       };
-      const entry={policy:"custom",targets,source:bulkOnly,config:{max:1}};
+      const entry={policy:"custom",targets,source:bulkOnly,config:{max:1},keep_call_history:true};
       // Compiled on write: a compiler error, a missing default, an oversized source and a config the file rejects are 400s.
-      await refusedWith([{...entry,source:"export default ({ call }) => {"}],"Unexpected end of file");
+      await refusedWith([{...entry,source:"export default ({ call }) => {"}],"policy.ts:1:30: ERROR: Unexpected end of file");
       await refusedWith([{...entry,source:"export const description = 'no default';"}],"must export default a function");
       await refusedWith([{...entry,source:"// "+"x".repeat(16*1024)}],"larger than 16 KB");
       await refusedWith([{...entry,config:{max:0}}],"config max: must be >= 1");
@@ -473,7 +491,8 @@ export default ({ call, config }) => call.input.mode === "bulk"
         +"&operation_key=export"+(input===undefined?"":"&input="+encodeURIComponent(JSON.stringify(input))))).json();
       const bulkCounter=limitCounterKey(org.id,budget_id,"k:bulk","used");
       expect((await explain({mode:"bulk"})).limits).toEqual([{budget_id,on_exceed:"deny",conditional:true,
-        result:{key:"bulk",max:1,window:{kind:"calendar",unit:"day",timezone:"UTC"}},used:0,remaining:1,refused:0,over:0,reset_at:expect.any(String)}]);
+        // A calendar window's reset is in the same ISO format as a live counter's: with milliseconds.
+        result:{key:"bulk",max:1,window:{kind:"calendar",unit:"day",timezone:"UTC"}},used:0,remaining:1,refused:0,over:0,reset_at:expect.stringMatching(/T00:00:00\.000Z$/)}]);
       expect((await explain({mode:"single"})).limits).toEqual([{budget_id,on_exceed:"deny",conditional:true,result:null}]);
       expect((await request("GET","/api/"+org.slug+"/write-permissions/explain?connection_id="+connectionId+"&operation_key=export&input=%5B%5D")).status).toBe(400);
       expect(await sql`SELECT key FROM rate_limits WHERE key LIKE ${"%"+budget_id+"%"}`).toEqual([]);
@@ -489,7 +508,15 @@ export default ({ call, config }) => call.input.mode === "bulk"
       expect((await execute({mode:"bulk"},"custom-bulk-1")).return_value).toMatchObject({status:"completed",run_id:firstBulk.return_value.run_id});
       const refused=await execute({mode:"bulk"},"custom-bulk-2");
       expect(refused.error).toMatchObject({code:"RATE_LIMITED",details:{reason:"quota_exhausted",retry_at:expect.any(String)}});
+      // The refusal names the file by its description.
+      expect(refused.error.message).toContain('Blocked by usage limit "Count only bulk exports" until');
       expect(await sql`SELECT count FROM rate_limits WHERE key=${bulkCounter}`).toEqual([{count:1}]);
+      // Custom entries keep call history like built-in limits, and the collection shows the counters their calls produced.
+      const history=async()=>(await (await request("GET",path()+"/"+budget_id+"/calls")).json()).calls;
+      expect((await history()).map((c:{run_id:number;outcome:string})=>[c.run_id,c.outcome]))
+        .toEqual([[refused.error.details.run_id,"refused"],[firstBulk.return_value.run_id,"admitted"]]);
+      expect((await (await request("GET",route)).json()).custom_usage)
+        .toEqual({[budget_id]:[{key:"bulk",used:1,refused:1,over:0,reset_at:expect.stringMatching(/T00:00:00\.000Z$/)}]});
       expect((await execute({mode:"single"},"custom-single-2")).return_value).toMatchObject({status:"completed"});
       expect(delivered).toBe(3);
       expect((await explain({mode:"bulk"})).limits[0]).toMatchObject({result:{key:"bulk"},used:1,remaining:0,refused:1});
@@ -508,12 +535,20 @@ export default ({ call, config }) => call.input.mode === "bulk"
       expect(blockedRun.run_metadata.operation_quota_receipt).toMatchObject({reason:"policy_error",errors:[{budget_id,error:"ScriptError: no mode"}]});
       const [blockedCard]=await sql`SELECT payload_text AS content FROM current_event_records WHERE run_id=${blocked.error.details.run_id} AND semantic_type='operation'`;
       expect(blockedCard.content).toContain("ScriptError: no mode");
+      expect((await history())[0]).toEqual({run_id:blocked.error.details.run_id,outcome:"refused",decided_at:expect.any(String),error:"ScriptError: no mode"});
       expect(delivered).toBe(3);
       expect((await put([{...current,source:throwing,config:{},on_exceed:"log"}])).status).toBe(200);
       const logged=await execute({mode:"explode"},"custom-throw-log");
       expect(logged.return_value,JSON.stringify(logged)).toMatchObject({status:"completed"});
       const [loggedRun]=await sql`SELECT run_metadata FROM runs WHERE id=${logged.return_value.run_id}`;
-      expect(loggedRun.run_metadata.operation_quota_receipt).toMatchObject({decisions:[],errors:[{budget_id,error:"ScriptError: no mode"}]});
+      // A failing Log file leaves a trace: the receipt, the call history and the Activity card all name its error.
+      expect(loggedRun.run_metadata.operation_quota_receipt).toMatchObject({decisions:[{budget_id,outcome:"admitted"}],errors:[{budget_id,error:"ScriptError: no mode"}]});
+      expect((await history())[0]).toEqual({run_id:logged.return_value.run_id,outcome:"admitted",decided_at:expect.any(String),error:"ScriptError: no mode"});
+      // The card keeps the error through the run's completion.
+      const [loggedCard]=await sql`SELECT payload_text AS content, metadata FROM current_event_records WHERE run_id=${logged.return_value.run_id} AND semantic_type='operation'`;
+      expect(loggedCard.metadata).toMatchObject({status:"completed",quota:{outcome:"admitted",errors:[{budget_id,error:"ScriptError: no mode"}]}});
+      const [failedCard]=await sql`SELECT payload_text AS content FROM events WHERE run_id=${logged.return_value.run_id} AND semantic_type='operation' AND title LIKE '%Usage limit failed'`;
+      expect(failedCard.content).toContain(`Usage limit "${budget_id}" could not be evaluated: ScriptError: no mode.`);
       expect(delivered).toBe(4);
 
       // Only an explicit null leaves a call uncounted: a missing return, a non-JSON value or a malformed limit is the file's error.
@@ -1253,9 +1288,82 @@ describe("conversation rules: after a lookup, block a send in the same conversat
     const [after] = await getTestDb()`SELECT status, run_metadata FROM runs WHERE id = ${unchanged.return_value.run_id}`;
     expect(after.status).toBe("running");
     expect(after.run_metadata.policy_code).toEqual(before.run_metadata.policy_code);
-    // A condition that throws is unknown, so the Block applies.
-    await setRules(path(), [{ connector_key: key, operation_key: sendKey, effect: "deny", kind: "guardrail", note, when: [{ code: 'export default () => { throw new Error("boom"); };' }] }]);
-    expect(blocked(await execute(turn("slack:C4"), "send"))).toBe(true);
+    // A condition that throws is unknown, so the Block applies, and the refusal names the rule and the error.
+    const boom = 'export default ({ input }) => { if (input.to) throw new Error("boom"); return false; };';
+    await setRules(path(), [{ connector_key: key, operation_key: sendKey, effect: "deny", kind: "guardrail", note, when: [{ code: boom }] }]);
+    const thrown = await execute(turn("slack:C4"), "send");
+    expect(blocked(thrown)).toBe(true);
+    expect(thrown.error.message).toContain("Rule 'Blocked after Lookup in the same conversation' could not be evaluated: ScriptError: boom.");
+    // The requester's explanation keeps to its contract: the error is in the text, not on the rule.
+    expect(thrown.error.details.policy.rules[0]).not.toHaveProperty("error");
+    // At a claim, the error is stored on the run and shown on its Activity card, still failing closed.
+    await setRules(path(), [
+      { connector_key: key, operation_key: sendKey, effect: "approval", note: "Sends need a person." },
+      { connector_key: key, operation_key: sendKey, effect: "deny", kind: "guardrail", note,
+        when: [{ code: 'export default ({ conversation }) => { if (conversation.operations.length) throw new Error("late boom"); return false; };' }] },
+    ]);
+    const c9 = turn("slack:C9");
+    const heldBeforeLookup = await execute(c9, "send");
+    expect(heldBeforeLookup.return_value).toMatchObject({ status: "pending_approval" });
+    expect((await execute(c9, "lookup")).success).toBe(true);
+    await approve(heldBeforeLookup.return_value.run_id);
+    expect(await poll()).not.toMatchObject({ run_id: heldBeforeLookup.return_value.run_id });
+    const [failedClaim] = await getTestDb()`SELECT status, error_message, run_metadata FROM runs WHERE id = ${heldBeforeLookup.return_value.run_id}`;
+    expect(failedClaim.status).toBe("cancelled");
+    expect(failedClaim.error_message).toContain("could not be evaluated: ScriptError: late boom.");
+    expect(failedClaim.run_metadata.policy_code).toEqual([expect.objectContaining({ result: "unknown", error: "ScriptError: late boom" })]);
+    const [card] = await getTestDb()`SELECT payload_text AS content, metadata FROM current_event_records
+      WHERE run_id = ${heldBeforeLookup.return_value.run_id} AND semantic_type = 'operation'`;
+    expect(card.content).toContain("Rule 'Blocked after Lookup in the same conversation' could not be evaluated: ScriptError: late boom.");
+    expect(card.metadata.policy.rules).toEqual(expect.arrayContaining([expect.objectContaining({ note, error: "ScriptError: late boom" })]));
+  });
+
+  it("previews code conditions through /explain as the real call is decided, and a person as exempt", async () => {
+    const tsla = 'export default ({ input }) => input.to.endsWith("@tsla.example");';
+    await setRules(path(), [{ connector_key: key, operation_key: sendKey, effect: "deny", kind: "guardrail", note: "No mail to TSLA.", when: [{ code: tsla }] }]);
+    const explain = async (requester: string, input?: unknown) => {
+      const response = await request("GET", `/api/${org.slug}/write-permissions/explain?connection_id=${connectionId}&operation_key=send${requester}`
+        + (input === undefined ? "" : `&input=${encodeURIComponent(JSON.stringify(input))}`));
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const asAgent = `&agent_id=${agentId}`;
+    // Without a sample input the condition is not decided: conditional, not a definite Block.
+    expect(await explain(asAgent)).toMatchObject({ effect: "deny", conditional: true, effect_otherwise: "auto" });
+    // With one, the condition runs live on it, and the preview matches the real call.
+    const msft = await explain(asAgent, { to: "a@msft.example" });
+    expect(msft).toMatchObject({ effect: "auto", conditions: [{ index: 0, result: "not" }] });
+    expect(msft).not.toHaveProperty("conditional");
+    const sent = await sdk(turn("slack:P1"), `client.operations.execute(${JSON.stringify({ connection_id: connectionId, operation_key: "send", input: { to: "a@msft.example" } })})`);
+    expect(sent.return_value, JSON.stringify(sent)).toMatchObject({ status: "completed" });
+    expect(await explain(asAgent, { to: "a@tsla.example" })).toMatchObject({ effect: "deny", conditions: [{ result: "holds" }] });
+    // A condition that throws is decided too: it fails closed, and the preview names the error.
+    const broken = await explain(asAgent, {});
+    expect(broken).toMatchObject({ effect: "deny", rules: [{ note: "No mail to TSLA.", error: expect.stringContaining("reading 'endsWith'") }],
+      conditions: [{ result: "unknown", error: expect.stringContaining("reading 'endsWith'") }] });
+    expect(broken).not.toHaveProperty("conditional");
+    // A failed condition keeps its fail-closed shadowing too: a narrower Ask grant whose condition throws
+    // never shadows a blanket Block, so the preview, like the real call, is a Block that shows the error.
+    await setRules(path(), [{ connector_key: key, effect: "deny" },
+      { connector_key: key, operation_key: sendKey, effect: "approval", when: [{ code: 'export default () => { throw new Error("grant boom"); };' }] }]);
+    const shadowed = await explain(asAgent, { to: "a@msft.example" });
+    expect(shadowed).toMatchObject({ effect: "deny", conditions: [{ result: "unknown", error: "ScriptError: grant boom" }] });
+    expect(shadowed).not.toHaveProperty("conditional");
+    expect(shadowed).not.toHaveProperty("effect_otherwise");
+    expect((await sdk(turn("slack:P2"), `client.operations.execute(${JSON.stringify({ connection_id: connectionId, operation_key: "send", input: { to: "a@msft.example" } })})`)).error)
+      .toMatchObject({ code: "PERMISSION" });
+    // An agent's preview call is in a conversation with nothing in it yet, not in none.
+    await setRules(path(), [{ connector_key: key, operation_key: sendKey, effect: "deny", kind: "guardrail", note,
+      when: [{ code: `export default ({ conversation }) => conversation.operations.includes(${JSON.stringify(lookupKey)});` }] }]);
+    expect(await explain(asAgent, {})).toMatchObject({ effect: "auto", conditions: [{ result: "not" }] });
+    // A person in the web app is never stopped by rules: the preview says so, and their call runs.
+    await setRules(path(), [{ connector_key: key, operation_key: sendKey, effect: "deny", kind: "guardrail", note }]);
+    expect(await explain("", { to: "a@tsla.example" })).toMatchObject({ effect: "auto", rule_ids: [], exemption: "person_in_web_app",
+      message: "People acting in the web app aren't stopped by rules." });
+    const byPerson = await (await request("POST", `/api/${org.slug}/manage_operations`,
+      { action: "execute", connection_id: connectionId, operation_key: "send", input: { to: "a@tsla.example" } })).json();
+    expect(byPerson, JSON.stringify(byPerson)).toMatchObject({ status: "completed" });
+    expect(await explain(asAgent, { to: "a@tsla.example" })).toMatchObject({ effect: "deny", rule_ids: [expect.any(Number)] });
   });
 
   it("gives custom usage-limit files the conversation, fresh at the claim", async () => {
@@ -1366,6 +1474,8 @@ describe("policies managed in code", () => {
       expect(refused.status).toBe(409);
       expect(await refused.json()).toMatchObject({ error: "managed_in_code", message: expect.stringContaining("Managed in code") });
     }
+    // A key the page tried to add is not declared anywhere: the refusal must not claim it is.
+    expect((await (await put(path(), second.revision, sessionEdits[2])).json()).message).not.toContain("is declared in lobu.config");
     // A keyed rule and an unkeyed rule never cover the same scope, from either side.
     const shadow = await put(path(), second.revision, [uiRule, edited, { config_key: "shadow", ...ui, effect: "deny" }], pat);
     expect(shadow.status).toBe(409);
@@ -2546,6 +2656,50 @@ describe("connected app caller identity", () => {
       await setRules(appPath("web:example.com"), [{ ...exact(), effect: "auto", when: [{ ...payment, is: ["chitchat"] }] }]);
       expect(await status("hello again")).not.toBe("pending_approval");
       expect(await status("garbage again")).toBe("pending_approval");
+    });
+
+    it("explains a failed code condition as decided beside an undecided classify condition", async () => {
+      await addClassifier();
+      await addModelProvider();
+      // A Block whose code throws and a Log whose classify condition /explain never asks the model about.
+      await setRules(path(), [
+        { ...exact(), effect: "deny", kind: "guardrail", note: "Never send.", when: [{ code: 'export default () => { throw new Error("rule boom"); };' }] },
+        { ...exact(), effect: "log", kind: "guardrail", when: [payment] },
+      ]);
+      const input = { body: "please wire 500 today" };
+      const explained = await (await request("GET", `/api/${org.slug}/write-permissions/explain?connection_id=${connectionId}`
+        + `&operation_key=needs_approval&app_key=web%3Aexample.com&input=${encodeURIComponent(JSON.stringify(input))}`)).json();
+      // The failed condition fails closed on both sides: only the classify condition is undecided, and it cannot lift the Block.
+      expect(explained).toMatchObject({ effect: "deny", rules: [{ note: "Never send.", error: "ScriptError: rule boom" }],
+        conditions: [{ result: "unknown", error: "ScriptError: rule boom" }] });
+      expect(explained).not.toHaveProperty("effect_otherwise");
+      expect(explained).not.toHaveProperty("conditional");
+      // The real call is blocked, naming the error.
+      const named = await oauthToken(["https://app.example.com/callback"]);
+      const blocked = await execute(named.token, input);
+      expect(blocked.body.error, JSON.stringify(blocked.body)).toContain("Rule 'Never send' could not be evaluated: ScriptError: rule boom.");
+
+      const throwing = { code: 'export default () => { throw new Error("grant boom"); };' };
+      const explain = async (body: string) => (await request("GET", `/api/${org.slug}/write-permissions/explain?connection_id=${connectionId}`
+        + `&operation_key=needs_approval&app_key=web%3Aexample.com&input=${encodeURIComponent(JSON.stringify({ body }))}`)).json();
+      const policyBlocked = async (body: string) => ((await execute(named.token, { body })).body.error ?? "").includes("Policy blocks");
+      // In one rule, a failed condition ANDed with an unanswered classifier: a narrower Ask grant still cannot shadow
+      // a blanket Block, in either order, so the preview is a Block, not conditional, and both classifier outcomes block.
+      for (const when of [[throwing, payment], [payment, throwing]]) {
+        await setRules(path(), [{ effect: "deny" }, { ...exact(), effect: "approval", when }]);
+        const shadowed = await explain("please wire 500 today");
+        expect(shadowed, JSON.stringify(when)).toMatchObject({ effect: "deny", conditions: [{ result: "unknown", error: "ScriptError: grant boom" }] });
+        expect(shadowed).not.toHaveProperty("conditional");
+        expect(await policyBlocked("please wire 500 today")).toBe(true);
+        expect(await policyBlocked("hello, see you at the review")).toBe(true);
+      }
+      // The mirror: a restricting rule counts its failed condition as holding, so it stays conditional only on the
+      // classifier, and enforcement follows the classifier's answer.
+      await setRules(path(), [{ effect: "auto" }, { ...exact(), effect: "deny", kind: "guardrail", when: [throwing, payment] }]);
+      expect(await explain("please wire 500 today")).toMatchObject({ effect: "deny", conditional: true, effect_otherwise: "auto",
+        conditions: [{ result: "unknown", error: "ScriptError: grant boom" }] });
+      expect(await policyBlocked("please wire 500 today")).toBe(true);
+      expect(await policyBlocked("hello, see you at the review")).toBe(false);
     });
 
     it("replays the admission result after the model is gone, and a missing one is unknown", async () => {

@@ -836,6 +836,13 @@ describe("MCP entitySchema.createType approval", () => {
 			slug: "stale-update-type",
 			name: "Original",
 		});
+		// A type with write rules: its compiled bundle must never ride the proposal.
+		await getDb()`
+			UPDATE entity_types
+			SET rules_source = 'export default () => []; // RULES-SOURCE',
+				rules_compiled = 'COMPILED-RULES-MARKER'
+			WHERE organization_id = ${org.id} AND slug = 'stale-update-type'
+		`;
 		// Pin both versions inside one JavaScript millisecond. PostgreSQL keeps
 		// microseconds; stale protection must not round them away through Date.
 		await getDb()`
@@ -859,6 +866,9 @@ describe("MCP entitySchema.createType approval", () => {
 		);
 		expect(proposed.success).toBe(true);
 		expect(proposed.return_value.status).toBe("pending_approval");
+		// The agent gets the rules' source, not their compiled code, in the proposal and its current state.
+		expect(JSON.stringify(proposed.return_value)).not.toContain("COMPILED-RULES-MARKER");
+		expect(proposed.return_value.current).toMatchObject({ rules_source: expect.stringContaining("RULES-SOURCE") });
 		const [interaction] = await getDb()<
 			[
 				{
@@ -881,6 +891,7 @@ describe("MCP entitySchema.createType approval", () => {
 			name: "Original",
 			slug: "stale-update-type",
 		});
+		expect(interaction.current).not.toHaveProperty("rules_compiled");
 
 		const reviewView = await mcpRequest<any>(
 			"tools/call",

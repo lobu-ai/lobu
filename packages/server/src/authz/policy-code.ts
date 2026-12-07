@@ -90,14 +90,32 @@ export function storedPolicyCode(metadata: Record<string, unknown> | null | unde
 export function knownCodeResult(
   lookup: Pick<PolicyCodeLookup, "mode" | "results">,
   facts: PolicyCallFacts | null,
-): (rule: EntityApprovalPolicy, index: number, condition: PolicyCodeCondition) => ClassifyOutcome | undefined {
+): (rule: EntityApprovalPolicy, index: number, condition: PolicyCodeCondition) => PolicyCodeResult | undefined {
   return (rule, index, condition) => {
     const mine = lookup.results.filter((entry) => entry.rule === rule.id && entry.condition === index);
-    if (lookup.mode === "replay") return mine.at(-1)?.result;
+    if (lookup.mode === "replay") return mine.at(-1);
     if (facts === null) return undefined;
     const hash = codeConditionHash(condition, facts);
-    return mine.find((entry) => entry.hash === hash)?.result;
+    return mine.find((entry) => entry.hash === hash);
   };
+}
+
+/**
+ * Why a rule's code condition could not be evaluated, from its known result:
+ * the file threw, timed out or returned something other than true or false.
+ * Such a condition is unknown, so a restricting rule applies; the refusal and
+ * the card name this error.
+ */
+export function codeConditionError(
+  rule: EntityApprovalPolicy,
+  known: ReturnType<typeof knownCodeResult>,
+): string | undefined {
+  for (const [index, condition] of (rule.condition ?? []).entries()) {
+    if (typeof condition !== "object" || condition === null || !("code" in condition)) continue;
+    const entry = known(rule, index, condition as PolicyCodeCondition);
+    if (entry?.result === "unknown" && entry.error) return entry.error;
+  }
+  return undefined;
 }
 
 /** The latest result per rule and condition: what a run stores. */

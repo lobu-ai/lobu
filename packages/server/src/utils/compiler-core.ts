@@ -19,7 +19,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import {
   RUNTIME_PROVIDED_PACKAGES,
   SDK_SPECIFIER_RE,
@@ -172,6 +172,11 @@ interface CompileConfig {
   label: string;
   /** esbuild overrides beyond the shared defaults */
   buildOptions: Partial<BuildOptions>;
+  /**
+   * The name compile errors give the source, instead of its temp path (which
+   * names a random server directory). Default `source.ts`.
+   */
+  fileName?: string;
 }
 
 interface ExtractConfig {
@@ -284,10 +289,14 @@ export async function compileSource(
               (buildError as { pluginName?: unknown } | null)?.pluginName ===
               IMPORT_GUARD_PLUGIN_NAME
           );
+        // The author never sees the temp directory: name their file instead.
+        const shown = config.fileName ?? 'source.ts';
+        const detail = [inputPath, relative(process.cwd(), inputPath)]
+          .reduce((text, path) => text.split(path).join(shown), error.message);
         const message = rejectedLocalImport
-          ? `${config.label} compilation failed: ${error.message}. ` +
+          ? `${config.label} compilation failed: ${detail}. ` +
             'If this source imports local project modules, replace them with lobu or npm: imports.'
-          : `${config.label} compilation failed: ${error.message}`;
+          : `${config.label} compilation failed: ${detail}`;
         const sourceDiagnostics = Array.isArray(buildErrors)
           ? buildErrors.filter(
               (diagnostic): diagnostic is SourceCompileDiagnostic =>

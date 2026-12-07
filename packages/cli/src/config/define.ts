@@ -1146,10 +1146,12 @@ export type PolicyCondition = Record<string, unknown>;
 
 /**
  * A permission rule's code condition: a policy file whose default export gets
- * the call (`{ connector, operation, connection_id, input, caller, person,
- * conversation, now }`) and returns true or false. A throw, a timeout or any
- * other return counts as unknown, so a restricting rule applies. At most one
- * per rule, on `kind: "rule"` only.
+ * the call's facts FLAT, `{ connector, operation, connection_id, input, caller,
+ * person, conversation, now }`, and returns true or false. This differs from a
+ * custom policy file ({@link CustomPolicy}), whose default export gets
+ * `{ call, config }` and returns a limit or null. A throw, a timeout or any
+ * other return counts as unknown, so a restricting rule applies, and the
+ * refusal names the error. At most one per rule, on `kind: "rule"` only.
  *
  * ```ts
  * // policies/after-lookup.ts
@@ -1261,10 +1263,12 @@ export function policyFromFile(path: string): PolicySource {
 
 /**
  * A custom policy file attached to actions: the file decides, call by call,
- * which counter a call charges. `call` is `{ connector, operation,
- * connection_id, input, caller: { kind, id }, person, conversation, now }`;
- * `person` is the verified person's user id, or null when the call has none;
- * `conversation` is as in {@link PolicyCodeCondition}.
+ * which counter a call charges. Its default export gets `{ call, config }`
+ * (unlike a rule's code condition, which gets the facts flat) and returns a
+ * limit or null. `call` is `{ connector, operation, connection_id, input,
+ * caller: { kind, id }, person, conversation, now }`; `person` is the verified
+ * person's user id, or null when the call has none; `conversation` is as in
+ * {@link PolicyCodeCondition}.
  */
 export interface CustomPolicy extends PolicyEntryBase {
   kind: "custom";

@@ -71,6 +71,8 @@ describe('compileSource import validation (#2043)', () => {
     );
     expect(message).toContain('Unsupported import "./scraper-utils.ts"');
     expect(message).toContain('source.ts:1:22');
+    // The location names the source, never the server's temp directory.
+    expect(message).not.toContain(CONFIG.tmpPrefix);
   });
 
   test('rejects parent-relative, alias, and absolute imports', async () => {

@@ -45,7 +45,9 @@ type CustomPolicyLimit = z.infer<typeof policyLimit>;
  * loads, or its config schema or config is not accepted): like an unreadable
  * limit, it refuses the call whatever the entry's Block/Log choice.
  */
-export type CustomPolicyResult = { limit: CustomPolicyLimit | null } | { error: string; fatal?: true };
+export type CustomPolicyResult =
+  | { limit: CustomPolicyLimit | null; /** The file's exported description, which a refusal names it by. */ description?: string | null }
+  | { error: string; fatal?: true };
 
 /** The isolate could not run at all. The claim retries; it is never the file's fault. */
 export class PolicyRuntimeUnavailable extends Error {
@@ -137,6 +139,7 @@ async function compilePolicy(source: string): Promise<string> {
     ({ compiledCode: code } = await compileSource(source, {
       tmpPrefix: ".policy-compile-",
       label: "PolicyCompiler",
+      fileName: "policy.ts",
       buildOptions: { format: "iife", globalName: "__lobuPolicyModule", target: "esnext", platform: "node", external: [] },
     }));
   } catch (err) {
@@ -290,10 +293,12 @@ export async function runCustomPolicy(
   // Read side of the write-time checks: an entry whose source no longer loads,
   // or whose schema or config is not accepted, is unusable and fails closed.
   let artifact: string;
+  let description: string | null;
   try {
     artifact = await compilePolicy(entry.source);
-    const { configSchema } = await describeCustomPolicy(entry.source);
-    const problem = configSchema && policyConfigProblem(configSchema, entry.config);
+    const described = await describeCustomPolicy(entry.source);
+    description = described.description;
+    const problem = described.configSchema && policyConfigProblem(described.configSchema, entry.config);
     if (problem) return { error: problem, fatal: true };
   } catch (err) {
     if (err instanceof PolicySourceError) return { error: err.message, fatal: true };
@@ -314,9 +319,9 @@ export async function runCustomPolicy(
   if (!result.didReturnValue || typeof envelope !== "object" || envelope === null)
     return { error: result.returnTruncated ? "The policy returned too much data." : "The policy did not complete." };
   if (typeof envelope.invalid === "string") return { error: envelope.invalid };
-  if (envelope.value === null) return { limit: null };
+  if (envelope.value === null) return { limit: null, description };
   const parsed = policyLimit.safeParse(envelope.value);
-  if (parsed.success) return { limit: parsed.data };
+  if (parsed.success) return { limit: parsed.data, description };
   const issue = parsed.error.issues[0]!;
   return { error: `The policy returned an invalid limit: ${["result", ...issue.path].join(".")}: ${issue.message}` };
 }
@@ -341,9 +346,11 @@ export type PolicyConditionResult = { holds: boolean } | { error: string };
 
 /**
  * Run a permission rule's code condition (`when: [{ code }]`) for one call. The
- * file is a policy file whose default export receives the call itself and
- * returns true or false. A throw, a timeout or any other return is its error,
- * which the rule treats as unknown; only an unavailable isolate throws.
+ * file is a policy file whose default export receives the call's facts flat
+ * (`{ input, conversation, operation, caller, … }`, not a custom file's
+ * `{ call, config }`) and returns true or false. A throw, a timeout or any
+ * other return is its error, which the rule treats as unknown; only an
+ * unavailable isolate throws.
  */
 export async function runPolicyCondition(source: string, call: PolicyCall): Promise<PolicyConditionResult> {
   let artifact: string;

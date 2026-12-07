@@ -36,6 +36,8 @@ import { getOperationForConnection, listOperations } from "../operations/connect
 import { limitsForTargets } from "../authz/operation-quota-usage";
 import { resolvePolicyPerson } from "../authz/policy-person";
 import { compileConnectionRowVisibility } from "../authz/connection-visibility";
+import type { PolicyCallFacts, PolicyCodeResult } from "../authz/policy-code";
+import { evaluatePolicyCodeConditions } from "../policies/custom";
 import { qualifiedOperationKey } from "../tools/admin/manage_operations/handlers/shared";
 
 export function serializeEntityApprovalPolicy(policy: EntityApprovalPolicy) {
@@ -163,8 +165,8 @@ function optionalString(value: unknown, name: string): string | null {
 }
 
 /** `/explain`'s optional sample call input: a JSON object, at most 16 KB. */
-function sampleInput(value: string | undefined): Record<string, unknown> {
-	if (value === undefined) return {};
+function sampleInput(value: string | undefined): Record<string, unknown> | undefined {
+	if (value === undefined) return undefined;
 	let parsed: unknown;
 	try {
 		if (Buffer.byteLength(value, "utf8") > 16 * 1024) throw new Error();
@@ -412,7 +414,7 @@ export async function explainPermissionPolicy(c: Context) {
 	let operationKey: string | null;
 	let agentId: string | null;
 	let appKey: string | null;
-	let input: Record<string, unknown>;
+	let input: Record<string, unknown> | undefined;
 	try {
 		connectionId = optionalId(c.req.query("connection_id"), "connection_id");
 		input = sampleInput(c.req.query("input"));
@@ -440,11 +442,36 @@ export async function explainPermissionPolicy(c: Context) {
 		sessionAutomationId: automationId,
 		appId: appKey,
 	});
-	const result = await resolveConnectorPolicy({ organizationId, connectionId, operation: resolved.operation, actor });
-	// Custom usage limits are evaluated for the sample input; nothing is charged.
+	// "A person" is previewed as a person in the web app, whom rules never stop (`isPersonInWebApp`).
+	const exempt = actor.kind === "user";
 	// The sample call's person: an Automation's creator, otherwise the admin asking.
 	const person=await resolvePolicyPerson(sql,{organizationId,userId:c.get("user")?.id??null},actor);
+	const caller = { kind: actor.kind, id: actor.id };
+	// With a sample input, code conditions run live on it with the evaluator admission uses. An
+	// agent's preview call starts a conversation with nothing in it yet; other callers have none.
+	const facts: PolicyCallFacts | null = input === undefined ? null : {
+		connector: resolved.connection.connector_key, operation: resolved.operation.operation_key, connection_id: connectionId,
+		input, caller, person, conversation: actor.kind === "agent" ? { id: "preview", operations: [], truncated: false } : null,
+	};
+	const results: PolicyCodeResult[] = [];
+	const decide = { organizationId, connectionId, operation: resolved.operation, actor, person: exempt, input, sql };
+	const result = await resolveConnectorPolicy({ ...decide, ...(facts ? { code: { mode: "live" as const, results, facts: async () => facts,
+		evaluate: (requests: Parameters<typeof evaluatePolicyCodeConditions>[1], known: PolicyCallFacts) =>
+			evaluatePolicyCodeConditions(organizationId, requests, known) } } : {}) });
+	// A condition this preview could not decide (no input, an unanswered classify condition, or
+	// code that could not run) leaves the result conditional: the strict side above, and the
+	// lenient side below. A code condition that ran and failed is decided, as a fixed outcome in
+	// both passes: it fails closed and never shadows, exactly as enforcement treats it.
+	const otherwise = await resolveConnectorPolicy({ ...decide, unknownConditions: "lenient",
+		...(facts ? { code: { mode: "replay" as const, facts: async () => facts, results } } : {}) });
+	// Custom usage limits are evaluated for the sample input; nothing is charged.
 	const [limits]=await limitsForTargets(sql,organizationId,[{key:qualifiedOperationKey(resolved.connection.connector_key,resolved.operation.operation_key),connectionId}],"manager",
-		{person,sample:{input,caller:{kind:actor.kind,id:actor.id}}});
-	return c.json({ effect: result.effect, rule_ids: result.ruleIds, reason: result.reason, limits });
+		{person,...(input === undefined ? {} : { sample: { input, caller } })});
+	return c.json({
+		effect: result.effect, rule_ids: result.ruleIds, reason: result.reason, rules: result.rules, limits,
+		...(exempt ? { exemption: "person_in_web_app", message: "People acting in the web app aren't stopped by rules." } : {}),
+		...(otherwise.effect !== result.effect ? { conditional: true, effect_otherwise: otherwise.effect } : {}),
+		...(results.length ? { conditions: results.map((entry) => ({ rule_id: entry.rule, index: entry.condition, result: entry.result,
+			...(entry.error ? { error: entry.error } : {}) })) } : {}),
+	});
 }

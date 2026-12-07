@@ -237,6 +237,8 @@ interface DeviceActionRunOutcome {
   error_message?: string;
   /** The run was cancelled rather than failed by the action, so no failure was recorded. */
   cancelled?: boolean;
+  /** Cancelled because its approval was rejected or a policy blocked it at its claim: it never started. */
+  rejected?: boolean;
   /** The typed code the device reported with its failure, when it sent one. */
   error_code?: ToolErrorCode;
   /**
@@ -322,6 +324,7 @@ function settledOutcome(runId: number, row: WaitedRun): DeviceActionRunOutcome |
           ? operationFailureMessage(runId, row.error_message)
           : row.error_message ?? `Run ${runId} ${row.status}`,
       ...(row.status === 'cancelled' ? { cancelled: true } : {}),
+      ...(row.status === 'cancelled' && row.approval_status === 'rejected' ? { rejected: true } : {}),
       ...(row.status === 'timeout' ? { claimed: row.claimed_at != null } : {}),
       ...(errorCode ? { error_code: errorCode } : {}),
     };

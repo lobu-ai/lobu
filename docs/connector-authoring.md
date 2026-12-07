@@ -607,7 +607,10 @@ per person, with their own counts. An idle gap reports `remaining: 1` and a
 
 A connector permission rule (`hook=operation`) may carry one code condition in
 its `when`: `{ code }`, the source of a policy file whose default export gets
-the `call` described under custom policy files and returns `true` or `false`.
+the call's facts flat (the fields of `call` described under custom policy
+files: `{ input, conversation, operation, caller, … }`) and returns `true` or
+`false`. A custom policy file gets `{ call, config }` instead and returns a
+limit or `null`.
 It is compiled on `PUT` (HTTP 400 with the compiler's reason; message, reply and
 tool-call rules refuse it) and combines with the rule's other conditions. This
 Block rule, the "After an action, block actions in the same conversation"
@@ -622,8 +625,8 @@ The file runs like a custom policy file (V8 isolate, no SDK, 50 ms): at
 admission and, when its stored result no longer matches the call's facts
 (including the conversation's operations), again before the claim. A throw, a
 timeout or any return other than `true` or `false` leaves the condition
-unknown, so a restricting rule applies; discovery has no call, so the same holds
-there. Agents see the rule's note, never its source.
+unknown, so a restricting rule applies, and the refusal names the error; discovery
+has no call, so the same holds there. Agents see the rule's note, never its source.
 
 #### Custom policy files
 

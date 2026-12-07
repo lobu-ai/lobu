@@ -372,7 +372,7 @@ export async function handleGetRun(
 		run: publicRunRecord(
 			{
 				...row,
-        ...(refusal ? { ...refusal, error_message: quotaRefusalMessage(refusal) } : {}),
+        ...(refusal ? { reason: refusal.reason, retry_at: refusal.retry_at, error_message: quotaRefusalMessage(refusal) } : {}),
 				expires_at: row.expires_at == null ? null : new Date(row.expires_at as string | Date).toISOString(),
 				error_code: runFailureCode(row.run_type, row.error_message, stored_error_code),
 			},

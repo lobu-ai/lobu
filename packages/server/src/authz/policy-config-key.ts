@@ -24,7 +24,8 @@ export function writesConfigKeys(c: Context): boolean {
 export function managedInCode(c: Context, key: string) {
   return c.json({
     error: "managed_in_code",
-    message: `Managed in code: "${key}" is declared in lobu.config. Change it there and run lobu apply.`,
+    // The key may be one the request tried to add: say who sets keys, not that it is declared.
+    message: `Managed in code: config keys such as "${key}" are set only by lobu apply. Declare or change the policy in lobu.config and run lobu apply.`,
   }, 409);
 }
 
