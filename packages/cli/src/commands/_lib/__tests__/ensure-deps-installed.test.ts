@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initCommand, installScaffoldedProjectDeps } from "../../init.js";
+import { loadDesiredStateFromConfig } from "../apply/desired-state.js";
 import {
   checkProjectDeps,
   type DependencySession,
@@ -132,6 +133,52 @@ describe("project dependency policy", () => {
     expect(compiled).toBe(true);
     expect(npm.calls()).toHaveLength(0);
     expect(existsSync(join(root, "package-lock.json"))).toBe(false);
+  });
+  test.each([
+    { workspace: false, installed: false },
+    { workspace: false, installed: true },
+    { workspace: true, installed: false },
+    { workspace: true, installed: true },
+  ])("lockfile-free peers block config compilation: %j", async ({
+    workspace,
+    installed,
+  }) => {
+    const root = project();
+    rmSync(join(root, "package-lock.json"));
+    const cwd = workspace ? join(root, "packages", "app") : root;
+    if (workspace) {
+      json(join(root, "package.json"), { workspaces: ["packages/*"] });
+      mkdirSync(cwd, { recursive: true });
+    }
+    json(join(cwd, "package.json"), {
+      name: "fixture-app",
+      peerDependencies: { "fixture-peer": "^2.0.0" },
+    });
+    writeFileSync(
+      join(cwd, "lobu.config.ts"),
+      'import { defineConfig } from "@lobu/cli/config";\nimport org from "fixture-peer";\nexport default defineConfig({ org, agents: [] });'
+    );
+    if (installed) {
+      const peer = join(root, "node_modules", "fixture-peer");
+      mkdirSync(peer, { recursive: true });
+      json(join(peer, "package.json"), {
+        name: "fixture-peer",
+        version: "1.0.0",
+        main: "index.js",
+      });
+      writeFileSync(
+        join(peer, "index.js"),
+        'module.exports = "stale-peer-v1";'
+      );
+    }
+    let compiled = false;
+    await expect(
+      frozen(cwd, new Map(), async () => {
+        compiled = true;
+        await loadDesiredStateFromConfig({ cwd });
+      })
+    ).rejects.toThrow("Missing lockfile");
+    expect(compiled).toBe(false);
   });
   test("read-only inspection never calls an installer", async () => {
     const root = project();

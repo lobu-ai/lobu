@@ -22,6 +22,7 @@ type Manifest = {
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
+  peerDependencies?: Record<string, string>;
 };
 type Project = { root: string; packages: string[]; manifest: Manifest };
 /** Owned by one apply or one running local stack, never a process-global cache. */
@@ -99,6 +100,7 @@ function declaresDependencies(project: Project): boolean {
       manifest.dependencies,
       manifest.devDependencies,
       manifest.optionalDependencies,
+      manifest.peerDependencies,
     ].some((deps) => Object.keys(deps ?? {}).length > 0);
   });
 }
