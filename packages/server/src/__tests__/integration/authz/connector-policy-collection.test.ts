@@ -144,6 +144,8 @@ describe("connector policy collection", () => {
     expect(kept.invalid).toEqual(current.invalid);
     const execute=await mcpToolsCall("run_sdk",{script:"export default async (_ctx,client)=>client.operations.execute({connection_id:"+connection.id+",operation_key:'lookup',input:{}})"},{token:pat.token,agentId:agent.agentId,orgSlug:org.slug});
     expect(execute.success).toBe(false);
+    // The caller sees the stored reason the claim settled the run with, not a generic block.
+    expect(execute.error.message, JSON.stringify(execute.error)).toContain(unreadable);
     const [blockedRun]=await sql`SELECT status,approval_status,error_message FROM runs WHERE organization_id=${org.id} AND action_key='lookup' ORDER BY id DESC LIMIT 1`;
     expect(blockedRun).toMatchObject({ status: "cancelled", approval_status: "rejected", error_message: expect.stringContaining(unreadable) });
     // Only an explicit delete_invalid naming a currently unreadable limit removes it.
@@ -208,6 +210,8 @@ describe("connector policy collection", () => {
       expect(repeat.error).toMatchObject(failure);
       const run=await sdk("client.operations.getRun("+failure.details.run_id+")");
       expect(run.return_value.run).toMatchObject({status:"cancelled",reason:"quota_exhausted",retry_at:failure.details.retry_at,error_code:"RATE_LIMITED"});
+      // getRun and execute render one refusal text.
+      expect(run.return_value.run.error_message).toBe(failure.message);
       const list=await sdk("client.operations.listAvailable({connection_id:"+ids[blocked]+"})");
       expect(list.return_value.operations[0].execution_targets[0].limits).toEqual([{on_exceed:"deny",exhausted:true,reset_at:failure.details.retry_at}]);
       const calls=await (await request("GET",path()+"/"+budget_id+"/calls")).json();
@@ -273,6 +277,38 @@ describe("connector policy collection", () => {
           .toMatchObject([{ run_id: overlap.error.details.run_id, outcome: "refused" }]);
       }
       expect(overlapSnapshot.usage[budget_id]).toMatchObject({ used: 2, refused: 1, over: 1 });
+
+      // A counter another claim holds past every lock retry: the gateway-run call did
+      // not run, is not a connector issue, and a new idempotency_key runs it.
+      failProvider = false;
+      const used = quotaCounterKey(org.id, { ...config, on_exceed: "log" } as Parameters<typeof quotaCounterKey>[1], null, "used");
+      let releaseCounter!: () => void;
+      const counterLocked = new Promise<void>(locked => {
+        void sql.begin(async tx => {
+          await tx`SELECT key FROM rate_limits WHERE key=${used} FOR UPDATE`;
+          locked();
+          await new Promise<void>(resolve => { releaseCounter = resolve; });
+        });
+      });
+      await counterLocked;
+      const busyCall = (key: string) => sdk("client.operations.execute(" + JSON.stringify({
+        connection_id: ids[1], operation_key: "search", input: {}, idempotency_key: key,
+      }) + ")", 1);
+      let busy;
+      try {
+        busy = await busyCall("quota-busy");
+      } finally {
+        releaseCounter();
+      }
+      expect(busy.error, JSON.stringify(busy)).toMatchObject({ code: "UPSTREAM_TIMEOUT", retryable: true, details: { status: "failed", run_id: expect.any(Number) } });
+      expect(busy.error.message).toContain("new idempotency_key");
+      expect(busy.error.details).not.toHaveProperty("failure_fingerprint");
+      expect(delivered).toBe(2);
+      const [busyRun] = await sql`SELECT status, approval_status FROM runs WHERE id=${busy.error.details.run_id}`;
+      expect(busyRun).toEqual({ status: "failed", approval_status: "auto" });
+      expect((await busyCall("quota-busy")).error).toMatchObject({ code: "UPSTREAM_TIMEOUT", message: busy.error.message });
+      expect((await busyCall("quota-busy-retry")).return_value).toMatchObject({ status: "completed" });
+      expect(delivered).toBe(3);
     } finally {
       transport.mockRestore();
       await new Promise<void>(resolve=>fixture.close(()=>resolve()));

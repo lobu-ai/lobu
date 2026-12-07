@@ -57,6 +57,11 @@ export function quotaRefusal(
   return undefined;
 }
 
+/** The one text every surface shows for a usage-limit refusal. */
+export function quotaRefusalMessage(refusal: QuotaRefusal): string {
+  return `Blocked by a usage limit until ${refusal.retry_at}. Retry after retry_at with a new idempotency_key: the same key replays this refusal.`;
+}
+
 /** Only the public refusal fields leave the server. */
 export async function readQuotaRefusal(org: string, id: number) {
   const [row] =
@@ -248,7 +253,7 @@ async function chargeOperationBudgets(
       AS d(budget_id uuid,outcome text)
     )
     UPDATE runs SET run_metadata=coalesce(run_metadata,'{}') || ${sql.json(metadata)}::jsonb
-    ${refusal ? sql`,status='cancelled',completed_at=clock_timestamp(),error_message='Blocked by usage limit'` : sql``}
+    ${refusal ? sql`,status='cancelled',completed_at=clock_timestamp(),error_message=${quotaRefusalMessage(refusal)}` : sql``}
     WHERE organization_id=${org} AND id=${id}`;
   await sql`SELECT set_config('lock_timeout',${previous},true)`;
   if (refusal || decisions.some((d) => d.outcome === "over")) await recordQuotaCard(sql, org, run, refusal);
