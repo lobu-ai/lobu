@@ -44,16 +44,6 @@ export const SearchSchema = Type.Object({
       description: "Filter by parent entity ID.",
     })
   ),
-  market: Type.Optional(
-    Type.String({
-      description: "Market/region code (ISO 3166-1 alpha-2)",
-    })
-  ),
-  category: Type.Optional(
-    Type.String({
-      description: "Filter by category metadata field",
-    })
-  ),
   fuzzy: Type.Optional(
     Type.Boolean({
       description:

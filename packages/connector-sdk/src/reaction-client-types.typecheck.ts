@@ -53,8 +53,6 @@ export type ReactionKnowledgeSearchContract = [
   Assert<HasSearchKey<"include_public_catalogs">>,
   Assert<HasSearchKey<"workspace">>,
   Assert<HasSearchKey<"parent_id">>,
-  Assert<HasSearchKey<"market">>,
-  Assert<HasSearchKey<"category">>,
   Assert<HasSearchKey<"include_connections">>,
   Assert<HasSearchKey<"include_content">>,
   // Accepted by the handler but never advertised: a pre-computed vector the

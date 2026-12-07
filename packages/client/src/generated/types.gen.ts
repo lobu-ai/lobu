@@ -55,14 +55,6 @@ export type SearchMemoryData = {
      */
     parent_id?: number;
     /**
-     * Market/region code (ISO 3166-1 alpha-2)
-     */
-    market?: string;
-    /**
-     * Filter by category metadata field
-     */
-    category?: string;
-    /**
      * Enable fuzzy name matching. When false, an entity matches only on its exact name or an exact identifier (case-insensitive); no partial or similar names.
      */
     fuzzy?: boolean;
