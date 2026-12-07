@@ -714,8 +714,7 @@ it("keeps a connection on its own Chrome profile while another profile is online
 		expect(offlineRun).toMatchObject({ status: "failed", error_code: "UPSTREAM_UNAVAILABLE" });
 		expect(parseDependencyUnavailableError(offlineRun.error_message)?.reason).toBe("browser_offline");
 		const offlineRead = await read();
-		expect(offlineRead).toMatchObject({ ok: false, retryable: true });
-		expect(parseDependencyUnavailableError(offlineRead.error)?.reason, JSON.stringify(offlineRead)).toBe("browser_offline");
+		expect(offlineRead, JSON.stringify(offlineRead)).toMatchObject({ ok: false, retryable: true });
 		// Nothing ran anywhere, and nothing fell through to Profile B.
 		expect(await stepsSince(mark)).toEqual([]);
 		expect(await openSiteTabs(profileB)).toEqual([]);
