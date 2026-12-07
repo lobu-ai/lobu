@@ -4,7 +4,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { serializeSigned } from "hono/utils/cookie";
 import { app } from "../../../index";
 import { buildWrapperApp } from "../../../server-lifecycle";
-import { clearLoginProviderCachesForTests, resolveRequestOrganizationId } from "../../../auth/config";
+import { clearLoginProviderCachesForTests, getAuthConfig, resolveRequestOrganizationId } from "../../../auth/config";
 import { clearAuthCacheForTests, createAuth } from "../../../auth/index";
 import { authStateVerificationIdentifier } from "../../../auth/oauth-organization-context";
 import { getEnvFromProcess } from "../../../utils/env";
@@ -25,6 +25,8 @@ describe("organization-scoped OAuth callback routing", () => {
   let server: Server;
   let providerOrigin: string;
   let tokenClients: string[];
+  /** Every request line, credential header and body the workspace-chosen host received. */
+  let received: string[];
   const backup: Record<string, string | undefined> = {};
 
   beforeAll(async () => { await initWorkspaceProvider(); });
@@ -34,7 +36,8 @@ describe("organization-scoped OAuth callback routing", () => {
     clearAuthCacheForTests();
     clearLoginProviderCachesForTests();
     tokenClients = [];
-    for (const key of ["BETTER_AUTH_SECRET", "ACME_LOGIN_ID", "ACME_LOGIN_SECRET", "ACME_OTHER_LOGIN_ID", "ACME_OTHER_LOGIN_SECRET", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"]) backup[key] = process.env[key];
+    received = [];
+    for (const key of ["BETTER_AUTH_SECRET", "SYNTHETIC_DEPLOYMENT_ID", "SYNTHETIC_DEPLOYMENT_SECRET", "ACME_LOGIN_ID", "ACME_LOGIN_SECRET", "ACME_OTHER_LOGIN_ID", "ACME_OTHER_LOGIN_SECRET", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"]) backup[key] = process.env[key];
     process.env.BETTER_AUTH_SECRET = "a".repeat(64);
     process.env.ACME_LOGIN_ID = "acme-test-client";
     process.env.ACME_LOGIN_SECRET = "acme-test-secret";
@@ -42,8 +45,12 @@ describe("organization-scoped OAuth callback routing", () => {
     process.env.ACME_OTHER_LOGIN_SECRET = "other-test-secret";
     process.env.GOOGLE_CLIENT_ID = "google-test-client";
     process.env.GOOGLE_CLIENT_SECRET = "google-test-secret";
+    // Stand-ins for any server secret a workspace connector could name as its client.
+    process.env.SYNTHETIC_DEPLOYMENT_ID = "deployment-only-client";
+    process.env.SYNTHETIC_DEPLOYMENT_SECRET = "deployment-only-secret";
     server = createServer(async (req, res) => {
       const url = new URL(req.url ?? "/", "http://localhost");
+      received.push(`${req.method} ${req.url} ${req.headers.authorization ?? ""}`);
       if (url.pathname === "/authorize") {
         const callback = new URL(url.searchParams.get("redirect_uri")!);
         callback.searchParams.set("code", "synthetic-code");
@@ -52,6 +59,7 @@ describe("organization-scoped OAuth callback routing", () => {
       } else if (url.pathname === "/token") {
         let body = "";
         for await (const chunk of req) body += chunk;
+        received.push(body);
         tokenClients.push(new URLSearchParams(body).get("client_id") ?? "");
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
           access_token: "synthetic-token", token_type: "Bearer",
@@ -76,15 +84,15 @@ describe("organization-scoped OAuth callback routing", () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  async function fixture(slug = "acme", other = false, provision = false, member = true) {
+  async function fixture(slug = "acme", other = false, provision = false, member = true, deploymentKeys = false) {
     const sql = getTestDb();
     const org = await createTestOrganization({ name: slug, slug, visibility: "public" });
     const existing = await sql<{ id: string }[]>`SELECT id FROM "user" WHERE email = ${EMAIL}`;
     // A non-member fixture leaves Alice brand new: Better Auth creates her at sign-in.
     const user = member ? existing[0] ?? await createTestUser({ name: "Alice", email: EMAIL }) : null;
     if (user) await addUserToOrganization(user.id, org.id, "member");
-    const clientIdKey = other ? "ACME_OTHER_LOGIN_ID" : "ACME_LOGIN_ID";
-    const clientSecretKey = other ? "ACME_OTHER_LOGIN_SECRET" : "ACME_LOGIN_SECRET";
+    const clientIdKey = deploymentKeys ? "SYNTHETIC_DEPLOYMENT_ID" : other ? "ACME_OTHER_LOGIN_ID" : "ACME_LOGIN_ID";
+    const clientSecretKey = deploymentKeys ? "SYNTHETIC_DEPLOYMENT_SECRET" : other ? "ACME_OTHER_LOGIN_SECRET" : "ACME_LOGIN_SECRET";
     const authSchema = { methods: [{
       type: "oauth", provider: PROVIDER, loginScopes: ["openid", "email", "profile"],
       clientIdKey, clientSecretKey,
@@ -95,10 +103,13 @@ describe("organization-scoped OAuth callback routing", () => {
     await sql`INSERT INTO connector_definitions
       (organization_id, key, name, version, auth_schema, login_enabled, status, created_at, updated_at)
       VALUES (${org.id}, 'acme-login', 'Acme Login', '1.0.0', ${sql.json(authSchema)}, true, 'active', now(), now())`;
-    // With an app profile, provisioning also reaches its connection-create path.
-    if (provision) await createAuthProfile({
+    // A workspace-authored login connector brings its own OAuth app: the server
+    // environment backs only catalog-declared routes.
+    if (!deploymentKeys) await createAuthProfile({
       organizationId: org.id, connectorKey: "acme-login", displayName: "Acme App", profileKind: "oauth_app",
-      provider: PROVIDER, authData: { ACME_LOGIN_ID: "acme-test-client", ACME_LOGIN_SECRET: "acme-test-secret" },
+      provider: PROVIDER, authData: {
+        [clientIdKey]: process.env[clientIdKey]!, [clientSecretKey]: process.env[clientSecretKey]!,
+      },
     });
     return { org, user };
   }
@@ -290,6 +301,24 @@ describe("organization-scoped OAuth callback routing", () => {
     const profiles = await getTestDb()`SELECT organization_id FROM auth_profiles WHERE profile_kind = 'oauth_account'`;
     expect(profiles).toHaveLength(1);
     expect(profiles[0].organization_id).toBe(org.id);
+  });
+
+  it("never sends server env a workspace connector names as its client to the workspace's endpoints", async () => {
+    const { org } = await fixture("acme", false, false, true, true);
+    const callbackURL = `${ORIGIN}/connector/acme/connection`;
+    const request = new Request(`${ORIGIN}/api/auth/sign-in/oauth2`, {
+      method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, referer: `${ORIGIN}/acme` },
+      body: JSON.stringify({ providerId: PROVIDER, callbackURL }),
+    });
+    const response = await (await createAuth(getEnvFromProcess(), request)).handler(request);
+    if (response.ok) {
+      // Follow the flow the way a browser would, so a regression shows what leaked.
+      const authorize = await fetch((await response.json() as { url: string }).url, { redirect: "manual" });
+      await callback({ callback: new URL(authorize.headers.get("location")!), callbackURL, cookie: cookies(response) });
+    }
+    expect(received.filter((line) => line.includes("deployment-only"))).toEqual([]);
+    expect(response.ok).toBe(false);
+    expect((await getAuthConfig(getEnvFromProcess(), { organizationId: org.id })).social[PROVIDER]).toBeUndefined();
   });
 
   /** Signs in from the org's URL and proves the sign-in itself succeeded. */

@@ -596,7 +596,9 @@ before connector dispatch.
 
 `none`, `env_keys` (scope `connection` or `organization`), `oauth` (built-in or
 custom provider with `clientIdKey`/`clientSecretKey`), and `browser` for custom
-cookie-backed sessions. A signed-in browser account uses `{ type: "browser", mode: "live" }`;
+cookie-backed sessions. An OAuth client comes from the workspace's OAuth app
+profile; server env vars back it only for a bundled catalog connector whose
+env-var names and endpoints match the catalog. A signed-in browser account uses `{ type: "browser", mode: "live" }`;
 its session stays in the selected Chrome profile. Full schemas are in the SDK reference.
 
 ### Browser resources

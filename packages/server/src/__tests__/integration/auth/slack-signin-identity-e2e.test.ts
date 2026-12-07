@@ -42,6 +42,7 @@ import {
 } from "@lobu/connectors/slack-identity";
 import { buildAccessGraph } from "../../../authz/access-graph";
 import { clearEntityLinkRulesCache } from "../../../utils/entity-link-upsert";
+import { createAuthProfile } from "../../../utils/auth-profiles";
 import { getEnvFromProcess } from "../../../utils/env";
 import { initWorkspaceProvider } from "../../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
@@ -258,6 +259,12 @@ describe("slack sign-in slack_user_id e2e (real BetterAuth handler)", () => {
 				${org.id}, 'slack-login-test', 'Slack', '1.0.0', ${sql.json(authSchema)}, true, 'active', NOW(), NOW()
 			)
 		`;
+		// The workspace authored this login connector (endpoints at the mock), so it
+		// brings its own OAuth app: server env backs only catalog-declared routes.
+		await createAuthProfile({
+			organizationId: org.id, connectorKey: "slack-login-test", displayName: "slack app", profileKind: "oauth_app",
+			provider: "slack", authData: { SLACK_CLIENT_ID: "mock-slack-client-id", SLACK_CLIENT_SECRET: "mock-slack-client-secret" },
+		});
 
 		// The bot connection used by the channel-graph assertion.
 		await insertChatConnectionRow({
