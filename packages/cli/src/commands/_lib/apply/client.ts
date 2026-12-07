@@ -941,14 +941,18 @@ export class ApplyClient {
     };
   }
 
-  /** Replace one policy collection; 409 when `body.revision` is stale. */
+  /**
+   * Replace one policy collection; 409 when `body.revision` is stale. A dry
+   * run makes every check the write makes and writes nothing.
+   */
   async putPolicyCollection(
     query: string,
-    body: Record<string, unknown>
+    body: Record<string, unknown>,
+    options: { dryRun?: boolean } = {}
   ): Promise<void> {
     await this.request(
       "PUT",
-      `/api/${this.orgSlug}/write-permissions/connector-actions${query}`,
+      `/api/${this.orgSlug}/write-permissions/connector-actions${withDryRun(query, options.dryRun)}`,
       body
     );
   }
@@ -963,22 +967,29 @@ export class ApplyClient {
   }
 
   /** Upsert a keyed schema rule by its config key. */
-  async putSchemaPolicy(wire: Record<string, unknown>): Promise<void> {
-    await this.request("PUT", `/api/${this.orgSlug}/write-permissions`, {
-      resource_class: "entity_schema",
-      ...wire,
-    });
+  async putSchemaPolicy(
+    wire: Record<string, unknown>,
+    options: { dryRun?: boolean } = {}
+  ): Promise<void> {
+    await this.request(
+      "PUT",
+      `/api/${this.orgSlug}/write-permissions${withDryRun("", options.dryRun)}`,
+      { resource_class: "entity_schema", ...wire }
+    );
   }
 
   /** Delete a keyed schema rule. */
-  async deleteSchemaPolicy(configKey: string): Promise<void> {
+  async deleteSchemaPolicy(
+    configKey: string,
+    options: { dryRun?: boolean } = {}
+  ): Promise<void> {
     const query = new URLSearchParams({
       resource_class: "entity_schema",
       config_key: configKey,
     });
     await this.request(
       "DELETE",
-      `/api/${this.orgSlug}/write-permissions?${query.toString()}`
+      `/api/${this.orgSlug}/write-permissions${withDryRun(`?${query.toString()}`, options.dryRun)}`
     );
   }
 
@@ -2124,4 +2135,10 @@ export async function resolveApplyClient(opts: {
     opts.fetchImpl
   );
   return { client, apiBaseUrl, orgSlug };
+}
+
+/** A policy write's query with `dry_run=1` added when it is a dry run. */
+function withDryRun(query: string, dryRun: boolean | undefined): string {
+  if (!dryRun) return query;
+  return `${query}${query ? "&" : "?"}dry_run=1`;
 }
