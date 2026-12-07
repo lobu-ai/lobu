@@ -8,6 +8,7 @@ import { clearLoginProviderCachesForTests, resolveRequestOrganizationId } from "
 import { clearAuthCacheForTests, createAuth } from "../../../auth/index";
 import { authStateVerificationIdentifier } from "../../../auth/oauth-organization-context";
 import { getEnvFromProcess } from "../../../utils/env";
+import { createAuthProfile } from "../../../utils/auth-profiles";
 import { initWorkspaceProvider } from "../../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import { addUserToOrganization, createTestOrganization, createTestUser, createTestSession } from "../../setup/test-fixtures";
@@ -75,12 +76,13 @@ describe("organization-scoped OAuth callback routing", () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  async function fixture(slug = "acme", other = false, provision = false) {
+  async function fixture(slug = "acme", other = false, provision = false, member = true) {
     const sql = getTestDb();
     const org = await createTestOrganization({ name: slug, slug, visibility: "public" });
     const existing = await sql<{ id: string }[]>`SELECT id FROM "user" WHERE email = ${EMAIL}`;
-    const user = existing[0] ?? await createTestUser({ name: "Alice", email: EMAIL });
-    await addUserToOrganization(user.id, org.id, "member");
+    // A non-member fixture leaves Alice brand new: Better Auth creates her at sign-in.
+    const user = member ? existing[0] ?? await createTestUser({ name: "Alice", email: EMAIL }) : null;
+    if (user) await addUserToOrganization(user.id, org.id, "member");
     const clientIdKey = other ? "ACME_OTHER_LOGIN_ID" : "ACME_LOGIN_ID";
     const clientSecretKey = other ? "ACME_OTHER_LOGIN_SECRET" : "ACME_LOGIN_SECRET";
     const authSchema = { methods: [{
@@ -93,6 +95,11 @@ describe("organization-scoped OAuth callback routing", () => {
     await sql`INSERT INTO connector_definitions
       (organization_id, key, name, version, auth_schema, login_enabled, status, created_at, updated_at)
       VALUES (${org.id}, 'acme-login', 'Acme Login', '1.0.0', ${sql.json(authSchema)}, true, 'active', now(), now())`;
+    // With an app profile, provisioning also reaches its connection-create path.
+    if (provision) await createAuthProfile({
+      organizationId: org.id, connectorKey: "acme-login", displayName: "Acme App", profileKind: "oauth_app",
+      provider: PROVIDER, authData: { ACME_LOGIN_ID: "acme-test-client", ACME_LOGIN_SECRET: "acme-test-secret" },
+    });
     return { org, user };
   }
 
@@ -146,7 +153,7 @@ describe("organization-scoped OAuth callback routing", () => {
       const session = await auth.api.getSession({
         headers: new Headers({ cookie: path.includes("link") ? flow.cookie : cookies(result) }),
       });
-      expect(session?.user.id).toBe(user.id);
+      expect(session?.user.id).toBe(user!.id);
       const [connections] = await getTestDb()`SELECT count(*)::int AS count FROM connections WHERE organization_id = ${org.id}`;
       expect(connections.count).toBe(0);
       const state = flow.callback.searchParams.get("state")!;
@@ -283,5 +290,60 @@ describe("organization-scoped OAuth callback routing", () => {
     const profiles = await getTestDb()`SELECT organization_id FROM auth_profiles WHERE profile_kind = 'oauth_account'`;
     expect(profiles).toHaveLength(1);
     expect(profiles[0].organization_id).toBe(org.id);
+  });
+
+  /** Signs in from the org's URL and proves the sign-in itself succeeded. */
+  async function signIn() {
+    const flow = await start();
+    const { auth, result } = await callback(flow);
+    expect(result.headers.get("location")).toBe(flow.callbackURL);
+    const cookie = cookies(result);
+    const session = await auth.api.getSession({ headers: new Headers({ cookie }) });
+    expect(session?.user.email).toBe(EMAIL);
+    return { auth, cookie, userId: session!.user.id };
+  }
+
+  const tenantRows = (orgId: string) => getTestDb()`
+    SELECT 'auth_profile' AS kind, id, status, updated_at FROM auth_profiles
+    WHERE organization_id = ${orgId} AND profile_kind = 'oauth_account'
+    UNION ALL
+    SELECT 'connection' AS kind, id, status, updated_at FROM connections WHERE organization_id = ${orgId}
+    ORDER BY kind, id`;
+
+  it("writes no tenant state when a non-member signs up from another workspace's URL", async () => {
+    const { org } = await fixture("acme", false, true, false);
+    const { userId } = await signIn();
+    expect(await getTestDb()`SELECT 1 FROM member WHERE "organizationId" = ${org.id} AND "userId" = ${userId}`).toHaveLength(0);
+    expect(await tenantRows(org.id)).toEqual([]);
+  });
+
+  it("writes no tenant state when a returning user's membership was removed", async () => {
+    const { org, user } = await fixture("acme", false, true);
+    await signIn();
+    const before = await tenantRows(org.id);
+    expect(before.map((row) => row.kind)).toContain("auth_profile");
+    await getTestDb()`DELETE FROM member WHERE "organizationId" = ${org.id} AND "userId" = ${user!.id}`;
+    await signIn();
+    expect(await tenantRows(org.id)).toEqual(before);
+  });
+
+  it("provisions an invitee only after they accept the invitation", async () => {
+    const { org } = await fixture("acme", false, true, false);
+    const inviter = await createTestUser({ name: "Synthetic inviter" });
+    await addUserToOrganization(inviter.id, org.id, "owner");
+    const sql = getTestDb();
+    await sql`INSERT INTO invitation (id, "organizationId", email, role, status, "expiresAt", "inviterId")
+      VALUES ('synthetic-invitation', ${org.id}, ${EMAIL}, 'member', 'pending', now() + interval '1 day', ${inviter.id})`;
+    const { auth, cookie, userId } = await signIn();
+    expect(await tenantRows(org.id)).toEqual([]);
+    const accepted = await auth.handler(new Request(`${ORIGIN}/api/auth/organization/accept-invitation`, {
+      method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, cookie },
+      body: JSON.stringify({ invitationId: "synthetic-invitation" }),
+    }));
+    expect(accepted.status, await accepted.clone().text()).toBe(200);
+    expect(await sql`SELECT role FROM member WHERE "organizationId" = ${org.id} AND "userId" = ${userId}`).toEqual([{ role: "member" }]);
+    await signIn();
+    const profiles = await sql`SELECT created_by FROM auth_profiles WHERE organization_id = ${org.id} AND profile_kind = 'oauth_account'`;
+    expect(profiles).toEqual([{ created_by: userId }]);
   });
 });
