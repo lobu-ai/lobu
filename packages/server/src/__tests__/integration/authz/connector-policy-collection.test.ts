@@ -1,7 +1,7 @@
 import { keyedBudgetId, limitCounterKey, quotaCounterKey } from "../../../authz/operation-quota";
 // lobu apply's own policy client: proves what it sends is what these routes store and return.
 import { ApplyClient } from "../../../../../cli/src/commands/_lib/apply/client";
-import { applyPolicies, diffPolicies, fetchRemotePolicies, mapPolicies } from "../../../../../cli/src/commands/_lib/apply/policies";
+import { applyPolicies, diffPolicies, fetchRemotePolicies, mapPolicies, resolvePolicyConnections } from "../../../../../cli/src/commands/_lib/apply/policies";
 import { resolvePolicySources } from "../../../../../cli/src/commands/_lib/apply/desired-state";
 import { serve } from "@hono/node-server";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -1586,7 +1586,7 @@ describe("policies managed in code", () => {
     // Without policies:write, the first read stops apply.
     const plain = (await createTestPAT(owner.id, org.id, { scope: "mcp:read mcp:write mcp:admin" })).token;
     await expect(fetchRemotePolicies(new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: plain })))
-      .rejects.toThrow("Mint a policies:write token in Settings and run `lobu login --token <pat>`.");
+      .rejects.toThrow("POST /api/<workspace>/tokens");
     await rm(projectDir, { recursive: true, force: true });
   });
 
@@ -1626,6 +1626,91 @@ describe("policies managed in code", () => {
     });
     expect(await reconcile(second)).toEqual(second.map(entry => [entry.key, "noop"]));
     expect((await snapshot()).rules).toContainEqual(page.rules[0]);
+  });
+
+  /** A write and a read action that run, on one connection. */
+  async function runnableConnector(key: string, slug?: string) {
+    await createTestConnectorDefinition({ key, name: "Runnable fixture", organization_id: org.id, auth_schema: { methods: [{ type: "none" }] } });
+    const sql = getTestDb();
+    await sql`UPDATE connector_definitions SET supports_execute = true,
+      actions_schema = '{"send":{"name":"Send","kind":"write"},"lookup":{"name":"Lookup","kind":"read"}}'::jsonb
+      WHERE organization_id = ${org.id} AND key = ${key}`;
+    await sql`UPDATE connector_versions SET compiled_code = ${`
+      class ConnectorRuntime {
+        async sync() { return { items: [] }; }
+        async execute() { return { success: true, output: { fixture: true } }; }
+      }
+      module.exports = { ConnectorRuntime };
+    `} WHERE connector_key = ${key}`;
+    return createTestConnection({ organization_id: org.id, connector_key: key, created_by: owner.id, ...(slug ? { slug } : {}) });
+  }
+  /** Plan and apply `policies` the way lobu apply does, resolving connection slugs first. */
+  async function applyDeclared(client: ApplyClient, policies: unknown[], prune = false) {
+    const remote = await fetchRemotePolicies(client);
+    const desired = mapPolicies(policies);
+    resolvePolicyConnections(desired, await client.listConnections({ includeManaged: true }));
+    const rows = diffPolicies(desired, remote, prune);
+    await applyPolicies(client, rows, remote, () => {});
+    return rows.map(row => [row.id, row.verb]);
+  }
+
+  it("holds an agent's call under a declared Ask rule for every agent, and not an app's", async () => {
+    const key = "every-agent-fixture";
+    const { id: connection_id } = await runnableConnector(key);
+    const pat = (await createTestPAT(owner.id, org.id, { scope: "mcp:read mcp:write mcp:admin policies:write" })).token;
+    const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
+    const declared = [{ key: "agents-ask-send", kind: "rule", appliesTo: "agents", connector: key, operation: "send", mode: "ask", note: "Sends need a human." }];
+    expect(await applyDeclared(client, declared)).toEqual([["agents-ask-send", "create"]]);
+    expect(await applyDeclared(client, declared)).toEqual([["agents-ask-send", "noop"]]);
+    const agentRules = `${path()}?principal_kind=agent`;
+    const stored = await (await request("GET", agentRules, undefined, pat)).json();
+    expect(withoutIds(stored.rules)).toEqual([{ connector_key: key, operation_key: `${key}::send`, effect: "approval", kind: "guardrail",
+      note: "Sends need a human.", config_key: "agents-ask-send" }]);
+    expect(await getTestDb()`SELECT principal_kind, principal_id FROM write_approval_policies WHERE organization_id = ${org.id} AND config_key = 'agents-ask-send'`)
+      .toEqual([{ principal_kind: "agent", principal_id: null }]);
+    // Only lobu.config declares rules for every agent's actions; a web session can neither add one nor edit the declared one.
+    const refused = await request("PUT", agentRules, { revision: stored.revision, rules: [...stored.rules, { operation_category: "write", effect: "deny", kind: "guardrail" }] });
+    expect(refused.status).toBe(400);
+    expect((await refused.json()).message).toContain("needs a config_key");
+    const edited = await request("PUT", agentRules, { revision: stored.revision, rules: [{ ...stored.rules[0], effect: "deny" }] });
+    expect(edited.status).toBe(409);
+    expect((await request("GET", `${agentRules}&principal_id=some-agent`)).status).toBe(400);
+
+    const caller = (await createTestPAT(owner.id, org.id, { scope: "mcp:read mcp:write" })).token;
+    const agent = await createTestAgent({ organizationId: org.id, ownerUserId: owner.id });
+    const asAgent = await mcpToolsCall("run_sdk", { script: `export default async (_ctx, client) => client.operations.execute(${JSON.stringify({
+      connection_id, operation_key: "send", input: {},
+    })});` }, { token: caller, orgSlug: org.slug, agentId: agent.agentId });
+    expect(asAgent.return_value, JSON.stringify(asAgent)).toMatchObject({ status: "pending_approval" });
+    const asApp = await (await request("POST", `/api/${org.slug}/manage_operations`, { action: "execute", connection_id, operation_key: "send", input: {} }, caller)).json();
+    expect(asApp, JSON.stringify(asApp)).toMatchObject({ status: "completed", output: { fixture: true } });
+    // The rule binds agents only; its read stays open to them.
+    const lookup = await mcpToolsCall("run_sdk", { script: `export default async (_ctx, client) => client.operations.execute(${JSON.stringify({
+      connection_id, operation_key: "lookup", input: {},
+    })});` }, { token: caller, orgSlug: org.slug, agentId: agent.agentId });
+    expect(lookup.return_value, JSON.stringify(lookup)).toMatchObject({ status: "completed" });
+    expect(await applyDeclared(client, [], true)).toEqual([["agents-ask-send", "delete"]]);
+    expect((await (await request("GET", agentRules, undefined, pat)).json()).rules).toEqual([]);
+  });
+
+  it("resolves a usage limit's connection slug to its id, and stops on an unknown slug before writing", async () => {
+    const key = "limit-connection-fixture";
+    const { id: connectionId } = await runnableConnector(key, "crm-main");
+    const pat = (await createTestPAT(owner.id, org.id, { scope: "mcp:read mcp:write mcp:admin policies:write" })).token;
+    const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
+    const limit = (connection: string) => ({ key: "crm-lookups", kind: "usage_limit", maxCalls: 3, window: { calendar: "day" },
+      targets: [{ operation: `${key}::send` }, { operation: `${key}::lookup`, connection }] });
+    expect(await applyDeclared(client, [limit("crm-main")])).toEqual([["crm-lookups", "create"]]);
+    expect(await applyDeclared(client, [limit("crm-main")])).toEqual([["crm-lookups", "noop"]]);
+    const quota = async () => (await (await request("GET", `${path()}?hook=operation_quota`, undefined, pat)).json()).rules;
+    expect((await quota()).find((rule: { config_key?: string }) => rule.config_key === "crm-lookups").targets).toEqual([
+      { operation_key: `${key}::lookup`, connection_id: connectionId },
+      { operation_key: `${key}::send` },
+    ]);
+    const before = await quota();
+    await expect(applyDeclared(client, [limit("crm-missing")])).rejects.toThrow(
+      'Policy "crm-lookups": target connection "crm-missing" is not a connection in this workspace.');
+    expect(await quota()).toEqual(before);
   });
 
   it("keys schema rules to lobu.config through a policies:write token only", async () => {

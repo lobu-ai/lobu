@@ -1804,17 +1804,35 @@ export class ApplyClient {
 
   // ── Connections ───────────────────────────────────────────────────────────
 
-  async listConnections(): Promise<RemoteConnection[]> {
-    const body = await this.connectionsTool<{
-      connections?: RemoteConnection[];
-    }>({ action: "list", limit: 500 });
-    return (body.connections ?? [])
+  async listConnections({
+    includeManaged = false,
+  }: {
+    includeManaged?: boolean;
+  } = {}): Promise<RemoteConnection[]> {
+    const connections: RemoteConnection[] = [];
+    for (;;) {
+      const body = await this.connectionsTool<{
+        connections?: RemoteConnection[];
+        total?: number;
+      }>({ action: "list", limit: 500, offset: connections.length });
+      const page = body.connections ?? [];
+      connections.push(...page);
+      if (connections.length >= (body.total ?? connections.length)) break;
+      if (page.length === 0) {
+        throw new ApiError(
+          "Could not list all connections: the server returned an empty page with more connections remaining. Retry apply."
+        );
+      }
+    }
+    return connections
       .filter(
         // Data connectors (credential_mode NULL) and BYO chat connections
         // (credential_mode 'byo') both round-trip through `connections`. Managed
         // chat installs ('managed') are owned by the OAuth/claim flow, never the
-        // declarative config, so they are excluded from the diff.
+        // declarative config, so they are excluded from the diff. Policy
+        // targets can refer to them without managing their configuration.
         (connection) =>
+          includeManaged ||
           connection.credential_mode == null ||
           connection.credential_mode === "byo"
       )

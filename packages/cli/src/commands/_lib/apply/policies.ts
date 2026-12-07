@@ -11,6 +11,7 @@ import { canonical, isRecord } from "./shared.js";
  */
 export type PolicyCollectionId =
   | "rules"
+  | "agent_rules"
   | "app_rules"
   | "message_in"
   | "reply_out"
@@ -23,6 +24,7 @@ type RuleCollectionId = Exclude<PolicyCollectionId, "schema">;
 /** The collection endpoint query for each stored collection. */
 export const POLICY_COLLECTION_QUERY: Record<RuleCollectionId, string> = {
   rules: "",
+  agent_rules: "?principal_kind=agent",
   app_rules: "?principal_kind=app",
   message_in: "?hook=message_in",
   reply_out: "?hook=reply_out",
@@ -60,8 +62,12 @@ export interface RemotePolicies {
   schema: Record<string, unknown>[];
 }
 
-export const POLICIES_WRITE_HINT =
-  "Applying policies needs a token with policies:write. Mint a policies:write token in Settings and run `lobu login --token <pat>`.";
+export const POLICIES_WRITE_HINT = [
+  "Applying policies needs a personal access token with policies:write, which only a workspace owner or admin signed in to the web app can create.",
+  "Create one in Settings → API tokens, or from that browser session call",
+  '  POST /api/<workspace>/tokens  {"name":"lobu apply","scope":"mcp:read mcp:write mcp:admin policies:write"}',
+  "then run `lobu login --token <pat>`.",
+].join("\n");
 
 // ── Config → desired ───────────────────────────────────────────────────────
 
@@ -179,33 +185,101 @@ function ruleWhen(key: string, when: unknown) {
   };
 }
 
-/** `targets` as `[{ operation_key }]`, sorted, the way the collection stores them. */
+/** A usage-limit target, with its connection still named by slug until apply resolves it. */
+interface LimitTarget {
+  operation_key: string;
+  connection?: string;
+  connection_id?: number;
+}
+
+/** The collection's own target order. */
+function sortTargets<T extends LimitTarget>(targets: T[]): T[] {
+  const order = (target: T) =>
+    JSON.stringify([target.operation_key, target.connection_id ?? null]);
+  return [...targets].sort((a, b) => order(a).localeCompare(order(b)));
+}
+
+/**
+ * `targets` as `[{ operation_key, connection? }]`, the way the collection
+ * stores them once `resolvePolicyConnections` swaps each connection slug for
+ * its id.
+ */
 function limitTargets(key: string, entry: Record<string, unknown>) {
   const targets = entry.targets;
   if (!Array.isArray(targets) || targets.length === 0 || targets.length > 50) {
     fail(
       key,
-      "targets must list 1-50 actions as { operation: 'connector::action' }."
+      "targets must list 1-50 actions as { operation: 'connector::action', connection?: '<connection slug>' }."
     );
   }
-  const operations = targets.map((target) => {
+  const parsed = targets.map((target): LimitTarget => {
     if (
       !isRecord(target) ||
-      Object.keys(target).some((field) => field !== "operation") ||
+      Object.keys(target).some(
+        (field) => field !== "operation" && field !== "connection"
+      ) ||
       typeof target.operation !== "string" ||
-      !OPERATION_KEY.test(target.operation)
+      !OPERATION_KEY.test(target.operation) ||
+      (target.connection !== undefined &&
+        (typeof target.connection !== "string" || !target.connection.trim()))
     ) {
       return fail(
         key,
-        "each target must be { operation: 'connector::action' }."
+        "each target must be { operation: 'connector::action', connection?: '<connection slug>' }."
       );
     }
-    return target.operation;
+    return {
+      operation_key: target.operation,
+      ...(target.connection === undefined
+        ? {}
+        : { connection: target.connection as string }),
+    };
   });
-  if (new Set(operations).size !== operations.length) {
-    fail(key, "targets must not repeat an action.");
+  // The collection refuses an action named twice, or both on every
+  // connection and on one.
+  const named = new Map<string, Set<string | undefined>>();
+  for (const target of parsed) {
+    const connections = named.get(target.operation_key) ?? new Set();
+    if (
+      connections.has(target.connection) ||
+      connections.has(undefined) ||
+      (target.connection === undefined && connections.size > 0)
+    ) {
+      fail(key, "targets must not repeat or overlap an action.");
+    }
+    connections.add(target.connection);
+    named.set(target.operation_key, connections);
   }
-  return [...operations].sort().map((operation_key) => ({ operation_key }));
+  return sortTargets(parsed);
+}
+
+/**
+ * Swap each usage-limit target's connection slug for its id, from the
+ * workspace's connections. An unknown slug fails before apply writes anything.
+ */
+export function resolvePolicyConnections(
+  policies: DesiredPolicy[],
+  connections: ReadonlyArray<{ slug: string; id: number }>
+): void {
+  const ids = new Map(
+    connections.map((connection) => [connection.slug, connection.id])
+  );
+  for (const policy of policies) {
+    const targets = policy.wire.targets;
+    if (!Array.isArray(targets)) continue;
+    const resolved = (targets as LimitTarget[]).map((target) => {
+      if (target.connection === undefined) return target;
+      const id = ids.get(target.connection);
+      if (id === undefined) {
+        return fail(
+          policy.key,
+          `target connection "${target.connection}" is not a connection in this workspace. Create it first, or fix the slug.`
+        );
+      }
+      return { operation_key: target.operation_key, connection_id: id };
+    });
+    policy.wire = { ...policy.wire, targets: sortTargets(resolved) };
+  }
 }
 
 function onExceed(key: string, entry: Record<string, unknown>) {
@@ -381,17 +455,11 @@ function permissionRule(key: string, entry: Record<string, unknown>) {
     "audience",
     "when",
   ]);
-  if (entry.appliesTo === "agents") {
-    fail(
-      key,
-      "appliesTo 'agents' is not supported in lobu.config yet; use 'everyone' or 'apps', or set the rule on the agent in the Policies page."
-    );
-  }
   const appliesTo = oneOf(
     key,
     "appliesTo",
     entry.appliesTo,
-    ["everyone", "apps"] as const,
+    ["everyone", "agents", "apps"] as const,
     "everyone"
   );
   const mode = oneOf(key, "mode", entry.mode, [
@@ -450,9 +518,9 @@ function permissionRule(key: string, entry: Record<string, unknown>) {
           "external",
         ] as const);
   // The Policies page's kinds: a workspace Block, Log or Check and any rule
-  // with an audience only tighten; rules for every app always do.
+  // with an audience only tighten; rules for every agent or app always do.
   const guardrail =
-    appliesTo === "apps" ||
+    appliesTo !== "everyone" ||
     audience !== undefined ||
     mode === "block" ||
     mode === "log" ||
@@ -460,15 +528,18 @@ function permissionRule(key: string, entry: Record<string, unknown>) {
   if (guardrail && mode === "allow") {
     fail(
       key,
-      appliesTo === "apps"
-        ? "a rule for every app can only ask, check, log or block."
-        : "audience needs mode ask, check, log or block."
+      appliesTo === "everyone"
+        ? "audience needs mode ask, check, log or block."
+        : `a rule for every ${appliesTo === "apps" ? "app" : "agent"} can only ask, check, log or block.`
     );
   }
+  const collections = {
+    everyone: "rules",
+    agents: "agent_rules",
+    apps: "app_rules",
+  } as const;
   return {
-    collection: (appliesTo === "apps"
-      ? "app_rules"
-      : "rules") as PolicyCollectionId,
+    collection: collections[appliesTo] as PolicyCollectionId,
     wire: {
       ...scope,
       effect: EFFECT[mode],

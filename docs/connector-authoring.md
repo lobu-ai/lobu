@@ -494,16 +494,30 @@ Collection access requires a human owner/admin web session or an organization-
 bound PAT with the explicit `policies:write` scope. Only an owner/admin web
 session can mint that scope through the existing token-creation API. Ordinary
 OAuth/MCP admin tokens cannot grant it, and worker/agent identities cannot use
-it. Policy tokens do not approve pending operation runs. `lobu.config.ts` and
-`lobu apply` do not manage connector rules, guardrails or usage limits; they
-manage record write rules (`rulesFromFile`, see `docs/SECURITY.md`).
+it. Policy tokens do not approve pending operation runs. Mint one from that
+session with `POST /api/<workspace>/tokens` and
+`{ "name": "lobu apply", "scope": "mcp:read mcp:write mcp:admin policies:write" }`.
+
+`lobu.config.ts` can declare these rules, message rules, schema rules, usage
+limits and custom policy files under `policies`, each with a `key`. `lobu apply`
+writes each one into its collection with the key as `config_key`, using a
+`policies:write` token, and with `prune: true` deletes keyed rules the config no
+longer declares, in the whole workspace. Only such a token can add, change or
+remove a keyed rule; a web session must send it back unchanged or gets HTTP 409
+`managed_in_code`, and the Policies page shows it read-only. Rules without a key
+are never touched. A usage-limit target can name a connection by slug
+(`{ operation, connection }`); apply resolves it to the connection's id and
+stops before writing anything when the slug is unknown.
 
 The collection defaults to `hook=operation`. Add `hook=message_in`,
 `hook=reply_out`, or `hook=tool_call` to manage one agent loop hook. Each
 hook and principal scope has its own `{ revision, rules }` collection. For a
 loop hook, `principal_kind=agent` selects all agents and
 `principal_id=<agent-id>` selects one agent in the workspace. Agent
-collections require an owner/admin web session.
+collections require an owner/admin web session. On the default
+`hook=operation`, `principal_kind=agent` without a `principal_id` holds
+guardrails for every agent (and the Automations they own); every rule in it must
+carry a `config_key`, so it is written by `lobu apply` (`appliesTo: "agents"`).
 
 Loop rules use `effect: "log"` or `effect: "deny"` and may carry `note`
 and `when`. The rule's `hook`, when supplied, must match the collection.
