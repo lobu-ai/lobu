@@ -14,7 +14,7 @@ import { DEVICE_FEED_READ_ACTION_KEY, SOURCE_FEED_READ_METADATA_KEY } from '../.
 import { __setChatInstanceManagerForTests } from '../../../lobu/gateway';
 import { deliverNotificationTask } from '../../../notifications/service';
 import { createConnectorOperationRun } from '../../../runs/queue-service';
-import { NOTIFICATION_DELIVERY_TASK } from '../../../scheduled/task-definitions';
+import { ADMISSION_RETRY_METADATA_KEY, NOTIFICATION_DELIVERY_TASK } from '../../../scheduled/task-definitions';
 import { supersedeActionEvent } from '../../../tools/admin/approval-events';
 import { waitForDeviceActionRunWithOptions } from '../../../tools/admin/device-action-wait';
 import { encodeExternalAutomationClaimOwner } from '../../../automations/external-claim-owner';
@@ -270,9 +270,12 @@ describe('operation policy at durable dispatch', () => {
     const queued=await run({approval:"approved"});
     expect(await poll()).not.toHaveProperty('run_id');
     await blocked(queued);
-    // The lane moves on: the next poll claims other work instead of reselecting the blocked run.
+    // An older run parked for its admission retry task is never a worker's.
+    const parked=await run({approval:"approved",operation:"scroll",metadata:{[ADMISSION_RETRY_METADATA_KEY]:1}});
+    // The lane moves on: the next poll claims other work instead of reselecting the blocked or parked run.
     const other=await run({approval:"approved",operation:"scroll"});
     expect(await poll()).toMatchObject({run_id:other});
+    expect(await state(parked)).toMatchObject({status:'pending',claimed_by:null});
     expect(await admit(await run({approval:"approved",operation:"scroll"}))).toBe(false);
   });
   it('retries a locked usage-limit counter in a fresh transaction, then leaves the run queued with its approval',async()=>{

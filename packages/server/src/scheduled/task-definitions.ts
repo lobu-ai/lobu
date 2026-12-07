@@ -21,6 +21,13 @@ export const SOURCE_FEED_LISTENER_TASK = 'source-feed-listener';
 export const WORKSPACE_PURGE_TASK = 'workspace-purge';
 /** Wake an agent with a prompt; scheduled follow-ups and operation outcomes. */
 export const WAKE_AGENT_TASK = 'wake_agent';
+/**
+ * `run_metadata` key on an approved gateway-executed action run parked for a
+ * later re-admission. Such a run is pending but belongs to its retry task, so
+ * worker polls never claim it. Read before any writer sets it, so every replica
+ * honors the marker before one can produce it.
+ */
+export const ADMISSION_RETRY_METADATA_KEY = 'admission_retry';
 /** Anonymous daily install ping (telemetry/install-ping.ts). */
 export const INSTALL_PING_TASK = 'install-telemetry-ping';
 const INSTALL_PING_TASK_QUEUE = `task:${INSTALL_PING_TASK}`;
