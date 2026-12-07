@@ -1755,9 +1755,10 @@ describe("policies managed in code", () => {
     return createTestConnection({ organization_id: org.id, connector_key: key, created_by: owner.id, ...(slug ? { slug } : {}) });
   }
   /** Plan and apply `policies` the way lobu apply does, resolving connection slugs first. */
-  async function applyDeclared(client: ApplyClient, policies: unknown[], prune = false) {
+  async function applyDeclared(client: ApplyClient, policies: unknown[], prune = false, projectDir?: string) {
     const remote = await fetchRemotePolicies(client);
-    const desired = mapPolicies(policies);
+    const mapped = mapPolicies(policies);
+    const desired = projectDir ? resolvePolicySources(mapped, projectDir) : mapped;
     resolvePolicyConnections(desired, await client.listConnections({ includeManaged: true }));
     const rows = diffPolicies(desired, remote, prune);
     await applyPolicies(client, rows, remote, () => {});
@@ -1801,6 +1802,28 @@ describe("policies managed in code", () => {
     expect(lookup.return_value, JSON.stringify(lookup)).toMatchObject({ status: "completed" });
     expect(await applyDeclared(client, [], true)).toEqual([["agents-ask-send", "delete"]]);
     expect((await (await request("GET", agentRules, undefined, pat)).json()).rules).toEqual([]);
+  });
+
+  it("keeps a declared custom policy's call history only while lobu.config asks for it", async () => {
+    const key = "custom-history-fixture";
+    await runnableConnector(key);
+    const pat = (await createTestPAT(owner.id, org.id, { scope: "mcp:read mcp:write mcp:admin policies:write" })).token;
+    const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
+    const projectDir = await mkdtemp(join(tmpdir(), "lobu-apply-history-"));
+    await writeFile(join(projectDir, "count-sends.ts"),
+      `export default () => ({ key: "sends", max: 5, window: { kind: "calendar", unit: "day", timezone: "UTC" } });\n`);
+    const entry = (keepCallHistory?: boolean) => ({ key: "count-sends", kind: "custom", targets: [{ operation: `${key}::send` }],
+      source: { kind: "policySource", path: "./count-sends.ts" }, ...(keepCallHistory === undefined ? {} : { keepCallHistory }) });
+    const stored = async () => (await (await request("GET", `${path()}?hook=operation_quota`, undefined, pat)).json()).rules
+      .find((rule: { config_key?: string }) => rule.config_key === "count-sends");
+    expect(await applyDeclared(client, [entry(true)], false, projectDir)).toEqual([["count-sends", "create"]]);
+    expect(await stored()).toMatchObject({ policy: "custom", keep_call_history: true });
+    expect(await applyDeclared(client, [entry(true)], false, projectDir)).toEqual([["count-sends", "noop"]]);
+    // Leaving it out turns it off, and missing reads as off.
+    expect(await applyDeclared(client, [entry()], false, projectDir)).toEqual([["count-sends", "update"]]);
+    expect(await stored()).not.toHaveProperty("keep_call_history");
+    expect(await applyDeclared(client, [entry(false)], false, projectDir)).toEqual([["count-sends", "noop"]]);
+    await rm(projectDir, { recursive: true, force: true });
   });
 
   it("resolves a usage limit's connection slug to its id, and stops on an unknown slug before writing", async () => {
@@ -2238,6 +2261,10 @@ describe("caller action allowlists", () => {
     })})`);
     expect(await boundExecute("log")).toMatchObject({ success: true });
     expect(await boundExecute("outside")).toMatchObject({ success: false, error: { code: "PERMISSION" } });
+    // A Block reached through run_sdk says how to change the rule once, not once per layer.
+    const blocked = await boundExecute("restricted");
+    expect(blocked, JSON.stringify(blocked)).toMatchObject({ success: false, error: { code: "PERMISSION", fix: { action: "edit_rule" } } });
+    expect(blocked.error.message.split("To change the rule").length - 1, blocked.error.message).toBe(1);
     // A Check the bound session was admitted for is refused once the PAT list drops it.
     const boundCheck = await boundExecute("check");
     expect(boundCheck.return_value, JSON.stringify(boundCheck)).toMatchObject({ status: "pending_check", run_id: expect.any(Number) });

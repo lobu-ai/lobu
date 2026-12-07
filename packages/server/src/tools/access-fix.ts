@@ -105,10 +105,14 @@ export function operationFixInstruction(fix: OperationFix, tokenType?: TokenType
   return `Ask the user to ${step}${fix.url ? ` using ${fix.url}` : ''}. Wait for confirmation before trying again.`;
 }
 
-/** The message with the fix's text form, for clients that only show text. */
+/**
+ * The message with the fix's text form, for clients that only show text. A
+ * message that already carries it (an inner layer, such as the operation a
+ * script called, appended the same fix) is returned unchanged.
+ */
 export function appendAccessFix(message: string, fix: AccessFix | null, operationTokenType?: TokenType): string {
   const text = fix ? describeAccessFix(fix, operationTokenType) : '';
-  if (!text) return message;
+  if (!text || message.includes(text.trim())) return message;
   const ended = ['.', '!', '?'].includes(message.trimEnd().slice(-1));
   return `${message.trimEnd()}${ended ? '' : '.'}${text}`;
 }
