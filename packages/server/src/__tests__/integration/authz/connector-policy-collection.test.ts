@@ -2,8 +2,9 @@ import { keyedBudgetId, limitCounterKey, quotaCounterKey } from "../../../authz/
 // lobu apply's own policy client: proves what it sends is what these routes store and return.
 import { ApplyClient } from "../../../../../cli/src/commands/_lib/apply/client";
 import { applyPolicies, diffPolicies, fetchRemotePolicies, mapPolicies } from "../../../../../cli/src/commands/_lib/apply/policies";
+import { resolvePolicySources } from "../../../../../cli/src/commands/_lib/apply/desired-state";
 import { serve } from "@hono/node-server";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -1207,12 +1208,23 @@ describe("policies managed in code", () => {
       { key: "no-secrets-out", kind: "message_rule", hook: "reply_out", mode: "block", when: [{ scan: "secrets", field: "" }] },
       { key: "log-github-tools", kind: "message_rule", hook: "tool_call", mode: "log", tools: ["github__*"] },
       { key: "ask-delete-types", kind: "schema_rule", action: "delete_type", mode: "ask" },
+      // A custom policy file, read off disk the way loading lobu.config does.
+      { key: "bulk-exports", kind: "custom", targets: [{ operation: `${connectorKey}::export` }],
+        source: { kind: "policySource", path: "./policies/bulk.ts" }, config: { max: 20 }, onExceed: "log" },
     ];
+    const projectDir = await mkdtemp(join(tmpdir(), "lobu-apply-policies-"));
+    await mkdir(join(projectDir, "policies"));
+    await writeFile(join(projectDir, "policies", "bulk.ts"), [
+      `export const description = "Count only bulk exports";`,
+      `export const configSchema = { type: "object", required: ["max"], properties: { max: { type: "integer", minimum: 1 } } };`,
+      `export default ({ call, config }) => call.input.mode === "bulk"`,
+      `  ? { key: "bulk", max: config.max, window: { kind: "calendar", unit: "day", timezone: "UTC" } } : null;`,
+    ].join("\n"));
     const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
     const reconcile = async (policies: unknown[], prune = false) => {
       // The policies:write token reads every collection, including the schema floor.
       const remote = await fetchRemotePolicies(client);
-      const rows = diffPolicies(mapPolicies(policies), remote, prune);
+      const rows = diffPolicies(resolvePolicySources(mapPolicies(policies), projectDir), remote, prune);
       await applyPolicies(client, rows, remote, () => {});
       return rows.map(row => [row.id, row.verb]);
     };
@@ -1220,10 +1232,17 @@ describe("policies managed in code", () => {
     // What apply sent is exactly what the routes return: a second plan is all noops.
     expect(await reconcile(declared)).toEqual(declared.map(entry => [entry.key, "noop"]));
     const ids = Object.fromEntries(await Promise.all(declared.map(async entry => [entry.key, (await policyRow(entry.key)).id])));
+    const [stored] = (await (await request("GET", path() + "?hook=operation_quota", undefined, pat)).json()).rules
+      .filter((rule: { config_key?: string }) => rule.config_key === "bulk-exports");
+    expect(stored).toMatchObject({ policy: "custom", budget_id: keyedBudgetId(org.id, "bulk-exports"), config: { max: 20 }, on_exceed: "log" });
     const edited = declared.map(entry => entry.key === "ask-before-export" ? { ...entry, mode: "block" }
-      : entry.key === "ask-delete-types" ? { ...entry, mode: "block" } : entry);
-    expect(await reconcile(edited)).toEqual(edited.map(entry => [entry.key,
-      entry.key === "ask-before-export" || entry.key === "ask-delete-types" ? "update" : "noop"]));
+      : entry.key === "ask-delete-types" ? { ...entry, mode: "block" }
+      : entry.key === "bulk-exports" ? { ...entry, config: { max: 5 } } : entry);
+    const changed = ["ask-before-export", "ask-delete-types", "bulk-exports"];
+    expect(await reconcile(edited)).toEqual(edited.map(entry => [entry.key, changed.includes(entry.key) ? "update" : "noop"]));
+    // The server checks config against the file's configSchema, so an invalid one stops apply.
+    await expect(reconcile(edited.map(entry => entry.key === "bulk-exports" ? { ...entry, config: { max: 0 } } : entry)))
+      .rejects.toThrow(/config max: must be >= 1/);
     for (const entry of declared) expect((await policyRow(entry.key)).id).toBe(ids[entry.key]);
     // Prune removes undeclared keyed rows only; the page's rule keeps its id.
     const kept = edited.filter(entry => entry.key === "no-secrets-out");
@@ -1235,6 +1254,7 @@ describe("policies managed in code", () => {
     const plain = (await createTestPAT(owner.id, org.id, { scope: "mcp:read mcp:write mcp:admin" })).token;
     await expect(fetchRemotePolicies(new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: plain })))
       .rejects.toThrow("Mint a policies:write token in Settings and run `lobu login --token <pat>`.");
+    await rm(projectDir, { recursive: true, force: true });
   });
 
   it("moves a key between collections when its kind changes, without prune, including a swap", async () => {

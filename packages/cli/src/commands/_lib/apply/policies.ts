@@ -39,6 +39,11 @@ export interface DesiredPolicy {
   collection: PolicyCollectionId;
   /** The entry as its collection stores and returns it, without server ids. */
   wire: Record<string, unknown>;
+  /**
+   * A custom policy's `policyFromFile` path. Loading the config reads it into
+   * `wire.source` (`resolvePolicySources`); the mapper stays pure.
+   */
+  sourcePath?: string;
 }
 
 export interface RemotePolicyCollection {
@@ -135,15 +140,8 @@ function optionalWhen(key: string, when: unknown) {
   return canonicalWhen.length > 0 ? { when: canonicalWhen } : {};
 }
 
-function usageLimit(key: string, entry: Record<string, unknown>) {
-  onlyFields(key, entry, [
-    "targets",
-    "maxCalls",
-    "window",
-    "per",
-    "onExceed",
-    "keepCallHistory",
-  ]);
+/** `targets` as `[{ operation_key }]`, sorted, the way the collection stores them. */
+function limitTargets(key: string, entry: Record<string, unknown>) {
   const targets = entry.targets;
   if (!Array.isArray(targets) || targets.length === 0 || targets.length > 50) {
     fail(
@@ -168,6 +166,25 @@ function usageLimit(key: string, entry: Record<string, unknown>) {
   if (new Set(operations).size !== operations.length) {
     fail(key, "targets must not repeat an action.");
   }
+  return [...operations].sort().map((operation_key) => ({ operation_key }));
+}
+
+function onExceed(key: string, entry: Record<string, unknown>) {
+  return EFFECT[
+    oneOf(key, "onExceed", entry.onExceed, ["block", "log"] as const, "block")
+  ];
+}
+
+function usageLimit(key: string, entry: Record<string, unknown>) {
+  onlyFields(key, entry, [
+    "targets",
+    "maxCalls",
+    "window",
+    "per",
+    "onExceed",
+    "keepCallHistory",
+  ]);
+  const targets = limitTargets(key, entry);
   const max = entry.maxCalls;
   if (
     !Number.isInteger(max) ||
@@ -228,18 +245,42 @@ function usageLimit(key: string, entry: Record<string, unknown>) {
       "pooled"
     ),
     keep_call_history: entry.keepCallHistory ?? false,
-    targets: [...operations].sort().map((operation_key) => ({ operation_key })),
+    targets,
     window: wireWindow,
-    on_exceed:
-      EFFECT[
-        oneOf(
-          key,
-          "onExceed",
-          entry.onExceed,
-          ["block", "log"] as const,
-          "block"
-        )
-      ],
+    on_exceed: onExceed(key, entry),
+  };
+}
+
+/**
+ * A custom policy file's entry, stored in the usage-limit collection with
+ * `policy: "custom"`. Its source is read from the `policyFromFile` path when
+ * the config loads; the server compiles it and checks `config` against the
+ * file's `configSchema`.
+ */
+function customPolicy(key: string, entry: Record<string, unknown>) {
+  onlyFields(key, entry, ["targets", "source", "config", "onExceed"]);
+  const targets = limitTargets(key, entry);
+  const source = entry.source;
+  if (
+    !isRecord(source) ||
+    source.kind !== "policySource" ||
+    typeof source.path !== "string"
+  ) {
+    fail(
+      key,
+      'set source with policyFromFile("./policies/x.ts"), not a bare string path.'
+    );
+  }
+  const config = entry.config ?? {};
+  if (!isRecord(config)) fail(key, "config must be an object.");
+  return {
+    sourcePath: source.path as string,
+    wire: {
+      policy: "custom",
+      targets,
+      config,
+      on_exceed: onExceed(key, entry),
+    },
   };
 }
 
@@ -448,15 +489,19 @@ export function mapPolicies(policies: unknown): DesiredPolicy[] {
           collection: "schema",
           wire: { ...schemaRule(key, entry), config_key: key },
         };
-      case "custom":
-        return fail(
+      case "custom": {
+        const { wire, sourcePath } = customPolicy(key, entry);
+        return {
           key,
-          'custom policy files (kind: "custom") are not supported yet.'
-        );
+          collection: "usage_limits",
+          wire: { ...wire, config_key: key },
+          sourcePath,
+        };
+      }
       default:
         return fail(
           key,
-          "kind must be usage_limit, rule, message_rule or schema_rule."
+          "kind must be usage_limit, custom, rule, message_rule or schema_rule."
         );
     }
   });

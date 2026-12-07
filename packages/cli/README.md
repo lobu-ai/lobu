@@ -215,6 +215,8 @@ policies: [
     targets: [{ operation: "exa::search" }, { operation: "parallel::search" }],
     maxCalls: 30, window: { calendar: "day", timezone: "Europe/London" },
     per: "pooled", onExceed: "block", keepCallHistory: false },
+  { key: "bulk-exports", kind: "custom", targets: [{ operation: "hubspot::export_contacts" }],
+    source: policyFromFile("./policies/bulk-exports.ts"), config: { max: 20 }, onExceed: "log" },
   { key: "ask-before-export", kind: "rule", connector: "hubspot",
     operation: "export_contacts", mode: "ask", note: "Exports need a human." },
   { key: "no-secrets-out", kind: "message_rule", hook: "reply_out",
@@ -222,6 +224,17 @@ policies: [
   { key: "ask-delete-types", kind: "schema_rule", action: "delete_type", mode: "ask" },
 ]
 ```
+
+A `custom` entry ships a policy file that decides, call by call, which counter
+a call charges. Its default export receives `{ call, config }`, where `call` is
+`{ connector, operation, connection_id, input, caller, person, now }` (`person`
+is null for now). It returns at most one `{ key, max, window }`, or `null` to
+leave the call uncounted. The file may export a `description` and a
+`configSchema` that `config` must satisfy. It is at most 16 KB, runs in Lobu's
+isolate with no SDK and 50 ms per call, and anything other than a limit or
+`null` (a throw, a timeout, no return) refuses the call under `onExceed:
+"block"`. Try it in Settings → Policies → Test an action with a sample input
+before arming it.
 
 A `rule` applies to everyone (default) or to `appliesTo: "apps"`. Applying
 policies needs a token with `policies:write`: mint one in Settings and run

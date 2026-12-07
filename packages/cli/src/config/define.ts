@@ -1171,6 +1171,59 @@ export interface UsageLimitPolicy extends PolicyEntryBase {
   keepCallHistory?: boolean;
 }
 
+/**
+ * A local custom policy file, shipped as source at apply time and compiled by
+ * the server. Carries only the path; the module is NOT imported at config-eval
+ * time. Mirrors {@link EntityRulesSource}.
+ */
+export interface PolicySource {
+  readonly kind: "policySource";
+  /** Path to the policy module, relative to the config file. */
+  path: string;
+}
+
+/**
+ * Reference a local custom policy file to ship at apply time.
+ *
+ * ```ts
+ * // policies/bulk-exports.ts
+ * export const description = "Count only bulk exports";
+ * export const configSchema = { type: "object", required: ["max"],
+ *   properties: { max: { type: "integer", minimum: 1, maximum: 10000 } } };
+ * export default ({ call, config }) => call.input.mode === "bulk"
+ *   ? { key: "bulk", max: config.max, window: { kind: "calendar", unit: "day", timezone: "UTC" } }
+ *   : null;
+ *
+ * // lobu.config.ts
+ * source: policyFromFile("./policies/bulk-exports.ts"),
+ * ```
+ *
+ * The file runs in Lobu's isolate with no SDK and 50 ms per call. It returns at
+ * most one `{ key, max, window }` for the call, or `null` to leave it uncounted;
+ * anything else is an error, which refuses the call under Block.
+ */
+export function policyFromFile(path: string): PolicySource {
+  return { kind: "policySource", path };
+}
+
+/**
+ * A custom policy file attached to actions: the file decides, call by call,
+ * which counter a call charges. `call` is `{ connector, operation,
+ * connection_id, input, caller: { kind, id }, person, now }`; `person` is
+ * always null for now.
+ */
+export interface CustomPolicy extends PolicyEntryBase {
+  kind: "custom";
+  /** Actions the file sees, as `connector::action`. */
+  targets: Array<{ operation: string }>;
+  /** The policy module, referenced with {@link policyFromFile}. At most 16 KB. */
+  source: PolicySource;
+  /** Passed to the file as `config`; checked against its exported `configSchema`. */
+  config?: Record<string, unknown>;
+  /** Refuse calls over the file's limit, or when it fails (default), or let them run and record them. */
+  onExceed?: "block" | "log";
+}
+
 /** A permission rule, with the fields of the Policies page rule editor. */
 export interface PermissionRulePolicy extends PolicyEntryBase {
   kind: "rule";
@@ -1216,6 +1269,7 @@ export interface SchemaRulePolicy extends PolicyEntryBase {
 
 export type PolicyEntry =
   | UsageLimitPolicy
+  | CustomPolicy
   | PermissionRulePolicy
   | MessageRulePolicy
   | SchemaRulePolicy;
