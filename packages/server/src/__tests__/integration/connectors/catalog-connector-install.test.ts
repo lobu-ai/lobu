@@ -1,7 +1,15 @@
+import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Env } from '../../../index';
-import { findBundledConnectorFile } from '../../../utils/connector-catalog';
+import {
+  catalogDeclaresOAuthCredentialRoute,
+  findBundledConnectorFile,
+  listCatalogConnectorDefinitions,
+} from '../../../utils/connector-catalog';
+import { extractConnectorMetadata } from '../../../utils/connector-compiler';
+import { refreshConnectorDefinitions } from '../../../scheduled/refresh-connector-definitions';
+import { getOAuthMethods } from '../../../tools/admin/helpers/connection-helpers';
 import { resolveConnectorInstallSource } from '../../../utils/connector-definition-install';
 import { resolveConnectorCodeForKey } from '../../../utils/ensure-connector-installed';
 import { initWorkspaceProvider } from '../../../workspace';
@@ -272,5 +280,80 @@ describe('install_connector — source for a built-in key', () => {
     expect('error' in updated ? updated.error : undefined).toBeUndefined();
     expect('version' in updated ? updated.version : undefined).toBe(uploadedVersion);
     expect(await resolveConnectorCodeForKey(key, org.id)).toContain('UPLOADED-SOURCE');
+  });
+});
+
+describe('a workspace connector adopted by the catalog', () => {
+  const savedCloudMode = process.env.LOBU_CLOUD_MODE;
+  const key = 'google.search_console';
+
+  beforeAll(async () => {
+    await initWorkspaceProvider();
+  });
+
+  beforeEach(async () => {
+    await cleanupTestDatabase();
+  });
+
+  afterEach(() => {
+    if (savedCloudMode === undefined) delete process.env.LOBU_CLOUD_MODE;
+    else process.env.LOBU_CLOUD_MODE = savedCloudMode;
+  });
+
+  it('the hourly refresh swaps in the bundled definition and keeps the existing connection usable', async () => {
+    const file = findBundledConnectorFile(key);
+    if (!file) throw new Error(`${key} must ship as a bundled connector`);
+    const bundled = await readFile(file, 'utf8');
+    // The copy a workspace installed before the key was bundled: same source at
+    // an older version, stored as the workspace's own artifact.
+    const workspaceSource = bundled.replace(/version: '[^']+'/, "version: '1.0.0'");
+    expect(workspaceSource).not.toBe(bundled);
+    delete process.env.LOBU_CLOUD_MODE;
+    const { org, ctx } = await seedOwnerContext({ orgName: 'Adopted Org', userName: 'Adopted User' });
+    const installed = await manageConnections(
+      { action: 'install_connector', source_code: workspaceSource },
+      TEST_ENV,
+      ctx
+    );
+    expect('error' in installed ? installed.error : undefined).toBeUndefined();
+    const sql = getTestDb();
+    const definition = async () => {
+      const [row] = await sql`
+        SELECT version, auth_schema, actions_schema FROM connector_definitions
+        WHERE organization_id = ${org.id} AND key = ${key} AND status = 'active'
+      `;
+      return row as { version: string; auth_schema: unknown; actions_schema: Record<string, unknown> };
+    };
+    const before = await definition();
+    expect(before.version).toBe('1.0.0');
+    const connection = await createTestConnection({
+      organization_id: org.id,
+      connector_key: key,
+      config: {},
+      createDefaultFeed: false,
+    });
+
+    process.env.LOBU_CLOUD_MODE = '1';
+    await refreshConnectorDefinitions();
+
+    const after = await definition();
+    const { metadata } = await resolveConnectorInstallSource({ sourceUri: pathToFileURL(file).href });
+    expect(after.version).toBe(metadata.version);
+    expect(Object.keys(after.actions_schema).sort()).toEqual(Object.keys(before.actions_schema).sort());
+    expect(after.auth_schema).toEqual(before.auth_schema);
+    const [method] = getOAuthMethods(after.auth_schema);
+    expect(method).toBeDefined();
+    // The bundled route is the Google route every google.* connector shares, so
+    // the server's Google client legitimately backs it.
+    expect(await catalogDeclaresOAuthCredentialRoute(key, method!)).toBe(true);
+    const [gmailMethod] = getOAuthMethods(
+      (await listCatalogConnectorDefinitions()).find((entry) => entry.key === 'google.gmail')?.auth_schema
+    );
+    expect(await catalogDeclaresOAuthCredentialRoute(key, gmailMethod!)).toBe(true);
+
+    const [conn] = await sql`SELECT status, config, deleted_at FROM connections WHERE id = ${connection.id}`;
+    expect(conn).toMatchObject({ status: 'active', config: {}, deleted_at: null });
+    const code = await resolveConnectorCodeForKey(key, org.id);
+    expect((await extractConnectorMetadata(code)).version).toBe(metadata.version);
   });
 });
