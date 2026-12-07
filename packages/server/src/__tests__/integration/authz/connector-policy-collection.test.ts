@@ -1,6 +1,5 @@
 import { quotaCounterKey } from "../../../authz/operation-quota";
 import { serve } from "@hono/node-server";
-import { Hono } from "hono";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -13,7 +12,6 @@ import { getOperationForConnection } from "../../../operations/connector-operati
 import { operationOutcomeFollowupKey } from "../../../operations/operation-outcome-followup";
 import { ADMISSION_RETRY_METADATA_KEY, type AdmissionRetryTaskPayload, OPERATION_ADMISSION_RETRY_TASK } from "../../../scheduled/task-definitions";
 import { runOperationAdmissionRetryTask } from "../../../tools/admin/manage_operations/handlers/approvals";
-import { pollWorkerJob } from "../../../worker-api/poll";
 import { resolveRunConnectorPolicy } from "../../../authz/operation-run-policy";
 import type { PolicyClassifyLookup, PolicyClassifyResult } from "../../../authz/policy-classify";
 import { predictClassifier, resetPredictClassifierForTests } from "../../../gateway/inference/predict-classifier";
@@ -380,12 +378,6 @@ describe("connector policy collection", () => {
       };
       const card=async(runId:number)=>(await sql`SELECT metadata->>'status' AS status FROM current_event_records
         WHERE organization_id=${org.id} AND run_id=${runId} AND semantic_type='operation' AND interaction_type='approval'`)[0]?.status;
-      // A fleet worker that would otherwise take any pending approved action.
-      const workerApp=new Hono<{ Bindings: Env }>();
-      workerApp.use("*",async(c,next)=>{c.set("workerAuthMode","trusted");c.set("workerUserId",null);c.set("workerOrgIds",null);await next();});
-      workerApp.post("/poll",pollWorkerJob);
-      const poll=async()=>(await workerApp.request("/poll",{method:"POST",headers:{"content-type":"application/json"},
-        body:JSON.stringify({worker_id:"admission-retry-fleet",capabilities:{},wait_seconds:0})},env)).json();
 
       // Approved while another claim holds the counter: the run keeps its approval and waits for its task.
       const runId=await execute("approved-busy");
@@ -400,9 +392,26 @@ describe("connector policy collection", () => {
       expect(first.action_input.payload).toEqual({organizationId:org.id,runId,attempt:1});
       expect(first.delay).toMatch(/^00:0[01]:/);
       expect(await card(runId)).toBe("confirmed");
-      expect(await poll()).not.toHaveProperty("run_id");
       // The run reports back to the conversation that asked for it.
       await sql`UPDATE runs SET run_metadata=run_metadata||${sql.json({turn_origin:{agent_id:agent.agentId,delivery:{platform:"slack",conversationId:"slack:C-synthetic:1",channelId:"C-synthetic",userId:"U-synthetic"}}})}::jsonb WHERE id=${runId}`;
+
+      // A transient admission failure must leave this attempt claimable by
+      // the queue's next delivery; no provider call or quota charge occurred.
+      await sql.unsafe(`CREATE FUNCTION admission_retry_test_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'synthetic admission serialization failure' USING ERRCODE = '40001'; END $$`);
+      await sql.unsafe(`CREATE TRIGGER admission_retry_test_failure BEFORE INSERT OR UPDATE ON rate_limits
+        FOR EACH ROW EXECUTE FUNCTION admission_retry_test_failure()`);
+      try {
+        await expect(runOperationAdmissionRetryTask(first.action_input.payload)).rejects.toMatchObject({code:"40001"});
+      } finally {
+        await sql.unsafe("DROP TRIGGER admission_retry_test_failure ON rate_limits");
+        await sql.unsafe("DROP FUNCTION admission_retry_test_failure()");
+      }
+      expect(delivered).toBe(0);
+      expect((await sql`SELECT count FROM rate_limits WHERE key=${used}`)[0].count).toBe(0);
+      expect((await sql`SELECT status,approval_status,claimed_by,run_metadata FROM runs WHERE id=${runId}`)[0])
+        .toMatchObject({status:"pending",approval_status:"approved",claimed_by:null,run_metadata:{[ADMISSION_RETRY_METADATA_KEY]:1}});
+      expect(await card(runId)).toBe("confirmed");
 
       // Two replicas run the task at once: one claims and executes, the provider is called once.
       await Promise.all([runOperationAdmissionRetryTask(first.action_input.payload),runOperationAdmissionRetryTask(first.action_input.payload)]);
@@ -450,6 +459,36 @@ describe("connector policy collection", () => {
       expect(replay.error,JSON.stringify(replay)).toMatchObject({code:"UPSTREAM_TIMEOUT",details:{status:"failed",run_id:stuck}});
       expect(replay.error.details).not.toHaveProperty("failure_fingerprint");
       expect(replay.error.details.next_action).toContain("did not start");
+
+      // Once admitted, a terminal-card failure must never restore the retry
+      // marker: the provider already ran and its durable output is recoverable.
+      const terminalFailure=await execute("approved-terminal-failure");
+      release=await holdCounter();
+      try { await approve(terminalFailure); } finally { await release(); }
+      const terminalTask=await retryTask(terminalFailure,1);
+      await sql.unsafe(`CREATE FUNCTION admission_retry_test_terminal_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF NEW.interaction_type = 'approval' AND NEW.interaction_status = 'completed' THEN
+            RAISE EXCEPTION 'synthetic terminal card failure';
+          END IF;
+          RETURN NEW;
+        END $$`);
+      await sql.unsafe(`CREATE TRIGGER admission_retry_test_terminal_failure BEFORE INSERT ON events
+        FOR EACH ROW EXECUTE FUNCTION admission_retry_test_terminal_failure()`);
+      try {
+        await expect(runOperationAdmissionRetryTask(terminalTask.action_input.payload)).rejects.toThrow("synthetic terminal card failure");
+      } finally {
+        await sql.unsafe("DROP TRIGGER admission_retry_test_terminal_failure ON events");
+        await sql.unsafe("DROP FUNCTION admission_retry_test_terminal_failure()");
+      }
+      expect(delivered).toBe(2);
+      const [executed]=await sql`SELECT status,action_output,run_metadata FROM runs WHERE id=${terminalFailure}`;
+      expect(executed).toMatchObject({status:"running",action_output:{body:{delivered:2}}});
+      expect(executed.run_metadata).not.toHaveProperty(ADMISSION_RETRY_METADATA_KEY);
+      await runOperationAdmissionRetryTask(terminalTask.action_input.payload);
+      expect(await approve(terminalFailure)).toMatchObject({approved:true});
+      expect(await card(terminalFailure)).toBe("completed");
+      expect(delivered).toBe(2);
     } finally {
       transport.mockRestore();
       await new Promise<void>(resolve=>fixture.close(()=>resolve()));

@@ -504,6 +504,8 @@ interface InlineExecutionOptions {
 	 * approval itself, then one per {@link ADMISSION_RETRY_BACKOFF_MINUTES} entry.
 	 */
 	admissionRetryAttempt?: number;
+	/** After this boundary, an error may follow external execution; never re-park it. */
+	onAdmitted?: () => void;
 }
 
 /** Lock timeouts on usage-limit counters retried before an inline run is deferred. */
@@ -624,6 +626,7 @@ export async function executeOperationInline(
 		}
 		return { status: "blocked", error_message: "Operation was blocked or is no longer available for execution." };
 	}
+	options.onAdmitted?.();
 	// Every backend below runs under this one lease refresher, so no inline
 	// execution can be reaped as stale while it is still in flight.
 	const stopHeartbeat = keepInlineRunLeaseAlive(

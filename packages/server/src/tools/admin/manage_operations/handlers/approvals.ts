@@ -1599,6 +1599,7 @@ async function executeApprovedOperation(p: {
 	claimedBy: string;
 	reviewer: ApprovalReviewer | null;
 	admissionRetryAttempt: number;
+	onAdmitted?: () => void;
 }): Promise<ApprovedExecution> {
 	const { runId, organizationId, claimedBy, reviewer } = p;
 	const sql = getDb();
@@ -1613,7 +1614,7 @@ async function executeApprovedOperation(p: {
 		(p.run.action_input ?? {}) as Record<string, unknown>,
 		p.run.created_by_user_id,
 		undefined,
-		{ deferTerminalWrite: true, claimedBy, runMetadata: p.run.run_metadata, admissionRetryAttempt: p.admissionRetryAttempt },
+		{ deferTerminalWrite: true, claimedBy, runMetadata: p.run.run_metadata, admissionRetryAttempt: p.admissionRetryAttempt, onAdmitted: p.onAdmitted },
 	);
 
 	if (result.status === "cancelled") return { kind: "cancelled", refusal: result };
@@ -1735,17 +1736,36 @@ export async function runOperationAdmissionRetryTask(
 		RETURNING action_key, action_input, created_by_user_id, run_metadata
 	`;
 	if (!run) return;
-	await executeApprovedOperation({
-		runId,
-		organizationId,
-		connection: resolved.connection,
-		operation: resolved.operation,
-		run,
-		claimedBy: owner,
-		// The card carries the approver forward from the decision.
-		reviewer: null,
-		admissionRetryAttempt: attempt,
-	});
+	let admitted = false;
+	try {
+		await executeApprovedOperation({
+			runId,
+			organizationId,
+			connection: resolved.connection,
+			operation: resolved.operation,
+			run,
+			claimedBy: owner,
+			// The card carries the approver forward from the decision.
+			reviewer: null,
+			admissionRetryAttempt: attempt,
+			onAdmitted: () => { admitted = true; },
+		});
+	} catch (error) {
+		if (!admitted) {
+			// No backend ran. Restore this attempt for the task queue's retry,
+			// but never revive a cancellation, reaper outcome or another owner.
+			// `run_at` restarts the reaper's claim clock for the retry delivery.
+			await sql`
+				UPDATE runs SET status = 'pending', claimed_by = NULL, claimed_at = NULL,
+					last_heartbeat_at = NULL, run_at = current_timestamp,
+					run_metadata = COALESCE(run_metadata, '{}'::jsonb) || ${sql.json({ [ADMISSION_RETRY_METADATA_KEY]: attempt })}::jsonb
+				WHERE id = ${runId} AND organization_id = ${organizationId}
+					AND approval_status = 'approved'
+					${runLeaseFence(sql, owner)}
+			`;
+		}
+		throw error;
+	}
 }
 
 export async function handleReject(
