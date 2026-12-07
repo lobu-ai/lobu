@@ -494,9 +494,12 @@ Collection access requires a human owner/admin web session or an organization-
 bound PAT with the explicit `policies:write` scope. Only an owner/admin web
 session can mint that scope through the existing token-creation API. Ordinary
 OAuth/MCP admin tokens cannot grant it, and worker/agent identities cannot use
-it. Policy tokens do not approve pending operation runs. Mint one from that
-session with `POST /api/<workspace>/tokens` and
+it. Policy tokens do not approve pending operation runs. Mint one in the web
+app under Settings → API tokens: `<web-url>/<workspace>/settings/tokens?create=policies`
+opens the form with the scopes `lobu apply` needs, and shows the token once.
+From that session you can also call `POST /api/<workspace>/tokens` with
 `{ "name": "lobu apply", "scope": "mcp:read mcp:write mcp:admin policies:write" }`.
+Then sign the CLI in with `lobu login --token <pat>`.
 
 `lobu.config.ts` can declare these rules, message rules, schema rules, usage
 limits and custom policy files under `policies`, each with a `key`. `lobu apply`
