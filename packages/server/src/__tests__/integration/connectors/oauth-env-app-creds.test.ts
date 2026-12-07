@@ -25,6 +25,7 @@ import { createConnectToken } from '../../../utils/connect-tokens';
 import { ensureConnectorInstalled } from '../../../utils/ensure-connector-installed';
 import { resolveConnectorOAuthRefreshConfig } from '../../../utils/execution-context';
 import { createAuthProfile, deploymentCredentialRoute } from '../../../utils/auth-profiles';
+import { getDb, type DbClient } from '../../../db/client';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -632,7 +633,7 @@ describe('backfill of copied deployment clients', () => {
   }
   const snapshot = async () =>
     (await getTestDb()`
-      SELECT id, slug, connector_key, auth_data, metadata FROM auth_profiles
+      SELECT id, slug, connector_key, auth_data, metadata, updated_at::text AS updated_at FROM auth_profiles
       WHERE profile_kind = 'oauth_app' ORDER BY id
     `).map((row) => ({ ...row }));
 
@@ -707,6 +708,120 @@ describe('backfill of copied deployment clients', () => {
         execute: true, backupPath: join(backupDir, 'b.json'), deleteProfiles: [`${org.slug}/in-use-app`],
       })
     ).rejects.toThrow(/referenced/);
+  });
+
+  it('preserves OAuth app selection during conversion and restore', async () => {
+    const org = await createTestOrganization({ name: 'App Selection Org' });
+    await ensureConnectorInstalled({ organizationId: org.id, connectorKey: CATALOG_KEY });
+    const legacyCopy = await profileFor(org.id, CATALOG_KEY, 'older-deployment-app', copy);
+    const ownValues = { [CATALOG_ID_KEY]: 'workspace-own-id', [CATALOG_SECRET_KEY]: 'workspace-own-secret' };
+    const ownApp = await profileFor(org.id, CATALOG_KEY, 'newer-workspace-app', ownValues);
+    await getTestDb()`UPDATE auth_profiles SET updated_at = '2020-01-01 00:00:00.123456+00' WHERE id = ${legacyCopy.id}`;
+    await getTestDb()`UPDATE auth_profiles SET updated_at = '2020-01-02 00:00:00.654321+00' WHERE id = ${ownApp.id}`;
+    const before = await snapshot();
+    const selectedClient = () => resolveLoginProviderCredentials({
+      env: TEST_ENV,
+      organizationId: org.id,
+      config: {
+        provider: 'reddit', connectorKey: CATALOG_KEY, clientIdKey: CATALOG_ID_KEY,
+        clientSecretKey: CATALOG_SECRET_KEY, loginScopes: ['identity'],
+        displayName: 'Reddit', faviconDomain: null,
+      } as never,
+    });
+    const expectedClient = { clientId: ownValues[CATALOG_ID_KEY], clientSecret: ownValues[CATALOG_SECRET_KEY] };
+    expect(await selectedClient()).toEqual(expectedClient);
+
+    const backupPath = join(backupDir, 'selection.json');
+    await backfillDeploymentOAuthAppProfiles({ execute: true, backupPath });
+    expect(await selectedClient()).toEqual(expectedClient);
+
+    // Restore must recover the backed-up selection timestamp, including sub-ms precision.
+    await getTestDb()`UPDATE auth_profiles SET updated_at = NOW() WHERE id = ${legacyCopy.id}`;
+    await restoreDeploymentOAuthAppProfiles({ backupPath });
+    expect(await selectedClient()).toEqual(expectedClient);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  async function withPendingWrite<T>(write: (tx: DbClient) => Promise<unknown>, run: () => Promise<T>): Promise<T> {
+    const gate = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<number>();
+    const writer = getDb().begin(async (tx) => {
+      await write(tx);
+      const [{ pid }] = await tx`SELECT pg_backend_pid() AS pid`;
+      started.resolve(Number(pid));
+      await gate.promise;
+    });
+    void writer.catch(started.reject);
+    let operation: Promise<T> | undefined;
+    try {
+      const pid = await started.promise;
+      operation = run();
+      void operation.catch(() => {});
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        const rows = await getTestDb()`
+          SELECT pid FROM pg_stat_activity WHERE ${pid}::int = ANY(pg_blocking_pids(pid))
+        `;
+        if (rows.length > 0) break;
+        if (Date.now() >= deadline) throw new Error('Backfill did not wait for the concurrent write');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      gate.resolve();
+      await writer;
+      return await operation;
+    } finally {
+      gate.resolve();
+      await writer;
+      await operation?.catch(() => {});
+    }
+  }
+
+  it('reclassifies a concurrent credential save before converting a deployment copy', async () => {
+    const org = await createTestOrganization({ name: 'Credential Race Org' });
+    const legacyCopy = await profileFor(org.id, CATALOG_KEY, 'deployment-app', copy);
+    const ownValues = { [CATALOG_ID_KEY]: 'concurrent-own-id', [CATALOG_SECRET_KEY]: 'concurrent-own-secret' };
+    const report = await withPendingWrite(
+      (tx) => tx`UPDATE auth_profiles SET auth_data = ${tx.json(ownValues)} WHERE id = ${legacyCopy.id}`,
+      () => backfillDeploymentOAuthAppProfiles({ execute: true, backupPath: join(backupDir, 'race.json') })
+    );
+    const [profile] = await getTestDb()`SELECT auth_data, metadata FROM auth_profiles WHERE id = ${legacyCopy.id}`;
+    expect(profile.auth_data).toEqual(ownValues);
+    expect(deploymentCredentialRoute(profile.metadata)).toBeNull();
+    expect(report.per_org[org.slug]).toEqual({ workspace_app: 1 });
+  });
+
+  it.each(['connection', 'account'] as const)('rechecks a concurrent %s binding before deleting a profile', async (reference) => {
+    const org = await createTestOrganization({ name: 'Reference Race Org' });
+    const target = await profileFor(org.id, 'archived.reddit', 'deployment-app', copy);
+    await createTestConnectorDefinition({ key: 'archived.reddit', name: 'Archived', organization_id: org.id });
+    const account = await createAuthProfile({
+      organizationId: org.id, connectorKey: 'archived.reddit', slug: 'account',
+      displayName: 'Account', profileKind: 'oauth_account', provider: 'reddit',
+    });
+    await expect(withPendingWrite(
+      async (tx) => {
+        if (reference === 'connection') {
+          await tx`
+            INSERT INTO connections (organization_id, connector_key, slug, status, app_auth_profile_id)
+            VALUES (${org.id}, 'archived.reddit', 'new-binding', 'active', ${target.id})
+          `;
+        } else {
+          await tx`UPDATE auth_profiles SET auth_data = ${tx.json({ app_auth_profile_id: target.id })} WHERE id = ${account.id}`;
+        }
+      },
+      () => backfillDeploymentOAuthAppProfiles({
+        execute: true, backupPath: join(backupDir, 'reference.json'), deleteProfiles: [`${org.slug}/${target.slug}`],
+      })
+    )).rejects.toThrow(/referenced/);
+    const [profile] = await getTestDb()`SELECT auth_data FROM auth_profiles WHERE id = ${target.id}`;
+    expect(profile?.auth_data).toEqual(copy);
+    if (reference === 'connection') {
+      const [connection] = await getTestDb()`SELECT app_auth_profile_id FROM connections WHERE organization_id = ${org.id}`;
+      expect(Number(connection.app_auth_profile_id)).toBe(Number(target.id));
+    } else {
+      const [bound] = await getTestDb()`SELECT auth_data FROM auth_profiles WHERE id = ${account.id}`;
+      expect(Number(bound.auth_data.app_auth_profile_id)).toBe(Number(target.id));
+    }
   });
 });
 

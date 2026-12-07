@@ -18,6 +18,8 @@
  *       --execute --backup <file> [--delete-profile <org-slug>/<profile-slug> ...]
  *       Writes every affected row, as stored, to <file> (new file, mode 0600)
  *       BEFORE changing anything, then converts and deletes in one transaction.
+ *       Blocks writes to auth_profiles and connections while classifying,
+ *       checking references, backing up, and changing the locked current rows.
  *   bun packages/server/scripts/backfill-deployment-oauth-app-profiles.ts --restore <file>
  *       Puts every row in <file> back exactly as it was backed up.
  *
@@ -137,61 +139,72 @@ export async function backfillDeploymentOAuthAppProfiles(params: {
   const env = params.env ?? process.env;
   const deleteTargets = new Set(params.deleteProfiles ?? []);
   if (params.execute && !params.backupPath) throw new Error('--execute requires --backup <file>');
-
-  const rows = (await sql`
-    SELECT ap.id, ap.organization_id, o.slug AS org_slug, ap.slug, ap.connector_key,
-           ap.provider, ap.auth_data, ap.metadata
-    FROM auth_profiles ap
-    LEFT JOIN organization o ON o.id = ap.organization_id
-    WHERE ap.profile_kind = 'oauth_app'
-    ORDER BY ap.id
-  `) as unknown as ProfileRow[];
   const catalogRoutes = await catalogOAuthRoutes();
-  const decisions = rows.map((row) => ({ row, decision: decideProfile(row, catalogRoutes, env, deleteTargets) }));
 
-  const found = new Set(rows.map((row) => `${row.org_slug}/${row.slug}`));
-  const missing = [...deleteTargets].filter((target) => !found.has(target));
-  if (missing.length > 0) throw new Error(`--delete-profile not found: ${missing.join(', ')}`);
+  const inspect = async (db: DbClient) => {
+    const rows = (await db`
+      SELECT ap.id, ap.organization_id, o.slug AS org_slug, ap.slug, ap.connector_key,
+             ap.provider, ap.auth_data, ap.metadata
+      FROM auth_profiles ap
+      LEFT JOIN organization o ON o.id = ap.organization_id
+      WHERE ap.profile_kind = 'oauth_app'
+      ORDER BY ap.id
+    `) as unknown as ProfileRow[];
+    const decisions = rows.map((row) => ({ row, decision: decideProfile(row, catalogRoutes, env, deleteTargets) }));
 
-  const toDelete = decisions.filter(({ decision }) => decision.action === 'delete').map(({ row }) => row);
-  for (const row of toDelete) {
-    if (row.connector_key && (catalogRoutes.get(row.connector_key)?.length ?? 0) > 0) {
-      throw new Error(`Refusing to delete ${row.org_slug}/${row.slug}: its connector has a catalog OAuth route`);
+    const found = new Set(rows.map((row) => `${row.org_slug}/${row.slug}`));
+    const missing = [...deleteTargets].filter((target) => !found.has(target));
+    if (missing.length > 0) throw new Error(`--delete-profile not found: ${missing.join(', ')}`);
+
+    const toDelete = decisions.filter(({ decision }) => decision.action === 'delete').map(({ row }) => row);
+    for (const row of toDelete) {
+      if (row.connector_key && (catalogRoutes.get(row.connector_key)?.length ?? 0) > 0) {
+        throw new Error(`Refusing to delete ${row.org_slug}/${row.slug}: its connector has a catalog OAuth route`);
+      }
+      const [{ ref_count: references }] = (await db`
+        SELECT
+          (SELECT count(*) FROM connections WHERE app_auth_profile_id = ${row.id})
+          + (SELECT count(*) FROM auth_profiles
+             WHERE organization_id = ${row.organization_id}
+               AND auth_data ->> 'app_auth_profile_id' = ${String(row.id)})
+          AS ref_count
+      `) as unknown as Array<{ ref_count: string | number }>;
+      if (Number(references) > 0) {
+        throw new Error(`Refusing to delete ${row.org_slug}/${row.slug}: it is referenced by ${references} connection(s) or account(s)`);
+      }
     }
-    const [{ ref_count: references }] = (await sql`
-      SELECT
-        (SELECT count(*) FROM connections WHERE app_auth_profile_id = ${row.id})
-        + (SELECT count(*) FROM auth_profiles
-           WHERE organization_id = ${row.organization_id}
-             AND auth_data ->> 'app_auth_profile_id' = ${String(row.id)})
-        AS ref_count
-    `) as unknown as Array<{ ref_count: string | number }>;
-    if (Number(references) > 0) {
-      throw new Error(`Refusing to delete ${row.org_slug}/${row.slug}: it is referenced by ${references} connection(s) or account(s)`);
+
+    const report: BackfillReport = { execute: params.execute, per_org: {} };
+    for (const { row, decision } of decisions) {
+      const org = row.org_slug ?? row.organization_id;
+      const counts = (report.per_org[org] ??= {});
+      counts[decision.action] = (counts[decision.action] ?? 0) + 1;
     }
-  }
+    return {
+      report,
+      changed: decisions.filter(({ decision }) => decision.action === 'mark' || decision.action === 'delete'),
+    };
+  };
+  if (!params.execute) return (await inspect(sql)).report;
 
-  const report: BackfillReport = { execute: params.execute, per_org: {} };
-  for (const { row, decision } of decisions) {
-    const org = row.org_slug ?? row.organization_id;
-    const counts = (report.per_org[org] ??= {});
-    counts[decision.action] = (counts[decision.action] ?? 0) + 1;
-  }
-  if (!params.execute) return report;
+  return sql.begin(async (tx) => {
+    // Row locks alone cannot protect account references stored in JSON, and
+    // the connection FK would null a binding attached after a reference check.
+    // Serialize writes to both tables for this one-time administrative change;
+    // reads stay available. Inspect only after earlier writers have committed.
+    await tx`LOCK TABLE auth_profiles, connections IN SHARE ROW EXCLUSIVE MODE`;
+    const { report, changed } = await inspect(tx);
+    const changedIds = changed.map(({ row }) => row.id);
+    const stored = changedIds.length
+      ? ((await tx`
+          SELECT to_jsonb(ap) AS row FROM auth_profiles ap
+          WHERE ap.id = ANY(${pgBigintArray(changedIds)}::bigint[])
+          ORDER BY ap.id
+        `) as unknown as Array<{ row: Record<string, unknown> }>)
+      : [];
+    const backup: Backup = { version: 1, created_at: new Date().toISOString(), rows: stored.map(({ row }) => row) };
+    await writeFile(params.backupPath!, `${JSON.stringify(backup, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
 
-  const changed = decisions.filter(({ decision }) => decision.action === 'mark' || decision.action === 'delete');
-  const changedIds = changed.map(({ row }) => row.id);
-  const stored = changedIds.length
-    ? ((await sql`
-        SELECT to_jsonb(ap) AS row FROM auth_profiles ap
-        WHERE ap.id = ANY(${pgBigintArray(changedIds)}::bigint[])
-        ORDER BY ap.id
-      `) as unknown as Array<{ row: Record<string, unknown> }>)
-    : [];
-  const backup: Backup = { version: 1, created_at: new Date().toISOString(), rows: stored.map(({ row }) => row) };
-  await writeFile(params.backupPath!, `${JSON.stringify(backup, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
-
-  await sql.begin(async (tx) => {
     for (const { row, decision } of changed) {
       if (decision.action === 'delete') {
         await tx`DELETE FROM auth_profiles WHERE id = ${row.id} AND profile_kind = 'oauth_app'`;
@@ -199,13 +212,13 @@ export async function backfillDeploymentOAuthAppProfiles(params: {
         const metadata = { ...(row.metadata ?? {}), deployment_credentials: { route: decision.route } };
         await tx`
           UPDATE auth_profiles
-          SET auth_data = '{}'::jsonb, metadata = ${tx.json(metadata)}, updated_at = NOW()
+          SET auth_data = '{}'::jsonb, metadata = ${tx.json(metadata)}
           WHERE id = ${row.id} AND profile_kind = 'oauth_app'
         `;
       }
     }
+    return report;
   });
-  return report;
 }
 
 /** Put every backed-up row back exactly as stored (re-inserting deleted rows). */
@@ -218,10 +231,12 @@ export async function restoreDeploymentOAuthAppProfiles(params: {
   if (backup.version !== 1 || !Array.isArray(backup.rows)) throw new Error('Not a backfill backup file');
   await sql.begin(async (tx) => {
     for (const row of backup.rows) {
+      // Bind the timestamp as text so the driver's Date serializer cannot drop
+      // sub-millisecond precision and change the OAuth app selection order.
       const updated = await tx`
         UPDATE auth_profiles
         SET auth_data = ${tx.json(row.auth_data as never)}, metadata = ${tx.json(row.metadata as never)},
-            updated_at = NOW()
+            updated_at = ${row.updated_at as string}::text::timestamptz
         WHERE id = ${Number(row.id)}
         RETURNING id
       `;
