@@ -1072,7 +1072,7 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
   private replyHeaders(
     messages: GmailMessage[],
     explicit: { to?: string; subject?: string }
-  ): { to: string; subject: string; inReplyTo?: string; references?: string } {
+  ): { to: string; subject: string; inReplyTo?: string; references?: string[] } {
     const delivered = [...messages]
       .filter((message) => !isDraftMessage(message))
       .sort((a, b) => Number(a.internalDate) - Number(b.internalDate));
@@ -1092,7 +1092,7 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     const prior = this.getHeader(parent, 'References') || this.getHeader(parent, 'In-Reply-To') || '';
     // Message-IDs in References are whitespace-separated and may arrive folded.
     const chain = new Set([...prior.split(/\s+/), messageId].filter(Boolean));
-    return { to, subject, inReplyTo: messageId, references: [...chain].join(' ') };
+    return { to, subject, inReplyTo: messageId, references: [...chain] };
   }
 
   /** A base64url RFC 5322 plain-text message, as Gmail's `raw` field takes it. */
@@ -1103,14 +1103,16 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     cc?: string;
     bcc?: string;
     inReplyTo?: string;
-    references?: string;
+    references?: string[];
   }): string {
     const lines = ['MIME-Version: 1.0', `To: ${mail.to}`];
     if (mail.cc) lines.push(`Cc: ${mail.cc}`);
     if (mail.bcc) lines.push(`Bcc: ${mail.bcc}`);
     lines.push(`Subject: ${encodeHeaderText(mail.subject)}`);
     if (mail.inReplyTo) lines.push(`In-Reply-To: ${mail.inReplyTo}`);
-    if (mail.references) lines.push(`References: ${mail.references}`);
+    // One id per folded line: a long conversation's chain would otherwise pass
+    // the 998-character line limit (RFC 5322 2.1.1).
+    if (mail.references?.length) lines.push(`References: ${mail.references.join('\r\n ')}`);
     lines.push('Content-Type: text/plain; charset=utf-8', '', mail.body);
     return this.base64UrlEncode(lines.join('\r\n'));
   }

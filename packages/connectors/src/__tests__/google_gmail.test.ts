@@ -863,6 +863,17 @@ describe('Gmail drafts and threaded replies', () => {
     expect(headers.get('references')).toBe('<root@example.com> <m1@example.com> <m2@example.com>');
   });
 
+  test.each(['create_draft', 'reply'])('%s folds a long References chain so no header line exceeds the RFC 5322 limit', async (actionKey) => {
+    const chain = Array.from({ length: 40 }, (_, i) => `<long-conversation-message-${i}@mail.example.com>`);
+    const thread = conversation('Contract');
+    thread.messages[1].headers = { ...thread.messages[1].headers, References: chain.join('\r\n ') };
+    const { run, sent } = compose([thread]);
+    expect((await run(actionKey, { thread_id: 'reply-thread', body: 'Confirmed.' })).success).toBe(true);
+    const { headers, rawHeaders } = sent();
+    expect(headers.get('references')).toBe([...chain, '<m2@example.com>'].join(' '));
+    for (const line of rawHeaders.split('\r\n')) expect(line.length).toBeLessThanOrEqual(78);
+  });
+
   const unicodeSubject = 'Teklif güncellemesi: sözleşme imzalandı, ödeme planı ve teslim tarihleri 🚀 ekte';
   test.each([
     ['create_draft', { thread_id: 'reply-thread', to: 'Bob <bob@example.com>', subject: unicodeSubject, body: 'Merhaba' }],
