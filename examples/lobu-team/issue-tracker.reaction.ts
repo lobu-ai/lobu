@@ -258,10 +258,10 @@ export const RULES = {
   /** user errors are usually correct rejections: only a spike is an issue. */
   userMinSeen24h: 20,
   userMinOrgs: 3,
-  /** New issues per hour; the rest wait for a later run. */
+  /** Creation budget for routine issues. Critical incidents bypass it. */
   maxNewPerHour: 5,
   /**
-   * High priority — the only level that notifies — is earned by reach: three
+   * High priority is earned by reach: three
    * named users in an hour, or enough workspaces to be systemic. Two was too
    * low: two unrelated callers each hitting their own failure in the same hour
    * (a command outrunning its own time limit) paged with nothing down.
@@ -269,6 +269,8 @@ export const RULES = {
    * distinct URLs mints an occurrence per request with no user attached.
    * Sign-in failures page on the first sighting.
    */
+  criticalMinOrgs: 10,
+  signInMinReach: 2,
   highMinUsers: 3,
   highMinOrgs: 3,
   /**
@@ -337,6 +339,9 @@ export interface IssueRecord {
   fingerprint: string;
   status: IssueStatus;
   culprit?: string;
+  request?: string;
+  kind?: string;
+  priority?: string;
   first_seen?: string;
   last_seen?: string;
   resolved_at?: string;
@@ -384,9 +389,14 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const ms = (iso: string | undefined) => (iso ? Date.parse(iso) : Number.NaN);
 
-const blocksSignIn = (o: Occurrence) =>
+const blocksSignIn = (o: {
+  kind?: string;
+  culprit?: string;
+  request?: string;
+}) =>
   o.kind !== "user" &&
-  (RULES.signInRequest.test(o.culprit) || RULES.signInRequest.test(o.request));
+  (RULES.signInRequest.test(o.culprit ?? "") ||
+    RULES.signInRequest.test(o.request ?? ""));
 
 function passesGate(o: Occurrence): boolean {
   if (o.source === "browser") {
@@ -394,7 +404,8 @@ function passesGate(o: Occurrence): boolean {
     // A request that failed in a browser is usually the visitor's network,
     // and the server records its own failures. Only a spike, the shape of an
     // outage the server cannot see, is an issue.
-    if (o.kind === "dependency") return isEscalating(o);
+    if (o.kind === "dependency")
+      return priority(o) === "critical" || isEscalating(o);
   }
   if (blocksSignIn(o)) return true;
   return o.kind === "user"
@@ -407,7 +418,13 @@ function passesGate(o: Occurrence): boolean {
  * retrying, or a crawler walking distinct URLs, inflates it with nobody
  * attached. A named user or enough workspaces is someone actually blocked.
  */
-function priority(o: Occurrence): "high" | "medium" | "low" {
+function priority(o: Occurrence): "critical" | "high" | "medium" | "low" {
+  if (
+    o.max_orgs >= RULES.criticalMinOrgs ||
+    (blocksSignIn(o) &&
+      Math.max(o.max_users, o.max_orgs) >= RULES.signInMinReach)
+  )
+    return "critical";
   if (o.kind === "user") return "low";
   if (o.source === "edge")
     return o.seen_2h >= RULES.edgeBurstMin2h ? "high" : "medium";
@@ -485,7 +502,8 @@ export function planIssueChanges(
   occurrences: Occurrence[],
   issues: IssueRecord[],
   now: Date,
-  createdLastHour: number
+  createdLastHour: number,
+  deferred: string[] = []
 ): IssueChange[] {
   const byFingerprint = new Map<string, IssueRecord>();
   for (const i of issues) {
@@ -498,9 +516,14 @@ export function planIssueChanges(
   const seen = new Set<string>();
   const changes: IssueChange[] = [];
   let quota = Math.max(0, RULES.maxNewPerHour - createdLastHour);
-  // Sign-in failures first, so a busy hour cannot defer them past the quota.
+  const positions = new Map(deferred.map((fp, index) => [fp, index]));
+  const position = (fp: string) => positions.get(fp) ?? deferred.length;
+  // Critical bypasses the cap. Routine work already waiting has first claim
+  // on a free slot; sign-in and volume only break ties among new arrivals.
   const ordered = [...occurrences].sort(
     (a, b) =>
+      Number(priority(b) === "critical") - Number(priority(a) === "critical") ||
+      position(a.fingerprint) - position(b.fingerprint) ||
       Number(blocksSignIn(b)) - Number(blocksSignIn(a)) ||
       b.seen_24h - a.seen_24h ||
       a.fingerprint.localeCompare(b.fingerprint)
@@ -511,8 +534,9 @@ export function planIssueChanges(
     const issue = byFingerprint.get(o.fingerprint);
     if (issue?.deleted) continue;
     if (!issue) {
+      const level = priority(o);
       if (!passesGate(o)) continue;
-      if (quota === 0) {
+      if (quota === 0 && level !== "critical") {
         changes.push({
           action: "defer",
           fingerprint: o.fingerprint,
@@ -520,8 +544,7 @@ export function planIssueChanges(
         });
         continue;
       }
-      quota--;
-      const level = priority(o);
+      quota = Math.max(0, quota - 1);
       changes.push({
         action: "create",
         fingerprint: o.fingerprint,
@@ -537,13 +560,13 @@ export function planIssueChanges(
           first_release: o.last_release,
           ...snapshot(o, now),
         },
-        ...(level === "high"
+        ...(level === "high" || level === "critical"
           ? {
               alert: {
                 kind: "new_high" as const,
                 key: `issue-new:${o.fingerprint}`,
                 // An edge culprit repeats the title; its sample request is new.
-                title: `New high-priority issue: ${o.title} (${o.request || (o.source === "edge" ? o.message : o.culprit)})`,
+                title: `New ${level}-priority issue: ${o.title} (${o.request || (o.source === "edge" ? o.message : o.culprit)})`,
                 body: alertBody(o),
               },
             }
@@ -578,7 +601,7 @@ export function planIssueChanges(
       } else if (regressed) {
         set("regressed");
         metadata.regressed_at = now.toISOString();
-        if (priority(o) === "high")
+        if (["high", "critical"].includes(priority(o)))
           alert = {
             kind: "regressed",
             key: `issue:${o.fingerprint}:regressed:${issue.resolved_at}`,
@@ -595,7 +618,7 @@ export function planIssueChanges(
         // failed write repeats the same key.
         const sinceLast = now.getTime() - ms(issue.escalated_at);
         if (
-          priority(o) === "high" &&
+          ["high", "critical"].includes(priority(o)) &&
           (Number.isNaN(sinceLast) || sinceLast >= DAY)
         ) {
           metadata.escalated_at = now.toISOString();
@@ -626,8 +649,14 @@ export function planIssueChanges(
     // Counters only refresh while a fingerprint is active (seen in the last two
     // hours). Once a day has passed with no sighting the 24h count is exactly
     // zero, so clear it once instead of letting the last value rank it forever.
-    const counts =
+    const counts: Record<string, unknown> =
       (issue.seen_24h ?? 0) > 0 && quietFor >= DAY ? { seen_24h: 0 } : {};
+    if (issue.priority === "critical" && quietFor >= DAY) {
+      counts.affected_orgs = 0;
+      counts.affected_users = 0;
+      counts.priority =
+        issue.kind === "user" ? "low" : blocksSignIn(issue) ? "high" : "medium";
+    }
     let metadata: Record<string, unknown> | null = null;
     const stamp = stampResolution(issue, now);
     if (stamp) {
@@ -660,9 +689,13 @@ export function planIssueChanges(
 // aggregate into the other aggregates that read that column. The rollup
 // rewrites a key its recompute no longer produces with zero counts, and that
 // row's old first and last seen must not count.
-const OCCURRENCES_SQL = `
+const PAGE = 400;
+function occurrencesSql(cursor: string, asOf: string): string {
+  const now = `toDateTime('${asOf}', 'UTC')`;
+  return `
 SELECT
   fingerprint,
+  max(last_seen) >= ${now} - INTERVAL 2 HOUR AS recent,
   argMax(error_kind, last_seen) AS kind,
   argMax(source, last_seen) AS issue_source,
   argMax(title, last_seen) AS issue_title,
@@ -670,23 +703,33 @@ SELECT
   argMax(sample_message, last_seen) AS message,
   formatDateTime(min(first_seen), '%Y-%m-%dT%H:%i:%S.000Z', 'UTC') AS first_seen_at,
   formatDateTime(max(last_seen), '%Y-%m-%dT%H:%i:%S.000Z', 'UTC') AS last_seen_at,
-  toUInt64(sumIf(occurrences, hour >= now() - INTERVAL 2 HOUR)) AS seen_2h,
-  toUInt64(sumIf(occurrences, hour >= now() - INTERVAL 24 HOUR)) AS seen_24h,
+  toUInt64(sumIf(occurrences, hour >= ${now} - INTERVAL 2 HOUR)) AS seen_2h,
+  toUInt64(sumIf(occurrences, hour >= ${now} - INTERVAL 24 HOUR)) AS seen_24h,
   toUInt64(sum(occurrences)) AS seen_14d,
-  toUInt64(maxIf(affected_orgs, hour >= now() - INTERVAL 24 HOUR)) AS max_orgs,
-  toUInt64(maxIf(affected_users, hour >= now() - INTERVAL 24 HOUR)) AS max_users,
-  groupUniqArrayIf(10)(release, hour >= now() - INTERVAL 2 HOUR) AS releases_2h,
+  toUInt64(maxIf(affected_orgs, hour >= ${now} - INTERVAL 24 HOUR)) AS max_orgs,
+  toUInt64(maxIf(affected_users, hour >= ${now} - INTERVAL 24 HOUR)) AS max_users,
+  maxIf(orgs_upper, hour >= ${now} - INTERVAL 24 HOUR) AS possible_orgs,
+  maxIf(users_upper, hour >= ${now} - INTERVAL 24 HOUR) AS possible_users,
+  groupUniqArrayIf(10)(release, hour >= ${now} - INTERVAL 2 HOUR) AS releases_2h,
   argMax(release, last_seen) AS last_release,
   argMax(sample_trace_ids[1], last_seen) AS sample_trace_id
+FROM (
+SELECT *, sum(affected_orgs) OVER by_hour AS orgs_upper,
+  sum(affected_users) OVER by_hour AS users_upper
 FROM observability.issue_occurrences_hourly FINAL
-WHERE hour >= now() - INTERVAL 14 DAY
+WHERE hour >= ${now} - INTERVAL 14 DAY
+  AND hour <= ${now}
+  AND fingerprint > ${quote(cursor)}
   AND occurrences > 0
   AND (environment = '${ENVIRONMENT}'
        OR (source = 'edge' AND environment IN (${EDGE_HOSTS.map((host) => `'${host}'`).join(", ")})))
+WINDOW by_hour AS (PARTITION BY fingerprint, hour)
+)
 GROUP BY fingerprint
-HAVING max(last_seen) >= now() - INTERVAL 2 HOUR
-ORDER BY seen_24h DESC, fingerprint
-LIMIT 400`;
+HAVING recent OR seen_24h > 0
+ORDER BY fingerprint
+LIMIT ${PAGE}`;
+}
 
 const TRACE_ID = /^[0-9a-f]{32}$/;
 
@@ -721,6 +764,44 @@ async function attachRequests(
   )) as Array<{ trace_id: string; request: string }>;
   const byTrace = new Map(rows.map((r) => [r.trace_id, str(r.request)]));
   for (const o of logged) o.request = byTrace.get(o.sample_trace_id) ?? "";
+}
+
+/** Rollups count distinct principals per release. A sum across a deployment
+ * is only an upper bound; consult the source identities only if overlap
+ * could change the critical decision. Count by hour before taking maxima. */
+async function resolveSplitReach(
+  o: Occurrence,
+  row: Record<string, unknown>,
+  now: Date,
+  client: ReactionClient
+): Promise<void> {
+  if (priority(o) === "critical") return;
+  if (
+    num(row.possible_orgs) < RULES.criticalMinOrgs &&
+    !(
+      blocksSignIn(o) &&
+      Math.max(num(row.possible_orgs), num(row.possible_users)) >=
+        RULES.signInMinReach
+    )
+  )
+    return;
+  if (!TRACE_ID.test(o.fingerprint))
+    throw new Error("Invalid reach lookup fingerprint");
+  const start = new Date(now.getTime() - DAY).toISOString();
+  const [reach] = (await client.query(
+    `
+    SELECT max(orgs) AS orgs_max, max(users) AS users_max FROM (
+      SELECT toStartOfHour(at) AS hour, uniqExactIf(org_id, org_id != '') AS orgs,
+        uniqExactIf(user_id, user_id != '') AS users
+      FROM observability.issue_events(fingerprint=${quote(o.fingerprint)},
+        day_from=${quote(start.slice(0, 10))}, day_to=${quote(now.toISOString().slice(0, 10))})
+      WHERE environment = '${ENVIRONMENT}' AND hour >= toDateTime('${start.slice(0, 19).replace("T", " ")}','UTC')
+      GROUP BY hour)`,
+    { connection: CONNECTION }
+  )) as Array<{ orgs_max: number; users_max: number }>;
+  if (!reach) throw new Error("Missing hourly reach result");
+  o.max_orgs = Math.max(o.max_orgs, num(reach.orgs_max));
+  o.max_users = Math.max(o.max_users, num(reach.users_max));
 }
 
 // Tombstones included: a deleted issue still holds its slug.
@@ -773,6 +854,9 @@ function toIssue(row: Record<string, unknown>): IssueRecord | null {
     id: num(row.id),
     fingerprint,
     culprit: str(m.culprit),
+    request: str(m.request),
+    priority: str(m.priority),
+    kind: str(m.kind),
     status: (str(m.status) || "ongoing") as IssueStatus,
     first_seen: str(m.first_seen) || undefined,
     last_seen: str(m.last_seen) || undefined,
@@ -807,13 +891,6 @@ export async function runIssueTracker(
   initialHealthError?: string | null
 ): Promise<Record<string, unknown>> {
   const now = new Date();
-  const occurrences = (
-    (await client.query(OCCURRENCES_SQL, { connection: CONNECTION })) as Record<
-      string,
-      unknown
-    >[]
-  ).map(toOccurrence);
-  await attachRequests(occurrences, client);
   const issueRows = (await client.query(ISSUES_SQL)) as Record<
     string,
     unknown
@@ -827,6 +904,53 @@ export async function runIssueTracker(
   const issues = issueRows
     .map(toIssue)
     .filter((i): i is IssueRecord => i !== null);
+  const automationId = Number(ctx.window.automation_id);
+  if (!Number.isSafeInteger(automationId) || automationId <= 0)
+    throw new Error("Invalid tracker identity");
+  const history = await client.operations.listRuns({
+    automation_ids: [automationId],
+    run_types: ["automation"],
+    status: "completed",
+    limit: 1,
+  });
+  // The completed window already stores the reaction result atomically. Older
+  // versions have no queue; reconstruct their eligible candidates from ClickHouse.
+  const output = history.runs[0]?.output as
+    | { deferred_fingerprints?: string[] }
+    | undefined;
+  const waiting = output?.deferred_fingerprints ?? [];
+  const known = new Set(issues.map((i) => i.fingerprint));
+  const occurrences: Occurrence[] = [];
+  const reachLookupFailures = new Set<string>();
+  let cursor = "";
+  const asOf = now.toISOString().slice(0, 19).replace("T", " ");
+  for (;;) {
+    const rows = (await client.query(occurrencesSql(cursor, asOf), {
+      connection: CONNECTION,
+    })) as Record<string, unknown>[];
+    // Routine lifecycle updates still follow the two-hour activity window.
+    // New admissions see all still-qualifying evidence, including after a failed run.
+    const candidates = rows.filter(
+      (row) => Number(row.recent) !== 0 || !known.has(str(row.fingerprint))
+    );
+    const page = candidates.map(toOccurrence);
+    await attachRequests(page, client);
+    for (const [index, occurrence] of page.entries()) {
+      try {
+        await resolveSplitReach(occurrence, candidates[index]!, now, client);
+        occurrences.push(occurrence);
+      } catch {
+        // Leave this fingerprint for the next sweep with eligible evidence.
+        // Its upper bound could include the same org or user more than once.
+        reachLookupFailures.add(occurrence.fingerprint);
+      }
+    }
+    if (rows.length < PAGE) break;
+    const last = str(rows.at(-1)?.fingerprint);
+    if (!TRACE_ID.test(last) || last <= cursor)
+      throw new Error("Invalid occurrence page cursor");
+    cursor = last;
+  }
   const [{ n: createdLastHour } = { n: 0 }] = (await client.query(
     CREATED_LAST_HOUR_SQL
   )) as Array<{ n: number }>;
@@ -845,9 +969,25 @@ export async function runIssueTracker(
     }
   }
   const changes = [
-    ...planIssueChanges(occurrences, issues, now, createdLastHour),
+    ...planIssueChanges(
+      occurrences,
+      // Missing reach is also insufficient evidence to age an existing issue.
+      issues.filter((issue) => !reachLookupFailures.has(issue.fingerprint)),
+      now,
+      createdLastHour,
+      waiting
+    ),
     ...planHealthChanges(health, issues, now),
   ];
+  const deferred = new Set(
+    changes.filter((c) => c.action === "defer").map((c) => c.fingerprint)
+  );
+  // Keep the original queue positions of any deferred fingerprints that
+  // could not be classified this run.
+  const stillWaiting = waiting.filter(
+    (fp) => deferred.delete(fp) || reachLookupFailures.has(fp)
+  );
+  const deferredFingerprints = [...stillWaiting, ...deferred];
   const summary = {
     dry_run: dryRun,
     health_error: healthError,
@@ -859,7 +999,9 @@ export async function runIssueTracker(
     issues: issues.filter((i) => !i.deleted).length,
     created: changes.filter((c) => c.action === "create").length,
     updated: changes.filter((c) => c.action === "update").length,
-    deferred: changes.filter((c) => c.action === "defer").length,
+    deferred: deferredFingerprints.length,
+    deferred_fingerprints: deferredFingerprints,
+    reach_lookup_failures: [...reachLookupFailures],
     alerts: changes.filter((c) => c.action !== "defer" && c.alert).length,
   };
   if (dryRun) return { ...summary, changes: changes.slice(0, 50) };
@@ -910,17 +1052,20 @@ async function applyChange(
   client: ReactionClient,
   source: { automation_id: number; run_id: number }
 ): Promise<void> {
-  // Alert before the write: once the record exists the planner never builds
-  // this alert again, so a send that failed after the write would be lost.
-  // The idempotency key collapses a repeat send.
-  if (change.action !== "defer" && change.alert)
-    await client.notifications.send({
+  if (change.action === "defer") return;
+  const notify = () =>
+    change.alert &&
+    client.notifications.send({
       title: change.alert.title.slice(0, 160),
       body: change.alert.body,
       recipients: "admins",
       idempotency_key: change.alert.key,
       automation_source: source,
     });
+  // lobu-watch phones from the committed record. An admin inbox outage must
+  // not suppress that page. Other notices retain their send-before-write retry.
+  const critical = change.metadata.priority === "critical";
+  if (!critical) await notify();
   if (change.action === "create") {
     await client.entities.create({
       entity_type: "issue",
@@ -929,7 +1074,7 @@ async function applyChange(
       metadata: change.metadata,
       automation_source: source,
     });
-  } else if (change.action === "update") {
+  } else {
     await client.entities.update({
       entity_id: change.id,
       metadata: change.metadata,
@@ -937,6 +1082,7 @@ async function applyChange(
       automation_source: source,
     });
   }
+  if (critical) await notify();
 }
 
 export default async function trackIssues(
