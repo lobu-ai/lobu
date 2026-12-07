@@ -32,7 +32,7 @@ import {
 import { POLICY_WRITE_SCOPE } from "../auth/oauth/scopes";
 import { type DbClient, getDb } from "../db/client";
 import * as invalidationEmitter from "../events/emitter";
-import { agentExists, parsePolicy, requireHumanWorkspaceAdmin, serializeEntityApprovalPolicy, validateConnectorPolicyTarget } from "./permission-policy-write";
+import { agentExists, connectorRuleTitle, parsePolicy, requireHumanWorkspaceAdmin, serializeEntityApprovalPolicy, validateConnectorPolicyTarget } from "./permission-policy-write";
 
 function serializeRule(policy: EntityApprovalPolicy) {
   return {
@@ -135,6 +135,15 @@ function keyedFingerprints(policies: readonly EntityApprovalPolicyInput[]) {
     : [[policy.configKey, JSON.stringify([policyCoverageKey(policy), policy.effects?.execute ?? null, policy.note ?? null])] as const]));
 }
 
+/** Who a collection's rules bind, as the Policies page names it. */
+async function collectionWho(org: string, principal: CollectionPrincipal) {
+  if (principal.principalKind === null) return "Anyone";
+  if (principal.principalId === null) return principal.principalKind === "app" ? "Connected apps"
+    : principal.principalKind === "agent" ? "Any agent" : "Any Automation";
+  const [named] = await resolvePolicyPrincipals(getDb(), org, [{ kind: principal.principalKind, id: principal.principalId }]);
+  return named?.label ?? principal.principalId;
+}
+
 /** A keyed rule may not cover the same scope as an unkeyed one: it would silently shadow it. */
 function keyedScopeCollision(desired: readonly EntityApprovalPolicyInput[], stored: readonly EntityApprovalPolicy[]) {
   const unkeyed = new Map<string, EntityApprovalPolicyInput>();
@@ -144,7 +153,7 @@ function keyedScopeCollision(desired: readonly EntityApprovalPolicyInput[], stor
     const coverage = policyCoverageKey(policy);
     if (!unkeyed.has(coverage)) continue;
     const existing = stored.find(rule => rule.configKey === null && policyCoverageKey(rule) === coverage);
-    return { key: policy.configKey, ruleId: existing?.id ?? null };
+    return { key: policy.configKey, existing: existing ?? null };
   }
   return null;
 }
@@ -285,7 +294,10 @@ export async function replaceConnectorPolicyCollection(c: Context) {
     if (touched !== null) return managedInCode(c, touched);
   }
   const collision = keyedScopeCollision(policies, current.policies);
-  if (collision) return scopeConflict(c, collision.key, collision.ruleId);
+  if (collision) {
+    return scopeConflict(c, collision.key, collision.existing && await connectorRuleTitle(org, c.get("user")?.id ?? null,
+      await collectionWho(org, principal), collision.existing));
+  }
   // A rule keeps its validated target only while its scope and effect are unchanged.
   const unchanged = new Map(current.policies.map(policy => [policyCoverageKey(policy), policy.effects.execute]));
   // Retained rules survive catalog removal; new grants still need a live target.

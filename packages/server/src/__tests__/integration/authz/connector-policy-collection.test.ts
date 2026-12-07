@@ -31,7 +31,7 @@ import { createInferenceProvider } from "../../../lobu/stores/provider-secrets";
 import * as dbClient from "../../../db/client";
 import { app, type Env } from "../../../index";
 import { initWorkspaceProvider } from "../../../workspace";
-import { listEntityApprovalPolicies, resolveActingPrincipal, resolveConnectorPolicy, upsertEntityApprovalPolicy } from "../../../authz/entity-policy";
+import { listEntityApprovalPolicies, resolveActingPrincipal, resolveConnectorPolicy, resolveWriteEffect, upsertEntityApprovalPolicy } from "../../../authz/entity-policy";
 import { mcpRequest, mcpToolsCall, postForm } from "../../setup/test-helpers";
 import { TestApiClient } from "../../setup/test-mcp-client";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
@@ -1479,7 +1479,7 @@ describe("policies managed in code", () => {
     // A keyed rule and an unkeyed rule never cover the same scope, from either side.
     const shadow = await put(path(), second.revision, [uiRule, edited, { config_key: "shadow", ...ui, effect: "deny" }], pat);
     expect(shadow.status).toBe(409);
-    expect((await shadow.json()).message).toBe(`Rule ${uiRule.id} has the same scope as "shadow", which lobu.config manages. Remove one of them.`);
+    expect((await shadow.json()).message).toBe(`The rule "Anyone · reads · on any connector" in Settings → Policies decides the same thing as "shadow", which lobu.config manages. Remove one of them.`);
     const twin = await put(path(), second.revision, [...second.rules, { operation_category: "write", effect: "approval", kind: "guardrail", when: edited.when }]);
     expect(twin.status).toBe(409);
     expect(await twin.json()).toMatchObject({ error: "policy_scope_conflict", message: expect.stringContaining('"ask-before-writes"') });
@@ -1836,12 +1836,12 @@ describe("policies managed in code", () => {
     expect((await read.json()).agent).toContainEqual(expect.objectContaining({ id: policy.id, config_key: "ask-delete-types" }));
     const changed = await (await request("PUT", floor, { ...keyed, effects: { delete_type: "deny" } }, pat)).json();
     expect(changed.policy).toMatchObject({ id: policy.id, effects: { delete_type: "deny" } });
-    // A session can neither write the keyed rule nor add an unkeyed rule over the same scope.
+    // A session can neither write the keyed rule nor decide its action in the page's rule.
     const sessionWrite = await request("PUT", floor, keyed);
     expect(sessionWrite.status).toBe(409);
     expect((await sessionWrite.json()).error).toBe("managed_in_code");
     expect((await request("DELETE", `${floor}?resource_class=entity_schema&config_key=ask-delete-types`)).status).toBe(409);
-    const twin = await request("PUT", floor, { resource_class: "entity_schema", effects: { create_type: "approval" } });
+    const twin = await request("PUT", floor, { resource_class: "entity_schema", effects: { delete_type: "approval" } });
     expect(twin.status).toBe(409);
     expect((await twin.json()).message).toContain('"ask-delete-types"');
     // The token writes only keyed schema rules.
@@ -1850,11 +1850,61 @@ describe("policies managed in code", () => {
     const removed = await request("DELETE", `${floor}?resource_class=entity_schema&config_key=ask-delete-types`, undefined, pat);
     expect(await removed.json()).toEqual({ deleted: true });
     expect(await policyRow("ask-delete-types")).toBeUndefined();
-    // With the keyed rule gone, the page's rule saves, and a keyed rule over it is refused by name.
-    const own = await (await request("PUT", floor, { resource_class: "entity_schema", effects: { create_type: "approval" } })).json();
+    // With the keyed rule gone, the page's rule saves, and a keyed rule over one of its actions is refused by the page's title.
+    await request("PUT", floor, { resource_class: "entity_schema", effects: { create_type: "approval", delete_type: "approval" } });
     const shadow = await request("PUT", floor, keyed, pat);
     expect(shadow.status).toBe(409);
-    expect((await shadow.json()).message).toBe(`Rule ${own.policy.id} has the same scope as "ask-delete-types", which lobu.config manages. Remove one of them.`);
+    expect((await shadow.json()).message).toBe(`The rule "Create record types or delete record types" in Settings → Policies decides the same thing as "ask-delete-types", which lobu.config manages. Remove one of them.`);
+  });
+
+  it("refuses a declared policy that clashes with a page rule before apply writes any entry", async () => {
+    const pat = (await createTestPAT(owner.id, org.id, { scope: "mcp:read mcp:write mcp:admin policies:write" })).token;
+    const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
+    const floor = `/api/${org.slug}/write-permissions`;
+    await request("PUT", floor, { resource_class: "entity_schema", effects: { create_type: "auto", update_type: "auto", delete_type: "deny",
+      create_relationship_type: "auto", update_relationship_type: "auto", delete_relationship_type: "deny" } });
+    const page = await (await put(path(), (await snapshot()).revision, [{ operation_category: "read", effect: "approval" }])).json();
+    const keyedRows = async () => (await getTestDb()`SELECT config_key FROM write_approval_policies
+      WHERE organization_id = ${org.id} AND config_key IS NOT NULL`).map(row => row.config_key);
+    const fine = [
+      { key: "block-writes", kind: "rule", category: "write", mode: "block" },
+      { key: "ask-create-types", kind: "schema_rule", action: "create_type", mode: "ask" },
+    ];
+    for (const [clash, message] of [
+      [{ key: "ask-delete-types", kind: "schema_rule", action: "delete_type", mode: "ask" },
+        'Policy "ask-delete-types": the schema rule "Delete record types or delete relationship types" in Settings → Policies already decides delete_type. Remove one of them.'],
+      [{ key: "ask-reads", kind: "rule", category: "read", mode: "ask" },
+        'Policy "ask-reads": a rule set in Settings → Policies (read) already covers the same actions. Remove one of them.'],
+    ] as const) {
+      await expect(applyDeclared(client, [...fine, clash])).rejects.toThrow(message);
+      expect(await keyedRows()).toEqual([]);
+    }
+    expect(await applyDeclared(client, fine)).toEqual([["block-writes", "create"], ["ask-create-types", "create"]]);
+    expect((await keyedRows()).sort()).toEqual(["ask-create-types", "block-writes"]);
+    expect(withoutIds((await snapshot()).rules)).toContainEqual(withoutIds(page.rules)[0]);
+  });
+
+  it("lets a lobu.config schema rule own one action of the page's schema rule, which keeps its other actions", async () => {
+    const pat = await configPat();
+    const floor = `/api/${org.slug}/write-permissions`;
+    // The page saves every action of the schema rule in one row, at the default unless changed.
+    const all = { create_type: "auto", update_type: "auto", delete_type: "deny", create_relationship_type: "auto",
+      update_relationship_type: "auto", delete_relationship_type: "auto" };
+    const page = await request("PUT", floor, { resource_class: "entity_schema", effects: all });
+    expect(page.status, await page.clone().text()).toBe(200);
+    const keyed = await request("PUT", floor, { resource_class: "entity_schema", config_key: "ask-create-types", effects: { create_type: "approval" } }, pat);
+    expect(keyed.status, await keyed.clone().text()).toBe(200);
+    // The page still edits its other actions, but not the one lobu.config owns.
+    expect((await request("PUT", floor, { resource_class: "entity_schema", effects: { ...all, update_type: "deny" } })).status).toBe(200);
+    const owned = await request("PUT", floor, { resource_class: "entity_schema", effects: { ...all, update_type: "deny", create_type: "deny" } });
+    expect(owned.status).toBe(409);
+    expect((await owned.json()).message).toContain('"ask-create-types"');
+    // Both decide: the keyed rule asks before creating a type, the page's rule blocks deletes and edits.
+    const agent = await createTestAgent({ organizationId: org.id, ownerUserId: owner.id });
+    const effect = (action: "create_type" | "update_type" | "delete_type" | "create_relationship_type") =>
+      resolveWriteEffect({ organizationId: org.id, resourceClass: "entity_schema", principalKind: "agent", principalId: agent.agentId, action });
+    expect(await Promise.all((["create_type", "update_type", "delete_type", "create_relationship_type"] as const).map(effect)))
+      .toEqual(["approval", "deny", "deny", "auto"]);
   });
 });
 

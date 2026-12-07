@@ -505,7 +505,11 @@ writes each one into its collection with the key as `config_key`, using a
 longer declares, in the whole workspace. Only such a token can add, change or
 remove a keyed rule; a web session must send it back unchanged or gets HTTP 409
 `managed_in_code`, and the Policies page shows it read-only. Rules without a key
-are never touched. A usage-limit target can name a connection by slug
+are never touched. A keyed rule may not decide what an unkeyed rule on the same
+scope decides (HTTP 409 `policy_scope_conflict`, naming the page's rule by its
+title); a keyed schema rule owns only its action, so the page's schema rule
+keeps every action it leaves at Auto. `lobu apply` checks this before it writes
+any entry. A usage-limit target can name a connection by slug
 (`{ operation, connection }`); apply resolves it to the connection's id and
 stops before writing anything when the slug is unknown.
 

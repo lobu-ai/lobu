@@ -60,6 +60,8 @@ export interface RemotePolicies {
   collections: Record<RuleCollectionId, RemotePolicyCollection>;
   /** Organization schema rules that carry a config key. */
   schema: Record<string, unknown>[];
+  /** The organization schema rule set in the Policies page, if any. */
+  schemaPage?: Record<string, unknown>;
 }
 
 export const POLICIES_WRITE_HINT = [
@@ -604,6 +606,7 @@ export function mapPolicies(policies: unknown): DesiredPolicy[] {
     throw new ValidationError("policies must be a list of policy entries.");
   }
   const seen = new Set<string>();
+  const schemaActions = new Map<unknown, string>();
   return policies.map((entry, index) => {
     if (!isRecord(entry)) {
       throw new ValidationError(`policies[${index}] must be an object.`);
@@ -637,12 +640,18 @@ export function mapPolicies(policies: unknown): DesiredPolicy[] {
         const { collection, wire } = messageRule(key, entry);
         return { key, collection, wire: { ...wire, config_key: key } };
       }
-      case "schema_rule":
+      case "schema_rule": {
+        const owner = schemaActions.get(entry.action);
+        if (owner !== undefined) {
+          fail(key, `"${owner}" already declares ${String(entry.action)}.`);
+        }
+        schemaActions.set(entry.action, key);
         return {
           key,
           collection: "schema",
           wire: { ...schemaRule(key, entry), config_key: key },
         };
+      }
       case "custom": {
         const { wire, sourcePath } = customPolicy(key, entry);
         return {
@@ -686,12 +695,17 @@ async function readCollection(
 
 async function readSchemaRules(client: ApplyClient) {
   const floor = await client.getPolicyFloor().catch(hintOnForbidden);
-  return floor.filter(
+  const workspace = floor.filter(
     (row) =>
       row.resource_class === "entity_schema" &&
       row.principal_kind === null &&
-      typeof row.config_key === "string"
+      row.entity_type_slug == null
   );
+  const page = workspace.find((row) => typeof row.config_key !== "string");
+  return {
+    schema: workspace.filter((row) => typeof row.config_key === "string"),
+    ...(page ? { schemaPage: page } : {}),
+  };
 }
 
 /**
@@ -706,7 +720,7 @@ export async function fetchRemotePolicies(
   for (const id of RULE_COLLECTIONS) {
     collections[id] = await readCollection(client, id);
   }
-  return { collections, schema: await readSchemaRules(client) };
+  return { collections, ...(await readSchemaRules(client)) };
 }
 
 interface RemoteKeyed {
@@ -830,6 +844,167 @@ function orderFree(value: Record<string, unknown>): Record<string, unknown> {
     : value;
 }
 
+const SCHEMA_ACTION_WHAT: Record<string, string> = {
+  create_type: "create record types",
+  update_type: "edit record types",
+  delete_type: "delete record types",
+  create_relationship_type: "create relationship types",
+  update_relationship_type: "edit relationship types",
+  delete_relationship_type: "delete relationship types",
+};
+
+/** What a connector or message rule covers, without what it decides. */
+function coverage(rule: Record<string, unknown>): string {
+  const operation =
+    typeof rule.operation_key === "string" ? rule.operation_key : null;
+  const when = Array.isArray(rule.when) ? rule.when.map(canonical).sort() : [];
+  return canonical({
+    connector_key: operation
+      ? operation.slice(0, operation.indexOf("::"))
+      : (rule.connector_key ?? null),
+    connection_id: rule.connection_id ?? null,
+    operation_key: operation,
+    operation_category: rule.operation_category ?? null,
+    kind: rule.kind ?? "grant",
+    audience: rule.audience ?? null,
+    hook: rule.hook ?? null,
+    tools: rule.tools ?? null,
+    when,
+  });
+}
+
+function isClassify(condition: unknown): condition is Record<string, unknown> {
+  return isRecord(condition) && typeof condition.classify === "string";
+}
+
+/**
+ * Whether two rules may be the same rule once the server fills in models. The
+ * server gives a classify condition without a model the workspace default
+ * before it checks, and apply never infers that default (a workspace may have
+ * none flagged, or this apply may change it). So this errs towards a match:
+ * everything but the classify conditions must match exactly, and the classify
+ * conditions must pair one-to-one with the same classifier, field and values,
+ * where explicit models are equal and a missing model matches any model.
+ */
+function mayBeSameRule(
+  declared: Record<string, unknown>,
+  page: Record<string, unknown>
+): boolean {
+  const conditions = (rule: Record<string, unknown>) =>
+    Array.isArray(rule.when) ? (rule.when as unknown[]) : [];
+  const rest = (rule: Record<string, unknown>) =>
+    coverage({
+      ...rule,
+      when: conditions(rule).filter((condition) => !isClassify(condition)),
+    });
+  if (rest(declared) !== rest(page)) return false;
+  type Group = { models: Map<string, number>; any: number; size: number };
+  const groups = (rule: Record<string, unknown>) => {
+    const byIdentity = new Map<string, Group>();
+    for (const condition of conditions(rule).filter(isClassify)) {
+      const identity = classifyIdentity(condition);
+      const group = byIdentity.get(identity) ?? {
+        models: new Map(),
+        any: 0,
+        size: 0,
+      };
+      group.size += 1;
+      if (typeof condition.model === "string") {
+        group.models.set(
+          condition.model,
+          (group.models.get(condition.model) ?? 0) + 1
+        );
+      } else {
+        group.any += 1;
+      }
+      byIdentity.set(identity, group);
+    }
+    return byIdentity;
+  };
+  const mine = groups(declared);
+  const theirs = groups(page);
+  if (mine.size !== theirs.size) return false;
+  for (const [identity, a] of mine) {
+    const b = theirs.get(identity);
+    if (!b || a.size !== b.size) return false;
+    // Pair equal models first; what is left on each side needs the other
+    // side's missing models.
+    let paired = 0;
+    for (const [model, count] of a.models) {
+      paired += Math.min(count, b.models.get(model) ?? 0);
+    }
+    if (a.size - a.any - paired > b.any || b.size - b.any - paired > a.any) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function describeRule(rule: Record<string, unknown>): string {
+  const what =
+    rule.operation_key ?? rule.operation_category ?? rule.hook ?? "any action";
+  const where =
+    rule.connection_id != null
+      ? ` on connection ${rule.connection_id}`
+      : rule.connector_key
+        ? ` on ${rule.connector_key}`
+        : "";
+  return `${String(what)}${where}`;
+}
+
+/**
+ * Refuse, before apply writes anything, a declared policy that decides what a
+ * rule set in the Policies page already decides; the server would refuse its
+ * collection part way through apply. A schema rule owns only its action: the
+ * page's schema rule clashes only where it departs from the default (Auto).
+ */
+function checkPageCollisions(
+  desired: DesiredPolicy[],
+  remote: RemotePolicies
+): void {
+  for (const policy of desired) {
+    if (policy.collection === "schema") {
+      const page = remote.schemaPage?.effects;
+      if (!isRecord(page)) continue;
+      const effects = policy.wire.effects as Record<string, string>;
+      for (const action of Object.keys(effects)) {
+        const effect = page[action];
+        if (effect === undefined || effect === "auto") continue;
+        const title = Object.keys(page)
+          .filter((other) => page[other] === effect)
+          .map((other) => SCHEMA_ACTION_WHAT[other] ?? other);
+        const listed =
+          title.length <= 1
+            ? title.join("")
+            : `${title.slice(0, -1).join(", ")} or ${title[title.length - 1]}`;
+        fail(
+          policy.key,
+          `the schema rule "${listed.charAt(0).toUpperCase()}${listed.slice(1)}" in Settings → Policies already decides ${action}. Remove one of them.`
+        );
+      }
+      continue;
+    }
+    // Usage limits are separate counters: two never decide the same thing.
+    if (policy.collection === "usage_limits") continue;
+    const collection = remote.collections[policy.collection];
+    const clash = collection?.rules.find(
+      (rule) =>
+        typeof rule.config_key !== "string" && mayBeSameRule(policy.wire, rule)
+    );
+    if (clash && coverage(clash) !== coverage(policy.wire)) {
+      throw new ValidationError(
+        `Rule '${policy.key}' overlaps the page rule '${describeRule(clash)}' that uses the same classifier. Set \`model\` on '${policy.key}' so they can be told apart.`
+      );
+    }
+    if (clash) {
+      fail(
+        policy.key,
+        `a rule set in Settings → Policies (${describeRule(clash)}) already covers the same actions. Remove one of them.`
+      );
+    }
+  }
+}
+
 export function diffPolicies(
   desired: DesiredPolicy[],
   remote: RemotePolicies,
@@ -838,12 +1013,19 @@ export function diffPolicies(
   const stored = new Map(
     remoteKeyed(remote).map((entry) => [entry.key, entry])
   );
-  const rows: PolicyDiffRow[] = [];
-  for (const policy of desired) {
+  // A condition without a model keeps the model its stored rule was pinned to;
+  // check collisions with the models apply will send.
+  const pinned = desired.map((policy) => {
     const current = stored.get(policy.key);
-    const wire = current
-      ? keepStoredModels(policy.wire, current.rule)
-      : policy.wire;
+    return current
+      ? { ...policy, wire: keepStoredModels(policy.wire, current.rule) }
+      : policy;
+  });
+  checkPageCollisions(pinned, remote);
+  const rows: PolicyDiffRow[] = [];
+  for (const policy of pinned) {
+    const current = stored.get(policy.key);
+    const wire = policy.wire;
     const verb = !current
       ? "create"
       : !current.invalid &&

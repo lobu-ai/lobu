@@ -1036,7 +1036,8 @@ export default defineConfig({
 
   function policyFetch(
     policyStatus = 200,
-    connections: Record<string, unknown>[] = [REMOTE_CONNECTION]
+    connections: Record<string, unknown>[] = [REMOTE_CONNECTION],
+    providers: Record<string, unknown>[] = []
   ) {
     const { fetchStub, calls } = makeFetch([]);
     const writes: Array<{ method: string; url: string; body: unknown }> = [];
@@ -1077,6 +1078,12 @@ export default defineConfig({
       const target = new URL(String(url));
       const method = (init?.method ?? "GET").toUpperCase();
       if (!target.pathname.includes("/write-permissions")) {
+        if (
+          method === "GET" &&
+          target.pathname.endsWith("/agents/inference-providers")
+        ) {
+          return Response.json({ providers });
+        }
         if (target.pathname.endsWith("/manage_connections")) {
           const body = JSON.parse(String(init?.body));
           if (body.action === "list") {
@@ -1130,7 +1137,7 @@ export default defineConfig({
         ],
       });
     }) as typeof fetch;
-    return { stub, writes, calls };
+    return { stub, writes, calls, collections };
   }
 
   const NEW_RULE = {
@@ -1152,6 +1159,206 @@ export default defineConfig({
     on_exceed: "deny",
     config_key: "search-budget",
   };
+
+  test.each([
+    [
+      "workspace actions",
+      "",
+      { kind: "rule", category: "write" },
+      { operation_category: "write" },
+    ],
+    [
+      "outgoing messages",
+      "?hook=reply_out",
+      { kind: "message_rule", hook: "reply_out" },
+      { hook: "reply_out" },
+    ],
+  ] as const)("distinguishes classifier models when checking page collisions for %s", async (_label, query, entry, scope) => {
+    const condition = { classify: "topic", field: "/body", is: ["payment"] };
+    const pageRule = {
+      id: 23,
+      ...scope,
+      effect: "deny",
+      kind: "guardrail",
+      when: [{ ...condition, model: "synthetic/first" }],
+    };
+    // A schema entry is declared first, so a refusal proves nothing was written.
+    const declared = (model?: string, extra = "") =>
+      config(
+        extra,
+        JSON.stringify([
+          {
+            key: "ask-delete-types",
+            kind: "schema_rule",
+            action: "delete_type",
+            mode: "ask",
+          },
+          {
+            key: "no-payments",
+            ...entry,
+            mode: "block",
+            when: [model ? { ...condition, model } : condition],
+          },
+        ])
+      );
+    const remote = (
+      storedModel?: string,
+      providers: Record<string, unknown>[] = []
+    ) => {
+      const result = policyFetch(200, [REMOTE_CONNECTION], providers);
+      result.collections[query] = {
+        revision: revision("a"),
+        rules: [
+          pageRule,
+          // Applied before, pinned to the workspace default of the day.
+          ...(storedModel
+            ? [
+                {
+                  ...pageRule,
+                  id: 24,
+                  config_key: "no-payments",
+                  when: [{ ...condition, model: storedModel }],
+                },
+              ]
+            : []),
+        ],
+      };
+      return result;
+    };
+    const keyed = (model: string) => ({
+      ...scope,
+      effect: "deny",
+      kind: "guardrail",
+      config_key: "no-payments",
+      when: [{ ...condition, model }],
+    });
+    // An explicit different model is a different rule.
+    const different = remote();
+    await runApply(mkProject(declared("synthetic/second")), different.stub);
+    expect(different.writes).toContainEqual({
+      method: "PUT",
+      url: `/api/acme/write-permissions/connector-actions${query}`,
+      body: {
+        revision: revision("a"),
+        rules: [pageRule, keyed("synthetic/second")],
+      },
+    });
+    // The same model is the page's rule.
+    const same = remote();
+    await expect(
+      runApply(mkProject(declared("synthetic/first")), same.stub)
+    ).rejects.toThrow("already covers the same actions");
+    expect(same.writes).toEqual([]);
+    // No model: the server would use the workspace default, which may be the
+    // page's model, so apply stops before writing the schema entry, whatever
+    // the providers say: none flagged as default (a legacy workspace), or a
+    // provider this same apply changes.
+    const provider = {
+      id: 1,
+      slug: "synthetic",
+      kind: "openai",
+      displayName: null,
+      capabilities: { text: { model: "second" } },
+      hasCustomUpstream: false,
+      status: "active",
+      createdAt: "2026-01-01T00:00:00Z",
+      isDefault: false,
+    };
+    for (const [providers, extra] of [
+      [[], ""],
+      [[provider], ""],
+      [
+        [{ ...provider, isDefault: true }],
+        `\n  providers: [{ slug: "synthetic", kind: "openai", key: "literal-test-key", capabilities: { text: { model: "first" } } }],`,
+      ],
+    ] as const) {
+      const omitted = remote(undefined, [...providers]);
+      await expect(
+        runApply(mkProject(declared(undefined, extra)), omitted.stub)
+      ).rejects.toThrow("Rule 'no-payments' overlaps the page rule '");
+      expect(omitted.writes).toEqual([]);
+      expect(
+        omitted.calls.filter((call) => call.url.includes("inference-providers"))
+      ).toEqual([]);
+    }
+    // No model, but the rule was pinned to another model when first applied: it keeps that pin.
+    const pinned = remote("synthetic/second");
+    await runApply(mkProject(declared()), pinned.stub);
+    expect(pinned.writes.map((write) => write.url)).toEqual([
+      "/api/acme/write-permissions",
+    ]);
+  });
+
+  test.each([
+    [
+      "workspace actions",
+      "",
+      { kind: "rule", category: "write" },
+      { operation_category: "write" },
+    ],
+    [
+      "outgoing messages",
+      "?hook=reply_out",
+      { kind: "message_rule", hook: "reply_out" },
+      { hook: "reply_out" },
+    ],
+  ] as const)("pairs repeated classifier conditions by model before writing anything for %s", async (_label, query, entry, scope) => {
+    const condition = { classify: "topic", field: "/body", is: ["payment"] };
+    const when = (...models: Array<string | null>) =>
+      models.map((model) => (model ? { ...condition, model } : condition));
+    for (const [declared, page, collides] of [
+      [["A", null], ["A", "B"], true],
+      [["A", "B"], ["A", "C"], false],
+      [[null, null], ["A", "B"], true],
+      [["A"], ["B"], false],
+    ] as const) {
+      const fetch = policyFetch();
+      fetch.collections[query] = {
+        revision: revision("a"),
+        rules: [
+          {
+            id: 23,
+            ...scope,
+            effect: "deny",
+            kind: "guardrail",
+            when: when(...page),
+          },
+        ],
+      };
+      const dir = mkProject(
+        config(
+          "",
+          JSON.stringify([
+            {
+              key: "ask-delete-types",
+              kind: "schema_rule",
+              action: "delete_type",
+              mode: "ask",
+            },
+            {
+              key: "no-payments",
+              ...entry,
+              mode: "block",
+              when: when(...declared),
+            },
+          ])
+        )
+      );
+      const label = `${declared.join(",")} vs ${page.join(",")}`;
+      if (collides) {
+        await expect(runApply(dir, fetch.stub), label).rejects.toThrow(
+          "Rule 'no-payments' overlaps the page rule"
+        );
+        expect(fetch.writes, label).toEqual([]);
+      } else {
+        await runApply(dir, fetch.stub);
+        expect(
+          fetch.writes.map((write) => write.url),
+          label
+        ).toContain(`/api/acme/write-permissions/connector-actions${query}`);
+      }
+    }
+  });
 
   test("upserts keyed entries through their collections and echoes the page's rules unchanged", async () => {
     const dir = mkProject(config());

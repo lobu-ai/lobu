@@ -39,10 +39,14 @@ export function touchedConfigKey(stored: ReadonlyMap<string, string>, requested:
   return null;
 }
 
-export function scopeConflict(c: Context, key: string, ruleId: number | null) {
+/**
+ * A rule set in the Policies page decides what a lobu.config rule declares.
+ * `title` names the page's rule the way the page lists it; null for one being added.
+ */
+export function scopeConflict(c: Context, key: string, title: string | null) {
   return c.json({
     error: "policy_scope_conflict",
-    message: `${ruleId === null ? "A new rule" : `Rule ${ruleId}`} has the same scope as "${key}", which lobu.config manages. Remove one of them.`,
+    message: `${title === null ? "A new rule" : `The rule "${title}" in Settings → Policies`} decides the same thing as "${key}", which lobu.config manages. Remove one of them.`,
   }, 409);
 }
 
