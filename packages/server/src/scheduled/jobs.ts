@@ -61,7 +61,10 @@ import {
   WORKSPACE_EVENT_ACTIVATION_TASK,
   WORKSPACE_PURGE_TASK,
   WAKE_AGENT_TASK,
+  OPERATION_ADMISSION_RETRY_TASK,
+  type AdmissionRetryTaskPayload,
 } from './task-definitions';
+import { runOperationAdmissionRetryTask } from '../tools/admin/manage_operations/handlers/approvals';
 import { embedBackfillCron, triggerEmbedBackfill } from './trigger-embed-backfill';
 import { logInstallTelemetryNotice, sendInstallPing } from '../telemetry/install-ping';
 import { runMemberClaimDriftCheck } from './member-claim-drift';
@@ -561,6 +564,10 @@ function registerMaintenanceTasks(
 
   scheduler.register(ENTITY_APPROVAL_TASK, async (ctx) => {
     await runEntityApprovalTask(ctx.payload as EntityApprovalTaskPayload, ctx.taskRunId);
+  });
+
+  scheduler.register(OPERATION_ADMISSION_RETRY_TASK, async (ctx) => {
+    await runOperationAdmissionRetryTask(ctx.payload as AdmissionRetryTaskPayload);
   });
 
   // The Automation reaction script. Queued inside `complete_window`'s window

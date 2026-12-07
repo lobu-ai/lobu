@@ -40,7 +40,15 @@ import { getOperationForConnection } from "../../../../operations/connector-oper
 import {
 	keepInlineRunLeaseAlive,
 	LOST_LEASE_MESSAGE,
+	runLeaseFence,
 } from "../../../../runs/run-lease";
+import {
+	ADMISSION_RETRY_BACKOFF_MINUTES,
+	ADMISSION_RETRY_METADATA_KEY,
+	type AdmissionRetryTaskPayload,
+	OPERATION_ADMISSION_RETRY_TASK,
+} from "../../../../scheduled/task-definitions";
+import { enqueueTasksInTransaction } from "../../../../scheduled/task-scheduler";
 import {
 	AUTO_APPROVED_CARD_STATUS,
 	autoOperationCardOriginId,
@@ -136,7 +144,7 @@ async function failRunInline(
 	output?: Record<string, unknown>,
 	errorCode?: ToolErrorCode,
 	diagnostics?: Pick<ConnectorExecutionError, "outputTail" | "exitReason">,
-	recordIssue = true,
+	markers: { recordIssue?: false; notStarted?: true } = {},
 ): Promise<InlineExecutionResult> {
 	// Connector code, scraped pages and upstream MCP servers all reach here as
 	// raw text, so the message can carry NUL (0x00) that Postgres rejects (see
@@ -158,7 +166,7 @@ async function failRunInline(
 				...(reported ? { output: reported } : {}),
 				...(errorCode ? { errorCode } : {}),
 				diagnostics,
-				recordIssue,
+				...markers,
 			},
 		);
 		if (!held) return { status: "failed", error_message: LOST_LEASE_MESSAGE };
@@ -169,7 +177,8 @@ async function failRunInline(
 		...(reported ? { output: reported } : {}),
 		...(errorCode ? { error_code: errorCode } : {}),
 		...(diagnostics ? { diagnostics } : {}),
-		...(recordIssue ? {} : { record_issue: false as const }),
+		...(markers.recordIssue === false ? { record_issue: false as const } : {}),
+		...(markers.notStarted ? { not_started: true as const } : {}),
 	};
 }
 
@@ -490,17 +499,63 @@ interface InlineExecutionOptions {
 	 * next caller can forget.
 	 */
 	claimedBy: string;
+	/**
+	 * Which re-admission of an approved gateway run this is: 0 for the
+	 * approval itself, then one per {@link ADMISSION_RETRY_BACKOFF_MINUTES} entry.
+	 */
+	admissionRetryAttempt?: number;
 }
 
 /** Lock timeouts on usage-limit counters retried before an inline run is deferred. */
 const ADMISSION_LOCK_RETRIES = 3;
 
 /**
+ * Park an approved gateway run this request still owns for its next
+ * re-admission: back to `pending` with its approval, unowned, and the retry
+ * task enqueued on the same transaction. `run_at` is the reaper's claim clock
+ * for an approved pending run, so it is set to the attempt time. False when
+ * the run is not approved or this request no longer owns it.
+ */
+async function parkForAdmissionRetry(
+	runId: number,
+	organizationId: string,
+	claimedBy: string,
+	attempt: number,
+): Promise<boolean> {
+	const delaySeconds = ADMISSION_RETRY_BACKOFF_MINUTES[attempt - 1] * 60;
+	return getDb().begin(async (tx) => {
+		const [parked] = await tx`
+			UPDATE runs SET status = 'pending', claimed_by = NULL, claimed_at = NULL,
+				last_heartbeat_at = NULL,
+				run_at = current_timestamp + (${delaySeconds}::int * interval '1 second'),
+				run_metadata = COALESCE(run_metadata, '{}'::jsonb) || ${tx.json({ [ADMISSION_RETRY_METADATA_KEY]: attempt })}::jsonb
+			WHERE id = ${runId} AND organization_id = ${organizationId}
+				AND run_type = 'action' AND approval_status = 'approved'
+				${runLeaseFence(tx, claimedBy)}
+			RETURNING id
+		`;
+		if (!parked) return false;
+		await enqueueTasksInTransaction<AdmissionRetryTaskPayload>(tx, [{
+			name: OPERATION_ADMISSION_RETRY_TASK,
+			payload: { organizationId, runId, attempt },
+			opts: {
+				idempotencyKey: `${OPERATION_ADMISSION_RETRY_TASK}:${runId}:${attempt}`,
+				organizationId,
+				delaySeconds,
+			},
+		}]);
+		return true;
+	});
+}
+
+/**
  * Busy usage-limit counters are workspace contention, not a connector failure.
  * A `local_action` run goes back to `pending` with its approval intact, for a
- * worker to claim and admit again, as an approved one does. Gateway-executed
- * backends have no later claimant, so they still fail as a timeout, but are
- * not recorded as a connector issue.
+ * worker to claim and admit again, as an approved one does. An approved
+ * gateway-executed run keeps its approval and is re-admitted by a durable task
+ * after each backoff. A run that needed no approval, or an approved one out of
+ * attempts, fails as a timeout that never started and is not recorded as a
+ * connector issue.
  */
 async function deferInlineAdmission(
 	runId: number,
@@ -518,7 +573,15 @@ async function deferInlineAdmission(
 		`;
 		return released ? { status: "deferred" } : { status: "failed", error_message: LOST_LEASE_MESSAGE };
 	}
-	return failRunInline(runId, organizationId, "Usage-limit counters stayed busy, so this operation did not run. Run it again with a new idempotency_key: the same key replays this failure.", !!options.deferTerminalWrite, options.claimedBy, undefined, "UPSTREAM_TIMEOUT", undefined, false);
+	const attempt = options.admissionRetryAttempt ?? 0;
+	if (attempt < ADMISSION_RETRY_BACKOFF_MINUTES.length &&
+		await parkForAdmissionRetry(runId, organizationId, options.claimedBy, attempt + 1)) {
+		return { status: "deferred" };
+	}
+	const message = attempt > 0
+		? "Usage-limit counters stayed busy through every retry, so this approved operation did not run."
+		: "Usage-limit counters stayed busy, so this operation did not run. Run it again with a new idempotency_key: the same key replays this failure.";
+	return failRunInline(runId, organizationId, message, !!options.deferTerminalWrite, options.claimedBy, undefined, "UPSTREAM_TIMEOUT", undefined, { recordIssue: false, notStarted: true });
 }
 
 export async function executeOperationInline(
@@ -893,8 +956,9 @@ async function replayExistingOperationRun(
     const refusal=await readQuotaRefusal(ctx.organizationId,claim.runId);
     if (refusal) return quotaRefusedResult(claim.runId,refusal);
   }
-	// Only a run that failed was recorded as an issue occurrence; a cancelled
-	// or rejected run carries no fingerprint.
+	// Only a failed run whose terminal write recorded it is an issue
+	// occurrence; a cancelled or rejected run, or a failure that was not the
+	// connector's, carries no fingerprint.
 	return failedExecuteResult(
 		claim.runId,
 		claim.status === "failed"
@@ -904,8 +968,9 @@ async function replayExistingOperationRun(
 		connectorKey,
 		ctx,
 		operation,
-		claim.status === "failed",
+		claim.status === "failed" && claim.failure.issueRecorded,
 		claim.errorCode,
+		claim.status === "failed" && claim.failure.notStarted,
 	);
 }
 
@@ -952,6 +1017,8 @@ async function failedExecuteResult(
 	recorded: boolean,
 	/** Why the run failed, when it recorded a typed code: an admission refusal, a device's report or an inline failure's structure. */
 	errorCode?: ToolErrorCode | null,
+	/** Admission never let the run start, so nothing changed. */
+	notStarted = false,
 ): Promise<ManageOperationsResult> {
 	const dependency = parseDependencyUnavailableError(errorMessage);
 	const pageUnrecognized = operation.backend_config.backend === "local_action" &&
@@ -978,6 +1045,7 @@ async function failedExecuteResult(
 			: {}),
 		next_action: failedOperationNextAction({
 			recorded,
+			notStarted,
 			pageUnrecognized,
 			errorCode,
 			dependencyReason: dependency?.reason,
@@ -1714,5 +1782,6 @@ export async function dispatchAdmittedRun(p: {
 		operation,
 		result.record_issue !== false,
 		result.error_code,
+		result.not_started === true,
 	);
 }

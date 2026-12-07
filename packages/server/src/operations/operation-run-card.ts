@@ -9,7 +9,7 @@ import type { ConnectorExecutionDiagnostics } from "@lobu/connector-worker/execu
 import { getDb } from "../db/client";
 import { ApprovalKind, approvalContext, highApprovalImpact, normalApprovalImpact } from "../utils/approval-context";
 import type { OperationDescriptor } from "./types";
-import { recordOperationFailure } from "../runs/operation-failure";
+import { operationFailureRunMetadata, recordOperationFailure } from "../runs/operation-failure";
 import { runLeaseFence } from "../runs/run-lease";
 import { supersedeActionEvent } from "../tools/admin/approval-events";
 
@@ -66,6 +66,8 @@ export type InlineOperationTerminal =
 			diagnostics?: InlineFailureDiagnostics;
 			/** False when the failure is Lobu's own contention, not the connector's. */
 			recordIssue?: boolean;
+			/** The run never started: admission could not run it. */
+			notStarted?: true;
 	  };
 
 /**
@@ -95,8 +97,13 @@ export async function terminalizeInlineOperationRun(
 		const output = terminal.output ?? null;
 		const errorMessage =
 			terminal.status === "failed" ? terminal.errorMessage : null;
-		const errorCode =
-			terminal.status === "failed" ? terminal.errorCode : undefined;
+		const failureMetadata = terminal.status === "failed"
+			? operationFailureRunMetadata({
+					errorCode: terminal.errorCode,
+					...(terminal.recordIssue === false ? { recordIssue: false as const } : {}),
+					...(terminal.notStarted ? { notStarted: true as const } : {}),
+				})
+			: {};
 		// `action_output` is written only when this terminal carries one. A
 		// failure without output must leave the column alone rather than null
 		// out a payload an earlier phase of the same run already persisted.
@@ -111,7 +118,7 @@ export async function terminalizeInlineOperationRun(
 			    error_message = ${errorMessage}
 			    ${diagnostics ? tx`, output_tail = ${diagnostics.outputTail || null}, exit_reason = ${diagnostics.exitReason}` : tx``}
 			    ${output === null ? tx`` : tx`, action_output = ${tx.json(output)}`}
-			    ${errorCode ? tx`, run_metadata = COALESCE(run_metadata, '{}'::jsonb) || ${tx.json({ error_code: errorCode })}::jsonb` : tx``}
+			    ${Object.keys(failureMetadata).length > 0 ? tx`, run_metadata = COALESCE(run_metadata, '{}'::jsonb) || ${tx.json(failureMetadata)}::jsonb` : tx``}
 			WHERE id = ${runId}
 			  AND organization_id = ${organizationId}
 			  ${runLeaseFence(tx, claimedBy)}

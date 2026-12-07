@@ -233,6 +233,7 @@ export async function handleConfirm(
 			actionOutput: null,
 			errorMessage: null,
 			errorCode: null,
+			failure: { issueRecorded: true, notStarted: false },
 			claimedBy: released.claimed_by,
 		},
 		ctx,

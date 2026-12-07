@@ -1,5 +1,6 @@
 import { quotaCounterKey } from "../../../authz/operation-quota";
 import { serve } from "@hono/node-server";
+import { Hono } from "hono";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -9,6 +10,10 @@ import { fileInputSchema } from "@lobu/connector-sdk";
 import { __resetEncryptionKeyCacheForTests } from "@lobu/core";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getOperationForConnection } from "../../../operations/connector-operations";
+import { operationOutcomeFollowupKey } from "../../../operations/operation-outcome-followup";
+import { ADMISSION_RETRY_METADATA_KEY, type AdmissionRetryTaskPayload, OPERATION_ADMISSION_RETRY_TASK } from "../../../scheduled/task-definitions";
+import { runOperationAdmissionRetryTask } from "../../../tools/admin/manage_operations/handlers/approvals";
+import { pollWorkerJob } from "../../../worker-api/poll";
 import { resolveRunConnectorPolicy } from "../../../authz/operation-run-policy";
 import type { PolicyClassifyLookup, PolicyClassifyResult } from "../../../authz/policy-classify";
 import { predictClassifier, resetPredictClassifierForTests } from "../../../gateway/inference/predict-classifier";
@@ -303,10 +308,18 @@ describe("connector policy collection", () => {
       expect(busy.error, JSON.stringify(busy)).toMatchObject({ code: "UPSTREAM_TIMEOUT", retryable: true, details: { status: "failed", run_id: expect.any(Number) } });
       expect(busy.error.message).toContain("new idempotency_key");
       expect(busy.error.details).not.toHaveProperty("failure_fingerprint");
+      // The advice says it never started, not to wait for an upstream service.
+      expect(busy.error.details.next_action).toContain("did not start");
+      expect(busy.error.details.next_action).toContain("new idempotency_key");
+      expect(busy.error.details.next_action).not.toContain("upstream service");
       expect(delivered).toBe(2);
       const [busyRun] = await sql`SELECT status, approval_status FROM runs WHERE id=${busy.error.details.run_id}`;
       expect(busyRun).toEqual({ status: "failed", approval_status: "auto" });
-      expect((await busyCall("quota-busy")).error).toMatchObject({ code: "UPSTREAM_TIMEOUT", message: busy.error.message });
+      // A same-key replay answers as the first call did: no fingerprint for a failure never recorded.
+      const busyReplay = await busyCall("quota-busy");
+      expect(busyReplay.error).toMatchObject({ code: "UPSTREAM_TIMEOUT", message: busy.error.message });
+      expect(busyReplay.error.details).not.toHaveProperty("failure_fingerprint");
+      expect(busyReplay.error.details.next_action).toBe(busy.error.details.next_action);
       expect((await busyCall("quota-busy-retry")).return_value).toMatchObject({ status: "completed" });
       expect(delivered).toBe(3);
     } finally {
@@ -314,6 +327,134 @@ describe("connector policy collection", () => {
       await new Promise<void>(resolve=>fixture.close(()=>resolve()));
     }
   });
+
+  it("keeps an approved gateway run's approval through a busy counter and runs it once from its retry task",async()=>{
+    const sql=getTestDb();
+    const key="quota-provider-approved";
+    let delivered=0;
+    const fixture=createServer((req,res)=>{
+      res.setHeader("Content-Type","application/json");
+      if (req.url==="/spec") {
+        res.end(JSON.stringify({openapi:"3.0.0",paths:{"/search":{get:{operationId:"search",responses:{"200":{description:"ok"}}}}}}));
+      } else if (req.url?.startsWith("/search")) {delivered++;res.end(JSON.stringify({delivered}));}
+      else {res.statusCode=404;res.end();}
+    });
+    await new Promise<void>(resolve=>fixture.listen(0,"127.0.0.1",resolve));
+    const fixtureUrl="http://127.0.0.1:"+(fixture.address() as AddressInfo).port;
+    const fetchOutsideFixture=globalThis.fetch;
+    const transport=vi.spyOn(globalThis,"fetch").mockImplementation((url,opts)=>{
+      if (!String(url).startsWith("https://quota-approved.example.test/")) return fetchOutsideFixture(url,opts);
+      return fetchOutsideFixture(fixtureUrl+new URL(String(url)).pathname,{method:opts?.method});
+    });
+    try {
+      await createTestConnectorDefinition({key,name:"Approved quota provider",organization_id:org.id,auth_schema:{methods:[{type:"none"}]}});
+      await sql`UPDATE connector_definitions SET openapi_config=${sql.json({specUrl:"https://quota-approved.example.test/spec",serverUrl:"https://quota-approved.example.test"})} WHERE organization_id=${org.id} AND key=${key}`;
+      const connectionId=(await createTestConnection({organization_id:org.id,connector_key:key,created_by:owner.id,visibility:"private"})).id;
+      await upsertEntityApprovalPolicy(org.id,{resourceClass:"connector_action",connectionId,effects:{execute:"approval"}});
+      const config={budget_id:crypto.randomUUID(),per:"pooled",targets:[{operation_key:key+"::search"}],max_calls:10,window:{kind:"fixed",seconds:3600},keep_call_history:false};
+      const [limit]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+        VALUES(${org.id},'connector_action','guardrail','operation_quota',${sql.json([config])}) RETURNING id`;
+      await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${limit.id},'execute','deny')`;
+      const used=quotaCounterKey(org.id,{...config,on_exceed:"deny"} as Parameters<typeof quotaCounterKey>[1],null,"used");
+      await sql`INSERT INTO rate_limits(key,count,window_started_at,expires_at) VALUES(${used},0,'epoch','epoch')`;
+      const pat=await createTestPAT(owner.id,org.id,{scope:"mcp:read mcp:write"});
+      const agent=await createTestAgent({organizationId:org.id,ownerUserId:owner.id});
+      const caller={token:pat.token,agentId:agent.agentId,orgSlug:org.slug};
+      const execute=async(idempotency_key:string)=>{
+        const queued=await mcpToolsCall("run_sdk",{script:"export default async (_ctx,client)=>client.operations.execute("+JSON.stringify({connection_id:connectionId,operation_key:"search",input:{},idempotency_key})+")"},caller);
+        expect(queued.return_value,JSON.stringify(queued)).toMatchObject({status:"pending_approval"});
+        return queued.return_value.run_id as number;
+      };
+      const holdCounter=()=>new Promise<()=>Promise<void>>(locked=>{
+        const done=sql.begin(async tx=>{
+          await tx`SELECT key FROM rate_limits WHERE key=${used} FOR UPDATE`;
+          await new Promise<void>(resolve=>locked(async()=>{resolve();await done;}));
+        });
+      });
+      const approve=async(runId:number)=>(await request("POST",`/api/${org.slug}/manage_operations`,{action:"approve",run_id:runId})).json();
+      const retryTask=async(runId:number,attempt:number)=>{
+        const [task]=await sql`SELECT action_input, run_at - now() AS delay FROM runs
+          WHERE run_type='task' AND action_key=${OPERATION_ADMISSION_RETRY_TASK} AND idempotency_key=${`${OPERATION_ADMISSION_RETRY_TASK}:${runId}:${attempt}`}`;
+        expect(task,`retry task ${attempt}`).toBeDefined();
+        return task as {action_input:{payload:AdmissionRetryTaskPayload};delay:string};
+      };
+      const card=async(runId:number)=>(await sql`SELECT metadata->>'status' AS status FROM current_event_records
+        WHERE organization_id=${org.id} AND run_id=${runId} AND semantic_type='operation' AND interaction_type='approval'`)[0]?.status;
+      // A fleet worker that would otherwise take any pending approved action.
+      const workerApp=new Hono<{ Bindings: Env }>();
+      workerApp.use("*",async(c,next)=>{c.set("workerAuthMode","trusted");c.set("workerUserId",null);c.set("workerOrgIds",null);await next();});
+      workerApp.post("/poll",pollWorkerJob);
+      const poll=async()=>(await workerApp.request("/poll",{method:"POST",headers:{"content-type":"application/json"},
+        body:JSON.stringify({worker_id:"admission-retry-fleet",capabilities:{},wait_seconds:0})},env)).json();
+
+      // Approved while another claim holds the counter: the run keeps its approval and waits for its task.
+      const runId=await execute("approved-busy");
+      let release=await holdCounter();
+      let approved;
+      try { approved=await approve(runId); } finally { await release(); }
+      expect(approved,JSON.stringify(approved)).toMatchObject({approved:true,message:"Operation approved and queued, waiting for execution."});
+      expect(delivered).toBe(0);
+      const [parked]=await sql`SELECT status,approval_status,claimed_by,run_metadata FROM runs WHERE id=${runId}`;
+      expect(parked).toMatchObject({status:"pending",approval_status:"approved",claimed_by:null,run_metadata:{[ADMISSION_RETRY_METADATA_KEY]:1}});
+      const first=await retryTask(runId,1);
+      expect(first.action_input.payload).toEqual({organizationId:org.id,runId,attempt:1});
+      expect(first.delay).toMatch(/^00:0[01]:/);
+      expect(await card(runId)).toBe("confirmed");
+      expect(await poll()).not.toHaveProperty("run_id");
+      // The run reports back to the conversation that asked for it.
+      await sql`UPDATE runs SET run_metadata=run_metadata||${sql.json({turn_origin:{agent_id:agent.agentId,delivery:{platform:"slack",conversationId:"slack:C-synthetic:1",channelId:"C-synthetic",userId:"U-synthetic"}}})}::jsonb WHERE id=${runId}`;
+
+      // Two replicas run the task at once: one claims and executes, the provider is called once.
+      await Promise.all([runOperationAdmissionRetryTask(first.action_input.payload),runOperationAdmissionRetryTask(first.action_input.payload)]);
+      expect(delivered).toBe(1);
+      const [done]=await sql`SELECT status,approval_status,action_output,run_metadata FROM runs WHERE id=${runId}`;
+      expect(done).toMatchObject({status:"completed",approval_status:"approved",action_output:{body:{delivered:1}}});
+      expect(done.run_metadata).not.toHaveProperty(ADMISSION_RETRY_METADATA_KEY);
+      expect(await card(runId)).toBe("completed");
+      expect((await sql`SELECT count FROM rate_limits WHERE key=${used}`)[0].count).toBe(1);
+      const followups=await sql`SELECT action_input->'payload'->>'prompt' AS prompt FROM runs WHERE run_type='task' AND idempotency_key=${operationOutcomeFollowupKey(runId)}`;
+      expect(followups).toHaveLength(1);
+      expect(followups[0].prompt).toContain("was approved and completed");
+      // A redelivered task finds nothing parked and runs nothing.
+      await runOperationAdmissionRetryTask(first.action_input.payload);
+      expect(delivered).toBe(1);
+
+      // Busy through every backoff: it fails once, as never started, with no connector issue.
+      const stuck=await execute("approved-stuck");
+      release=await holdCounter();
+      const write=vi.spyOn(process.stdout,"write");
+      let logged="";
+      try {
+        expect(await approve(stuck)).toMatchObject({message:"Operation approved and queued, waiting for execution."});
+        const delays:string[]=[];
+        for (const attempt of [1,2,3]) {
+          const task=await retryTask(stuck,attempt);
+          delays.push(task.delay);
+          await runOperationAdmissionRetryTask(task.action_input.payload);
+        }
+        expect(delays.map(d=>d.slice(0,5))).toEqual(["00:00","00:03","00:14"]);
+        logged=write.mock.calls.map(([line])=>String(line)).join("");
+      } finally {
+        write.mockRestore();
+        await release();
+      }
+      expect(delivered).toBe(1);
+      expect(await sql`SELECT 1 FROM runs WHERE idempotency_key=${`${OPERATION_ADMISSION_RETRY_TASK}:${stuck}:4`}`).toHaveLength(0);
+      const [failed]=await sql`SELECT status,approval_status,error_message,run_metadata FROM runs WHERE id=${stuck}`;
+      expect(failed).toMatchObject({status:"failed",approval_status:"approved",error_message:expect.stringContaining("through every retry"),
+        run_metadata:{error_code:"UPSTREAM_TIMEOUT"}});
+      expect(await card(stuck)).toBe("failed");
+      expect(logged.split("\n").filter(line=>line.includes('"operation_failure"')&&line.includes(`"run_id":${stuck}`))).toEqual([]);
+      // Its same-key replay shows the failure without a fingerprint, and says it never started.
+      const replay=await mcpToolsCall("run_sdk",{script:"export default async (_ctx,client)=>client.operations.execute("+JSON.stringify({connection_id:connectionId,operation_key:"search",input:{},idempotency_key:"approved-stuck"})+")"},caller);
+      expect(replay.error,JSON.stringify(replay)).toMatchObject({code:"UPSTREAM_TIMEOUT",details:{status:"failed",run_id:stuck}});
+      expect(replay.error.details).not.toHaveProperty("failure_fingerprint");
+      expect(replay.error.details.next_action).toContain("did not start");
+    } finally {
+      transport.mockRestore();
+      await new Promise<void>(resolve=>fixture.close(()=>resolve()));
+    }
+  },60_000);
 
   it("replaces only org connector rules, keeps delivery and IDs, and is idempotent", async () => {
     await createTestAgent({ organizationId: org.id, agentId: "policy-owner-fixture" });
