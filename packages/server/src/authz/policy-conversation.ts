@@ -79,17 +79,41 @@ export async function readPolicyConversation(
 
 /** At most this many operation keys are kept per conversation; past it the conversation is truncated. */
 const MAX_CONVERSATION_POLICY_OPERATIONS = 128;
-/** A conversation row is the last lock a claim takes; it waits this long before the claim retries (55P03). */
+/** How long a claim waits for its conversation's row before it retries (55P03). */
 const CONVERSATION_LOCK_TIMEOUT = "250ms";
 
 /**
+ * Lock a claim's conversation row, creating it when missing the way a turn's
+ * dispatch does. A claim takes it right after its run row and before it reads
+ * the conversation or charges any counter (lock order: run, conversation,
+ * counters), so concurrent claims in one conversation decide one at a time,
+ * each on the operations the previous one recorded. A lock wait past its
+ * timeout throws 55P03, which the claim's callers retry in a fresh transaction.
+ */
+export async function lockPolicyConversation(
+  sql: DbClient,
+  organizationId: string,
+  ref: PolicyConversationRef,
+): Promise<void> {
+  const [{ previous }] = await sql<{ previous: string }>`
+    SELECT current_setting('lock_timeout') AS previous, set_config('lock_timeout', ${CONVERSATION_LOCK_TIMEOUT}, true)`;
+  await sql`
+    INSERT INTO public.conversations (organization_id, agent_id, platform, conversation_id, kind, last_activity_at)
+    VALUES (${organizationId}, ${ref.agent_id}, ${ref.platform}, ${ref.conversation_id}, ${ref.kind}, now())
+    ON CONFLICT (organization_id, agent_id, platform, conversation_id) DO NOTHING`;
+  await sql`
+    SELECT 1 FROM public.conversations
+    WHERE organization_id = ${organizationId} AND agent_id = ${ref.agent_id}
+      AND platform = ${ref.platform} AND conversation_id = ${ref.conversation_id}
+    FOR UPDATE`;
+  await sql`SELECT set_config('lock_timeout', ${previous}, true)`;
+}
+
+/**
  * Record an admitted operation for its conversation, in the claim transaction
- * of the run that admitted it, after the run row and the usage-limit counters
- * (lock order: run, counters, conversation). The key keeps the first admitting
- * run's id. Past the cap the conversation is marked truncated instead. The
- * conversation's row is created when missing, the way a turn's dispatch
- * creates it. A lock wait past its timeout throws 55P03, which the claim's
- * callers retry in a fresh transaction.
+ * that admitted it, which already holds the conversation's row
+ * ({@link lockPolicyConversation}). The key keeps the first admitting run's
+ * id. Past the cap the conversation is marked truncated instead.
  */
 export async function recordConversationOperation(
   sql: DbClient,
@@ -98,22 +122,15 @@ export async function recordConversationOperation(
   operationKey: string,
   runId: number,
 ): Promise<void> {
-  const [{ previous }] = await sql<{ previous: string }>`
-    SELECT current_setting('lock_timeout') AS previous, set_config('lock_timeout', ${CONVERSATION_LOCK_TIMEOUT}, true)`;
-  // ON CONFLICT locks the row before its WHERE, so a conversation that already
-  // has the key (or is truncated) is locked in order but not rewritten.
   await sql`
-    INSERT INTO public.conversations AS c
-      (organization_id, agent_id, platform, conversation_id, kind, last_activity_at, policy_operations)
-    VALUES (${organizationId}, ${ref.agent_id}, ${ref.platform}, ${ref.conversation_id}, ${ref.kind}, now(),
-      jsonb_build_object(${operationKey}::text, ${runId}::bigint))
-    ON CONFLICT (organization_id, agent_id, platform, conversation_id) DO UPDATE SET
+    UPDATE public.conversations AS c SET
       policy_operations = CASE
         WHEN (SELECT count(*) FROM jsonb_object_keys(c.policy_operations) k) >= ${MAX_CONVERSATION_POLICY_OPERATIONS}
           THEN c.policy_operations || jsonb_build_object(${CONVERSATION_POLICY_TRUNCATED_KEY}::text, true)
-        ELSE c.policy_operations || EXCLUDED.policy_operations END,
+        ELSE c.policy_operations || jsonb_build_object(${operationKey}::text, ${runId}::bigint) END,
       updated_at = now()
-    WHERE NOT jsonb_exists(c.policy_operations, ${operationKey}::text)
+    WHERE c.organization_id = ${organizationId} AND c.agent_id = ${ref.agent_id}
+      AND c.platform = ${ref.platform} AND c.conversation_id = ${ref.conversation_id}
+      AND NOT jsonb_exists(c.policy_operations, ${operationKey}::text)
       AND NOT jsonb_exists(c.policy_operations, ${CONVERSATION_POLICY_TRUNCATED_KEY}::text)`;
-  await sql`SELECT set_config('lock_timeout', ${previous}, true)`;
 }

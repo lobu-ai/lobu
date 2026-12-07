@@ -1290,7 +1290,21 @@ describe("conversation rules: after a lookup, block a send in the same conversat
     expect(blocked(await execute(d, "send"))).toBe(true);
   }, 60_000);
 
-  it("takes the run row, then the counters, then the conversation row: concurrent claims never deadlock", async () => {
+  it("lets one of two concurrent sends through when the rule blocks a second send in the conversation", async () => {
+    await setRules(path(), [{ connector_key: key, operation_key: sendKey, effect: "deny", kind: "guardrail", note,
+      when: [{ code: `export default ({ conversation }) => !!conversation && conversation.operations.includes(${JSON.stringify(sendKey)});` }] }]);
+    const f = turn("slack:C8");
+    // Both admissions read an empty conversation; their claims take the conversation's row one at a time.
+    const results = await Promise.all([execute(f, "send", "first-send"), execute(f, "send", "second-send")]);
+    expect(results.filter(result => result.success && result.return_value.status === "completed")).toHaveLength(1);
+    expect(results.filter(blocked)).toHaveLength(1);
+    // The provider ran once: one send run has an output, and the conversation recorded it.
+    const sends = await getTestDb()`SELECT id, status FROM runs WHERE organization_id = ${org.id} AND action_key = 'send' AND action_output IS NOT NULL`;
+    expect(sends).toHaveLength(1);
+    expect(await recorded("slack:C8")).toEqual({ [sendKey]: Number(sends[0].id) });
+  });
+
+  it("takes the run row, then the conversation row, then the counters: concurrent claims never deadlock", async () => {
     const { rules: [{ budget_id }] } = await setRules(path() + "?hook=operation_quota", [{ targets: [{ operation_key: lookupKey }, { operation_key: sendKey }],
       per: "pooled", max_calls: 1000, window: { kind: "fixed", seconds: 3600 }, keep_call_history: false, on_exceed: "deny" }]);
     const e = turn("slack:C7");
@@ -1302,14 +1316,13 @@ describe("conversation rules: after a lookup, block a send in the same conversat
     const [{ key: used, count }] = await sql`SELECT key, count FROM rate_limits WHERE key LIKE ${"%" + budget_id + "%\"used\"%"}`;
     expect(count).toBe(12);
     expect(Object.keys(await recorded("slack:C7")).sort()).toEqual([lookupKey, sendKey].sort());
-    // While another transaction holds the counter, a claim waits there holding no lock on the conversation,
+    // While another transaction holds the conversation, a claim waits there before touching any counter,
     // and gives up with a retryable answer instead of a deadlock.
     await sql.begin(async tx => {
-      await tx`SELECT key FROM rate_limits WHERE key = ${used} FOR UPDATE`;
+      await tx`SELECT 1 FROM public.conversations WHERE organization_id = ${org.id} AND conversation_id = 'slack:C7' FOR UPDATE`;
       const waiting = execute(e, "lookup");
       await new Promise(resolve => setTimeout(resolve, 150));
-      expect(await sql`SELECT conversation_id FROM public.conversations WHERE organization_id = ${org.id}
-        AND conversation_id = 'slack:C7' FOR UPDATE NOWAIT`).toHaveLength(1);
+      expect(await sql`SELECT key FROM rate_limits WHERE key = ${used} FOR UPDATE NOWAIT`).toHaveLength(1);
       expect((await waiting).return_value).toMatchObject({ status: "in_progress" });
     });
   }, 30_000);

@@ -16,7 +16,7 @@ import { allowlistRefusal, type ConnectorPolicyResult, connectorPolicyNoteSuffix
 import { resolvePolicyPrincipal } from './policy-principal';
 import { type ActingPrincipal, resolveActingPrincipal, resolveConnectorPolicy, resolveStoredActingPrincipal } from './entity-policy';
 import { type PolicyClassifyLookup, storedPolicyClassify } from './policy-classify';
-import { recordConversationOperation, storedPolicyConversation } from './policy-conversation';
+import { lockPolicyConversation, recordConversationOperation, storedPolicyConversation } from './policy-conversation';
 import { qualifiedOperationKey } from '../tools/admin/manage_operations/handlers/shared';
 import { latestPolicyCodeResults, POLICY_CODE_METADATA_KEY, type PolicyCallFacts, type PolicyCodeLookup, type PolicyCodeResult, storedPolicyCode } from './policy-code';
 import type { DestinationLookup } from './destination-audience';
@@ -293,6 +293,11 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   if (!run || (run.status !== 'pending' &&
     !(run.status === 'running' && params.claimedBy !== undefined && run.claimed_by === params.claimedBy))) return false;
   if (!['auto', 'approved'].includes(run.approval_status)) return false;
+  // Lock order: run row, conversation row, counters. Holding the conversation
+  // before anything reads it means a concurrent claim in the same conversation
+  // decides after this one commits, on the operations this one recorded.
+  const conversation = storedPolicyConversation(run.run_metadata);
+  if (conversation) await lockPolicyConversation(sql, organizationId, conversation);
   // The run's row is locked: replay what was classified before, never call out.
   // A code condition is re-checked against the conversation as it is now, and
   // a stale result sends the claim back to be evaluated outside the lock.
@@ -310,8 +315,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
       span?.setAttribute('lobu.operation.admitted', admitted === true);
       // The operation joins its conversation as it is admitted, before any
       // output exists, so a later call that could carry it sees it at its own claim.
-      const conversation = admitted === true ? storedPolicyConversation(run.run_metadata) : null;
-      if (conversation && run.connector_key && run.action_key) {
+      if (admitted === true && conversation && run.connector_key && run.action_key) {
         await recordConversationOperation(sql, organizationId, conversation,
           qualifiedOperationKey(run.connector_key, run.action_key), Number(run.id));
       }

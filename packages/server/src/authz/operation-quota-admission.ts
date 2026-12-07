@@ -203,8 +203,8 @@ export async function admitOperationQuota(
   if (receipt) return receipt.reason === undefined;
   if (!run.connector_key || !run.action_key || run.connection_id == null)
     throw new Error("Incomplete operation quota subject");
-  // The conversation is read under the run lock, never locked here: its row
-  // comes after the counters in the claim's lock order.
+  // The claim already holds the conversation's row (lock order: run,
+  // conversation, counters), so this read is what the claim records against.
   const call = await runPolicyCall(sql, org, run);
   const qualified = qualifiedOperationKey(run.connector_key, run.action_key);
   const { rules, invalid } = await readQuotaRules(sql, org, qualified);
