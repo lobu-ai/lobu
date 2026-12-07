@@ -1558,6 +1558,39 @@ describe("policies managed in code", () => {
     expect(await policyRow("search-budget")).toBeUndefined();
   });
 
+  it("accepts a config key scoped to a project as <project-id>/<key> on every collection, and nothing looser", async () => {
+    const pat = await configPat();
+    const connectorKey = "project-key-fixture";
+    await createTestConnectorDefinition({ key: connectorKey, name: "Project fixture", organization_id: org.id });
+    await getTestDb()`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
+    const rule = (config_key: string) => ({ config_key, operation_category: "write", effect: "approval" });
+    const rules = await put(path(), (await snapshot()).revision, [rule("crm-sync/ask-before-writes")], pat);
+    expect(rules.status, await rules.clone().text()).toBe(200);
+    expect((await policyRow("crm-sync/ask-before-writes")).scope_key).toBe("config:crm-sync/ask-before-writes");
+    // A usage limit's counters follow its full key, project included.
+    const route = path() + "?hook=operation_quota";
+    const limit = { config_key: "crm-sync/lookup-budget", max_calls: 2, targets: [{ operation_key: connectorKey + "::lookup" }], window: { kind: "fixed", seconds: 900 } };
+    const limits = await put(route, (await (await request("GET", route)).json()).revision, [limit], pat);
+    expect(limits.status, await limits.clone().text()).toBe(200);
+    expect((await limits.json()).rules[0].budget_id).toBe(keyedBudgetId(org.id, "crm-sync/lookup-budget"));
+    const schema = await request("PUT", `/api/${org.slug}/write-permissions`,
+      { resource_class: "entity_schema", effects: { delete_type: "approval" }, config_key: "crm-sync/ask-delete-types" }, pat);
+    expect(schema.status, await schema.clone().text()).toBe(200);
+    // At most one '/', each part in its own grammar, and 128 characters in all.
+    const longest = `${"p".repeat(64)}/${"k".repeat(63)}`;
+    expect(longest).toHaveLength(128);
+    const current = await snapshot(pat);
+    const keep = current.rules;
+    expect((await put(path(), current.revision, [...keep, rule(longest)], pat)).status).toBe(200);
+    const after = await snapshot(pat);
+    for (const bad of [`${longest}k`, "a/b/c", "Crm/key", "-crm/key", "crm-/key", "c/key", `${"p".repeat(65)}/key`, "crm/", "/key", "crm/-key", "crm_sync/key"]) {
+      const refused = await put(path(), after.revision, [...after.rules, rule(bad)], pat);
+      expect(refused.status, bad).toBe(400);
+      expect((await refused.json()).message, bad).toContain("config_key");
+    }
+  });
+
   it("keys a custom policy file to lobu.config through a policies:write token only", async () => {
     const pat = await configPat();
     const connectorKey = "custom-config-fixture";

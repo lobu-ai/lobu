@@ -8,12 +8,18 @@ import type { DbClient } from "../db/client";
  * them; a person in the Policies page sees them read-only.
  */
 const CONFIG_KEY = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$/;
+/** A lobu.config project's `id`: its keys are stored as `<project-id>/<key>`, so each project prunes only its own. */
+const PROJECT_ID = /^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/;
 
 export function parseConfigKey(value: unknown, name: string): string {
-  if (typeof value !== "string" || !CONFIG_KEY.test(value)) {
-    throw new Error(`${name} must be 1-128 letters, digits, '.', '_' or '-', starting and ending with a letter or digit.`);
+  const parts = typeof value === "string" ? value.split("/") : [];
+  const valid = typeof value === "string" && value.length <= 128 && (parts.length === 1
+    ? CONFIG_KEY.test(parts[0]!)
+    : parts.length === 2 && PROJECT_ID.test(parts[0]!) && CONFIG_KEY.test(parts[1]!));
+  if (!valid) {
+    throw new Error(`${name} must be "<key>" or "<project-id>/<key>", at most 128 characters: the key 1-128 letters, digits, '.', '_' or '-', and the project id 2-64 lowercase letters, digits or '-', each starting and ending with a letter or digit.`);
   }
-  return value;
+  return value as string;
 }
 
 /** A policies:write PAT: the only caller that may write a keyed rule. */
