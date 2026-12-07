@@ -1523,6 +1523,10 @@ describe("policies managed in code", () => {
       // A custom policy file, read off disk the way loading lobu.config does.
       { key: "bulk-exports", kind: "custom", targets: [{ operation: `${connectorKey}::export` }],
         source: { kind: "policySource", path: "./policies/bulk.ts" }, config: { max: 20 }, onExceed: "log" },
+      // A Block rule with a code condition (contract C4), its file read off disk the same way.
+      { key: "no-export-after-lookup", kind: "rule", connector: connectorKey, operation: "export", mode: "block",
+        note: "Blocked after Lookup in the same conversation.",
+        when: [{ code: { kind: "policySource", path: "./policies/after-lookup.ts" } }] },
     ];
     const projectDir = await mkdtemp(join(tmpdir(), "lobu-apply-policies-"));
     await mkdir(join(projectDir, "policies"));
@@ -1532,6 +1536,8 @@ describe("policies managed in code", () => {
       `export default ({ call, config }) => call.input.mode === "bulk"`,
       `  ? { key: "bulk", max: config.max, window: { kind: "calendar", unit: "day", timezone: "UTC" } } : null;`,
     ].join("\n"));
+    const afterLookup = `export default ({ conversation }) => !!conversation && (conversation.truncated || conversation.operations.includes("${connectorKey}::lookup"));\n`;
+    await writeFile(join(projectDir, "policies", "after-lookup.ts"), afterLookup);
     const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
     const reconcile = async (policies: unknown[], prune = false) => {
       // The policies:write token reads every collection, including the schema floor.
@@ -1553,11 +1559,20 @@ describe("policies managed in code", () => {
       expect.objectContaining({ config_key: "per-customer", per: "person", count_by: { field: "/customer_id" }, max_calls: 5 }),
       expect.objectContaining({ config_key: "pace-exports", per: "pooled", max_calls: 1, window: { kind: "gap", seconds: 20 }, on_exceed: "log" }),
     ]));
+    // The rule stores the file's source as its code condition.
+    expect((await snapshot(pat)).rules.find((rule: { config_key?: string }) => rule.config_key === "no-export-after-lookup")).toMatchObject({
+      effect: "deny", kind: "guardrail", operation_key: `${connectorKey}::export`, when: [{ code: afterLookup }] });
+    // Editing the file is an update of the rule in place.
+    await writeFile(join(projectDir, "policies", "after-lookup.ts"), afterLookup.replace("::lookup", "::export"));
     const edited = declared.map(entry => entry.key === "ask-before-export" ? { ...entry, mode: "block" }
       : entry.key === "ask-delete-types" ? { ...entry, mode: "block" }
       : entry.key === "bulk-exports" ? { ...entry, config: { max: 5 } } : entry);
-    const changed = ["ask-before-export", "ask-delete-types", "bulk-exports"];
+    const changed = ["ask-before-export", "ask-delete-types", "bulk-exports", "no-export-after-lookup"];
     expect(await reconcile(edited)).toEqual(edited.map(entry => [entry.key, changed.includes(entry.key) ? "update" : "noop"]));
+    // The server compiles the file, so one that does not compile stops apply.
+    await writeFile(join(projectDir, "policies", "after-lookup.ts"), "export default (");
+    await expect(reconcile(edited)).rejects.toThrow(/when\[0\]\.code: /);
+    await writeFile(join(projectDir, "policies", "after-lookup.ts"), afterLookup.replace("::lookup", "::export"));
     // The server checks config against the file's configSchema, so an invalid one stops apply.
     await expect(reconcile(edited.map(entry => entry.key === "bulk-exports" ? { ...entry, config: { max: 0 } } : entry)))
       .rejects.toThrow(/config max: must be >= 1/);

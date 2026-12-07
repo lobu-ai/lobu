@@ -1832,6 +1832,46 @@ describe("mapProjectToDesiredState", () => {
     }
   });
 
+  test("maps a rule's code condition to its file, read when the config loads", () => {
+    const state = mapProjectToDesiredState(
+      defineConfig({
+        agents: [],
+        policies: [
+          {
+            key: "no-send-after-lookup",
+            kind: "rule",
+            connector: "gmail",
+            operation: "send",
+            mode: "block",
+            when: [
+              { field: "/to", op: "exists" },
+              { code: policyFromFile("./policies/after-lookup.ts") },
+            ],
+          },
+        ],
+      }),
+      env
+    );
+    expect(state.policies).toEqual([
+      {
+        key: "no-send-after-lookup",
+        collection: "rules",
+        sourcePath: "./policies/after-lookup.ts",
+        wire: {
+          connector_key: "gmail",
+          operation_key: "gmail::send",
+          effect: "deny",
+          kind: "guardrail",
+          when: [
+            { field: "/to", op: "exists" },
+            { code: policyFromFile("./policies/after-lookup.ts") },
+          ],
+          config_key: "no-send-after-lookup",
+        },
+      },
+    ]);
+  });
+
   test("rejects invalid policies before anything is applied", () => {
     const map = (policies: unknown[]) => () =>
       mapProjectToDesiredState(
@@ -1862,6 +1902,34 @@ describe("mapProjectToDesiredState", () => {
           },
         ],
         /config must be an object/,
+      ],
+      [
+        [{ ...rule, when: [{ code: "export default () => true;" }] }],
+        /code: policyFromFile\("\.\/policies\/x\.ts"\) \}, not a bare string/,
+      ],
+      [
+        [
+          {
+            ...rule,
+            when: [
+              { code: policyFromFile("./a.ts") },
+              { code: policyFromFile("./b.ts") },
+            ],
+          },
+        ],
+        /at most one code condition/,
+      ],
+      [
+        [
+          {
+            key: "m",
+            kind: "message_rule",
+            hook: "reply_out",
+            mode: "block",
+            when: [{ code: policyFromFile("./a.ts") }],
+          },
+        ],
+        /only accepted on kind: rule/,
       ],
       [[rule, rule], /declared twice/],
       [
