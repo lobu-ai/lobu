@@ -570,38 +570,65 @@ function classifyIdentity(condition: Record<string, unknown>): string {
 
 /**
  * A classify condition without a `model` runs on the model the server pinned
- * when it was first stored. Keep that pin for the stored condition with the
- * same identity, wherever it sits in the list, so an unchanged condition plans
- * a no-op and an unrelated edit never re-pins it to a newer workspace default.
- * Stored conditions sharing an identity are matched in order. A model the
- * config names wins.
+ * when it was first stored. Keep that pin, matching stored conditions by
+ * identity (classifier, field, accepted values) rather than position, so an
+ * unchanged condition plans a no-op and an unrelated edit never re-pins it to
+ * a newer workspace default. Within one identity, conditions that name a model
+ * first claim a stored condition with that model; conditions without one then
+ * take the remaining stored pins in stored order. A condition left unmatched
+ * gets no pin, and the server picks the workspace default.
  */
 function keepStoredModels(
   wire: Record<string, unknown>,
   stored: Record<string, unknown>
 ): Record<string, unknown> {
   if (!Array.isArray(wire.when) || !Array.isArray(stored.when)) return wire;
-  const pinned = new Map<string, string[]>();
+  const pins = new Map<string, Array<{ model: string; taken: boolean }>>();
   for (const before of stored.when as unknown[]) {
     if (!isRecord(before) || typeof before.classify !== "string") continue;
     if (typeof before.model !== "string") continue;
     const identity = classifyIdentity(before);
-    pinned.set(identity, [...(pinned.get(identity) ?? []), before.model]);
+    pins.set(identity, [
+      ...(pins.get(identity) ?? []),
+      { model: before.model, taken: false },
+    ]);
+  }
+  const conditions = wire.when as unknown[];
+  const isClassify = (
+    condition: unknown
+  ): condition is Record<string, unknown> =>
+    isRecord(condition) && typeof condition.classify === "string";
+  for (const condition of conditions) {
+    if (!isClassify(condition) || condition.model === undefined) continue;
+    const pin = pins
+      .get(classifyIdentity(condition))
+      ?.find((entry) => !entry.taken && entry.model === condition.model);
+    if (pin) pin.taken = true;
   }
   return {
     ...wire,
-    when: (wire.when as unknown[]).map((condition) => {
-      if (
-        !isRecord(condition) ||
-        typeof condition.classify !== "string" ||
-        condition.model !== undefined
-      ) {
+    when: conditions.map((condition) => {
+      if (!isClassify(condition) || condition.model !== undefined) {
         return condition;
       }
-      const model = pinned.get(classifyIdentity(condition))?.shift();
-      return model === undefined ? condition : { ...condition, model };
+      const pin = pins
+        .get(classifyIdentity(condition))
+        ?.find((entry) => !entry.taken);
+      if (!pin) return condition;
+      pin.taken = true;
+      return { ...condition, model: pin.model };
     }),
   };
+}
+
+/**
+ * Conditions all have to hold, so their order does not change a rule: compare
+ * them as a set, and leave a stored rule alone when only the order differs.
+ */
+function orderFree(value: Record<string, unknown>): Record<string, unknown> {
+  return Array.isArray(value.when)
+    ? { ...value, when: value.when.map(canonical).sort() }
+    : value;
 }
 
 export function diffPolicies(
@@ -622,8 +649,8 @@ export function diffPolicies(
       ? "create"
       : !current.invalid &&
           current.collection === policy.collection &&
-          canonical(comparable(current.collection, current.rule)) ===
-            canonical(wire)
+          canonical(orderFree(comparable(current.collection, current.rule))) ===
+            canonical(orderFree(wire))
         ? "noop"
         : "update";
     rows.push({

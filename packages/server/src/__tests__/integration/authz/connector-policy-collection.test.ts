@@ -1798,6 +1798,15 @@ describe("connected app caller identity", () => {
       // A changed condition is a new condition; a model the config names wins.
       expect(await reconcile(declared([{ ...payment, model: "fake-model/fake-2" }]))).toEqual(["update"]);
       expect(await stored()).toEqual([{ ...payment, model: "fake-model/fake-2" }]);
+      // Two identical classifiers on different models: a named model claims its own pin first.
+      const a = { ...payment, model: "fake-model/fake-1" };
+      const b = { ...payment, model: "fake-model/fake-2" };
+      expect(await reconcile(declared([a, b]))).toEqual(["update"]);
+      expect(await stored()).toEqual([a, b]);
+      for (const when of [[a, payment], [payment, a], [payment, b]]) {
+        expect(await reconcile(declared(when))).toEqual(["noop"]);
+      }
+      expect(await stored()).toEqual([a, b]);
     });
 
     it("recovers after provider resolution fails during a half-open probe", async () => {
