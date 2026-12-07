@@ -18,7 +18,6 @@ import {
 	resolveConnectorPolicy,
 	upsertEntityApprovalPolicy,
 	validatePolicyKindAndNote,
-	withConnectorPolicyTransaction,
 } from "../authz/entity-policy";
 import {
 	configKeyHeldElsewhere,
@@ -39,6 +38,7 @@ import { compileConnectionRowVisibility } from "../authz/connection-visibility";
 import type { PolicyCallFacts, PolicyCodeResult } from "../authz/policy-code";
 import { evaluatePolicyCodeConditions } from "../policies/custom";
 import { qualifiedOperationKey } from "../tools/admin/manage_operations/handlers/shared";
+import { policyDryRun, policyWriteTransaction } from "./policy-dry-run";
 
 export function serializeEntityApprovalPolicy(policy: EntityApprovalPolicy) {
 	return {
@@ -300,7 +300,9 @@ export async function writePermissionPolicy(c: Context) {
 	const deleting = c.req.method === "DELETE";
 	let input: unknown;
 	try {
-		input = deleting ? c.req.query() : await c.req.json();
+		// A DELETE names its rule in the query, beside `dry_run`.
+		const { dry_run: _dryRun, ...query } = deleting ? c.req.query() : {};
+		input = deleting ? query : await c.req.json();
 	} catch {
 		input = undefined;
 	}
@@ -311,6 +313,9 @@ export async function writePermissionPolicy(c: Context) {
 	if (authError) return authError;
 	const organizationId = c.get("organizationId");
 	if (!organizationId) return c.json({ error: "Organization context required" }, 401);
+	// Only the organization's rules take a dry run (`?dry_run=1`); an agent's are unchanged.
+	const dryRun = agentId ? false : policyDryRun(c);
+	if (dryRun instanceof Response) return dryRun;
 	if (input === undefined) return invalid(c, "Request body must be JSON.");
 	if (!input || typeof input !== "object" || Array.isArray(input))
 		return invalid(c, "Request body must be a JSON object.");
@@ -352,12 +357,7 @@ export async function writePermissionPolicy(c: Context) {
 		const targetError = await validateConnectorPolicyTarget(organizationId, policy, c.get("user")?.id ?? null);
 		if (targetError) return invalid(c, targetError);
 	}
-	const result = await withConnectorPolicyTransaction(organizationId, async (tx) => {
-		if (policy.configKey) {
-			const taken = await configKeyHeldElsewhere(tx, organizationId, [policy.configKey], (row) =>
-				row.resource_class === "entity_schema" && row.principal_kind === null);
-			if (taken !== null) return configKeyTaken(c, taken);
-		}
+	const result = await policyWriteTransaction(c, organizationId, dryRun, async (tx) => {
 		// A rule declared in lobu.config and one set here never decide the same action of one scope.
 		if (!deleting) {
 			const coverage = policyCoverageKey(policy);
@@ -371,15 +371,24 @@ export async function writePermissionPolicy(c: Context) {
 					: scopeConflict(c, twin.configKey!, null);
 			}
 		}
-		return deleting
+		// Checked last, as in every policy collection: a key that another
+		// collection holds is the only conflict lobu apply's dry run expects,
+		// for an entry it moves there first.
+		if (policy.configKey) {
+			const taken = await configKeyHeldElsewhere(tx, organizationId, [policy.configKey], (row) =>
+				row.resource_class === "entity_schema" && row.principal_kind === null);
+			if (taken !== null) return configKeyTaken(c, taken);
+		}
+		return c.json(deleting
 			? { deleted: await deleteEntityApprovalPolicy({ ...policy, organizationId }, tx) }
-			: { policy: serializeEntityApprovalPolicy(await upsertEntityApprovalPolicy(organizationId, policy, tx)) };
+			: { policy: serializeEntityApprovalPolicy(await upsertEntityApprovalPolicy(organizationId, policy, tx)) });
 	});
-	if (result instanceof Response) return result;
-	invalidationEmitter.emit(organizationId, {
-		keys: ["write-permissions", "agent-permissions"],
-	});
-	return c.json(result);
+	if (result.status === 200 && !dryRun) {
+		invalidationEmitter.emit(organizationId, {
+			keys: ["write-permissions", "agent-permissions"],
+		});
+	}
+	return result;
 }
 
 type Effects = Partial<Record<WriteAction, WriteEffect>>;

@@ -53,7 +53,8 @@ async function customDescription(source: string) {
 export function quotaCollectionAccess(c: Context) {
   const denied = requireHumanWorkspaceAdmin(c, { acceptScopedToken: POLICY_WRITE_SCOPE });
   if (denied) return denied;
-  if (Object.keys(c.req.queries()).some((k) => k !== "hook"))
+  // A write may be a dry run (`?dry_run=1`), checked by the write itself.
+  if (Object.keys(c.req.queries()).some((k) => k !== "hook" && !(k === "dry_run" && c.req.method === "PUT")))
     return c.json({ error: "invalid_request", message: "Usage limits apply to the workspace." }, 400);
   return undefined;
 }

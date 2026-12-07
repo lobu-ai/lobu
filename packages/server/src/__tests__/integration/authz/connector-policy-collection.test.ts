@@ -53,8 +53,8 @@ function request(method: string, route: string, body?: unknown, token?: string) 
 }
 // Rule ids are stored identity; scope assertions compare the rest.
 const withoutIds = (rules: Array<Record<string, unknown>>) => rules.map(({ id: _id, ...rule }) => rule);
-async function snapshot(token?: string) {
-  const response = await request("GET", path(), undefined, token);
+async function snapshot(token?: string, query = "") {
+  const response = await request("GET", path() + query, undefined, token);
   expect(response.status).toBe(200);
   return response.json();
 }
@@ -1662,6 +1662,83 @@ describe("policies managed in code", () => {
     expect(repaired.status).toBe(200);
     expect((await repaired.json()).rules).toEqual(saved.rules);
     expect((await policyRow(keyed.config_key)).id).toBe(row.id);
+  });
+
+  it("dry-runs every policy collection write: the real write's checks and statuses, and nothing written", async () => {
+    const pat = await configPat();
+    const sql = getTestDb();
+    const connectorKey = "dry-run-fixture";
+    await createTestConnectorDefinition({ key: connectorKey, name: "Dry run fixture", organization_id: org.id });
+    await sql`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
+    const state = async () => ({
+      rows: (await sql`SELECT id, config_key, hook, condition, updated_at FROM write_approval_policies WHERE organization_id = ${org.id} ORDER BY id`),
+      changes: Number((await sql`SELECT count(*) AS n FROM events WHERE organization_id = ${org.id} AND semantic_type = 'change'`)[0].n),
+    });
+    const dry = (method: string, route: string, body?: unknown, token?: string) =>
+      request(method, route + (route.includes("?") ? "&" : "?") + "dry_run=1", body, token);
+    const quota = path() + "?hook=operation_quota";
+    const limit = { config_key: "dry-budget", max_calls: 2, targets: [{ operation_key: connectorKey + "::lookup" }], window: { kind: "fixed", seconds: 900 } };
+    const rule = { config_key: "dry-rule", operation_category: "write", effect: "approval" };
+    const message = { config_key: "dry-replies", hook: "reply_out", effect: "deny", kind: "guardrail", when: [{ scan: "secrets", field: "" }] };
+    const schema = { resource_class: "entity_schema", effects: { delete_type: "approval" }, config_key: "dry-schema" };
+    const before = await state();
+    const ok = { dry_run: true, ok: true };
+    // Each collection accepts a valid write as a dry run, and nothing changes.
+    for (const [route, body] of [
+      [path(), { revision: (await snapshot(pat)).revision, rules: [rule] }],
+      [`${path()}?principal_kind=agent`, { revision: (await snapshot(pat, "?principal_kind=agent")).revision, rules: [{ ...rule, kind: "guardrail" }] }],
+      [`${path()}?hook=reply_out`, { revision: (await snapshot(pat, "?hook=reply_out")).revision, rules: [message] }],
+      [quota, { revision: (await (await request("GET", quota, undefined, pat)).json()).revision, rules: [limit] }],
+    ] as const) {
+      const response = await dry("PUT", route, body, pat);
+      expect(response.status, `${route}: ${await response.clone().text()}`).toBe(200);
+      expect(await response.json()).toEqual(ok);
+    }
+    const schemaDry = await dry("PUT", `/api/${org.slug}/write-permissions`, schema, pat);
+    expect(schemaDry.status, await schemaDry.clone().text()).toBe(200);
+    expect(await schemaDry.json()).toEqual(ok);
+    expect(await state()).toEqual(before);
+
+    // A failing dry run returns the real write's status and body.
+    const quotaRevision = (await (await request("GET", quota, undefined, pat)).json()).revision;
+    const badLimit = { ...limit, max_calls: 0 };
+    const real = await request("PUT", quota, { revision: quotaRevision, rules: [badLimit] }, pat);
+    const dryBad = await dry("PUT", quota, { revision: quotaRevision, rules: [badLimit] }, pat);
+    expect(dryBad.status).toBe(400);
+    expect(await dryBad.json()).toEqual(await real.json());
+    const stale = await dry("PUT", path(), { revision: "0".repeat(64), rules: [rule] }, pat);
+    expect(stale.status).toBe(409);
+    expect((await stale.json()).error).toBe("policy_conflict");
+    // A web session may not set a config key, dry run or not.
+    const fromSession = await dry("PUT", path(), { revision: (await snapshot()).revision, rules: [rule] });
+    expect(fromSession.status).toBe(409);
+    expect((await fromSession.json()).error).toBe("managed_in_code");
+    // A token without policies:write is refused exactly as the real write refuses it.
+    const plain = (await createTestPAT(owner.id, org.id, { scope: "mcp:read mcp:write mcp:admin" })).token;
+    const realDenied = await request("PUT", path(), { revision: (await snapshot()).revision, rules: [rule] }, plain);
+    const dryDenied = await dry("PUT", path(), { revision: (await snapshot()).revision, rules: [rule] }, plain);
+    expect(dryDenied.status).toBe(realDenied.status);
+    expect(await dryDenied.json()).toEqual(await realDenied.json());
+    expect((await dry("PUT", path() + "?dry_run=1", { revision: (await snapshot(pat)).revision, rules: [] }, pat)).status).toBe(400);
+    expect((await request("PUT", path() + "?dry_run=true", { revision: (await snapshot(pat)).revision, rules: [] }, pat)).status).toBe(400);
+    expect(await state()).toEqual(before);
+
+    // The real writes store the same requests and record their changes; a dry-run delete removes nothing.
+    expect((await request("PUT", quota, { revision: quotaRevision, rules: [limit] }, pat)).status).toBe(200);
+    expect((await request("PUT", `/api/${org.slug}/write-permissions`, schema, pat)).status).toBe(200);
+    const written = await state();
+    expect(written.rows.flatMap(row => row.config_key ?? [])).toEqual(["dry-budget", "dry-schema"]);
+    expect(written.changes).toBeGreaterThan(before.changes);
+    const deleteSchema = `/api/${org.slug}/write-permissions?resource_class=entity_schema&config_key=dry-schema`;
+    const dryDelete = await request("DELETE", `${deleteSchema}&dry_run=1`, undefined, pat);
+    expect(dryDelete.status, await dryDelete.clone().text()).toBe(200);
+    expect(await dryDelete.json()).toEqual(ok);
+    const dryClear = await dry("PUT", quota, { revision: (await (await request("GET", quota, undefined, pat)).json()).revision, rules: [] }, pat);
+    expect(await dryClear.json()).toEqual(ok);
+    expect(await state()).toEqual(written);
+    expect((await request("DELETE", deleteSchema, undefined, pat)).status).toBe(200);
+    expect((await state()).rows.flatMap(row => row.config_key ?? [])).toEqual(["dry-budget"]);
   });
 
   it("stores what lobu apply sends for every policy kind, reads it back unchanged, and prunes only keyed rows", async () => {
