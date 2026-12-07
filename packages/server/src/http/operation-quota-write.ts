@@ -4,15 +4,23 @@ import { z } from "zod";
 import { compileConnectionRowVisibility } from "../authz/connection-visibility";
 import { withConnectorPolicyTransaction } from "../authz/entity-policy";
 import {
+  keyedBudgetId,
   matchesQuota,
   quotaBudgetId,
   maxOverlappingQuotas,
   quotaConfig,
   quotaMode,
-  quotaScopeKey,
   type QuotaRule,
   readQuotaRules,
 } from "../authz/operation-quota";
+import {
+  configKeyHeldElsewhere,
+  configKeyTaken,
+  managedInCode,
+  parseConfigKey,
+  touchedConfigKey,
+  writesConfigKeys,
+} from "../authz/policy-config-key";
 import { getDb } from "../db/client";
 import { emit } from "../events/emitter";
 import { listOperations } from "../operations/connector-operations";
@@ -22,7 +30,18 @@ import { quotaCollectionAccess, quotaSnapshot } from "./operation-quota";
 
 const ruleInput = quotaConfig
   .partial({ budget_id: true, per: true, keep_call_history: true })
-  .extend({ on_exceed: quotaMode.optional() });
+  .extend({
+    on_exceed: quotaMode.optional(),
+    config_key: z.string().optional().transform((key, ctx) => {
+      if (key === undefined) return undefined;
+      try {
+        return parseConfigKey(key, "config_key");
+      } catch (err) {
+        ctx.addIssue({ code: "custom", message: (err as Error).message });
+        return z.NEVER;
+      }
+    }),
+  });
 const put = z
   .object({
     revision: z.string().regex(/^[0-9a-f]{64}$/),
@@ -34,15 +53,20 @@ const put = z
 type Target = QuotaRule["targets"][number];
 const targetKey = (target: Target) => JSON.stringify([target.operation_key, target.connection_id ?? null]);
 
-function resolveRules(inputs: z.infer<typeof ruleInput>[], existing: QuotaRule[]) {
+function resolveRules(org: string, inputs: z.infer<typeof ruleInput>[], existing: QuotaRule[]) {
   const old = new Map(existing.map((r) => [r.budget_id, r]));
   const seen = new Set<string>();
   const scopes = new Map<string, Set<number | undefined>>();
   const rules = inputs.map((input) => {
-    const saved = input.budget_id ? old.get(input.budget_id) : undefined;
-    if (input.budget_id && (!saved || seen.has(input.budget_id)))
-      throw Error("Unknown or duplicate budget ID.");
-    if (saved && input.per !== undefined && input.per !== saved.per)
+    // A declared limit's id follows from its key, so re-applying it keeps its counters.
+    const keyedId = input.config_key === undefined ? undefined : keyedBudgetId(org, input.config_key);
+    if (keyedId && input.budget_id && input.budget_id !== keyedId)
+      throw Error(`budget_id does not belong to config_key "${input.config_key}".`);
+    const id = keyedId ?? input.budget_id;
+    const saved = id ? old.get(id) : undefined;
+    if (id && ((!saved && !keyedId) || seen.has(id)))
+      throw Error(keyedId ? `Duplicate config_key "${input.config_key}".` : "Unknown or duplicate budget ID.");
+    if (saved && !keyedId && input.per !== undefined && input.per !== saved.per)
       throw Error("Create a new limit to change how calls are grouped.");
     const targets = [...input.targets].sort((a, b) => targetKey(a).localeCompare(targetKey(b)));
     const named = new Map<string, Set<number | undefined>>();
@@ -56,7 +80,7 @@ function resolveRules(inputs: z.infer<typeof ruleInput>[], existing: QuotaRule[]
       all.add(connection_id);
       scopes.set(operation_key, all);
     }
-    const budget_id = saved?.budget_id ?? randomUUID();
+    const budget_id = keyedId ?? saved?.budget_id ?? randomUUID();
     seen.add(budget_id);
     return {
       ...quotaConfig.parse({
@@ -68,6 +92,7 @@ function resolveRules(inputs: z.infer<typeof ruleInput>[], existing: QuotaRule[]
         keep_call_history: input.keep_call_history ?? saved?.keep_call_history ?? false,
       }),
       on_exceed: input.on_exceed ?? saved?.on_exceed ?? "deny",
+      ...(input.config_key === undefined ? {} : { config_key: input.config_key }),
     };
   });
   return { rules, scopes };
@@ -147,9 +172,19 @@ export async function replaceQuotaCollection(c: Context) {
     return invalid("delete_invalid may only name each unreadable limit once.");
   let desired: ReturnType<typeof resolveRules>;
   try {
-    desired = resolveRules(body.rules, existing);
+    desired = resolveRules(org, body.rules, existing);
   } catch (err) {
     return invalid((err as Error).message);
+  }
+  // Limits declared in lobu.config change only through lobu apply.
+  if (!writesConfigKeys(c)) {
+    const keyed = (rules: QuotaRule[]) =>
+      new Map(rules.flatMap((rule) => (rule.config_key ? [[rule.config_key, JSON.stringify(rule)] as const] : [])));
+    const touched =
+      touchedConfigKey(keyed(existing), keyed(desired.rules)) ??
+      unreadable.find((rule) => rule.config_key && deleteInvalid.has(rule.budget_id))?.config_key ??
+      null;
+    if (touched !== null) return managedInCode(c, touched);
   }
   const problem = await validateTargets(org, editor, desired.rules, existing);
   if (problem) return invalid(problem);
@@ -178,16 +213,23 @@ export async function replaceQuotaCollection(c: Context) {
   const result = await withConnectorPolicyTransaction(org, async (tx) => {
     const { rules: before, revision: current } = await readQuotaRules(tx, org);
     if (body.revision !== current) return conflict();
+    const taken = await configKeyHeldElsewhere(
+      tx,
+      org,
+      desired.rules.flatMap((rule) => rule.config_key ?? []),
+      (row) => row.hook === "operation_quota",
+    );
+    if (taken !== null) return configKeyTaken(c, taken);
     const old = new Map(before.map((rule) => [rule.budget_id, rule]));
     const next = new Map(desired.rules.map((rule) => [rule.budget_id, rule]));
     const changes = [] as { previous?: QuotaRule; current?: QuotaRule }[];
     for (const [id, current] of next) {
       const previous = old.get(id);
       if (JSON.stringify(previous) === JSON.stringify(current)) continue;
-      const { on_exceed, ...config } = current;
+      const { on_exceed, config_key, ...config } = current;
       const [row] =
-        await tx`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
-        VALUES(${org},'connector_action','guardrail','operation_quota',${tx.json([config])}::jsonb)
+        await tx`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition,config_key)
+        VALUES(${org},'connector_action','guardrail','operation_quota',${tx.json([config])}::jsonb,${config_key ?? null})
         ON CONFLICT (organization_id,scope_key) DO UPDATE SET condition=excluded.condition,updated_at=now() RETURNING id`;
       await tx`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${row.id},'execute',${on_exceed})
         ON CONFLICT(policy_id,action) DO UPDATE SET effect=excluded.effect`;
@@ -195,12 +237,12 @@ export async function replaceQuotaCollection(c: Context) {
     }
     for (const [id, previous] of old)
       if (!next.has(id)) {
-        await tx`DELETE FROM write_approval_policies WHERE organization_id=${org} AND hook='operation_quota' AND scope_key=${quotaScopeKey(id)}`;
+        await tx`DELETE FROM write_approval_policies WHERE organization_id=${org} AND hook='operation_quota' AND condition#>>'{0,budget_id}'=${id}`;
         changes.push({ previous });
       }
     // The revision covers stored rows, so these are still the unreadable ones named.
     for (const budget_id of deleteInvalid) {
-      await tx`DELETE FROM write_approval_policies WHERE organization_id=${org} AND hook='operation_quota' AND scope_key=${quotaScopeKey(budget_id)}`;
+      await tx`DELETE FROM write_approval_policies WHERE organization_id=${org} AND hook='operation_quota' AND condition#>>'{0,budget_id}'=${budget_id}`;
       await insertConfigChangeEventInTransaction(
         {
           organizationId: org,
