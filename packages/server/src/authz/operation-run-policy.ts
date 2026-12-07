@@ -1,5 +1,5 @@
 import { createSpan } from '@lobu/core';
-import { admitOperationQuota, evaluateRunQuotaPolicies, runPolicyCall } from './operation-quota-admission';
+import { admitOperationQuota, evaluateRunQuotaPolicies, type QuotaBlock, runPolicyCall } from './operation-quota-admission';
 import { evaluatePolicyCodeConditions, PolicyEvaluationNeeded } from '../policies/custom';
 import { BROWSER_VERIFY_OPERATION } from '@lobu/connector-sdk';
 import { resolveAutomationConnectionVisibilityUserId } from './automation-connection-visibility';
@@ -308,6 +308,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
     code: { mode: 'claim' } });
   if (policy === null) return true;
   let quotaRefusal: string | undefined;
+  let quotaCard: QuotaBlock['quota'];
   if (runClearedHold(policy.effect, run)) {
     if (policy.reason === 'parent_approval' || run.dry_run) return true;
     const span = createSpan('operation.quota.admission', {
@@ -324,6 +325,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
       }
       if (typeof admitted === 'boolean') return admitted;
       quotaRefusal = admitted.refused;
+      quotaCard = admitted.quota;
     } catch (err) {
       span?.setAttribute('lobu.operation.lock_timeout', (err as { code?: string }).code === '55P03');
       span?.setAttribute('lobu.operation.policy_evaluation_needed', err instanceof PolicyEvaluationNeeded);
@@ -368,6 +370,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
     policy: explainConnectorPolicy(quotaRefusal ? { ...policy, effect: 'deny' } : policy, await resolvePolicyPrincipal(sql, organizationId,
       { kind: run.policy_principal_kind, id: run.policy_principal_id })),
     ...(resolved ? connectorApprovalMetadata(connectionName, resolved.operation, run.action_input ?? {}) : {}),
+    ...(quotaCard ? { quota: quotaCard } : {}),
   };
   let cardId = await supersedeActionEvent(runId, organizationId, status, title, message, metadata, null, sql);
   if (cardId === undefined) {
