@@ -1790,9 +1790,12 @@ describe("connected app caller identity", () => {
       // An unchanged config plans a no-op, even after the workspace default moves.
       await getTestDb()`UPDATE inference_providers SET capabilities = jsonb_set(capabilities, '{text,model}', '"fake-2"') WHERE organization_id = ${org.id} AND slug = 'fake-model'`;
       expect(await reconcile(declared([payment]))).toEqual(["noop"]);
-      // Another edit keeps the pinned model; a model the config names wins.
-      expect(await reconcile(declared([{ ...payment, is: ["chitchat", "payment"] }]))).toEqual(["update"]);
-      expect(await stored()).toEqual([{ ...payment, is: ["chitchat", "payment"], model: "fake-model/fake-1" }]);
+      // Inserting a predicate before the unchanged classifier keeps its pin, wherever it moves.
+      const present = { field: "/to", op: "exists" };
+      expect(await reconcile(declared([present, payment]))).toEqual(["update"]);
+      expect(await stored()).toEqual([present, { ...payment, model: "fake-model/fake-1" }]);
+      expect(await reconcile(declared([present, payment]))).toEqual(["noop"]);
+      // A changed condition is a new condition; a model the config names wins.
       expect(await reconcile(declared([{ ...payment, model: "fake-model/fake-2" }]))).toEqual(["update"]);
       expect(await stored()).toEqual([{ ...payment, model: "fake-model/fake-2" }]);
     });

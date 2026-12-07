@@ -559,33 +559,47 @@ function comparable(
   return rest;
 }
 
+/** A classify condition's identity: classifier, field and accepted values, as the server hashes it for replay. */
+function classifyIdentity(condition: Record<string, unknown>): string {
+  return canonical([
+    condition.classify,
+    condition.field,
+    Array.isArray(condition.is) ? [...condition.is].sort() : condition.is,
+  ]);
+}
+
 /**
  * A classify condition without a `model` runs on the model the server pinned
- * when it was first stored. Keep that pin for the same classifier, so an
- * unchanged config plans a no-op and an unrelated apply never re-pins it to a
- * newer workspace default. A model the config names wins.
+ * when it was first stored. Keep that pin for the stored condition with the
+ * same identity, wherever it sits in the list, so an unchanged condition plans
+ * a no-op and an unrelated edit never re-pins it to a newer workspace default.
+ * Stored conditions sharing an identity are matched in order. A model the
+ * config names wins.
  */
 function keepStoredModels(
   wire: Record<string, unknown>,
   stored: Record<string, unknown>
 ): Record<string, unknown> {
   if (!Array.isArray(wire.when) || !Array.isArray(stored.when)) return wire;
-  const previous = stored.when as unknown[];
+  const pinned = new Map<string, string[]>();
+  for (const before of stored.when as unknown[]) {
+    if (!isRecord(before) || typeof before.classify !== "string") continue;
+    if (typeof before.model !== "string") continue;
+    const identity = classifyIdentity(before);
+    pinned.set(identity, [...(pinned.get(identity) ?? []), before.model]);
+  }
   return {
     ...wire,
-    when: (wire.when as unknown[]).map((condition, index) => {
-      const before = previous[index];
+    when: (wire.when as unknown[]).map((condition) => {
       if (
         !isRecord(condition) ||
         typeof condition.classify !== "string" ||
-        condition.model !== undefined ||
-        !isRecord(before) ||
-        before.classify !== condition.classify ||
-        typeof before.model !== "string"
+        condition.model !== undefined
       ) {
         return condition;
       }
-      return { ...condition, model: before.model };
+      const model = pinned.get(classifyIdentity(condition))?.shift();
+      return model === undefined ? condition : { ...condition, model };
     }),
   };
 }
