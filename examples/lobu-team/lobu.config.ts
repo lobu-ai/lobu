@@ -47,7 +47,7 @@ const task = defineEntityType({
     }),
     priority: Type.Optional(
       Type.Unsafe({
-        enum: ["high", "medium", "low"],
+        enum: ["critical", "high", "medium", "low"],
         type: "string",
         title: "Priority",
         "x-facet": true,
@@ -212,7 +212,7 @@ const issue = defineEntityType({
     }),
     priority: Type.Optional(
       Type.Unsafe({
-        enum: ["high", "medium", "low"],
+        enum: ["critical", "high", "medium", "low"],
         type: "string",
         title: "Priority",
         "x-facet": true,

@@ -302,6 +302,63 @@ describe("issue creation gate", () => {
     expect(trickle).not.toHaveProperty("alert");
   });
 
+  test("critical reach creates even during a full hour and promotes an open issue", () => {
+    const broad = occ({ max_orgs: 10, max_users: 0 });
+    expect(plan([broad], [], 5)[0]).toMatchObject({
+      action: "create",
+      metadata: { priority: "critical" },
+    });
+    expect(plan([broad], [issue()])[0]).toMatchObject({
+      action: "update",
+      metadata: { priority: "critical" },
+    });
+    expect(plan([{ ...broad, max_orgs: 9 }], [])[0]).toMatchObject({
+      metadata: { priority: "high" },
+    });
+    const blocked = occ({
+      request: "POST /api/auth/sign-in",
+      max_orgs: 0,
+      max_users: 2,
+    });
+    expect(plan([blocked], [])[0]).toMatchObject({
+      metadata: { priority: "critical" },
+    });
+    expect(plan([{ ...blocked, max_users: 1 }], [])[0]).toMatchObject({
+      metadata: { priority: "high" },
+    });
+    expect(
+      plan([{ ...blocked, kind: "user", seen_24h: 25 }], [])[0]
+    ).toMatchObject({ metadata: { priority: "low" } });
+  });
+
+  test("still-qualified deferrals keep FIFO order ahead of a new burst", () => {
+    const a = occ({ fingerprint: FP(1), last_seen: ago(3), seen_2h: 0 });
+    const b = occ({ ...a, fingerprint: FP(2), seen_24h: 20 });
+    const newcomer = occ({ fingerprint: FP(3), seen_24h: 200 });
+    const changes = planIssueChanges([newcomer, b, a], [], NOW, 4, [
+      a.fingerprint,
+      b.fingerprint,
+    ]);
+    expect(changes.map((c) => [c.fingerprint, c.action])).toEqual([
+      [a.fingerprint, "create"],
+      [b.fingerprint, "defer"],
+      [newcomer.fingerprint, "defer"],
+    ]);
+    expect(
+      planIssueChanges([{ ...a, seen_24h: 1 }], [], NOW, 0, [a.fingerprint])
+    ).toEqual([]);
+  });
+
+  test("expired reach releases the critical priority on a quiet issue", () => {
+    const quiet = issue({ priority: "critical", last_seen: ago(25) });
+    expect(plan([], [quiet])[0]).toMatchObject({
+      metadata: { priority: "medium", affected_orgs: 0 },
+    });
+    expect(
+      plan([], [{ ...quiet, request: "GET /connect/consent" }])[0]
+    ).toMatchObject({ metadata: { priority: "high" } });
+  });
+
   test("the hourly quota defers the quietest new fingerprints", () => {
     const many = Array.from({ length: 7 }, (_, n) =>
       occ({ fingerprint: FP(n + 1), seen_24h: 10 + n })
@@ -553,6 +610,7 @@ describe("runIssueTracker", () => {
     const trace = "a".repeat(32);
     const sql: string[] = [];
     const client = {
+      operations: { listRuns: async () => ({ runs: [] }) },
       query: async (text: string) => {
         sql.push(text);
         if (text.includes("issue_occurrences_hourly"))
@@ -663,6 +721,7 @@ describe("runIssueTracker", () => {
 
   test("a failed health sweep never blocks occurrence ingestion", async () => {
     const client = {
+      operations: { listRuns: async () => ({ runs: [] }) },
       query: async (text: string) => {
         if (text.includes("issue_occurrences_hourly"))
           return [
@@ -715,6 +774,7 @@ describe("runIssueTracker", () => {
     const notices: Array<{ title?: string }> = [];
     const created: Array<{ entity_type?: string }> = [];
     const client = {
+      operations: { listRuns: async () => ({ runs: [] }) },
       query: async (text: string) => {
         if (text.includes("SELECT created_by FROM automations"))
           throw new Error(
