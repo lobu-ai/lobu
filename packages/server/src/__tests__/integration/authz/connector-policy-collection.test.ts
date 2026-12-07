@@ -1011,7 +1011,7 @@ describe("policies managed in code", () => {
     const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
     const reconcile = async (policies: unknown[], prune = false) => {
       // The policies:write token reads every collection, including the schema floor.
-      const remote = await fetchRemotePolicies(client, true);
+      const remote = await fetchRemotePolicies(client);
       const rows = diffPolicies(mapPolicies(policies), remote, prune);
       await applyPolicies(client, rows, remote, () => {});
       return rows.map(row => [row.id, row.verb]);
@@ -1033,8 +1033,46 @@ describe("policies managed in code", () => {
       .map(row => row.config_key)).toEqual(["no-secrets-out"]);
     // Without policies:write, the first read stops apply.
     const plain = (await createTestPAT(owner.id, org.id, { scope: "mcp:read mcp:write mcp:admin" })).token;
-    await expect(fetchRemotePolicies(new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: plain }), false))
+    await expect(fetchRemotePolicies(new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: plain })))
       .rejects.toThrow("Mint a policies:write token in Settings and run `lobu login --token <pat>`.");
+  });
+
+  it("moves a key between collections when its kind changes, without prune, including a swap", async () => {
+    const pat = await configPat();
+    const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
+    const reconcile = async (policies: unknown[]) => {
+      const remote = await fetchRemotePolicies(client);
+      const rows = diffPolicies(mapPolicies(policies), remote, false);
+      await applyPolicies(client, rows, remote, () => {});
+      return rows.map(row => [row.id, row.verb]);
+    };
+    const where = async () => Object.fromEntries((await getTestDb()`SELECT config_key, resource_class, hook, principal_kind
+      FROM write_approval_policies WHERE organization_id = ${org.id} AND config_key IS NOT NULL`)
+      .map(row => [row.config_key, [row.resource_class, row.hook, row.principal_kind]]));
+    const page = await (await put(path(), (await snapshot()).revision, [{ operation_category: "read", effect: "approval" }])).json();
+    const first = [
+      { key: "moving-rule", kind: "rule", category: "write", mode: "block" },
+      { key: "moving-schema", kind: "schema_rule", action: "delete_type", mode: "ask" },
+      { key: "swap-a", kind: "rule", category: "destructive", mode: "block" },
+      { key: "swap-b", kind: "rule", appliesTo: "apps", category: "write", mode: "ask" },
+    ];
+    expect(await reconcile(first)).toEqual(first.map(entry => [entry.key, "create"]));
+    const second = [
+      { key: "moving-rule", kind: "message_rule", hook: "reply_out", mode: "block" },
+      { key: "moving-schema", kind: "rule", category: "write", mode: "ask", appliesTo: "apps", note: "Was a schema rule." },
+      { key: "swap-a", kind: "rule", appliesTo: "apps", category: "destructive", mode: "block" },
+      { key: "swap-b", kind: "rule", category: "write", mode: "ask" },
+    ];
+    // swap-b moves into the workspace collection as moving-rule leaves it, and back the other way for apps.
+    expect(await reconcile(second)).toEqual(second.map(entry => [entry.key, "update"]));
+    expect(await where()).toEqual({
+      "moving-rule": ["connector_action", "reply_out", null],
+      "moving-schema": ["connector_action", "operation", "app"],
+      "swap-a": ["connector_action", "operation", "app"],
+      "swap-b": ["connector_action", "operation", null],
+    });
+    expect(await reconcile(second)).toEqual(second.map(entry => [entry.key, "noop"]));
+    expect((await snapshot()).rules).toContainEqual(page.rules[0]);
   });
 
   it("keys schema rules to lobu.config through a policies:write token only", async () => {
@@ -1732,6 +1770,32 @@ describe("connected app caller identity", () => {
     }
     const exact = () => ({ connection_id: connectionId, operation_key: "app-policy::needs_approval" });
     const payment = { classify: "topic", field: "/body", is: ["payment"] };
+
+    it("keeps the model a declared classify condition was pinned to, unless the config names one", async () => {
+      await addClassifier();
+      await addModelProvider();
+      const pat = await createTestPAT(owner.id, org.id, { scope: "policies:write" });
+      const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat.token });
+      const reconcile = async (policies: unknown[]) => {
+        const remote = await fetchRemotePolicies(client);
+        const rows = diffPolicies(mapPolicies(policies), remote, false);
+        await applyPolicies(client, rows, remote, () => {});
+        return rows.map(row => row.verb);
+      };
+      const stored = async () => (await listEntityApprovalPolicies(org.id, "connector_action"))
+        .find(policy => policy.configKey === "no-payments")?.condition;
+      const declared = (when: unknown[]) => [{ key: "no-payments", kind: "rule", category: "write", mode: "block", when }];
+      expect(await reconcile(declared([{ ...payment, is: ["payment"] }]))).toEqual(["create"]);
+      expect(await stored()).toEqual([{ ...payment, model: "fake-model/fake-1" }]);
+      // An unchanged config plans a no-op, even after the workspace default moves.
+      await getTestDb()`UPDATE inference_providers SET capabilities = jsonb_set(capabilities, '{text,model}', '"fake-2"') WHERE organization_id = ${org.id} AND slug = 'fake-model'`;
+      expect(await reconcile(declared([payment]))).toEqual(["noop"]);
+      // Another edit keeps the pinned model; a model the config names wins.
+      expect(await reconcile(declared([{ ...payment, is: ["chitchat", "payment"] }]))).toEqual(["update"]);
+      expect(await stored()).toEqual([{ ...payment, is: ["chitchat", "payment"], model: "fake-model/fake-1" }]);
+      expect(await reconcile(declared([{ ...payment, model: "fake-model/fake-2" }]))).toEqual(["update"]);
+      expect(await stored()).toEqual([{ ...payment, model: "fake-model/fake-2" }]);
+    });
 
     it("recovers after provider resolution fails during a half-open probe", async () => {
       await addClassifier();

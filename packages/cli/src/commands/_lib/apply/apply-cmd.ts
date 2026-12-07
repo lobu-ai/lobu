@@ -455,11 +455,7 @@ export async function fetchRemoteSnapshot(
   // anything changes.
   const policies =
     only === undefined && state.policies !== undefined
-      ? await fetchRemotePolicies(
-          client,
-          prune ||
-            state.policies.some((policy) => policy.collection === "schema")
-        )
+      ? await fetchRemotePolicies(client)
       : undefined;
 
   return {

@@ -1037,7 +1037,6 @@ export default defineConfig({
   function policyFetch(policyStatus = 200) {
     const { fetchStub } = makeFetch([]);
     const writes: Array<{ method: string; url: string; body: unknown }> = [];
-    const floorReads: string[] = [];
     const collections: Record<string, unknown> = {
       "": { revision: revision("a"), rules: [PAGE_RULE, OLD_RULE] },
       "?principal_kind=app": { revision: revision("b"), rules: [] },
@@ -1077,11 +1076,16 @@ export default defineConfig({
         return fetchStub(url, init);
       }
       if (method !== "GET") {
-        writes.push({
-          method,
-          url: target.pathname + target.search,
-          body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
-        });
+        const body =
+          typeof init?.body === "string" ? JSON.parse(init.body) : null;
+        writes.push({ method, url: target.pathname + target.search, body });
+        // A replaced collection reads back as written, under a new revision.
+        if (target.pathname.endsWith("/connector-actions")) {
+          collections[target.search] = {
+            revision: revision("z"),
+            rules: body.rules,
+          };
+        }
         return Response.json({ deleted: true });
       }
       if (policyStatus !== 200) {
@@ -1097,7 +1101,6 @@ export default defineConfig({
       if (target.pathname.endsWith("/connector-actions")) {
         return Response.json(collections[target.search]);
       }
-      floorReads.push(target.pathname);
       return Response.json({
         floor: [],
         agent: [
@@ -1110,7 +1113,7 @@ export default defineConfig({
         ],
       });
     }) as typeof fetch;
-    return { stub, writes, floorReads };
+    return { stub, writes };
   }
 
   const NEW_RULE = {
@@ -1196,29 +1199,25 @@ export default defineConfig({
     const dir = mkProject(config("\n  prune: true,"));
     const { stub, writes } = policyFetch();
     await runApply(dir, stub);
-    expect(writes).toContainEqual({
-      method: "PUT",
-      url: "/api/acme/write-permissions/connector-actions",
-      body: { revision: revision("a"), rules: [PAGE_RULE, NEW_RULE] },
-    });
+    const workspace = writes.filter(
+      (write) => write.url === "/api/acme/write-permissions/connector-actions"
+    );
+    // Departures first, against the planned revision; then arrivals on a fresh read.
+    expect(workspace).toEqual([
+      {
+        method: "PUT",
+        url: workspace[0]?.url,
+        body: { revision: revision("a"), rules: [PAGE_RULE] },
+      },
+      {
+        method: "PUT",
+        url: workspace[0]?.url,
+        body: { revision: revision("z"), rules: [PAGE_RULE, NEW_RULE] },
+      },
+    ]);
     expect(writes.map((write) => write.url)).not.toContain(
       "/api/acme/write-permissions/connector-actions?hook=reply_out"
     );
-  });
-
-  test("reads the schema rules only when the config declares one or prunes", async () => {
-    const dir = mkProject(
-      config(
-        "",
-        `[{ key: "ask-before-export", kind: "rule", connector: "hubspot", operation: "export_contacts", mode: "ask", note: "Exports need a human." }]`
-      )
-    );
-    const { stub, writes, floorReads } = policyFetch();
-    await runApply(dir, stub);
-    expect(floorReads).toEqual([]);
-    expect(writes.map((write) => write.url)).toEqual([
-      "/api/acme/write-permissions/connector-actions",
-    ]);
   });
 
   test("a token without policies:write fails before anything changes", async () => {
