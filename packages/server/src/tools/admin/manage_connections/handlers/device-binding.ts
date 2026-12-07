@@ -6,6 +6,7 @@ import { getDb } from '../../../../db/client';
 import { withFailureCode } from '../../../../utils/errors';
 import { describeNonDeviceWorkerId } from '../../../../utils/device-worker-id';
 import { getPrimaryAuthProfileForKind } from '../../../../utils/auth-profiles';
+import type { OAuthCredentialRoute } from '../../../../utils/connector-catalog';
 import {
   DEVICE_WORKER_FRESH_INTERVAL,
   describeDeviceLastSeen,
@@ -40,7 +41,7 @@ import { isManagedAuthLenderSlug } from '../../../../workspace/managed-auth-disc
 export async function isManagedLenderConnect(params: {
   organizationId: string;
   connectorKey: string;
-  provider: string;
+  route: OAuthCredentialRoute;
 }): Promise<boolean> {
   const sql = getDb();
   const orgRows = (await sql`
@@ -52,7 +53,7 @@ export async function isManagedLenderConnect(params: {
     organizationId: params.organizationId,
     connectorKey: params.connectorKey,
     profileKind: 'oauth_app',
-    provider: params.provider,
+    route: params.route,
   });
   return !!managedApp && managedApp.status === 'active';
 }

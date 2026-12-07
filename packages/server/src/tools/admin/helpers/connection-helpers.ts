@@ -20,15 +20,23 @@ import {
   getAuthProfileBySlug,
   getAuthProfileById,
   getPrimaryAuthProfileForKind,
+  oauthAppServesRoute,
   deriveAuthProfileSlug,
   normalizeAuthValues,
   resolveAuthProfileSlugToId,
   summarizeBrowserSessionAuthData,
+  oauthClientKeys,
+  readOAuthAppRouteStamp,
+  releasedOAuthAppValues,
   updateAuthProfile,
 } from '../../../utils/auth-profiles';
 import { CONNECT_TOKEN_EXPIRED_ERROR, createConnectToken } from '../../../utils/connect-tokens';
 import { getConfiguredPublicGatewayUrl } from '../../../utils/public-origin';
-import { catalogDeclaresOAuthCredentialRoute } from '../../../utils/connector-catalog';
+import {
+  catalogDeclaresOAuthCredentialRoute,
+  oauthCredentialRouteKey,
+  type OAuthCredentialRoute,
+} from '../../../utils/connector-catalog';
 import {
   normalizeScopeList,
   readGrantedScopesFromAuthData,
@@ -176,38 +184,29 @@ export function getOAuthCredentialKeys(method: OAuthAuthMethod): {
 }
 
 /**
- * A selected app is authoritative: filling missing fields from deployment
- * credentials could substitute another client or pair one app's ID with
- * another app's secret. Use environment credentials only without an app
- * profile, and only when `deploymentCredentials` says the trusted catalog
- * declares this route (`catalogDeclaresOAuthCredentialRoute`).
+ * The client an OAuth connect or callback uses for one route. A selected app is
+ * authoritative: filling missing fields from deployment credentials could
+ * substitute another client or pair one app's ID with another app's secret.
+ * `deploymentCredentials` says whether the trusted catalog declares this route
+ * (`catalogDeclaresOAuthCredentialRoute`); see `releasedOAuthAppValues` for
+ * what each kind of profile releases.
  */
-export function resolveOAuthAppClientCredentials(params: {
-  appProfileAuthData: unknown;
-  provider: string;
-  clientIdKey?: string;
-  clientSecretKey?: string;
+export async function resolveOAuthAppClientCredentials(params: {
+  organizationId: string;
+  connectorKey: string;
+  appProfile: { connector_key: string | null; auth_data?: unknown; metadata?: unknown } | null | undefined;
+  route: OAuthCredentialRoute;
   deploymentCredentials: boolean;
-}): { clientId: string | null; clientSecret: string | null } {
-  const providerUpper = params.provider.toUpperCase();
-  const clientIdKey =
-    typeof params.clientIdKey === 'string' && params.clientIdKey.trim().length > 0
-      ? params.clientIdKey
-      : `${providerUpper}_CLIENT_ID`;
-  const clientSecretKey =
-    typeof params.clientSecretKey === 'string' && params.clientSecretKey.trim().length > 0
-      ? params.clientSecretKey
-      : `${providerUpper}_CLIENT_SECRET`;
-
-  const authValues = normalizeAuthValues(
-    params.appProfileAuthData ??
-      (params.deploymentCredentials
-        ? { [clientIdKey]: process.env[clientIdKey], [clientSecretKey]: process.env[clientSecretKey] }
-        : {})
-  );
-  const clientId = authValues[clientIdKey] || null;
-  const clientSecret = authValues[clientSecretKey] || null;
-  return { clientId, clientSecret };
+}): Promise<{ clientId: string | null; clientSecret: string | null }> {
+  const { clientIdKey, clientSecretKey } = oauthClientKeys(params.route);
+  const values = await releasedOAuthAppValues({
+    organizationId: params.organizationId,
+    connectorKey: params.connectorKey,
+    appProfile: params.appProfile,
+    route: params.route,
+    catalogRoute: params.deploymentCredentials,
+  });
+  return { clientId: values[clientIdKey] || null, clientSecret: values[clientSecretKey] || null };
 }
 
 /**
@@ -221,14 +220,17 @@ export function resolveOAuthAppClientCredentials(params: {
  * vars login already uses), failing with "Select or create an … app profile
  * first". This closes that gap: when the connector's `clientIdKey` /
  * `clientSecretKey` (defaulting to `${PROVIDER}_CLIENT_ID/_SECRET`) are present
- * in the environment AND no `oauth_app` profile exists for this connector, we
- * persist one so the existing connect + callback flow resolves the client with
- * zero manual entry.
+ * in the environment AND no `oauth_app` profile serves this route, we persist
+ * one so the existing connect + callback flow resolves the client with zero
+ * manual entry. The profile stores no credential, only the catalog route it is
+ * stamped for (`deployment: true`); `releasedOAuthAppValues` reads the env
+ * client for that route alone, so a rotated or removed env is never shadowed
+ * by a stale copy and no other route can reuse it.
  *
- * Idempotent + multi-replica safe: the profile is a Postgres row (upserted by
- * slug); a concurrent racer just upserts the same values. Returns the profile
- * when it resolved/created one, else null (env vars absent → caller falls back
- * to the original "create an app profile" message).
+ * Idempotent + multi-replica safe: the profile is a Postgres row; a concurrent
+ * racer reuses or adds a deployment-backed row for the same route. Returns the
+ * profile when it resolved/created one, else null (env vars absent → caller
+ * falls back to the original "create an app profile" message).
  */
 export async function ensureEnvBackedOAuthAppProfile(params: {
   organizationId: string;
@@ -240,38 +242,45 @@ export async function ensureEnvBackedOAuthAppProfile(params: {
   const { organizationId, connectorKey, method } = params;
   const provider = method.provider;
 
-  // Already have an active app profile? Honor it (manual entry wins).
+  // Already have an active app profile for this route? Honor it (manual entry wins).
   const existingActive = await getPrimaryAuthProfileForKind({
     organizationId,
     connectorKey,
     profileKind: 'oauth_app',
-    provider,
+    route: method,
   });
   if (existingActive?.status === 'active') return existingActive;
 
-  const { clientIdKey, clientSecretKey } = getOAuthCredentialKeys(method);
-  if (!(await catalogDeclaresOAuthCredentialRoute(connectorKey, { ...method, clientIdKey, clientSecretKey }))) {
+  if (!(await catalogDeclaresOAuthCredentialRoute(connectorKey, method))) {
     return null;
   }
-  const clientId = process.env[clientIdKey];
-  const clientSecret = process.env[clientSecretKey];
-  if (!clientId || !clientSecret) return null;
+  const { clientIdKey, clientSecretKey } = getOAuthCredentialKeys(method);
+  if (!process.env[clientIdKey] || !process.env[clientSecretKey]) return null;
 
-  const credentials = { [clientIdKey]: clientId, [clientSecretKey]: clientSecret };
   const slug = deriveAuthProfileSlug(`${connectorKey}-${provider}-app`);
   const displayName = `${params.connectorName} ${provider[0]?.toUpperCase() ?? ''}${provider.slice(1)} App`;
+  const oauthAppRoute = { method, deployment: true };
 
+  // The derived slug can name an app with its own client that connections
+  // pin by id. Only a deployment-backed app for this same route is reused;
+  // anything else keeps its client and a new profile takes the next slug.
   const existing = await getAuthProfileBySlug(organizationId, slug);
-  if (existing) {
-    await updateAuthProfile({
+  const existingStamp = existing ? readOAuthAppRouteStamp(existing.metadata) : undefined;
+  if (
+    existing?.profile_kind === 'oauth_app' &&
+    existing.connector_key === connectorKey &&
+    existingStamp?.deployment &&
+    existingStamp.route === oauthCredentialRouteKey(method)
+  ) {
+    return updateAuthProfile({
       organizationId,
       slug,
       displayName,
-      authData: credentials,
+      authData: {},
+      oauthAppRoute,
       status: 'active',
       provider,
     });
-    return getAuthProfileBySlug(organizationId, slug);
   }
 
   return createAuthProfile({
@@ -280,7 +289,8 @@ export async function ensureEnvBackedOAuthAppProfile(params: {
     displayName,
     slug,
     profileKind: 'oauth_app',
-    authData: credentials,
+    authData: {},
+    oauthAppRoute,
     provider,
     createdBy: params.createdBy ?? 'env',
   });
@@ -341,9 +351,9 @@ function splitAuthValuesBySchema(
   authValues: Record<string, string>
 ): {
   envValues: Record<string, string>;
-  oauthAppProfiles: Array<{ provider: string; credentials: Record<string, string> }>;
+  oauthAppProfiles: Array<{ method: OAuthAuthMethod; provider: string; credentials: Record<string, string> }>;
 } {
-  const oauthProfiles: Array<{ provider: string; credentials: Record<string, string> }> = [];
+  const oauthProfiles: Array<{ method: OAuthAuthMethod; provider: string; credentials: Record<string, string> }> = [];
   const claimedKeys = new Set<string>();
 
   for (const method of getOAuthMethods(authSchema)) {
@@ -360,7 +370,7 @@ function splitAuthValuesBySchema(
     }
 
     if (Object.keys(credentials).length > 0) {
-      oauthProfiles.push({ provider: method.provider.toLowerCase(), credentials });
+      oauthProfiles.push({ method, provider: method.provider.toLowerCase(), credentials });
     }
   }
 
@@ -391,13 +401,28 @@ export async function upsertConnectorAuthProfiles(params: {
 
   for (const profile of oauthAppProfiles) {
     const profileSlug = deriveAuthProfileSlug(`${params.connectorKey}-${profile.provider}-app`);
+    const displayName = `${params.connectorName} ${profile.provider[0]?.toUpperCase() ?? ''}${profile.provider.slice(1)} App`;
+    // The credentials are entered for this method's route. They replace the
+    // derived-slug app only when it is this connector's own stored client for
+    // that same route (a rotation). Connections pin an app by id, so any other
+    // row under the slug keeps its client and a new profile takes the next slug.
+    const oauthAppRoute = { method: profile.method };
     const existing = await getAuthProfileBySlug(params.organizationId, profileSlug, transaction);
-    if (existing) {
+    if (
+      existing?.profile_kind === 'oauth_app' &&
+      existing.connector_key === params.connectorKey &&
+      !readOAuthAppRouteStamp(existing.metadata)?.deployment &&
+      (await oauthAppServesRoute(
+        { organizationId: params.organizationId, route: profile.method, appProfile: existing },
+        transaction
+      ))
+    ) {
       await updateAuthProfile({
         organizationId: params.organizationId,
         slug: profileSlug,
-        displayName: `${params.connectorName} ${profile.provider[0]?.toUpperCase() ?? ''}${profile.provider.slice(1)} App`,
+        displayName,
         authData: profile.credentials,
+        oauthAppRoute,
         status: 'active',
         provider: profile.provider,
       }, transaction);
@@ -405,10 +430,11 @@ export async function upsertConnectorAuthProfiles(params: {
       await createAuthProfile({
         organizationId: params.organizationId,
         connectorKey: params.connectorKey,
-        displayName: `${params.connectorName} ${profile.provider[0]?.toUpperCase() ?? ''}${profile.provider.slice(1)} App`,
+        displayName,
         slug: profileSlug,
         profileKind: 'oauth_app',
         authData: profile.credentials,
+        oauthAppRoute,
         provider: profile.provider,
         createdBy: params.createdBy,
       }, transaction);
@@ -508,6 +534,9 @@ export function getGatewayBaseUrl(ctx: ToolContext): string {
   ).replace(/\/+$/, '');
 }
 
+const OAUTH_APP_ROUTE_MISMATCH_ERROR =
+  'The selected OAuth app is bound to a different OAuth configuration than this connector uses. Enter the app credentials for this connector, or use an app created for it.';
+
 /** Both connection edits and consent issuance must respect legacy grant bindings. */
 async function oauthAppBindings(profile: AuthProfileRow): Promise<Set<number>> {
   const sql = getDb();
@@ -546,13 +575,18 @@ export async function resolveOAuthProfileApp(params: {
   if (boundId && selected && selected.id !== boundId) {
     return withFailureCode({ error: 'This account is already bound to a different OAuth app. Create a separate account profile to use another app; existing access has not changed.' }, 'VALIDATION');
   }
+  const servesRoute = (row: AuthProfileRow) =>
+    oauthAppServesRoute({ organizationId: ctx.organizationId, route: method, appProfile: row });
   let app = boundId ? await getAuthProfileById(ctx.organizationId, boundId) : selected;
   if (!app && !boundId) {
-    const apps = await sql<AuthProfileRow>`
+    const apps: AuthProfileRow[] = [];
+    for (const row of await sql<AuthProfileRow>`
       SELECT * FROM auth_profiles
       WHERE organization_id = ${ctx.organizationId}
         AND profile_kind = 'oauth_app' AND status = 'active' AND LOWER(provider) = ${method.provider.toLowerCase()}
-    `;
+    `) {
+      if (await servesRoute(row)) apps.push(row);
+    }
     const workspaceDefault = apps.find(row => row.is_default_for_connector && row.connector_key === connectorKey);
     app = workspaceDefault ?? (apps.length === 1 ? apps[0]! : null);
     if (!app && params.allowManagedApp) {
@@ -560,7 +594,7 @@ export async function resolveOAuthProfileApp(params: {
         organizationId: ctx.organizationId,
         connectorKey,
         profileKind: 'oauth_app',
-        provider: method.provider,
+        route: method,
       });
     }
     if (!app && apps.length > 1) {
@@ -571,6 +605,9 @@ export async function resolveOAuthProfileApp(params: {
     if (!app || app.profile_kind !== 'oauth_app' || app.status !== 'active' ||
         app.provider?.toLowerCase() !== method.provider.toLowerCase()) {
       return withFailureCode({ error: 'The selected OAuth app is unavailable. Ask an administrator to restore that app configuration before reconnecting.' }, 'VALIDATION');
+    }
+    if (!(await servesRoute(app))) {
+      return withFailureCode({ error: OAUTH_APP_ROUTE_MISMATCH_ERROR }, 'VALIDATION');
     }
     if (
       !boundId &&
@@ -670,7 +707,7 @@ export async function recoverPendingOAuthConnection(params: {
     }
     const oldConfig = (token.auth_config ?? {}) as Record<string, unknown>;
     const appId = target.app_auth_profile_id ?? profile?.auth_data?.app_auth_profile_id ?? oldConfig.appAuthProfileId ?? null;
-    const [app] = appId ? await tx`SELECT slug, provider FROM auth_profiles
+    const [app] = appId ? await tx<AuthProfileRow>`SELECT * FROM auth_profiles
       WHERE id = ${appId} AND organization_id = ${organizationId} AND profile_kind = 'oauth_app'` : [];
     if (params.appAuthProfileSlug && params.appAuthProfileSlug !== app?.slug) {
       return withFailureCode({ error: 'A pending account connection uses a different OAuth app. Select that app on the connection before retrying.' }, 'VALIDATION');
@@ -679,6 +716,9 @@ export async function recoverPendingOAuthConnection(params: {
     const oauthMethods = getOAuthMethods(connector.auth_schema);
     const method = oauthMethods.find((m) => m.provider.toLowerCase() === provider);
     if (!method) return withFailureCode({ error: 'The OAuth provider is no longer available. Review this connector’s app configuration.' }, 'NOT_FOUND');
+    if (app && !(await oauthAppServesRoute({ organizationId, route: method, appProfile: app }, tx))) {
+      return withFailureCode({ error: OAUTH_APP_ROUTE_MISMATCH_ERROR }, 'VALIDATION');
+    }
     // Revalidate pending requests as well as grants against the active definition.
     const selection = selectReconnectOAuthScopes({
       method,
@@ -1056,6 +1096,17 @@ export async function resolveConnectionAuthSelection(params: {
   if (params.appAuthProfileSlug && explicitAppProfile?.profile_kind !== 'oauth_app') {
     throw new ToolUserError('The selected OAuth app was not found for this connector.', 404, 'NOT_FOUND');
   }
+  // An app is checked against this connector's method for the app's provider:
+  // a connector can offer several providers, each with its own route.
+  const assertServesRoute = async (app: AuthProfileRow | null) => {
+    if (!app || !oauthMethod) return;
+    const provider = app.provider?.trim().toLowerCase();
+    const method = getOAuthMethods(params.authSchema).find((m) => !provider || m.provider.toLowerCase() === provider);
+    if (!method || !(await oauthAppServesRoute({ organizationId, route: method, appProfile: app }))) {
+      throw new ToolUserError(OAUTH_APP_ROUTE_MISMATCH_ERROR, 400, 'VALIDATION');
+    }
+  };
+  await assertServesRoute(explicitAppProfile);
 
   const liveBrowserSetup = browserMethod?.mode === 'live' && params.deviceWorkerId
     && params.authProfileSlug === undefined && !params.appAuthProfileSlug
@@ -1115,7 +1166,7 @@ export async function resolveConnectionAuthSelection(params: {
             organizationId,
             connectorKey,
             profileKind: 'oauth_app',
-            provider: oauthMethod.provider,
+            route: oauthMethod,
           })
         : null))
     : null;
@@ -1131,6 +1182,7 @@ export async function resolveConnectionAuthSelection(params: {
       throw new ToolUserError('This account is already bound to a different OAuth app. Use a separate account profile for another app.', 400, 'VALIDATION');
     }
     appAuthProfile = await getAuthProfileById(organizationId, boundAppId);
+    await assertServesRoute(appAuthProfile);
   }
 
   return {
@@ -1255,17 +1307,20 @@ export async function maybeUpsertAuthAfterInstall(
       throw new Error(`Installed connector '${installed.connectorKey}' was not found`);
     }
 
-    const existingRows = await tx`
-      SELECT id
+    // An app registered for another route (the server's endpoints changed)
+    // cannot serve this one, so only an app bound to this route is kept.
+    const existingRows = await tx<AuthProfileRow>`
+      SELECT *
       FROM auth_profiles
       WHERE organization_id = ${ctx.organizationId}
         AND connector_key = ${installed.connectorKey}
         AND profile_kind = 'oauth_app'
         AND status = 'active'
         AND lower(provider) = ${provider}
-      LIMIT 1
     `;
-    if (existingRows.length > 0) return;
+    for (const row of existingRows) {
+      if (await oauthAppServesRoute({ organizationId: ctx.organizationId, route: oauthMethod, appProfile: row }, tx)) return;
+    }
 
     const registration: { clientId: string; clientSecret?: string } | null =
       usesMetadataDocument
@@ -1300,6 +1355,7 @@ export async function maybeUpsertAuthAfterInstall(
             ? { [clientSecretKey]: registration.clientSecret }
             : {}),
         },
+        oauthAppRoute: { method: oauthMethod },
         provider,
         createdBy: ctx.userId ?? 'api',
       },

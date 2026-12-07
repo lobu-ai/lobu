@@ -39,7 +39,9 @@ import {
   getBrowserSessionReadiness,
   listAuthProfiles,
   normalizeAuthProfileSlug,
+  deploymentCredentialsConfigured,
   normalizeAuthValues,
+  type OAuthAppRouteInput,
   PendingAuthConflictError,
   revokeOAuthAppProfileAtomic,
   setDefaultAuthProfileForConnector,
@@ -252,7 +254,9 @@ async function handleTestAuthProfile(
   }
 
   const authValues = normalizeAuthValues(authProfile.auth_data);
-  const hasKeys = Object.keys(authValues).length > 0;
+  // A deployment-backed app stores no credential; its client lives in env.
+  const hasKeys =
+    Object.keys(authValues).length > 0 || deploymentCredentialsConfigured(authProfile.metadata);
   return {
     action: 'test_auth_profile',
     status: hasKeys ? 'ok' : 'warning',
@@ -521,10 +525,12 @@ async function handleCreateAuthProfile(
     return { error: `Credentials are required for ${args.profile_kind} auth profiles.${hint}` };
   }
 
-  const provider =
-    args.profile_kind === 'oauth_app'
-      ? (getOAuthMethods(connector.auth_schema)[0]?.provider ?? null)
-      : null;
+  // App credentials are entered for the connector's OAuth route and bound to it.
+  const oauthMethod = args.profile_kind === 'oauth_app' ? getOAuthMethods(connector.auth_schema)[0] : undefined;
+  if (args.profile_kind === 'oauth_app' && !oauthMethod) {
+    return { error: `Connector '${connectorKey}' does not declare an OAuth method for app credentials` };
+  }
+  const provider = oauthMethod?.provider ?? null;
 
   const authProfile = await getDb().begin(async (tx) => {
     await lockOrganizationForRelationshipClaims(tx, ctx.organizationId);
@@ -537,6 +543,7 @@ async function handleCreateAuthProfile(
     authData: credentials,
     http: args.http,
     provider,
+    ...(oauthMethod ? { oauthAppRoute: { method: oauthMethod } } : {}),
     createdBy: ctx.userId ?? 'api',
   }, tx);
 
@@ -665,12 +672,30 @@ async function handleUpdateAuthProfile(
       if (before.auth_data?.app_auth_profile_id !== undefined) updateAuthDataPayload.app_auth_profile_id = before.auth_data.app_auth_profile_id;
     }
 
+    // New app credentials are entered for the OAuth route the app's connector
+    // uses now, and re-bind the app to it. Edits without credentials keep it.
+    let oauthAppRoute: OAuthAppRouteInput | undefined;
+    if (updateAuthDataPayload !== undefined && before.profile_kind === 'oauth_app') {
+      const connector = before.connector_key
+        ? await getScopedConnectorDefinition({ organizationId: ctx.organizationId, connectorKey: before.connector_key })
+        : null;
+      const method = connector
+        ? getOAuthMethods(connector.auth_schema).find((candidate) =>
+            candidate.provider.toLowerCase() === before.provider?.toLowerCase())
+        : undefined;
+      if (!method) {
+        return { error: `The connector for OAuth app '${before.slug}' no longer declares its OAuth method; create the app for an installed connector instead.` };
+      }
+      oauthAppRoute = { method };
+    }
+
   let authProfile = await updateAuthProfile({
     organizationId: ctx.organizationId,
     slug: args.auth_profile_slug,
     displayName: args.display_name,
     nextSlug: args.slug,
     authData: updateAuthDataPayload,
+    oauthAppRoute,
     status: args.status as AuthProfileStatus | undefined,
   }, tx);
 

@@ -1255,7 +1255,7 @@ export async function handleCreate(
       ? await isManagedLenderConnect({
           organizationId,
           connectorKey: args.connector_key,
-          provider: authSelection.oauthMethod.provider,
+          route: authSelection.oauthMethod,
         })
       : false;
   const connectionConfigToInsert =

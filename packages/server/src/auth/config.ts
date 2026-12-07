@@ -2,7 +2,8 @@ import { getDb } from "../db/client";
 import type { Env } from "../index";
 import {
 	getPrimaryAuthProfileForKind,
-	normalizeAuthValues,
+	oauthClientKeys,
+	releasedOAuthAppValues,
 } from "../utils/auth-profiles";
 import {
 	catalogDeclaresOAuthCredentialRoute,
@@ -426,8 +427,10 @@ export async function resolveRequestOrganizationId(
 /**
  * Resolve a login provider's OAuth client from the organization's `oauth_app`
  * profile, else from the server environment. The environment backs only a
- * provider whose env-var names and endpoints the trusted catalog declares: a
- * workspace-authored connector can name any env var and point at any host.
+ * provider whose env-var names and endpoints the trusted catalog declares (a
+ * workspace-authored connector can name any env var and point at any host).
+ * A selected app is the whole client: it is released only to the one route it
+ * is bound to, and a field it lacks is never filled from the environment.
  */
 export async function resolveLoginProviderCredentials(params: {
 	env: Env;
@@ -440,23 +443,31 @@ export async function resolveLoginProviderCredentials(params: {
 				organizationId: params.organizationId,
 				connectorKey: config.connectorKey,
 				profileKind: "oauth_app",
-				provider: config.provider,
+				route: config,
 			})
 		: null;
-
-	const authValues = normalizeAuthValues(appProfile?.auth_data ?? {});
-	const envRecord = params.env as Record<string, string | undefined>;
-	const deploymentCredentials = await catalogDeclaresOAuthCredentialRoute(
-		config.connectorKey,
-		config,
-	);
-	const read = (key: string) =>
-		authValues[key] ||
-		(deploymentCredentials ? envRecord[key] || process.env[key] : undefined) ||
-		null;
+	const values = await releasedOAuthAppValues({
+		organizationId: params.organizationId ?? "",
+		connectorKey: config.connectorKey,
+		appProfile,
+		route: config,
+		catalogRoute: await catalogDeclaresOAuthCredentialRoute(
+			config.connectorKey,
+			config,
+		),
+		env: Object.assign(
+			{ ...process.env },
+			Object.fromEntries(
+				Object.entries(params.env ?? {}).filter(
+					([, value]) => typeof value === "string" && value.length > 0,
+				),
+			),
+		),
+	});
+	const { clientIdKey, clientSecretKey } = oauthClientKeys(config);
 	return {
-		clientId: read(config.clientIdKey),
-		clientSecret: read(config.clientSecretKey),
+		clientId: values[clientIdKey] || null,
+		clientSecret: values[clientSecretKey] || null,
 	};
 }
 

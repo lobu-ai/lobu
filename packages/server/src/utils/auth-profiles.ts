@@ -8,6 +8,15 @@ import { assertOAuthAccountGrant } from '../authz/oauth-account-ownership';
 import { persistAuthCredentials } from './auth-credential-secrets';
 import { ToolUserError } from './errors';
 import { isUniqueViolation } from './pg-errors';
+import {
+  catalogDeclaresOAuthCredentialRoute,
+  catalogOAuthMethods,
+  findBundledConnectorFile,
+  oauthCredentialRouteKey,
+  type OAuthCredentialRoute,
+} from './connector-catalog';
+import { getOAuthAuthMethods, normalizeConnectorAuthSchema } from './connector-auth';
+import logger from './logger';
 
 export const HTTP_AUTH_TRANSPORT_HEADERS = new Set([
   'host', 'connection', 'content-length', 'transfer-encoding', 'upgrade',
@@ -108,6 +117,281 @@ interface BrowserSessionSummary {
 
 interface BrowserSessionReadiness extends BrowserSessionSummary {
   usable: boolean;
+}
+
+/**
+ * `auth_profiles.metadata` key binding an `oauth_app` profile to the one OAuth
+ * route its client may be sent to: `{ route, catalog, deployment }`.
+ *  - `route`: `oauthCredentialRouteKey` of the OAuth method the credentials
+ *    were entered or provisioned for.
+ *  - `catalog`: the trusted catalog declared that route for the profile's
+ *    connector when it was stamped. A bundled catalog update moves only such
+ *    stamps to the catalog's new route (`restampCatalogOAuthAppRoutes`).
+ *  - `deployment`: the profile stores no client; the deployment env backs it.
+ * Credential writes stamp it (`createAuthProfile` / `updateAuthProfile`);
+ * metadata-only edits keep it. A profile without it is a legacy row whose
+ * route is derived at use time (`legacyOAuthAppRoute`).
+ */
+export const OAUTH_APP_ROUTE_METADATA_KEY = 'oauth_app_route';
+
+export interface OAuthAppRouteStamp {
+  route: string;
+  catalog: boolean;
+  deployment: boolean;
+}
+
+/** What an OAuth method is entered or provisioned for, as `createAuthProfile` / `updateAuthProfile` take it. */
+export interface OAuthAppRouteInput {
+  method: OAuthCredentialRoute;
+  /** The deployment env backs the app; the profile stores no client. */
+  deployment?: boolean;
+}
+
+/** Provider and client env-var names of a stored route key, or null when it is not one. */
+function parseOAuthRouteKey(route: string): { provider: string; clientIdKey: string; clientSecretKey: string } | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(route);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 6) return null;
+  const [provider, clientIdKey, clientSecretKey] = parsed;
+  if (typeof provider !== 'string' || typeof clientIdKey !== 'string' || typeof clientSecretKey !== 'string') return null;
+  if (!parsed.slice(3).every((endpoint) => endpoint === null || typeof endpoint === 'string')) return null;
+  return { provider, clientIdKey, clientSecretKey };
+}
+
+/**
+ * The route stamp of an `oauth_app` profile: `undefined` for a legacy profile
+ * that carries none, `null` when the metadata or the stamp is malformed (the
+ * profile is then released to no route).
+ */
+export function readOAuthAppRouteStamp(metadata: unknown): OAuthAppRouteStamp | null | undefined {
+  if (metadata === null || metadata === undefined) return undefined;
+  if (typeof metadata !== 'object' || Array.isArray(metadata)) return null;
+  if (!Object.hasOwn(metadata, OAUTH_APP_ROUTE_METADATA_KEY)) return undefined;
+  const stamp = (metadata as Record<string, unknown>)[OAUTH_APP_ROUTE_METADATA_KEY];
+  if (!stamp || typeof stamp !== 'object' || Array.isArray(stamp)) return null;
+  const { route, catalog, deployment } = stamp as Record<string, unknown>;
+  if (typeof route !== 'string' || !parseOAuthRouteKey(route)) return null;
+  if (typeof catalog !== 'boolean' || typeof deployment !== 'boolean') return null;
+  return { route, catalog, deployment };
+}
+
+function withOAuthAppRouteStamp(metadata: unknown, stamp: OAuthAppRouteStamp): Record<string, unknown> {
+  const base = metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata as Record<string, unknown> : {};
+  return { ...base, [OAUTH_APP_ROUTE_METADATA_KEY]: stamp };
+}
+
+/** The stamp for credentials entered or provisioned for `input.method` under `connectorKey`. */
+async function oauthAppRouteStamp(
+  connectorKey: string | null,
+  input: OAuthAppRouteInput,
+  authData: Record<string, unknown> | undefined
+): Promise<OAuthAppRouteStamp> {
+  const catalog = !!connectorKey && (await catalogDeclaresOAuthCredentialRoute(connectorKey, input.method));
+  const deployment = input.deployment === true;
+  if (deployment && !catalog) {
+    throw new Error('A deployment-backed OAuth app needs a route the trusted catalog declares for its connector');
+  }
+  if (deployment && Object.keys(normalizeAuthValues(authData ?? {})).length > 0) {
+    throw new Error('A deployment-backed OAuth app stores no client credentials');
+  }
+  return { route: oauthCredentialRouteKey(input.method), catalog, deployment };
+}
+
+/** The client env-var names an OAuth route reads, defaulting by provider. */
+export function oauthClientKeys(route: OAuthCredentialRoute): { clientIdKey: string; clientSecretKey: string } {
+  const providerUpper = route.provider.toUpperCase();
+  const text = (value: unknown) => (typeof value === 'string' && value.trim().length > 0 ? value : null);
+  return {
+    clientIdKey: text(route.clientIdKey) ?? `${providerUpper}_CLIENT_ID`,
+    clientSecretKey: text(route.clientSecretKey) ?? `${providerUpper}_CLIENT_SECRET`,
+  };
+}
+
+type OAuthAppProfileRef = {
+  connector_key: string | null;
+  provider?: string | null;
+  auth_data?: unknown;
+  metadata?: unknown;
+};
+
+/**
+ * The route of a legacy `oauth_app` profile written before profiles were
+ * stamped, derived without trusting anything an organization can redefine:
+ *  - keyed to a bundled connector: the trusted catalog's route for that key,
+ *    never the organization's current definition (a self-hosted install can
+ *    override a built-in key with its own endpoints);
+ *  - keyed to a workspace connector: the owner's active definition in the same
+ *    organization (the workspace's own app), else none.
+ * `deploymentCopy` says the stored client id is the deployment's own client id
+ * for that route's env-var name: a copy the env-backed writer made. A rotated
+ * secret keeps its client id, so the secret is not compared.
+ */
+export async function legacyOAuthAppRoute(params: {
+  organizationId: string;
+  appProfile: OAuthAppProfileRef;
+  env?: Record<string, string | undefined>;
+}, db: DbClient = getDb()): Promise<{ method: OAuthCredentialRoute; catalog: boolean; deploymentCopy: boolean } | null> {
+  const owner = params.appProfile.connector_key;
+  if (!owner) return null;
+  const provider = params.appProfile.provider?.trim().toLowerCase() || null;
+  const forProvider = (method: OAuthCredentialRoute) => !provider || method.provider.trim().toLowerCase() === provider;
+  const catalog = findBundledConnectorFile(owner) !== null;
+  let method: OAuthCredentialRoute | undefined;
+  if (catalog) {
+    method = (await catalogOAuthMethods(owner)).find(forProvider);
+  } else {
+    const [definition] = await db`
+      SELECT auth_schema FROM connector_definitions
+      WHERE organization_id = ${params.organizationId} AND key = ${owner} AND status = 'active'
+      LIMIT 1
+    `;
+    method = definition
+      ? getOAuthAuthMethods(normalizeConnectorAuthSchema(definition.auth_schema)).find(forProvider)
+      : undefined;
+  }
+  if (!method) return null;
+  const { clientIdKey } = oauthClientKeys(method);
+  const storedClientId = normalizeAuthValues(params.appProfile.auth_data ?? {})[clientIdKey];
+  const deploymentClientId = (params.env ?? process.env)[clientIdKey]?.trim();
+  return { method, catalog, deploymentCopy: !!storedClientId && storedClientId === deploymentClientId };
+}
+
+/**
+ * The one route an `oauth_app` profile may be released to, and whether the
+ * deployment env backs it: its stamp, else the legacy route. A legacy copy of
+ * the deployment client keyed to a workspace connector is released nowhere: a
+ * workspace route is never a catalog route. Malformed metadata releases nothing.
+ */
+async function permittedOAuthAppRoute(params: {
+  organizationId: string;
+  appProfile: OAuthAppProfileRef;
+  env?: Record<string, string | undefined>;
+}, db: DbClient): Promise<{ route: string; deployment: boolean } | null> {
+  const stamp = readOAuthAppRouteStamp(params.appProfile.metadata);
+  if (stamp === null) return null;
+  if (stamp) return { route: stamp.route, deployment: stamp.deployment };
+  const legacy = await legacyOAuthAppRoute(params, db);
+  if (!legacy || (legacy.deploymentCopy && !legacy.catalog)) return null;
+  return { route: oauthCredentialRouteKey(legacy.method), deployment: false };
+}
+
+/**
+ * Whether `appProfile` may be used for the OAuth `route`: only when the route
+ * is the profile's one permitted route (`permittedOAuthAppRoute`), compared as
+ * it goes on the wire. This holds for the connector the app is keyed to as
+ * much as for any other: a connector's own definition can change, and sending
+ * a client to the endpoints a definition now names would hand its secret to
+ * whatever host that definition points at.
+ */
+export async function oauthAppServesRoute(params: {
+  organizationId: string;
+  route: OAuthCredentialRoute;
+  appProfile: OAuthAppProfileRef;
+  env?: Record<string, string | undefined>;
+}, db: DbClient = getDb()): Promise<boolean> {
+  const permitted = await permittedOAuthAppRoute(params, db);
+  return permitted !== null && permitted.route === oauthCredentialRouteKey(params.route);
+}
+
+/**
+ * The OAuth client values `connectorKey` receives for its OAuth `route`.
+ * `catalogRoute` says whether the trusted catalog declares that route for the
+ * connector (`catalogDeclaresOAuthCredentialRoute`).
+ *  - Without a profile, the env backs a catalog route only.
+ *  - A profile releases nothing unless `route` is its permitted route.
+ *  - A deployment-backed profile releases the current env client, and only
+ *    while the trusted catalog still declares that route for its connector.
+ *  - Any other profile releases its stored client.
+ * The values are one unit: the caller never fills a missing field from env.
+ */
+export async function releasedOAuthAppValues(params: {
+  organizationId: string;
+  connectorKey: string;
+  appProfile: OAuthAppProfileRef | null | undefined;
+  route: OAuthCredentialRoute;
+  catalogRoute: boolean;
+  env?: Record<string, string | undefined>;
+}): Promise<Record<string, string>> {
+  const env = params.env ?? process.env;
+  const { clientIdKey, clientSecretKey } = oauthClientKeys(params.route);
+  const fromEnv = () =>
+    normalizeAuthValues({ [clientIdKey]: env[clientIdKey], [clientSecretKey]: env[clientSecretKey] });
+  const appProfile = params.appProfile;
+  if (!appProfile) return params.catalogRoute ? fromEnv() : {};
+  const permitted = await permittedOAuthAppRoute({ organizationId: params.organizationId, appProfile, env }, getDb());
+  if (!permitted || permitted.route !== oauthCredentialRouteKey(params.route)) {
+    logger.warn(
+      { organizationId: params.organizationId, connectorKey: params.connectorKey, appConnectorKey: appProfile.connector_key },
+      'OAuth app withheld from a route it is not bound to'
+    );
+    return {};
+  }
+  if (permitted.deployment) {
+    return appProfile.connector_key &&
+      (await catalogDeclaresOAuthCredentialRoute(appProfile.connector_key, params.route))
+      ? fromEnv()
+      : {};
+  }
+  return normalizeAuthValues(appProfile.auth_data ?? {});
+}
+
+/** Whether a deployment-backed profile's client is present in the environment. */
+export function deploymentCredentialsConfigured(
+  metadata: unknown,
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const stamp = readOAuthAppRouteStamp(metadata);
+  const keys = stamp?.deployment ? parseOAuthRouteKey(stamp.route) : null;
+  return !!keys && !!env[keys.clientIdKey]?.trim() && !!env[keys.clientSecretKey]?.trim();
+}
+
+/**
+ * After the bundled catalog changes a built-in connector's OAuth routes, move
+ * this organization's app profiles for that key whose stamp is a catalog route
+ * the catalog no longer declares onto its current route for the same provider.
+ * Only stamps written for a trusted catalog route (`catalog: true`) move; a
+ * stamp for an organization's own override never does, and unstamped rows
+ * follow the catalog already. `updated_at` is left alone: it orders app
+ * selection, and nobody edited the profile.
+ */
+export async function restampCatalogOAuthAppRoutes(params: {
+  organizationId: string;
+  connectorKey: string;
+  catalogMethods: OAuthCredentialRoute[];
+}, db: DbClient): Promise<number> {
+  const current = new Set(params.catalogMethods.map((method) => oauthCredentialRouteKey(method)));
+  const byProvider = new Map<string, OAuthCredentialRoute>();
+  for (const method of params.catalogMethods) {
+    const provider = method.provider.trim().toLowerCase();
+    if (!byProvider.has(provider)) byProvider.set(provider, method);
+  }
+  const rows = (await db`
+    SELECT id, metadata FROM auth_profiles
+    WHERE organization_id = ${params.organizationId}
+      AND connector_key = ${params.connectorKey}
+      AND profile_kind = 'oauth_app'
+      AND metadata ? ${OAUTH_APP_ROUTE_METADATA_KEY}::text
+    FOR UPDATE
+  `) as unknown as Array<{ id: number; metadata: Record<string, unknown> }>;
+  let moved = 0;
+  for (const row of rows) {
+    const stamp = readOAuthAppRouteStamp(row.metadata);
+    if (!stamp?.catalog || current.has(stamp.route)) continue;
+    const provider = parseOAuthRouteKey(stamp.route)?.provider;
+    const next = provider ? byProvider.get(provider) : undefined;
+    if (!next) continue;
+    await db`
+      UPDATE auth_profiles
+      SET metadata = ${db.json(withOAuthAppRouteStamp(row.metadata, { ...stamp, route: oauthCredentialRouteKey(next) }) as never)}
+      WHERE id = ${row.id}
+    `;
+    moved += 1;
+  }
+  return moved;
 }
 
 // `auth-credential-secrets` imports `normalizeAuthValues` from this module and
@@ -378,6 +662,8 @@ export async function createAuthProfile(params: {
   createdBy?: string | null;
   deviceWorkerId?: string | null;
   browserKind?: BrowserKind | null;
+  /** `oauth_app` only: the OAuth route these credentials are entered or provisioned for. */
+  oauthAppRoute?: OAuthAppRouteInput;
 }, db: DbClient = getDb()): Promise<AuthProfileRow> {
   if (params.profileKind === 'oauth_account' && params.accountId && db === getDb()) {
     return withTransaction(undefined, tx => createAuthProfile(params, tx));
@@ -388,6 +674,12 @@ export async function createAuthProfile(params: {
     throw new ToolUserError('HTTP delivery requires an env auth profile');
   }
   if (http) assertHttpBoundFields(http, params.authData);
+  if (params.oauthAppRoute && params.profileKind !== 'oauth_app') {
+    throw new Error('Only an oauth_app profile is bound to an OAuth route');
+  }
+  const routeStamp = params.oauthAppRoute
+    ? await oauthAppRouteStamp(params.connectorKey, params.oauthAppRoute, params.authData)
+    : null;
   const normalizedProvider = params.provider ? params.provider.toLowerCase() : null;
   let createdBy = params.createdBy ?? null;
   if (params.profileKind === 'oauth_account' && params.accountId) {
@@ -441,7 +733,7 @@ export async function createAuthProfile(params: {
               ? {}
               : normalizeAuthData(params.profileKind, params.authData ?? {})
           )},
-          ${sql.json(http ? { http } : {})},
+          ${sql.json(routeStamp ? withOAuthAppRouteStamp({}, routeStamp) : http ? { http } : {})},
           ${params.accountId ?? null},
           ${normalizedProvider},
           ${createdBy},
@@ -566,6 +858,12 @@ export async function updateAuthProfile(params: {
   status?: AuthProfileStatus;
   accountId?: string | null;
   provider?: string | null;
+  /**
+   * `oauth_app` only, and required with `authData` there: the OAuth route the
+   * new credentials are entered or provisioned for. Edits without credentials
+   * keep the profile's route.
+   */
+  oauthAppRoute?: OAuthAppRouteInput;
 }, transaction?: DbClient): Promise<AuthProfileRow | null> {
   if (!transaction && (params.accountId !== undefined || params.provider !== undefined)) {
     return withTransaction(undefined, tx => updateAuthProfile(params, tx));
@@ -574,6 +872,12 @@ export async function updateAuthProfile(params: {
   if (!existing) return null;
 
   const sql = transaction ?? getDb();
+  if (params.oauthAppRoute && (existing.profile_kind !== 'oauth_app' || params.authData === undefined)) {
+    throw new Error('An OAuth route is stamped only with the oauth_app credentials entered for it');
+  }
+  if (existing.profile_kind === 'oauth_app' && params.authData !== undefined && !params.oauthAppRoute) {
+    throw new Error('Replacing OAuth app credentials must name the OAuth route they are entered for');
+  }
   if (existing.profile_kind === 'oauth_account' && (params.accountId !== undefined || params.provider !== undefined)) {
     await assertOAuthAccountGrant(sql, {
       created_by: existing.created_by,
@@ -614,6 +918,13 @@ export async function updateAuthProfile(params: {
         ? normalizeAuthData(existing.profile_kind, existing.auth_data)
         : normalizeAuthData(existing.profile_kind, params.authData);
 
+  const nextMetadata = params.oauthAppRoute
+    ? withOAuthAppRouteStamp(
+        existing.metadata,
+        await oauthAppRouteStamp(existing.connector_key, params.oauthAppRoute, params.authData)
+      )
+    : undefined;
+
   const rows = await sql`
     UPDATE auth_profiles
     SET slug = ${nextSlug},
@@ -623,6 +934,7 @@ export async function updateAuthProfile(params: {
             ? sql`auth_data = ${sql.json(nextAuthData)},`
             : sql``
         }
+        ${nextMetadata !== undefined ? sql`metadata = ${sql.json(nextMetadata)},` : sql``}
         status = COALESCE(${params.status ?? null}, status),
         account_id = COALESCE(${params.accountId ?? null}, account_id),
         provider = COALESCE(${params.provider ?? null}, provider),
@@ -666,17 +978,20 @@ export async function deleteAuthProfile(
 export async function getPrimaryAuthProfileForKind(params: {
   organizationId: string;
   connectorKey: string;
-  profileKind: AuthProfileKind;
-  provider?: string | null;
   deviceWorkerId?: string | null;
   createdBy?: string | null;
-}): Promise<AuthProfileRow | null> {
+} & (
+  /** `route` is the connector's own OAuth route; another connector's app must share it. */
+  | { profileKind: 'oauth_app'; route: OAuthCredentialRoute }
+  | { profileKind: Exclude<AuthProfileKind, 'oauth_app'>; provider?: string | null }
+)): Promise<AuthProfileRow | null> {
   const sql = getDb();
 
-  if (params.profileKind === 'oauth_app' && params.provider) {
+  if (params.profileKind === 'oauth_app') {
     // Admins pin a default via is_default_for_connector; that's the strongest
     // preference. After that, prefer a profile bound to this specific
     // connector_key over a provider-only match, then fall back to recency.
+    // A provider match is only a candidate: it must serve the same route.
     const rows = await sql`
       SELECT ${sql.unsafe(AUTH_PROFILE_COLUMNS)}
       FROM auth_profiles
@@ -685,17 +1000,21 @@ export async function getPrimaryAuthProfileForKind(params: {
         AND status = 'active'
         AND (
           connector_key = ${params.connectorKey}
-          OR lower(provider) = lower(${params.provider})
+          OR lower(provider) = lower(${params.route.provider})
         )
       ORDER BY
         CASE WHEN is_default_for_connector AND connector_key = ${params.connectorKey} THEN 0 ELSE 1 END,
         CASE WHEN connector_key = ${params.connectorKey} THEN 0 ELSE 1 END,
         updated_at DESC,
         id DESC
-      LIMIT 1
     `;
 
-    return rows.length > 0 ? (rows[0] as AuthProfileRow) : null;
+    for (const row of rows as unknown as AuthProfileRow[]) {
+      if (await oauthAppServesRoute({ organizationId: params.organizationId, route: params.route, appProfile: row }, sql)) {
+        return row;
+      }
+    }
+    return null;
   }
 
   // Cookie-backed sessions can be shared by connectors on the same device.

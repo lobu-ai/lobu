@@ -35,7 +35,8 @@ describe('social-login connection provisioning dedupes by account', () => {
     vi.resetModules();
     provisionCalls = 0;
     userinfoUrls = [];
-    vi.doMock('../../../connect/oauth-providers', () => ({
+    vi.doMock('../../../connect/oauth-providers', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../../../connect/oauth-providers')>()),
       fetchUserInfoWithRaw: async (params: { userinfoUrl?: string }) => {
         userinfoUrls.push(params.userinfoUrl);
         return {
@@ -74,24 +75,21 @@ describe('social-login connection provisioning dedupes by account', () => {
       VALUES ('google-sub-1', 'google-sub-1', 'google', ${user.id}, ${`openid email ${GMAIL_SCOPE}`}, NOW(), NOW())
     `;
 
+    const gmailMethod = {
+      type: 'oauth' as const,
+      provider: 'google',
+      requiredScopes: [GMAIL_SCOPE],
+      loginProvisioning: { autoCreateConnection: true },
+      clientIdKey: 'GOOGLE_CLIENT_ID',
+      clientSecretKey: 'GOOGLE_CLIENT_SECRET',
+      tokenUrl: 'https://oauth2.googleapis.com/token',
+      userinfoUrl: TENANT_USERINFO_URL,
+    };
     await createTestConnectorDefinition({
       key: 'google.gmail',
       name: 'Gmail',
       organization_id: org.id,
-      auth_schema: {
-        methods: [
-          {
-            type: 'oauth',
-            provider: 'google',
-            requiredScopes: [GMAIL_SCOPE],
-            loginProvisioning: { autoCreateConnection: true },
-            clientIdKey: 'GOOGLE_CLIENT_ID',
-            clientSecretKey: 'GOOGLE_CLIENT_SECRET',
-            tokenUrl: 'https://oauth2.googleapis.com/token',
-            userinfoUrl: TENANT_USERINFO_URL,
-          },
-        ],
-      },
+      auth_schema: { methods: [gmailMethod] },
       feeds_schema: { threads: {} },
     });
 
@@ -103,6 +101,8 @@ describe('social-login connection provisioning dedupes by account', () => {
       profileKind: 'oauth_app',
       provider: 'google',
       authData: { GOOGLE_CLIENT_ID: 'client-id', GOOGLE_CLIENT_SECRET: 'client-secret' },
+      // Entered for this workspace's Gmail route, which is not the catalog's.
+      oauthAppRoute: { method: gmailMethod },
     });
 
     return { org, user, sql };

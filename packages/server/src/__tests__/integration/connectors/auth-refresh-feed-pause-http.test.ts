@@ -362,15 +362,15 @@ describe('auth refresh preserves failure pauses over HTTP', () => {
   it('a fresh OAuth callback activates the connection without resuming its failure-paused feed', async () => {
     const s = await seed('env', false);
     const sql = getTestDb();
+    const route = { provider: 'synthetic', clientIdKey: 'client_id', clientSecretKey: 'client_secret',
+      tokenUrl: 'https://provider.example/token', userinfoUrl: 'https://provider.example/userinfo' };
     const appProfile = await createAuthProfile({ organizationId: s.org.id, connectorKey: KEY,
       displayName: 'Synthetic OAuth app', profileKind: 'oauth_app', provider: 'synthetic',
       authData: { client_id: 'synthetic-client', client_secret: 'synthetic-secret' },
-      status: 'active', createdBy: s.user.id });
+      oauthAppRoute: { method: route }, status: 'active', createdBy: s.user.id });
     const token = await createConnectToken({ organizationId: s.org.id, connectorKey: KEY,
       connectionId: s.connection.id, authType: 'oauth', createdBy: s.user.id,
-      authConfig: { provider: 'synthetic', appAuthProfileId: appProfile.id,
-        clientIdKey: 'client_id', clientSecretKey: 'client_secret', requestedScopes: [],
-        tokenUrl: 'https://provider.example/token', userinfoUrl: 'https://provider.example/userinfo',
+      authConfig: { ...route, appAuthProfileId: appProfile.id, requestedScopes: [],
         pendingProfileMeta: { displayName: 'Synthetic account', slug: 'synthetic-account', connectorKey: KEY, provider: 'synthetic' } } });
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;

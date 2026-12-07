@@ -15,6 +15,8 @@ import {
   bundledConnectorSourcePath,
   compileConnectorForIsolateFromFile,
   findBundledConnectorFile,
+  type OAuthCredentialRoute,
+  oauthCredentialRouteKey,
 } from './connector-catalog';
 import {
   compileConnectorSource,
@@ -26,6 +28,9 @@ import {
   upsertConnectorDefinitionRecords,
 } from './connector-definition-install';
 import { computeCodeHash } from './compiler-core';
+import { restampCatalogOAuthAppRoutes } from './auth-profiles';
+import { getOAuthAuthMethods, normalizeConnectorAuthSchema } from './connector-auth';
+import { withTransaction } from '../db/transaction';
 import logger from './logger';
 import { isCloudMode } from './cloud-mode';
 
@@ -283,20 +288,44 @@ export async function upsertBundledConnectorForOrg(params: {
   validateConnectorMetadata(metadata);
 
   const sourcePath = bundledConnectorSourcePath(filePath);
-  const { updated } = await upsertConnectorDefinitionRecords({
-    sql: params.transaction ?? getDb(),
-    organizationId: params.organizationId,
-    metadata,
-    versionRecord: {
-      compiledCode: null,
-      compiledCodeHash: null,
-      compileConfigHash: null,
-      sourceCode: null,
-      sourcePath,
-    },
-    // A source_path pointer at the bundled on-disk catalog — identical for
-    // every org, deduped on the shared organization_id-IS-NULL row.
-    versionScope: 'shared',
+  const catalogOAuthMethods = getOAuthAuthMethods(normalizeConnectorAuthSchema(metadata.authSchema));
+  const oauthRouteKeys = (methods: OAuthCredentialRoute[]) =>
+    methods.map((method) => oauthCredentialRouteKey(method)).sort().join('\n');
+  const { updated } = await withTransaction(params.transaction, async (sql) => {
+    const [previous] = await sql`
+      SELECT auth_schema FROM connector_definitions
+      WHERE organization_id = ${params.organizationId} AND key = ${metadata.key} AND status = 'active'
+      LIMIT 1
+    `;
+    const result = await upsertConnectorDefinitionRecords({
+      sql,
+      organizationId: params.organizationId,
+      metadata,
+      versionRecord: {
+        compiledCode: null,
+        compiledCodeHash: null,
+        compileConfigHash: null,
+        sourceCode: null,
+        sourcePath,
+      },
+      // A source_path pointer at the bundled on-disk catalog — identical for
+      // every org, deduped on the shared organization_id-IS-NULL row.
+      versionScope: 'shared',
+    });
+    // This is the trusted catalog's route for the key. When it moved, app
+    // profiles stamped for the old catalog route follow it in the same
+    // transaction; organization overrides are written elsewhere and never do.
+    const previousMethods = previous
+      ? getOAuthAuthMethods(normalizeConnectorAuthSchema(previous.auth_schema))
+      : [];
+    if (oauthRouteKeys(previousMethods) !== oauthRouteKeys(catalogOAuthMethods)) {
+      await restampCatalogOAuthAppRoutes({
+        organizationId: params.organizationId,
+        connectorKey: metadata.key,
+        catalogMethods: catalogOAuthMethods,
+      }, sql);
+    }
+    return result;
   });
   return {
     connectorKey: metadata.key,

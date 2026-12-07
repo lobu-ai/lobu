@@ -35,16 +35,22 @@ describe('auth profile selection', () => {
       organizationId: org.id,
       connectorKey: 'youtube',
       profileKind: 'oauth_app',
-      provider: 'google',
+      route: { provider: 'google' },
     });
 
     expect(profile?.slug).toBe('youtube-google-app');
     expect(profile?.connector_key).toBe('youtube');
   });
 
-  it('falls back to a provider-matched oauth_app profile when connector-specific one is missing', async () => {
+  it('falls back to another connector\'s oauth_app profile with the same route when connector-specific one is missing', async () => {
     const db = getTestDb();
     const org = await createTestOrganization({ name: 'OAuth App Fallback Org' });
+    await createTestConnectorDefinition({
+      key: 'google.gmail',
+      name: 'Gmail',
+      organization_id: org.id,
+      auth_schema: { methods: [{ type: 'oauth', provider: 'google', requiredScopes: [] }] },
+    });
 
     await db`
       INSERT INTO auth_profiles (
@@ -61,7 +67,7 @@ describe('auth profile selection', () => {
       organizationId: org.id,
       connectorKey: 'youtube',
       profileKind: 'oauth_app',
-      provider: 'google',
+      route: { provider: 'google' },
     });
 
     expect(profile?.slug).toBe('gmail-google-app');

@@ -62,6 +62,7 @@ import {
 	type AuthProfileKind,
 	type AuthProfileRow,
 	getBrowserSessionReadiness,
+	OAUTH_APP_ROUTE_METADATA_KEY,
 } from "../utils/auth-profiles";
 import { toSecretRefAuthData } from "../utils/auth-credential-secrets";
 import { nextRunAt as nextRunAtFromCron } from "../utils/cron";
@@ -226,11 +227,16 @@ async function reactivateProfileCascade(
 				credentials: authData.credentials,
 				db: tx,
 			});
+	// The HTTP binding and an OAuth app's route are gateway-owned: a worker's
+	// metadata can neither replace nor remove them.
 	await tx`
       UPDATE auth_profiles
       SET auth_data = ${tx.json(nextAuthData)},
-          metadata = (${tx.json(authData.metadata)}::jsonb - 'http')
-            || CASE WHEN metadata ? 'http' THEN jsonb_build_object('http', metadata->'http') ELSE '{}'::jsonb END,
+          metadata = (${tx.json(authData.metadata)}::jsonb - 'http' - ${OAUTH_APP_ROUTE_METADATA_KEY}::text)
+            || CASE WHEN metadata ? 'http' THEN jsonb_build_object('http', metadata->'http') ELSE '{}'::jsonb END
+            || CASE WHEN metadata ? ${OAUTH_APP_ROUTE_METADATA_KEY}::text
+              THEN jsonb_build_object(${OAUTH_APP_ROUTE_METADATA_KEY}::text, metadata->(${OAUTH_APP_ROUTE_METADATA_KEY}::text))
+              ELSE '{}'::jsonb END,
           status = 'active',
           updated_at = current_timestamp
       WHERE id = ${authProfileId}
