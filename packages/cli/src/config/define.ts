@@ -1280,6 +1280,8 @@ export interface CustomPolicy extends PolicyEntryBase {
   config?: Record<string, unknown>;
   /** Refuse calls over the file's limit, or when it fails (default), or let them run and record them. */
   onExceed?: "block" | "log";
+  /** Keep the list of counted calls for review. Default false. */
+  keepCallHistory?: boolean;
 }
 
 /** A permission rule, with the fields of the Policies page rule editor. */

@@ -1721,6 +1721,7 @@ describe("mapProjectToDesiredState", () => {
           targets: [{ operation_key: "hubspot::export_contacts" }],
           config: { max: 20 },
           on_exceed: "log",
+          keep_call_history: false,
           config_key: "bulk",
         },
       },
