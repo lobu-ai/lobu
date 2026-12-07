@@ -66,7 +66,7 @@ export interface RemotePolicies {
 
 export const POLICIES_WRITE_HINT = [
   "Applying policies needs a personal access token with policies:write, which only a workspace owner or admin signed in to the web app can create.",
-  "Create one in Settings → API tokens, or from that browser session call",
+  "Create one in Settings → API tokens: open <web-url>/<workspace>/settings/tokens?create=policies, which fills in the scopes apply needs. Or from that browser session call",
   '  POST /api/<workspace>/tokens  {"name":"lobu apply","scope":"mcp:read mcp:write mcp:admin policies:write"}',
   "then run `lobu login --token <pat>`.",
 ].join("\n");
