@@ -410,8 +410,20 @@ function usageLimit(key: string, entry: Record<string, unknown>) {
  * file's `configSchema`.
  */
 function customPolicy(key: string, entry: Record<string, unknown>) {
-  onlyFields(key, entry, ["targets", "source", "config", "onExceed"]);
+  onlyFields(key, entry, [
+    "targets",
+    "source",
+    "config",
+    "onExceed",
+    "keepCallHistory",
+  ]);
   const targets = limitTargets(key, entry);
+  if (
+    entry.keepCallHistory !== undefined &&
+    typeof entry.keepCallHistory !== "boolean"
+  ) {
+    fail(key, "keepCallHistory must be true or false.");
+  }
   const source = entry.source;
   if (
     !isRecord(source) ||
@@ -432,6 +444,8 @@ function customPolicy(key: string, entry: Record<string, unknown>) {
       targets,
       config,
       on_exceed: onExceed(key, entry),
+      // Sent either way: an omitted value keeps the stored one.
+      keep_call_history: entry.keepCallHistory ?? false,
     },
   };
 }
@@ -769,7 +783,10 @@ function comparable(
     return { effects: rule.effects, config_key: rule.config_key };
   }
   const { id: _id, budget_id: _budget, ...rest } = rule;
-  return rest;
+  // A custom entry stores keep_call_history only when it is on.
+  return rest.policy === "custom"
+    ? { ...rest, keep_call_history: rest.keep_call_history === true }
+    : rest;
 }
 
 /** A classify condition's identity: classifier, field and accepted values, as the server hashes it for replay. */
