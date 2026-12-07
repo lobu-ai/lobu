@@ -1082,6 +1082,9 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     const to = explicit.to || (incoming && (this.getHeader(incoming, 'Reply-To') || this.getHeader(incoming, 'From')));
     if (!to) throw new Error('The thread has no incoming message to reply to; pass `to` explicitly.');
 
+    // Gmail's API returns payload header values already RFC 2047-decoded and
+    // unfolded (a raw folded `=?UTF-8?B?...?=` Subject arrives as one line of
+    // plain text), so the inherited subject needs no decoding before re-encoding.
     const original = (parent && this.getHeader(parent, 'Subject')) || '';
     const subject = explicit.subject
       || (original.trim().slice(0, 3).toLowerCase() === 're:' ? original : `Re: ${original}`);
