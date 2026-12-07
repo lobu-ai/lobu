@@ -1,4 +1,7 @@
 import { quotaCounterKey } from "../../../authz/operation-quota";
+// lobu apply's own policy client: proves what it sends is what these routes store and return.
+import { ApplyClient } from "../../../../../cli/src/commands/_lib/apply/client";
+import { applyPolicies, diffPolicies, fetchRemotePolicies, mapPolicies } from "../../../../../cli/src/commands/_lib/apply/policies";
 import { serve } from "@hono/node-server";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -987,6 +990,51 @@ describe("policies managed in code", () => {
     expect(repaired.status).toBe(200);
     expect((await repaired.json()).rules).toEqual(saved.rules);
     expect((await policyRow(keyed.config_key)).id).toBe(row.id);
+  });
+
+  it("stores what lobu apply sends for every policy kind, reads it back unchanged, and prunes only keyed rows", async () => {
+    const pat = await configPat();
+    const connectorKey = "apply-contract-fixture";
+    await createTestConnectorDefinition({ key: connectorKey, name: "Apply fixture", organization_id: org.id });
+    await getTestDb()`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"},"export":{"name":"Export","kind":"write"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
+    const page = await (await put(path(), (await snapshot()).revision, [{ operation_category: "read", effect: "approval" }])).json();
+    const declared = [
+      { key: "lookup-budget", kind: "usage_limit", targets: [{ operation: `${connectorKey}::lookup` }], maxCalls: 30,
+        window: { calendar: "day", timezone: "Europe/London" }, per: "pooled", onExceed: "block", keepCallHistory: false },
+      { key: "ask-before-export", kind: "rule", connector: connectorKey, operation: "export", mode: "ask", note: "Exports need a human." },
+      { key: "apps-no-writes", kind: "rule", appliesTo: "apps", category: "write", mode: "block", when: [{ field: "/to", op: "exists" }] },
+      { key: "no-secrets-out", kind: "message_rule", hook: "reply_out", mode: "block", when: [{ scan: "secrets", field: "" }] },
+      { key: "log-github-tools", kind: "message_rule", hook: "tool_call", mode: "log", tools: ["github__*"] },
+      { key: "ask-delete-types", kind: "schema_rule", action: "delete_type", mode: "ask" },
+    ];
+    const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
+    const reconcile = async (policies: unknown[], prune = false) => {
+      // The policies:write token reads every collection, including the schema floor.
+      const remote = await fetchRemotePolicies(client, true);
+      const rows = diffPolicies(mapPolicies(policies), remote, prune);
+      await applyPolicies(client, rows, remote, () => {});
+      return rows.map(row => [row.id, row.verb]);
+    };
+    expect(await reconcile(declared)).toEqual(declared.map(entry => [entry.key, "create"]));
+    // What apply sent is exactly what the routes return: a second plan is all noops.
+    expect(await reconcile(declared)).toEqual(declared.map(entry => [entry.key, "noop"]));
+    const ids = Object.fromEntries(await Promise.all(declared.map(async entry => [entry.key, (await policyRow(entry.key)).id])));
+    const edited = declared.map(entry => entry.key === "ask-before-export" ? { ...entry, mode: "block" }
+      : entry.key === "ask-delete-types" ? { ...entry, mode: "block" } : entry);
+    expect(await reconcile(edited)).toEqual(edited.map(entry => [entry.key,
+      entry.key === "ask-before-export" || entry.key === "ask-delete-types" ? "update" : "noop"]));
+    for (const entry of declared) expect((await policyRow(entry.key)).id).toBe(ids[entry.key]);
+    // Prune removes undeclared keyed rows only; the page's rule keeps its id.
+    const kept = edited.filter(entry => entry.key === "no-secrets-out");
+    expect((await reconcile(kept, true)).filter(([, verb]) => verb === "delete")).toHaveLength(declared.length - 1);
+    expect((await snapshot()).rules).toEqual([page.rules[0]]);
+    expect((await getTestDb()`SELECT config_key FROM write_approval_policies WHERE organization_id = ${org.id} AND config_key IS NOT NULL`)
+      .map(row => row.config_key)).toEqual(["no-secrets-out"]);
+    // Without policies:write, the first read stops apply.
+    const plain = (await createTestPAT(owner.id, org.id, { scope: "mcp:read mcp:write mcp:admin" })).token;
+    await expect(fetchRemotePolicies(new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: plain }), false))
+      .rejects.toThrow("Mint a policies:write token in Settings and run `lobu login --token <pat>`.");
   });
 
   it("keys schema rules to lobu.config through a policies:write token only", async () => {

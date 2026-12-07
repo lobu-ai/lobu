@@ -47,6 +47,7 @@ import {
   mapProjectToDesiredState,
   mergeAgentDirArtifacts,
 } from "./map-config.js";
+import type { DesiredPolicy } from "./policies.js";
 import {
   type AutomationSource,
   type EntityBacking,
@@ -425,6 +426,12 @@ export interface DesiredState {
    * detaches skills this config applied earlier from its agents.
    */
   skills?: DesiredSkill[];
+  /**
+   * Policies declared in `lobu.config`, validated and resolved to the stored
+   * collection rows they manage. Undefined when the config leaves policies
+   * unmanaged.
+   */
+  policies?: DesiredPolicy[];
   /**
    * Names of env vars referenced via `secret()` / `$VAR` (provider keys,
    * auth-profile + mcp credentials). The CLI surfaces these before mutating

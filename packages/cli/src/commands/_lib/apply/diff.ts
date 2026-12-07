@@ -44,7 +44,14 @@ import {
   recordSkill,
 } from "./desired-state.js";
 import {
+  type DesiredPolicy,
+  diffPolicies,
+  type PolicyCollectionId,
+  type RemotePolicies,
+} from "./policies.js";
+import {
   type AutomationSource,
+  canonical,
   declaredConnectorKeys,
   ENTITY_TYPE_DISPLAY_FIELDS,
   type EntityTypeDisplayField,
@@ -222,6 +229,20 @@ export interface SkillDiffRow extends BaseRow {
 }
 
 /**
+ * A policy declared in `lobu.config`, matched to the stored rule carrying its
+ * key. `remoteCollection` differs from `collection` when the entry moved (for
+ * example a rule that now applies to apps); a keyed rule no longer declared is
+ * a `delete` under prune and `drift` otherwise.
+ */
+export interface PolicyDiffRow extends BaseRow {
+  kind: "policy";
+  collection: PolicyCollectionId;
+  desired?: DesiredPolicy["wire"];
+  remote?: Record<string, unknown>;
+  remoteCollection?: PolicyCollectionId;
+}
+
+/**
  * A blocking drift item: either a field moved remotely or a remote-only
  * definition is not safe to delete. Apply must not converge over it — the
  * whole run blocks and reports this.
@@ -299,6 +320,7 @@ export type DiffRow =
   | ViewDiffRow
   | NavigationDiffRow
   | SkillDiffRow
+  | PolicyDiffRow
   | BlockingDriftRow;
 
 export interface DiffPlan {
@@ -337,25 +359,6 @@ export interface DiffPlan {
  */
 function deepEqual(a: unknown, b: unknown): boolean {
   return canonical(a) === canonical(b);
-}
-
-/**
- * Deterministic serialization (sorted keys, undefined dropped). Exported for
- * the deployment manifest hash (deployment.ts), which must be stable across
- * key-insertion order.
- */
-export function canonical(value: unknown): string {
-  if (value === undefined || value === null) return "null";
-  if (Array.isArray(value)) {
-    return `[${value.map(canonical).join(",")}]`;
-  }
-  if (typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([, v]) => v !== undefined)
-      .sort(([a], [b]) => a.localeCompare(b));
-    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`;
-  }
-  return JSON.stringify(value);
 }
 
 // ── Generic diff-row builder ───────────────────────────────────────────────
@@ -2328,6 +2331,8 @@ export interface RemoteSnapshot {
   navigation?: { revision: number; config: NavigationConfig | null };
   /** Unarchived library skills; read only when the run reconciles skills. */
   skills?: WorkspaceSkill[];
+  /** Workspace policy collections; read only when the config manages policies. */
+  policies?: RemotePolicies;
 }
 
 /**
@@ -2344,6 +2349,7 @@ type DesiredStateForDiff = Pick<
   | "views"
   | "navigation"
   | "skills"
+  | "policies"
 >;
 
 interface ComputeDiffOptions {
@@ -2998,6 +3004,12 @@ export function computeDiff(
         `skill "${skill.name}" was applied from this config but is no longer in the library (archived outside it); apply recreates it`
       );
     }
+  }
+
+  // Policies: full-apply only, and only when the config manages them. Keyed
+  // policies are the config's own; rules set in the Policies page never show.
+  if (only === undefined && desired.policies !== undefined && remote.policies) {
+    rows.push(...diffPolicies(desired.policies, remote.policies, prune));
   }
 
   const counts = { create: 0, update: 0, noop: 0, drift: 0, delete: 0 };

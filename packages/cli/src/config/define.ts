@@ -1132,6 +1132,94 @@ export function skillFromFile(path: string, opts?: { name?: string }): Skill {
 // Project (default export of lobu.config.ts)
 // ---------------------------------------------------------------------------
 
+// ── Policies ───────────────────────────────────────────────────────────────
+
+/** What happens to a matching call, as the Policies page names it. */
+export type PolicyMode = "allow" | "ask" | "check" | "log" | "block";
+
+/**
+ * A condition on the call's input, the same shape the Policies page writes
+ * (`{ field: "/to", op: "ends_with", value: "@acme.com" }`,
+ * `{ scan: "secrets", field: "/body" }`, …). All conditions must hold.
+ */
+export type PolicyCondition = Record<string, unknown>;
+
+interface PolicyEntryBase {
+  /**
+   * The entry's identity, unique in the project. `lobu apply` updates the
+   * policy with this key in place and prunes keyed policies no longer declared;
+   * policies created in the Policies page are never touched.
+   */
+  key: string;
+}
+
+/** A usage limit: at most `maxCalls` matching calls per window. */
+export interface UsageLimitPolicy extends PolicyEntryBase {
+  kind: "usage_limit";
+  /** Actions that share this limit, as `connector::action`. */
+  targets: Array<{ operation: string }>;
+  maxCalls: number;
+  /** A calendar period in a timezone (default UTC), or a fixed window of 60s to a year. */
+  window:
+    | { calendar: "day" | "week" | "month"; timezone?: string }
+    | { seconds: number };
+  /** One shared counter (default), or one per connection. */
+  per?: "pooled" | "connection";
+  /** Refuse calls over the limit (default), or let them run and record them. */
+  onExceed?: "block" | "log";
+  /** Keep the list of counted calls for review. Default false. */
+  keepCallHistory?: boolean;
+}
+
+/** A permission rule, with the fields of the Policies page rule editor. */
+export interface PermissionRulePolicy extends PolicyEntryBase {
+  kind: "rule";
+  /** Who it binds: every caller (default) or apps connected through sign-in. */
+  appliesTo?: "everyone" | "apps";
+  /** A connector key; omit with `category` alone to cover every connector. */
+  connector?: string;
+  /** One action of `connector` (or `connector::action`). */
+  operation?: string;
+  /** Every action of a kind, instead of one `operation`. */
+  category?: "read" | "write" | "destructive";
+  mode: PolicyMode;
+  /** Shown to whoever the rule holds or blocks. */
+  note?: string;
+  /** Applies only where at least this audience sees the result. */
+  audience?: "workspace" | "external";
+  when?: PolicyCondition[];
+}
+
+/** A rule on agent messages, replies or tool calls. */
+export interface MessageRulePolicy extends PolicyEntryBase {
+  kind: "message_rule";
+  hook: "message_in" | "reply_out" | "tool_call";
+  mode: "log" | "block";
+  /** `tool_call` only: tool name patterns (`github__*`). */
+  tools?: string[];
+  note?: string;
+  when?: PolicyCondition[];
+}
+
+/** A permission on changing record or relationship types. */
+export interface SchemaRulePolicy extends PolicyEntryBase {
+  kind: "schema_rule";
+  action:
+    | "create_type"
+    | "update_type"
+    | "delete_type"
+    | "create_relationship_type"
+    | "update_relationship_type"
+    | "delete_relationship_type";
+  mode: "allow" | "ask" | "block";
+}
+
+export type PolicyEntry =
+  | UsageLimitPolicy
+  | PermissionRulePolicy
+  | MessageRulePolicy
+  | SchemaRulePolicy;
+
 export interface Project {
   readonly kind: "project";
   /** Lobu Cloud org slug this project applies to. */
@@ -1187,6 +1275,14 @@ export interface Project {
    * must resolve when applied, so list the views they name in `views`.
    */
   navigation?: NavigationConfig | null;
+  /**
+   * Workspace policies, the same ones the Policies page lists, managed by key.
+   * Apply upserts each entry by `key` and needs a token with `policies:write`
+   * (mint one in Settings, then `lobu login --token <pat>`). Policies created
+   * in the page are never touched; with `prune: true`, keyed policies no
+   * longer declared are deleted. Omit to leave policies unmanaged.
+   */
+  policies?: PolicyEntry[];
 }
 
 export function defineConfig(config: Omit<Project, "kind">): Project {

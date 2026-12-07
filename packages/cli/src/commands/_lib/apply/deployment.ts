@@ -22,12 +22,11 @@ import {
 } from "./desired-state.js";
 import type { Baseline, DiffPlan, DiffRow, RemoteSnapshot } from "./diff.js";
 import {
-  canonical,
   effectiveEntityTypeAfterApply,
   effectiveRelationshipTypeAfterApply,
   projectDesiredAutomation,
 } from "./diff.js";
-import { automationExecutionConfig } from "./shared.js";
+import { automationExecutionConfig, canonical } from "./shared.js";
 
 export function mintApplyId(): string {
   return `apl_${randomUUID()}`;

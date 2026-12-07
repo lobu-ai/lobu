@@ -201,6 +201,32 @@ response types from those schemas. A packed local client test does not establish
 that a new version has been published to npm; releases follow the protected
 versioned release pipeline.
 
+## Policies in lobu.config
+
+`policies` declares workspace policies, the same ones Settings → Policies
+lists. Each entry's `key` is its identity: `lobu apply` updates the policy with
+that key in place, and with `prune: true` deletes keyed policies the config no
+longer declares. Rules created in the Policies page are never touched, and keyed
+policies show there as "Managed in code" and read-only.
+
+```ts
+policies: [
+  { key: "search-budget", kind: "usage_limit",
+    targets: [{ operation: "exa::search" }, { operation: "parallel::search" }],
+    maxCalls: 30, window: { calendar: "day", timezone: "Europe/London" },
+    per: "pooled", onExceed: "block", keepCallHistory: false },
+  { key: "ask-before-export", kind: "rule", connector: "hubspot",
+    operation: "export_contacts", mode: "ask", note: "Exports need a human." },
+  { key: "no-secrets-out", kind: "message_rule", hook: "reply_out",
+    mode: "block", when: [{ scan: "secrets", field: "" }] },
+  { key: "ask-delete-types", kind: "schema_rule", action: "delete_type", mode: "ask" },
+]
+```
+
+A `rule` applies to everyone (default) or to `appliesTo: "apps"`. Applying
+policies needs a token with `policies:write`: mint one in Settings and run
+`lobu login --token <pat>`. Without it, apply stops before changing anything.
+
 ## Entity resolution
 
 Entity types may declare `resolutionPolicy.rules` in `lobu.config.ts`. Each rule

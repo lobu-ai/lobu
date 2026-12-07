@@ -61,6 +61,7 @@ import {
   confirmDeletions,
   confirmPlan,
 } from "./prompt.js";
+import { applyPolicies, fetchRemotePolicies } from "./policies.js";
 import {
   renderBlockedReport,
   renderMissingSecrets,
@@ -449,6 +450,17 @@ export async function fetchRemoteSnapshot(
     only !== "memory" && state.skills !== undefined
       ? await client.listSkills()
       : undefined;
+  // Policies are read only on a full apply that manages them. The read is also
+  // the policies:write preflight: without that scope it fails here, before
+  // anything changes.
+  const policies =
+    only === undefined && state.policies !== undefined
+      ? await fetchRemotePolicies(
+          client,
+          prune ||
+            state.policies.some((policy) => policy.collection === "schema")
+        )
+      : undefined;
 
   return {
     agents,
@@ -464,6 +476,7 @@ export async function fetchRemoteSnapshot(
     views,
     ...(navigation ? { navigation } : {}),
     ...(skills ? { skills } : {}),
+    ...(policies ? { policies } : {}),
   };
 }
 
@@ -1380,6 +1393,14 @@ export async function executePlan(
       );
     }
     printText(renderProgress(row.verb, "inference-provider", row.id));
+  }
+
+  // 10c) Policies — after connectors and connections, whose actions a rule or
+  //      limit may name. Keyed entries only; pruned keyed entries go here too.
+  if (ctx.remote.policies) {
+    await applyPolicies(ctx.client, ctx.plan.rows, ctx.remote.policies, (row) =>
+      printText(renderProgress(row.verb, "policy", row.id))
+    );
   }
 
   // 11) Prune — delete definitions absent from a pruning config. Runs
