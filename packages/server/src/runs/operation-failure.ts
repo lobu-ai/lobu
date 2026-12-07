@@ -48,6 +48,40 @@ export function operationFailureMessage(
 	return errorMessage ?? `Run ${runId} failed`;
 }
 
+/**
+ * How a failed run answers its caller, stored on `runs.run_metadata` by the
+ * terminal write so a same-key replay answers exactly as the first call did.
+ */
+export interface OperationFailureMarkers {
+	/** The typed cause, when the failure's structure names one. */
+	errorCode?: ToolErrorCode;
+	/** False when the failure is not the connector's: no issue is recorded, so no fingerprint is shown. */
+	recordIssue?: false;
+	/** The run never started, so nothing changed and a new idempotency key runs it. */
+	notStarted?: true;
+}
+
+/** The `run_metadata` fields a failed run's terminal write merges in. */
+export function operationFailureRunMetadata(
+	markers: OperationFailureMarkers,
+): Record<string, unknown> {
+	return {
+		...(markers.errorCode ? { error_code: markers.errorCode } : {}),
+		...(markers.recordIssue === false ? { issue_unrecorded: true } : {}),
+		...(markers.notStarted ? { not_started: true } : {}),
+	};
+}
+
+/** Read back what {@link operationFailureRunMetadata} stored. */
+export function readOperationFailureMarkers(
+	runMetadata: Record<string, unknown> | null | undefined,
+): { issueRecorded: boolean; notStarted: boolean } {
+	return {
+		issueRecorded: runMetadata?.issue_unrecorded !== true,
+		notStarted: runMetadata?.not_started === true,
+	};
+}
+
 export function operationFailureScope(
 	failure: Pick<OperationFailure, "connectorKey" | "operationKey">,
 ): string {

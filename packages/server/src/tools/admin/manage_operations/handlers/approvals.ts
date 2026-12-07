@@ -20,7 +20,8 @@ import { type DbClient, getDb, parsePgNumberArray, pgTextArray } from "../../../
 import type { Env } from "../../../../index";
 import { getOperationForConnection } from "../../../../operations/connector-operations";
 import { validateOperationInput } from "../../../../operations/input-validation";
-import { recordOperationFailure } from "../../../../runs/operation-failure";
+import type { OperationDescriptor } from "../../../../operations/types";
+import { operationFailureRunMetadata, recordOperationFailure } from "../../../../runs/operation-failure";
 import { insertEvent } from "../../../../utils/insert-event";
 import { recordEntityWriteDenial } from "../../../../utils/entity-write-denial-audit";
 import logger from "../../../../utils/logger";
@@ -78,7 +79,9 @@ import { newGatewayInlineOwner, runLeaseFence } from "../../../../runs/run-lease
 import { approvalDeadlineOpen, settleLapsedApprovalDeadline } from "../../../../runs/approval-expiry";
 import { queueApprovalNotificationCardRefresh } from "../../../../notifications/service";
 import { ToolUserError, withFailureCode } from "../../../../utils/errors";
+import { ADMISSION_RETRY_METADATA_KEY, type AdmissionRetryTaskPayload } from "../../../../scheduled/task-definitions";
 import { quotaRefusedResult, executeOperationInline } from "./execute";
+import type { ConnectionRow, InlineExecutionResult } from "./shared";
 import { heldRunContractError, loadHeldOperationRun } from "./held-run";
 /**
  * Durably persist a claimed run's apply/execution output in its OWN
@@ -1534,67 +1537,111 @@ export async function handleApprove(
 		};
 	}
 
+	const outcome = await executeApprovedOperation({
+		runId: args.run_id,
+		organizationId: ctx.organizationId,
+		connection: resolved.connection,
+		operation: resolved.operation,
+		run,
+		claimedBy: inlineOwner,
+		reviewer,
+		admissionRetryAttempt: 0,
+	});
+	const approved = { action: "approve" as const, approved: true as const, run_id: args.run_id, event_id: eventId };
+	switch (outcome.kind) {
+		case "cancelled":
+			return quotaRefusedResult(args.run_id, outcome.refusal);
+		case "deferred":
+			return { ...approved, message: "Operation approved and queued, waiting for execution." };
+		case "changed":
+			return withFailureCode({ error: "Policy or run state changed before execution. Refresh the run to review its current status." }, "VALIDATION");
+		case "lost":
+			return withFailureCode({
+				error:
+					"The approval was already decided while this request was in flight. Refresh before acting.",
+			}, "VALIDATION");
+		case "completed":
+			return { ...approved, message: "Operation approved and executed." };
+		case "failed":
+			return { ...approved, message: `Operation approved but execution failed: ${outcome.errorMessage}` };
+	}
+}
+
+/** What became of an approved gateway run handed to {@link executeApprovedOperation}. */
+type ApprovedExecution =
+	| { kind: "cancelled"; refusal: Extract<InlineExecutionResult, { status: "cancelled" }> }
+	/** Parked with its approval for a later re-admission. */
+	| { kind: "deferred" }
+	/** Claim-time policy held or blocked it instead. */
+	| { kind: "changed" }
+	/** Another holder terminalized or took the run; the durable row is the answer. */
+	| { kind: "lost" }
+	| { kind: "completed" }
+	| { kind: "failed"; errorMessage: string };
+
+/**
+ * Admit and execute an approved gateway run the caller has claimed as
+ * `running` under `claimedBy`, then land its terminal state and card together.
+ * The approve request and the admission retry task both come here, so policy,
+ * usage limits and receipts apply once, at this one admission.
+ */
+async function executeApprovedOperation(p: {
+	runId: number;
+	organizationId: string;
+	connection: ConnectionRow;
+	operation: OperationDescriptor;
+	run: {
+		action_key: string;
+		action_input: Record<string, unknown> | null;
+		created_by_user_id: string | null;
+		run_metadata: Record<string, unknown> | null;
+	};
+	claimedBy: string;
+	reviewer: ApprovalReviewer | null;
+	admissionRetryAttempt: number;
+	onAdmitted?: () => void;
+}): Promise<ApprovedExecution> {
+	const { runId, organizationId, claimedBy, reviewer } = p;
+	const sql = getDb();
 	// Execution runs OUTSIDE any transaction — it is network/connector work that
 	// must not hold a DB transaction open. The executor defers its terminal runs
 	// write so phase 2 below can pair it with the terminal card atomically.
 	const result = await executeOperationInline(
-		args.run_id,
-		ctx.organizationId,
-		resolved.connection,
-		resolved.operation,
-		(run.action_input ?? {}) as Record<string, unknown>,
-		run.created_by_user_id,
+		runId,
+		organizationId,
+		p.connection,
+		p.operation,
+		(p.run.action_input ?? {}) as Record<string, unknown>,
+		p.run.created_by_user_id,
 		undefined,
-		{ deferTerminalWrite: true, claimedBy: inlineOwner, runMetadata: run.run_metadata },
+		{ deferTerminalWrite: true, claimedBy, runMetadata: p.run.run_metadata, admissionRetryAttempt: p.admissionRetryAttempt, onAdmitted: p.onAdmitted },
 	);
 
-	if (result.status === "cancelled") return quotaRefusedResult(args.run_id,result);
-	if (result.status === "deferred") {
-		return {
-			action: "approve",
-			approved: true,
-			run_id: args.run_id,
-			event_id: eventId,
-			message: "Operation approved and queued, waiting for execution.",
-		};
-	}
-	if (result.status === "pending_approval" || result.status === "blocked") {
-		return withFailureCode({ error: "Policy or run state changed before execution. Refresh the run to review its current status." }, "VALIDATION");
-	}
+	if (result.status === "cancelled") return { kind: "cancelled", refusal: result };
+	if (result.status === "deferred") return { kind: "deferred" };
+	if (result.status === "pending_approval" || result.status === "blocked") return { kind: "changed" };
 
 	if (result.status === "completed") {
 		// Phase 2a (durable): persist the execution output BEFORE the
 		// terminalization attempt so a failed completed-card write cannot lose
 		// the only durable record of an already-successful external mutation.
-		await persistDurableApplyOutput(args.run_id, ctx.organizationId, result.output, inlineOwner);
+		await persistDurableApplyOutput(runId, organizationId, result.output, claimedBy);
 
 		// Phase 2b (atomic): terminal completed runs write + 'completed' card.
 		// The card guard runs INSIDE the tx so a missing card rolls the
 		// completed runs write back.
 		const terminalCardId = await terminalizeApprovalRunCompleted(
-			args.run_id,
-			ctx.organizationId,
+			runId,
+			organizationId,
 			result.output,
 			{
 				title: (operation) => `${operation} — completed`,
 				content: (operation) => `Operation completed: ${operation}`,
 			},
 			reviewer,
-			inlineOwner,
+			claimedBy,
 		);
-		if (terminalCardId === null) {
-			return withFailureCode({
-				error:
-					"The approval was already decided while this request was in flight. Refresh before acting.",
-			}, "VALIDATION");
-		}
-		return {
-			action: "approve",
-			approved: true,
-			run_id: args.run_id,
-			event_id: eventId,
-			message: "Operation approved and executed.",
-		};
+		return terminalCardId === null ? { kind: "lost" } : { kind: "completed" };
 	}
 
 	// Phase 2 (atomic): terminal failed runs write + 'failed' card. The card
@@ -1605,21 +1652,26 @@ export async function handleApprove(
 	// deferTerminalWrite the inline execution wrote nothing, so this is the ONLY
 	// terminal write for a failed inline apply. Unfenced it would overwrite a
 	// reaper's or a re-claim's outcome and supersede the card to 'failed'.
+	const failureMetadata = operationFailureRunMetadata({
+		errorCode: result.error_code,
+		...(result.record_issue === false ? { recordIssue: false as const } : {}),
+		...(result.not_started ? { notStarted: true as const } : {}),
+	});
 	const failed = await sql.begin(async (tx) => {
 		const rows = await tx`
 			UPDATE runs SET status = 'failed', completed_at = NOW(),
 				action_output = ${result.output ? tx.json(result.output) : null},
 				error_message = ${result.error_message}
 				${result.diagnostics ? tx`, output_tail = ${result.diagnostics.outputTail || null}, exit_reason = ${result.diagnostics.exitReason}` : tx``}
-				${result.error_code ? tx`, run_metadata = COALESCE(run_metadata, '{}'::jsonb) || ${tx.json({ error_code: result.error_code })}::jsonb` : tx``}
-			WHERE id = ${args.run_id} AND organization_id = ${ctx.organizationId}
-			${runLeaseFence(tx, inlineOwner)}
+				${Object.keys(failureMetadata).length > 0 ? tx`, run_metadata = COALESCE(run_metadata, '{}'::jsonb) || ${tx.json(failureMetadata)}::jsonb` : tx``}
+			WHERE id = ${runId} AND organization_id = ${organizationId}
+			${runLeaseFence(tx, claimedBy)}
 			RETURNING id
 		`;
 		if (rows.length === 0) return false;
 		const cardId = await supersedeActionEvent(
-			args.run_id,
-			ctx.organizationId,
+			runId,
+			organizationId,
 			"failed",
 			(operation) => `${operation} — failed`,
 			(operation) => `Operation failed: ${operation}${result.error_message ? ` — ${result.error_message}` : ""}`,
@@ -1627,32 +1679,93 @@ export async function handleApprove(
 			reviewer,
 			tx,
 		);
-		requireApprovalCard(args.run_id, cardId, "failed");
+		requireApprovalCard(runId, cardId, "failed");
 		return true;
 	});
-	if (!failed) {
-		return withFailureCode({
-			error:
-				"The approval was already decided while this request was in flight. Refresh before acting.",
-		}, "VALIDATION");
-	}
+	if (!failed) return { kind: "lost" };
 	// The deferred write is this run's only terminal write, so it records the
 	// failure; an execute replay of the run returns the same fingerprint.
 	if (result.record_issue !== false) recordOperationFailure({
-		runId: args.run_id,
-		organizationId: ctx.organizationId,
-		connectorKey: resolved.connection.connector_key,
-		operationKey: run.action_key,
+		runId,
+		organizationId,
+		connectorKey: p.connection.connector_key,
+		operationKey: p.run.action_key,
 		errorMessage: result.error_message,
 		errorCode: result.error_code,
 	});
-	return {
-		action: "approve",
-		approved: true,
-		run_id: args.run_id,
-		event_id: eventId,
-		message: `Operation approved but execution failed: ${result.error_message}`,
-	};
+	return { kind: "failed", errorMessage: result.error_message };
+}
+
+/**
+ * Re-admit an approved gateway run parked by a usage-limit lock timeout (see
+ * `ADMISSION_RETRY_BACKOFF_MINUTES`). The claim is the fence: it takes the run
+ * only while it is still pending, approved and parked for THIS attempt, so a
+ * redelivered task, a second replica, a cancellation or a reaper all leave
+ * exactly one executor or none.
+ */
+export async function runOperationAdmissionRetryTask(
+	payload: AdmissionRetryTaskPayload,
+): Promise<void> {
+	const { organizationId, runId, attempt } = payload;
+	const sql = getDb();
+	const parked = sql`run_type = 'action' AND status = 'pending' AND approval_status = 'approved'
+		AND run_metadata -> ${ADMISSION_RETRY_METADATA_KEY}::text = ${sql.json(attempt)}::jsonb`;
+	const [target] = await sql<{ connection_id: number; action_key: string }>`
+		SELECT connection_id, action_key FROM runs
+		WHERE id = ${runId} AND organization_id = ${organizationId} AND ${parked}
+	`;
+	if (!target) return;
+	const resolved = await getOperationForConnection(organizationId, Number(target.connection_id), target.action_key);
+	if (!resolved) {
+		// Left parked: the stale-run reaper times it out, with its card, once
+		// its attempt time passes.
+		logger.warn({ run_id: runId, attempt }, "[admission-retry] Operation is no longer available; leaving the run to the reaper");
+		return;
+	}
+	const owner = newGatewayInlineOwner();
+	const [run] = await sql<{
+		action_key: string;
+		action_input: Record<string, unknown> | null;
+		created_by_user_id: string | null;
+		run_metadata: Record<string, unknown> | null;
+	}>`
+		UPDATE runs SET status = 'running', claimed_by = ${owner},
+			claimed_at = current_timestamp, last_heartbeat_at = current_timestamp,
+			run_metadata = run_metadata - ${ADMISSION_RETRY_METADATA_KEY}::text
+		WHERE id = ${runId} AND organization_id = ${organizationId} AND ${parked}
+		RETURNING action_key, action_input, created_by_user_id, run_metadata
+	`;
+	if (!run) return;
+	let admitted = false;
+	try {
+		await executeApprovedOperation({
+			runId,
+			organizationId,
+			connection: resolved.connection,
+			operation: resolved.operation,
+			run,
+			claimedBy: owner,
+			// The card carries the approver forward from the decision.
+			reviewer: null,
+			admissionRetryAttempt: attempt,
+			onAdmitted: () => { admitted = true; },
+		});
+	} catch (error) {
+		if (!admitted) {
+			// No backend ran. Restore this attempt for the task queue's retry,
+			// but never revive a cancellation, reaper outcome or another owner.
+			// `run_at` restarts the reaper's claim clock for the retry delivery.
+			await sql`
+				UPDATE runs SET status = 'pending', claimed_by = NULL, claimed_at = NULL,
+					last_heartbeat_at = NULL, run_at = current_timestamp,
+					run_metadata = COALESCE(run_metadata, '{}'::jsonb) || ${sql.json({ [ADMISSION_RETRY_METADATA_KEY]: attempt })}::jsonb
+				WHERE id = ${runId} AND organization_id = ${organizationId}
+					AND approval_status = 'approved'
+					${runLeaseFence(sql, owner)}
+			`;
+		}
+		throw error;
+	}
 }
 
 export async function handleReject(

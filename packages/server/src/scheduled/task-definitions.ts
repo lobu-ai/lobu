@@ -28,6 +28,20 @@ export const WAKE_AGENT_TASK = 'wake_agent';
  * honors the marker before one can produce it.
  */
 export const ADMISSION_RETRY_METADATA_KEY = 'admission_retry';
+/** Re-admit an approved gateway run whose usage-limit counters stayed busy. */
+export const OPERATION_ADMISSION_RETRY_TASK = 'operation-admission-retry';
+const OPERATION_ADMISSION_RETRY_TASK_QUEUE = `task:${OPERATION_ADMISSION_RETRY_TASK}`;
+/**
+ * Minutes before each re-admission of an approved gateway run whose
+ * usage-limit counters stayed busy through every lock retry.
+ */
+export const ADMISSION_RETRY_BACKOFF_MINUTES = [1, 4, 15] as const;
+/** One re-admission attempt of one parked run. */
+export interface AdmissionRetryTaskPayload {
+  organizationId: string;
+  runId: number;
+  attempt: number;
+}
 /** Anonymous daily install ping (telemetry/install-ping.ts). */
 export const INSTALL_PING_TASK = 'install-telemetry-ping';
 const INSTALL_PING_TASK_QUEUE = `task:${INSTALL_PING_TASK}`;
@@ -67,6 +81,9 @@ export function taskQueueName(name: string): string {
   if (name === INSTALL_PING_TASK) {
     return INSTALL_PING_TASK_QUEUE;
   }
+  if (name === OPERATION_ADMISSION_RETRY_TASK) {
+    return OPERATION_ADMISSION_RETRY_TASK_QUEUE;
+  }
   return name === AUTOMATION_REACTION_TASK
     ? AUTOMATION_REACTION_TASK_QUEUE
     : 'task';
@@ -84,6 +101,7 @@ export function isTransactionalTaskName(name: string): boolean {
     name === AUTOMATION_PREPARATION_TASK ||
     name === SOURCE_FEED_LISTENER_TASK ||
     name === WORKSPACE_PURGE_TASK ||
-    name === WAKE_AGENT_TASK
+    name === WAKE_AGENT_TASK ||
+    name === OPERATION_ADMISSION_RETRY_TASK
   );
 }

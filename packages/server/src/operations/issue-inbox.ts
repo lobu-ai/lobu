@@ -37,6 +37,8 @@ export function issueInboxCall(target: IssueInbox): string {
 export interface OperationFailureOutcome {
 	/** The terminal write logged it as an issue occurrence under its fingerprint. */
 	recorded: boolean;
+	/** Admission never let the run start, so nothing changed and a new key runs it. */
+	notStarted?: boolean;
 	errorCode?: ToolErrorCode | null;
 	dependencyReason?: string;
 	mayHaveChangedTarget?: boolean;
@@ -52,6 +54,7 @@ export interface OperationFailureOutcome {
 }
 
 function recoveryStep(outcome: OperationFailureOutcome): string {
+	if (outcome.notStarted) return "This run did not start, so nothing changed. Run it again with a new idempotency_key; the same key replays this failure.";
 	if (outcome.repairAccessInstruction) return outcome.repairAccessInstruction;
 	if (outcome.fix) return operationFixInstruction(outcome.fix);
 	if (outcome.dependencyReason === "browser_offline") {
