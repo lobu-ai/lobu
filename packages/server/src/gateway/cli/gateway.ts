@@ -60,7 +60,7 @@ import {
   createConnectionCrudRoutes,
   createConnectionWebhookRoutes,
 } from "../routes/public/connections.js";
-import { createPublicFileRoutes } from "../routes/public/files.js";
+import { allowSignedJpegEmbedding, createPublicFileRoutes } from "../routes/public/files.js";
 import {
   resolveInstallOrgId,
   verifyInstallOrgAdminAccess,
@@ -139,6 +139,7 @@ export function createGatewayApp(
   }
 
   const app = new OpenAPIHono();
+  app.use("/api/v1/files/:artifactId", allowSignedJpegEmbedding);
 
   app.use(
     "*",

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { generateWorkerToken } from "@lobu/core";
 import { Hono } from "hono";
+import { secureHeaders } from "hono/secure-headers";
 import {
   ArtifactStorageError,
   MAX_ARTIFACT_BYTES,
@@ -9,7 +10,7 @@ import {
 import type { PlatformRegistry } from "../platform.js";
 import type { IFileHandler } from "../platform/file-handler.js";
 import { createFileRoutes } from "../routes/internal/files.js";
-import { createPublicFileRoutes } from "../routes/public/files.js";
+import { allowSignedJpegEmbedding, createPublicFileRoutes } from "../routes/public/files.js";
 import {
   type ArtifactTestEnv,
   createArtifactTestEnv,
@@ -35,6 +36,8 @@ describe("file routes", () => {
       "/internal/files",
       createFileRoutes(platformRegistry, env.artifactStore, TEST_GATEWAY_URL)
     );
+    app.use("/api/v1/files/:artifactId", allowSignedJpegEmbedding);
+    app.use("*", secureHeaders());
     app.route("", createPublicFileRoutes(env.artifactStore));
     return app;
   }
@@ -344,6 +347,26 @@ describe("file routes", () => {
     );
     expect(allowed.status).toBe(200);
     expect(await allowed.text()).toBe("someone else's bytes");
+  });
+
+  test("allows an isolated view to render a signed JPEG while keeping download authorization", async () => {
+    const app = buildApp();
+    const artifact = await env.artifactStore.publish({
+      buffer: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+      filename: "storyboard.jpg",
+      contentType: "image/jpeg",
+      publicGatewayUrl: TEST_GATEWAY_URL,
+      binding: runArtifactBinding(1),
+    });
+    const url = new URL(artifact.downloadUrl);
+    const open = await app.request(url.pathname + url.search);
+    expect(open.status).toBe(200);
+    expect(open.headers.get("cross-origin-resource-policy")).toBe("cross-origin");
+    expect(open.headers.get("access-control-allow-origin")).toBeNull();
+    expect(open.headers.get("content-disposition")).toStartWith("attachment;");
+    const closed = await app.request(url.pathname);
+    expect(closed.status).toBe(400);
+    expect(closed.headers.get("cross-origin-resource-policy")).toBe("same-origin");
   });
 
   test("returns a generic 503 when artifact storage is unavailable", async () => {
