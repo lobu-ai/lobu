@@ -2,7 +2,8 @@
  * Tool: save_memory
  *
  * Save content to the workspace, optionally associated with entities.
- * semantic_type is required and validated against $member.event_kinds for the org.
+ * semantic_type defaults to the built-in 'note' kind when omitted and is
+ * validated against $member.event_kinds for the org.
  * Entity metadata is validated against the entity type's schema.
  * Embeddings are left null for background worker backfill.
  */
@@ -280,8 +281,9 @@ async function saveContentImpl(
   if (entityNames.length > MAX_ENTITY_NAMES) {
     throw new ToolUserError(`entity_ids accepts at most ${MAX_ENTITY_NAMES} names`, 400);
   }
-  const semanticType = args.semantic_type;
-  if (!semanticType) throw new ToolUserError('semantic_type is required');
+  // The advertised contract leaves semantic_type optional, so an untyped save
+  // is a note: a built-in $member kind that validates in every workspace.
+  const semanticType = args.semantic_type || 'note';
 
   // `guidance` is the built-in org-wide context kind: current guidance events
   // are injected into EVERY agent's system prompt (workspace instructions),

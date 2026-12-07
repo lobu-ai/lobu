@@ -338,6 +338,25 @@ describe('account MCP dispatch', () => {
     const saved = await mcpRequest('tools/call', { name: 'save_memory', arguments: { semantic_type: 'note', content: 'Sole grant card note', title: 'Sole card' } }, { token: single.token });
     expect(saved.result.isError ?? false, JSON.stringify(saved.result)).toBe(false);
     expect(saved.result._meta?.['lobu/member-role']).toBe('owner');
+    // The advertised schema leaves semantic_type optional: an untyped save is a
+    // note, an explicit kind is kept, and an unknown explicit kind still fails.
+    const saveAs = (args: Record<string, unknown>) =>
+      mcpRequest('tools/call', { name: 'save_memory', arguments: { content: 'Synthetic sole grant fact', ...args } }, { token: single.token });
+    const untyped = await saveAs({ title: 'Synthetic untyped fact' });
+    expect(untyped.result.isError ?? false, JSON.stringify(untyped.result)).toBe(false);
+    const typed = await saveAs({ semantic_type: 'summary', title: 'Synthetic summary fact' });
+    expect(typed.result.isError ?? false, JSON.stringify(typed.result)).toBe(false);
+    const unknown = await saveAs({ semantic_type: 'synthetic-unknown-kind', title: 'Synthetic unknown kind fact' });
+    expect(unknown.result.isError).toBe(true);
+    const stored = await getDb()`
+      SELECT title, semantic_type FROM events
+      WHERE organization_id=${first.id}
+        AND title IN ('Synthetic untyped fact', 'Synthetic summary fact', 'Synthetic unknown kind fact')
+      ORDER BY title`;
+    expect(stored.map((row) => [row.title, row.semantic_type])).toEqual([
+      ['Synthetic summary fact', 'summary'],
+      ['Synthetic untyped fact', 'note'],
+    ]);
     // Views stay explicit: an untargeted view action is refused before it acts.
     const [before] = await getDb()`SELECT count(*)::int AS n FROM events WHERE organization_id=${first.id}`;
     // A defaulted call would reach the view lookup (404 for this key); the
