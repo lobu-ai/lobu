@@ -873,6 +873,73 @@ function coverage(rule: Record<string, unknown>): string {
   });
 }
 
+function isClassify(condition: unknown): condition is Record<string, unknown> {
+  return isRecord(condition) && typeof condition.classify === "string";
+}
+
+/**
+ * Whether two rules may be the same rule once the server fills in models. The
+ * server gives a classify condition without a model the workspace default
+ * before it checks, and apply never infers that default (a workspace may have
+ * none flagged, or this apply may change it). So this errs towards a match:
+ * everything but the classify conditions must match exactly, and the classify
+ * conditions must pair one-to-one with the same classifier, field and values,
+ * where explicit models are equal and a missing model matches any model.
+ */
+function mayBeSameRule(
+  declared: Record<string, unknown>,
+  page: Record<string, unknown>
+): boolean {
+  const conditions = (rule: Record<string, unknown>) =>
+    Array.isArray(rule.when) ? (rule.when as unknown[]) : [];
+  const rest = (rule: Record<string, unknown>) =>
+    coverage({
+      ...rule,
+      when: conditions(rule).filter((condition) => !isClassify(condition)),
+    });
+  if (rest(declared) !== rest(page)) return false;
+  type Group = { models: Map<string, number>; any: number; size: number };
+  const groups = (rule: Record<string, unknown>) => {
+    const byIdentity = new Map<string, Group>();
+    for (const condition of conditions(rule).filter(isClassify)) {
+      const identity = classifyIdentity(condition);
+      const group = byIdentity.get(identity) ?? {
+        models: new Map(),
+        any: 0,
+        size: 0,
+      };
+      group.size += 1;
+      if (typeof condition.model === "string") {
+        group.models.set(
+          condition.model,
+          (group.models.get(condition.model) ?? 0) + 1
+        );
+      } else {
+        group.any += 1;
+      }
+      byIdentity.set(identity, group);
+    }
+    return byIdentity;
+  };
+  const mine = groups(declared);
+  const theirs = groups(page);
+  if (mine.size !== theirs.size) return false;
+  for (const [identity, a] of mine) {
+    const b = theirs.get(identity);
+    if (!b || a.size !== b.size) return false;
+    // Pair equal models first; what is left on each side needs the other
+    // side's missing models.
+    let paired = 0;
+    for (const [model, count] of a.models) {
+      paired += Math.min(count, b.models.get(model) ?? 0);
+    }
+    if (a.size - a.any - paired > b.any || b.size - b.any - paired > a.any) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function describeRule(rule: Record<string, unknown>): string {
   const what =
     rule.operation_key ?? rule.operation_category ?? rule.hook ?? "any action";
@@ -920,43 +987,11 @@ function checkPageCollisions(
     // Usage limits are separate counters: two never decide the same thing.
     if (policy.collection === "usage_limits") continue;
     const collection = remote.collections[policy.collection];
-    // The server gives a classify condition without a model the workspace
-    // default before it checks. Apply never infers that default (a workspace
-    // may have none flagged, or this apply may change it), so such a condition
-    // is taken to match the page's condition on any model.
-    const unpinned = new Set(
-      (Array.isArray(policy.wire.when) ? policy.wire.when : [])
-        .filter(
-          (condition): condition is Record<string, unknown> =>
-            isRecord(condition) &&
-            typeof condition.classify === "string" &&
-            condition.model === undefined
-        )
-        .map(classifyIdentity)
-    );
-    const anyModel = (rule: Record<string, unknown>) =>
-      Array.isArray(rule.when) && unpinned.size > 0
-        ? {
-            ...rule,
-            when: rule.when.map((condition) =>
-              isRecord(condition) &&
-              typeof condition.classify === "string" &&
-              unpinned.has(classifyIdentity(condition))
-                ? { ...condition, model: undefined }
-                : condition
-            ),
-          }
-        : rule;
     const clash = collection?.rules.find(
       (rule) =>
-        typeof rule.config_key !== "string" &&
-        coverage(anyModel(rule)) === coverage(policy.wire)
+        typeof rule.config_key !== "string" && mayBeSameRule(policy.wire, rule)
     );
-    if (
-      clash &&
-      unpinned.size > 0 &&
-      coverage(clash) !== coverage(policy.wire)
-    ) {
+    if (clash && coverage(clash) !== coverage(policy.wire)) {
       throw new ValidationError(
         `Rule '${policy.key}' overlaps the page rule '${describeRule(clash)}' that uses the same classifier. Set \`model\` on '${policy.key}' so they can be told apart.`
       );

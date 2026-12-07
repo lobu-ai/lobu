@@ -1289,6 +1289,77 @@ export default defineConfig({
     ]);
   });
 
+  test.each([
+    [
+      "workspace actions",
+      "",
+      { kind: "rule", category: "write" },
+      { operation_category: "write" },
+    ],
+    [
+      "outgoing messages",
+      "?hook=reply_out",
+      { kind: "message_rule", hook: "reply_out" },
+      { hook: "reply_out" },
+    ],
+  ] as const)("pairs repeated classifier conditions by model before writing anything for %s", async (_label, query, entry, scope) => {
+    const condition = { classify: "topic", field: "/body", is: ["payment"] };
+    const when = (...models: Array<string | null>) =>
+      models.map((model) => (model ? { ...condition, model } : condition));
+    for (const [declared, page, collides] of [
+      [["A", null], ["A", "B"], true],
+      [["A", "B"], ["A", "C"], false],
+      [[null, null], ["A", "B"], true],
+      [["A"], ["B"], false],
+    ] as const) {
+      const fetch = policyFetch();
+      fetch.collections[query] = {
+        revision: revision("a"),
+        rules: [
+          {
+            id: 23,
+            ...scope,
+            effect: "deny",
+            kind: "guardrail",
+            when: when(...page),
+          },
+        ],
+      };
+      const dir = mkProject(
+        config(
+          "",
+          JSON.stringify([
+            {
+              key: "ask-delete-types",
+              kind: "schema_rule",
+              action: "delete_type",
+              mode: "ask",
+            },
+            {
+              key: "no-payments",
+              ...entry,
+              mode: "block",
+              when: when(...declared),
+            },
+          ])
+        )
+      );
+      const label = `${declared.join(",")} vs ${page.join(",")}`;
+      if (collides) {
+        await expect(runApply(dir, fetch.stub), label).rejects.toThrow(
+          "Rule 'no-payments' overlaps the page rule"
+        );
+        expect(fetch.writes, label).toEqual([]);
+      } else {
+        await runApply(dir, fetch.stub);
+        expect(
+          fetch.writes.map((write) => write.url),
+          label
+        ).toContain(`/api/acme/write-permissions/connector-actions${query}`);
+      }
+    }
+  });
+
   test("upserts keyed entries through their collections and echoes the page's rules unchanged", async () => {
     const dir = mkProject(config());
     const { stub, writes } = policyFetch();
