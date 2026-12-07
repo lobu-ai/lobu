@@ -13,7 +13,6 @@ import {
   policyScopeKey,
   upsertEntityApprovalPolicy,
   validatePolicyKindAndNote,
-  withConnectorPolicyTransaction,
 } from "../authz/entity-policy";
 import { classifyConditionProblem, withClassifyModel } from "../authz/policy-classify";
 import { type PolicyCondition, parsePolicyConditions } from "../authz/policy-conditions";
@@ -33,6 +32,7 @@ import { POLICY_WRITE_SCOPE } from "../auth/oauth/scopes";
 import { type DbClient, getDb } from "../db/client";
 import * as invalidationEmitter from "../events/emitter";
 import { agentExists, connectorRuleTitle, parsePolicy, requireHumanWorkspaceAdmin, serializeEntityApprovalPolicy, validateConnectorPolicyTarget } from "./permission-policy-write";
+import { policyDryRun, policyWriteTransaction } from "./policy-dry-run";
 
 function serializeRule(policy: EntityApprovalPolicy) {
   return {
@@ -230,6 +230,8 @@ export async function replaceConnectorPolicyCollection(c: Context) {
   const selection = await collectionSelection(c);
   if (selection instanceof Response) return selection;
   const { org, principal, hook } = selection;
+  const dryRun = policyDryRun(c);
+  if (dryRun instanceof Response) return dryRun;
   let revision: string;
   let policies: EntityApprovalPolicyInput[];
   try {
@@ -320,7 +322,7 @@ export async function replaceConnectorPolicyCollection(c: Context) {
       if (targetError) return c.json({ error: "invalid_request", message: targetError }, 400);
     }
   }
-  const result = await withConnectorPolicyTransaction(org, async tx => {
+  const result = await policyWriteTransaction(c, org, dryRun, async tx => {
     const before = await readSnapshot(org, principal, hook, tx);
     if (revision !== before.revision) return c.json({ error: "policy_conflict", message: "Policies changed. Reload and review the current rules before applying." }, 409);
     const taken = await configKeyHeldElsewhere(tx, org, policies.flatMap(policy => policy.configKey ?? []), row =>
@@ -335,6 +337,6 @@ export async function replaceConnectorPolicyCollection(c: Context) {
     const { revision: nextRevision, rules } = await readSnapshot(org, principal, hook, tx);
     return c.json({ revision: nextRevision, rules });
   });
-  if (result.status === 200) invalidationEmitter.emit(org, { keys: ["write-permissions", "agent-permissions"] });
+  if (result.status === 200 && !dryRun) invalidationEmitter.emit(org, { keys: ["write-permissions", "agent-permissions"] });
   return result;
 }

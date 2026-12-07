@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Context } from "hono";
 import { z } from "zod";
 import { compileConnectionRowVisibility } from "../authz/connection-visibility";
-import { withConnectorPolicyTransaction } from "../authz/entity-policy";
 import {
   customQuotaConfig,
   isCustomQuota,
@@ -39,6 +38,7 @@ import { listOperations } from "../operations/connector-operations";
 import { qualifiedOperationKey } from "../tools/admin/manage_operations/handlers/shared";
 import { insertConfigChangeEventInTransaction } from "../utils/insert-event";
 import { quotaCollectionAccess, quotaSnapshot } from "./operation-quota";
+import { policyDryRun, policyWriteTransaction } from "./policy-dry-run";
 
 const configKey = z.string().optional().transform((key, ctx) => {
   if (key === undefined) return undefined;
@@ -222,6 +222,8 @@ function auditState(rule: QuotaEntry | undefined, revision: string) {
 export async function replaceQuotaCollection(c: Context) {
   const denied = quotaCollectionAccess(c);
   if (denied) return denied;
+  const dryRun = policyDryRun(c);
+  if (dryRun instanceof Response) return dryRun;
   const org = c.get("organizationId")!;
   const editor = c.get("user")!.id;
   const invalid = (message: string) => c.json({ error: "invalid_request", message }, 400);
@@ -293,7 +295,7 @@ export async function replaceQuotaCollection(c: Context) {
           matched.map((r) => entryLabel(r, desired.rules.indexOf(r))).join(", "),
       );
     }
-  const result = await withConnectorPolicyTransaction(org, async (tx) => {
+  const result = await policyWriteTransaction(c, org, dryRun, async (tx) => {
     const { rules: before, revision: current } = await readQuotaRules(tx, org);
     if (body.revision !== current) return conflict();
     const taken = await configKeyHeldElsewhere(
@@ -361,6 +363,6 @@ export async function replaceQuotaCollection(c: Context) {
     }
     return c.json(saved);
   });
-  if (result.status === 200) emit(org, { keys: ["write-permissions", "agent-permissions"] });
+  if (result.status === 200 && !dryRun) emit(org, { keys: ["write-permissions", "agent-permissions"] });
   return result;
 }
