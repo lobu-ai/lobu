@@ -37,12 +37,8 @@ describe("organization-scoped OAuth callback routing", () => {
     clearLoginProviderCachesForTests();
     tokenClients = [];
     received = [];
-    for (const key of ["BETTER_AUTH_SECRET", "SYNTHETIC_DEPLOYMENT_ID", "SYNTHETIC_DEPLOYMENT_SECRET", "ACME_LOGIN_ID", "ACME_LOGIN_SECRET", "ACME_OTHER_LOGIN_ID", "ACME_OTHER_LOGIN_SECRET", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"]) backup[key] = process.env[key];
+    for (const key of ["BETTER_AUTH_SECRET", "SYNTHETIC_DEPLOYMENT_ID", "SYNTHETIC_DEPLOYMENT_SECRET", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"]) backup[key] = process.env[key];
     process.env.BETTER_AUTH_SECRET = "a".repeat(64);
-    process.env.ACME_LOGIN_ID = "acme-test-client";
-    process.env.ACME_LOGIN_SECRET = "acme-test-secret";
-    process.env.ACME_OTHER_LOGIN_ID = "other-test-client";
-    process.env.ACME_OTHER_LOGIN_SECRET = "other-test-secret";
     process.env.GOOGLE_CLIENT_ID = "google-test-client";
     process.env.GOOGLE_CLIENT_SECRET = "google-test-secret";
     // Stand-ins for any server secret a workspace connector could name as its client.
@@ -84,6 +80,14 @@ describe("organization-scoped OAuth callback routing", () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
+  /** The workspace login connector's own OAuth apps, held only in its auth profile. */
+  const WORKSPACE_APP: Record<string, string> = {
+    ACME_LOGIN_ID: "acme-test-client",
+    ACME_LOGIN_SECRET: "acme-test-secret",
+    ACME_OTHER_LOGIN_ID: "other-test-client",
+    ACME_OTHER_LOGIN_SECRET: "other-test-secret",
+  };
+
   async function fixture(slug = "acme", other = false, provision = false, member = true, deploymentKeys = false) {
     const sql = getTestDb();
     const org = await createTestOrganization({ name: slug, slug, visibility: "public" });
@@ -108,7 +112,7 @@ describe("organization-scoped OAuth callback routing", () => {
     if (!deploymentKeys) await createAuthProfile({
       organizationId: org.id, connectorKey: "acme-login", displayName: "Acme App", profileKind: "oauth_app",
       provider: PROVIDER, authData: {
-        [clientIdKey]: process.env[clientIdKey]!, [clientSecretKey]: process.env[clientSecretKey]!,
+        [clientIdKey]: WORKSPACE_APP[clientIdKey], [clientSecretKey]: WORKSPACE_APP[clientSecretKey],
       },
     });
     return { org, user };

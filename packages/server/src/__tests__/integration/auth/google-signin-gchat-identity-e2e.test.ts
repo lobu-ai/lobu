@@ -151,8 +151,10 @@ describe("google sign-in → gchat sender identity e2e (real BetterAuth handler)
 		}
 		// Deterministic secret so the signed `state` cookie verifies on callback.
 		process.env.BETTER_AUTH_SECRET = "a".repeat(64);
-		process.env.GOOGLE_CLIENT_ID = "mock-google-client-id";
-		process.env.GOOGLE_CLIENT_SECRET = "mock-google-client-secret";
+		// The workspace login connector brings its own app (its auth profile); the
+		// deployment's Google app is not configured here.
+		delete process.env.GOOGLE_CLIENT_ID;
+		delete process.env.GOOGLE_CLIENT_SECRET;
 	});
 
 	afterEach(async () => {

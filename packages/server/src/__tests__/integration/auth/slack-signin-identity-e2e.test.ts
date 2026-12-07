@@ -187,8 +187,10 @@ describe("slack sign-in slack_user_id e2e (real BetterAuth handler)", () => {
 		}
 		// Deterministic secret so the signed `state` cookie verifies on callback.
 		process.env.BETTER_AUTH_SECRET = "a".repeat(64);
-		process.env.SLACK_CLIENT_ID = "mock-slack-client-id";
-		process.env.SLACK_CLIENT_SECRET = "mock-slack-client-secret";
+		// The workspace login connector brings its own app (its auth profile); the
+		// deployment's Slack app is not configured here.
+		delete process.env.SLACK_CLIENT_ID;
+		delete process.env.SLACK_CLIENT_SECRET;
 	});
 
 	afterEach(async () => {

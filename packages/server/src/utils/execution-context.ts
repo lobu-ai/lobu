@@ -2,7 +2,13 @@ import { CredentialService } from '../auth/credentials';
 import { resolveCloudCredential } from '../connect/cloud-credential';
 import { getBuiltinProviderConfig } from '../connect/oauth-providers';
 import { type DbClient, getDb } from '../db/client';
-import { getAuthProfileById, normalizeAuthValues, readHttpAuthBinding } from './auth-profiles';
+import {
+  getAuthProfileById,
+  normalizeAuthValues,
+  readHttpAuthBinding,
+  withoutDeploymentCredentials,
+} from './auth-profiles';
+import { catalogDeclaresOAuthCredentialRoute } from './connector-catalog';
 import type { ConnectorHttpRequest, ConnectorHttpResponse } from '@lobu/core/contracts/worker/protocol';
 import { fetchConnectionHttp } from './http-auth';
 import { resolveAuthCredentials } from './auth-credential-secrets';
@@ -699,10 +705,15 @@ export async function resolveConnectorOAuthRefreshConfig(
   const providerUpper = oauthMethod.provider.toUpperCase();
   const clientIdKey = oauthMethod.clientIdKey || `${providerUpper}_CLIENT_ID`;
   const clientSecretKey = oauthMethod.clientSecretKey || `${providerUpper}_CLIENT_SECRET`;
-  const clientId = appAuthValues[clientIdKey];
+  // The token URL comes from this org's definition: an app profile's copy of
+  // the deployment client may only go to a route the trusted catalog declares.
+  const appValues = (await catalogDeclaresOAuthCredentialRoute(connectorKey, oauthMethod))
+    ? appAuthValues
+    : withoutDeploymentCredentials(appAuthValues);
+  const clientId = appValues[clientIdKey];
   if (!clientId) return undefined;
 
-  const clientSecret = appAuthValues[clientSecretKey];
+  const clientSecret = appValues[clientSecretKey];
   const authMethod = oauthMethod.tokenEndpointAuthMethod ?? builtin?.tokenEndpointAuthMethod;
   const mcpConfig =
     row.mcp_config && typeof row.mcp_config === 'object'

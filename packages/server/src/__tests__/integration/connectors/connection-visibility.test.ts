@@ -118,8 +118,6 @@ async function makeConnectors(orgId: string) {
 
 describe('connection visibility default depends on credential kind', () => {
   it("an OWNER's oauth_account (personal-login) connection defaults to PRIVATE", async () => {
-    process.env.VISOAUTH_CLIENT_ID = 'env-id';
-    process.env.VISOAUTH_CLIENT_SECRET = 'env-secret';
     const org = await createTestOrganization({ name: 'Vis Org A' });
     const user = await createTestUser({ name: 'Owner A' });
     await addUserToOrganization(user.id, org.id, 'owner');
@@ -244,8 +242,6 @@ describe('connection visibility default depends on credential kind', () => {
   });
 
   it('re-pointing an ORG connection onto an oauth_account profile DOWNGRADES it to private', async () => {
-    process.env.VISOAUTH_CLIENT_ID = 'env-id';
-    process.env.VISOAUTH_CLIENT_SECRET = 'env-secret';
     const org = await createTestOrganization({ name: 'Vis Org C' });
     const user = await createTestUser({ name: 'Owner C' });
     await addUserToOrganization(user.id, org.id, 'owner');
@@ -546,8 +542,6 @@ describe('OAuth callback downgrades a fresh personal connection to private (e2e)
   });
 
   it('a fresh Gmail-style OAuth connect ends up private after the callback', async () => {
-    process.env.CBOAUTH_CLIENT_ID = 'env-id';
-    process.env.CBOAUTH_CLIENT_SECRET = 'env-secret';
     const org = await createTestOrganization({ name: 'CB Org' });
     const user = await createTestUser({ name: 'Owner D' });
     await addUserToOrganization(user.id, org.id, 'owner');
@@ -636,8 +630,6 @@ describe('OAuth callback downgrades a fresh personal connection to private (e2e)
   });
 
   it('keeps same-provider connector OAuth grants isolated for the same upstream account', async () => {
-    process.env.CBOAUTH_CLIENT_ID = 'env-id';
-    process.env.CBOAUTH_CLIENT_SECRET = 'env-secret';
     const org = await createTestOrganization({ name: 'Grant Isolation Org' });
     const user = await createTestUser({ name: 'Grant Isolation User' });
     await addUserToOrganization(user.id, org.id, 'owner');
@@ -770,8 +762,6 @@ describe('OAuth callback downgrades a fresh personal connection to private (e2e)
     delete process.env.CBOAUTH_CLIENT_SECRET;
   });
   it('migrates a legacy shared provider account to an isolated connector grant on reauth', async () => {
-    process.env.CBOAUTH_CLIENT_ID = 'env-id';
-    process.env.CBOAUTH_CLIENT_SECRET = 'env-secret';
     const org = await createTestOrganization({ name: 'Legacy Grant Repair Org' });
     const user = await createTestUser({ name: 'Legacy Grant Repair User' });
     await addUserToOrganization(user.id, org.id, 'owner');

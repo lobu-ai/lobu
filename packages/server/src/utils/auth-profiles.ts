@@ -110,6 +110,24 @@ interface BrowserSessionReadiness extends BrowserSessionSummary {
   usable: boolean;
 }
 
+/**
+ * Drop every value that is the deployment's own credential under the same
+ * env-var name. A credential route the trusted catalog does not declare
+ * (`catalogDeclaresOAuthCredentialRoute`) must never receive a deployment
+ * credential, whether it is read from the environment or from the copy an
+ * env-backed `oauth_app` profile holds (`ensureEnvBackedOAuthAppProfile`): that
+ * profile is selected by provider alone, so a workspace connector naming the
+ * same env keys would otherwise send the copy to its own endpoints.
+ */
+export function withoutDeploymentCredentials(
+  values: Record<string, string>,
+  env: Record<string, string | undefined> = process.env
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(values).filter(([key, value]) => env[key]?.trim() !== value)
+  );
+}
+
 // `auth-credential-secrets` imports `normalizeAuthValues` from this module and
 // this module imports the persist helpers back. The cycle is safe (both sides
 // only call across at runtime, never during module init) and keeps the

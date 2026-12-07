@@ -65,8 +65,6 @@ describe('Jira OAuth callback stamps cloud_id (e2e)', () => {
   });
 
   it('stamps cloud_id, site_url, external_tenant_id and preserves prior config', async () => {
-    process.env.JIRA_CLIENT_ID = 'jira-client-id';
-    process.env.JIRA_CLIENT_SECRET = 'jira-client-secret';
     const org = await createTestOrganization({ name: 'Jira Cloud Org' });
     const user = await createTestUser({ name: 'Jira Owner' });
     await addUserToOrganization(user.id, org.id, 'owner');

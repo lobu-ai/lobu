@@ -25,6 +25,7 @@ import {
   resolveAuthProfileSlugToId,
   summarizeBrowserSessionAuthData,
   updateAuthProfile,
+  withoutDeploymentCredentials,
 } from '../../../utils/auth-profiles';
 import { CONNECT_TOKEN_EXPIRED_ERROR, createConnectToken } from '../../../utils/connect-tokens';
 import { getConfiguredPublicGatewayUrl } from '../../../utils/public-origin';
@@ -179,8 +180,10 @@ export function getOAuthCredentialKeys(method: OAuthAuthMethod): {
  * A selected app is authoritative: filling missing fields from deployment
  * credentials could substitute another client or pair one app's ID with
  * another app's secret. Use environment credentials only without an app
- * profile, and only when `deploymentCredentials` says the trusted catalog
- * declares this route (`catalogDeclaresOAuthCredentialRoute`).
+ * profile. `deploymentCredentials` says whether the trusted catalog declares
+ * this route (`catalogDeclaresOAuthCredentialRoute`); when it does not, neither
+ * the environment nor a profile's copy of a deployment credential is used
+ * (`withoutDeploymentCredentials`).
  */
 export function resolveOAuthAppClientCredentials(params: {
   appProfileAuthData: unknown;
@@ -199,12 +202,13 @@ export function resolveOAuthAppClientCredentials(params: {
       ? params.clientSecretKey
       : `${providerUpper}_CLIENT_SECRET`;
 
-  const authValues = normalizeAuthValues(
-    params.appProfileAuthData ??
-      (params.deploymentCredentials
-        ? { [clientIdKey]: process.env[clientIdKey], [clientSecretKey]: process.env[clientSecretKey] }
-        : {})
-  );
+  const authValues = params.appProfileAuthData != null
+    ? params.deploymentCredentials
+      ? normalizeAuthValues(params.appProfileAuthData)
+      : withoutDeploymentCredentials(normalizeAuthValues(params.appProfileAuthData))
+    : params.deploymentCredentials
+      ? normalizeAuthValues({ [clientIdKey]: process.env[clientIdKey], [clientSecretKey]: process.env[clientSecretKey] })
+      : {};
   const clientId = authValues[clientIdKey] || null;
   const clientSecret = authValues[clientSecretKey] || null;
   return { clientId, clientSecret };
