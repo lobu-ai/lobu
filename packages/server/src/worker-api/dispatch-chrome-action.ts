@@ -38,6 +38,7 @@ import { waitForDeviceActionRun } from '../tools/admin/device-action-wait';
 import { DEVICE_ONLINE_WINDOW_SECONDS } from '../utils/device-liveness';
 import { DEVICE_PIN_TOMBSTONE_MESSAGES } from '../utils/device-pin-tombstones';
 import { dependencyUnavailableFailure } from '../connectors/dependency-unavailable';
+import { browserReopenInstruction } from '../connectors/browser-reopen';
 import {
   BROWSER_SOURCE_TAB_KEY,
   browserSourceOutput,
@@ -547,6 +548,60 @@ export async function resolveOnlineChromeConnection(
 export const TARGET_BROWSER_CONNECTION_INPUT_KEY = 'target_browser_connection_id';
 
 /**
+ * The chrome connections an explicit browser target may name, joined to their
+ * browser as `dw`. Applies the same org/private boundary used by discovery and
+ * execution: a headless run has no principal and can therefore target
+ * org-visible rows only; a user may additionally target their own private browser.
+ */
+function targetableBrowserConnectionsSql(sql: ReturnType<typeof getDb>, organizationId: string, visibilityUserId: string | null) {
+  const visibility = sql.unsafe(
+    compileConnectionRowVisibility({ organizationId, principal: visibilityUserId }, 'con')
+  );
+  return sql`
+    FROM connections con
+    JOIN device_workers dw ON dw.id = con.device_worker_id
+      AND ${deviceServesWorkspaceSql(sql, sql`con.organization_id`)}
+      AND dw.user_id = con.created_by
+    WHERE con.organization_id = ${organizationId}
+      AND con.connector_key = 'chrome'
+      AND con.status = 'active'
+      AND con.deleted_at IS NULL
+      ${visibility}
+      AND dw.platform = 'chrome-extension'`;
+}
+
+/**
+ * This browser's chrome connection slot, as an explicit browser target sees it:
+ * the connection to name (`connectionId`), an empty slot (`connectionId: null`)
+ * another chrome connection may move into, or `null` when a connection that
+ * cannot be targeted (paused, for instance) holds it. Every live row reserves
+ * the device in `idx_connections_org_connector_device_live`, whatever its status.
+ */
+export async function browserConnectionSlot(
+  organizationId: string,
+  visibilityUserId: string | null,
+  deviceWorkerId: string,
+  sql = getDb()
+): Promise<{ connectionId: number | null } | null> {
+  const [target] = (await sql`
+    SELECT con.id ${targetableBrowserConnectionsSql(sql, organizationId, visibilityUserId)}
+      AND dw.id = ${deviceWorkerId}::uuid
+    ORDER BY con.id
+    LIMIT 1
+  `) as Array<{ id: number | string }>;
+  if (target) return { connectionId: Number(target.id) };
+  const held = await sql`
+    SELECT 1 FROM connections
+    WHERE organization_id = ${organizationId}
+      AND connector_key = 'chrome'
+      AND device_worker_id = ${deviceWorkerId}::uuid
+      AND deleted_at IS NULL
+    LIMIT 1
+  `;
+  return held.length > 0 ? null : { connectionId: null };
+}
+
+/**
  * Resolve the chrome-extension worker paired with an explicitly requested chrome
  * connection. Returns `{ error }` rather than falling back: an interactive action
  * that silently retargets is the defect we are fixing, and a wrong browser can
@@ -565,28 +620,9 @@ async function resolveTargetBrowserWorker(
     };
   }
 
-  // Apply the same org/private boundary used by discovery and execution. A
-  // headless run has no principal and can therefore target org-visible rows
-  // only; a user may additionally target their own private browser.
-  const visibility = sql`${sql.unsafe(
-    compileConnectionRowVisibility(
-      { organizationId, principal: visibilityUserId },
-      'con'
-    )
-  )}`;
   const rows = (await sql`
-    SELECT dw.id
-    FROM connections con
-    JOIN device_workers dw ON dw.id = con.device_worker_id
-      AND ${deviceServesWorkspaceSql(sql, sql`con.organization_id`)}
-      AND dw.user_id = con.created_by
-    WHERE con.id = ${targetId}
-      AND con.organization_id = ${organizationId}
-      AND con.connector_key = 'chrome'
-      AND con.status = 'active'
-      AND con.deleted_at IS NULL
-      ${visibility}
-      AND dw.platform = 'chrome-extension'
+    SELECT dw.id ${targetableBrowserConnectionsSql(sql, organizationId, visibilityUserId)}
+      AND con.id = ${targetId}
     LIMIT 1
   `) as Array<{ id: string }>;
 
@@ -805,9 +841,8 @@ export async function dispatchChromeActionToExtension(params: {
   if (!chromeConnection) {
     return dependencyUnavailableFailure(
       'browser_offline',
-      targetedBrowser
-        ? 'The browser this action is set to open in is offline. Open Chrome with the Lobu extension on that machine and try again.'
-        : 'The Chrome extension selected for this connection is offline. Open the Lobu extension in that browser (and stay signed in) to continue.',
+      browserReopenInstruction({ origins: browserResource.requirement.origins,
+        label: browserResource.deviceLabel, targeted: targetedBrowser }),
     );
   }
 
