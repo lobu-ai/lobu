@@ -66,7 +66,7 @@ import { getAuthProfileById } from "../../../../utils/auth-profiles";
 import { isCloudMode } from "../../../../utils/cloud-mode";
 import { findBundledConnectorFile } from "../../../../utils/connector-catalog";
 import { resolveConnectorCodeForKey } from "../../../../utils/ensure-connector-installed";
-import { quotaRefusal, readQuotaRefusal, type QuotaRefusal } from "../../../../authz/operation-quota-admission";
+import { quotaRefusal, quotaRefusalMessage, readQuotaRefusal, type QuotaRefusal } from "../../../../authz/operation-quota-admission";
 import { ToolUserError, withFailureCode } from "../../../../utils/errors";
 import { OPERATION_TARGET_NOT_FOUND_ERROR } from "../../helpers/connection-helpers";
 import { resolveExecutionAuth } from "../../../../utils/execution-context";
@@ -518,7 +518,7 @@ async function deferInlineAdmission(
 		`;
 		return released ? { status: "deferred" } : { status: "failed", error_message: LOST_LEASE_MESSAGE };
 	}
-	return failRunInline(runId, organizationId, "Timed out reserving operation capacity.", !!options.deferTerminalWrite, options.claimedBy, undefined, "UPSTREAM_TIMEOUT", undefined, false);
+	return failRunInline(runId, organizationId, "Usage-limit counters stayed busy, so this operation did not run. Run it again with a new idempotency_key: the same key replays this failure.", !!options.deferTerminalWrite, options.claimedBy, undefined, "UPSTREAM_TIMEOUT", undefined, false);
 }
 
 export async function executeOperationInline(
@@ -550,12 +550,16 @@ export async function executeOperationInline(
     }
   }
 	if (!admitted) {
-		const [run] = await getDb()`SELECT approval_status, run_metadata FROM runs WHERE id = ${runId} AND organization_id = ${organizationId}`;
+		const [run] = await getDb()`SELECT status, approval_status, error_message, run_metadata FROM runs WHERE id = ${runId} AND organization_id = ${organizationId}`;
     const refusal=quotaRefusal(runId,run?.run_metadata);
     if (refusal) return {status:"cancelled",...refusal};
-    return run?.approval_status === "pending"
-			? { status: "pending_approval" }
-			: { status: "blocked", error_message: "Operation was blocked or is no longer available for execution." };
+		if (run?.approval_status === "pending") return { status: "pending_approval" };
+		// A claim-time Block settled the run with its reason. Nothing ran, so it
+		// is a policy refusal, not a connector issue.
+		if (run?.approval_status === "rejected" && run.status === "cancelled" && run.error_message) {
+			return { status: "blocked", error_message: run.error_message, error_code: "PERMISSION", record_issue: false };
+		}
+		return { status: "blocked", error_message: "Operation was blocked or is no longer available for execution." };
 	}
 	// Every backend below runs under this one lease refresher, so no inline
 	// execution can be reaped as stale while it is still in flight.
@@ -837,7 +841,7 @@ export async function insertDispatchCard(
 
 export function quotaRefusedResult(runId:number, refusal:QuotaRefusal) {
   return {action:"execute" as const,status:"cancelled" as const,
-    error:`Blocked by a usage limit until ${refusal.retry_at}. Retry after retry_at with a new idempotency_key: the same key replays this refusal.`,
+    error:quotaRefusalMessage(refusal),
     error_code:"RATE_LIMITED" as const,run_id:runId,reason:refusal.reason,retry_at:refusal.retry_at};
 }
 

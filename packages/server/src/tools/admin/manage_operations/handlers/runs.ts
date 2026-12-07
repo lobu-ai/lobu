@@ -1,6 +1,6 @@
 import { DEVICE_QUERY_RESULT_KEY } from "../../../../lib/device-query-contract";
 import { consumeDeviceQueryResult } from "../../../../lib/device-query-result";
-import { quotaRefusal } from "../../../../authz/operation-quota-admission";
+import { quotaRefusal, quotaRefusalMessage } from "../../../../authz/operation-quota-admission";
 import { parseDependencyUnavailableError } from "../../../../connectors/dependency-unavailable";
 import { deepRedactSecrets } from "@lobu/core";
 import {
@@ -363,6 +363,7 @@ export async function handleGetRun(
   `;
 	if (rows.length === 0) return withFailureCode({ error: "Run not found" }, "NOT_FOUND");
 	const { stored_error_code, quota_receipt, temporary_query: temporaryQuery, ...row } = rows[0] as Record<string, unknown>;
+	const refusal = quotaRefusal(Number(row.id), { error_code: stored_error_code, operation_quota_receipt: quota_receipt });
   if (temporaryQuery && row.status === "completed" && ctx.userId) {
     row.output = await consumeDeviceQueryResult(Number(row.id), ctx.organizationId, { userId: ctx.userId });
   }
@@ -371,7 +372,7 @@ export async function handleGetRun(
 		run: publicRunRecord(
 			{
 				...row,
-        ...quotaRefusal(Number(row.id),{error_code:stored_error_code,operation_quota_receipt:quota_receipt}),
+        ...(refusal ? { ...refusal, error_message: quotaRefusalMessage(refusal) } : {}),
 				expires_at: row.expires_at == null ? null : new Date(row.expires_at as string | Date).toISOString(),
 				error_code: runFailureCode(row.run_type, row.error_message, stored_error_code),
 			},

@@ -6,6 +6,7 @@ import {
   resolveRunConnectorPolicy,
 } from '../../../authz/operation-run-policy';
 import { quotaCounterKey, type QuotaRule } from '../../../authz/operation-quota';
+import { quotaRefusalMessage } from '../../../authz/operation-quota-admission';
 import type { Env } from '../../../index';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
 import { getOperationForConnection } from '../../../operations/connector-operations';
@@ -194,7 +195,9 @@ describe('operation policy at durable dispatch', () => {
       const [row]=await sql`SELECT status,error_message,run_metadata FROM runs WHERE id=${id}`;
       const receipt=row.run_metadata.operation_quota_receipt;
       const [card]=await sql`SELECT metadata->'quota' AS quota FROM current_event_records WHERE run_id=${id} AND semantic_type='operation'`;
-      receipts.push({step,admitted,status:row.status,error_message:row.error_message,error_code:row.run_metadata.error_code ?? null,
+      // A refused run stores the same refusal text every surface renders.
+      const refusalText=receipt?.reason && row.error_message===quotaRefusalMessage(receipt);
+      receipts.push({step,admitted,status:row.status,error_message:refusalText ? 'refusal text' : row.error_message,error_code:row.run_metadata.error_code ?? null,
         receipt:receipt && {run_id:receipt.run_id===id,decisions:receipt.decisions.map((d:{budget_id:string;outcome:string})=>[label(d.budget_id),d.outcome]),
           ...(receipt.reason ? {reason:receipt.reason,retry_at:Date.parse(receipt.retry_at)} : {})},
         card:card?.quota ? {...card.quota,...(card.quota.retry_at ? {retry_at:Date.parse(card.quota.retry_at)} : {})} : null});
@@ -209,7 +212,7 @@ describe('operation policy at durable dispatch', () => {
       ['O:c1:refused',1,604800],['O:c1:used',2,604800],
     ]);
     const admittedRun={admitted:true,status:'pending',error_message:null,error_code:null};
-    const refusedRun={admitted:false,status:'cancelled',error_message:'Blocked by usage limit',error_code:'RATE_LIMITED'};
+    const refusedRun={admitted:false,status:'cancelled',error_message:'refusal text',error_code:'RATE_LIMITED'};
     const refusal=(...counters:string[])=>({reason:'quota_exhausted',retry_at:Math.max(...counters.map(counter=>ends.get(counter)!))});
     expect(receipts).toEqual([
       {step:'perform c1',...admittedRun,receipt:{run_id:true,decisions:[['P','admitted'],['C','admitted']]},card:null},
@@ -292,7 +295,7 @@ describe('operation policy at durable dispatch', () => {
     const briefly=await run({status:'running',approval:'approved',claimedBy:'inline-quota-owner'});
     const releaseSoon=await holdCounter();
     setTimeout(()=>void releaseSoon(),400);
-    expect(await inline(briefly)).not.toMatchObject({error_message:'Timed out reserving operation capacity.'});
+    expect(await inline(briefly)).not.toMatchObject({error_code:'UPSTREAM_TIMEOUT'});
     expect((await sql`SELECT count FROM rate_limits WHERE key=${used}`)[0].count).toBe(1);
     const stuck=await run({status:'running',approval:'approved',claimedBy:'inline-quota-owner'});
     const release=await holdCounter();
