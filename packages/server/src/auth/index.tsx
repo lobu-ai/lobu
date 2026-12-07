@@ -140,10 +140,7 @@ export async function createAuth(
 		const provider = row.provider;
 		const credentials = await resolveLoginProviderCredentials({
 			env,
-			provider,
-			connectorKey: row.connectorKey,
-			clientIdKey: row.clientIdKey,
-			clientSecretKey: row.clientSecretKey,
+			config: row,
 			organizationId,
 		});
 		const clientId = credentials.clientId ?? "";

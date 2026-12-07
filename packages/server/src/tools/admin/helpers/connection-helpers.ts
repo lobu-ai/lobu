@@ -28,6 +28,7 @@ import {
 } from '../../../utils/auth-profiles';
 import { CONNECT_TOKEN_EXPIRED_ERROR, createConnectToken } from '../../../utils/connect-tokens';
 import { getConfiguredPublicGatewayUrl } from '../../../utils/public-origin';
+import { catalogDeclaresOAuthCredentialRoute } from '../../../utils/connector-catalog';
 import {
   normalizeScopeList,
   readGrantedScopesFromAuthData,
@@ -177,13 +178,16 @@ export function getOAuthCredentialKeys(method: OAuthAuthMethod): {
 /**
  * A selected app is authoritative: filling missing fields from deployment
  * credentials could substitute another client or pair one app's ID with
- * another app's secret. Use environment credentials only without an app profile.
+ * another app's secret. Use environment credentials only without an app
+ * profile, and only when `deploymentCredentials` says the trusted catalog
+ * declares this route (`catalogDeclaresOAuthCredentialRoute`).
  */
 export function resolveOAuthAppClientCredentials(params: {
   appProfileAuthData: unknown;
   provider: string;
   clientIdKey?: string;
   clientSecretKey?: string;
+  deploymentCredentials: boolean;
 }): { clientId: string | null; clientSecret: string | null } {
   const providerUpper = params.provider.toUpperCase();
   const clientIdKey =
@@ -195,10 +199,12 @@ export function resolveOAuthAppClientCredentials(params: {
       ? params.clientSecretKey
       : `${providerUpper}_CLIENT_SECRET`;
 
-  const authValues = normalizeAuthValues(params.appProfileAuthData ?? {
-    [clientIdKey]: process.env[clientIdKey],
-    [clientSecretKey]: process.env[clientSecretKey],
-  });
+  const authValues = normalizeAuthValues(
+    params.appProfileAuthData ??
+      (params.deploymentCredentials
+        ? { [clientIdKey]: process.env[clientIdKey], [clientSecretKey]: process.env[clientSecretKey] }
+        : {})
+  );
   const clientId = authValues[clientIdKey] || null;
   const clientSecret = authValues[clientSecretKey] || null;
   return { clientId, clientSecret };
@@ -207,7 +213,9 @@ export function resolveOAuthAppClientCredentials(params: {
 /**
  * Auto-provision an env-backed `oauth_app` profile from deployment env vars,
  * mirroring how GLOBAL LOGIN resolves its client (auth/config.ts
- * `resolveLoginProviderCredentials`: `process.env[clientIdKey]` fallback). The
+ * `resolveLoginProviderCredentials`). Only a method whose env-var names and
+ * endpoints the trusted catalog declares qualifies: a workspace-authored
+ * definition could otherwise copy any server secret into its own profile. The
  * connector OAuth-CONNECT path previously required a hand-created app profile
  * even when `GITHUB_CLIENT_ID`/`GITHUB_CLIENT_SECRET` were configured (the same
  * vars login already uses), failing with "Select or create an … app profile
@@ -242,6 +250,9 @@ export async function ensureEnvBackedOAuthAppProfile(params: {
   if (existingActive?.status === 'active') return existingActive;
 
   const { clientIdKey, clientSecretKey } = getOAuthCredentialKeys(method);
+  if (!(await catalogDeclaresOAuthCredentialRoute(connectorKey, { ...method, clientIdKey, clientSecretKey }))) {
+    return null;
+  }
   const clientId = process.env[clientIdKey];
   const clientSecret = process.env[clientSecretKey];
   if (!clientId || !clientSecret) return null;

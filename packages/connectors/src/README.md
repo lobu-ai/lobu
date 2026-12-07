@@ -143,11 +143,17 @@ authSchema: {
     // For custom OAuth providers (not built-in):
     authorizationUrl: 'https://example.com/oauth/authorize',
     tokenUrl: 'https://example.com/oauth/token',
-    clientIdKey: 'EXAMPLE_CLIENT_ID',       // Env key for client ID
-    clientSecretKey: 'EXAMPLE_CLIENT_SECRET', // Env key for client secret
+    clientIdKey: 'EXAMPLE_CLIENT_ID',       // OAuth app profile field for the client ID
+    clientSecretKey: 'EXAMPLE_CLIENT_SECRET', // OAuth app profile field for the client secret
   }],
 }
 ```
+
+The client id and secret come from the workspace's OAuth app profile. Server
+environment variables with those names back the client only for a bundled
+catalog connector whose declared env-var names and endpoints are unchanged: a
+workspace-installed definition could otherwise name any server secret and send
+it to its own token URL.
 
 The OAuth token is available at `ctx.credentials?.accessToken`. The full credentials shape:
 

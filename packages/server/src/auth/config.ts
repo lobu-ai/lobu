@@ -4,7 +4,10 @@ import {
 	getPrimaryAuthProfileForKind,
 	normalizeAuthValues,
 } from "../utils/auth-profiles";
-import { listCatalogConnectorDefinitions } from "../utils/connector-catalog";
+import {
+	catalogDeclaresOAuthCredentialRoute,
+	listCatalogConnectorDefinitions,
+} from "../utils/connector-catalog";
 import {
 	extractSubdomainOrg,
 	getSubdomainZone,
@@ -420,41 +423,41 @@ export async function resolveRequestOrganizationId(
 	return null;
 }
 
+/**
+ * Resolve a login provider's OAuth client from the organization's `oauth_app`
+ * profile, else from the server environment. The environment backs only a
+ * provider whose env-var names and endpoints the trusted catalog declares: a
+ * workspace-authored connector can name any env var and point at any host.
+ */
 export async function resolveLoginProviderCredentials(params: {
 	env: Env;
-	provider: string;
-	connectorKey: string;
-	clientIdKey?: string;
-	clientSecretKey?: string;
+	config: EnabledLoginProviderConfig;
 	organizationId?: string | null;
 }): Promise<{ clientId: string | null; clientSecret: string | null }> {
-	const providerUpper = params.provider.toUpperCase();
-	const clientIdKey = params.clientIdKey || `${providerUpper}_CLIENT_ID`;
-	const clientSecretKey =
-		params.clientSecretKey || `${providerUpper}_CLIENT_SECRET`;
-
+	const { config } = params;
 	const appProfile = params.organizationId
 		? await getPrimaryAuthProfileForKind({
 				organizationId: params.organizationId,
-				connectorKey: params.connectorKey,
+				connectorKey: config.connectorKey,
 				profileKind: "oauth_app",
-				provider: params.provider,
+				provider: config.provider,
 			})
 		: null;
 
 	const authValues = normalizeAuthValues(appProfile?.auth_data ?? {});
 	const envRecord = params.env as Record<string, string | undefined>;
-	const clientId =
-		authValues[clientIdKey] ||
-		envRecord[clientIdKey] ||
-		process.env[clientIdKey] ||
+	const deploymentCredentials = await catalogDeclaresOAuthCredentialRoute(
+		config.connectorKey,
+		config,
+	);
+	const read = (key: string) =>
+		authValues[key] ||
+		(deploymentCredentials ? envRecord[key] || process.env[key] : undefined) ||
 		null;
-	const clientSecret =
-		authValues[clientSecretKey] ||
-		envRecord[clientSecretKey] ||
-		process.env[clientSecretKey] ||
-		null;
-	return { clientId, clientSecret };
+	return {
+		clientId: read(config.clientIdKey),
+		clientSecret: read(config.clientSecretKey),
+	};
 }
 
 /**
@@ -584,10 +587,7 @@ export async function getAuthConfig(
 
 		const { clientId, clientSecret } = await resolveLoginProviderCredentials({
 			env,
-			provider: config.provider,
-			connectorKey: config.connectorKey,
-			clientIdKey: config.clientIdKey,
-			clientSecretKey: config.clientSecretKey,
+			config,
 			organizationId,
 		});
 		if (

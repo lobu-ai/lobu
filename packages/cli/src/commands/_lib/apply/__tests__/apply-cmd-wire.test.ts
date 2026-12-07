@@ -22,6 +22,7 @@ import {
 } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import * as context from "../../../../internal/context.js";
 import * as credentials from "../../../../internal/credentials.js";
 import { applyCommand } from "../apply-cmd.js";
@@ -993,5 +994,238 @@ export default defineConfig({
       observation: { description: "Platform observation." },
       "product.issue": { description: "Report a bug." },
     });
+  });
+});
+
+describe("apply policies declared in lobu.config", () => {
+  const POLICIES = `[
+    { key: "search-budget", kind: "usage_limit", targets: [{ operation: "parallel::search" }, { operation: "exa::search" }],
+      maxCalls: 30, window: { calendar: "day", timezone: "Europe/London" }, per: "pooled", onExceed: "block", keepCallHistory: false },
+    { key: "ask-before-export", kind: "rule", connector: "hubspot", operation: "export_contacts", mode: "ask", note: "Exports need a human." },
+    { key: "no-secrets-out", kind: "message_rule", hook: "reply_out", mode: "block", when: [{ scan: "secrets", field: "" }] },
+    { key: "ask-delete-types", kind: "schema_rule", action: "delete_type", mode: "ask" },
+  ]`;
+  const config = (extra = "", policies = POLICIES) =>
+    `import { defineAgent, defineConfig } from "@lobu/cli/config";
+export default defineConfig({
+  agents: [defineAgent({ id: "triage", name: "Triage", dir: "./agents/triage" })],${extra}
+  policies: ${policies},
+});
+`;
+  const revision = (c: string) => c.repeat(64);
+  // Set in the Policies page: apply sends these back exactly as stored.
+  const PAGE_RULE = { id: 5, operation_category: "read", effect: "approval" };
+  const PAGE_LIMIT = {
+    budget_id: "0b6a1c1e-7d33-4c84-9a51-3f2c55d1e0aa",
+    max_calls: 5,
+    per: "pooled",
+    keep_call_history: false,
+    targets: [{ operation_key: "exa::search" }],
+    window: { kind: "fixed", seconds: 900 },
+    on_exceed: "deny",
+  };
+  // Applied from this config before, no longer declared.
+  const OLD_RULE = {
+    id: 9,
+    operation_category: "write",
+    effect: "deny",
+    kind: "guardrail",
+    config_key: "old-rule",
+  };
+  const KEYED_BUDGET = "3f0d2b8e-5a41-5c7e-8b19-6e2a4c0d9f13";
+
+  function policyFetch(policyStatus = 200) {
+    const { fetchStub } = makeFetch([]);
+    const writes: Array<{ method: string; url: string; body: unknown }> = [];
+    const collections: Record<string, unknown> = {
+      "": { revision: revision("a"), rules: [PAGE_RULE, OLD_RULE] },
+      "?principal_kind=app": { revision: revision("b"), rules: [] },
+      "?hook=message_in": { revision: revision("c"), rules: [] },
+      "?hook=reply_out": {
+        revision: revision("d"),
+        rules: [
+          {
+            id: 12,
+            effect: "deny",
+            hook: "reply_out",
+            kind: "guardrail",
+            when: [{ scan: "secrets", field: "" }],
+            config_key: "no-secrets-out",
+          },
+        ],
+      },
+      "?hook=tool_call": { revision: revision("e"), rules: [] },
+      "?hook=operation_quota": {
+        revision: revision("f"),
+        rules: [
+          PAGE_LIMIT,
+          {
+            ...PAGE_LIMIT,
+            budget_id: KEYED_BUDGET,
+            max_calls: 10,
+            config_key: "search-budget",
+          },
+        ],
+        usage: {},
+      },
+    };
+    const stub = (async (url, init) => {
+      const target = new URL(String(url));
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (!target.pathname.includes("/write-permissions")) {
+        return fetchStub(url, init);
+      }
+      if (method !== "GET") {
+        const body =
+          typeof init?.body === "string" ? JSON.parse(init.body) : null;
+        writes.push({ method, url: target.pathname + target.search, body });
+        // A replaced collection reads back as written, under a new revision.
+        if (target.pathname.endsWith("/connector-actions")) {
+          collections[target.search] = {
+            revision: revision("z"),
+            rules: body.rules,
+          };
+        }
+        return Response.json({ deleted: true });
+      }
+      if (policyStatus !== 200) {
+        return Response.json(
+          {
+            error: "forbidden",
+            message:
+              "Use an owner/admin web session or an explicitly granted policies:write token.",
+          },
+          { status: policyStatus }
+        );
+      }
+      if (target.pathname.endsWith("/connector-actions")) {
+        return Response.json(collections[target.search]);
+      }
+      return Response.json({
+        floor: [],
+        agent: [
+          {
+            id: 3,
+            resource_class: "entity_schema",
+            principal_kind: null,
+            effects: { create_type: "approval" },
+          },
+        ],
+      });
+    }) as typeof fetch;
+    return { stub, writes };
+  }
+
+  const NEW_RULE = {
+    connector_key: "hubspot",
+    operation_key: "hubspot::export_contacts",
+    effect: "approval",
+    note: "Exports need a human.",
+    config_key: "ask-before-export",
+  };
+  const NEW_LIMIT = {
+    max_calls: 30,
+    per: "pooled",
+    keep_call_history: false,
+    targets: [
+      { operation_key: "exa::search" },
+      { operation_key: "parallel::search" },
+    ],
+    window: { kind: "calendar", unit: "day", timezone: "Europe/London" },
+    on_exceed: "deny",
+    config_key: "search-budget",
+  };
+
+  test("upserts keyed entries through their collections and echoes the page's rules unchanged", async () => {
+    const dir = mkProject(config());
+    const { stub, writes } = policyFetch();
+    await runApply(dir, stub);
+    // One write per touched collection, in no particular order; nothing for the unchanged reply rule.
+    expect(writes).toHaveLength(3);
+    expect(writes).toEqual(
+      expect.arrayContaining([
+        {
+          method: "PUT",
+          url: "/api/acme/write-permissions/connector-actions",
+          body: {
+            revision: revision("a"),
+            rules: [PAGE_RULE, OLD_RULE, NEW_RULE],
+          },
+        },
+        {
+          method: "PUT",
+          url: "/api/acme/write-permissions/connector-actions?hook=operation_quota",
+          body: { revision: revision("f"), rules: [PAGE_LIMIT, NEW_LIMIT] },
+        },
+        {
+          method: "PUT",
+          url: "/api/acme/write-permissions",
+          body: {
+            resource_class: "entity_schema",
+            effects: { delete_type: "approval" },
+            config_key: "ask-delete-types",
+          },
+        },
+      ])
+    );
+  });
+
+  test("plans creates, updates, noops and drift without writing", async () => {
+    const dir = mkProject(config());
+    const { stub, writes } = policyFetch();
+    const printed: string[] = [];
+    spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      printed.push(String(chunk));
+      return true;
+    });
+    await applyCommand({
+      cwd: dir,
+      dryRun: true,
+      url: "https://app.lobu.ai",
+      org: "acme",
+      fetchImpl: stub,
+    });
+    const plan = stripVTControlCharacters(printed.join(""));
+    expect(plan).toContain("policies:");
+    expect(plan).toContain("+ policy ask-before-export");
+    expect(plan).toContain("~ policy search-budget");
+    expect(plan).toContain("= policy no-secrets-out");
+    expect(plan).toContain("+ policy ask-delete-types");
+    expect(plan).toContain("? policy old-rule (drift — ignored, not deleted)");
+    expect(writes).toEqual([]);
+  });
+
+  test("prune deletes only keyed entries no longer declared", async () => {
+    const dir = mkProject(config("\n  prune: true,"));
+    const { stub, writes } = policyFetch();
+    await runApply(dir, stub);
+    const workspace = writes.filter(
+      (write) => write.url === "/api/acme/write-permissions/connector-actions"
+    );
+    // Departures first, against the planned revision; then arrivals on a fresh read.
+    expect(workspace).toEqual([
+      {
+        method: "PUT",
+        url: workspace[0]?.url,
+        body: { revision: revision("a"), rules: [PAGE_RULE] },
+      },
+      {
+        method: "PUT",
+        url: workspace[0]?.url,
+        body: { revision: revision("z"), rules: [PAGE_RULE, NEW_RULE] },
+      },
+    ]);
+    expect(writes.map((write) => write.url)).not.toContain(
+      "/api/acme/write-permissions/connector-actions?hook=reply_out"
+    );
+  });
+
+  test("a token without policies:write fails before anything changes", async () => {
+    const dir = mkProject(config());
+    const { stub, writes } = policyFetch(403);
+    await expect(runApply(dir, stub)).rejects.toThrow(
+      "Mint a policies:write token in Settings and run `lobu login --token <pat>`."
+    );
+    expect(writes).toEqual([]);
   });
 });

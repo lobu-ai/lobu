@@ -45,6 +45,7 @@ import {
   isPersonalCredentialKind,
   resolveOAuthAppClientCredentials,
 } from '../tools/admin/helpers/connection-helpers';
+import { catalogDeclaresOAuthCredentialRoute } from '../utils/connector-catalog';
 import { registerConnectorWebhook } from './webhook-registration';
 import { hasAllScopes, mergeOAuthScopeAuthData, normalizeScopeList } from '../auth/oauth/scopes';
 import { createSyncRun, describeSyncRunSkip } from '../runs/queue-service';
@@ -1349,12 +1350,10 @@ async function resolveOAuthCredentialsForToken(
     tokenRow.organization_id
   );
   return resolveOAuthClientCredentials(
-    authConfig.provider,
     tokenRow.connector_key,
     tokenRow.organization_id,
     authConfig.appAuthProfileId ?? appAuthProfileId,
-    authConfig.clientIdKey,
-    authConfig.clientSecretKey
+    authConfig
   );
 }
 
@@ -1383,17 +1382,18 @@ async function fetchAppAuthProfileId(
  * 2. Deployment env vars (`${PROVIDER}_CLIENT_ID/_SECRET`) — the SAME fallback
  *    global login uses (`auth/config.ts resolveLoginProviderCredentials`), so an
  *    org can connect a connector whose app creds are env-configured with no
- *    hand-created `oauth_app` profile. APP-level only; the per-user account
- *    token (oauth_account) is resolved/required separately by the caller.
+ *    hand-created `oauth_app` profile. Only for a route the trusted catalog
+ *    declares: the token's env-var names and endpoints come from the workspace's
+ *    definition. APP-level only; the per-user account token (oauth_account) is
+ *    resolved/required separately by the caller.
  */
 async function resolveOAuthClientCredentials(
-  provider: string,
   connectorKey: string,
   organizationId: string,
-  appAuthProfileId?: number | null,
-  clientIdKey?: string,
-  clientSecretKey?: string
+  appAuthProfileId: number | null | undefined,
+  route: OAuthAuthConfig
 ): Promise<{ clientId: string | null; clientSecret: string | null; appAuthProfileId?: number }> {
+  const { provider, clientIdKey, clientSecretKey } = route;
   const appProfile = appAuthProfileId
     ? await getAuthProfileById(organizationId, appAuthProfileId)
     : await getPrimaryAuthProfileForKind({
@@ -1414,6 +1414,7 @@ async function resolveOAuthClientCredentials(
       provider,
       clientIdKey,
       clientSecretKey,
+      deploymentCredentials: !appProfile && await catalogDeclaresOAuthCredentialRoute(connectorKey, route),
     }),
     ...(appProfile ? { appAuthProfileId: appProfile.id } : {}),
   };

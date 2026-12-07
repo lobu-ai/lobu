@@ -14,6 +14,7 @@ import { clearAuthCacheForTests, createAuth } from "../../../auth/index";
 import { provisionMemberAndCoreIdentities } from "../../../auth/subject-identities";
 import { resolveChatUserIdentity } from "../../../lobu/stores/chat-identity";
 import { clearEntityLinkRulesCache } from "../../../utils/entity-link-upsert";
+import { createAuthProfile } from "../../../utils/auth-profiles";
 import { getEnvFromProcess } from "../../../utils/env";
 import { initWorkspaceProvider } from "../../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
@@ -216,6 +217,12 @@ describe("google sign-in → gchat sender identity e2e (real BetterAuth handler)
 				${org.id}, 'google-login-test', 'Google', '1.0.0', ${sql.json(authSchema)}, true, 'active', NOW(), NOW()
 			)
 		`;
+		// The workspace authored this login connector (endpoints at the mock), so it
+		// brings its own OAuth app: server env backs only catalog-declared routes.
+		await createAuthProfile({
+			organizationId: org.id, connectorKey: "google-login-test", displayName: "google app", profileKind: "oauth_app",
+			provider: "google", authData: { GOOGLE_CLIENT_ID: "mock-google-client-id", GOOGLE_CLIENT_SECRET: "mock-google-client-secret" },
+		});
 
 		let sessionCookie = "";
 		if (scenario !== "signin") {

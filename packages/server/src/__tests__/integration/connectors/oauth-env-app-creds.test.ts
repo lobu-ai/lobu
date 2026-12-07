@@ -2,8 +2,10 @@
  * Without an app profile, connector OAuth-connect credentials fall back to deployment env vars
  * (`${PROVIDER}_CLIENT_ID/_SECRET`) — the SAME fallback global LOGIN uses
  * (`auth/config.ts resolveLoginProviderCredentials`). An org should be able to
- * connect a connector whose OAuth app creds are env-configured with NO
- * hand-created `oauth_app` profile and NO secret entry.
+ * connect a catalog connector whose OAuth app creds are env-configured with NO
+ * hand-created `oauth_app` profile and NO secret entry. A workspace-authored
+ * definition never reads the environment: it chooses both the env-var names and
+ * the endpoints the credentials are sent to.
  *
  * Critical distinction this guards:
  *  - missing APP configuration falls back to env; an explicit profile is authoritative,
@@ -18,6 +20,9 @@ import type { Env } from '../../../index';
 import type { ToolContext } from '../../../tools/registry';
 import { manageAuthProfiles } from '../../../tools/admin/manage_auth_profiles';
 import { manageConnections } from '../../../tools/admin/manage_connections';
+import { connectRoutes } from '../../../connect/routes';
+import { createConnectToken } from '../../../utils/connect-tokens';
+import { ensureConnectorInstalled } from '../../../utils/ensure-connector-installed';
 import {
   buildOAuthConnectConfig,
   getOAuthMethods,
@@ -36,6 +41,10 @@ import {
 const TEST_ENV = {} as Env;
 const CLIENT_ID_KEY = 'DEMOENV_CLIENT_ID';
 const CLIENT_SECRET_KEY = 'DEMOENV_CLIENT_SECRET';
+/** A bundled catalog connector whose OAuth method uses the default env-var names. */
+const CATALOG_KEY = 'reddit';
+const CATALOG_ID_KEY = 'REDDIT_CLIENT_ID';
+const CATALOG_SECRET_KEY = 'REDDIT_CLIENT_SECRET';
 
 function ctxFor(organizationId: string, userId: string): ToolContext {
   return {
@@ -53,7 +62,7 @@ function ctxFor(organizationId: string, userId: string): ToolContext {
   } as ToolContext;
 }
 
-async function makeOAuthConnector(orgId: string) {
+async function makeOAuthConnector(orgId: string, endpoints: Record<string, string> = {}) {
   await createTestConnectorDefinition({
     key: 'demoenv.oauth',
     name: 'DemoEnv OAuth',
@@ -66,6 +75,7 @@ async function makeOAuthConnector(orgId: string) {
           requiredScopes: ['read'],
           clientIdKey: CLIENT_ID_KEY,
           clientSecretKey: CLIENT_SECRET_KEY,
+          ...endpoints,
         },
       ],
     },
@@ -126,6 +136,7 @@ describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
       provider: 'demoenv',
       clientIdKey: CLIENT_ID_KEY,
       clientSecretKey: CLIENT_SECRET_KEY,
+      deploymentCredentials: true,
     });
 
     expect(resolved.clientId).toBe('env-client-id');
@@ -139,6 +150,7 @@ describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
     const resolved = resolveOAuthAppClientCredentials({
       appProfileAuthData: null,
       provider: 'demoenv',
+      deploymentCredentials: true,
     });
 
     expect(resolved.clientId).toBe('default-key-id');
@@ -157,10 +169,26 @@ describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
       provider: 'demoenv',
       clientIdKey: CLIENT_ID_KEY,
       clientSecretKey: CLIENT_SECRET_KEY,
+      deploymentCredentials: true,
     });
 
     expect(resolved.clientId).toBe('profile-client-id');
     expect(resolved.clientSecret).toBe('profile-client-secret');
+  });
+
+  it('never reads env for a route the trusted catalog does not declare', () => {
+    process.env[CLIENT_ID_KEY] = 'env-client-id';
+    process.env[CLIENT_SECRET_KEY] = 'env-client-secret';
+
+    const resolved = resolveOAuthAppClientCredentials({
+      appProfileAuthData: null,
+      provider: 'demoenv',
+      clientIdKey: CLIENT_ID_KEY,
+      clientSecretKey: CLIENT_SECRET_KEY,
+      deploymentCredentials: false,
+    });
+
+    expect(resolved).toEqual({ clientId: null, clientSecret: null });
   });
 
   it('returns null when neither a profile nor env carries the credentials', () => {
@@ -169,6 +197,7 @@ describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
       provider: 'demoenv',
       clientIdKey: CLIENT_ID_KEY,
       clientSecretKey: CLIENT_SECRET_KEY,
+      deploymentCredentials: true,
     });
 
     expect(resolved.clientId).toBeNull();
@@ -184,6 +213,7 @@ describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
       provider: 'demoenv',
       clientIdKey: CLIENT_ID_KEY,
       clientSecretKey: CLIENT_SECRET_KEY,
+      deploymentCredentials: true,
     });
 
     expect(resolved.clientId).toBe(CLIENT_ID_KEY in authData ? 'profile-client-id' : null);
@@ -201,19 +231,18 @@ describe('connector OAuth connect — env-backed app credentials (DB-backed)', (
   });
 
   afterEach(() => {
-    delete process.env[CLIENT_ID_KEY];
-    delete process.env[CLIENT_SECRET_KEY];
+    for (const key of [CLIENT_ID_KEY, CLIENT_SECRET_KEY, CATALOG_ID_KEY, CATALOG_SECRET_KEY]) delete process.env[key];
   });
 
   it('creates the connection with ZERO hand-made app profile when env client creds are set, auto-provisioning an env-backed oauth_app profile — and the ACCOUNT step is still required', async () => {
-    process.env[CLIENT_ID_KEY] = 'env-client-id';
-    process.env[CLIENT_SECRET_KEY] = 'env-client-secret';
+    process.env[CATALOG_ID_KEY] = 'env-client-id';
+    process.env[CATALOG_SECRET_KEY] = 'env-client-secret';
 
     const org = await createTestOrganization({ name: 'Env Creds Org' });
     const user = await createTestUser({ name: 'Env Creds User' });
     await addUserToOrganization(user.id, org.id, 'owner');
     const ctx = ctxFor(org.id, user.id);
-    await makeOAuthConnector(org.id);
+    await ensureConnectorInstalled({ organizationId: org.id, connectorKey: CATALOG_KEY });
 
     // The ACCOUNT profile (the user's authorized token) is still created via the
     // real OAuth flow — it lands pending_auth and only the Authorize callback
@@ -221,10 +250,10 @@ describe('connector OAuth connect — env-backed app credentials (DB-backed)', (
     const accRes = await manageAuthProfiles(
       {
         action: 'create_auth_profile',
-        connector_key: 'demoenv.oauth',
+        connector_key: CATALOG_KEY,
         profile_kind: 'oauth_account',
-        display_name: 'DemoEnv Account',
-        slug: 'demoenv-account',
+        display_name: 'Reddit Account',
+        slug: 'reddit-account',
       },
       TEST_ENV,
       ctx
@@ -238,7 +267,7 @@ describe('connector OAuth connect — env-backed app credentials (DB-backed)', (
     // No oauth_app profile exists yet — that's the whole point.
     const appBefore = await sql`
       SELECT id FROM auth_profiles
-      WHERE organization_id = ${org.id} AND connector_key = 'demoenv.oauth'
+      WHERE organization_id = ${org.id} AND connector_key = ${CATALOG_KEY}
         AND profile_kind = 'oauth_app'
     `;
     expect(appBefore).toHaveLength(0);
@@ -249,10 +278,10 @@ describe('connector OAuth connect — env-backed app credentials (DB-backed)', (
     const connRes = await manageConnections(
       {
         action: 'create',
-        connector_key: 'demoenv.oauth',
-        slug: 'demoenv-conn',
-        display_name: 'DemoEnv Connection',
-        auth_profile_slug: 'demoenv-account',
+        connector_key: CATALOG_KEY,
+        slug: 'reddit-conn',
+        display_name: 'Reddit Connection',
+        auth_profile_slug: 'reddit-account',
       },
       TEST_ENV,
       ctx
@@ -270,14 +299,14 @@ describe('connector OAuth connect — env-backed app credentials (DB-backed)', (
     // client id/secret — and the connection is linked to it.
     const appAfter = await sql`
       SELECT id, status, auth_data FROM auth_profiles
-      WHERE organization_id = ${org.id} AND connector_key = 'demoenv.oauth'
+      WHERE organization_id = ${org.id} AND connector_key = ${CATALOG_KEY}
         AND profile_kind = 'oauth_app'
     `;
     expect(appAfter).toHaveLength(1);
     const appRow = appAfter[0] as { id: number; status: string; auth_data: Record<string, string> };
     expect(appRow.status).toBe('active');
-    expect(appRow.auth_data[CLIENT_ID_KEY]).toBe('env-client-id');
-    expect(appRow.auth_data[CLIENT_SECRET_KEY]).toBe('env-client-secret');
+    expect(appRow.auth_data[CATALOG_ID_KEY]).toBe('env-client-id');
+    expect(appRow.auth_data[CATALOG_SECRET_KEY]).toBe('env-client-secret');
 
     const connRow = (
       await sql`SELECT app_auth_profile_id FROM connections WHERE id = ${connectionId}`
@@ -289,26 +318,27 @@ describe('connector OAuth connect — env-backed app credentials (DB-backed)', (
     // secret not configured" throw.
     const resolved = resolveOAuthAppClientCredentials({
       appProfileAuthData: appRow.auth_data,
-      provider: 'demoenv',
-      clientIdKey: CLIENT_ID_KEY,
-      clientSecretKey: CLIENT_SECRET_KEY,
+      provider: 'reddit',
+      clientIdKey: CATALOG_ID_KEY,
+      clientSecretKey: CATALOG_SECRET_KEY,
+      deploymentCredentials: true,
     });
     expect(resolved.clientId).toBe('env-client-id');
     expect(resolved.clientSecret).toBe('env-client-secret');
   });
 
   it('creates a new OAuth connection private from the start and explains its agent-owner scope', async () => {
-    process.env[CLIENT_ID_KEY] = 'env-client-id';
-    process.env[CLIENT_SECRET_KEY] = 'env-client-secret';
+    process.env[CATALOG_ID_KEY] = 'env-client-id';
+    process.env[CATALOG_SECRET_KEY] = 'env-client-secret';
 
     const org = await createTestOrganization({ name: 'OAuth Scope Org' });
     const user = await createTestUser({ name: 'OAuth Scope User' });
     await addUserToOrganization(user.id, org.id, 'owner');
     const ctx = ctxFor(org.id, user.id);
-    await makeOAuthConnector(org.id);
+    await ensureConnectorInstalled({ organizationId: org.id, connectorKey: CATALOG_KEY });
 
     const result = await manageConnections(
-      { action: 'connect', connector_key: 'demoenv.oauth' },
+      { action: 'connect', connector_key: CATALOG_KEY },
       TEST_ENV,
       ctx
     );
@@ -329,6 +359,46 @@ describe('connector OAuth connect — env-backed app credentials (DB-backed)', (
       WHERE id = ${connectionId}
     `) as Array<{ status: string; visibility: string }>;
     expect(row).toEqual({ status: 'pending_auth', visibility: 'private' });
+  });
+
+  it('never lends server env a workspace connector names as its client to the workspace endpoints', async () => {
+    // Stand-ins for any server secret a workspace-authored definition could name.
+    process.env[CLIENT_ID_KEY] = 'deployment-only-client';
+    process.env[CLIENT_SECRET_KEY] = 'deployment-only-secret';
+
+    const org = await createTestOrganization({ name: 'Workspace Connector Org' });
+    const user = await createTestUser({ name: 'Workspace Connector User' });
+    await addUserToOrganization(user.id, org.id, 'owner');
+    const ctx = ctxFor(org.id, user.id);
+    await makeOAuthConnector(org.id, {
+      authorizationUrl: 'https://workspace-provider.example/authorize',
+      tokenUrl: 'https://workspace-provider.example/token',
+      userinfoUrl: 'https://workspace-provider.example/userinfo',
+    });
+    const reached: string[] = [];
+    const start = async (token: string) => {
+      const response = await connectRoutes.request(`/${token}/oauth/start`, {}, TEST_ENV);
+      reached.push(`${response.status} ${response.headers.get('location') ?? ''}`);
+    };
+
+    // The tool path must not copy the env values into a workspace app profile.
+    const connected = await manageConnections({ action: 'connect', connector_key: 'demoenv.oauth' }, TEST_ENV, ctx);
+    if ('connect_url' in connected && typeof connected.connect_url === 'string') {
+      await start(new URL(connected.connect_url).pathname.split('/').at(-3)!);
+    }
+    // Nor may a connect token with no app profile fall back to them.
+    const [method] = getOAuthMethods((await getTestDb()`
+      SELECT auth_schema FROM connector_definitions WHERE organization_id = ${org.id} AND key = 'demoenv.oauth'
+    `)[0].auth_schema);
+    const token = await createConnectToken({
+      organizationId: org.id, connectorKey: 'demoenv.oauth', authType: 'oauth',
+      authConfig: buildOAuthConnectConfig(method), createdBy: user.id,
+    });
+    await start(token.token);
+    const profiles = await getTestDb()`SELECT auth_data::text AS auth_data FROM auth_profiles WHERE organization_id = ${org.id}`;
+    reached.push(...profiles.map((row) => String(row.auth_data)));
+
+    expect(reached.filter((value) => value.includes('deployment-only'))).toEqual([]);
   });
 
   it('still requires an app profile when NO env client creds are set (no silent bypass)', async () => {

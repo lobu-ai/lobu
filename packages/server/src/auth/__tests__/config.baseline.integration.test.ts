@@ -17,6 +17,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getTestDb } from "../../__tests__/setup/test-db";
 import { createTestOrganization } from "../../__tests__/setup/test-fixtures";
 import { clearCatalogCacheForTests } from "../../catalog/load";
+import { ensureConnectorInstalled } from "../../utils/ensure-connector-installed";
 import type { Env } from "../../index";
 import {
 	clearLoginProviderCachesForTests,
@@ -174,5 +175,22 @@ describe("login provider baseline (integration)", () => {
 		const configs = await getEnabledLoginProviderConfigs(org.id);
 		const google = configs.find((c) => c.provider === "google");
 		expect(google?.connectorKey).toBe("org.google");
+		// The workspace authored that connector, so the server's Google client
+		// does not back it: it must bring its own OAuth app.
+		expect((await getAuthConfig(ENV, { organizationId: org.id })).social.google).toBeUndefined();
+	});
+
+	it("keeps the server client for an org's installed catalog login connector (real DB)", async () => {
+		const org = await createTestOrganization();
+		await ensureConnectorInstalled({ organizationId: org.id, connectorKey: "github" });
+		await getTestDb()`
+      UPDATE connector_definitions SET login_enabled = true
+      WHERE organization_id = ${org.id} AND key = 'github'
+    `;
+		clearLoginProviderCachesForTests();
+
+		const configs = await getEnabledLoginProviderConfigs(org.id);
+		expect(configs.find((c) => c.provider === "github")?.connectorKey).toBe("github");
+		expect((await getAuthConfig(ENV, { organizationId: org.id })).social.github).toBe(true);
 	});
 });
