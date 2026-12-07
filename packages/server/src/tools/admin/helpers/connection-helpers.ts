@@ -24,12 +24,17 @@ import {
   normalizeAuthValues,
   resolveAuthProfileSlugToId,
   summarizeBrowserSessionAuthData,
+  oauthClientKeys,
+  releasedOAuthAppValues,
   updateAuthProfile,
-  withoutDeploymentCredentials,
 } from '../../../utils/auth-profiles';
 import { CONNECT_TOKEN_EXPIRED_ERROR, createConnectToken } from '../../../utils/connect-tokens';
 import { getConfiguredPublicGatewayUrl } from '../../../utils/public-origin';
-import { catalogDeclaresOAuthCredentialRoute } from '../../../utils/connector-catalog';
+import {
+  catalogDeclaresOAuthCredentialRoute,
+  oauthCredentialRouteKey,
+  type OAuthCredentialRoute,
+} from '../../../utils/connector-catalog';
 import {
   normalizeScopeList,
   readGrantedScopesFromAuthData,
@@ -177,41 +182,25 @@ export function getOAuthCredentialKeys(method: OAuthAuthMethod): {
 }
 
 /**
- * A selected app is authoritative: filling missing fields from deployment
- * credentials could substitute another client or pair one app's ID with
- * another app's secret. Use environment credentials only without an app
- * profile. `deploymentCredentials` says whether the trusted catalog declares
- * this route (`catalogDeclaresOAuthCredentialRoute`); when it does not, neither
- * the environment nor a profile's copy of a deployment credential is used
- * (`withoutDeploymentCredentials`).
+ * The client an OAuth connect or callback uses for one route. A selected app is
+ * authoritative: filling missing fields from deployment credentials could
+ * substitute another client or pair one app's ID with another app's secret.
+ * `deploymentCredentials` says whether the trusted catalog declares this route
+ * (`catalogDeclaresOAuthCredentialRoute`); see `releasedOAuthAppValues` for
+ * what each kind of profile releases.
  */
 export function resolveOAuthAppClientCredentials(params: {
-  appProfileAuthData: unknown;
-  provider: string;
-  clientIdKey?: string;
-  clientSecretKey?: string;
+  appProfile: { auth_data?: unknown; metadata?: unknown } | null | undefined;
+  route: OAuthCredentialRoute;
   deploymentCredentials: boolean;
 }): { clientId: string | null; clientSecret: string | null } {
-  const providerUpper = params.provider.toUpperCase();
-  const clientIdKey =
-    typeof params.clientIdKey === 'string' && params.clientIdKey.trim().length > 0
-      ? params.clientIdKey
-      : `${providerUpper}_CLIENT_ID`;
-  const clientSecretKey =
-    typeof params.clientSecretKey === 'string' && params.clientSecretKey.trim().length > 0
-      ? params.clientSecretKey
-      : `${providerUpper}_CLIENT_SECRET`;
-
-  const authValues = params.appProfileAuthData != null
-    ? params.deploymentCredentials
-      ? normalizeAuthValues(params.appProfileAuthData)
-      : withoutDeploymentCredentials(normalizeAuthValues(params.appProfileAuthData))
-    : params.deploymentCredentials
-      ? normalizeAuthValues({ [clientIdKey]: process.env[clientIdKey], [clientSecretKey]: process.env[clientSecretKey] })
-      : {};
-  const clientId = authValues[clientIdKey] || null;
-  const clientSecret = authValues[clientSecretKey] || null;
-  return { clientId, clientSecret };
+  const { clientIdKey, clientSecretKey } = oauthClientKeys(params.route);
+  const values = releasedOAuthAppValues({
+    appProfile: params.appProfile,
+    route: params.route,
+    catalogRoute: params.deploymentCredentials,
+  });
+  return { clientId: values[clientIdKey] || null, clientSecret: values[clientSecretKey] || null };
 }
 
 /**
@@ -227,7 +216,10 @@ export function resolveOAuthAppClientCredentials(params: {
  * `clientSecretKey` (defaulting to `${PROVIDER}_CLIENT_ID/_SECRET`) are present
  * in the environment AND no `oauth_app` profile exists for this connector, we
  * persist one so the existing connect + callback flow resolves the client with
- * zero manual entry.
+ * zero manual entry. The profile stores no credential, only the catalog route
+ * it is bound to (`deploymentCredentialRoute`); `releasedOAuthAppValues` reads
+ * the env client for that route alone, so a rotated or removed env is never
+ * shadowed by a stale copy and no other route can reuse it.
  *
  * Idempotent + multi-replica safe: the profile is a Postgres row (upserted by
  * slug); a concurrent racer just upserts the same values. Returns the profile
@@ -253,15 +245,15 @@ export async function ensureEnvBackedOAuthAppProfile(params: {
   });
   if (existingActive?.status === 'active') return existingActive;
 
-  const { clientIdKey, clientSecretKey } = getOAuthCredentialKeys(method);
-  if (!(await catalogDeclaresOAuthCredentialRoute(connectorKey, { ...method, clientIdKey, clientSecretKey }))) {
+  const route = { ...method, ...getOAuthCredentialKeys(method) };
+  if (!(await catalogDeclaresOAuthCredentialRoute(connectorKey, route))) {
     return null;
   }
-  const clientId = process.env[clientIdKey];
-  const clientSecret = process.env[clientSecretKey];
-  if (!clientId || !clientSecret) return null;
+  if (!process.env[route.clientIdKey] || !process.env[route.clientSecretKey]) return null;
 
-  const credentials = { [clientIdKey]: clientId, [clientSecretKey]: clientSecret };
+  // The profile holds no secret: it binds this workspace to the deployment
+  // client for exactly this catalog route, read from env at use time.
+  const deploymentCredentialRoute = oauthCredentialRouteKey(route);
   const slug = deriveAuthProfileSlug(`${connectorKey}-${provider}-app`);
   const displayName = `${params.connectorName} ${provider[0]?.toUpperCase() ?? ''}${provider.slice(1)} App`;
 
@@ -271,7 +263,8 @@ export async function ensureEnvBackedOAuthAppProfile(params: {
       organizationId,
       slug,
       displayName,
-      authData: credentials,
+      authData: {},
+      deploymentCredentialRoute,
       status: 'active',
       provider,
     });
@@ -284,7 +277,8 @@ export async function ensureEnvBackedOAuthAppProfile(params: {
     displayName,
     slug,
     profileKind: 'oauth_app',
-    authData: credentials,
+    authData: {},
+    deploymentCredentialRoute,
     provider,
     createdBy: params.createdBy ?? 'env',
   });

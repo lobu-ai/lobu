@@ -13,6 +13,7 @@ import {
 } from '../../../../utils/device-liveness';
 import {
   getAuthProfileById,
+  deploymentCredentialsConfigured,
   normalizeAuthValues,
   summarizeBrowserSessionAuthData,
 } from '../../../../utils/auth-profiles';
@@ -332,7 +333,8 @@ export async function handleTest(
   if (profileToTest) {
     const creds = normalizeAuthValues(profileToTest.auth_data);
     const label = profileToTest.profile_kind === 'oauth_app' ? 'App auth' : 'Auth';
-    const hasKeys = Object.keys(creds).length > 0;
+    // A deployment-backed app stores no credential; its client lives in env.
+    const hasKeys = Object.keys(creds).length > 0 || deploymentCredentialsConfigured(profileToTest.metadata);
     return withDeviceHealth({
       action: 'test',
       status: hasKeys ? 'ok' : 'warning',

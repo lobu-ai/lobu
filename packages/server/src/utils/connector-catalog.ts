@@ -441,7 +441,13 @@ export interface OAuthCredentialRoute {
 const routeText = (value: unknown) =>
 	typeof value === "string" && value.trim().length > 0 ? value : null;
 
-function oauthCredentialRouteKey(route: OAuthCredentialRoute): string {
+/**
+ * The identity of an OAuth credential route: provider, client env-var names and
+ * endpoints, without the connector key (catalog connectors that share Google's
+ * route share one key). A deployment-backed `oauth_app` profile stores the key
+ * it was created for (`deploymentCredentialRoute` in `auth-profiles.ts`).
+ */
+export function oauthCredentialRouteKey(route: OAuthCredentialRoute): string {
 	const providerUpper = route.provider.toUpperCase();
 	return JSON.stringify([
 		route.provider.trim().toLowerCase(),

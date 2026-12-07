@@ -15,7 +15,6 @@ import { notifyConnectionPermissionRequest } from "../../../../notifications/tri
 import {
 	getPrimaryAuthProfileForKind,
 	getBrowserSessionReadiness,
-	normalizeAuthValues,
 } from "../../../../utils/auth-profiles";
 import { CredentialService } from "../../../../auth/credentials";
 import { resolveConnectorOAuthRefreshConfig } from "../../../../utils/execution-context";
@@ -318,7 +317,7 @@ async function handleConnectImpl(
     }));
     if (!bindingValid) return withFailureCode({ error: OAUTH_ACCOUNT_BINDING_ERROR }, 'VALIDATION');
     const refreshConfig = await resolveConnectorOAuthRefreshConfig(organizationId, args.connector_key,
-      normalizeAuthValues(authSelection.appAuthProfile.auth_data ?? {}));
+      authSelection.appAuthProfile);
     if (refreshConfig && !(await new CredentialService(sql).confirmGrantUsable(selectedAccount.account_id, refreshConfig))) {
       grantRejected = true;
       authSelection.authProfile = { ...selectedAccount, status: 'revoked' };

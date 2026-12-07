@@ -39,6 +39,7 @@ import {
   getBrowserSessionReadiness,
   listAuthProfiles,
   normalizeAuthProfileSlug,
+  deploymentCredentialsConfigured,
   normalizeAuthValues,
   PendingAuthConflictError,
   revokeOAuthAppProfileAtomic,
@@ -252,7 +253,9 @@ async function handleTestAuthProfile(
   }
 
   const authValues = normalizeAuthValues(authProfile.auth_data);
-  const hasKeys = Object.keys(authValues).length > 0;
+  // A deployment-backed app stores no credential; its client lives in env.
+  const hasKeys =
+    Object.keys(authValues).length > 0 || deploymentCredentialsConfigured(authProfile.metadata);
   return {
     action: 'test_auth_profile',
     status: hasKeys ? 'ok' : 'warning',

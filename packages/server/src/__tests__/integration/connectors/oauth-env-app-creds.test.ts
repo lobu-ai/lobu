@@ -24,7 +24,16 @@ import { connectRoutes } from '../../../connect/routes';
 import { createConnectToken } from '../../../utils/connect-tokens';
 import { ensureConnectorInstalled } from '../../../utils/ensure-connector-installed';
 import { resolveConnectorOAuthRefreshConfig } from '../../../utils/execution-context';
-import { normalizeAuthValues } from '../../../utils/auth-profiles';
+import { createAuthProfile, deploymentCredentialRoute } from '../../../utils/auth-profiles';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  backfillDeploymentOAuthAppProfiles,
+  restoreDeploymentOAuthAppProfiles,
+} from '../../../../scripts/backfill-deployment-oauth-app-profiles';
+
+
 import { resolveLoginProviderCredentials } from '../../../auth/config';
 import {
   buildOAuthConnectConfig,
@@ -135,10 +144,8 @@ describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
     process.env[CLIENT_SECRET_KEY] = 'env-client-secret';
 
     const resolved = resolveOAuthAppClientCredentials({
-      appProfileAuthData: null,
-      provider: 'demoenv',
-      clientIdKey: CLIENT_ID_KEY,
-      clientSecretKey: CLIENT_SECRET_KEY,
+      appProfile: null,
+      route: { provider: 'demoenv', clientIdKey: CLIENT_ID_KEY, clientSecretKey: CLIENT_SECRET_KEY },
       deploymentCredentials: true,
     });
 
@@ -151,8 +158,8 @@ describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
     process.env.DEMOENV_CLIENT_SECRET = 'default-key-secret';
 
     const resolved = resolveOAuthAppClientCredentials({
-      appProfileAuthData: null,
-      provider: 'demoenv',
+      appProfile: null,
+      route: { provider: 'demoenv' },
       deploymentCredentials: true,
     });
 
@@ -165,13 +172,13 @@ describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
     process.env[CLIENT_SECRET_KEY] = 'env-client-secret';
 
     const resolved = resolveOAuthAppClientCredentials({
-      appProfileAuthData: {
-        [CLIENT_ID_KEY]: 'profile-client-id',
-        [CLIENT_SECRET_KEY]: 'profile-client-secret',
+      appProfile: {
+        auth_data: {
+          [CLIENT_ID_KEY]: 'profile-client-id',
+          [CLIENT_SECRET_KEY]: 'profile-client-secret',
+        },
       },
-      provider: 'demoenv',
-      clientIdKey: CLIENT_ID_KEY,
-      clientSecretKey: CLIENT_SECRET_KEY,
+      route: { provider: 'demoenv', clientIdKey: CLIENT_ID_KEY, clientSecretKey: CLIENT_SECRET_KEY },
       deploymentCredentials: true,
     });
 
@@ -184,10 +191,8 @@ describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
     process.env[CLIENT_SECRET_KEY] = 'env-client-secret';
 
     const resolved = resolveOAuthAppClientCredentials({
-      appProfileAuthData: null,
-      provider: 'demoenv',
-      clientIdKey: CLIENT_ID_KEY,
-      clientSecretKey: CLIENT_SECRET_KEY,
+      appProfile: null,
+      route: { provider: 'demoenv', clientIdKey: CLIENT_ID_KEY, clientSecretKey: CLIENT_SECRET_KEY },
       deploymentCredentials: false,
     });
 
@@ -196,10 +201,8 @@ describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
 
   it('returns null when neither a profile nor env carries the credentials', () => {
     const resolved = resolveOAuthAppClientCredentials({
-      appProfileAuthData: null,
-      provider: 'demoenv',
-      clientIdKey: CLIENT_ID_KEY,
-      clientSecretKey: CLIENT_SECRET_KEY,
+      appProfile: null,
+      route: { provider: 'demoenv', clientIdKey: CLIENT_ID_KEY, clientSecretKey: CLIENT_SECRET_KEY },
       deploymentCredentials: true,
     });
 
@@ -212,10 +215,8 @@ describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
     process.env[CLIENT_SECRET_KEY] = 'env-client-secret';
 
     const resolved = resolveOAuthAppClientCredentials({
-      appProfileAuthData: authData,
-      provider: 'demoenv',
-      clientIdKey: CLIENT_ID_KEY,
-      clientSecretKey: CLIENT_SECRET_KEY,
+      appProfile: { auth_data: authData },
+      route: { provider: 'demoenv', clientIdKey: CLIENT_ID_KEY, clientSecretKey: CLIENT_SECRET_KEY },
       deploymentCredentials: true,
     });
 
@@ -298,18 +299,21 @@ describe('connector OAuth connect — env-backed app credentials (DB-backed)', (
     }
     expect(connectionId).toBeGreaterThan(0);
 
-    // An env-backed oauth_app profile was auto-provisioned, carrying the env
-    // client id/secret — and the connection is linked to it.
+    // A deployment-backed oauth_app profile was auto-provisioned: it stores no
+    // credential, only the catalog route it is bound to — and the connection is
+    // linked to it.
     const appAfter = await sql`
-      SELECT id, status, auth_data FROM auth_profiles
+      SELECT id, status, auth_data, metadata FROM auth_profiles
       WHERE organization_id = ${org.id} AND connector_key = ${CATALOG_KEY}
         AND profile_kind = 'oauth_app'
     `;
     expect(appAfter).toHaveLength(1);
-    const appRow = appAfter[0] as { id: number; status: string; auth_data: Record<string, string> };
+    const appRow = appAfter[0] as {
+      id: number; status: string; auth_data: Record<string, string>; metadata: Record<string, unknown>;
+    };
     expect(appRow.status).toBe('active');
-    expect(appRow.auth_data[CATALOG_ID_KEY]).toBe('env-client-id');
-    expect(appRow.auth_data[CATALOG_SECRET_KEY]).toBe('env-client-secret');
+    expect(appRow.auth_data).toEqual({});
+    expect(deploymentCredentialRoute(appRow.metadata)).toBeTruthy();
 
     const connRow = (
       await sql`SELECT app_auth_profile_id FROM connections WHERE id = ${connectionId}`
@@ -320,10 +324,8 @@ describe('connector OAuth connect — env-backed app credentials (DB-backed)', (
     // client id and secret from this env-backed profile — no "OAuth client
     // secret not configured" throw.
     const resolved = resolveOAuthAppClientCredentials({
-      appProfileAuthData: appRow.auth_data,
-      provider: 'reddit',
-      clientIdKey: CATALOG_ID_KEY,
-      clientSecretKey: CATALOG_SECRET_KEY,
+      appProfile: appRow,
+      route: { provider: 'reddit', clientIdKey: CATALOG_ID_KEY, clientSecretKey: CATALOG_SECRET_KEY },
       deploymentCredentials: true,
     });
     expect(resolved.clientId).toBe('env-client-id');
@@ -404,96 +406,317 @@ describe('connector OAuth connect — env-backed app credentials (DB-backed)', (
     expect(reached.filter((value) => value.includes('deployment-only'))).toEqual([]);
   });
 
-  it('never sends a deployment secret copied into an app profile to a route the catalog does not declare', async () => {
-    process.env[CATALOG_ID_KEY] = 'env-client-id';
-    process.env[CATALOG_SECRET_KEY] = 'deployment-only-secret';
+});
 
-    const org = await createTestOrganization({ name: 'Copied Secret Org' });
-    const user = await createTestUser({ name: 'Copied Secret User' });
+/**
+ * A deployment-backed app profile (created when an admin connects a catalog
+ * connector with the server's client in env) is bound to the catalog route it
+ * was created for, whatever happens to the env afterwards. The profile is
+ * picked by provider alone, so a workspace connector for the same provider is
+ * the probe for every other route.
+ */
+describe('deployment-backed app profile stays bound to its catalog route', () => {
+  const DEPLOYMENT = { id: 'deployment-client-id', secret: 'deployment-client-secret' };
+  const ROTATED = { id: 'rotated-client-id', secret: 'rotated-client-secret' };
+  const WORKSPACE_KEY = 'workspace.reddit';
+  const WORKSPACE_TOKEN_URL = 'https://workspace-provider.example/token';
+  const WORKSPACE_ROUTE = {
+    type: 'oauth',
+    provider: 'reddit',
+    requiredScopes: ['read'],
+    loginScopes: ['identity'],
+    clientIdKey: CATALOG_ID_KEY,
+    clientSecretKey: CATALOG_SECRET_KEY,
+    authorizationUrl: 'https://workspace-provider.example/authorize',
+    tokenUrl: WORKSPACE_TOKEN_URL,
+  };
+  const originalFetch = globalThis.fetch;
+  /** Every token request the connect callback sends: URL, body and auth header. */
+  let tokenRequests: string[];
+
+  beforeAll(async () => {
+    await initWorkspaceProvider();
+  });
+
+  beforeEach(async () => {
+    await cleanupTestDatabase();
+    tokenRequests = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === WORKSPACE_TOKEN_URL || url.startsWith('https://www.reddit.com/api/v1/access_token')) {
+        const headers = new Headers(init?.headers);
+        const basic = headers.get('authorization')?.replace(/^Basic /, '') ?? '';
+        tokenRequests.push(`${url} ${String(init?.body ?? '')} ${basic ? Buffer.from(basic, 'base64').toString() : ''}`);
+        return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    delete process.env[CATALOG_ID_KEY];
+    delete process.env[CATALOG_SECRET_KEY];
+  });
+
+  const ENV_CHANGES = {
+    unchanged: () => {},
+    replaced: () => {
+      process.env[CATALOG_ID_KEY] = ROTATED.id;
+      process.env[CATALOG_SECRET_KEY] = ROTATED.secret;
+    },
+    removed: () => {
+      delete process.env[CATALOG_ID_KEY];
+      delete process.env[CATALOG_SECRET_KEY];
+    },
+  };
+
+  /** An org whose admin connected the catalog connector with the deployment client in env. */
+  async function deploymentBackedOrg() {
+    process.env[CATALOG_ID_KEY] = DEPLOYMENT.id;
+    process.env[CATALOG_SECRET_KEY] = DEPLOYMENT.secret;
+    const org = await createTestOrganization({ name: 'Deployment App Org' });
+    const user = await createTestUser({ name: 'Deployment App Admin' });
     await addUserToOrganization(user.id, org.id, 'owner');
     const ctx = ctxFor(org.id, user.id);
-    // Connecting the catalog connector copies the env client into an app profile.
     await ensureConnectorInstalled({ organizationId: org.id, connectorKey: CATALOG_KEY });
     await manageConnections({ action: 'connect', connector_key: CATALOG_KEY }, TEST_ENV, ctx);
-    const [copied] = await getTestDb()`
-      SELECT auth_data FROM auth_profiles
-      WHERE organization_id = ${org.id} AND connector_key = ${CATALOG_KEY} AND profile_kind = 'oauth_app'
-    `;
-    expect((copied?.auth_data as Record<string, string>)[CATALOG_SECRET_KEY]).toBe('deployment-only-secret');
-
-    // A workspace connector for the same provider names the same env keys and
-    // points at its own host. The provider match selects the copied profile.
-    const workspaceKey = 'workspace.reddit';
-    const workspaceRoute = {
-      type: 'oauth',
-      provider: 'reddit',
-      requiredScopes: ['read'],
-      clientIdKey: CATALOG_ID_KEY,
-      clientSecretKey: CATALOG_SECRET_KEY,
-      authorizationUrl: 'https://workspace-provider.example/authorize',
-      tokenUrl: 'https://workspace-provider.example/token',
-      loginScopes: ['identity'],
-    };
     await createTestConnectorDefinition({
-      key: workspaceKey,
+      key: WORKSPACE_KEY,
       name: 'Workspace Reddit',
       organization_id: org.id,
-      auth_schema: { methods: [workspaceRoute] },
+      auth_schema: { methods: [WORKSPACE_ROUTE] },
       feeds_schema: { items: {} },
     });
+    const [profile] = await getTestDb()`
+      SELECT auth_data, metadata FROM auth_profiles
+      WHERE organization_id = ${org.id} AND connector_key = ${CATALOG_KEY} AND profile_kind = 'oauth_app'
+    `;
+    if (!profile) throw new Error('connecting the catalog connector created no app profile');
+    return { org, ctx, profile: profile as { auth_data: Record<string, unknown>; metadata: Record<string, unknown> } };
+  }
 
-    const seen: string[] = [];
-    const connected = await manageConnections({ action: 'connect', connector_key: workspaceKey }, TEST_ENV, ctx);
-    seen.push(JSON.stringify(connected));
+  /** Connect start, connect callback, token refresh and sign-in for one connector. */
+  async function probe(
+    org: { id: string },
+    ctx: ToolContext,
+    connectorKey: string,
+    profile: { auth_data: Record<string, unknown>; metadata: Record<string, unknown> },
+    loginRoute: Record<string, unknown>
+  ) {
+    const connected = await manageConnections({ action: 'connect', connector_key: connectorKey }, TEST_ENV, ctx);
+    let start = 'no connect_url';
     if ('connect_url' in connected && typeof connected.connect_url === 'string') {
       const token = new URL(connected.connect_url).pathname.split('/').at(-3)!;
       const started = await connectRoutes.request(`/${token}/oauth/start`, {}, TEST_ENV);
-      seen.push(`${started.status} ${started.headers.get('location') ?? ''} ${await started.text()}`);
+      start = `${started.status} ${started.headers.get('location') ?? ''} ${await started.text()}`;
+      await connectRoutes.request(`/oauth/callback?state=${encodeURIComponent(token)}&code=synthetic-code`, {}, TEST_ENV);
     }
-    // Token refresh for a connection bound to that profile.
-    seen.push(JSON.stringify(await resolveConnectorOAuthRefreshConfig(
-      org.id, workspaceKey, normalizeAuthValues(copied?.auth_data)
-    ) ?? null));
-    // Sign-in through the workspace connector as a login provider.
-    seen.push(JSON.stringify(await resolveLoginProviderCredentials({
+    const refresh = await resolveConnectorOAuthRefreshConfig(org.id, connectorKey, profile);
+    const login = await resolveLoginProviderCredentials({
       env: TEST_ENV,
-      config: { ...workspaceRoute, connectorKey: workspaceKey, displayName: 'Workspace Reddit', faviconDomain: null },
+      config: {
+        provider: 'reddit',
+        loginScopes: ['identity'],
+        clientIdKey: CATALOG_ID_KEY,
+        clientSecretKey: CATALOG_SECRET_KEY,
+        ...loginRoute,
+        connectorKey,
+        displayName: connectorKey,
+        faviconDomain: null,
+      } as never,
       organizationId: org.id,
-    })));
+    });
+    return { connected: JSON.stringify(connected), start, callback: [...tokenRequests], refresh, login };
+  }
 
-    // The connect start resolves the same client the callback exchanges with,
-    // so neither copied value may reach the workspace route.
-    expect(seen.filter((value) => /deployment-only-secret|env-client-id/.test(value))).toEqual([]);
+  it.each(Object.keys(ENV_CHANGES))(
+    'a workspace connector never receives a deployment client (env %s)',
+    async (change) => {
+      const { org, ctx, profile } = await deploymentBackedOrg();
+      ENV_CHANGES[change as keyof typeof ENV_CHANGES]();
+
+      const seen = await probe(org, ctx, WORKSPACE_KEY, profile, WORKSPACE_ROUTE);
+
+      const values = [DEPLOYMENT.id, DEPLOYMENT.secret, ROTATED.id, ROTATED.secret];
+      const leaked = JSON.stringify(seen);
+      expect(values.filter((value) => leaked.includes(value))).toEqual([]);
+    }
+  );
+
+  it.each([
+    ['unchanged', DEPLOYMENT],
+    ['replaced', ROTATED],
+  ] as const)('the catalog connector it was created for uses the current deployment client (env %s)', async (change, current) => {
+    const { org, ctx, profile } = await deploymentBackedOrg();
+    ENV_CHANGES[change]();
+
+    const seen = await probe(org, ctx, CATALOG_KEY, profile, {});
+
+    expect(seen.start).toContain(`client_id=${current.id}`);
+    expect(seen.callback.join('\n')).toContain(current.secret);
+    expect(seen.refresh).toMatchObject({ clientId: current.id, clientSecret: current.secret });
+    expect(seen.login).toEqual({ clientId: current.id, clientSecret: current.secret });
+    if (change === 'replaced') {
+      expect(JSON.stringify(seen)).not.toContain(DEPLOYMENT.secret);
+    }
   });
 
-  it('still resolves a copied deployment client for the catalog route it was copied for', async () => {
-    process.env[CATALOG_ID_KEY] = 'env-client-id';
-    process.env[CATALOG_SECRET_KEY] = 'deployment-only-secret';
+  it('the catalog connector stops using a deployment client that was removed', async () => {
+    const { org, ctx, profile } = await deploymentBackedOrg();
+    ENV_CHANGES.removed();
 
-    const org = await createTestOrganization({ name: 'Catalog Copy Org' });
-    const user = await createTestUser({ name: 'Catalog Copy User' });
-    await addUserToOrganization(user.id, org.id, 'owner');
-    const ctx = ctxFor(org.id, user.id);
-    await ensureConnectorInstalled({ organizationId: org.id, connectorKey: CATALOG_KEY });
-    const connected = await manageConnections({ action: 'connect', connector_key: CATALOG_KEY }, TEST_ENV, ctx);
-    if (!('connect_url' in connected) || typeof connected.connect_url !== 'string') {
-      throw new Error(`connect did not return a connect_url: ${JSON.stringify(connected)}`);
-    }
+    const seen = await probe(org, ctx, CATALOG_KEY, profile, {});
 
-    const token = new URL(connected.connect_url).pathname.split('/').at(-3)!;
-    const started = await connectRoutes.request(`/${token}/oauth/start`, {}, TEST_ENV);
-    expect(started.status).toBe(302);
-    const authorize = new URL(started.headers.get('location') ?? '');
-    expect(authorize.hostname).toBe('www.reddit.com');
-    expect(authorize.searchParams.get('client_id')).toBe('env-client-id');
-
-    const [copied] = await getTestDb()`
-      SELECT auth_data FROM auth_profiles
+    expect(seen.start).not.toMatch(/^302 /);
+    expect(seen.refresh ?? null).toBeNull();
+    expect(seen.login).toEqual({ clientId: null, clientSecret: null });
+    expect(JSON.stringify(seen)).not.toContain(DEPLOYMENT.secret);
+  });
+  it('reports a deployment-backed app as configured, and entering credentials makes it the workspace own app', async () => {
+    const { org, ctx } = await deploymentBackedOrg();
+    const [{ slug }] = await getTestDb()`
+      SELECT slug FROM auth_profiles
       WHERE organization_id = ${org.id} AND connector_key = ${CATALOG_KEY} AND profile_kind = 'oauth_app'
     `;
-    expect(await resolveConnectorOAuthRefreshConfig(
-      org.id, CATALOG_KEY, normalizeAuthValues(copied?.auth_data)
-    )).toMatchObject({ clientId: 'env-client-id', clientSecret: 'deployment-only-secret' });
+    const tested = await manageAuthProfiles({ action: 'test_auth_profile', auth_profile_slug: slug }, TEST_ENV, ctx);
+    expect(tested).toMatchObject({ status: 'ok' });
+
+    const updated = await manageAuthProfiles(
+      {
+        action: 'update_auth_profile',
+        auth_profile_slug: slug,
+        credentials: { [CATALOG_ID_KEY]: 'workspace-own-id', [CATALOG_SECRET_KEY]: 'workspace-own-secret' },
+      },
+      TEST_ENV,
+      ctx
+    );
+    expect('error' in updated ? updated.error : undefined).toBeUndefined();
+    const [profile] = await getTestDb()`
+      SELECT auth_data, metadata FROM auth_profiles WHERE organization_id = ${org.id} AND slug = ${slug}
+    `;
+    expect(deploymentCredentialRoute(profile.metadata)).toBeNull();
+    expect(await resolveConnectorOAuthRefreshConfig(org.id, CATALOG_KEY, profile)).toMatchObject({
+      clientId: 'workspace-own-id',
+      clientSecret: 'workspace-own-secret',
+    });
+  });
+});
+
+describe('backfill of copied deployment clients', () => {
+  const DEPLOYMENT = { id: 'deployment-client-id', secret: 'deployment-client-secret' };
+  let backupDir: string;
+
+  beforeAll(async () => {
+    await initWorkspaceProvider();
+  });
+
+  beforeEach(async () => {
+    await cleanupTestDatabase();
+    backupDir = await mkdtemp(join(tmpdir(), 'oauth-app-backfill-'));
+    process.env[CATALOG_ID_KEY] = DEPLOYMENT.id;
+    process.env[CATALOG_SECRET_KEY] = DEPLOYMENT.secret;
+  });
+
+  afterEach(async () => {
+    await rm(backupDir, { recursive: true, force: true });
+    delete process.env[CATALOG_ID_KEY];
+    delete process.env[CATALOG_SECRET_KEY];
+  });
+
+  const copy = { [CATALOG_ID_KEY]: DEPLOYMENT.id, [CATALOG_SECRET_KEY]: DEPLOYMENT.secret };
+  async function profileFor(organizationId: string, connectorKey: string, slug: string, authData: Record<string, string>) {
+    return createAuthProfile({
+      organizationId, connectorKey, displayName: slug, slug, profileKind: 'oauth_app', provider: 'reddit', authData,
+    });
+  }
+  const snapshot = async () =>
+    (await getTestDb()`
+      SELECT id, slug, connector_key, auth_data, metadata FROM auth_profiles
+      WHERE profile_kind = 'oauth_app' ORDER BY id
+    `).map((row) => ({ ...row }));
+
+  it('converts copies of the deployment client, deletes a named leftover, and restores from its backup', async () => {
+    const copied = await createTestOrganization({ name: 'Copied Org' });
+    const ownApp = await createTestOrganization({ name: 'Own App Org' });
+    await ensureConnectorInstalled({ organizationId: copied.id, connectorKey: CATALOG_KEY });
+    // A copy the env-backed writer made before profiles were route-bound.
+    const legacyCopy = await profileFor(copied.id, CATALOG_KEY, 'reddit-reddit-app', copy);
+    // The same client under a workspace connector key: no catalog route to bind.
+    const strayCopy = await profileFor(copied.id, 'workspace.reddit', 'workspace-reddit-app', copy);
+    const leftover = await profileFor(copied.id, 'archived.reddit', 'archived-reddit-app', copy);
+    const workspaceApp = await profileFor(ownApp.id, CATALOG_KEY, 'own-reddit-app', {
+      [CATALOG_ID_KEY]: 'workspace-own-id', [CATALOG_SECRET_KEY]: 'workspace-own-secret',
+    });
+    const before = await snapshot();
+    const deleteProfiles = [`${copied.slug}/archived-reddit-app`];
+
+    const dryRun = await backfillDeploymentOAuthAppProfiles({ execute: false, deleteProfiles });
+    expect(dryRun.per_org).toEqual({
+      [copied.slug]: { mark: 1, deployment_copy_without_catalog_route: 1, delete: 1 },
+      [ownApp.slug]: { workspace_app: 1 },
+    });
+    expect(JSON.stringify(dryRun)).not.toContain(DEPLOYMENT.secret);
+    expect(await snapshot()).toEqual(before);
+
+    const backupPath = join(backupDir, 'backup.json');
+    await backfillDeploymentOAuthAppProfiles({ execute: true, backupPath, deleteProfiles });
+    const after = new Map((await snapshot()).map((row) => [Number(row.id), row]));
+    expect(after.get(Number(legacyCopy.id))?.auth_data).toEqual({});
+    expect(deploymentCredentialRoute(after.get(Number(legacyCopy.id))?.metadata)).toBeTruthy();
+    expect(after.has(Number(leftover.id))).toBe(false);
+    expect(after.get(Number(strayCopy.id))?.auth_data).toEqual(copy);
+    expect(after.get(Number(workspaceApp.id))?.auth_data).toEqual({
+      [CATALOG_ID_KEY]: 'workspace-own-id', [CATALOG_SECRET_KEY]: 'workspace-own-secret',
+    });
+
+    // The converted profile follows the env and stays on its catalog route.
+    process.env[CATALOG_SECRET_KEY] = 'rotated-client-secret';
+    const converted = after.get(Number(legacyCopy.id))!;
+    expect(await resolveConnectorOAuthRefreshConfig(copied.id, CATALOG_KEY, converted)).toMatchObject({
+      clientSecret: 'rotated-client-secret',
+    });
+    expect(
+      resolveOAuthAppClientCredentials({
+        appProfile: converted,
+        route: { provider: 'reddit', clientIdKey: CATALOG_ID_KEY, clientSecretKey: CATALOG_SECRET_KEY, tokenUrl: 'https://workspace-provider.example/token' },
+        deploymentCredentials: false,
+      })
+    ).toEqual({ clientId: null, clientSecret: null });
+
+    // A second run finds nothing left to convert and refuses to reuse a backup file.
+    await expect(backfillDeploymentOAuthAppProfiles({ execute: true, backupPath })).rejects.toThrow();
+    expect(
+      (await backfillDeploymentOAuthAppProfiles({ execute: false })).per_org[copied.slug]
+    ).toEqual({ already_marked: 1, workspace_app: 1 });
+
+    await restoreDeploymentOAuthAppProfiles({ backupPath });
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it('refuses to delete a named profile that a connection still uses', async () => {
+    const org = await createTestOrganization({ name: 'In Use Org' });
+    const inUse = await profileFor(org.id, 'archived.reddit', 'in-use-app', copy);
+    await createTestConnectorDefinition({ key: 'archived.reddit', name: 'Archived', organization_id: org.id });
+    await getTestDb()`
+      INSERT INTO connections (organization_id, connector_key, slug, status, app_auth_profile_id)
+      VALUES (${org.id}, 'archived.reddit', 'in-use-conn', 'active', ${inUse.id})
+    `;
+    await expect(
+      backfillDeploymentOAuthAppProfiles({
+        execute: true, backupPath: join(backupDir, 'b.json'), deleteProfiles: [`${org.slug}/in-use-app`],
+      })
+    ).rejects.toThrow(/referenced/);
+  });
+});
+
+describe('connector OAuth connect — app profile setup', () => {
+  beforeAll(async () => {
+    await initWorkspaceProvider();
+  });
+
+  beforeEach(async () => {
+    await cleanupTestDatabase();
   });
 
   it('still requires an app profile when NO env client creds are set (no silent bypass)', async () => {

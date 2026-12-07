@@ -8,6 +8,7 @@ import { assertOAuthAccountGrant } from '../authz/oauth-account-ownership';
 import { persistAuthCredentials } from './auth-credential-secrets';
 import { ToolUserError } from './errors';
 import { isUniqueViolation } from './pg-errors';
+import { oauthCredentialRouteKey, type OAuthCredentialRoute } from './connector-catalog';
 
 export const HTTP_AUTH_TRANSPORT_HEADERS = new Set([
   'host', 'connection', 'content-length', 'transfer-encoding', 'upgrade',
@@ -111,20 +112,98 @@ interface BrowserSessionReadiness extends BrowserSessionSummary {
 }
 
 /**
- * Drop every value that is the deployment's own credential under the same
- * env-var name. A credential route the trusted catalog does not declare
- * (`catalogDeclaresOAuthCredentialRoute`) must never receive a deployment
- * credential, whether it is read from the environment or from the copy an
- * env-backed `oauth_app` profile holds (`ensureEnvBackedOAuthAppProfile`): that
- * profile is selected by provider alone, so a workspace connector naming the
- * same env keys would otherwise send the copy to its own endpoints.
+ * `auth_profiles.metadata` key that marks an `oauth_app` profile backed by the
+ * deployment's own OAuth client. The profile stores no secret: its client is
+ * read from the server environment at use time, and only for the catalog route
+ * whose key the marker holds (`{ route: oauthCredentialRouteKey(...) }`). Only
+ * `ensureEnvBackedOAuthAppProfile` writes it; entering credentials clears it.
  */
-export function withoutDeploymentCredentials(
+const DEPLOYMENT_CREDENTIALS_METADATA_KEY = 'deployment_credentials';
+
+/** The catalog route a deployment-backed app profile was created for, else null. */
+export function deploymentCredentialRoute(metadata: unknown): string | null {
+  if (!metadata || typeof metadata !== 'object') return null;
+  const marker = (metadata as Record<string, unknown>)[DEPLOYMENT_CREDENTIALS_METADATA_KEY];
+  const route = marker && typeof marker === 'object' ? (marker as { route?: unknown }).route : undefined;
+  return typeof route === 'string' && route.length > 0 ? route : null;
+}
+
+function withDeploymentCredentialRoute(
+  metadata: Record<string, unknown> | undefined,
+  route: string | null
+): Record<string, unknown> {
+  const { [DEPLOYMENT_CREDENTIALS_METADATA_KEY]: _previous, ...rest } = metadata ?? {};
+  return route ? { ...rest, [DEPLOYMENT_CREDENTIALS_METADATA_KEY]: { route } } : rest;
+}
+
+/**
+ * Drop every value that is the deployment's own credential under the same
+ * env-var name. Fallback for an unmarked legacy profile that holds a copy of
+ * the deployment client (written before profiles carried the route marker):
+ * it can only be recognised while the environment still holds the same value.
+ */
+function withoutDeploymentCredentials(
   values: Record<string, string>,
   env: Record<string, string | undefined> = process.env
 ): Record<string, string> {
   return Object.fromEntries(
     Object.entries(values).filter(([key, value]) => env[key]?.trim() !== value)
+  );
+}
+
+/** The client env-var names an OAuth route reads, defaulting by provider. */
+export function oauthClientKeys(route: OAuthCredentialRoute): { clientIdKey: string; clientSecretKey: string } {
+  const providerUpper = route.provider.toUpperCase();
+  const text = (value: unknown) => (typeof value === 'string' && value.trim().length > 0 ? value : null);
+  return {
+    clientIdKey: text(route.clientIdKey) ?? `${providerUpper}_CLIENT_ID`,
+    clientSecretKey: text(route.clientSecretKey) ?? `${providerUpper}_CLIENT_SECRET`,
+  };
+}
+
+/**
+ * The OAuth client values an `oauth_app` profile releases to one credential
+ * route. `catalogRoute` says whether the trusted catalog declares that route
+ * for the connector using it (`catalogDeclaresOAuthCredentialRoute`).
+ *  - A deployment-backed profile (route marker) releases the current env
+ *    client only to the exact catalog route it was created for, whatever the
+ *    env held when it was created.
+ *  - Without a profile, the env backs a catalog route only.
+ *  - Any other profile is the workspace's own app and is released as stored,
+ *    except a legacy copy of the deployment client to a non-catalog route.
+ */
+export function releasedOAuthAppValues(params: {
+  appProfile: { auth_data?: unknown; metadata?: unknown } | null | undefined;
+  route: OAuthCredentialRoute;
+  catalogRoute: boolean;
+  env?: Record<string, string | undefined>;
+}): Record<string, string> {
+  const env = params.env ?? process.env;
+  const { clientIdKey, clientSecretKey } = oauthClientKeys(params.route);
+  const fromEnv = () =>
+    normalizeAuthValues({ [clientIdKey]: env[clientIdKey], [clientSecretKey]: env[clientSecretKey] });
+  if (!params.appProfile) return params.catalogRoute ? fromEnv() : {};
+  const boundRoute = deploymentCredentialRoute(params.appProfile.metadata);
+  if (boundRoute !== null) {
+    return params.catalogRoute && boundRoute === oauthCredentialRouteKey(params.route) ? fromEnv() : {};
+  }
+  const stored = normalizeAuthValues(params.appProfile.auth_data ?? {});
+  return params.catalogRoute ? stored : withoutDeploymentCredentials(stored, env);
+}
+
+/** Whether a deployment-backed profile's client is present in the environment. */
+export function deploymentCredentialsConfigured(
+  metadata: unknown,
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const route = deploymentCredentialRoute(metadata);
+  if (!route) return false;
+  const [, clientIdKey, clientSecretKey] = JSON.parse(route) as unknown[];
+  return (
+    typeof clientIdKey === 'string' &&
+    typeof clientSecretKey === 'string' &&
+    !!env[clientIdKey]?.trim() &&
+    !!env[clientSecretKey]?.trim()
   );
 }
 
@@ -396,6 +475,8 @@ export async function createAuthProfile(params: {
   createdBy?: string | null;
   deviceWorkerId?: string | null;
   browserKind?: BrowserKind | null;
+  /** Only `ensureEnvBackedOAuthAppProfile`: bind this deployment-backed app to its catalog route. */
+  deploymentCredentialRoute?: string;
 }, db: DbClient = getDb()): Promise<AuthProfileRow> {
   if (params.profileKind === 'oauth_account' && params.accountId && db === getDb()) {
     return withTransaction(undefined, tx => createAuthProfile(params, tx));
@@ -459,7 +540,7 @@ export async function createAuthProfile(params: {
               ? {}
               : normalizeAuthData(params.profileKind, params.authData ?? {})
           )},
-          ${sql.json(http ? { http } : {})},
+          ${sql.json(withDeploymentCredentialRoute(http ? { http } : {}, params.deploymentCredentialRoute ?? null))},
           ${params.accountId ?? null},
           ${normalizedProvider},
           ${createdBy},
@@ -584,6 +665,11 @@ export async function updateAuthProfile(params: {
   status?: AuthProfileStatus;
   accountId?: string | null;
   provider?: string | null;
+  /**
+   * Only `ensureEnvBackedOAuthAppProfile` sets this. Any other credential
+   * write (`authData`) turns a deployment-backed app into the workspace's own.
+   */
+  deploymentCredentialRoute?: string;
 }, transaction?: DbClient): Promise<AuthProfileRow | null> {
   if (!transaction && (params.accountId !== undefined || params.provider !== undefined)) {
     return withTransaction(undefined, tx => updateAuthProfile(params, tx));
@@ -632,6 +718,11 @@ export async function updateAuthProfile(params: {
         ? normalizeAuthData(existing.profile_kind, existing.auth_data)
         : normalizeAuthData(existing.profile_kind, params.authData);
 
+  const nextMetadata =
+    params.deploymentCredentialRoute !== undefined || params.authData !== undefined
+      ? withDeploymentCredentialRoute(existing.metadata, params.deploymentCredentialRoute ?? null)
+      : undefined;
+
   const rows = await sql`
     UPDATE auth_profiles
     SET slug = ${nextSlug},
@@ -641,6 +732,7 @@ export async function updateAuthProfile(params: {
             ? sql`auth_data = ${sql.json(nextAuthData)},`
             : sql``
         }
+        ${nextMetadata !== undefined ? sql`metadata = ${sql.json(nextMetadata)},` : sql``}
         status = COALESCE(${params.status ?? null}, status),
         account_id = COALESCE(${params.accountId ?? null}, account_id),
         provider = COALESCE(${params.provider ?? null}, provider),

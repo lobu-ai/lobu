@@ -2,8 +2,7 @@ import { getDb } from "../db/client";
 import type { Env } from "../index";
 import {
 	getPrimaryAuthProfileForKind,
-	normalizeAuthValues,
-	withoutDeploymentCredentials,
+	releasedOAuthAppValues,
 } from "../utils/auth-profiles";
 import {
 	catalogDeclaresOAuthCredentialRoute,
@@ -426,10 +425,10 @@ export async function resolveRequestOrganizationId(
 
 /**
  * Resolve a login provider's OAuth client from the organization's `oauth_app`
- * profile, else from the server environment. The environment, or a profile's
- * copy of it, backs only a provider whose env-var names and endpoints the
- * trusted catalog declares: a workspace-authored connector can name any env var
- * and point at any host.
+ * profile, else from the server environment. The environment backs only a
+ * provider whose env-var names and endpoints the trusted catalog declares (a
+ * workspace-authored connector can name any env var and point at any host),
+ * and a deployment-backed profile only the catalog route it is bound to.
  */
 export async function resolveLoginProviderCredentials(params: {
 	env: Env;
@@ -451,14 +450,17 @@ export async function resolveLoginProviderCredentials(params: {
 		config.connectorKey,
 		config,
 	);
-	// The profile is matched by provider alone, so it can hold the copy of the
-	// deployment client another connector's connect flow stored there.
-	const profileValues = normalizeAuthValues(appProfile?.auth_data ?? {});
-	const authValues = deploymentCredentials
-		? profileValues
-		: withoutDeploymentCredentials(
-				withoutDeploymentCredentials(profileValues, envRecord),
-			);
+	// The profile is matched by provider alone, so it can be a deployment-backed
+	// app bound to another connector's catalog route.
+	const env = { ...process.env, ...envRecord };
+	const authValues = appProfile
+		? releasedOAuthAppValues({
+				appProfile,
+				route: config,
+				catalogRoute: deploymentCredentials,
+				env,
+			})
+		: {};
 	const read = (key: string) =>
 		authValues[key] ||
 		(deploymentCredentials ? envRecord[key] || process.env[key] : undefined) ||

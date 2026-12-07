@@ -4,9 +4,9 @@ import { getBuiltinProviderConfig } from '../connect/oauth-providers';
 import { type DbClient, getDb } from '../db/client';
 import {
   getAuthProfileById,
-  normalizeAuthValues,
+  oauthClientKeys,
   readHttpAuthBinding,
-  withoutDeploymentCredentials,
+  releasedOAuthAppValues,
 } from './auth-profiles';
 import { catalogDeclaresOAuthCredentialRoute } from './connector-catalog';
 import type { ConnectorHttpRequest, ConnectorHttpResponse } from '@lobu/core/contracts/worker/protocol';
@@ -147,7 +147,7 @@ export async function resolveExecutionAuth(
           ? await resolveExecutionOAuthConfig(
               params.organizationId,
               params.connectionId,
-              normalizeAuthValues(appAuthProfile.auth_data ?? {})
+              appAuthProfile
             )
           : undefined;
       const tokens = await credentialService.getConnectionTokens(
@@ -658,7 +658,7 @@ type OAuthRefreshConfig = {
 async function resolveExecutionOAuthConfig(
   organizationId: string,
   connectionId: number,
-  appAuthValues: Record<string, string>
+  appProfile: OAuthAppProfile
 ): Promise<OAuthRefreshConfig | undefined> {
   const [connection] = await getDb()`
     SELECT connector_key FROM connections
@@ -669,15 +669,17 @@ async function resolveExecutionOAuthConfig(
   return resolveConnectorOAuthRefreshConfig(
     organizationId,
     connection.connector_key as string,
-    appAuthValues
+    appProfile
   );
 }
+
+type OAuthAppProfile = { auth_data?: unknown; metadata?: unknown };
 
 /** Token-refresh settings for a connector's OAuth method and one app's client credentials. */
 export async function resolveConnectorOAuthRefreshConfig(
   organizationId: string,
   connectorKey: string,
-  appAuthValues: Record<string, string>
+  appProfile: OAuthAppProfile
 ): Promise<OAuthRefreshConfig | undefined> {
   const rows = await getDb()`
     SELECT auth_schema, mcp_config
@@ -702,14 +704,14 @@ export async function resolveConnectorOAuthRefreshConfig(
   const tokenUrl = oauthMethod.tokenUrl ?? builtin?.tokenUrl;
   if (!tokenUrl) return undefined;
 
-  const providerUpper = oauthMethod.provider.toUpperCase();
-  const clientIdKey = oauthMethod.clientIdKey || `${providerUpper}_CLIENT_ID`;
-  const clientSecretKey = oauthMethod.clientSecretKey || `${providerUpper}_CLIENT_SECRET`;
-  // The token URL comes from this org's definition: an app profile's copy of
-  // the deployment client may only go to a route the trusted catalog declares.
-  const appValues = (await catalogDeclaresOAuthCredentialRoute(connectorKey, oauthMethod))
-    ? appAuthValues
-    : withoutDeploymentCredentials(appAuthValues);
+  const { clientIdKey, clientSecretKey } = oauthClientKeys(oauthMethod);
+  // The token URL comes from this org's definition, so the deployment client
+  // goes only to the catalog route a deployment-backed profile is bound to.
+  const appValues = releasedOAuthAppValues({
+    appProfile,
+    route: oauthMethod,
+    catalogRoute: await catalogDeclaresOAuthCredentialRoute(connectorKey, oauthMethod),
+  });
   const clientId = appValues[clientIdKey];
   if (!clientId) return undefined;
 

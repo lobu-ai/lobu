@@ -1384,8 +1384,8 @@ async function fetchAppAuthProfileId(
  *    org can connect a connector whose app creds are env-configured with no
  *    hand-created `oauth_app` profile. Only for a route the trusted catalog
  *    declares: the token's env-var names and endpoints come from the workspace's
- *    definition, and a profile's copy of the deployment client is withheld from
- *    any other route the same way. APP-level only; the per-user account token
+ *    definition, and a deployment-backed profile is bound to the one catalog
+ *    route it was created for. APP-level only; the per-user account token
  *    (oauth_account) is resolved/required separately by the caller.
  */
 async function resolveOAuthClientCredentials(
@@ -1394,7 +1394,7 @@ async function resolveOAuthClientCredentials(
   appAuthProfileId: number | null | undefined,
   route: OAuthAuthConfig
 ): Promise<{ clientId: string | null; clientSecret: string | null; appAuthProfileId?: number }> {
-  const { provider, clientIdKey, clientSecretKey } = route;
+  const { provider } = route;
   const appProfile = appAuthProfileId
     ? await getAuthProfileById(organizationId, appAuthProfileId)
     : await getPrimaryAuthProfileForKind({
@@ -1411,10 +1411,8 @@ async function resolveOAuthClientCredentials(
 
   return {
     ...resolveOAuthAppClientCredentials({
-      appProfileAuthData: appProfile?.auth_data,
-      provider,
-      clientIdKey,
-      clientSecretKey,
+      appProfile,
+      route,
       deploymentCredentials: await catalogDeclaresOAuthCredentialRoute(connectorKey, route),
     }),
     ...(appProfile ? { appAuthProfileId: appProfile.id } : {}),
