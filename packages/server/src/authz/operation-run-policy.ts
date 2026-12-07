@@ -1,6 +1,6 @@
 import { createSpan } from '@lobu/core';
 import { admitOperationQuota, evaluateRunQuotaPolicies, runPolicyCall } from './operation-quota-admission';
-import { PolicyEvaluationNeeded } from '../policies/custom';
+import { evaluatePolicyCodeConditions, PolicyEvaluationNeeded } from '../policies/custom';
 import { BROWSER_VERIFY_OPERATION } from '@lobu/connector-sdk';
 import { resolveAutomationConnectionVisibilityUserId } from './automation-connection-visibility';
 import { connectionBrowserGrant } from '../connectors/browser-resource';
@@ -105,8 +105,10 @@ async function resolvePublicRunPolicy(sql: DbClient, organizationId: string, run
     person: run.run_metadata?.[POLICY_PERSON_METADATA_KEY] === true, input: edit?.input ?? run.action_input, destination,
     classify: edit?.classify ?? { live: false, results: storedPolicyClassify(run.run_metadata) },
     // An approver's edit is decided on the run's last results; its claim decides the edited input fresh.
-    code: { mode: edit ? 'replay' : code?.mode ?? 'replay', results: code?.results ?? storedPolicyCode(run.run_metadata), runId: Number(run.id),
-      facts: async () => { const { now: _now, ...facts } = await runPolicyCall(sql, organizationId, run); return facts; } } });
+    code: { mode: edit ? 'replay' : code?.mode ?? 'replay', results: code?.results ?? storedPolicyCode(run.run_metadata),
+      facts: async () => { const { now: _now, ...facts } = await runPolicyCall(sql, organizationId, run); return facts; },
+      evaluate: (requests, facts) => evaluatePolicyCodeConditions(organizationId, requests, facts),
+      sendBack: () => { throw new PolicyEvaluationNeeded(organizationId, Number(run.id)); } } });
 }
 
 async function isSourceReadFeedStillReadable(sql: DbClient, organizationId: string, run: PolicyRun): Promise<boolean> {
@@ -262,7 +264,8 @@ export async function evaluateStepCodeConditions(params: {
   const results: PolicyCodeResult[] = [];
   await resolveConnectorPolicy({ organizationId: params.organizationId, connectionId: params.connectionId, operation: resolved.operation,
     actor: params.actor, sql, skipCallerAllowlists: true, input: params.facts.input,
-    code: { mode: 'live', results, facts: async () => params.facts } });
+    code: { mode: 'live', results, facts: async () => params.facts,
+      evaluate: (requests, facts) => evaluatePolicyCodeConditions(params.organizationId, requests, facts) } });
   return latestPolicyCodeResults(results);
 }
 

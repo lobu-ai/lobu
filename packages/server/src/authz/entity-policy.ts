@@ -45,13 +45,11 @@ import {
 	type PolicyClassifyRequest,
 } from "./policy-classify";
 import {
-	evaluatePolicyCodeConditions,
 	knownCodeResult,
 	type PolicyCodeLookup,
 	type PolicyCodeRequest,
 } from "./policy-code";
 import { parsePolicyConditions, policyConditionsKey, type StoredPolicyConditions } from "./policy-conditions";
-import { PolicyEvaluationNeeded } from "../policies/custom";
 import { parsePolicyToolPatterns, type PolicyHook } from "./policy-hooks";
 import { resolveEntityCreator } from "../utils/resolve-entity-creator";
 import {
@@ -1539,12 +1537,10 @@ export async function resolveConnectorPolicy(
 		});
 		if (couldChange) {
 			// A claim holds the run's lock: never run code under it. The caller evaluates outside and claims again.
-			if (wantedCode.length > 0 && code!.mode === "claim") {
-				throw new PolicyEvaluationNeeded(args.organizationId, code!.runId!);
-			}
+			if (wantedCode.length > 0 && code!.mode === "claim") code!.sendBack!();
 			const [classifiedResults, codeResults] = await Promise.all([
 				wanted.length > 0 ? classifyPolicyConditions(args.organizationId, wanted, args.input!) : [],
-				wantedCode.length > 0 ? evaluatePolicyCodeConditions(args.organizationId, wantedCode, facts!) : [],
+				wantedCode.length > 0 ? code!.evaluate!(wantedCode, facts!) : [],
 			]);
 			lookup?.results.push(...classifiedResults);
 			code?.results.push(...codeResults);

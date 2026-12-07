@@ -16,14 +16,10 @@
  * rule then applies.
  */
 import { createHash } from "node:crypto";
-import { createLogger } from "@lobu/core";
 import { stableStringify } from "@lobu/core/contracts/tools/view-content-hash";
-import { PolicyRuntimeUnavailable, runPolicyCondition } from "../policies/custom";
 import type { PolicyCall } from "../policies/policy";
 import type { EntityApprovalPolicy } from "./entity-policy";
 import type { ClassifyOutcome, PolicyCodeCondition } from "./policy-conditions";
-
-const logger = createLogger("policy-code");
 
 export const POLICY_CODE_METADATA_KEY = "policy_code";
 
@@ -52,8 +48,10 @@ export interface PolicyCodeLookup {
   results: PolicyCodeResult[];
   /** The call's facts, read only when deciding fresh and some rule has a code condition. */
   facts: () => Promise<PolicyCallFacts>;
-  /** The run a claim sends back. */
-  runId?: number;
+  /** `live`: runs the requested conditions in the isolate (`evaluatePolicyCodeConditions`). */
+  evaluate?: (requests: PolicyCodeRequest[], facts: PolicyCallFacts) => Promise<PolicyCodeResult[]>;
+  /** `claim`: sends the claim back to be evaluated outside its transaction; never returns. */
+  sendBack?: () => never;
 }
 
 export interface PolicyCodeRequest {
@@ -65,7 +63,7 @@ export interface PolicyCodeRequest {
 const OUTCOMES: readonly ClassifyOutcome[] = ["holds", "not", "unknown"];
 
 /** Identifies one evaluation: the source and the call's facts. JSONB may reorder keys, so this is canonical. */
-function codeConditionHash(condition: PolicyCodeCondition, facts: PolicyCallFacts): string {
+export function codeConditionHash(condition: PolicyCodeCondition, facts: PolicyCallFacts): string {
   return createHash("sha256").update(stableStringify([1, condition.code, facts.connector, facts.operation,
     facts.connection_id, facts.input, facts.caller, facts.person, facts.conversation])).digest("hex");
 }
@@ -100,34 +98,6 @@ export function knownCodeResult(
     const hash = codeConditionHash(condition, facts);
     return mine.find((entry) => entry.hash === hash)?.result;
   };
-}
-
-/**
- * Run the requested code conditions in parallel. An unavailable isolate
- * leaves its condition unanswered, so a claim keeps sending it back.
- */
-export async function evaluatePolicyCodeConditions(
-  organizationId: string,
-  requests: readonly PolicyCodeRequest[],
-  facts: PolicyCallFacts,
-): Promise<PolicyCodeResult[]> {
-  const now = new Date();
-  const answered = await Promise.all(
-    requests.map(async ({ rule, index, condition }): Promise<PolicyCodeResult | null> => {
-      const base = { rule: rule.id, condition: index, hash: codeConditionHash(condition, facts), evaluated_at: now.toISOString() };
-      try {
-        const outcome = await runPolicyCondition(condition.code, { ...facts, now });
-        if ("holds" in outcome) return { ...base, result: outcome.holds ? "holds" : "not" };
-        logger.info({ organizationId, ruleId: rule.id, error: outcome.error }, "Policy code condition is unknown");
-        return { ...base, result: "unknown", error: outcome.error };
-      } catch (err) {
-        if (!(err instanceof PolicyRuntimeUnavailable)) throw err;
-        logger.warn({ organizationId, ruleId: rule.id, error: err.message }, "Policy code condition could not run");
-        return null;
-      }
-    }),
-  );
-  return answered.filter((result): result is PolicyCodeResult => result !== null);
 }
 
 /** The latest result per rule and condition: what a run stores. */

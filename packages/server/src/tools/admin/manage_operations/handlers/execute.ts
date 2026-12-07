@@ -20,7 +20,7 @@ import { compileConnectionRowVisibility } from "../../../../authz/connection-vis
 import { allowlistRefusal, type ConnectorPolicyExplanation, type ConnectorPolicyPrincipal, type ConnectorPolicyResult, connectorPolicyNoteSuffix, explainConnectorPolicy, requesterPolicyExplanation, runsWithoutHold } from "../../../../authz/connector-policy";
 import { type ActingPrincipal, resolveActingPrincipal, resolveConnectorPolicy } from "../../../../authz/entity-policy";
 import { POLICY_CLASSIFY_METADATA_KEY, type PolicyClassifyLookup } from "../../../../authz/policy-classify";
-import { isAdmissionRetry, PolicyEvaluationNeeded } from "../../../../policies/custom";
+import { evaluatePolicyCodeConditions, isAdmissionRetry, PolicyEvaluationNeeded } from "../../../../policies/custom";
 import { applyRunConnectorPolicyAtClaim, classifyRunDestination, evaluateRunPolicies, POLICY_PAT_PRINCIPAL_METADATA_KEY, POLICY_PERSON_METADATA_KEY, resolveRunConnectorPolicy } from "../../../../authz/operation-run-policy";
 import { hasClassifiableDestination } from "../../../../authz/destination-audience";
 import { resolvePolicyPrincipal } from "../../../../authz/policy-principal";
@@ -1270,6 +1270,7 @@ export async function handleExecute(
 			person: personId,
 			conversation: await readPolicyConversation(sql, ctx.organizationId, conversation),
 		}),
+		evaluate: (requests, facts) => evaluatePolicyCodeConditions(ctx.organizationId, requests, facts),
 	};
 	const [policy, principal] = await Promise.all([
 		resolveConnectorPolicy({

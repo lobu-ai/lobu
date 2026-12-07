@@ -4,6 +4,8 @@ import { z } from "zod";
 import { type CustomQuotaRule, quotaWindowInput } from "../authz/operation-quota";
 import { runScript } from "../sandbox/run-script";
 import { compileSource, SourceCompileError } from "../utils/compiler-core";
+import { codeConditionHash, type PolicyCallFacts, type PolicyCodeRequest, type PolicyCodeResult } from "../authz/policy-code";
+import logger from "../utils/logger";
 import type { PolicyCall } from "./policy";
 
 /**
@@ -363,4 +365,33 @@ export async function runPolicyCondition(source: string, call: PolicyCall): Prom
   if (typeof envelope.invalid === "string") return { error: envelope.invalid };
   if (typeof envelope.value !== "boolean") return { error: "The condition must return true or false." };
   return { holds: envelope.value };
+}
+
+/**
+ * Run the requested code conditions in parallel, outside any lock. A failing
+ * file is unknown; an unavailable isolate leaves its condition unanswered, so
+ * a claim keeps sending it back.
+ */
+export async function evaluatePolicyCodeConditions(
+  organizationId: string,
+  requests: readonly PolicyCodeRequest[],
+  facts: PolicyCallFacts,
+): Promise<PolicyCodeResult[]> {
+  const now = new Date();
+  const answered = await Promise.all(
+    requests.map(async ({ rule, index, condition }): Promise<PolicyCodeResult | null> => {
+      const base = { rule: rule.id, condition: index, hash: codeConditionHash(condition, facts), evaluated_at: now.toISOString() };
+      try {
+        const outcome = await runPolicyCondition(condition.code, { ...facts, now });
+        if ("holds" in outcome) return { ...base, result: outcome.holds ? "holds" : "not" };
+        logger.info({ organizationId, ruleId: rule.id, error: outcome.error }, "[policy-code] Code condition is unknown");
+        return { ...base, result: "unknown", error: outcome.error };
+      } catch (err) {
+        if (!(err instanceof PolicyRuntimeUnavailable)) throw err;
+        logger.warn({ organizationId, ruleId: rule.id, error: err.message }, "[policy-code] Code condition could not run");
+        return null;
+      }
+    }),
+  );
+  return answered.filter((result): result is PolicyCodeResult => result !== null);
 }
