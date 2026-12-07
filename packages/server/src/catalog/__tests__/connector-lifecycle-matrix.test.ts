@@ -8,6 +8,7 @@ const EXPECTED_BUNDLED_CONNECTORS = [
 	"google.calendar",
 	"google.drive",
 	"google.gmail",
+	"google.search_console",
 	"gchat",
 	"hackernews",
 	"herdr",
@@ -101,6 +102,8 @@ describe("bundled connector lifecycle matrix", () => {
 			"google.drive": 63,
 			// 67 compiled + 6 hand-written (get_thread, send_email, …).
 			"google.gmail": 73,
+			// sites_list + searchanalytics_query.
+			"google.search_console": 2,
 			herdr: 12,
 			imessage: 4,
 			linkedin: 20,
