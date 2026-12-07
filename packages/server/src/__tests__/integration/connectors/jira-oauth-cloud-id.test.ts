@@ -70,22 +70,19 @@ describe('Jira OAuth callback stamps cloud_id (e2e)', () => {
     await addUserToOrganization(user.id, org.id, 'owner');
     const sql = getTestDb();
 
+    const jiraMethod = {
+      type: 'oauth' as const,
+      provider: 'jira',
+      requiredScopes: ['read:jira-work'],
+      clientIdKey: 'JIRA_CLIENT_ID',
+      clientSecretKey: 'JIRA_CLIENT_SECRET',
+      tokenUrl: PROVIDER_TOKEN_URL,
+    };
     await createTestConnectorDefinition({
       key: 'jira',
       name: 'Jira',
       organization_id: org.id,
-      auth_schema: {
-        methods: [
-          {
-            type: 'oauth',
-            provider: 'jira',
-            requiredScopes: ['read:jira-work'],
-            clientIdKey: 'JIRA_CLIENT_ID',
-            clientSecretKey: 'JIRA_CLIENT_SECRET',
-            tokenUrl: PROVIDER_TOKEN_URL,
-          },
-        ],
-      },
+      auth_schema: { methods: [jiraMethod] },
       feeds_schema: {
         issues: {
           key: 'issues',
@@ -100,6 +97,7 @@ describe('Jira OAuth callback stamps cloud_id (e2e)', () => {
     await createAuthProfile({
       organizationId: org.id, connectorKey: 'jira', displayName: 'Jira app', profileKind: 'oauth_app',
       provider: 'jira', authData: { JIRA_CLIENT_ID: 'jira-client-id', JIRA_CLIENT_SECRET: 'jira-client-secret' },
+      oauthAppRoute: { method: jiraMethod },
     });
 
     const [conn] = (await sql`

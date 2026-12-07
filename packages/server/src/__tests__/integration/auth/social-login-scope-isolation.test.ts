@@ -22,7 +22,8 @@ describe('social-login provisioning isolates scopes per connector', () => {
     await cleanupTestDatabase();
     await seedSystemEntityTypes();
     vi.resetModules();
-    vi.doMock('../../../connect/oauth-providers', () => ({
+    vi.doMock('../../../connect/oauth-providers', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../../../connect/oauth-providers')>()),
       fetchUserInfoWithRaw: async () => ({
         raw: { sub: 'google-sub-1', name: 'Synthetic User', email: 'synthetic@example.test' },
         normalized: { name: 'Synthetic User', email: 'synthetic@example.test' },

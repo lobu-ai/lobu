@@ -1,25 +1,29 @@
 #!/usr/bin/env bun
 /**
- * One-time conversion of `oauth_app` profiles that hold a COPY of the
- * deployment's OAuth client into deployment-backed profiles: no stored
- * credential, bound to the catalog route the copy was made for
- * (`metadata.deployment_credentials.route`, read by `releasedOAuthAppValues`).
+ * Stamps every legacy `oauth_app` profile with the one OAuth route it may be
+ * released to (`metadata.oauth_app_route`, read by `releasedOAuthAppValues`),
+ * turning proven copies of the deployment's OAuth client into secretless
+ * deployment-backed profiles. Hygiene, not the security boundary: an unstamped
+ * profile is already released only to the route `legacyOAuthAppRoute` derives,
+ * and this script writes exactly that route.
  *
- * Run it with the deployment's environment (the server pod), because a copy is
- * recognised by comparing it with the env client under the same names. Only a
- * profile whose client id AND secret both equal the env client for one of its
- * connector's catalog OAuth routes is converted. Every other profile is left
- * as it is; a deployment copy whose connector has no catalog route is reported
- * and left unless named with --delete-profile.
+ * Run it with the deployment's environment (the server pod): a copy is proven
+ * by its client id equalling the env client id under the route's env-var name
+ * (a rotated secret keeps its client id). A copy keyed to a workspace connector
+ * is stamped deployment-backed for its workspace route, which the catalog never
+ * declares, so it releases nothing. A profile with no derivable route (no
+ * active definition) or with a malformed stamp is reported and left alone, as
+ * is anything already stamped.
  *
  *   bun packages/server/scripts/backfill-deployment-oauth-app-profiles.ts
  *       Dry run: prints what would change, per organization. Writes nothing.
  *   bun packages/server/scripts/backfill-deployment-oauth-app-profiles.ts \
  *       --execute --backup <file> [--delete-profile <org-slug>/<profile-slug> ...]
  *       Writes every affected row, as stored, to <file> (new file, mode 0600)
- *       BEFORE changing anything, then converts and deletes in one transaction.
- *       Blocks writes to auth_profiles and connections while classifying,
- *       checking references, backing up, and changing the locked current rows.
+ *       BEFORE changing anything, then stamps, converts and deletes in one
+ *       transaction. Blocks writes to auth_profiles and connections while
+ *       classifying, checking references, backing up, and changing the locked
+ *       current rows. `updated_at` is kept: it orders OAuth app selection.
  *   bun packages/server/scripts/backfill-deployment-oauth-app-profiles.ts --restore <file>
  *       Puts every row in <file> back exactly as it was backed up.
  *
@@ -31,12 +35,13 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { type DbClient, getDb, pgBigintArray } from '../src/db/client';
-import { deploymentCredentialRoute, normalizeAuthValues, oauthClientKeys } from '../src/utils/auth-profiles';
 import {
-  listCatalogConnectorDefinitions,
-  type OAuthCredentialRoute,
-  oauthCredentialRouteKey,
-} from '../src/utils/connector-catalog';
+  legacyOAuthAppRoute,
+  OAUTH_APP_ROUTE_METADATA_KEY,
+  type OAuthAppRouteStamp,
+  readOAuthAppRouteStamp,
+} from '../src/utils/auth-profiles';
+import { catalogOAuthMethods, oauthCredentialRouteKey } from '../src/utils/connector-catalog';
 
 type Env = Record<string, string | undefined>;
 
@@ -52,11 +57,12 @@ interface ProfileRow {
 }
 
 type ProfileDecision =
-  | { action: 'mark'; route: string }
+  | { action: 'stamp'; stamp: OAuthAppRouteStamp }
+  | { action: 'convert_deployment_copy'; stamp: OAuthAppRouteStamp }
   | { action: 'delete' }
-  | { action: 'already_marked' }
-  | { action: 'deployment_copy_without_catalog_route' }
-  | { action: 'workspace_app' };
+  | { action: 'already_stamped' }
+  | { action: 'malformed_stamp' }
+  | { action: 'no_route' };
 
 interface Backup {
   version: 1;
@@ -69,63 +75,22 @@ export interface BackfillReport {
   per_org: Record<string, Partial<Record<ProfileDecision['action'], number>>>;
 }
 
-const sameValue = (stored: string | undefined, env: string | undefined) =>
-  !!stored && !!env?.trim() && stored === env.trim();
-
-/** The catalog route a profile's stored client is a copy of, if any. */
-function copiedCatalogRoute(
+async function decideProfile(
+  db: DbClient,
   row: ProfileRow,
-  catalogRoutes: Map<string, OAuthCredentialRoute[]>,
-  env: Env
-): string | null {
-  const values = normalizeAuthValues(row.auth_data ?? {});
-  for (const route of catalogRoutes.get(row.connector_key ?? '') ?? []) {
-    if (row.provider && route.provider.trim().toLowerCase() !== row.provider.trim().toLowerCase()) continue;
-    const { clientIdKey, clientSecretKey } = oauthClientKeys(route);
-    if (sameValue(values[clientIdKey], env[clientIdKey]) && sameValue(values[clientSecretKey], env[clientSecretKey])) {
-      return oauthCredentialRouteKey(route);
-    }
-  }
-  return null;
-}
-
-/** Whether a profile's stored client id and secret are some deployment env client. */
-function holdsDeploymentClient(row: ProfileRow, env: Env): boolean {
-  const values = Object.entries(normalizeAuthValues(row.auth_data ?? {}));
-  const id = values.find(([key, value]) => key.endsWith('_CLIENT_ID') && sameValue(value, env[key]));
-  const secret = values.find(([key, value]) => key.endsWith('_CLIENT_SECRET') && sameValue(value, env[key]));
-  return !!id && !!secret;
-}
-
-function decideProfile(
-  row: ProfileRow,
-  catalogRoutes: Map<string, OAuthCredentialRoute[]>,
   env: Env,
   deleteTargets: Set<string>
-): ProfileDecision {
+): Promise<ProfileDecision> {
   if (deleteTargets.has(`${row.org_slug}/${row.slug}`)) return { action: 'delete' };
-  if (deploymentCredentialRoute(row.metadata) !== null) return { action: 'already_marked' };
-  const route = copiedCatalogRoute(row, catalogRoutes, env);
-  if (route) return { action: 'mark', route };
-  return holdsDeploymentClient(row, env)
-    ? { action: 'deployment_copy_without_catalog_route' }
-    : { action: 'workspace_app' };
-}
-
-async function catalogOAuthRoutes(): Promise<Map<string, OAuthCredentialRoute[]>> {
-  const routes = new Map<string, OAuthCredentialRoute[]>();
-  for (const definition of await listCatalogConnectorDefinitions()) {
-    const methods = (definition.auth_schema as { methods?: unknown } | null)?.methods;
-    if (!Array.isArray(methods)) continue;
-    routes.set(
-      definition.key,
-      methods.filter(
-        (method): method is OAuthCredentialRoute =>
-          method?.type === 'oauth' && typeof method.provider === 'string'
-      )
-    );
-  }
-  return routes;
+  const existing = readOAuthAppRouteStamp(row.metadata);
+  if (existing === null) return { action: 'malformed_stamp' };
+  if (existing) return { action: 'already_stamped' };
+  const legacy = await legacyOAuthAppRoute({ organizationId: row.organization_id, appProfile: row, env }, db);
+  if (!legacy) return { action: 'no_route' };
+  const route = oauthCredentialRouteKey(legacy.method);
+  return legacy.deploymentCopy
+    ? { action: 'convert_deployment_copy', stamp: { route, catalog: legacy.catalog, deployment: true } }
+    : { action: 'stamp', stamp: { route, catalog: legacy.catalog, deployment: false } };
 }
 
 export async function backfillDeploymentOAuthAppProfiles(params: {
@@ -139,7 +104,6 @@ export async function backfillDeploymentOAuthAppProfiles(params: {
   const env = params.env ?? process.env;
   const deleteTargets = new Set(params.deleteProfiles ?? []);
   if (params.execute && !params.backupPath) throw new Error('--execute requires --backup <file>');
-  const catalogRoutes = await catalogOAuthRoutes();
 
   const inspect = async (db: DbClient) => {
     const rows = (await db`
@@ -150,7 +114,8 @@ export async function backfillDeploymentOAuthAppProfiles(params: {
       WHERE ap.profile_kind = 'oauth_app'
       ORDER BY ap.id
     `) as unknown as ProfileRow[];
-    const decisions = rows.map((row) => ({ row, decision: decideProfile(row, catalogRoutes, env, deleteTargets) }));
+    const decisions: Array<{ row: ProfileRow; decision: ProfileDecision }> = [];
+    for (const row of rows) decisions.push({ row, decision: await decideProfile(db, row, env, deleteTargets) });
 
     const found = new Set(rows.map((row) => `${row.org_slug}/${row.slug}`));
     const missing = [...deleteTargets].filter((target) => !found.has(target));
@@ -158,7 +123,7 @@ export async function backfillDeploymentOAuthAppProfiles(params: {
 
     const toDelete = decisions.filter(({ decision }) => decision.action === 'delete').map(({ row }) => row);
     for (const row of toDelete) {
-      if (row.connector_key && (catalogRoutes.get(row.connector_key)?.length ?? 0) > 0) {
+      if (row.connector_key && (await catalogOAuthMethods(row.connector_key)).length > 0) {
         throw new Error(`Refusing to delete ${row.org_slug}/${row.slug}: its connector has a catalog OAuth route`);
       }
       const [{ ref_count: references }] = (await db`
@@ -182,7 +147,8 @@ export async function backfillDeploymentOAuthAppProfiles(params: {
     }
     return {
       report,
-      changed: decisions.filter(({ decision }) => decision.action === 'mark' || decision.action === 'delete'),
+      changed: decisions.filter(({ decision }) =>
+        decision.action === 'stamp' || decision.action === 'convert_deployment_copy' || decision.action === 'delete'),
     };
   };
   if (!params.execute) return (await inspect(sql)).report;
@@ -208,11 +174,12 @@ export async function backfillDeploymentOAuthAppProfiles(params: {
     for (const { row, decision } of changed) {
       if (decision.action === 'delete') {
         await tx`DELETE FROM auth_profiles WHERE id = ${row.id} AND profile_kind = 'oauth_app'`;
-      } else if (decision.action === 'mark') {
-        const metadata = { ...(row.metadata ?? {}), deployment_credentials: { route: decision.route } };
+      } else if (decision.action === 'stamp' || decision.action === 'convert_deployment_copy') {
+        const metadata = { ...(row.metadata ?? {}), [OAUTH_APP_ROUTE_METADATA_KEY]: decision.stamp };
         await tx`
           UPDATE auth_profiles
-          SET auth_data = '{}'::jsonb, metadata = ${tx.json(metadata)}
+          SET ${decision.action === 'convert_deployment_copy' ? tx`auth_data = '{}'::jsonb,` : tx``}
+              metadata = ${tx.json(metadata as never)}
           WHERE id = ${row.id} AND profile_kind = 'oauth_app'
         `;
       }

@@ -12,6 +12,7 @@ import {
 	NO_CONNECTOR_RUNTIME_ERROR,
 } from "./connector-compiler";
 import type { ConnectorBrowserRequirement, ConnectorAgentTooling } from "@lobu/connector-sdk";
+import { getBuiltinProviderConfig } from "../connect/oauth-providers";
 import logger from "./logger";
 
 const DEFAULT_CONNECTOR_DIR_CANDIDATES = [
@@ -443,20 +444,35 @@ const routeText = (value: unknown) =>
 
 /**
  * The identity of an OAuth credential route: provider, client env-var names and
- * endpoints, without the connector key (catalog connectors that share Google's
- * route share one key). A deployment-backed `oauth_app` profile stores the key
- * it was created for (`deploymentCredentialRoute` in `auth-profiles.ts`).
+ * the endpoints the client is actually sent to, without the connector key
+ * (catalog connectors that share Google's route share one key). An endpoint a
+ * method omits is the built-in provider's default, exactly as the OAuth
+ * requests resolve it, so two routes are equal only when the same client goes
+ * to the same hosts. An `oauth_app` profile stores the key of the one route it
+ * may be released to (`readOAuthAppRouteStamp` in `auth-profiles.ts`).
  */
 export function oauthCredentialRouteKey(route: OAuthCredentialRoute): string {
 	const providerUpper = route.provider.toUpperCase();
+	const defaults = getBuiltinProviderConfig(route.provider);
 	return JSON.stringify([
 		route.provider.trim().toLowerCase(),
 		routeText(route.clientIdKey) ?? `${providerUpper}_CLIENT_ID`,
 		routeText(route.clientSecretKey) ?? `${providerUpper}_CLIENT_SECRET`,
-		routeText(route.authorizationUrl),
-		routeText(route.tokenUrl),
-		routeText(route.userinfoUrl),
+		routeText(route.authorizationUrl) ?? defaults?.authorizationUrl ?? null,
+		routeText(route.tokenUrl) ?? defaults?.tokenUrl ?? null,
+		routeText(route.userinfoUrl) ?? defaults?.userinfoUrl ?? null,
 	]);
+}
+
+/**
+ * The OAuth methods the trusted connector catalog declares for `connectorKey`:
+ * the routes a built-in connector's client may be sent to, whatever an
+ * organization's own definition of that key says.
+ */
+export async function catalogOAuthMethods(
+	connectorKey: string,
+): Promise<OAuthCredentialRoute[]> {
+	return (await catalogAuthMethods(connectorKey, "oauth")) as unknown as OAuthCredentialRoute[];
 }
 
 /**
@@ -472,10 +488,8 @@ export async function catalogDeclaresOAuthCredentialRoute(
 	route: OAuthCredentialRoute,
 ): Promise<boolean> {
 	const expected = oauthCredentialRouteKey(route);
-	return (await catalogAuthMethods(connectorKey, "oauth")).some(
-		(method) =>
-			oauthCredentialRouteKey(method as unknown as OAuthCredentialRoute) ===
-			expected,
+	return (await catalogOAuthMethods(connectorKey)).some(
+		(method) => oauthCredentialRouteKey(method) === expected,
 	);
 }
 

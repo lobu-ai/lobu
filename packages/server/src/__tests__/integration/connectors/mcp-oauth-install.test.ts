@@ -5,6 +5,9 @@ import { connectRoutes } from '../../../connect/routes';
 import { manageConnections } from '../../../tools/admin/manage_connections';
 import { manageCatalog } from '../../../tools/admin/manage_catalog';
 import { manageOperations } from '../../../tools/admin/manage_operations';
+import { readOAuthAppRouteStamp } from '../../../utils/auth-profiles';
+import { getOAuthAuthMethods, normalizeConnectorAuthSchema } from '../../../utils/connector-auth';
+import { oauthCredentialRouteKey } from '../../../utils/connector-catalog';
 import { __resetPublicOriginCachesForTests } from '../../../utils/public-origin';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
@@ -20,6 +23,17 @@ const authorizationMetadataUrl =
 const registrationUrl = 'https://auth.example.com/register';
 const originalFetch = globalThis.fetch;
 const originalPublicGatewayUrl = process.env.PUBLIC_GATEWAY_URL;
+
+/** The stamp a registered MCP client must carry: the installed definition's own route. */
+async function installedRouteStamp(organizationId: string, connectorKey: string) {
+  const [definition] = await getTestDb()`
+    SELECT auth_schema FROM connector_definitions
+    WHERE organization_id = ${organizationId} AND key = ${connectorKey} AND status = 'active'
+  `;
+  const [method] = getOAuthAuthMethods(normalizeConnectorAuthSchema(definition?.auth_schema));
+  if (!method) throw new Error(`${connectorKey} has no OAuth method`);
+  return { route: oauthCredentialRouteKey(method), catalog: false, deployment: false };
+}
 
 function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -230,7 +244,7 @@ describe('OAuth-protected MCP connector installation', () => {
     });
 
     const appProfiles = (await sql`
-      SELECT id, provider, status, auth_data
+      SELECT id, provider, status, auth_data, metadata
       FROM auth_profiles
       WHERE organization_id = ${org.id}
         AND connector_key = 'mcp.mcp-example-com'
@@ -240,6 +254,7 @@ describe('OAuth-protected MCP connector installation', () => {
       provider: string;
       status: string;
       auth_data: Record<string, unknown>;
+      metadata: unknown;
     }>;
     expect(appProfiles).toHaveLength(1);
     expect(appProfiles[0]).toMatchObject({
@@ -247,6 +262,9 @@ describe('OAuth-protected MCP connector installation', () => {
       status: 'active',
       auth_data: { MCP_CLIENT_ID: 'registered-mcp-client' },
     });
+    expect(readOAuthAppRouteStamp(appProfiles[0].metadata)).toEqual(
+      await installedRouteStamp(org.id, 'mcp.mcp-example-com')
+    );
 
     const connected = await manageConnections(
       { action: 'connect', connector_key: 'mcp.mcp-example-com' },
@@ -468,13 +486,13 @@ describe('OAuth-protected MCP connector installation', () => {
 
       const sql = getTestDb();
       const appProfiles = (await sql`
-        SELECT auth_data
+        SELECT auth_data, metadata
         FROM auth_profiles
         WHERE organization_id = ${org.id}
           AND connector_key = 'mcp.mcp-example-com'
           AND profile_kind = 'oauth_app'
           AND status = 'active'
-      `) as Array<{ auth_data: Record<string, unknown> }>;
+      `) as Array<{ auth_data: Record<string, unknown>; metadata: unknown }>;
       if (!expectsMetadataClient) {
         // The authorization server could not fetch a document from a private origin.
         expect(appProfiles).toHaveLength(0);
@@ -482,6 +500,10 @@ describe('OAuth-protected MCP connector installation', () => {
       }
       expect(appProfiles).toHaveLength(1);
       expect(Object.keys(appProfiles[0].auth_data)).toEqual(['MCP_CLIENT_ID']);
+      // The secretless metadata-document client is bound to this install's route.
+      expect(readOAuthAppRouteStamp(appProfiles[0].metadata)).toEqual(
+        await installedRouteStamp(org.id, 'mcp.mcp-example-com')
+      );
 
       const connected = await manageConnections(
         { action: 'connect', connector_key: 'mcp.mcp-example-com' },

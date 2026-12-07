@@ -26,6 +26,17 @@ import {
 
 const originalFetch = globalThis.fetch;
 
+/** The lender's Google route: both Gmail and Calendar use it, so one app serves both. */
+const MANAGED_GOOGLE_METHOD = {
+  type: 'oauth' as const,
+  provider: 'google',
+  requiredScopes: ['openid'],
+  authorizationUrl: 'https://accounts.example/authorize',
+  tokenUrl: 'https://accounts.example/token',
+  clientIdKey: 'GOOGLE_CLIENT_ID',
+  clientSecretKey: 'GOOGLE_CLIENT_SECRET',
+};
+
 async function seedManagedGoogleOrg() {
   const org = await createTestOrganization({
     name: 'Managed Connectors',
@@ -41,19 +52,7 @@ async function seedManagedGoogleOrg() {
       key,
       name,
       organization_id: org.id,
-      auth_schema: {
-        methods: [
-          {
-            type: 'oauth',
-            provider: 'google',
-            requiredScopes: ['openid'],
-            authorizationUrl: 'https://accounts.example/authorize',
-            tokenUrl: 'https://accounts.example/token',
-            clientIdKey: 'GOOGLE_CLIENT_ID',
-            clientSecretKey: 'GOOGLE_CLIENT_SECRET',
-          },
-        ],
-      },
+      auth_schema: { methods: [MANAGED_GOOGLE_METHOD] },
       feeds_schema: { items: {} },
     });
   }
@@ -70,6 +69,7 @@ async function seedManagedGoogleOrg() {
       GOOGLE_CLIENT_ID: 'managed-client-id',
       GOOGLE_CLIENT_SECRET: 'managed-client-secret',
     },
+    oauthAppRoute: { method: MANAGED_GOOGLE_METHOD },
   });
 
   // The OAuth app is provider-wide, but this connector prefers env auth. It
