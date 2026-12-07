@@ -38,11 +38,12 @@ const configFields = {
   keep_call_history: z.boolean(),
 };
 
+export const quotaWindowInput = z.discriminatedUnion("kind", [fixedWindow.strict(), calendarWindow.strict()]);
 export const quotaConfig = z
   .object({
     ...configFields,
     targets: z.array(target.strict()).min(1).max(50),
-    window: z.discriminatedUnion("kind", [fixedWindow.strict(), calendarWindow.strict()]),
+    window: quotaWindowInput,
   })
   .strict();
 const storedQuotaConfig = z.object({
@@ -50,9 +51,32 @@ const storedQuotaConfig = z.object({
   targets: z.array(target).min(1).max(50),
   window: z.discriminatedUnion("kind", [fixedWindow, calendarWindow]),
 });
+/**
+ * A custom policy file's entry. Its counter, max and window come from the file
+ * at claim; the file's `configSchema` is checked on write, not here.
+ */
+const customFields = {
+  budget_id: quotaBudgetId,
+  policy: z.literal("custom"),
+  source: z.string().min(1),
+  config: z.record(z.string(), z.unknown()),
+};
+export const customQuotaConfig = z
+  .object({ ...customFields, targets: z.array(target.strict()).min(1).max(50) })
+  .strict();
+const storedCustomQuotaConfig = z.object({ ...customFields, targets: z.array(target).min(1).max(50) });
 export const quotaMode = z.enum(["deny", "log"]);
 /** `config_key` marks a limit declared in lobu.config. */
 export type QuotaRule = z.infer<typeof quotaConfig> & { on_exceed: z.infer<typeof quotaMode>; config_key?: string };
+export type CustomQuotaRule = z.infer<typeof customQuotaConfig> & {
+  on_exceed: z.infer<typeof quotaMode>;
+  config_key?: string;
+};
+/** One stored entry: a built-in usage limit (no `policy`) or a custom policy file. */
+export type QuotaEntry = QuotaRule | CustomQuotaRule;
+export function isCustomQuota(entry: QuotaEntry): entry is CustomQuotaRule {
+  return "policy" in entry && entry.policy === "custom";
+}
 /** A stored limit this version cannot read. Its readable targets still fail closed. */
 export type InvalidQuotaRule = { budget_id: string; error: string; targets: QuotaRule["targets"]; config_key?: string };
 export type QuotaOutcome = "admitted" | "over" | "refused";
@@ -120,17 +144,20 @@ export async function readQuotaRules(
   sql: DbClient,
   org: string,
   operationKey?: string,
-): Promise<{ rules: QuotaRule[]; invalid: InvalidQuotaRule[]; revision: string }> {
+): Promise<{ rules: QuotaEntry[]; invalid: InvalidQuotaRule[]; revision: string }> {
   const rows = await sql<{ condition: unknown; effect: string | null; config_key: string | null }>`SELECT p.condition, e.effect, p.config_key FROM write_approval_policies p
     LEFT JOIN write_policy_action_effects e ON e.policy_id=p.id AND e.action='execute'
     WHERE p.organization_id=${org} AND p.hook='operation_quota'
     ${operationKey ? sql`AND (p.condition->0->'targets') @> ${sql.json([{ operation_key: operationKey }])}::jsonb` : sql``}
     ORDER BY p.scope_key`;
-  const rules: QuotaRule[] = [];
+  const rules: QuotaEntry[] = [];
   const invalid: InvalidQuotaRule[] = [];
   for (const row of rows) {
     const stored = (row.condition as Record<string, unknown>[])[0]!;
-    const config = storedQuotaConfig.safeParse(stored);
+    // A row without `policy` is a usage limit; a kind this version does not know fails closed.
+    const config = stored.policy === undefined
+      ? storedQuotaConfig.safeParse(stored)
+      : storedCustomQuotaConfig.safeParse(stored);
     const mode = quotaMode.safeParse(row.effect ?? "deny");
     const keyed = row.config_key === null ? {} : { config_key: row.config_key };
     if (config.success && mode.success) {
@@ -181,20 +208,21 @@ export type CounterRow = {
   expires_at: Date | string;
 };
 export const maximumCounter = 2147483647;
+/** One counter's balance in its live window, or an empty one ending with the next window. */
 export function quotaUsage(
-  rule: Pick<QuotaRule, "budget_id"> & UsageLimitConfig,
   org: string,
-  connectionId: number | null,
+  budgetId: string,
+  limit: PolicyLimit,
   rows: Map<string, CounterRow>,
   now: Date,
 ) {
   const counts = { used: 0, refused: 0, over: 0 };
-  const primary = rows.get(quotaCounterKey(org, rule, connectionId, "used"));
+  const primary = rows.get(limitCounterKey(org, budgetId, limit.key, "used"));
   const active = primary && new Date(primary.expires_at) > now;
   const atLeast: QuotaMetric[] = [];
   if (active)
     for (const metric of quotaMetrics) {
-      const row = rows.get(quotaCounterKey(org, rule, connectionId, metric));
+      const row = rows.get(limitCounterKey(org, budgetId, limit.key, metric));
       if (
         row &&
         +new Date(row.window_started_at) === +new Date(primary.window_started_at) &&
@@ -205,8 +233,8 @@ export function quotaUsage(
     }
   return {
     ...counts,
-    remaining: Math.max(0, rule.max_calls - counts.used),
-    reset_at: active ? new Date(primary.expires_at).toISOString() : quotaWindow(rule.window, now).end,
+    remaining: Math.max(0, limit.max - counts.used),
+    reset_at: active ? new Date(primary.expires_at).toISOString() : quotaWindow(limit.window, now).end,
     ...(atLeast.length ? { at_least: atLeast } : {}),
   };
 }

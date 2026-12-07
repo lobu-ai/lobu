@@ -1,15 +1,18 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Context } from "hono";
 import { z } from "zod";
 import { compileConnectionRowVisibility } from "../authz/connection-visibility";
 import { withConnectorPolicyTransaction } from "../authz/entity-policy";
 import {
+  customQuotaConfig,
+  isCustomQuota,
   keyedBudgetId,
   matchesQuota,
   quotaBudgetId,
   maxOverlappingQuotas,
   quotaConfig,
   quotaMode,
+  type QuotaEntry,
   type QuotaRule,
   readQuotaRules,
 } from "../authz/operation-quota";
@@ -22,26 +25,44 @@ import {
   writesConfigKeys,
 } from "../authz/policy-config-key";
 import { getDb } from "../db/client";
+import {
+  describeCustomPolicy,
+  MAX_POLICY_CONFIG_BYTES,
+  MAX_POLICY_SOURCE_BYTES,
+  PolicyRuntimeUnavailable,
+  PolicySourceError,
+  policyConfigProblem,
+} from "../policies/custom";
 import { emit } from "../events/emitter";
 import { listOperations } from "../operations/connector-operations";
 import { qualifiedOperationKey } from "../tools/admin/manage_operations/handlers/shared";
 import { insertConfigChangeEventInTransaction } from "../utils/insert-event";
 import { quotaCollectionAccess, quotaSnapshot } from "./operation-quota";
 
-const ruleInput = quotaConfig
+const configKey = z.string().optional().transform((key, ctx) => {
+  if (key === undefined) return undefined;
+  try {
+    return parseConfigKey(key, "config_key");
+  } catch (err) {
+    ctx.addIssue({ code: "custom", message: (err as Error).message });
+    return z.NEVER;
+  }
+});
+const usageLimitInput = quotaConfig
   .partial({ budget_id: true, per: true, keep_call_history: true })
-  .extend({
-    on_exceed: quotaMode.optional(),
-    config_key: z.string().optional().transform((key, ctx) => {
-      if (key === undefined) return undefined;
-      try {
-        return parseConfigKey(key, "config_key");
-      } catch (err) {
-        ctx.addIssue({ code: "custom", message: (err as Error).message });
-        return z.NEVER;
-      }
-    }),
-  });
+  .extend({ on_exceed: quotaMode.optional(), config_key: configKey });
+const customInput = customQuotaConfig
+  .partial({ budget_id: true, config: true })
+  .extend({ on_exceed: quotaMode.optional(), config_key: configKey });
+/** A rule with `policy: "custom"` is a custom policy file; one without is a usage limit. */
+const ruleInput = z.custom<z.input<typeof usageLimitInput> | z.input<typeof customInput>>().transform((rule, ctx) => {
+  const kind = typeof rule === "object" && rule !== null && "policy" in rule ? customInput : usageLimitInput;
+  const parsed = kind.safeParse(rule);
+  if (parsed.success) return parsed.data;
+  for (const issue of parsed.error.issues) ctx.addIssue({ ...issue, code: "custom" });
+  return z.NEVER;
+});
+type RuleInput = z.infer<typeof usageLimitInput> | z.infer<typeof customInput>;
 const put = z
   .object({
     revision: z.string().regex(/^[0-9a-f]{64}$/),
@@ -53,11 +74,11 @@ const put = z
 type Target = QuotaRule["targets"][number];
 const targetKey = (target: Target) => JSON.stringify([target.operation_key, target.connection_id ?? null]);
 
-function resolveRules(org: string, inputs: z.infer<typeof ruleInput>[], existing: QuotaRule[]) {
+function resolveRules(org: string, inputs: RuleInput[], existing: QuotaEntry[]) {
   const old = new Map(existing.map((r) => [r.budget_id, r]));
   const seen = new Set<string>();
   const scopes = new Map<string, Set<number | undefined>>();
-  const rules = inputs.map((input) => {
+  const rules = inputs.map((input): QuotaEntry => {
     // A declared limit's id follows from its key, so re-applying it keeps its counters.
     const keyedId = input.config_key === undefined ? undefined : keyedBudgetId(org, input.config_key);
     if (keyedId && input.budget_id && input.budget_id !== keyedId)
@@ -68,7 +89,9 @@ function resolveRules(org: string, inputs: z.infer<typeof ruleInput>[], existing
       throw Error("Keep config_key to update a limit declared in lobu.config.");
     if (id && ((!saved && !keyedId) || seen.has(id)))
       throw Error(keyedId ? `Duplicate config_key "${input.config_key}".` : "Unknown or duplicate budget ID.");
-    if (saved && !keyedId && input.per !== undefined && input.per !== saved.per)
+    const custom = "policy" in input;
+    if (saved && !keyedId && isCustomQuota(saved) !== custom) throw Error("Create a new limit to change its kind.");
+    if (saved && !keyedId && !custom && !isCustomQuota(saved) && input.per !== undefined && input.per !== saved.per)
       throw Error("Create a new limit to change how calls are grouped.");
     const targets = [...input.targets].sort((a, b) => targetKey(a).localeCompare(targetKey(b)));
     const named = new Map<string, Set<number | undefined>>();
@@ -84,23 +107,54 @@ function resolveRules(org: string, inputs: z.infer<typeof ruleInput>[], existing
     }
     const budget_id = keyedId ?? saved?.budget_id ?? randomUUID();
     seen.add(budget_id);
+    const on_exceed = input.on_exceed ?? saved?.on_exceed ?? "deny";
+    const keyed = input.config_key === undefined ? {} : { config_key: input.config_key };
+    if (custom)
+      return {
+        ...customQuotaConfig.parse({ budget_id, policy: "custom", targets, source: input.source, config: input.config ?? {} }),
+        on_exceed,
+        ...keyed,
+      };
+    const previous = saved && !isCustomQuota(saved) ? saved : undefined;
     return {
       ...quotaConfig.parse({
         budget_id,
         targets,
         window: input.window,
         max_calls: input.max_calls,
-        per: input.per ?? saved?.per ?? "pooled",
-        keep_call_history: input.keep_call_history ?? saved?.keep_call_history ?? false,
+        per: input.per ?? previous?.per ?? "pooled",
+        keep_call_history: input.keep_call_history ?? previous?.keep_call_history ?? false,
       }),
-      on_exceed: input.on_exceed ?? saved?.on_exceed ?? "deny",
-      ...(input.config_key === undefined ? {} : { config_key: input.config_key }),
+      on_exceed,
+      ...keyed,
     };
   });
   return { rules, scopes };
 }
 
-async function validateTargets(org: string, editor: string, rules: QuotaRule[], existing: QuotaRule[]) {
+/**
+ * A custom entry's file must fit, compile, export a policy, and accept its
+ * config. Returns the first problem, with the compiler's message.
+ */
+async function customPolicyProblem(rule: QuotaEntry): Promise<string | null> {
+  if (!isCustomQuota(rule)) return null;
+  const name = `Policy file ${rule.config_key ? `"${rule.config_key}"` : rule.budget_id}`;
+  if (Buffer.byteLength(rule.source, "utf8") > MAX_POLICY_SOURCE_BYTES)
+    return `${name}: source is larger than ${MAX_POLICY_SOURCE_BYTES / 1024} KB.`;
+  if (Buffer.byteLength(JSON.stringify(rule.config), "utf8") > MAX_POLICY_CONFIG_BYTES)
+    return `${name}: config is larger than ${MAX_POLICY_CONFIG_BYTES / 1024} KB.`;
+  let configSchema: Record<string, unknown> | null;
+  try {
+    ({ configSchema } = await describeCustomPolicy(rule.source));
+  } catch (err) {
+    if (err instanceof PolicySourceError) return `${name}: ${err.message}`;
+    throw err;
+  }
+  const problem = configSchema && policyConfigProblem(configSchema, rule.config);
+  return problem ? `${name}: ${problem}` : null;
+}
+
+async function validateTargets(org: string, editor: string, rules: QuotaEntry[], existing: QuotaEntry[]) {
   const sql = getDb();
   const visible = compileConnectionRowVisibility({ organizationId: org, principal: editor }, "c");
   const old = new Map(existing.map((r) => [r.budget_id, new Set(r.targets.map(targetKey))]));
@@ -143,9 +197,15 @@ async function validateTargets(org: string, editor: string, rules: QuotaRule[], 
   return null;
 }
 
-function auditState(rule: QuotaRule | undefined, revision: string) {
+function auditState(rule: QuotaEntry | undefined, revision: string) {
   if (!rule) return null;
-  // A configuration change is workspace-visible; never disclose names or IDs of private targets.
+  // A configuration change is workspace-visible; never disclose names or IDs of private targets,
+  // nor a custom file's source or config. Its hash still shows that the file changed.
+  if (isCustomQuota(rule)) {
+    const { targets, source, config, ...entry } = rule;
+    const source_sha256 = createHash("sha256").update(source).digest("hex");
+    return { ...entry, source_sha256, target_count: targets.length, revision };
+  }
   const { targets, ...config } = rule;
   return { ...config, target_count: targets.length, revision };
 }
@@ -182,13 +242,22 @@ export async function replaceQuotaCollection(c: Context) {
     return invalid("A limit cannot be replaced and named in delete_invalid in the same request.");
   // Limits declared in lobu.config change only through lobu apply.
   if (!writesConfigKeys(c)) {
-    const keyed = (rules: QuotaRule[]) =>
+    const keyed = (rules: QuotaEntry[]) =>
       new Map(rules.flatMap((rule) => (rule.config_key ? [[rule.config_key, JSON.stringify(rule)] as const] : [])));
     const touched =
       touchedConfigKey(keyed(existing), keyed(desired.rules)) ??
       unreadable.find((rule) => rule.config_key && deleteInvalid.has(rule.budget_id))?.config_key ??
       null;
     if (touched !== null) return managedInCode(c, touched);
+  }
+  try {
+    for (const rule of desired.rules) {
+      const problem = await customPolicyProblem(rule);
+      if (problem) return invalid(problem);
+    }
+  } catch (err) {
+    if (!(err instanceof PolicyRuntimeUnavailable)) throw err;
+    return c.json({ error: "policy_runtime_unavailable", message: "Policy files cannot be checked right now. Try again." }, 503);
   }
   const problem = await validateTargets(org, editor, desired.rules, existing);
   if (problem) return invalid(problem);
@@ -226,7 +295,7 @@ export async function replaceQuotaCollection(c: Context) {
     if (taken !== null) return configKeyTaken(c, taken);
     const old = new Map(before.map((rule) => [rule.budget_id, rule]));
     const next = new Map(desired.rules.map((rule) => [rule.budget_id, rule]));
-    const changes = [] as { previous?: QuotaRule; current?: QuotaRule }[];
+    const changes = [] as { previous?: QuotaEntry; current?: QuotaEntry }[];
     for (const [id, current] of next) {
       const previous = old.get(id);
       if (JSON.stringify(previous) === JSON.stringify(current)) continue;

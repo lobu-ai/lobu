@@ -1,4 +1,4 @@
-import { quotaCounterKey } from "../../../authz/operation-quota";
+import { keyedBudgetId, limitCounterKey, quotaCounterKey } from "../../../authz/operation-quota";
 // lobu apply's own policy client: proves what it sends is what these routes store and return.
 import { ApplyClient } from "../../../../../cli/src/commands/_lib/apply/client";
 import { applyPolicies, diffPolicies, fetchRemotePolicies, mapPolicies } from "../../../../../cli/src/commands/_lib/apply/policies";
@@ -328,6 +328,137 @@ describe("connector policy collection", () => {
       await new Promise<void>(resolve=>fixture.close(()=>resolve()));
     }
   });
+
+  it("runs a custom policy file: compiled on write, charged only for what it returns, refused on a Block error, never leaked by discovery",async()=>{
+    const sql=getTestDb();
+    const key="custom-policy-provider";
+    let delivered=0;
+    const fixture=createServer((req,res)=>{
+      res.setHeader("Content-Type","application/json");
+      if (req.url==="/spec") res.end(JSON.stringify({openapi:"3.0.0",paths:{"/export":{post:{operationId:"export",responses:{"200":{description:"ok"}}}}}}));
+      else if (req.url==="/export") {delivered++;res.end(JSON.stringify({delivered}));}
+      else {res.statusCode=404;res.end();}
+    });
+    await new Promise<void>(resolve=>fixture.listen(0,"127.0.0.1",resolve));
+    const fixtureUrl="http://127.0.0.1:"+(fixture.address() as AddressInfo).port;
+    const fetchOutsideFixture=globalThis.fetch;
+    const transport=vi.spyOn(globalThis,"fetch").mockImplementation((url,opts)=>{
+      if (!String(url).startsWith("https://custom-policy.example.test/")) return fetchOutsideFixture(url,opts);
+      return fetchOutsideFixture(fixtureUrl+new URL(String(url)).pathname,{method:opts?.method});
+    });
+    try {
+      await createTestConnectorDefinition({key,name:"Custom policy provider",organization_id:org.id,auth_schema:{methods:[{type:"none"}]}});
+      await sql`UPDATE connector_definitions SET openapi_config=${sql.json({specUrl:"https://custom-policy.example.test/spec",serverUrl:"https://custom-policy.example.test"})} WHERE organization_id=${org.id} AND key=${key}`;
+      const connectionId=(await createTestConnection({organization_id:org.id,connector_key:key,created_by:owner.id})).id;
+      const pat=await createTestPAT(owner.id,org.id,{scope:"mcp:read mcp:write"});
+      const agent=await createTestAgent({organizationId:org.id,ownerUserId:owner.id});
+      const caller={token:pat.token,agentId:agent.agentId,orgSlug:org.slug};
+      const sdk=(expression:string)=>mcpToolsCall("run_sdk",{script:"export default async (_ctx,client)=>"+expression},caller);
+      const execute=(input:Record<string,unknown>,idempotency_key:string)=>
+        sdk("client.operations.execute("+JSON.stringify({connection_id:connectionId,operation_key:"export",input,idempotency_key})+")");
+      const route=path()+"?hook=operation_quota";
+      const targets=[{operation_key:key+"::export"}];
+      const bulkOnly=`// SOURCE-MARKER
+export const description = "Count only bulk exports";
+export const configSchema = { type: "object", required: ["max"], additionalProperties: false,
+  properties: { max: { type: "integer", minimum: 1, maximum: 10000 } } };
+export default ({ call, config }) => call.input.mode === "bulk"
+  ? { key: "bulk", max: config.max, window: { kind: "calendar", unit: "day", timezone: "UTC" } }
+  : null;`;
+      const put=async(rules:unknown[])=>request("PUT",route,{revision:(await (await request("GET",route)).json()).revision,rules});
+      const refusedWith=async(rules:unknown[],message:string)=>{
+        const response=await put(rules);
+        expect(response.status).toBe(400);
+        expect((await response.json()).message).toContain(message);
+      };
+      const entry={policy:"custom",targets,source:bulkOnly,config:{max:1}};
+      // Compiled on write: a compiler error, a missing default, an oversized source and a config the file rejects are 400s.
+      await refusedWith([{...entry,source:"export default ({ call }) => {"}],"Unexpected end of file");
+      await refusedWith([{...entry,source:"export const description = 'no default';"}],"must export default a function");
+      await refusedWith([{...entry,source:"// "+"x".repeat(16*1024)}],"larger than 16 KB");
+      await refusedWith([{...entry,config:{max:0}}],"config max: must be >= 1");
+      await refusedWith([{...entry,config:{}}],"missing required field: max");
+      const savedResponse=await put([entry]);
+      expect(savedResponse.status,await savedResponse.clone().text()).toBe(200);
+      const saved=await savedResponse.json();
+      const budget_id=saved.rules[0].budget_id;
+      // Admins get the source back in the collection, plus the file's description; a session can send it back unchanged.
+      expect(saved.rules).toEqual([{...entry,budget_id,on_exceed:"deny"}]);
+      expect(saved.descriptions).toEqual({[budget_id]:"Count only bulk exports"});
+      expect(saved.usage).toEqual({});
+      expect((await request("PUT",route,{revision:saved.revision,rules:saved.rules})).status).toBe(200);
+
+      // Discovery shows a conditional limit and never the source.
+      const list=await sdk("client.operations.listAvailable({connection_id:"+connectionId+"})");
+      expect(list.return_value.operations[0].execution_targets[0].limits).toEqual([{on_exceed:"deny",conditional:true}]);
+      expect(JSON.stringify(list)).not.toContain("SOURCE-MARKER");
+
+      // /explain evaluates the file for a sample input and charges nothing.
+      const explain=async(input?:unknown)=>(await request("GET","/api/"+org.slug+"/write-permissions/explain?connection_id="+connectionId
+        +"&operation_key=export"+(input===undefined?"":"&input="+encodeURIComponent(JSON.stringify(input))))).json();
+      const bulkCounter=limitCounterKey(org.id,budget_id,"k:bulk","used");
+      expect((await explain({mode:"bulk"})).limits).toEqual([{budget_id,on_exceed:"deny",conditional:true,
+        result:{key:"bulk",max:1,window:{kind:"calendar",unit:"day",timezone:"UTC"}},used:0,remaining:1,refused:0,over:0,reset_at:expect.any(String)}]);
+      expect((await explain({mode:"single"})).limits).toEqual([{budget_id,on_exceed:"deny",conditional:true,result:null}]);
+      expect((await request("GET","/api/"+org.slug+"/write-permissions/explain?connection_id="+connectionId+"&operation_key=export&input=%5B%5D")).status).toBe(400);
+      expect(await sql`SELECT key FROM rate_limits WHERE key LIKE ${"%"+budget_id+"%"}`).toEqual([]);
+
+      // A non-bulk call is not counted; a bulk call charges the file's own counter.
+      expect((await execute({mode:"single"},"custom-single")).return_value).toMatchObject({status:"completed"});
+      expect(await sql`SELECT key FROM rate_limits WHERE key LIKE ${"%"+budget_id+"%"}`).toEqual([]);
+      const firstBulk=await execute({mode:"bulk"},"custom-bulk-1");
+      expect(firstBulk.return_value,JSON.stringify(firstBulk)).toMatchObject({status:"completed"});
+      expect(await sql`SELECT key,count FROM rate_limits WHERE key LIKE ${"%"+budget_id+"%"}`).toEqual([{key:bulkCounter,count:1}]);
+      expect(delivered).toBe(2);
+      // A replay of the same idempotency key charges nothing more; the next bulk call is refused before the provider.
+      expect((await execute({mode:"bulk"},"custom-bulk-1")).return_value).toMatchObject({status:"completed",run_id:firstBulk.return_value.run_id});
+      const refused=await execute({mode:"bulk"},"custom-bulk-2");
+      expect(refused.error).toMatchObject({code:"RATE_LIMITED",details:{reason:"quota_exhausted",retry_at:expect.any(String)}});
+      expect(await sql`SELECT count FROM rate_limits WHERE key=${bulkCounter}`).toEqual([{count:1}]);
+      expect((await execute({mode:"single"},"custom-single-2")).return_value).toMatchObject({status:"completed"});
+      expect(delivered).toBe(3);
+      expect((await explain({mode:"bulk"})).limits[0]).toMatchObject({result:{key:"bulk"},used:1,remaining:0,refused:1});
+
+      // A throwing file refuses under Block, naming the entry and the error, and only logs under Log.
+      const throwing=`export default ({ call }) => { if (call.input.mode === "explode") throw new Error("no mode"); return null; };`;
+      const current=(await (await request("GET",route)).json()).rules[0];
+      expect((await put([{...current,source:throwing,config:{}}])).status).toBe(200);
+      expect((await explain({mode:"explode"})).limits[0]).toMatchObject({budget_id,error:"ScriptError: no mode"});
+      const blocked=await execute({mode:"explode"},"custom-throw-block");
+      expect(blocked.success,JSON.stringify(blocked)).toBe(false);
+      expect(blocked.error.message).toContain(budget_id);
+      expect(blocked.error.message).toContain("ScriptError: no mode");
+      const [blockedRun]=await sql`SELECT status,run_metadata FROM runs WHERE id=${blocked.error.details.run_id}`;
+      expect(blockedRun.status).toBe("cancelled");
+      expect(blockedRun.run_metadata.operation_quota_receipt).toMatchObject({reason:"policy_error",errors:[{budget_id,error:"ScriptError: no mode"}]});
+      const [blockedCard]=await sql`SELECT payload_text AS content FROM current_event_records WHERE run_id=${blocked.error.details.run_id} AND semantic_type='operation'`;
+      expect(blockedCard.content).toContain("ScriptError: no mode");
+      expect(delivered).toBe(3);
+      expect((await put([{...current,source:throwing,config:{},on_exceed:"log"}])).status).toBe(200);
+      const logged=await execute({mode:"explode"},"custom-throw-log");
+      expect(logged.return_value,JSON.stringify(logged)).toMatchObject({status:"completed"});
+      const [loggedRun]=await sql`SELECT run_metadata FROM runs WHERE id=${logged.return_value.run_id}`;
+      expect(loggedRun.run_metadata.operation_quota_receipt).toMatchObject({decisions:[],errors:[{budget_id,error:"ScriptError: no mode"}]});
+      expect(delivered).toBe(4);
+
+      // A file that never returns is stopped by its guest budget and refused under Block.
+      const spinning=`export default () => { for (;;) {} };`;
+      expect((await put([{...current,source:spinning,config:{}}])).status).toBe(200);
+      const timedOut=await execute({mode:"single"},"custom-timeout");
+      expect(timedOut.success,JSON.stringify(timedOut)).toBe(false);
+      expect(timedOut.error.message).toContain("TimeoutError");
+      expect(delivered).toBe(4);
+      // The audit trail records that the file changed, never its source.
+      const audits=await sql`SELECT to_jsonb(e) AS event FROM current_event_records e WHERE organization_id=${org.id} AND semantic_type='change'
+        AND metadata->>'resource_kind'='guardrail' AND metadata->>'resource_id'=${budget_id}`;
+      expect(audits.length).toBeGreaterThan(1);
+      expect(JSON.stringify(audits)).not.toContain("SOURCE-MARKER");
+      expect(JSON.stringify(audits)).toContain("source_sha256");
+    } finally {
+      transport.mockRestore();
+      await new Promise<void>(resolve=>fixture.close(()=>resolve()));
+    }
+  },60_000);
 
   it("keeps an approved gateway run's approval through a busy counter and runs it once from its retry task",async()=>{
     const sql=getTestDb();
@@ -962,6 +1093,30 @@ describe("policies managed in code", () => {
     const pruned = await (await put(route, second.revision, [uiLimit], pat)).json();
     expect(pruned.rules).toEqual([uiLimit]);
     expect(await policyRow("search-budget")).toBeUndefined();
+  });
+
+  it("keys a custom policy file to lobu.config through a policies:write token only", async () => {
+    const pat = await configPat();
+    const connectorKey = "custom-config-fixture";
+    await createTestConnectorDefinition({ key: connectorKey, name: "Custom fixture", organization_id: org.id });
+    await getTestDb()`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
+    const route = path() + "?hook=operation_quota";
+    const keyed = { config_key: "bulk-exports", policy: "custom", targets: [{ operation_key: connectorKey + "::lookup" }],
+      source: "export default () => null;", config: {}, on_exceed: "log" };
+    const start = await (await request("GET", route)).json();
+    const fromSession = await put(route, start.revision, [keyed]);
+    expect(fromSession.status).toBe(409);
+    expect((await fromSession.json()).error).toBe("managed_in_code");
+    const applied = await put(route, start.revision, [keyed], pat);
+    expect(applied.status, await applied.clone().text()).toBe(200);
+    const saved = await applied.json();
+    expect(saved.rules).toEqual([{ ...keyed, budget_id: keyedBudgetId(org.id, "bulk-exports") }]);
+    expect(await policyRow("bulk-exports")).toBeDefined();
+    // Sessions echo it unchanged or get "Managed in code".
+    expect((await put(route, saved.revision, saved.rules)).status).toBe(200);
+    const edited = await put(route, saved.revision, [{ ...saved.rules[0], source: "export default () => null; // edited" }]);
+    expect(edited.status).toBe(409);
   });
 
   it("rejects deleting an unreadable keyed quota in the same request that repairs it", async () => {

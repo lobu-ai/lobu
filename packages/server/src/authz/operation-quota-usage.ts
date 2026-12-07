@@ -1,30 +1,34 @@
 import type { OperationTargetLimit } from "@lobu/core/contracts/tools/manage-operations";
 import { type DbClient, pgTextArray } from "../db/client";
+import { type CustomPolicyResult, PolicyRuntimeUnavailable, runCustomPolicy } from "../policies/custom";
+import type { PolicyCall, PolicyLimit } from "../policies/policy";
 import { usageLimit } from "../policies/usage-limit";
 import {
   type CounterRow,
+  isCustomQuota,
+  limitCounterKey,
   matchesQuota,
-  quotaCounterKey,
   quotaMetrics,
-  type QuotaRule,
   quotaUsage,
   readQuotaRules,
 } from "./operation-quota";
 
-type Subject = { rule: QuotaRule; connectionId: number | null };
+type Subject = { budget_id: string; limit: PolicyLimit };
 export async function loadQuotaUsage(sql: DbClient, org: string, subjects: Subject[]) {
   const keys = new Set<string>();
-  for (const { rule, connectionId } of subjects)
-    for (const metric of quotaMetrics)
-      keys.add(quotaCounterKey(org, rule, connectionId, metric));
+  for (const { budget_id, limit } of subjects)
+    for (const metric of quotaMetrics) keys.add(limitCounterKey(org, budget_id, limit.key, metric));
   const [snapshot] = keys.size
     ? await sql`SELECT statement_timestamp() AS now, COALESCE(jsonb_agg(to_jsonb(r)), '[]') AS balances
     FROM rate_limits r WHERE r.key=ANY(${pgTextArray([...keys])}::text[]) AND r.expires_at>statement_timestamp()`
     : [];
   const rows = new Map<string, CounterRow>((snapshot?.balances ?? []).map((r: CounterRow) => [r.key, r]));
   const now = snapshot ? new Date(snapshot.now) : new Date();
-  return (rule: QuotaRule, connectionId: number | null) => quotaUsage(rule, org, connectionId, rows, now);
+  return ({ budget_id, limit }: Subject) => quotaUsage(org, budget_id, limit, rows, now);
 }
+
+/** A sample call for `/explain`: custom files are evaluated for it, never charged. */
+type LimitSample = Pick<PolicyCall, "input" | "caller">;
 
 /** Targets have already passed catalog visibility and pagination. */
 export async function limitsForTargets(
@@ -33,20 +37,54 @@ export async function limitsForTargets(
   targets: { key: string; connectionId: number }[],
   authority: "manager" | "restricted" | "owner",
   owned: ReadonlySet<number> = new Set(),
+  sample?: LimitSample,
 ): Promise<OperationTargetLimit[][]> {
   const rules = targets.length ? (await readQuotaRules(sql, org)).rules : [];
   const matches = targets.map((t) => rules.filter((r) => matchesQuota(r, t.key, t.connectionId)));
-  const usage = await loadQuotaUsage(
-    sql,
-    org,
-    matches.flatMap((rules, i) => rules.map((rule) => ({ rule, connectionId: targets[i]!.connectionId }))),
+  // Discovery has no call, so a custom entry's counter is unknown; only a sample evaluates it.
+  const evaluations = new Map<string, CustomPolicyResult>();
+  if (sample)
+    for (const [i, group] of matches.entries())
+      for (const entry of group) {
+        if (!isCustomQuota(entry)) continue;
+        const [connector, operation] = targets[i]!.key.split("::") as [string, string];
+        const call = { connector, operation, connection_id: targets[i]!.connectionId, ...sample, person: null, now: new Date() };
+        evaluations.set(`${i}:${entry.budget_id}`, await runCustomPolicy(entry, call).catch((err) => {
+          if (err instanceof PolicyRuntimeUnavailable) return { error: err.message };
+          throw err;
+        }));
+      }
+  const subjects = matches.map((group, i) =>
+    group.map((rule): Subject | null => {
+      if (!isCustomQuota(rule)) {
+        const limit = usageLimit({ connection_id: targets[i]!.connectionId }, rule);
+        return limit && { budget_id: rule.budget_id, limit };
+      }
+      const evaluation = evaluations.get(`${i}:${rule.budget_id}`);
+      if (!evaluation || "error" in evaluation || !evaluation.limit) return null;
+      const { key, max, window } = evaluation.limit;
+      return { budget_id: rule.budget_id, limit: { key: `k:${key}`, max, window } };
+    }),
   );
+  const usage = await loadQuotaUsage(sql, org, subjects.flat().filter((s): s is Subject => s !== null));
   return matches.map((group, i) =>
-    group.map((rule) => {
-      const connectionId = targets[i]!.connectionId;
-      const totals = usage(rule, connectionId);
+    group.map((rule, j): OperationTargetLimit => {
+      const subject = subjects[i]![j];
+      if (isCustomQuota(rule)) {
+        const evaluation = evaluations.get(`${i}:${rule.budget_id}`);
+        if (!evaluation) return { on_exceed: rule.on_exceed, conditional: true };
+        const { refused, over, at_least, ...totals } = subject ? usage(subject) : ({} as Partial<ReturnType<typeof usage>>);
+        return {
+          budget_id: rule.budget_id,
+          on_exceed: rule.on_exceed,
+          conditional: true,
+          ...("error" in evaluation ? { error: evaluation.error } : { result: evaluation.limit }),
+          ...(subject ? { ...totals, refused, over, ...(at_least ? { at_least } : {}) } : {}),
+        };
+      }
+      const totals = usage(subject!);
       // An owner sees the full limit when its counter is their own connection's.
-      const scope = usageLimit({ connection_id: connectionId }, rule)?.key;
+      const scope = subject?.limit.key;
       if (authority === "manager" || (authority === "owner" && typeof scope === "number" && owned.has(scope))) {
         const { budget_id, per, window, max_calls, on_exceed } = rule;
         const { refused, over, at_least, ...publicTotals } = totals;
