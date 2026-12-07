@@ -29,7 +29,7 @@ import {
 	writesConfigKeys,
 } from "../authz/policy-config-key";
 import { appKeyProblem } from "../authz/policy-principal";
-import { isLegalActionEffect, isWriteEffect, type WriteAction } from "../authz/write-action-manifest";
+import { defaultEffectFor, isLegalActionEffect, isWriteEffect, type WriteAction, type WriteEffect } from "../authz/write-action-manifest";
 import { getDb } from "../db/client";
 import * as invalidationEmitter from "../events/emitter";
 import { getOperationForConnection, listOperations } from "../operations/connector-operations";
@@ -356,13 +356,18 @@ export async function writePermissionPolicy(c: Context) {
 				row.resource_class === "entity_schema" && row.principal_kind === null);
 			if (taken !== null) return configKeyTaken(c, taken);
 		}
-		// A rule declared in lobu.config and one set here never cover the same scope.
+		// A rule declared in lobu.config and one set here never decide the same action of one scope.
 		if (!deleting) {
 			const coverage = policyCoverageKey(policy);
-			const twin = (await listEntityApprovalPolicies(organizationId, policy.resourceClass, tx))
-				.find((stored) => (stored.configKey === null) !== (policy.configKey == null) && policyCoverageKey(stored) === coverage);
-			if (twin) return twin.configKey === null
-				? scopeConflict(c, policy.configKey!, twin.id) : scopeConflict(c, twin.configKey!, null);
+			for (const twin of await listEntityApprovalPolicies(organizationId, policy.resourceClass, tx)) {
+				if ((twin.configKey === null) === (policy.configKey == null) || policyCoverageKey(twin) !== coverage) continue;
+				const [keyed, page] = policy.configKey ? [policy.effects ?? {}, twin.effects] : [twin.effects, policy.effects ?? {}];
+				const shared = sharedActions(twin.resourceClass, keyed, page);
+				if (!shared.length) continue;
+				return twin.configKey === null
+					? scopeConflict(c, policy.configKey!, pageRuleTitle(twin.resourceClass, twin.effects, shared))
+					: scopeConflict(c, twin.configKey!, null);
+			}
 		}
 		return deleting
 			? { deleted: await deleteEntityApprovalPolicy({ ...policy, organizationId }, tx) }
@@ -373,6 +378,70 @@ export async function writePermissionPolicy(c: Context) {
 		keys: ["write-permissions", "agent-permissions"],
 	});
 	return c.json(result);
+}
+
+type Effects = Partial<Record<WriteAction, WriteEffect>>;
+
+/**
+ * Actions a lobu.config rule decides that a rule set in the page also decides.
+ * A page rule that leaves an action at its default decides nothing for it: the
+ * page saves every action of a schema rule, and the default never tightens.
+ */
+function sharedActions(resourceClass: EntityApprovalPolicy["resourceClass"], keyed: Effects, page: Effects): WriteAction[] {
+	return (Object.keys(keyed) as WriteAction[]).filter((action) =>
+		keyed[action] !== undefined && page[action] !== undefined && page[action] !== defaultEffectFor(resourceClass, action));
+}
+
+const SCHEMA_ACTION_WHAT: Partial<Record<WriteAction, string>> = {
+	create_type: "create record types",
+	update_type: "edit record types",
+	delete_type: "delete record types",
+	create_relationship_type: "create relationship types",
+	update_relationship_type: "edit relationship types",
+	delete_relationship_type: "delete relationship types",
+};
+
+function listOf(items: string[]): string {
+	return items.length <= 1 ? items.join("") : `${items.slice(0, -1).join(", ")} or ${items[items.length - 1]}`;
+}
+
+/**
+ * The title the Policies page lists a page rule under: its actions that share
+ * the effect of the first `shared` action, the ones it departs from the default on.
+ */
+function pageRuleTitle(resourceClass: EntityApprovalPolicy["resourceClass"], effects: Effects, shared: WriteAction[]): string {
+	const effect = effects[shared[0]!];
+	const actions = (Object.keys(effects) as WriteAction[]).filter((action) =>
+		effects[action] === effect && effect !== defaultEffectFor(resourceClass, action));
+	const what = listOf(actions.map((action) => SCHEMA_ACTION_WHAT[action] ?? action));
+	return what.charAt(0).toUpperCase() + what.slice(1);
+}
+
+const CATEGORY_WHAT: Record<string, string> = {
+	read: "reads",
+	write: "any write",
+	destructive: "destructive writes",
+	non_destructive: "non-destructive writes",
+	unknown: "unlabelled writes",
+};
+const AUDIENCE_WHERE: Record<string, string> = {
+	workspace: "where the whole workspace can see",
+	external: "where people outside the workspace can see",
+};
+
+/** A connector rule's title as the Policies page lists it: who · what · where. */
+export async function connectorRuleTitle(organizationId: string, userId: string | null, who: string, rule: EntityApprovalPolicy) {
+	const catalog = await permissionPolicyCatalog(organizationId, userId);
+	const connectorName = (key: string) => catalog.connectors.find((connector) => connector.key === key)?.name ?? key;
+	const what = rule.operationKey
+		? catalog.connector_operations.find((op) => op.operation_key === rule.operationKey)?.name ??
+			rule.operationKey.slice(rule.operationKey.lastIndexOf("::") + 2)
+		: rule.operationCategory ? CATEGORY_WHAT[rule.operationCategory] ?? rule.operationCategory : "any action";
+	const connection = rule.connectionId === null ? undefined : catalog.connections.find((c) => c.id === rule.connectionId);
+	const where = rule.connectionId !== null
+		? `on ${connection ? connection.display_name || connectorName(connection.connector_key) : `connection ${rule.connectionId}`}`
+		: rule.connectorKey ? `on ${connectorName(rule.connectorKey)}` : "on any connector";
+	return [who, what, rule.audience ? `${where}, ${AUDIENCE_WHERE[rule.audience]}` : where].join(" · ");
 }
 
 /** Metadata stays inspectable even when policy blocks execution. */
