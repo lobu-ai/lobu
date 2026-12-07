@@ -30,8 +30,13 @@ const policyLimit = z
   .object({ key: z.string().min(1).max(128), max: z.number().int().min(1).max(10000), window: quotaWindowInput })
   .strict();
 type CustomPolicyLimit = z.infer<typeof policyLimit>;
-/** One evaluation: the file's limit (or null), or the error that stopped it. */
-export type CustomPolicyResult = { limit: CustomPolicyLimit | null } | { error: string };
+/**
+ * One evaluation: the file's limit (or null), or the error that stopped it.
+ * A `fatal` error means the entry itself cannot be used (its source no longer
+ * loads, or its config schema or config is not accepted): like an unreadable
+ * limit, it refuses the call whatever the entry's Block/Log choice.
+ */
+export type CustomPolicyResult = { limit: CustomPolicyLimit | null } | { error: string; fatal?: true };
 
 /** The isolate could not run at all. The claim retries; it is never the file's fault. */
 export class PolicyRuntimeUnavailable extends Error {
@@ -171,18 +176,90 @@ export async function describeCustomPolicy(source: string): Promise<PolicyDescri
   return described;
 }
 
-/** Whether a schema asks Ajv for an async validator anywhere. */
-function usesAsync(schema: unknown, depth = 0): boolean {
-  if (depth > 64 || typeof schema !== "object" || schema === null) return false;
-  if (!Array.isArray(schema) && Object.hasOwn(schema, "$async")) return true;
-  return Object.values(schema).some((value) => usesAsync(value, depth + 1));
+/**
+ * The keywords a config schema may use. Ajv compiles and validates on the
+ * server's thread with no deadline, so anything that can run unbounded work
+ * (`pattern`, `format`, `patternProperties`, `$ref`, conditionals, async) is
+ * refused outright rather than raced against a timer.
+ */
+const SCHEMA_KEYWORDS = new Set([
+  "type", "properties", "required", "additionalProperties", "items", "enum", "const",
+  "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+  "minLength", "maxLength", "minItems", "maxItems", "title", "description", "default",
+]);
+const SCHEMA_TYPES = new Set(["object", "array", "string", "number", "integer", "boolean", "null"]);
+const MAX_SCHEMA_DEPTH = 8;
+const MAX_SCHEMA_KEYWORDS = 256;
+const MAX_SCHEMA_ENUM = 256;
+
+/** The first reason a config schema is outside the supported subset, or null. */
+export function configSchemaProblem(schema: unknown): string | null {
+  let keywords = 0;
+  const isNumber = (value: unknown) => typeof value === "number" && Number.isFinite(value);
+  const isCount = (value: unknown) => Number.isInteger(value) && (value as number) >= 0;
+  const walk = (node: unknown, path: string, depth: number): string | null => {
+    if (depth > MAX_SCHEMA_DEPTH) return `${path}: nested deeper than ${MAX_SCHEMA_DEPTH} levels.`;
+    if (typeof node !== "object" || node === null || Array.isArray(node)) return `${path}: must be a schema object.`;
+    for (const [keyword, value] of Object.entries(node)) {
+      if (!SCHEMA_KEYWORDS.has(keyword))
+        return `unsupported schema keyword: ${keyword}${keyword === "$async" ? " (async schemas are not supported)" : ""}.`;
+      if (++keywords > MAX_SCHEMA_KEYWORDS) return `uses more than ${MAX_SCHEMA_KEYWORDS} keywords.`;
+      const at = `${path}.${keyword}`;
+      switch (keyword) {
+        case "type": {
+          const types = Array.isArray(value) ? value : [value];
+          if (!types.length || !types.every((t) => typeof t === "string" && SCHEMA_TYPES.has(t))) return `${at}: unknown type.`;
+          break;
+        }
+        case "properties":
+          if (typeof value !== "object" || value === null || Array.isArray(value)) return `${at}: must be an object.`;
+          for (const [name, child] of Object.entries(value)) {
+            const problem = walk(child, `${at}.${name}`, depth + 1);
+            if (problem) return problem;
+          }
+          break;
+        case "items": {
+          const problem = walk(value, at, depth + 1);
+          if (problem) return problem;
+          break;
+        }
+        case "required":
+          if (!Array.isArray(value) || !value.every((name) => typeof name === "string")) return `${at}: must list property names.`;
+          break;
+        case "additionalProperties":
+          if (typeof value !== "boolean") return `${at}: must be true or false.`;
+          break;
+        case "enum":
+          if (!Array.isArray(value) || value.length > MAX_SCHEMA_ENUM) return `${at}: must be a list of at most ${MAX_SCHEMA_ENUM} values.`;
+          break;
+        case "minimum": case "maximum": case "exclusiveMinimum": case "exclusiveMaximum":
+          if (!isNumber(value)) return `${at}: must be a number.`;
+          break;
+        case "multipleOf":
+          if (!isNumber(value) || (value as number) <= 0) return `${at}: must be a positive number.`;
+          break;
+        case "minLength": case "maxLength": case "minItems": case "maxItems":
+          if (!isCount(value)) return `${at}: must be a whole number.`;
+          break;
+        case "title": case "description":
+          if (typeof value !== "string") return `${at}: must be a string.`;
+          break;
+      }
+    }
+    return null;
+  };
+  return walk(schema, "configSchema", 1);
 }
 
-/** The config's first problem against the file's `configSchema`, or null. Always synchronous. */
+/**
+ * The config's first problem against the file's `configSchema`, or null.
+ * The schema is checked against the supported subset first, so Ajv only ever
+ * sees bounded, regex-free, synchronous schemas.
+ */
 export function policyConfigProblem(schema: Record<string, unknown>, config: Record<string, unknown>): string | null {
-  // An async validator returns a Promise, which would read as valid.
-  if (usesAsync(schema)) return "configSchema: async schemas are not supported.";
-  // A fresh instance per write: Ajv caches every schema it compiles.
+  const unsupported = configSchemaProblem(schema);
+  if (unsupported) return unsupported;
+  // A fresh instance per check: Ajv caches every schema it compiles.
   const ajv = createAjv({ allErrors: false, strict: false });
   let validate: ReturnType<typeof ajv.compile>;
   try {
@@ -190,9 +267,7 @@ export function policyConfigProblem(schema: Record<string, unknown>, config: Rec
   } catch (err) {
     return `configSchema is not a valid JSON Schema: ${(err as Error).message}`;
   }
-  const valid = validate(config);
-  if (typeof valid !== "boolean") return "configSchema: async schemas are not supported.";
-  return valid ? null : `config ${formatAjvError(validate.errors![0]!)}`;
+  return validate(config) === true ? null : `config ${formatAjvError(validate.errors![0]!)}`;
 }
 
 /**
@@ -203,11 +278,16 @@ export async function runCustomPolicy(
   entry: Pick<CustomQuotaRule, "source" | "config">,
   call: PolicyCall,
 ): Promise<CustomPolicyResult> {
+  // Read side of the write-time checks: an entry whose source no longer loads,
+  // or whose schema or config is not accepted, is unusable and fails closed.
   let artifact: string;
   try {
     artifact = await compilePolicy(entry.source);
+    const { configSchema } = await describeCustomPolicy(entry.source);
+    const problem = configSchema && policyConfigProblem(configSchema, entry.config);
+    if (problem) return { error: problem, fatal: true };
   } catch (err) {
-    if (err instanceof PolicySourceError) return { error: err.message };
+    if (err instanceof PolicySourceError) return { error: err.message, fatal: true };
     throw err;
   }
   const result = await runScript({

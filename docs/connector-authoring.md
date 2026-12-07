@@ -591,7 +591,15 @@ person, now }`, all read from the stored run; `now` is an ISO string and
 a usage limit) or `null` to leave the call uncounted. Each `key` is its own
 counter within the entry. `source` is at most 16 KB and is compiled on `PUT`:
 a compiler error, a file without a default export, or a `config` that fails the
-file's exported `configSchema` returns HTTP 400 with the reason. `GET` returns
+file's exported `configSchema` returns HTTP 400 with the reason. A
+`configSchema` may only use `type`, `properties`, `required`,
+`additionalProperties` (true or false), `items`, `enum`, `const`, the numeric
+and length bounds (`minimum`, `maximum`, `exclusiveMinimum`,
+`exclusiveMaximum`, `multipleOf`, `minLength`, `maxLength`, `minItems`,
+`maxItems`), `title`, `description` and `default`, nested at most 8 levels;
+any other keyword (`pattern`, `format`, `$ref`, `if`, `$async`, …) returns 400.
+A stored entry whose file no longer loads, or whose schema or config is no
+longer accepted, refuses matching calls even under `log`. `GET` returns
 `source` to workspace admins and the files' exported descriptions in
 `descriptions`, by `budget_id`.
 

@@ -212,7 +212,7 @@ export async function admitOperationQuota(
     logger.warn({ runId: id, count: matches.length }, "[operation-quota] More than four matching limits");
   const stored = (run.run_metadata?.[POLICY_EVALUATIONS_METADATA_KEY] ?? {}) as Record<string, StoredEvaluation>;
   const limits: ChargedLimit[] = [];
-  const failures: (PolicyFailure & { entry: CustomQuotaRule })[] = [];
+  const failures: (PolicyFailure & { entry: CustomQuotaRule; fatal: boolean })[] = [];
   for (const entry of matches) {
     if (!isCustomQuota(entry)) {
       const limit = usageLimit(call, entry);
@@ -223,7 +223,8 @@ export async function admitOperationQuota(
     // Custom files never run under the claim's locks; a stale result sends the claim back.
     const evaluation = stored[entry.budget_id];
     if (evaluation?.hash !== policyEvaluationHash(entry, call)) throw new PolicyEvaluationNeeded(org, id);
-    if ("error" in evaluation) failures.push({ budget_id: entry.budget_id, error: evaluation.error, entry });
+    if ("error" in evaluation)
+      failures.push({ budget_id: entry.budget_id, error: evaluation.error, entry, fatal: evaluation.fatal === true });
     else if (evaluation.limit) {
       const { key, max, window } = evaluation.limit;
       limits.push({ budget_id: entry.budget_id, on_exceed: entry.on_exceed, keep_call_history: false, key: `k:${key}`, max, window });
@@ -234,8 +235,9 @@ export async function admitOperationQuota(
   for (const failure of failures)
     logger.warn({ runId: id, budgetId: failure.budget_id, onExceed: failure.entry.on_exceed, error: failure.error },
       "[operation-quota] Custom usage limit failed");
-  // A failing Block entry refuses the call; a failing Log entry only records the error.
-  const blocking = failures.find((failure) => failure.entry.on_exceed === "deny");
+  // A failing Block entry refuses the call; a failing Log entry only records the
+  // error, unless the entry itself is unusable, which fails closed like an unreadable limit.
+  const blocking = failures.find((failure) => failure.fatal || failure.entry.on_exceed === "deny");
   if (blocking) {
     const receipt = { run_id: id, decided_at: call.now.toISOString(), reason: "policy_error",
       decisions: [{ budget_id: blocking.budget_id, outcome: "refused" }], errors };

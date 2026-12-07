@@ -378,8 +378,14 @@ export default ({ call, config }) => call.input.mode === "bulk"
       await refusedWith([{...entry,source:"// "+"x".repeat(16*1024)}],"larger than 16 KB");
       await refusedWith([{...entry,config:{max:0}}],"config max: must be >= 1");
       await refusedWith([{...entry,config:{}}],"missing required field: max");
-      // An async schema would validate as a Promise, which reads as valid.
-      await refusedWith([{...entry,source:"export const configSchema = { $async: true, type: 'object', required: ['max'] };\nexport default () => null;"}],"async schemas are not supported");
+      // Ajv runs on the server's thread with no deadline, so a config schema may only use a bounded, regex-free subset.
+      const withSchema=(schema:unknown)=>({...entry,config:{max:1},source:`export const configSchema = ${JSON.stringify(schema)};\nexport default () => null;`});
+      await refusedWith([withSchema({$async:true,type:"object"})],"unsupported schema keyword: $async (async schemas are not supported)");
+      await refusedWith([withSchema({type:"object",properties:{max:{type:"integer"},name:{type:"string",pattern:"^(a+)+$"}}})],"unsupported schema keyword: pattern");
+      await refusedWith([withSchema({type:"object",properties:{max:{$ref:"#/definitions/max"}}})],"unsupported schema keyword: $ref");
+      let deep:Record<string,unknown>={type:"integer"};
+      for (let i=0;i<9;i++) deep={type:"object",properties:{max:deep}};
+      await refusedWith([withSchema(deep)],"nested deeper than 8 levels");
       const savedResponse=await put([entry]);
       expect(savedResponse.status,await savedResponse.clone().text()).toBe(200);
       const saved=await savedResponse.json();
@@ -476,6 +482,16 @@ export default ({ call, config }) => call.input.mode === "bulk"
       const timedOut=await execute({mode:"single"},"custom-timeout");
       expect(timedOut.success,JSON.stringify(timedOut)).toBe(false);
       expect(timedOut.error.message).toContain("TimeoutError");
+      expect(delivered).toBe(5);
+      // A stored file whose schema falls outside the subset (written before the check, or edited in place) fails closed, even under Log.
+      expect((await put([{...current,source:"export default () => null;",config:{},on_exceed:"log"}])).status).toBe(200);
+      await sql`UPDATE write_approval_policies SET condition=jsonb_set(condition,'{0,source}',${sql.json(
+        "export const configSchema = { type: 'object', properties: { name: { type: 'string', pattern: '^(a+)+$' } } };\nexport default () => null;")}::jsonb)
+        WHERE organization_id=${org.id} AND hook='operation_quota'`;
+      expect((await explain({mode:"single"})).limits[0].error).toContain("unsupported schema keyword: pattern");
+      const unusable=await execute({mode:"single"},"custom-unsupported-schema");
+      expect(unusable.success,JSON.stringify(unusable)).toBe(false);
+      expect(unusable.error.message).toContain("unsupported schema keyword: pattern");
       expect(delivered).toBe(5);
       // The audit trail records that the file changed, never its source.
       const audits=await sql`SELECT to_jsonb(e) AS event FROM current_event_records e WHERE organization_id=${org.id} AND semantic_type='change'
