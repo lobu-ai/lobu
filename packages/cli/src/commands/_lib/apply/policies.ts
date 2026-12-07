@@ -921,8 +921,9 @@ function checkPageCollisions(
     if (policy.collection === "usage_limits") continue;
     const collection = remote.collections[policy.collection];
     // The server gives a classify condition without a model the workspace
-    // default before it checks; that default is not known here, so such a
-    // condition is taken to match the page's condition on any model.
+    // default before it checks. Apply never infers that default (a workspace
+    // may have none flagged, or this apply may change it), so such a condition
+    // is taken to match the page's condition on any model.
     const unpinned = new Set(
       (Array.isArray(policy.wire.when) ? policy.wire.when : [])
         .filter(
@@ -951,12 +952,19 @@ function checkPageCollisions(
         typeof rule.config_key !== "string" &&
         coverage(anyModel(rule)) === coverage(policy.wire)
     );
+    if (
+      clash &&
+      unpinned.size > 0 &&
+      coverage(clash) !== coverage(policy.wire)
+    ) {
+      throw new ValidationError(
+        `Rule '${policy.key}' overlaps the page rule '${describeRule(clash)}' that uses the same classifier. Set \`model\` on '${policy.key}' so they can be told apart.`
+      );
+    }
     if (clash) {
       fail(
         policy.key,
-        unpinned.size > 0 && coverage(clash) !== coverage(policy.wire)
-          ? `a rule set in Settings → Policies (${describeRule(clash)}) uses the same classifier condition, and this entry names no model, so the workspace default could make them the same rule. Set the condition's model to choose.`
-          : `a rule set in Settings → Policies (${describeRule(clash)}) already covers the same actions. Remove one of them.`
+        `a rule set in Settings → Policies (${describeRule(clash)}) already covers the same actions. Remove one of them.`
       );
     }
   }

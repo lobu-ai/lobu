@@ -1036,7 +1036,8 @@ export default defineConfig({
 
   function policyFetch(
     policyStatus = 200,
-    connections: Record<string, unknown>[] = [REMOTE_CONNECTION]
+    connections: Record<string, unknown>[] = [REMOTE_CONNECTION],
+    providers: Record<string, unknown>[] = []
   ) {
     const { fetchStub, calls } = makeFetch([]);
     const writes: Array<{ method: string; url: string; body: unknown }> = [];
@@ -1077,6 +1078,12 @@ export default defineConfig({
       const target = new URL(String(url));
       const method = (init?.method ?? "GET").toUpperCase();
       if (!target.pathname.includes("/write-permissions")) {
+        if (
+          method === "GET" &&
+          target.pathname.endsWith("/agents/inference-providers")
+        ) {
+          return Response.json({ providers });
+        }
         if (target.pathname.endsWith("/manage_connections")) {
           const body = JSON.parse(String(init?.body));
           if (body.action === "list") {
@@ -1176,9 +1183,9 @@ export default defineConfig({
       when: [{ ...condition, model: "synthetic/first" }],
     };
     // A schema entry is declared first, so a refusal proves nothing was written.
-    const declared = (model?: string) =>
+    const declared = (model?: string, extra = "") =>
       config(
-        "",
+        extra,
         JSON.stringify([
           {
             key: "ask-delete-types",
@@ -1194,8 +1201,11 @@ export default defineConfig({
           },
         ])
       );
-    const remote = (storedModel?: string) => {
-      const result = policyFetch();
+    const remote = (
+      storedModel?: string,
+      providers: Record<string, unknown>[] = []
+    ) => {
+      const result = policyFetch(200, [REMOTE_CONNECTION], providers);
       result.collections[query] = {
         revision: revision("a"),
         rules: [
@@ -1240,12 +1250,37 @@ export default defineConfig({
     ).rejects.toThrow("already covers the same actions");
     expect(same.writes).toEqual([]);
     // No model: the server would use the workspace default, which may be the
-    // page's model, so apply stops before writing the schema entry.
-    const omitted = remote();
-    await expect(runApply(mkProject(declared()), omitted.stub)).rejects.toThrow(
-      "Set the condition's model to choose."
-    );
-    expect(omitted.writes).toEqual([]);
+    // page's model, so apply stops before writing the schema entry, whatever
+    // the providers say: none flagged as default (a legacy workspace), or a
+    // provider this same apply changes.
+    const provider = {
+      id: 1,
+      slug: "synthetic",
+      kind: "openai",
+      displayName: null,
+      capabilities: { text: { model: "second" } },
+      hasCustomUpstream: false,
+      status: "active",
+      createdAt: "2026-01-01T00:00:00Z",
+      isDefault: false,
+    };
+    for (const [providers, extra] of [
+      [[], ""],
+      [[provider], ""],
+      [
+        [{ ...provider, isDefault: true }],
+        `\n  providers: [{ slug: "synthetic", kind: "openai", key: "literal-test-key", capabilities: { text: { model: "first" } } }],`,
+      ],
+    ] as const) {
+      const omitted = remote(undefined, [...providers]);
+      await expect(
+        runApply(mkProject(declared(undefined, extra)), omitted.stub)
+      ).rejects.toThrow("Rule 'no-payments' overlaps the page rule '");
+      expect(omitted.writes).toEqual([]);
+      expect(
+        omitted.calls.filter((call) => call.url.includes("inference-providers"))
+      ).toEqual([]);
+    }
     // No model, but the rule was pinned to another model when first applied: it keeps that pin.
     const pinned = remote("synthetic/second");
     await runApply(mkProject(declared()), pinned.stub);
