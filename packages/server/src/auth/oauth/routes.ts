@@ -1741,9 +1741,14 @@ oauthRoutes.get('/oauth/userinfo', async (c) => {
       { 'WWW-Authenticate': 'Bearer error="invalid_token"' }
     );
   }
-  if (userInfo === 'insufficient_scope') {
+  if ('insufficientScope' in userInfo) {
+    // Still a 403 for the missing scope; `granted_scopes` lets a client say
+    // what the token can do instead of reporting it as rejected.
     return c.json(
-      createOAuthError('insufficient_scope', 'Access token lacks the profile:read scope'),
+      {
+        ...createOAuthError('insufficient_scope', 'Access token lacks the profile:read scope'),
+        granted_scopes: userInfo.grantedScopes,
+      },
       403,
       { 'WWW-Authenticate': 'Bearer error="insufficient_scope", scope="profile:read"' }
     );

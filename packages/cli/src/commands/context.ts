@@ -82,10 +82,14 @@ function formatWorkspaceAccess(
         : chalk.red(
             `access token expired and cannot be refreshed (lobu login -c ${name})`
           );
-    case "scope_limited":
+    case "scope_limited": {
+      const has = access.grantedScopes?.length
+        ? ` (has: ${access.grantedScopes.join(", ")})`
+        : "";
       return chalk.yellow(
-        `logged in with a token that lacks profile:read, so its workspaces can't be listed; commands still use it (for the list: lobu login -c ${name} --token <pat with profile:read>)`
+        `scope-limited${has}; the token lacks profile:read, so its workspaces can't be listed; commands still use it (for the list: lobu login -c ${name} --token <pat with profile:read>)`
       );
+    }
     case "rejected":
       return chalk.red(
         `login rejected, HTTP ${access.status} (lobu login -c ${name} --force)`
