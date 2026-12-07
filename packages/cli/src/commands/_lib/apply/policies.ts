@@ -181,6 +181,7 @@ function usageLimit(key: string, entry: Record<string, unknown>) {
     "maxCalls",
     "window",
     "per",
+    "countBy",
     "onExceed",
     "keepCallHistory",
   ]);
@@ -195,7 +196,27 @@ function usageLimit(key: string, entry: Record<string, unknown>) {
   }
   const window = entry.window;
   let wireWindow: Record<string, unknown>;
-  if (isRecord(window) && "seconds" in window) {
+  if (isRecord(window) && window.kind === "gap") {
+    const seconds = window.seconds;
+    if (
+      Object.keys(window).some((f) => f !== "kind" && f !== "seconds") ||
+      !Number.isInteger(seconds) ||
+      (seconds as number) < 1 ||
+      (seconds as number) > 86400
+    ) {
+      fail(key, "window.seconds must be an integer from 1 to 86400 for a gap.");
+    }
+    if (max !== 1) {
+      fail(
+        key,
+        "a minimum gap allows one call at a time, so maxCalls must be 1."
+      );
+    }
+    if (entry.countBy !== undefined) {
+      fail(key, "a minimum gap counts every call, so it cannot use countBy.");
+    }
+    wireWindow = { kind: "gap", seconds };
+  } else if (isRecord(window) && "seconds" in window) {
     const seconds = window.seconds;
     if (
       Object.keys(window).length !== 1 ||
@@ -226,7 +247,7 @@ function usageLimit(key: string, entry: Record<string, unknown>) {
   } else {
     return fail(
       key,
-      "window must be { calendar: 'day' | 'week' | 'month', timezone? } or { seconds }."
+      "window must be { calendar: 'day' | 'week' | 'month', timezone? }, { seconds } or { kind: 'gap', seconds }."
     );
   }
   if (
@@ -235,16 +256,32 @@ function usageLimit(key: string, entry: Record<string, unknown>) {
   ) {
     fail(key, "keepCallHistory must be true or false.");
   }
+  const countBy = entry.countBy;
+  if (
+    countBy !== undefined &&
+    (!isRecord(countBy) ||
+      Object.keys(countBy).some((f) => f !== "field") ||
+      typeof countBy.field !== "string" ||
+      !countBy.field.startsWith("/"))
+  ) {
+    fail(
+      key,
+      "countBy must be { field: '/json/pointer' } into the action's input."
+    );
+  }
   return {
     max_calls: max,
     per: oneOf(
       key,
       "per",
       entry.per,
-      ["pooled", "connection"] as const,
+      ["pooled", "connection", "person"] as const,
       "pooled"
     ),
     keep_call_history: entry.keepCallHistory ?? false,
+    ...(countBy === undefined
+      ? {}
+      : { count_by: { field: (countBy as { field: string }).field } }),
     targets,
     window: wireWindow,
     on_exceed: onExceed(key, entry),

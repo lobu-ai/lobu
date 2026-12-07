@@ -1763,6 +1763,75 @@ describe("mapProjectToDesiredState", () => {
     ]);
   });
 
+  test("maps usage limits kept per person, by distinct value, and paced by a minimum gap", () => {
+    const map = (policies: unknown[]) =>
+      mapProjectToDesiredState(
+        defineConfig({ agents: [], policies: policies as never }),
+        env
+      ).policies;
+    const pace = {
+      key: "pace",
+      kind: "usage_limit",
+      targets: [{ operation: "exa::search" }],
+      maxCalls: 1,
+      window: { kind: "gap", seconds: 20 },
+    };
+    expect(
+      map([
+        {
+          key: "per-customer",
+          kind: "usage_limit",
+          targets: [{ operation: "crm::lookup" }],
+          maxCalls: 5,
+          window: { calendar: "day" },
+          per: "person",
+          countBy: { field: "/customer_id" },
+        },
+        pace,
+      ])
+    ).toEqual([
+      {
+        key: "per-customer",
+        collection: "usage_limits",
+        wire: {
+          max_calls: 5,
+          per: "person",
+          keep_call_history: false,
+          count_by: { field: "/customer_id" },
+          targets: [{ operation_key: "crm::lookup" }],
+          window: { kind: "calendar", unit: "day", timezone: "UTC" },
+          on_exceed: "deny",
+          config_key: "per-customer",
+        },
+      },
+      {
+        key: "pace",
+        collection: "usage_limits",
+        wire: {
+          max_calls: 1,
+          per: "pooled",
+          keep_call_history: false,
+          targets: [{ operation_key: "exa::search" }],
+          window: { kind: "gap", seconds: 20 },
+          on_exceed: "deny",
+          config_key: "pace",
+        },
+      },
+    ]);
+    for (const [entry, error] of [
+      [{ ...pace, maxCalls: 2 }, /maxCalls must be 1/],
+      [{ ...pace, countBy: { field: "/id" } }, /cannot use countBy/],
+      [{ ...pace, window: { kind: "gap", seconds: 0 } }, /from 1 to 86400/],
+      [
+        { ...pace, window: { calendar: "day" }, countBy: { field: "id" } },
+        /countBy must be/,
+      ],
+      [{ ...pace, per: "team" }, /per/],
+    ] as const) {
+      expect(() => map([entry])).toThrow(error);
+    }
+  });
+
   test("rejects invalid policies before anything is applied", () => {
     const map = (policies: unknown[]) => () =>
       mapProjectToDesiredState(

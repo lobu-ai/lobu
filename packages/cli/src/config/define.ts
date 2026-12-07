@@ -1158,13 +1158,28 @@ export interface UsageLimitPolicy extends PolicyEntryBase {
   kind: "usage_limit";
   /** Actions that share this limit, as `connector::action`. */
   targets: Array<{ operation: string }>;
+  /** With `countBy`, the number of different values; with a gap, 1. */
   maxCalls: number;
-  /** A calendar period in a timezone (default UTC), or a fixed window of 60s to a year. */
+  /**
+   * A calendar period in a timezone (default UTC), a fixed window of 60s to a
+   * year, or `{ kind: "gap", seconds }` (1s to a day): at least that long
+   * between calls, which needs `maxCalls: 1`.
+   */
   window:
     | { calendar: "day" | "week" | "month"; timezone?: string }
-    | { seconds: number };
-  /** One shared counter (default), or one per connection. */
-  per?: "pooled" | "connection";
+    | { seconds: number }
+    | { kind: "gap"; seconds: number };
+  /**
+   * One shared counter (default), one per connection, or one per verified
+   * person (the chat sender, an Automation's creator, or whoever is signed in).
+   */
+  per?: "pooled" | "connection" | "person";
+  /**
+   * Count each different value at this JSON pointer into the call's input once
+   * per window: a value already seen is free, a new one costs a call, and a
+   * call without one is not counted. Not with a gap.
+   */
+  countBy?: { field: string };
   /** Refuse calls over the limit (default), or let them run and record them. */
   onExceed?: "block" | "log";
   /** Keep the list of counted calls for review. Default false. */
@@ -1199,8 +1214,10 @@ export interface PolicySource {
  * ```
  *
  * The file runs in Lobu's isolate with no SDK and 50 ms per call. It returns at
- * most one `{ key, max, window }` for the call, or `null` to leave it uncounted;
- * anything else is an error, which refuses the call under Block.
+ * most one `{ key, max, window, once? }` for the call, or `null` to leave it
+ * uncounted; anything else is an error, which refuses the call under Block.
+ * With `once`, each different value counts once per window (`once: null`
+ * leaves the call uncounted).
  */
 export function policyFromFile(path: string): PolicySource {
   return { kind: "policySource", path };
@@ -1209,8 +1226,8 @@ export function policyFromFile(path: string): PolicySource {
 /**
  * A custom policy file attached to actions: the file decides, call by call,
  * which counter a call charges. `call` is `{ connector, operation,
- * connection_id, input, caller: { kind, id }, person, now }`; `person` is
- * always null for now.
+ * connection_id, input, caller: { kind, id }, person, now }`; `person` is the
+ * verified person's user id, or null when the call has none.
  */
 export interface CustomPolicy extends PolicyEntryBase {
   kind: "custom";
