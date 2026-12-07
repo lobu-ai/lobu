@@ -22,6 +22,7 @@ type Manifest = {
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
+  peerDependencies?: Record<string, string>;
 };
 type Project = { root: string; packages: string[]; manifest: Manifest };
 /** Owned by one apply or one running local stack, never a process-global cache. */
@@ -91,6 +92,19 @@ function findProject(cwd: string): Project | null {
   };
 }
 
+/** Whether any package of the project declares a dependency to install. */
+function declaresDependencies(project: Project): boolean {
+  return project.packages.some((dir) => {
+    const manifest = manifestAt(dir);
+    return [
+      manifest.dependencies,
+      manifest.devDependencies,
+      manifest.optionalDependencies,
+      manifest.peerDependencies,
+    ].some((deps) => Object.keys(deps ?? {}).length > 0);
+  });
+}
+
 function commandOnPath(bin: string): string | null {
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
     if (dir && existsSync(join(dir, bin))) return resolve(dir, bin);
@@ -140,7 +154,8 @@ function policy(project: Project, mode: Mode) {
         `Workspace package ${member} has its own lockfile. Use the workspace lockfile in ${root}.`
       );
   }
-  if (!lock && mode === "frozen")
+  // Bun deletes an empty lockfile, so a project with nothing to install has none.
+  if (!lock && mode === "frozen" && declaresDependencies(project))
     throw new Error(
       `Missing lockfile in ${root}. Run '${manager} install --ignore-scripts' there and commit the lockfile before applying.`
     );
@@ -229,6 +244,9 @@ export async function withProjectDependencies<T>(
         "Workspace ownership changed during installation. Retry the command."
       );
     const selected = policy(project, mode);
+    // Nothing to install and nothing to freeze.
+    if (mode === "frozen" && !selected.lock && !declaresDependencies(project))
+      return await use();
     const cmd = commandOnPath(selected.manager);
     if (!cmd)
       throw new Error(
