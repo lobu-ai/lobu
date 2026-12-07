@@ -83,7 +83,7 @@ describe('dispatchChromeAction parent run authorization', () => {
     await expect(response.json()).resolves.toMatchObject({
       status: 'failed',
       error_message: expect.stringMatching(
-        /^\[lobu:dependency_unavailable:browser_offline\].*Chrome extension selected/,
+        /^\[lobu:dependency_unavailable:browser_offline\] The browser this connection uses is offline/,
       ),
     });
   });

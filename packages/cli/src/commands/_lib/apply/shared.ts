@@ -115,3 +115,22 @@ export function referencedConnectorKeys(connectors: {
     ...connectors.connections.map((c) => c.connector),
   ]);
 }
+
+/**
+ * Deterministic serialization (sorted keys, undefined dropped). Shared by the
+ * diff and the deployment manifest hash, which must be stable across
+ * key-insertion order.
+ */
+export function canonical(value: unknown): string {
+  if (value === undefined || value === null) return "null";
+  if (Array.isArray(value)) {
+    return `[${value.map(canonical).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}

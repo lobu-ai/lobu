@@ -107,6 +107,8 @@ interface TransactionalTask<P = unknown> {
     organizationId?: string;
     automationId?: number;
     parentRunId?: number;
+    /** Run no earlier than this many seconds after the caller's transaction time. */
+    delaySeconds?: number;
   };
 }
 
@@ -142,6 +144,7 @@ export async function enqueueTasksInTransaction<P>(
     organization_id: opts.organizationId ?? null,
     automation_id: opts.automationId ?? null,
     parent_run_id: opts.parentRunId ?? null,
+    delay_seconds: opts.delaySeconds ?? 0,
   }));
   await tx`
     INSERT INTO public.runs (
@@ -151,7 +154,8 @@ export async function enqueueTasksInTransaction<P>(
     )
     SELECT
       'task', task.queue_name, task.name, task.data, task.idempotency_key,
-      task.max_attempts, 0, 'pending', now(), task.priority, NULL,
+      task.max_attempts, 0, 'pending',
+      now() + (task.delay_seconds * interval '1 second'), task.priority, NULL,
       task.organization_id, task.automation_id, task.parent_run_id
     FROM jsonb_to_recordset(${tx.json(requested)}::jsonb) AS task(
       name text,
@@ -162,7 +166,8 @@ export async function enqueueTasksInTransaction<P>(
       priority integer,
       organization_id text,
       automation_id bigint,
-      parent_run_id bigint
+      parent_run_id bigint,
+      delay_seconds integer
     )
     ON CONFLICT (idempotency_key)
       WHERE idempotency_key IS NOT NULL

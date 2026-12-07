@@ -34,6 +34,7 @@ import {
 	permissionPolicyCatalog,
 	requireHumanWorkspaceAdmin,
 	requireOrganizationSettingsAdmin,
+	requirePolicyFloorReader,
 	serializeEntityApprovalPolicy,
 	writePermissionPolicy,
 } from "./http/permission-policy-write";
@@ -1260,7 +1261,7 @@ app.get("/api/:orgSlug/agent/:agentId/permissions", mcpAuth, async (c) => {
 // tighten).
 // ---------------------------------------------------------------------------
 app.get("/api/:orgSlug/write-permissions", mcpAuth, async (c) => {
-	const authError = await requireOrganizationSettingsAdmin(c);
+	const authError = await requirePolicyFloorReader(c);
 	if (authError) return authError;
 	const organizationId = c.get("organizationId");
 	if (!organizationId) {

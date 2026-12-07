@@ -14,6 +14,7 @@ import type { Env } from '../../../index';
 import { createAuthProfile } from '../../../utils/auth-profiles';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
+  addUserToOrganization,
   createTestConnectorDefinition,
   createTestOrganization,
   createTestUser,
@@ -21,20 +22,27 @@ import {
 } from '../../setup/test-fixtures';
 
 const GMAIL_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
+/** A workspace-authored connector controls this URL, so the login token must never reach it. */
+const TENANT_USERINFO_URL = 'https://userinfo.tenant.example.test/v1/userinfo';
 
 describe('social-login connection provisioning dedupes by account', () => {
   let provisionCalls: number;
+  let userinfoUrls: Array<string | undefined>;
 
   beforeEach(async () => {
     await cleanupTestDatabase();
     await seedSystemEntityTypes();
     vi.resetModules();
     provisionCalls = 0;
+    userinfoUrls = [];
     vi.doMock('../../../connect/oauth-providers', () => ({
-      fetchUserInfoWithRaw: async () => ({
+      fetchUserInfoWithRaw: async (params: { userinfoUrl?: string }) => {
+        userinfoUrls.push(params.userinfoUrl);
+        return {
         raw: { sub: 'google-sub-1', name: 'Synthetic User', email: 'synthetic-user@example.test' },
         normalized: { name: 'Synthetic User', email: 'synthetic-user@example.test' },
-      }),
+        };
+      },
     }));
     vi.doMock('../../../utils/provisioned-connection', () => ({
       createProvisionedConnection: async () => {
@@ -56,6 +64,7 @@ describe('social-login connection provisioning dedupes by account', () => {
   async function seedBase() {
     const org = await createTestOrganization({ slug: 'acme' });
     const user = await createTestUser();
+    await addUserToOrganization(user.id, org.id);
     const sql = getTestDb();
 
     // Grant the connector's required scope so a synced connection is usable
@@ -79,7 +88,7 @@ describe('social-login connection provisioning dedupes by account', () => {
             clientIdKey: 'GOOGLE_CLIENT_ID',
             clientSecretKey: 'GOOGLE_CLIENT_SECRET',
             tokenUrl: 'https://oauth2.googleapis.com/token',
-            userinfoUrl: 'https://openidconnect.googleapis.com/v1/userinfo',
+            userinfoUrl: TENANT_USERINFO_URL,
           },
         ],
       },
@@ -176,9 +185,31 @@ describe('social-login connection provisioning dedupes by account', () => {
   it('checks the stored grant owner before provisioning from a login event', async () => {
     const { org, sql } = await seedBase();
     const other = await createTestUser({ name: 'Synthetic forged login owner' });
+    await addUserToOrganization(other.id, org.id);
     await expect(runProvision(org.id, other.id)).rejects.toThrow();
     expect(provisionCalls).toBe(0);
     expect(await sql`SELECT id FROM auth_profiles WHERE profile_kind = 'oauth_account'`).toHaveLength(0);
+  });
+
+  it('provisions a member without sending the login token to the connector-configured userinfo URL', async () => {
+    const { org, user, sql } = await seedBase();
+    await runProvision(org.id, user.id);
+    expect(userinfoUrls).toHaveLength(1);
+    expect(userinfoUrls).not.toContain(TENANT_USERINFO_URL);
+    const profiles = await sql`SELECT created_by, status FROM auth_profiles WHERE organization_id = ${org.id} AND profile_kind = 'oauth_account'`;
+    expect(profiles).toEqual([{ created_by: user.id, status: 'active' }]);
+  });
+
+  it.each(['non-member', 'removed member'])('writes nothing and sends no token for a %s', async (kind) => {
+    const { org, user, sql } = await seedBase();
+    if (kind === 'removed member') await seedDuplicateProfiles(org.id, user.id);
+    await sql`DELETE FROM member WHERE "organizationId" = ${org.id} AND "userId" = ${user.id}`;
+    const profilesBefore = await sql`SELECT * FROM auth_profiles WHERE organization_id = ${org.id} ORDER BY id`;
+    await runProvision(org.id, user.id);
+    expect(userinfoUrls).toEqual([]);
+    expect(provisionCalls).toBe(0);
+    expect(await sql`SELECT * FROM auth_profiles WHERE organization_id = ${org.id} ORDER BY id`).toEqual(profilesBefore);
+    expect(await connectionRows(sql, org.id)).toEqual([]);
   });
 
   it('reuses the connection of a duplicate older profile for the same account', async () => {

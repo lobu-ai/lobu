@@ -51,14 +51,26 @@ const storedQuotaConfig = z.object({
   window: z.discriminatedUnion("kind", [fixedWindow, calendarWindow]),
 });
 export const quotaMode = z.enum(["deny", "log"]);
-export type QuotaRule = z.infer<typeof quotaConfig> & { on_exceed: z.infer<typeof quotaMode> };
+/** `config_key` marks a limit declared in lobu.config. */
+export type QuotaRule = z.infer<typeof quotaConfig> & { on_exceed: z.infer<typeof quotaMode>; config_key?: string };
 /** A stored limit this version cannot read. Its readable targets still fail closed. */
-export type InvalidQuotaRule = { budget_id: string; error: string; targets: QuotaRule["targets"] };
+export type InvalidQuotaRule = { budget_id: string; error: string; targets: QuotaRule["targets"]; config_key?: string };
 export type QuotaOutcome = "admitted" | "over" | "refused";
 export const maxOverlappingQuotas = 4;
 
-export function quotaScopeKey(budgetId: string) {
-  return "operation_quota:" + budgetId;
+// Fixed namespace for limits declared in lobu.config; never change it, counters are keyed by the derived id.
+const KEYED_BUDGET_NAMESPACE = Buffer.from("6c0b3f0e8a1d4f6b9e2a5d7c3b1f0a94", "hex");
+
+/**
+ * A declared limit's budget id: a UUIDv5 of its organization and config key, so
+ * re-applying the same entry keeps its counters.
+ */
+export function keyedBudgetId(org: string, configKey: string) {
+  const hash = createHash("sha1").update(KEYED_BUDGET_NAMESPACE).update(JSON.stringify([org, configKey])).digest();
+  hash[6] = (hash[6]! & 0x0f) | 0x50;
+  hash[8] = (hash[8]! & 0x3f) | 0x80;
+  const hex = hash.subarray(0, 16).toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 export function matchesQuota(rule: Pick<QuotaRule, "targets">, operationKey: string, connectionId?: number) {
@@ -109,7 +121,7 @@ export async function readQuotaRules(
   org: string,
   operationKey?: string,
 ): Promise<{ rules: QuotaRule[]; invalid: InvalidQuotaRule[]; revision: string }> {
-  const rows = await sql<{ condition: unknown; effect: string | null }>`SELECT p.condition, e.effect FROM write_approval_policies p
+  const rows = await sql<{ condition: unknown; effect: string | null; config_key: string | null }>`SELECT p.condition, e.effect, p.config_key FROM write_approval_policies p
     LEFT JOIN write_policy_action_effects e ON e.policy_id=p.id AND e.action='execute'
     WHERE p.organization_id=${org} AND p.hook='operation_quota'
     ${operationKey ? sql`AND (p.condition->0->'targets') @> ${sql.json([{ operation_key: operationKey }])}::jsonb` : sql``}
@@ -120,8 +132,9 @@ export async function readQuotaRules(
     const stored = (row.condition as Record<string, unknown>[])[0]!;
     const config = storedQuotaConfig.safeParse(stored);
     const mode = quotaMode.safeParse(row.effect ?? "deny");
+    const keyed = row.config_key === null ? {} : { config_key: row.config_key };
     if (config.success && mode.success) {
-      rules.push({ ...config.data, on_exceed: mode.data });
+      rules.push({ ...config.data, on_exceed: mode.data, ...keyed });
       continue;
     }
     invalid.push({
@@ -134,10 +147,12 @@ export async function readQuotaRules(
         const parsed = target.safeParse(t);
         return parsed.success ? [parsed.data] : [];
       }),
+      ...keyed,
     });
   }
   const revision = createHash("sha256")
-    .update(JSON.stringify(["operation_quota", rows.map((row) => [row.condition, row.effect])]))
+    .update(JSON.stringify(["operation_quota", rows.map((row) =>
+      row.config_key === null ? [row.condition, row.effect] : [row.condition, row.effect, row.config_key])]))
     .digest("hex");
   return { rules, invalid, revision };
 }

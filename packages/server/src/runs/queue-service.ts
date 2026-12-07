@@ -67,6 +67,7 @@ import logger from '../utils/logger';
 import { isUniqueViolation } from '../utils/pg-errors';
 import { ACTIVE_RUN_STATUSES, runStatusLiteral } from '../utils/run-statuses';
 import { normalizePageActivationUrls } from './page-activation';
+import { readOperationFailureMarkers } from './operation-failure';
 import { newGatewayInlineOwner } from './run-lease';
 import { AUTOMATION_RUN_TYPES_PG } from "./run-types.js";
 import { classifyRunOutcome } from './run-outcome';
@@ -1614,6 +1615,12 @@ export async function createConnectorOperationRun(params: {
    * when admission refused it; on a replay, also the code its device reported.
    */
   errorCode: ToolErrorCode | null;
+  /**
+   * How a failed replayed run answers: whether its failure was recorded as a
+   * connector issue, and whether it never started. A new run reads as both
+   * recorded and started.
+   */
+  failure: { issueRecorded: boolean; notStarted: boolean };
   claimedBy: string | null;
 }> {
   const sql = params.db ?? getDb();
@@ -1904,6 +1911,7 @@ export async function createConnectorOperationRun(params: {
       actionOutput: prior.action_output,
       errorMessage: prior.error_message,
       errorCode: prior.status === 'failed' ? toToolErrorCode(prior.run_metadata?.error_code) ?? null : null,
+      failure: readOperationFailureMarkers(prior.run_metadata),
       claimedBy: prior.claimed_by,
     };
   }
@@ -1922,6 +1930,7 @@ export async function createConnectorOperationRun(params: {
     actionOutput: row.action_output,
     errorMessage: row.error_message,
     errorCode: admissionError?.code ?? null,
+    failure: { issueRecorded: true, notStarted: false },
     claimedBy: row.claimed_by,
   };
 }

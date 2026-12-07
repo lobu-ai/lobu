@@ -37,6 +37,7 @@ import { PERSONAL_CRED_ORG_VISIBILITY_ERROR } from '../../../tools/admin/helpers
 import { manageAuthProfiles } from '../../../tools/admin/manage_auth_profiles';
 import { manageConnections } from '../../../tools/admin/manage_connections';
 import { createConnectToken } from '../../../utils/connect-tokens';
+import { createAuthProfile } from '../../../utils/auth-profiles';
 import { getTestDb, cleanupTestDatabase } from '../../setup/test-db';
 import { initWorkspaceProvider } from '../../../workspace';
 import {
@@ -100,6 +101,11 @@ async function makeConnectors(orgId: string) {
       ],
     },
     feeds_schema: { items: {} },
+  });
+  // A workspace-authored connector brings its own OAuth app; server env backs only catalog routes.
+  await createAuthProfile({
+    organizationId: orgId, connectorKey: 'vis.oauth', displayName: 'vis.oauth app', profileKind: 'oauth_app',
+    provider: 'visoauth', authData: { VISOAUTH_CLIENT_ID: 'env-id', VISOAUTH_CLIENT_SECRET: 'env-secret' },
   });
   // A no-auth connector (a genuinely shared source: no personal credential).
   await createTestConnectorDefinition({
@@ -252,8 +258,9 @@ describe('connection visibility default depends on credential kind', () => {
     // private — here we're testing the UPDATE re-point, and need a pre-existing
     // 'org' row to prove the downgrade). No auth profile yet.
     const [seed] = (await sql`
-      INSERT INTO connections (organization_id, connector_key, slug, display_name, status, visibility, created_by)
-      VALUES (${org.id}, 'vis.oauth', 'vis-rebind-conn', 'Vis Rebind Connection', 'active', 'org', ${user.id})
+      INSERT INTO connections (organization_id, connector_key, slug, display_name, status, visibility, created_by, app_auth_profile_id)
+      SELECT ${org.id}, 'vis.oauth', 'vis-rebind-conn', 'Vis Rebind Connection', 'active', 'org', ${user.id}, id
+      FROM auth_profiles WHERE organization_id = ${org.id} AND connector_key = 'vis.oauth' AND profile_kind = 'oauth_app'
       RETURNING id
     `) as Array<{ id: number }>;
     const connectionId = seed.id;
@@ -284,7 +291,7 @@ describe('connection visibility default depends on credential kind', () => {
       TEST_ENV,
       ctx
     );
-    expect('error' in updated).toBe(false);
+    expect(updated).not.toHaveProperty('error');
 
     const [after] = (await sql`
       SELECT visibility, auth_profile_id FROM connections WHERE id = ${connectionId}
@@ -565,6 +572,11 @@ describe('OAuth callback downgrades a fresh personal connection to private (e2e)
       },
       feeds_schema: { items: {} },
     });
+    // A workspace-authored connector brings its own OAuth app; server env backs only catalog routes.
+    await createAuthProfile({
+      organizationId: org.id, connectorKey: 'cb.oauth', displayName: 'cb.oauth app', profileKind: 'oauth_app',
+      provider: 'cboauth', authData: { CBOAUTH_CLIENT_ID: 'env-id', CBOAUTH_CLIENT_SECRET: 'env-secret' },
+    });
 
     // The fresh connect: connection inserted pending_auth + visibility='org',
     // no auth_profile yet (the exposure precondition the callback must fix).
@@ -665,6 +677,11 @@ describe('OAuth callback downgrades a fresh personal connection to private (e2e)
           ],
         },
         feeds_schema: { items: {} },
+      });
+      await createAuthProfile({
+        organizationId: org.id, connectorKey: grant.connectorKey, displayName: `${grant.connectorKey} app`,
+        profileKind: 'oauth_app', provider: 'cboauth',
+        authData: { CBOAUTH_CLIENT_ID: 'env-id', CBOAUTH_CLIENT_SECRET: 'env-secret' },
       });
 
       const [connection] = (await sql`
@@ -779,6 +796,10 @@ describe('OAuth callback downgrades a fresh personal connection to private (e2e)
         ],
       },
       feeds_schema: { items: {} },
+    });
+    await createAuthProfile({
+      organizationId: org.id, connectorKey: 'cb.calendar', displayName: 'cb.calendar app', profileKind: 'oauth_app',
+      provider: 'cboauth', authData: { CBOAUTH_CLIENT_ID: 'env-id', CBOAUTH_CLIENT_SECRET: 'env-secret' },
     });
 
     const legacyAccountId = `legacy-google-${org.id}`;

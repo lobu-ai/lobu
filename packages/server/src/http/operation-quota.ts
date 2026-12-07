@@ -2,7 +2,7 @@ import { decrypt, encrypt } from "@lobu/core";
 import type { Context } from "hono";
 import { POLICY_WRITE_SCOPE } from "../auth/oauth/scopes";
 import { compileRunConnectionVisibility } from "../authz/connection-visibility";
-import { quotaBudgetId, quotaScopeKey, readQuotaRules } from "../authz/operation-quota";
+import { quotaBudgetId, readQuotaRules } from "../authz/operation-quota";
 import { loadQuotaUsage } from "../authz/operation-quota-usage";
 import { usageLimit } from "../policies/usage-limit";
 import { type DbClient, getDb } from "../db/client";
@@ -22,7 +22,7 @@ export async function quotaSnapshot(sql: DbClient, org: string) {
     revision,
     usage: Object.fromEntries(pooled.map((r) => [r.budget_id, usage(r, null)])),
     // A stored limit this version cannot read. It stays until a replacement names it in delete_invalid.
-    ...(invalid.length ? { invalid: invalid.map(({ budget_id, error }) => ({ budget_id, error })) } : {}),
+    ...(invalid.length ? { invalid: invalid.map(({ budget_id, error, config_key }) => ({ budget_id, error, ...(config_key ? { config_key } : {}) })) } : {}),
   };
 }
 export function quotaCollectionAccess(c: Context) {
@@ -84,7 +84,7 @@ export async function readQuotaCalls(c: Context) {
     LEFT JOIN runs r ON r.id=page.run_id AND r.organization_id=${org} ${visible}
     ORDER BY page.id DESC`;
   const [known] =
-    await sql`SELECT 1 FROM write_approval_policies WHERE organization_id=${org} AND scope_key=${quotaScopeKey(budget!)}
+    await sql`SELECT 1 FROM write_approval_policies WHERE organization_id=${org} AND hook='operation_quota' AND condition#>>'{0,budget_id}'=${budget!}
     UNION ALL SELECT 1 FROM current_event_records WHERE organization_id=${org} AND semantic_type='change'
       AND metadata->>'category'='config' AND metadata->>'resource_kind'='guardrail' AND metadata->>'resource_id'=${budget} LIMIT 1`;
   if (!known && !refs.some((r) => r.visible_run_id != null)) return missing();

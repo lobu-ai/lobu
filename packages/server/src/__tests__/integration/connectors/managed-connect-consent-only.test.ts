@@ -26,6 +26,7 @@ import type { Env } from '../../../index';
 import { manageConnections } from '../../../tools/admin/manage_connections';
 import { manageFeeds } from '../../../tools/admin/manage_feeds';
 import { createAuthProfile } from '../../../utils/auth-profiles';
+import { ensureConnectorInstalled } from '../../../utils/ensure-connector-installed';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -47,7 +48,11 @@ async function seedManagedConnector(opts: {
   visibility: 'public' | 'private';
   /** Managed oauth_app state: 'active' (default) | 'revoked' | 'absent'. */
   appState?: 'active' | 'revoked' | 'absent';
-  envCredentialKeys?: { clientId: string; clientSecret: string };
+  /**
+   * Install the bundled `reddit` catalog connector instead of a workspace-authored
+   * one. Only a catalog route may provision its app from server env.
+   */
+  catalog?: boolean;
   /** Name the org in LOBU_MANAGED_AUTH_ORGS (default true). */
   provider?: boolean;
 }) {
@@ -58,6 +63,11 @@ async function seedManagedConnector(opts: {
     visibility: opts.visibility,
   });
   if (opts.provider ?? true) process.env.LOBU_MANAGED_AUTH_ORGS = org.slug;
+
+  if (opts.catalog) {
+    await ensureConnectorInstalled({ organizationId: org.id, connectorKey: 'reddit' });
+    return { org, user, ctx, connectorKey: 'reddit', feedKey: 'inbox' };
+  }
 
   const connectorKey = 'demo.oauth';
   await createTestConnectorDefinition({
@@ -72,8 +82,8 @@ async function seedManagedConnector(opts: {
           requiredScopes: ['read'],
           authorizationUrl: 'https://demo.example/authorize',
           tokenUrl: 'https://demo.example/token',
-          clientIdKey: opts.envCredentialKeys?.clientId ?? 'DEMO_CLIENT_ID',
-          clientSecretKey: opts.envCredentialKeys?.clientSecret ?? 'DEMO_CLIENT_SECRET',
+          clientIdKey: 'DEMO_CLIENT_ID',
+          clientSecretKey: 'DEMO_CLIENT_SECRET',
         },
       ],
     },
@@ -95,7 +105,7 @@ async function seedManagedConnector(opts: {
     });
   }
 
-  return { org, user, ctx, connectorKey };
+  return { org, user, ctx, connectorKey, feedKey: 'items' };
 }
 
 describe('Stage 3 — managed-connect creates a consent-only connection', () => {
@@ -147,12 +157,12 @@ describe('Stage 3 — managed-connect creates a consent-only connection', () => 
   });
 
   it('the first env-backed connect is consent_only when it provisions the managed app', async () => {
-    const clientIdKey = 'MANAGED_FIRST_CONNECT_CLIENT_ID';
-    const clientSecretKey = 'MANAGED_FIRST_CONNECT_CLIENT_SECRET';
-    const { ctx, connectorKey } = await seedManagedConnector({
+    const clientIdKey = 'REDDIT_CLIENT_ID';
+    const clientSecretKey = 'REDDIT_CLIENT_SECRET';
+    const { ctx, connectorKey, feedKey } = await seedManagedConnector({
       visibility: 'public',
       appState: 'absent',
-      envCredentialKeys: { clientId: clientIdKey, clientSecret: clientSecretKey },
+      catalog: true,
     });
     process.env[clientIdKey] = 'managed-first-connect-client';
     process.env[clientSecretKey] = 'managed-first-connect-secret';
@@ -176,7 +186,7 @@ describe('Stage 3 — managed-connect creates a consent-only connection', () => 
       expect(connRows[0]?.config?.consent_only).toBe(true);
 
       const feedResult = (await manageFeeds(
-        { action: 'create_feed', connection_id: connectionId, feed_key: 'items' },
+        { action: 'create_feed', connection_id: connectionId, feed_key: feedKey },
         TEST_ENV,
         ctx
       )) as { error?: string };
@@ -213,14 +223,11 @@ describe('Stage 3 — managed-connect creates a consent-only connection', () => 
   ] as const)(
     'a PUBLIC org not named in LOBU_MANAGED_AUTH_ORGS with %s is an ordinary connection that can have feeds',
     async (_label, appState) => {
-      const envCredentialKeys = {
-        clientId: 'ORDINARY_PUBLIC_CLIENT_ID',
-        clientSecret: 'ORDINARY_PUBLIC_CLIENT_SECRET',
-      };
-      const { ctx, connectorKey } = await seedManagedConnector({
+      const envCredentialKeys = { clientId: 'REDDIT_CLIENT_ID', clientSecret: 'REDDIT_CLIENT_SECRET' };
+      const { ctx, connectorKey, feedKey } = await seedManagedConnector({
         visibility: 'public',
         appState,
-        envCredentialKeys,
+        catalog: appState === 'absent',
         provider: false,
       });
       process.env.LOBU_MANAGED_AUTH_ORGS = 'some-other-provider';
@@ -243,7 +250,7 @@ describe('Stage 3 — managed-connect creates a consent-only connection', () => 
         expect(connRows[0]?.config?.consent_only).toBeUndefined();
 
         const feedResult = (await manageFeeds(
-          { action: 'create_feed', connection_id: result.connection_id, feed_key: 'items' },
+          { action: 'create_feed', connection_id: result.connection_id, feed_key: feedKey },
           TEST_ENV,
           ctx
         )) as { error?: string };
