@@ -180,7 +180,6 @@ interface ChildEntityRow {
   id: number;
   name: string;
   entity_type: string;
-  market: string | null;
   content_count: number;
 }
 
@@ -357,7 +356,6 @@ export const UnifiedSearchResultSchema = Type.Object({
         id: Type.Integer(),
         name: Type.String(),
         type: Type.String(),
-        market: Type.Union([Type.String(), Type.Null()]),
         content_count: Type.Integer(),
         parent_entity_id: Type.Integer(),
         workspace_slug: Type.String(),
@@ -2608,7 +2606,7 @@ async function searchWorkspaceImpl(
   }
 
   logger.info(
-    `[search] Querying entities for "${query ?? '(vector)'}" (entity_type=${args.entity_type}, fuzzy=${args.fuzzy}, market=${args.market}, has_embedding=${!!args.query_embedding})`
+    `[search] Querying entities for "${query ?? '(vector)'}" (entity_type=${args.entity_type}, fuzzy=${args.fuzzy}, has_embedding=${!!args.query_embedding})`
   );
 
   // Matching a member on an email the response redacts confirms that email, so
@@ -2742,7 +2740,6 @@ const entityJoinsSql = (parentReadPredicate = 'TRUE') => `
  * Query entities by name with optional filters
  * - entity_type: filter by specific type
  * - parent_id: filter by specific parent
- * - category, market: additional filters
  * - query_embedding: vector similarity search
  * - metadata_filter: key-value metadata conditions
  * - scope: organization and connection-visibility principal
@@ -2891,15 +2888,6 @@ async function queryEntities(
 
   if (args.entity_type) conditions.push(`et.slug = $${addParam(args.entity_type)}`);
   if (args.parent_id) conditions.push(`e.parent_id = $${addParam(args.parent_id)}`);
-  if (args.category)
-    conditions.push(`e.metadata::jsonb->>'category' = $${addParam(args.category)}`);
-  if (args.market) {
-    const idx = addParam(args.market);
-    conditions.push(
-      `(e.metadata::jsonb->>'main_market' = $${idx} OR e.metadata::jsonb->>'market' = $${idx})`
-    );
-  }
-
   // Metadata filter: arbitrary key-value conditions
   if (args.metadata_filter) {
     for (const [key, value] of Object.entries(args.metadata_filter)) {
@@ -3182,7 +3170,6 @@ async function formatEntityResult(
         e.id,
         e.name,
         et.slug AS entity_type,
-        e.metadata::jsonb->>'market' as market,
         CASE WHEN $1::boolean THEN
           COALESCE(
             (SELECT COUNT(*) FROM (
@@ -3205,7 +3192,6 @@ async function formatEntityResult(
       id: Number(row.id),
       name: row.name,
       type: row.entity_type,
-      market: row.market,
       content_count: Number(row.content_count),
       parent_entity_id: primaryEntity.id,
       workspace_slug:
