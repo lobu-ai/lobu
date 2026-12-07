@@ -161,6 +161,21 @@ function optionalString(value: unknown, name: string): string | null {
 	return value.trim();
 }
 
+/** `/explain`'s optional sample call input: a JSON object, at most 16 KB. */
+function sampleInput(value: string | undefined): Record<string, unknown> {
+	if (value === undefined) return {};
+	let parsed: unknown;
+	try {
+		if (Buffer.byteLength(value, "utf8") > 16 * 1024) throw new Error();
+		parsed = JSON.parse(value);
+	} catch {
+		throw new Error("input must be a JSON object of at most 16 KB.");
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+		throw new Error("input must be a JSON object of at most 16 KB.");
+	return parsed as Record<string, unknown>;
+}
+
 function optionalId(value: unknown, name: string): number | null {
 	if (value === undefined || value === null) return null;
 	const id = typeof value === "number" ? value : typeof value === "string" && /^[0-9]+$/.test(value) ? Number(value) : NaN;
@@ -396,8 +411,10 @@ export async function explainPermissionPolicy(c: Context) {
 	let operationKey: string | null;
 	let agentId: string | null;
 	let appKey: string | null;
+	let input: Record<string, unknown>;
 	try {
 		connectionId = optionalId(c.req.query("connection_id"), "connection_id");
+		input = sampleInput(c.req.query("input"));
 		automationId = optionalId(c.req.query("automation_id"), "automation_id");
 		operationKey = optionalString(c.req.query("operation_key"), "operation_key");
 		agentId = optionalString(c.req.query("agent_id"), "agent_id");
@@ -423,6 +440,8 @@ export async function explainPermissionPolicy(c: Context) {
 		appId: appKey,
 	});
 	const result = await resolveConnectorPolicy({ organizationId, connectionId, operation: resolved.operation, actor });
-	const [limits]=await limitsForTargets(sql,organizationId,[{key:qualifiedOperationKey(resolved.connection.connector_key,resolved.operation.operation_key),connectionId}],"manager");
+	// Custom usage limits are evaluated for the sample input; nothing is charged.
+	const [limits]=await limitsForTargets(sql,organizationId,[{key:qualifiedOperationKey(resolved.connection.connector_key,resolved.operation.operation_key),connectionId}],"manager",new Set(),
+		{input,caller:{kind:actor.kind,id:actor.id}});
 	return c.json({ effect: result.effect, rule_ids: result.ruleIds, reason: result.reason, limits });
 }

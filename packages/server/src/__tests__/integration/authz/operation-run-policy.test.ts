@@ -6,7 +6,8 @@ import {
   resolveRunConnectorPolicy,
 } from '../../../authz/operation-run-policy';
 import { quotaCounterKey, type QuotaRule } from '../../../authz/operation-quota';
-import { quotaRefusalMessage } from '../../../authz/operation-quota-admission';
+import { evaluateRunPolicies, quotaRefusalMessage } from '../../../authz/operation-quota-admission';
+import { PolicyEvaluationNeeded } from '../../../policies/custom';
 import type { Env } from '../../../index';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
 import { getOperationForConnection } from '../../../operations/connector-operations';
@@ -311,6 +312,45 @@ describe('operation policy at durable dispatch', () => {
     expect(row).toMatchObject({status:'pending',approval_status:'approved',claimed_by:null});
     expect(row.run_metadata).not.toHaveProperty('error_code');
   },15_000);
+  it('evaluates a custom usage limit outside the claim, and sends a claim with a stale result back',async()=>{
+    const budget_id=crypto.randomUUID();
+    const source='export default ({ call, config }) => call.input.mode === "bulk" ? { key: "bulk", max: config.max, window: { kind: "fixed", seconds: 3600 } } : null;';
+    const [p]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+      VALUES(${organizationId},'connector_action','guardrail','operation_quota',
+        ${sql.json([{budget_id,policy:'custom',targets:[{operation_key:qualifiedOperationKey(connectorKey,'perform')}],source,config:{max:1}}])}) RETURNING id`;
+    await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${p.id},'execute','deny')`;
+    const withInput=async(input:Record<string,unknown>)=>{
+      const id=await run({approval:'approved'});
+      await sql`UPDATE runs SET action_input=${sql.json(input)} WHERE id=${id}`;
+      return id;
+    };
+    const counters=()=>sql`SELECT key,count FROM rate_limits WHERE key LIKE ${'%'+budget_id+'%'}`;
+    // The claim never runs the file: without a stored result it is sent back, having changed nothing.
+    const queued=await withInput({mode:'bulk'});
+    await expect(admit(queued)).rejects.toBeInstanceOf(PolicyEvaluationNeeded);
+    expect(await state(queued)).toMatchObject({status:'pending',approval_status:'approved'});
+    expect(await counters()).toEqual([]);
+    // The worker poll evaluates outside its claim transaction, then claims once.
+    const app=new Hono<{ Bindings: Env }>();
+    app.use('*',async(c,next)=>{c.set('workerAuthMode','trusted');c.set('workerUserId',null);c.set('workerOrgIds',null);await next();});
+    app.post('/poll',pollWorkerJob);
+    const polled=await (await app.request('/poll',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({worker_id:'policy-custom-worker',capabilities:{},wait_seconds:0})},{} as Env)).json();
+    expect(polled).toMatchObject({run_id:queued});
+    expect(await counters()).toEqual([{key:expect.stringContaining('"k:bulk"'),count:1}]);
+    const [claimed]=await sql`SELECT run_metadata FROM runs WHERE id=${queued}`;
+    expect(claimed.run_metadata.policy_evaluations[budget_id]).toMatchObject({hash:expect.any(String),limit:{key:'bulk',max:1}});
+    // An input changed after evaluation (an approver's edit) makes the stored result stale.
+    const edited=await withInput({mode:'single'});
+    await evaluateRunPolicies(organizationId,edited);
+    await sql`UPDATE runs SET action_input=${sql.json({mode:'bulk'})} WHERE id=${edited}`;
+    await expect(admit(edited)).rejects.toBeInstanceOf(PolicyEvaluationNeeded);
+    await evaluateRunPolicies(organizationId,edited);
+    expect(await admit(edited)).toBe(false);
+    const [refused]=await sql`SELECT status,run_metadata FROM runs WHERE id=${edited}`;
+    expect(refused).toMatchObject({status:'cancelled',run_metadata:{error_code:'RATE_LIMITED',operation_quota_receipt:{reason:'quota_exhausted'}}});
+    expect(await counters()).toEqual(expect.arrayContaining([{key:expect.stringContaining('"k:bulk","used"'),count:1},{key:expect.stringContaining('"k:bulk","refused"'),count:1}]));
+  });
   it('sweeps every expired counter and history row, not one batch per tick',async()=>{
     await sql`INSERT INTO rate_limits(key,count,window_started_at,expires_at)
       SELECT 'sweep-test:'||g,1,now()-interval '2 hours',now()-interval '1 hour' FROM generate_series(1,5001) g`;

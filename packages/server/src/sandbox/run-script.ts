@@ -52,6 +52,12 @@ export interface RunLimits {
 	traceBytes?: number;
 	/** Single-message cap for host↔guest bridge traffic; a larger message terminates the run. */
 	messageBytes?: number;
+	/**
+	 * Budget for the guest's own execution, started when the compiled script
+	 * starts running. Loading the runtime and compiling stay under `timeoutMs`
+	 * only, so a cold process never spends a short guest budget on esbuild.
+	 */
+	guestTimeoutMs?: number;
 }
 
 /** What the host kept when a return value exceeded `outputBytes` and became a preview. */
@@ -197,7 +203,7 @@ interface RunScriptResult {
 	sdkCalls: number;
 }
 
-const DEFAULT_LIMITS: Required<RunLimits> = {
+const DEFAULT_LIMITS: Required<Omit<RunLimits, "guestTimeoutMs">> = {
 	memoryMb: 64,
 	timeoutMs: 60_000,
 	sdkCallQuota: 200,
@@ -599,8 +605,13 @@ function clampNumber(
 	return Math.max(min, Math.min(n ?? fallback, max));
 }
 
-function clampLimits(limits?: RunLimits): Required<RunLimits> {
+function clampLimits(
+	limits?: RunLimits,
+): Required<Omit<RunLimits, "guestTimeoutMs">> & { guestTimeoutMs?: number } {
 	return {
+		...(limits?.guestTimeoutMs === undefined
+			? {}
+			: { guestTimeoutMs: clampNumber(limits.guestTimeoutMs, 1, 1, MAX_SCRIPT_TIMEOUT_MS) }),
 		memoryMb: clampNumber(
 			limits?.memoryMb,
 			DEFAULT_LIMITS.memoryMb,
@@ -1235,12 +1246,17 @@ export async function runScript(
 		() => terminateRun("TimeoutError", timeoutMessage),
 		Math.max(0, deadline - Date.now()),
 	);
+	// Armed when the guest starts running; see `RunLimits.guestTimeoutMs`.
+	let guestDeadline = Number.POSITIVE_INFINITY;
+	let guestTimer: ReturnType<typeof setTimeout> | undefined;
+	const guestTimeoutMessage = `TimeoutError: script exceeded its ${limits.guestTimeoutMs}ms execution budget`;
 	options.abortSignal?.addEventListener("abort", onCallerAbort, { once: true });
 	if (options.abortSignal?.aborted) onCallerAbort();
 
 	function finishRun(): void {
 		finished = true;
 		clearTimeout(abortTimer);
+		clearTimeout(guestTimer);
 		options.abortSignal?.removeEventListener("abort", onCallerAbort);
 		// Close the host scope on success too: detached guest promises must not
 		// dispatch later, and abort-aware handlers must release their resources.
@@ -1783,9 +1799,16 @@ export async function runScript(
 			throw error;
 		});
 		assertActive();
+		if (limits.guestTimeoutMs !== undefined) {
+			guestDeadline = Date.now() + limits.guestTimeoutMs;
+			guestTimer = setTimeout(
+				() => terminateRun("TimeoutError", guestTimeoutMessage),
+				limits.guestTimeoutMs,
+			);
+		}
 		const returnJson = await raceAbort(
 			script.run(context, {
-				timeout: Math.max(1, deadline - Date.now()),
+				timeout: Math.max(1, Math.min(deadline, guestDeadline) - Date.now()),
 				promise: true,
 				copy: true,
 			}) as Promise<string | null>,
@@ -1904,6 +1927,8 @@ export async function runScript(
 			terminateRun("OutOfMemory", outOfMemoryMessage);
 		} else if (!terminated && Date.now() >= deadline) {
 			terminateRun("TimeoutError", timeoutMessage);
+		} else if (!terminated && Date.now() >= guestDeadline) {
+			terminateRun("TimeoutError", guestTimeoutMessage);
 		}
 		const e = terminated ? terminalError() : err;
 		return {

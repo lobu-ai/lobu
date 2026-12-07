@@ -8,6 +8,11 @@ export interface PolicyCall {
   /** The stored input dispatch sends. */
   input: Record<string, unknown>;
   caller: { kind: string | null; id: string | null };
+  /**
+   * The verified person behind the call. Always null until the per-person
+   * option (contract C3) stamps one on the run at admission.
+   */
+  person: null;
   now: Date;
 }
 
@@ -17,7 +22,8 @@ export interface PolicyCall {
  * policy returns for the same call starts a new balance.
  */
 export interface PolicyLimit {
-  key: "pooled" | number;
+  /** A usage limit's shared counter or connection id; a custom file's key, prefixed `k:`. */
+  key: "pooled" | number | `k:${string}`;
   max: number;
   window: QuotaRule["window"];
 }

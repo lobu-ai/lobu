@@ -1,5 +1,6 @@
 import { createSpan } from '@lobu/core';
 import { admitOperationQuota } from './operation-quota-admission';
+import { PolicyEvaluationNeeded } from '../policies/custom';
 import { BROWSER_VERIFY_OPERATION } from '@lobu/connector-sdk';
 import { resolveAutomationConnectionVisibilityUserId } from './automation-connection-visibility';
 import { connectionBrowserGrant } from '../connectors/browser-resource';
@@ -227,7 +228,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   // The run's row is locked: replay what was classified before, never call out.
   const policy = await resolveRunConnectorPolicy({ ...params, destination: { live: false, seen: params.destination?.seen ?? [] } });
   if (policy === null) return true;
-  let unreadableQuota: string | undefined;
+  let quotaRefusal: string | undefined;
   if (runClearedHold(policy.effect, run)) {
     if (policy.reason === 'parent_approval' || run.dry_run) return true;
     const span = createSpan('operation.quota.admission', {
@@ -237,9 +238,10 @@ export async function applyRunConnectorPolicyAtClaim(params: {
       const admitted = await admitOperationQuota(sql, organizationId, run, params.deferEmptyQuotaReceipt, span);
       span?.setAttribute('lobu.operation.admitted', admitted === true);
       if (typeof admitted === 'boolean') return admitted;
-      unreadableQuota = admitted.unreadable;
+      quotaRefusal = admitted.refused;
     } catch (err) {
       span?.setAttribute('lobu.operation.lock_timeout', (err as { code?: string }).code === '55P03');
+      span?.setAttribute('lobu.operation.policy_evaluation_needed', err instanceof PolicyEvaluationNeeded);
       throw err;
     } finally {
       span?.end();
@@ -248,9 +250,10 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   // An unconfirmed Check reaching a claim was admitted under a laxer policy.
   // Its requester is no longer in the loop, so it parks for a person.
 
-  // An unreadable usage limit settles the run like a Block, never retried by the next claim.
-  const blocked = policy.effect === 'deny' || unreadableQuota !== undefined;
-  const message = unreadableQuota ?? (blocked
+  // An unreadable usage limit, or a failing custom one under Block, settles the
+  // run like a Block, never retried by the next claim.
+  const blocked = policy.effect === 'deny' || quotaRefusal !== undefined;
+  const message = quotaRefusal ?? (blocked
     ? policy.reason === 'allowlist' && run.action_key
       ? allowlistRefusal(run.action_key)
       : `Current policy blocks this operation${connectorPolicyNoteSuffix(policy)}`
@@ -277,7 +280,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   const status = blocked ? 'rejected' : 'pending_approval';
   const title = (operation: string) => `${operation} — ${blocked ? 'blocked by policy' : 'pending approval'}`;
   const metadata = {
-    policy: explainConnectorPolicy(unreadableQuota ? { ...policy, effect: 'deny' } : policy, await resolvePolicyPrincipal(sql, organizationId,
+    policy: explainConnectorPolicy(quotaRefusal ? { ...policy, effect: 'deny' } : policy, await resolvePolicyPrincipal(sql, organizationId,
       { kind: run.policy_principal_kind, id: run.policy_principal_id })),
     ...(resolved ? connectorApprovalMetadata(connectionName, resolved.operation, run.action_input ?? {}) : {}),
   };

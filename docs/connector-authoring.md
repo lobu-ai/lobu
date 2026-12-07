@@ -568,6 +568,55 @@ instead gets the full entry (`budget_id`, `per`, `window`, `max_calls`,
 `on_exceed`, `used`, `remaining`, `reset_at`) for a per-connection limit on a
 connection they created.
 
+#### Custom policy files
+
+A rule in the same collection with `policy: "custom"` is a custom policy file:
+`{ policy: "custom", targets, source, config, on_exceed, budget_id? }`. Instead
+of `max_calls`, `per` and `window`, its file decides, call by call, which
+counter the call charges:
+
+```ts
+export const description = "Count only bulk exports";
+export const configSchema = { type: "object", required: ["max"],
+  properties: { max: { type: "integer", minimum: 1, maximum: 10000 } } };
+export default ({ call, config }) => call.input.mode === "bulk"
+  ? { key: "bulk", max: config.max, window: { kind: "calendar", unit: "day", timezone: "UTC" } }
+  : null;
+```
+
+`call` is `{ connector, operation, connection_id, input, caller: { kind, id },
+person, now }`, all read from the stored run; `now` is an ISO string and
+`person` is always `null` for now. The file returns at most one
+`{ key, max, window }` (a `key` of 1–128 characters, `max` and `window` as for
+a usage limit) or `null` to leave the call uncounted. Each `key` is its own
+counter within the entry. `source` is at most 16 KB and is compiled on `PUT`:
+a compiler error, a file without a default export, or a `config` that fails the
+file's exported `configSchema` returns HTTP 400 with the reason. A
+`configSchema` may only use `type`, `properties`, `required`,
+`additionalProperties` (true or false), `items`, `enum`, `const`, the numeric
+and length bounds (`minimum`, `maximum`, `exclusiveMinimum`,
+`exclusiveMaximum`, `multipleOf`, `minLength`, `maxLength`, `minItems`,
+`maxItems`), `title`, `description` and `default`, nested at most 8 levels;
+any other keyword (`pattern`, `format`, `$ref`, `if`, `$async`, …) returns 400.
+A stored entry whose file no longer loads, or whose schema or config is no
+longer accepted, refuses matching calls even under `log`. `GET` returns
+`source` to workspace admins and the files' exported descriptions in
+`descriptions`, by `budget_id`.
+
+The file runs in Lobu's V8 isolate with no SDK, so it cannot keep state, call
+APIs or reach another entry's counter, and it has 50 ms to finish. Lobu runs
+it before the call is claimed, outside the counter locks, and stores the result
+with a hash of the file, its config and the call's facts; the claim only checks
+that the stored result is still current. A file that throws, times out or
+returns something else refuses the call under `deny`, with the entry and the
+file's error in the message and the receipt, and is only recorded under `log`.
+
+Discovery shows a custom entry as `{ on_exceed, conditional: true }`, never its
+source. `GET /api/<workspace>/write-permissions/explain` accepts an optional
+`input` (a JSON object, at most 16 KB) and returns each custom entry's
+`result` (or `error`) for that sample input, with the chosen counter's usage,
+without charging anything.
+
 For binary inputs, use `fileInputSchema` from `@lobu/connector-sdk` on the
 file-valued field, for example `image: fileInputSchema({ maxBytes: 5 * 1024 *
 1024, contentTypes: ["image/png", "image/jpeg"] })`. Callers pass a reusable

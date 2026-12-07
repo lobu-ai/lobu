@@ -20,6 +20,8 @@ import { compileConnectionRowVisibility } from "../../../../authz/connection-vis
 import { allowlistRefusal, type ConnectorPolicyExplanation, type ConnectorPolicyPrincipal, type ConnectorPolicyResult, connectorPolicyNoteSuffix, explainConnectorPolicy, requesterPolicyExplanation, runsWithoutHold } from "../../../../authz/connector-policy";
 import { type ActingPrincipal, resolveActingPrincipal, resolveConnectorPolicy } from "../../../../authz/entity-policy";
 import { POLICY_CLASSIFY_METADATA_KEY, type PolicyClassifyLookup } from "../../../../authz/policy-classify";
+import { evaluateRunPolicies } from "../../../../authz/operation-quota-admission";
+import { isAdmissionRetry, PolicyEvaluationNeeded } from "../../../../policies/custom";
 import { applyRunConnectorPolicyAtClaim, classifyRunDestination, POLICY_PAT_PRINCIPAL_METADATA_KEY, POLICY_PERSON_METADATA_KEY, resolveRunConnectorPolicy } from "../../../../authz/operation-run-policy";
 import { hasClassifiableDestination } from "../../../../authz/destination-audience";
 import { resolvePolicyPrincipal } from "../../../../authz/policy-principal";
@@ -601,17 +603,22 @@ export async function executeOperationInline(
 		? await classifyRunDestination(organizationId, runId)
 		: undefined;
   let admitted: boolean | undefined;
+  let evaluate = false;
   for (let attempt = 0; admitted === undefined; attempt++) {
     try {
+      // A custom usage limit runs here, outside the claim's locks.
+      if (evaluate) await evaluateRunPolicies(organizationId, runId);
       admitted = await getDb().begin(sql => applyRunConnectorPolicyAtClaim({
         organizationId, runId, sql, claimedBy: options.claimedBy, destination,
       }));
     } catch (err) {
-      // A usage-limit counter stayed locked past its lock_timeout. Nothing
-      // was charged or run; the next attempt starts a fresh transaction.
-      if ((err as {code?:string}).code !== "55P03") throw err;
+      // A usage-limit counter stayed locked past its lock_timeout, a custom
+      // limit needs a fresh result, or the isolate could not run. Nothing was
+      // charged or run; the next attempt starts a fresh transaction.
+      if (!isAdmissionRetry(err)) throw err;
       if (attempt === ADMISSION_LOCK_RETRIES) return deferInlineAdmission(runId, organizationId, operation, options);
-      await new Promise((resolve) => setTimeout(resolve, 50 + Math.random() * 150));
+      evaluate = err instanceof PolicyEvaluationNeeded;
+      if (!evaluate) await new Promise((resolve) => setTimeout(resolve, 50 + Math.random() * 150));
     }
   }
 	if (!admitted) {
