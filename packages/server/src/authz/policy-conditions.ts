@@ -57,7 +57,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** RFC 6901 tokens of a pointer, or null when it is not one. "" is the whole input. */
-function pointerTokens(pointer: string): string[] | null {
+export function pointerTokens(pointer: string): string[] | null {
 	if (pointer === "") return [];
 	if (!pointer.startsWith("/") || pointer.length > MAX_POINTER_LENGTH) return null;
 	const tokens: string[] = [];
@@ -87,7 +87,7 @@ function isArrayIndex(token: string): boolean {
 }
 
 /** The value a pointer names in `input`, or undefined when it is missing. */
-function resolvePointer(input: unknown, tokens: readonly string[]): unknown {
+export function resolvePointer(input: unknown, tokens: readonly string[]): unknown {
 	let current: unknown = input;
 	for (const token of tokens) {
 		if (Array.isArray(current)) {

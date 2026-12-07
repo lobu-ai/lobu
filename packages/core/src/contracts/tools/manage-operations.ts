@@ -520,6 +520,8 @@ const OperationLimitWindowSchema = Type.Union([
     ]),
     timezone: Type.String(),
   }),
+  /** At least `seconds` between calls: an admitted call opens the gap. */
+  Type.Object({ kind: Type.Literal("gap"), seconds: Type.Integer() }),
 ]);
 const OperationLimitCounterSchema = Type.Union([
   Type.Literal("used"),
@@ -532,16 +534,23 @@ const OperationLimitCounterSchema = Type.Union([
  * (`execution_targets[].limits[]`). A workspace manager, or the owner of a
  * per-connection limit's connection, sees the budget and its usage; any other
  * caller sees only whether a blocking limit is exhausted and when it resets.
+ * A limit kept per person shows every caller their own counter.
  * A custom policy file's entry is `conditional`: whether a call counts depends
  * on the call, so discovery shows only its Block/Log choice.
  */
 export const OperationTargetLimitSchema = Type.Union([
   Type.Object({
     budget_id: Type.String(),
-    per: Type.Union([Type.Literal("pooled"), Type.Literal("connection")]),
+    per: Type.Union([
+      Type.Literal("pooled"),
+      Type.Literal("connection"),
+      Type.Literal("person"),
+    ]),
     window: OperationLimitWindowSchema,
     max_calls: Type.Integer(),
     on_exceed: Type.Union([Type.Literal("deny"), Type.Literal("log")]),
+    /** Each different value at this input pointer counts once per window. */
+    count_by: Type.Optional(Type.Object({ field: Type.String() })),
     used: Type.Integer(),
     remaining: Type.Integer(),
     reset_at: Type.String(),
@@ -551,6 +560,19 @@ export const OperationTargetLimitSchema = Type.Union([
     over: Type.Optional(Type.Integer()),
     /** Counters that reached their ceiling: the true value is at least the one shown. */
     at_least: Type.Optional(Type.Array(OperationLimitCounterSchema)),
+  }),
+  /**
+   * Managers only: a limit kept per person when the call has no verified
+   * person to count against. Block refuses such a call; Log records it as over.
+   */
+  Type.Object({
+    budget_id: Type.String(),
+    per: Type.Literal("person"),
+    window: OperationLimitWindowSchema,
+    max_calls: Type.Integer(),
+    on_exceed: Type.Union([Type.Literal("deny"), Type.Literal("log")]),
+    count_by: Type.Optional(Type.Object({ field: Type.String() })),
+    no_person: Type.Literal(true),
   }),
   Type.Object({ on_exceed: Type.Literal("log") }),
   Type.Object({
@@ -571,6 +593,8 @@ export const OperationTargetLimitSchema = Type.Union([
           key: Type.String(),
           max: Type.Integer(),
           window: OperationLimitWindowSchema,
+          /** The distinct value this call is counted by: one already seen in the window costs nothing. */
+          once: Type.Optional(Type.Unknown()),
         }),
       ])
     ),

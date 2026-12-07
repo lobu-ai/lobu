@@ -10,6 +10,7 @@ import {
   matchesQuota,
   quotaMetrics,
   quotaUsage,
+  quotaWindow,
   readQuotaRules,
 } from "./operation-quota";
 
@@ -30,15 +31,19 @@ export async function loadQuotaUsage(sql: DbClient, org: string, subjects: Subje
 /** A sample call for `/explain`: custom files are evaluated for it, never charged. */
 type LimitSample = Pick<PolicyCall, "input" | "caller">;
 
-/** Targets have already passed catalog visibility and pagination. */
+/**
+ * Targets have already passed catalog visibility and pagination. `person` is
+ * the caller's verified person (`resolvePolicyPerson`): a limit kept per
+ * person shows them their own counter.
+ */
 export async function limitsForTargets(
   sql: DbClient,
   org: string,
   targets: { key: string; connectionId: number }[],
   authority: "manager" | "restricted" | "owner",
-  owned: ReadonlySet<number> = new Set(),
-  sample?: LimitSample,
+  options: { owned?: ReadonlySet<number>; person?: string | null; sample?: LimitSample } = {},
 ): Promise<OperationTargetLimit[][]> {
+  const { owned = new Set<number>(), person = null, sample } = options;
   const rules = targets.length ? (await readQuotaRules(sql, org)).rules : [];
   const matches = targets.map((t) => rules.filter((r) => matchesQuota(r, t.key, t.connectionId)));
   // Discovery has no call, so a custom entry's counter is unknown; only a sample evaluates it.
@@ -48,7 +53,7 @@ export async function limitsForTargets(
       for (const entry of group) {
         if (!isCustomQuota(entry)) continue;
         const [connector, operation] = targets[i]!.key.split("::") as [string, string];
-        const call = { connector, operation, connection_id: targets[i]!.connectionId, ...sample, person: null, now: new Date() };
+        const call = { connector, operation, connection_id: targets[i]!.connectionId, ...sample, person, now: new Date() };
         evaluations.set(`${i}:${entry.budget_id}`, await runCustomPolicy(entry, call).catch((err) => {
           if (err instanceof PolicyRuntimeUnavailable) return { error: err.message };
           throw err;
@@ -57,11 +62,11 @@ export async function limitsForTargets(
   const subjects = matches.map((group, i) =>
     group.map((rule): Subject | null => {
       if (!isCustomQuota(rule)) {
-        const limit = usageLimit({ connection_id: targets[i]!.connectionId }, rule);
+        const limit = usageLimit({ connection_id: targets[i]!.connectionId, person }, rule);
         return limit && { budget_id: rule.budget_id, limit };
       }
       const evaluation = evaluations.get(`${i}:${rule.budget_id}`);
-      if (!evaluation || "error" in evaluation || !evaluation.limit) return null;
+      if (!evaluation || "error" in evaluation || !evaluation.limit || evaluation.limit.once === null) return null;
       const { key, max, window } = evaluation.limit;
       return { budget_id: rule.budget_id, limit: { key: `k:${key}`, max, window } };
     }),
@@ -82,11 +87,27 @@ export async function limitsForTargets(
           ...(subject ? { ...totals, refused, over, ...(at_least ? { at_least } : {}) } : {}),
         };
       }
-      const totals = usage(subject!);
-      // An owner sees the full limit when its counter is their own connection's.
-      const scope = subject?.limit.key;
-      if (authority === "manager" || (authority === "owner" && typeof scope === "number" && owned.has(scope))) {
-        const { budget_id, per, window, max_calls, on_exceed } = rule;
+      // A limit kept per person has no counter for a caller with no person: Block refuses their calls.
+      // A manager still sees the whole limit, without counts.
+      if (!subject) {
+        if (authority === "manager") {
+          const { budget_id, window, max_calls, on_exceed, count_by } = rule;
+          return { budget_id, per: "person" as const, window, max_calls, on_exceed, ...(count_by ? { count_by } : {}), no_person: true as const };
+        }
+        return rule.on_exceed === "log"
+          ? { on_exceed: "log" }
+          : { on_exceed: "deny", exhausted: true, reset_at: quotaWindow(rule.window, new Date()).end };
+      }
+      const totals = usage(subject);
+      // An owner sees the full limit when its counter is their own connection's,
+      // and every caller sees a limit kept per person on their own counter.
+      const scope = subject.limit.key;
+      if (
+        authority === "manager" ||
+        rule.per === "person" ||
+        (authority === "owner" && typeof scope === "number" && owned.has(scope))
+      ) {
+        const { budget_id, per, window, max_calls, on_exceed, count_by } = rule;
         const { refused, over, at_least, ...publicTotals } = totals;
         return {
           budget_id,
@@ -94,6 +115,7 @@ export async function limitsForTargets(
           window,
           max_calls,
           on_exceed,
+          ...(count_by ? { count_by } : {}),
           ...publicTotals,
           ...(authority === "manager"
             ? { refused, over, ...(at_least ? { at_least } : {}) }

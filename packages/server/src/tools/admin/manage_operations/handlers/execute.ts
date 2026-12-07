@@ -26,6 +26,7 @@ import { applyRunConnectorPolicyAtClaim, classifyRunDestination, POLICY_PAT_PRIN
 import { hasClassifiableDestination } from "../../../../authz/destination-audience";
 import { resolvePolicyPrincipal } from "../../../../authz/policy-principal";
 import { isPersonInWebApp } from "../../../../auth/direct-user-context";
+import { POLICY_PERSON_ID_METADATA_KEY, resolvePolicyPerson } from "../../../../authz/policy-person";
 import { authzScopeFromToolContext } from "../../../../authz/scope";
 import { type DbClient, getDb } from "../../../../db/client";
 import { chatAccessOfToolContext, DEVICE_ACCESS_REFUSED, decideDeviceAccess } from "../../../../authz/device-access";
@@ -1076,6 +1077,8 @@ export async function handleExecute(
 	_env: Env,
 	delegation?: {
 		actor: ActingPrincipal;
+		/** The person stamped on the parent run, whom its connector's calls count against. */
+		person: string | null;
 		assertActive: (sql: DbClient) => Promise<void>;
 	},
 	/**
@@ -1233,6 +1236,9 @@ export async function handleExecute(
 	// Rules stop agents, apps and Automations, never a person in the web app.
 	// A delegated step answers to the parent run's requester instead.
 	const person = !delegation && isPersonInWebApp(ctx);
+	// Who a per-person usage limit counts this call against; a delegated step
+	// counts against its parent's person.
+	const personId = delegation ? delegation.person : await resolvePolicyPerson(sql, ctx, actor);
 	// Classify the same normalized input that the run persists and replays.
 	const preparedFiles = await prepareOperationFiles(input, operation.input_schema, ctx);
 	input = preparedFiles.input;
@@ -1318,6 +1324,7 @@ export async function handleExecute(
 		...runMetadata,
 		...(patPrincipalId ? { [POLICY_PAT_PRINCIPAL_METADATA_KEY]: patPrincipalId } : {}),
 		...(person ? { [POLICY_PERSON_METADATA_KEY]: true } : {}),
+		...(personId ? { [POLICY_PERSON_ID_METADATA_KEY]: personId } : {}),
 		...(classify.results.length > 0 ? { [POLICY_CLASSIFY_METADATA_KEY]: classify.results } : {}),
 		approval_notification: notificationContext,
 		source_attribution: requestSourceAttribution(ctx),

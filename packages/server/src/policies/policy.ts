@@ -9,10 +9,10 @@ export interface PolicyCall {
   input: Record<string, unknown>;
   caller: { kind: string | null; id: string | null };
   /**
-   * The verified person behind the call. Always null until the per-person
-   * option (contract C3) stamps one on the run at admission.
+   * The verified person behind the call, stamped on the run at admission
+   * (`resolvePolicyPerson`), or null when there is none.
    */
-  person: null;
+  person: string | null;
   now: Date;
 }
 
@@ -22,10 +22,18 @@ export interface PolicyCall {
  * policy returns for the same call starts a new balance.
  */
 export interface PolicyLimit {
-  /** A usage limit's shared counter or connection id; a custom file's key, prefixed `k:`. */
-  key: "pooled" | number | `k:${string}`;
+  /**
+   * A usage limit's shared counter, connection id or person (prefixed `p:`);
+   * a custom file's key, prefixed `k:`.
+   */
+  key: "pooled" | number | `p:${string}` | `k:${string}`;
   max: number;
   window: QuotaRule["window"];
+  /**
+   * Count each different value once per window: a value the counter has
+   * already seen costs nothing, a new one costs one call. Never null.
+   */
+  once?: unknown;
 }
 
 /**
