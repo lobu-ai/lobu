@@ -1648,7 +1648,7 @@ describe("policies managed in code", () => {
   async function applyDeclared(client: ApplyClient, policies: unknown[], prune = false) {
     const remote = await fetchRemotePolicies(client);
     const desired = mapPolicies(policies);
-    resolvePolicyConnections(desired, await client.listConnections());
+    resolvePolicyConnections(desired, await client.listConnections({ includeManaged: true }));
     const rows = diffPolicies(desired, remote, prune);
     await applyPolicies(client, rows, remote, () => {});
     return rows.map(row => [row.id, row.verb]);
