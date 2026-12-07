@@ -88,10 +88,16 @@ export async function limitsForTargets(
         };
       }
       // A limit kept per person has no counter for a caller with no person: Block refuses their calls.
-      if (!subject)
+      // A manager still sees the whole limit, without counts.
+      if (!subject) {
+        if (authority === "manager") {
+          const { budget_id, window, max_calls, on_exceed, count_by } = rule;
+          return { budget_id, per: "person" as const, window, max_calls, on_exceed, ...(count_by ? { count_by } : {}), no_person: true as const };
+        }
         return rule.on_exceed === "log"
           ? { on_exceed: "log" }
           : { on_exceed: "deny", exhausted: true, reset_at: quotaWindow(rule.window, new Date()).end };
+      }
       const totals = usage(subject);
       // An owner sees the full limit when its counter is their own connection's,
       // and every caller sees a limit kept per person on their own counter.

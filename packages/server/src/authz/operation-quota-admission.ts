@@ -265,6 +265,9 @@ export async function admitOperationQuota(
       decisions: [{ budget_id: personless.budget_id, outcome: "refused" }], ...(errors.length ? { errors } : {}) };
     await sql`UPDATE runs SET run_metadata=coalesce(run_metadata,'{}') || ${sql.json({ operation_quota_receipt: receipt })}::jsonb
       WHERE id=${id} AND organization_id=${org}`;
+    if (personless.keep_call_history)
+      await sql`INSERT INTO operation_quota_decisions(organization_id,budget_id,run_id,outcome,decided_at)
+        VALUES(${org},${personless.budget_id},${id},'refused',${call.now})`;
     return {
       refused: `Usage limit ${entryName(personless)} counts each person, and this call has no verified person, so it is blocked.`,
     };
@@ -345,9 +348,12 @@ async function chargeOperationBudgets(
     const outcome = refusal ? "refused" : full ? "over" : "admitted";
     decisions.push({ budget_id: rule.budget_id, outcome });
     if (rule.keep_call_history) history.push({ budget_id: rule.budget_id, outcome });
-    if (!refusal && !seen) deltas.push({ key: key(rule, "used"), ...period, increment: 1 });
-    if (!refusal && member(rule) !== null) deltas.push({ key: member(rule)!, ...period, increment: 1 });
-    if (outcome !== "admitted") deltas.push({ key: key(rule, outcome), ...period, increment: 1 });
+    // A gap is measured from the latest call that ran, admitted or over a Log
+    // limit, so every executed call opens a new one.
+    const charged = !refusal && rule.window.kind === "gap" ? quotaWindow(rule.window, clock) : period;
+    if (!refusal && !seen) deltas.push({ key: key(rule, "used"), ...charged, increment: 1 });
+    if (!refusal && member(rule) !== null) deltas.push({ key: member(rule)!, ...charged, increment: 1 });
+    if (outcome !== "admitted") deltas.push({ key: key(rule, outcome), ...charged, increment: 1 });
   }
   // A call with no person is over a Log limit kept per person, with no counter to charge.
   if (!refusal)

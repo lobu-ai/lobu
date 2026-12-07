@@ -561,6 +561,19 @@ export const OperationTargetLimitSchema = Type.Union([
     /** Counters that reached their ceiling: the true value is at least the one shown. */
     at_least: Type.Optional(Type.Array(OperationLimitCounterSchema)),
   }),
+  /**
+   * Managers only: a limit kept per person when the call has no verified
+   * person to count against. Block refuses such a call; Log records it as over.
+   */
+  Type.Object({
+    budget_id: Type.String(),
+    per: Type.Literal("person"),
+    window: OperationLimitWindowSchema,
+    max_calls: Type.Integer(),
+    on_exceed: Type.Union([Type.Literal("deny"), Type.Literal("log")]),
+    count_by: Type.Optional(Type.Object({ field: Type.String() })),
+    no_person: Type.Literal(true),
+  }),
   Type.Object({ on_exceed: Type.Literal("log") }),
   Type.Object({
     on_exceed: Type.Literal("deny"),

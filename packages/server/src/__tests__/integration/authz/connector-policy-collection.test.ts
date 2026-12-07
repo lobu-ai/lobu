@@ -16,7 +16,7 @@ import { getOperationForConnection } from "../../../operations/connector-operati
 import { operationOutcomeFollowupKey } from "../../../operations/operation-outcome-followup";
 import { ADMISSION_RETRY_METADATA_KEY, type AdmissionRetryTaskPayload, OPERATION_ADMISSION_RETRY_TASK } from "../../../scheduled/task-definitions";
 import { runOperationAdmissionRetryTask } from "../../../tools/admin/manage_operations/handlers/approvals";
-import { resolveRunConnectorPolicy } from "../../../authz/operation-run-policy";
+import { applyRunConnectorPolicyAtClaim, resolveRunConnectorPolicy } from "../../../authz/operation-run-policy";
 import type { PolicyClassifyLookup, PolicyClassifyResult } from "../../../authz/policy-classify";
 import { predictClassifier, resetPredictClassifierForTests } from "../../../gateway/inference/predict-classifier";
 import { ArtifactStore } from "../../../gateway/files/artifact-store";
@@ -143,6 +143,38 @@ describe("connector policy collection", () => {
     expect((await request("GET",path()+"/"+id+"/calls")).status).toBe(200);
   });
 
+  it("shows a manager the whole per-person limit when there is no person, and keeps a personless refusal in call history",async()=>{
+    const sql=getTestDb();
+    const connectorKey="person-quota-fixture";
+    await createTestConnectorDefinition({ key: connectorKey, name: "Person quota fixture", organization_id: org.id });
+    await sql`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    const connection=await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
+    const route=path()+"?hook=operation_quota";
+    const { revision }=await (await request("GET",route)).json();
+    const limit={targets:[{operation_key:connectorKey+"::lookup"}],per:"person",max_calls:3,window:{kind:"fixed",seconds:3600},
+      count_by:{field:"/customer_id"},keep_call_history:true};
+    const saved=await (await request("PUT",route,{revision,rules:[limit]})).json();
+    const budget_id=saved.rules[0].budget_id;
+    // An Automation whose creator is no longer a member has no person to count against.
+    const former=await createTestUser();
+    await sql`INSERT INTO automations (id, automation_group_id, organization_id, created_by, name, slug)
+      VALUES (7301, 7301, ${org.id}, ${former.id}, 'Personless fixture', 'personless-fixture')`;
+    const explain=async(query:string)=>(await (await request("GET",`/api/${org.slug}/write-permissions/explain?connection_id=${connection.id}&operation_key=lookup${query}`)).json()).limits;
+    const config={budget_id,per:"person",window:limit.window,max_calls:3,on_exceed:"deny",count_by:limit.count_by};
+    expect(await explain("&automation_id=7301")).toEqual([{...config,no_person:true}]);
+    // The admin asking is a person, so they see their own counter.
+    expect(await explain("")).toEqual([expect.objectContaining({...config,used:0,remaining:3})]);
+    // A personless call refused by the Block limit is kept in its call history.
+    const [run]=await sql<{id:number}>`INSERT INTO runs (organization_id, run_type, connection_id, connector_key, connector_version,
+      action_key, action_input, status, approval_status, policy_principal_kind, policy_principal_id, automation_id)
+      VALUES (${org.id}, 'action', ${connection.id}, ${connectorKey}, '1.0.0', 'lookup', ${sql.json({customer_id:"c1"})}, 'pending', 'approved',
+        'automation', 'automation:7301', 7301) RETURNING id`;
+    expect(await sql.begin(tx=>applyRunConnectorPolicyAtClaim({organizationId:org.id,runId:Number(run.id),sql:tx}))).toBe(false);
+    expect((await sql`SELECT status,run_metadata FROM runs WHERE id=${run.id}`)[0]).toMatchObject({status:"cancelled",
+      run_metadata:{operation_quota_receipt:{reason:"no_person",decisions:[{budget_id,outcome:"refused"}]}}});
+    const calls=await (await request("GET",path()+"/"+budget_id+"/calls")).json();
+    expect(calls.calls).toEqual([{run_id:Number(run.id),outcome:"refused",decided_at:expect.any(String)}]);
+  });
   it("lists an unreadable limit by id instead of failing discovery and the collection, and deletes it only when named",async()=>{
     const sql=getTestDb();
     const connectorKey="quota-unreadable";

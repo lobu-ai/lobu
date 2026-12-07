@@ -524,6 +524,28 @@ describe('operation policy at durable dispatch', () => {
     await sql`UPDATE rate_limits SET window_started_at=window_started_at-interval '21 seconds',expires_at=expires_at-interval '21 seconds'
       WHERE key LIKE ${'%'+budget_id+'%'}`;
     expect(await admit(await run({approval:'approved'}))).toBe(true);
+    // Under Log, every call that runs starts the gap again, so it measures from the latest one.
+    const logged=crypto.randomUUID();
+    const [lp]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+      VALUES(${organizationId},'connector_action','guardrail','operation_quota',${sql.json([{budget_id:logged,
+        targets:[{operation_key:qualifiedOperationKey(connectorKey,'scroll')}],per:'pooled',max_calls:1,
+        window:{kind:'gap',seconds:20},keep_call_history:false}])}) RETURNING id`;
+    await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${lp.id},'execute','log')`;
+    const elapse=(seconds:number)=>sql`UPDATE rate_limits SET window_started_at=window_started_at-make_interval(secs=>${seconds}),
+      expires_at=expires_at-make_interval(secs=>${seconds}) WHERE key LIKE ${'%'+logged+'%'}`;
+    const outcome=async()=>{
+      const id=await run({approval:'approved',operation:'scroll'});
+      expect(await admit(id)).toBe(true);
+      return (await sql`SELECT run_metadata FROM runs WHERE id=${id}`)[0].run_metadata.operation_quota_receipt.decisions[0].outcome;
+    };
+    const timeline:[number,string][]=[];
+    for (const [step,seconds] of [[0,0],[15,15],[21,6],[36,15],[57,21]] as const) {
+      if (seconds) await elapse(seconds);
+      timeline.push([step,await outcome()]);
+    }
+    // t=21 is only 6 s after the call at t=15 (the first gap had ended at t=20), and t=36
+    // only 15 s after the call at t=21; t=57 is 21 s after the last call that ran.
+    expect(timeline).toEqual([[0,'admitted'],[15,'over'],[21,'over'],[36,'over'],[57,'admitted']]);
   });
   it('sweeps every expired counter and history row, not one batch per tick',async()=>{
     await sql`INSERT INTO rate_limits(key,count,window_started_at,expires_at)

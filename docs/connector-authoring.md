@@ -547,8 +547,9 @@ A stale revision returns HTTP 409. Each readable limit has:
   with an IANA timezone (weeks start on Monday),
   `{ kind: "fixed", seconds }` from 60 to 31,536,000, or
   `{ kind: "gap", seconds }` from 1 to 86,400 for a minimum gap between calls.
-  A gap needs `max_calls: 1` and can't be combined with `count_by`: each
-  admitted call starts a gap, and a call inside it waits until the gap ends.
+  A gap needs `max_calls: 1` and can't be combined with `count_by`: each call
+  that runs (admitted, or over a `log` limit) starts a new gap, and a call
+  inside it waits until the gap ends.
 - `on_exceed`: `deny` (default) blocks extra calls; `log` lets them run and
   counts them as over the limit.
 - `keep_call_history`: when true (default false), each governed call is kept
@@ -563,7 +564,8 @@ of the workspace, the member who created an Automation for that Automation's
 calls, and otherwise the authenticated person (web session, OAuth token or
 personal access token). A call with no verified person, such as one from an
 unlinked chat sender, is refused by a `deny` limit kept per person and counted
-as over a `log` one. `usage` in `GET` never includes per-person totals.
+as over a `log` one; with `keep_call_history`, either outcome is kept in the
+call history. `usage` in `GET` never includes per-person totals.
 
 More than four limits on one action and connection are rejected. A call is
 counted once, when its run is claimed for dispatch after policy admits it, so
@@ -633,7 +635,10 @@ returns something else refuses the call under `deny`, with the entry and the
 file's error in the message and the receipt, and is only recorded under `log`.
 
 Discovery shows a custom entry as `{ on_exceed, conditional: true }`, never its
-source. `GET /api/<workspace>/write-permissions/explain` accepts an optional
+source. For a limit kept per person, `/explain` answers for the Automation's creator
+(with `automation_id`) or the admin asking; when there is no such person it
+returns the limit's settings with `no_person: true` and no counts.
+`GET /api/<workspace>/write-permissions/explain` accepts an optional
 `input` (a JSON object, at most 16 KB) and returns each custom entry's
 `result` (or `error`) for that sample input, with the chosen counter's usage,
 without charging anything.
