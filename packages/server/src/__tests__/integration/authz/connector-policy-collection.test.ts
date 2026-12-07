@@ -1267,6 +1267,11 @@ describe("policies managed in code", () => {
     const declared = [
       { key: "lookup-budget", kind: "usage_limit", targets: [{ operation: `${connectorKey}::lookup` }], maxCalls: 30,
         window: { calendar: "day", timezone: "Europe/London" }, per: "pooled", onExceed: "block", keepCallHistory: false },
+      // Each person, each different value, and a minimum gap (contract C3).
+      { key: "per-customer", kind: "usage_limit", targets: [{ operation: `${connectorKey}::lookup` }], maxCalls: 5,
+        window: { calendar: "day" }, per: "person", countBy: { field: "/customer_id" } },
+      { key: "pace-exports", kind: "usage_limit", targets: [{ operation: `${connectorKey}::export` }], maxCalls: 1,
+        window: { kind: "gap", seconds: 20 }, onExceed: "log" },
       { key: "ask-before-export", kind: "rule", connector: connectorKey, operation: "export", mode: "ask", note: "Exports need a human." },
       { key: "apps-no-writes", kind: "rule", appliesTo: "apps", category: "write", mode: "block", when: [{ field: "/to", op: "exists" }] },
       { key: "no-secrets-out", kind: "message_rule", hook: "reply_out", mode: "block", when: [{ scan: "secrets", field: "" }] },
@@ -1299,6 +1304,12 @@ describe("policies managed in code", () => {
     const [stored] = (await (await request("GET", path() + "?hook=operation_quota", undefined, pat)).json()).rules
       .filter((rule: { config_key?: string }) => rule.config_key === "bulk-exports");
     expect(stored).toMatchObject({ policy: "custom", budget_id: keyedBudgetId(org.id, "bulk-exports"), config: { max: 20 }, on_exceed: "log" });
+    const options = (await (await request("GET", path() + "?hook=operation_quota", undefined, pat)).json()).rules
+      .filter((rule: { config_key?: string }) => rule.config_key === "per-customer" || rule.config_key === "pace-exports");
+    expect(options).toEqual(expect.arrayContaining([
+      expect.objectContaining({ config_key: "per-customer", per: "person", count_by: { field: "/customer_id" }, max_calls: 5 }),
+      expect.objectContaining({ config_key: "pace-exports", per: "pooled", max_calls: 1, window: { kind: "gap", seconds: 20 }, on_exceed: "log" }),
+    ]));
     const edited = declared.map(entry => entry.key === "ask-before-export" ? { ...entry, mode: "block" }
       : entry.key === "ask-delete-types" ? { ...entry, mode: "block" }
       : entry.key === "bulk-exports" ? { ...entry, config: { max: 5 } } : entry);
