@@ -24,6 +24,7 @@ import type {
 } from "@lobu/connector-sdk";
 import { nixPackageAttrRef } from "@lobu/connector-sdk/nix-package";
 import { resolveBundledAgentToolingMetadata } from "../../utils/connector-catalog";
+import { trustedAppInstallationMethod } from "../installation/app-install-credentials.js";
 import { isCloudMode } from "../../utils/cloud-mode";
 import { getDb } from "../../db/client.js";
 import {
@@ -322,7 +323,15 @@ async function resolveToolingMetadata(
   row: ToolingConnectionRow,
 ): Promise<TrustedToolingMetadata | null> {
   if (!isCloudMode()) {
-    return { tooling: parseAgentTooling(row.agent_tooling), authSchema: row.auth_schema };
+    // The app-installation method names the env vars a lease is minted with,
+    // so a stored definition counts only with the catalog's credential route.
+    const trustedAuthSchema = (await trustedAppInstallationMethod(
+      row.connector_key,
+      row.auth_schema,
+    ))
+      ? row.auth_schema
+      : null;
+    return { tooling: parseAgentTooling(row.agent_tooling), authSchema: trustedAuthSchema };
   }
 
   // Cloud never trusts connector_definitions JSON: the packages, domains and

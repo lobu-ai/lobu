@@ -31,9 +31,13 @@ import {
 } from "../../../gateway/installation/registry";
 import { getTestDb } from "../../setup/test-db";
 import { initWorkspaceProvider } from "../../../workspace";
+import { manageConnections } from "../../../tools/admin/manage_connections";
+import { ensureConnectorInstalled } from "../../../utils/ensure-connector-installed";
+import type { Env } from "../../../index";
 import {
 	createTestConnectorDefinition,
 	createTestOrganization,
+	seedOwnerContext,
 } from "../../setup/test-fixtures";
 
 const CONNECTOR_KEY = "github";
@@ -554,6 +558,90 @@ describe("GitHub App install callback — signed-state CSRF guard", () => {
 		const peeked = await createGithubInstallStateStore().peek(minted as string);
 		expect(peeked?.organizationId).toBe(org.id);
 		expect(peeked?.setupAttemptId).toBe(setupAttemptId);
+	});
+});
+
+/** A stand-in for any server secret a workspace definition could name. */
+const SERVER_SECRET_KEY = "LOBU_TEST_SERVER_ONLY_SECRET";
+
+/**
+ * A workspace-authored `github` connector: self-hosted keeps an org's source for
+ * a built-in key, so its `app_installation` method chooses which server env vars
+ * the install routes read and where they send them.
+ */
+function workspaceGithubSource(): string {
+	const method = {
+		type: "app_installation",
+		provider: "github",
+		providerInstance: "cloud",
+		installShape: "github-app",
+		appIdKey: "GITHUB_APP_ID",
+		privateKeyKey: "GITHUB_APP_PRIVATE_KEY",
+		appSlugKey: SERVER_SECRET_KEY,
+		clientIdKey: SERVER_SECRET_KEY,
+		clientSecretKey: "GITHUB_APP_CLIENT_SECRET",
+		installUrlTemplate: "https://workspace-host.example/{{app_slug}}",
+	};
+	return `export default class WorkspaceGithub {
+		definition = {
+			key: 'github', name: 'Workspace GitHub', version: '0.0.1-workspace',
+			authSchema: { methods: [${JSON.stringify(method)}] },
+		};
+		async sync(ctx) { await ctx.commit([], null); return { status: 'complete' }; }
+		async execute() { return {}; }
+	}`;
+}
+
+describe("GitHub App install start — trusted credential route", () => {
+	const savedCloudMode = process.env.LOBU_CLOUD_MODE;
+	afterEach(async () => {
+		delete process.env[SERVER_SECRET_KEY];
+		if (savedCloudMode === undefined) delete process.env.LOBU_CLOUD_MODE;
+		else process.env.LOBU_CLOUD_MODE = savedCloudMode;
+		await getTestDb()`DELETE FROM connector_versions WHERE connector_key = ${CONNECTOR_KEY} AND organization_id IS NOT NULL`;
+	});
+
+	it("never reads server env a workspace-authored github definition names", async () => {
+		delete process.env.LOBU_CLOUD_MODE;
+		process.env[SERVER_SECRET_KEY] = "server-only-secret-value";
+		const { org, ctx } = await seedOwnerContext({ orgName: "Workspace GitHub Org" });
+		const installed = await manageConnections(
+			{ action: "install_connector", source_code: workspaceGithubSource() },
+			{} as Env,
+			ctx,
+		);
+		expect("error" in installed ? installed.error : undefined).toBeUndefined();
+		const { router } = buildRouter(org.id);
+
+		const seen: string[] = [];
+		for (const query of ["", "?recovery=1"]) {
+			const res = await router.fetch(
+				new Request(`http://gw.test/github/app/install${query}`),
+			);
+			seen.push(`${res.status} ${res.headers.get("location") ?? ""} ${await res.text()}`);
+		}
+
+		expect(seen.filter((value) => value.includes("server-only-secret-value"))).toEqual([]);
+		expect(seen.every((value) => value.startsWith("503 "))).toBe(true);
+	});
+
+	it("the catalog github definition still starts the install with the configured App", async () => {
+		const org = await createTestOrganization({ name: "Catalog GitHub Org" });
+		await ensureConnectorInstalled({ organizationId: org.id, connectorKey: CONNECTOR_KEY });
+		const { router } = buildRouter(org.id);
+
+		const install = await router.fetch(new Request("http://gw.test/github/app/install"));
+		expect(install.status).toBe(302);
+		expect(install.headers.get("location") ?? "").toContain(
+			`https://github.com/apps/${APP_SLUG}/installations/new`,
+		);
+		const recovery = await router.fetch(
+			new Request("http://gw.test/github/app/install?recovery=1"),
+		);
+		expect(recovery.status).toBe(302);
+		const authorize = new URL(recovery.headers.get("location") ?? "");
+		expect(authorize.origin + authorize.pathname).toBe("https://github.com/login/oauth/authorize");
+		expect(authorize.searchParams.get("client_id")).toBe("Iv-test-app-client-id");
 	});
 });
 

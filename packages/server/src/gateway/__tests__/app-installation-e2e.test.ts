@@ -93,7 +93,12 @@ const ORG_B = "org-e2e-b";
 const AGENT_A = "agent-e2e-a";
 const AGENT_B = "agent-e2e-b";
 
-const CONNECTOR_KEY = "github-org";
+// The catalog GitHub connector: a token is minted only for the credential route
+// the trusted catalog declares, so the seeded definition carries its method.
+const CONNECTOR_KEY = "github";
+const GITHUB_APP_INSTALLATION = (
+	new GitHubConnector().definition.authSchema?.methods ?? []
+).find((method) => method.type === "app_installation");
 // Gateway env var NAMES the connector's app_installation method points at. The
 // VALUES are read gateway-side; the row never holds the App id or private key.
 const APP_ID_ENV = "GITHUB_APP_ID";
@@ -244,29 +249,29 @@ async function seedAppInstallationConnection(
 	const { getDb } = await import("../../db/client.js");
 	const sql = getDb();
 
-	// connector_definitions row whose auth_schema declares app_installation (the
-	// JOIN in resolveAppInstallationCredential keys on key + org + active status).
-	await sql`
-    INSERT INTO connector_definitions (
-      organization_id, key, name, version, auth_schema, status
-    )
-    VALUES (
-      ${organizationId}, ${CONNECTOR_KEY}, ${"GitHub Org"}, ${"1.0.0"},
-      ${sql.json({
-				methods: [
-					{
-						type: "app_installation",
-						provider: PROVIDER,
-						providerInstance: INSTANCE,
-						appIdKey: APP_ID_ENV,
-						privateKeyKey: PRIVATE_KEY_ENV,
-					},
-				],
-			})},
-      ${"active"}
-    )
-    ON CONFLICT DO NOTHING
+	// The org's github connector_definitions row (seeded per test) declares the
+	// catalog's app_installation method (the JOIN in
+	// resolveAppInstallationCredential keys on key + org + active status).
+	const authSchema = sql.json({
+		methods: [
+			{ ...GITHUB_APP_INSTALLATION, provider: PROVIDER, providerInstance: INSTANCE },
+		],
+	} as never);
+	const updated = await sql`
+    UPDATE connector_definitions SET auth_schema = ${authSchema}
+    WHERE organization_id = ${organizationId} AND key = ${CONNECTOR_KEY} AND status = 'active'
+    RETURNING id
   `;
+	if (updated.length === 0) {
+		await sql`
+      INSERT INTO connector_definitions (
+        organization_id, key, name, version, auth_schema, status
+      )
+      VALUES (
+        ${organizationId}, ${CONNECTOR_KEY}, ${"GitHub"}, ${"1.0.0"}, ${authSchema}, ${"active"}
+      )
+    `;
+	}
 
 	await sql`
     INSERT INTO connections (

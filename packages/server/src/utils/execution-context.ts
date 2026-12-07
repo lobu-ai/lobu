@@ -18,6 +18,7 @@ import {
   type MintedInstallationToken,
 } from '../gateway/installation/installation-token-provider';
 import { getInstallationTokenRegistry } from '../gateway/installation/registry';
+import { catalogDeclaresAppInstallationRoute } from './connector-catalog';
 import { parseJsonObject } from '@lobu/core';
 import { errorMessage } from './errors';
 import { insertEvent } from './insert-event';
@@ -584,6 +585,16 @@ async function resolveAppInstallationCredential(
       reason: 'install_not_active',
       details: { install_status: install.status },
     });
+    return { handled: true, credentials: null };
+  }
+
+  // The method's env-var names pick the App id and private key the token is
+  // minted with, so only a credential route the trusted catalog declares counts.
+  if (!(await catalogDeclaresAppInstallationRoute(rows[0].connector_key, method))) {
+    logger.warn(
+      { ...logContext, connection_id: connectionId, connector_key: rows[0].connector_key },
+      'App-installation connection: the connector does not declare the catalog credential route; not minting'
+    );
     return { handled: true, credentials: null };
   }
 

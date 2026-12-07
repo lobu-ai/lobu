@@ -20,6 +20,7 @@ import { getTestDb } from "../../setup/test-db";
 import { initWorkspaceProvider } from "../../../workspace";
 import {
 	addUserToOrganization,
+	catalogAuthMethod,
 	createTestConnectorDefinition,
 	createTestOrganization,
 	createTestUser,
@@ -30,6 +31,8 @@ const CONNECTOR_KEY = "demo.appinstall.guard";
 const PROVIDER_APP_ID = "demo-app-install-guard";
 const OTHER_PROVIDER_APP_ID = "other-demo-app-install-guard";
 const previousDemoAppId = process.env.DEMO_APP_ID;
+const previousGithubAppId = process.env.GITHUB_APP_ID;
+const previousGithubAppClientId = process.env.GITHUB_APP_CLIENT_ID;
 const seededConnectorDefinitions: Array<{
 	organizationId: string;
 	connectorKey: string;
@@ -66,20 +69,25 @@ async function seedAppInstallConnector(
 	},
 ): Promise<void> {
 	const connectorKey = opts?.connectorKey ?? CONNECTOR_KEY;
+	// A GitHub App seed declares the catalog's credential route: only that route
+	// reads the deployment's App id (GITHUB_APP_ID).
+	const appInstallation = opts?.provider === "github"
+		? await catalogAuthMethod("github", "app_installation")
+		: {
+				type: "app_installation",
+				provider: "slack",
+				providerInstance: "cloud",
+				installShape: "oauth-code-exchange",
+				appIdKey: "DEMO_APP_ID",
+				privateKeyKey: "DEMO_APP_PRIVATE_KEY",
+			};
 	await createTestConnectorDefinition({
 		key: connectorKey,
 		name: "Demo App Install Guard",
 		organization_id: organizationId,
 		auth_schema: {
 			methods: [
-				{
-					type: "app_installation",
-					provider: opts?.provider ?? "slack",
-					providerInstance: "cloud",
-					installShape: opts?.installShape ?? "oauth-code-exchange",
-					appIdKey: "DEMO_APP_ID",
-					privateKeyKey: "DEMO_APP_PRIVATE_KEY",
-				},
+				appInstallation,
 				{
 					type: "oauth",
 					provider: "slack",
@@ -143,12 +151,18 @@ async function connectionCount(organizationId: string): Promise<number> {
 
 beforeAll(async () => {
 	process.env.DEMO_APP_ID = PROVIDER_APP_ID;
+	process.env.GITHUB_APP_ID = PROVIDER_APP_ID;
+	process.env.GITHUB_APP_CLIENT_ID = "demo-app-install-guard-client";
 	await initWorkspaceProvider();
 });
 
 afterAll(() => {
 	if (previousDemoAppId === undefined) delete process.env.DEMO_APP_ID;
 	else process.env.DEMO_APP_ID = previousDemoAppId;
+	if (previousGithubAppId === undefined) delete process.env.GITHUB_APP_ID;
+	else process.env.GITHUB_APP_ID = previousGithubAppId;
+	if (previousGithubAppClientId === undefined) delete process.env.GITHUB_APP_CLIENT_ID;
+	else process.env.GITHUB_APP_CLIENT_ID = previousGithubAppClientId;
 });
 
 afterEach(async () => {
