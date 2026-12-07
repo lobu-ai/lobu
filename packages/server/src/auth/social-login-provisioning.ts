@@ -18,6 +18,8 @@ import {
   normalizeScopeList,
 } from './oauth/scopes';
 import { createProvisionedConnection } from '../utils/provisioned-connection';
+import { getWorkspaceRole } from '../utils/organization-access';
+import { getEnabledLoginProviderConfigs } from './config';
 
 interface BetterAuthAccountLike {
   id: string;
@@ -41,6 +43,17 @@ export async function provisionConnectorFromSocialLogin(params: {
   if (!provider || !params.account.userId) return;
 
   const sql = getDb();
+  const userId = params.account.userId;
+  // The org comes from the sign-in page's URL or callback state, which any
+  // visitor controls. Provisioning writes into that workspace, so only an
+  // existing member gets it; everyone else just signs in. Rechecked at each
+  // write boundary below so a removal during outbound I/O leaves no write.
+  const isMember = async () => (await getWorkspaceRole(sql, organizationId, userId)) !== null;
+  if (!(await isMember())) {
+    logger.info({ organizationId, provider }, 'Skipping social-login provisioning for a non-member');
+    return;
+  }
+
   const connectorRows = await sql`
     SELECT key, name, auth_schema, feeds_schema, default_connection_config
     FROM connector_definitions
@@ -49,31 +62,38 @@ export async function provisionConnectorFromSocialLogin(params: {
     ORDER BY updated_at DESC
   `;
 
-  for (const row of connectorRows as Array<{
+  const matches = (connectorRows as Array<{
     key: string;
     name: string;
     auth_schema: unknown;
     feeds_schema: Record<string, unknown> | null;
     default_connection_config: Record<string, unknown> | null;
-  }>) {
-    const authSchema = normalizeConnectorAuthSchema(row.auth_schema);
-    const oauthMethod = getOAuthAuthMethods(authSchema).find(
+  }>).flatMap((row) => {
+    const oauthMethod = getOAuthAuthMethods(normalizeConnectorAuthSchema(row.auth_schema)).find(
       (method) => method.provider.toLowerCase() === provider
     );
-    if (!oauthMethod?.loginProvisioning?.autoCreateConnection) continue;
+    return oauthMethod?.loginProvisioning?.autoCreateConnection ? [{ row, oauthMethod }] : [];
+  });
+  if (matches.length === 0) return;
 
-    await assertOAuthAccountGrant(sql, {
-      account_id: params.account.id, created_by: params.account.userId, provider,
-    });
+  await assertOAuthAccountGrant(sql, {
+    account_id: params.account.id, created_by: userId, provider,
+  });
 
-    const accessToken = params.account.accessToken ?? null;
-    const { raw: rawUserInfo, normalized: userInfo } = accessToken
-      ? await fetchUserInfoWithRaw({
-          provider,
-          accessToken,
-          userinfoUrl: oauthMethod.userinfoUrl,
-        })
-      : { raw: null, normalized: null };
+  // The login token goes only to the baseline catalog's userinfo endpoint for
+  // this provider, never a workspace connector's `userinfoUrl`: the matched
+  // connector is tenant-authored, while the token may have been issued to
+  // another client (the global login app). Same rule as chat-login-identities.
+  const accessToken = params.account.accessToken ?? null;
+  const trustedUserinfoUrl = accessToken
+    ? (await getEnabledLoginProviderConfigs(null)).find((config) => config.provider === provider)?.userinfoUrl
+    : undefined;
+  const { raw: rawUserInfo, normalized: userInfo } = accessToken
+    ? await fetchUserInfoWithRaw({ provider, accessToken, userinfoUrl: trustedUserinfoUrl })
+    : { raw: null, normalized: null };
+
+  for (const { row, oauthMethod } of matches) {
+    if (!(await isMember())) return;
 
     const displayLabel = userInfo?.name ?? userInfo?.email ?? params.account.id;
     // Social-login grants are shared by provider. Attribute only this
@@ -237,6 +257,8 @@ export async function provisionConnectorFromSocialLogin(params: {
       }
     }
 
+    // Connection create can be slow; recheck before the sync writes.
+    if (!(await isMember())) return;
     await syncOAuthConnectionsForAuthProfile(organizationId, authProfile.id);
   }
 }

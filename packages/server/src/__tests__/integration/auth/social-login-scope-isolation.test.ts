@@ -5,6 +5,7 @@ import type { Env } from '../../../index';
 import { createAuthProfile } from '../../../utils/auth-profiles';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
+  addUserToOrganization,
   createTestConnectorDefinition,
   createTestOrganization,
   createTestUser,
@@ -42,6 +43,7 @@ describe('social-login provisioning isolates scopes per connector', () => {
     const scope = [...identityScopes, DRIVE_SCOPE, YOUTUBE_SCOPE, DRIVE_OPTIONAL, DRIVE_FEED].join(' ');
     const org = await createTestOrganization({ slug: 'acme' });
     const user = await createTestUser();
+    await addUserToOrganization(user.id, org.id);
     const sql = getTestDb();
 
     await sql`
