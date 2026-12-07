@@ -8,6 +8,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { connectRoutes } from '../../../connect/routes';
 import { createConnectToken } from '../../../utils/connect-tokens';
+import { createAuthProfile } from '../../../utils/auth-profiles';
 import { getTestDb, cleanupTestDatabase } from '../../setup/test-db';
 import { initWorkspaceProvider } from '../../../workspace';
 import {
@@ -95,6 +96,12 @@ describe('Jira OAuth callback stamps cloud_id (e2e)', () => {
           configSchema: { type: 'object', properties: {} },
         },
       },
+    });
+    // This definition points Jira's token exchange at a mock, so it is not the
+    // catalog route: it brings its own OAuth app instead of the server's.
+    await createAuthProfile({
+      organizationId: org.id, connectorKey: 'jira', displayName: 'Jira app', profileKind: 'oauth_app',
+      provider: 'jira', authData: { JIRA_CLIENT_ID: 'jira-client-id', JIRA_CLIENT_SECRET: 'jira-client-secret' },
     });
 
     const [conn] = (await sql`

@@ -428,6 +428,57 @@ export async function listCatalogConnectorDefinitions(): Promise<
 	return definitions.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/** Where an OAuth method's client credentials come from and where they are sent. */
+export interface OAuthCredentialRoute {
+	provider: string;
+	clientIdKey?: string;
+	clientSecretKey?: string;
+	authorizationUrl?: string;
+	tokenUrl?: string;
+	userinfoUrl?: string;
+}
+
+function oauthCredentialRouteKey(route: OAuthCredentialRoute): string {
+	const text = (value: unknown) =>
+		typeof value === "string" && value.trim().length > 0 ? value : null;
+	const providerUpper = route.provider.toUpperCase();
+	return JSON.stringify([
+		route.provider.trim().toLowerCase(),
+		text(route.clientIdKey) ?? `${providerUpper}_CLIENT_ID`,
+		text(route.clientSecretKey) ?? `${providerUpper}_CLIENT_SECRET`,
+		text(route.authorizationUrl),
+		text(route.tokenUrl),
+		text(route.userinfoUrl),
+	]);
+}
+
+/**
+ * Whether the trusted connector catalog declares, for `connectorKey`, an OAuth
+ * method with exactly this credential route: the same provider, env-var names
+ * and endpoints. Only such a route may read OAuth client credentials from the
+ * server environment. A workspace-authored definition can name any env var as
+ * its client id or secret and any host as its endpoints, so resolving its
+ * names would send that deployment secret wherever the workspace points it.
+ */
+export async function catalogDeclaresOAuthCredentialRoute(
+	connectorKey: string,
+	route: OAuthCredentialRoute,
+): Promise<boolean> {
+	const definition = (await listCatalogConnectorDefinitions()).find(
+		(candidate) => candidate.key === connectorKey,
+	);
+	const methods = (definition?.auth_schema as { methods?: unknown } | null)
+		?.methods;
+	if (!Array.isArray(methods)) return false;
+	const expected = oauthCredentialRouteKey(route);
+	return methods.some(
+		(method) =>
+			method?.type === "oauth" &&
+			typeof method.provider === "string" &&
+			oauthCredentialRouteKey(method as OAuthCredentialRoute) === expected,
+	);
+}
+
 /**
  * Build-time: compile every bundled connector once and capture its metadata so
  * the runtime serves the catalog without on-demand compilation. Non-connector
