@@ -433,6 +433,11 @@ export interface DesiredState {
    */
   policies?: DesiredPolicy[];
   /**
+   * The project's `id`. Its policy keys are stored as `<id>/<key>`, and apply
+   * plans and prunes only those; without one, only unprefixed keys.
+   */
+  projectId?: string;
+  /**
    * Names of env vars referenced via `secret()` / `$VAR` (provider keys,
    * auth-profile + mcp credentials). The CLI surfaces these before mutating
    * remote state so missing secrets fail loud instead of expanding to empty.

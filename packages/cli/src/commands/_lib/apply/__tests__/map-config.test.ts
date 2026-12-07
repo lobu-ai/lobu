@@ -1873,6 +1873,25 @@ describe("mapProjectToDesiredState", () => {
     ]);
   });
 
+  test("stores a project's policy keys under its id, and refuses an id outside the grammar", () => {
+    const policies = [
+      { key: "ask-writes", kind: "rule", category: "write", mode: "ask" },
+    ];
+    const state = mapProjectToDesiredState(
+      defineConfig({ id: "crm-sync", agents: [], policies: policies as never }),
+      env
+    );
+    expect(state.projectId).toBe("crm-sync");
+    expect(
+      state.policies?.map((policy) => [policy.key, policy.wire.config_key])
+    ).toEqual([["crm-sync/ask-writes", "crm-sync/ask-writes"]]);
+    for (const id of ["CRM", "c", "crm/sync", "-crm", "crm-"]) {
+      expect(() =>
+        mapProjectToDesiredState(defineConfig({ id, agents: [] }), env)
+      ).toThrow(/id \(the project id\) must be/);
+    }
+  });
+
   test("rejects invalid policies before anything is applied", () => {
     const map = (policies: unknown[]) => () =>
       mapProjectToDesiredState(

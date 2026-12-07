@@ -1754,6 +1754,59 @@ describe("policies managed in code", () => {
     await rm(projectDir, { recursive: true, force: true });
   });
 
+  it("scopes each project's keys to its id: two projects apply to one workspace and each prune leaves the other's keys", async () => {
+    const pat = await configPat();
+    const connectorKey = "project-scope-fixture";
+    await createTestConnectorDefinition({ key: connectorKey, name: "Project fixture", organization_id: org.id });
+    await getTestDb()`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"},"export":{"name":"Export","kind":"write"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
+    const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
+    /** Plan and apply one project's `policies`, the way lobu apply does for a config with this `id`. */
+    const reconcile = async (projectId: string | undefined, policies: unknown[], prune = false) => {
+      const remote = await fetchRemotePolicies(client);
+      const rows = diffPolicies(mapPolicies(policies, projectId), remote, prune, projectId);
+      await applyPolicies(client, rows, remote, () => {});
+      return rows.map(row => [row.id, row.verb]);
+    };
+    const keys = async () => (await getTestDb()`SELECT config_key FROM write_approval_policies
+      WHERE organization_id = ${org.id} AND config_key IS NOT NULL ORDER BY config_key`).map(row => row.config_key);
+    const page = await (await put(path(), (await snapshot()).revision, [{ operation_category: "read", effect: "approval" }])).json();
+    // Both projects declare an entry with the same key; each is stored under its own project id.
+    const crm = [
+      { key: "ask-writes", kind: "rule", category: "write", mode: "ask" },
+      { key: "lookup-budget", kind: "usage_limit", targets: [{ operation: `${connectorKey}::lookup` }], maxCalls: 30, window: { calendar: "day" } },
+    ];
+    const support = [
+      { key: "ask-writes", kind: "rule", category: "destructive", mode: "block" },
+      { key: "no-secrets-out", kind: "message_rule", hook: "reply_out", mode: "block", when: [{ scan: "secrets", field: "" }] },
+      { key: "ask-delete-types", kind: "schema_rule", action: "delete_type", mode: "ask" },
+    ];
+    const unscoped = [{ key: "log-exports", kind: "rule", operation: `${connectorKey}::export`, mode: "log" }];
+    expect(await reconcile("crm-sync", crm)).toEqual([["crm-sync/ask-writes", "create"], ["crm-sync/lookup-budget", "create"]]);
+    expect(await reconcile("support-bot", support, true)).toEqual(support.map(entry => [`support-bot/${entry.key}`, "create"]));
+    expect(await reconcile(undefined, unscoped, true)).toEqual([["log-exports", "create"]]);
+    expect(await keys()).toEqual(["crm-sync/ask-writes", "crm-sync/lookup-budget", "log-exports",
+      "support-bot/ask-delete-types", "support-bot/ask-writes", "support-bot/no-secrets-out"]);
+    // The usage limit's counters are keyed by its full key.
+    const limits = (await (await request("GET", path() + "?hook=operation_quota", undefined, pat)).json()).rules;
+    expect(limits).toEqual([expect.objectContaining({ config_key: "crm-sync/lookup-budget", budget_id: keyedBudgetId(org.id, "crm-sync/lookup-budget") })]);
+    // Each project re-plans as noops, never seeing the other projects' keys, even under prune.
+    expect(await reconcile("crm-sync", crm, true)).toEqual([["crm-sync/ask-writes", "noop"], ["crm-sync/lookup-budget", "noop"]]);
+    expect(await reconcile("support-bot", support, true)).toEqual(support.map(entry => [`support-bot/${entry.key}`, "noop"]));
+    // One project's prune deletes only its own keys.
+    expect(await reconcile("crm-sync", [], true)).toEqual([["crm-sync/ask-writes", "delete"], ["crm-sync/lookup-budget", "delete"]]);
+    expect(await keys()).toEqual(["log-exports", "support-bot/ask-delete-types", "support-bot/ask-writes", "support-bot/no-secrets-out"]);
+    // A project without an id prunes unprefixed keys only, never a project's prefixed keys.
+    expect(await reconcile(undefined, [], true)).toEqual([["log-exports", "delete"]]);
+    expect(await keys()).toEqual(["support-bot/ask-delete-types", "support-bot/ask-writes", "support-bot/no-secrets-out"]);
+    expect(await reconcile("support-bot", support, true)).toEqual(support.map(entry => [`support-bot/${entry.key}`, "noop"]));
+    // The page's own rule is never touched.
+    expect((await snapshot()).rules).toContainEqual(page.rules[0]);
+    // An id outside the grammar, or one that makes a key too long, stops before anything is planned.
+    expect(() => mapPolicies(crm, "CRM")).toThrow(/project id/);
+    expect(() => mapPolicies([{ ...crm[0], key: "k".repeat(120) }], "crm-sync")).toThrow(/128/);
+  });
+
   it("moves a key between collections when its kind changes, without prune, including a swap", async () => {
     const pat = await configPat();
     const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
