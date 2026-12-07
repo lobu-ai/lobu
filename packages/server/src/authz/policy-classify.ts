@@ -6,8 +6,8 @@
  * result is stored on the run (`run_metadata.policy_classify`) and replayed at
  * claim, approval and dispatch; a result that is missing there is unknown.
  * Discovery never calls the model. Neither the judged text nor the model's
- * reasoning is stored: each result carries a hash of the text it judged, and
- * answers only for an input whose field still hashes the same.
+ * reasoning is stored: each result carries a hash of the condition and text
+ * it judged, and answers only while both still match.
  */
 import { createHash } from "node:crypto";
 import { createLogger } from "@lobu/core";
@@ -34,7 +34,7 @@ const ACTION_BUDGET_MS = 3_000;
 export interface PolicyClassifyResult {
 	rule: number;
 	condition: number;
-	/** sha256 of the judged field's text; null when the input had none. */
+	/** sha256 of the condition and judged field's text; null when the input had none. */
 	text: string | null;
 	result: ClassifyOutcome;
 	model: string | null;
@@ -59,9 +59,13 @@ export interface PolicyClassifyRequest {
 
 const OUTCOMES: readonly ClassifyOutcome[] = ["holds", "not", "unknown"];
 
-function textHash(input: Record<string, unknown> | null | undefined, field: string): string | null {
-	const text = input ? policyConditionText(input, field) : undefined;
-	return text === undefined ? null : createHash("sha256").update(text).digest("hex");
+function conditionTextHash(input: Record<string, unknown> | null | undefined, condition: PolicyClassifyCondition): string | null {
+	const text = input ? policyConditionText(input, condition.field) : undefined;
+	// Keyed rules retain their row id on edit. Bind replay to the condition too;
+	// legacy text-only hashes then fail closed without changing the stored shape.
+	return text === undefined ? null : createHash("sha256").update(JSON.stringify([
+		condition.classify, condition.field, [...condition.is].sort(), condition.model ?? null, text,
+	])).digest("hex");
 }
 
 /** The results stored on a run, ignoring anything malformed (which then reads as unknown). */
@@ -81,14 +85,14 @@ export function storedPolicyClassify(metadata: Record<string, unknown> | null | 
 
 /**
  * Answer a rule's classify condition for `input` from known results; unknown
- * when absent, or when the result judged other text (an approver's edit).
+ * when absent, or when the condition or judged text has changed.
  */
 export function classifiedFrom(
 	results: readonly PolicyClassifyResult[],
 	input: Record<string, unknown> | null | undefined,
 ): (rule: EntityApprovalPolicy, index: number, condition: PolicyClassifyCondition) => ClassifyOutcome {
 	return (rule, index, condition) => {
-		const text = textHash(input, condition.field);
+		const text = conditionTextHash(input, condition);
 		if (text === null) return "unknown";
 		return results.find((entry) => entry.rule === rule.id && entry.condition === index && entry.text === text)?.result ??
 			"unknown";
@@ -113,7 +117,7 @@ export async function classifyPolicyConditions(
 		return await Promise.all(
 			requests.map(async ({ rule, index, condition }): Promise<PolicyClassifyResult> => {
 				const text = policyConditionText(input, condition.field);
-				const unknown = { rule: rule.id, condition: index, text: textHash(input, condition.field), result: "unknown" as const };
+				const unknown = { rule: rule.id, condition: index, text: conditionTextHash(input, condition), result: "unknown" as const };
 				if (text === undefined || condition.model === undefined) {
 					return { ...unknown, model: condition.model ?? null, classifier: null };
 				}

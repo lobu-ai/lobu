@@ -9,6 +9,7 @@ import {
   type EntityApprovalPolicy,
   type EntityApprovalPolicyInput,
   listEntityApprovalPolicies,
+  policyCoverageKey,
   policyScopeKey,
   upsertEntityApprovalPolicy,
   validatePolicyKindAndNote,
@@ -18,6 +19,15 @@ import { classifyConditionProblem, withClassifyModel } from "../authz/policy-cla
 import { type PolicyCondition, parsePolicyConditions } from "../authz/policy-conditions";
 import { isPolicyHook, parsePolicyToolPatterns, type PolicyHook } from "../authz/policy-hooks";
 import { appKeyProblem, resolvePolicyPrincipals } from "../authz/policy-principal";
+import {
+  configKeyHeldElsewhere,
+  configKeyTaken,
+  managedInCode,
+  parseConfigKey,
+  scopeConflict,
+  touchedConfigKey,
+  writesConfigKeys,
+} from "../authz/policy-config-key";
 import { POLICY_WRITE_SCOPE } from "../auth/oauth/scopes";
 import { type DbClient, getDb } from "../db/client";
 import * as invalidationEmitter from "../events/emitter";
@@ -37,6 +47,7 @@ function serializeRule(policy: EntityApprovalPolicy) {
     ...(policy.note === null ? {} : { note: policy.note }),
     ...(policy.audience === null ? {} : { audience: policy.audience }),
     ...(policy.condition === null ? {} : { when: policy.condition }),
+    ...(policy.configKey === null ? {} : { config_key: policy.configKey }),
   };
 }
 
@@ -116,6 +127,26 @@ function snapshotOf(all: readonly EntityApprovalPolicy[], principal: CollectionP
   return { policies, revision, rules: policies.map(serializeRule) };
 }
 
+/** What a keyed rule declares, so an unchanged echo can be told from an edit. */
+function keyedFingerprints(policies: readonly EntityApprovalPolicyInput[]) {
+  return new Map(policies.flatMap(policy => policy.configKey == null ? []
+    : [[policy.configKey, JSON.stringify([policyCoverageKey(policy), policy.effects?.execute ?? null, policy.note ?? null])] as const]));
+}
+
+/** A keyed rule may not cover the same scope as an unkeyed one: it would silently shadow it. */
+function keyedScopeCollision(desired: readonly EntityApprovalPolicyInput[], stored: readonly EntityApprovalPolicy[]) {
+  const unkeyed = new Map<string, EntityApprovalPolicyInput>();
+  for (const policy of desired) if (policy.configKey == null) unkeyed.set(policyCoverageKey(policy), policy);
+  for (const policy of desired) {
+    if (policy.configKey == null) continue;
+    const coverage = policyCoverageKey(policy);
+    if (!unkeyed.has(coverage)) continue;
+    const existing = stored.find(rule => rule.configKey === null && policyCoverageKey(rule) === coverage);
+    return { key: policy.configKey, ruleId: existing?.id ?? null };
+  }
+  return null;
+}
+
 async function readSnapshot(org: string, principal: CollectionPrincipal, hook: PolicyHook, tx?: DbClient) {
   return snapshotOf(await listEntityApprovalPolicies(org, "connector_action", tx, hook), principal, hook);
 }
@@ -185,7 +216,7 @@ export async function replaceConnectorPolicyCollection(c: Context) {
     revision = body.revision;
     const scopes = new Set<string>();
     policies = [];
-    const commonKeys = ["id", "effect", "kind", "note", "when"];
+    const commonKeys = ["id", "effect", "kind", "note", "when", "config_key"];
     const acceptedKeys = hook === "operation"
       ? [...commonKeys, "connector_key", "connection_id", "operation_key", "operation_category", "audience"]
       : [...commonKeys, "hook", ...(hook === "tool_call" ? ["tools"] : [])];
@@ -195,8 +226,9 @@ export async function replaceConnectorPolicyCollection(c: Context) {
         throw new Error(`rules[${index}] accepts only ${acceptedKeys.join(", ")}.`);
       }
       // `id` is read-only: clients echo it back, but scope, kind and conditions identify the rule.
-      const { id, effect, kind, note, when, hook: ruleHook, tools, ...scope } = rule as Record<string, unknown>;
+      const { id, effect, kind, note, when, hook: ruleHook, tools, config_key, ...scope } = rule as Record<string, unknown>;
       if (id !== undefined && !(Number.isSafeInteger(id) && (id as number) > 0)) throw new Error("id must be a positive integer.");
+      const configKey = config_key === undefined ? null : parseConfigKey(config_key, `rules[${index}].config_key`);
       if (ruleHook !== undefined && ruleHook !== hook) throw new Error(`rules[${index}].hook must match ${hook}.`);
       if (hook !== "operation" && (effect !== "log" && effect !== "deny" || kind !== undefined && kind !== "guardrail")) {
         throw new Error(`rules[${index}] must be a Log only or Block guardrail.`);
@@ -208,9 +240,9 @@ export async function replaceConnectorPolicyCollection(c: Context) {
       if (principal.principalKind !== null && checked.kind !== "guardrail") callerGrantProblem(principal, parsed);
       // A classify condition runs on the model that was the workspace default when it was written.
       const condition = when == null ? null : await withClassifyModel(org, parsePolicyConditions(when, `rules[${index}].when`));
-      const policy = { ...parsed, ...principal, kind: checked.kind, note: checked.note ?? null, condition, hook, toolPatterns };
+      const policy = { ...parsed, ...principal, kind: checked.kind, note: checked.note ?? null, condition, hook, toolPatterns, configKey };
       const key = policyScopeKey(policy);
-      if (scopes.has(key)) throw new Error("Duplicate policy scope.");
+      if (scopes.has(key)) throw new Error(configKey === null ? "Duplicate policy scope." : `Duplicate config_key "${configKey}".`);
       scopes.add(key);
       policies.push(policy);
     }
@@ -224,11 +256,19 @@ export async function replaceConnectorPolicyCollection(c: Context) {
   }
   const current = await readSnapshot(org, principal, hook);
   if (revision !== current.revision) return c.json({ error: "policy_conflict", message: "Policies changed. Reload and review the current rules before applying." }, 409);
-  const unchanged = new Map(current.policies.map(policy => [policyScopeKey(policy), policy.effects.execute]));
+  // Rules declared in lobu.config change only through lobu apply.
+  if (!writesConfigKeys(c)) {
+    const touched = touchedConfigKey(keyedFingerprints(current.policies), keyedFingerprints(policies));
+    if (touched !== null) return managedInCode(c, touched);
+  }
+  const collision = keyedScopeCollision(policies, current.policies);
+  if (collision) return scopeConflict(c, collision.key, collision.ruleId);
+  // A rule keeps its validated target only while its scope and effect are unchanged.
+  const unchanged = new Map(current.policies.map(policy => [policyCoverageKey(policy), policy.effects.execute]));
   // Retained rules survive catalog removal; new grants still need a live target.
   // Discovery may contact connector providers; never hold a database lock during it.
   for (const [index, policy] of policies.entries()) {
-    if (unchanged.get(policyScopeKey(policy)) === policy.effects?.execute) continue;
+    if (unchanged.get(policyCoverageKey(policy)) === policy.effects?.execute) continue;
     for (const [at, condition] of ((policy.condition ?? []) as PolicyCondition[]).entries()) {
       if (!("classify" in condition)) continue;
       const problem = await classifyConditionProblem(org, condition, `rules[${index}].when[${at}]`);
@@ -242,6 +282,10 @@ export async function replaceConnectorPolicyCollection(c: Context) {
   const result = await withConnectorPolicyTransaction(org, async tx => {
     const before = await readSnapshot(org, principal, hook, tx);
     if (revision !== before.revision) return c.json({ error: "policy_conflict", message: "Policies changed. Reload and review the current rules before applying." }, 409);
+    const taken = await configKeyHeldElsewhere(tx, org, policies.flatMap(policy => policy.configKey ?? []), row =>
+      row.resource_class === "connector_action" && row.hook === hook &&
+      row.principal_kind === principal.principalKind && row.principal_id === principal.principalId);
+    if (taken !== null) return configKeyTaken(c, taken);
     const desired = new Set(policies.map(policyScopeKey));
     for (const policy of policies) await upsertEntityApprovalPolicy(org, policy, tx);
     for (const old of before.policies) {

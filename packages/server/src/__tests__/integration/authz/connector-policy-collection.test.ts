@@ -841,6 +841,189 @@ describe("connector policy collection", () => {
   });
 });
 
+describe("policies managed in code", () => {
+  const configPat = async () => (await createTestPAT(owner.id, org.id, { scope: "policies:write" })).token;
+  const put = (route: string, revision: string, rules: unknown[], token?: string) => request("PUT", route, { revision, rules }, token);
+  const policyRow = async (key: string) =>
+    (await getTestDb()`SELECT id, scope_key FROM write_approval_policies WHERE organization_id = ${org.id} AND config_key = ${key}`)[0];
+
+  it("keys connector and message rules to lobu.config: in-place edits, collisions, read-only for sessions, prune", async () => {
+    const pat = await configPat();
+    const ui = { operation_category: "read", effect: "approval" };
+    const start = await (await put(path(), (await snapshot()).revision, [ui])).json();
+    const uiRule = start.rules[0];
+    const keyed = { config_key: "ask-before-writes", operation_category: "write", effect: "approval", note: "Writes need a human." };
+    const applied = await put(path(), start.revision, [uiRule, keyed], pat);
+    expect(applied.status, await applied.clone().text()).toBe(200);
+    const first = await applied.json();
+    expect(withoutIds(first.rules)).toEqual(expect.arrayContaining([ui, keyed]));
+    expect((await snapshot()).rules).toEqual(first.rules);
+    const row = await policyRow(keyed.config_key);
+    expect(row.scope_key).toBe("config:ask-before-writes");
+
+    // A changed mode and condition update the same row.
+    const edited = { ...keyed, effect: "deny", kind: "guardrail", when: [{ field: "/to", op: "exists" }] };
+    const second = await (await put(path(), first.revision, [uiRule, edited], pat)).json();
+    expect(withoutIds(second.rules)).toEqual(expect.arrayContaining([ui, edited]));
+    expect((await policyRow(keyed.config_key)).id).toBe(row.id);
+
+    // A web session carries keyed rules unchanged, or gets "Managed in code".
+    expect((await put(path(), second.revision, second.rules)).status).toBe(200);
+    const sessionEdits = [
+      second.rules.map((rule: { config_key?: string }) => rule.config_key ? { ...rule, effect: "approval" } : rule),
+      second.rules.filter((rule: { config_key?: string }) => !rule.config_key),
+      [...second.rules, { config_key: "from-the-page", operation_category: "destructive", effect: "deny" }],
+    ];
+    for (const rules of sessionEdits) {
+      const refused = await put(path(), second.revision, rules);
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toMatchObject({ error: "managed_in_code", message: expect.stringContaining("Managed in code") });
+    }
+    // A keyed rule and an unkeyed rule never cover the same scope, from either side.
+    const shadow = await put(path(), second.revision, [uiRule, edited, { config_key: "shadow", ...ui, effect: "deny" }], pat);
+    expect(shadow.status).toBe(409);
+    expect((await shadow.json()).message).toBe(`Rule ${uiRule.id} has the same scope as "shadow", which lobu.config manages. Remove one of them.`);
+    const twin = await put(path(), second.revision, [...second.rules, { operation_category: "write", effect: "approval", kind: "guardrail", when: edited.when }]);
+    expect(twin.status).toBe(409);
+    expect(await twin.json()).toMatchObject({ error: "policy_scope_conflict", message: expect.stringContaining('"ask-before-writes"') });
+
+    // Message rules and caller collections carry keys the same way; a key names one rule in the workspace.
+    const replies = `${path()}?hook=reply_out`;
+    const replyRule = { config_key: "no-secrets-out", hook: "reply_out", effect: "deny", when: [{ scan: "secrets", field: "" }] };
+    const replyStart = await (await request("GET", replies, undefined, pat)).json();
+    const reply = await put(replies, replyStart.revision, [replyRule], pat);
+    expect(reply.status, await reply.clone().text()).toBe(200);
+    const replySaved = await reply.json();
+    expect(withoutIds(replySaved.rules)).toEqual([{ ...replyRule, kind: "guardrail" }]);
+    expect((await put(replies, replySaved.revision, [])).status).toBe(409);
+    const apps = `${path()}?principal_kind=app`;
+    const appsStart = await (await request("GET", apps, undefined, pat)).json();
+    const appRule = { config_key: "apps-ask", operation_category: "write", effect: "approval", kind: "guardrail" };
+    const appSaved = await (await put(apps, appsStart.revision, [appRule], pat)).json();
+    expect(withoutIds((await (await request("GET", apps)).json()).rules)).toEqual([appRule]);
+    const taken = await put(path(), second.revision, [...second.rules, { ...appRule, config_key: "no-secrets-out" }], pat);
+    expect(taken.status).toBe(409);
+    expect((await taken.json()).message).toBe('Config key "no-secrets-out" is already used by another policy.');
+
+    // Prune removes only the keyed rule; the page's rule keeps its id.
+    const pruned = await (await put(path(), second.revision, [uiRule], pat)).json();
+    expect(pruned.rules).toEqual([uiRule]);
+    expect(await policyRow(keyed.config_key)).toBeUndefined();
+    expect((await put(apps, appSaved.revision, [], pat)).status).toBe(200);
+    expect((await put(replies, replySaved.revision, [], pat)).status).toBe(200);
+  });
+
+  it("keys usage limits to lobu.config with a budget id derived from the key", async () => {
+    const pat = await configPat();
+    const connectorKey = "quota-config-fixture";
+    await createTestConnectorDefinition({ key: connectorKey, name: "Quota fixture", organization_id: org.id });
+    await getTestDb()`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
+    const route = path() + "?hook=operation_quota";
+    const target = [{ operation_key: connectorKey + "::lookup" }];
+    const ui = { max_calls: 5, targets: target, window: { kind: "fixed", seconds: 900 } };
+    const start = await (await put(route, (await (await request("GET", route)).json()).revision, [ui])).json();
+    const uiLimit = start.rules[0];
+    const keyed = { config_key: "search-budget", max_calls: 30, targets: target, window: { kind: "calendar", unit: "day", timezone: "Europe/London" } };
+    const applied = await put(route, start.revision, [uiLimit, keyed], pat);
+    expect(applied.status, await applied.clone().text()).toBe(200);
+    const first = await applied.json();
+    const saved = first.rules.find((rule: { config_key?: string }) => rule.config_key === "search-budget");
+    expect(saved).toMatchObject({ ...keyed, per: "pooled", on_exceed: "deny", budget_id: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/) });
+    expect(await (await request("GET", route)).json()).toEqual(first);
+    const row = await policyRow("search-budget");
+    // Re-applying an edited entry keeps its row and budget, so its counters survive.
+    const second = await (await put(route, first.revision, [uiLimit, { ...keyed, max_calls: 40, on_exceed: "log", per: "connection" }], pat)).json();
+    expect(second.rules.find((rule: { config_key?: string }) => rule.config_key)).toMatchObject({ budget_id: saved.budget_id, max_calls: 40, on_exceed: "log", per: "connection" });
+    expect((await policyRow("search-budget")).id).toBe(row.id);
+    expect((await put(route, second.revision, [uiLimit, { ...keyed, budget_id: uiLimit.budget_id }], pat)).status).toBe(400);
+    // Keeping the budget while dropping its key must not create a second stored limit.
+    const { config_key: _key, ...detached } = second.rules.find((rule: { config_key?: string }) => rule.config_key);
+    expect((await put(route, second.revision, [uiLimit, detached], pat)).status).toBe(400);
+    // A keyed limit changes only by its key: another key cannot claim its budget.
+    expect((await put(route, second.revision, [uiLimit, { ...detached, config_key: "renamed-budget" }], pat)).status).toBe(400);
+    expect((await put(route, second.revision, [uiLimit, { ...detached, budget_id: uiLimit.budget_id, config_key: "search-budget" }], pat)).status).toBe(400);
+    expect(await (await request("GET", route)).json()).toEqual(second);
+    // Sessions echo it unchanged or get "Managed in code".
+    expect((await put(route, second.revision, second.rules)).status).toBe(200);
+    for (const rules of [
+      second.rules.map((rule: { config_key?: string; max_calls: number }) => rule.config_key ? { ...rule, max_calls: 1 } : rule),
+      [uiLimit],
+      [...second.rules, { ...ui, config_key: "from-the-page" }],
+    ]) {
+      const refused = await put(route, second.revision, rules);
+      expect(refused.status).toBe(409);
+      expect((await refused.json()).error).toBe("managed_in_code");
+    }
+    // Prune removes only the keyed limit.
+    const pruned = await (await put(route, second.revision, [uiLimit], pat)).json();
+    expect(pruned.rules).toEqual([uiLimit]);
+    expect(await policyRow("search-budget")).toBeUndefined();
+  });
+
+  it("rejects deleting an unreadable keyed quota in the same request that repairs it", async () => {
+    const pat = await configPat();
+    const sql = getTestDb();
+    const connectorKey = "quota-repair-fixture";
+    await createTestConnectorDefinition({ key: connectorKey, name: "Quota fixture", organization_id: org.id });
+    await sql`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
+    const route = path() + "?hook=operation_quota";
+    const keyed = { config_key: "repair-budget", max_calls: 2, targets: [{ operation_key: connectorKey + "::lookup" }], window: { kind: "fixed", seconds: 900 } };
+    const applied = await put(route, (await (await request("GET", route)).json()).revision, [keyed], pat);
+    expect(applied.status).toBe(200);
+    const saved = await applied.json();
+    const row = await policyRow(keyed.config_key);
+    const budgetId = saved.rules[0].budget_id;
+    await sql`UPDATE write_approval_policies SET condition = jsonb_set(condition, '{0,window}', '{"kind":"rolling","seconds":60}'::jsonb) WHERE id = ${row.id}`;
+    const unreadable = await (await request("GET", route)).json();
+    expect(unreadable.rules).toEqual([]);
+    expect(unreadable.invalid).toEqual([{ budget_id: budgetId, config_key: keyed.config_key, error: expect.any(String) }]);
+    const overlap = await request("PUT", route, { revision: unreadable.revision, rules: [keyed], delete_invalid: [budgetId] }, pat);
+    expect(overlap.status).toBe(400);
+    expect(await (await request("GET", route)).json()).toEqual(unreadable);
+    // Repair alone keeps both the requested guardrail and its stable budget identity.
+    const repaired = await put(route, unreadable.revision, [keyed], pat);
+    expect(repaired.status).toBe(200);
+    expect((await repaired.json()).rules).toEqual(saved.rules);
+    expect((await policyRow(keyed.config_key)).id).toBe(row.id);
+  });
+
+  it("keys schema rules to lobu.config through a policies:write token only", async () => {
+    const pat = await configPat();
+    const floor = `/api/${org.slug}/write-permissions`;
+    const keyed = { resource_class: "entity_schema", config_key: "ask-delete-types", effects: { delete_type: "approval" } };
+    const created = await request("PUT", floor, keyed, pat);
+    expect(created.status, await created.clone().text()).toBe(200);
+    const { policy } = await created.json();
+    expect(policy).toMatchObject({ config_key: "ask-delete-types", effects: { delete_type: "approval" } });
+    const read = await request("GET", floor, undefined, pat);
+    expect(read.status).toBe(200);
+    expect((await read.json()).agent).toContainEqual(expect.objectContaining({ id: policy.id, config_key: "ask-delete-types" }));
+    const changed = await (await request("PUT", floor, { ...keyed, effects: { delete_type: "deny" } }, pat)).json();
+    expect(changed.policy).toMatchObject({ id: policy.id, effects: { delete_type: "deny" } });
+    // A session can neither write the keyed rule nor add an unkeyed rule over the same scope.
+    const sessionWrite = await request("PUT", floor, keyed);
+    expect(sessionWrite.status).toBe(409);
+    expect((await sessionWrite.json()).error).toBe("managed_in_code");
+    expect((await request("DELETE", `${floor}?resource_class=entity_schema&config_key=ask-delete-types`)).status).toBe(409);
+    const twin = await request("PUT", floor, { resource_class: "entity_schema", effects: { create_type: "approval" } });
+    expect(twin.status).toBe(409);
+    expect((await twin.json()).message).toContain('"ask-delete-types"');
+    // The token writes only keyed schema rules.
+    expect((await request("PUT", floor, { resource_class: "entity_schema", effects: { create_type: "approval" } }, pat)).status).toBe(403);
+    expect((await request("PUT", floor, { resource_class: "entity", config_key: "records", effects: { update: "auto" } }, pat)).status).toBe(400);
+    const removed = await request("DELETE", `${floor}?resource_class=entity_schema&config_key=ask-delete-types`, undefined, pat);
+    expect(await removed.json()).toEqual({ deleted: true });
+    expect(await policyRow("ask-delete-types")).toBeUndefined();
+    // With the keyed rule gone, the page's rule saves, and a keyed rule over it is refused by name.
+    const own = await (await request("PUT", floor, { resource_class: "entity_schema", effects: { create_type: "approval" } })).json();
+    const shadow = await request("PUT", floor, keyed, pat);
+    expect(shadow.status).toBe(409);
+    expect((await shadow.json()).message).toBe(`Rule ${own.policy.id} has the same scope as "ask-delete-types", which lobu.config manages. Remove one of them.`);
+  });
+});
+
 describe("hook-scoped loop policy collections", () => {
   it("isolates revisions and atomically replaces only the selected agent's hook rules", async () => {
     const agent = "agent-loop-rule-fixture";
@@ -1629,6 +1812,41 @@ describe("connected app caller identity", () => {
       } finally {
         await new Promise<void>(resolve => model.listen(Number(new URL(modelUrl).port), "127.0.0.1", resolve));
       }
+    });
+
+    it.each(["values", "classifier", "model", "field", "ordering"])("rejects stale classification after a keyed condition changes %s", async (change) => {
+      await addClassifier();
+      await addClassifier("other-topic");
+      await addModelProvider();
+      const pat = await createTestPAT(owner.id, org.id, { scope: "policies:write" });
+      const rule = { ...exact(), config_key: "classified-block", effect: "deny", kind: "guardrail", when: [payment] };
+      const apply = async (when: unknown[]) => {
+        const current = await snapshot();
+        const response = await request("PUT", path(), { revision: current.revision, rules: [{ effect: "auto" }, { ...rule, when }] }, pat.token);
+        expect(response.status, await response.clone().text()).toBe(200);
+        return (await response.json()).rules.find((entry: { config_key?: string }) => entry.config_key === rule.config_key);
+      };
+      const original = await apply([payment]);
+      const named = await oauthToken(["https://app.example.com/callback"]);
+      const input = { body: "hello, replay me", title: "hello, replay me" };
+      const admitted = await execute(named.token, input);
+      expect(admitted.body).toMatchObject({ run_id: expect.any(Number) });
+      const runId = admitted.body.run_id!;
+      expect((await resolveRunConnectorPolicy({ organizationId: org.id, runId }))?.effect).toBe("auto");
+      const when = change === "values" ? [{ ...payment, is: ["chitchat"] }]
+        : change === "classifier" ? [{ ...payment, classify: "other-topic" }]
+        : change === "model" ? [{ ...payment, model: "fake-model/fake-2" }]
+        : change === "field" ? [{ ...payment, field: "/title" }]
+        : [{ ...payment, is: ["chitchat"] }, payment];
+      expect((await apply(when)).id).toBe(original.id);
+      expect((await resolveRunConnectorPolicy({ organizationId: org.id, runId }))?.effect).toBe("deny");
+      const operation = (await getOperationForConnection(org.id, connectionId, "needs_approval"))!.operation;
+      const actor = await resolveActingPrincipal(getTestDb(), { organizationId: org.id, userId: owner.id });
+      const results: PolicyClassifyResult[] = [];
+      expect((await resolveConnectorPolicy({ organizationId: org.id, connectionId, operation, actor, input,
+        classify: { live: true, results } })).effect).toBe(change === "values" ? "deny" : "auto");
+      await getTestDb()`UPDATE runs SET run_metadata = jsonb_set(run_metadata, '{policy_classify}', ${getTestDb().json(results)}) WHERE id = ${runId}`;
+      expect((await resolveRunConnectorPolicy({ organizationId: org.id, runId }))?.effect).toBe(change === "values" ? "deny" : "auto");
     });
 
     it("decides whether the audience matters after classifying, live and on replay", async () => {

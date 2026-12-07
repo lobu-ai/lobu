@@ -1,5 +1,5 @@
 import type { Context } from "hono";
-import { type HumanMintedPatScope, isTokenDerivedSession } from "../auth/oauth/scopes";
+import { type HumanMintedPatScope, isTokenDerivedSession, POLICY_WRITE_SCOPE } from "../auth/oauth/scopes";
 import {
 	canonicalConnectorPolicyScope,
 	CONNECTOR_POLICY_CATEGORIES,
@@ -12,11 +12,22 @@ import {
 	type EntityApprovalPolicy,
 	type EntityApprovalPolicyInput,
 	isWriteResourceClass,
+	listEntityApprovalPolicies,
+	policyCoverageKey,
 	resolveActingPrincipal,
 	resolveConnectorPolicy,
 	upsertEntityApprovalPolicy,
 	validatePolicyKindAndNote,
+	withConnectorPolicyTransaction,
 } from "../authz/entity-policy";
+import {
+	configKeyHeldElsewhere,
+	configKeyTaken,
+	managedInCode,
+	parseConfigKey,
+	scopeConflict,
+	writesConfigKeys,
+} from "../authz/policy-config-key";
 import { appKeyProblem } from "../authz/policy-principal";
 import { isLegalActionEffect, isWriteEffect, type WriteAction } from "../authz/write-action-manifest";
 import { getDb } from "../db/client";
@@ -51,6 +62,7 @@ export function serializeEntityApprovalPolicy(policy: EntityApprovalPolicy) {
 		note: policy.note,
 		...(policy.audience === null ? {} : { audience: policy.audience }),
 		...(policy.condition === null ? {} : { when: policy.condition }),
+		...(policy.configKey === null ? {} : { config_key: policy.configKey }),
 		approval_connection_id: policy.deliveryTarget.connectionId,
 		approval_channel_id: policy.deliveryTarget.channelId,
 		approval_team_id: policy.deliveryTarget.teamId,
@@ -255,19 +267,33 @@ export async function validateConnectorPolicyTarget(
 	return null;
 }
 
+/**
+ * The organization's policy floor. An owner/admin session or OAuth admin reads it,
+ * and so does a policies:write token, which `lobu apply` uses to diff schema rules.
+ */
+export async function requirePolicyFloorReader(c: Context) {
+	return c.get("authSource") === "pat"
+		? requireHumanWorkspaceAdmin(c, { acceptScopedToken: POLICY_WRITE_SCOPE })
+		: requireOrganizationSettingsAdmin(c);
+}
+
 /** Both org and agent policy writes share validation, authority, and persistence. */
 export async function writePermissionPolicy(c: Context) {
-	const authError = requireHumanWorkspaceAdmin(c);
-	if (authError) return authError;
-	const organizationId = c.get("organizationId");
-	if (!organizationId) return c.json({ error: "Organization context required" }, 401);
 	const deleting = c.req.method === "DELETE";
 	let input: unknown;
 	try {
 		input = deleting ? c.req.query() : await c.req.json();
 	} catch {
-		return invalid(c, "Request body must be JSON.");
+		input = undefined;
 	}
+	const agentId = c.req.param("agentId") ?? null;
+	// A schema rule declared in lobu.config is written by a policies:write token.
+	const keyed = !!input && typeof input === "object" && !Array.isArray(input) && "config_key" in input;
+	const authError = requireHumanWorkspaceAdmin(c, keyed && !agentId ? { acceptScopedToken: POLICY_WRITE_SCOPE } : {});
+	if (authError) return authError;
+	const organizationId = c.get("organizationId");
+	if (!organizationId) return c.json({ error: "Organization context required" }, 401);
+	if (input === undefined) return invalid(c, "Request body must be JSON.");
 	if (!input || typeof input !== "object" || Array.isArray(input))
 		return invalid(c, "Request body must be a JSON object.");
 	// Conditions are set only through the connector rule collection; never drop one silently here.
@@ -277,15 +303,20 @@ export async function writePermissionPolicy(c: Context) {
 		policy = parsePolicy(input as Record<string, unknown>, deleting);
 		// This path writes grants only, so it refuses guardrail-only fields with a 400.
 		validatePolicyKindAndNote(policy);
+		if (keyed) {
+			if (policy.resourceClass !== "entity_schema" || agentId)
+				throw new Error("config_key is accepted here only on organization schema rules.");
+			policy.configKey = parseConfigKey((input as Record<string, unknown>).config_key, "config_key");
+		}
 	} catch (error) {
 		return invalid(c, (error as Error).message);
 	}
-	const agentId = c.req.param("agentId") ?? null;
 	if (policy.resourceClass === "connector_action" && !agentId) {
 		return invalid(c, "Manage organization connector rules through /write-permissions/connector-actions.");
 	}
 	policy.principalKind = agentId ? "agent" : null;
 	policy.principalId = agentId;
+	if (policy.configKey && !writesConfigKeys(c)) return managedInCode(c, policy.configKey);
 	// Deletes must remain possible after a target disappears from the catalog.
 	if (!deleting) {
 		if (agentId && !(await agentExists(organizationId, agentId))) {
@@ -303,18 +334,25 @@ export async function writePermissionPolicy(c: Context) {
 		const targetError = await validateConnectorPolicyTarget(organizationId, policy, c.get("user")?.id ?? null);
 		if (targetError) return invalid(c, targetError);
 	}
-	const result = deleting
-		? {
-				deleted: await deleteEntityApprovalPolicy({
-					...policy,
-					organizationId,
-				}),
-			}
-		: {
-				policy: serializeEntityApprovalPolicy(
-					await upsertEntityApprovalPolicy(organizationId, policy),
-				),
-			};
+	const result = await withConnectorPolicyTransaction(organizationId, async (tx) => {
+		if (policy.configKey) {
+			const taken = await configKeyHeldElsewhere(tx, organizationId, [policy.configKey], (row) =>
+				row.resource_class === "entity_schema" && row.principal_kind === null);
+			if (taken !== null) return configKeyTaken(c, taken);
+		}
+		// A rule declared in lobu.config and one set here never cover the same scope.
+		if (!deleting) {
+			const coverage = policyCoverageKey(policy);
+			const twin = (await listEntityApprovalPolicies(organizationId, policy.resourceClass, tx))
+				.find((stored) => (stored.configKey === null) !== (policy.configKey == null) && policyCoverageKey(stored) === coverage);
+			if (twin) return twin.configKey === null
+				? scopeConflict(c, policy.configKey!, twin.id) : scopeConflict(c, twin.configKey!, null);
+		}
+		return deleting
+			? { deleted: await deleteEntityApprovalPolicy({ ...policy, organizationId }, tx) }
+			: { policy: serializeEntityApprovalPolicy(await upsertEntityApprovalPolicy(organizationId, policy, tx)) };
+	});
+	if (result instanceof Response) return result;
 	invalidationEmitter.emit(organizationId, {
 		keys: ["write-permissions", "agent-permissions"],
 	});

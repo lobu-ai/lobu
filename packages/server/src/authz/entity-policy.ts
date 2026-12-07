@@ -140,6 +140,8 @@ export interface EntityApprovalPolicy extends Required<ConnectorPolicyScope> {
 	condition: StoredPolicyConditions;
 	hook: PolicyHook;
 	toolPatterns: string[] | null;
+	/** The key of the lobu.config entry that manages this rule; null = set in the Policies page. */
+	configKey: string | null;
 	deliveryTarget: EntityApprovalDeliveryTarget;
 }
 
@@ -177,6 +179,8 @@ export interface EntityApprovalPolicyInput extends ConnectorPolicyScope {
 	condition?: StoredPolicyConditions;
 	hook?: PolicyHook;
 	toolPatterns?: string[] | null;
+	/** A lobu.config entry's key. A keyed rule is identified by this key alone, not its scope. */
+	configKey?: string | null;
 	approvalConnectionId?: string | null;
 	approvalChannelId?: string | null;
 	approvalTeamId?: string | null;
@@ -220,6 +224,7 @@ type EntityApprovalPolicyRow = {
 	condition: unknown;
 	hook: PolicyHook;
 	tool_patterns: string[] | null;
+	config_key?: string | null;
 	approval_connection_id: string | null;
 	approval_channel_id: string | null;
 	approval_team_id: string | null;
@@ -338,6 +343,7 @@ function rowToPolicy(row: EntityApprovalPolicyRow): EntityApprovalPolicy {
 		condition: row.condition == null ? null : Array.isArray(row.condition) ? row.condition : [row.condition],
 		hook: row.hook,
 		toolPatterns: row.tool_patterns,
+		configKey: row.config_key ?? null,
 		deliveryTarget: {
 			connectionId: row.approval_connection_id || null,
 			channelId: row.approval_channel_id,
@@ -378,6 +384,7 @@ export function defaultEntityApprovalPolicy(
 		condition: null,
 		hook: "operation",
 		toolPatterns: null,
+		configKey: null,
 		deliveryTarget: {
 			connectionId: null,
 			channelId: null,
@@ -1176,7 +1183,7 @@ export async function listEntityApprovalPolicies(
 	const rows = await sql<EntityApprovalPolicyRow>`
     SELECT id, organization_id, resource_class, principal_kind, principal_id,
        operation_key, connector_key, connection_id, operation_category, target_agent_id, entity_type_slug, field_path, entity_id,
-       kind, note, audience, condition, hook, to_jsonb(tool_patterns) AS tool_patterns,
+       kind, note, audience, condition, hook, to_jsonb(tool_patterns) AS tool_patterns, config_key,
        approval_connection_id, approval_channel_id, approval_team_id,
        approval_channel_name,
        COALESCE((SELECT jsonb_object_agg(e.action, e.effect)
@@ -1299,6 +1306,7 @@ type PolicyScope = {
 	entity_type_slug: string | null;
 	field_path: string | null;
 	entity_id: number | null;
+	config_key: string | null;
 };
 
 /**
@@ -1334,13 +1342,23 @@ function policyScope(input: EntityApprovalPolicyInput): PolicyScope {
 		entity_type_slug: entity ? input.entityTypeSlug?.trim() || null : null,
 		field_path: entity ? input.fieldPath?.trim() || null : null,
 		entity_id: entity ? (input.entityId ?? null) : null,
+		config_key: input.configKey ?? null,
 	};
 }
 
-/** Two inputs name the same rule exactly when their keys are equal, as the stored scope_key does. */
+/**
+ * Two inputs name the same rule exactly when their keys are equal, as the stored
+ * scope_key does: a keyed rule by its config key, any other rule by its scope.
+ */
 export function policyScopeKey(input: EntityApprovalPolicyInput): string {
-	const scope = policyScope(input);
+	const { config_key, ...scope } = policyScope(input);
+	if (config_key !== null) return `config:${config_key}`;
 	return JSON.stringify(Object.values({ ...scope, condition: policyConditionsKey(scope.condition) }));
+}
+
+/** The scope a rule covers, whether or not lobu.config manages it. */
+export function policyCoverageKey(input: EntityApprovalPolicyInput): string {
+	return policyScopeKey({ ...input, configKey: null });
 }
 
 export async function upsertEntityApprovalPolicy(
@@ -1365,7 +1383,7 @@ export async function upsertEntityApprovalPolicy(
       INSERT INTO write_approval_policies AS p (
         organization_id, resource_class, principal_kind, principal_id,
         operation_key, connector_key, connection_id, operation_category, target_agent_id, entity_type_slug, field_path, entity_id,
-        kind, note, audience, condition, hook, tool_patterns,
+        kind, note, audience, condition, hook, tool_patterns, config_key,
         approval_connection_id, approval_channel_id, approval_team_id,
         approval_channel_name, created_at, updated_at
       ) VALUES (
@@ -1374,12 +1392,20 @@ export async function upsertEntityApprovalPolicy(
         ${scope.target_agent_id}, ${scope.entity_type_slug}, ${scope.field_path}, ${scope.entity_id},
         ${scope.kind}, ${note ?? null}, ${scope.audience},
         ${scope.condition === null ? null : JSON.stringify(scope.condition)}::text::jsonb, ${scope.hook},
-        ${scope.tool_patterns === null ? null : pgTextArray(scope.tool_patterns)}::text[],
+        ${scope.tool_patterns === null ? null : pgTextArray(scope.tool_patterns)}::text[], ${scope.config_key},
         ${input.approvalConnectionId?.trim() || null}, ${input.approvalChannelId?.trim() || null},
         ${input.approvalTeamId?.trim() || null}, ${input.approvalChannelName?.trim() || null},
         now(), now()
       )
       ON CONFLICT (organization_id, scope_key) DO UPDATE SET
+        -- An unkeyed conflict has this exact scope; a keyed rule takes its new scope in place.
+        resource_class = EXCLUDED.resource_class, principal_kind = EXCLUDED.principal_kind,
+        principal_id = EXCLUDED.principal_id, operation_key = EXCLUDED.operation_key,
+        connector_key = EXCLUDED.connector_key, connection_id = EXCLUDED.connection_id,
+        operation_category = EXCLUDED.operation_category, target_agent_id = EXCLUDED.target_agent_id,
+        entity_type_slug = EXCLUDED.entity_type_slug, field_path = EXCLUDED.field_path,
+        entity_id = EXCLUDED.entity_id, kind = EXCLUDED.kind, audience = EXCLUDED.audience,
+        condition = EXCLUDED.condition, hook = EXCLUDED.hook, tool_patterns = EXCLUDED.tool_patterns,
         approval_connection_id = COALESCE(CASE WHEN ${preserveDelivery}::boolean THEN p.approval_connection_id END, EXCLUDED.approval_connection_id),
         approval_channel_id = COALESCE(CASE WHEN ${preserveDelivery}::boolean THEN p.approval_channel_id END, EXCLUDED.approval_channel_id),
         approval_team_id = COALESCE(CASE WHEN ${preserveDelivery}::boolean THEN p.approval_team_id END, EXCLUDED.approval_team_id),
@@ -1388,7 +1414,7 @@ export async function upsertEntityApprovalPolicy(
         updated_at = now()
       RETURNING id, organization_id, resource_class, principal_kind, principal_id,
        operation_key, connector_key, connection_id, operation_category, target_agent_id, entity_type_slug, field_path, entity_id,
-       kind, note, audience, condition, hook, to_jsonb(tool_patterns) AS tool_patterns,
+       kind, note, audience, condition, hook, to_jsonb(tool_patterns) AS tool_patterns, config_key,
        approval_connection_id, approval_channel_id, approval_team_id,
        approval_channel_name
     `;
