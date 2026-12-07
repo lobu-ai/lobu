@@ -76,6 +76,14 @@ describe('classifyPushdownFailure', () => {
     expect(isRetryable(code)).toBe(false);
   });
 
+  it('keeps the host code a connector execution error carries out of the isolate', () => {
+    const carried = Object.assign(new ConnectorExecutionErrorLike('redacted'), { exitReason: 'error_message', code: 'UPSTREAM_UNAVAILABLE' });
+    expect(classifyPushdownFailure(carried)).toBe('UPSTREAM_UNAVAILABLE');
+    // Only a catalog code counts; anything else falls back to the structure.
+    const withheld = Object.assign(new ConnectorExecutionErrorLike('redacted', 429), { code: 'withheld' });
+    expect(classifyPushdownFailure(withheld)).toBe('RATE_LIMITED');
+  });
+
   it('keeps a typed browser interruption non-retryable even when its prose says timeout', () => {
     const code = classifyPushdownFailure(new BrowserInterruptionError('challenge_required', 'timeout is not challenge evidence'));
     expect(code).toBe('BROWSER_INTERRUPTED');

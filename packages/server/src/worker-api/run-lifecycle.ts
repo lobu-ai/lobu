@@ -56,7 +56,7 @@ import { eventArtifactBinding } from "../gateway/files/artifact-store";
 import { emit } from "../events/emitter";
 import { parseJsonBody } from "../gateway/routes/shared/helpers";
 import type { Env } from "../index";
-import { notifyBrowserAuthExpired, notifyDeviceGrantNeeded, readDeviceGrant } from "../notifications/triggers";
+import { type DeviceGrantRequest, notifyBrowserAuthExpired, notifyDeviceGrantNeeded, readDeviceGrant } from "../notifications/triggers";
 import { supersedeActionEvent } from "../tools/admin/approval-events";
 import {
 	type AuthProfileKind,
@@ -2669,6 +2669,16 @@ export async function completeAuthRun(c: Context<{ Bindings: Env }>) {
 	}
 }
 
+/** Tell the device's owner about the grant a refused action waited for. */
+async function remindDeviceOwner(orgId: string, runId: number, grant: DeviceGrantRequest): Promise<void> {
+	try {
+		await notifyDeviceGrantNeeded({ orgId, runId, grant });
+	} catch (error) {
+		// The run is already final; a lost reminder must not fail its completion.
+		logger.warn({ run_id: runId, error: errorMessage(error) }, "[completeActionRun] device grant notification failed");
+	}
+}
+
 /**
  * POST /api/workers/complete-action
  *
@@ -2696,8 +2706,11 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 
 		// Same ownership check as the other /complete endpoints — a worker
 		// can only finalize runs it claimed. Without this, a leaked worker
-		// token could overwrite action_output on arbitrary runs.
-		const denied = await authorizeRunForWorker(c, req.run_id, req.worker_id);
+		// token could overwrite action_output on arbitrary runs. A refusal that
+		// names a device grant is still heard after its run closed: the browser
+		// holds a step for the owner's answer and can outlast the step's waiter.
+		const namesDeviceGrant = req.status === "failed" && readDeviceGrant(req.action_output) !== null;
+		const denied = await authorizeRunForWorker(c, req.run_id, req.worker_id, { allowTerminal: namesDeviceGrant });
 		if (denied) return denied;
 
 		const sql = getDb();
@@ -2791,6 +2804,15 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 		});
 		if (updatedRuns.length === 0) {
 			await deleteMaterializedArtifacts(publishedActionArtifactIds);
+			// The run stays as it closed; only the owner's reminder still goes
+			// out, keyed like any other so a retry never repeats it.
+			const lateGrant = req.status === "failed" ? readDeviceGrant(actionOutput) : null;
+			if (lateGrant) {
+				const [claimed] = await sql<{ organization_id: string }>`
+					SELECT organization_id FROM runs WHERE id = ${req.run_id} AND claimed_by = ${req.worker_id}
+				`;
+				if (claimed) await remindDeviceOwner(claimed.organization_id, req.run_id, lateGrant);
+			}
 			// Either the run was already finalized (timeout race) or the
 			// worker isn't the claimant. authorizeRunForWorker already gated
 			// ownership, so this is almost always the timeout race; return
@@ -2825,18 +2847,7 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 		}
 		// The action waited for a grant only the device's owner can make.
 		const deviceGrant = finalized.status === "failed" ? readDeviceGrant(actionOutput) : null;
-		if (deviceGrant) {
-			try {
-				await notifyDeviceGrantNeeded({
-					orgId: finalized.organization_id,
-					runId: finalized.id,
-					grant: deviceGrant,
-				});
-			} catch (error) {
-				// The run is already final; a lost reminder must not fail its completion.
-				logger.warn({ run_id: finalized.id, error: errorMessage(error) }, "[completeActionRun] device grant notification failed");
-			}
-		}
+		if (deviceGrant) await remindDeviceOwner(finalized.organization_id, finalized.id, deviceGrant);
 
 		// The transaction committed; from here these artifacts are durable run output.
 		publishedActionArtifactIds = [];

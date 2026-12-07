@@ -1,4 +1,5 @@
 import { resolveRunConnectorPolicy } from '../../../authz/operation-run-policy';
+import { generateSecureToken, hashToken } from '../../../auth/oauth/utils';
 import * as browserResources from '../../../connectors/browser-resource';
 import { handleExecute } from '../../../tools/admin/manage_operations/handlers/execute';
 import { verifyBrowserConnection } from '../../../tools/admin/helpers/verify-browser-connection';
@@ -677,6 +678,43 @@ describe('compiled browser source reads', () => {
     expect(failure.interruption).toBeUndefined();
     expect(failure.rows).toBeUndefined();
     await expectScrubbed();
+  });
+
+  it('tells the device owner about a site grant the browser refuses after the read closed its step', async () => {
+    const sql = getTestDb();
+    // The extension completes with its own device token, as a paired browser does.
+    const token = `owl_pat_${generateSecureToken(24)}`;
+    await sql`INSERT INTO personal_access_tokens (token_hash, token_prefix, user_id, organization_id, name, scope, worker_id, created_at, updated_at)
+      VALUES (${hashToken(token)}, ${token.slice(0, 12)}, ${userId}, ${orgId}, 'Synthetic browser', 'device_worker:run', ${WORKER_ID}, NOW(), NOW())`;
+    const reading = manageFeeds({
+      action: 'read_feeds', reads: [{ feed_id: feedId, query: 'private query', limit: 2 }], timeout_ms: 3000,
+    }, {} as Env, context()) as Promise<Record<string, any>>;
+    const childId = await answerBrowser(reading, false);
+    expect(childId).toBeDefined();
+    expect((await reading).results[0]).toMatchObject({ ok: false, error_code: 'UPSTREAM_TIMEOUT' });
+    const closed = async () => (await sql`SELECT status, action_output, run_metadata->>'error_code' AS error_code
+      FROM runs WHERE id = ${childId}`)[0];
+    await expect.poll(async () => (await closed()).status).toBe('timeout');
+    const before = await closed();
+
+    // The browser held the step for the owner's grant longer than the read
+    // waited, so its refusal arrives after the read gave up.
+    const refuse = () => post('/api/workers/complete-action', { token, body: {
+      run_id: childId, worker_id: WORKER_ID, status: 'failed', error_code: 'PRECONDITION_FAILED',
+      error_message: 'Lobu for Chrome can\'t access https://source.example yet.',
+      action_output: { device_grant: { kind: 'site_access', subject: 'https://source.example' } },
+    } });
+    for (const _attempt of [1, 2]) {
+      const response = await refuse();
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ success: false, reason: 'already_finalized' });
+    }
+    // The closed step is not rewritten, and the owner hears about it once.
+    expect(await closed()).toEqual(before);
+    const reminders = await sql`SELECT nt.user_id, e.metadata->>'resource_id' AS resource_id
+      FROM events e JOIN notification_targets nt ON nt.event_id = e.id
+      WHERE e.organization_id = ${orgId} AND e.metadata->>'_lobu_idempotency_key' LIKE 'device_grant:%'`;
+    expect(reminders).toEqual([{ user_id: userId, resource_id: String(childId) }]);
   });
 
   it('recovers abandoned running parents and browser payloads at their persisted deadline', async () => {
@@ -1471,7 +1509,9 @@ describe('compiled browser source reads', () => {
     const sql = getTestDb();
     await sql`UPDATE device_workers SET last_seen_at = NOW() - interval '1 day' WHERE id = ${deviceId}::uuid`;
     const reading = await read();
-    expect(reading.results[0]).toMatchObject({ ok: false, error: expect.stringContaining('source.example') });
+    // Coded like operations.execute: the typed offline reason, not an upstream 5xx.
+    expect(reading.results[0]).toMatchObject({ ok: false, error_code: 'UPSTREAM_UNAVAILABLE', retryable: true,
+      error: expect.stringContaining('source.example') });
     expect(reading.results[0].error).toMatch(/^The browser this connection uses is offline/);
 
     await liveDefinition();

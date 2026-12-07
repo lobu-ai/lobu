@@ -24,6 +24,7 @@ import {
   getErrorMessage,
   isRetryable,
   ToolError,
+  toToolErrorCode,
   type ToolErrorCode,
 } from '@lobu/core';
 import { compileConnectionRowVisibility } from '../authz/connection-visibility';
@@ -432,8 +433,8 @@ export function pushdownFailureError(
 
 /** Classify a thrown connector/source failure using structured diagnostics first. */
 export function classifyPushdownFailure(err: unknown): ToolErrorCode {
-  if (err instanceof ToolError) return err.code;
   const diagnostic = err as {
+    code?: unknown;
     httpStatus?: unknown;
     pgCode?: unknown;
     exitReason?: unknown;
@@ -447,6 +448,11 @@ export function classifyPushdownFailure(err: unknown): ToolErrorCode {
     diagnostic?.exitReason === 'error_message'
       ? diagnostic.exitReason
       : undefined;
+  // A typed code wins: a ToolError's own, or the host code a connector
+  // execution error carries when the connector let a host failure (a browser
+  // step's dependency code, say) propagate out of the isolate.
+  const typed = toToolErrorCode(diagnostic?.code);
+  if (typed) return typed;
   const code = classifyToolError({ httpStatus, pgCode, exitReason, message: getErrorMessage(err) });
   return code === 'INTERNAL' ? 'UPSTREAM_5XX' : code;
 }
