@@ -46,6 +46,7 @@ import { ApiClient, type HttpMethod } from "../../../internal/api-client.js";
 import { resolveApiClient } from "../../../internal/index.js";
 import { ApiError } from "../../memory/_lib/errors.js";
 import type { DeploymentSummary } from "./deployment.js";
+import type { RemotePolicyCollection } from "./policies.js";
 import type {
   DesiredAgentMetadata,
   DesiredEntityType,
@@ -917,6 +918,68 @@ export class ApplyClient {
       { action: "set_navigation", expected_revision: expectedRevision, config }
     );
     return { revision: body.revision ?? expectedRevision + 1 };
+  }
+
+  // ── Policies ──────────────────────────────────────────────────────────────
+  // The workspace policy collections the Policies page edits. Keyed rows (from
+  // lobu.config) are written only with a policies:write token.
+
+  /** One policy collection and its revision (`query` selects hook/caller). */
+  async getPolicyCollection(query: string): Promise<RemotePolicyCollection> {
+    const { body } = await this.request<{
+      revision?: string;
+      rules?: Record<string, unknown>[];
+      invalid?: Record<string, unknown>[];
+    }>(
+      "GET",
+      `/api/${this.orgSlug}/write-permissions/connector-actions${query}`
+    );
+    return {
+      revision: body.revision ?? "",
+      rules: body.rules ?? [],
+      ...(body.invalid ? { invalid: body.invalid } : {}),
+    };
+  }
+
+  /** Replace one policy collection; 409 when `body.revision` is stale. */
+  async putPolicyCollection(
+    query: string,
+    body: Record<string, unknown>
+  ): Promise<void> {
+    await this.request(
+      "PUT",
+      `/api/${this.orgSlug}/write-permissions/connector-actions${query}`,
+      body
+    );
+  }
+
+  /** The organization's policy floor rows (record and schema rules). */
+  async getPolicyFloor(): Promise<Record<string, unknown>[]> {
+    const { body } = await this.request<{ agent?: Record<string, unknown>[] }>(
+      "GET",
+      `/api/${this.orgSlug}/write-permissions`
+    );
+    return body.agent ?? [];
+  }
+
+  /** Upsert a keyed schema rule by its config key. */
+  async putSchemaPolicy(wire: Record<string, unknown>): Promise<void> {
+    await this.request("PUT", `/api/${this.orgSlug}/write-permissions`, {
+      resource_class: "entity_schema",
+      ...wire,
+    });
+  }
+
+  /** Delete a keyed schema rule. */
+  async deleteSchemaPolicy(configKey: string): Promise<void> {
+    const query = new URLSearchParams({
+      resource_class: "entity_schema",
+      config_key: configKey,
+    });
+    await this.request(
+      "DELETE",
+      `/api/${this.orgSlug}/write-permissions?${query.toString()}`
+    );
   }
 
   /** Delete an applied view by key (prune-gated removal). */

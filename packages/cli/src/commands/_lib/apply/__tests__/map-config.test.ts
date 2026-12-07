@@ -1643,6 +1643,168 @@ describe("mapProjectToDesiredState", () => {
     ).toThrow(/declares guardrails.*Settings → Policies/);
   });
 
+  test("resolves each policy kind to the collection row it manages, and leaves policies unmanaged when absent", () => {
+    const map = (policies: unknown[]) =>
+      mapProjectToDesiredState(
+        defineConfig({ agents: [], policies: policies as never }),
+        env
+      ).policies;
+    expect(
+      mapProjectToDesiredState(defineConfig({ agents: [] }), env)
+    ).not.toHaveProperty("policies");
+    expect(
+      map([
+        {
+          key: "limit",
+          kind: "usage_limit",
+          targets: [{ operation: "exa::search" }],
+          maxCalls: 30,
+          window: { seconds: 3600 },
+        },
+        {
+          key: "apps-block",
+          kind: "rule",
+          appliesTo: "apps",
+          category: "destructive",
+          mode: "block",
+        },
+        {
+          key: "ask-export",
+          kind: "rule",
+          operation: "hubspot::export_contacts",
+          mode: "ask",
+        },
+        {
+          key: "tools",
+          kind: "message_rule",
+          hook: "tool_call",
+          mode: "log",
+          tools: ["github__*", "admin.tools.list"],
+        },
+        {
+          key: "schema",
+          kind: "schema_rule",
+          action: "delete_type",
+          mode: "block",
+        },
+      ])
+    ).toEqual([
+      {
+        key: "limit",
+        collection: "usage_limits",
+        wire: {
+          max_calls: 30,
+          per: "pooled",
+          keep_call_history: false,
+          targets: [{ operation_key: "exa::search" }],
+          window: { kind: "fixed", seconds: 3600 },
+          on_exceed: "deny",
+          config_key: "limit",
+        },
+      },
+      {
+        key: "apps-block",
+        collection: "app_rules",
+        wire: {
+          operation_category: "destructive",
+          effect: "deny",
+          kind: "guardrail",
+          config_key: "apps-block",
+        },
+      },
+      {
+        key: "ask-export",
+        collection: "rules",
+        wire: {
+          connector_key: "hubspot",
+          operation_key: "hubspot::export_contacts",
+          effect: "approval",
+          config_key: "ask-export",
+        },
+      },
+      {
+        key: "tools",
+        collection: "tool_call",
+        wire: {
+          effect: "log",
+          hook: "tool_call",
+          tools: ["admin.tools.list", "github__*"],
+          kind: "guardrail",
+          config_key: "tools",
+        },
+      },
+      {
+        key: "schema",
+        collection: "schema",
+        wire: { effects: { delete_type: "deny" }, config_key: "schema" },
+      },
+    ]);
+  });
+
+  test("rejects invalid policies before anything is applied", () => {
+    const map = (policies: unknown[]) => () =>
+      mapProjectToDesiredState(
+        defineConfig({ agents: [], policies: policies as never }),
+        env
+      );
+    const rule = { key: "r", kind: "rule", category: "write", mode: "ask" };
+    for (const [policies, error] of [
+      [
+        [{ key: "c", kind: "custom", targets: [] }],
+        /custom policy files.*not supported yet/,
+      ],
+      [[rule, rule], /declared twice/],
+      [
+        [{ ...rule, appliesTo: "agents" }],
+        /appliesTo 'agents' is not supported/,
+      ],
+      [
+        [{ ...rule, appliesTo: "apps", mode: "allow" }],
+        /every app can only ask/,
+      ],
+      [[{ ...rule, connectors: "hubspot" }], /unknown field connectors/],
+      [[{ ...rule, key: "bad key" }], /key must be/],
+      [
+        [
+          {
+            key: "m",
+            kind: "message_rule",
+            hook: "reply_out",
+            mode: "block",
+            tools: ["x"],
+          },
+        ],
+        /tools is only valid/,
+      ],
+      [
+        [
+          {
+            key: "u",
+            kind: "usage_limit",
+            targets: [{ operation: "exa" }],
+            maxCalls: 3,
+            window: { seconds: 60 },
+          },
+        ],
+        /connector::action/,
+      ],
+      [
+        [
+          {
+            key: "u",
+            kind: "usage_limit",
+            targets: [{ operation: "exa::search" }],
+            maxCalls: 3,
+            window: { calendar: "day", timezone: "Mars/Base" },
+          },
+        ],
+        /IANA timezone/,
+      ],
+    ] as const) {
+      expect(map(policies as unknown as unknown[])).toThrow(error);
+    }
+  });
+
   test("maps starters, and leaves them undeclared when absent", () => {
     const starters = [
       { title: "Plan videos", message: "Plan this week's videos" },

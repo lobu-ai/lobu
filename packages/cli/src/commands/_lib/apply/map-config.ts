@@ -73,6 +73,7 @@ import type {
   DesiredRelationshipType,
   DesiredState,
 } from "./desired-state.js";
+import { mapPolicies } from "./policies.js";
 import {
   ENTITY_TYPE_DISPLAY_FIELDS,
   type EntityTypeDisplayFields,
@@ -1079,6 +1080,9 @@ export function mapProjectToDesiredState(
       ? { navigation: canonicalNavigation(project.navigation) }
       : {}),
     providers,
+    ...(project.policies !== undefined
+      ? { policies: mapPolicies(project.policies) }
+      : {}),
     requiredSecrets: [...required].sort(),
   };
 }
