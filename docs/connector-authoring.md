@@ -504,8 +504,12 @@ Then sign the CLI in with `lobu login --token <pat>`.
 `lobu.config.ts` can declare these rules, message rules, schema rules, usage
 limits and custom policy files under `policies`, each with a `key`. `lobu apply`
 writes each one into its collection with the key as `config_key`, using a
-`policies:write` token, and with `prune: true` deletes keyed rules the config no
-longer declares, in the whole workspace. Only such a token can add, change or
+`policies:write` token. A project with an `id` stores the key as
+`<id>/<key>` (the server accepts at most one `/`, each part in its own grammar,
+128 characters in all) and reads, diffs and prunes only keys under its prefix.
+With `prune: true` apply deletes the keyed rules it owns that the config no
+longer declares: a project with an `id` only its own prefixed keys, one without
+an `id` only unprefixed keys, never another project's. Only such a token can add, change or
 remove a keyed rule; a web session must send it back unchanged or gets HTTP 409
 `managed_in_code`, and the Policies page shows it read-only. Rules without a key
 are never touched. A keyed rule may not decide what an unkeyed rule on the same
