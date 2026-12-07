@@ -11,6 +11,7 @@ import {
 	readRequestedScopesFromAuthData,
 } from "../../../../auth/oauth/scopes";
 import { limitsForTargets } from "../../../../authz/operation-quota-usage";
+import { resolvePolicyPerson } from "../../../../authz/policy-person";
 import { qualifiedOperationKey } from "./shared";
 import { isPersonInWebApp } from "../../../../auth/direct-user-context";
 import { resolveMaxAccessLevel, type ToolAccessLevel } from "../../../../auth/tool-access";
@@ -841,7 +842,8 @@ export async function handleListAvailable(
   const page=publicOperations.slice(offset,offset+limit);
   const subjects=page.flatMap(op=>op.execution_targets.map(t=>({key:qualifiedOperationKey(op.connector_key,op.operation_key),connectionId:t.connection_id})));
   const owned=new Set(targetRows.filter(r=>visibilityUserId && r.created_by===visibilityUserId).map(r=>Number(r.id)));
-  const limits=await limitsForTargets(getDb(),ctx.organizationId,subjects,person?"owner":"restricted",owned);
+  const limits=await limitsForTargets(getDb(),ctx.organizationId,subjects,person?"owner":"restricted",
+    {owned,person:await resolvePolicyPerson(getDb(),ctx,actor)});
   let next=0;
   return {
     action: "list_available",

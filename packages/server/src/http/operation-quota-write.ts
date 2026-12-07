@@ -15,6 +15,7 @@ import {
   type QuotaEntry,
   type QuotaRule,
   readQuotaRules,
+  usageLimitProblem,
 } from "../authz/operation-quota";
 import {
   configKeyHeldElsewhere,
@@ -116,18 +117,18 @@ function resolveRules(org: string, inputs: RuleInput[], existing: QuotaEntry[]) 
         ...keyed,
       };
     const previous = saved && !isCustomQuota(saved) ? saved : undefined;
-    return {
-      ...quotaConfig.parse({
-        budget_id,
-        targets,
-        window: input.window,
-        max_calls: input.max_calls,
-        per: input.per ?? previous?.per ?? "pooled",
-        keep_call_history: input.keep_call_history ?? previous?.keep_call_history ?? false,
-      }),
-      on_exceed,
-      ...keyed,
-    };
+    const rule = quotaConfig.parse({
+      budget_id,
+      targets,
+      window: input.window,
+      max_calls: input.max_calls,
+      per: input.per ?? previous?.per ?? "pooled",
+      keep_call_history: input.keep_call_history ?? previous?.keep_call_history ?? false,
+      ...(input.count_by ? { count_by: input.count_by } : {}),
+    });
+    const problem = usageLimitProblem(rule);
+    if (problem) throw Error(problem);
+    return { ...rule, on_exceed, ...keyed };
   });
   return { rules, scopes };
 }

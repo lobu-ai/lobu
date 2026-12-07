@@ -34,6 +34,7 @@ import { getDb } from "../db/client";
 import * as invalidationEmitter from "../events/emitter";
 import { getOperationForConnection, listOperations } from "../operations/connector-operations";
 import { limitsForTargets } from "../authz/operation-quota-usage";
+import { resolvePolicyPerson } from "../authz/policy-person";
 import { compileConnectionRowVisibility } from "../authz/connection-visibility";
 import { qualifiedOperationKey } from "../tools/admin/manage_operations/handlers/shared";
 
@@ -441,7 +442,9 @@ export async function explainPermissionPolicy(c: Context) {
 	});
 	const result = await resolveConnectorPolicy({ organizationId, connectionId, operation: resolved.operation, actor });
 	// Custom usage limits are evaluated for the sample input; nothing is charged.
-	const [limits]=await limitsForTargets(sql,organizationId,[{key:qualifiedOperationKey(resolved.connection.connector_key,resolved.operation.operation_key),connectionId}],"manager",new Set(),
-		{input,caller:{kind:actor.kind,id:actor.id}});
+	// The sample call's person: an Automation's creator, otherwise the admin asking.
+	const person=await resolvePolicyPerson(sql,{organizationId,userId:c.get("user")?.id??null},actor);
+	const [limits]=await limitsForTargets(sql,organizationId,[{key:qualifiedOperationKey(resolved.connection.connector_key,resolved.operation.operation_key),connectionId}],"manager",
+		{person,sample:{input,caller:{kind:actor.kind,id:actor.id}}});
 	return c.json({ effect: result.effect, rule_ids: result.ruleIds, reason: result.reason, limits });
 }

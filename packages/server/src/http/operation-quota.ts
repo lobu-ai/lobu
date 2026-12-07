@@ -11,9 +11,10 @@ import { requireHumanWorkspaceAdmin } from "./permission-policy-write";
 
 export async function quotaSnapshot(sql: DbClient, org: string) {
   const { rules, invalid, revision } = await readQuotaRules(sql, org);
-  // Without a connection, only a usage limit's shared counter exists; a custom file's counter depends on the call.
+  // Without a connection or person, only a usage limit's shared counter exists: totals kept per
+  // connection or per person are never summed here, and a custom file's counter depends on the call.
   const pooled = rules.flatMap((rule) => {
-    const limit = isCustomQuota(rule) ? null : usageLimit({ connection_id: null }, rule);
+    const limit = isCustomQuota(rule) ? null : usageLimit({ connection_id: null, person: null }, rule);
     return limit ? [{ budget_id: rule.budget_id, limit }] : [];
   });
   const usage = await loadQuotaUsage(sql, org, pooled);

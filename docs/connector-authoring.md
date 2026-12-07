@@ -537,10 +537,18 @@ A stale revision returns HTTP 409. Each readable limit has:
   without `connection_id` a target matches every connection of the connector.
 - `max_calls`: a whole number from 1 to 10,000.
 - `per`: `pooled` (default) counts all targets together; `connection` keeps a
-  separate count for each connection. It can't change on a saved limit.
+  separate count for each connection; `person` keeps a separate count for each
+  verified person. It can't change on a saved limit.
+- `count_by` (optional): `{ field: "/customer_id" }`, a JSON pointer into the
+  call's input. Each different value there is counted once per window: a value
+  already seen costs nothing, even when the limit is full, and a new one costs
+  one call. A call whose value is missing or `null` is not counted.
 - `window`: `{ kind: "calendar", unit: "day" | "week" | "month", timezone }`
-  with an IANA timezone (weeks start on Monday), or
-  `{ kind: "fixed", seconds }` from 60 to 31,536,000.
+  with an IANA timezone (weeks start on Monday),
+  `{ kind: "fixed", seconds }` from 60 to 31,536,000, or
+  `{ kind: "gap", seconds }` from 1 to 86,400 for a minimum gap between calls.
+  A gap needs `max_calls: 1` and can't be combined with `count_by`: each
+  admitted call starts a gap, and a call inside it waits until the gap ends.
 - `on_exceed`: `deny` (default) blocks extra calls; `log` lets them run and
   counts them as over the limit.
 - `keep_call_history`: when true (default false), each governed call is kept
@@ -548,6 +556,14 @@ A stale revision returns HTTP 409. Each readable limit has:
   `GET .../connector-actions/<budget_id>/calls?limit=&cursor=`, which returns
   `{ calls: [{ run_id, outcome, decided_at }], next_cursor }` for runs the
   reader can see; `outcome` is `admitted`, `over` or `refused`.
+
+The person a call counts against is decided when the call is made and kept on
+its run: the sender of a Lobu-managed chat turn when they are a linked member
+of the workspace, the member who created an Automation for that Automation's
+calls, and otherwise the authenticated person (web session, OAuth token or
+personal access token). A call with no verified person, such as one from an
+unlinked chat sender, is refused by a `deny` limit kept per person and counted
+as over a `log` one. `usage` in `GET` never includes per-person totals.
 
 More than four limits on one action and connection are rejected. A call is
 counted once, when its run is claimed for dispatch after policy admits it, so
@@ -557,7 +573,8 @@ window applies from the next period, after the current one resets.
 
 A blocked call returns
 `{ status: "cancelled", error, error_code: "RATE_LIMITED", reason: "quota_exhausted", retry_at }`,
-where `retry_at` is when the blocking limit resets and `error` says the same in
+where `retry_at` is when the blocking limit resets (for a gap, when the gap
+ends) and `error` says the same in
 words. Branch on `error_code` and `reason`, not on the text. The run stays cancelled:
 retrying with the same `idempotency_key` returns it again, so retry after
 `retry_at` with a new key. Discovery shows limits before a call: each
@@ -565,8 +582,10 @@ retrying with the same `idempotency_key` returns it again, so retry after
 matching limit, `{ on_exceed: "log" }` or
 `{ on_exceed: "deny", exhausted, reset_at }`. A person signed in to the web app
 instead gets the full entry (`budget_id`, `per`, `window`, `max_calls`,
-`on_exceed`, `used`, `remaining`, `reset_at`) for a per-connection limit on a
-connection they created.
+`on_exceed`, `count_by`, `used`, `remaining`, `reset_at`) for a per-connection
+limit on a connection they created, and every caller gets it for a limit kept
+per person, with their own counts. An idle gap reports `remaining: 1` and a
+`reset_at` of now.
 
 #### Custom policy files
 
@@ -586,10 +605,12 @@ export default ({ call, config }) => call.input.mode === "bulk"
 
 `call` is `{ connector, operation, connection_id, input, caller: { kind, id },
 person, now }`, all read from the stored run; `now` is an ISO string and
-`person` is always `null` for now. The file returns at most one
-`{ key, max, window }` (a `key` of 1–128 characters, `max` and `window` as for
-a usage limit) or `null` to leave the call uncounted. Each `key` is its own
-counter within the entry. `source` is at most 16 KB and is compiled on `PUT`:
+`person` is the verified person's user id, or `null` when the call has none.
+The file returns at most one `{ key, max, window, once? }` (a `key` of 1–128
+characters, `max` and a fixed or calendar `window` as for a usage limit) or
+`null` to leave the call uncounted. Each `key` is its own counter within the
+entry. With `once`, the counter counts each different `once` value once per
+window, like `count_by`; `once: null` leaves the call uncounted. `source` is at most 16 KB and is compiled on `PUT`:
 a compiler error, a file without a default export, or a `config` that fails the
 file's exported `configSchema` returns HTTP 400 with the reason. A
 `configSchema` may only use `type`, `properties`, `required`,

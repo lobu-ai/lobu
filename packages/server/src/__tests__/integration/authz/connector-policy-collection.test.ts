@@ -116,7 +116,29 @@ describe("connector policy collection", () => {
     expect(five.status).toBe(400);
     expect((await five.json()).message).toContain(connectorKey+"::lookup");
     expect((await request("GET",route+"&principal_kind=agent")).status).toBe(400);
-    const removed=await request("PUT",route,{revision:routeWithId.revision,rules:[]});
+    // Each person, each different value, and a minimum gap; a gap allows one call and counts every call.
+    const options=[
+      {...rule,per:"person",count_by:{field:"/customer/id"}},
+      {targets:[{operation_key:connectorKey+"::lookup"}],max_calls:1,window:{kind:"gap",seconds:20}},
+    ];
+    const withOptions=await request("PUT",route,{revision:routeWithId.revision,rules:options});
+    expect(withOptions.status).toBe(200);
+    const optioned=await withOptions.json();
+    const [perPerson,gap]=options.map(o=>optioned.rules.find((r:{window:{kind:string}})=>r.window.kind===o.window.kind));
+    expect(perPerson).toMatchObject(options[0]);
+    expect(gap).toMatchObject({...options[1],per:"pooled"});
+    expect(Object.keys(optioned.usage)).toEqual([gap.budget_id]);
+    for (const [bad,message] of [
+      [{...options[1],max_calls:2},"max_calls must be 1"],
+      [{...options[1],count_by:{field:"/customer/id"}},"cannot count different values"],
+      [{...options[1],window:{kind:"gap",seconds:86401}},"window"],
+      [{...rule,count_by:{field:"customer"}},"JSON pointer"],
+    ] as const) {
+      const refused=await request("PUT",route,{revision:optioned.revision,rules:[bad]});
+      expect(refused.status,JSON.stringify(bad)).toBe(400);
+      expect((await refused.json()).message).toContain(message);
+    }
+    const removed=await request("PUT",route,{revision:optioned.revision,rules:[]});
     expect((await removed.json()).rules).toEqual([]);
     expect((await request("GET",path()+"/"+id+"/calls")).status).toBe(200);
   });

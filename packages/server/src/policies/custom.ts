@@ -11,11 +11,13 @@ import type { PolicyCall } from "./policy";
  *
  *   export const description = "Count only bulk exports";
  *   export const configSchema = { type: "object", ... };
- *   export default ({ call, config }) => ({ key, max, window }) | null;
+ *   export default ({ call, config }) => ({ key, max, window, once? }) | null;
  *
  * It runs in the V8 isolate with no SDK, so it cannot keep state, call APIs or
  * touch another entry's counter. `call.now` reaches it as an ISO string and
- * `call.person` is null until the per-person option exists.
+ * `call.person` is the verified person's user id, or null. With `once`, the
+ * counter charges each different value once per window; `once: null` leaves
+ * the call uncounted.
  */
 
 export const MAX_POLICY_SOURCE_BYTES = 16 * 1024;
@@ -27,7 +29,12 @@ const POLICY_MEMORY_MB = 32;
 const MAX_POLICY_ERROR_CHARS = 500;
 
 const policyLimit = z
-  .object({ key: z.string().min(1).max(128), max: z.number().int().min(1).max(10000), window: quotaWindowInput })
+  .object({
+    key: z.string().min(1).max(128),
+    max: z.number().int().min(1).max(10000),
+    window: quotaWindowInput,
+    once: z.unknown().optional(),
+  })
   .strict();
 type CustomPolicyLimit = z.infer<typeof policyLimit>;
 /**
