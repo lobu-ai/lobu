@@ -230,16 +230,16 @@ it("persists deferrals across sweeps and admits critical issues during a full ho
     possible_orgs: "1",
   });
   let rows = Array.from({ length: 7 }, (_, i) => row(i + 1));
+  let reachUnavailable = false;
   const client = {
     ...sdk,
-    query: (sql: string, options?: { connection?: string }) =>
-      options?.connection
-        ? Promise.resolve(
-            sql.includes("observability.issue_events(")
-              ? [{ orgs_max: 10, users_max: 3 }]
-              : rows
-          )
-        : sdk.query(sql, options),
+    query: async (sql: string, options?: { connection?: string }) => {
+      if (!options?.connection) return sdk.query(sql, options);
+      if (!sql.includes("observability.issue_events(")) return rows;
+      if (reachUnavailable)
+        throw new Error("ClickHouse reach lookup unavailable");
+      return [{ orgs_max: 10, users_max: 3 }];
+    },
   } as unknown as ReactionClient;
   const run = async () => {
     const runId = await createAutomationResultRun({
@@ -277,14 +277,39 @@ it("persists deferrals across sweeps and admits critical issues during a full ho
   expect(await run()).toMatchObject({ created: 1, deferred: 3 });
   const sql = getTestDb();
   const [critical] =
-    await sql`SELECT metadata FROM entities WHERE organization_id = ${org.id} AND slug = ${"issue-" + fp(9)}`;
+    await sql`SELECT metadata FROM entities WHERE organization_id = ${org.id} AND slug = ${`issue-${fp(9)}`}`;
   expect(critical.metadata.priority).toBe("critical");
   // Two creations leave the trailing hour. One routine slot is now free.
-  await sql`UPDATE entities SET created_at=now()-interval '2 hours' WHERE organization_id=${org.id} AND slug IN (${"issue-" + fp(1)},${"issue-" + fp(2)})`;
+  await sql`UPDATE entities SET created_at=now()-interval '2 hours' WHERE organization_id=${org.id} AND slug IN (${`issue-${fp(1)}`},${`issue-${fp(2)}`})`;
   expect(await run()).toMatchObject({ created: 1, deferred: 2 });
   const [admitted] =
-    await sql`SELECT slug FROM entities WHERE organization_id = ${org.id} AND slug = ${"issue-" + fp(6)}`;
-  expect(admitted?.slug).toBe("issue-" + fp(6));
+    await sql`SELECT slug FROM entities WHERE organization_id = ${org.id} AND slug = ${`issue-${fp(6)}`}`;
+  expect(admitted?.slug).toBe(`issue-${fp(6)}`);
+
+  rows = [
+    { ...row(7), max_orgs: "6", possible_orgs: "12" },
+    { ...row(11), max_orgs: "12", possible_orgs: "12" },
+  ];
+  reachUnavailable = true;
+  expect(await run()).toMatchObject({
+    created: 1,
+    deferred_fingerprints: [fp(7)],
+    reach_lookup_failures: [fp(7)],
+  });
+  const tracked = () =>
+    sql`SELECT slug, metadata->>'priority' AS priority FROM entities
+        WHERE organization_id = ${org.id} AND slug IN (${`issue-${fp(7)}`}, ${`issue-${fp(11)}`})
+        ORDER BY slug`;
+  expect(await tracked()).toEqual([
+    { slug: `issue-${fp(11)}`, priority: "critical" },
+  ]);
+
+  reachUnavailable = false;
+  expect(await run()).toMatchObject({ created: 1, reach_lookup_failures: [] });
+  expect(await tracked()).toEqual([
+    { slug: `issue-${fp(7)}`, priority: "critical" },
+    { slug: `issue-${fp(11)}`, priority: "critical" },
+  ]);
 });
 
 it("files silent overdue work in owned scope and requires successful recovery", async () => {

@@ -258,7 +258,7 @@ export const RULES = {
   /** user errors are usually correct rejections: only a spike is an issue. */
   userMinSeen24h: 20,
   userMinOrgs: 3,
-  /** Creation budget for routine issues. Critical incidents take the next run. */
+  /** Creation budget for routine issues. Critical incidents bypass it. */
   maxNewPerHour: 5,
   /**
    * High priority is earned by reach: three
@@ -921,6 +921,7 @@ export async function runIssueTracker(
   const waiting = output?.deferred_fingerprints ?? [];
   const known = new Set(issues.map((i) => i.fingerprint));
   const occurrences: Occurrence[] = [];
+  const reachLookupFailures = new Set<string>();
   let cursor = "";
   const asOf = now.toISOString().slice(0, 19).replace("T", " ");
   for (;;) {
@@ -934,9 +935,16 @@ export async function runIssueTracker(
     );
     const page = candidates.map(toOccurrence);
     await attachRequests(page, client);
-    for (const [index, occurrence] of page.entries())
-      await resolveSplitReach(occurrence, candidates[index]!, now, client);
-    occurrences.push(...page);
+    for (const [index, occurrence] of page.entries()) {
+      try {
+        await resolveSplitReach(occurrence, candidates[index]!, now, client);
+        occurrences.push(occurrence);
+      } catch {
+        // Leave this fingerprint for the next sweep with eligible evidence.
+        // Its upper bound could include the same org or user more than once.
+        reachLookupFailures.add(occurrence.fingerprint);
+      }
+    }
     if (rows.length < PAGE) break;
     const last = str(rows.at(-1)?.fingerprint);
     if (!TRACE_ID.test(last) || last <= cursor)
@@ -961,12 +969,25 @@ export async function runIssueTracker(
     }
   }
   const changes = [
-    ...planIssueChanges(occurrences, issues, now, createdLastHour, waiting),
+    ...planIssueChanges(
+      occurrences,
+      // Missing reach is also insufficient evidence to age an existing issue.
+      issues.filter((issue) => !reachLookupFailures.has(issue.fingerprint)),
+      now,
+      createdLastHour,
+      waiting
+    ),
     ...planHealthChanges(health, issues, now),
   ];
-  const deferred = changes
-    .filter((c) => c.action === "defer")
-    .map((c) => c.fingerprint);
+  const deferred = new Set(
+    changes.filter((c) => c.action === "defer").map((c) => c.fingerprint)
+  );
+  // Keep the original queue positions of any deferred fingerprints that
+  // could not be classified this run.
+  const stillWaiting = waiting.filter(
+    (fp) => deferred.delete(fp) || reachLookupFailures.has(fp)
+  );
+  const deferredFingerprints = [...stillWaiting, ...deferred];
   const summary = {
     dry_run: dryRun,
     health_error: healthError,
@@ -978,8 +999,9 @@ export async function runIssueTracker(
     issues: issues.filter((i) => !i.deleted).length,
     created: changes.filter((c) => c.action === "create").length,
     updated: changes.filter((c) => c.action === "update").length,
-    deferred: deferred.length,
-    deferred_fingerprints: deferred,
+    deferred: deferredFingerprints.length,
+    deferred_fingerprints: deferredFingerprints,
+    reach_lookup_failures: [...reachLookupFailures],
     alerts: changes.filter((c) => c.action !== "defer" && c.alert).length,
   };
   if (dryRun) return { ...summary, changes: changes.slice(0, 50) };
