@@ -673,7 +673,7 @@ async function resolveExecutionOAuthConfig(
   );
 }
 
-type OAuthAppProfile = { auth_data?: unknown; metadata?: unknown };
+type OAuthAppProfile = { connector_key: string | null; auth_data?: unknown; metadata?: unknown };
 
 /** Token-refresh settings for a connector's OAuth method and one app's client credentials. */
 export async function resolveConnectorOAuthRefreshConfig(
@@ -705,9 +705,12 @@ export async function resolveConnectorOAuthRefreshConfig(
   if (!tokenUrl) return undefined;
 
   const { clientIdKey, clientSecretKey } = oauthClientKeys(oauthMethod);
-  // The token URL comes from this org's definition, so the deployment client
-  // goes only to the catalog route a deployment-backed profile is bound to.
-  const appValues = releasedOAuthAppValues({
+  // The token URL comes from this org's definition, so another connector's app
+  // goes only to an identical route, and the deployment client only to the
+  // catalog route a deployment-backed profile is bound to.
+  const appValues = await releasedOAuthAppValues({
+    organizationId,
+    connectorKey,
     appProfile,
     route: oauthMethod,
     catalogRoute: await catalogDeclaresOAuthCredentialRoute(connectorKey, oauthMethod),

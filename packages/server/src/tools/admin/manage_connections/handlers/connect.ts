@@ -363,7 +363,7 @@ async function handleConnectImpl(
 		(authSelection.selectedKind === "none" ||
 			authSelection.selectedKind === "oauth_account");
   const acceptsManagedApp = isOAuthConnect && authSelection.oauthMethod
-    ? await isManagedLenderConnect({ organizationId, connectorKey: args.connector_key, provider: authSelection.oauthMethod.provider })
+    ? await isManagedLenderConnect({ organizationId, connectorKey: args.connector_key, route: authSelection.oauthMethod })
     : false;
   if (isOAuthConnect && authSelection.oauthMethod) {
     const app = await resolveOAuthProfileApp({ ctx, connectorKey: args.connector_key,
@@ -388,7 +388,7 @@ async function handleConnectImpl(
 				organizationId,
 				connectorKey: args.connector_key,
 				profileKind: "oauth_app",
-				provider: authSelection.oauthMethod.provider,
+				route: authSelection.oauthMethod,
 			})) ??
 			(isAdmin ? await ensureEnvBackedOAuthAppProfile({
 				organizationId,
@@ -660,7 +660,7 @@ async function handleConnectImpl(
     ? await isManagedLenderConnect({
         organizationId,
         connectorKey: args.connector_key,
-        provider: authSelection.oauthMethod.provider,
+        route: authSelection.oauthMethod,
       })
     : false;
 	if (requireManaged && !isManagedConnect) {
@@ -902,7 +902,7 @@ async function handleConnectImpl(
       organizationId,
       connectorKey: args.connector_key,
 			profileKind: "oauth_app",
-      provider: oauthMethod.provider,
+      route: oauthMethod,
     })) ??
     // Auto-provision an env-backed app profile from deployment env vars
     // (GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET etc.) — the same client GitHub

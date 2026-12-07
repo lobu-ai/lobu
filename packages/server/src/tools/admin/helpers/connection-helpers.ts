@@ -20,6 +20,7 @@ import {
   getAuthProfileBySlug,
   getAuthProfileById,
   getPrimaryAuthProfileForKind,
+  oauthAppServesRoute,
   deriveAuthProfileSlug,
   normalizeAuthValues,
   resolveAuthProfileSlugToId,
@@ -189,13 +190,17 @@ export function getOAuthCredentialKeys(method: OAuthAuthMethod): {
  * (`catalogDeclaresOAuthCredentialRoute`); see `releasedOAuthAppValues` for
  * what each kind of profile releases.
  */
-export function resolveOAuthAppClientCredentials(params: {
-  appProfile: { auth_data?: unknown; metadata?: unknown } | null | undefined;
+export async function resolveOAuthAppClientCredentials(params: {
+  organizationId: string;
+  connectorKey: string;
+  appProfile: { connector_key: string | null; auth_data?: unknown; metadata?: unknown } | null | undefined;
   route: OAuthCredentialRoute;
   deploymentCredentials: boolean;
-}): { clientId: string | null; clientSecret: string | null } {
+}): Promise<{ clientId: string | null; clientSecret: string | null }> {
   const { clientIdKey, clientSecretKey } = oauthClientKeys(params.route);
-  const values = releasedOAuthAppValues({
+  const values = await releasedOAuthAppValues({
+    organizationId: params.organizationId,
+    connectorKey: params.connectorKey,
     appProfile: params.appProfile,
     route: params.route,
     catalogRoute: params.deploymentCredentials,
@@ -236,16 +241,16 @@ export async function ensureEnvBackedOAuthAppProfile(params: {
   const { organizationId, connectorKey, method } = params;
   const provider = method.provider;
 
-  // Already have an active app profile? Honor it (manual entry wins).
+  const route = { ...method, ...getOAuthCredentialKeys(method) };
+  // Already have an active app profile for this route? Honor it (manual entry wins).
   const existingActive = await getPrimaryAuthProfileForKind({
     organizationId,
     connectorKey,
     profileKind: 'oauth_app',
-    provider,
+    route,
   });
   if (existingActive?.status === 'active') return existingActive;
 
-  const route = { ...method, ...getOAuthCredentialKeys(method) };
   if (!(await catalogDeclaresOAuthCredentialRoute(connectorKey, route))) {
     return null;
   }
@@ -544,13 +549,18 @@ export async function resolveOAuthProfileApp(params: {
   if (boundId && selected && selected.id !== boundId) {
     return withFailureCode({ error: 'This account is already bound to a different OAuth app. Create a separate account profile to use another app; existing access has not changed.' }, 'VALIDATION');
   }
+  const servesRoute = (row: AuthProfileRow) =>
+    oauthAppServesRoute({ organizationId: ctx.organizationId, connectorKey, route: method, appProfile: row });
   let app = boundId ? await getAuthProfileById(ctx.organizationId, boundId) : selected;
   if (!app && !boundId) {
-    const apps = await sql<AuthProfileRow>`
+    const apps: AuthProfileRow[] = [];
+    for (const row of await sql<AuthProfileRow>`
       SELECT * FROM auth_profiles
       WHERE organization_id = ${ctx.organizationId}
         AND profile_kind = 'oauth_app' AND status = 'active' AND LOWER(provider) = ${method.provider.toLowerCase()}
-    `;
+    `) {
+      if (await servesRoute(row)) apps.push(row);
+    }
     const workspaceDefault = apps.find(row => row.is_default_for_connector && row.connector_key === connectorKey);
     app = workspaceDefault ?? (apps.length === 1 ? apps[0]! : null);
     if (!app && params.allowManagedApp) {
@@ -558,7 +568,7 @@ export async function resolveOAuthProfileApp(params: {
         organizationId: ctx.organizationId,
         connectorKey,
         profileKind: 'oauth_app',
-        provider: method.provider,
+        route: method,
       });
     }
     if (!app && apps.length > 1) {
@@ -569,6 +579,9 @@ export async function resolveOAuthProfileApp(params: {
     if (!app || app.profile_kind !== 'oauth_app' || app.status !== 'active' ||
         app.provider?.toLowerCase() !== method.provider.toLowerCase()) {
       return withFailureCode({ error: 'The selected OAuth app is unavailable. Ask an administrator to restore that app configuration before reconnecting.' }, 'VALIDATION');
+    }
+    if (!(await servesRoute(app))) {
+      return withFailureCode({ error: 'The selected OAuth app belongs to a connector with a different OAuth configuration. Use an app created for this connector.' }, 'VALIDATION');
     }
     if (
       !boundId &&
@@ -1054,6 +1067,10 @@ export async function resolveConnectionAuthSelection(params: {
   if (params.appAuthProfileSlug && explicitAppProfile?.profile_kind !== 'oauth_app') {
     throw new ToolUserError('The selected OAuth app was not found for this connector.', 404, 'NOT_FOUND');
   }
+  if (explicitAppProfile && oauthMethod &&
+      !(await oauthAppServesRoute({ organizationId, connectorKey, route: oauthMethod, appProfile: explicitAppProfile }))) {
+    throw new ToolUserError('The selected OAuth app belongs to a connector with a different OAuth configuration. Use an app created for this connector.', 400, 'VALIDATION');
+  }
 
   const liveBrowserSetup = browserMethod?.mode === 'live' && params.deviceWorkerId
     && params.authProfileSlug === undefined && !params.appAuthProfileSlug
@@ -1113,7 +1130,7 @@ export async function resolveConnectionAuthSelection(params: {
             organizationId,
             connectorKey,
             profileKind: 'oauth_app',
-            provider: oauthMethod.provider,
+            route: oauthMethod,
           })
         : null))
     : null;

@@ -9,6 +9,8 @@ import { persistAuthCredentials } from './auth-credential-secrets';
 import { ToolUserError } from './errors';
 import { isUniqueViolation } from './pg-errors';
 import { oauthCredentialRouteKey, type OAuthCredentialRoute } from './connector-catalog';
+import { getOAuthAuthMethods, normalizeConnectorAuthSchema } from './connector-auth';
+import logger from './logger';
 
 export const HTTP_AUTH_TRANSPORT_HEADERS = new Set([
   'host', 'connection', 'content-length', 'transfer-encoding', 'upgrade',
@@ -161,10 +163,44 @@ export function oauthClientKeys(route: OAuthCredentialRoute): { clientIdKey: str
   };
 }
 
+type OAuthAppOwner = { connector_key: string | null; metadata?: unknown };
+
 /**
- * The OAuth client values an `oauth_app` profile releases to one credential
- * route. `catalogRoute` says whether the trusted catalog declares that route
- * for the connector using it (`catalogDeclaresOAuthCredentialRoute`).
+ * Whether `connectorKey` may use `appProfile` for its OAuth `route`. A connector
+ * always uses an app keyed to itself. Another connector's app is lent only when
+ * both routes are identical (`oauthCredentialRouteKey`): the owner's route is a
+ * deployment-backed profile's stored marker, else an OAuth method of the owner's
+ * active definition in the same organization, and with no such definition the
+ * app is not lent. Matching on provider alone would send one connector's client
+ * secret to whatever token URL another connector naming that provider declares.
+ */
+export async function oauthAppServesRoute(params: {
+  organizationId: string;
+  connectorKey: string;
+  route: OAuthCredentialRoute;
+  appProfile: OAuthAppOwner;
+}, db: DbClient = getDb()): Promise<boolean> {
+  const owner = params.appProfile.connector_key;
+  if (owner === params.connectorKey) return true;
+  const routeKey = oauthCredentialRouteKey(params.route);
+  const boundRoute = deploymentCredentialRoute(params.appProfile.metadata);
+  if (boundRoute !== null) return boundRoute === routeKey;
+  if (!owner) return false;
+  const [definition] = await db`
+    SELECT auth_schema FROM connector_definitions
+    WHERE organization_id = ${params.organizationId} AND key = ${owner} AND status = 'active'
+    LIMIT 1
+  `;
+  return !!definition && getOAuthAuthMethods(normalizeConnectorAuthSchema(definition.auth_schema))
+    .some((method) => oauthCredentialRouteKey(method) === routeKey);
+}
+
+/**
+ * The OAuth client values an `oauth_app` profile releases to `connectorKey`'s
+ * credential route. `catalogRoute` says whether the trusted catalog declares
+ * that route for the connector (`catalogDeclaresOAuthCredentialRoute`).
+ *  - Another connector's app is released only to an identical route
+ *    (`oauthAppServesRoute`).
  *  - A deployment-backed profile (route marker) releases the current env
  *    client only to the exact catalog route it was created for, whatever the
  *    env held when it was created.
@@ -172,17 +208,26 @@ export function oauthClientKeys(route: OAuthCredentialRoute): { clientIdKey: str
  *  - Any other profile is the workspace's own app and is released as stored,
  *    except a legacy copy of the deployment client to a non-catalog route.
  */
-export function releasedOAuthAppValues(params: {
-  appProfile: { auth_data?: unknown; metadata?: unknown } | null | undefined;
+export async function releasedOAuthAppValues(params: {
+  organizationId: string;
+  connectorKey: string;
+  appProfile: (OAuthAppOwner & { auth_data?: unknown }) | null | undefined;
   route: OAuthCredentialRoute;
   catalogRoute: boolean;
   env?: Record<string, string | undefined>;
-}): Record<string, string> {
+}): Promise<Record<string, string>> {
   const env = params.env ?? process.env;
   const { clientIdKey, clientSecretKey } = oauthClientKeys(params.route);
   const fromEnv = () =>
     normalizeAuthValues({ [clientIdKey]: env[clientIdKey], [clientSecretKey]: env[clientSecretKey] });
   if (!params.appProfile) return params.catalogRoute ? fromEnv() : {};
+  if (!(await oauthAppServesRoute({ ...params, appProfile: params.appProfile }))) {
+    logger.warn(
+      { organizationId: params.organizationId, connectorKey: params.connectorKey, appConnectorKey: params.appProfile.connector_key },
+      'OAuth app withheld from a connector whose OAuth route differs from its owner'
+    );
+    return {};
+  }
   const boundRoute = deploymentCredentialRoute(params.appProfile.metadata);
   if (boundRoute !== null) {
     return params.catalogRoute && boundRoute === oauthCredentialRouteKey(params.route) ? fromEnv() : {};
@@ -776,17 +821,20 @@ export async function deleteAuthProfile(
 export async function getPrimaryAuthProfileForKind(params: {
   organizationId: string;
   connectorKey: string;
-  profileKind: AuthProfileKind;
-  provider?: string | null;
   deviceWorkerId?: string | null;
   createdBy?: string | null;
-}): Promise<AuthProfileRow | null> {
+} & (
+  /** `route` is the connector's own OAuth route; another connector's app must share it. */
+  | { profileKind: 'oauth_app'; route: OAuthCredentialRoute }
+  | { profileKind: Exclude<AuthProfileKind, 'oauth_app'>; provider?: string | null }
+)): Promise<AuthProfileRow | null> {
   const sql = getDb();
 
-  if (params.profileKind === 'oauth_app' && params.provider) {
+  if (params.profileKind === 'oauth_app') {
     // Admins pin a default via is_default_for_connector; that's the strongest
     // preference. After that, prefer a profile bound to this specific
     // connector_key over a provider-only match, then fall back to recency.
+    // A provider match is only a candidate: it must serve the same route.
     const rows = await sql`
       SELECT ${sql.unsafe(AUTH_PROFILE_COLUMNS)}
       FROM auth_profiles
@@ -795,17 +843,19 @@ export async function getPrimaryAuthProfileForKind(params: {
         AND status = 'active'
         AND (
           connector_key = ${params.connectorKey}
-          OR lower(provider) = lower(${params.provider})
+          OR lower(provider) = lower(${params.route.provider})
         )
       ORDER BY
         CASE WHEN is_default_for_connector AND connector_key = ${params.connectorKey} THEN 0 ELSE 1 END,
         CASE WHEN connector_key = ${params.connectorKey} THEN 0 ELSE 1 END,
         updated_at DESC,
         id DESC
-      LIMIT 1
     `;
 
-    return rows.length > 0 ? (rows[0] as AuthProfileRow) : null;
+    for (const row of rows as unknown as AuthProfileRow[]) {
+      if (await oauthAppServesRoute({ ...params, appProfile: row }, sql)) return row;
+    }
+    return null;
   }
 
   // Cookie-backed sessions can be shared by connectors on the same device.

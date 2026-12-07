@@ -1694,9 +1694,11 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     } });
   });
 
-  it('retains a provider-wide app binding when its connector differs from the account connector', async () => {
+  it('retains an app binding whose connector differs from the account connector but shares its OAuth route', async () => {
     const s = await seed();
-    await createTestConnectorDefinition({ key: 'synthetic.provider-app', name: 'Synthetic app owner', organization_id: s.org.id });
+    const [{ auth_schema: route }] = await getTestDb()`
+      SELECT auth_schema FROM connector_definitions WHERE organization_id = ${s.org.id} AND key = ${KEY} AND status = 'active'`;
+    await createTestConnectorDefinition({ key: 'synthetic.provider-app', name: 'Synthetic app owner', organization_id: s.org.id, auth_schema: route });
     await getTestDb()`UPDATE auth_profiles SET connector_key = 'synthetic.provider-app' WHERE id = ${s.app.id}`;
     const result = await s.client.reauthenticate(s.connection.id) as { connect_url: string };
     const response = await connectRoutes.request(new URL(result.connect_url).pathname.replace('/lobu/connect', ''), {}, {} as Env);

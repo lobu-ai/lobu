@@ -1378,7 +1378,9 @@ async function fetchAppAuthProfileId(
 /**
  * A selected OAuth app must still be available; never substitute another app
  * for the app that issued a grant. With no selected app, resolve from:
- * 1. Primary org-level OAuth app auth profile for the connector/provider
+ * 1. Primary org-level OAuth app auth profile for the connector, or another
+ *    connector's app with the identical route. A selected app keyed to another
+ *    connector is likewise released only to an identical route.
  * 2. Deployment env vars (`${PROVIDER}_CLIENT_ID/_SECRET`) — the SAME fallback
  *    global login uses (`auth/config.ts resolveLoginProviderCredentials`), so an
  *    org can connect a connector whose app creds are env-configured with no
@@ -1401,7 +1403,7 @@ async function resolveOAuthClientCredentials(
         organizationId,
         connectorKey,
         profileKind: 'oauth_app',
-        provider,
+        route,
       });
   if (appAuthProfileId && (!appProfile || appProfile.profile_kind !== 'oauth_app' ||
       appProfile.status !== 'active' ||
@@ -1410,11 +1412,13 @@ async function resolveOAuthClientCredentials(
   }
 
   return {
-    ...resolveOAuthAppClientCredentials({
+    ...(await resolveOAuthAppClientCredentials({
+      organizationId,
+      connectorKey,
       appProfile,
       route,
       deploymentCredentials: await catalogDeclaresOAuthCredentialRoute(connectorKey, route),
-    }),
+    })),
     ...(appProfile ? { appAuthProfileId: appProfile.id } : {}),
   };
 }

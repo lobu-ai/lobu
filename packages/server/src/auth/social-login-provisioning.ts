@@ -165,7 +165,7 @@ export async function provisionConnectorFromSocialLogin(params: {
       organizationId,
       connectorKey: row.key,
       profileKind: 'oauth_app',
-      provider,
+      route: oauthMethod,
     });
 
     // Reuse an existing live connection for this connector + OAuth account

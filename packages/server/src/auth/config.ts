@@ -441,7 +441,7 @@ export async function resolveLoginProviderCredentials(params: {
 				organizationId: params.organizationId,
 				connectorKey: config.connectorKey,
 				profileKind: "oauth_app",
-				provider: config.provider,
+				route: config,
 			})
 		: null;
 
@@ -450,11 +450,13 @@ export async function resolveLoginProviderCredentials(params: {
 		config.connectorKey,
 		config,
 	);
-	// The profile is matched by provider alone, so it can be a deployment-backed
-	// app bound to another connector's catalog route.
+	// The profile can be another connector's app, so it is released only to an
+	// identical route and a deployment-backed app only to its catalog route.
 	const env = { ...process.env, ...envRecord };
 	const authValues = appProfile
-		? releasedOAuthAppValues({
+		? await releasedOAuthAppValues({
+				organizationId: appProfile.organization_id,
+				connectorKey: config.connectorKey,
 				appProfile,
 				route: config,
 				catalogRoute: deploymentCredentials,

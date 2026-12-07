@@ -23,8 +23,8 @@ import { manageConnections } from '../../../tools/admin/manage_connections';
 import { connectRoutes } from '../../../connect/routes';
 import { createConnectToken } from '../../../utils/connect-tokens';
 import { ensureConnectorInstalled } from '../../../utils/ensure-connector-installed';
-import { resolveConnectorOAuthRefreshConfig } from '../../../utils/execution-context';
-import { createAuthProfile, deploymentCredentialRoute } from '../../../utils/auth-profiles';
+import { resolveConnectorOAuthRefreshConfig, resolveExecutionAuth } from '../../../utils/execution-context';
+import { createAuthProfile, deploymentCredentialRoute, getPrimaryAuthProfileForKind } from '../../../utils/auth-profiles';
 import { getDb, type DbClient } from '../../../db/client';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -52,6 +52,7 @@ import {
 } from '../../setup/test-fixtures';
 
 const TEST_ENV = {} as Env;
+type AppProfileRow = { connector_key: string | null; auth_data: Record<string, unknown>; metadata: Record<string, unknown> };
 const CLIENT_ID_KEY = 'DEMOENV_CLIENT_ID';
 const CLIENT_SECRET_KEY = 'DEMOENV_CLIENT_SECRET';
 /** A bundled catalog connector whose OAuth method uses the default env-var names. */
@@ -135,16 +136,19 @@ describe('connector OAuth scope resolution (pure)', () => {
 });
 
 describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
+  /** Each app below is the connector's own, so no owner definition is read. */
+  const PURE_CONNECTOR = { organizationId: 'pure-org', connectorKey: 'demoenv.oauth' };
   afterEach(() => {
     delete process.env[CLIENT_ID_KEY];
     delete process.env[CLIENT_SECRET_KEY];
   });
 
-  it('resolves client id + secret from process.env when no app profile exists', () => {
+  it('resolves client id + secret from process.env when no app profile exists', async () => {
     process.env[CLIENT_ID_KEY] = 'env-client-id';
     process.env[CLIENT_SECRET_KEY] = 'env-client-secret';
 
-    const resolved = resolveOAuthAppClientCredentials({
+    const resolved = await resolveOAuthAppClientCredentials({
+      ...PURE_CONNECTOR,
       appProfile: null,
       route: { provider: 'demoenv', clientIdKey: CLIENT_ID_KEY, clientSecretKey: CLIENT_SECRET_KEY },
       deploymentCredentials: true,
@@ -154,11 +158,12 @@ describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
     expect(resolved.clientSecret).toBe('env-client-secret');
   });
 
-  it('derives default ${PROVIDER}_CLIENT_ID/_SECRET keys when the method omits them', () => {
+  it('derives default ${PROVIDER}_CLIENT_ID/_SECRET keys when the method omits them', async () => {
     process.env.DEMOENV_CLIENT_ID = 'default-key-id';
     process.env.DEMOENV_CLIENT_SECRET = 'default-key-secret';
 
-    const resolved = resolveOAuthAppClientCredentials({
+    const resolved = await resolveOAuthAppClientCredentials({
+      ...PURE_CONNECTOR,
       appProfile: null,
       route: { provider: 'demoenv' },
       deploymentCredentials: true,
@@ -168,12 +173,14 @@ describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
     expect(resolved.clientSecret).toBe('default-key-secret');
   });
 
-  it('an explicit app profile wins over env (manual entry is authoritative)', () => {
+  it('an explicit app profile wins over env (manual entry is authoritative)', async () => {
     process.env[CLIENT_ID_KEY] = 'env-client-id';
     process.env[CLIENT_SECRET_KEY] = 'env-client-secret';
 
-    const resolved = resolveOAuthAppClientCredentials({
+    const resolved = await resolveOAuthAppClientCredentials({
+      ...PURE_CONNECTOR,
       appProfile: {
+        connector_key: PURE_CONNECTOR.connectorKey,
         auth_data: {
           [CLIENT_ID_KEY]: 'profile-client-id',
           [CLIENT_SECRET_KEY]: 'profile-client-secret',
@@ -187,11 +194,12 @@ describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
     expect(resolved.clientSecret).toBe('profile-client-secret');
   });
 
-  it('never reads env for a route the trusted catalog does not declare', () => {
+  it('never reads env for a route the trusted catalog does not declare', async () => {
     process.env[CLIENT_ID_KEY] = 'env-client-id';
     process.env[CLIENT_SECRET_KEY] = 'env-client-secret';
 
-    const resolved = resolveOAuthAppClientCredentials({
+    const resolved = await resolveOAuthAppClientCredentials({
+      ...PURE_CONNECTOR,
       appProfile: null,
       route: { provider: 'demoenv', clientIdKey: CLIENT_ID_KEY, clientSecretKey: CLIENT_SECRET_KEY },
       deploymentCredentials: false,
@@ -200,8 +208,9 @@ describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
     expect(resolved).toEqual({ clientId: null, clientSecret: null });
   });
 
-  it('returns null when neither a profile nor env carries the credentials', () => {
-    const resolved = resolveOAuthAppClientCredentials({
+  it('returns null when neither a profile nor env carries the credentials', async () => {
+    const resolved = await resolveOAuthAppClientCredentials({
+      ...PURE_CONNECTOR,
       appProfile: null,
       route: { provider: 'demoenv', clientIdKey: CLIENT_ID_KEY, clientSecretKey: CLIENT_SECRET_KEY },
       deploymentCredentials: true,
@@ -211,12 +220,13 @@ describe('resolveOAuthAppClientCredentials — env fallback (pure)', () => {
     expect(resolved.clientSecret).toBeNull();
   });
 
-  it.each([{}, { [CLIENT_ID_KEY]: 'profile-client-id' }])('does not fill an incomplete selected app from deployment credentials: %j', (authData) => {
+  it.each([{}, { [CLIENT_ID_KEY]: 'profile-client-id' }])('does not fill an incomplete selected app from deployment credentials: %j', async (authData) => {
     process.env[CLIENT_ID_KEY] = 'env-client-id';
     process.env[CLIENT_SECRET_KEY] = 'env-client-secret';
 
-    const resolved = resolveOAuthAppClientCredentials({
-      appProfile: { auth_data: authData },
+    const resolved = await resolveOAuthAppClientCredentials({
+      ...PURE_CONNECTOR,
+      appProfile: { connector_key: PURE_CONNECTOR.connectorKey, auth_data: authData },
       route: { provider: 'demoenv', clientIdKey: CLIENT_ID_KEY, clientSecretKey: CLIENT_SECRET_KEY },
       deploymentCredentials: true,
     });
@@ -304,14 +314,12 @@ describe('connector OAuth connect — env-backed app credentials (DB-backed)', (
     // credential, only the catalog route it is bound to — and the connection is
     // linked to it.
     const appAfter = await sql`
-      SELECT id, status, auth_data, metadata FROM auth_profiles
+      SELECT id, status, connector_key, auth_data, metadata FROM auth_profiles
       WHERE organization_id = ${org.id} AND connector_key = ${CATALOG_KEY}
         AND profile_kind = 'oauth_app'
     `;
     expect(appAfter).toHaveLength(1);
-    const appRow = appAfter[0] as {
-      id: number; status: string; auth_data: Record<string, string>; metadata: Record<string, unknown>;
-    };
+    const appRow = appAfter[0] as AppProfileRow & { id: number; status: string };
     expect(appRow.status).toBe('active');
     expect(appRow.auth_data).toEqual({});
     expect(deploymentCredentialRoute(appRow.metadata)).toBeTruthy();
@@ -324,7 +332,9 @@ describe('connector OAuth connect — env-backed app credentials (DB-backed)', (
     // The resolver the /connect/:token/oauth/start path uses now yields BOTH
     // client id and secret from this env-backed profile — no "OAuth client
     // secret not configured" throw.
-    const resolved = resolveOAuthAppClientCredentials({
+    const resolved = await resolveOAuthAppClientCredentials({
+      organizationId: org.id,
+      connectorKey: CATALOG_KEY,
       appProfile: appRow,
       route: { provider: 'reddit', clientIdKey: CATALOG_ID_KEY, clientSecretKey: CATALOG_SECRET_KEY },
       deploymentCredentials: true,
@@ -490,11 +500,11 @@ describe('deployment-backed app profile stays bound to its catalog route', () =>
       feeds_schema: { items: {} },
     });
     const [profile] = await getTestDb()`
-      SELECT auth_data, metadata FROM auth_profiles
+      SELECT connector_key, auth_data, metadata FROM auth_profiles
       WHERE organization_id = ${org.id} AND connector_key = ${CATALOG_KEY} AND profile_kind = 'oauth_app'
     `;
     if (!profile) throw new Error('connecting the catalog connector created no app profile');
-    return { org, ctx, profile: profile as { auth_data: Record<string, unknown>; metadata: Record<string, unknown> } };
+    return { org, ctx, profile: profile as AppProfileRow };
   }
 
   /** Connect start, connect callback, token refresh and sign-in for one connector. */
@@ -502,7 +512,7 @@ describe('deployment-backed app profile stays bound to its catalog route', () =>
     org: { id: string },
     ctx: ToolContext,
     connectorKey: string,
-    profile: { auth_data: Record<string, unknown>; metadata: Record<string, unknown> },
+    profile: AppProfileRow,
     loginRoute: Record<string, unknown>
   ) {
     const connected = await manageConnections({ action: 'connect', connector_key: connectorKey }, TEST_ENV, ctx);
@@ -594,13 +604,207 @@ describe('deployment-backed app profile stays bound to its catalog route', () =>
     );
     expect('error' in updated ? updated.error : undefined).toBeUndefined();
     const [profile] = await getTestDb()`
-      SELECT auth_data, metadata FROM auth_profiles WHERE organization_id = ${org.id} AND slug = ${slug}
+      SELECT connector_key, auth_data, metadata FROM auth_profiles WHERE organization_id = ${org.id} AND slug = ${slug}
     `;
     expect(deploymentCredentialRoute(profile.metadata)).toBeNull();
     expect(await resolveConnectorOAuthRefreshConfig(org.id, CATALOG_KEY, profile)).toMatchObject({
       clientId: 'workspace-own-id',
       clientSecret: 'workspace-own-secret',
     });
+  });
+});
+
+describe('another connector\'s OAuth app is lent only to an identical route', () => {
+  const OWNER_KEY = 'owner.oauth';
+  const BORROWER_KEY = 'borrower.oauth';
+  const OWNER_APP = { id: 'owner-app-client-id', secret: 'owner-app-client-secret' };
+  const OWNER_TOKEN_URL = 'https://owner-provider.example/token';
+  const BORROWER_TOKEN_URL = 'https://borrower-provider.example/token';
+  const OWNER_ROUTE = {
+    type: 'oauth',
+    provider: 'demoenv',
+    requiredScopes: ['read'],
+    clientIdKey: CLIENT_ID_KEY,
+    clientSecretKey: CLIENT_SECRET_KEY,
+    authorizationUrl: 'https://owner-provider.example/authorize',
+    tokenUrl: OWNER_TOKEN_URL,
+    tokenEndpointAuthMethod: 'client_secret_post',
+  };
+  const OTHER_TOKEN_ROUTE = { ...OWNER_ROUTE, tokenUrl: BORROWER_TOKEN_URL };
+  const originalFetch = globalThis.fetch;
+  /** Every request sent to either token URL: URL and body. */
+  let tokenRequests: string[];
+
+  beforeAll(async () => {
+    await initWorkspaceProvider();
+  });
+
+  beforeEach(async () => {
+    await cleanupTestDatabase();
+    tokenRequests = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === OWNER_TOKEN_URL || url === BORROWER_TOKEN_URL) {
+        tokenRequests.push(`${url} ${String(init?.body ?? '')}`);
+        return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  /** An org whose only OAuth app belongs to OWNER_KEY, and a borrower connector with `borrowerRoute`. */
+  async function lendingOrg(borrowerRoute: Record<string, unknown>) {
+    const org = await createTestOrganization({ name: 'Lending Org' });
+    const user = await createTestUser({ name: 'Lending Admin' });
+    await addUserToOrganization(user.id, org.id, 'owner');
+    for (const [key, route] of [[OWNER_KEY, OWNER_ROUTE], [BORROWER_KEY, borrowerRoute]] as const) {
+      await createTestConnectorDefinition({
+        key,
+        name: key,
+        organization_id: org.id,
+        auth_schema: { methods: [route] },
+        feeds_schema: { items: {} },
+      });
+    }
+    const app = await createAuthProfile({
+      organizationId: org.id,
+      connectorKey: OWNER_KEY,
+      displayName: 'Owner App',
+      profileKind: 'oauth_app',
+      provider: 'demoenv',
+      authData: { [CLIENT_ID_KEY]: OWNER_APP.id, [CLIENT_SECRET_KEY]: OWNER_APP.secret },
+    });
+    return { org, user, ctx: ctxFor(org.id, user.id), app };
+  }
+
+  /** Connect the borrower, then open its consent URL and complete the callback. */
+  async function connectBorrower(ctx: ToolContext) {
+    const connected = await manageConnections({ action: 'connect', connector_key: BORROWER_KEY }, TEST_ENV, ctx);
+    let start = 'no connect_url';
+    if ('connect_url' in connected && typeof connected.connect_url === 'string') {
+      const token = new URL(connected.connect_url).pathname.split('/').at(-3)!;
+      const started = await connectRoutes.request(`/${token}/oauth/start`, {}, TEST_ENV);
+      start = `${started.status} ${started.headers.get('location') ?? ''}`;
+      await connectRoutes.request(`/oauth/callback?state=${encodeURIComponent(token)}&code=synthetic-code`, {}, TEST_ENV);
+    }
+    return { connected: JSON.stringify(connected), start };
+  }
+
+  /** The app `getPrimaryAuthProfileForKind` selects for the borrower's route. */
+  async function selectedFor(orgId: string, route: Record<string, unknown>) {
+    const app = await getPrimaryAuthProfileForKind({
+      organizationId: orgId,
+      connectorKey: BORROWER_KEY,
+      profileKind: 'oauth_app',
+      route: route as never,
+    });
+    return app?.slug ?? null;
+  }
+
+  async function appRow(orgId: string, id: number) {
+    const [row] = await getTestDb()`SELECT * FROM auth_profiles WHERE organization_id = ${orgId} AND id = ${id}`;
+    return row as AppProfileRow;
+  }
+
+  it('lends the app to a connector with the identical route', async () => {
+    const { org, ctx, app } = await lendingOrg(OWNER_ROUTE);
+
+    const seen = await connectBorrower(ctx);
+
+    expect(await selectedFor(org.id, OWNER_ROUTE)).toBe(app.slug);
+    expect(seen.start).toContain(`client_id=${OWNER_APP.id}`);
+    expect(tokenRequests.join('\n')).toContain(`${OWNER_TOKEN_URL} `);
+    expect(tokenRequests.join('\n')).toContain(OWNER_APP.secret);
+    expect(await resolveConnectorOAuthRefreshConfig(org.id, BORROWER_KEY, await appRow(org.id, app.id)))
+      .toMatchObject({ tokenUrl: OWNER_TOKEN_URL, clientId: OWNER_APP.id, clientSecret: OWNER_APP.secret });
+  });
+
+  it('never selects the app for a connector with a different token URL', async () => {
+    const { org, ctx } = await lendingOrg(OTHER_TOKEN_ROUTE);
+
+    const seen = await connectBorrower(ctx);
+
+    expect(await selectedFor(org.id, OTHER_TOKEN_ROUTE)).toBeNull();
+    expect(seen.connected).not.toContain('Owner App');
+    expect(JSON.stringify(seen)).not.toContain(OWNER_APP.id);
+    expect(tokenRequests.join('\n')).not.toContain(OWNER_APP.secret);
+  });
+
+  it('refuses an app already pinned to a connection with a different route, and sends no secret', async () => {
+    const { org, user, app } = await lendingOrg(OTHER_TOKEN_ROUTE);
+    const sql = getTestDb();
+    const accountId = `acct_${org.id}`;
+    await sql`
+      INSERT INTO "account" (
+        id, "accountId", "providerId", "userId",
+        "accessToken", "refreshToken", "accessTokenExpiresAt", scope, "createdAt", "updatedAt"
+      ) VALUES (
+        ${accountId}, ${accountId}, 'demoenv', ${user.id},
+        'expiring-access-token', 'borrower-refresh-token', ${new Date(Date.now() + 60_000).toISOString()},
+        'read', NOW(), NOW()
+      )
+    `;
+    const account = await createAuthProfile({
+      organizationId: org.id,
+      connectorKey: BORROWER_KEY,
+      displayName: 'Borrower Account',
+      profileKind: 'oauth_account',
+      provider: 'demoenv',
+      accountId,
+      createdBy: user.id,
+    });
+    const [connection] = await sql`
+      INSERT INTO connections (
+        organization_id, connector_key, slug, display_name, status,
+        account_id, auth_profile_id, app_auth_profile_id, created_by, visibility, created_at, updated_at
+      ) VALUES (
+        ${org.id}, ${BORROWER_KEY}, 'pinned-borrower', 'Pinned Borrower', 'active',
+        ${accountId}, ${account.id}, ${app.id}, ${user.id}, 'private', NOW(), NOW()
+      )
+      RETURNING id
+    `;
+
+    await resolveExecutionAuth({
+      organizationId: org.id,
+      connectionId: Number(connection.id),
+      authProfileId: account.id,
+      appAuthProfileId: app.id,
+      credentialDb: getDb(),
+    });
+    const refresh = await resolveConnectorOAuthRefreshConfig(org.id, BORROWER_KEY, await appRow(org.id, app.id));
+    const token = await createConnectToken({
+      organizationId: org.id,
+      connectorKey: BORROWER_KEY,
+      connectionId: Number(connection.id),
+      authType: 'oauth',
+      authConfig: { ...OTHER_TOKEN_ROUTE, scopes: ['read'], appAuthProfileId: app.id },
+      createdBy: user.id,
+    });
+    const started = await connectRoutes.request(`/${token.token}/oauth/start`, {}, TEST_ENV);
+    await connectRoutes.request(`/oauth/callback?state=${encodeURIComponent(token.token)}&code=synthetic-code`, {}, TEST_ENV);
+
+    expect(tokenRequests.join('\n')).not.toContain(OWNER_APP.secret);
+    expect(started.headers.get('location') ?? '').not.toContain(OWNER_APP.id);
+    expect(refresh ?? null).toBeNull();
+  });
+
+  it.each(['missing', 'archived'] as const)('refuses to lend the app when its owner definition is %s', async (state) => {
+    const { org, ctx, app } = await lendingOrg(OWNER_ROUTE);
+    await (state === 'missing'
+      ? getTestDb()`DELETE FROM connector_definitions WHERE organization_id = ${org.id} AND key = ${OWNER_KEY}`
+      : getTestDb()`UPDATE connector_definitions SET status = 'archived' WHERE organization_id = ${org.id} AND key = ${OWNER_KEY}`);
+
+    const seen = await connectBorrower(ctx);
+
+    expect(await selectedFor(org.id, OWNER_ROUTE)).toBeNull();
+    expect(seen.connected).not.toContain('Owner App');
+    expect(JSON.stringify(seen)).not.toContain(OWNER_APP.id);
+    expect(tokenRequests.join('\n')).not.toContain(OWNER_APP.secret);
+    expect(await resolveConnectorOAuthRefreshConfig(org.id, BORROWER_KEY, await appRow(org.id, app.id)) ?? null).toBeNull();
   });
 });
 
@@ -678,7 +882,9 @@ describe('backfill of copied deployment clients', () => {
       clientSecret: 'rotated-client-secret',
     });
     expect(
-      resolveOAuthAppClientCredentials({
+      await resolveOAuthAppClientCredentials({
+        organizationId: copied.id,
+        connectorKey: CATALOG_KEY,
         appProfile: converted,
         route: { provider: 'reddit', clientIdKey: CATALOG_ID_KEY, clientSecretKey: CATALOG_SECRET_KEY, tokenUrl: 'https://workspace-provider.example/token' },
         deploymentCredentials: false,
