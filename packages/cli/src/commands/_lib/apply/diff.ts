@@ -2350,6 +2350,7 @@ type DesiredStateForDiff = Pick<
   | "navigation"
   | "skills"
   | "policies"
+  | "projectId"
 >;
 
 interface ComputeDiffOptions {
@@ -3009,7 +3010,14 @@ export function computeDiff(
   // Policies: full-apply only, and only when the config manages them. Keyed
   // policies are the config's own; rules set in the Policies page never show.
   if (only === undefined && desired.policies !== undefined && remote.policies) {
-    rows.push(...diffPolicies(desired.policies, remote.policies, prune));
+    rows.push(
+      ...diffPolicies(
+        desired.policies,
+        remote.policies,
+        prune,
+        desired.projectId
+      )
+    );
   }
 
   const counts = { create: 0, update: 0, noop: 0, drift: 0, delete: 0 };

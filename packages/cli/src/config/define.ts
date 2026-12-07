@@ -1174,8 +1174,9 @@ export interface PolicyCodeCondition {
 interface PolicyEntryBase {
   /**
    * The entry's identity, unique in the project. `lobu apply` updates the
-   * policy with this key in place and prunes keyed policies no longer declared;
-   * policies created in the Policies page are never touched.
+   * policy with this key in place and prunes this project's keyed policies no
+   * longer declared; policies created in the Policies page are never touched.
+   * With a project `id`, it is stored as `<id>/<key>`, 128 characters in all.
    */
   key: string;
 }
@@ -1340,6 +1341,18 @@ export type PolicyEntry =
 
 export interface Project {
   readonly kind: "project";
+  /**
+   * A stable id you choose for this project, unique among the projects that
+   * apply to one workspace: 2-64 lowercase letters, digits or `-`, starting
+   * and ending with a letter or digit. With an id, `lobu apply` stores each
+   * policy key as `<id>/<key>` and plans and prunes only those, so several
+   * projects can manage policies in one workspace without deleting each
+   * other's. Without one, keys are stored as declared and prune covers every
+   * unprefixed key in the workspace, never another project's prefixed keys.
+   * Changing the id re-creates this project's policies under the new prefix
+   * (prune deletes nothing under the old one).
+   */
+  id?: string;
   /** Lobu Cloud org slug this project applies to. */
   org?: string;
   /**
@@ -1399,8 +1412,9 @@ export interface Project {
    * `policies:write`, which a workspace owner or admin creates in Settings →
    * API tokens or with `POST /api/<workspace>/tokens` from a signed-in browser
    * session; then `lobu login --token <pat>`. Policies created
-   * in the page are never touched; with `prune: true`, keyed policies no
-   * longer declared are deleted. Omit to leave policies unmanaged.
+   * in the page are never touched; with `prune: true`, this project's keyed
+   * policies no longer declared are deleted (see `id`: another project's keys
+   * are never touched). Omit to leave policies unmanaged.
    */
   policies?: PolicyEntry[];
 }

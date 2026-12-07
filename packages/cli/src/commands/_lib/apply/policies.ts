@@ -37,6 +37,7 @@ const RULE_COLLECTIONS = Object.keys(
 ) as RuleCollectionId[];
 
 export interface DesiredPolicy {
+  /** The stored config key: `<project id>/<key>` when the project has an id. */
   key: string;
   collection: PolicyCollectionId;
   /** The entry as its collection stores and returns it, without server ids. */
@@ -74,6 +75,29 @@ export const POLICIES_WRITE_HINT = [
 // ── Config → desired ───────────────────────────────────────────────────────
 
 const CONFIG_KEY = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$/;
+/** A project's `id`, which scopes its keys as `<id>/<key>`; the server checks the same grammar. */
+const PROJECT_ID = /^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/;
+
+/** A project id is valid, or apply stops before it plans anything. */
+export function checkProjectId(id: unknown): string {
+  if (typeof id !== "string" || !PROJECT_ID.test(id)) {
+    throw new ValidationError(
+      "id (the project id) must be 2-64 lowercase letters, digits or '-', starting and ending with a letter or digit."
+    );
+  }
+  return id;
+}
+
+/**
+ * Whether a stored config key belongs to this project: with an id, the keys
+ * under `<id>/`; without one, the unprefixed keys. Other projects' keys are
+ * never planned, updated or pruned.
+ */
+function ownsKey(key: string, projectId: string | undefined): boolean {
+  return projectId === undefined
+    ? !key.includes("/")
+    : key.startsWith(`${projectId}/`);
+}
 const OPERATION_KEY = /^[^:\s]+::[^:\s]+$/;
 const SCHEMA_ACTIONS = [
   "create_type",
@@ -614,26 +638,40 @@ function schemaRule(key: string, entry: Record<string, unknown>) {
   return { effects: { [action]: EFFECT[mode] } };
 }
 
-/** Validate `policies` and resolve each entry to the collection row it manages. */
-export function mapPolicies(policies: unknown): DesiredPolicy[] {
+/**
+ * Validate `policies` and resolve each entry to the collection row it manages.
+ * With a project id, each entry is stored as `<id>/<key>`.
+ */
+export function mapPolicies(
+  policies: unknown,
+  projectId?: string
+): DesiredPolicy[] {
   if (!Array.isArray(policies)) {
     throw new ValidationError("policies must be a list of policy entries.");
   }
+  if (projectId !== undefined) checkProjectId(projectId);
   const seen = new Set<string>();
   const schemaActions = new Map<unknown, string>();
   return policies.map((entry, index) => {
     if (!isRecord(entry)) {
       throw new ValidationError(`policies[${index}] must be an object.`);
     }
-    const key = entry.key;
-    if (typeof key !== "string" || !CONFIG_KEY.test(key)) {
+    const local = entry.key;
+    if (typeof local !== "string" || !CONFIG_KEY.test(local)) {
       throw new ValidationError(
         `policies[${index}].key must be 1-128 letters, digits, '.', '_' or '-', starting and ending with a letter or digit.`
       );
     }
-    if (seen.has(key))
-      fail(key, "key is declared twice; keys must be unique in the project.");
-    seen.add(key);
+    if (seen.has(local))
+      fail(local, "key is declared twice; keys must be unique in the project.");
+    seen.add(local);
+    const key = projectId === undefined ? local : `${projectId}/${local}`;
+    if (key.length > 128) {
+      fail(
+        local,
+        `stored with the project id as "${key}", which is longer than 128 characters. Shorten the key or the id.`
+      );
+    }
     switch (entry.kind) {
       case "usage_limit":
         return {
@@ -744,7 +782,11 @@ interface RemoteKeyed {
   invalid?: boolean;
 }
 
-function remoteKeyed(remote: RemotePolicies): RemoteKeyed[] {
+/** The stored keyed entries this project owns, wherever they live. */
+function remoteKeyed(
+  remote: RemotePolicies,
+  projectId: string | undefined
+): RemoteKeyed[] {
   const keyed: RemoteKeyed[] = [];
   for (const id of RULE_COLLECTIONS) {
     const collection = remote.collections[id];
@@ -771,7 +813,7 @@ function remoteKeyed(remote: RemotePolicies): RemoteKeyed[] {
       rule: row,
     });
   }
-  return keyed;
+  return keyed.filter((entry) => ownsKey(entry.key, projectId));
 }
 
 /** A stored entry in the shape its desired wire has, for comparison. */
@@ -1022,13 +1064,18 @@ function checkPageCollisions(
   }
 }
 
+/**
+ * Plan this project's keyed policies. `projectId` scopes it: only keys this
+ * project owns are compared, and only those are pruned.
+ */
 export function diffPolicies(
   desired: DesiredPolicy[],
   remote: RemotePolicies,
-  prune: boolean
+  prune: boolean,
+  projectId?: string
 ): PolicyDiffRow[] {
   const stored = new Map(
-    remoteKeyed(remote).map((entry) => [entry.key, entry])
+    remoteKeyed(remote, projectId).map((entry) => [entry.key, entry])
   );
   // A condition without a model keeps the model its stored rule was pinned to;
   // check collisions with the models apply will send.

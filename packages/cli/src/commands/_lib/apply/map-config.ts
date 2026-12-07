@@ -73,7 +73,7 @@ import type {
   DesiredRelationshipType,
   DesiredState,
 } from "./desired-state.js";
-import { mapPolicies } from "./policies.js";
+import { checkProjectId, mapPolicies } from "./policies.js";
 import {
   ENTITY_TYPE_DISPLAY_FIELDS,
   type EntityTypeDisplayFields,
@@ -1061,6 +1061,9 @@ export function mapProjectToDesiredState(
     );
   }
 
+  const projectId =
+    project.id === undefined ? undefined : checkProjectId(project.id);
+
   const memory: NonNullable<DesiredState["memory"]> = {};
   if (project.org) memory.org = project.org;
   if (project.orgName) memory.name = project.orgName;
@@ -1081,8 +1084,9 @@ export function mapProjectToDesiredState(
       : {}),
     providers,
     ...(project.policies !== undefined
-      ? { policies: mapPolicies(project.policies) }
+      ? { policies: mapPolicies(project.policies, projectId) }
       : {}),
+    ...(projectId !== undefined ? { projectId } : {}),
     requiredSecrets: [...required].sort(),
   };
 }
