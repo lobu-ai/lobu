@@ -236,6 +236,64 @@ describe('dispatchChromeAction parent run authorization', () => {
   });
 });
 
+describe('dispatchChromeAction code conditions on browser steps', () => {
+  beforeEach(cleanupTestDatabase);
+
+  it.each([
+    [false, 'export default () => false;'],
+    [true, 'export default ({ conversation }) => conversation?.id === "slack:C1";'],
+  ])('evaluates a Block rule\'s code condition before creating the step (holds=%s)', async (holds, code) => {
+    const org = await createTestOrganization({ name: 'Chrome code condition' });
+    const user = await createTestUser({ email: `chrome-code-${holds}@test.com` });
+    await addUserToOrganization(user.id, org.id);
+    await createTestConnectorDefinition({ key: 'chrome', name: 'Chrome', organization_id: org.id });
+    const [worker] = await sql`
+      INSERT INTO device_workers (user_id, worker_id, platform, capabilities, label, organization_id, last_seen_at)
+      VALUES (${user.id}, ${`ext-code-${holds}`}, 'chrome-extension', ${sql.json(['browser.tabs', 'browser.debugger'])}, 'Code Browser', ${org.id}, NOW())
+      RETURNING id`;
+    await sql`
+      INSERT INTO connections (organization_id, connector_key, slug, display_name, status, created_by, visibility, device_worker_id, created_at, updated_at)
+      VALUES (${org.id}, 'chrome', ${`chrome-code-${holds}`}, 'Chrome', 'active', ${user.id}, 'org', ${worker.id}::uuid, NOW(), NOW())`;
+    const agent = await createTestAgent({ organizationId: org.id, ownerUserId: user.id });
+    const conversation = { agent_id: agent.agentId, platform: 'slack', conversation_id: 'slack:C1', kind: 'platform' };
+    const [parent] = await sql`
+      INSERT INTO runs (organization_id, run_type, action_key, action_input, status, claimed_by, claimed_at, created_by_user_id, run_metadata)
+      VALUES (${org.id}, 'action', 'prepare_comment', '{}'::jsonb, 'running', 'connector-worker-code', NOW(), ${user.id},
+        ${sql.json({ policy_conversation: conversation })})
+      RETURNING id`;
+    const parentRunId = Number(parent.id);
+    await seedParentAuthority(org.id, parentRunId);
+    await upsertEntityApprovalPolicy(org.id, {
+      resourceClass: 'connector_action', connectorKey: 'chrome', operationKey: 'chrome::navigate', kind: 'guardrail',
+      note: 'No browsing in this conversation.', effects: { execute: 'deny' }, condition: [{ code }],
+    });
+    const responsePromise = app.request('/dispatch', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ parent_run_id: parentRunId, worker_id: 'connector-worker-code', action_key: 'navigate',
+        action_input: { url: 'https://example.com/' } }),
+    });
+    const child = await vi.waitFor(async () => {
+      const [row] = await sql`SELECT id, status, error_message, run_metadata FROM runs
+        WHERE organization_id = ${org.id} AND connector_key = 'chrome' AND parent_run_id = ${parentRunId}`;
+      expect(row).toBeDefined();
+      return row;
+    });
+    // The step is made in its parent's conversation, and created with the result its claim replays.
+    expect(child.run_metadata.policy_conversation).toEqual(conversation);
+    expect(child.run_metadata.policy_code).toEqual([expect.objectContaining({ condition: 0, result: holds ? 'holds' : 'not' })]);
+    if (holds) {
+      expect(child).toMatchObject({ status: 'cancelled', error_message: expect.stringContaining('No browsing in this conversation.') });
+      await expect((await responsePromise).json()).resolves.toMatchObject({ status: 'failed' });
+      return;
+    }
+    // A conditional Block whose code returns false does not cancel the step.
+    expect(child.status).toBe('pending');
+    await sql`UPDATE runs SET status = 'completed', action_output = '{}'::jsonb, completed_at = NOW() WHERE id = ${child.id}`;
+    await expect((await responsePromise).json()).resolves.toMatchObject({ status: 'completed' });
+  });
+});
+
 /**
  * `target_browser_connection_id` lets an interactive action name the browser
  * its draft must appear in; it must match the parent connection's bound

@@ -746,6 +746,72 @@ export default defineConfig({ agents: [a], automations: [defineAutomation({ agen
     );
   });
 
+  test("reads a custom policy file off disk as RAW source, within the server's 16 KB cap", async () => {
+    dir = mkdtempSync(join(import.meta.dir, "policy-"));
+    mkdirSync(join(dir, "policies"));
+    writeFileSync(
+      join(dir, "policies", "bulk.ts"),
+      `export default ({ call }) => call.input.mode === "bulk" ? { key: "bulk", max: 20, window: { kind: "fixed", seconds: 3600 } } : null;\n`
+    );
+    const config = (file: string) =>
+      [
+        `import { defineConfig, policyFromFile } from "@lobu/cli/config";`,
+        `export default defineConfig({ agents: [], policies: [`,
+        `  { key: "bulk", kind: "custom", targets: [{ operation: "hubspot::export_contacts" }],`,
+        `    source: policyFromFile("./policies/${file}"), onExceed: "log" },`,
+        `] });`,
+        ``,
+      ].join("\n");
+    writeFileSync(join(dir, "lobu.config.ts"), config("bulk.ts"));
+    const { state } = await loadDesiredStateFromConfig({ cwd: dir });
+    expect(state.policies?.[0]?.wire).toMatchObject({
+      policy: "custom",
+      config: {},
+      on_exceed: "log",
+      config_key: "bulk",
+      source: expect.stringContaining(`call.input.mode === "bulk"`),
+    });
+    // A second directory: the config loader caches a module by path.
+    const big = mkdtempSync(join(import.meta.dir, "policybig-"));
+    try {
+      mkdirSync(join(big, "policies"));
+      writeFileSync(
+        join(big, "policies", "huge.ts"),
+        `export default () => null;\n// ${"x".repeat(17 * 1024)}\n`
+      );
+      writeFileSync(join(big, "lobu.config.ts"), config("huge.ts"));
+      await expect(loadDesiredStateFromConfig({ cwd: big })).rejects.toThrow(
+        /source/
+      );
+    } finally {
+      rmSync(big, { recursive: true, force: true });
+    }
+  });
+
+  test("reads a rule's code condition file off disk as RAW source", async () => {
+    dir = mkdtempSync(join(import.meta.dir, "policycode-"));
+    mkdirSync(join(dir, "policies"));
+    const source = `export default ({ conversation }) => !!conversation && conversation.operations.includes("crm::lookup");\n`;
+    writeFileSync(join(dir, "policies", "after-lookup.ts"), source);
+    writeFileSync(
+      join(dir, "lobu.config.ts"),
+      [
+        `import { defineConfig, policyFromFile } from "@lobu/cli/config";`,
+        `export default defineConfig({ agents: [], policies: [`,
+        `  { key: "no-send", kind: "rule", connector: "gmail", operation: "send", mode: "block",`,
+        `    when: [{ code: policyFromFile("./policies/after-lookup.ts") }] },`,
+        `] });`,
+        ``,
+      ].join("\n")
+    );
+    const { state } = await loadDesiredStateFromConfig({ cwd: dir });
+    expect(state.policies?.[0]?.wire).toMatchObject({
+      operation_key: "gmail::send",
+      effect: "deny",
+      when: [{ code: source }],
+    });
+  });
+
   test("rejects a rules file over the size cap", async () => {
     dir = mkdtempSync(join(import.meta.dir, "rulesbig-"));
     mkdirSync(join(dir, "rules"));

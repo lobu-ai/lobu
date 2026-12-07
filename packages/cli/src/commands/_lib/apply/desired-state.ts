@@ -1289,6 +1289,39 @@ function resolveEntityRules(
   });
 }
 
+/** The server's limit on a custom policy file's source. */
+const POLICY_SOURCE_MAX_BYTES = 16 * 1024;
+
+/**
+ * Policy files (`policyFromFile(path)`). Reads each declared file as RAW
+ * source into its custom policy's `wire.source`, or into its rule's code
+ * condition; the server compiles it on receipt. Mirrors {@link resolveEntityRules}.
+ */
+export function resolvePolicySources(
+  policies: DesiredPolicy[],
+  cwd: string
+): DesiredPolicy[] {
+  return policies.map((policy) => {
+    if (policy.sourcePath === undefined) return policy;
+    const { sourceCode } = resolveLocalSourceFile({
+      cwd,
+      owner: `Policy ${JSON.stringify(policy.key)}`,
+      field: policy.collection === "usage_limits" ? "source" : "when.code",
+      example: 'policyFromFile("./policies/bulk-exports.ts")',
+      rel: policy.sourcePath,
+      maxBytes: POLICY_SOURCE_MAX_BYTES,
+      sizeHint:
+        "a policy file runs on every matching call and should be a small pure function",
+    });
+    if (policy.collection === "usage_limits")
+      return { ...policy, wire: { ...policy.wire, source: sourceCode } };
+    const when = (policy.wire.when as Record<string, unknown>[]).map(
+      (condition) => ("code" in condition ? { code: sourceCode } : condition)
+    );
+    return { ...policy, wire: { ...policy.wire, when } };
+  });
+}
+
 /**
  * Import a `lobu.config.ts` and return its `defineConfig` default export (the
  * SDK {@link Project}). Shared by {@link loadDesiredStateFromConfig} (apply) and
@@ -1433,6 +1466,9 @@ export async function loadDesiredStateFromConfig(
     }
     desired.rulesSource = resolveEntityRules(opts.cwd, entity.key, rulesPath);
   });
+
+  if (state.policies)
+    state.policies = resolvePolicySources(state.policies, opts.cwd);
 
   // `--only agents|memory` skips connectors (matching the mapper), so don't
   // ship local connector source for those runs either.

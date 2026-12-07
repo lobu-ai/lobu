@@ -39,7 +39,8 @@ import {
 } from '../connectors/feed-sync-failure';
 import { resolveOperationFiles } from '../operations/file-inputs';
 import { withEmptyQuotaReceipt } from '../authz/operation-quota-admission';
-import { applyRunConnectorPolicyAtClaim } from '../authz/operation-run-policy';
+import { applyRunConnectorPolicyAtClaim, evaluateRunPolicies } from '../authz/operation-run-policy';
+import { isAdmissionRetry, PolicyEvaluationNeeded } from '../policies/custom';
 import type { Outputs } from '../types/automations';
 import { deriveAutomationExtractionSchema } from '../utils/automation-extraction-schema';
 import { isTransientDbError, noteDbConnRetry, withDbRetry } from '../db/with-retry';
@@ -1249,9 +1250,16 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
 
   const claimWithDiagnostics = async () => {
     try {
-      return await withDbRetry('worker_poll_claim', claimNextPendingRun);
+      try {
+        return await withDbRetry('worker_poll_claim', claimNextPendingRun);
+      } catch (err) {
+        // A custom usage limit is evaluated outside the claim, then claimed once more.
+        if (!(err instanceof PolicyEvaluationNeeded)) throw err;
+        await evaluateRunPolicies(err.organizationId, err.runId);
+        return await withDbRetry('worker_poll_claim', claimNextPendingRun);
+      }
     } catch (err) {
-      if (err === lostClaim || (err as { code?: string }).code === '55P03') return null;
+      if (err === lostClaim || isAdmissionRetry(err)) return null;
       incrementCounter('lobu_worker_claim_query_errors_total', {
         worker_kind: workerKind,
         platform: platformLabel,

@@ -494,16 +494,30 @@ Collection access requires a human owner/admin web session or an organization-
 bound PAT with the explicit `policies:write` scope. Only an owner/admin web
 session can mint that scope through the existing token-creation API. Ordinary
 OAuth/MCP admin tokens cannot grant it, and worker/agent identities cannot use
-it. Policy tokens do not approve pending operation runs. `lobu.config.ts` and
-`lobu apply` do not manage connector rules, guardrails or usage limits; they
-manage record write rules (`rulesFromFile`, see `docs/SECURITY.md`).
+it. Policy tokens do not approve pending operation runs. Mint one from that
+session with `POST /api/<workspace>/tokens` and
+`{ "name": "lobu apply", "scope": "mcp:read mcp:write mcp:admin policies:write" }`.
+
+`lobu.config.ts` can declare these rules, message rules, schema rules, usage
+limits and custom policy files under `policies`, each with a `key`. `lobu apply`
+writes each one into its collection with the key as `config_key`, using a
+`policies:write` token, and with `prune: true` deletes keyed rules the config no
+longer declares, in the whole workspace. Only such a token can add, change or
+remove a keyed rule; a web session must send it back unchanged or gets HTTP 409
+`managed_in_code`, and the Policies page shows it read-only. Rules without a key
+are never touched. A usage-limit target can name a connection by slug
+(`{ operation, connection }`); apply resolves it to the connection's id and
+stops before writing anything when the slug is unknown.
 
 The collection defaults to `hook=operation`. Add `hook=message_in`,
 `hook=reply_out`, or `hook=tool_call` to manage one agent loop hook. Each
 hook and principal scope has its own `{ revision, rules }` collection. For a
 loop hook, `principal_kind=agent` selects all agents and
 `principal_id=<agent-id>` selects one agent in the workspace. Agent
-collections require an owner/admin web session.
+collections require an owner/admin web session. On the default
+`hook=operation`, `principal_kind=agent` without a `principal_id` holds
+guardrails for every agent (and the Automations they own); every rule in it must
+carry a `config_key`, so it is written by `lobu apply` (`appliesTo: "agents"`).
 
 Loop rules use `effect: "log"` or `effect: "deny"` and may carry `note`
 and `when`. The rule's `hook`, when supplied, must match the collection.
@@ -537,10 +551,19 @@ A stale revision returns HTTP 409. Each readable limit has:
   without `connection_id` a target matches every connection of the connector.
 - `max_calls`: a whole number from 1 to 10,000.
 - `per`: `pooled` (default) counts all targets together; `connection` keeps a
-  separate count for each connection. It can't change on a saved limit.
+  separate count for each connection; `person` keeps a separate count for each
+  verified person. It can't change on a saved limit.
+- `count_by` (optional): `{ field: "/customer_id" }`, a JSON pointer into the
+  call's input. Each different value there is counted once per window: a value
+  already seen costs nothing, even when the limit is full, and a new one costs
+  one call. A call whose value is missing or `null` is not counted.
 - `window`: `{ kind: "calendar", unit: "day" | "week" | "month", timezone }`
-  with an IANA timezone (weeks start on Monday), or
-  `{ kind: "fixed", seconds }` from 60 to 31,536,000.
+  with an IANA timezone (weeks start on Monday),
+  `{ kind: "fixed", seconds }` from 60 to 31,536,000, or
+  `{ kind: "gap", seconds }` from 1 to 86,400 for a minimum gap between calls.
+  A gap needs `max_calls: 1` and can't be combined with `count_by`: each call
+  that runs (admitted, or over a `log` limit) starts a new gap, and a call
+  inside it waits until the gap ends.
 - `on_exceed`: `deny` (default) blocks extra calls; `log` lets them run and
   counts them as over the limit.
 - `keep_call_history`: when true (default false), each governed call is kept
@@ -548,6 +571,15 @@ A stale revision returns HTTP 409. Each readable limit has:
   `GET .../connector-actions/<budget_id>/calls?limit=&cursor=`, which returns
   `{ calls: [{ run_id, outcome, decided_at }], next_cursor }` for runs the
   reader can see; `outcome` is `admitted`, `over` or `refused`.
+
+The person a call counts against is decided when the call is made and kept on
+its run: the sender of a Lobu-managed chat turn when they are a linked member
+of the workspace, the member who created an Automation for that Automation's
+calls, and otherwise the authenticated person (web session, OAuth token or
+personal access token). A call with no verified person, such as one from an
+unlinked chat sender, is refused by a `deny` limit kept per person and counted
+as over a `log` one; with `keep_call_history`, either outcome is kept in the
+call history. `usage` in `GET` never includes per-person totals.
 
 More than four limits on one action and connection are rejected. A call is
 counted once, when its run is claimed for dispatch after policy admits it, so
@@ -557,7 +589,8 @@ window applies from the next period, after the current one resets.
 
 A blocked call returns
 `{ status: "cancelled", error, error_code: "RATE_LIMITED", reason: "quota_exhausted", retry_at }`,
-where `retry_at` is when the blocking limit resets and `error` says the same in
+where `retry_at` is when the blocking limit resets (for a gap, when the gap
+ends) and `error` says the same in
 words. Branch on `error_code` and `reason`, not on the text. The run stays cancelled:
 retrying with the same `idempotency_key` returns it again, so retry after
 `retry_at` with a new key. Discovery shows limits before a call: each
@@ -565,8 +598,94 @@ retrying with the same `idempotency_key` returns it again, so retry after
 matching limit, `{ on_exceed: "log" }` or
 `{ on_exceed: "deny", exhausted, reset_at }`. A person signed in to the web app
 instead gets the full entry (`budget_id`, `per`, `window`, `max_calls`,
-`on_exceed`, `used`, `remaining`, `reset_at`) for a per-connection limit on a
-connection they created.
+`on_exceed`, `count_by`, `used`, `remaining`, `reset_at`) for a per-connection
+limit on a connection they created, and every caller gets it for a limit kept
+per person, with their own counts. An idle gap reports `remaining: 1` and a
+`reset_at` of now.
+
+#### Code conditions
+
+A connector permission rule (`hook=operation`) may carry one code condition in
+its `when`: `{ code }`, the source of a policy file whose default export gets
+the `call` described under custom policy files and returns `true` or `false`.
+It is compiled on `PUT` (HTTP 400 with the compiler's reason; message, reply and
+tool-call rules refuse it) and combines with the rule's other conditions. This
+Block rule, the "After an action, block actions in the same conversation"
+starter, stops a send once the conversation has seen a lookup:
+
+```ts
+export default ({ conversation }) => !!conversation &&
+  (conversation.truncated || conversation.operations.includes("crm::lookup"));
+```
+
+The file runs like a custom policy file (V8 isolate, no SDK, 50 ms): at
+admission and, when its stored result no longer matches the call's facts
+(including the conversation's operations), again before the claim. A throw, a
+timeout or any return other than `true` or `false` leaves the condition
+unknown, so a restricting rule applies; discovery has no call, so the same holds
+there. Agents see the rule's note, never its source.
+
+#### Custom policy files
+
+A rule in the same collection with `policy: "custom"` is a custom policy file:
+`{ policy: "custom", targets, source, config, on_exceed, budget_id? }`. Instead
+of `max_calls`, `per` and `window`, its file decides, call by call, which
+counter the call charges:
+
+```ts
+export const description = "Count only bulk exports";
+export const configSchema = { type: "object", required: ["max"],
+  properties: { max: { type: "integer", minimum: 1, maximum: 10000 } } };
+export default ({ call, config }) => call.input.mode === "bulk"
+  ? { key: "bulk", max: config.max, window: { kind: "calendar", unit: "day", timezone: "UTC" } }
+  : null;
+```
+
+`call` is `{ connector, operation, connection_id, input, caller: { kind, id },
+person, conversation, now }`, all read from the stored run; `now` is an ISO
+string and `person` is the verified person's user id, or `null` when the call
+has none. `conversation` is `{ id, operations, truncated }` for a call made
+inside a Lobu-managed agent turn on any platform (web included), identified
+from the verified turn, and `null` for MCP clients, people and Automation runs.
+`operations` lists the `connector::operation` keys admitted in that
+conversation so far; a conversation keeps at most 128 and is then
+`truncated: true`, which a policy should treat as having seen every operation.
+An operation joins its conversation at its claim, before its output exists, so
+any later call that could carry that output sees it.
+The file returns at most one `{ key, max, window, once? }` (a `key` of 1–128
+characters, `max` and a fixed or calendar `window` as for a usage limit) or
+`null` to leave the call uncounted. Each `key` is its own counter within the
+entry. With `once`, the counter counts each different `once` value once per
+window, like `count_by`; `once: null` leaves the call uncounted. `source` is at most 16 KB and is compiled on `PUT`:
+a compiler error, a file without a default export, or a `config` that fails the
+file's exported `configSchema` returns HTTP 400 with the reason. A
+`configSchema` may only use `type`, `properties`, `required`,
+`additionalProperties` (true or false), `items`, `enum`, `const`, the numeric
+and length bounds (`minimum`, `maximum`, `exclusiveMinimum`,
+`exclusiveMaximum`, `multipleOf`, `minLength`, `maxLength`, `minItems`,
+`maxItems`), `title`, `description` and `default`, nested at most 8 levels;
+any other keyword (`pattern`, `format`, `$ref`, `if`, `$async`, …) returns 400.
+A stored entry whose file no longer loads, or whose schema or config is no
+longer accepted, refuses matching calls even under `log`. `GET` returns
+`source` to workspace admins and the files' exported descriptions in
+`descriptions`, by `budget_id`.
+
+The file runs in Lobu's V8 isolate with no SDK, so it cannot keep state, call
+APIs or reach another entry's counter, and it has 50 ms to finish. Lobu runs
+it before the call is claimed, outside the counter locks, and stores the result
+with a hash of the file, its config and the call's facts; the claim only checks
+that the stored result is still current. A file that throws, times out or
+returns something else refuses the call under `deny`, with the entry and the
+file's error in the message and the receipt, and is only recorded under `log`.
+
+Discovery shows a custom entry as `{ on_exceed, conditional: true }`, never its
+source. For a limit kept per person, `/explain` answers for the Automation's creator
+(with `automation_id`) or the admin asking; when there is no such person it
+returns the limit's settings with `no_person: true` and no counts.
+`GET /api/<workspace>/write-permissions/explain` accepts an optional
+`input` (a JSON object, at most 16 KB) and returns each custom entry's
+`result` (or `error`) for that sample input, with the chosen counter's usage,
+without charging anything.
 
 For binary inputs, use `fileInputSchema` from `@lobu/connector-sdk` on the
 file-valued field, for example `image: fileInputSchema({ maxBytes: 5 * 1024 *

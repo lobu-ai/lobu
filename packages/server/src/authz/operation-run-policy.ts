@@ -1,5 +1,6 @@
 import { createSpan } from '@lobu/core';
-import { admitOperationQuota } from './operation-quota-admission';
+import { admitOperationQuota, evaluateRunQuotaPolicies, runPolicyCall } from './operation-quota-admission';
+import { evaluatePolicyCodeConditions, PolicyEvaluationNeeded } from '../policies/custom';
 import { BROWSER_VERIFY_OPERATION } from '@lobu/connector-sdk';
 import { resolveAutomationConnectionVisibilityUserId } from './automation-connection-visibility';
 import { connectionBrowserGrant } from '../connectors/browser-resource';
@@ -13,8 +14,11 @@ import { type ActionApprovalNotificationContext, notifyActionApprovalNeeded } fr
 import { insertEvent } from '../utils/insert-event';
 import { allowlistRefusal, type ConnectorPolicyResult, connectorPolicyNoteSuffix, explainConnectorPolicy, runClearedHold, runsWithoutHold } from './connector-policy';
 import { resolvePolicyPrincipal } from './policy-principal';
-import { resolveActingPrincipal, resolveConnectorPolicy, resolveStoredActingPrincipal } from './entity-policy';
+import { type ActingPrincipal, resolveActingPrincipal, resolveConnectorPolicy, resolveStoredActingPrincipal } from './entity-policy';
 import { type PolicyClassifyLookup, storedPolicyClassify } from './policy-classify';
+import { lockPolicyConversation, recordConversationOperation, storedPolicyConversation } from './policy-conversation';
+import { qualifiedOperationKey } from '../tools/admin/manage_operations/handlers/shared';
+import { latestPolicyCodeResults, POLICY_CODE_METADATA_KEY, type PolicyCallFacts, type PolicyCodeLookup, type PolicyCodeResult, storedPolicyCode } from './policy-code';
 import type { DestinationLookup } from './destination-audience';
 import { compileConnectionRowVisibility } from './connection-visibility';
 import { feedDefinitionSelection } from '../connectors/feed-definition-selection';
@@ -75,8 +79,19 @@ async function loadPolicyRun(sql: DbClient, organizationId: string, runId: numbe
   return run ?? null;
 }
 
+/**
+ * How a run's code conditions are decided: `live` evaluates a missing or stale
+ * one (outside any transaction) into `results`; a `claim` sends it back. The
+ * default replays the run's last results.
+ */
+interface RunCodeDecision {
+  mode: Exclude<PolicyCodeLookup['mode'], 'replay'>;
+  /** The run's stored results, which a live decision adds to; read from the run when absent. */
+  results?: PolicyCodeResult[];
+}
+
 async function resolvePublicRunPolicy(sql: DbClient, organizationId: string, run: PolicyRun, destination: DestinationLookup | undefined,
-  implementationStep = false, edit?: RunInputEdit): Promise<ConnectorPolicyResult> {
+  implementationStep = false, edit?: RunInputEdit, code?: RunCodeDecision): Promise<ConnectorPolicyResult> {
   if (run.run_type !== 'action' || run.connection_id == null || !run.action_key) return unavailable();
   const resolved = await getOperationForConnection(organizationId, Number(run.connection_id), run.action_key, sql);
   const mayVerify = resolved?.connection.status === 'pending_auth' && run.action_key === BROWSER_VERIFY_OPERATION
@@ -88,7 +103,12 @@ async function resolvePublicRunPolicy(sql: DbClient, organizationId: string, run
   return resolveConnectorPolicy({ organizationId, connectionId: Number(run.connection_id), operation: resolved.operation, actor, sql,
     appPrincipalId: storedPolicyPatPrincipal(run.run_metadata), skipCallerAllowlists: implementationStep,
     person: run.run_metadata?.[POLICY_PERSON_METADATA_KEY] === true, input: edit?.input ?? run.action_input, destination,
-    classify: edit?.classify ?? { live: false, results: storedPolicyClassify(run.run_metadata) } });
+    classify: edit?.classify ?? { live: false, results: storedPolicyClassify(run.run_metadata) },
+    // An approver's edit is decided on the run's last results; its claim decides the edited input fresh.
+    code: { mode: edit ? 'replay' : code?.mode ?? 'replay', results: code?.results ?? storedPolicyCode(run.run_metadata),
+      facts: async () => { const { now: _now, ...facts } = await runPolicyCall(sql, organizationId, run); return facts; },
+      evaluate: (requests, facts) => evaluatePolicyCodeConditions(organizationId, requests, facts),
+      sendBack: () => { throw new PolicyEvaluationNeeded(organizationId, Number(run.id)); } } });
 }
 
 async function isSourceReadFeedStillReadable(sql: DbClient, organizationId: string, run: PolicyRun): Promise<boolean> {
@@ -150,6 +170,8 @@ export async function resolveRunConnectorPolicy(params: {
   destination?: DestinationLookup;
   /** Decide a held public action's edited input instead of the stored one. */
   edit?: RunInputEdit;
+  /** Decide the run's own code conditions fresh; a parent's are always replayed. */
+  code?: RunCodeDecision;
 }): Promise<ConnectorPolicyResult | null> {
   const sql = params.sql ?? getDb();
   const run = await loadPolicyRun(sql, params.organizationId, params.runId);
@@ -166,7 +188,7 @@ export async function resolveRunConnectorPolicy(params: {
     && run.policy_principal_kind === null && run.parent_run_id === null) return null;
 
   const parentMarker = run.run_metadata?.[CONNECTOR_PARENT_RUN_METADATA_KEY];
-  if (parentMarker === undefined) return resolvePublicRunPolicy(sql, params.organizationId, run, params.destination, false, params.edit);
+  if (parentMarker === undefined) return resolvePublicRunPolicy(sql, params.organizationId, run, params.destination, false, params.edit, params.code);
   if (params.edit) return unavailable();
   if (!Number.isSafeInteger(parentMarker) || Number(parentMarker) !== Number(run.parent_run_id)
     || Number(parentMarker) >= Number(run.id) || Number(parentMarker) < 1) return unavailable();
@@ -184,17 +206,67 @@ export async function resolveRunConnectorPolicy(params: {
     : await resolveStoredActingPrincipal(sql, params.organizationId, parent.policy_principal_kind, parent.policy_principal_id);
   if (!actor.ownerResolved || run.policy_principal_kind !== actor.kind || run.policy_principal_id !== actor.id) return unavailable();
   if (parent.run_type === 'action') {
-    const parentPolicy = await resolveRunConnectorPolicy({ ...params, runId: Number(parent.id), sql });
+    // A running parent was admitted at its own claim: replay what decided it.
+    const parentPolicy = await resolveRunConnectorPolicy({ ...params, runId: Number(parent.id), sql, code: undefined });
     if (!parentPolicy || parentPolicy.effect === 'deny') return parentPolicy ?? unavailable();
   } else if (parent.run_type !== 'sync') return unavailable();
 
   // The parent's own admission already applied the caller allowlist; its
   // implementation steps (e.g. Chrome navigate) are not caller-named actions.
-  const childPolicy = await resolvePublicRunPolicy(sql, params.organizationId, run, params.destination, true);
+  // The step's own code conditions are decided like any run's: evaluated
+  // before it was created, and checked for freshness at its claim.
+  const childPolicy = await resolvePublicRunPolicy(sql, params.organizationId, run, params.destination, true, undefined, params.code);
   if (childPolicy.effect === 'deny') return childPolicy;
   // The running parent already received authority for its implementation steps.
   // A new Ask does not interrupt each scroll; an explicit child Block still vetoes.
   return { effect: 'auto', ruleIds: childPolicy.ruleIds, rules: childPolicy.rules, reason: 'parent_approval' };
+}
+
+/**
+ * Evaluate every policy file a run's claim needs, outside any transaction: the
+ * code conditions of its permission rules, then its custom usage limits. Each
+ * result is stored on the run with the hash of its inputs, and the claim only
+ * checks that they are still fresh.
+ */
+export async function evaluateRunPolicies(organizationId: string, runId: number): Promise<void> {
+  const sql = getDb();
+  const [run] = await sql<{ run_metadata: Record<string, unknown> | null }>`
+    SELECT run_metadata FROM runs WHERE id = ${runId} AND organization_id = ${organizationId}`;
+  if (run) {
+    const results = storedPolicyCode(run.run_metadata);
+    const stored = results.length;
+    await resolveRunConnectorPolicy({ organizationId, runId, sql, code: { mode: 'live', results } });
+    if (results.length > stored) {
+      await sql`UPDATE runs SET run_metadata = coalesce(run_metadata, '{}') || ${sql.json({ [POLICY_CODE_METADATA_KEY]: latestPolicyCodeResults(results) })}::jsonb
+        WHERE id = ${runId} AND organization_id = ${organizationId}`;
+    }
+  }
+  await evaluateRunQuotaPolicies(organizationId, runId);
+}
+
+/**
+ * Evaluate the code conditions of a connector's implementation step (a browser
+ * step) before its run exists, outside any transaction. Such a run is created
+ * and claimed in one transaction, so it is created with these results
+ * (`POLICY_CODE_METADATA_KEY`) and its claim only checks they are still fresh.
+ * `facts` must be what the run will store: its claim re-reads them.
+ */
+export async function evaluateStepCodeConditions(params: {
+  organizationId: string;
+  connectionId: number;
+  actionKey: string;
+  actor: ActingPrincipal;
+  facts: PolicyCallFacts;
+}): Promise<PolicyCodeResult[]> {
+  const sql = getDb();
+  const resolved = await getOperationForConnection(params.organizationId, params.connectionId, params.actionKey, sql);
+  if (!resolved) return [];
+  const results: PolicyCodeResult[] = [];
+  await resolveConnectorPolicy({ organizationId: params.organizationId, connectionId: params.connectionId, operation: resolved.operation,
+    actor: params.actor, sql, skipCallerAllowlists: true, input: params.facts.input,
+    code: { mode: 'live', results, facts: async () => params.facts,
+      evaluate: (requests, facts) => evaluatePolicyCodeConditions(params.organizationId, requests, facts) } });
+  return latestPolicyCodeResults(results);
 }
 
 /**
@@ -224,10 +296,18 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   if (!run || (run.status !== 'pending' &&
     !(run.status === 'running' && params.claimedBy !== undefined && run.claimed_by === params.claimedBy))) return false;
   if (!['auto', 'approved'].includes(run.approval_status)) return false;
+  // Lock order: run row, conversation row, counters. Holding the conversation
+  // before anything reads it means a concurrent claim in the same conversation
+  // decides after this one commits, on the operations this one recorded.
+  const conversation = storedPolicyConversation(run.run_metadata);
+  if (conversation) await lockPolicyConversation(sql, organizationId, conversation);
   // The run's row is locked: replay what was classified before, never call out.
-  const policy = await resolveRunConnectorPolicy({ ...params, destination: { live: false, seen: params.destination?.seen ?? [] } });
+  // A code condition is re-checked against the conversation as it is now, and
+  // a stale result sends the claim back to be evaluated outside the lock.
+  const policy = await resolveRunConnectorPolicy({ ...params, destination: { live: false, seen: params.destination?.seen ?? [] },
+    code: { mode: 'claim' } });
   if (policy === null) return true;
-  let unreadableQuota: string | undefined;
+  let quotaRefusal: string | undefined;
   if (runClearedHold(policy.effect, run)) {
     if (policy.reason === 'parent_approval' || run.dry_run) return true;
     const span = createSpan('operation.quota.admission', {
@@ -236,10 +316,17 @@ export async function applyRunConnectorPolicyAtClaim(params: {
     try {
       const admitted = await admitOperationQuota(sql, organizationId, run, params.deferEmptyQuotaReceipt, span);
       span?.setAttribute('lobu.operation.admitted', admitted === true);
+      // The operation joins its conversation as it is admitted, before any
+      // output exists, so a later call that could carry it sees it at its own claim.
+      if (admitted === true && conversation && run.connector_key && run.action_key) {
+        await recordConversationOperation(sql, organizationId, conversation,
+          qualifiedOperationKey(run.connector_key, run.action_key), Number(run.id));
+      }
       if (typeof admitted === 'boolean') return admitted;
-      unreadableQuota = admitted.unreadable;
+      quotaRefusal = admitted.refused;
     } catch (err) {
       span?.setAttribute('lobu.operation.lock_timeout', (err as { code?: string }).code === '55P03');
+      span?.setAttribute('lobu.operation.policy_evaluation_needed', err instanceof PolicyEvaluationNeeded);
       throw err;
     } finally {
       span?.end();
@@ -248,9 +335,10 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   // An unconfirmed Check reaching a claim was admitted under a laxer policy.
   // Its requester is no longer in the loop, so it parks for a person.
 
-  // An unreadable usage limit settles the run like a Block, never retried by the next claim.
-  const blocked = policy.effect === 'deny' || unreadableQuota !== undefined;
-  const message = unreadableQuota ?? (blocked
+  // An unreadable usage limit, or a failing custom one under Block, settles the
+  // run like a Block, never retried by the next claim.
+  const blocked = policy.effect === 'deny' || quotaRefusal !== undefined;
+  const message = quotaRefusal ?? (blocked
     ? policy.reason === 'allowlist' && run.action_key
       ? allowlistRefusal(run.action_key)
       : `Current policy blocks this operation${connectorPolicyNoteSuffix(policy)}`
@@ -277,7 +365,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   const status = blocked ? 'rejected' : 'pending_approval';
   const title = (operation: string) => `${operation} — ${blocked ? 'blocked by policy' : 'pending approval'}`;
   const metadata = {
-    policy: explainConnectorPolicy(unreadableQuota ? { ...policy, effect: 'deny' } : policy, await resolvePolicyPrincipal(sql, organizationId,
+    policy: explainConnectorPolicy(quotaRefusal ? { ...policy, effect: 'deny' } : policy, await resolvePolicyPrincipal(sql, organizationId,
       { kind: run.policy_principal_kind, id: run.policy_principal_id })),
     ...(resolved ? connectorApprovalMetadata(connectionName, resolved.operation, run.action_input ?? {}) : {}),
   };

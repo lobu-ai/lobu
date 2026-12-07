@@ -215,6 +215,12 @@ policies: [
     targets: [{ operation: "exa::search" }, { operation: "parallel::search" }],
     maxCalls: 30, window: { calendar: "day", timezone: "Europe/London" },
     per: "pooled", onExceed: "block", keepCallHistory: false },
+  { key: "customers-per-person", kind: "usage_limit", targets: [{ operation: "crm::lookup" }],
+    maxCalls: 50, window: { calendar: "day" }, per: "person", countBy: { field: "/customer_id" } },
+  { key: "pace-sends", kind: "usage_limit", targets: [{ operation: "gmail::send" }],
+    maxCalls: 1, window: { kind: "gap", seconds: 20 } },
+  { key: "bulk-exports", kind: "custom", targets: [{ operation: "hubspot::export_contacts" }],
+    source: policyFromFile("./policies/bulk-exports.ts"), config: { max: 20 }, onExceed: "log" },
   { key: "ask-before-export", kind: "rule", connector: "hubspot",
     operation: "export_contacts", mode: "ask", note: "Exports need a human." },
   { key: "no-secrets-out", kind: "message_rule", hook: "reply_out",
@@ -223,7 +229,42 @@ policies: [
 ]
 ```
 
-A `rule` applies to everyone (default) or to `appliesTo: "apps"`. Applying
+A `usage_limit` counts one shared counter (`per: "pooled"`, default), one per
+connection, or one per verified person (`per: "person"`: the chat sender, an
+Automation's creator, or whoever is signed in; a call with no person is
+blocked, or logged as over with `onExceed: "log"`). With `countBy: { field }`,
+a JSON pointer into the action's input, each different value counts once per
+window: a repeat is free and a call without a value is not counted. A
+`window: { kind: "gap", seconds }` (1 to 86400) keeps calls at least that far
+apart; it needs `maxCalls: 1` and no `countBy`.
+
+A `custom` entry ships a policy file that decides, call by call, which counter
+a call charges. Its default export receives `{ call, config }`, where `call` is
+`{ connector, operation, connection_id, input, caller, person, now }` (`person`
+is the verified person's user id, or null). It returns at most one
+`{ key, max, window, once? }`, or `null` to leave the call uncounted; with
+`once`, each different value counts once per window. The file may export a `description` and a
+`configSchema` that `config` must satisfy. It is at most 16 KB, runs in Lobu's
+isolate with no SDK and 50 ms per call, and anything other than a limit or
+`null` (a throw, a timeout, no return) refuses the call under `onExceed:
+"block"`. Try it in Settings → Policies → Test an action with a sample input
+before arming it.
+
+A `rule` applies to everyone (default) or to `appliesTo: "apps"`. Its `when`
+may hold one code condition, `{ code: policyFromFile("./policies/x.ts") }`: a
+file whose default export gets the call and returns true or false. `call`
+also carries `conversation` (`{ id, operations, truncated }` inside a
+Lobu-managed agent turn, otherwise null), so a Block rule can stop a send once
+the conversation has run a lookup:
+
+```ts
+// policies/after-lookup.ts
+export default ({ conversation }) => !!conversation &&
+  (conversation.truncated || conversation.operations.includes("crm::lookup"));
+```
+
+A throw, a timeout or any other return counts as unknown, so the Block
+applies. Applying
 policies needs a token with `policies:write`: mint one in Settings and run
 `lobu login --token <pat>`. Without it, apply stops before changing anything.
 

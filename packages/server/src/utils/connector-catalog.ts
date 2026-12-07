@@ -438,17 +438,18 @@ export interface OAuthCredentialRoute {
 	userinfoUrl?: string;
 }
 
+const routeText = (value: unknown) =>
+	typeof value === "string" && value.trim().length > 0 ? value : null;
+
 function oauthCredentialRouteKey(route: OAuthCredentialRoute): string {
-	const text = (value: unknown) =>
-		typeof value === "string" && value.trim().length > 0 ? value : null;
 	const providerUpper = route.provider.toUpperCase();
 	return JSON.stringify([
 		route.provider.trim().toLowerCase(),
-		text(route.clientIdKey) ?? `${providerUpper}_CLIENT_ID`,
-		text(route.clientSecretKey) ?? `${providerUpper}_CLIENT_SECRET`,
-		text(route.authorizationUrl),
-		text(route.tokenUrl),
-		text(route.userinfoUrl),
+		routeText(route.clientIdKey) ?? `${providerUpper}_CLIENT_ID`,
+		routeText(route.clientSecretKey) ?? `${providerUpper}_CLIENT_SECRET`,
+		routeText(route.authorizationUrl),
+		routeText(route.tokenUrl),
+		routeText(route.userinfoUrl),
 	]);
 }
 
@@ -464,18 +465,84 @@ export async function catalogDeclaresOAuthCredentialRoute(
 	connectorKey: string,
 	route: OAuthCredentialRoute,
 ): Promise<boolean> {
+	const expected = oauthCredentialRouteKey(route);
+	return (await catalogAuthMethods(connectorKey, "oauth")).some(
+		(method) =>
+			oauthCredentialRouteKey(method as unknown as OAuthCredentialRoute) ===
+			expected,
+	);
+}
+
+/**
+ * Where an app installation's credentials come from (the env-var names) and
+ * where they are sent (install, authorize and token URLs, and the tenant hosts
+ * those URLs may be rendered with).
+ */
+export interface AppInstallationCredentialRoute {
+	provider: string;
+	appIdKey?: string;
+	privateKeyKey?: string;
+	appSlugKey?: string;
+	clientIdKey?: string;
+	clientSecretKey?: string;
+	webhookSecretKey?: string;
+	installUrlTemplate?: string;
+	authorizeUrl?: string;
+	tokenUrl?: string;
+	tenant?: { param?: unknown; pattern?: unknown };
+}
+
+function appInstallationRouteKey(route: AppInstallationCredentialRoute): string {
+	return JSON.stringify([
+		route.provider.trim().toLowerCase(),
+		routeText(route.appIdKey),
+		routeText(route.privateKeyKey),
+		routeText(route.appSlugKey),
+		routeText(route.clientIdKey),
+		routeText(route.clientSecretKey),
+		routeText(route.webhookSecretKey),
+		routeText(route.installUrlTemplate),
+		routeText(route.authorizeUrl),
+		routeText(route.tokenUrl),
+		routeText(route.tenant?.param),
+		routeText(route.tenant?.pattern),
+	]);
+}
+
+/**
+ * Whether the trusted connector catalog declares, for `connectorKey`, an
+ * `app_installation` method with exactly this credential route. Only such a
+ * route may read app credentials (app id, private key, slug, client, webhook
+ * secret) from the server environment, for the same reason as
+ * {@link catalogDeclaresOAuthCredentialRoute}: a workspace-authored definition
+ * chooses both the env-var names and the URLs their values are sent to.
+ */
+export async function catalogDeclaresAppInstallationRoute(
+	connectorKey: string,
+	route: AppInstallationCredentialRoute,
+): Promise<boolean> {
+	const expected = appInstallationRouteKey(route);
+	return (await catalogAuthMethods(connectorKey, "app_installation")).some(
+		(method) =>
+			appInstallationRouteKey(
+				method as unknown as AppInstallationCredentialRoute,
+			) === expected,
+	);
+}
+
+async function catalogAuthMethods(
+	connectorKey: string,
+	type: "oauth" | "app_installation",
+): Promise<Array<Record<string, unknown>>> {
 	const definition = (await listCatalogConnectorDefinitions()).find(
 		(candidate) => candidate.key === connectorKey,
 	);
 	const methods = (definition?.auth_schema as { methods?: unknown } | null)
 		?.methods;
-	if (!Array.isArray(methods)) return false;
-	const expected = oauthCredentialRouteKey(route);
-	return methods.some(
-		(method) =>
-			method?.type === "oauth" &&
-			typeof method.provider === "string" &&
-			oauthCredentialRouteKey(method as OAuthCredentialRoute) === expected,
+	if (!Array.isArray(methods)) return [];
+	return methods.filter(
+		(method): method is Record<string, unknown> =>
+			method?.type === type && typeof method.provider === "string",
 	);
 }
 

@@ -5,11 +5,17 @@ import { qualifiedOperationKey } from "../tools/admin/manage_operations/handlers
 import { approvalCardInteractionStatus, supersedeActionEvent } from "../tools/admin/approval-events";
 import { insertEvent } from "../utils/insert-event";
 import logger from "../utils/logger";
+import { type CustomPolicyResult, PolicyEvaluationNeeded, policyEvaluationHash, runCustomPolicy } from "../policies/custom";
 import type { PolicyCall, PolicyLimit } from "../policies/policy";
 import { usageLimit } from "../policies/usage-limit";
+import { readPolicyConversation, storedPolicyConversation } from "./policy-conversation";
+import { storedPolicyPerson } from "./policy-person";
 import {
   type CounterRow,
+  type CustomQuotaRule,
+  isCustomQuota,
   limitCounterKey,
+  limitMemberKey,
   matchesQuota,
   maximumCounter,
   maxOverlappingQuotas,
@@ -38,10 +44,63 @@ export interface QuotaRefusal {
 
 function receiptForRun(runId: number, metadata: Record<string, unknown> | null | undefined) {
   const receipt = metadata?.operation_quota_receipt as
-    | (Partial<QuotaRefusal> & { run_id?: number })
+    | { reason?: QuotaRefusal["reason"] | "policy_error" | "no_person"; retry_at?: string; run_id?: number }
     | undefined;
   return receipt?.run_id === runId ? receipt : undefined;
 }
+
+/** Only custom-policy evaluation writes this: each matched entry's result, keyed by budget_id. */
+const POLICY_EVALUATIONS_METADATA_KEY = "policy_evaluations";
+type StoredEvaluation = CustomPolicyResult & { hash: string; evaluated_at: string };
+type PolicyFailure = { budget_id: string; error: string };
+
+/**
+ * The facts a policy sees, all read from the stored run and, for its
+ * conversation, from `conversations` as of this read.
+ */
+export async function runPolicyCall(sql: DbClient, org: string, run: QuotaRun): Promise<PolicyCall> {
+  return {
+    connector: run.connector_key!,
+    operation: run.action_key!,
+    connection_id: Number(run.connection_id),
+    input: run.action_input ?? {},
+    caller: { kind: run.policy_principal_kind, id: run.policy_principal_id },
+    person: storedPolicyPerson(run.run_metadata),
+    conversation: await readPolicyConversation(sql, org, storedPolicyConversation(run.run_metadata)),
+    now: new Date(),
+  };
+}
+
+const RUN_POLICY_COLUMNS = (sql: DbClient) =>
+  sql`id, connector_key, connection_id, action_key, automation_id, action_input, policy_principal_kind, policy_principal_id, run_metadata`;
+
+/**
+ * Evaluate the custom usage limits matching a run and store each result on the
+ * run with the hash of its inputs. Runs outside any transaction: the claim only
+ * checks that a stored result is still fresh. Throws `PolicyRuntimeUnavailable`
+ * when the isolate cannot run.
+ */
+export async function evaluateRunQuotaPolicies(org: string, runId: number): Promise<void> {
+  const sql = getDb();
+  const [run] = await sql<QuotaRun>`SELECT ${RUN_POLICY_COLUMNS(sql)} FROM runs WHERE id=${runId} AND organization_id=${org}`;
+  if (!run?.connector_key || !run.action_key || run.connection_id == null) return;
+  const call = await runPolicyCall(sql, org, run);
+  const qualified = qualifiedOperationKey(run.connector_key, run.action_key);
+  const stored = (run.run_metadata?.[POLICY_EVALUATIONS_METADATA_KEY] ?? {}) as Record<string, StoredEvaluation>;
+  const results: Record<string, StoredEvaluation> = {};
+  for (const entry of (await readQuotaRules(sql, org, qualified)).rules) {
+    if (!isCustomQuota(entry) || !matchesQuota(entry, qualified, call.connection_id)) continue;
+    const hash = policyEvaluationHash(entry, call);
+    if (stored[entry.budget_id]?.hash === hash) continue;
+    results[entry.budget_id] = { hash, evaluated_at: call.now.toISOString(), ...(await runCustomPolicy(entry, call)) };
+  }
+  if (!Object.keys(results).length) return;
+  await sql`UPDATE runs SET run_metadata=coalesce(run_metadata,'{}') || jsonb_build_object(${POLICY_EVALUATIONS_METADATA_KEY}::text,
+    coalesce(run_metadata->${POLICY_EVALUATIONS_METADATA_KEY}::text,'{}'::jsonb) || ${sql.json(results)}::jsonb)
+    WHERE id=${runId} AND organization_id=${org}`;
+}
+
+const entryName = (entry: Pick<QuotaRule, "budget_id" | "config_key">) => `"${entry.config_key ?? entry.budget_id}"`;
 
 export function quotaRefusal(
   runId: number,
@@ -84,6 +143,8 @@ export function withEmptyQuotaReceipt(sql: DbClient) {
 type Delta = { key: string; start: string; end: string; increment: number };
 /** One matched entry's counter for this call, with the entry's own Block/Log and history choice. */
 type ChargedLimit = Pick<QuotaRule, "budget_id" | "on_exceed" | "keep_call_history"> & PolicyLimit;
+/** A Log entry kept per person that this call, having no person, is over without a counter. */
+type UnattributedLimit = Pick<QuotaRule, "budget_id" | "keep_call_history">;
 async function recordQuotaCard(sql: DbClient, org: string, run: QuotaRun, refusal: QuotaRefusal | undefined) {
   const id = Number(run.id);
   const status = refusal ? "cancelled" : "running";
@@ -136,27 +197,22 @@ export async function admitOperationQuota(
   run: QuotaRun,
   deferEmpty?: () => void,
   span?: Span | null,
-): Promise<boolean | { unreadable: string }> {
+): Promise<boolean | { refused: string }> {
   const id = Number(run.id);
   const receipt = receiptForRun(id, run.run_metadata);
-  if (receipt) return receipt.reason !== "quota_exhausted";
+  if (receipt) return receipt.reason === undefined;
   if (!run.connector_key || !run.action_key || run.connection_id == null)
     throw new Error("Incomplete operation quota subject");
-  const call: PolicyCall = {
-    connector: run.connector_key,
-    operation: run.action_key,
-    connection_id: Number(run.connection_id),
-    input: run.action_input ?? {},
-    caller: { kind: run.policy_principal_kind, id: run.policy_principal_id },
-    now: new Date(),
-  };
+  // The claim already holds the conversation's row (lock order: run,
+  // conversation, counters), so this read is what the claim records against.
+  const call = await runPolicyCall(sql, org, run);
   const qualified = qualifiedOperationKey(run.connector_key, run.action_key);
   const { rules, invalid } = await readQuotaRules(sql, org, qualified);
   // A limit this version cannot read still guards the targets it names.
   const unreadable = invalid.filter((rule) => matchesQuota(rule, qualified, call.connection_id));
   if (unreadable.length)
     return {
-      unreadable:
+      refused:
         "Usage limit " +
         unreadable.map((r) => r.budget_id).join(", ") +
         " cannot be read, so this operation is blocked. A workspace admin must fix or delete the limit.",
@@ -165,20 +221,82 @@ export async function admitOperationQuota(
   span?.setAttribute("lobu.quota.match_count", matches.length);
   if (matches.length > maxOverlappingQuotas)
     logger.warn({ runId: id, count: matches.length }, "[operation-quota] More than four matching limits");
-  // Every stored entry is a built-in usage limit.
-  const limits = matches.flatMap((entry): ChargedLimit[] => {
-    const limit = usageLimit(call, entry);
-    return limit
-      ? [{ budget_id: entry.budget_id, on_exceed: entry.on_exceed, keep_call_history: entry.keep_call_history, ...limit }]
-      : [];
-  });
-  if (!limits.length) {
-    if (deferEmpty) deferEmpty();
+  const stored = (run.run_metadata?.[POLICY_EVALUATIONS_METADATA_KEY] ?? {}) as Record<string, StoredEvaluation>;
+  const limits: ChargedLimit[] = [];
+  const failures: (PolicyFailure & { entry: CustomQuotaRule; fatal: boolean })[] = [];
+  // A limit kept per person cannot count a call with no verified person.
+  const unattributed: QuotaRule[] = [];
+  for (const entry of matches) {
+    if (!isCustomQuota(entry)) {
+      if (entry.per === "person" && call.person === null) {
+        unattributed.push(entry);
+        continue;
+      }
+      const limit = usageLimit(call, entry);
+      if (limit)
+        limits.push({ budget_id: entry.budget_id, on_exceed: entry.on_exceed, keep_call_history: entry.keep_call_history, ...limit });
+      continue;
+    }
+    // Custom files never run under the claim's locks; a stale result sends the claim back.
+    const evaluation = stored[entry.budget_id];
+    if (evaluation?.hash !== policyEvaluationHash(entry, call)) throw new PolicyEvaluationNeeded(org, id);
+    if ("error" in evaluation)
+      failures.push({ budget_id: entry.budget_id, error: evaluation.error, entry, fatal: evaluation.fatal === true });
+    else if (evaluation.limit && evaluation.limit.once !== null) {
+      const { key, max, window, once } = evaluation.limit;
+      limits.push({ budget_id: entry.budget_id, on_exceed: entry.on_exceed, keep_call_history: false, key: `k:${key}`, max, window,
+        ...(once === undefined ? {} : { once }) });
+    }
+  }
+  span?.setAttribute("lobu.quota.policy_error_count", failures.length);
+  const errors = failures.map(({ budget_id, error }) => ({ budget_id, error }));
+  for (const failure of failures)
+    logger.warn({ runId: id, budgetId: failure.budget_id, onExceed: failure.entry.on_exceed, error: failure.error },
+      "[operation-quota] Custom usage limit failed");
+  // A failing Block entry refuses the call; a failing Log entry only records the
+  // error, unless the entry itself is unusable, which fails closed like an unreadable limit.
+  const blocking = failures.find((failure) => failure.fatal || failure.entry.on_exceed === "deny");
+  if (blocking) {
+    const receipt = { run_id: id, decided_at: call.now.toISOString(), reason: "policy_error",
+      decisions: [{ budget_id: blocking.budget_id, outcome: "refused" }], errors };
+    await sql`UPDATE runs SET run_metadata=coalesce(run_metadata,'{}') || ${sql.json({ operation_quota_receipt: receipt })}::jsonb
+      WHERE id=${id} AND organization_id=${org}`;
+    return {
+      refused: `Usage limit ${entryName(blocking.entry)} failed (${blocking.error}), so this operation is blocked. A workspace admin must fix its policy file or set it to Log.`,
+    };
+  }
+  // Retrying cannot add a person, so a Block limit kept per person refuses the call outright.
+  // Every matching per-person entry records its own decision: refused under Block, over under Log.
+  if (unattributed.some((entry) => entry.on_exceed === "deny")) {
+    const decisions = unattributed.map((entry) => ({
+      budget_id: entry.budget_id,
+      outcome: entry.on_exceed === "deny" ? "refused" : "over",
+    }));
+    const history = unattributed.flatMap((entry, i) => (entry.keep_call_history ? [decisions[i]!] : []));
+    const receipt = { run_id: id, decided_at: call.now.toISOString(), reason: "no_person", decisions,
+      ...(errors.length ? { errors } : {}) };
+    await sql`WITH recorded AS (
+      INSERT INTO operation_quota_decisions(organization_id,budget_id,run_id,outcome,decided_at)
+      SELECT ${org},d.budget_id,${id},d.outcome,${call.now} FROM jsonb_to_recordset(${sql.json(history)}::jsonb)
+      AS d(budget_id uuid,outcome text)
+    )
+    UPDATE runs SET run_metadata=coalesce(run_metadata,'{}') || ${sql.json({ operation_quota_receipt: receipt })}::jsonb
+      WHERE id=${id} AND organization_id=${org}`;
+    const names = unattributed.filter((entry) => entry.on_exceed === "deny").map(entryName);
+    return {
+      refused: `${names.length > 1 ? "Usage limits" : "Usage limit"} ${names.join(", ")} ${names.length > 1 ? "count" : "counts"} each person, and this call has no verified person, so it is blocked.`,
+    };
+  }
+  if (!limits.length && !unattributed.length) {
+    if (errors.length)
+      await sql`UPDATE runs SET run_metadata=coalesce(run_metadata,'{}') || ${sql.json({ operation_quota_receipt: { run_id: id, decisions: [], errors } })}::jsonb
+        WHERE id=${id} AND organization_id=${org}`;
+    else if (deferEmpty) deferEmpty();
     else
       await sql`UPDATE runs SET run_metadata=${withEmptyQuotaReceipt(sql)} WHERE id=${id} AND organization_id=${org}`;
     return true;
   }
-  return chargeOperationBudgets(sql, org, run, limits, span);
+  return chargeOperationBudgets(sql, org, run, limits, unattributed, errors, span);
 }
 
 /** Applies the selected counters together, in the same transaction as the claim. */
@@ -187,26 +305,35 @@ async function chargeOperationBudgets(
   org: string,
   run: QuotaRun,
   budgets: readonly ChargedLimit[],
+  unattributed: readonly UnattributedLimit[],
+  errors: readonly PolicyFailure[],
   span?: Span | null,
 ): Promise<boolean> {
   const id = Number(run.id);
   const [{ previous }] =
     await sql`SELECT current_setting('lock_timeout') AS previous, set_config('lock_timeout','250ms',true)`;
   const key = (budget: ChargedLimit, metric: QuotaMetric) => limitCounterKey(org, budget.budget_id, budget.key, metric);
+  const member = (budget: ChargedLimit) =>
+    budget.once === undefined ? null : limitMemberKey(org, budget.budget_id, budget.key, budget.once);
   // ON CONFLICT locks its target before evaluating WHERE. This takes every
   // primary lock in order without rewriting an exhausted used row on refusal.
   // Those locks survive the next SELECT, including races with expiry cleanup.
   const keys = budgets.map((budget) => key(budget, "used"));
+  // A distinct value's row belongs to one counter, so its locked `used` row
+  // already serializes every reader and writer of it: it is read here, after
+  // the primary locks, and never locked first.
+  const members = budgets.flatMap((budget) => member(budget) ?? []);
   const waitStarted = performance.now();
-  await sql`INSERT INTO rate_limits AS r (key,count,window_started_at,expires_at)
+  if (keys.length)
+    await sql`INSERT INTO rate_limits AS r (key,count,window_started_at,expires_at)
     SELECT k,0,'epoch','epoch' FROM unnest(${pgTextArray(keys)}::text[]) k ORDER BY k COLLATE "C"
     ON CONFLICT (key) DO UPDATE SET key=EXCLUDED.key WHERE false`;
   span?.setAttribute("lobu.quota.primary_lock_ms", performance.now() - waitStarted);
-  const locked = await sql<CounterRow & { observed_at: Date }>
+  const locked = await sql<Partial<CounterRow> & { observed_at: Date }>
     `WITH observed AS MATERIALIZED (SELECT clock_timestamp() AS observed_at)
      SELECT r.key,r.count,r.window_started_at,r.expires_at,observed.observed_at
-     FROM rate_limits r CROSS JOIN observed WHERE r.key=ANY(${pgTextArray(keys)}::text[])`;
-  const byKey = new Map(locked.map((row) => [row.key, row]));
+     FROM observed LEFT JOIN rate_limits r ON r.key=ANY(${pgTextArray([...keys, ...members])}::text[])`;
+  const byKey = new Map(locked.flatMap((row) => (row.key ? [[row.key, row as CounterRow]] : [])));
   const clock = new Date(locked[0]!.observed_at);
   const buckets = budgets.map((rule) => {
     const used = byKey.get(key(rule, "used"))!;
@@ -217,7 +344,12 @@ async function chargeOperationBudgets(
           end: new Date(used.expires_at).toISOString(),
         }
       : quotaWindow(rule.window, clock);
-    return { rule, period, full: active && used.count >= rule.max };
+    // A value this counter has already seen in its window costs nothing.
+    const seenRow = member(rule) === null ? undefined : byKey.get(member(rule)!);
+    const seen = !!seenRow && active &&
+      +new Date(seenRow.window_started_at) === Date.parse(period.start) &&
+      +new Date(seenRow.expires_at) === Date.parse(period.end);
+    return { rule, period, seen, full: !seen && active && used.count >= rule.max };
   });
   const vetoes = buckets.filter((b) => b.full && b.rule.on_exceed === "deny");
   const retryAt = vetoes.reduce((max, b) => Math.max(max, Date.parse(b.period.end)), 0);
@@ -227,15 +359,25 @@ async function chargeOperationBudgets(
   const decisions: { budget_id: string; outcome: QuotaOutcome }[] = [];
   const history: typeof decisions = [];
   const deltas: Delta[] = [];
-  for (const { rule, period, full } of refusal ? vetoes : buckets) {
+  for (const { rule, period, seen, full } of refusal ? vetoes : buckets) {
     const outcome = refusal ? "refused" : full ? "over" : "admitted";
     decisions.push({ budget_id: rule.budget_id, outcome });
     if (rule.keep_call_history) history.push({ budget_id: rule.budget_id, outcome });
-    if (!refusal) deltas.push({ key: key(rule, "used"), ...period, increment: 1 });
-    if (outcome !== "admitted") deltas.push({ key: key(rule, outcome), ...period, increment: 1 });
+    // A gap is measured from the latest call that ran, admitted or over a Log
+    // limit, so every executed call opens a new one.
+    const charged = !refusal && rule.window.kind === "gap" ? quotaWindow(rule.window, clock) : period;
+    if (!refusal && !seen) deltas.push({ key: key(rule, "used"), ...charged, increment: 1 });
+    if (!refusal && member(rule) !== null) deltas.push({ key: member(rule)!, ...charged, increment: 1 });
+    if (outcome !== "admitted") deltas.push({ key: key(rule, outcome), ...charged, increment: 1 });
   }
+  // A call with no person is over a Log limit kept per person, with no counter to charge.
+  if (!refusal)
+    for (const rule of unattributed) {
+      decisions.push({ budget_id: rule.budget_id, outcome: "over" });
+      if (rule.keep_call_history) history.push({ budget_id: rule.budget_id, outcome: "over" });
+    }
   const metadata = {
-    operation_quota_receipt: { run_id: id, decided_at: clock.toISOString(), decisions, ...refusal },
+    operation_quota_receipt: { run_id: id, decided_at: clock.toISOString(), decisions, ...(errors.length ? { errors } : {}), ...refusal },
     ...(refusal ? { error_code: "RATE_LIMITED" } : {}),
   };
   // All primary locks precede secondary locks. Sorting every secondary key

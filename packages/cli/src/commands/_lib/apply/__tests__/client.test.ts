@@ -91,6 +91,64 @@ describe("ApplyClient", () => {
     ).rejects.toThrow("Denied");
   });
 
+  test("listConnections paginates before excluding managed chat and normalizing BYO rows", async () => {
+    const connections = [
+      ...Array.from({ length: 500 }, (_, i) => ({
+        id: i + 1,
+        slug: `managed-${i + 1}`,
+        connector_key: "slack",
+        status: "active",
+        credential_mode: "managed",
+      })),
+      {
+        id: 501,
+        slug: "agentconn-chat-main",
+        connector_key: "slack",
+        status: "active",
+        credential_mode: "byo",
+        config: {
+          platform: "slack",
+          settings: {},
+          chatMetadata: {},
+          option: true,
+        },
+      },
+    ];
+    const client = new ApplyClient(
+      {
+        apiBaseUrl: "https://example.test",
+        orgSlug: "fixture",
+        token: "test-token",
+      },
+      (async (_url, init) => {
+        const { offset = 0, limit = 500 } = JSON.parse(String(init?.body));
+        return Response.json({
+          connections: connections.slice(offset, offset + limit),
+          total: connections.length,
+          limit,
+          offset,
+        });
+      }) as typeof fetch
+    );
+    expect(await client.listConnections()).toEqual([
+      { ...connections[500], slug: "chat-main", config: { option: true } },
+    ]);
+  });
+
+  test("listConnections rejects an incomplete empty page instead of resolving from partial state", async () => {
+    const client = new ApplyClient(
+      {
+        apiBaseUrl: "https://example.test",
+        orgSlug: "fixture",
+        token: "test-token",
+      },
+      (async () => Response.json({ connections: [], total: 1 })) as typeof fetch
+    );
+    await expect(client.listConnections()).rejects.toThrow(
+      "empty page with more connections remaining"
+    );
+  });
+
   test("listFeeds rejects an incomplete empty page instead of planning from partial state", async () => {
     const client = new ApplyClient(
       {

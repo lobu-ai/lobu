@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { Hono } from "hono";
+import SlackConnector from "@lobu/connectors/slack";
 import { getDb } from "../../db/client.js";
 import {
   createInstallRoutes,
@@ -50,6 +51,10 @@ function slackProvider(
 }
 import { ensureDbForGatewayTests, resetTestDatabase } from "./helpers/db-setup.js";
 
+const SLACK_APP_INSTALLATION = (
+  new SlackConnector().definition.authSchema?.methods ?? []
+).find((method) => method.type === "app_installation");
+
 /** Seed a Slack connector_definitions row so getOrgAppInstallationMethod resolves. */
 async function seedSlackConnectorDef(
   organizationId: string,
@@ -68,18 +73,9 @@ async function seedSlackConnectorDef(
     VALUES (
       ${organizationId}, ${"slack"}, ${"Slack"}, ${"1.0.0"},
       ${sql.json({
-        methods: [
-          {
-            type: "app_installation",
-            provider: "slack",
-            providerInstance: "cloud",
-            clientIdKey: "SLACK_CLIENT_ID",
-            clientSecretKey: "SLACK_CLIENT_SECRET",
-            webhookSecretKey: "SLACK_SIGNING_SECRET",
-            permissions: scopes,
-          },
-        ],
-      })},
+        // The catalog's own credential route: only that route reads SLACK_* env.
+        methods: [{ ...SLACK_APP_INSTALLATION, permissions: scopes }],
+      } as never)},
       ${"active"}
     )
     ON CONFLICT DO NOTHING

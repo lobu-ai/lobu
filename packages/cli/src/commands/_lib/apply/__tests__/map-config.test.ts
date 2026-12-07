@@ -8,6 +8,7 @@ import {
   defineConnector,
   defineEntityType,
   defineRelationshipType,
+  policyFromFile,
   reactionFromFile,
   secret,
 } from "@lobu/cli/config";
@@ -1662,6 +1663,14 @@ describe("mapProjectToDesiredState", () => {
           window: { seconds: 3600 },
         },
         {
+          key: "bulk",
+          kind: "custom",
+          targets: [{ operation: "hubspot::export_contacts" }],
+          source: policyFromFile("./policies/bulk.ts"),
+          config: { max: 20 },
+          onExceed: "log",
+        },
+        {
           key: "apps-block",
           kind: "rule",
           appliesTo: "apps",
@@ -1703,6 +1712,19 @@ describe("mapProjectToDesiredState", () => {
         },
       },
       {
+        key: "bulk",
+        collection: "usage_limits",
+        // The pure mapper keeps the path; loading the config reads the source.
+        sourcePath: "./policies/bulk.ts",
+        wire: {
+          policy: "custom",
+          targets: [{ operation_key: "hubspot::export_contacts" }],
+          config: { max: 20 },
+          on_exceed: "log",
+          config_key: "bulk",
+        },
+      },
+      {
         key: "apps-block",
         collection: "app_rules",
         wire: {
@@ -1741,6 +1763,115 @@ describe("mapProjectToDesiredState", () => {
     ]);
   });
 
+  test("maps usage limits kept per person, by distinct value, and paced by a minimum gap", () => {
+    const map = (policies: unknown[]) =>
+      mapProjectToDesiredState(
+        defineConfig({ agents: [], policies: policies as never }),
+        env
+      ).policies;
+    const pace = {
+      key: "pace",
+      kind: "usage_limit",
+      targets: [{ operation: "exa::search" }],
+      maxCalls: 1,
+      window: { kind: "gap", seconds: 20 },
+    };
+    expect(
+      map([
+        {
+          key: "per-customer",
+          kind: "usage_limit",
+          targets: [{ operation: "crm::lookup" }],
+          maxCalls: 5,
+          window: { calendar: "day" },
+          per: "person",
+          countBy: { field: "/customer_id" },
+        },
+        pace,
+      ])
+    ).toEqual([
+      {
+        key: "per-customer",
+        collection: "usage_limits",
+        wire: {
+          max_calls: 5,
+          per: "person",
+          keep_call_history: false,
+          count_by: { field: "/customer_id" },
+          targets: [{ operation_key: "crm::lookup" }],
+          window: { kind: "calendar", unit: "day", timezone: "UTC" },
+          on_exceed: "deny",
+          config_key: "per-customer",
+        },
+      },
+      {
+        key: "pace",
+        collection: "usage_limits",
+        wire: {
+          max_calls: 1,
+          per: "pooled",
+          keep_call_history: false,
+          targets: [{ operation_key: "exa::search" }],
+          window: { kind: "gap", seconds: 20 },
+          on_exceed: "deny",
+          config_key: "pace",
+        },
+      },
+    ]);
+    for (const [entry, error] of [
+      [{ ...pace, maxCalls: 2 }, /maxCalls must be 1/],
+      [{ ...pace, countBy: { field: "/id" } }, /cannot use countBy/],
+      [{ ...pace, window: { kind: "gap", seconds: 0 } }, /from 1 to 86400/],
+      [
+        { ...pace, window: { calendar: "day" }, countBy: { field: "id" } },
+        /countBy must be/,
+      ],
+      [{ ...pace, per: "team" }, /per/],
+    ] as const) {
+      expect(() => map([entry])).toThrow(error);
+    }
+  });
+
+  test("maps a rule's code condition to its file, read when the config loads", () => {
+    const state = mapProjectToDesiredState(
+      defineConfig({
+        agents: [],
+        policies: [
+          {
+            key: "no-send-after-lookup",
+            kind: "rule",
+            connector: "gmail",
+            operation: "send",
+            mode: "block",
+            when: [
+              { field: "/to", op: "exists" },
+              { code: policyFromFile("./policies/after-lookup.ts") },
+            ],
+          },
+        ],
+      }),
+      env
+    );
+    expect(state.policies).toEqual([
+      {
+        key: "no-send-after-lookup",
+        collection: "rules",
+        sourcePath: "./policies/after-lookup.ts",
+        wire: {
+          connector_key: "gmail",
+          operation_key: "gmail::send",
+          effect: "deny",
+          kind: "guardrail",
+          when: [
+            { field: "/to", op: "exists" },
+            { code: policyFromFile("./policies/after-lookup.ts") },
+          ],
+          config_key: "no-send-after-lookup",
+        },
+      },
+    ]);
+  });
+
   test("rejects invalid policies before anything is applied", () => {
     const map = (policies: unknown[]) => () =>
       mapProjectToDesiredState(
@@ -1750,13 +1881,75 @@ describe("mapProjectToDesiredState", () => {
     const rule = { key: "r", kind: "rule", category: "write", mode: "ask" };
     for (const [policies, error] of [
       [
-        [{ key: "c", kind: "custom", targets: [] }],
-        /custom policy files.*not supported yet/,
+        [
+          {
+            key: "c",
+            kind: "custom",
+            targets: [{ operation: "hubspot::export_contacts" }],
+            source: "./policies/c.ts",
+          },
+        ],
+        /policyFromFile\("\.\/policies\/x\.ts"\), not a bare string path/,
+      ],
+      [
+        [
+          {
+            key: "c",
+            kind: "custom",
+            targets: [{ operation: "hubspot::export_contacts" }],
+            source: policyFromFile("./policies/c.ts"),
+            config: [1],
+          },
+        ],
+        /config must be an object/,
+      ],
+      [
+        [{ ...rule, when: [{ code: "export default () => true;" }] }],
+        /code: policyFromFile\("\.\/policies\/x\.ts"\) \}, not a bare string/,
+      ],
+      [
+        [
+          {
+            ...rule,
+            when: [
+              { code: policyFromFile("./a.ts") },
+              { code: policyFromFile("./b.ts") },
+            ],
+          },
+        ],
+        /at most one code condition/,
+      ],
+      [
+        [
+          {
+            key: "m",
+            kind: "message_rule",
+            hook: "reply_out",
+            mode: "block",
+            when: [{ code: policyFromFile("./a.ts") }],
+          },
+        ],
+        /only accepted on kind: rule/,
       ],
       [[rule, rule], /declared twice/],
       [
-        [{ ...rule, appliesTo: "agents" }],
-        /appliesTo 'agents' is not supported/,
+        [{ ...rule, appliesTo: "agents", mode: "allow" }],
+        /a rule for every agent can only ask, check, log or block/,
+      ],
+      [
+        [
+          {
+            key: "l",
+            kind: "usage_limit",
+            targets: [
+              { operation: "crm::lookup", connection: "crm-main" },
+              { operation: "crm::lookup" },
+            ],
+            maxCalls: 5,
+            window: { calendar: "day" },
+          },
+        ],
+        /must not repeat or overlap an action/,
       ],
       [
         [{ ...rule, appliesTo: "apps", mode: "allow" }],

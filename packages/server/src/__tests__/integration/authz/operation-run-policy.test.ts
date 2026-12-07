@@ -3,10 +3,12 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import {
   applyRunConnectorPolicyAtClaim,
   CONNECTOR_PARENT_RUN_METADATA_KEY,
+  evaluateRunPolicies,
   resolveRunConnectorPolicy,
 } from '../../../authz/operation-run-policy';
 import { quotaCounterKey, type QuotaRule } from '../../../authz/operation-quota';
 import { quotaRefusalMessage } from '../../../authz/operation-quota-admission';
+import { PolicyEvaluationNeeded } from '../../../policies/custom';
 import type { Env } from '../../../index';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
 import { getOperationForConnection } from '../../../operations/connector-operations';
@@ -19,6 +21,8 @@ import { supersedeActionEvent } from '../../../tools/admin/approval-events';
 import { waitForDeviceActionRunWithOptions } from '../../../tools/admin/device-action-wait';
 import { encodeExternalAutomationClaimOwner } from '../../../automations/external-claim-owner';
 import { executeOperationInline, handleExecute } from '../../../tools/admin/manage_operations/handlers/execute';
+import { handleListAvailable } from '../../../tools/admin/manage_operations/handlers/list-available';
+import { quotaSnapshot } from '../../../http/operation-quota';
 import { sweepExpiredQuotaHistory, sweepExpiredRateLimits } from '../../../gateway/utils/rate-limiter';
 import { qualifiedOperationKey } from '../../../tools/admin/manage_operations/handlers/shared';
 import type { ToolContext } from '../../../tools/registry';
@@ -85,6 +89,55 @@ async function state(runId: number) {
 }
 
 describe('operation policy at durable dispatch', () => {
+  it.each(['permission', 'custom limit'] as const)('revalidates conversation facts after concurrent %s claims serialize', async (kind) => {
+    const agent = await createTestAgent({ organizationId, ownerUserId: ownerId });
+    const conversation = { agent_id: agent.agentId, platform: 'slack', conversation_id: 'slack:concurrent-policy', kind: 'platform' };
+    const operationKey = qualifiedOperationKey(connectorKey, 'perform');
+    if (kind === 'permission') {
+      await upsertEntityApprovalPolicy(organizationId, {
+        resourceClass: 'connector_action', kind: 'guardrail', connectorKey, operationKey,
+        effects: { execute: 'deny' },
+        condition: [{ code: `export default ({ conversation }) => conversation.operations.includes(${JSON.stringify(operationKey)});` }],
+      });
+    }
+    const budgetId = crypto.randomUUID();
+    const limit = kind === 'permission'
+      ? { per: 'pooled', max_calls: 10, window: { kind: 'fixed', seconds: 3600 }, keep_call_history: true }
+      : { policy: 'custom', config: {}, source: 'export default ({ call }) => ({ key: String(call.conversation.operations.length), max: 10, window: { kind: "fixed", seconds: 3600 } });' };
+    const [quota] = await sql`INSERT INTO write_approval_policies (organization_id, resource_class, kind, hook, condition)
+      VALUES (${organizationId}, 'connector_action', 'guardrail', 'operation_quota',
+        ${sql.json([{ budget_id: budgetId, targets: [{ operation_key: operationKey }], ...limit }])}) RETURNING id`;
+    await sql`INSERT INTO write_policy_action_effects (policy_id, action, effect) VALUES (${quota.id}, 'execute', 'deny')`;
+    const ids = await Promise.all([0, 1].map(() => run({ approval: 'approved', principalKind: 'agent', principalId: agent.agentId,
+      metadata: { policy_conversation: conversation } })));
+    for (const id of ids) await evaluateRunPolicies(organizationId, id);
+    let secondPid: number | undefined;
+    let second!: Promise<{ admitted?: boolean; error?: unknown }>;
+    // The first claim has recorded the operation but not committed it. The
+    // second reads empty history, then waits on the same admission locks.
+    await sql.begin(async tx => {
+      expect(await applyRunConnectorPolicyAtClaim({ organizationId, runId: ids[0]!, sql: tx })).toBe(true);
+      second = sql.begin(async other => {
+        secondPid = (await other`SELECT pg_backend_pid() AS pid`)[0]!.pid;
+        return applyRunConnectorPolicyAtClaim({ organizationId, runId: ids[1]!, sql: other });
+      }).then(admitted => ({ admitted }), error => ({ error }));
+      await expect.poll(async () => secondPid !== undefined &&
+        (await sql`SELECT wait_event_type FROM pg_stat_activity WHERE pid = ${secondPid}`)[0]?.wait_event_type === 'Lock',
+      { interval: 5, timeout: 200 }).toBe(true);
+    });
+    expect((await second).error).toBeInstanceOf(PolicyEvaluationNeeded);
+    expect(await state(ids[1]!)).toMatchObject({ status: 'pending', approval_status: 'approved' });
+    expect((await sql`SELECT run_metadata FROM runs WHERE id = ${ids[1]!}`)[0]!.run_metadata).not.toHaveProperty('operation_quota_receipt');
+    expect(await sql`SELECT count FROM rate_limits WHERE key LIKE ${'%' + budgetId + '%"used"%'}`).toEqual([{ count: 1 }]);
+    await evaluateRunPolicies(organizationId, ids[1]!);
+    expect(await admit(ids[1]!)).toBe(kind !== 'permission');
+    expect((await sql`SELECT policy_operations FROM public.conversations WHERE organization_id = ${organizationId}
+      AND agent_id = ${agent.agentId} AND platform = 'slack' AND conversation_id = ${conversation.conversation_id}`)[0]!.policy_operations)
+      .toEqual({ [operationKey]: ids[0] });
+    expect(await sql`SELECT count FROM rate_limits WHERE key LIKE ${'%' + budgetId + '%"used"%'}`)
+      .toEqual(kind === 'permission' ? [{ count: 1 }] : [{ count: 1 }, { count: 1 }]);
+  });
+
   it('arbitrates the last slot across public runs, preserves human approval and replays each decision once',async()=>{
     const budget_id=crypto.randomUUID();
     const config={budget_id,targets:[{operation_key:qualifiedOperationKey(connectorKey,"perform")}],per:"pooled",max_calls:1,window:{kind:"fixed",seconds:900},keep_call_history:true};
@@ -311,6 +364,239 @@ describe('operation policy at durable dispatch', () => {
     expect(row).toMatchObject({status:'pending',approval_status:'approved',claimed_by:null});
     expect(row.run_metadata).not.toHaveProperty('error_code');
   },15_000);
+  it('evaluates a custom usage limit outside the claim, and sends a claim with a stale result back',async()=>{
+    const budget_id=crypto.randomUUID();
+    const source='export default ({ call, config }) => call.input.mode === "bulk" ? { key: "bulk", max: config.max, window: { kind: "fixed", seconds: 3600 } } : null;';
+    const [p]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+      VALUES(${organizationId},'connector_action','guardrail','operation_quota',
+        ${sql.json([{budget_id,policy:'custom',targets:[{operation_key:qualifiedOperationKey(connectorKey,'perform')}],source,config:{max:1}}])}) RETURNING id`;
+    await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${p.id},'execute','deny')`;
+    const withInput=async(input:Record<string,unknown>)=>{
+      const id=await run({approval:'approved'});
+      await sql`UPDATE runs SET action_input=${sql.json(input)} WHERE id=${id}`;
+      return id;
+    };
+    const counters=()=>sql`SELECT key,count FROM rate_limits WHERE key LIKE ${'%'+budget_id+'%'}`;
+    // The claim never runs the file: without a stored result it is sent back, having changed nothing.
+    const queued=await withInput({mode:'bulk'});
+    await expect(admit(queued)).rejects.toBeInstanceOf(PolicyEvaluationNeeded);
+    expect(await state(queued)).toMatchObject({status:'pending',approval_status:'approved'});
+    expect(await counters()).toEqual([]);
+    // The worker poll evaluates outside its claim transaction, then claims once.
+    const app=new Hono<{ Bindings: Env }>();
+    app.use('*',async(c,next)=>{c.set('workerAuthMode','trusted');c.set('workerUserId',null);c.set('workerOrgIds',null);await next();});
+    app.post('/poll',pollWorkerJob);
+    const polled=await (await app.request('/poll',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({worker_id:'policy-custom-worker',capabilities:{},wait_seconds:0})},{} as Env)).json();
+    expect(polled).toMatchObject({run_id:queued});
+    expect(await counters()).toEqual([{key:expect.stringContaining('"k:bulk"'),count:1}]);
+    const [claimed]=await sql`SELECT run_metadata FROM runs WHERE id=${queued}`;
+    expect(claimed.run_metadata.policy_evaluations[budget_id]).toMatchObject({hash:expect.any(String),limit:{key:'bulk',max:1}});
+    // An input changed after evaluation (an approver's edit) makes the stored result stale.
+    const edited=await withInput({mode:'single'});
+    await evaluateRunPolicies(organizationId,edited);
+    await sql`UPDATE runs SET action_input=${sql.json({mode:'bulk'})} WHERE id=${edited}`;
+    await expect(admit(edited)).rejects.toBeInstanceOf(PolicyEvaluationNeeded);
+    await evaluateRunPolicies(organizationId,edited);
+    expect(await admit(edited)).toBe(false);
+    const [refused]=await sql`SELECT status,run_metadata FROM runs WHERE id=${edited}`;
+    expect(refused).toMatchObject({status:'cancelled',run_metadata:{error_code:'RATE_LIMITED',operation_quota_receipt:{reason:'quota_exhausted'}}});
+    expect(await counters()).toEqual(expect.arrayContaining([{key:expect.stringContaining('"k:bulk","used"'),count:1},{key:expect.stringContaining('"k:bulk","refused"'),count:1}]));
+  });
+  it('keeps a limit per verified person: across their clients, as a chat sender and for their Automations',async()=>{
+    await sql`DELETE FROM write_approval_policies WHERE id=${askConnectorRuleId}`;
+    await rule('auto');
+    const member=async()=>{
+      const id=(await createTestUser()).id;
+      await addUserToOrganization(id,organizationId,'member');
+      return id;
+    };
+    const [alice,bob,carol,dave]=[await member(),await member(),await member(),await member()];
+    const agent=await createTestAgent({organizationId,agentId:'per-person-agent',ownerUserId:ownerId});
+    const automationId=7101;
+    await sql`INSERT INTO automations (id, automation_group_id, organization_id, managed_agent_id, created_by, name, slug)
+      VALUES (${automationId}, ${automationId}, ${organizationId}, ${agent.agentId}, ${bob}, 'Per-person fixture', 'per-person-fixture')`;
+    const budget_id=crypto.randomUUID();
+    const [p]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+      VALUES(${organizationId},'connector_action','guardrail','operation_quota',${sql.json([{budget_id,
+        targets:[{operation_key:qualifiedOperationKey(connectorKey,'perform')}],per:'person',max_calls:1,
+        window:{kind:'fixed',seconds:3600},keep_call_history:true}])}) RETURNING id`;
+    await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${p.id},'execute','deny')`;
+    const base={organizationId,memberRole:'member',isAuthenticated:true,scopedToOrg:true,baseUrl:'https://gateway.example.test/lobu'};
+    const call=async(ctx:Partial<ToolContext>)=>{
+      const result=await handleExecute({action:'execute',connection_id:connectionId,operation_key:'perform',input:{}},
+        {...base,...ctx} as ToolContext,{} as Env) as {run_id:number};
+      const [row]=await sql`SELECT status,error_message,run_metadata FROM runs WHERE id=${result.run_id}`;
+      return {person:row.run_metadata.policy_person_id??null,receipt:row.run_metadata.operation_quota_receipt,
+        refused:row.status==='cancelled',error:row.error_message as string|null};
+    };
+    const web=(userId:string)=>({userId,tokenType:'session'} as const);
+    const app=(userId:string)=>({userId,tokenType:'oauth',clientId:'per-person-app',appPrincipalId:'client:per-person-app'} as const);
+    // A worker token's chat turn: a DM sender acts as themselves; a group sender or unlinked one has no user.
+    const chat=(access:'member'|'org_shared',sender?:string)=>({
+      userId:access==='member'?sender!:null,agentId:agent.agentId,tokenType:'pat',clientId:'lobu-worker',
+      sourceContext:{platform:'slack',conversationId:'slack:D_PERSON',userId:'U_SENDER',chatAccess:access,
+        ...(access==='org_shared'&&sender?{memberUserId:sender}:{})},
+    } as const);
+    const admitted={refused:false,receipt:{decisions:[{budget_id,outcome:'admitted'}]}};
+    const exhausted={refused:true,receipt:{reason:'quota_exhausted'}};
+    // One person's web session and OAuth app share their budget; another person has their own.
+    expect(await call(web(alice))).toMatchObject({person:alice,...admitted});
+    expect(await call(app(alice))).toMatchObject({person:alice,...exhausted});
+    expect(await call(app(bob))).toMatchObject({person:bob,...admitted});
+    // A chat sender counts as themselves, not as the agent's owner, who keeps their own budget.
+    expect(await call(chat('member',carol))).toMatchObject({person:carol,...admitted});
+    expect(await call(web(ownerId))).toMatchObject({person:ownerId,...admitted});
+    // A linked member writing in a group conversation is still themselves.
+    expect(await call(chat('org_shared',carol))).toMatchObject({person:carol,...exhausted});
+    // An Automation counts against the member who created it.
+    expect(await call({userId:null,actingAutomationId:automationId,tokenType:'pat'})).toMatchObject({person:bob,...exhausted});
+    // A call with no verified person is refused under Block, and counted as over under Log.
+    const nobody=await call(chat('org_shared'));
+    expect(nobody).toMatchObject({person:null,refused:true,receipt:{reason:'no_person'}});
+    expect(nobody.error).toContain('no verified person');
+    await sql`UPDATE write_policy_action_effects SET effect='log' WHERE policy_id=${p.id}`;
+    expect(await call(chat('org_shared'))).toMatchObject({person:null,refused:false,receipt:{decisions:[{budget_id,outcome:'over'}]}});
+    await sql`UPDATE write_policy_action_effects SET effect='deny' WHERE policy_id=${p.id}`;
+    const scopes=await sql<{key:string;count:number}>`SELECT key,count FROM rate_limits WHERE key LIKE ${'%'+budget_id+'%"used"%'}`;
+    expect(scopes.map(r=>[JSON.parse(r.key.slice('operation-quota:'.length))[3],r.count]).sort())
+      .toEqual([alice,bob,carol,ownerId].map(id=>['p:'+id,1]).sort());
+    // Discovery shows each caller their own counter; the workspace snapshot never sums people.
+    const limits=async(ctx:Partial<ToolContext>)=>{
+      const listed=await handleListAvailable({action:'list_available',connection_id:connectionId},{...base,...ctx} as ToolContext) as
+        {operations:{operation_key:string;execution_targets:{limits:unknown[]}[]}[]};
+      return listed.operations.find(o=>o.operation_key==='perform')!.execution_targets[0]!.limits;
+    };
+    expect(await limits(app(alice))).toEqual([expect.objectContaining({budget_id,per:'person',used:1,remaining:0})]);
+    expect(await limits(web(dave))).toEqual([expect.objectContaining({budget_id,per:'person',used:0,remaining:1})]);
+    expect(await limits(chat('org_shared'))).toEqual([{on_exceed:'deny',exhausted:true,reset_at:expect.any(String)}]);
+    expect((await quotaSnapshot(sql,organizationId)).usage).not.toHaveProperty(budget_id);
+  });
+  it('counts each different value once per window: a repeat is free at the cap, a new value is refused',async()=>{
+    const limit=async(operation:string,condition:Record<string,unknown>)=>{
+      const budget_id=crypto.randomUUID();
+      const [p]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+        VALUES(${organizationId},'connector_action','guardrail','operation_quota',${sql.json([{budget_id,
+          targets:[{operation_key:qualifiedOperationKey(connectorKey,operation)}],...condition}])}) RETURNING id`;
+      await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${p.id},'execute','deny')`;
+      return budget_id;
+    };
+    const claim=async(input:Record<string,unknown>,operation='perform')=>{
+      const id=await run({approval:'approved',operation});
+      await sql`UPDATE runs SET action_input=${sql.json(input)} WHERE id=${id}`;
+      return id;
+    };
+    const receipt=async(id:number)=>(await sql`SELECT run_metadata FROM runs WHERE id=${id}`)[0].run_metadata.operation_quota_receipt;
+    // Each counter's count, and how many different values it has seen.
+    const counts=async(budget_id:string)=>{
+      const totals:Record<string,number>={};
+      for (const r of await sql<{key:string;count:number}>`SELECT key,count FROM rate_limits WHERE key LIKE ${'%'+budget_id+'%'}`) {
+        const [,,,,metric]=JSON.parse(r.key.slice('operation-quota:'.length));
+        totals[metric]=metric==='seen'?(totals[metric]??0)+1:r.count;
+      }
+      return totals;
+    };
+    const customer=(id:unknown)=>({customer:{id}});
+    const budget=await limit('perform',{per:'pooled',max_calls:2,count_by:{field:'/customer/id'},
+      window:{kind:'fixed',seconds:3600},keep_call_history:false});
+    expect(await admit(await claim(customer('a')))).toBe(true);
+    expect(await admit(await claim(customer('b')))).toBe(true);
+    // At the cap a value already seen is still admitted, and a new one is refused.
+    const repeat=await claim(customer('a'));
+    expect(await admit(repeat)).toBe(true);
+    expect(await receipt(repeat)).toMatchObject({decisions:[{budget_id:budget,outcome:'admitted'}]});
+    const fresh=await claim(customer('c'));
+    expect(await admit(fresh)).toBe(false);
+    expect(await receipt(fresh)).toMatchObject({reason:'quota_exhausted',decisions:[{budget_id:budget,outcome:'refused'}]});
+    // A missing or null value is not counted.
+    for (const input of [{},customer(null)]) {
+      const uncounted=await claim(input);
+      expect(await admit(uncounted)).toBe(true);
+      expect(await receipt(uncounted)).toMatchObject({decisions:[]});
+    }
+    // A replayed claim charges once.
+    expect(await admit(repeat)).toBe(true);
+    expect(await counts(budget)).toEqual({used:2,refused:1,seen:2});
+    // Two concurrent new values for the last slot: one is admitted.
+    const race=await limit('scroll',{per:'pooled',max_calls:1,count_by:{field:'/customer/id'},
+      window:{kind:'fixed',seconds:3600},keep_call_history:false});
+    const racers=await Promise.all([claim(customer('x'),'scroll'),claim(customer('y'),'scroll')]);
+    expect((await Promise.all(racers.map(id=>admit(id)))).filter(Boolean)).toHaveLength(1);
+    expect(await counts(race)).toEqual({used:1,refused:1,seen:1});
+    // A custom policy file counts its distinct values the same way; once: null leaves a call uncounted.
+    await sql`DELETE FROM write_approval_policies WHERE organization_id=${organizationId} AND hook='operation_quota'`;
+    const source='export default ({ call }) => ({ key: "per-customer", max: 1, window: { kind: "fixed", seconds: 3600 }, once: call.input.customer?.id ?? null });';
+    const custom=await limit('perform',{policy:'custom',source,config:{}});
+    const evaluated=async(input:Record<string,unknown>)=>{
+      const id=await claim(input);
+      await evaluateRunPolicies(organizationId,id);
+      return id;
+    };
+    expect(await admit(await evaluated(customer('a')))).toBe(true);
+    expect(await admit(await evaluated(customer('a')))).toBe(true);
+    expect(await admit(await evaluated({}))).toBe(true);
+    expect(await admit(await evaluated(customer('b')))).toBe(false);
+    expect(await counts(custom)).toEqual({used:1,refused:1,seen:1});
+  });
+  it('paces calls a minimum gap apart: the refusal retries at the gap end, and an idle gap is available now',async()=>{
+    const budget_id=crypto.randomUUID();
+    const [p]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+      VALUES(${organizationId},'connector_action','guardrail','operation_quota',${sql.json([{budget_id,
+        targets:[{operation_key:qualifiedOperationKey(connectorKey,'perform')}],per:'pooled',max_calls:1,
+        window:{kind:'gap',seconds:20},keep_call_history:false}])}) RETURNING id`;
+    await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${p.id},'execute','deny')`;
+    const ctx={organizationId,userId:ownerId,memberRole:'owner',isAuthenticated:true,tokenType:'session',scopedToOrg:true,
+      baseUrl:'https://gateway.example.test/lobu'} as ToolContext;
+    const discovered=async()=>{
+      const listed=await handleListAvailable({action:'list_available',connection_id:connectionId},ctx) as
+        {operations:{operation_key:string;execution_targets:{limits:{exhausted?:boolean;reset_at?:string}[]}[]}[]};
+      return listed.operations.find(o=>o.operation_key==='perform')!.execution_targets[0]!.limits[0]!;
+    };
+    // Idle: available now, in discovery and in the workspace snapshot.
+    const idleAt=Date.now();
+    const idle=await discovered();
+    expect(idle).toMatchObject({on_exceed:'deny',exhausted:false});
+    expect(Math.abs(Date.parse(idle.reset_at!)-idleAt)).toBeLessThan(5000);
+    const snapshot=(await quotaSnapshot(sql,organizationId)).usage[budget_id]!;
+    expect(snapshot).toMatchObject({used:0,remaining:1});
+    expect(Math.abs(Date.parse(snapshot.reset_at)-idleAt)).toBeLessThan(5000);
+    expect(await admit(await run({approval:'approved'}))).toBe(true);
+    const usedKey=quotaCounterKey(organizationId,{budget_id,per:'pooled',max_calls:1,window:{kind:'gap',seconds:20}},null,'used');
+    const [gap]=await sql`SELECT window_started_at,expires_at FROM rate_limits WHERE key=${usedKey}`;
+    expect(+gap.expires_at-+gap.window_started_at).toBe(20000);
+    // The next call inside the gap is refused until the gap ends.
+    const early=await run({approval:'approved'});
+    expect(await admit(early)).toBe(false);
+    const [refused]=await sql`SELECT run_metadata FROM runs WHERE id=${early}`;
+    expect(refused.run_metadata.operation_quota_receipt.retry_at).toBe(new Date(gap.expires_at).toISOString());
+    expect(await discovered()).toEqual({on_exceed:'deny',exhausted:true,reset_at:new Date(gap.expires_at).toISOString()});
+    // Once the gap has passed, the next call opens a new one.
+    await sql`UPDATE rate_limits SET window_started_at=window_started_at-interval '21 seconds',expires_at=expires_at-interval '21 seconds'
+      WHERE key LIKE ${'%'+budget_id+'%'}`;
+    expect(await admit(await run({approval:'approved'}))).toBe(true);
+    // Under Log, every call that runs starts the gap again, so it measures from the latest one.
+    const logged=crypto.randomUUID();
+    const [lp]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+      VALUES(${organizationId},'connector_action','guardrail','operation_quota',${sql.json([{budget_id:logged,
+        targets:[{operation_key:qualifiedOperationKey(connectorKey,'scroll')}],per:'pooled',max_calls:1,
+        window:{kind:'gap',seconds:20},keep_call_history:false}])}) RETURNING id`;
+    await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${lp.id},'execute','log')`;
+    const elapse=(seconds:number)=>sql`UPDATE rate_limits SET window_started_at=window_started_at-make_interval(secs=>${seconds}),
+      expires_at=expires_at-make_interval(secs=>${seconds}) WHERE key LIKE ${'%'+logged+'%'}`;
+    const outcome=async()=>{
+      const id=await run({approval:'approved',operation:'scroll'});
+      expect(await admit(id)).toBe(true);
+      return (await sql`SELECT run_metadata FROM runs WHERE id=${id}`)[0].run_metadata.operation_quota_receipt.decisions[0].outcome;
+    };
+    const timeline:[number,string][]=[];
+    for (const [step,seconds] of [[0,0],[15,15],[21,6],[36,15],[57,21]] as const) {
+      if (seconds) await elapse(seconds);
+      timeline.push([step,await outcome()]);
+    }
+    // t=21 is only 6 s after the call at t=15 (the first gap had ended at t=20), and t=36
+    // only 15 s after the call at t=21; t=57 is 21 s after the last call that ran.
+    expect(timeline).toEqual([[0,'admitted'],[15,'over'],[21,'over'],[36,'over'],[57,'admitted']]);
+  });
   it('sweeps every expired counter and history row, not one batch per tick',async()=>{
     await sql`INSERT INTO rate_limits(key,count,window_started_at,expires_at)
       SELECT 'sweep-test:'||g,1,now()-interval '2 hours',now()-interval '1 hour' FROM generate_series(1,5001) g`;

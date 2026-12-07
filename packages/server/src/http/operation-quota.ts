@@ -2,7 +2,8 @@ import { decrypt, encrypt } from "@lobu/core";
 import type { Context } from "hono";
 import { POLICY_WRITE_SCOPE } from "../auth/oauth/scopes";
 import { compileRunConnectionVisibility } from "../authz/connection-visibility";
-import { quotaBudgetId, readQuotaRules } from "../authz/operation-quota";
+import { isCustomQuota, quotaBudgetId, readQuotaRules } from "../authz/operation-quota";
+import { describeCustomPolicy, PolicyRuntimeUnavailable, PolicySourceError } from "../policies/custom";
 import { loadQuotaUsage } from "../authz/operation-quota-usage";
 import { usageLimit } from "../policies/usage-limit";
 import { type DbClient, getDb } from "../db/client";
@@ -10,20 +11,38 @@ import { requireHumanWorkspaceAdmin } from "./permission-policy-write";
 
 export async function quotaSnapshot(sql: DbClient, org: string) {
   const { rules, invalid, revision } = await readQuotaRules(sql, org);
-  // Without a connection, only an entry's shared counter exists.
-  const pooled = rules.filter((r) => usageLimit({ connection_id: null }, r) !== null);
-  const usage = await loadQuotaUsage(
-    sql,
-    org,
-    pooled.map((rule) => ({ rule, connectionId: null })),
-  );
+  // Without a connection or person, only a usage limit's shared counter exists: totals kept per
+  // connection or per person are never summed here, and a custom file's counter depends on the call.
+  const pooled = rules.flatMap((rule) => {
+    const limit = isCustomQuota(rule) ? null : usageLimit({ connection_id: null, person: null }, rule);
+    return limit ? [{ budget_id: rule.budget_id, limit }] : [];
+  });
+  const usage = await loadQuotaUsage(sql, org, pooled);
+  const descriptions: Record<string, string> = {};
+  for (const rule of rules)
+    if (isCustomQuota(rule)) {
+      const description = await customDescription(rule.source);
+      if (description !== null) descriptions[rule.budget_id] = description;
+    }
   return {
+    // Admins only: a custom entry carries its source, so a PUT can send the rules back unchanged.
     rules,
     revision,
-    usage: Object.fromEntries(pooled.map((r) => [r.budget_id, usage(r, null)])),
+    usage: Object.fromEntries(pooled.map((subject) => [subject.budget_id, usage(subject)])),
+    // Each custom file's exported description, by budget_id.
+    ...(Object.keys(descriptions).length ? { descriptions } : {}),
     // A stored limit this version cannot read. It stays until a replacement names it in delete_invalid.
     ...(invalid.length ? { invalid: invalid.map(({ budget_id, error, config_key }) => ({ budget_id, error, ...(config_key ? { config_key } : {}) })) } : {}),
   };
+}
+/** A stored file that no longer loads still lists, so it can be fixed or deleted. */
+async function customDescription(source: string) {
+  try {
+    return (await describeCustomPolicy(source)).description;
+  } catch (err) {
+    if (err instanceof PolicySourceError || err instanceof PolicyRuntimeUnavailable) return null;
+    throw err;
+  }
 }
 export function quotaCollectionAccess(c: Context) {
   const denied = requireHumanWorkspaceAdmin(c, { acceptScopedToken: POLICY_WRITE_SCOPE });

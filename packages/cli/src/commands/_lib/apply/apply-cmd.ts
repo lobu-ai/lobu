@@ -61,7 +61,11 @@ import {
   confirmDeletions,
   confirmPlan,
 } from "./prompt.js";
-import { applyPolicies, fetchRemotePolicies } from "./policies.js";
+import {
+  applyPolicies,
+  fetchRemotePolicies,
+  resolvePolicyConnections,
+} from "./policies.js";
 import {
   renderBlockedReport,
   renderMissingSecrets,
@@ -72,6 +76,7 @@ import {
 import {
   automationExecutionConfig,
   declaredConnectorKeys,
+  isRecord,
   referencedConnectorKeys,
 } from "./shared.js";
 
@@ -1747,6 +1752,24 @@ async function applyProject(
     ),
     false
   );
+  // Policy targets may name any workspace connection, including managed chat
+  // installs excluded from the declarative connection snapshot. An unknown
+  // slug stops apply before anything is written.
+  if (remote.policies && state.policies) {
+    const hasConnectionTargets = state.policies.some(
+      (policy) =>
+        Array.isArray(policy.wire.targets) &&
+        policy.wire.targets.some(
+          (target) => isRecord(target) && target.connection !== undefined
+        )
+    );
+    resolvePolicyConnections(
+      state.policies,
+      hasConnectionTargets
+        ? await client.listConnections({ includeManaged: true })
+        : []
+    );
+  }
 
   // Validate connection/auth-profile config against the catalog we have now,
   // but SKIP schema validation for connector keys declared locally — those

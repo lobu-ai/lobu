@@ -17,6 +17,7 @@ import {
 } from "../authz/entity-policy";
 import { classifyConditionProblem, withClassifyModel } from "../authz/policy-classify";
 import { type PolicyCondition, parsePolicyConditions } from "../authz/policy-conditions";
+import { describeCustomPolicy, PolicyRuntimeUnavailable, PolicySourceError } from "../policies/custom";
 import { isPolicyHook, parsePolicyToolPatterns, type PolicyHook } from "../authz/policy-hooks";
 import { appKeyProblem, resolvePolicyPrincipals } from "../authz/policy-principal";
 import {
@@ -57,11 +58,12 @@ function collectionPrincipal(c: Context, hook: PolicyHook): CollectionPrincipal 
   const kind = c.req.query("principal_kind");
   const id = c.req.query("principal_id");
   if (kind === undefined) return id === undefined ? { principalKind: null, principalId: null } : "principal_id requires principal_kind.";
-  if (kind !== "app" && kind !== "automation" && !(kind === "agent" && hook !== "operation")) {
-    return hook === "operation" ? "principal_kind must be 'app' or 'automation'; agent rules are managed on the agent."
-      : "principal_kind must be 'app', 'automation', or 'agent'.";
+  if (kind !== "app" && kind !== "automation" && kind !== "agent") {
+    return "principal_kind must be 'app', 'automation', or 'agent'.";
   }
   if (id === undefined) return { principalKind: kind, principalId: null };
+  // One agent's action rules are managed on the agent; this collection holds only rules for every agent.
+  if (kind === "agent" && hook === "operation") return "principal_id is not accepted for agent action rules; they are managed on the agent.";
   if (kind === "agent") {
     return id.length > 0 && id.length <= 128 && id === id.trim() && !id.includes("\0")
       ? { principalKind: kind, principalId: id } : "principal_id must be an agent ID.";
@@ -93,7 +95,7 @@ async function collectionSelection(c: Context) {
  * on one connection, named by its own id. Anything else it is given only tightens.
  */
 function callerGrantProblem(principal: CollectionPrincipal, policy: EntityApprovalPolicyInput) {
-  const noun = principal.principalKind === "app" ? "an app" : "an Automation";
+  const noun = principal.principalKind === "app" ? "an app" : principal.principalKind === "agent" ? "every agent" : "an Automation";
   if (policy.effects?.execute !== "auto" || principal.principalId === null) {
     throw new Error(`A rule for ${noun} must be a guardrail; use a workspace grant to allow.`);
   }
@@ -198,6 +200,21 @@ export async function readConnectorPolicyCallers(c: Context) {
   return c.json({ callers });
 }
 
+/**
+ * Why a code condition's source is not a policy file, naming the field; null
+ * when it compiles and exports a default function. Throws
+ * `PolicyRuntimeUnavailable` when it cannot be checked now.
+ */
+async function codeConditionProblem(source: string, path: string): Promise<string | null> {
+  try {
+    await describeCustomPolicy(source);
+    return null;
+  } catch (err) {
+    if (err instanceof PolicySourceError) return `${path}: ${err.message}`;
+    throw err;
+  }
+}
+
 /** Replace the org's connector rules as one compare-and-swap, preserving every other policy class/principal. */
 export async function replaceConnectorPolicyCollection(c: Context) {
   if (c.req.query("hook")==="operation_quota") return replaceQuotaCollection(c);
@@ -229,6 +246,10 @@ export async function replaceConnectorPolicyCollection(c: Context) {
       const { id, effect, kind, note, when, hook: ruleHook, tools, config_key, ...scope } = rule as Record<string, unknown>;
       if (id !== undefined && !(Number.isSafeInteger(id) && (id as number) > 0)) throw new Error("id must be a positive integer.");
       const configKey = config_key === undefined ? null : parseConfigKey(config_key, `rules[${index}].config_key`);
+      // Action rules for every agent are only declared in lobu.config.
+      if (hook === "operation" && principal.principalKind === "agent" && configKey === null) {
+        throw new Error(`rules[${index}]: a rule for every agent's actions is declared in lobu.config and needs a config_key.`);
+      }
       if (ruleHook !== undefined && ruleHook !== hook) throw new Error(`rules[${index}].hook must match ${hook}.`);
       if (hook !== "operation" && (effect !== "log" && effect !== "deny" || kind !== undefined && kind !== "guardrail")) {
         throw new Error(`rules[${index}] must be a Log only or Block guardrail.`);
@@ -239,7 +260,9 @@ export async function replaceConnectorPolicyCollection(c: Context) {
       const checked = validatePolicyKindAndNote({ ...parsed, kind: hook === "operation" ? kind as ConnectorPolicyKind | undefined : "guardrail", note: (note ?? null) as string | null });
       if (principal.principalKind !== null && checked.kind !== "guardrail") callerGrantProblem(principal, parsed);
       // A classify condition runs on the model that was the workspace default when it was written.
-      const condition = when == null ? null : await withClassifyModel(org, parsePolicyConditions(when, `rules[${index}].when`));
+      // Only a permission rule on connector actions may carry a code condition.
+      const condition = when == null ? null : await withClassifyModel(org,
+        parsePolicyConditions(when, `rules[${index}].when`, { code: hook === "operation" }));
       const policy = { ...parsed, ...principal, kind: checked.kind, note: checked.note ?? null, condition, hook, toolPatterns, configKey };
       const key = policyScopeKey(policy);
       if (scopes.has(key)) throw new Error(configKey === null ? "Duplicate policy scope." : `Duplicate config_key "${configKey}".`);
@@ -270,8 +293,14 @@ export async function replaceConnectorPolicyCollection(c: Context) {
   for (const [index, policy] of policies.entries()) {
     if (unchanged.get(policyCoverageKey(policy)) === policy.effects?.execute) continue;
     for (const [at, condition] of ((policy.condition ?? []) as PolicyCondition[]).entries()) {
-      if (!("classify" in condition)) continue;
-      const problem = await classifyConditionProblem(org, condition, `rules[${index}].when[${at}]`);
+      let problem: string | null = null;
+      try {
+        if ("classify" in condition) problem = await classifyConditionProblem(org, condition, `rules[${index}].when[${at}]`);
+        else if ("code" in condition) problem = await codeConditionProblem(condition.code, `rules[${index}].when[${at}].code`);
+      } catch (err) {
+        if (!(err instanceof PolicyRuntimeUnavailable)) throw err;
+        return c.json({ error: "policy_runtime_unavailable", message: "Policy files cannot be checked right now. Try again." }, 503);
+      }
       if (problem) return c.json({ error: "invalid_request", message: problem }, 400);
     }
     if (hook === "operation") {

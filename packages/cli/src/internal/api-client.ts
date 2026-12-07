@@ -303,6 +303,8 @@ export type ContextWorkspaceAccess =
   | { state: "logged_out" }
   | { state: "expired"; refreshable: boolean }
   | { state: "rejected"; status: number }
+  /** A valid token without `profile:read`, which the workspace lookup needs. */
+  | { state: "scope_limited" }
   | { state: "unreachable" }
   | { state: "error"; status: number };
 
@@ -332,6 +334,17 @@ export async function readContextWorkspaceAccess(
     );
   } catch {
     return { state: "unreachable" };
+  }
+  if (response.status === 403) {
+    const body = await response.json().catch(() => null);
+    // RFC 6750: the token is valid, it was just not granted the scope.
+    if (
+      body !== null &&
+      typeof body === "object" &&
+      (body as { error?: unknown }).error === "insufficient_scope"
+    ) {
+      return { state: "scope_limited" };
+    }
   }
   if (response.status === 401 || response.status === 403) {
     return { state: "rejected", status: response.status };

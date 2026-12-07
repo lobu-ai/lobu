@@ -1144,6 +1144,31 @@ export type PolicyMode = "allow" | "ask" | "check" | "log" | "block";
  */
 export type PolicyCondition = Record<string, unknown>;
 
+/**
+ * A permission rule's code condition: a policy file whose default export gets
+ * the call (`{ connector, operation, connection_id, input, caller, person,
+ * conversation, now }`) and returns true or false. A throw, a timeout or any
+ * other return counts as unknown, so a restricting rule applies. At most one
+ * per rule, on `kind: "rule"` only.
+ *
+ * ```ts
+ * // policies/after-lookup.ts
+ * export default ({ conversation }) => !!conversation &&
+ *   (conversation.truncated || conversation.operations.includes("crm::lookup"));
+ *
+ * // lobu.config.ts
+ * { key: "no-send-after-lookup", kind: "rule", connector: "gmail", operation: "send",
+ *   mode: "block", when: [{ code: policyFromFile("./policies/after-lookup.ts") }] }
+ * ```
+ *
+ * `conversation` is `{ id, operations, truncated }` inside a Lobu-managed agent
+ * turn and null otherwise; `operations` lists the `connector::action` keys
+ * admitted in it so far (at most 128, then `truncated`).
+ */
+export interface PolicyCodeCondition {
+  code: PolicySource;
+}
+
 interface PolicyEntryBase {
   /**
    * The entry's identity, unique in the project. `lobu apply` updates the
@@ -1153,29 +1178,115 @@ interface PolicyEntryBase {
   key: string;
 }
 
+/**
+ * An action a usage limit or custom policy covers, as `connector::action`, on
+ * every connection or on the one whose slug `connection` names. `lobu apply`
+ * resolves the slug to the workspace connection's id, and stops before writing
+ * anything when no connection has that slug.
+ */
+export interface PolicyTarget {
+  operation: string;
+  connection?: string;
+}
+
 /** A usage limit: at most `maxCalls` matching calls per window. */
 export interface UsageLimitPolicy extends PolicyEntryBase {
   kind: "usage_limit";
-  /** Actions that share this limit, as `connector::action`. */
-  targets: Array<{ operation: string }>;
+  /** Actions that share this limit. */
+  targets: PolicyTarget[];
+  /** With `countBy`, the number of different values; with a gap, 1. */
   maxCalls: number;
-  /** A calendar period in a timezone (default UTC), or a fixed window of 60s to a year. */
+  /**
+   * A calendar period in a timezone (default UTC), a fixed window of 60s to a
+   * year, or `{ kind: "gap", seconds }` (1s to a day): at least that long
+   * between calls, which needs `maxCalls: 1`.
+   */
   window:
     | { calendar: "day" | "week" | "month"; timezone?: string }
-    | { seconds: number };
-  /** One shared counter (default), or one per connection. */
-  per?: "pooled" | "connection";
+    | { seconds: number }
+    | { kind: "gap"; seconds: number };
+  /**
+   * One shared counter (default), one per connection, or one per verified
+   * person (the chat sender, an Automation's creator, or whoever is signed in).
+   */
+  per?: "pooled" | "connection" | "person";
+  /**
+   * Count each different value at this JSON pointer into the call's input once
+   * per window: a value already seen is free, a new one costs a call, and a
+   * call without one is not counted. Not with a gap.
+   */
+  countBy?: { field: string };
   /** Refuse calls over the limit (default), or let them run and record them. */
   onExceed?: "block" | "log";
   /** Keep the list of counted calls for review. Default false. */
   keepCallHistory?: boolean;
 }
 
+/**
+ * A local custom policy file, shipped as source at apply time and compiled by
+ * the server. Carries only the path; the module is NOT imported at config-eval
+ * time. Mirrors {@link EntityRulesSource}.
+ */
+export interface PolicySource {
+  readonly kind: "policySource";
+  /** Path to the policy module, relative to the config file. */
+  path: string;
+}
+
+/**
+ * Reference a local custom policy file to ship at apply time.
+ *
+ * ```ts
+ * // policies/bulk-exports.ts
+ * export const description = "Count only bulk exports";
+ * export const configSchema = { type: "object", required: ["max"],
+ *   properties: { max: { type: "integer", minimum: 1, maximum: 10000 } } };
+ * export default ({ call, config }) => call.input.mode === "bulk"
+ *   ? { key: "bulk", max: config.max, window: { kind: "calendar", unit: "day", timezone: "UTC" } }
+ *   : null;
+ *
+ * // lobu.config.ts
+ * source: policyFromFile("./policies/bulk-exports.ts"),
+ * ```
+ *
+ * The file runs in Lobu's isolate with no SDK and 50 ms per call. It returns at
+ * most one `{ key, max, window, once? }` for the call, or `null` to leave it
+ * uncounted; anything else is an error, which refuses the call under Block.
+ * With `once`, each different value counts once per window (`once: null`
+ * leaves the call uncounted).
+ */
+export function policyFromFile(path: string): PolicySource {
+  return { kind: "policySource", path };
+}
+
+/**
+ * A custom policy file attached to actions: the file decides, call by call,
+ * which counter a call charges. `call` is `{ connector, operation,
+ * connection_id, input, caller: { kind, id }, person, conversation, now }`;
+ * `person` is the verified person's user id, or null when the call has none;
+ * `conversation` is as in {@link PolicyCodeCondition}.
+ */
+export interface CustomPolicy extends PolicyEntryBase {
+  kind: "custom";
+  /** Actions the file sees. */
+  targets: PolicyTarget[];
+  /** The policy module, referenced with {@link policyFromFile}. At most 16 KB. */
+  source: PolicySource;
+  /** Passed to the file as `config`; checked against its exported `configSchema`. */
+  config?: Record<string, unknown>;
+  /** Refuse calls over the file's limit, or when it fails (default), or let them run and record them. */
+  onExceed?: "block" | "log";
+}
+
 /** A permission rule, with the fields of the Policies page rule editor. */
 export interface PermissionRulePolicy extends PolicyEntryBase {
   kind: "rule";
-  /** Who it binds: every caller (default) or apps connected through sign-in. */
-  appliesTo?: "everyone" | "apps";
+  /**
+   * Who it binds: every caller (default), every agent (including the
+   * Automations they own), or apps connected through sign-in. A rule for
+   * agents or apps can only ask, check, log or block.
+   */
+  appliesTo?: "everyone" | "agents" | "apps";
   /** A connector key; omit with `category` alone to cover every connector. */
   connector?: string;
   /** One action of `connector` (or `connector::action`). */
@@ -1187,7 +1298,7 @@ export interface PermissionRulePolicy extends PolicyEntryBase {
   note?: string;
   /** Applies only where at least this audience sees the result. */
   audience?: "workspace" | "external";
-  when?: PolicyCondition[];
+  when?: Array<PolicyCondition | PolicyCodeCondition>;
 }
 
 /** A rule on agent messages, replies or tool calls. */
@@ -1216,6 +1327,7 @@ export interface SchemaRulePolicy extends PolicyEntryBase {
 
 export type PolicyEntry =
   | UsageLimitPolicy
+  | CustomPolicy
   | PermissionRulePolicy
   | MessageRulePolicy
   | SchemaRulePolicy;
@@ -1277,8 +1389,10 @@ export interface Project {
   navigation?: NavigationConfig | null;
   /**
    * Workspace policies, the same ones the Policies page lists, managed by key.
-   * Apply upserts each entry by `key` and needs a token with `policies:write`
-   * (mint one in Settings, then `lobu login --token <pat>`). Policies created
+   * Apply upserts each entry by `key` and needs a personal access token with
+   * `policies:write`, which a workspace owner or admin creates in Settings →
+   * API tokens or with `POST /api/<workspace>/tokens` from a signed-in browser
+   * session; then `lobu login --token <pat>`. Policies created
    * in the page are never touched; with `prune: true`, keyed policies no
    * longer declared are deleted. Omit to leave policies unmanaged.
    */

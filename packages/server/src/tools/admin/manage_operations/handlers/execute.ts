@@ -20,10 +20,14 @@ import { compileConnectionRowVisibility } from "../../../../authz/connection-vis
 import { allowlistRefusal, type ConnectorPolicyExplanation, type ConnectorPolicyPrincipal, type ConnectorPolicyResult, connectorPolicyNoteSuffix, explainConnectorPolicy, requesterPolicyExplanation, runsWithoutHold } from "../../../../authz/connector-policy";
 import { type ActingPrincipal, resolveActingPrincipal, resolveConnectorPolicy } from "../../../../authz/entity-policy";
 import { POLICY_CLASSIFY_METADATA_KEY, type PolicyClassifyLookup } from "../../../../authz/policy-classify";
-import { applyRunConnectorPolicyAtClaim, classifyRunDestination, POLICY_PAT_PRINCIPAL_METADATA_KEY, POLICY_PERSON_METADATA_KEY, resolveRunConnectorPolicy } from "../../../../authz/operation-run-policy";
+import { evaluatePolicyCodeConditions, isAdmissionRetry, PolicyEvaluationNeeded } from "../../../../policies/custom";
+import { applyRunConnectorPolicyAtClaim, classifyRunDestination, evaluateRunPolicies, POLICY_PAT_PRINCIPAL_METADATA_KEY, POLICY_PERSON_METADATA_KEY, resolveRunConnectorPolicy } from "../../../../authz/operation-run-policy";
 import { hasClassifiableDestination } from "../../../../authz/destination-audience";
 import { resolvePolicyPrincipal } from "../../../../authz/policy-principal";
 import { isPersonInWebApp } from "../../../../auth/direct-user-context";
+import { POLICY_PERSON_ID_METADATA_KEY, resolvePolicyPerson } from "../../../../authz/policy-person";
+import { latestPolicyCodeResults, POLICY_CODE_METADATA_KEY, type PolicyCodeLookup } from "../../../../authz/policy-code";
+import { POLICY_CONVERSATION_METADATA_KEY, type PolicyConversationRef, readPolicyConversation, resolvePolicyConversation } from "../../../../authz/policy-conversation";
 import { authzScopeFromToolContext } from "../../../../authz/scope";
 import { type DbClient, getDb } from "../../../../db/client";
 import { chatAccessOfToolContext, DEVICE_ACCESS_REFUSED, decideDeviceAccess } from "../../../../authz/device-access";
@@ -601,17 +605,22 @@ export async function executeOperationInline(
 		? await classifyRunDestination(organizationId, runId)
 		: undefined;
   let admitted: boolean | undefined;
+  let evaluate = false;
   for (let attempt = 0; admitted === undefined; attempt++) {
     try {
+      // A custom usage limit runs here, outside the claim's locks.
+      if (evaluate) await evaluateRunPolicies(organizationId, runId);
       admitted = await getDb().begin(sql => applyRunConnectorPolicyAtClaim({
         organizationId, runId, sql, claimedBy: options.claimedBy, destination,
       }));
     } catch (err) {
-      // A usage-limit counter stayed locked past its lock_timeout. Nothing
-      // was charged or run; the next attempt starts a fresh transaction.
-      if ((err as {code?:string}).code !== "55P03") throw err;
+      // A usage-limit counter stayed locked past its lock_timeout, a custom
+      // limit needs a fresh result, or the isolate could not run. Nothing was
+      // charged or run; the next attempt starts a fresh transaction.
+      if (!isAdmissionRetry(err)) throw err;
       if (attempt === ADMISSION_LOCK_RETRIES) return deferInlineAdmission(runId, organizationId, operation, options);
-      await new Promise((resolve) => setTimeout(resolve, 50 + Math.random() * 150));
+      evaluate = err instanceof PolicyEvaluationNeeded;
+      if (!evaluate) await new Promise((resolve) => setTimeout(resolve, 50 + Math.random() * 150));
     }
   }
 	if (!admitted) {
@@ -1069,6 +1078,10 @@ export async function handleExecute(
 	_env: Env,
 	delegation?: {
 		actor: ActingPrincipal;
+		/** The person stamped on the parent run, whom its connector's calls count against. */
+		person: string | null;
+		/** The conversation stamped on the parent run, which its connector's calls are made in. */
+		conversation: PolicyConversationRef | null;
 		assertActive: (sql: DbClient) => Promise<void>;
 	},
 	/**
@@ -1226,6 +1239,12 @@ export async function handleExecute(
 	// Rules stop agents, apps and Automations, never a person in the web app.
 	// A delegated step answers to the parent run's requester instead.
 	const person = !delegation && isPersonInWebApp(ctx);
+	// Who a per-person usage limit counts this call against; a delegated step
+	// counts against its parent's person.
+	const personId = delegation ? delegation.person : await resolvePolicyPerson(sql, ctx, actor);
+	// The Lobu-managed agent turn this call is made in, from the verified turn
+	// context only; a delegated step is made in its parent's.
+	const conversation = delegation ? delegation.conversation : resolvePolicyConversation(ctx);
 	// Classify the same normalized input that the run persists and replays.
 	const preparedFiles = await prepareOperationFiles(input, operation.input_schema, ctx);
 	input = preparedFiles.input;
@@ -1237,6 +1256,22 @@ export async function handleExecute(
 	// Classify conditions run here, before any run lock; the run keeps their
 	// results so claim, approval and dispatch replay them.
 	const classify: PolicyClassifyLookup = { live: true, results: [] };
+	// Code conditions run here too, on the facts the run stores; its claim
+	// re-reads them and evaluates again only if they changed.
+	const code: PolicyCodeLookup = {
+		mode: "live",
+		results: [],
+		facts: async () => ({
+			connector: connection.connector_key,
+			operation: operation.operation_key,
+			connection_id: connection.id,
+			input,
+			caller: { kind: actor.kind, id: actor.id },
+			person: personId,
+			conversation: await readPolicyConversation(sql, ctx.organizationId, conversation),
+		}),
+		evaluate: (requests, facts) => evaluatePolicyCodeConditions(ctx.organizationId, requests, facts),
+	};
 	const [policy, principal] = await Promise.all([
 		resolveConnectorPolicy({
 			organizationId: ctx.organizationId,
@@ -1248,6 +1283,7 @@ export async function handleExecute(
 			input,
 			destination: { live: true, seen: [] },
 			classify,
+			code,
 			sql,
 		}),
 		resolvePolicyPrincipal(sql, ctx.organizationId, actor),
@@ -1311,7 +1347,10 @@ export async function handleExecute(
 		...runMetadata,
 		...(patPrincipalId ? { [POLICY_PAT_PRINCIPAL_METADATA_KEY]: patPrincipalId } : {}),
 		...(person ? { [POLICY_PERSON_METADATA_KEY]: true } : {}),
+		...(personId ? { [POLICY_PERSON_ID_METADATA_KEY]: personId } : {}),
+		...(conversation ? { [POLICY_CONVERSATION_METADATA_KEY]: conversation } : {}),
 		...(classify.results.length > 0 ? { [POLICY_CLASSIFY_METADATA_KEY]: classify.results } : {}),
+		...(code.results.length > 0 ? { [POLICY_CODE_METADATA_KEY]: latestPolicyCodeResults(code.results) } : {}),
 		approval_notification: notificationContext,
 		source_attribution: requestSourceAttribution(ctx),
 		...(turnOrigin ? { turn_origin: turnOrigin } : {}),

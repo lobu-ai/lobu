@@ -11,7 +11,8 @@
  * Two sources, by context (this split fixes the prior compile-in-route fragility):
  *  - PER-ORG ROUTES (have an orgId): read the method from the org's
  *    `connector_definitions.auth_schema` row — the same declaration the install UI
- *    seeded and the hourly refresh-cron keeps synced from bundled source. No
+ *    seeded and the hourly refresh-cron keeps synced from bundled source — and
+ *    use it only when the trusted catalog declares the same credential route. No
  *    connector compile in a request path.
  *  - ORG-LESS STARTUP (gateway wiring): prime from the bundled connector on disk
  *    once at boot, then read synchronously. Env-var names are deployment-wide
@@ -29,6 +30,7 @@ import {
 	normalizeConnectorAuthSchema,
 } from "../../utils/connector-auth.js";
 import {
+	catalogDeclaresAppInstallationRoute,
 	compileConnectorForIsolateFromFile,
 	findBundledConnectorFile,
 	listCatalogConnectorDefinitions,
@@ -46,9 +48,30 @@ function pickMethod(
 }
 
 /**
+ * The `app_installation` method a stored definition declares, only when the
+ * trusted catalog declares the same credential route for that key
+ * (`catalogDeclaresAppInstallationRoute`). Every consumer reads the server
+ * environment under the method's env-var names, and a workspace-authored
+ * definition (a self-hosted override of a built-in key) chooses those names and
+ * the URLs their values are sent to.
+ */
+export async function trustedAppInstallationMethod(
+	connectorKey: string,
+	authSchema: unknown,
+	provider?: string,
+): Promise<ConnectorAuthAppInstallation | null> {
+	const method = pickMethod(authSchema, provider);
+	if (!method) return null;
+	return (await catalogDeclaresAppInstallationRoute(connectorKey, method))
+		? method
+		: null;
+}
+
+/**
  * The declared `app_installation` method for a connector AS INSTALLED FOR ONE ORG
- * (read from `connector_definitions.auth_schema`). The per-org row is the source
- * of truth for routes — never compile the bundled connector in a request path.
+ * (read from `connector_definitions.auth_schema`), when its credential route is
+ * the catalog's ({@link trustedAppInstallationMethod}). Never compile the
+ * bundled connector in a request path.
  */
 export async function getOrgAppInstallationMethod(
 	organizationId: string,
@@ -64,7 +87,7 @@ export async function getOrgAppInstallationMethod(
 		LIMIT 1
 	`) as unknown as Array<{ auth_schema: unknown }>;
 	if (rows.length === 0) return null;
-	return pickMethod(rows[0].auth_schema, provider);
+	return trustedAppInstallationMethod(connectorKey, rows[0].auth_schema, provider);
 }
 
 // ---- org-less startup path (bundled connector) ----------------------------
