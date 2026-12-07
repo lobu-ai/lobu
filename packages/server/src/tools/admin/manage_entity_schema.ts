@@ -556,6 +556,9 @@ async function prepareEntitySchemaMutation(
     current = rows[0] as Record<string, unknown>;
     targetUpdatedAt = timestamp(current.governance_updated_at);
     delete current.governance_updated_at;
+    // A proposal goes back to the agent and onto the card: the rules' source
+    // stays, their compiled artifact (a whole JS bundle) never leaves the table.
+    delete current.rules_compiled;
     if (
       args.schema_type === 'relationship_type' &&
       args.action === 'update' &&

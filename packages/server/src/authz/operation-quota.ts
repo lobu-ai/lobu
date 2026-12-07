@@ -80,6 +80,8 @@ const customFields = {
   policy: z.literal("custom"),
   source: z.string().min(1),
   config: z.record(z.string(), z.unknown()),
+  /** Stored only when true, so entries written before it read back unchanged. */
+  keep_call_history: z.literal(true).optional(),
 };
 export const customQuotaConfig = z
   .object({ ...customFields, targets: z.array(target.strict()).min(1).max(50) })
@@ -96,6 +98,13 @@ export type CustomQuotaRule = z.infer<typeof customQuotaConfig> & {
 export type QuotaEntry = QuotaRule | CustomQuotaRule;
 export function isCustomQuota(entry: QuotaEntry): entry is CustomQuotaRule {
   return "policy" in entry && entry.policy === "custom";
+}
+/**
+ * Why a call is refused, and its action shown blocked in discovery, while a
+ * matching stored limit cannot be read; with names, which limits.
+ */
+export function unreadableLimitText(names?: readonly string[]): string {
+  return `A usage limit on this action can't be read${names?.length ? ` (${names.join(", ")})` : ""}; an admin must fix or delete it.`;
 }
 /** A stored limit this version cannot read. Its readable targets still fail closed. */
 export type InvalidQuotaRule = { budget_id: string; error: string; targets: QuotaRule["targets"]; config_key?: string };
@@ -145,10 +154,9 @@ export function quotaWindow(window: QuotaRule["window"], now: Date) {
   const next = day.add(
     window.unit === "month" ? { months: 1 } : window.unit === "week" ? { weeks: 1 } : { days: 1 },
   );
-  return {
-    start: day.toZonedDateTime(window.timezone).toInstant().toString(),
-    end: next.toZonedDateTime(window.timezone).toInstant().toString(),
-  };
+  // One ISO format for every window boundary: `Date#toISOString`, with milliseconds.
+  const iso = (date: typeof day) => new Date(date.toZonedDateTime(window.timezone).toInstant().epochMilliseconds).toISOString();
+  return { start: iso(day), end: iso(next) };
 }
 
 function quotaIssues(error: z.ZodError, prefix?: string) {

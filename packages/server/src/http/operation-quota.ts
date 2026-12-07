@@ -4,7 +4,7 @@ import { POLICY_WRITE_SCOPE } from "../auth/oauth/scopes";
 import { compileRunConnectionVisibility } from "../authz/connection-visibility";
 import { isCustomQuota, quotaBudgetId, readQuotaRules } from "../authz/operation-quota";
 import { describeCustomPolicy, PolicyRuntimeUnavailable, PolicySourceError } from "../policies/custom";
-import { loadQuotaUsage } from "../authz/operation-quota-usage";
+import { customCounters, loadQuotaUsage } from "../authz/operation-quota-usage";
 import { usageLimit } from "../policies/usage-limit";
 import { type DbClient, getDb } from "../db/client";
 import { requireHumanWorkspaceAdmin } from "./permission-policy-write";
@@ -19,10 +19,13 @@ export async function quotaSnapshot(sql: DbClient, org: string) {
   });
   const usage = await loadQuotaUsage(sql, org, pooled);
   const descriptions: Record<string, string> = {};
+  const counters: Record<string, Awaited<ReturnType<typeof customCounters>>> = {};
   for (const rule of rules)
     if (isCustomQuota(rule)) {
       const description = await customDescription(rule.source);
       if (description !== null) descriptions[rule.budget_id] = description;
+      const live = await customCounters(sql, org, rule.budget_id);
+      if (live.length) counters[rule.budget_id] = live;
     }
   return {
     // Admins only: a custom entry carries its source, so a PUT can send the rules back unchanged.
@@ -31,6 +34,8 @@ export async function quotaSnapshot(sql: DbClient, org: string) {
     usage: Object.fromEntries(pooled.map((subject) => [subject.budget_id, usage(subject)])),
     // Each custom file's exported description, by budget_id.
     ...(Object.keys(descriptions).length ? { descriptions } : {}),
+    // Each custom file's live counters, by budget_id: one per key its calls returned, in its current window.
+    ...(Object.keys(counters).length ? { custom_usage: counters } : {}),
     // A stored limit this version cannot read. It stays until a replacement names it in delete_invalid.
     ...(invalid.length ? { invalid: invalid.map(({ budget_id, error, config_key }) => ({ budget_id, error, ...(config_key ? { config_key } : {}) })) } : {}),
   };
@@ -99,7 +104,11 @@ export async function readQuotaCalls(c: Context) {
     SELECT d.id,d.run_id,d.decided_at,d.outcome FROM operation_quota_decisions d
     WHERE d.organization_id=${org} AND d.budget_id=${budget} AND d.decided_at>now()-interval '30 days'
     ${before ? sql`AND d.id<${before}::bigint` : sql``} ORDER BY d.id DESC LIMIT ${batch + 1})
-    SELECT page.id::text AS cursor_id, page.decided_at, page.outcome, r.id AS visible_run_id FROM page
+    SELECT page.id::text AS cursor_id, page.decided_at, page.outcome, r.id AS visible_run_id,
+      -- A custom file that failed: its error, from the run's own receipt.
+      (SELECT e->>'error' FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.run_metadata#>'{operation_quota_receipt,errors}')='array'
+        THEN r.run_metadata#>'{operation_quota_receipt,errors}' ELSE '[]'::jsonb END) e WHERE e->>'budget_id'=${budget!} LIMIT 1) AS error
+    FROM page
     LEFT JOIN runs r ON r.id=page.run_id AND r.organization_id=${org} ${visible}
     ORDER BY page.id DESC`;
   const [known] =
@@ -112,7 +121,8 @@ export async function readQuotaCalls(c: Context) {
   while (scanned < Math.min(batch, refs.length) && calls.length < +input) {
     const ref = refs[scanned++]!;
     if (ref.visible_run_id != null)
-      calls.push({ run_id: Number(ref.visible_run_id), outcome: ref.outcome, decided_at: ref.decided_at });
+      calls.push({ run_id: Number(ref.visible_run_id), outcome: ref.outcome, decided_at: ref.decided_at,
+        ...(typeof ref.error === "string" ? { error: ref.error } : {}) });
   }
   return c.json({
     calls,

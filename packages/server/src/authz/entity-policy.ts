@@ -29,6 +29,7 @@
 import { type DbClient, getDb, pgBigintArray, pgTextArray } from "../db/client";
 import { loadCallerActionAllowlists } from "./caller-action-allowlist";
 import {
+	type ConditionOutcome,
 	type ConnectorPolicyCategory,
 	type ConnectorPolicyKind,
 	type ConnectorPolicyScope,
@@ -45,9 +46,11 @@ import {
 	type PolicyClassifyRequest,
 } from "./policy-classify";
 import {
+	codeConditionError,
 	knownCodeResult,
 	type PolicyCodeLookup,
 	type PolicyCodeRequest,
+	type PolicyCodeResult,
 } from "./policy-code";
 import { parsePolicyConditions, policyConditionsKey, type StoredPolicyConditions } from "./policy-conditions";
 import { parsePolicyToolPatterns, type PolicyHook } from "./policy-hooks";
@@ -1462,6 +1465,12 @@ export async function deleteEntityApprovalPolicy(
 /** Every audience a decision can see: none to classify, then narrowest to widest. */
 const AUDIENCES = [undefined, "private", "workspace", "external", "unknown"] as const;
 
+/** A code condition's known result as the evaluator takes it: one that ran and failed is decided (`failed`). */
+function codeOutcome(entry: PolicyCodeResult | undefined): ConditionOutcome {
+	if (!entry) return "unknown";
+	return entry.result === "unknown" && entry.error ? "failed" : entry.result;
+}
+
 /** Whether a stored rule carries a code condition. */
 function hasCodeCondition(rule: EntityApprovalPolicy): boolean {
 	return Array.isArray(rule.condition) &&
@@ -1508,7 +1517,7 @@ export async function resolveConnectorPolicy(
 		const classified = lookup && classifiedFrom(lookup.results, args.input);
 		return (rule, index, condition) =>
 			"code" in condition
-				? (known?.(rule, index, condition) ?? "unknown")
+				? codeOutcome(known?.(rule, index, condition))
 				: (classified?.(rule, index, condition) ?? "unknown");
 	};
 	const askModel = !!lookup?.live && !!args.input;
@@ -1554,7 +1563,18 @@ export async function resolveConnectorPolicy(
 			input: args.input, lookup: args.destination,
 		})
 		: undefined;
-	return evaluateConnectorPolicy({ ...classified, destinationAudience });
+	const result = evaluateConnectorPolicy({ ...classified, destinationAudience });
+	if (!known) return result;
+	// A deciding rule whose code condition failed applies as unknown; name the error.
+	const byId = new Map(policies.map((rule) => [rule.id, rule]));
+	return {
+		...result,
+		rules: result.rules.map((ref) => {
+			const rule = byId.get(ref.id);
+			const error = rule ? codeConditionError(rule, known) : undefined;
+			return error ? { ...ref, error } : ref;
+		}),
+	};
 }
 
 /** Reconstruct the original requester from a durable operation, never its reviewer. */

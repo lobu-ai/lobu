@@ -456,12 +456,13 @@ describe("permission policy HTTP writes", () => {
 		expect((await saved.json()).rules).toEqual([{ id: policy.id, connection_id: connection.id, operation_category: "write", effect: "auto" }]);
 		const input = { connection_id: String(connection.id), operation_key: "classify", agent_id: agentId };
 		const inspect = () => request("GET", input, { explain: true });
-		expect(await (await inspect()).json()).toEqual({ effect: "auto", rule_ids: [policy.id], reason: "matched_rule", limits: [] });
+		expect(await (await inspect()).json()).toEqual({ effect: "auto", rule_ids: [policy.id], reason: "matched_rule",
+			rules: [{ id: policy.id, kind: "grant" }], limits: [] });
 		expect((await request("PUT", { ...scope, effects: { execute: "deny" } }, { agent: agentId })).status).toBe(200);
 		expect(await (await inspect()).json()).toMatchObject({ effect: "deny", reason: "matched_rule" });
 		expect(await (await request("DELETE", scope, { agent: agentId })).json()).toEqual({ deleted: true });
 		expect((await orgRules([])).status).toBe(200);
-		expect(await (await inspect()).json()).toEqual({ effect: "auto", rule_ids: [], reason: "default_auto", limits: [] });
+		expect(await (await inspect()).json()).toEqual({ effect: "auto", rule_ids: [], reason: "default_auto", rules: [], limits: [] });
 	});
 
 	it("rejects foreign connections, invalid scope combinations, and mismatched operation targets", async () => {
@@ -504,7 +505,10 @@ describe("permission policy HTTP writes", () => {
 		await getTestDb()`UPDATE connector_definitions SET actions_schema = '{"classify":{"name":"Classify","kind":"write"},"read":{"name":"Read","kind":"read","annotations":{"destructiveHint":false}}}'::jsonb WHERE organization_id = ${org.id} AND key = 'policy-inspect'`;
 		expect((await orgRules([{ effect: "deny" }, { operation_category: "read", effect: "auto" }])).status).toBe(200);
 		const query = { connection_id: String(connection.id), operation_key: "classify", kind: "read", destructive: "false" };
-		expect(await (await request("GET", query, { explain: true })).json()).toMatchObject({ effect: "deny" });
+		expect(await (await request("GET", { ...query, agent_id: agentId }, { explain: true })).json()).toMatchObject({ effect: "deny" });
+		// Rules never stop a person in the web app: the person preview gives the result enforcement does, and says why.
+		expect(await (await request("GET", query, { explain: true })).json()).toEqual({ effect: "auto", rule_ids: [], reason: "default_auto",
+			rules: [], limits: [], exemption: "person_in_web_app", message: "People acting in the web app aren't stopped by rules." });
 		const catalog = await permissionPolicyCatalog(org.id);
 		expect(catalog.connector_operations).toEqual(expect.arrayContaining([
 			expect.objectContaining({ operation_key: "policy-inspect::classify", kind: "write", destructive: null }),

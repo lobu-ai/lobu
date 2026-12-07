@@ -914,6 +914,16 @@ export async function insertDispatchCard(
 	return Number(event.id);
 }
 
+/**
+ * A run cancelled before it started because a policy blocked it at its claim,
+ * or its approval was rejected, answers as a Block at admission does: a
+ * PERMISSION refusal carrying the stored reason, never a failed run. Unlike an
+ * admission Block it has a run, whose id it keeps for operations.getRun.
+ */
+function policyBlockedResult(runId: number, errorMessage: string): ManageOperationsResult {
+	return withFailureCode({ error: errorMessage, run_id: runId }, "PERMISSION");
+}
+
 export function quotaRefusedResult(runId:number, refusal:QuotaRefusal) {
   return {action:"execute" as const,status:"cancelled" as const,
     error:quotaRefusalMessage(refusal),
@@ -967,6 +977,7 @@ async function replayExistingOperationRun(
   if (claim.status==="cancelled") {
     const refusal=await readQuotaRefusal(ctx.organizationId,claim.runId);
     if (refusal) return quotaRefusedResult(claim.runId,refusal);
+    if (claim.approvalStatus==="rejected") return policyBlockedResult(claim.runId, claim.errorMessage ?? `Run ${claim.runId} was blocked by policy.`);
   }
 	// Only a failed run whose terminal write recorded it is an issue
 	// occurrence; a cancelled or rejected run, or a failure that was not the
@@ -1751,6 +1762,7 @@ export async function dispatchAdmittedRun(p: {
       const refusal=await readQuotaRefusal(ctx.organizationId,runId);
       if (refusal) return quotaRefusedResult(runId,refusal);
     }
+		if (result.rejected) return policyBlockedResult(runId, result.error_message ?? `Run ${runId} was blocked by policy.`);
 		if (result.status === "timeout") {
 			return timedOutExecuteResult(
 				runId,
@@ -1815,6 +1827,7 @@ export async function dispatchAdmittedRun(p: {
 			message: `Operation run ${runId} is queued and waiting for execution. Read operations.getRun(${runId}) for its result.`,
 		};
 	}
+	if (result.status === "blocked") return policyBlockedResult(runId, result.error_message);
 	return failedExecuteResult(
 		runId,
 		result.error_message,

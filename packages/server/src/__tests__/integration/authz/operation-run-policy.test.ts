@@ -253,7 +253,8 @@ describe('operation policy at durable dispatch', () => {
       receipts.push({step,admitted,status:row.status,error_message:refusalText ? 'refusal text' : row.error_message,error_code:row.run_metadata.error_code ?? null,
         receipt:receipt && {run_id:receipt.run_id===id,decisions:receipt.decisions.map((d:{budget_id:string;outcome:string})=>[label(d.budget_id),d.outcome]),
           ...(receipt.reason ? {reason:receipt.reason,retry_at:Date.parse(receipt.retry_at)} : {})},
-        card:card?.quota ? {...card.quota,...(card.quota.retry_at ? {retry_at:Date.parse(card.quota.retry_at)} : {})} : null});
+        // The refusing limit's name is newer than the captured shape; the refusal text and card carry it.
+        card:card?.quota ? (({limit:_limit,...quota})=>({...quota,...(quota.retry_at ? {retry_at:Date.parse(quota.retry_at)} : {})}))(card.quota) : null});
     }
     const history=(await sql`SELECT d.budget_id,d.outcome,d.run_id FROM operation_quota_decisions d WHERE organization_id=${organizationId} ORDER BY d.id`)
       .map(d=>[label(d.budget_id),d.outcome,claims.find(c=>c.id===Number(d.run_id))!.step]);

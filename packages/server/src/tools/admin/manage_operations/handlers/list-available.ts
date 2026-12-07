@@ -11,6 +11,7 @@ import {
 	readRequestedScopesFromAuthData,
 } from "../../../../auth/oauth/scopes";
 import { limitsForTargets } from "../../../../authz/operation-quota-usage";
+import { matchesQuota, readQuotaRules, unreadableLimitText } from "../../../../authz/operation-quota";
 import { resolvePolicyPerson } from "../../../../authz/policy-person";
 import { qualifiedOperationKey } from "./shared";
 import { isPersonInWebApp } from "../../../../auth/direct-user-context";
@@ -464,6 +465,8 @@ function buildAvailableOperation(args: {
 	sessionScopeReason: string;
 	policyFor: (operation: OperationDescriptor, connectionId: number | null, side?: UnknownConditionSide) => ConnectorPolicyResult;
 	hideBlocked: boolean;
+	/** A matching stored usage limit this version cannot read: every call is refused until an admin fixes it. */
+	unreadableLimit: (operation: OperationDescriptor, connectionId: number) => boolean;
 }) {
 	const { operation, internalTargets, includeInputSchema, viewUrl, callerMax, callerLacksMembership } = args;
 	const { backend_config: _privateBackendConfig, discovery_connection_ids: _discoveryConnections, ...publicOperation } =
@@ -490,6 +493,9 @@ function buildAvailableOperation(args: {
 		publicTarget.policy = requesterPolicyExplanation(args.policyFor(operation, target.connection_id));
 		if (publicTarget.policy.effect === "deny" && blocked(target.connection_id)) {
 			return { ...publicTarget, status: "blocked", executable: false, reason: "Organization policy blocks this operation." };
+		}
+		if (args.unreadableLimit(operation, target.connection_id)) {
+			return { ...publicTarget, status: "blocked", executable: false, reason: unreadableLimitText() };
 		}
 		const missing = getMissingKnownOAuthScopes(
 			granted_scopes,
@@ -763,10 +769,13 @@ export async function handleListAvailable(
     limit: Number.MAX_SAFE_INTEGER,
     offset: 0,
   });
-	const [policies, allowlists] = await Promise.all([
+	const [policies, allowlists, { invalid: unreadableLimits }] = await Promise.all([
 		listEntityApprovalPolicies(ctx.organizationId, "connector_action"),
 		loadCallerActionAllowlists(ctx.organizationId, actor, ctx.appPrincipalId),
+		readQuotaRules(getDb(), ctx.organizationId),
 	]);
+	const unreadableLimit = (operation: OperationDescriptor, connectionId: number) => unreadableLimits.some((rule) =>
+		matchesQuota(rule, qualifiedOperationKey(operation.connector_key, operation.operation_key), connectionId));
 	const person = isPersonInWebApp(ctx);
 	const policyFor = (operation: OperationDescriptor, connectionId: number | null, side: UnknownConditionSide = "strict") =>
 		evaluateConnectorPolicy({ organizationId: ctx.organizationId, connectionId, operation, actor, policies, allowlists, person,
@@ -828,6 +837,7 @@ export async function handleListAvailable(
 				sessionScopeReason,
 				policyFor,
 				hideBlocked,
+				unreadableLimit,
 			}),
 		)
 		.filter((operation) => {

@@ -73,6 +73,12 @@ export interface ConnectorPolicyRuleRef {
 	 * Shown to approvers on the card and in Activity; the agent gets the note.
 	 */
 	when?: readonly unknown[];
+	/**
+	 * Why the rule's code condition could not be evaluated for this call. The
+	 * rule then applies as unknown (a restriction fails closed). Approvers see
+	 * it on the card; the requester reads it in the refusal text.
+	 */
+	error?: string;
 }
 
 export interface ConnectorPolicyResult {
@@ -135,26 +141,36 @@ export function explainConnectorPolicy(
  * not its conditions, which only approvers see.
  */
 export function requesterPolicyExplanation<T extends { rules: ConnectorPolicyRuleRef[] }>(explanation: T): T {
-	return { ...explanation, rules: explanation.rules.map(({ when: _when, ...rule }) => rule) };
+	return { ...explanation, rules: explanation.rules.map(({ when: _when, error: _error, ...rule }) => rule) };
+}
+
+/** A sentence ends once: a period unless it already ends with one. */
+function sentence(text: string): string {
+	return ".!?".includes(text.slice(-1)) ? text : `${text}.`;
 }
 
 /**
  * Ends a policy sentence exactly once: `: <note>` from the first deciding rule
  * that carries one, with a period unless the note already ends a sentence, or
- * just "." when no note explains the decision. A device owner's hold is not
- * explained by policy: its rules are the Auto grants that allowed the run, so
- * their notes never explain the hold.
+ * just "." when no note explains the decision. A deciding rule whose code
+ * condition could not be evaluated adds "Rule '<note or #id>' could not be
+ * evaluated: <error>." A device owner's hold is not explained by policy: its
+ * rules are the Auto grants that allowed the run, so their notes never
+ * explain the hold.
  */
 export function connectorPolicyNoteSuffix(
 	policy: Pick<ConnectorPolicyResult, "rules"> & {
 		reason?: ConnectorPolicyExplanation["reason"];
 	},
 ): string {
-	const note = policy.reason === "device_owner"
-		? undefined
-		: policy.rules.find((rule) => rule.note?.trim())?.note?.trim();
-	if (!note) return ".";
-	return ".!?".includes(note.slice(-1)) ? `: ${note}` : `: ${note}.`;
+	if (policy.reason === "device_owner") return ".";
+	const note = policy.rules.find((rule) => rule.note?.trim())?.note?.trim();
+	const suffix = note ? `: ${sentence(note)}` : ".";
+	const failed = policy.rules.find((rule) => rule.error);
+	if (!failed) return suffix;
+	let label = failed.note?.trim() ?? "";
+	while (label && ".!?".includes(label.slice(-1))) label = label.slice(0, -1);
+	return `${suffix} Rule '${label || `#${failed.id}`}' could not be evaluated: ${sentence(failed.error!)}`;
 }
 
 type PolicyOperation = Pick<
@@ -224,6 +240,17 @@ export function canConfirmCheck(actor: ActingPrincipal): boolean {
 	return actor.kind === "automation" && actor.ownerAgentId !== null;
 }
 
+/**
+ * What the evaluator is told about a deferred condition. `failed` is a code
+ * condition that ran and threw, timed out or returned something other than a
+ * boolean. It is decided, not undecided: on either side it is what enforcement
+ * makes of it. A granting rule with one does not apply; a restricting rule
+ * counts it as holding and is decided by its other conditions; neither can
+ * shadow a broader rule. Only `unknown` differs between the strict and
+ * lenient sides.
+ */
+export type ConditionOutcome = ClassifyOutcome | "failed";
+
 /** Auto grants; every other rule (a hold, a block, any guardrail) restricts. */
 function grantsAccess(rule: EntityApprovalPolicy): boolean {
 	return rule.kind === "grant" && rule.effects.execute === "auto";
@@ -278,7 +305,7 @@ export function evaluateConnectorPolicy(args: {
 		rule: EntityApprovalPolicy,
 		index: number,
 		condition: DeferredPolicyCondition,
-	) => ClassifyOutcome;
+	) => ConditionOutcome;
 }): ConnectorPolicyResult {
 	if (!args.actor.ownerResolved) {
 		return { effect: "deny", ruleIds: [], rules: [], reason: "unresolved_principal" };
@@ -313,22 +340,32 @@ export function evaluateConnectorPolicy(args: {
 	// not match. An undecidable one applies only on the side asked for.
 	const lenient = args.unknownConditions === "lenient";
 	const classified = args.classified;
+	// Rules with a failed code condition: one counts as holding in the AND of a
+	// restricting rule's conditions, and keeps any rule from granting or shadowing.
+	const failed = new Set<EntityApprovalPolicy>();
 	const holds = new Map(
 		matches.map((rule) => [
 			rule,
 			policyConditionsHold(
 				rule.condition,
 				args.input,
-				classified && ((index, condition) => classified(rule, index, condition)),
+				classified && ((index, condition) => {
+					const outcome = classified(rule, index, condition);
+					if (outcome !== "failed") return outcome;
+					failed.add(rule);
+					return "holds";
+				}),
 			),
 		]),
 	);
 	const applies = (rule: EntityApprovalPolicy) => {
 		const held = holds.get(rule);
+		if (held === false || (failed.has(rule) && grantsAccess(rule))) return false;
 		return held === "unknown" ? grantsAccess(rule) === lenient : held === true;
 	};
 	const canShadow = (rule: EntityApprovalPolicy) => {
 		const held = holds.get(rule);
+		if (failed.has(rule)) return false;
 		return held === "unknown" ? lenient : held === true;
 	};
 	const grants = matches.filter((rule) => rule.kind === "grant" && applies(rule));

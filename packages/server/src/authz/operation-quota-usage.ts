@@ -28,6 +28,43 @@ export async function loadQuotaUsage(sql: DbClient, org: string, subjects: Subje
   return ({ budget_id, limit }: Subject) => quotaUsage(org, budget_id, limit, rows, now);
 }
 
+/** At most this many live counters are listed per custom entry. */
+const MAX_CUSTOM_COUNTERS = 20;
+
+/**
+ * The live counters a custom file has charged, by the key it returned. A file
+ * chooses its counter per call, so these are the keys its calls produced in
+ * their current windows; its max is the file's, so no `remaining` is shown.
+ */
+export async function customCounters(sql: DbClient, org: string, budgetId: string) {
+  // The stored key is `operation-quota:[1,org,budget,"k:<key>",metric]`; match its fixed prefix literally.
+  const prefix = "operation-quota:" + JSON.stringify([1, org, budgetId]).slice(0, -1) + ',"k:';
+  const literal = [...prefix].map((ch) => ("\\%_".includes(ch) ? "\\" + ch : ch)).join("");
+  const rows = await sql<CounterRow & { now: Date }>`
+    SELECT key, count, window_started_at, expires_at, statement_timestamp() AS now FROM rate_limits
+    WHERE key LIKE ${literal + "%"} ESCAPE '\\' AND expires_at > statement_timestamp()
+      -- Counter rows only: a distinct-value row ends with its digest instead.
+      AND (key LIKE '%,"used"]' OR key LIKE '%,"refused"]' OR key LIKE '%,"over"]')
+    ORDER BY key COLLATE "C" LIMIT ${MAX_CUSTOM_COUNTERS * quotaMetrics.length + 1}`;
+  const byKey = new Map(rows.map((row) => [row.key, row]));
+  const counters: { key: string; used: number; refused: number; over: number; reset_at: string }[] = [];
+  for (const row of rows) {
+    const parts = JSON.parse(row.key.slice("operation-quota:".length)) as unknown[];
+    // Only each counter's `used` row starts an entry; distinct-value rows are not counters.
+    if (parts.length !== 5 || parts[4] !== "used" || typeof parts[3] !== "string") continue;
+    const scope = parts[3] as `k:${string}`;
+    const same = (metric: "refused" | "over") => {
+      const other = byKey.get(limitCounterKey(org, budgetId, scope, metric));
+      return other && +new Date(other.window_started_at) === +new Date(row.window_started_at) &&
+        +new Date(other.expires_at) === +new Date(row.expires_at) ? Number(other.count) : 0;
+    };
+    counters.push({ key: scope.slice(2), used: Number(row.count), refused: same("refused"), over: same("over"),
+      reset_at: new Date(row.expires_at).toISOString() });
+    if (counters.length === MAX_CUSTOM_COUNTERS) break;
+  }
+  return counters;
+}
+
 /** A sample call for `/explain`: custom files are evaluated for it, never charged. */
 type LimitSample = Pick<PolicyCall, "input" | "caller">;
 
