@@ -64,6 +64,8 @@ function resolveRules(org: string, inputs: z.infer<typeof ruleInput>[], existing
       throw Error(`budget_id does not belong to config_key "${input.config_key}".`);
     const id = keyedId ?? input.budget_id;
     const saved = id ? old.get(id) : undefined;
+    if (saved?.config_key !== undefined && input.config_key !== saved.config_key)
+      throw Error("Keep config_key to update a limit declared in lobu.config.");
     if (id && ((!saved && !keyedId) || seen.has(id)))
       throw Error(keyedId ? `Duplicate config_key "${input.config_key}".` : "Unknown or duplicate budget ID.");
     if (saved && !keyedId && input.per !== undefined && input.per !== saved.per)
@@ -176,6 +178,8 @@ export async function replaceQuotaCollection(c: Context) {
   } catch (err) {
     return invalid((err as Error).message);
   }
+  if (desired.rules.some((rule) => deleteInvalid.has(rule.budget_id)))
+    return invalid("A limit cannot be replaced and named in delete_invalid in the same request.");
   // Limits declared in lobu.config change only through lobu apply.
   if (!writesConfigKeys(c)) {
     const keyed = (rules: QuotaRule[]) =>
