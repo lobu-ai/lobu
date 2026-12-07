@@ -58,11 +58,12 @@ function collectionPrincipal(c: Context, hook: PolicyHook): CollectionPrincipal 
   const kind = c.req.query("principal_kind");
   const id = c.req.query("principal_id");
   if (kind === undefined) return id === undefined ? { principalKind: null, principalId: null } : "principal_id requires principal_kind.";
-  if (kind !== "app" && kind !== "automation" && !(kind === "agent" && hook !== "operation")) {
-    return hook === "operation" ? "principal_kind must be 'app' or 'automation'; agent rules are managed on the agent."
-      : "principal_kind must be 'app', 'automation', or 'agent'.";
+  if (kind !== "app" && kind !== "automation" && kind !== "agent") {
+    return "principal_kind must be 'app', 'automation', or 'agent'.";
   }
   if (id === undefined) return { principalKind: kind, principalId: null };
+  // One agent's action rules are managed on the agent; this collection holds only rules for every agent.
+  if (kind === "agent" && hook === "operation") return "principal_id is not accepted for agent action rules; they are managed on the agent.";
   if (kind === "agent") {
     return id.length > 0 && id.length <= 128 && id === id.trim() && !id.includes("\0")
       ? { principalKind: kind, principalId: id } : "principal_id must be an agent ID.";
@@ -94,7 +95,7 @@ async function collectionSelection(c: Context) {
  * on one connection, named by its own id. Anything else it is given only tightens.
  */
 function callerGrantProblem(principal: CollectionPrincipal, policy: EntityApprovalPolicyInput) {
-  const noun = principal.principalKind === "app" ? "an app" : "an Automation";
+  const noun = principal.principalKind === "app" ? "an app" : principal.principalKind === "agent" ? "every agent" : "an Automation";
   if (policy.effects?.execute !== "auto" || principal.principalId === null) {
     throw new Error(`A rule for ${noun} must be a guardrail; use a workspace grant to allow.`);
   }
@@ -245,6 +246,10 @@ export async function replaceConnectorPolicyCollection(c: Context) {
       const { id, effect, kind, note, when, hook: ruleHook, tools, config_key, ...scope } = rule as Record<string, unknown>;
       if (id !== undefined && !(Number.isSafeInteger(id) && (id as number) > 0)) throw new Error("id must be a positive integer.");
       const configKey = config_key === undefined ? null : parseConfigKey(config_key, `rules[${index}].config_key`);
+      // Action rules for every agent are only declared in lobu.config.
+      if (hook === "operation" && principal.principalKind === "agent" && configKey === null) {
+        throw new Error(`rules[${index}]: a rule for every agent's actions is declared in lobu.config and needs a config_key.`);
+      }
       if (ruleHook !== undefined && ruleHook !== hook) throw new Error(`rules[${index}].hook must match ${hook}.`);
       if (hook !== "operation" && (effect !== "log" && effect !== "deny" || kind !== undefined && kind !== "guardrail")) {
         throw new Error(`rules[${index}] must be a Log only or Block guardrail.`);

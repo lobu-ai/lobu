@@ -1178,11 +1178,22 @@ interface PolicyEntryBase {
   key: string;
 }
 
+/**
+ * An action a usage limit or custom policy covers, as `connector::action`, on
+ * every connection or on the one whose slug `connection` names. `lobu apply`
+ * resolves the slug to the workspace connection's id, and stops before writing
+ * anything when no connection has that slug.
+ */
+export interface PolicyTarget {
+  operation: string;
+  connection?: string;
+}
+
 /** A usage limit: at most `maxCalls` matching calls per window. */
 export interface UsageLimitPolicy extends PolicyEntryBase {
   kind: "usage_limit";
-  /** Actions that share this limit, as `connector::action`. */
-  targets: Array<{ operation: string }>;
+  /** Actions that share this limit. */
+  targets: PolicyTarget[];
   /** With `countBy`, the number of different values; with a gap, 1. */
   maxCalls: number;
   /**
@@ -1251,13 +1262,14 @@ export function policyFromFile(path: string): PolicySource {
 /**
  * A custom policy file attached to actions: the file decides, call by call,
  * which counter a call charges. `call` is `{ connector, operation,
- * connection_id, input, caller: { kind, id }, person, now }`; `person` is the
- * verified person's user id, or null when the call has none.
+ * connection_id, input, caller: { kind, id }, person, conversation, now }`;
+ * `person` is the verified person's user id, or null when the call has none;
+ * `conversation` is as in {@link PolicyCodeCondition}.
  */
 export interface CustomPolicy extends PolicyEntryBase {
   kind: "custom";
-  /** Actions the file sees, as `connector::action`. */
-  targets: Array<{ operation: string }>;
+  /** Actions the file sees. */
+  targets: PolicyTarget[];
   /** The policy module, referenced with {@link policyFromFile}. At most 16 KB. */
   source: PolicySource;
   /** Passed to the file as `config`; checked against its exported `configSchema`. */
@@ -1269,8 +1281,12 @@ export interface CustomPolicy extends PolicyEntryBase {
 /** A permission rule, with the fields of the Policies page rule editor. */
 export interface PermissionRulePolicy extends PolicyEntryBase {
   kind: "rule";
-  /** Who it binds: every caller (default) or apps connected through sign-in. */
-  appliesTo?: "everyone" | "apps";
+  /**
+   * Who it binds: every caller (default), every agent (including the
+   * Automations they own), or apps connected through sign-in. A rule for
+   * agents or apps can only ask, check, log or block.
+   */
+  appliesTo?: "everyone" | "agents" | "apps";
   /** A connector key; omit with `category` alone to cover every connector. */
   connector?: string;
   /** One action of `connector` (or `connector::action`). */
@@ -1373,8 +1389,10 @@ export interface Project {
   navigation?: NavigationConfig | null;
   /**
    * Workspace policies, the same ones the Policies page lists, managed by key.
-   * Apply upserts each entry by `key` and needs a token with `policies:write`
-   * (mint one in Settings, then `lobu login --token <pat>`). Policies created
+   * Apply upserts each entry by `key` and needs a personal access token with
+   * `policies:write`, which a workspace owner or admin creates in Settings →
+   * API tokens or with `POST /api/<workspace>/tokens` from a signed-in browser
+   * session; then `lobu login --token <pat>`. Policies created
    * in the page are never touched; with `prune: true`, keyed policies no
    * longer declared are deleted. Omit to leave policies unmanaged.
    */

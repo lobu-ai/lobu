@@ -1035,10 +1035,11 @@ export default defineConfig({
   const KEYED_BUDGET = "3f0d2b8e-5a41-5c7e-8b19-6e2a4c0d9f13";
 
   function policyFetch(policyStatus = 200) {
-    const { fetchStub } = makeFetch([]);
+    const { fetchStub, calls } = makeFetch([]);
     const writes: Array<{ method: string; url: string; body: unknown }> = [];
     const collections: Record<string, unknown> = {
       "": { revision: revision("a"), rules: [PAGE_RULE, OLD_RULE] },
+      "?principal_kind=agent": { revision: revision("g"), rules: [] },
       "?principal_kind=app": { revision: revision("b"), rules: [] },
       "?hook=message_in": { revision: revision("c"), rules: [] },
       "?hook=reply_out": {
@@ -1113,7 +1114,7 @@ export default defineConfig({
         ],
       });
     }) as typeof fetch;
-    return { stub, writes };
+    return { stub, writes, calls };
   }
 
   const NEW_RULE = {
@@ -1220,11 +1221,80 @@ export default defineConfig({
     );
   });
 
+  test("writes a rule for every agent, and a usage limit on a connection named by slug", async () => {
+    const declared = (connection: string) => `[
+    { key: "agents-ask", kind: "rule", appliesTo: "agents", category: "write", mode: "ask" },
+    { key: "gmail-budget", kind: "usage_limit", targets: [{ operation: "google.gmail::send", connection: "${connection}" }],
+      maxCalls: 5, window: { seconds: 3600 } },
+  ]`;
+    const dir = mkProject(config("", declared("gmail-main")));
+    const { stub, writes } = policyFetch();
+    await runApply(dir, stub);
+    expect(writes).toEqual(
+      expect.arrayContaining([
+        {
+          method: "PUT",
+          url: "/api/acme/write-permissions/connector-actions?principal_kind=agent",
+          body: {
+            revision: revision("g"),
+            rules: [
+              {
+                operation_category: "write",
+                effect: "approval",
+                kind: "guardrail",
+                config_key: "agents-ask",
+              },
+            ],
+          },
+        },
+        {
+          method: "PUT",
+          url: "/api/acme/write-permissions/connector-actions?hook=operation_quota",
+          body: {
+            revision: revision("f"),
+            rules: [
+              PAGE_LIMIT,
+              {
+                ...PAGE_LIMIT,
+                budget_id: KEYED_BUDGET,
+                max_calls: 10,
+                config_key: "search-budget",
+              },
+              {
+                max_calls: 5,
+                per: "pooled",
+                keep_call_history: false,
+                targets: [
+                  { operation_key: "google.gmail::send", connection_id: 42 },
+                ],
+                window: { kind: "fixed", seconds: 3600 },
+                on_exceed: "deny",
+                config_key: "gmail-budget",
+              },
+            ],
+          },
+        },
+      ])
+    );
+
+    // An unknown slug stops apply before it writes anything.
+    const missing = policyFetch();
+    await expect(
+      runApply(mkProject(config("", declared("gmail-other"))), missing.stub)
+    ).rejects.toThrow(
+      'Policy "gmail-budget": target connection "gmail-other" is not a connection in this workspace.'
+    );
+    expect(missing.writes).toEqual([]);
+    expect(
+      missing.calls.filter((call) => call.url.endsWith("/agents"))
+    ).toEqual([]);
+  });
+
   test("a token without policies:write fails before anything changes", async () => {
     const dir = mkProject(config());
     const { stub, writes } = policyFetch(403);
     await expect(runApply(dir, stub)).rejects.toThrow(
-      "Mint a policies:write token in Settings and run `lobu login --token <pat>`."
+      "POST /api/<workspace>/tokens"
     );
     expect(writes).toEqual([]);
   });

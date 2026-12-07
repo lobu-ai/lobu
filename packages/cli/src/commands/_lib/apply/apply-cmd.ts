@@ -61,7 +61,11 @@ import {
   confirmDeletions,
   confirmPlan,
 } from "./prompt.js";
-import { applyPolicies, fetchRemotePolicies } from "./policies.js";
+import {
+  applyPolicies,
+  fetchRemotePolicies,
+  resolvePolicyConnections,
+} from "./policies.js";
 import {
   renderBlockedReport,
   renderMissingSecrets,
@@ -72,6 +76,7 @@ import {
 import {
   automationExecutionConfig,
   declaredConnectorKeys,
+  isRecord,
   referencedConnectorKeys,
 } from "./shared.js";
 
@@ -415,8 +420,18 @@ export async function fetchRemoteSnapshot(
     ? await client.listConnectors(true)
     : [];
   const authProfiles = fetchConnectors ? await client.listAuthProfiles() : [];
+  // A usage limit may name a connection by slug, resolved to its id below.
+  const fetchPolicyConnections =
+    only === undefined &&
+    (state.policies ?? []).some(
+      (policy) =>
+        Array.isArray(policy.wire.targets) &&
+        policy.wire.targets.some(
+          (target) => isRecord(target) && target.connection !== undefined
+        )
+    );
   const connections =
-    fetchConnectors || fetchAutomationConnections
+    fetchConnectors || fetchAutomationConnections || fetchPolicyConnections
       ? await client.listConnections()
       : [];
   const feedsByConnectionId = new Map<number, RemoteFeed[]>();
@@ -1747,6 +1762,11 @@ async function applyProject(
     ),
     false
   );
+  // Usage limits name connections by slug; an unknown one stops apply here,
+  // before anything is written.
+  if (remote.policies && state.policies) {
+    resolvePolicyConnections(state.policies, remote.connections);
+  }
 
   // Validate connection/auth-profile config against the catalog we have now,
   // but SKIP schema validation for connector keys declared locally — those

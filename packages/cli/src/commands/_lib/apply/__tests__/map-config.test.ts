@@ -1933,8 +1933,23 @@ describe("mapProjectToDesiredState", () => {
       ],
       [[rule, rule], /declared twice/],
       [
-        [{ ...rule, appliesTo: "agents" }],
-        /appliesTo 'agents' is not supported/,
+        [{ ...rule, appliesTo: "agents", mode: "allow" }],
+        /a rule for every agent can only ask, check, log or block/,
+      ],
+      [
+        [
+          {
+            key: "l",
+            kind: "usage_limit",
+            targets: [
+              { operation: "crm::lookup", connection: "crm-main" },
+              { operation: "crm::lookup" },
+            ],
+            maxCalls: 5,
+            window: { calendar: "day" },
+          },
+        ],
+        /must not repeat or overlap an action/,
       ],
       [
         [{ ...rule, appliesTo: "apps", mode: "allow" }],
