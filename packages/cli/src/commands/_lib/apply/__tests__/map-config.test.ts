@@ -8,6 +8,7 @@ import {
   defineConnector,
   defineEntityType,
   defineRelationshipType,
+  policyFromFile,
   reactionFromFile,
   secret,
 } from "@lobu/cli/config";
@@ -1662,6 +1663,14 @@ describe("mapProjectToDesiredState", () => {
           window: { seconds: 3600 },
         },
         {
+          key: "bulk",
+          kind: "custom",
+          targets: [{ operation: "hubspot::export_contacts" }],
+          source: policyFromFile("./policies/bulk.ts"),
+          config: { max: 20 },
+          onExceed: "log",
+        },
+        {
           key: "apps-block",
           kind: "rule",
           appliesTo: "apps",
@@ -1700,6 +1709,19 @@ describe("mapProjectToDesiredState", () => {
           window: { kind: "fixed", seconds: 3600 },
           on_exceed: "deny",
           config_key: "limit",
+        },
+      },
+      {
+        key: "bulk",
+        collection: "usage_limits",
+        // The pure mapper keeps the path; loading the config reads the source.
+        sourcePath: "./policies/bulk.ts",
+        wire: {
+          policy: "custom",
+          targets: [{ operation_key: "hubspot::export_contacts" }],
+          config: { max: 20 },
+          on_exceed: "log",
+          config_key: "bulk",
         },
       },
       {
@@ -1750,8 +1772,27 @@ describe("mapProjectToDesiredState", () => {
     const rule = { key: "r", kind: "rule", category: "write", mode: "ask" };
     for (const [policies, error] of [
       [
-        [{ key: "c", kind: "custom", targets: [] }],
-        /custom policy files.*not supported yet/,
+        [
+          {
+            key: "c",
+            kind: "custom",
+            targets: [{ operation: "hubspot::export_contacts" }],
+            source: "./policies/c.ts",
+          },
+        ],
+        /policyFromFile\("\.\/policies\/x\.ts"\), not a bare string path/,
+      ],
+      [
+        [
+          {
+            key: "c",
+            kind: "custom",
+            targets: [{ operation: "hubspot::export_contacts" }],
+            source: policyFromFile("./policies/c.ts"),
+            config: [1],
+          },
+        ],
+        /config must be an object/,
       ],
       [[rule, rule], /declared twice/],
       [
