@@ -1130,7 +1130,7 @@ export default defineConfig({
         ],
       });
     }) as typeof fetch;
-    return { stub, writes, calls };
+    return { stub, writes, calls, collections };
   }
 
   const NEW_RULE = {
@@ -1152,6 +1152,74 @@ export default defineConfig({
     on_exceed: "deny",
     config_key: "search-budget",
   };
+
+  test.each([
+    [
+      "workspace actions",
+      "",
+      { kind: "rule", category: "write" },
+      { operation_category: "write" },
+    ],
+    [
+      "outgoing messages",
+      "?hook=reply_out",
+      { kind: "message_rule", hook: "reply_out" },
+      { hook: "reply_out" },
+    ],
+  ] as const)("distinguishes classifier models when checking page collisions for %s", async (_label, query, entry, scope) => {
+    const condition = { classify: "topic", field: "/body", is: ["payment"] };
+    const pageRule = {
+      id: 23,
+      ...scope,
+      effect: "deny",
+      kind: "guardrail",
+      when: [{ ...condition, model: "synthetic/first" }],
+    };
+    const declared = (model: string) =>
+      config(
+        "",
+        JSON.stringify([
+          {
+            key: "no-payments",
+            ...entry,
+            mode: "block",
+            when: [{ ...condition, model }],
+          },
+        ])
+      );
+    const remote = () => {
+      const result = policyFetch();
+      result.collections[query] = {
+        revision: revision("a"),
+        rules: [pageRule],
+      };
+      return result;
+    };
+    const different = remote();
+    await runApply(mkProject(declared("synthetic/second")), different.stub);
+    expect(different.writes).toContainEqual({
+      method: "PUT",
+      url: `/api/acme/write-permissions/connector-actions${query}`,
+      body: {
+        revision: revision("a"),
+        rules: [
+          pageRule,
+          {
+            ...scope,
+            effect: "deny",
+            kind: "guardrail",
+            config_key: "no-payments",
+            when: [{ ...condition, model: "synthetic/second" }],
+          },
+        ],
+      },
+    });
+    const same = remote();
+    await expect(
+      runApply(mkProject(declared("synthetic/first")), same.stub)
+    ).rejects.toThrow("already covers the same actions");
+    expect(same.writes).toEqual([]);
+  });
 
   test("upserts keyed entries through their collections and echoes the page's rules unchanged", async () => {
     const dir = mkProject(config());

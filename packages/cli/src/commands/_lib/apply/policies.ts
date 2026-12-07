@@ -857,16 +857,7 @@ const SCHEMA_ACTION_WHAT: Record<string, string> = {
 function coverage(rule: Record<string, unknown>): string {
   const operation =
     typeof rule.operation_key === "string" ? rule.operation_key : null;
-  const when = Array.isArray(rule.when)
-    ? rule.when
-        .map((condition) => {
-          if (!isRecord(condition)) return canonical(condition);
-          // The server pins a classify condition's model; it is not scope.
-          const { model: _model, ...rest } = condition;
-          return canonical(rest);
-        })
-        .sort()
-    : [];
+  const when = Array.isArray(rule.when) ? rule.when.map(canonical).sort() : [];
   return canonical({
     connector_key: operation
       ? operation.slice(0, operation.indexOf("::"))
