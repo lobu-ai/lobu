@@ -1175,26 +1175,54 @@ export default defineConfig({
       kind: "guardrail",
       when: [{ ...condition, model: "synthetic/first" }],
     };
-    const declared = (model: string) =>
+    // A schema entry is declared first, so a refusal proves nothing was written.
+    const declared = (model?: string) =>
       config(
         "",
         JSON.stringify([
           {
+            key: "ask-delete-types",
+            kind: "schema_rule",
+            action: "delete_type",
+            mode: "ask",
+          },
+          {
             key: "no-payments",
             ...entry,
             mode: "block",
-            when: [{ ...condition, model }],
+            when: [model ? { ...condition, model } : condition],
           },
         ])
       );
-    const remote = () => {
+    const remote = (storedModel?: string) => {
       const result = policyFetch();
       result.collections[query] = {
         revision: revision("a"),
-        rules: [pageRule],
+        rules: [
+          pageRule,
+          // Applied before, pinned to the workspace default of the day.
+          ...(storedModel
+            ? [
+                {
+                  ...pageRule,
+                  id: 24,
+                  config_key: "no-payments",
+                  when: [{ ...condition, model: storedModel }],
+                },
+              ]
+            : []),
+        ],
       };
       return result;
     };
+    const keyed = (model: string) => ({
+      ...scope,
+      effect: "deny",
+      kind: "guardrail",
+      config_key: "no-payments",
+      when: [{ ...condition, model }],
+    });
+    // An explicit different model is a different rule.
     const different = remote();
     await runApply(mkProject(declared("synthetic/second")), different.stub);
     expect(different.writes).toContainEqual({
@@ -1202,23 +1230,28 @@ export default defineConfig({
       url: `/api/acme/write-permissions/connector-actions${query}`,
       body: {
         revision: revision("a"),
-        rules: [
-          pageRule,
-          {
-            ...scope,
-            effect: "deny",
-            kind: "guardrail",
-            config_key: "no-payments",
-            when: [{ ...condition, model: "synthetic/second" }],
-          },
-        ],
+        rules: [pageRule, keyed("synthetic/second")],
       },
     });
+    // The same model is the page's rule.
     const same = remote();
     await expect(
       runApply(mkProject(declared("synthetic/first")), same.stub)
     ).rejects.toThrow("already covers the same actions");
     expect(same.writes).toEqual([]);
+    // No model: the server would use the workspace default, which may be the
+    // page's model, so apply stops before writing the schema entry.
+    const omitted = remote();
+    await expect(runApply(mkProject(declared()), omitted.stub)).rejects.toThrow(
+      "Set the condition's model to choose."
+    );
+    expect(omitted.writes).toEqual([]);
+    // No model, but the rule was pinned to another model when first applied: it keeps that pin.
+    const pinned = remote("synthetic/second");
+    await runApply(mkProject(declared()), pinned.stub);
+    expect(pinned.writes.map((write) => write.url)).toEqual([
+      "/api/acme/write-permissions",
+    ]);
   });
 
   test("upserts keyed entries through their collections and echoes the page's rules unchanged", async () => {

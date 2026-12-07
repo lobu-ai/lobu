@@ -920,15 +920,43 @@ function checkPageCollisions(
     // Usage limits are separate counters: two never decide the same thing.
     if (policy.collection === "usage_limits") continue;
     const collection = remote.collections[policy.collection];
+    // The server gives a classify condition without a model the workspace
+    // default before it checks; that default is not known here, so such a
+    // condition is taken to match the page's condition on any model.
+    const unpinned = new Set(
+      (Array.isArray(policy.wire.when) ? policy.wire.when : [])
+        .filter(
+          (condition): condition is Record<string, unknown> =>
+            isRecord(condition) &&
+            typeof condition.classify === "string" &&
+            condition.model === undefined
+        )
+        .map(classifyIdentity)
+    );
+    const anyModel = (rule: Record<string, unknown>) =>
+      Array.isArray(rule.when) && unpinned.size > 0
+        ? {
+            ...rule,
+            when: rule.when.map((condition) =>
+              isRecord(condition) &&
+              typeof condition.classify === "string" &&
+              unpinned.has(classifyIdentity(condition))
+                ? { ...condition, model: undefined }
+                : condition
+            ),
+          }
+        : rule;
     const clash = collection?.rules.find(
       (rule) =>
         typeof rule.config_key !== "string" &&
-        coverage(rule) === coverage(policy.wire)
+        coverage(anyModel(rule)) === coverage(policy.wire)
     );
     if (clash) {
       fail(
         policy.key,
-        `a rule set in Settings → Policies (${describeRule(clash)}) already covers the same actions. Remove one of them.`
+        unpinned.size > 0 && coverage(clash) !== coverage(policy.wire)
+          ? `a rule set in Settings → Policies (${describeRule(clash)}) uses the same classifier condition, and this entry names no model, so the workspace default could make them the same rule. Set the condition's model to choose.`
+          : `a rule set in Settings → Policies (${describeRule(clash)}) already covers the same actions. Remove one of them.`
       );
     }
   }
@@ -939,16 +967,22 @@ export function diffPolicies(
   remote: RemotePolicies,
   prune: boolean
 ): PolicyDiffRow[] {
-  checkPageCollisions(desired, remote);
   const stored = new Map(
     remoteKeyed(remote).map((entry) => [entry.key, entry])
   );
-  const rows: PolicyDiffRow[] = [];
-  for (const policy of desired) {
+  // A condition without a model keeps the model its stored rule was pinned to;
+  // check collisions with the models apply will send.
+  const pinned = desired.map((policy) => {
     const current = stored.get(policy.key);
-    const wire = current
-      ? keepStoredModels(policy.wire, current.rule)
-      : policy.wire;
+    return current
+      ? { ...policy, wire: keepStoredModels(policy.wire, current.rule) }
+      : policy;
+  });
+  checkPageCollisions(pinned, remote);
+  const rows: PolicyDiffRow[] = [];
+  for (const policy of pinned) {
+    const current = stored.get(policy.key);
+    const wire = policy.wire;
     const verb = !current
       ? "create"
       : !current.invalid &&
