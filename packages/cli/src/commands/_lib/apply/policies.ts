@@ -40,8 +40,9 @@ export interface DesiredPolicy {
   /** The entry as its collection stores and returns it, without server ids. */
   wire: Record<string, unknown>;
   /**
-   * A custom policy's `policyFromFile` path. Loading the config reads it into
-   * `wire.source` (`resolvePolicySources`); the mapper stays pure.
+   * The `policyFromFile` path of a custom policy, or of a rule's code
+   * condition. Loading the config reads it into `wire.source`, or into that
+   * condition's `code` (`resolvePolicySources`); the mapper stays pure.
    */
   sourcePath?: string;
 }
@@ -131,6 +132,9 @@ function optionalWhen(key: string, when: unknown) {
   if (!Array.isArray(when) || !when.every(isRecord)) {
     fail(key, "when must be a list of conditions.");
   }
+  if (when.some((condition) => "code" in condition)) {
+    fail(key, "a code condition is only accepted on kind: rule.");
+  }
   // The server stores a classify condition's accepted values sorted.
   const canonicalWhen = when.map((condition) =>
     typeof condition.classify === "string" && Array.isArray(condition.is)
@@ -138,6 +142,41 @@ function optionalWhen(key: string, when: unknown) {
       : condition
   );
   return canonicalWhen.length > 0 ? { when: canonicalWhen } : {};
+}
+
+/**
+ * A permission rule's `when`, which may hold one code condition
+ * (`{ code: policyFromFile("./policies/x.ts") }`). Its path is returned for
+ * loading; the condition keeps the reference until the source is read.
+ */
+function ruleWhen(key: string, when: unknown) {
+  if (!Array.isArray(when)) return { fields: optionalWhen(key, when) };
+  const code = when.filter(
+    (condition) => isRecord(condition) && "code" in condition
+  );
+  if (code.length === 0) return { fields: optionalWhen(key, when) };
+  if (code.length > 1) fail(key, "when may hold at most one code condition.");
+  const condition = code[0] as Record<string, unknown>;
+  const source = condition.code;
+  if (
+    Object.keys(condition).length !== 1 ||
+    !isRecord(source) ||
+    source.kind !== "policySource" ||
+    typeof source.path !== "string"
+  ) {
+    fail(
+      key,
+      'set a code condition as { code: policyFromFile("./policies/x.ts") }, not a bare string.'
+    );
+  }
+  const others = optionalWhen(
+    key,
+    when.filter((item) => item !== condition)
+  );
+  return {
+    fields: { when: [...(others.when ?? []), condition] },
+    codePath: source.path as string,
+  };
 }
 
 /** `targets` as `[{ operation_key }]`, sorted, the way the collection stores them. */
@@ -362,6 +401,7 @@ function permissionRule(key: string, entry: Record<string, unknown>) {
     "log",
     "block",
   ] as const);
+  const when = ruleWhen(key, entry.when);
   const { connector, operation, category } = entry;
   if (
     connector !== undefined &&
@@ -435,8 +475,9 @@ function permissionRule(key: string, entry: Record<string, unknown>) {
       ...(guardrail ? { kind: "guardrail" } : {}),
       ...optionalNote(key, entry.note),
       ...(audience ? { audience } : {}),
-      ...optionalWhen(key, entry.when),
+      ...when.fields,
     },
+    codePath: when.codePath,
   };
 }
 
@@ -513,8 +554,13 @@ export function mapPolicies(policies: unknown): DesiredPolicy[] {
           wire: { ...usageLimit(key, entry), config_key: key },
         };
       case "rule": {
-        const { collection, wire } = permissionRule(key, entry);
-        return { key, collection, wire: { ...wire, config_key: key } };
+        const { collection, wire, codePath } = permissionRule(key, entry);
+        return {
+          key,
+          collection,
+          wire: { ...wire, config_key: key },
+          ...(codePath === undefined ? {} : { sourcePath: codePath }),
+        };
       }
       case "message_rule": {
         const { collection, wire } = messageRule(key, entry);

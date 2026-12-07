@@ -1293,9 +1293,9 @@ function resolveEntityRules(
 const POLICY_SOURCE_MAX_BYTES = 16 * 1024;
 
 /**
- * Custom policy files (`policyFromFile(path)`). Reads each declared file into
- * its entry's `wire.source` as RAW source; the server compiles it on receipt.
- * Mirrors {@link resolveEntityRules}.
+ * Policy files (`policyFromFile(path)`). Reads each declared file as RAW
+ * source into its custom policy's `wire.source`, or into its rule's code
+ * condition; the server compiles it on receipt. Mirrors {@link resolveEntityRules}.
  */
 export function resolvePolicySources(
   policies: DesiredPolicy[],
@@ -1306,14 +1306,19 @@ export function resolvePolicySources(
     const { sourceCode } = resolveLocalSourceFile({
       cwd,
       owner: `Policy ${JSON.stringify(policy.key)}`,
-      field: "source",
+      field: policy.collection === "usage_limits" ? "source" : "when.code",
       example: 'policyFromFile("./policies/bulk-exports.ts")',
       rel: policy.sourcePath,
       maxBytes: POLICY_SOURCE_MAX_BYTES,
       sizeHint:
         "a policy file runs on every matching call and should be a small pure function",
     });
-    return { ...policy, wire: { ...policy.wire, source: sourceCode } };
+    if (policy.collection === "usage_limits")
+      return { ...policy, wire: { ...policy.wire, source: sourceCode } };
+    const when = (policy.wire.when as Record<string, unknown>[]).map(
+      (condition) => ("code" in condition ? { code: sourceCode } : condition)
+    );
+    return { ...policy, wire: { ...policy.wire, when } };
   });
 }
 

@@ -250,7 +250,21 @@ isolate with no SDK and 50 ms per call, and anything other than a limit or
 "block"`. Try it in Settings → Policies → Test an action with a sample input
 before arming it.
 
-A `rule` applies to everyone (default) or to `appliesTo: "apps"`. Applying
+A `rule` applies to everyone (default) or to `appliesTo: "apps"`. Its `when`
+may hold one code condition, `{ code: policyFromFile("./policies/x.ts") }`: a
+file whose default export gets the call and returns true or false. `call`
+also carries `conversation` (`{ id, operations, truncated }` inside a
+Lobu-managed agent turn, otherwise null), so a Block rule can stop a send once
+the conversation has run a lookup:
+
+```ts
+// policies/after-lookup.ts
+export default ({ conversation }) => !!conversation &&
+  (conversation.truncated || conversation.operations.includes("crm::lookup"));
+```
+
+A throw, a timeout or any other return counts as unknown, so the Block
+applies. Applying
 policies needs a token with `policies:write`: mint one in Settings and run
 `lobu login --token <pat>`. Without it, apply stops before changing anything.
 

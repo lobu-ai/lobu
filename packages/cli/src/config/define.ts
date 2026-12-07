@@ -1144,6 +1144,31 @@ export type PolicyMode = "allow" | "ask" | "check" | "log" | "block";
  */
 export type PolicyCondition = Record<string, unknown>;
 
+/**
+ * A permission rule's code condition: a policy file whose default export gets
+ * the call (`{ connector, operation, connection_id, input, caller, person,
+ * conversation, now }`) and returns true or false. A throw, a timeout or any
+ * other return counts as unknown, so a restricting rule applies. At most one
+ * per rule, on `kind: "rule"` only.
+ *
+ * ```ts
+ * // policies/after-lookup.ts
+ * export default ({ conversation }) => !!conversation &&
+ *   (conversation.truncated || conversation.operations.includes("crm::lookup"));
+ *
+ * // lobu.config.ts
+ * { key: "no-send-after-lookup", kind: "rule", connector: "gmail", operation: "send",
+ *   mode: "block", when: [{ code: policyFromFile("./policies/after-lookup.ts") }] }
+ * ```
+ *
+ * `conversation` is `{ id, operations, truncated }` inside a Lobu-managed agent
+ * turn and null otherwise; `operations` lists the `connector::action` keys
+ * admitted in it so far (at most 128, then `truncated`).
+ */
+export interface PolicyCodeCondition {
+  code: PolicySource;
+}
+
 interface PolicyEntryBase {
   /**
    * The entry's identity, unique in the project. `lobu apply` updates the
@@ -1257,7 +1282,7 @@ export interface PermissionRulePolicy extends PolicyEntryBase {
   note?: string;
   /** Applies only where at least this audience sees the result. */
   audience?: "workspace" | "external";
-  when?: PolicyCondition[];
+  when?: Array<PolicyCondition | PolicyCodeCondition>;
 }
 
 /** A rule on agent messages, replies or tool calls. */

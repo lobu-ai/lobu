@@ -788,6 +788,30 @@ export default defineConfig({ agents: [a], automations: [defineAutomation({ agen
     }
   });
 
+  test("reads a rule's code condition file off disk as RAW source", async () => {
+    dir = mkdtempSync(join(import.meta.dir, "policycode-"));
+    mkdirSync(join(dir, "policies"));
+    const source = `export default ({ conversation }) => !!conversation && conversation.operations.includes("crm::lookup");\n`;
+    writeFileSync(join(dir, "policies", "after-lookup.ts"), source);
+    writeFileSync(
+      join(dir, "lobu.config.ts"),
+      [
+        `import { defineConfig, policyFromFile } from "@lobu/cli/config";`,
+        `export default defineConfig({ agents: [], policies: [`,
+        `  { key: "no-send", kind: "rule", connector: "gmail", operation: "send", mode: "block",`,
+        `    when: [{ code: policyFromFile("./policies/after-lookup.ts") }] },`,
+        `] });`,
+        ``,
+      ].join("\n")
+    );
+    const { state } = await loadDesiredStateFromConfig({ cwd: dir });
+    expect(state.policies?.[0]?.wire).toMatchObject({
+      operation_key: "gmail::send",
+      effect: "deny",
+      when: [{ code: source }],
+    });
+  });
+
   test("rejects a rules file over the size cap", async () => {
     dir = mkdtempSync(join(import.meta.dir, "rulesbig-"));
     mkdirSync(join(dir, "rules"));
