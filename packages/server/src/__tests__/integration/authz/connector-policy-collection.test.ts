@@ -1884,6 +1884,42 @@ describe("policies managed in code", () => {
     expect(() => mapPolicies([{ ...crm[0], key: "k".repeat(120) }], "crm-sync")).toThrow(/128/);
   });
 
+  it("applies nothing at all when a later collection's write would fail validation", async () => {
+    const pat = await configPat();
+    const sql = getTestDb();
+    const connectorKey = "all-or-nothing-fixture";
+    await createTestConnectorDefinition({ key: connectorKey, name: "All or nothing fixture", organization_id: org.id });
+    await sql`UPDATE connector_definitions SET actions_schema = '{"lookup":{"name":"Lookup","kind":"read"}}'::jsonb WHERE organization_id = ${org.id} AND key = ${connectorKey}`;
+    await createTestConnection({ organization_id: org.id, connector_key: connectorKey, createDefaultFeed: false });
+    const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
+    const state = async () => ({
+      rows: await sql`SELECT id, config_key, condition, updated_at FROM write_approval_policies WHERE organization_id = ${org.id} ORDER BY id`,
+      changes: Number((await sql`SELECT count(*) AS n FROM events WHERE organization_id = ${org.id} AND semantic_type = 'change'`)[0].n),
+    });
+    const reconcile = async (policies: unknown[], prune = false) => {
+      const remote = await fetchRemotePolicies(client);
+      const rows = diffPolicies(mapPolicies(policies), remote, prune);
+      await applyPolicies(client, rows, remote, () => {});
+      return rows.map(row => [row.id, row.verb]);
+    };
+    const kept = { key: "kept-rule", kind: "rule", category: "destructive", mode: "block" };
+    expect(await reconcile([kept])).toEqual([["kept-rule", "create"]]);
+    const before = await state();
+    // Three collections in plan order: the workspace rules, reply_out, then usage limits, whose
+    // target names an action this workspace does not have. The server refuses only the third.
+    const declared = [
+      { key: "ask-writes", kind: "rule", category: "write", mode: "ask" },
+      { key: "no-secrets-out", kind: "message_rule", hook: "reply_out", mode: "block", when: [{ scan: "secrets", field: "" }] },
+      { key: "missing-budget", kind: "usage_limit", targets: [{ operation: `${connectorKey}::missing` }], maxCalls: 3, window: { calendar: "day" } },
+    ];
+    await expect(reconcile(declared, true)).rejects.toThrow(/unavailable/i);
+    // Nothing was written: not the first two collections, not the prune of kept-rule, and no change events.
+    expect(await state()).toEqual(before);
+    // With the third fixed, the same apply writes everything.
+    const fixed = declared.map(entry => entry.key === "missing-budget" ? { ...entry, targets: [{ operation: `${connectorKey}::lookup` }] } : entry);
+    expect(await reconcile(fixed, true)).toEqual([...fixed.map(entry => [entry.key, "create"]), ["kept-rule", "delete"]]);
+  });
+
   it("moves a key between collections when its kind changes, without prune, including a swap", async () => {
     const pat = await configPat();
     const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });

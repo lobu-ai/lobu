@@ -1041,6 +1041,8 @@ export default defineConfig({
   ) {
     const { fetchStub, calls } = makeFetch([]);
     const writes: Array<{ method: string; url: string; body: unknown }> = [];
+    // Each write's dry run, which apply sends first and the server never stores.
+    const dryRuns: Array<{ method: string; url: string; body: unknown }> = [];
     const collections: Record<string, unknown> = {
       "": { revision: revision("a"), rules: [PAGE_RULE, OLD_RULE] },
       "?principal_kind=agent": { revision: revision("g"), rules: [] },
@@ -1099,6 +1101,14 @@ export default defineConfig({
         }
         return fetchStub(url, init);
       }
+      if (method !== "GET" && target.searchParams.get("dry_run") === "1") {
+        const body =
+          typeof init?.body === "string" ? JSON.parse(init.body) : null;
+        target.searchParams.delete("dry_run");
+        dryRuns.push({ method, url: target.pathname + target.search, body });
+        expect(writes).toEqual([]);
+        return Response.json({ dry_run: true, ok: true });
+      }
       if (method !== "GET") {
         const body =
           typeof init?.body === "string" ? JSON.parse(init.body) : null;
@@ -1137,7 +1147,7 @@ export default defineConfig({
         ],
       });
     }) as typeof fetch;
-    return { stub, writes, calls, collections };
+    return { stub, writes, dryRuns, calls, collections };
   }
 
   const NEW_RULE = {
@@ -1362,8 +1372,10 @@ export default defineConfig({
 
   test("upserts keyed entries through their collections and echoes the page's rules unchanged", async () => {
     const dir = mkProject(config());
-    const { stub, writes } = policyFetch();
+    const { stub, writes, dryRuns } = policyFetch();
     await runApply(dir, stub);
+    // Every write was first sent as a dry run, before any real write (the stub checks the order).
+    expect(dryRuns).toEqual(writes);
     // One write per touched collection, in no particular order; nothing for the unchanged reply rule.
     expect(writes).toHaveLength(3);
     expect(writes).toEqual(

@@ -1130,20 +1130,161 @@ type ChangedPolicyRow = PolicyDiffRow & {
   verb: "create" | "update" | "delete";
 };
 
+/** A collection body as it is stored, or as phase 1 left it. */
+interface CollectionBody {
+  revision: string;
+  rules: Record<string, unknown>[];
+  delete_invalid?: string[];
+}
+
+function conflictMessage(error: ApiError): string {
+  return `Policies changed since this apply read them, or a declared policy collides with one set in the Policies page: ${error.message}. Run lobu apply again to plan against the current policies.`;
+}
+
 async function putCollection(
   client: ApplyClient,
   id: RuleCollectionId,
-  body: Record<string, unknown>
+  body: CollectionBody
 ) {
   try {
-    await client.putPolicyCollection(POLICY_COLLECTION_QUERY[id], body);
+    await client.putPolicyCollection(POLICY_COLLECTION_QUERY[id], { ...body });
   } catch (error) {
     if (error instanceof ApiError && error.status === 409) {
-      throw new Error(
-        `Policies changed since this apply read them, or a declared policy collides with one set in the Policies page: ${error.message}. Run lobu apply again to plan against the current policies.`
-      );
+      throw new Error(conflictMessage(error));
     }
     throw error;
+  }
+}
+
+/** The collection without the keys leaving it, deleting those it cannot read. */
+function withoutDeparting(
+  collection: RemotePolicyCollection,
+  departing: ReadonlySet<string>
+): CollectionBody {
+  const deleteInvalid = (collection.invalid ?? [])
+    .filter(
+      (rule) =>
+        typeof rule.config_key === "string" && departing.has(rule.config_key)
+    )
+    .map((rule) => String(rule.budget_id));
+  return {
+    revision: collection.revision,
+    rules: collection.rules.filter(
+      (rule) =>
+        typeof rule.config_key !== "string" || !departing.has(rule.config_key)
+    ),
+    ...(deleteInvalid.length > 0 ? { delete_invalid: deleteInvalid } : {}),
+  };
+}
+
+/** The collection with its arriving and updated entries in place of any stored ones. */
+function withArrivals(
+  collection: CollectionBody,
+  incoming: ChangedPolicyRow[]
+): CollectionBody {
+  const replaced = new Set(incoming.map((row) => row.id));
+  return {
+    ...collection,
+    rules: [
+      ...collection.rules.filter(
+        (rule) =>
+          typeof rule.config_key !== "string" || !replaced.has(rule.config_key)
+      ),
+      ...incoming.map((row) => row.desired ?? {}),
+    ],
+  };
+}
+
+/**
+ * One write's dry run. `movedIn` answers whether a `policy_conflict` is the
+ * key of an entry this apply moves in from another collection, which is
+ * still stored there until phase 1 runs for real: every collection checks a
+ * key held elsewhere last, so all its other checks have passed.
+ */
+async function dryRun(
+  write: () => Promise<void>,
+  movedIn?: () => Promise<boolean>
+): Promise<void> {
+  try {
+    await write();
+  } catch (error) {
+    if (!(error instanceof ApiError)) throw error;
+    if (
+      movedIn &&
+      error.status === 409 &&
+      error.code === "policy_conflict" &&
+      (await movedIn())
+    ) {
+      return;
+    }
+    if (error.status === 409) {
+      throw new Error(`Nothing was applied. ${conflictMessage(error)}`);
+    }
+    throw new ApiError(
+      `Nothing was applied: ${error.message}`,
+      error.status,
+      error.code
+    );
+  }
+}
+
+/**
+ * Run every planned write as a dry run, in plan order, before any is made:
+ * a validation error anywhere stops apply with nothing written. A collection
+ * phase 1 writes is checked in phase 2 as phase 1 leaves it.
+ */
+async function validatePolicyWrites(
+  client: ApplyClient,
+  remote: RemotePolicies,
+  departing: Map<PolicyCollectionId, Set<string>>,
+  arriving: Map<PolicyCollectionId, ChangedPolicyRow[]>
+): Promise<void> {
+  for (const [id, keys] of departing) {
+    if (id === "schema") {
+      for (const key of keys) {
+        await dryRun(() => client.deleteSchemaPolicy(key, { dryRun: true }));
+      }
+    } else {
+      await dryRun(() =>
+        client.putPolicyCollection(
+          POLICY_COLLECTION_QUERY[id],
+          { ...withoutDeparting(remote.collections[id], keys) },
+          { dryRun: true }
+        )
+      );
+    }
+  }
+  for (const [id, incoming] of arriving) {
+    const moved = (row: ChangedPolicyRow) =>
+      row.remoteCollection !== undefined && row.remoteCollection !== id;
+    if (id === "schema") {
+      for (const row of incoming) {
+        // A schema rule's only policy_conflict is its key held elsewhere.
+        await dryRun(
+          () => client.putSchemaPolicy(row.desired ?? {}, { dryRun: true }),
+          moved(row) ? async () => true : undefined
+        );
+      }
+      continue;
+    }
+    const stored = remote.collections[id];
+    const left = departing.get(id);
+    const base = left
+      ? withoutDeparting(stored, left)
+      : { revision: stored.revision, rules: stored.rules };
+    await dryRun(
+      () =>
+        client.putPolicyCollection(
+          POLICY_COLLECTION_QUERY[id],
+          { ...withArrivals(base, incoming) },
+          { dryRun: true }
+        ),
+      // A stale revision is the other policy_conflict: re-read to rule it out.
+      incoming.some(moved)
+        ? async () =>
+            (await readCollection(client, id)).revision === stored.revision
+        : undefined
+    );
   }
 }
 
@@ -1156,9 +1297,11 @@ async function putCollection(
  * 2. Every collection with arrivals or updates is written with them. A
  *    collection phase 1 already wrote is read again first.
  *
- * Rules created in the Policies page and keyed rules left alone are sent back
- * exactly as stored. A run that fails part way converges when re-run: the next
- * plan reads where each key now lives.
+ * Every write is first run as a dry run, so a validation error anywhere
+ * leaves every policy as it was. Rules created in the Policies page and keyed
+ * rules left alone are sent back exactly as stored. A run that fails part way
+ * on a network or server failure converges when re-run: the next plan reads
+ * where each key now lives.
  */
 export async function applyPolicies(
   client: ApplyClient,
@@ -1177,65 +1320,56 @@ export async function applyPolicies(
       row.remoteCollection !== undefined &&
       (row.verb === "delete" || row.remoteCollection !== row.collection)
   );
-  const arriving = changed.filter((row) => row.verb !== "delete");
+  const departing = new Map<PolicyCollectionId, Set<string>>();
+  for (const row of leaving) {
+    const keys = departing.get(row.remoteCollection!) ?? new Set<string>();
+    keys.add(row.id);
+    departing.set(row.remoteCollection!, keys);
+  }
+  const arriving = new Map<PolicyCollectionId, ChangedPolicyRow[]>();
+  for (const row of changed) {
+    if (row.verb === "delete") continue;
+    arriving.set(row.collection, [
+      ...(arriving.get(row.collection) ?? []),
+      row,
+    ]);
+  }
+
+  await validatePolicyWrites(client, remote, departing, arriving);
 
   // Phase 1: departures.
-  const written = new Set<PolicyCollectionId>();
-  const sources = new Set(leaving.map((row) => row.remoteCollection!));
-  for (const id of sources) {
-    const departing = new Set(
-      leaving.filter((row) => row.remoteCollection === id).map((row) => row.id)
-    );
+  for (const [id, keys] of departing) {
     if (id === "schema") {
-      for (const key of departing) await client.deleteSchemaPolicy(key);
+      for (const key of keys) await client.deleteSchemaPolicy(key);
     } else {
-      const collection = remote.collections[id];
-      const deleteInvalid = (collection.invalid ?? [])
-        .filter(
-          (rule) =>
-            typeof rule.config_key === "string" &&
-            departing.has(rule.config_key)
-        )
-        .map((rule) => String(rule.budget_id));
-      await putCollection(client, id, {
-        revision: collection.revision,
-        rules: collection.rules.filter(
-          (rule) =>
-            typeof rule.config_key !== "string" ||
-            !departing.has(rule.config_key)
-        ),
-        ...(deleteInvalid.length > 0 ? { delete_invalid: deleteInvalid } : {}),
-      });
+      await putCollection(
+        client,
+        id,
+        withoutDeparting(remote.collections[id], keys)
+      );
     }
-    written.add(id);
     for (const row of leaving) {
       if (row.remoteCollection === id && row.verb === "delete") report(row);
     }
   }
 
   // Phase 2: arrivals and updates.
-  const targets = new Set(arriving.map((row) => row.collection));
-  for (const id of targets) {
-    const incoming = arriving.filter((row) => row.collection === id);
+  for (const [id, incoming] of arriving) {
     if (id === "schema") {
       for (const row of incoming)
         await client.putSchemaPolicy(row.desired ?? {});
     } else {
-      const collection = written.has(id)
+      const collection = departing.has(id)
         ? await readCollection(client, id)
         : remote.collections[id];
-      const replaced = new Set(incoming.map((row) => row.id));
-      await putCollection(client, id, {
-        revision: collection.revision,
-        rules: [
-          ...collection.rules.filter(
-            (rule) =>
-              typeof rule.config_key !== "string" ||
-              !replaced.has(rule.config_key)
-          ),
-          ...incoming.map((row) => row.desired ?? {}),
-        ],
-      });
+      await putCollection(
+        client,
+        id,
+        withArrivals(
+          { revision: collection.revision, rules: collection.rules },
+          incoming
+        )
+      );
     }
     for (const row of incoming) report(row);
   }
