@@ -10,12 +10,12 @@ import type { OrgInfo } from '../workspace/types';
 import {
   getPrimedBundledMethod,
   resolveAppInstallCredentials,
+  trustedAppInstallationMethod,
 } from '../gateway/installation/app-install-credentials';
 import { isCloudMode } from '../utils/cloud-mode';
 import { resolveCloudOrigin } from './cloud-credential';
 import {
   normalizeConnectorAuthSchema,
-  getAppInstallationAuthMethods,
   getOAuthAuthMethods,
 } from '../utils/connector-auth';
 
@@ -165,7 +165,7 @@ export async function localSetupOption(
   // Webhook discovery primes the generic key; early gateway boot primes provider-specific
   // keys for its built-in apps. An installed org schema remains authoritative.
   const app = rows[0].installed_key
-    ? getAppInstallationAuthMethods(schema)[0]
+    ? await trustedAppInstallationMethod(connectorKey, schema)
     : (getPrimedBundledMethod(connectorKey) ?? getPrimedBundledMethod(connectorKey, connectorKey));
   const oauth = getOAuthAuthMethods(schema)[0];
   if (!app && !oauth) return null;

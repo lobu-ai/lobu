@@ -11,6 +11,7 @@
  */
 
 import { generateKeyPairSync } from "node:crypto";
+import GitHubConnector from "@lobu/connectors/github";
 import {
   afterEach,
   beforeAll,
@@ -59,16 +60,12 @@ const GITHUB_AGENT_TOOLING = {
   domains: ["api.github.com", "github.com"],
 };
 
+// The catalog GitHub connector's own method: a lease is minted only for the
+// credential route the trusted catalog declares.
 const GITHUB_AUTH_SCHEMA = {
-  methods: [
-    {
-      type: "app_installation",
-      provider: "github",
-      providerInstance: "cloud",
-      appIdKey: "TEST_GH_APP_ID",
-      privateKeyKey: "TEST_GH_APP_KEY",
-    },
-  ],
+  methods: (new GitHubConnector().definition.authSchema?.methods ?? []).filter(
+    (method) => method.type === "app_installation"
+  ),
 };
 
 /** Minimal writable secret store so placeholder injection actually runs. */
@@ -202,7 +199,7 @@ function buildLeaseRegistry(options?: {
   __resetInstallationTokenRegistryForTests();
   getInstallationTokenRegistry().register(
     new GitHubInstallationTokenProvider({
-      env: { TEST_GH_APP_ID: "12345", TEST_GH_APP_KEY: privateKeyPem },
+      env: { GITHUB_APP_ID: "12345", GITHUB_APP_PRIVATE_KEY: privateKeyPem },
       cache: new InMemoryInstallationTokenCache(),
       fetchImpl: (async () =>
         options?.respond?.() ??

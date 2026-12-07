@@ -35,12 +35,15 @@ import { resolveExecutionAuth } from "../../../utils/execution-context";
 import { initWorkspaceProvider } from "../../../workspace";
 import { getTestDb } from "../../setup/test-db";
 import {
+	catalogAuthMethod,
 	createTestConnectorDefinition,
 	createTestConnection,
 	createTestOrganization,
 } from "../../setup/test-fixtures";
 
-const CONNECTOR_KEY = "demo.appinstall";
+// The catalog's GitHub connector: only its credential route may mint with the
+// deployment's App id and private key.
+const CONNECTOR_KEY = "github";
 const PROVIDER = "github";
 const PROVIDER_INSTANCE = "cloud";
 
@@ -111,11 +114,11 @@ async function seedAppInstallConnection(opts: {
 	/** `null` = the method omits providerInstance entirely (must default to 'cloud'). */
 	providerInstance?: string | null;
 }): Promise<{ connectionId: number }> {
+	const { providerInstance: _catalogInstance, ...catalogMethod } =
+		await catalogAuthMethod(CONNECTOR_KEY, "app_installation");
 	const method: Record<string, unknown> = {
-		type: "app_installation",
+		...catalogMethod,
 		provider: opts.provider ?? PROVIDER,
-		appIdKey: "DEMO_APP_ID",
-		privateKeyKey: "DEMO_APP_PRIVATE_KEY",
 	};
 	if (opts.providerInstance !== null) {
 		method.providerInstance = opts.providerInstance ?? PROVIDER_INSTANCE;

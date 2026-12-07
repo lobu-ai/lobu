@@ -21,6 +21,7 @@ import { ensureUniqueConnectionSlug } from '../../utils/connections';
 import { getConfiguredEmbeddingModel } from '../../utils/embeddings';
 import type { ToolContext } from '../../tools/registry';
 import { provisionMemberAndCoreIdentities } from '../../auth/subject-identities';
+import { listCatalogConnectorDefinitions } from '../../utils/connector-catalog';
 import { getTestDb } from './test-db';
 
 const TEST_SYSTEM_ORG_ID = 'default';
@@ -731,6 +732,26 @@ export function declaredFeedsSchema(
       return [feedKey, { ...JSON.parse(JSON.stringify(feed)), operations }];
     }),
   );
+}
+
+/**
+ * The trusted catalog's own auth method of `type` for a bundled connector. A
+ * stored definition reads server env credentials only when it declares the
+ * catalog's credential route, so fixtures that exercise env-backed app or OAuth
+ * credentials spread this instead of restating the env-var names.
+ */
+export async function catalogAuthMethod(
+  connectorKey: string,
+  type: 'oauth' | 'app_installation'
+): Promise<Record<string, unknown>> {
+  const definition = (await listCatalogConnectorDefinitions()).find(
+    (candidate) => candidate.key === connectorKey
+  );
+  const methods = (definition?.auth_schema as { methods?: Array<Record<string, unknown>> } | null)
+    ?.methods;
+  const method = methods?.find((candidate) => candidate.type === type);
+  if (!method) throw new Error(`catalog connector '${connectorKey}' declares no ${type} method`);
+  return method;
 }
 
 export async function createTestConnectorDefinition(options: {
