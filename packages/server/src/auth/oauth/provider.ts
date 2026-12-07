@@ -57,6 +57,12 @@ import {
   verifyCodeChallenge,
 } from './utils';
 
+/** A live token that was not granted `profile:read`, with the scopes it was granted. */
+interface InsufficientProfileScope {
+  insufficientScope: true;
+  grantedScopes: string[];
+}
+
 interface UserInfo {
   sub: string;
   email: string;
@@ -636,13 +642,13 @@ export class OAuthProvider {
   /**
    * Get user info for a verified access token or PAT. Requires `profile:read`.
    */
-  async getUserInfo(token: string): Promise<UserInfo | 'invalid_token' | 'insufficient_scope'> {
+  async getUserInfo(token: string): Promise<UserInfo | 'invalid_token' | InsufficientProfileScope> {
     const authInfo = await this.verifyAccessToken(token);
     // An access token always names its user; only the worker lane is userless.
     if (!authInfo?.userId) return 'invalid_token';
 
     if (!authInfo.scopes.includes('profile:read')) {
-      return 'insufficient_scope';
+      return { insufficientScope: true, grantedScopes: [...authInfo.scopes] };
     }
 
     const isPat = authInfo.tokenType === 'pat';

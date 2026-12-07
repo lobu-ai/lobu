@@ -120,7 +120,25 @@ describe('/oauth/userinfo token status', () => {
     expect(res.headers.get('WWW-Authenticate')).toBe(
       'Bearer error="insufficient_scope", scope="profile:read"'
     );
-    expect(((await res.json()) as { error: string }).error).toBe('insufficient_scope');
+    const body = (await res.json()) as { error: string; granted_scopes: string[] };
+    expect(body.error).toBe('insufficient_scope');
+    expect(body.granted_scopes).toEqual(['mcp:read']);
+  });
+
+  it('names the granted scopes in the 403 for a PAT without profile:read', async () => {
+    const sql = getDb();
+    const pat = await new PersonalAccessTokenService(sql).create(
+      user.id,
+      teamOrg.id,
+      'policies-only-pat',
+      { scope: 'policies:write mcp:read' }
+    );
+
+    const res = await userinfo(pat.token);
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as { error: string; granted_scopes: string[] };
+    expect(body.error).toBe('insufficient_scope');
+    expect(body.granted_scopes).toEqual(['policies:write', 'mcp:read']);
   });
 
   it('returns the bound personal workspace for a PAT carrying mcp:* and profile:read', async () => {

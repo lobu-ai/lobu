@@ -93,6 +93,7 @@ function stubContexts() {
         {
           error: "insufficient_scope",
           error_description: "Access token lacks the profile:read scope",
+          granted_scopes: ["policies:write", "mcp:read"],
         },
         {
           status: 403,
@@ -177,7 +178,10 @@ describe("context list", () => {
           url: "https://app.lobu.example/api/v1",
           current: false,
           loggedIn: true,
-          access: { state: "scope_limited" },
+          access: {
+            state: "scope_limited",
+            grantedScopes: ["policies:write", "mcp:read"],
+          },
         },
         {
           name: "local",
@@ -227,6 +231,9 @@ describe("context list", () => {
     // A token without profile:read is valid: it is not reported as rejected.
     expect(stateLineOf("limited")).not.toContain("rejected");
     expect(stateLineOf("limited")).toContain("profile:read");
+    expect(stateLineOf("limited")).toContain(
+      "scope-limited (has: policies:write, mcp:read)"
+    );
     expect(stateLineOf("dead")).toContain("lobu login -c dead");
     for (const line of unknownStates) expect(line).not.toContain("workspaces:");
   });

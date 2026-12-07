@@ -303,8 +303,12 @@ export type ContextWorkspaceAccess =
   | { state: "logged_out" }
   | { state: "expired"; refreshable: boolean }
   | { state: "rejected"; status: number }
-  /** A valid token without `profile:read`, which the workspace lookup needs. */
-  | { state: "scope_limited" }
+  /**
+   * A valid token without `profile:read`, which the workspace lookup needs.
+   * `grantedScopes` is what the server says the token was granted (absent
+   * from servers that predate it).
+   */
+  | { state: "scope_limited"; grantedScopes?: string[] }
   | { state: "unreachable" }
   | { state: "error"; status: number };
 
@@ -343,7 +347,11 @@ export async function readContextWorkspaceAccess(
       typeof body === "object" &&
       (body as { error?: unknown }).error === "insufficient_scope"
     ) {
-      return { state: "scope_limited" };
+      const granted = (body as { granted_scopes?: unknown }).granted_scopes;
+      return Array.isArray(granted) &&
+        granted.every((scope) => typeof scope === "string")
+        ? { state: "scope_limited", grantedScopes: granted }
+        : { state: "scope_limited" };
     }
   }
   if (response.status === 401 || response.status === 403) {
