@@ -67,6 +67,8 @@ export async function testRequest(
     token?: string;
     cookie?: string;
     env?: Partial<Env>;
+    /** Aborts like a client disconnect does behind @hono/node-server. */
+    signal?: AbortSignal;
   }
 ): Promise<TestResponse> {
   await ensureWorkspaceProvider();
@@ -88,6 +90,7 @@ export async function testRequest(
     method,
     headers,
     body: options?.rawBody ?? (options?.body ? JSON.stringify(options.body) : undefined),
+    signal: options?.signal,
   });
 
   // Merge test env with any overrides
