@@ -378,6 +378,8 @@ export default ({ call, config }) => call.input.mode === "bulk"
       await refusedWith([{...entry,source:"// "+"x".repeat(16*1024)}],"larger than 16 KB");
       await refusedWith([{...entry,config:{max:0}}],"config max: must be >= 1");
       await refusedWith([{...entry,config:{}}],"missing required field: max");
+      // An async schema would validate as a Promise, which reads as valid.
+      await refusedWith([{...entry,source:"export const configSchema = { $async: true, type: 'object', required: ['max'] };\nexport default () => null;"}],"async schemas are not supported");
       const savedResponse=await put([entry]);
       expect(savedResponse.status,await savedResponse.clone().text()).toBe(200);
       const saved=await savedResponse.json();
@@ -441,13 +443,40 @@ export default ({ call, config }) => call.input.mode === "bulk"
       expect(loggedRun.run_metadata.operation_quota_receipt).toMatchObject({decisions:[],errors:[{budget_id,error:"ScriptError: no mode"}]});
       expect(delivered).toBe(4);
 
+      // Only an explicit null leaves a call uncounted: a missing return, a non-JSON value or a malformed limit is the file's error.
+      const window='{ kind: "fixed", seconds: 60 }';
+      for (const [source,error] of [
+        ["export default () => {};","returned nothing"],
+        ["export default () => NaN;","result is not a finite number"],
+        [`export default () => ({ key: "k", max: Infinity, window: ${window} });`,"result.max is not a finite number"],
+        [`export default () => ({ key: "k", max: 1, window: ${window}, extra: () => 1 });`,"result.extra is not a JSON value"],
+        [`export default () => ({ key: "k".repeat(129), max: 1, window: ${window} });`,"invalid limit: result.key"],
+        [`export default () => ({ key: "k", max: 1.5, window: ${window} });`,"invalid limit: result.max"],
+        [`export default () => ({ key: "k", max: 0, window: ${window} });`,"invalid limit: result.max"],
+        ['export default () => ({ key: "k", max: 1, window: { kind: "rolling", seconds: 60 } });',"invalid limit: result.window"],
+        ['export default () => "bulk";',"invalid limit: result"],
+      ]) {
+        expect((await put([{...current,source,config:{}}])).status).toBe(200);
+        expect((await explain({mode:"single"})).limits[0].error,source).toContain(error);
+      }
+      expect((await put([{...current,source:"export default () => {};",config:{},on_exceed:"deny"}])).status).toBe(200);
+      const noReturn=await execute({mode:"single"},"custom-no-return-block");
+      expect(noReturn.success,JSON.stringify(noReturn)).toBe(false);
+      expect(noReturn.error.message).toContain("returned nothing");
+      expect(delivered).toBe(4);
+      expect((await put([{...current,source:"export default () => {};",config:{},on_exceed:"log"}])).status).toBe(200);
+      expect((await execute({mode:"single"},"custom-no-return-log")).return_value).toMatchObject({status:"completed"});
+      expect(delivered).toBe(5);
+      expect((await put([{...current,source:"export default () => null;",config:{},on_exceed:"deny"}])).status).toBe(200);
+      expect((await explain({mode:"single"})).limits[0]).toMatchObject({result:null});
+
       // A file that never returns is stopped by its guest budget and refused under Block.
       const spinning=`export default () => { for (;;) {} };`;
       expect((await put([{...current,source:spinning,config:{}}])).status).toBe(200);
       const timedOut=await execute({mode:"single"},"custom-timeout");
       expect(timedOut.success,JSON.stringify(timedOut)).toBe(false);
       expect(timedOut.error.message).toContain("TimeoutError");
-      expect(delivered).toBe(4);
+      expect(delivered).toBe(5);
       // The audit trail records that the file changed, never its source.
       const audits=await sql`SELECT to_jsonb(e) AS event FROM current_event_records e WHERE organization_id=${org.id} AND semantic_type='change'
         AND metadata->>'resource_kind'='guardrail' AND metadata->>'resource_id'=${budget_id}`;
