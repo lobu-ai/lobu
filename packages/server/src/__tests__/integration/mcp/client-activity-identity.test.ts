@@ -56,8 +56,8 @@ describe('MCP activity actor identity', () => {
     expect(rows.find(row => row.user_id === otherUserId)).toMatchObject({
       title: 'Other private conversation', call_count: 1, failed_count: 1, transport_session_ids: [second.mcpSessionId],
     });
-    expect(await resolveMcpActivityScope(getDb(), userId, [clientId], 'shared-host-id')).toEqual({ userId, activityId: 'shared-host-id', sessionIds: [first.mcpSessionId] });
-    expect(await resolveMcpActivityScope(getDb(), otherUserId, [clientId], 'shared-host-id')).toEqual({ userId: otherUserId, activityId: 'shared-host-id', sessionIds: [second.mcpSessionId] });
+    expect(await resolveMcpActivityScope(getDb(), userId, [clientId], 'shared-host-id')).toEqual({ userId, activityId: 'shared-host-id' });
+    expect(await resolveMcpActivityScope(getDb(), otherUserId, [clientId], 'shared-host-id')).toEqual({ userId: otherUserId, activityId: 'shared-host-id' });
     await expect(resolveMcpActivityScope(getDb(), null, [clientId], 'shared-host-id')).rejects.toThrow(/not found/i);
     // Action cards go to other people (approvers, notify recipients), so the
     // private, agent-written conversation title must never be the provenance.
@@ -111,7 +111,9 @@ describe('MCP activity actor identity', () => {
       WHERE user_id = ${userId} AND conversation_id = 'unbound-title'`).toHaveLength(0);
     expect(row).toMatchObject({ title: 'Account conversation',
       call_count: 8, failed_count: 1, activity_kind: 'conversation' });
-    expect(row.transport_session_ids).toHaveLength(9);
+    // Only the latest session is kept, however many the host opened.
+    expect(row.transport_session_ids).toHaveLength(1);
+    expect(row.transport_session_ids[0]).toMatch(/^reconnect-\d$/);
   });
 
   it('does not create personal Recent rows for an unattributed caller', async () => {

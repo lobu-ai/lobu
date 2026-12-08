@@ -58,6 +58,13 @@ export function currentMcpActivityEventMetadata(ctx: McpActivityContext): {
 	};
 }
 
+/**
+ * The activity's latest transport session only, read by `is_live`. Events are
+ * matched to an activity by their key (`mcpActivityFilterSql`), not by a
+ * session list: a host such as ChatGPT opens a new transport session for every
+ * tool call, and keeping every one made each call rewrite an ever-growing
+ * array.
+ */
 function transportSessionIds(ctx: McpActivityContext): string[] {
 	const sessionId = currentMcpActivityAttribution(ctx)?.transportSessionId;
 	return sessionId ? [sessionId] : [];
@@ -111,9 +118,8 @@ export async function recordMcpConversationActivity(args: {
       ON CONFLICT (user_id, client_identity, conversation_id) DO UPDATE SET
         transport_session_ids = CASE
           WHEN jsonb_array_length(EXCLUDED.transport_session_ids) = 0
-            OR public.mcp_client_conversations.transport_session_ids ? (EXCLUDED.transport_session_ids->>0)
           THEN public.mcp_client_conversations.transport_session_ids
-          ELSE public.mcp_client_conversations.transport_session_ids || EXCLUDED.transport_session_ids END,
+          ELSE EXCLUDED.transport_session_ids END,
         client_id = COALESCE(EXCLUDED.client_id, public.mcp_client_conversations.client_id),
         agent_id = COALESCE(EXCLUDED.agent_id, public.mcp_client_conversations.agent_id),
         last_action = EXCLUDED.last_action,
@@ -176,9 +182,8 @@ export async function setCurrentMcpConversationTitle(
     DO UPDATE SET title = EXCLUDED.title,
       transport_session_ids = CASE
         WHEN jsonb_array_length(EXCLUDED.transport_session_ids) = 0
-          OR public.mcp_client_conversations.transport_session_ids ? (EXCLUDED.transport_session_ids->>0)
         THEN public.mcp_client_conversations.transport_session_ids
-        ELSE public.mcp_client_conversations.transport_session_ids || EXCLUDED.transport_session_ids END,
+        ELSE EXCLUDED.transport_session_ids END,
       updated_at = now()
   `;
 	return { title };

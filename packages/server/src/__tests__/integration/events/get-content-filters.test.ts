@@ -509,6 +509,7 @@ describe('getContent > every change event names its human author', () => {
 describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
   const CONVERSATION_ID = 'fixture-host-conversation';
   let entityId: number;
+  let connectionId: number;
   let clientId: string;
   let ctx: ToolContext;
 
@@ -586,6 +587,7 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       entity_ids: [entity.id],
       created_by: user.id,
     });
+    connectionId = connection.id;
 
     const t0 = new Date('2026-08-01T00:00:00Z');
     const historical = await insertEvent({
@@ -593,10 +595,10 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       entityId,
       connectionId: connection.id,
       clientId,
-      // Written before writers stamped the host conversation: found through
-      // the activity's recorded transport session.
       title: 'matching historical alpha',
       sessionId: 'transport-old',
+      conversationId: CONVERSATION_ID,
+      createdBy: user.id,
       score: 1,
       occurredAt: t0,
     });
@@ -605,8 +607,6 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       entityId,
       connectionId: connection.id,
       clientId,
-      // Found by the host conversation alone; its transport session is not
-      // in the activity's recorded list.
       title: 'matching replacement beta',
       sessionId: 'transport-new',
       conversationId: CONVERSATION_ID,
@@ -695,7 +695,7 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
         transport_session_ids, client_id, last_action, call_count
       ) VALUES (
         ${user.id}, ${clientId}, ${CONVERSATION_ID},
-        ${sql.json(['transport-old'])}, ${clientId}, 'read_knowledge', 1
+        ${sql.json(['transport-latest'])}, ${clientId}, 'read_knowledge', 1
       )
     `;
   });
@@ -774,6 +774,45 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       'matching historical alpha',
     ]);
     expect(result.total).toBe(3);
+  });
+
+  it('matches a session-keyed activity without an owner check', async () => {
+    // A client that sends no host conversation id is its own activity, keyed
+    // by the transport session Lobu minted for that user. System events such
+    // as notifications carry that session but no author.
+    const SESSION_ACTIVITY = 'transport-session-activity';
+    await insertEvent({
+      organizationId: ctx.organizationId!,
+      entityId,
+      connectionId,
+      clientId,
+      title: 'session notification',
+      sessionId: SESSION_ACTIVITY,
+      score: 1,
+      occurredAt: new Date('2026-08-02T00:00:00Z'),
+    });
+    await getTestDb()`
+      INSERT INTO mcp_client_conversations (
+        user_id, client_identity, conversation_id,
+        transport_session_ids, client_id, last_action, call_count
+      ) VALUES (
+        ${ctx.userId}, ${clientId}, ${SESSION_ACTIVITY},
+        ${getTestDb().json([SESSION_ACTIVITY])}, ${clientId}, 'read_knowledge', 1
+      )
+    `;
+
+    const result = await getContent(
+      {
+        entity_id: entityId,
+        client_ids: [clientId],
+        mcp_activity_id: SESSION_ACTIVITY,
+        limit: 100,
+      } as never,
+      {} as never,
+      ctx
+    );
+
+    expect(result.content.map((item) => item.title)).toEqual(['session notification']);
   });
 
   it('fails closed for incomplete or unknown activity identities', async () => {
