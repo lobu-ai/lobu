@@ -261,25 +261,30 @@ export function deduplicateWithClassifications(rawRows: any[]): ContentSearchRes
  * the planner cannot use it.
  */
 /**
- * The events one MCP activity wrote, for one owner: those stamped with its
- * activity key (`mcpActivityKeySql`) by that owner, plus those stamped only
- * with one of its transport sessions. A host conversation id is chosen by the
- * host, so two users can share one; the owner check keeps each user's
- * activity filter to their own events. A transport session id is minted per
- * user, so the session arm needs no owner check.
+ * One owner's MCP activity: the events stamped with its activity key (the host
+ * conversation id, else the transport session id).
+ *
+ * - A session activity is keyed by a transport session Lobu minted for its
+ *   owner, so its events are those carrying that session and no host
+ *   conversation id.
+ * - A conversation activity is keyed by an id the host chose, which two users
+ *   can share and a caller can set to any string (even another user's
+ *   session id). Its events must also belong to the owner. Only server-set
+ *   provenance may name the owner, because callers write arbitrary metadata:
+ *   the reserved `_lobu_mcp_user_id` stamp on an author-less notification,
+ *   the initiator of an approval card (`interaction_type` is never
+ *   caller-settable, and a reviewer who decides the card becomes its author),
+ *   else the authenticated author.
  */
 export interface McpActivityScope {
   userId: string;
   activityId: string;
-  sessionIds: string[];
+  kind: 'conversation' | 'session';
 }
 
-/**
- * Bind a scope as one `text[]` parameter, in the layout
- * `mcpActivityFilterSql` reads: owner, activity key, then sessions.
- */
+/** Bind a scope as one `text[]` parameter: [owner, activity key, kind]. */
 export function mcpActivityScopeParam(scope: McpActivityScope): string {
-  return pgTextArray([scope.userId, scope.activityId, ...scope.sessionIds]);
+  return pgTextArray([scope.userId, scope.activityId, scope.kind]);
 }
 
 function mcpActivityKeySql(alias: string): string {
@@ -287,16 +292,17 @@ function mcpActivityKeySql(alias: string): string {
 }
 
 /**
- * The events of one MCP activity scope (`McpActivityScope`), bound as one
- * `text[]` parameter by `mcpActivityScopeParam`: [owner, activity key,
- * ...transport sessions]. An event matches by activity key when the owner
- * wrote it (its author, the user who initiated an author-less operation, or
- * the user whose MCP call sent an author-less notification, `mcp_user_id`),
- * or by one of the activity's transport sessions, which are minted per user.
+ * The events of one MCP activity scope (`McpActivityScope`), bound by
+ * `mcpActivityScopeParam`. Keep the key expression identical to the
+ * `events_mcp_activity` index, or the planner cannot use it.
  */
 export function mcpActivityFilterSql(alias: string, param: string): string {
   const scope = `${param}::text[]`;
-  return `(${alias}.metadata->>'mcp_session_id' = ANY((${scope})[3:])
-           OR (${mcpActivityKeySql(alias)} = (${scope})[2]
-               AND COALESCE(${alias}.created_by::text, ${alias}.metadata->'initiator'->>'user_id', ${alias}.metadata->>'mcp_user_id') = (${scope})[1]))`;
+  return `(${mcpActivityKeySql(alias)} = (${scope})[2]
+           AND CASE WHEN (${scope})[3] = 'session'
+             THEN NULLIF(${alias}.metadata->>'mcp_conversation_id', '') IS NULL
+             ELSE COALESCE(${alias}.metadata->>'_lobu_mcp_user_id',
+                         CASE WHEN ${alias}.interaction_type = 'approval' THEN ${alias}.metadata->'initiator'->>'user_id' END,
+                         ${alias}.created_by::text) = (${scope})[1]
+           END)`;
 }

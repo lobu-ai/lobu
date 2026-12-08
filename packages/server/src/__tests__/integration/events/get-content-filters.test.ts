@@ -509,6 +509,7 @@ describe('getContent > every change event names its human author', () => {
 describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
   const CONVERSATION_ID = 'fixture-host-conversation';
   let entityId: number;
+  let connectionId: number;
   let clientId: string;
   let ctx: ToolContext;
 
@@ -522,8 +523,12 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
     /** The host conversation the call ran in, stamped as every writer does. */
     conversationId?: string;
     createdBy?: string;
-    /** The user an author-less operation event records as its initiator. */
+    /** The user an operation event records as its initiator. */
     initiatorUserId?: string;
+    /** Server-written approval card; only its initiator names its owner. */
+    approval?: boolean;
+    /** Owner stamps a caller could write as plain metadata. */
+    forgedOwnerId?: string;
     score: number;
     occurredAt: Date;
   }): Promise<{ id: number; title: string }> {
@@ -532,7 +537,7 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       INSERT INTO events (
         entity_ids, connection_id, organization_id, origin_id, title,
         payload_type, payload_text, semantic_type, connector_key, metadata,
-        client_id, score, occurred_at, created_at, created_by
+        client_id, score, occurred_at, created_at, created_by, interaction_type
       ) VALUES (
         ARRAY[${opts.entityId}]::bigint[],
         ${opts.connectionId},
@@ -549,12 +554,16 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
           ...(opts.initiatorUserId
             ? { initiator: { kind: 'user', user_id: opts.initiatorUserId } }
             : {}),
+          ...(opts.forgedOwnerId
+            ? { mcp_user_id: opts.forgedOwnerId, initiator: { kind: 'user', user_id: opts.forgedOwnerId } }
+            : {}),
         })},
         ${opts.clientId},
         ${opts.score},
         ${opts.occurredAt},
         NOW(),
-        ${opts.createdBy ?? null}
+        ${opts.createdBy ?? null},
+        ${opts.approval ? 'approval' : 'none'}
       )
       RETURNING id, title
     `;
@@ -586,6 +595,7 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       entity_ids: [entity.id],
       created_by: user.id,
     });
+    connectionId = connection.id;
 
     const t0 = new Date('2026-08-01T00:00:00Z');
     const historical = await insertEvent({
@@ -593,10 +603,10 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       entityId,
       connectionId: connection.id,
       clientId,
-      // Written before writers stamped the host conversation: found through
-      // the activity's recorded transport session.
       title: 'matching historical alpha',
       sessionId: 'transport-old',
+      conversationId: CONVERSATION_ID,
+      createdBy: user.id,
       score: 1,
       occurredAt: t0,
     });
@@ -605,8 +615,6 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       entityId,
       connectionId: connection.id,
       clientId,
-      // Found by the host conversation alone; its transport session is not
-      // in the activity's recorded list.
       title: 'matching replacement beta',
       sessionId: 'transport-new',
       conversationId: CONVERSATION_ID,
@@ -619,11 +627,12 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       entityId,
       connectionId: connection.id,
       clientId,
-      // An author-less operation event owned through its initiator.
+      // An author-less approval card owned through its initiator.
       title: 'matching current alpha',
       sessionId: 'transport-latest',
       conversationId: CONVERSATION_ID,
       initiatorUserId: user.id,
+      approval: true,
       score: 3,
       occurredAt: new Date(t0.getTime() + 2000),
     });
@@ -695,7 +704,7 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
         transport_session_ids, client_id, last_action, call_count
       ) VALUES (
         ${user.id}, ${clientId}, ${CONVERSATION_ID},
-        ${sql.json(['transport-old'])}, ${clientId}, 'read_knowledge', 1
+        ${sql.json(['transport-latest'])}, ${clientId}, 'read_knowledge', 1
       )
     `;
   });
@@ -774,6 +783,118 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       'matching historical alpha',
     ]);
     expect(result.total).toBe(3);
+  });
+
+  it('matches a session-keyed activity without an owner check', async () => {
+    // A client that sends no host conversation id is its own activity, keyed
+    // by the transport session Lobu minted for that user. System events such
+    // as notifications carry that session but no author.
+    const SESSION_ACTIVITY = 'transport-session-activity';
+    await insertEvent({
+      organizationId: ctx.organizationId!,
+      entityId,
+      connectionId,
+      clientId,
+      title: 'session notification',
+      sessionId: SESSION_ACTIVITY,
+      score: 1,
+      occurredAt: new Date('2026-08-02T00:00:00Z'),
+    });
+    await getTestDb()`
+      INSERT INTO mcp_client_conversations (
+        user_id, client_identity, conversation_id,
+        transport_session_ids, client_id, last_action, call_count
+      ) VALUES (
+        ${ctx.userId}, ${clientId}, ${SESSION_ACTIVITY},
+        ${getTestDb().json([SESSION_ACTIVITY])}, ${clientId}, 'read_knowledge', 1
+      )
+    `;
+
+    const result = await getContent(
+      {
+        entity_id: entityId,
+        client_ids: [clientId],
+        mcp_activity_id: SESSION_ACTIVITY,
+        limit: 100,
+      } as never,
+      {} as never,
+      ctx
+    );
+
+    expect(result.content.map((item) => item.title)).toEqual(['session notification']);
+  });
+
+  it('keeps a reviewed card with its requester and rejects forged or borrowed conversations', async () => {
+    const sql = getTestDb();
+    const reviewer = await createTestUser({ email: 'conversation-filter-reviewer@example.com' });
+    const owner = ctx.userId!;
+    const activity = async (conversationId: string, sessionIds: string[]) => {
+      await sql`
+        INSERT INTO mcp_client_conversations (
+          user_id, client_identity, conversation_id,
+          transport_session_ids, client_id, last_action, call_count
+        ) VALUES (
+          ${owner}, ${clientId}, ${conversationId},
+          ${sql.json(sessionIds)}, ${clientId}, 'read_knowledge', 1
+        )
+      `;
+      const result = await getContent(
+        { entity_id: entityId, client_ids: [clientId], mcp_activity_id: conversationId, limit: 100 } as never,
+        {} as never,
+        ctx
+      );
+      return result.content.map((item) => item.title);
+    };
+
+    // Another member decided the requester's approval and became the card's
+    // author; the card still belongs to the requester's conversation.
+    await insertEvent({
+      organizationId: ctx.organizationId!,
+      entityId,
+      connectionId,
+      clientId,
+      title: 'reviewed approval card',
+      sessionId: 'reviewed-transport',
+      conversationId: 'reviewed-conversation',
+      createdBy: reviewer.id,
+      initiatorUserId: owner,
+      approval: true,
+      score: 1,
+      occurredAt: new Date('2026-08-03T00:00:00Z'),
+    });
+    // Another member saves a note into the owner's conversation id and stamps
+    // the owner in its metadata; caller metadata never names the owner.
+    await insertEvent({
+      organizationId: ctx.organizationId!,
+      entityId,
+      connectionId,
+      clientId,
+      title: 'forged note',
+      sessionId: 'reviewer-note-transport',
+      conversationId: 'reviewed-conversation',
+      createdBy: reviewer.id,
+      forgedOwnerId: owner,
+      score: 1,
+      occurredAt: new Date('2026-08-03T01:00:00Z'),
+    });
+    expect(await activity('reviewed-conversation', ['reviewed-transport'])).toEqual([
+      'reviewed approval card',
+    ]);
+
+    // A host conversation id is caller-chosen: naming one after another
+    // user's transport session must not pull in that user's session events.
+    await insertEvent({
+      organizationId: ctx.organizationId!,
+      entityId,
+      connectionId,
+      clientId,
+      title: 'reviewer session event',
+      sessionId: 'reviewer-transport',
+      createdBy: reviewer.id,
+      score: 1,
+      occurredAt: new Date('2026-08-04T00:00:00Z'),
+    });
+    expect(await activity('reviewer-transport', ['caller-transport'])).toEqual([]);
   });
 
   it('fails closed for incomplete or unknown activity identities', async () => {

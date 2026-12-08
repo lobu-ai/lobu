@@ -225,6 +225,49 @@ describe('client activity scopes route', () => {
     }
   });
 
+  it('keeps a conversation live while an earlier transport is live', async () => {
+    const store = new McpSessionStore();
+    const conversationId = 'chatgpt-two-transports';
+    const sessions = ['two-transports-first', 'two-transports-second', 'two-transports-expired'];
+    const readScope = async () => {
+      const response = await get(
+        `/api/me/clients/activity-scopes?client_ids=${chatgptClientId}&activity_kind=conversation`,
+        { token }
+      );
+      const { scopes } = await response.json();
+      return scopes.find((scope: { activityId: string }) => scope.activityId === conversationId);
+    };
+    try {
+      await getDb()`
+        INSERT INTO mcp_sessions (session_id, user_id, client_id, expires_at) VALUES
+          (${sessions[0]}, ${userId}, ${chatgptClientId}, NOW() + interval '1 hour'),
+          (${sessions[1]}, ${userId}, ${chatgptClientId}, NOW() + interval '1 hour'),
+          (${sessions[2]}, ${userId}, ${chatgptClientId}, NOW() - interval '1 minute')
+      `;
+      await record({ mcpConversationId: conversationId, mcpSessionId: sessions[2] });
+      await record({ mcpConversationId: conversationId, mcpSessionId: sessions[0] });
+      await record({ mcpConversationId: conversationId, mcpSessionId: sessions[1] });
+
+      // The expired transport is dropped; the live ones stay, latest last.
+      const [row] = await getDb()`
+        SELECT transport_session_ids FROM mcp_client_conversations
+        WHERE user_id = ${userId} AND conversation_id = ${conversationId}
+      `;
+      expect(row.transport_session_ids).toEqual([sessions[0], sessions[1]]);
+
+      await store.deleteSession(sessions[1]);
+      expect(await readScope()).toMatchObject({ isLive: true });
+      await store.deleteSession(sessions[0]);
+      expect(await readScope()).toMatchObject({ isLive: false });
+    } finally {
+      for (const sessionId of sessions) await store.deleteSession(sessionId);
+      await getDb()`
+        DELETE FROM mcp_client_conversations
+        WHERE user_id = ${userId} AND conversation_id = ${conversationId}
+      `;
+    }
+  });
+
   it('filters conversation and transport-session scopes explicitly', async () => {
     const conversations = await get(
       `/api/me/clients/activity-scopes?client_ids=${chatgptClientId}&activity_kind=conversation`,
