@@ -1449,6 +1449,11 @@ export async function createNotificationForUsers(
 		...(params.mcpActivity?.hostConversationId
 			? { mcp_conversation_id: params.mcpActivity.hostConversationId }
 			: {}),
+		// A notification has no author. The user whose MCP call sent it owns it
+		// within that activity (`mcpActivityFilterSql`).
+		...(params.mcpActivity?.userId
+			? { mcp_user_id: params.mcpActivity.userId }
+			: {}),
 	};
 
 	// Idempotent repeat: hand back the durable event the first send landed, so a

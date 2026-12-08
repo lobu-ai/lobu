@@ -9,12 +9,17 @@ const MAX_TITLE_LENGTH = 200;
 
 type McpActivityContext = Pick<
 	ToolContext,
-	"mcpConversationId" | "mcpSessionId" | "clientId" | "tokenType"
+	"mcpConversationId" | "mcpSessionId" | "clientId" | "tokenType" | "userId"
 >;
 
 export interface McpActivityAttribution {
 	clientIdentity: string;
 	clientId: string | null;
+	/**
+	 * The user who made the call: the activity's owner. Optional because run
+	 * metadata persisted before this field existed reloads without it.
+	 */
+	userId?: string | null;
 	activityId: string;
 	activityKind: "conversation" | "session";
 	transportSessionId: string | null;
@@ -40,6 +45,7 @@ export function currentMcpActivityAttribution(
 	return {
 		clientIdentity: ctx.clientId?.trim() || "",
 		clientId: eventClientId(ctx),
+		userId: ctx.userId ?? null,
 		activityId,
 		activityKind: isConversation ? "conversation" : "session",
 		transportSessionId,

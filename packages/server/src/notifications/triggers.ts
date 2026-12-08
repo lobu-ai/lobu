@@ -567,7 +567,14 @@ export async function notifyActionApprovalNeeded(params: {
 			channelId: params.channelId,
 			teamId: params.teamId,
 			ownerUserId: resolveApprovalDmTarget(params),
-			mcpActivity: params.mcpActivity,
+			// A run persisted before the activity carried its owner reloads
+			// without one; the verified requester made that MCP call.
+			mcpActivity: params.mcpActivity
+				? {
+						...params.mcpActivity,
+						userId: params.mcpActivity.userId ?? params.requesterUserId ?? null,
+					}
+				: params.mcpActivity,
 			actionOrigin: params.actionOrigin,
 		};
 	}, transaction, deciderUserId);

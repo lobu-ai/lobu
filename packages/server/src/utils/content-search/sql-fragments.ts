@@ -290,12 +290,13 @@ function mcpActivityKeySql(alias: string): string {
  * The events of one MCP activity scope (`McpActivityScope`), bound as one
  * `text[]` parameter by `mcpActivityScopeParam`: [owner, activity key,
  * ...transport sessions]. An event matches by activity key when the owner
- * wrote it (its author, or the user who initiated an author-less operation),
+ * wrote it (its author, the user who initiated an author-less operation, or
+ * the user whose MCP call sent an author-less notification, `mcp_user_id`),
  * or by one of the activity's transport sessions, which are minted per user.
  */
 export function mcpActivityFilterSql(alias: string, param: string): string {
   const scope = `${param}::text[]`;
   return `(${alias}.metadata->>'mcp_session_id' = ANY((${scope})[3:])
            OR (${mcpActivityKeySql(alias)} = (${scope})[2]
-               AND COALESCE(${alias}.created_by::text, ${alias}.metadata->'initiator'->>'user_id') = (${scope})[1]))`;
+               AND COALESCE(${alias}.created_by::text, ${alias}.metadata->'initiator'->>'user_id', ${alias}.metadata->>'mcp_user_id') = (${scope})[1]))`;
 }
