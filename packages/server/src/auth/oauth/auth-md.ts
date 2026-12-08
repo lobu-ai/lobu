@@ -153,18 +153,23 @@ Verify the setup end to end before telling the user it worked:
 1. \`tools/list\` — you should see \`search_memory\`, \`search_sdk\`,
    \`query_sdk\`, \`query_sql\`, \`run_sdk\`, \`open_view\`,
    \`get_approval\`.
-2. List the user's connected sources. \`initialize\`'s instructions name the
-   granted workspaces; use one of them as the slug here:
+2. List the user's connected sources:
 
    \`\`\`json
-   { "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "query_sdk", "arguments": { "title": "List sources", "script": "export default async (ctx, client) => { const ws = await client.org(\"<granted-workspace-slug>\"); const r = await ws.connections.list(); return r.connections.map(c => ({ id: c.id, connector: c.connector_key, status: c.status })); }" } } }
+   { "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "query_sdk", "arguments": { "title": "List sources", "script": "export default async (ctx, client) => { const r = await client.connections.list(); return r.connections.map(c => ({ id: c.id, connector: c.connector_key, status: c.status })); }" } } }
    \`\`\`
 
    \`query_sdk\` scripts are TypeScript with \`export default async (ctx,
-   client) => { ... }\`. \`client\` starts account-scoped: with exactly
-   one granted workspace its calls run there; with several, select one first
-   with \`await client.org("<slug>")\` as above, or the call is rejected
-   asking you to choose.
+   client) => { ... }\`. Where \`client\` runs depends on your grant. A
+   token authorized against \`${baseUrl}/mcp/<workspace-slug>\` (or a
+   workspace subdomain) is bound to that workspace; call
+   \`client.connections.list()\` directly as above, and do not call
+   \`client.org\` — it is rejected on a scoped token. A token authorized
+   against the bare \`${baseUrl}/mcp\` with one granted workspace also runs
+   there directly; with several granted workspaces it must select one first:
+   \`const ws = await client.org('<granted-workspace-slug>')\`, then
+   \`ws.connections.list()\`. \`initialize\`'s instructions list the
+   granted workspaces.
 3. If there are no sources yet, ask the user which one to connect and send
    them to \`${baseUrl}/<workspace>/connections\` to add it — browser
    sign-ins happen there, not in chat. Then re-run step 2 to confirm it
