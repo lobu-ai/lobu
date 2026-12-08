@@ -173,10 +173,13 @@ Verify the setup end to end before telling the user it worked:
 3. If there are no sources yet, ask the user which one to connect and send
    them to \`${baseUrl}/<workspace>/connectors\` to add it — browser
    sign-ins happen there, not in chat. Then re-run step 2 to confirm it
-   shows up. Discover what a connected source can do with
-   \`operations.listAvailable\`, and run one through
-   \`operations.execute\` in \`run_sdk\`, copying \`operation_key\`
-   exactly.
+   shows up.
+
+Setup verification ends at that read-only listing; do not run operations
+just to prove the setup works. When the user asks for a task that needs a
+source, discover what it can do with \`operations.listAvailable\` and run
+the operation through \`operations.execute\` in \`run_sdk\`, copying
+\`operation_key\` exactly.
 
 Argument names differ per tool, and the error message lists the valid ones:
 \`query_sdk\` / \`run_sdk\` take \`script\` + \`title\`,
