@@ -519,6 +519,11 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
     clientId: string;
     title: string;
     sessionId: string;
+    /** The host conversation the call ran in, stamped as every writer does. */
+    conversationId?: string;
+    createdBy?: string;
+    /** The user an author-less operation event records as its initiator. */
+    initiatorUserId?: string;
     score: number;
     occurredAt: Date;
   }): Promise<{ id: number; title: string }> {
@@ -527,7 +532,7 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       INSERT INTO events (
         entity_ids, connection_id, organization_id, origin_id, title,
         payload_type, payload_text, semantic_type, connector_key, metadata,
-        client_id, score, occurred_at, created_at
+        client_id, score, occurred_at, created_at, created_by
       ) VALUES (
         ARRAY[${opts.entityId}]::bigint[],
         ${opts.connectionId},
@@ -538,11 +543,18 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
         ${opts.title},
         'content',
         'test.mcp-conversation',
-        ${sql.json({ mcp_session_id: opts.sessionId })},
+        ${sql.json({
+          mcp_session_id: opts.sessionId,
+          ...(opts.conversationId ? { mcp_conversation_id: opts.conversationId } : {}),
+          ...(opts.initiatorUserId
+            ? { initiator: { kind: 'user', user_id: opts.initiatorUserId } }
+            : {}),
+        })},
         ${opts.clientId},
         ${opts.score},
         ${opts.occurredAt},
-        NOW()
+        NOW(),
+        ${opts.createdBy ?? null}
       )
       RETURNING id, title
     `;
@@ -581,6 +593,8 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       entityId,
       connectionId: connection.id,
       clientId,
+      // Written before writers stamped the host conversation: found through
+      // the activity's recorded transport session.
       title: 'matching historical alpha',
       sessionId: 'transport-old',
       score: 1,
@@ -591,8 +605,12 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       entityId,
       connectionId: connection.id,
       clientId,
+      // Found by the host conversation alone; its transport session is not
+      // in the activity's recorded list.
       title: 'matching replacement beta',
       sessionId: 'transport-new',
+      conversationId: CONVERSATION_ID,
+      createdBy: user.id,
       score: 2,
       occurredAt: new Date(t0.getTime() + 1000),
     });
@@ -601,8 +619,11 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       entityId,
       connectionId: connection.id,
       clientId,
+      // An author-less operation event owned through its initiator.
       title: 'matching current alpha',
-      sessionId: 'transport-old',
+      sessionId: 'transport-latest',
+      conversationId: CONVERSATION_ID,
+      initiatorUserId: user.id,
       score: 3,
       occurredAt: new Date(t0.getTime() + 2000),
     });
@@ -615,6 +636,21 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       sessionId: 'transport-other',
       score: 99,
       occurredAt: new Date(t0.getTime() + 3000),
+    });
+    // A host picks its conversation ids, so another user's conversation can
+    // carry the same id. Their events stay out of this user's activity.
+    const otherUser = await createTestUser({ email: 'conversation-filter-other@example.com' });
+    await insertEvent({
+      organizationId: org.id,
+      entityId,
+      connectionId: connection.id,
+      clientId,
+      title: 'other user alpha',
+      sessionId: 'transport-other-user',
+      conversationId: CONVERSATION_ID,
+      createdBy: otherUser.id,
+      score: 50,
+      occurredAt: new Date(t0.getTime() + 4000),
     });
 
     const sql = getTestDb();
@@ -659,7 +695,7 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
         transport_session_ids, client_id, last_action, call_count
       ) VALUES (
         ${user.id}, ${clientId}, ${CONVERSATION_ID},
-        ${sql.json(['transport-old', 'transport-new'])}, ${clientId}, 'read_knowledge', 1
+        ${sql.json(['transport-old'])}, ${clientId}, 'read_knowledge', 1
       )
     `;
   });

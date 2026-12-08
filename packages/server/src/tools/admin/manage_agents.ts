@@ -318,6 +318,7 @@ function agentConfigAudit(ctx: ToolContext) {
     actingAutomationId: ctx.actingAutomationId,
     actingRunId: ctx.actingRunId,
     mcpSessionId: ctx.mcpSessionId,
+    mcpConversationId: ctx.mcpConversationId,
     tokenType: ctx.tokenType,
   };
 }

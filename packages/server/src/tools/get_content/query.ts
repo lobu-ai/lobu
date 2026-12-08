@@ -17,7 +17,13 @@ import {
 import { buildClassificationOrderSql } from '../../utils/content-search/classification';
 import { buildSemanticTypeFilterSql } from '../../utils/content-search/params';
 import { buildEventResourceFilterClause } from '../../utils/content-search/resource-filter';
-import { INTERNAL_OPS_EXCLUSION_SQL, operationalTrailExclusionSql } from '../../utils/content-search/sql-fragments';
+import {
+  INTERNAL_OPS_EXCLUSION_SQL,
+  mcpActivityFilterSql,
+  mcpActivityScopeParam,
+  type McpActivityScope,
+  operationalTrailExclusionSql,
+} from '../../utils/content-search/sql-fragments';
 import logger from '../../utils/logger';
 import { validateNumericId } from '../../utils/sql-validation';
 import { boundedQuery, boundedRead, cancellable } from '../../utils/bounded-read';
@@ -559,7 +565,7 @@ export async function fetchIncludeSuperseded(opts: {
   sinceDate: Date | null;
   untilDate: Date | null;
   visibilityScope: VisibilityScope;
-  mcpSessionIds: string[] | undefined;
+  mcpActivity: McpActivityScope | undefined;
   excludeWorkspaceAudit?: boolean;
   /** Hide the operational trail from readers outside a public workspace. */
   excludeOperationalTrail?: boolean;
@@ -578,7 +584,7 @@ export async function fetchIncludeSuperseded(opts: {
     sinceDate,
     untilDate,
     visibilityScope,
-    mcpSessionIds,
+    mcpActivity,
     excludeWorkspaceAudit,
     excludeOperationalTrail,
     limit,
@@ -695,11 +701,9 @@ export async function fetchIncludeSuperseded(opts: {
     queryParams.push(pgTextArray(args.client_ids));
     paramIndex += 1;
   }
-  if (mcpSessionIds !== undefined) {
-    conditions.push(
-      `e.metadata->>'mcp_session_id' = ANY($${paramIndex}::text[])`
-    );
-    queryParams.push(pgTextArray(mcpSessionIds));
+  if (mcpActivity) {
+    conditions.push(mcpActivityFilterSql('e', `$${paramIndex}`));
+    queryParams.push(mcpActivityScopeParam(mcpActivity));
     paramIndex += 1;
   }
   if (args.semantic_type) {
@@ -802,7 +806,7 @@ export async function fetchClassificationStats(opts: {
   sinceDate: Date | null;
   untilDate: Date | null;
   visibilityScope: VisibilityScope;
-  mcpSessionIds: string[] | undefined;
+  mcpActivity: McpActivityScope | undefined;
   excludeWorkspaceAudit?: boolean;
   /** Hide the operational trail from readers outside a public workspace. */
   excludeOperationalTrail?: boolean;
@@ -817,7 +821,7 @@ export async function fetchClassificationStats(opts: {
     sinceDate,
     untilDate,
     visibilityScope,
-    mcpSessionIds,
+    mcpActivity,
     excludeWorkspaceAudit,
     excludeOperationalTrail,
   } = opts;
@@ -922,11 +926,9 @@ export async function fetchClassificationStats(opts: {
     conditions.push(`f.client_id = ANY($${paramIndex++}::text[])`);
     params.push(pgTextArray(args.client_ids));
   }
-  if (mcpSessionIds !== undefined) {
-    conditions.push(
-      `f.metadata->>'mcp_session_id' = ANY($${paramIndex++}::text[])`
-    );
-    params.push(pgTextArray(mcpSessionIds));
+  if (mcpActivity) {
+    conditions.push(mcpActivityFilterSql('f', `$${paramIndex++}`));
+    params.push(mcpActivityScopeParam(mcpActivity));
   }
 
   // Visibility: events from connections the caller can't see must not

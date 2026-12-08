@@ -1,4 +1,5 @@
 import { type DbClient, pgTextArray } from "../../db/client";
+import type { McpActivityScope } from "../../utils/content-search/sql-fragments";
 import { ToolUserError } from "../../utils/errors";
 
 interface ActivityTransportRow {
@@ -7,24 +8,24 @@ interface ActivityTransportRow {
 
 /**
  * Resolve an exact materialized MCP activity scope for one Connected App.
- * `clientIds` contains the OAuth registrations grouped on that app page. The
- * activity id is still exact: distinct ChatGPT host conversation ids never
- * share transport sessions or events.
+ * `clientIds` contains the OAuth registrations grouped on that app page.
  */
-export async function resolveMcpActivitySessionIds(
+export async function resolveMcpActivityScope(
 	sql: DbClient,
 	userId: string | null,
 	clientIds: string[],
 	activityId: string,
-): Promise<string[]> {
-	const rows = await sql<ActivityTransportRow>`
+): Promise<McpActivityScope> {
+	const rows = userId
+		? await sql<ActivityTransportRow>`
     SELECT transport_session_ids
     FROM public.mcp_client_conversations
     WHERE user_id = ${userId}
       AND client_id = ANY(${pgTextArray(clientIds)}::text[])
       AND conversation_id = ${activityId}
-  `;
-	if (rows.length === 0) {
+  `
+		: [];
+	if (!userId || rows.length === 0) {
 		throw new ToolUserError("MCP activity not found.", 404);
 	}
 
@@ -49,5 +50,5 @@ export async function resolveMcpActivitySessionIds(
 		}
 	}
 
-	return [...sessionIds];
+	return { userId, activityId, sessionIds: [...sessionIds] };
 }

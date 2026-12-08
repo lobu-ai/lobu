@@ -128,6 +128,14 @@ const HEAL_MIGRATIONS = [
     `,
 	},
 	{
+		files: ["20261208140000_events_mcp_activity_key_idx.sql"],
+		index: "events_mcp_activity",
+		seedSql: `
+      CREATE INDEX IF NOT EXISTS events_mcp_activity
+        ON events (id)
+    `,
+	},
+	{
 		files: ["20260820130000_events_org_origin_index.sql"],
 		index: "idx_events_org_origin",
 		seedSql: `

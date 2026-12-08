@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { getDb } from '../../../db/client';
 import { recordMcpConversationActivity, setCurrentMcpConversationTitle } from '../../../lobu/stores/mcp-client-conversations';
 import { resolveActionOrigin, resolveInteractionActionOrigin } from '../../../notifications/action-origin';
-import { resolveMcpActivitySessionIds } from '../../../tools/get_content/mcp-activity-filter';
+import { resolveMcpActivityScope } from '../../../tools/get_content/mcp-activity-filter';
 import type { ToolContext } from '../../../tools/registry';
 import { cleanupTestDatabase } from '../../setup/test-db';
 import { addUserToOrganization, createTestAccessToken, createTestOAuthClient, createTestOrganization, createTestUser, seedSystemEntityTypes } from '../../setup/test-fixtures';
@@ -56,9 +56,9 @@ describe('MCP activity actor identity', () => {
     expect(rows.find(row => row.user_id === otherUserId)).toMatchObject({
       title: 'Other private conversation', call_count: 1, failed_count: 1, transport_session_ids: [second.mcpSessionId],
     });
-    expect(await resolveMcpActivitySessionIds(getDb(), userId, [clientId], 'shared-host-id')).toEqual([first.mcpSessionId]);
-    expect(await resolveMcpActivitySessionIds(getDb(), otherUserId, [clientId], 'shared-host-id')).toEqual([second.mcpSessionId]);
-    await expect(resolveMcpActivitySessionIds(getDb(), null, [clientId], 'shared-host-id')).rejects.toThrow(/not found/i);
+    expect(await resolveMcpActivityScope(getDb(), userId, [clientId], 'shared-host-id')).toEqual({ userId, activityId: 'shared-host-id', sessionIds: [first.mcpSessionId] });
+    expect(await resolveMcpActivityScope(getDb(), otherUserId, [clientId], 'shared-host-id')).toEqual({ userId: otherUserId, activityId: 'shared-host-id', sessionIds: [second.mcpSessionId] });
+    await expect(resolveMcpActivityScope(getDb(), null, [clientId], 'shared-host-id')).rejects.toThrow(/not found/i);
     // Action cards go to other people (approvers, notify recipients), so the
     // private, agent-written conversation title must never be the provenance.
     expect(await resolveActionOrigin(first)).toEqual({ kind: 'conversation', label: 'Test Client conversation' });

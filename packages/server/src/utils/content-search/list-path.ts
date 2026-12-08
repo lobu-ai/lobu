@@ -463,7 +463,7 @@ export async function listContentInternal(
         interaction_status: options.interaction_status,
         agent_id: options.agent_id,
         client_id: options.client_id,
-        mcp_session_ids: options.mcp_session_ids,
+        mcp_activity: options.mcp_activity,
         exclude_workspace_audit: options.exclude_workspace_audit,
         exclude_operational_trail: options.exclude_operational_trail,
         exclude_internal_ops: options.exclude_internal_ops,

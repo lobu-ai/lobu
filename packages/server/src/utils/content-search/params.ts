@@ -8,6 +8,8 @@ import { pgTextArray } from '../../db/client';
 import {
   RECALL_BOOKKEEPING_EXCLUSION_SQL,
   INTERNAL_OPS_EXCLUSION_SQL,
+  mcpActivityFilterSql,
+  mcpActivityScopeParam,
   operationalTrailExclusionSql,
 } from './sql-fragments';
 import type { ContentSearchOptions } from './types';
@@ -64,9 +66,8 @@ export function buildStandardParams(
     options.client_id
       ? pgTextArray(Array.isArray(options.client_id) ? options.client_id : [options.client_id])
       : null,
-    // Slot $13 — exact MCP conversation transport scope. Unlike ordinary
-    // optional arrays, an empty array is load-bearing: it must match nothing.
-    options.mcp_session_ids !== undefined ? pgTextArray(options.mcp_session_ids) : null,
+    // Slot $13 — exact MCP activity scope (`mcpActivityFilterSql`).
+    options.mcp_activity ? mcpActivityScopeParam(options.mcp_activity) : null,
   ];
 }
 
@@ -105,7 +106,7 @@ export function buildStandardWhereSql(
           AND ($10::text IS NULL OR f.interaction_status = $10::text)
           AND ($11::text IS NULL OR f.metadata->>'agent_id' = $11::text)
           AND ($12::text[] IS NULL OR f.client_id = ANY($12::text[]))
-          AND ($13::text[] IS NULL OR f.metadata->>'mcp_session_id' = ANY($13::text[]))`;
+          AND ($13::text[] IS NULL OR ${mcpActivityFilterSql('f', '$13')})`;
 }
 
 /**
@@ -172,7 +173,7 @@ export function appendStandardEventFilters(
     | 'interaction_status'
     | 'agent_id'
     | 'client_id'
-    | 'mcp_session_ids'
+    | 'mcp_activity'
     | 'exclude_workspace_audit'
     | 'exclude_operational_trail'
     | 'exclude_internal_ops'
@@ -249,9 +250,9 @@ export function appendStandardEventFilters(
     params.push(pgTextArray(clientIds));
     conditions.push(`${alias}.client_id = ANY($${params.length}::text[])`);
   }
-  if (filters.mcp_session_ids !== undefined) {
-    params.push(pgTextArray(filters.mcp_session_ids));
-    conditions.push(`${alias}.metadata->>'mcp_session_id' = ANY($${params.length}::text[])`);
+  if (filters.mcp_activity) {
+    params.push(mcpActivityScopeParam(filters.mcp_activity));
+    conditions.push(mcpActivityFilterSql(alias, `$${params.length}`));
   }
   const resource = buildEventResourceFilterClause(filters, params.length + 1);
   conditions.push(...resource.conditions);

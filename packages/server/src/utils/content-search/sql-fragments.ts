@@ -3,7 +3,7 @@
  * helpers used by both the listing and search paths.
  */
 
-import { parsePgTextArray } from '../../db/client';
+import { parsePgTextArray, pgTextArray } from '../../db/client';
 import { automationNameColumn, automationNameJoin } from '../automation-attribution-sql';
 import type { ContentSearchResult } from './types';
 import {
@@ -248,4 +248,54 @@ export function deduplicateWithClassifications(rawRows: any[]): ContentSearchRes
     } as any as ContentSearchResult);
   }
   return results;
+}
+
+/**
+ * The MCP activity an event belongs to: its host conversation id when the
+ * client sent one, else its transport session id. Writers stamp both
+ * (`currentMcpActivityEventMetadata`), so this key equals the
+ * `mcp_client_conversations.conversation_id` of the activity that wrote the
+ * event, for conversation and session activities alike.
+ *
+ * Keep the text identical to the `events_mcp_activity` index expression, or
+ * the planner cannot use it.
+ */
+/**
+ * The events one MCP activity wrote, for one owner: those stamped with its
+ * activity key (`mcpActivityKeySql`) by that owner, plus those stamped only
+ * with one of its transport sessions. A host conversation id is chosen by the
+ * host, so two users can share one; the owner check keeps each user's
+ * activity filter to their own events. A transport session id is minted per
+ * user, so the session arm needs no owner check.
+ */
+export interface McpActivityScope {
+  userId: string;
+  activityId: string;
+  sessionIds: string[];
+}
+
+/**
+ * Bind a scope as one `text[]` parameter, in the layout
+ * `mcpActivityFilterSql` reads: owner, activity key, then sessions.
+ */
+export function mcpActivityScopeParam(scope: McpActivityScope): string {
+  return pgTextArray([scope.userId, scope.activityId, ...scope.sessionIds]);
+}
+
+function mcpActivityKeySql(alias: string): string {
+  return `COALESCE(NULLIF(${alias}.metadata->>'mcp_conversation_id', ''), NULLIF(${alias}.metadata->>'mcp_session_id', ''))`;
+}
+
+/**
+ * The events of one MCP activity scope (`McpActivityScope`), bound as one
+ * `text[]` parameter by `mcpActivityScopeParam`: [owner, activity key,
+ * ...transport sessions]. An event matches by activity key when the owner
+ * wrote it (its author, or the user who initiated an author-less operation),
+ * or by one of the activity's transport sessions, which are minted per user.
+ */
+export function mcpActivityFilterSql(alias: string, param: string): string {
+  const scope = `${param}::text[]`;
+  return `(${alias}.metadata->>'mcp_session_id' = ANY((${scope})[3:])
+           OR (${mcpActivityKeySql(alias)} = (${scope})[2]
+               AND COALESCE(${alias}.created_by::text, ${alias}.metadata->'initiator'->>'user_id') = (${scope})[1]))`;
 }
