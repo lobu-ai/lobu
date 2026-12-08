@@ -108,7 +108,7 @@ const SCHEMA_ACTIONS = [
   "delete_relationship_type",
 ];
 const EFFECT: Record<string, string> = {
-  allow: "auto",
+  auto: "auto",
   ask: "approval",
   check: "check",
   log: "log",
@@ -159,36 +159,148 @@ function optionalNote(key: string, note: unknown) {
   return trimmed ? { note: trimmed } : {};
 }
 
-function optionalWhen(key: string, when: unknown) {
-  if (when === undefined) return {};
-  if (!Array.isArray(when) || !when.every(isRecord)) {
-    fail(key, "when must be a list of conditions.");
+// The server's condition language (`server/src/authz/policy-conditions.ts`),
+// checked here so apply stops before writing anything.
+const CONDITION_OPS = [
+  "eq",
+  "neq",
+  "in",
+  "not_in",
+  "contains",
+  "ends_with",
+  "not_ends_with",
+  "exists",
+] as const;
+const MAX_CONDITIONS = 8;
+const MAX_CLASSIFY_CONDITIONS = 2;
+const MAX_POINTER_LENGTH = 512;
+const MAX_CONDITION_VALUE_BYTES = 4096;
+
+/** One field, scan or classify condition, as the server would accept it. */
+function checkCondition(
+  key: string,
+  condition: unknown,
+  at: string
+): Record<string, unknown> {
+  if (!isRecord(condition)) return fail(key, `${at} must be an object.`);
+  const only = (kind: string, fields: string[]) => {
+    const extra = Object.keys(condition).find((f) => !fields.includes(f));
+    if (extra) {
+      fail(
+        key,
+        `${at}.${extra} is not accepted on a ${kind} condition (${fields.join(", ")}).`
+      );
+    }
+  };
+  const field = condition.field;
+  if (
+    typeof field !== "string" ||
+    (field !== "" && !field.startsWith("/")) ||
+    field.length > MAX_POINTER_LENGTH
+  ) {
+    fail(key, `${at}.field must be a JSON pointer such as "/to".`);
   }
-  if (when.some((condition) => "code" in condition)) {
-    fail(key, "a code condition is only accepted on kind: rule.");
+  if ("classify" in condition) {
+    only("classify", ["classify", "field", "is", "model"]);
+    if (typeof condition.classify !== "string" || !condition.classify) {
+      fail(key, `${at}.classify must be a classifier slug.`);
+    }
+    const is = condition.is;
+    if (
+      !Array.isArray(is) ||
+      is.length === 0 ||
+      !is.every((label) => typeof label === "string" && label) ||
+      new Set(is).size !== is.length
+    ) {
+      return fail(
+        key,
+        `${at}.is must be a non-empty list of distinct classifier values.`
+      );
+    }
+    if (
+      condition.model !== undefined &&
+      (typeof condition.model !== "string" || !condition.model)
+    ) {
+      fail(key, `${at}.model must be a model ref such as "provider/model".`);
+    }
+    // The server stores a classify condition's accepted values sorted.
+    return { ...condition, is: [...is].sort() };
   }
-  // The server stores a classify condition's accepted values sorted.
-  const canonicalWhen = when.map((condition) =>
-    typeof condition.classify === "string" && Array.isArray(condition.is)
-      ? { ...condition, is: [...condition.is].sort() }
-      : condition
-  );
-  return canonicalWhen.length > 0 ? { when: canonicalWhen } : {};
+  if ("scan" in condition) {
+    only("scan", ["scan", "field"]);
+    oneOf(key, `${at}.scan`, condition.scan, ["secrets", "pii"] as const);
+    return condition;
+  }
+  only("field", ["field", "op", "value"]);
+  const op = oneOf(key, `${at}.op`, condition.op, CONDITION_OPS);
+  const value = condition.value;
+  if (op === "exists") {
+    if ("value" in condition) {
+      fail(key, `${at}.value is not accepted with op exists.`);
+    }
+    return condition;
+  }
+  if (value === undefined) fail(key, `${at}.value is required with op ${op}.`);
+  if (
+    (op === "in" || op === "not_in") &&
+    !(Array.isArray(value) && value.length)
+  ) {
+    fail(key, `${at}.value must be a non-empty array with op ${op}.`);
+  }
+  if (
+    (op === "ends_with" || op === "not_ends_with") &&
+    (typeof value !== "string" || !value)
+  ) {
+    fail(key, `${at}.value must be a non-empty string with op ${op}.`);
+  }
+  if (Buffer.byteLength(JSON.stringify(value)) > MAX_CONDITION_VALUE_BYTES) {
+    fail(
+      key,
+      `${at}.value must be at most ${MAX_CONDITION_VALUE_BYTES} bytes of JSON.`
+    );
+  }
+  return condition;
 }
 
 /**
- * A permission rule's `when`, which may hold one code condition
- * (`{ code: policyFromFile("./policies/x.ts") }`). Its path is returned for
- * loading; the condition keeps the reference until the source is read.
+ * A rule's `when`: 1-8 conditions, at most two classify. On a permission rule
+ * (`code`) it may hold one code condition
+ * (`{ code: policyFromFile("./policies/x.ts") }`), kept last; its path is
+ * returned for loading and the condition keeps the reference until the
+ * source is read.
  */
-function ruleWhen(key: string, when: unknown) {
-  if (!Array.isArray(when)) return { fields: optionalWhen(key, when) };
-  const code = when.filter(
+function checkWhen(
+  key: string,
+  when: unknown,
+  code: boolean
+): { fields: { when?: Record<string, unknown>[] }; codePath?: string } {
+  if (when === undefined) return { fields: {} };
+  if (!Array.isArray(when)) fail(key, "when must be a list of conditions.");
+  if (when.length > MAX_CONDITIONS) {
+    fail(key, `when must list 1-${MAX_CONDITIONS} conditions.`);
+  }
+  const codeConditions = when.filter(
     (condition) => isRecord(condition) && "code" in condition
+  ) as Record<string, unknown>[];
+  if (codeConditions.length > 0 && !code) {
+    fail(key, "a code condition is only accepted on kind: rule.");
+  }
+  if (codeConditions.length > 1) {
+    fail(key, "when may hold at most one code condition.");
+  }
+  const checked = when.flatMap((condition, index) =>
+    codeConditions.includes(condition)
+      ? []
+      : [checkCondition(key, condition, `when[${index}]`)]
   );
-  if (code.length === 0) return { fields: optionalWhen(key, when) };
-  if (code.length > 1) fail(key, "when may hold at most one code condition.");
-  const condition = code[0] as Record<string, unknown>;
+  if (checked.filter(isClassify).length > MAX_CLASSIFY_CONDITIONS) {
+    fail(
+      key,
+      `when may hold at most ${MAX_CLASSIFY_CONDITIONS} classify conditions.`
+    );
+  }
+  const condition = codeConditions[0];
+  if (!condition) return { fields: checked.length ? { when: checked } : {} };
   const source = condition.code;
   if (
     Object.keys(condition).length !== 1 ||
@@ -201,12 +313,8 @@ function ruleWhen(key: string, when: unknown) {
       'set a code condition as { code: policyFromFile("./policies/x.ts") }, not a bare string.'
     );
   }
-  const others = optionalWhen(
-    key,
-    when.filter((item) => item !== condition)
-  );
   return {
-    fields: { when: [...(others.when ?? []), condition] },
+    fields: { when: [...checked, condition] },
     codePath: source.path as string,
   };
 }
@@ -503,13 +611,13 @@ function permissionRule(key: string, entry: Record<string, unknown>) {
     "everyone"
   );
   const mode = oneOf(key, "mode", entry.mode, [
-    "allow",
+    "auto",
     "ask",
     "check",
     "log",
     "block",
   ] as const);
-  const when = ruleWhen(key, entry.when);
+  const when = checkWhen(key, entry.when, true);
   const { connector, operation, category } = entry;
   if (
     connector !== undefined &&
@@ -565,7 +673,7 @@ function permissionRule(key: string, entry: Record<string, unknown>) {
     mode === "block" ||
     mode === "log" ||
     mode === "check";
-  if (guardrail && mode === "allow") {
+  if (guardrail && mode === "auto") {
     fail(
       key,
       appliesTo === "everyone"
@@ -622,7 +730,7 @@ function messageRule(key: string, entry: Record<string, unknown>) {
       ...(tools ? { tools } : {}),
       kind: "guardrail",
       ...optionalNote(key, entry.note),
-      ...optionalWhen(key, entry.when),
+      ...checkWhen(key, entry.when, false).fields,
     },
   };
 }
@@ -631,7 +739,7 @@ function schemaRule(key: string, entry: Record<string, unknown>) {
   onlyFields(key, entry, ["action", "mode"]);
   const action = oneOf(key, "action", entry.action, SCHEMA_ACTIONS);
   const mode = oneOf(key, "mode", entry.mode, [
-    "allow",
+    "auto",
     "ask",
     "block",
   ] as const);

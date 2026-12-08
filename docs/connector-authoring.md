@@ -504,7 +504,9 @@ Then sign the CLI in with `lobu login --token <pat>`.
 `lobu.config.ts` can declare these rules, message rules, schema rules, usage
 limits and custom policy files under `policies`, each with a `key`. `lobu apply`
 writes each one into its collection with the key as `config_key`, using a
-`policies:write` token. A project with an `id` stores the key as
+`policies:write` token. A rule's `mode` uses the Policies page's names
+(`auto`, `ask`, `check`, `log`, `block`; `auto` is the `auto` effect) and its
+`when` the conditions described above. A project with an `id` stores the key as
 `<id>/<key>` (the server accepts at most one `/`, each part in its own grammar,
 128 characters in all) and reads, diffs and prunes only keys under its prefix.
 With `prune: true` apply deletes the keyed rules it owns that the config no
@@ -651,7 +653,7 @@ export const description = "Count only bulk exports";
 export const configSchema = { type: "object", required: ["max"],
   properties: { max: { type: "integer", minimum: 1, maximum: 10000 } } };
 export default ({ call, config }) => call.input.mode === "bulk"
-  ? { key: "bulk", max: config.max, window: { kind: "calendar", unit: "day", timezone: "UTC" } }
+  ? { key: "bulk", max: config.max, window: { calendar: "day", timezone: "UTC" } }
   : null;
 ```
 
@@ -667,8 +669,14 @@ conversation so far; a conversation keeps at most 128 and is then
 An operation joins its conversation at its claim, before its output exists, so
 any later call that could carry that output sees it.
 The file returns at most one `{ key, max, window, once? }` (a `key` of 1–128
-characters, `max` and a fixed or calendar `window` as for a usage limit) or
-`null` to leave the call uncounted. Each `key` is its own counter within the
+characters and `max` as for a usage limit) or `null` to leave the call
+uncounted. Its `window` has the same shape as a usage limit's in
+`lobu.config.ts`: `{ calendar: "day" | "week" | "month", timezone? }` (an IANA
+timezone, default UTC) or `{ seconds }` for a fixed window of 60 to 31,536,000
+seconds. A file cannot return a minimum gap. Any other window, including the
+collection's stored `{ kind: "calendar", unit, timezone }` and
+`{ kind: "fixed", seconds }`, is the file's error, and its message names the
+shape to return. Each `key` is its own counter within the
 entry. With `once`, the counter counts each different `once` value once per
 window, like `count_by`; `once: null` leaves the call uncounted. `source` is at most 16 KB and is compiled on `PUT`:
 a compiler error, a file without a default export, or a `config` that fails the

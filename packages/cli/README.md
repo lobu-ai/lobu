@@ -243,14 +243,20 @@ a call charges. Its default export receives `{ call, config }`, where `call` is
 `{ connector, operation, connection_id, input, caller, person, now }` (`person`
 is the verified person's user id, or null). It returns at most one
 `{ key, max, window, once? }`, or `null` to leave the call uncounted; with
-`once`, each different value counts once per window. The file may export a `description` and a
+`once`, each different value counts once per window. `window` takes a usage
+limit's shape, `{ calendar, timezone? }` or `{ seconds }` (a file cannot return
+a minimum gap). The file may export a `description` and a
 `configSchema` that `config` must satisfy. It is at most 16 KB, runs in Lobu's
 isolate with no SDK and 50 ms per call, and anything other than a limit or
 `null` (a throw, a timeout, no return) refuses the call under `onExceed:
 "block"`. Try it in Settings → Policies → Test an action with a sample input
 before arming it.
 
-A `rule` applies to everyone (default) or to `appliesTo: "apps"`. Its `when`
+A `rule`'s `mode` is `auto`, `ask`, `check`, `log` or `block`, as the
+Policies page names them, and its `when` takes the page's conditions:
+`{ field, op, value? }`, `{ scan, field }` or `{ classify, field, is, model? }`
+(1 to 8, at most 2 classify). A `rule` applies to everyone (default) or to
+`appliesTo: "apps"`. Its `when`
 may hold one code condition, `{ code: policyFromFile("./policies/x.ts") }`: a
 file whose default export gets the call and returns true or false. `call`
 also carries `conversation` (`{ id, operations, truncated }` inside a

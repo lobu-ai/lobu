@@ -463,7 +463,7 @@ export const description = "Count only bulk exports";
 export const configSchema = { type: "object", required: ["max"], additionalProperties: false,
   properties: { max: { type: "integer", minimum: 1, maximum: 10000 } } };
 export default ({ call, config }) => call.input.mode === "bulk"
-  ? { key: "bulk", max: config.max, window: { kind: "calendar", unit: "day", timezone: "UTC" } }
+  ? { key: "bulk", max: config.max, window: { calendar: "day" } }
   : null;`;
       const put=async(rules:unknown[])=>request("PUT",route,{revision:(await (await request("GET",route)).json()).revision,rules});
       const refusedWith=async(rules:unknown[],message:string)=>{
@@ -573,7 +573,8 @@ export default ({ call, config }) => call.input.mode === "bulk"
       expect(delivered).toBe(4);
 
       // Only an explicit null leaves a call uncounted: a missing return, a non-JSON value or a malformed limit is the file's error.
-      const window='{ kind: "fixed", seconds: 60 }';
+      const window='{ seconds: 60 }';
+      const shape='return { calendar: "day" | "week" | "month", timezone? } or { seconds }';
       for (const [source,error] of [
         ["export default () => {};","returned nothing"],
         ["export default () => NaN;","result is not a finite number"],
@@ -583,19 +584,38 @@ export default ({ call, config }) => call.input.mode === "bulk"
         [`export default () => ({ key: "k", max: 1.5, window: ${window} });`,"invalid limit: result.max"],
         [`export default () => ({ key: "k", max: 0, window: ${window} });`,"invalid limit: result.max"],
         ['export default () => ({ key: "k", max: 1, window: { kind: "rolling", seconds: 60 } });',"invalid limit: result.window"],
+        // A file returns lobu.config's window shape; the server's stored `{ kind, ... }` shape is refused, naming the new one.
+        ['export default () => ({ key: "k", max: 1, window: { kind: "calendar", unit: "day", timezone: "UTC" } });',`invalid limit: result.window: ${shape}.`],
+        ['export default () => ({ key: "k", max: 1, window: { kind: "fixed", seconds: 60 } });',`invalid limit: result.window: ${shape}.`],
+        ['export default () => ({ key: "k", max: 1, window: { kind: "gap", seconds: 20 } });',"a custom policy file cannot return a minimum gap"],
+        ['export default () => ({ key: "k", max: 1, window: { calendar: "day", timezone: "Mars/Base" } });',"invalid limit: result.window.timezone: Expected an IANA timezone"],
+        ['export default () => ({ key: "k", max: 1, window: { seconds: 30 } });',"invalid limit: result.window.seconds"],
         ['export default () => "bulk";',"invalid limit: result"],
       ]) {
         expect((await put([{...current,source,config:{}}])).status).toBe(200);
         expect((await explain({mode:"single"})).limits[0].error,source).toContain(error);
       }
+      // A call charged under an old-shape file is refused under Block, and the refusal says which shape to return.
+      expect((await put([{...current,source:'export default () => ({ key: "k", max: 5, window: { kind: "fixed", seconds: 3600 } });',config:{},on_exceed:"deny"}])).status).toBe(200);
+      const oldShape=await execute({mode:"single"},"custom-old-window");
+      expect(oldShape.success,JSON.stringify(oldShape)).toBe(false);
+      expect(oldShape.error.message).toContain(`result.window: ${shape}.`);
+      expect(delivered).toBe(4);
+      // The same file returning { calendar, timezone } charges its counter in that timezone's day.
+      expect((await put([{...current,source:'export default () => ({ key: "k", max: 5, window: { calendar: "day", timezone: "Asia/Tokyo" } });',config:{},on_exceed:"deny"}])).status).toBe(200);
+      const tokyo=await execute({mode:"single"},"custom-calendar-window");
+      expect(tokyo.return_value,JSON.stringify(tokyo)).toMatchObject({status:"completed"});
+      expect(delivered).toBe(5);
+      expect((await explain({mode:"single"})).limits[0]).toMatchObject({result:{key:"k",max:5,window:{kind:"calendar",unit:"day",timezone:"Asia/Tokyo"}},
+        used:1,remaining:4,reset_at:expect.stringMatching(/T15:00:00\.000Z$/)});
       expect((await put([{...current,source:"export default () => {};",config:{},on_exceed:"deny"}])).status).toBe(200);
       const noReturn=await execute({mode:"single"},"custom-no-return-block");
       expect(noReturn.success,JSON.stringify(noReturn)).toBe(false);
       expect(noReturn.error.message).toContain("returned nothing");
-      expect(delivered).toBe(4);
+      expect(delivered).toBe(5);
       expect((await put([{...current,source:"export default () => {};",config:{},on_exceed:"log"}])).status).toBe(200);
       expect((await execute({mode:"single"},"custom-no-return-log")).return_value).toMatchObject({status:"completed"});
-      expect(delivered).toBe(5);
+      expect(delivered).toBe(6);
       expect((await put([{...current,source:"export default () => null;",config:{},on_exceed:"deny"}])).status).toBe(200);
       expect((await explain({mode:"single"})).limits[0]).toMatchObject({result:null});
 
@@ -605,7 +625,7 @@ export default ({ call, config }) => call.input.mode === "bulk"
       const timedOut=await execute({mode:"single"},"custom-timeout");
       expect(timedOut.success,JSON.stringify(timedOut)).toBe(false);
       expect(timedOut.error.message).toContain("TimeoutError");
-      expect(delivered).toBe(5);
+      expect(delivered).toBe(6);
       // A stored file whose schema falls outside the subset (written before the check, or edited in place) fails closed, even under Log.
       expect((await put([{...current,source:"export default () => null;",config:{},on_exceed:"log"}])).status).toBe(200);
       await sql`UPDATE write_approval_policies SET condition=jsonb_set(condition,'{0,source}',${sql.json(
@@ -615,7 +635,7 @@ export default ({ call, config }) => call.input.mode === "bulk"
       const unusable=await execute({mode:"single"},"custom-unsupported-schema");
       expect(unusable.success,JSON.stringify(unusable)).toBe(false);
       expect(unusable.error.message).toContain("unsupported schema keyword: pattern");
-      expect(delivered).toBe(5);
+      expect(delivered).toBe(6);
       // The audit trail records that the file changed, never its source.
       const audits=await sql`SELECT to_jsonb(e) AS event FROM current_event_records e WHERE organization_id=${org.id} AND semantic_type='change'
         AND metadata->>'resource_kind'='guardrail' AND metadata->>'resource_id'=${budget_id}`;
@@ -1388,7 +1408,7 @@ describe("conversation rules: after a lookup, block a send in the same conversat
   });
 
   it("gives custom usage-limit files the conversation, fresh at the claim", async () => {
-    const source = 'export default ({ call }) => ({ key: call.conversation ? call.conversation.id + ":" + call.conversation.operations.length : "none", max: 5, window: { kind: "fixed", seconds: 3600 } });';
+    const source = 'export default ({ call }) => ({ key: call.conversation ? call.conversation.id + ":" + call.conversation.operations.length : "none", max: 5, window: { seconds: 3600 } });';
     const { rules: [{ budget_id }] } = await setRules(path() + "?hook=operation_quota", [{ policy: "custom", targets: [{ operation_key: sendKey }], source, config: {}, on_exceed: "deny" }]);
     await setRules(path(), [{ connector_key: key, operation_key: sendKey, effect: "approval" }]);
     const c = turn("slack:C5");
@@ -1761,6 +1781,10 @@ describe("policies managed in code", () => {
       { key: "no-secrets-out", kind: "message_rule", hook: "reply_out", mode: "block", when: [{ scan: "secrets", field: "" }] },
       { key: "log-github-tools", kind: "message_rule", hook: "tool_call", mode: "log", tools: ["github__*"] },
       { key: "ask-delete-types", kind: "schema_rule", action: "delete_type", mode: "ask" },
+      // Auto, as the Policies page names it, with typed conditions.
+      { key: "auto-customer-lookups", kind: "rule", connector: connectorKey, operation: "lookup", mode: "auto",
+        when: [{ field: "/customer_id", op: "exists" }, { field: "/region", op: "in", value: ["eu", "uk"] }, { scan: "pii", field: "/note" }] },
+      { key: "auto-update-types", kind: "schema_rule", action: "update_type", mode: "auto" },
       // A custom policy file, read off disk the way loading lobu.config does.
       { key: "bulk-exports", kind: "custom", targets: [{ operation: `${connectorKey}::export` }],
         source: { kind: "policySource", path: "./policies/bulk.ts" }, config: { max: 20 }, onExceed: "log" },
@@ -1775,7 +1799,7 @@ describe("policies managed in code", () => {
       `export const description = "Count only bulk exports";`,
       `export const configSchema = { type: "object", required: ["max"], properties: { max: { type: "integer", minimum: 1 } } };`,
       `export default ({ call, config }) => call.input.mode === "bulk"`,
-      `  ? { key: "bulk", max: config.max, window: { kind: "calendar", unit: "day", timezone: "UTC" } } : null;`,
+      `  ? { key: "bulk", max: config.max, window: { calendar: "day", timezone: "UTC" } } : null;`,
     ].join("\n"));
     const afterLookup = `export default ({ conversation }) => !!conversation && (conversation.truncated || conversation.operations.includes("${connectorKey}::lookup"));\n`;
     await writeFile(join(projectDir, "policies", "after-lookup.ts"), afterLookup);
@@ -1800,6 +1824,12 @@ describe("policies managed in code", () => {
       expect.objectContaining({ config_key: "per-customer", per: "person", count_by: { field: "/customer_id" }, max_calls: 5 }),
       expect.objectContaining({ config_key: "pace-exports", per: "pooled", max_calls: 1, window: { kind: "gap", seconds: 20 }, on_exceed: "log" }),
     ]));
+    // mode "auto" stores the Auto effect; typed conditions read back as declared.
+    expect((await snapshot(pat)).rules.find((rule: { config_key?: string }) => rule.config_key === "auto-customer-lookups")).toMatchObject({
+      effect: "auto", operation_key: `${connectorKey}::lookup`,
+      when: [{ field: "/customer_id", op: "exists" }, { field: "/region", op: "in", value: ["eu", "uk"] }, { scan: "pii", field: "/note" }] });
+    expect(await getTestDb()`SELECT e.action, e.effect FROM write_policy_action_effects e JOIN write_approval_policies p ON p.id = e.policy_id
+      WHERE p.organization_id = ${org.id} AND p.config_key = 'auto-update-types'`).toEqual([{ action: "update_type", effect: "auto" }]);
     // The rule stores the file's source as its code condition.
     expect((await snapshot(pat)).rules.find((rule: { config_key?: string }) => rule.config_key === "no-export-after-lookup")).toMatchObject({
       effect: "deny", kind: "guardrail", operation_key: `${connectorKey}::export`, when: [{ code: afterLookup }] });
@@ -2031,7 +2061,7 @@ describe("policies managed in code", () => {
     const client = new ApplyClient({ apiBaseUrl: baseUrl, orgSlug: org.slug, token: pat });
     const projectDir = await mkdtemp(join(tmpdir(), "lobu-apply-history-"));
     await writeFile(join(projectDir, "count-sends.ts"),
-      `export default () => ({ key: "sends", max: 5, window: { kind: "calendar", unit: "day", timezone: "UTC" } });\n`);
+      `export default () => ({ key: "sends", max: 5, window: { calendar: "day" } });\n`);
     const entry = (keepCallHistory?: boolean) => ({ key: "count-sends", kind: "custom", targets: [{ operation: `${key}::send` }],
       source: { kind: "policySource", path: "./count-sends.ts" }, ...(keepCallHistory === undefined ? {} : { keepCallHistory }) });
     const stored = async () => (await (await request("GET", `${path()}?hook=operation_quota`, undefined, pat)).json()).rules

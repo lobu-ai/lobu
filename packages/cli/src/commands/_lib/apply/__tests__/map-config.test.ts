@@ -1696,6 +1696,24 @@ describe("mapProjectToDesiredState", () => {
           action: "delete_type",
           mode: "block",
         },
+        {
+          key: "auto-lookups",
+          kind: "rule",
+          operation: "crm::lookup",
+          mode: "auto",
+          when: [
+            { field: "/customer_id", op: "exists" },
+            { field: "/region", op: "in", value: ["eu", "uk"] },
+            { scan: "pii", field: "/note" },
+            { classify: "topic", field: "/body", is: ["sales", "billing"] },
+          ],
+        },
+        {
+          key: "auto-types",
+          kind: "schema_rule",
+          action: "create_type",
+          mode: "auto",
+        },
       ])
     ).toEqual([
       {
@@ -1760,6 +1778,27 @@ describe("mapProjectToDesiredState", () => {
         key: "schema",
         collection: "schema",
         wire: { effects: { delete_type: "deny" }, config_key: "schema" },
+      },
+      {
+        key: "auto-lookups",
+        collection: "rules",
+        wire: {
+          connector_key: "crm",
+          operation_key: "crm::lookup",
+          effect: "auto",
+          when: [
+            { field: "/customer_id", op: "exists" },
+            { field: "/region", op: "in", value: ["eu", "uk"] },
+            { scan: "pii", field: "/note" },
+            { classify: "topic", field: "/body", is: ["billing", "sales"] },
+          ],
+          config_key: "auto-lookups",
+        },
+      },
+      {
+        key: "auto-types",
+        collection: "schema",
+        wire: { effects: { create_type: "auto" }, config_key: "auto-types" },
       },
     ]);
   });
@@ -1953,7 +1992,7 @@ describe("mapProjectToDesiredState", () => {
       ],
       [[rule, rule], /declared twice/],
       [
-        [{ ...rule, appliesTo: "agents", mode: "allow" }],
+        [{ ...rule, appliesTo: "agents", mode: "auto" }],
         /a rule for every agent can only ask, check, log or block/,
       ],
       [
@@ -1972,10 +2011,89 @@ describe("mapProjectToDesiredState", () => {
         /must not repeat or overlap an action/,
       ],
       [
-        [{ ...rule, appliesTo: "apps", mode: "allow" }],
+        [{ ...rule, appliesTo: "apps", mode: "auto" }],
         /every app can only ask/,
       ],
       [[{ ...rule, connectors: "hubspot" }], /unknown field connectors/],
+      // "auto" is the Policies page's name; "allow" is not a mode.
+      [[{ ...rule, mode: "allow" }], /mode must be one of auto, ask/],
+      [
+        [
+          {
+            key: "s",
+            kind: "schema_rule",
+            action: "create_type",
+            mode: "allow",
+          },
+        ],
+        /mode must be one of auto, ask, block/,
+      ],
+      // Conditions are checked against the server's condition language.
+      [
+        [{ ...rule, when: [{ field: "/to", op: "starts_with", value: "a" }] }],
+        /when\[0\]\.op must be one of eq, neq, in, not_in, contains, ends_with, not_ends_with, exists/,
+      ],
+      [
+        [{ ...rule, when: [{ field: "to", op: "exists" }] }],
+        /when\[0\]\.field must be a JSON pointer/,
+      ],
+      [
+        [{ ...rule, when: [{ field: "/to", op: "eq" }] }],
+        /when\[0\]\.value is required with op eq/,
+      ],
+      [
+        [{ ...rule, when: [{ field: "/to", op: "exists", value: true }] }],
+        /when\[0\]\.value is not accepted with op exists/,
+      ],
+      [
+        [{ ...rule, when: [{ field: "/to", op: "in", value: "a" }] }],
+        /when\[0\]\.value must be a non-empty array with op in/,
+      ],
+      [
+        [
+          {
+            key: "m",
+            kind: "message_rule",
+            hook: "reply_out",
+            mode: "block",
+            when: [{ scan: "tokens", field: "" }],
+          },
+        ],
+        /when\[0\]\.scan must be one of secrets, pii/,
+      ],
+      [
+        [{ ...rule, when: [{ classify: "topic", field: "/body", is: [] }] }],
+        /when\[0\]\.is must be a non-empty list of distinct/,
+      ],
+      [
+        [{ ...rule, when: [{ scan: "pii", field: "/body", op: "exists" }] }],
+        /when\[0\]\.op is not accepted on a scan condition/,
+      ],
+      [
+        [
+          {
+            ...rule,
+            when: Array.from({ length: 9 }, (_, i) => ({
+              field: `/f${i}`,
+              op: "exists",
+            })),
+          },
+        ],
+        /when must list 1-8 conditions/,
+      ],
+      [
+        [
+          {
+            ...rule,
+            when: ["a", "b", "c"].map((classify) => ({
+              classify,
+              field: "/body",
+              is: ["x"],
+            })),
+          },
+        ],
+        /at most 2 classify conditions/,
+      ],
       [[{ ...rule, key: "bad key" }], /key must be/],
       [
         [

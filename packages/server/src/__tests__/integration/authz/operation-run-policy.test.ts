@@ -103,7 +103,7 @@ describe('operation policy at durable dispatch', () => {
     const budgetId = crypto.randomUUID();
     const limit = kind === 'permission'
       ? { per: 'pooled', max_calls: 10, window: { kind: 'fixed', seconds: 3600 }, keep_call_history: true }
-      : { policy: 'custom', config: {}, source: 'export default ({ call }) => ({ key: String(call.conversation.operations.length), max: 10, window: { kind: "fixed", seconds: 3600 } });' };
+      : { policy: 'custom', config: {}, source: 'export default ({ call }) => ({ key: String(call.conversation.operations.length), max: 10, window: { seconds: 3600 } });' };
     const [quota] = await sql`INSERT INTO write_approval_policies (organization_id, resource_class, kind, hook, condition)
       VALUES (${organizationId}, 'connector_action', 'guardrail', 'operation_quota',
         ${sql.json([{ budget_id: budgetId, targets: [{ operation_key: operationKey }], ...limit }])}) RETURNING id`;
@@ -367,7 +367,7 @@ describe('operation policy at durable dispatch', () => {
   },15_000);
   it('evaluates a custom usage limit outside the claim, and sends a claim with a stale result back',async()=>{
     const budget_id=crypto.randomUUID();
-    const source='export default ({ call, config }) => call.input.mode === "bulk" ? { key: "bulk", max: config.max, window: { kind: "fixed", seconds: 3600 } } : null;';
+    const source='export default ({ call, config }) => call.input.mode === "bulk" ? { key: "bulk", max: config.max, window: { seconds: 3600 } } : null;';
     const [p]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
       VALUES(${organizationId},'connector_action','guardrail','operation_quota',
         ${sql.json([{budget_id,policy:'custom',targets:[{operation_key:qualifiedOperationKey(connectorKey,'perform')}],source,config:{max:1}}])}) RETURNING id`;
@@ -526,7 +526,7 @@ describe('operation policy at durable dispatch', () => {
     expect(await counts(race)).toEqual({used:1,refused:1,seen:1});
     // A custom policy file counts its distinct values the same way; once: null leaves a call uncounted.
     await sql`DELETE FROM write_approval_policies WHERE organization_id=${organizationId} AND hook='operation_quota'`;
-    const source='export default ({ call }) => ({ key: "per-customer", max: 1, window: { kind: "fixed", seconds: 3600 }, once: call.input.customer?.id ?? null });';
+    const source='export default ({ call }) => ({ key: "per-customer", max: 1, window: { seconds: 3600 }, once: call.input.customer?.id ?? null });';
     const custom=await limit('perform',{policy:'custom',source,config:{}});
     const evaluated=async(input:Record<string,unknown>)=>{
       const id=await claim(input);
