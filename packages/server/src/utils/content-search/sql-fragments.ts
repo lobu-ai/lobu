@@ -264,8 +264,9 @@ export function deduplicateWithClassifications(rawRows: any[]): ContentSearchRes
  * One owner's MCP activity: the events stamped with its activity key (the host
  * conversation id, else the transport session id). A host chooses its
  * conversation ids, so two users can share one; a conversation-keyed event
- * must also belong to the owner (its author, or the user who initiated an
- * author-less operation). A session id is minted per user and needs no owner
+ * must also belong to the owner: its author, the user who initiated an
+ * author-less operation, or the user whose MCP call sent an author-less
+ * notification (`mcp_user_id`). A session id is minted per user and needs no owner
  * check.
  */
 export interface McpActivityScope {
@@ -291,5 +292,5 @@ export function mcpActivityFilterSql(alias: string, param: string): string {
   const scope = `${param}::text[]`;
   return `(${mcpActivityKeySql(alias)} = (${scope})[2]
            AND (NULLIF(${alias}.metadata->>'mcp_conversation_id', '') IS NULL
-                OR COALESCE(${alias}.created_by::text, ${alias}.metadata->'initiator'->>'user_id') = (${scope})[1]))`;
+                OR COALESCE(${alias}.created_by::text, ${alias}.metadata->'initiator'->>'user_id', ${alias}.metadata->>'mcp_user_id') = (${scope})[1]))`;
 }
