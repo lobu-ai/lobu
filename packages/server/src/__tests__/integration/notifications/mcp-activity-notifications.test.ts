@@ -11,6 +11,7 @@ import {
   markAllAsRead,
   markAsRead,
 } from '../../../notifications/service';
+import { notifyActionApprovalNeeded } from '../../../notifications/triggers';
 import { listOrgActivity } from '../../../tools/admin/manage_operations/activity-feed';
 import { notify } from '../../../tools/admin/notify';
 import { getContent } from '../../../tools/get_content';
@@ -269,6 +270,54 @@ describe('MCP activity notification attribution', () => {
     expect(result.content.map((item) => item.title)).not.toContain(
       'Other ChatGPT conversation notification'
     );
+  });
+
+  it('keeps notifications in their activity through the calling owner, not the transport list', async () => {
+    // The conversation's recorded transports do not include this one, so only
+    // the notification's owner ties it to the activity.
+    const unlistedTransport = conversationContext(ownerId, { mcpSessionId: 'unlisted-transport' });
+    await createNotificationForUsers([ownerId], {
+      organizationId,
+      type: 'generic',
+      title: 'Owned notification on an unlisted transport',
+      mcpActivity: currentMcpActivityAttribution(unlistedTransport),
+    });
+    // An approval re-notified from run metadata persisted before the activity
+    // carried its owner: the verified requester stands in.
+    const { userId: _legacyMissing, ...legacyActivity } =
+      currentMcpActivityAttribution(unlistedTransport)!;
+    const [card] = await getDb()<Array<{ id: number }>>`
+      SELECT id FROM events WHERE organization_id = ${organizationId} ORDER BY id DESC LIMIT 1
+    `;
+    await notifyActionApprovalNeeded({
+      orgId: organizationId,
+      runId: 987_654_321,
+      actionKey: 'run',
+      connectionName: 'Legacy approval connection',
+      eventId: Number(card.id),
+      requesterUserId: ownerId,
+      mcpActivity: legacyActivity,
+      operation: { name: 'Legacy approval', input: {} },
+    });
+    // Another user's notification under the same host conversation id.
+    await createNotificationForUsers([otherOwnerId], {
+      organizationId,
+      type: 'generic',
+      title: 'Other owner notification on a shared host id',
+      mcpActivity: currentMcpActivityAttribution(
+        conversationContext(otherOwnerId, { mcpSessionId: 'other-owner-transport' })
+      ),
+    });
+
+    const result = await getContent(
+      { client_ids: [clientId], mcp_activity_id: conversationId, limit: 100 } as never,
+      {} as never,
+      conversationContext(ownerId)
+    );
+    const titles = result.content.map((item) => item.title);
+    expect(titles).toContain('Owned notification on an unlisted transport');
+    expect(titles).toContain('Action "run" needs approval');
+    expect(titles).not.toContain('Other owner notification on a shared host id');
   });
 
   it('does not guess legacy notification provenance from a linked proposal', async () => {
