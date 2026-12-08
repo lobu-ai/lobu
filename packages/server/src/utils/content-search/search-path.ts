@@ -54,6 +54,7 @@ import {
   INTERNAL_OPS_EXCLUSION_SQL,
   buildFinalSelect,
   deduplicateWithClassifications,
+  mcpActivityKeySql,
   operationalTrailExclusionSql,
 } from './sql-fragments';
 import { buildSemanticTypeFilterSql } from './params';
@@ -504,7 +505,7 @@ export async function searchContentBySingleQuery(
           AND ($10::text IS NULL OR f.interaction_status = $10::text)
           AND ($11::text IS NULL OR f.metadata->>'agent_id' = $11::text)
           AND ($12::text[] IS NULL OR f.client_id = ANY($12::text[]))
-          AND ($13::text[] IS NULL OR f.metadata->>'mcp_session_id' = ANY($13::text[]))
+          AND ($13::text IS NULL OR ${mcpActivityKeySql('f')} = $13::text)
           ${excludeClause.sql}
           ${producedClause.sql}
           ${analyzedClause.sql}
@@ -968,9 +969,8 @@ export async function searchContentBySingleQuery(
     options.client_id
       ? pgTextArray(Array.isArray(options.client_id) ? options.client_id : [options.client_id])
       : null,
-    // Slot $13 — exact MCP host-conversation transport ids. Preserve [] as
-    // an empty Postgres array so a corrupt/title-only projection fails closed.
-    options.mcp_session_ids !== undefined ? pgTextArray(options.mcp_session_ids) : null,
+    // Slot $13 — exact MCP activity key (`mcpActivityKeySql`).
+    options.mcp_activity_key ?? null,
     ...orgScope.params,
     ...excludeClause.params,
     ...producedClause.params,

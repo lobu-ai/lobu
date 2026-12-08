@@ -249,3 +249,17 @@ export function deduplicateWithClassifications(rawRows: any[]): ContentSearchRes
   }
   return results;
 }
+
+/**
+ * The MCP activity an event belongs to: its host conversation id when the
+ * client sent one, else its transport session id. Writers stamp both
+ * (`currentMcpActivityEventMetadata`), so this key equals the
+ * `mcp_client_conversations.conversation_id` of the activity that wrote the
+ * event, for conversation and session activities alike.
+ *
+ * Keep the text identical to the `events_mcp_activity` index expression, or
+ * the planner cannot use it.
+ */
+export function mcpActivityKeySql(alias: string): string {
+  return `COALESCE(NULLIF(${alias}.metadata->>'mcp_conversation_id', ''), NULLIF(${alias}.metadata->>'mcp_session_id', ''))`;
+}

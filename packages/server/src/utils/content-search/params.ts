@@ -8,6 +8,7 @@ import { pgTextArray } from '../../db/client';
 import {
   RECALL_BOOKKEEPING_EXCLUSION_SQL,
   INTERNAL_OPS_EXCLUSION_SQL,
+  mcpActivityKeySql,
   operationalTrailExclusionSql,
 } from './sql-fragments';
 import type { ContentSearchOptions } from './types';
@@ -64,9 +65,8 @@ export function buildStandardParams(
     options.client_id
       ? pgTextArray(Array.isArray(options.client_id) ? options.client_id : [options.client_id])
       : null,
-    // Slot $13 — exact MCP conversation transport scope. Unlike ordinary
-    // optional arrays, an empty array is load-bearing: it must match nothing.
-    options.mcp_session_ids !== undefined ? pgTextArray(options.mcp_session_ids) : null,
+    // Slot $13 — exact MCP activity key (`mcpActivityKeySql`).
+    options.mcp_activity_key ?? null,
   ];
 }
 
@@ -105,7 +105,7 @@ export function buildStandardWhereSql(
           AND ($10::text IS NULL OR f.interaction_status = $10::text)
           AND ($11::text IS NULL OR f.metadata->>'agent_id' = $11::text)
           AND ($12::text[] IS NULL OR f.client_id = ANY($12::text[]))
-          AND ($13::text[] IS NULL OR f.metadata->>'mcp_session_id' = ANY($13::text[]))`;
+          AND ($13::text IS NULL OR ${mcpActivityKeySql('f')} = $13::text)`;
 }
 
 /**
@@ -172,7 +172,7 @@ export function appendStandardEventFilters(
     | 'interaction_status'
     | 'agent_id'
     | 'client_id'
-    | 'mcp_session_ids'
+    | 'mcp_activity_key'
     | 'exclude_workspace_audit'
     | 'exclude_operational_trail'
     | 'exclude_internal_ops'
@@ -249,9 +249,9 @@ export function appendStandardEventFilters(
     params.push(pgTextArray(clientIds));
     conditions.push(`${alias}.client_id = ANY($${params.length}::text[])`);
   }
-  if (filters.mcp_session_ids !== undefined) {
-    params.push(pgTextArray(filters.mcp_session_ids));
-    conditions.push(`${alias}.metadata->>'mcp_session_id' = ANY($${params.length}::text[])`);
+  if (filters.mcp_activity_key !== undefined) {
+    params.push(filters.mcp_activity_key);
+    conditions.push(`${mcpActivityKeySql(alias)} = $${params.length}::text`);
   }
   const resource = buildEventResourceFilterClause(filters, params.length + 1);
   conditions.push(...resource.conditions);

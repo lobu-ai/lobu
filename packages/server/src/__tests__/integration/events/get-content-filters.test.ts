@@ -519,6 +519,8 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
     clientId: string;
     title: string;
     sessionId: string;
+    /** The host conversation the call ran in, stamped as every writer does. */
+    conversationId?: string;
     score: number;
     occurredAt: Date;
   }): Promise<{ id: number; title: string }> {
@@ -538,7 +540,10 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
         ${opts.title},
         'content',
         'test.mcp-conversation',
-        ${sql.json({ mcp_session_id: opts.sessionId })},
+        ${sql.json({
+          mcp_session_id: opts.sessionId,
+          ...(opts.conversationId ? { mcp_conversation_id: opts.conversationId } : {}),
+        })},
         ${opts.clientId},
         ${opts.score},
         ${opts.occurredAt},
@@ -583,6 +588,7 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       clientId,
       title: 'matching historical alpha',
       sessionId: 'transport-old',
+      conversationId: CONVERSATION_ID,
       score: 1,
       occurredAt: t0,
     });
@@ -593,6 +599,7 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       clientId,
       title: 'matching replacement beta',
       sessionId: 'transport-new',
+      conversationId: CONVERSATION_ID,
       score: 2,
       occurredAt: new Date(t0.getTime() + 1000),
     });
@@ -603,6 +610,7 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       clientId,
       title: 'matching current alpha',
       sessionId: 'transport-old',
+      conversationId: CONVERSATION_ID,
       score: 3,
       occurredAt: new Date(t0.getTime() + 2000),
     });
@@ -659,7 +667,7 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
         transport_session_ids, client_id, last_action, call_count
       ) VALUES (
         ${user.id}, ${clientId}, ${CONVERSATION_ID},
-        ${sql.json(['transport-old', 'transport-new'])}, ${clientId}, 'read_knowledge', 1
+        ${sql.json(['transport-new'])}, ${clientId}, 'read_knowledge', 1
       )
     `;
   });

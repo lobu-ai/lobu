@@ -96,10 +96,10 @@ export interface ContentSearchOptions {
   // ids), so "everything ChatGPT did" means every id for that name.
   client_id?: string | string[];
 
-  // Exact MCP host-conversation scope resolved server-side from the existing
-  // materialized conversation identity. Events retain transport ids, so one
-  // host conversation can match several reconnects. `[]` is match-none.
-  mcp_session_ids?: string[];
+  // Exact MCP activity scope resolved server-side from the materialized
+  // activity identity, matched against `mcpActivityKeySql` so one host
+  // conversation covers every transport session it reconnected through.
+  mcp_activity_key?: string;
 
   // Classification options (only JOINs when needed)
   include_classifications?: boolean; // Include classifications in results

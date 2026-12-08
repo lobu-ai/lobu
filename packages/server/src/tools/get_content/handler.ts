@@ -68,7 +68,7 @@ import { GetContentSchema, type GetContentArgs, getIncludeSupersededValidationEr
 import type { ContentRow, GetContentResult, IdRow, ReadKnowledgeItem } from './types';
 import { handleAutomationMode } from './automation-mode';
 import { readAutomationChanges } from './changes';
-import { resolveMcpActivitySessionIds } from './mcp-activity-filter';
+import { resolveMcpActivityKey } from './mcp-activity-filter';
 import { withValidatedArgs } from '../validate-args';
 import { revealSkillApprovalProposals } from '../admin/manage_skills';
 
@@ -426,12 +426,11 @@ async function getContentImpl(
     return readRecordContent(args, ctx);
   }
 
-  // Resolve the existing composite identity after every caller-specific read
-  // policy. Then thread its transport ids through every SQL strategy.
-  // `undefined` means no filter; an empty durable mapping remains an empty
-  // array and therefore matches no events rather than widening to the org.
-  const mcpSessionIds = hasMcpActivityId
-    ? await resolveMcpActivitySessionIds(
+  // Confirm the caller owns the activity after every caller-specific read
+  // policy, then thread its event key through every SQL strategy. `undefined`
+  // means no filter.
+  const mcpActivityKey = hasMcpActivityId
+    ? await resolveMcpActivityKey(
         sql,
         ctx.userId,
         args.client_ids as string[],
@@ -693,7 +692,7 @@ async function getContentImpl(
         sinceDate,
         untilDate,
         visibilityScope,
-        mcpSessionIds,
+        mcpActivityKey,
         excludeWorkspaceAudit,
         excludeOperationalTrail,
         limit,
@@ -709,7 +708,7 @@ async function getContentImpl(
         ...(args.run_ids?.length && { run_ids: args.run_ids }),
         ...(args.agent_id && { agent_id: args.agent_id }),
         ...(args.client_ids?.length && { client_id: args.client_ids }),
-        ...(mcpSessionIds !== undefined && { mcp_session_ids: mcpSessionIds }),
+        ...(mcpActivityKey !== undefined && { mcp_activity_key: mcpActivityKey }),
         ...(effectivePlatform && { platform: effectivePlatform }),
         ...(sinceDate && { since: sinceDate }),
         ...(untilDate && { until: untilDate }),
@@ -773,7 +772,7 @@ async function getContentImpl(
         run_ids: args.run_ids,
         ...(args.agent_id && { agent_id: args.agent_id }),
         ...(args.client_ids?.length && { client_id: args.client_ids }),
-        ...(mcpSessionIds !== undefined && { mcp_session_ids: mcpSessionIds }),
+        ...(mcpActivityKey !== undefined && { mcp_activity_key: mcpActivityKey }),
         visibility_scope: visibilityScope,
         run_id: args.run_id,
         analyzed_by_automation_id: args.analyzed_by_automation_id,
@@ -907,7 +906,7 @@ async function getContentImpl(
         sinceDate,
         untilDate,
         visibilityScope,
-        mcpSessionIds,
+        mcpActivityKey,
         excludeWorkspaceAudit,
         excludeOperationalTrail,
         signal: ctx.abortSignal,
