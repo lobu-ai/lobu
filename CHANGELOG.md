@@ -26,6 +26,23 @@ upgrading. Find them with `list_feeds` (`status: "paused"`) and resume each one
 you want with `update_feed` (`status: "active"`). Re-entering credentials
 through a connect link needs at least one enabled feed on the connection.
 
+## [27.0.0](https://github.com/lobu-ai/lobu/compare/lobu-v26.1.0...lobu-v27.0.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **policies:** one window shape, mode "auto" and typed conditions in policy config ([#5415](https://github.com/lobu-ai/lobu/issues/5415))
+
+### Features
+
+* **policies:** one window shape, mode "auto" and typed conditions in policy config ([#5415](https://github.com/lobu-ai/lobu/issues/5415)) ([bb74bbf](https://github.com/lobu-ai/lobu/commit/bb74bbfd6c31184d4b3659c7f3bfc021812ee837))
+
+
+### Bug Fixes
+
+* **db:** keep events.run_id when the 30-day cleanup deletes a run ([#5413](https://github.com/lobu-ai/lobu/issues/5413)) ([27cdfba](https://github.com/lobu-ai/lobu/commit/27cdfba631436376e6c7b0ee88ecc232429911fd))
+* **mcp:** tell outside clients Lobu can act in the user's browser, computer and apps ([#5412](https://github.com/lobu-ai/lobu/issues/5412)) ([98db0e4](https://github.com/lobu-ai/lobu/commit/98db0e40627a97ecfa1e8d522de565b38e65a146))
+
 ## [26.1.0](https://github.com/lobu-ai/lobu/compare/lobu-v26.0.1...lobu-v26.1.0) (2026-12-08)
 
 
