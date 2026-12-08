@@ -48,6 +48,14 @@ deliberately human-only: changing connector approval policies and approving
 connector runs. Approval policy belongs to the organization, not connector code
 or connection configuration.
 
+Worked example: Floo (`examples/floo/README.md`) is a remote MCP server
+installed with no connector code at all: `install_connector` with
+`mcp_url: "https://api.getfloo.com/mcp"` (Streamable HTTP, OAuth or a
+`FLOO_KEY` bearer token), then `test`, then a first read. Floo runs
+agents' production web apps (hosting, Postgres, auth, scheduled jobs,
+storage), so its 40 tools (for example `list_apps`, `plan_deploy`,
+`get_logs`, `set_env_var`) surface through the proxied connector.
+
 ## The contract
 
 A connector default-exports either a `defineConnector({ ... })` spec or a class
