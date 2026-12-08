@@ -56,8 +56,8 @@ describe('MCP activity actor identity', () => {
     expect(rows.find(row => row.user_id === otherUserId)).toMatchObject({
       title: 'Other private conversation', call_count: 1, failed_count: 1, transport_session_ids: [second.mcpSessionId],
     });
-    expect(await resolveMcpActivityScope(getDb(), userId, [clientId], 'shared-host-id')).toEqual({ userId, activityId: 'shared-host-id' });
-    expect(await resolveMcpActivityScope(getDb(), otherUserId, [clientId], 'shared-host-id')).toEqual({ userId: otherUserId, activityId: 'shared-host-id' });
+    expect(await resolveMcpActivityScope(getDb(), userId, [clientId], 'shared-host-id')).toEqual({ userId, activityId: 'shared-host-id', kind: 'conversation' });
+    expect(await resolveMcpActivityScope(getDb(), otherUserId, [clientId], 'shared-host-id')).toEqual({ userId: otherUserId, activityId: 'shared-host-id', kind: 'conversation' });
     await expect(resolveMcpActivityScope(getDb(), null, [clientId], 'shared-host-id')).rejects.toThrow(/not found/i);
     // Action cards go to other people (approvers, notify recipients), so the
     // private, agent-written conversation title must never be the provenance.

@@ -815,6 +815,63 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
     expect(result.content.map((item) => item.title)).toEqual(['session notification']);
   });
 
+  it('keeps a reviewed card with its requester and rejects a conversation named after another session', async () => {
+    const sql = getTestDb();
+    const reviewer = await createTestUser({ email: 'conversation-filter-reviewer@example.com' });
+    const owner = ctx.userId!;
+    const activity = async (conversationId: string, sessionIds: string[]) => {
+      await sql`
+        INSERT INTO mcp_client_conversations (
+          user_id, client_identity, conversation_id,
+          transport_session_ids, client_id, last_action, call_count
+        ) VALUES (
+          ${owner}, ${clientId}, ${conversationId},
+          ${sql.json(sessionIds)}, ${clientId}, 'read_knowledge', 1
+        )
+      `;
+      const result = await getContent(
+        { entity_id: entityId, client_ids: [clientId], mcp_activity_id: conversationId, limit: 100 } as never,
+        {} as never,
+        ctx
+      );
+      return result.content.map((item) => item.title);
+    };
+
+    // Another member decided the requester's approval and became the card's
+    // author; the card still belongs to the requester's conversation.
+    await insertEvent({
+      organizationId: ctx.organizationId!,
+      entityId,
+      connectionId,
+      clientId,
+      title: 'reviewed approval card',
+      sessionId: 'reviewed-transport',
+      conversationId: 'reviewed-conversation',
+      createdBy: reviewer.id,
+      initiatorUserId: owner,
+      score: 1,
+      occurredAt: new Date('2026-08-03T00:00:00Z'),
+    });
+    expect(await activity('reviewed-conversation', ['reviewed-transport'])).toEqual([
+      'reviewed approval card',
+    ]);
+
+    // A host conversation id is caller-chosen: naming one after another
+    // user's transport session must not pull in that user's session events.
+    await insertEvent({
+      organizationId: ctx.organizationId!,
+      entityId,
+      connectionId,
+      clientId,
+      title: 'reviewer session event',
+      sessionId: 'reviewer-transport',
+      createdBy: reviewer.id,
+      score: 1,
+      occurredAt: new Date('2026-08-04T00:00:00Z'),
+    });
+    expect(await activity('reviewer-transport', ['caller-transport'])).toEqual([]);
+  });
+
   it('fails closed for incomplete or unknown activity identities', async () => {
     await expect(
       getContent(

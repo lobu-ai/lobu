@@ -262,21 +262,27 @@ export function deduplicateWithClassifications(rawRows: any[]): ContentSearchRes
  */
 /**
  * One owner's MCP activity: the events stamped with its activity key (the host
- * conversation id, else the transport session id). A host chooses its
- * conversation ids, so two users can share one; a conversation-keyed event
- * must also belong to the owner: its author, the user who initiated an
- * author-less operation, or the user whose MCP call sent an author-less
- * notification (`mcp_user_id`). A session id is minted per user and needs no owner
- * check.
+ * conversation id, else the transport session id).
+ *
+ * - A session activity is keyed by a transport session Lobu minted for its
+ *   owner, so its events are those carrying that session and no host
+ *   conversation id.
+ * - A conversation activity is keyed by an id the host chose, which two users
+ *   can share and a caller can set to any string (even another user's
+ *   session id). Its events must also belong to the owner: the user whose MCP
+ *   call wrote them (`mcp_user_id`), the user who initiated the operation, or
+ *   else the author. Stamps come before the author because a reviewer who
+ *   decides an approval becomes its card's author.
  */
 export interface McpActivityScope {
   userId: string;
   activityId: string;
+  kind: 'conversation' | 'session';
 }
 
-/** Bind a scope as one `text[]` parameter: [owner, activity key]. */
+/** Bind a scope as one `text[]` parameter: [owner, activity key, kind]. */
 export function mcpActivityScopeParam(scope: McpActivityScope): string {
-  return pgTextArray([scope.userId, scope.activityId]);
+  return pgTextArray([scope.userId, scope.activityId, scope.kind]);
 }
 
 function mcpActivityKeySql(alias: string): string {
@@ -291,6 +297,8 @@ function mcpActivityKeySql(alias: string): string {
 export function mcpActivityFilterSql(alias: string, param: string): string {
   const scope = `${param}::text[]`;
   return `(${mcpActivityKeySql(alias)} = (${scope})[2]
-           AND (NULLIF(${alias}.metadata->>'mcp_conversation_id', '') IS NULL
-                OR COALESCE(${alias}.created_by::text, ${alias}.metadata->'initiator'->>'user_id', ${alias}.metadata->>'mcp_user_id') = (${scope})[1]))`;
+           AND CASE WHEN (${scope})[3] = 'session'
+             THEN NULLIF(${alias}.metadata->>'mcp_conversation_id', '') IS NULL
+             ELSE COALESCE(${alias}.metadata->>'mcp_user_id', ${alias}.metadata->'initiator'->>'user_id', ${alias}.created_by::text) = (${scope})[1]
+           END)`;
 }
