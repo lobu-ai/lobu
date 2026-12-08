@@ -26,6 +26,54 @@ upgrading. Find them with `list_feeds` (`status: "paused"`) and resume each one
 you want with `update_feed` (`status: "active"`). Re-entering credentials
 through a connect link needs at least one enabled feed on the connection.
 
+## [26.1.0](https://github.com/lobu-ai/lobu/compare/lobu-v26.0.1...lobu-v26.1.0) (2026-12-08)
+
+
+### Features
+
+* **auth:** name the granted scopes in the userinfo insufficient_scope 403 ([#5402](https://github.com/lobu-ai/lobu/issues/5402)) ([2c6b970](https://github.com/lobu-ai/lobu/commit/2c6b970b7773162525ba96b308cfd7304e3af7bc))
+* **cli:** apply custom policy files declared with policyFromFile ([#5383](https://github.com/lobu-ai/lobu/issues/5383)) ([c4997d9](https://github.com/lobu-ai/lobu/commit/c4997d9144f16c5fb3d43b472068f36d3d5b5f7d))
+* **cli:** apply policies declared in lobu.config by key ([#5370](https://github.com/lobu-ai/lobu/issues/5370)) ([98cf61d](https://github.com/lobu-ai/lobu/commit/98cf61d1008af1a9399b24879d0589d543bef535))
+* **cli:** declare a rule's code condition with policyFromFile ([#5390](https://github.com/lobu-ai/lobu/issues/5390)) ([239f795](https://github.com/lobu-ai/lobu/commit/239f795f3315648767d0e77b1dd15fd8f638f943))
+* **cli:** declare per-person, distinct-value and minimum-gap usage limits in lobu.config ([#5387](https://github.com/lobu-ai/lobu/issues/5387)) ([7109fdd](https://github.com/lobu-ai/lobu/commit/7109fdd70bd3e0a7b5f6f719aaa71a9029ecdc3f))
+* **cli:** scope a project's policy keys and prune to its id ([#5405](https://github.com/lobu-ai/lobu/issues/5405)) ([1b846f1](https://github.com/lobu-ai/lobu/commit/1b846f175beee3ead8eabb0326bde23a4fa32fd8))
+* **cli:** validate every policy write with a dry run before lobu apply writes any ([#5409](https://github.com/lobu-ai/lobu/issues/5409)) ([bca3c70](https://github.com/lobu-ai/lobu/commit/bca3c7032002f03d39b039608e9b9453ca391b28))
+* **connectors:** bundle the Google Search Console connector ([#5381](https://github.com/lobu-ai/lobu/issues/5381)) ([5c67e5d](https://github.com/lobu-ai/lobu/commit/5c67e5dd574ead3bce890f324f1f27868c6baca8))
+* **policies:** accept a project-scoped config_key as &lt;project-id&gt;/&lt;key&gt; ([#5404](https://github.com/lobu-ai/lobu/issues/5404)) ([79636ea](https://github.com/lobu-ai/lobu/commit/79636eafb82767e215df011bec13ae9430d8d2f3))
+* **policies:** after an action, block actions in the same conversation ([#5388](https://github.com/lobu-ai/lobu/issues/5388)) ([a265afc](https://github.com/lobu-ai/lobu/commit/a265afcb055a7b8dc49cb83349bee339779a9fda))
+* **policies:** bump Owletto for the Policies UI batch and link the API tokens screen ([#5398](https://github.com/lobu-ai/lobu/issues/5398)) ([b5e3ce0](https://github.com/lobu-ai/lobu/commit/b5e3ce006cb38b91f5a6864849f1eea3d1c7d542))
+* **policies:** custom policy files for usage limits ([#5375](https://github.com/lobu-ai/lobu/issues/5375)) ([beb74c3](https://github.com/lobu-ai/lobu/commit/beb74c362273d5bd2a630fab012e7b8e3b14ccbd))
+* **policies:** dry-run every policy collection write with ?dry_run=1 ([#5407](https://github.com/lobu-ai/lobu/issues/5407)) ([0868337](https://github.com/lobu-ai/lobu/commit/0868337d38ca50a9d831c3f4cd12427dc8156dad))
+* **policies:** every-agent rules and connection targets in lobu.config ([#5391](https://github.com/lobu-ai/lobu/issues/5391)) ([bfe0916](https://github.com/lobu-ai/lobu/commit/bfe0916a65b37c2df88ba5bd297abecd7c0fea76))
+* **policies:** key rules declared in lobu.config, read-only outside lobu apply ([#5368](https://github.com/lobu-ai/lobu/issues/5368)) ([e41824e](https://github.com/lobu-ai/lobu/commit/e41824e1104043b7d89234f111fbef3184b13783))
+* **policies:** per-person, distinct-value and minimum-gap usage limits ([#5385](https://github.com/lobu-ai/lobu/issues/5385)) ([43926c7](https://github.com/lobu-ai/lobu/commit/43926c7458e7ea98cb23987f61ae724dd04c1e12))
+* **policies:** return unreadable limits' targets and a failed file's error on its refusal card ([#5403](https://github.com/lobu-ai/lobu/issues/5403)) ([11ce7c8](https://github.com/lobu-ai/lobu/commit/11ce7c8e6a6fad7dcabf2fe92697feb1e4ebf37d))
+
+
+### Bug Fixes
+
+* **auth:** provision social-login connectors only for workspace members ([#5371](https://github.com/lobu-ai/lobu/issues/5371)) ([7530556](https://github.com/lobu-ai/lobu/commit/7530556090482559932f99ce5341ab193a40561a))
+* **auth:** read app-install env credentials only for catalog-declared routes ([#5379](https://github.com/lobu-ai/lobu/issues/5379)) ([046cc1b](https://github.com/lobu-ai/lobu/commit/046cc1b1c3e1cbe31d71a456a30b90f45a374210))
+* **auth:** read OAuth client env only for catalog-declared routes ([#5373](https://github.com/lobu-ai/lobu/issues/5373)) ([cdaa1c4](https://github.com/lobu-ai/lobu/commit/cdaa1c47e9d56e1f40bd6311916ef287b6c5af0b))
+* **auth:** withhold copied deployment OAuth clients from non-catalog routes ([#5380](https://github.com/lobu-ai/lobu/issues/5380)) ([20a3164](https://github.com/lobu-ai/lobu/commit/20a3164cbe25e0cc5c4382647e46f5da33bbcefc))
+* **cli:** accept dependency-free projects and scope-limited tokens ([#5392](https://github.com/lobu-ai/lobu/issues/5392)) ([16dddc2](https://github.com/lobu-ai/lobu/commit/16dddc25a2dfa6abf38f205fc25b8daafb852be6))
+* **feeds:** code an offline feed read as unavailable and remind the owner of a late site grant ([#5384](https://github.com/lobu-ai/lobu/issues/5384)) ([be1cbc5](https://github.com/lobu-ai/lobu/commit/be1cbc55acb7b147e0645fbd6d7f6c533c53cd25))
+* **gmail:** mark drafts in get_thread and build threaded reply drafts ([#5401](https://github.com/lobu-ai/lobu/issues/5401)) ([ec21b42](https://github.com/lobu-ai/lobu/commit/ec21b42f9bd4302c9b8726b48ed454b777b48cae))
+* **knowledge:** probe queued events by primary key in pending reads ([#5361](https://github.com/lobu-ai/lobu/issues/5361)) ([fd5abce](https://github.com/lobu-ai/lobu/commit/fd5abce931bb917c590b20e8cb70559145016509))
+* **lobu-team:** page critical issues and retain qualifying deferrals ([#5396](https://github.com/lobu-ai/lobu/issues/5396)) ([4890c96](https://github.com/lobu-ai/lobu/commit/4890c964e86a6c8bd45c01202ee4a010a1394368))
+* **notifications:** send an unfinished connection's site-access reminder to the connection ([#5349](https://github.com/lobu-ai/lobu/issues/5349)) ([5fc6e2c](https://github.com/lobu-ai/lobu/commit/5fc6e2cd8f833002312579daf747a2b2f6ddc39a))
+* **onboarding:** lead with a memory-first prompt and save untyped memories as notes ([#5366](https://github.com/lobu-ai/lobu/issues/5366)) ([30b1419](https://github.com/lobu-ai/lobu/commit/30b14193060ae1dbd4ef72da02d9d10d43067c13))
+* **operations:** name the owner's other online browser when a bound browser is offline ([#5358](https://github.com/lobu-ai/lobu/issues/5358)) ([bd8e7ad](https://github.com/lobu-ai/lobu/commit/bd8e7add55d7fc07969f83166c90349d9b506e48))
+* **operations:** re-admit approved gateway runs after a usage-limit lock timeout ([#5367](https://github.com/lobu-ai/lobu/issues/5367)) ([03b0850](https://github.com/lobu-ai/lobu/commit/03b085088cf474fc04213324a9b475a81266f639))
+* **policies:** a declared schema rule owns only its action ([#5394](https://github.com/lobu-ai/lobu/issues/5394)) ([68f84f8](https://github.com/lobu-ai/lobu/commit/68f84f8e07b8a943c30737d1a8caf4d3a7a6faeb))
+* **policies:** custom entries keep call history from lobu.config; one rule-change hint through run_sdk ([#5397](https://github.com/lobu-ai/lobu/issues/5397)) ([4ce7563](https://github.com/lobu-ai/lobu/commit/4ce756313369bcfdc0f42f35d4b3c1869118fdbe))
+* **policies:** harden usage-limit refusals, unreadable limits and counter locks ([#5354](https://github.com/lobu-ai/lobu/issues/5354)) ([881381d](https://github.com/lobu-ai/lobu/commit/881381d69e2c72579f1d606847805302bc159faa))
+* **policies:** preview code conditions and people truthfully, surface policy errors ([#5393](https://github.com/lobu-ai/lobu/issues/5393)) ([c48d6ff](https://github.com/lobu-ai/lobu/commit/c48d6ff1289a06ef01fabe6662bce1efbcb68398))
+* **policies:** run record write rules without an SDK bridge ([#5351](https://github.com/lobu-ai/lobu/issues/5351)) ([8537d04](https://github.com/lobu-ai/lobu/commit/8537d040ffaaa9629afbeffebf3b919828e7f6b7))
+* **policies:** surface claim-time block reasons and one usage-limit refusal text ([#5364](https://github.com/lobu-ai/lobu/issues/5364)) ([58e2c3a](https://github.com/lobu-ai/lobu/commit/58e2c3a1b35f3757d875fcb1f1282be0d45d64da))
+* **search:** favor concentrated keyword matches in hybrid recall ([#5360](https://github.com/lobu-ai/lobu/issues/5360)) ([49f97ea](https://github.com/lobu-ai/lobu/commit/49f97eaaa12ef30352248d6c44a6c28e59620127))
+* **worker-api:** never let a worker claim a run parked for admission retry ([#5369](https://github.com/lobu-ai/lobu/issues/5369)) ([9c46d41](https://github.com/lobu-ai/lobu/commit/9c46d4145db647f732e65f272935b5616d1653f8))
+
 ## [26.0.1](https://github.com/lobu-ai/lobu/compare/lobu-v26.0.0...lobu-v26.0.1) (2026-12-06)
 
 
