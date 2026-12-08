@@ -751,7 +751,7 @@ export default defineConfig({ agents: [a], automations: [defineAutomation({ agen
     mkdirSync(join(dir, "policies"));
     writeFileSync(
       join(dir, "policies", "bulk.ts"),
-      `export default ({ call }) => call.input.mode === "bulk" ? { key: "bulk", max: 20, window: { kind: "fixed", seconds: 3600 } } : null;\n`
+      `export default ({ call }) => call.input.mode === "bulk" ? { key: "bulk", max: 20, window: { seconds: 3600 } } : null;\n`
     );
     const config = (file: string) =>
       [

@@ -48,8 +48,6 @@ const configFields = {
   keep_call_history: z.boolean(),
 };
 
-/** A custom policy file's window. */
-export const quotaWindowInput = z.discriminatedUnion("kind", [fixedWindow.strict(), calendarWindow.strict()]);
 export const quotaConfig = z
   .object({
     ...configFields,
@@ -64,6 +62,34 @@ const storedQuotaConfig = z.object({
   targets: z.array(target).min(1).max(50),
   window: z.discriminatedUnion("kind", [fixedWindow, calendarWindow, gapWindow]),
 });
+const POLICY_FILE_WINDOWS = '{ calendar: "day" | "week" | "month", timezone? } or { seconds }';
+const policyFileCalendar = z
+  .object({ calendar: calendarWindow.shape.unit, timezone: calendarWindow.shape.timezone.optional() })
+  .strict();
+const policyFileFixed = z.object({ seconds: fixedWindow.shape.seconds }).strict();
+
+/**
+ * A custom policy file's window, in lobu.config's shape: `{ calendar,
+ * timezone? }` (default UTC) or `{ seconds }`, read into the stored window. A
+ * file cannot return a minimum gap, and the stored `{ kind, ... }` shape is
+ * refused, naming the shape to return.
+ */
+export function policyFileWindow(raw: unknown): { window: QuotaRule["window"] } | { error: string } {
+  const at = "result.window";
+  const record = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+  if (record?.kind === "gap")
+    return { error: `${at}: a custom policy file cannot return a minimum gap; return ${POLICY_FILE_WINDOWS}.` };
+  if (!record || "kind" in record || !("calendar" in record || "seconds" in record))
+    return { error: `${at}: return ${POLICY_FILE_WINDOWS}.` };
+  if ("calendar" in record) {
+    const calendar = policyFileCalendar.safeParse(record);
+    if (!calendar.success) return { error: quotaIssues(calendar.error, at) };
+    return { window: { kind: "calendar", unit: calendar.data.calendar, timezone: calendar.data.timezone ?? "UTC" } };
+  }
+  const fixed = policyFileFixed.safeParse(record);
+  return fixed.success ? { window: { kind: "fixed", seconds: fixed.data.seconds } } : { error: quotaIssues(fixed.error, at) };
+}
+
 /** A usage limit's options that cannot be combined, or null. Checked on write and on read. */
 export function usageLimitProblem(rule: Pick<QuotaRule, "max_calls" | "window" | "count_by">): string | null {
   if (rule.window.kind !== "gap") return null;

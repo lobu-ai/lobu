@@ -1406,6 +1406,64 @@ export default defineConfig({
     );
   });
 
+  test("writes mode auto as the Auto effect with typed conditions, and refuses mode allow before any write", async () => {
+    const declared = (mode: string) => `[
+    { key: "auto-contact-reads", kind: "rule", connector: "hubspot", operation: "get_contact", mode: "${mode}",
+      when: [{ field: "/id", op: "exists" }, { scan: "pii", field: "/note" }, { classify: "topic", field: "/note", is: ["sales"], model: "synthetic/first" }] },
+    { key: "auto-update-types", kind: "schema_rule", action: "update_type", mode: "${mode}" },
+  ]`;
+    const applied = policyFetch();
+    await runApply(mkProject(config("", declared("auto"))), applied.stub);
+    expect(applied.writes).toEqual(
+      expect.arrayContaining([
+        {
+          method: "PUT",
+          url: "/api/acme/write-permissions/connector-actions",
+          body: {
+            revision: revision("a"),
+            rules: [
+              PAGE_RULE,
+              OLD_RULE,
+              {
+                connector_key: "hubspot",
+                operation_key: "hubspot::get_contact",
+                effect: "auto",
+                when: [
+                  { field: "/id", op: "exists" },
+                  { scan: "pii", field: "/note" },
+                  {
+                    classify: "topic",
+                    field: "/note",
+                    is: ["sales"],
+                    model: "synthetic/first",
+                  },
+                ],
+                config_key: "auto-contact-reads",
+              },
+            ],
+          },
+        },
+        {
+          method: "PUT",
+          url: "/api/acme/write-permissions",
+          body: {
+            resource_class: "entity_schema",
+            effects: { update_type: "auto" },
+            config_key: "auto-update-types",
+          },
+        },
+      ])
+    );
+    const refused = policyFetch();
+    await expect(
+      runApply(mkProject(config("", declared("allow"))), refused.stub)
+    ).rejects.toThrow(
+      'Policy "auto-contact-reads": mode must be one of auto, ask, check, log, block.'
+    );
+    expect(refused.writes).toEqual([]);
+    expect(refused.dryRuns).toEqual([]);
+  });
+
   test("plans creates, updates, noops and drift without writing", async () => {
     const dir = mkProject(config());
     const { stub, writes } = policyFetch();

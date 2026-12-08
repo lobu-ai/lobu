@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createAjv, formatAjvError } from "@lobu/core/ajv";
 import { z } from "zod";
-import { type CustomQuotaRule, quotaWindowInput } from "../authz/operation-quota";
+import { type CustomQuotaRule, policyFileWindow, type QuotaRule } from "../authz/operation-quota";
 import { runScript } from "../sandbox/run-script";
 import { compileSource, SourceCompileError } from "../utils/compiler-core";
 import { codeConditionHash, type PolicyCallFacts, type PolicyCodeRequest, type PolicyCodeResult } from "../authz/policy-code";
@@ -14,6 +14,9 @@ import type { PolicyCall } from "./policy";
  *   export const description = "Count only bulk exports";
  *   export const configSchema = { type: "object", ... };
  *   export default ({ call, config }) => ({ key, max, window, once? }) | null;
+ *
+ * `window` has lobu.config's shape, `{ calendar, timezone? }` or `{ seconds }`
+ * (`policyFileWindow`); the server stores it in its own `{ kind, ... }` shape.
  *
  * It runs in the V8 isolate with no SDK, so it cannot keep state, call APIs or
  * touch another entry's counter. `call.now` reaches it as an ISO string and
@@ -34,11 +37,11 @@ const policyLimit = z
   .object({
     key: z.string().min(1).max(128),
     max: z.number().int().min(1).max(10000),
-    window: quotaWindowInput,
+    window: z.unknown(),
     once: z.unknown().optional(),
   })
   .strict();
-type CustomPolicyLimit = z.infer<typeof policyLimit>;
+type CustomPolicyLimit = Omit<z.infer<typeof policyLimit>, "window"> & { window: QuotaRule["window"] };
 /**
  * One evaluation: the file's limit (or null), or the error that stopped it.
  * A `fatal` error means the entry itself cannot be used (its source no longer
@@ -321,9 +324,13 @@ export async function runCustomPolicy(
   if (typeof envelope.invalid === "string") return { error: envelope.invalid };
   if (envelope.value === null) return { limit: null, description };
   const parsed = policyLimit.safeParse(envelope.value);
-  if (parsed.success) return { limit: parsed.data, description };
-  const issue = parsed.error.issues[0]!;
-  return { error: `The policy returned an invalid limit: ${["result", ...issue.path].join(".")}: ${issue.message}` };
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]!;
+    return { error: `The policy returned an invalid limit: ${["result", ...issue.path].join(".")}: ${issue.message}` };
+  }
+  const window = policyFileWindow(parsed.data.window);
+  if ("error" in window) return { error: `The policy returned an invalid limit: ${window.error}` };
+  return { limit: { ...parsed.data, window: window.window }, description };
 }
 
 /**

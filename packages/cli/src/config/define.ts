@@ -1134,15 +1134,49 @@ export function skillFromFile(path: string, opts?: { name?: string }): Skill {
 
 // ── Policies ───────────────────────────────────────────────────────────────
 
-/** What happens to a matching call, as the Policies page names it. */
-export type PolicyMode = "allow" | "ask" | "check" | "log" | "block";
+/** What happens to a matching call, as the Policies page names it: Auto, Ask first, Check, Log or Block. */
+export type PolicyMode = "auto" | "ask" | "check" | "log" | "block";
 
 /**
- * A condition on the call's input, the same shape the Policies page writes
- * (`{ field: "/to", op: "ends_with", value: "@acme.com" }`,
- * `{ scan: "secrets", field: "/body" }`, …). All conditions must hold.
+ * Compares the value at `field`, a JSON pointer into the call's input (`""`
+ * is the whole input). A missing field makes every op but `exists` false.
+ * `in` / `not_in` take a non-empty list, `ends_with` / `not_ends_with` a
+ * non-empty string, and `exists` no value; a value is at most 4 KB of JSON.
  */
-export type PolicyCondition = Record<string, unknown>;
+export type PolicyFieldCondition =
+  | { field: string; op: "exists" }
+  | { field: string; op: "in" | "not_in"; value: unknown[] }
+  | { field: string; op: "ends_with" | "not_ends_with"; value: string }
+  | { field: string; op: "eq" | "neq" | "contains"; value: unknown };
+
+/** Runs the shared secret or PII detector on the value at `field`. */
+export interface PolicyScanCondition {
+  scan: "secrets" | "pii";
+  field: string;
+}
+
+/**
+ * Asks the workspace classifier `classify` whether the text at `field` is one
+ * of `is` (distinct labels). Without `model`, the workspace default model is
+ * pinned when the rule is first stored.
+ */
+export interface PolicyClassifyCondition {
+  classify: string;
+  field: string;
+  is: string[];
+  model?: string;
+}
+
+/**
+ * A condition on the call's input, the same ones the Policies page writes,
+ * for example `{ field: "/to", op: "ends_with", value: "@acme.com" }` or
+ * `{ scan: "secrets", field: "/body" }`. A rule holds 1 to 8 conditions, at
+ * most 2 of them classify, and all must hold.
+ */
+export type PolicyCondition =
+  | PolicyFieldCondition
+  | PolicyScanCondition
+  | PolicyClassifyCondition;
 
 /**
  * A permission rule's code condition: a policy file whose default export gets
@@ -1245,7 +1279,7 @@ export interface PolicySource {
  * export const configSchema = { type: "object", required: ["max"],
  *   properties: { max: { type: "integer", minimum: 1, maximum: 10000 } } };
  * export default ({ call, config }) => call.input.mode === "bulk"
- *   ? { key: "bulk", max: config.max, window: { kind: "calendar", unit: "day", timezone: "UTC" } }
+ *   ? { key: "bulk", max: config.max, window: { calendar: "day", timezone: "UTC" } }
  *   : null;
  *
  * // lobu.config.ts
@@ -1255,6 +1289,8 @@ export interface PolicySource {
  * The file runs in Lobu's isolate with no SDK and 50 ms per call. It returns at
  * most one `{ key, max, window, once? }` for the call, or `null` to leave it
  * uncounted; anything else is an error, which refuses the call under Block.
+ * `window` has a usage limit's shape, `{ calendar, timezone? }` or
+ * `{ seconds }`; a file cannot return a minimum gap.
  * With `once`, each different value counts once per window (`once: null`
  * leaves the call uncounted).
  */
@@ -1305,6 +1341,7 @@ export interface PermissionRulePolicy extends PolicyEntryBase {
   note?: string;
   /** Applies only where at least this audience sees the result. */
   audience?: "workspace" | "external";
+  /** 1 to 8 conditions that must all hold; at most one is a {@link PolicyCodeCondition}. */
   when?: Array<PolicyCondition | PolicyCodeCondition>;
 }
 
@@ -1329,7 +1366,7 @@ export interface SchemaRulePolicy extends PolicyEntryBase {
     | "create_relationship_type"
     | "update_relationship_type"
     | "delete_relationship_type";
-  mode: "allow" | "ask" | "block";
+  mode: "auto" | "ask" | "block";
 }
 
 export type PolicyEntry =
