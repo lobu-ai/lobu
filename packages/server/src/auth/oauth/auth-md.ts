@@ -171,7 +171,7 @@ Verify the setup end to end before telling the user it worked:
    \`ws.connections.list()\`. \`initialize\`'s instructions list the
    granted workspaces.
 3. If there are no sources yet, ask the user which one to connect and send
-   them to \`${baseUrl}/<workspace>/connections\` to add it — browser
+   them to \`${baseUrl}/<workspace>/connectors\` to add it — browser
    sign-ins happen there, not in chat. Then re-run step 2 to confirm it
    shows up. Discover what a connected source can do with
    \`operations.listAvailable\`, and run one through
