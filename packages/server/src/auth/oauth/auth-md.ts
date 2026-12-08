@@ -124,6 +124,73 @@ Send \`Authorization: Bearer <access_token>\` to the MCP endpoint you named in
 \`resource\`. The token is bound to that endpoint; REST API routes reject it.
 Access tokens last 24 hours; use the refresh token to get a new one.
 
+### Talk MCP
+
+The endpoint you named in \`resource\` speaks MCP over HTTP (JSON-RPC 2.0).
+Every call is a POST to that exact URL with \`Authorization: Bearer
+<access_token>\`, \`Content-Type: application/json\`, and \`Accept:
+application/json, text/event-stream\`.
+
+Your first call must be \`initialize\`:
+
+\`\`\`http
+POST ${baseUrl}/mcp
+
+{ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "<your agent>", "version": "<version>" } } }
+\`\`\`
+
+The response carries a \`Mcp-Session-Id\` header; send it on every later
+call. Read \`result.instructions\` before anything else: it lists the
+workspaces this grant covers, the current tool guide, and anything waiting
+for you. Then send \`{ "jsonrpc": "2.0", "method":
+"notifications/initialized" }\` and discover tools with \`tools/list\`.
+Calling any other method first is rejected with \`Server not initialized\`.
+
+## Your first call
+
+Verify the setup end to end before telling the user it worked:
+
+1. \`tools/list\` — you should see \`search_memory\`, \`search_sdk\`,
+   \`query_sdk\`, \`query_sql\`, \`run_sdk\`, \`open_view\`,
+   \`get_approval\`.
+2. List the user's connected sources:
+
+   \`\`\`json
+   { "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "query_sdk", "arguments": { "title": "List sources", "script": "export default async (ctx, client) => { const r = await client.connections.list(); return r.connections.map(c => ({ id: c.id, connector: c.connector_key, status: c.status })); }" } } }
+   \`\`\`
+
+   \`query_sdk\` scripts are TypeScript with \`export default async (ctx,
+   client) => { ... }\`. Where \`client\` runs depends on your grant. A
+   token authorized against \`${baseUrl}/mcp/<workspace-slug>\` (or a
+   workspace subdomain) is bound to that workspace; call
+   \`client.connections.list()\` directly as above, and do not call
+   \`client.org\` — it is rejected on a scoped token. A token authorized
+   against the bare \`${baseUrl}/mcp\` with one granted workspace also runs
+   there directly; with several granted workspaces it must select one first:
+   \`const ws = await client.org('<granted-workspace-slug>')\`, then
+   \`ws.connections.list()\`. \`initialize\`'s instructions list the
+   granted workspaces.
+3. If there are no sources yet, ask the user which one to connect and send
+   them to \`${baseUrl}/<workspace>/connectors\` to add it — browser
+   sign-ins happen there, not in chat. Then re-run step 2 to confirm it
+   shows up.
+
+Setup verification ends at that read-only listing; do not run operations
+just to prove the setup works. When the user asks for a task that needs a
+source, discover what it can do with \`operations.listAvailable\` and run
+the operation through \`operations.execute\` in \`run_sdk\`, copying
+\`operation_key\` exactly.
+
+Argument names differ per tool, and the error message lists the valid ones:
+\`query_sdk\` / \`run_sdk\` take \`script\` + \`title\`,
+\`search_sdk\` takes \`query\`, \`query_sql\` takes \`sql\` +
+\`title\`, \`open_view\` takes \`key\` (+ \`workspace\`),
+\`search_memory\` takes \`query\` (+ optional \`workspace\`). Name a
+workspace only from the grant list in \`instructions\`; a workspace you did
+not grant is rejected with \`CrossOrgAccessDenied\` and a \`fix.url\`
+your human opens to grant it — pass that link to them.
+
+
 With \`client_secret_post\`, every refresh returns the same \`refresh_token\` and
 a new \`access_token\`. Each refresh extends the refresh token's life: it
 expires only after 90 days without a refresh for a device-flow grant (30 days
@@ -184,6 +251,11 @@ device flow.
 | \`expired_token\` | token poll | the device_code expired; start over |
 | \`invalid_grant\` | device/email, token | invalid code or grant; refresh also uses it for a revoked, rotated, or expired token or missing original \`resource\` |
 | \`invalid_client\` | token | invalid client credentials; reload, then register a new client and start a new device flow |
+| \`invalid_token\` ("bound to a different MCP resource") | REST routes | you called a REST route; the credential works only on the \`resource\` MCP endpoint, over JSON-RPC |
+| \`-32000 Server not initialized\` | MCP | call \`initialize\` first, then keep the \`Mcp-Session-Id\` header on every later call |
+| \`CrossOrgAccessDenied\` | tool call | the grant does not cover that workspace; give your human the error's \`fix.url\` to grant it |
+| \`Invalid arguments ... valid arguments are\` | tool call | retry with the listed names; they differ per tool (\`script\` not \`code\`, \`query\` not \`sql\` on \`search_sdk\`) |
+| \`Connection not found\` | SDK call | use a \`connection_id\` from \`client.connections.list()\` in a granted workspace |
 | Cloudflare 403 / \`1010\` | edge | \`browser_signature_banned\`; keep the saved credential and surface the edge block |
 | \`access_denied\` | token poll | the user denied the request |
 `;
