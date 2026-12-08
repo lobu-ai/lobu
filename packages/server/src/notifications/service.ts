@@ -1450,9 +1450,10 @@ export async function createNotificationForUsers(
 			? { mcp_conversation_id: params.mcpActivity.hostConversationId }
 			: {}),
 		// A notification has no author. The user whose MCP call sent it owns it
-		// within that activity (`mcpActivityFilterSql`).
+		// within that activity (`mcpActivityFilterSql`). Reserved, so caller
+		// metadata elsewhere can never claim it.
 		...(params.mcpActivity?.userId
-			? { mcp_user_id: params.mcpActivity.userId }
+			? { _lobu_mcp_user_id: params.mcpActivity.userId }
 			: {}),
 	};
 

@@ -523,8 +523,12 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
     /** The host conversation the call ran in, stamped as every writer does. */
     conversationId?: string;
     createdBy?: string;
-    /** The user an author-less operation event records as its initiator. */
+    /** The user an operation event records as its initiator. */
     initiatorUserId?: string;
+    /** Server-written approval card; only its initiator names its owner. */
+    approval?: boolean;
+    /** Owner stamps a caller could write as plain metadata. */
+    forgedOwnerId?: string;
     score: number;
     occurredAt: Date;
   }): Promise<{ id: number; title: string }> {
@@ -533,7 +537,7 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       INSERT INTO events (
         entity_ids, connection_id, organization_id, origin_id, title,
         payload_type, payload_text, semantic_type, connector_key, metadata,
-        client_id, score, occurred_at, created_at, created_by
+        client_id, score, occurred_at, created_at, created_by, interaction_type
       ) VALUES (
         ARRAY[${opts.entityId}]::bigint[],
         ${opts.connectionId},
@@ -550,12 +554,16 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
           ...(opts.initiatorUserId
             ? { initiator: { kind: 'user', user_id: opts.initiatorUserId } }
             : {}),
+          ...(opts.forgedOwnerId
+            ? { mcp_user_id: opts.forgedOwnerId, initiator: { kind: 'user', user_id: opts.forgedOwnerId } }
+            : {}),
         })},
         ${opts.clientId},
         ${opts.score},
         ${opts.occurredAt},
         NOW(),
-        ${opts.createdBy ?? null}
+        ${opts.createdBy ?? null},
+        ${opts.approval ? 'approval' : 'none'}
       )
       RETURNING id, title
     `;
@@ -619,11 +627,12 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       entityId,
       connectionId: connection.id,
       clientId,
-      // An author-less operation event owned through its initiator.
+      // An author-less approval card owned through its initiator.
       title: 'matching current alpha',
       sessionId: 'transport-latest',
       conversationId: CONVERSATION_ID,
       initiatorUserId: user.id,
+      approval: true,
       score: 3,
       occurredAt: new Date(t0.getTime() + 2000),
     });
@@ -815,7 +824,7 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
     expect(result.content.map((item) => item.title)).toEqual(['session notification']);
   });
 
-  it('keeps a reviewed card with its requester and rejects a conversation named after another session', async () => {
+  it('keeps a reviewed card with its requester and rejects forged or borrowed conversations', async () => {
     const sql = getTestDb();
     const reviewer = await createTestUser({ email: 'conversation-filter-reviewer@example.com' });
     const owner = ctx.userId!;
@@ -849,8 +858,24 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
       conversationId: 'reviewed-conversation',
       createdBy: reviewer.id,
       initiatorUserId: owner,
+      approval: true,
       score: 1,
       occurredAt: new Date('2026-08-03T00:00:00Z'),
+    });
+    // Another member saves a note into the owner's conversation id and stamps
+    // the owner in its metadata; caller metadata never names the owner.
+    await insertEvent({
+      organizationId: ctx.organizationId!,
+      entityId,
+      connectionId,
+      clientId,
+      title: 'forged note',
+      sessionId: 'reviewer-note-transport',
+      conversationId: 'reviewed-conversation',
+      createdBy: reviewer.id,
+      forgedOwnerId: owner,
+      score: 1,
+      occurredAt: new Date('2026-08-03T01:00:00Z'),
     });
     expect(await activity('reviewed-conversation', ['reviewed-transport'])).toEqual([
       'reviewed approval card',

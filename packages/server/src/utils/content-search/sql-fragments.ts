@@ -269,10 +269,12 @@ export function deduplicateWithClassifications(rawRows: any[]): ContentSearchRes
  *   conversation id.
  * - A conversation activity is keyed by an id the host chose, which two users
  *   can share and a caller can set to any string (even another user's
- *   session id). Its events must also belong to the owner: the user whose MCP
- *   call wrote them (`mcp_user_id`), the user who initiated the operation, or
- *   else the author. Stamps come before the author because a reviewer who
- *   decides an approval becomes its card's author.
+ *   session id). Its events must also belong to the owner. Only server-set
+ *   provenance may name the owner, because callers write arbitrary metadata:
+ *   the reserved `_lobu_mcp_user_id` stamp on an author-less notification,
+ *   the initiator of an approval card (`interaction_type` is never
+ *   caller-settable, and a reviewer who decides the card becomes its author),
+ *   else the authenticated author.
  */
 export interface McpActivityScope {
   userId: string;
@@ -299,6 +301,8 @@ export function mcpActivityFilterSql(alias: string, param: string): string {
   return `(${mcpActivityKeySql(alias)} = (${scope})[2]
            AND CASE WHEN (${scope})[3] = 'session'
              THEN NULLIF(${alias}.metadata->>'mcp_conversation_id', '') IS NULL
-             ELSE COALESCE(${alias}.metadata->>'mcp_user_id', ${alias}.metadata->'initiator'->>'user_id', ${alias}.created_by::text) = (${scope})[1]
+             ELSE COALESCE(${alias}.metadata->>'_lobu_mcp_user_id',
+                         CASE WHEN ${alias}.interaction_type = 'approval' THEN ${alias}.metadata->'initiator'->>'user_id' END,
+                         ${alias}.created_by::text) = (${scope})[1]
            END)`;
 }

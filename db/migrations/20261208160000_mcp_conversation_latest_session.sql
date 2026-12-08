@@ -1,5 +1,5 @@
 -- migrate:up transaction:false
--- lobu:no-quiesce  (old pods already stamp notification owners and match events by key; their session arm just loses its index)
+-- lobu:no-quiesce  (old pods match events by key; their session arm just loses its index)
 
 -- An MCP activity's transport_session_ids now holds only its live sessions
 -- and the latest one (read by `is_live`). It used to collect every transport
@@ -11,11 +11,13 @@
 --
 -- OPERATIONAL COST:
 -- - The owner backfill scans events once (12 GB, 11.6M rows on prod) and
---   stamps mcp_user_id on author-less events that carry a host conversation
---   id (263 notifications and approvals on prod), resolving the owner through
---   the session list before the trim discards it. Replicas from #5418 on
---   stamp mcp_user_id themselves, so no unstamped notification can land
---   after this snapshot.
+--   stamps the reserved _lobu_mcp_user_id on author-less events that carry a
+--   host conversation id, resolving the owner through the authenticated
+--   session list before the trim discards it. Approval cards are owned by
+--   their initiator and need no stamp. The unreserved mcp_user_id written
+--   since #5418 is caller-forgeable, so it is no longer read. A notification
+--   an old pod writes during the rollout carries only that key and leaves its
+--   conversation's activity filter; it stays readable unfiltered.
 -- - The trim rewrites only rows holding more than one session (a few
 --   thousand on prod, ~40 MB of TOAST); vacuum reclaims the dead history.
 --   The trimmed history is not restorable.
@@ -26,7 +28,7 @@
 --   MCP event.
 
 UPDATE public.events e
-SET metadata = e.metadata || jsonb_build_object('mcp_user_id', owner.user_id)
+SET metadata = e.metadata || jsonb_build_object('_lobu_mcp_user_id', owner.user_id)
 FROM (
   SELECT DISTINCT ON (ev.id) ev.id, mc.user_id
   FROM public.events ev
@@ -35,8 +37,8 @@ FROM (
    AND mc.transport_session_ids ? (ev.metadata->>'mcp_session_id')
   WHERE NULLIF(ev.metadata->>'mcp_conversation_id', '') IS NOT NULL
     AND ev.created_by IS NULL
-    AND ev.metadata->'initiator'->>'user_id' IS NULL
-    AND NOT ev.metadata ? 'mcp_user_id'
+    AND NOT (ev.interaction_type = 'approval' AND ev.metadata->'initiator'->>'user_id' IS NOT NULL)
+    AND NOT ev.metadata ? '_lobu_mcp_user_id'
   ORDER BY ev.id, mc.user_id
 ) owner
 WHERE e.id = owner.id;
