@@ -257,6 +257,7 @@ type AgentConfigAudit = Pick<
 	| "actingAutomationId"
 	| "actingRunId"
 	| "mcpSessionId"
+	| "mcpConversationId"
 	| "tokenType"
 >;
 

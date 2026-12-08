@@ -19,7 +19,12 @@ import {
 } from './content-search/classification';
 import { buildSemanticTypeFilterSql } from './content-search/params';
 import { buildEventResourceFilterClause } from './content-search/resource-filter';
-import { mcpActivityKeySql, operationalTrailExclusionSql } from './content-search/sql-fragments';
+import {
+  type McpActivityScope,
+  mcpActivityFilterSql,
+  mcpActivityScopeParam,
+  operationalTrailExclusionSql,
+} from './content-search/sql-fragments';
 import type { DbClient } from '../db/client';
 import logger from './logger';
 import { getScoringFormulaSql, resolveStoredScoringProfile } from './scoring-profiles';
@@ -42,8 +47,8 @@ interface NormalizedScoreFilters {
   agent_id?: string;
   /** OAuth client attribution, a real indexed column (mirrors params.ts $12). */
   client_id?: string | string[];
-  /** Exact MCP activity key (`mcpActivityKeySql`), resolved from its materialized identity. */
-  mcp_activity_key?: string;
+  /** Exact MCP activity scope, resolved from its materialized identity. */
+  mcp_activity?: McpActivityScope;
   platform?: string;
   since?: Date;
   until?: Date;
@@ -200,11 +205,9 @@ async function buildFilterConditionsAndJoins(
     params.push(pgTextArray(clientIds));
     filterConditions.push(`f.client_id = ANY($${paramIndex++}::text[])`);
   }
-  if (filters?.mcp_activity_key !== undefined) {
-    params.push(filters.mcp_activity_key);
-    filterConditions.push(
-      `${mcpActivityKeySql('f')} = $${paramIndex++}::text`
-    );
+  if (filters?.mcp_activity) {
+    params.push(mcpActivityScopeParam(filters.mcp_activity));
+    filterConditions.push(mcpActivityFilterSql('f', `$${paramIndex++}`));
   }
 
   if (filters?.platform) {

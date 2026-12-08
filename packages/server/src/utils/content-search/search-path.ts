@@ -54,7 +54,8 @@ import {
   INTERNAL_OPS_EXCLUSION_SQL,
   buildFinalSelect,
   deduplicateWithClassifications,
-  mcpActivityKeySql,
+  mcpActivityFilterSql,
+  mcpActivityScopeParam,
   operationalTrailExclusionSql,
 } from './sql-fragments';
 import { buildSemanticTypeFilterSql } from './params';
@@ -505,7 +506,7 @@ export async function searchContentBySingleQuery(
           AND ($10::text IS NULL OR f.interaction_status = $10::text)
           AND ($11::text IS NULL OR f.metadata->>'agent_id' = $11::text)
           AND ($12::text[] IS NULL OR f.client_id = ANY($12::text[]))
-          AND ($13::text IS NULL OR ${mcpActivityKeySql('f')} = $13::text)
+          AND ($13::text[] IS NULL OR ${mcpActivityFilterSql('f', '$13')})
           ${excludeClause.sql}
           ${producedClause.sql}
           ${analyzedClause.sql}
@@ -969,8 +970,8 @@ export async function searchContentBySingleQuery(
     options.client_id
       ? pgTextArray(Array.isArray(options.client_id) ? options.client_id : [options.client_id])
       : null,
-    // Slot $13 — exact MCP activity key (`mcpActivityKeySql`).
-    options.mcp_activity_key ?? null,
+    // Slot $13 — exact MCP activity scope (`mcpActivityFilterSql`).
+    options.mcp_activity ? mcpActivityScopeParam(options.mcp_activity) : null,
     ...orgScope.params,
     ...excludeClause.params,
     ...producedClause.params,

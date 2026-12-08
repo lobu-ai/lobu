@@ -1,30 +1,54 @@
 import { type DbClient, pgTextArray } from "../../db/client";
+import type { McpActivityScope } from "../../utils/content-search/sql-fragments";
 import { ToolUserError } from "../../utils/errors";
 
+interface ActivityTransportRow {
+	transport_session_ids: unknown;
+}
+
 /**
- * Confirm the caller owns this activity on one of the Connected App's OAuth
- * registrations, and return the event key to filter on. Matching events by the
- * activity key rather than by a list of transport sessions keeps the read and
- * the per-call write constant-size: a host such as ChatGPT opens a new
- * transport session for every tool call, so a long-lived conversation would
- * otherwise carry tens of thousands of session ids.
+ * Resolve an exact materialized MCP activity scope for one Connected App.
+ * `clientIds` contains the OAuth registrations grouped on that app page.
  */
-export async function resolveMcpActivityKey(
+export async function resolveMcpActivityScope(
 	sql: DbClient,
 	userId: string | null,
 	clientIds: string[],
 	activityId: string,
-): Promise<string> {
-	const rows = await sql`
-    SELECT 1
+): Promise<McpActivityScope> {
+	const rows = userId
+		? await sql<ActivityTransportRow>`
+    SELECT transport_session_ids
     FROM public.mcp_client_conversations
     WHERE user_id = ${userId}
       AND client_id = ANY(${pgTextArray(clientIds)}::text[])
       AND conversation_id = ${activityId}
-    LIMIT 1
-  `;
-	if (rows.length === 0) {
+  `
+		: [];
+	if (!userId || rows.length === 0) {
 		throw new ToolUserError("MCP activity not found.", 404);
 	}
-	return activityId;
+
+	const sessionIds = new Set<string>();
+	for (const row of rows) {
+		if (!Array.isArray(row.transport_session_ids)) {
+			throw new Error(
+				"MCP activity has an invalid transport-session projection.",
+			);
+		}
+		for (const value of row.transport_session_ids) {
+			if (
+				typeof value !== "string" ||
+				value.length === 0 ||
+				value.includes("\0")
+			) {
+				throw new Error(
+					"MCP activity has an invalid transport-session projection.",
+				);
+			}
+			sessionIds.add(value);
+		}
+	}
+
+	return { userId, activityId, sessionIds: [...sessionIds] };
 }

@@ -19,7 +19,9 @@ import { buildSemanticTypeFilterSql } from '../../utils/content-search/params';
 import { buildEventResourceFilterClause } from '../../utils/content-search/resource-filter';
 import {
   INTERNAL_OPS_EXCLUSION_SQL,
-  mcpActivityKeySql,
+  mcpActivityFilterSql,
+  mcpActivityScopeParam,
+  type McpActivityScope,
   operationalTrailExclusionSql,
 } from '../../utils/content-search/sql-fragments';
 import logger from '../../utils/logger';
@@ -563,7 +565,7 @@ export async function fetchIncludeSuperseded(opts: {
   sinceDate: Date | null;
   untilDate: Date | null;
   visibilityScope: VisibilityScope;
-  mcpActivityKey: string | undefined;
+  mcpActivity: McpActivityScope | undefined;
   excludeWorkspaceAudit?: boolean;
   /** Hide the operational trail from readers outside a public workspace. */
   excludeOperationalTrail?: boolean;
@@ -582,7 +584,7 @@ export async function fetchIncludeSuperseded(opts: {
     sinceDate,
     untilDate,
     visibilityScope,
-    mcpActivityKey,
+    mcpActivity,
     excludeWorkspaceAudit,
     excludeOperationalTrail,
     limit,
@@ -699,11 +701,9 @@ export async function fetchIncludeSuperseded(opts: {
     queryParams.push(pgTextArray(args.client_ids));
     paramIndex += 1;
   }
-  if (mcpActivityKey !== undefined) {
-    conditions.push(
-      `${mcpActivityKeySql('e')} = $${paramIndex}::text`
-    );
-    queryParams.push(mcpActivityKey);
+  if (mcpActivity) {
+    conditions.push(mcpActivityFilterSql('e', `$${paramIndex}`));
+    queryParams.push(mcpActivityScopeParam(mcpActivity));
     paramIndex += 1;
   }
   if (args.semantic_type) {
@@ -806,7 +806,7 @@ export async function fetchClassificationStats(opts: {
   sinceDate: Date | null;
   untilDate: Date | null;
   visibilityScope: VisibilityScope;
-  mcpActivityKey: string | undefined;
+  mcpActivity: McpActivityScope | undefined;
   excludeWorkspaceAudit?: boolean;
   /** Hide the operational trail from readers outside a public workspace. */
   excludeOperationalTrail?: boolean;
@@ -821,7 +821,7 @@ export async function fetchClassificationStats(opts: {
     sinceDate,
     untilDate,
     visibilityScope,
-    mcpActivityKey,
+    mcpActivity,
     excludeWorkspaceAudit,
     excludeOperationalTrail,
   } = opts;
@@ -926,11 +926,9 @@ export async function fetchClassificationStats(opts: {
     conditions.push(`f.client_id = ANY($${paramIndex++}::text[])`);
     params.push(pgTextArray(args.client_ids));
   }
-  if (mcpActivityKey !== undefined) {
-    conditions.push(
-      `${mcpActivityKeySql('f')} = $${paramIndex++}::text`
-    );
-    params.push(mcpActivityKey);
+  if (mcpActivity) {
+    conditions.push(mcpActivityFilterSql('f', `$${paramIndex++}`));
+    params.push(mcpActivityScopeParam(mcpActivity));
   }
 
   // Visibility: events from connections the caller can't see must not

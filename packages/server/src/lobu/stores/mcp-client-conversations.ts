@@ -58,14 +58,6 @@ export function currentMcpActivityEventMetadata(ctx: McpActivityContext): {
 	};
 }
 
-/**
- * The activity's LATEST transport session, never the history. `is_live`
- * checks it against `mcp_sessions`; reads find the activity's events by
- * `mcpActivityKeySql`, not by session. A host such as ChatGPT opens a new
- * transport session for every tool call, so appending here made each call
- * rewrite an ever-growing array (one long-lived conversation reached 28k ids,
- * 1.1 MB, rewritten on every call).
- */
 function transportSessionIds(ctx: McpActivityContext): string[] {
 	const sessionId = currentMcpActivityAttribution(ctx)?.transportSessionId;
 	return sessionId ? [sessionId] : [];
@@ -119,8 +111,9 @@ export async function recordMcpConversationActivity(args: {
       ON CONFLICT (user_id, client_identity, conversation_id) DO UPDATE SET
         transport_session_ids = CASE
           WHEN jsonb_array_length(EXCLUDED.transport_session_ids) = 0
+            OR public.mcp_client_conversations.transport_session_ids ? (EXCLUDED.transport_session_ids->>0)
           THEN public.mcp_client_conversations.transport_session_ids
-          ELSE EXCLUDED.transport_session_ids END,
+          ELSE public.mcp_client_conversations.transport_session_ids || EXCLUDED.transport_session_ids END,
         client_id = COALESCE(EXCLUDED.client_id, public.mcp_client_conversations.client_id),
         agent_id = COALESCE(EXCLUDED.agent_id, public.mcp_client_conversations.agent_id),
         last_action = EXCLUDED.last_action,
@@ -183,8 +176,9 @@ export async function setCurrentMcpConversationTitle(
     DO UPDATE SET title = EXCLUDED.title,
       transport_session_ids = CASE
         WHEN jsonb_array_length(EXCLUDED.transport_session_ids) = 0
+          OR public.mcp_client_conversations.transport_session_ids ? (EXCLUDED.transport_session_ids->>0)
         THEN public.mcp_client_conversations.transport_session_ids
-        ELSE EXCLUDED.transport_session_ids END,
+        ELSE public.mcp_client_conversations.transport_session_ids || EXCLUDED.transport_session_ids END,
       updated_at = now()
   `;
 	return { title };

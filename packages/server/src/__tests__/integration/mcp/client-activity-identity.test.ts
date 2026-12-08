@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { getDb } from '../../../db/client';
 import { recordMcpConversationActivity, setCurrentMcpConversationTitle } from '../../../lobu/stores/mcp-client-conversations';
 import { resolveActionOrigin, resolveInteractionActionOrigin } from '../../../notifications/action-origin';
-import { resolveMcpActivityKey } from '../../../tools/get_content/mcp-activity-filter';
+import { resolveMcpActivityScope } from '../../../tools/get_content/mcp-activity-filter';
 import type { ToolContext } from '../../../tools/registry';
 import { cleanupTestDatabase } from '../../setup/test-db';
 import { addUserToOrganization, createTestAccessToken, createTestOAuthClient, createTestOrganization, createTestUser, seedSystemEntityTypes } from '../../setup/test-fixtures';
@@ -56,9 +56,9 @@ describe('MCP activity actor identity', () => {
     expect(rows.find(row => row.user_id === otherUserId)).toMatchObject({
       title: 'Other private conversation', call_count: 1, failed_count: 1, transport_session_ids: [second.mcpSessionId],
     });
-    expect(await resolveMcpActivityKey(getDb(), userId, [clientId], 'shared-host-id')).toBe('shared-host-id');
-    expect(await resolveMcpActivityKey(getDb(), otherUserId, [clientId], 'shared-host-id')).toBe('shared-host-id');
-    await expect(resolveMcpActivityKey(getDb(), null, [clientId], 'shared-host-id')).rejects.toThrow(/not found/i);
+    expect(await resolveMcpActivityScope(getDb(), userId, [clientId], 'shared-host-id')).toEqual({ userId, activityId: 'shared-host-id', sessionIds: [first.mcpSessionId] });
+    expect(await resolveMcpActivityScope(getDb(), otherUserId, [clientId], 'shared-host-id')).toEqual({ userId: otherUserId, activityId: 'shared-host-id', sessionIds: [second.mcpSessionId] });
+    await expect(resolveMcpActivityScope(getDb(), null, [clientId], 'shared-host-id')).rejects.toThrow(/not found/i);
     // Action cards go to other people (approvers, notify recipients), so the
     // private, agent-written conversation title must never be the provenance.
     expect(await resolveActionOrigin(first)).toEqual({ kind: 'conversation', label: 'Test Client conversation' });
@@ -111,9 +111,7 @@ describe('MCP activity actor identity', () => {
       WHERE user_id = ${userId} AND conversation_id = 'unbound-title'`).toHaveLength(0);
     expect(row).toMatchObject({ title: 'Account conversation',
       call_count: 8, failed_count: 1, activity_kind: 'conversation' });
-    // Only the latest transport session is kept: a host that opens a session
-    // per call must not grow this row (and rewrite it) on every call.
-    expect(row.transport_session_ids).toHaveLength(1);
+    expect(row.transport_session_ids).toHaveLength(9);
   });
 
   it('does not create personal Recent rows for an unattributed caller', async () => {

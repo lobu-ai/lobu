@@ -3,6 +3,7 @@
  */
 
 import type { ClassificationFilter } from '../content-query-filters';
+import type { McpActivityScope } from './sql-fragments';
 
 /**
  * Search options for content vector search
@@ -97,9 +98,8 @@ export interface ContentSearchOptions {
   client_id?: string | string[];
 
   // Exact MCP activity scope resolved server-side from the materialized
-  // activity identity, matched against `mcpActivityKeySql` so one host
-  // conversation covers every transport session it reconnected through.
-  mcp_activity_key?: string;
+  // activity identity (`resolveMcpActivityScope`).
+  mcp_activity?: McpActivityScope;
 
   // Classification options (only JOINs when needed)
   include_classifications?: boolean; // Include classifications in results

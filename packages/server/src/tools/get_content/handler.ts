@@ -68,7 +68,7 @@ import { GetContentSchema, type GetContentArgs, getIncludeSupersededValidationEr
 import type { ContentRow, GetContentResult, IdRow, ReadKnowledgeItem } from './types';
 import { handleAutomationMode } from './automation-mode';
 import { readAutomationChanges } from './changes';
-import { resolveMcpActivityKey } from './mcp-activity-filter';
+import { resolveMcpActivityScope } from './mcp-activity-filter';
 import { withValidatedArgs } from '../validate-args';
 import { revealSkillApprovalProposals } from '../admin/manage_skills';
 
@@ -427,10 +427,10 @@ async function getContentImpl(
   }
 
   // Confirm the caller owns the activity after every caller-specific read
-  // policy, then thread its event key through every SQL strategy. `undefined`
+  // policy, then thread its scope through every SQL strategy. `undefined`
   // means no filter.
-  const mcpActivityKey = hasMcpActivityId
-    ? await resolveMcpActivityKey(
+  const mcpActivity = hasMcpActivityId
+    ? await resolveMcpActivityScope(
         sql,
         ctx.userId,
         args.client_ids as string[],
@@ -692,7 +692,7 @@ async function getContentImpl(
         sinceDate,
         untilDate,
         visibilityScope,
-        mcpActivityKey,
+        mcpActivity,
         excludeWorkspaceAudit,
         excludeOperationalTrail,
         limit,
@@ -708,7 +708,7 @@ async function getContentImpl(
         ...(args.run_ids?.length && { run_ids: args.run_ids }),
         ...(args.agent_id && { agent_id: args.agent_id }),
         ...(args.client_ids?.length && { client_id: args.client_ids }),
-        ...(mcpActivityKey !== undefined && { mcp_activity_key: mcpActivityKey }),
+        ...(mcpActivity && { mcp_activity: mcpActivity }),
         ...(effectivePlatform && { platform: effectivePlatform }),
         ...(sinceDate && { since: sinceDate }),
         ...(untilDate && { until: untilDate }),
@@ -772,7 +772,7 @@ async function getContentImpl(
         run_ids: args.run_ids,
         ...(args.agent_id && { agent_id: args.agent_id }),
         ...(args.client_ids?.length && { client_id: args.client_ids }),
-        ...(mcpActivityKey !== undefined && { mcp_activity_key: mcpActivityKey }),
+        ...(mcpActivity && { mcp_activity: mcpActivity }),
         visibility_scope: visibilityScope,
         run_id: args.run_id,
         analyzed_by_automation_id: args.analyzed_by_automation_id,
@@ -906,7 +906,7 @@ async function getContentImpl(
         sinceDate,
         untilDate,
         visibilityScope,
-        mcpActivityKey,
+        mcpActivity,
         excludeWorkspaceAudit,
         excludeOperationalTrail,
         signal: ctx.abortSignal,
