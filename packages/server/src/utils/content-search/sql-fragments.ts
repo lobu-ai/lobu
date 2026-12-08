@@ -261,25 +261,22 @@ export function deduplicateWithClassifications(rawRows: any[]): ContentSearchRes
  * the planner cannot use it.
  */
 /**
- * The events one MCP activity wrote, for one owner: those stamped with its
- * activity key (`mcpActivityKeySql`) by that owner, plus those stamped only
- * with one of its transport sessions. A host conversation id is chosen by the
- * host, so two users can share one; the owner check keeps each user's
- * activity filter to their own events. A transport session id is minted per
- * user, so the session arm needs no owner check.
+ * One owner's MCP activity: the events stamped with its activity key (the host
+ * conversation id, else the transport session id). A host chooses its
+ * conversation ids, so two users can share one; a conversation-keyed event
+ * must also belong to the owner: its author, the user who initiated an
+ * author-less operation, or the user whose MCP call sent an author-less
+ * notification (`mcp_user_id`). A session id is minted per user and needs no owner
+ * check.
  */
 export interface McpActivityScope {
   userId: string;
   activityId: string;
-  sessionIds: string[];
 }
 
-/**
- * Bind a scope as one `text[]` parameter, in the layout
- * `mcpActivityFilterSql` reads: owner, activity key, then sessions.
- */
+/** Bind a scope as one `text[]` parameter: [owner, activity key]. */
 export function mcpActivityScopeParam(scope: McpActivityScope): string {
-  return pgTextArray([scope.userId, scope.activityId, ...scope.sessionIds]);
+  return pgTextArray([scope.userId, scope.activityId]);
 }
 
 function mcpActivityKeySql(alias: string): string {
@@ -287,16 +284,13 @@ function mcpActivityKeySql(alias: string): string {
 }
 
 /**
- * The events of one MCP activity scope (`McpActivityScope`), bound as one
- * `text[]` parameter by `mcpActivityScopeParam`: [owner, activity key,
- * ...transport sessions]. An event matches by activity key when the owner
- * wrote it (its author, the user who initiated an author-less operation, or
- * the user whose MCP call sent an author-less notification, `mcp_user_id`),
- * or by one of the activity's transport sessions, which are minted per user.
+ * The events of one MCP activity scope (`McpActivityScope`), bound by
+ * `mcpActivityScopeParam`. Keep the key expression identical to the
+ * `events_mcp_activity` index, or the planner cannot use it.
  */
 export function mcpActivityFilterSql(alias: string, param: string): string {
   const scope = `${param}::text[]`;
-  return `(${alias}.metadata->>'mcp_session_id' = ANY((${scope})[3:])
-           OR (${mcpActivityKeySql(alias)} = (${scope})[2]
-               AND COALESCE(${alias}.created_by::text, ${alias}.metadata->'initiator'->>'user_id', ${alias}.metadata->>'mcp_user_id') = (${scope})[1]))`;
+  return `(${mcpActivityKeySql(alias)} = (${scope})[2]
+           AND (NULLIF(${alias}.metadata->>'mcp_conversation_id', '') IS NULL
+                OR COALESCE(${alias}.created_by::text, ${alias}.metadata->'initiator'->>'user_id', ${alias}.metadata->>'mcp_user_id') = (${scope})[1]))`;
 }

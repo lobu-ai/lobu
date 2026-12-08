@@ -64,6 +64,14 @@ export function currentMcpActivityEventMetadata(ctx: McpActivityContext): {
 	};
 }
 
+/**
+ * The calling transport session. The upserts store it last, after the
+ * activity's other sessions that are still live (`is_live` reads the list);
+ * expired ones are dropped. Events are matched to an activity by their key
+ * (`mcpActivityFilterSql`), not by this list: a host such as ChatGPT opens a
+ * new transport session for every tool call, and keeping every one made each
+ * call rewrite an ever-growing array.
+ */
 function transportSessionIds(ctx: McpActivityContext): string[] {
 	const sessionId = currentMcpActivityAttribution(ctx)?.transportSessionId;
 	return sessionId ? [sessionId] : [];
@@ -117,9 +125,15 @@ export async function recordMcpConversationActivity(args: {
       ON CONFLICT (user_id, client_identity, conversation_id) DO UPDATE SET
         transport_session_ids = CASE
           WHEN jsonb_array_length(EXCLUDED.transport_session_ids) = 0
-            OR public.mcp_client_conversations.transport_session_ids ? (EXCLUDED.transport_session_ids->>0)
           THEN public.mcp_client_conversations.transport_session_ids
-          ELSE public.mcp_client_conversations.transport_session_ids || EXCLUDED.transport_session_ids END,
+          ELSE COALESCE((
+            SELECT jsonb_agg(kept.session_id ORDER BY kept.ord)
+            FROM jsonb_array_elements_text(public.mcp_client_conversations.transport_session_ids)
+              WITH ORDINALITY AS kept(session_id, ord)
+            JOIN public.mcp_sessions live
+              ON live.session_id = kept.session_id AND live.expires_at > NOW()
+            WHERE kept.session_id <> EXCLUDED.transport_session_ids->>0
+          ), '[]'::jsonb) || EXCLUDED.transport_session_ids END,
         client_id = COALESCE(EXCLUDED.client_id, public.mcp_client_conversations.client_id),
         agent_id = COALESCE(EXCLUDED.agent_id, public.mcp_client_conversations.agent_id),
         last_action = EXCLUDED.last_action,
@@ -182,9 +196,15 @@ export async function setCurrentMcpConversationTitle(
     DO UPDATE SET title = EXCLUDED.title,
       transport_session_ids = CASE
         WHEN jsonb_array_length(EXCLUDED.transport_session_ids) = 0
-          OR public.mcp_client_conversations.transport_session_ids ? (EXCLUDED.transport_session_ids->>0)
         THEN public.mcp_client_conversations.transport_session_ids
-        ELSE public.mcp_client_conversations.transport_session_ids || EXCLUDED.transport_session_ids END,
+        ELSE COALESCE((
+          SELECT jsonb_agg(kept.session_id ORDER BY kept.ord)
+          FROM jsonb_array_elements_text(public.mcp_client_conversations.transport_session_ids)
+            WITH ORDINALITY AS kept(session_id, ord)
+          JOIN public.mcp_sessions live
+            ON live.session_id = kept.session_id AND live.expires_at > NOW()
+          WHERE kept.session_id <> EXCLUDED.transport_session_ids->>0
+        ), '[]'::jsonb) || EXCLUDED.transport_session_ids END,
       updated_at = now()
   `;
 	return { title };
