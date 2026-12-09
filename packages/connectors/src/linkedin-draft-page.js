@@ -12,9 +12,37 @@ export async function fillLinkedInDraft(input) {
     getComputedStyle(element).visibility !== "hidden";
   let editor;
   if (input.kind === "prepare_message") {
-    // LinkedIn renders no thread href in the conversation list, so the exact
-    // location.href check above pins the thread, and the single selected list
-    // item must name the same counterpart as the open thread's header.
+    // LinkedIn may open a deep link without rendering its selected inbox row.
+    // In that case, match the thread ID decoded from each rendered message URN
+    // against the URL. The URL alone can outlive a stale thread during routing.
+    function decodeThreadToken(token) {
+      try {
+        const value = decodeURIComponent(token);
+        if (!/^2-[A-Za-z0-9_-]+={0,2}$/.test(value)) return "";
+        return atob(value.slice(2).replace(/-/g, "+").replace(/_/g, "/"));
+      } catch {
+        return "";
+      }
+    }
+    function messagesMatchThread(thread) {
+      const target = decodeThreadToken(location.pathname.split("/").at(-2));
+      if (!target) return false;
+      const messages = thread.querySelectorAll(
+        '.msg-s-event-listitem[data-event-urn^="urn:li:msg_message:"]'
+      );
+      return (
+        messages.length > 0 &&
+        [...messages].every((message) => {
+          const token = message
+            .getAttribute("data-event-urn")
+            ?.match(/,(2-[A-Za-z0-9_-]+={0,2})\)$/)?.[1];
+          // The payload is a message ID followed by "&" and the thread ID.
+          const decoded = token ? decodeThreadToken(token) : "";
+          const separator = decoded.lastIndexOf("&");
+          return separator > 0 && decoded.slice(separator + 1) === target;
+        })
+      );
+    }
     const name = (element) =>
       (element?.textContent ?? "").replace(/\s+/g, " ").trim();
     const selected = [
@@ -37,11 +65,12 @@ export async function fillLinkedInDraft(input) {
             )
           )
         : "";
-    if (
-      !selectedName ||
-      headers.length !== 1 ||
-      name(headers[0]) !== selectedName
-    )
+    const headerName = headers.length === 1 ? name(headers[0]) : "";
+    const matchesRecipient =
+      selected.length === 0
+        ? messagesMatchThread(threads[0])
+        : selectedName === headerName;
+    if (!headerName || !matchesRecipient)
       fail("The selected conversation does not match the requested recipient");
     const editors = [
       ...threads[0].querySelectorAll(
