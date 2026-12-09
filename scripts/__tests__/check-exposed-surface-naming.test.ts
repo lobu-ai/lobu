@@ -119,6 +119,18 @@ describe("check-exposed-surface-naming", () => {
     expect(runGuard()).toBe(code);
   });
 
+  it.each([
+    ["html { scroll-behavior: smooth; }", 0],
+    ["body { overscroll-behavior: none; }", 0],
+    [".pane { overscroll-behavior-y: contain; }", 0],
+    [".pane { overscroll-behavior-inline: auto; }", 0],
+    ["const overscrollBehaviorRun = 1;", 1],
+    ["body { overscroll-behavior: none; } /* Behavior run */", 1],
+  ])("keeps the CSS scroll property exception exact: %s", (source, code) => {
+    create(GENERIC_BEHAVIOR_PROBE_FILE, `${source}\n`);
+    expect(runGuard()).toBe(code);
+  });
+
   it("allows exact AppKit behavior property and type spellings", () => {
     create(
       APPKIT_BEHAVIOR_PROBE_FILE,

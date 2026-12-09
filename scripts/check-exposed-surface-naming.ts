@@ -588,7 +588,11 @@ function scanCanonicalVocabulary(violations: Violation[]): void {
           // (packages/owletto/apps/chrome/side-panel-action-click.js).
           // A retired term is ours to retire; a platform's identifier is not.
           .replace(/\b(?:setPanelBehavior|getPanelBehavior)\b/g, "")
-          .replace(/\bscroll-behavior\b/g, "");
+          // CSS owns `scroll-behavior` and the `overscroll-behavior` family.
+          .replace(
+            /(?<![\w-])(?:over)?scroll-behavior(?:-(?:x|y|inline|block))?(?![\w-])/g,
+            ""
+          );
         if (RETIRED_CANONICAL_VOCABULARY.test(canonicalLine)) {
           violations.push({
             file: rel(file),
