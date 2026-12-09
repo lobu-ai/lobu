@@ -152,7 +152,7 @@ A single `DELETE FROM connections WHERE id IN (...)` triggers an internal `UPDAT
 
 **Safe pattern:** keep cascades for *small* parent tables only. For parents that fan out to events, automation_run_events, or anything else 100k+ rows wide:
 
-1. Make sure the **child FK column is indexed** (e.g. `idx_events_connection_id`) — without it, the cascade falls back to a seq scan and the UPDATE goes from 13s to minutes.
+1. Make sure the **child FK column is indexed** (e.g. `idx_events_connection_origin_id`, whose leading column is `connection_id`) — without it, the cascade falls back to a seq scan and the UPDATE goes from 13s to minutes.
 2. Manage the dependent nulling in application code with batched UPDATEs (e.g. 1k rows per loop, sleep between).
 3. Run the parent `DELETE` only **after** the child rows are already nulled/orphaned — the cascade then has nothing to do and the delete is fast.
 
