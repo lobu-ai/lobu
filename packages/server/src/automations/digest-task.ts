@@ -132,6 +132,7 @@ export async function runAutomationDigestTask(
     SELECT metadata
     FROM events
     WHERE organization_id = ${organizationId}
+      AND metadata ? '_lobu_idempotency_key'
       AND metadata->>'_lobu_idempotency_key' = ${changeSetKey}
     LIMIT 1
   `;
