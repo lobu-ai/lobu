@@ -263,6 +263,9 @@ describe('deep-link token exchange', () => {
 
       expect(setter).toBeDefined();
       expect(setter).toContain('Domain=.lobu.ai');
+      // A sign-in lasts 30 days, so an installed phone app is not signed out
+      // after an idle week.
+      expect(Number(/Max-Age=(\d+)/.exec(setter ?? '')?.[1])).toBe(60 * 60 * 24 * 30);
       // The twin-killer must carry NO Domain, or it would delete the real cookie.
       expect(expiry).toBeDefined();
       expect(expiry).not.toMatch(/Domain=/i);

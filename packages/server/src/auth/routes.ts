@@ -16,7 +16,7 @@ import { createDbClientFromEnv } from '../db/client';
 import type { Env } from '../index';
 import { errorMessage } from '../utils/errors';
 import { resolveBaseUrl } from './base-url';
-import { createAuth } from './index';
+import { createAuth, SESSION_LIFETIME_SECONDS } from './index';
 import { mcpAuth, requireAuth } from './middleware';
 import { findExistingPersonalOrg } from './personal-org-provisioning';
 import { organizationIdLiveSql, organizationLiveSql } from '../workspace/deletion-state';
@@ -489,7 +489,7 @@ async function mintSessionCookieValue(
     `Path=${cookiePath}`,
     'HttpOnly',
     'SameSite=Lax',
-    `Max-Age=${sessionCookie.attributes.maxAge ?? 60 * 60 * 24 * 7}`,
+    `Max-Age=${sessionCookie.attributes.maxAge ?? SESSION_LIFETIME_SECONDS}`,
   ];
   if (cookieDomain) parts.push(`Domain=${cookieDomain}`);
   if (secure) parts.push('Secure');
