@@ -93,6 +93,12 @@ describe("LinkedIn human-submitted drafts", () => {
       prepares: true,
     },
     {
+      markup: "<p>Hello Alex,&nbsp;&nbsp;</p><p>&nbsp; Quick question.</p>",
+      renderedText: "Hello Alex,\u00a0\u00a0\n\n\u00a0 Quick question.",
+      body: "Hello Alex,  \r\n  Quick question.",
+      prepares: true,
+    },
+    {
       markup: "<p>Hello Alex,</p><p>Quick question.</p>",
       renderedText: "Hello Alex,\n\nQuick question.",
       body: "Hello Alex,\n\nQuick question.",

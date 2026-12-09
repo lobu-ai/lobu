@@ -154,10 +154,13 @@ export async function fillLinkedInDraft(input) {
     return lines.join("\n");
   }
   const inserted = expected.includes("\n") ? insertedLines(editor) : null;
-  if (
-    normalized(inserted ?? editor.innerText ?? editor.textContent ?? "") !==
-    expected
-  )
+  // Chrome can store spaces at line boundaries as nonbreaking spaces.
+  const textMatches =
+    inserted === null
+      ? normalized(editor.innerText ?? editor.textContent ?? "") === expected
+      : normalized(inserted.replace(/\u00a0/g, " ")) ===
+        expected.replace(/\u00a0/g, " ");
+  if (!textMatches)
     fail("The draft text could not be verified; review the composer");
   return {
     prepared: true,
