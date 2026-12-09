@@ -80,6 +80,60 @@ describe("LinkedIn human-submitted drafts", () => {
     }
   });
   test.each([
+    {
+      markup: "<p>Hello Alex,</p><p><br></p><p>Quick question.</p>",
+      renderedText: "Hello Alex,\n\n\n\nQuick question.",
+      body: "Hello Alex,\n\nQuick question.",
+      prepares: true,
+    },
+    {
+      markup: "Hello Alex,<div><br></div><div>Quick question.</div>",
+      renderedText: "Hello Alex,\n\n\nQuick question.",
+      body: "Hello Alex,\n\nQuick question.",
+      prepares: true,
+    },
+    {
+      markup: "<p>Hello Alex,&nbsp;&nbsp;</p><p>&nbsp; Quick question.</p>",
+      renderedText: "Hello Alex,\u00a0\u00a0\n\n\u00a0 Quick question.",
+      body: "Hello Alex,  \r\n  Quick question.",
+      prepares: true,
+    },
+    {
+      markup: "<p>Hello Alex,</p><p>Quick question.</p>",
+      renderedText: "Hello Alex,\n\nQuick question.",
+      body: "Hello Alex,\n\nQuick question.",
+      prepares: false,
+    },
+  ])("checks the text represented by Chrome's multiline markup", async ({
+    markup,
+    renderedText,
+    body,
+    prepares,
+  }) => {
+    const { dom, fill, clicks } = draftPage(composer);
+    dom.window.document.execCommand = () => {
+      const editor = dom.window.document.activeElement!;
+      editor.innerHTML = markup;
+      Object.defineProperty(editor, "innerText", { value: renderedText });
+      return true;
+    };
+    try {
+      if (prepares) {
+        expect(await fill("prepare_message", body)).toMatchObject({
+          prepared: true,
+          submitted: false,
+        });
+      } else {
+        await expect(fill("prepare_message", body)).rejects.toThrow(
+          "The draft text could not be verified"
+        );
+      }
+      expect(clicks).toEqual([]);
+    } finally {
+      dom.window.close();
+    }
+  });
+  test.each([
     { threads: ["target_200"], prepares: true },
     { threads: ["other_200"], prepares: false },
     { threads: ["target_200", "other_200"], prepares: false },

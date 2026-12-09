@@ -132,10 +132,35 @@ export async function fillLinkedInDraft(input) {
   if (!document.execCommand("insertText", false, input.body))
     fail("The browser could not fill the draft");
   const normalized = (value) => value.replace(/\r\n/g, "\n").trim();
-  if (
-    normalized(editor.innerText ?? editor.textContent ?? "") !==
-    normalized(input.body)
-  )
+  const expected = normalized(input.body);
+  // Chrome's plain-text insertion uses one block per line. innerText adds
+  // layout breaks around paragraphs and empty blocks, so read those lines
+  // from the DOM when the editor has Chrome's plain insertion structure.
+  function insertedLines(element) {
+    const blocks = [...element.childNodes];
+    const lines = [];
+    if (blocks[0]?.nodeType === Node.TEXT_NODE)
+      lines.push(blocks.shift().textContent);
+    if (blocks.length === 0) return null;
+    for (const block of blocks) {
+      if (block.nodeName !== "P" && block.nodeName !== "DIV") return null;
+      if (
+        block.childElementCount > 0 &&
+        !(block.childNodes.length === 1 && block.firstChild.nodeName === "BR")
+      )
+        return null;
+      lines.push(block.textContent);
+    }
+    return lines.join("\n");
+  }
+  const inserted = expected.includes("\n") ? insertedLines(editor) : null;
+  // Chrome can store spaces at line boundaries as nonbreaking spaces.
+  const textMatches =
+    inserted === null
+      ? normalized(editor.innerText ?? editor.textContent ?? "") === expected
+      : normalized(inserted.replace(/\u00a0/g, " ")) ===
+        expected.replace(/\u00a0/g, " ");
+  if (!textMatches)
     fail("The draft text could not be verified; review the composer");
   return {
     prepared: true,
