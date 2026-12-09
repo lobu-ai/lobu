@@ -777,6 +777,7 @@ export async function handleCompleteWindow(
       const findChangeSet = () => tx<{ id: number }>`
         SELECT id FROM events
         WHERE organization_id = ${automationOrgId}
+          AND metadata ? '_lobu_idempotency_key'
           AND metadata->>'_lobu_idempotency_key' = ${changeSetIdempotencyKey}
         LIMIT 1
       `;
