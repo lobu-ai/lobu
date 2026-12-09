@@ -64,6 +64,13 @@ import { accountSecurity } from "./account-security";
 /** SPA page the magic-link email opens; it forwards to verify on click. */
 const MAGIC_LINK_CONFIRM_PATH = "/auth/magic-link";
 
+/**
+ * A sign-in lasts 30 days and slides forward at most daily while in use.
+ * An installed phone app keeps its own cookies apart from the browser, so a
+ * short window means signing in again after any idle week.
+ */
+export const SESSION_LIFETIME_SECONDS = 60 * 60 * 24 * 30;
+
 function gravatarUrl(email: string): string {
 	const hash = createHash("md5")
 		.update(email.trim().toLowerCase())
@@ -317,7 +324,7 @@ export async function createAuth(
 
 		// Session configuration
 		session: {
-			expiresIn: 60 * 60 * 24 * 7, // 7 days
+			expiresIn: SESSION_LIFETIME_SECONDS,
 			updateAge: 60 * 60 * 24, // Update session daily
 		},
 
