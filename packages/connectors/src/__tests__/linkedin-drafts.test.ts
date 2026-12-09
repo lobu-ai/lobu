@@ -80,6 +80,45 @@ describe("LinkedIn human-submitted drafts", () => {
     }
   });
   test.each([
+    { threads: ["target_200"], prepares: true },
+    { threads: ["other_200"], prepares: false },
+    { threads: ["target_200", "other_200"], prepares: false },
+  ])("verifies a deep link without a selected inbox row: $threads", async ({
+    threads,
+    prepares,
+  }) => {
+    const url = `https://www.linkedin.com/messaging/thread/2-${btoa("target_200")}/`;
+    const messages = threads
+      .map(
+        (thread) =>
+          `<div class="msg-s-event-listitem" data-event-urn="urn:li:msg_message:(urn:li:fsd_profile:viewer,2-${btoa(`message_100&${thread}`)})"></div>`
+      )
+      .join("");
+    const html = composer
+      .replace("convo-item-link--active", "convo-item-link")
+      .replace('<form class="msg-form">', `${messages}<form class="msg-form">`);
+    const { dom, fill, clicks } = draftPage(html, url);
+    try {
+      if (prepares) {
+        expect(await fill("prepare_message", "Hello Alex")).toMatchObject({
+          prepared: true,
+          submitted: false,
+        });
+      } else {
+        await expect(fill("prepare_message", "Hello Alex")).rejects.toThrow(
+          "does not match the requested recipient"
+        );
+      }
+      expect(
+        dom.window.document.querySelector('[contenteditable="true"]')
+          ?.textContent
+      ).toBe(prepares ? "Hello Alex" : "");
+      expect(clicks).toEqual([]);
+    } finally {
+      dom.window.close();
+    }
+  });
+  test.each([
     composer.replace(
       'contenteditable="true"></div>',
       'contenteditable="true">Existing draft</div>'
