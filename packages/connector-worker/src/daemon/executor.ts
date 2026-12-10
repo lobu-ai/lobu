@@ -26,7 +26,7 @@ import { completeActionOnce, completeSyncOnce } from './terminal-delivery.js';
 import type { SyncExecutor, ExecutorResult } from '../executor/interface.js';
 import { envelopeToContentItem } from '../executor/runtime.js';
 import { PartialEmbeddingError } from '../embeddings-requests.js';
-import { EMBEDDING_PASSAGE_CHARS, eventEmbeddingTexts } from '../embeddings-text.js';
+import { eventEmbeddingTexts, needsPassageEmbeddings } from '../embeddings-text.js';
 import { withoutDeploymentProviderKeys } from '../env.js';
 
 /**
@@ -1026,7 +1026,7 @@ async function processEventChunk(
     const event = events[i]!;
     // Long sources need multiple vectors. The stream accepts one per event,
     // so let the outbox embed the persisted source using the multi-vector lane.
-    if (event.payload_text.trim().length > EMBEDDING_PASSAGE_CHARS) continue;
+    if (needsPassageEmbeddings(event.payload_text)) continue;
     const text = [event.title, event.payload_text].filter(Boolean).join(' ').trim();
     if (text) {
       targets.push(i);

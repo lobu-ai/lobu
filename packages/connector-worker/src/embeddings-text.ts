@@ -26,15 +26,25 @@ export const MAX_EMBEDDING_TEXT_BYTES = 32 * 1024 - 256;
 // Keep passages short enough for the default encoder. Retain the existing
 // representative vector and add at most two passage vectors per source. The
 // ANN search over-fetches three vectors per event before deduplicating by ID.
-export const EMBEDDING_PASSAGE_CHARS = 1200;
+const EMBEDDING_PASSAGE_CHARS = 1200;
 const EMBEDDING_PASSAGE_OVERLAP = 240;
+
+/**
+ * True when `content` needs passage vectors beyond the representative one.
+ * Every writer that can embed an event inline with a single vector must skip
+ * these sources and leave them to the outbox's multi-vector lane: a chunk-0
+ * vector alone marks the event ready, so nothing would re-queue it.
+ */
+export function needsPassageEmbeddings(content: string | null | undefined): boolean {
+  return typeof content === 'string' && content.trim().length > EMBEDDING_PASSAGE_CHARS;
+}
 
 export function eventEmbeddingTexts(title: string | null | undefined, content: string): string[] {
   const representative = [title, content].filter(Boolean).join(' ').trim();
   if (!representative) return [];
 
+  if (!needsPassageEmbeddings(content)) return [representative];
   const body = content.trim();
-  if (body.length <= EMBEDDING_PASSAGE_CHARS) return [representative];
 
   const lastStart = body.length - EMBEDDING_PASSAGE_CHARS;
   const nextStart = EMBEDDING_PASSAGE_CHARS - EMBEDDING_PASSAGE_OVERLAP;

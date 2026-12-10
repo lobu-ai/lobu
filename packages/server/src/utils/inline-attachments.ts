@@ -20,6 +20,7 @@
  * `current_event_records` view exposes the transcribed text. Failures are
  * swallowed — the unsuperseded `[voice note]` placeholder remains usable.
  */
+import { needsPassageEmbeddings } from "@lobu/connector-worker/embeddings";
 import { getDb } from "../db/client";
 import { getLobuCoreServices } from "../lobu/gateway";
 import {
@@ -536,7 +537,9 @@ export async function transcribeOne(
   let embedding: number[] | undefined;
   let embeddingModel: string | undefined;
   const env = getEnvFromProcess();
-  if (env.EMBEDDINGS_SERVICE_URL?.trim()) {
+  // A long transcript needs passage vectors. A single inline vector would mark
+  // it ready and dequeue it, so leave it to the outbox's multi-vector lane.
+  if (env.EMBEDDINGS_SERVICE_URL?.trim() && !needsPassageEmbeddings(transcript)) {
     try {
       embeddingModel = getConfiguredEmbeddingModel();
       const embeddingText = [job.title, transcript].filter(Boolean).join(" ").trim();

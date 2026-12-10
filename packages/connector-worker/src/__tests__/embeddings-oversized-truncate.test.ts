@@ -17,7 +17,7 @@
  */
 
 import { describe, expect, test } from 'bun:test';
-import { MAX_EMBEDDING_TEXT_BYTES, truncateToBytes } from '../embeddings-text.js';
+import { MAX_EMBEDDING_TEXT_BYTES, needsPassageEmbeddings, truncateToBytes } from '../embeddings-text.js';
 
 const SERVICE_LIMIT = 32 * 1024;
 
@@ -46,4 +46,10 @@ describe('truncateToBytes (embed oversized-text clamp)', () => {
   test('the configured budget stays under the service limit', () => {
     expect(MAX_EMBEDDING_TEXT_BYTES).toBeLessThan(SERVICE_LIMIT);
   });
+});
+
+test('accepts connector events with missing, null, or blank text', () => {
+  for (const content of [undefined, null, ' '.repeat(MAX_EMBEDDING_TEXT_BYTES)]) {
+    expect(needsPassageEmbeddings(content)).toBe(false);
+  }
 });

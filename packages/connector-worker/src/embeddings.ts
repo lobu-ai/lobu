@@ -20,6 +20,9 @@ import {
   planEmbeddingRequests,
 } from './embeddings-requests.js';
 
+// The server's inline transcript writer applies the same long-source rule.
+export { needsPassageEmbeddings } from './embeddings-text.js';
+
 const DEFAULT_BATCH_SIZE = 32;
 const DEFAULT_TIMEOUT_MS = 30000;
 
