@@ -333,17 +333,46 @@ describe('search_memory > recall contract', () => {
       const preview = result.content![0].text_content;
       // Same response budget as the former 500-character head plus "...".
       expect(preview.length).toBeLessThanOrEqual(503);
-      // Headlines can replace markup with whitespace; exact reads below
-      // retain the original source bytes, including its markup.
-      const normalizedPreview = preview.replace(/\s+/g, ' ');
-      expect(normalizedPreview).toContain('providers receive plaintext');
-      expect(normalizedPreview).toContain('trust boundaries');
+      expect(preview).toContain(markup ? '<b>providers</b> receive plaintext' : 'providers receive plaintext');
+      expect(preview).toContain('trust boundaries');
+      expect(content).toContain(preview.replace(/^…|…$/g, ''));
       expect(content.slice(0, 500)).not.toContain('providers receive plaintext');
 
       const exact = await search({
         query: `memory ${event.id}`, include_connections: false, include_public_catalogs: false,
       }, env, previewContext);
       expect(exact.content?.find((item) => item.id === event.id)?.text_content).toBe(content);
+    });
+
+    it.each([
+      {
+        name: 'literal destination',
+        rule: 'Do not send payroll exports to <internal-only> unless Legal approves.',
+        query: 'payroll exports Legal',
+      },
+      {
+        name: 'identifier adjacent to markup',
+        rule: 'Use RECEIVER<staging> only after sign-off.',
+        query: 'receiver',
+      },
+    ])('preserves $name and its condition in a long source', async ({ name, rule, query }) => {
+      const opening = 'Finance attended the regular review. '.repeat(30);
+      const content = `${opening}\n\n${rule}`;
+      const agentId = `synthetic-preview-${name}`;
+      const event = await createTestEvent({
+        organization_id: previewOrg.id, content,
+        embedding: queryEmbedding, metadata: { agent_id: agentId },
+      });
+
+      const result = await search({
+        query, query_embedding: queryEmbedding, agent_id: agentId,
+        content_limit: 1, include_connections: false, include_public_catalogs: false,
+      }, env, previewContext);
+
+      expect(result.content?.map((item) => item.id)).toEqual([event.id]);
+      const preview = result.content![0].text_content;
+      expect(preview).toContain(rule);
+      expect(content).toContain(preview.replace(/^…|…$/g, ''));
     });
 
     it.each([
