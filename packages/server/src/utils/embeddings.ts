@@ -82,10 +82,9 @@ export function embeddingModelSqlLiteral(model: string): string {
  * let those two sites silently diverge the moment one of them is given an
  * override and the other is not.
  *
- * Expand phase: chunking is not enabled yet (one row per event), so this is the
- * chunk-0 existence check only. The CONTRACT release adds the "long content but
- * no tail chunks" arm once the worker actually produces tail chunks — adding it
- * now would re-queue long events forever (they'd never get a chunk >= 1).
+ * A representative vector is sufficient for readiness. The worker publishes
+ * a source's complete chunk set together, while inline and older workers can
+ * publish a single vector. Those sets stay usable after a worker upgrade.
  */
 export function needsEmbeddingSql(eventAlias: string, model: string): string {
   const literal = embeddingModelSqlLiteral(model);

@@ -23,6 +23,35 @@
  */
 export const MAX_EMBEDDING_TEXT_BYTES = 32 * 1024 - 256;
 
+// Keep passages short enough for the default encoder. Retain the existing
+// representative vector and add at most two passage vectors per source. The
+// ANN search over-fetches three vectors per event before deduplicating by ID.
+export const EMBEDDING_PASSAGE_CHARS = 1200;
+const EMBEDDING_PASSAGE_OVERLAP = 240;
+
+export function eventEmbeddingTexts(title: string | null | undefined, content: string): string[] {
+  const representative = [title, content].filter(Boolean).join(' ').trim();
+  if (!representative) return [];
+
+  const body = content.trim();
+  if (body.length <= EMBEDDING_PASSAGE_CHARS) return [representative];
+
+  const lastStart = body.length - EMBEDDING_PASSAGE_CHARS;
+  const nextStart = EMBEDDING_PASSAGE_CHARS - EMBEDDING_PASSAGE_OVERLAP;
+  const starts = lastStart <= nextStart ? [lastStart] : [nextStart, lastStart];
+  const label = title?.trim().slice(0, 160).replace(/[\uD800-\uDBFF]$/, '');
+  return [
+    representative,
+    ...starts.map((start) => {
+      // Overlap keeps nearby conditions with their text. Avoid sending half
+      // a surrogate pair at a boundary. The source stored on the event is exact.
+      const passage = body.slice(start, start + EMBEDDING_PASSAGE_CHARS)
+        .replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, '').trim();
+      return passage ? [label, passage].filter(Boolean).join(' ') : '';
+    }).filter(Boolean),
+  ];
+}
+
 /**
  * Truncate `text` so its UTF-8 byte length is at most `maxBytes`, without
  * splitting a multi-byte code point. Returns the original string when it
