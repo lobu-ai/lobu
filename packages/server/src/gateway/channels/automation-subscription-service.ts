@@ -18,6 +18,8 @@ import {
 	softDeleteChannelFeed,
 } from "./channel-feed.js";
 
+import { isAdminOrOwnerRole } from "../../tools/access-control.js";
+import { getWorkspaceRole } from "../../utils/organization-access.js";
 import { authorizedChatLinkIds, canLinkChatOrganizations } from "./chat-link-authorization.js";
 
 const logger = createLogger("automation-channel-subscriptions");
@@ -234,6 +236,39 @@ async function resolveCreatedBy(
 		);
 	}
 	return userId;
+}
+
+/**
+ * Outcome of linking a chat. A chat channel on one connection is linked in at
+ * most one workspace: `movedFrom` names the workspaces (by slug) whose link was
+ * retired by this one. `linked_elsewhere` means another workspace holds the
+ * link and the caller does not administer it; `authority_revoked` means the
+ * existing link's author no longer administers both workspaces.
+ */
+export type ChatLinkResult =
+	| { linked: true; movedFrom: string[] }
+	| { linked: false; reason: "authority_revoked" | "linked_elsewhere" };
+
+/** True for the `message.created` chat trigger of one connection + native channel. */
+function isChatTriggerFor(
+	candidate: unknown,
+	platform: string,
+	connectionId: number,
+	native: string,
+): boolean {
+	if (!candidate || typeof candidate !== "object") return false;
+	const t = candidate as Record<string, unknown>;
+	if (t.kind !== "event") return false;
+	if (t.connector_key !== platform) return false;
+	if (Number(t.connection_id) !== connectionId) return false;
+	if (!Array.isArray(t.event_types) || !t.event_types.includes("message.created")) {
+		return false;
+	}
+	const match =
+		t.match && typeof t.match === "object"
+			? (t.match as Record<string, unknown>)
+			: null;
+	return match?.channel_id === native;
 }
 
 async function hasChannelSubscription(
@@ -521,7 +556,7 @@ export class AutomationSubscriptionService {
 			 */
 			channelLabel?: ChatChannelLabel | null;
 		},
-	): Promise<boolean> {
+	): Promise<ChatLinkResult> {
 		if (!Number.isInteger(options.connectionId) || options.connectionId < 1) {
 			throw new Error("connectionId must be a positive integer");
 		}
@@ -543,12 +578,14 @@ export class AutomationSubscriptionService {
 			? `Messages in ${label.channel} (${label.source})`
 			: `Messages in ${channelId}`;
 
-		const write = async (tx: DbClient): Promise<boolean> => {
-			// Serialize concurrent create/relink for the same org+connection+channel.
+		const native = nativeChannelId(platform, channelId);
+		const write = async (tx: DbClient): Promise<ChatLinkResult> => {
+			// Serialize concurrent create/relink/move for the same connection+channel
+			// across every workspace: a chat is linked in at most one of them.
 			await tx`
 				SELECT pg_advisory_xact_lock(
 					hashtext('automation_chat_link'),
-					hashtext(${`${organizationId}:${options.connectionId}:${channelId}`})
+					hashtext(${`${options.connectionId}:${native}`})
 				)
 			`;
 			const connectionRows = await tx`
@@ -576,22 +613,82 @@ export class AutomationSubscriptionService {
 				  AND jsonb_typeof(trigger->'connection_id') = 'number'
 				  AND (trigger->>'connection_id')::bigint = ${options.connectionId}
 				  AND trigger->'event_types' ? 'message.created'
-				  AND trigger->'match'->>'channel_id' = ${nativeChannelId(platform, channelId)}
+				  AND trigger->'match'->>'channel_id' = ${native}
 				  AND w.tags @> ARRAY[${CHAT_LINK_TAG}]::text[]
 				ORDER BY w.updated_at DESC, w.id DESC
 				LIMIT 1
 				FOR UPDATE OF w
 			`;
+			// A chat-link already covers this connection+channel. Under create-only
+			// (the connection-owner fallback), leave it untouched — this is where a
+			// racing explicit `/lobu link` is preserved.
+			if (existing[0] && options.createOnly) return { linked: true, movedFrom: [] };
+
+			// The same chat linked in other workspaces. Linking here moves it, so
+			// the caller must administer each of them.
+			const foreign = await tx<{
+				automation_id: number;
+				organization_id: string;
+				organization_slug: string;
+				triggers: unknown;
+			}>`
+				SELECT w.id AS automation_id, w.organization_id,
+					o.slug AS organization_slug, w.triggers
+				FROM automations w
+				JOIN organization o ON o.id = w.organization_id
+				WHERE w.status = 'active'
+				  AND w.organization_id <> ${organizationId}
+				  AND w.tags @> ARRAY[${CHAT_LINK_TAG}]::text[]
+				  AND EXISTS (
+					SELECT 1
+					FROM jsonb_array_elements(COALESCE(w.triggers, '[]'::jsonb)) trigger
+					WHERE trigger->>'kind' = 'event'
+					  AND trigger->>'connector_key' = ${platform}
+					  AND jsonb_typeof(trigger->'connection_id') = 'number'
+					  AND (trigger->>'connection_id')::bigint = ${options.connectionId}
+					  AND trigger->'event_types' ? 'message.created'
+					  AND trigger->'match'->>'channel_id' = ${native}
+				  )
+				ORDER BY w.id
+				FOR UPDATE OF w
+			`;
+			if (foreign.length > 0) {
+				if (options.createOnly) return { linked: true, movedFrom: [] };
+				for (const orgId of new Set(foreign.map((row) => row.organization_id))) {
+					if (
+						!options.configuredBy ||
+						!isAdminOrOwnerRole(await getWorkspaceRole(tx, orgId, options.configuredBy))
+					) {
+						return { linked: false, reason: "linked_elsewhere" };
+					}
+				}
+			}
+
+			// created_by is immutable audit attribution and the durable grant
+			// principal. A different caller cannot silently replace that authority.
+			if (existing[0] && options.requireAuthorizedAuthor && !(await canLinkChatOrganizations(
+				tx, existing[0].created_by, organizationId, connectionRows[0].organization_id,
+			))) return { linked: false, reason: "authority_revoked" };
+
+			// Retire the other workspaces' trigger for this chat. Their other
+			// triggers stay; a link left with no trigger is archived. The channel
+			// feed stays because this workspace's link now subscribes to it.
+			for (const row of foreign) {
+				const prev = Array.isArray(row.triggers) ? row.triggers : [];
+				const kept = prev.filter(
+					(candidate) => !isChatTriggerFor(candidate, platform, options.connectionId, native),
+				);
+				await tx`
+					UPDATE automations
+					SET triggers = ${tx.json(kept)},
+						status = CASE WHEN ${kept.length} = 0 THEN 'archived' ELSE status END,
+						updated_at = current_timestamp
+					WHERE id = ${row.automation_id}
+				`;
+			}
+			const movedFrom = [...new Set(foreign.map((row) => row.organization_slug))];
+
 			if (existing[0]) {
-				// A chat-link already covers this connection+channel. Under
-				// create-only (the connection-owner fallback), leave it untouched —
-				// this is where a racing explicit `/lobu link` is preserved.
-				if (options.createOnly) return true;
-				// created_by is immutable audit attribution and the durable grant
-				// principal. A different caller cannot silently replace that authority.
-				if (options.requireAuthorizedAuthor && !(await canLinkChatOrganizations(
-					tx, existing[0].created_by, organizationId, connectionRows[0].organization_id,
-				))) return false;
 				// Relink must not wipe user-added triggers (schedule, extra events)
 				// on the same Automation — only replace the chat message.created
 				// trigger for this connection+channel.
@@ -599,27 +696,9 @@ export class AutomationSubscriptionService {
 					SELECT triggers FROM automations WHERE id = ${existing[0].automation_id}
 				`;
 				const prev = Array.isArray(row?.triggers) ? row.triggers : [];
-				const native = nativeChannelId(platform, channelId);
-				const kept = prev.filter((candidate) => {
-					if (!candidate || typeof candidate !== "object") return true;
-					const t = candidate as Record<string, unknown>;
-					if (t.kind !== "event") return true;
-					if (t.connector_key !== platform) return true;
-					if (Number(t.connection_id) !== options.connectionId) return true;
-					const eventTypes = t.event_types;
-					if (
-						!Array.isArray(eventTypes) ||
-						!eventTypes.includes("message.created")
-					) {
-						return true;
-					}
-					const match =
-						t.match && typeof t.match === "object"
-							? (t.match as Record<string, unknown>)
-							: null;
-					if (match?.channel_id !== native) return true;
-					return false;
-				});
+				const kept = prev.filter(
+					(candidate) => !isChatTriggerFor(candidate, platform, options.connectionId, native),
+				);
 				await tx`
 					UPDATE automations
 					SET managed_agent_id = ${agentId},
@@ -632,7 +711,7 @@ export class AutomationSubscriptionService {
 						updated_at = current_timestamp
 					WHERE id = ${existing[0].automation_id}
 				`;
-				return true;
+				return { linked: true, movedFrom };
 			}
 
 			const createdBy = await resolveCreatedBy(
@@ -674,15 +753,15 @@ export class AutomationSubscriptionService {
 				UPDATE automations SET current_version_id = ${versionId}
 				WHERE id = ${automationId}
 			`;
-			return true;
+			return { linked: true, movedFrom };
 		};
-		const linked = options.sql ? await write(sql) : await sql.begin(write);
-		if (!linked) return false;
+		const result = options.sql ? await write(sql) : await sql.begin(write);
+		if (!result.linked) return result;
 
 		await resolveChannelFeedId({
 			connectionId: String(options.connectionId),
 			organizationId,
-			channelKey: `${platform}:${nativeChannelId(platform, channelId)}`,
+			channelKey: `${platform}:${native}`,
 			// Only a newly created feed takes the label; an existing one keeps its
 			// name. The feed sits under its own connection, which already names
 			// the workspace and platform, so it carries the channel alone.
@@ -690,7 +769,7 @@ export class AutomationSubscriptionService {
 			sql,
 		});
 		logger.info(`Created chat Automation: ${platform}/${channelId} → ${agentId}`);
-		return true;
+		return result;
 	}
 
 	async archiveChatAutomation(

@@ -549,4 +549,61 @@ describe("AutomationSubscriptionService connection-scoped routing", () => {
 			"agent-a2",
 		);
 	});
+
+	async function activeLinkOrgs(connectionId: number): Promise<string[]> {
+		const rows = await getDb()<{ organization_id: string }>`
+			SELECT w.organization_id
+			FROM automations w
+			CROSS JOIN LATERAL jsonb_array_elements(w.triggers) trigger
+			WHERE w.status = 'active'
+			  AND w.tags @> ARRAY['system:chat-link']::text[]
+			  AND (trigger->>'connection_id')::bigint = ${connectionId}
+			  AND trigger->'match'->>'channel_id' = 'C123'
+			ORDER BY w.organization_id
+		`;
+		return rows.map((row) => row.organization_id);
+	}
+
+	test("linking a chat in another workspace moves it there", async () => {
+		const admin = await createTestUser();
+		await addUserToOrganization(admin.id, ORG_A, "admin");
+		await addUserToOrganization(admin.id, ORG_B, "admin");
+		const svc = new AutomationSubscriptionService();
+		await svc.createChatAutomation("agent-b", "slack", CHANNEL, "T1", {
+			organizationId: ORG_B,
+			connectionId: previewConnection,
+		});
+
+		const moved = await svc.createChatAutomation("agent-a", "slack", CHANNEL, "T1", {
+			organizationId: ORG_A,
+			connectionId: previewConnection,
+			configuredBy: admin.id,
+		});
+
+		expect(moved).toEqual({ linked: true, movedFrom: [ORG_B] });
+		expect(await activeLinkOrgs(previewConnection)).toEqual([ORG_A]);
+		const binding = await svc.resolveForConnection("preview", CHANNEL, ORG_B, {
+			crossOrganization: true,
+		});
+		expect(binding?.agentId).toBe("agent-a");
+	});
+
+	test("refuses to take a chat linked in a workspace the caller does not administer", async () => {
+		const outsider = await createTestUser();
+		await addUserToOrganization(outsider.id, ORG_A, "owner");
+		const svc = new AutomationSubscriptionService();
+		await svc.createChatAutomation("agent-b", "slack", CHANNEL, "T1", {
+			organizationId: ORG_B,
+			connectionId: previewConnection,
+		});
+
+		const refused = await svc.createChatAutomation("agent-a", "slack", CHANNEL, "T1", {
+			organizationId: ORG_A,
+			connectionId: previewConnection,
+			configuredBy: outsider.id,
+		});
+
+		expect(refused).toEqual({ linked: false, reason: "linked_elsewhere" });
+		expect(await activeLinkOrgs(previewConnection)).toEqual([ORG_B]);
+	});
 });

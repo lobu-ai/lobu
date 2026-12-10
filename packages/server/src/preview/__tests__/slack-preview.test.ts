@@ -331,6 +331,7 @@ describe("Slack Preview claims + channel Automations", () => {
       status: "bound",
       agentId: AGENT_ID,
       organizationId: ORG_ID,
+      movedFrom: [],
     });
 
     // Stored under the canonical `slack:<id>` key the message-handler bridge
@@ -778,7 +779,7 @@ describe("chat-user identity + codeless re-link by agent id", () => {
         connectionId: ID_CONNECTION,
         connectionOrganizationId: idOrgId,
       })
-    ).toEqual({ status: "bound" });
+    ).toEqual({ status: "bound", movedFrom: [] });
     const rows = await listTestAutomationSubscriptions({
       channelId: "slack:D901",
       teamId: ID_TEAM,
