@@ -14,6 +14,7 @@ import { getConfiguredPublicOrigin } from "../utils/public-origin";
 import { requireOrgUser } from "../utils/require-org-user";
 import {
 	AutomationSubscriptionService,
+	type ChatLinkResult,
 	type ChatChannelLabel,
 	resolveChatChannelLabel,
 } from "../gateway/channels/automation-subscription-service";
@@ -295,10 +296,11 @@ export async function createPreviewClaim(c: Context<{ Bindings: Env }>) {
 }
 
 type ConsumeClaimResult =
-	| { status: "bound"; agentId: string; organizationId: string }
+	| { status: "bound"; agentId: string; organizationId: string; movedFrom: string[] }
 	| { status: "not_found" }
 	| { status: "connection_mismatch" }
 	| { status: "link_authority_revoked" }
+	| { status: "linked_elsewhere" }
 	| { status: "surface_not_allowed"; surfaceType: SurfaceType };
 
 // Create/update the tagged chat-link Automation for this concrete connection and
@@ -314,7 +316,7 @@ async function upsertBinding(
 	configuredBy?: string | null,
 	requireAuthorizedAuthor = false,
 	channelLabel: ChatChannelLabel | null = null,
-): Promise<boolean> {
+): Promise<ChatLinkResult> {
 	return new AutomationSubscriptionService().createChatAutomation(
 		agentId,
 		platform,
@@ -457,7 +459,7 @@ export async function consumePreviewClaim(args: {
 				{ teamId, sql: tx, chatLinkOnly: true, crossOrganization: claim.connectionId == null },
 			);
 			return current?.agentId === consumed.agentId && current.organizationId === claim.organizationId
-				? { status: "bound" as const, agentId: consumed.agentId, organizationId: claim.organizationId }
+				? { status: "bound" as const, agentId: consumed.agentId, organizationId: claim.organizationId, movedFrom: [] }
 				: { status: "not_found" as const };
 		}
 		const linked = await upsertBinding(
@@ -472,7 +474,11 @@ export async function consumePreviewClaim(args: {
 			claim.connectionOrganizationId != null && claim.connectionOrganizationId !== claim.organizationId,
 			channelLabel,
 		);
-		if (!linked) return { status: "link_authority_revoked" as const };
+		if (!linked.linked) {
+			return linked.reason === "linked_elsewhere"
+				? { status: "linked_elsewhere" as const }
+				: { status: "link_authority_revoked" as const };
+		}
 		await tx`
 			UPDATE oauth_states
 			SET payload = ${tx.json({ ...claim, consumed: {
@@ -493,6 +499,7 @@ export async function consumePreviewClaim(args: {
 			status: "bound" as const,
 			agentId: claim.agentId,
 			organizationId: claim.organizationId,
+			movedFrom: linked.movedFrom,
 		};
 	});
 
@@ -690,7 +697,11 @@ export async function workspaceUnlinkedNotice(
 		: [header, "", cliLine].join("\n");
 }
 
-type BindForOwnerResult = { status: "bound" } | { status: "forbidden" } | { status: "link_authority_revoked" };
+type BindForOwnerResult =
+	| { status: "bound"; movedFrom: string[] }
+	| { status: "forbidden" }
+	| { status: "link_authority_revoked" }
+	| { status: "linked_elsewhere" };
 
 /**
  * Re-bind a chat to one of the caller's agents by id, without a code — only
@@ -762,5 +773,6 @@ export async function bindChatToAgentForOwner(args: {
 			channelLabel,
 		),
 	);
-	return { status: linked ? "bound" : "link_authority_revoked" };
+	if (linked.linked) return { status: "bound", movedFrom: linked.movedFrom };
+	return { status: linked.reason === "linked_elsewhere" ? "linked_elsewhere" : "link_authority_revoked" };
 }

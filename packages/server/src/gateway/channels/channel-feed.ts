@@ -10,10 +10,12 @@
  * The `config.store` marker selects the transcript data plane. It declares no
  * connector `sync` operation, so the scheduler never queues it.
  *
- * Multi-replica safe + idempotent WITHOUT a unique constraint on
- * (connection_id, feed_key): the fast path is a lock-free SELECT (the common
+ * Each workspace subscribed to a channel owns its own feed for it, so a feed
+ * is keyed by (organization_id, connection_id, feed_key).
+ *
+ * Multi-replica safe + idempotent WITHOUT a unique constraint on that key: the fast path is a lock-free SELECT (the common
  * case after the first bind); the slow path takes a transaction-scoped advisory
- * lock on the (connection, feed_key) tuple, re-checks, then inserts — so two
+ * lock on the key, re-checks, then inserts — so two
  * replicas binding the same channel concurrently can't create duplicates.
  */
 import { createLogger } from "@lobu/core";
@@ -26,12 +28,14 @@ const CHANNEL_FEED_STORE = "channel_messages";
 
 async function findChannelFeedId(
 	sql: DbClient,
+	organizationId: string,
 	connectionId: string | number,
 	feedKey: string,
 ): Promise<number | null> {
 	const rows = await sql`
     SELECT id FROM feeds
-    WHERE connection_id = ${connectionId}::bigint
+    WHERE organization_id = ${organizationId}
+      AND connection_id = ${connectionId}::bigint
       AND feed_key = ${feedKey}
       AND config @> ${sql.json({ store: CHANNEL_FEED_STORE })}::jsonb
       AND deleted_at IS NULL
@@ -60,14 +64,14 @@ export async function ensureChannelFeed(opts: {
 	const { connectionId, organizationId, channelKey } = opts;
 	const displayName = opts.displayName ?? channelKey;
 
-	const existing = await findChannelFeedId(sql, connectionId, channelKey);
+	const existing = await findChannelFeedId(sql, organizationId, connectionId, channelKey);
 	if (existing !== null) return existing;
 
 	const insertWithLock = async (tx: DbClient) => {
 		await tx.unsafe("SELECT pg_advisory_xact_lock(hashtext($1))", [
-			`channel-feed:${connectionId}:${channelKey}`,
+			`channel-feed:${organizationId}:${connectionId}:${channelKey}`,
 		]);
-		const again = await findChannelFeedId(tx, connectionId, channelKey);
+		const again = await findChannelFeedId(tx, organizationId, connectionId, channelKey);
 		if (again !== null) return again;
 		const inserted = await tx`
       INSERT INTO feeds (
@@ -120,6 +124,8 @@ export async function resolveChannelFeedId(opts: {
 export async function softDeleteChannelFeed(opts: {
 	connectionId: string | number;
 	channelKey: string;
+	/** The workspace whose feed for this channel is retired. */
+	organizationId: string;
 	sql?: DbClient;
 }): Promise<void> {
 	const sql = opts.sql ?? getDb();
@@ -131,6 +137,7 @@ export async function softDeleteChannelFeed(opts: {
         AND feed_key = ${opts.channelKey}
         AND config @> ${sql.json({ store: CHANNEL_FEED_STORE })}::jsonb
         AND deleted_at IS NULL
+        AND organization_id = ${opts.organizationId}
     `;
 		return;
 	}
@@ -142,6 +149,7 @@ export async function softDeleteChannelFeed(opts: {
         AND feed_key = ${opts.channelKey}
         AND config @> ${sql.json({ store: CHANNEL_FEED_STORE })}::jsonb
         AND deleted_at IS NULL
+        AND organization_id = ${opts.organizationId}
     `;
 	} catch (err) {
 		logger.warn(

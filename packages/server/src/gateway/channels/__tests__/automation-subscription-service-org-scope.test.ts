@@ -549,4 +549,127 @@ describe("AutomationSubscriptionService connection-scoped routing", () => {
 			"agent-a2",
 		);
 	});
+
+	async function activeLinkOrgs(connectionId: number): Promise<string[]> {
+		const rows = await getDb()<{ organization_id: string }>`
+			SELECT w.organization_id
+			FROM automations w
+			CROSS JOIN LATERAL jsonb_array_elements(w.triggers) trigger
+			WHERE w.status = 'active'
+			  AND w.tags @> ARRAY['system:chat-link']::text[]
+			  AND (trigger->>'connection_id')::bigint = ${connectionId}
+			  AND trigger->'match'->>'channel_id' = 'C123'
+			ORDER BY w.organization_id
+		`;
+		return rows.map((row) => row.organization_id);
+	}
+
+	async function activeFeedOrgs(feedKey: string): Promise<string[]> {
+		const rows = await getDb()<{ organization_id: string }>`
+			SELECT organization_id FROM feeds
+			WHERE connection_id = ${previewConnection}
+			  AND feed_key = ${feedKey}
+			  AND deleted_at IS NULL
+			ORDER BY organization_id`;
+		return rows.map((row) => row.organization_id);
+	}
+
+	test("linking a chat in another workspace moves it there", async () => {
+		const admin = await createTestUser();
+		await addUserToOrganization(admin.id, ORG_A, "admin");
+		await addUserToOrganization(admin.id, ORG_B, "admin");
+		const svc = new AutomationSubscriptionService();
+		await svc.createChatAutomation("agent-b", "slack", CHANNEL, "T1", {
+			organizationId: ORG_B,
+			connectionId: previewConnection,
+		});
+		await svc.createChatAutomation("agent-b", "slack", "slack:C456", "T1", {
+			organizationId: ORG_B,
+			connectionId: previewConnection,
+		});
+
+		const moved = await svc.createChatAutomation("agent-a", "slack", CHANNEL, "T1", {
+			organizationId: ORG_A,
+			connectionId: previewConnection,
+			configuredBy: admin.id,
+		});
+
+		expect(moved).toEqual({ linked: true, movedFrom: [ORG_B] });
+		expect(await activeLinkOrgs(previewConnection)).toEqual([ORG_A]);
+		const binding = await svc.resolveForConnection("preview", CHANNEL, ORG_B, {
+			crossOrganization: true,
+		});
+		expect(binding?.agentId).toBe("agent-a");
+		// The chat's feed moves with it; the old workspace's other chats keep theirs.
+		expect(await activeFeedOrgs("slack:C123")).toEqual([ORG_A]);
+		expect(await activeFeedOrgs("slack:C456")).toEqual([ORG_B]);
+	});
+
+	test("a move keeps the previous workspace's feed while another of its Automations reads the chat", async () => {
+		const admin = await createTestUser();
+		await addUserToOrganization(admin.id, ORG_A, "admin");
+		await addUserToOrganization(admin.id, ORG_B, "admin");
+		const svc = new AutomationSubscriptionService();
+		await svc.createChatAutomation("agent-b", "slack", CHANNEL, "T1", {
+			organizationId: ORG_B,
+			connectionId: previewConnection,
+		});
+		const sql = getDb();
+		await sql`
+			INSERT INTO automations (
+				id, name, slug, description, organization_id, entity_ids,
+				schedule, next_run_at, triggers, managed_agent_id, model_config,
+				execution_config, sources, version, current_version_id, tags,
+				status, created_by, created_at, updated_at, automation_group_id
+			) VALUES (
+				9002, 'Channel digest', 'channel-digest-b', 'Background digest',
+				${ORG_B}, '{}'::bigint[], NULL, NULL,
+				${sql.json([
+					{
+						kind: "event",
+						connector_key: "slack",
+						connection_id: previewConnection,
+						event_types: ["message.created"],
+						match: { channel_id: "C123", team_id: "T1" },
+						execution: "turn",
+						active_run: "queue",
+						output: "none",
+						skip_if_unchanged: false,
+					},
+				])},
+				'agent-b', '{}'::jsonb, NULL, '[]'::jsonb, 1, NULL,
+				ARRAY['digest']::text[], 'active', ${admin.id},
+				current_timestamp, current_timestamp, 9002
+			)
+		`;
+
+		await svc.createChatAutomation("agent-a", "slack", CHANNEL, "T1", {
+			organizationId: ORG_A,
+			connectionId: previewConnection,
+			configuredBy: admin.id,
+		});
+
+		expect(await activeLinkOrgs(previewConnection)).toEqual([ORG_A]);
+		expect(await activeFeedOrgs("slack:C123")).toEqual([ORG_A, ORG_B]);
+	});
+
+	test("refuses to take a chat linked in a workspace the caller does not administer", async () => {
+		const outsider = await createTestUser();
+		await addUserToOrganization(outsider.id, ORG_A, "owner");
+		const svc = new AutomationSubscriptionService();
+		await svc.createChatAutomation("agent-b", "slack", CHANNEL, "T1", {
+			organizationId: ORG_B,
+			connectionId: previewConnection,
+		});
+
+		const refused = await svc.createChatAutomation("agent-a", "slack", CHANNEL, "T1", {
+			organizationId: ORG_A,
+			connectionId: previewConnection,
+			configuredBy: outsider.id,
+		});
+
+		expect(refused).toEqual({ linked: false, reason: "linked_elsewhere" });
+		expect(await activeLinkOrgs(previewConnection)).toEqual([ORG_B]);
+		expect(await activeFeedOrgs("slack:C123")).toEqual([ORG_B]);
+	});
 });

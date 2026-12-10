@@ -15,7 +15,15 @@ import { formatChatCommand } from "./command-spelling.js";
 import { getDb } from "../../db/client.js";
 import { resolveLibrarySkillsFor } from "../../skills/workspace-skills.js";
 
+const LINKED_ELSEWHERE_MESSAGE = "This chat is linked to another workspace. An admin there has to unlink it first.";
 const LINK_AUTHORITY_REVOKED_MESSAGE = "The existing chat link no longer has access to both workspaces. Retire its Automation in Lobu, then link this chat again.";
+
+function linkedReply(agentId: string, movedFrom: string[]): string {
+  const moved = movedFrom.length > 0
+    ? ` It was linked to ${movedFrom.map((slug) => `\`${slug}\``).join(", ")} before.`
+    : "";
+  return `Linked this chat to agent \`${agentId}\`.${moved} Say hi — I'll reply here from now on.`;
+}
 
 interface BuiltInCommandDeps {
   agentSettingsStore: AgentSettingsStore;
@@ -149,9 +157,7 @@ export function registerBuiltInCommands(
       });
       switch (result.status) {
         case "bound":
-          await ctx.reply(
-						`Linked this chat to agent \`${result.agentId}\`. Say hi — I'll reply here from now on.`,
-          );
+          await ctx.reply(linkedReply(result.agentId, result.movedFrom));
           return;
         case "surface_not_allowed":
           await ctx.reply(
@@ -165,6 +171,9 @@ export function registerBuiltInCommands(
 					return;
         case "link_authority_revoked":
           await ctx.reply(LINK_AUTHORITY_REVOKED_MESSAGE);
+          return;
+        case "linked_elsewhere":
+          await ctx.reply(LINKED_ELSEWHERE_MESSAGE);
           return;
         case "not_found": {
           // Not a valid code — but if we already know who this chat user is,
@@ -192,10 +201,12 @@ export function registerBuiltInCommands(
               await ctx.reply(LINK_AUTHORITY_REVOKED_MESSAGE);
               return;
             }
+            if (bound.status === "linked_elsewhere") {
+              await ctx.reply(LINKED_ELSEWHERE_MESSAGE);
+              return;
+            }
             if (bound.status === "bound") {
-              await ctx.reply(
-								`Linked this chat to agent \`${arg}\`. Say hi — I'll reply here from now on.`,
-              );
+              await ctx.reply(linkedReply(arg, bound.movedFrom));
               return;
             }
             await ctx.reply(

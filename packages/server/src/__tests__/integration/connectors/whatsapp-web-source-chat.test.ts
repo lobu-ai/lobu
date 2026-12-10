@@ -666,17 +666,15 @@ describe("WhatsApp Web source chat", () => {
     expect(sends).toHaveLength(0);
   }, 60_000);
 
-  it("uses the newest explicit source binding without replaying old messages into the wildcard", async () => {
+  it("moves the group to the newest link without replaying old messages into the wildcard", async () => {
     await insertAutomation("owner-reply", replyTo());
     const first = await linkSourceGroup();
     const second = await linkSourceGroup();
-    // The older row is relinked later within the same millisecond. Both
-    // routing paths must preserve the database's sub-millisecond ordering.
-    await sql`UPDATE automations SET updated_at = date_trunc('milliseconds', statement_timestamp()) +
-      CASE WHEN id = ${first.bindingId} THEN interval '2 microseconds' ELSE interval '1 microsecond' END
-      WHERE id IN (${first.bindingId}, ${second.bindingId})`;
+    // A chat is linked in one workspace at a time: the second link retired the first.
+    const [retired] = await sql`SELECT status FROM automations WHERE id = ${first.bindingId}`;
+    expect(retired.status).toBe("archived");
     expect(await new AutomationSubscriptionService().resolveForConnection(String(connectionId), GROUP_JID, orgId))
-      .toMatchObject({ organizationId: first.targetOrgId, agentId: first.targetAgentId });
+      .toMatchObject({ organizationId: second.targetOrgId, agentId: second.targetAgentId });
     deviceMessages.push(
       { id: "SYNTHRELINK", chat_jid: GROUP_JID, sender_jid: GROUP_SENDER, body: "new destination", timestamp: second.sentAt + 1 },
       { id: "SYNTHOLDLINK", chat_jid: GROUP_JID, sender_jid: GROUP_SENDER, body: "old message", timestamp: BASE_TIME },
@@ -684,8 +682,7 @@ describe("WhatsApp Web source chat", () => {
     await deliver("SYNTHRELINK", "new-destination", new Date((second.sentAt + 1) * 1000));
     await drain();
     expect(enqueued).toHaveLength(1);
-    expect(enqueued[0]).toMatchObject({ organizationId: first.targetOrgId, agentId: first.targetAgentId });
-    expect(enqueued[0].organizationId).not.toBe(second.targetOrgId);
+    expect(enqueued[0]).toMatchObject({ organizationId: second.targetOrgId, agentId: second.targetAgentId });
     enqueued = [];
     sends = [];
     await deliver("SYNTHOLDLINK", "old-message", new Date(BASE_TIME * 1000));
