@@ -1,10 +1,12 @@
 /** Exercise the outbox dispatcher and worker HTTP lane against Postgres. */
 
+import { executeRun, WorkerClient } from '@lobu/connector-worker/daemon';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getMetricsText } from '../../../gateway/metrics/prometheus';
 import type { Env } from '../../../index';
 import { reapStaleRuns } from '../../../scheduled/check-stalled-executions';
 import { triggerEmbedBackfill } from '../../../scheduled/trigger-embed-backfill';
+import { search } from '../../../tools/search';
 import { insertEvent } from '../../../utils/insert-event';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -12,6 +14,7 @@ import {
   createTestConnectorDefinition,
   createTestEntity,
   createTestOrganization,
+  seedOwnerContext,
   seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { post } from '../../setup/test-helpers';
@@ -401,6 +404,63 @@ describe('embed backfill drains continuously through the worker lane', () => {
     else process.env.EMBEDDINGS_MODEL = originalModel;
     if (originalBatch === undefined) delete process.env.EMBED_BACKFILL_BATCH_SIZE;
     else process.env.EMBED_BACKFILL_BATCH_SIZE = originalBatch;
+  });
+
+  it('recalls a source through evidence beyond the embedding model input window', async () => {
+    const sql = getTestDb();
+    const { org, ctx } = await seedOwnerContext({ orgName: 'Passage Recall Org' });
+    const evidence = 'Waive the inspection fee only when the standby pump is already certified.';
+    const content = 'Weekly building and grounds updates. '.repeat(120).trimEnd() + '\n\n' + evidence;
+    const [source] = await sql`
+      INSERT INTO events (organization_id, origin_id, title, payload_text, semantic_type)
+      VALUES (${org.id}, 'pump-instructions', 'Operations notes', ${content}, 'note')
+      RETURNING id
+    `;
+    await seedBacklog(org.id, 1, 'short-note');
+
+    // Expose the real worker routes to the daemon and simulate only the model.
+    // The model can see a limited prefix of each input, like our default encoder.
+    vi.stubEnv('EMBEDDINGS_SERVICE_URL', 'http://test-model.invalid');
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const body = JSON.parse(String(init?.body));
+      if (url.hostname === 'test-model.invalid') {
+        const embeddings = (body.texts as string[]).map((text) => {
+          const v = vec();
+          if (!text.slice(0, 1600).includes(evidence)) {
+            v[0] = 0;
+            v[1] = 1;
+          }
+          return v;
+        });
+        return Response.json({ model: MODEL, embeddings });
+      }
+      const response = await post(url.pathname, { body, token: FLEET_TOKEN, env: { WORKER_API_TOKEN: FLEET_TOKEN } });
+      return new Response(await response.text(), { status: response.status, headers: response.headers });
+    });
+    try {
+      expect((await triggerEmbedBackfill({} as Env)).runsCreated).toBe(1);
+      const client = new WorkerClient({ apiUrl: 'http://test-worker.invalid', workerId: WORKER_ID,
+        authToken: FLEET_TOKEN, capabilities: {} });
+      const job = await client.poll(1);
+      expect(job.run_type).toBe('embed_backfill');
+      expect(await executeRun(client, job, {})).toEqual({ itemsCollected: 2 });
+    } finally {
+      fetch.mockRestore();
+      vi.unstubAllEnvs();
+    }
+
+    const result = await search({
+      query: 'surcharge exemption criteria', query_embedding: vec(), min_similarity: 0.9,
+      include_connections: false, include_public_catalogs: false,
+    }, {} as Env, ctx);
+    const sourceId = Number(source!.id);
+    expect(result.content?.map((hit) => hit.id)).toEqual([sourceId]);
+    const exact = await search({
+      query: `memory ${sourceId}`, include_content: true, include_public_catalogs: false,
+    }, {} as Env, ctx);
+    expect(exact.content?.[0]?.text_content).toBe(content);
+    expect(await unembeddedCount(org.id)).toBe(0);
   });
 
   it('chains each next batch from the completion, clamps the batch to 256, and drains past one batch', async () => {

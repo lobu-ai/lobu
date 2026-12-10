@@ -26,6 +26,7 @@ import { completeActionOnce, completeSyncOnce } from './terminal-delivery.js';
 import type { SyncExecutor, ExecutorResult } from '../executor/interface.js';
 import { envelopeToContentItem } from '../executor/runtime.js';
 import { PartialEmbeddingError } from '../embeddings-requests.js';
+import { eventEmbeddingTexts, needsPassageEmbeddings } from '../embeddings-text.js';
 import { withoutDeploymentProviderKeys } from '../env.js';
 
 /**
@@ -897,32 +898,34 @@ async function executeEmbedBackfillRun(
     const pending = events
       .map((event) => ({
         event_id: event.id,
-        text: [event.title, event.content].filter(Boolean).join(' ').trim(),
+        texts: eventEmbeddingTexts(event.title, event.content),
       }))
-      .filter((p) => p.text.length > 0);
+      .filter((event) => event.texts.length > 0);
 
-    // Expand phase: one vector per event (chunk_index 0). The schema is ready for
-    // multi-vector, but the worker only starts CHUNKING in the contract release —
-    // until the PK moves off (event_id), more than one row per event would
-    // violate it. So this stays the single vectorized batch pass, tagged chunk 0.
     const results: Array<{
       event_id: number;
       chunk_index: number;
       embedding: number[];
       embedding_model: string;
     }> = [];
+    let completedEvents = 0;
     let batchError: string | undefined;
     const collect = (embeddings: number[][], model: string) => {
-      for (let i = 0; i < pending.length; i++) {
-        const embedding = embeddings[i];
-        if (embedding) {
+      let offset = 0;
+      for (const { event_id, texts } of pending) {
+        // A service failure can cut a batch in the middle of an event. Submit
+        // only complete sets so chunk 0 never dequeues unfinished work.
+        if (offset + texts.length > embeddings.length) break;
+        for (let chunkIndex = 0; chunkIndex < texts.length; chunkIndex++) {
           results.push({
-            event_id: pending[i]!.event_id,
-            chunk_index: 0,
-            embedding,
+            event_id,
+            chunk_index: chunkIndex,
+            embedding: embeddings[offset + chunkIndex]!,
             embedding_model: model,
           });
         }
+        offset += texts.length;
+        completedEvents++;
       }
     };
     try {
@@ -930,7 +933,7 @@ async function executeEmbedBackfillRun(
       // provider stack, so a static import would pull it into every daemon
       // bundle. Loaded only when a feed actually has text to embed.
       const { batchGenerateEmbeddings } = await import('../embeddings.js');
-      const { embeddings, model } = await batchGenerateEmbeddings(pending.map((p) => p.text));
+      const { embeddings, model } = await batchGenerateEmbeddings(pending.flatMap((event) => event.texts));
       collect(embeddings, model);
     } catch (err) {
       // Do NOT swallow this into a "completed" run. A batch failure here (e.g.
@@ -954,13 +957,13 @@ async function executeEmbedBackfillRun(
     });
 
     if (batchError) {
-      return { itemsCollected: results.length, error: batchError };
+      return { itemsCollected: completedEvents, error: batchError };
     }
 
     log.info(
-      `[executor] Embed backfill run ${run_id} completed: ${results.length}/${events.length} embeddings`
+      `[executor] Embed backfill run ${run_id} completed: ${completedEvents}/${events.length} events, ${results.length} embeddings`
     );
-    return { itemsCollected: results.length };
+    return { itemsCollected: completedEvents };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     log.error(`[executor] Embed backfill run ${run_id} failed:`, error);
@@ -1020,7 +1023,11 @@ async function processEventChunk(
   const targets: number[] = [];
   const texts: string[] = [];
   for (let i = 0; i < events.length; i++) {
-    const text = [events[i]!.title, events[i]!.payload_text].filter(Boolean).join(' ').trim();
+    const event = events[i]!;
+    // Long sources need multiple vectors. The stream accepts one per event,
+    // so let the outbox embed the persisted source using the multi-vector lane.
+    if (needsPassageEmbeddings(event.payload_text)) continue;
+    const text = [event.title, event.payload_text].filter(Boolean).join(' ').trim();
     if (text) {
       targets.push(i);
       texts.push(text);

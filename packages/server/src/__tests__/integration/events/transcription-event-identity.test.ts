@@ -468,4 +468,58 @@ describe('inline attachment transcription event identity (issue #3067)', () => {
     `;
     expect(vectorRow).toEqual({ embedding_model: embeddingModel });
   });
+
+  it('leaves a long transcript queued for multi-vector embedding', async () => {
+    process.env.EMBEDDINGS_SERVICE_URL = 'http://embeddings.test';
+    process.env.EMBEDDINGS_MODEL = 'test/transcription-768d';
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    vi.mocked(lobuGateway.getLobuCoreServices).mockReturnValue({
+      getArtifactStore: () => ({
+        read: async () => ({ bytes: Buffer.from('synthetic audio') }),
+      }),
+      getTranscriptionService: () => ({
+        transcribe: async () => ({
+          text: 'A long meeting discussion about the quarterly plan. '.repeat(60),
+          provider: 'test-stt',
+        }),
+      }),
+    } as never);
+
+    const org = await createTestOrganization();
+    const connection = await createTestConnection({
+      organization_id: org.id,
+      connector_key: 'whatsapp.web',
+    });
+    const connectionId = Number(connection.id);
+    const base = await insertEvent({
+      entityIds: [],
+      organizationId: org.id,
+      originId: ORIGIN_ID,
+      title: 'Meeting recording',
+      content: '[voice note]',
+      semanticType: 'message',
+      connectorKey: 'whatsapp.web',
+      connectionId,
+    });
+
+    await transcribeOne(
+      transcriptionJob(Number(base.id), connectionId, 'Meeting recording'),
+      org.id,
+      'test-agent'
+    );
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    const [row] = await getTestDb()`
+      SELECT
+        EXISTS (SELECT 1 FROM event_embeddings ee WHERE ee.event_id = e.id) AS embedded,
+        EXISTS (SELECT 1 FROM event_embedding_outbox o WHERE o.event_id = e.id) AS queued
+      FROM events e
+      WHERE e.organization_id = ${org.id}
+        AND e.connection_id = ${connectionId}
+        AND e.origin_id = ${ORIGIN_ID}
+        AND e.superseded_by IS NULL
+    `;
+    expect(row).toEqual({ embedded: false, queued: true });
+  });
 });

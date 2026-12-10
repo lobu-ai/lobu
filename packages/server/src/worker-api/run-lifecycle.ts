@@ -2289,12 +2289,8 @@ export async function fetchEventsForEmbedding(c: Context<{ Bindings: Env }>) {
 			return c.json({ events: [] });
 		}
 
-		// Return events that need (re)embedding under the configured model. The
-		// shared predicate (NOT EXISTS anti-joins on event_embeddings) is identical
-		// to the backfill discovery rule and, being multi-vector aware, also catches
-		// long events that only have a chunk-0 vector. A correlated anti-join (not a
-		// LEFT JOIN) also avoids fanning out one row per chunk now that an event can
-		// have many embedding rows.
+		// Use the same representative-vector check as the backfill dispatcher.
+		// Its anti-join keeps one row per event regardless of the number of chunks.
 		const placeholders = safeIds.map((_, i) => `$${i + 1}`).join(",");
 		const rows = await sql.unsafe(
 			`SELECT e.id, e.payload_text, e.title

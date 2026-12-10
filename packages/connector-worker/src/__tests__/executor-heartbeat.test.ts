@@ -48,9 +48,10 @@ mock.module('../compile-connector.js', () => ({
 }));
 
 
-import { WorkerHttpError } from '../daemon/client.js';
+import { type ExecutorClient, WorkerHttpError } from '../daemon/client.js';
 import { executeRun } from '../daemon/executor.js';
 import { ConnectorExecutionError } from '../executor/interface.js';
+import { PartialEmbeddingError } from '../embeddings-requests.js';
 
 function makeStubClient() {
   const client = {
@@ -258,6 +259,34 @@ describe('executor heartbeats (lobu#860)', () => {
     const result = await executeRun(client as any, job, {} as any);
     expect(result.error).toBeUndefined();
     expect(client.__heartbeats).toBeGreaterThanOrEqual(2);
+  });
+
+  test('a failed embedding request keeps complete events and retries the entire interrupted event', async () => {
+    const completeEmbeddings = mock<ExecutorClient['completeEmbeddings']>(async () => {});
+    const client = {
+      ...makeStubClient(),
+      completeEmbeddings,
+      async fetchEventsForEmbedding() {
+        return [
+          { id: 1, title: null, content: 'Short note' },
+          { id: 2, title: null, content: 'More operational context. '.repeat(140) },
+        ];
+      },
+    };
+    const vector = [1, 0, 0];
+    batchGenerateEmbeddingsMock.mockImplementationOnce(async () => {
+      throw new PartialEmbeddingError('synthetic model failure', [vector, vector], 'test-model');
+    });
+
+    const result = await executeRun(client as any, {
+      run_id: 201, run_type: 'embed_backfill', action_input: { event_ids: [1, 2] },
+    } as any, {} as any);
+
+    expect(result).toEqual({ itemsCollected: 1, error: 'synthetic model failure' });
+    expect(completeEmbeddings.mock.calls[0]?.[0]).toMatchObject({
+      embeddings: [{ event_id: 1, chunk_index: 0, embedding: vector, embedding_model: 'test-model' }],
+      error_message: 'synthetic model failure',
+    });
   });
 
   test('heartbeat interval is cleared after a successful action run', async () => {
