@@ -143,6 +143,7 @@ describe("channel feeds", () => {
     await softDeleteChannelFeed({
       connectionId: conn.id,
       channelKey: "slack:C100",
+      organizationId: orgId,
     });
     const live = await sql`
       SELECT COUNT(*)::int AS n FROM feeds

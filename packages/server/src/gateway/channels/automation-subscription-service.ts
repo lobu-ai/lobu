@@ -271,14 +271,17 @@ function isChatTriggerFor(
 	return match?.channel_id === native;
 }
 
+/** Whether any Automation in `organizationId` still subscribes to the channel. */
 async function hasChannelSubscription(
 	sql: DbClient,
+	organizationId: string,
 	connectionId: string,
 	channelId: string,
 ): Promise<boolean> {
 	return (
 		(
 			await loadChatAutomationSubscriptions(sql, {
+				automationOrganizationId: organizationId,
 				connectionId,
 				channelId,
 				limit: 1,
@@ -686,15 +689,19 @@ export class AutomationSubscriptionService {
 				`;
 			}
 			const movedFrom = [...new Set(foreign.map((row) => row.organization_slug))];
-			// The chat's feed belongs to the workspace that linked it first; a move
-			// retires that one so resolveChannelFeedId below creates it here.
-			if (foreign.length > 0) {
-				await softDeleteChannelFeed({
-					connectionId: options.connectionId,
-					channelKey: `${platform}:${native}`,
-					keepOrganizationId: organizationId,
-					sql: tx,
-				});
+			// A previous workspace keeps its feed for this chat only while another
+			// of its Automations still subscribes; resolveChannelFeedId below
+			// gives this workspace its own.
+			const channelKey = `${platform}:${native}`;
+			for (const orgId of new Set(foreign.map((row) => row.organization_id))) {
+				if (!(await hasChannelSubscription(tx, orgId, String(options.connectionId), channelKey))) {
+					await softDeleteChannelFeed({
+						connectionId: options.connectionId,
+						channelKey,
+						organizationId: orgId,
+						sql: tx,
+					});
+				}
 			}
 
 			if (existing[0]) {
@@ -821,6 +828,7 @@ export class AutomationSubscriptionService {
 			if (
 				!(await hasChannelSubscription(
 					tx,
+					orgId,
 					String(connectionId),
 					canonicalChannelId,
 				))
@@ -828,6 +836,7 @@ export class AutomationSubscriptionService {
 				await softDeleteChannelFeed({
 					connectionId: String(connectionId),
 					channelKey: canonicalChannelId,
+					organizationId: orgId,
 					sql: tx,
 				});
 			}
@@ -895,11 +904,12 @@ export class AutomationSubscriptionService {
 			}
 			for (const row of rows) {
 				if (
-					!(await hasChannelSubscription(tx, row.connection_id, row.channel_id))
+					!(await hasChannelSubscription(tx, orgId, row.connection_id, row.channel_id))
 				) {
 					await softDeleteChannelFeed({
 						connectionId: row.connection_id,
 						channelKey: row.channel_id,
+						organizationId: orgId,
 						sql: tx,
 					});
 				}

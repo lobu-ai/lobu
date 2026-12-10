@@ -67,7 +67,8 @@ export async function syncAutomationChannelFeeds(args: {
 		const remaining = await args.sql`
 			SELECT 1
 			FROM automation_message_subscriptions
-			WHERE connection_id = ${ref.connectionId}
+			WHERE organization_id = ${args.organizationId}
+			  AND connection_id = ${ref.connectionId}
 			  AND channel_id = ${ref.channelKey}
 			LIMIT 1
 		`;
@@ -75,6 +76,7 @@ export async function syncAutomationChannelFeeds(args: {
 		await softDeleteChannelFeed({
 			connectionId: String(ref.connectionId),
 			channelKey: ref.channelKey,
+			organizationId: args.organizationId,
 			sql: args.sql,
 		});
 	}

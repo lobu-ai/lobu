@@ -605,6 +605,54 @@ describe("AutomationSubscriptionService connection-scoped routing", () => {
 		expect(await activeFeedOrgs("slack:C456")).toEqual([ORG_B]);
 	});
 
+	test("a move keeps the previous workspace's feed while another of its Automations reads the chat", async () => {
+		const admin = await createTestUser();
+		await addUserToOrganization(admin.id, ORG_A, "admin");
+		await addUserToOrganization(admin.id, ORG_B, "admin");
+		const svc = new AutomationSubscriptionService();
+		await svc.createChatAutomation("agent-b", "slack", CHANNEL, "T1", {
+			organizationId: ORG_B,
+			connectionId: previewConnection,
+		});
+		const sql = getDb();
+		await sql`
+			INSERT INTO automations (
+				id, name, slug, description, organization_id, entity_ids,
+				schedule, next_run_at, triggers, managed_agent_id, model_config,
+				execution_config, sources, version, current_version_id, tags,
+				status, created_by, created_at, updated_at, automation_group_id
+			) VALUES (
+				9002, 'Channel digest', 'channel-digest-b', 'Background digest',
+				${ORG_B}, '{}'::bigint[], NULL, NULL,
+				${sql.json([
+					{
+						kind: "event",
+						connector_key: "slack",
+						connection_id: previewConnection,
+						event_types: ["message.created"],
+						match: { channel_id: "C123", team_id: "T1" },
+						execution: "turn",
+						active_run: "queue",
+						output: "none",
+						skip_if_unchanged: false,
+					},
+				])},
+				'agent-b', '{}'::jsonb, NULL, '[]'::jsonb, 1, NULL,
+				ARRAY['digest']::text[], 'active', ${admin.id},
+				current_timestamp, current_timestamp, 9002
+			)
+		`;
+
+		await svc.createChatAutomation("agent-a", "slack", CHANNEL, "T1", {
+			organizationId: ORG_A,
+			connectionId: previewConnection,
+			configuredBy: admin.id,
+		});
+
+		expect(await activeLinkOrgs(previewConnection)).toEqual([ORG_A]);
+		expect(await activeFeedOrgs("slack:C123")).toEqual([ORG_A, ORG_B]);
+	});
+
 	test("refuses to take a chat linked in a workspace the caller does not administer", async () => {
 		const outsider = await createTestUser();
 		await addUserToOrganization(outsider.id, ORG_A, "owner");
