@@ -564,12 +564,26 @@ describe("AutomationSubscriptionService connection-scoped routing", () => {
 		return rows.map((row) => row.organization_id);
 	}
 
+	async function activeFeedOrgs(feedKey: string): Promise<string[]> {
+		const rows = await getDb()<{ organization_id: string }>`
+			SELECT organization_id FROM feeds
+			WHERE connection_id = ${previewConnection}
+			  AND feed_key = ${feedKey}
+			  AND deleted_at IS NULL
+			ORDER BY organization_id`;
+		return rows.map((row) => row.organization_id);
+	}
+
 	test("linking a chat in another workspace moves it there", async () => {
 		const admin = await createTestUser();
 		await addUserToOrganization(admin.id, ORG_A, "admin");
 		await addUserToOrganization(admin.id, ORG_B, "admin");
 		const svc = new AutomationSubscriptionService();
 		await svc.createChatAutomation("agent-b", "slack", CHANNEL, "T1", {
+			organizationId: ORG_B,
+			connectionId: previewConnection,
+		});
+		await svc.createChatAutomation("agent-b", "slack", "slack:C456", "T1", {
 			organizationId: ORG_B,
 			connectionId: previewConnection,
 		});
@@ -586,13 +600,9 @@ describe("AutomationSubscriptionService connection-scoped routing", () => {
 			crossOrganization: true,
 		});
 		expect(binding?.agentId).toBe("agent-a");
-		// The chat's feed moves with it, so the destination lists it.
-		const feeds = await getDb()<{ organization_id: string }>`
-			SELECT organization_id FROM feeds
-			WHERE connection_id = ${previewConnection}
-			  AND feed_key = 'slack:C123'
-			  AND deleted_at IS NULL`;
-		expect(feeds.map((feed) => feed.organization_id)).toEqual([ORG_A]);
+		// The chat's feed moves with it; the old workspace's other chats keep theirs.
+		expect(await activeFeedOrgs("slack:C123")).toEqual([ORG_A]);
+		expect(await activeFeedOrgs("slack:C456")).toEqual([ORG_B]);
 	});
 
 	test("refuses to take a chat linked in a workspace the caller does not administer", async () => {
@@ -612,5 +622,6 @@ describe("AutomationSubscriptionService connection-scoped routing", () => {
 
 		expect(refused).toEqual({ linked: false, reason: "linked_elsewhere" });
 		expect(await activeLinkOrgs(previewConnection)).toEqual([ORG_B]);
+		expect(await activeFeedOrgs("slack:C123")).toEqual([ORG_B]);
 	});
 });
