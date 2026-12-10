@@ -344,6 +344,9 @@ describe('search_memory > recall contract', () => {
       expect(exact.content?.find((item) => item.id === event.id)?.text_content).toBe(content);
     });
 
+    // The test cluster inherits the host locale, but the embedded runtime runs
+    // `initdb --locale=C`, where the text parser treats non-ASCII as letters.
+    // Bracket substitutes must be blanks in every locale for these to hold there.
     it.each([
       {
         name: 'literal destination',

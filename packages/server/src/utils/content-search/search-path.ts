@@ -246,8 +246,11 @@ export async function selectQueryTsqueries(
 // Headline word limits do not bound characters: the private marker lets us
 // retain the first matched word even after a very long preceding token.
 // The headline parser drops angle-bracket spans, including literal identifiers.
-// Replace brackets with private-use characters for matching. Locate the
-// fragment in that copy, then take a bounded verbatim slice of the source.
+// Replace brackets with spaces for matching: a space is a blank in every
+// locale, whereas a C-locale cluster (the embedded runtime's) parses other
+// non-ASCII characters as letters and would fuse `RECEIVER<staging>` into one
+// word. Locate the fragment in that 1:1 copy, then take a bounded verbatim
+// slice of the source.
 const RECALL_SNIPPET_SQL = `CASE WHEN f.content_length > ${CONTENT_RECALL_SNIPPET_CHARS} AND length($1) > 0 THEN (
   WITH body_words AS MATERIALIZED (
     SELECT tsvector_to_array(ts_filter(f.search_tsv, '{B}'::"char"[])) AS words
@@ -258,7 +261,7 @@ const RECALL_SNIPPET_SQL = `CASE WHEN f.content_length > ${CONTENT_RECALL_SNIPPE
   ), marker AS MATERIALIZED (
     SELECT gen_random_uuid()::text AS value
   ), headline_input AS MATERIALIZED (
-    SELECT translate(f.payload_text, '<>', chr(57344) || chr(57345)) AS text
+    SELECT translate(f.payload_text, '<>', '  ') AS text
   ), headline AS MATERIALIZED (
     SELECT ts_headline('english', i.text, q.query,
       'MaxFragments=1,MaxWords=45,MinWords=10,StartSel="' || m.value || '",StopSel=""') AS text,
