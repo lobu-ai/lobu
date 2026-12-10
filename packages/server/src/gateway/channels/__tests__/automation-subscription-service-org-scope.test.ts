@@ -586,6 +586,13 @@ describe("AutomationSubscriptionService connection-scoped routing", () => {
 			crossOrganization: true,
 		});
 		expect(binding?.agentId).toBe("agent-a");
+		// The chat's feed moves with it, so the destination lists it.
+		const feeds = await getDb()<{ organization_id: string }>`
+			SELECT organization_id FROM feeds
+			WHERE connection_id = ${previewConnection}
+			  AND feed_key = 'slack:C123'
+			  AND deleted_at IS NULL`;
+		expect(feeds.map((feed) => feed.organization_id)).toEqual([ORG_A]);
 	});
 
 	test("refuses to take a chat linked in a workspace the caller does not administer", async () => {

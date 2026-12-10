@@ -120,9 +120,14 @@ export async function resolveChannelFeedId(opts: {
 export async function softDeleteChannelFeed(opts: {
 	connectionId: string | number;
 	channelKey: string;
+	/** Keep this workspace's feed: retire only the ones other workspaces own. */
+	keepOrganizationId?: string;
 	sql?: DbClient;
 }): Promise<void> {
 	const sql = opts.sql ?? getDb();
+	const keep = opts.keepOrganizationId
+		? sql`AND organization_id <> ${opts.keepOrganizationId}`
+		: sql``;
 	if (opts.sql) {
 		await sql`
       UPDATE feeds
@@ -131,6 +136,7 @@ export async function softDeleteChannelFeed(opts: {
         AND feed_key = ${opts.channelKey}
         AND config @> ${sql.json({ store: CHANNEL_FEED_STORE })}::jsonb
         AND deleted_at IS NULL
+        ${keep}
     `;
 		return;
 	}
@@ -142,6 +148,7 @@ export async function softDeleteChannelFeed(opts: {
         AND feed_key = ${opts.channelKey}
         AND config @> ${sql.json({ store: CHANNEL_FEED_STORE })}::jsonb
         AND deleted_at IS NULL
+        ${keep}
     `;
 	} catch (err) {
 		logger.warn(

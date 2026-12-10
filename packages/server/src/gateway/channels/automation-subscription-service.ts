@@ -671,8 +671,7 @@ export class AutomationSubscriptionService {
 			))) return { linked: false, reason: "authority_revoked" };
 
 			// Retire the other workspaces' trigger for this chat. Their other
-			// triggers stay; a link left with no trigger is archived. The channel
-			// feed stays because this workspace's link now subscribes to it.
+			// triggers stay; a link left with no trigger is archived.
 			for (const row of foreign) {
 				const prev = Array.isArray(row.triggers) ? row.triggers : [];
 				const kept = prev.filter(
@@ -687,6 +686,16 @@ export class AutomationSubscriptionService {
 				`;
 			}
 			const movedFrom = [...new Set(foreign.map((row) => row.organization_slug))];
+			// The chat's feed belongs to the workspace that linked it first; a move
+			// retires that one so resolveChannelFeedId below creates it here.
+			if (foreign.length > 0) {
+				await softDeleteChannelFeed({
+					connectionId: options.connectionId,
+					channelKey: `${platform}:${native}`,
+					keepOrganizationId: organizationId,
+					sql: tx,
+				});
+			}
 
 			if (existing[0]) {
 				// Relink must not wipe user-added triggers (schedule, extra events)
