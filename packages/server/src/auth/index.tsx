@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { kyselyAdapter } from "@better-auth/kysely-adapter";
 import { passkey } from "@better-auth/passkey";
 import { APIError, betterAuth } from "better-auth";
+import { getOAuthState } from "better-auth/api";
 import { magicLink, organization, phoneNumber } from "better-auth/plugins";
 import { bearer } from "better-auth/plugins/bearer";
 import { genericOAuth } from "better-auth/plugins/generic-oauth";
@@ -23,6 +24,7 @@ import {
 	passwordResetSubject,
 } from "../email/templates/password-reset";
 import { WelcomeEmail, welcomeSubject } from "../email/templates/welcome";
+import { signupAssistantFromCallback } from "../email/welcome-first-task";
 import type { Env } from "../index";
 import { notifyInvitationReceived } from "../notifications/triggers";
 import { recordLifecycleEvent, recordWorkspaceChangeEvent } from "../utils/insert-event";
@@ -76,6 +78,26 @@ function gravatarUrl(email: string): string {
 		.update(email.trim().toLowerCase())
 		.digest("hex");
 	return `https://www.gravatar.com/avatar/${hash}?d=retro&s=256`;
+}
+
+/**
+ * Where a new user was headed when they signed up: the email sign-up body, the
+ * magic-link verify query, or the social callback's parsed OAuth state.
+ */
+async function signupCallbackUrl(
+	context: { body?: unknown; query?: unknown } | null | undefined,
+): Promise<string | null> {
+	for (const source of [context?.body, context?.query]) {
+		const value = (source as { callbackURL?: unknown } | undefined)?.callbackURL;
+		if (typeof value === "string" && value) return value;
+	}
+	try {
+		const state = await getOAuthState();
+		return typeof state?.callbackURL === "string" ? state.callbackURL : null;
+	} catch {
+		// Not inside a Better Auth request (no OAuth state to read).
+		return null;
+	}
 }
 
 // This cache contains only Better Auth wiring and provider configuration. It is
@@ -943,6 +965,7 @@ export async function createAuth(
 					},
 					after: async (user, context) => {
 						let personalOrgId: string | null = null;
+						let personalOrgSlug: string | null = null;
 						try {
 							const { ensurePersonalOrganization } = await import(
 								"./personal-org-provisioning"
@@ -955,6 +978,7 @@ export async function createAuth(
 									(user as { username?: string | null }).username ?? null,
 							});
 							personalOrgId = result.organizationId;
+							personalOrgSlug = result.slug;
 							if (result.created) {
 								console.log(
 									`[Auth] Provisioned personal org ${result.slug} for user ${user.id}`,
@@ -981,6 +1005,13 @@ export async function createAuth(
 						// latency right after signup. The email is non-critical; send it
 						// in the background. (appUrl is resolved synchronously here, before
 						// the request context is torn down.)
+						const appUrl = resolveBaseUrl({
+							request: context?.request ?? undefined,
+						});
+						const assistant = signupAssistantFromCallback(
+							await signupCallbackUrl(context),
+							appUrl,
+						);
 						void sendTransactionalEmail({
 							env,
 							to: user.email,
@@ -989,9 +1020,9 @@ export async function createAuth(
 							react: (
 								<WelcomeEmail
 									name={user.name}
-									appUrl={resolveBaseUrl({
-										request: context?.request ?? undefined,
-									})}
+									appUrl={appUrl}
+									workspaceSlug={personalOrgSlug}
+									assistant={assistant}
 								/>
 							),
 						}).catch((error) => {
