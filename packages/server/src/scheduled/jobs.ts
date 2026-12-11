@@ -241,9 +241,9 @@ function registerMaintenanceTasks(
   scheduler.register(
     SWEEP_ENDED_OAUTH_TOKENS_TASK,
     async () => {
-      const deleted = await sweepEndedOAuthTokens();
-      if (deleted > 0) {
-        logger.info({ deleted }, '[task] ended OAuth tokens deleted');
+      const { deletedTokens, detachedClients } = await sweepEndedOAuthTokens();
+      if (deletedTokens > 0 || detachedClients > 0) {
+        logger.info({ deletedTokens, detachedClients }, '[task] ended OAuth tokens deleted');
       }
     },
     { cron: '47 3 * * *' },
