@@ -70,6 +70,7 @@ import { logInstallTelemetryNotice, sendInstallPing } from '../telemetry/install
 import { runMemberClaimDriftCheck } from './member-claim-drift';
 import { runReapStaleDeviceWorkers } from './reap-stale-device-workers';
 import { runReapExpiredPendingInstalls } from './reap-expired-pending-installs';
+import { sweepEndedOAuthTokens } from './sweep-ended-oauth-tokens';
 import {
   runExpireApprovalDeadlines,
   runExpirePendingApprovals,
@@ -231,6 +232,20 @@ function registerMaintenanceTasks(
     'mcp-session-cleanup',
     () => cleanupExpiredMcpSessions(),
     { cron: '*/10 * * * *' },
+  );
+
+  // Deletes OAuth tokens revoked or expired more than 30 days ago. Rationale
+  // and what still reads ended rows live in scheduled/sweep-ended-oauth-tokens.ts.
+  // Daily, off-peak, distinct minute from the other nightly reapers.
+  scheduler.register(
+    'sweep-ended-oauth-tokens',
+    async () => {
+      const deleted = await sweepEndedOAuthTokens();
+      if (deleted > 0) {
+        logger.info({ deleted }, '[task] ended OAuth tokens deleted');
+      }
+    },
+    { cron: '47 3 * * *' },
   );
 
   scheduler.register(

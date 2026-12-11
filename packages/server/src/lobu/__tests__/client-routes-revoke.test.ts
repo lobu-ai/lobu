@@ -458,7 +458,8 @@ describe('shared OAuth registration', () => {
 /**
  * `?forget=true` removes a registration this workspace no longer uses from its
  * connected-apps inventory. A revoked or expired login otherwise stays listed
- * as "disconnected" forever, because dead token rows still name the workspace.
+ * as "disconnected" until the daily sweep deletes its token rows 30 days after
+ * they end, because until then dead token rows still name the workspace.
  */
 describe('DELETE /clients/mcp/:clientId?forget=true', () => {
   const OTHER_ORG = 'org-clients-other';
