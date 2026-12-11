@@ -1,10 +1,24 @@
 name: Release Please
 
+# A release needs a green image build AND a green CI run for the same main
+# commit, and the two finish in either order: images take minutes, CI can sit
+# in the shared runner queue for an hour. Each completion wakes this workflow.
+# Whichever finishes first finds the other not green yet and exits without
+# holding a runner; whichever finishes second attests the pair and releases.
+# A bounded wait inside this job used to hold a runner for 20 minutes and then
+# fail whenever CI was slower than that, which on a busy day was most runs.
+#
+# The hourly schedule is a backstop for a lost wakeup: it picks the newest
+# commit whose image build and CI are both green and cuts its release if the
+# manifest version is unreleased. It never refreshes the release PR, so it
+# cannot add churn of its own.
 on:
   workflow_run:
-    workflows: ["Build and Push Images"]
+    workflows: ["Build and Push Images", "CI"]
     types: [completed]
     branches: [main]
+  schedule:
+    - cron: "23 * * * *"
   workflow_dispatch:
     inputs:
       image_run_id:
@@ -23,18 +37,21 @@ jobs:
   attest:
     name: Attest main image and CI runs
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 10
     # `types: [completed]` also fires for failure and cancellation, and
-    # `branches: [main]` admits a manual Build Images dispatch as readily as a
-    # push. Both would start this job and then hard-fail the API checks below,
-    # so screen them out here. The producer's conclusion and event are re-read
-    # from the API regardless: this is noise control, not the gate.
+    # `branches: [main]` admits a manual dispatch, or a pull request from a
+    # fork branch named main, as readily as a push. Those would start this job
+    # and then hard-fail the API checks below, so screen them out here. Every
+    # run is re-read from the API regardless: this is noise control, not the
+    # gate.
     if: >-
       github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'schedule' ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push')
     outputs:
       sha: ${{ steps.producer.outputs.sha }}
+      ready: ${{ steps.ci.outputs.ready }}
     steps:
       # Deliberately before any checkout: no repository code runs until the
       # producing run is known to be a completed-success push to a commit
@@ -44,19 +61,60 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_IMAGE_RUN_ID: ${{ inputs.image_run_id }}
-          EVENT_IMAGE_RUN_ID: ${{ github.event.workflow_run.id }}
+          EVENT_RUN_ID: ${{ github.event.workflow_run.id }}
+          EVENT_WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          EVENT_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            [ "$GITHUB_REF" = "refs/heads/main" ] || { echo "::error::workflow dispatch must target main"; exit 1; }
-            current_sha=$(gh api "repos/${REPOSITORY}/git/ref/heads/main" --jq '.object.sha')
-            [ "$GITHUB_SHA" = "$current_sha" ] || { echo "::error::workflow dispatch SHA is not live main"; exit 1; }
-          fi
-          image_run_id="${INPUT_IMAGE_RUN_ID:-${EVENT_IMAGE_RUN_ID:-}}"
-          [ -n "$image_run_id" ] || { echo "::error::image_run_id is required"; exit 1; }
-
           build_workflow_id=$(gh api "repos/${REPOSITORY}/actions/workflows/build-images.yml" --jq '.id')
+          ci_workflow_id=$(gh api "repos/${REPOSITORY}/actions/workflows/ci.yml" --jq '.id')
+          image_run_id=""
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch)
+              [ "$GITHUB_REF" = "refs/heads/main" ] || { echo "::error::workflow dispatch must target main"; exit 1; }
+              current_sha=$(gh api "repos/${REPOSITORY}/git/ref/heads/main" --jq '.object.sha')
+              [ "$GITHUB_SHA" = "$current_sha" ] || { echo "::error::workflow dispatch SHA is not live main"; exit 1; }
+              image_run_id="$INPUT_IMAGE_RUN_ID"
+              [ -n "$image_run_id" ] || { echo "::error::image_run_id is required"; exit 1; }
+              ;;
+            workflow_run)
+              # Which completion woke us is read off the workflow id, not its
+              # display name, so renaming either workflow cannot misroute it.
+              if [ "$EVENT_WORKFLOW_ID" = "$build_workflow_id" ]; then
+                image_run_id="$EVENT_RUN_ID"
+              elif [ "$EVENT_WORKFLOW_ID" = "$ci_workflow_id" ]; then
+                # Push builds coalesce to the newest commit, so most commits
+                # never get an image run of their own; those exit here.
+                image_run_id=$(gh api "repos/${REPOSITORY}/actions/workflows/build-images.yml/runs?head_sha=${EVENT_HEAD_SHA}&event=push&branch=main&status=success&per_page=100" --jq '.workflow_runs[0].id // empty')
+                if [ -z "$image_run_id" ]; then
+                  echo "::notice::No green main image build for ${EVENT_HEAD_SHA} yet; its completion wakes this workflow."
+                  exit 0
+                fi
+              else
+                echo "::error::unexpected triggering workflow ${EVENT_WORKFLOW_ID}"
+                exit 1
+              fi
+              ;;
+            schedule)
+              # Candidate choice only. The pair is attested below exactly as an
+              # event-driven run attests it.
+              image_run_id=$( {
+                gh api "repos/${REPOSITORY}/actions/workflows/build-images.yml/runs?event=push&branch=main&status=success&per_page=20"
+                gh api "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?event=push&branch=main&status=success&per_page=100"
+              } | jq -rs '(.[1].workflow_runs | map({(.head_sha): true}) | add // {}) as $green
+                  | [.[0].workflow_runs[] | select($green[.head_sha])][0].id // empty')
+              if [ -z "$image_run_id" ]; then
+                echo "::notice::No recent main commit has both a green image build and green CI."
+                exit 0
+              fi
+              ;;
+            *)
+              echo "::error::unexpected event ${GITHUB_EVENT_NAME}"
+              exit 1
+              ;;
+          esac
+
           build_run=$(gh api "repos/${REPOSITORY}/actions/runs/${image_run_id}")
           workflow_id=$(jq -r '.workflow_id' <<<"$build_run")
           sha=$(jq -r '.head_sha' <<<"$build_run")
@@ -85,12 +143,15 @@ jobs:
       # Pinned to the SHA the step above proved is reachable from main, so the
       # policy helper cannot come from a ref that never merged.
       - name: Check out the attested commit
+        if: steps.producer.outputs.sha != ''
         uses: actions/checkout@v7
         with:
           ref: ${{ steps.producer.outputs.sha }}
           fetch-depth: 2
 
       - name: Attest required image jobs and the exact CI run
+        id: ci
+        if: steps.producer.outputs.sha != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPOSITORY: ${{ github.repository }}
@@ -108,38 +169,38 @@ jobs:
             | node scripts/release-provenance.mjs attest-jobs >/dev/null
 
           ci_workflow_id=$(gh api "repos/${REPOSITORY}/actions/workflows/ci.yml" --jq '.id' | tr -d '\n')
-          ci_run_id=""
-          # Parallel image builds can finish well before the integration and
-          # Mac CI jobs. Allow 20 minutes for the exact CI run, with additional
-          # job time for API calls; never substitute another commit's result.
-          for _ in $(seq 1 60); do
-            # Re-checked every iteration so the bounded wait still bails out
-            # early: a commit force-pushed off main stops being reachable.
-            current_sha=$(gh api "repos/${REPOSITORY}/git/ref/heads/main" --jq '.object.sha')
-            compare_status=$(gh api "repos/${REPOSITORY}/compare/${ATTESTED_SHA}...${current_sha}" --jq '.status')
-            [ "$compare_status" = ahead ] || [ "$compare_status" = identical ] || { echo "::error::attested SHA left main while waiting for exact CI (${compare_status})"; exit 1; }
-            # Piped, never --argjson, for the same reason as the jobs read
-            # above: a run list is one argv entry, and Linux caps that at
-            # 128KB. Folding it into the existing `|| selection=""` also means
-            # a transient API blip now costs one more turn of this bounded
-            # wait instead of killing the release outright.
-            selection=$(gh api "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${ATTESTED_SHA}&event=push&branch=main&status=completed&per_page=100" \
-              | jq --argjson workflow_id "$ci_workflow_id" --arg repo "$REPOSITORY" --arg sha "$ATTESTED_SHA" \
-                '{runs: [.workflow_runs[] | . + {repo: .repository.full_name}],
-                  expected: {workflow_id: $workflow_id, repo: $repo, event: "push", head_branch: "main", head_sha: $sha, status: "completed", conclusion: "success"}}' \
-              | node scripts/release-provenance.mjs select-run) || selection=""
-            if [ -n "$selection" ]; then
-              ci_run_id=$(jq -r '.id' <<<"$selection")
-              break
+          # One read, never a wait: if this commit's CI is not green yet, CI's
+          # own completion wakes this workflow again. Never substitute another
+          # commit's result.
+          selection=$(gh api "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${ATTESTED_SHA}&event=push&branch=main&status=completed&per_page=100" \
+            | jq --argjson workflow_id "$ci_workflow_id" --arg repo "$REPOSITORY" --arg sha "$ATTESTED_SHA" \
+              '{runs: [.workflow_runs[] | . + {repo: .repository.full_name}],
+                expected: {workflow_id: $workflow_id, repo: $repo, event: "push", head_branch: "main", head_sha: $sha, status: "completed", conclusion: "success"}}' \
+            | node scripts/release-provenance.mjs select-run) || selection=""
+          if [ -z "$selection" ]; then
+            if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
+              echo "::notice::CI for ${ATTESTED_SHA} is not green yet; its completion wakes this workflow."
+              exit 0
             fi
-            sleep 20
-          done
-          [ -n "$ci_run_id" ] || { echo "::error::exact successful CI push/main run was not observed within the bounded wait"; exit 1; }
-          echo "attested CI run for ${ATTESTED_SHA}: ${ci_run_id}"
+            echo "::error::no exact successful CI push/main run for ${ATTESTED_SHA}"
+            exit 1
+          fi
+          echo "attested CI run for ${ATTESTED_SHA}: $(jq -r '.id' <<<"$selection")"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
 
   release-please-write:
     name: Create release from attested main
     needs: attest
+    if: needs.attest.outputs.ready == 'true'
+    # Both completions for one commit can find the other green, and the hourly
+    # backstop can overlap either, so writes run one at a time. The later run
+    # of a pair is a no-op: release-please leaves an unchanged PR alone, and
+    # the version check below skips a release that already exists. `queue:
+    # max` keeps every waiter; the default single pending slot would cancel an
+    # earlier commit's run in favour of a later one.
+    concurrency:
+      group: release-please-write
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: production
@@ -176,7 +237,10 @@ jobs:
           compare_status=$(gh api "repos/${REPOSITORY}/compare/${ATTESTED_SHA}...${current_sha}" --jq '.status')
           [ "$compare_status" = ahead ] || [ "$compare_status" = identical ] || { echo "::error::attested SHA is no longer reachable from main (${compare_status})"; exit 1; }
 
+      # The backstop only cuts a missed release; refreshing the release PR from
+      # an unattested main tip would add churn the event-driven runs avoid.
       - name: Run Release Please against main
+        if: github.event_name != 'schedule'
         uses: googleapis/release-please-action@v5
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
