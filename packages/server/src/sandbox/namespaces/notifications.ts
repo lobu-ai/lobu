@@ -1,7 +1,7 @@
 /**
  * ClientSDK `notifications` namespace.
  *
- * `send` wraps the `notify` tool (in-app inbox + bot fan-out). `list` /
+ * `send` wraps the `notify` tool (in-app inbox + targeted chat post). `list` /
  * `markRead` reuse the REST service layer (`listNotifications` / `markAsRead`)
  * so callers can read and ack their own inbox without duplicate SQL. Reading
  * is available through `query_sdk`; acknowledging changes state and requires

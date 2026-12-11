@@ -654,8 +654,7 @@ export async function proposeEntityChange(
 			updateProposal && fieldKeys.length === 1 ? (fieldKeys[0] ?? null) : null,
 	});
 	// The policy's configured channel wins; otherwise the conversation that asked.
-	// Either way this is a targeted delivery — the trigger never falls back to the
-	// org-wide fan-out.
+	// With neither, chat delivery is the owner DM or nothing.
 	const deliveryTarget =
 		approvalPolicy.deliveryTarget.connectionId ||
 		approvalPolicy.deliveryTarget.channelId

@@ -5820,7 +5820,7 @@ export type NotifyData = {
          */
         body?: string;
         /**
-         * Who to notify. 'admins' (default): org admins/owners. 'all': all org members. Or an array of specific user IDs.
+         * Whose in-app inbox receives the notification. 'admins' (default): org admins/owners. 'all': all org members. Or an array of specific user IDs. Does not choose a chat destination.
          */
         recipients?: "admins" | "all" | Array<string>;
         /**
@@ -5840,7 +5840,7 @@ export type NotifyData = {
          */
         idempotency_key?: string;
         /**
-         * Connection ID for targeted delivery (e.g. Telegram bot connection). When set, notification is delivered through this specific bot connection.
+         * Chat connection to post through (e.g. a Slack or Telegram bot connection): the notification goes to the channels bound on it, and a connection with no bound channel posts nowhere. The sending Automation's `delivery_target`, when set, takes precedence. With neither, there is no chat post and recipients get the in-app inbox only.
          */
         connection_id?: string;
         /**
@@ -6313,7 +6313,7 @@ export type ManageAutomationsData = {
      */
     agent_kind?: "claude-code" | "codex" | "opencode" | "pi" | "agy" | null;
     /**
-     * [create/update] Strict bound chat channel for this Automation's notifications. Null clears it; omitted keeps the current destination on update.
+     * [create/update] Strict bound chat channel for this Automation's notifications. With null (the default) they reach the in-app inbox only, unless a send names its own `connection_id`. Null clears it; omitted keeps the current destination on update.
      */
     delivery_target?: null | {
       /**

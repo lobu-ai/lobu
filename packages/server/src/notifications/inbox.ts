@@ -115,7 +115,7 @@ export async function submitNotificationInbox(input: InboxSubmitInput, ctx: Tool
     const notification = await createNotificationForUsers(admins.map((admin) => admin.userId), {
       organizationId: receiver.organization_id, type: 'agent_message', title: input.title,
       body: input.body, semanticType: input.inbox, payloadData: data,
-      idempotencyKey: key, deliveryScope: 'targeted',
+      idempotencyKey: key,
       inboxSubmission: sender, inboxFingerprint: fingerprint,
       automationId, runId,
     }, tx);

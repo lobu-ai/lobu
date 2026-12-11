@@ -767,10 +767,13 @@ The target is strict. If the channel is unlinked, archived, moved to another
 agent (for an agent-owned Automation), or its connection becomes inactive, the
 send fails closed and does not
 fall back to other linked channels. When the durable notification already
-exists, the delivery error is recorded on it. A null target preserves the legacy
-default of delivering to all linked channels. This setting routes notifications;
-it does not change trigger sources, durable outputs, or replies to an inbound
-chat message.
+exists, the delivery error is recorded on it. With a null target, the
+Automation's notifications reach the recipients' in-app inbox only; nothing is
+posted to chat unless a send names its own `connection_id`. A notification
+never fans out to every channel the workspace's agents are bound to, and
+`recipients` only chooses whose inbox it reaches. To keep a chat post, set
+`delivery_target`. This setting routes notifications; it does not change
+trigger sources, durable outputs, or replies to an inbound chat message.
 
 ## Delivery and safety semantics
 
