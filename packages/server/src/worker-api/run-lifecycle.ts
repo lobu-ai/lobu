@@ -24,7 +24,7 @@ import type {
 	StreamBatch,
 } from "@lobu/core/contracts/worker/protocol";
 import { ContentItemSchema, FeedSourceAckSchema, HeartbeatRequestSchema } from "@lobu/core/contracts/worker/protocol";
-import { toToolErrorCode } from "@lobu/core";
+import { type AgentErrorCode, toAgentErrorCode, toToolErrorCode } from "@lobu/core";
 import { Value } from "@sinclair/typebox/value";
 import type { Context } from "hono";
 import {
@@ -1868,12 +1868,14 @@ export async function completeAutomationRun(c: Context<{ Bindings: Env }>) {
 	// advancing `next_run_at` twice and skipping a window.
 	// The stdout tail is stashed for diagnosis (why didn't the agent call
 	// complete_window?); the worker redacts before sending.
-	const failRun = async (reason: string): Promise<boolean> => {
+	// A code the device's agent adapter reported by type decides the outcome
+	// over its wording, as a cloud run's does (markAutomationRunFailed).
+	const failRun = async (reason: string, errorCode?: AgentErrorCode): Promise<boolean> => {
 		const transitioned = await sql.begin(async (tx) => {
 			const failedRows = (await tx`
         UPDATE runs
         SET status = 'failed',
-            outcome = ${classifyRunOutcome({ status: "failed", errorMessage: reason })},
+            outcome = ${classifyRunOutcome({ status: "failed", errorCode, errorMessage: reason })},
             completed_at = current_timestamp,
             error_message = ${reason},
             output_tail = ${output ? output.slice(-2000) : null},
@@ -1941,7 +1943,7 @@ export async function completeAutomationRun(c: Context<{ Bindings: Env }>) {
 	};
 
 	if (hasError) {
-		const transitioned = await failRun(body.error as string);
+		const transitioned = await failRun(body.error as string, toAgentErrorCode(body.error_code));
 		if (!transitioned) {
 			const finalRows = (await sql`
         SELECT status FROM runs WHERE id = ${runId} LIMIT 1

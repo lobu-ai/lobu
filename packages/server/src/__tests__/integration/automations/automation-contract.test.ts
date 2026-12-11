@@ -1195,7 +1195,7 @@ describe("automation contract", () => {
 			expect(dupeJson.idempotent).toBe(true);
 		});
 
-		it.each(["HTTP 429", "Claude weekly limit"])("complete-automation endpoint attributes %s to the provider and moves to the next tick", async (providerFailure) => {
+		it.each(["HTTP 429", "Claude weekly limit", "typed adapter failure"])("complete-automation endpoint attributes %s to the provider and moves to the next tick", async (providerFailure) => {
 			const { sql, dbClient, workspace, automationId, agent } =
 				await createAutomatedAutomation();
 			const { windowStart, windowEnd } = await computePendingWindow(dbClient, automationId);
@@ -1225,10 +1225,16 @@ describe("automation contract", () => {
 				.toISOString()
 				.replace("T", " ")
 				.replace(/\.\d{3}Z$/, "");
+			// The typed case's wording matches no provider pattern on purpose: the
+			// code the device's adapter reported must decide the outcome alone.
+			const typed = providerFailure === "typed adapter failure";
 			const error = providerFailure === "HTTP 429"
 				? `429 Limit Exhausted. Your limit will reset at ${providerReset}`
-				: "Internal error: You've hit your weekly limit · resets Nov 8 at 5pm (Europe/London)\nError: Query closed before response received";
+				: typed
+					? "You've hit your Sonnet limit · resets 6:30am (Europe/London)"
+					: "Internal error: You've hit your weekly limit · resets Nov 8 at 5pm (Europe/London)\nError: Query closed before response received";
 			const exitCode = providerFailure === "HTTP 429" ? 127 : null;
+			const exitReason = typed ? "error_message" : "crash";
 			const tickBefore = new Date(nextRunAt("0 9 * * *", new Date())).getTime();
 			const response = await post(
 				`/api/workers/me/runs/${queued.runId}/complete-automation`,
@@ -1236,8 +1242,9 @@ describe("automation contract", () => {
 					body: {
 						worker_id: workerId,
 						error,
+						...(typed ? { error_code: "PROVIDER_QUOTA_EXHAUSTED" } : {}),
 						duration_ms: 12,
-						exit_reason: "crash",
+						exit_reason: exitReason,
 						exit_code: exitCode,
 					},
 				}
@@ -1257,7 +1264,7 @@ describe("automation contract", () => {
 			expect(run.action_output).toBeNull();
 			expect(run.exit_code).toBe(exitCode);
 			expect(run.exit_signal).toBeNull();
-			expect(String(run.exit_reason)).toBe("crash");
+			expect(String(run.exit_reason)).toBe(exitReason);
 
 
 			// Lobu does not infer the provider's reset: the cursor moves to the

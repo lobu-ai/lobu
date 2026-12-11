@@ -10,6 +10,7 @@ import type {
   ToolCall,
   Usage,
 } from '@agentclientprotocol/sdk';
+import { AgentErrorCode } from '@lobu/core';
 import type { AgentKind } from '@lobu/core/contracts/worker/device-automation';
 import { agentProcessPath } from './agent-binaries.js';
 import {
@@ -24,6 +25,57 @@ const STDERR_CAP = 1024 * 1024;
 const CANCEL_GRACE_MS = 2_000;
 const ADAPTER_EXIT_GRACE_MS = 3_000;
 const TRANSCRIPT_VALUE_CAP = 64 * 1024;
+/**
+ * Opts in to the typed turn failures Claude's and Codex's ACP adapters report
+ * through the JetBrains AIR extension. Without it they fail a turn in prose,
+ * which no pattern list keeps up with: Claude alone words its usage limit per
+ * limit type (session, weekly, Opus, Sonnet, …).
+ */
+const TYPED_TURN_FAILURES = {
+  jetbrains: { air: { version: 1, capabilities: ['sessionFailure'] } },
+};
+
+/** ACP's spec'd error code for an agent that must sign in to its provider. */
+const ACP_AUTH_REQUIRED = -32000;
+
+interface TypedTurnFailure {
+  category: string;
+  title?: string;
+  actions: readonly unknown[];
+}
+
+/**
+ * The typed failure an opted-in adapter attaches to a failed turn's prompt
+ * response. That response still says `end_turn`, so this is what tells the
+ * two apart. Only `severity: 'error'` failed the turn: Codex also leaves the
+ * `warning` of a retry it recovered from on a turn that completed.
+ */
+function typedTurnFailure(response: PromptResponse | undefined): TypedTurnFailure | undefined {
+  const meta = response?._meta as
+    | { jetbrains?: { air?: { sessionFailure?: Record<string, unknown> } } }
+    | null
+    | undefined;
+  const failure = meta?.jetbrains?.air?.sessionFailure;
+  if (failure?.severity !== 'error' || typeof failure.category !== 'string') return undefined;
+  return {
+    category: failure.category,
+    ...(typeof failure.title === 'string' && failure.title.trim() ? { title: failure.title } : {}),
+    actions: Array.isArray(failure.actions) ? failure.actions : [],
+  };
+}
+
+/**
+ * The provider fault a typed failure names. A configured budget and a full
+ * context window are a `limit` too, but only they offer a `new_session`
+ * action; a provider's own usage or rate limit never does.
+ */
+function typedFailureCode(failure: TypedTurnFailure): AgentErrorCode | undefined {
+  if (failure.category === 'access') return AgentErrorCode.PROVIDER_AUTH;
+  if (failure.category === 'limit' && !failure.actions.includes('new_session')) {
+    return AgentErrorCode.PROVIDER_QUOTA_EXHAUSTED;
+  }
+  return undefined;
+}
 
 export type AcpAgentKind = Extract<AgentKind, 'claude-code' | 'codex' | 'opencode'>;
 
@@ -410,7 +462,7 @@ export async function runAcpTurn(
     const ctx = connection.agent;
     const initialized = await beforePrompt(ctx.request(acp.methods.agent.initialize, {
       protocolVersion: acp.PROTOCOL_VERSION,
-      clientCapabilities: { session: { configOptions: {} } },
+      clientCapabilities: { session: { configOptions: {} }, _meta: TYPED_TURN_FAILURES },
       clientInfo: { name: 'lobu-device-daemon', version: '1' },
     }));
     if (initialized.protocolVersion !== acp.PROTOCOL_VERSION) {
@@ -534,9 +586,12 @@ export async function runAcpTurn(
   const durationMs = Date.now() - started;
   if (workflowError) {
     const detail = workflowError instanceof Error ? workflowError.message : String(workflowError);
+    const authRequired =
+      workflowError instanceof acp.RequestError && workflowError.code === ACP_AUTH_REQUIRED;
     return {
       output: assistantOutput,
       error: stderr.trim() ? `${detail}: ${stderr.trim().slice(-500)}` : detail,
+      ...(authRequired ? { errorCode: AgentErrorCode.PROVIDER_AUTH } : {}),
       exitCode: null,
       exitSignal: null,
       exitReason: 'crash',
@@ -563,22 +618,28 @@ export async function runAcpTurn(
   }
 
   transcript.appendTurn(options.prompt, events, promptResponse?.usage);
+  const failure = typedTurnFailure(promptResponse);
   const exitReason = cancelled
     ? 'cancelled'
     : timedOut
       ? 'timeout'
-      : promptResponse?.stopReason === 'end_turn'
+      : promptResponse?.stopReason === 'end_turn' && !failure
         ? 'ok'
         : 'error_message';
+  const failed = exitReason === 'error_message';
   const error =
     exitReason === 'timeout'
       ? `${options.agentKind} ACP prompt timed out after ${Math.trunc(options.timeoutMs / 1000)}s`
-      : exitReason === 'error_message'
-        ? `${options.agentKind} ACP stopped with reason ${promptResponse?.stopReason ?? 'unknown'}`
-        : null;
+      : !failed
+        ? null
+        : failure
+          ? (failure.title ?? `${options.agentKind} ACP turn failed (${failure.category})`)
+          : `${options.agentKind} ACP stopped with reason ${promptResponse?.stopReason ?? 'unknown'}`;
+  const errorCode = failed && failure ? typedFailureCode(failure) : undefined;
   return {
     output: assistantOutput,
     error,
+    ...(errorCode ? { errorCode } : {}),
     exitCode: exitReason === 'ok' ? 0 : null,
     exitSignal: cancelled || timedOut ? 'SIGTERM' : null,
     exitReason,

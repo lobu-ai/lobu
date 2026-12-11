@@ -27,6 +27,7 @@
 
 import { type Static, Type } from "@sinclair/typebox";
 import type { ToolErrorCode } from "../../connector-query-errors";
+import type { AgentErrorCode } from "../../errors";
 import { SUGGESTION_LIMITS } from "../../suggestions";
 import {
   RUN_SKILLS_MAX,
@@ -1017,6 +1018,12 @@ export const CompleteAutomationRequestSchema = Type.Object({
   exit_signal: Type.Optional(Type.Union([Type.String(), Type.Null()])),
   exit_reason: Type.Optional(WorkerExitReasonSchema),
   finalize_attempt: Type.Optional(Type.Integer()),
+  /**
+   * The provider fault behind `error`, when the agent's adapter reported it by
+   * type rather than in prose. A plain string on the wire: the server ignores
+   * a value it does not know, and an older device simply omits it.
+   */
+  error_code: Type.Optional(Type.Unsafe<AgentErrorCode>(Type.String())),
 });
 
 /**
