@@ -20,6 +20,39 @@ test.each([false, true])('rejects a corrupt checkpoint before any provider call 
   expect(requests).toBe(0);
 });
 
+// A model writes null to leave an option unset. A tool reads "" or 0 as a value
+// to store, so the arguments must arrive as written unless they need converting.
+test('an MCP tool receives the arguments the model wrote, nulls included', async () => {
+  const nullable = (type: string) => ({ anyOf: [{ type }, { type: 'null' }] });
+  const written = { entry_id: 'a', title: null, count: null, done: null, note: '', tags: null, limit: '5' };
+  let received: unknown;
+  let requests = 0;
+  globalThis.fetch = (async (url, init) => {
+    if (String(url).includes('/mcp/')) {
+      received = JSON.parse(String(init?.body));
+      return Response.json({ content: [{ type: 'text', text: 'Updated.' }] });
+    }
+    requests++;
+    const choice = requests === 1
+      ? { index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'update-call', type: 'function', function: { name: 'update_entry', arguments: JSON.stringify(written) } }] }, finish_reason: 'tool_calls' }
+      : { index: 0, delta: { role: 'assistant', content: 'Done.' }, finish_reason: 'stop' };
+    return new Response(`data: ${JSON.stringify({ id: 'synthetic', object: 'chat.completion.chunk', created: 1, model: 'synthetic', choices: [choice] })}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+  }) as typeof fetch;
+  await runAgentTurn({
+    provider: { api: 'openai-completions', provider: 'openai', modelId: 'synthetic', baseUrl: 'https://provider.example.test/v1', apiKey: 'synthetic-key', input: ['text'] },
+    systemPrompt: 'Update once.', userMessage: 'Clear the title.', sessionJsonl: '',
+    tools: { gatewayUrl: 'https://gateway.example.test', definitions: [{ mcpId: 'synthetic', name: 'update_entry', description: 'Update an entry', inputSchema: {
+      type: 'object', required: ['entry_id'],
+      properties: {
+        entry_id: { type: 'string' }, title: nullable('string'), count: nullable('integer'), done: nullable('boolean'),
+        note: { anyOf: [{ type: 'null' }, { type: 'string' }] }, tags: nullable('array'), limit: nullable('integer'),
+      },
+    } }] },
+  }, () => {});
+  // Only the string that fits no declared type is converted.
+  expect(received).toEqual({ ...written, limit: 5 });
+});
+
 // Uses the real session and provider serializer; only the network is synthetic.
 // The canned model response proves transport, NOT visual understanding.
 test.each(['image', 'resource', 'text-only-model', 'failed-tool', 'failed-content', 'empty'])('%s delivers pixels or an explicit failure to the next provider request', async (kind) => {

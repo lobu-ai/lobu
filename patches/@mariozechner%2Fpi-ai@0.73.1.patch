@@ -1,0 +1,18 @@
+diff --git a/dist/utils/validation.js b/dist/utils/validation.js
+index 9ba1a5f5aecd015b01d1e88fdb62b8dcca176e52..98fbf01ac8a936748b04cffa556b90012d21c555 100644
+--- a/dist/utils/validation.js
++++ b/dist/utils/validation.js
+@@ -165,6 +165,13 @@ function applySchemaArrayCoercion(value, schema) {
+     }
+ }
+ function coerceWithUnionSchema(value, schemas) {
++    // A value that already fits one member is what the model meant. Converting it
++    // to fit an earlier member turns null into "" or 0, and "" or 0 into null.
++    for (const schema of schemas) {
++        if (getSubSchemaValidator(schema)?.Check(value)) {
++            return value;
++        }
++    }
+     for (const schema of schemas) {
+         const candidate = structuredClone(value);
+         const coerced = coerceWithJsonSchema(candidate, schema);
