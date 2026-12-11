@@ -1,7 +1,8 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Env } from '../../../index';
 import type { AuthContext } from '../../../tools/execute';
 import { executeTool } from '../../../tools/execute';
+import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
@@ -36,6 +37,10 @@ async function denyRead(args: {
 }
 
 describe('workspace-event exact-input read policy', () => {
+  beforeAll(async () => {
+    await initWorkspaceProvider();
+  });
+
   beforeEach(async () => {
     await cleanupTestDatabase();
   });
@@ -105,6 +110,79 @@ describe('workspace-event exact-input read policy', () => {
         ctx
       )
     ).rejects.toThrow(/Policy denies reading entities of type 'secret'/);
+  });
+
+  it('keeps an event the exact read denies out of search_memory recall', async () => {
+    const org = await createTestOrganization({ name: 'Recall Event ACL Org' });
+    const owner = await createTestUser({ email: 'recall-event-acl@test.example.com' });
+    await addUserToOrganization(owner.id, org.id, 'owner');
+    const agent = await createTestAgent({
+      organizationId: org.id,
+      ownerUserId: owner.id,
+      agentId: 'recall-event-consumer',
+    });
+    const secret = await createTestEntity({
+      name: 'Secret account',
+      entity_type: 'secret',
+      organization_id: org.id,
+      created_by: owner.id,
+    });
+    // Both rows sit in the agent's own memory scope and match the query; only
+    // the entity link differs, so the readable row proves the search ran.
+    const denied = await createTestEvent({
+      organization_id: org.id,
+      entity_id: secret.id,
+      semantic_type: 'note',
+      content: 'Quarterly renewal terms for the harbor account',
+      metadata: { agent_id: agent.agentId },
+    });
+    const readable = await createTestEvent({
+      organization_id: org.id,
+      semantic_type: 'note',
+      content: 'Quarterly renewal terms for the harbor account, public summary',
+      metadata: { agent_id: agent.agentId },
+    });
+    await denyRead({ organizationId: org.id, agentId: agent.agentId, entityType: 'secret' });
+
+    const ctx: AuthContext = {
+      organizationId: org.id,
+      tokenOrganizationId: org.id,
+      userId: owner.id,
+      memberRole: 'owner',
+      agentId: agent.agentId,
+      requestedAgentId: null,
+      isAuthenticated: true,
+      clientId: null,
+      scopes: ['mcp:read'],
+      tokenType: 'oauth',
+      requestUrl: `http://localhost/api/${org.id}`,
+      baseUrl: 'http://localhost',
+      scopedToOrg: true,
+      allowCrossOrg: false,
+    };
+
+    await expect(
+      executeTool('read_knowledge', { content_ids: [denied.id], limit: 1 }, TEST_ENV, ctx)
+    ).rejects.toThrow(/Policy denies reading entities of type 'secret'/);
+
+    const recalled = (await executeTool(
+      'search_memory',
+      { query: 'quarterly renewal terms harbor account', include_content: true, content_limit: 10 },
+      TEST_ENV,
+      ctx
+    )) as { content?: Array<{ id: number | string }> };
+    const ids = (recalled.content ?? []).map((row) => Number(row.id));
+    expect(ids).toContain(readable.id);
+    expect(ids).not.toContain(denied.id);
+
+    for (const args of [{ query: 'quarterly renewal terms harbor account' }, {}]) {
+      const read = (await executeTool('read_knowledge', { ...args, limit: 10 }, TEST_ENV, ctx)) as {
+        content: Array<{ id: number | string }>;
+      };
+      const readIds = read.content.map((row) => Number(row.id));
+      expect(readIds).toContain(readable.id);
+      expect(readIds).not.toContain(denied.id);
+    }
   });
 
   it('places unbound exact inputs under the workspace-wide $member policy', async () => {
