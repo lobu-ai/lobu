@@ -59,7 +59,6 @@ WITH owned AS (
         WHERE r.automation_id = a.id AND r.organization_id = a.organization_id
           AND r.run_type = 'automation' AND r.status IN ('claimed', 'running')
           AND r.expires_at > CURRENT_TIMESTAMP),
-      'executor', a.execution_config->'executor'->>'kind',
       'unassigned', a.managed_agent_id IS NULL AND a.device_worker_id IS NULL)
   FROM automations a JOIN owned o ON o.id = a.organization_id WHERE a.status = 'active'
   UNION ALL
@@ -108,7 +107,6 @@ export interface HealthResource {
     connection_status?: string;
     auth_status?: string;
     last_sync_status?: string;
-    executor?: string | null;
     /** A claimed or running Automation with an unexpired execution lease. */
     active_run?: boolean;
     /** No managed agent and no device pin. */
@@ -116,11 +114,12 @@ export interface HealthResource {
   };
 }
 
-/** The server's externalAutomationPredicate: an explicit external executor, or
- * no agent, no device and no script executor. External MCP clients claim these. */
-const runsExternally = (s: HealthResource["state"]) =>
-  s.executor === "external" ||
-  (s.unassigned === true && s.executor !== "script");
+/** External MCP clients claim Automations with no agent and no device. The
+ * server's externalAutomationPredicate also reads the executor kind, but that
+ * lives in execution_config beside script bodies, which the health source's
+ * allowlist role does not grant. An explicit external executor with an agent
+ * assigned is missed here; enough unassigned ones stall in a lane outage. */
+const runsExternally = (s: HealthResource["state"]) => s.unassigned === true;
 
 /** One issue for the whole external lane: every external client stopped claiming. */
 const EXTERNAL_LANE = {

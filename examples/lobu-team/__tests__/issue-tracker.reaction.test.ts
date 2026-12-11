@@ -1066,7 +1066,6 @@ describe("external lane stall", () => {
     state: {
       triggers: [{}],
       unassigned: true,
-      executor: null,
       next_run_at: ago(3 + n),
       success_at: ago(4 + n),
       ...state,
@@ -1116,21 +1115,16 @@ describe("external lane stall", () => {
     ).toHaveLength(4);
   });
 
-  test("two, chronically stale, managed or script Automations never page", () => {
+  test("two, chronically stale or agent/device-assigned Automations never page", () => {
     const [a, b] = stalled as [HealthResource, HealthResource];
     expect(lane([a, b])).toEqual([]);
     for (const state of [
       { success_at: ago(24 * 8) },
       { success_at: undefined },
       { unassigned: false },
-      { executor: "script" },
       { next_run_at: ago(0.5) },
     ])
       expect(lane([a, b, job(3, state)])).toEqual([]);
-    // An explicit external executor is external even with an agent assigned.
-    expect(
-      lane([a, b, job(3, { unassigned: false, executor: "external" })])
-    ).toHaveLength(1);
   });
 
   test("active execution leases keep overdue cursors out of the stall count", () => {

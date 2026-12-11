@@ -22,6 +22,35 @@ import { configureIssueRepair } from "../scripts/configure-issue-repair";
 
 beforeEach(cleanupTestDatabase);
 
+/**
+ * The production health source is an allowlist role: whole tables for
+ * organization, member and runs, and column grants that leave out secrets and
+ * script bodies (automations.execution_config, connections.credentials,
+ * feeds.config). Reading as a superuser hid a snapshot that needed an
+ * ungranted column, so every health read here goes through the same grants.
+ * A new snapshot column needs a production grant and an entry here.
+ */
+async function healthSourceReader(sql: ReturnType<typeof getTestDb>) {
+  const role = "synthetic_health_reader";
+  await sql.unsafe(`DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${role}')
+    THEN CREATE ROLE ${role} NOLOGIN; END IF; END $$`);
+  for (const grant of [
+    "USAGE ON SCHEMA public",
+    "SELECT ON organization, member, runs",
+    "SELECT (id, organization_id, name, status, triggers, tags, schedule_auto_paused_at, consecutive_scheduled_failures, next_run_at, last_run_completed_at, managed_agent_id, device_worker_id, created_by) ON automations",
+    "SELECT (id, organization_id, status) ON auth_profiles",
+    "SELECT (id, organization_id, connection_id, display_name, feed_key, status, schedule, consecutive_failures, next_run_at, last_sync_status, last_sync_at, deleted_at) ON feeds",
+    "SELECT (id, organization_id, slug, display_name, status, visibility, created_by, auth_profile_id, deleted_at) ON connections",
+  ])
+    await sql.unsafe(`GRANT ${grant} TO ${role}`);
+  return (text: string) =>
+    sql.begin(async (tx) => {
+      await tx.unsafe(`SET LOCAL ROLE ${role}`);
+      return tx.unsafe(text);
+    });
+}
+
 const FINGERPRINT = "0123456789abcdef0123456789abcdef";
 
 /** The ClickHouse read is the only stubbed edge: its SQL is ClickHouse's. */
@@ -327,6 +356,7 @@ it("files silent overdue work in owned scope and requires successful recovery", 
   const { ctx, org, user } = await seedOwnerContext();
   const sdk = buildClientSDK(ctx, {} as Env);
   const sql = getTestDb();
+  const healthRead = await healthSourceReader(sql);
   const issueType = config.entities!.find((type) => type.key === "issue")!;
   await sdk.entitySchema.createType({
     slug: "issue",
@@ -354,7 +384,7 @@ it("files silent overdue work in owned scope and requires successful recovery", 
       options?.connection === "lobu-analytics"
         ? []
         : options?.connection === "health-source"
-          ? sql.unsafe(text)
+          ? healthRead(text)
           : sdk.query(text, options),
   } as unknown as ReactionClient;
   const context = {
@@ -459,6 +489,7 @@ it("pages once when recently claimed external Automations stop being claimed", a
     JWT_SECRET: "synthetic-external-lane-test-signing-key",
   } as Env);
   const sql = getTestDb();
+  const healthRead = await healthSourceReader(sql);
   const issueType = config.entities!.find((type) => type.key === "issue")!;
   await sdk.entitySchema.createType({
     slug: "issue",
@@ -491,7 +522,7 @@ it("pages once when recently claimed external Automations stop being claimed", a
       options?.connection === "lobu-analytics"
         ? []
         : options?.connection === "health-source"
-          ? sql.unsafe(text)
+          ? healthRead(text)
           : sdk.query(text, options),
   } as unknown as ReactionClient;
   const context = {
@@ -598,7 +629,8 @@ it("keeps foreign work out and exposes the issue repair queue to external claims
     VALUES (${org.id},'synthetic.source','private-source','Private source','active',${foreignOwner.user.id},'private') RETURNING id`;
   await sql`INSERT INTO feeds (organization_id,connection_id,feed_key,status,consecutive_failures)
     VALUES (${org.id},${privateConnection.id},'private-items','active',3)`;
-  const rows = await sql.unsafe(healthSnapshotSql(scope));
+  const healthRead = await healthSourceReader(sql);
+  const rows = await healthRead(healthSnapshotSql(scope));
   expect(rows.every((r) => r.workspace === org.slug)).toBe(true);
   expect(rows.some((r) => r.kind === "feed" || r.kind === "connection")).toBe(
     false
@@ -606,7 +638,7 @@ it("keeps foreign work out and exposes the issue repair queue to external claims
   // A listed workspace the owner does not own is reported, never swept.
   const partial = await readHealthSnapshot(
     {
-      query: (text: string) => sql.unsafe(text),
+      query: healthRead,
     } as unknown as ReactionClient,
     { ...scope, workspaces: [org.slug, foreign.slug] }
   );
