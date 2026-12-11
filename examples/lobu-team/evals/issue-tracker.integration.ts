@@ -453,6 +453,75 @@ it("files silent overdue work in owned scope and requires successful recovery", 
   expect(stranded.metadata?.status).toBe("new");
 });
 
+it("pages once when recently claimed external Automations stop being claimed", async () => {
+  const { ctx, org } = await seedOwnerContext();
+  const sdk = buildClientSDK(ctx, {} as Env);
+  const sql = getTestDb();
+  const issueType = config.entities!.find((type) => type.key === "issue")!;
+  await sdk.entitySchema.createType({
+    slug: "issue",
+    name: "Issue",
+    metadata_schema: { type: "object", properties: issueType.properties },
+  });
+  const ids: number[] = [];
+  for (const n of [1, 2, 3]) {
+    const created = await sdk.automations.create({
+      slug: `external-${n}`,
+      name: `External work ${n}`,
+      prompt: "Process due work",
+      triggers: [
+        {
+          kind: "schedule",
+          cron: "0 * * * *",
+          timezone: "UTC",
+          skip_if_unchanged: false,
+        },
+      ],
+    });
+    if (!("automation_id" in created)) throw new Error("Unexpected approval");
+    ids.push(Number(created.automation_id));
+  }
+  // Claimed hours ago, then nothing: the lane stopped.
+  await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '2 hours',
+    last_run_completed_at = NOW() - INTERVAL '3 hours' WHERE id IN ${sql(ids)}`;
+  const client = {
+    ...sdk,
+    query: async (text: string, options?: { connection?: string }) =>
+      options?.connection === "lobu-analytics"
+        ? []
+        : options?.connection === "health-source"
+          ? sql.unsafe(text)
+          : sdk.query(text, options),
+  } as unknown as ReactionClient;
+  const context = {
+    organization_id: org.id,
+    window: { automation_id: ids[0]!, run_id: 1 },
+  } as Parameters<typeof trackIssues>[0];
+  const health = { workspaces: [org.slug], connection: "health-source" };
+  const lane = async () =>
+    (await sdk.entities.list({ entity_type: "issue" })).entities.find(
+      (i) => i.metadata?.fingerprint === "66639378994d08c81fbc81875f4e58d7"
+    );
+  const pages = () =>
+    sql`SELECT id FROM events WHERE organization_id = ${org.id}
+      AND metadata->>'_lobu_idempotency_key' LIKE ${"issue-new:66639378994d08c81fbc81875f4e58d7:%"}`;
+  await trackIssues(context, client, { health });
+  expect((await lane())?.metadata).toMatchObject({
+    status: "new",
+    priority: "critical",
+    culprit: "workspace-health:external-lane",
+  });
+  expect(await pages()).toHaveLength(1);
+  // Still stalled: refreshed, not paged again.
+  await trackIssues(context, client, { health });
+  expect(await pages()).toHaveLength(1);
+  // Clients claim again: due times move and runs complete.
+  await sql`UPDATE automations SET next_run_at = NOW() + INTERVAL '1 hour',
+    last_run_completed_at = NOW() WHERE id IN ${sql(ids)}`;
+  await trackIssues(context, client, { health });
+  expect((await lane())?.metadata?.status).toBe("resolved");
+});
+
 it("keeps foreign work out and exposes the issue repair queue to external claims", async () => {
   const { ctx, org, user } = await seedOwnerContext();
   const sql = getTestDb();
@@ -493,14 +562,22 @@ it("keeps foreign work out and exposes the issue repair queue to external claims
   expect(rows.some((r) => r.kind === "feed" || r.kind === "connection")).toBe(
     false
   );
-  await expect(
-    readHealthSnapshot(
-      {
-        query: (text: string) => sql.unsafe(text),
-      } as unknown as ReactionClient,
-      { ...scope, workspaces: [org.slug, foreign.slug] }
-    )
-  ).rejects.toThrow(/ownership|scope/);
+  // A listed workspace the owner does not own is reported, never swept.
+  const partial = await readHealthSnapshot(
+    {
+      query: (text: string) => sql.unsafe(text),
+    } as unknown as ReactionClient,
+    { ...scope, workspaces: [org.slug, foreign.slug] }
+  );
+  expect(partial.error).toMatch(/ownership|scope/);
+  expect(partial.error).toContain(foreign.slug);
+  expect(partial.resources.every((r) => r.workspace === org.slug)).toBe(true);
+  // The managed-agent tracker is not on the external lane.
+  expect(
+    partial.resources.find(
+      (r) => r.resource_id === String(tracker.automation_id)
+    )?.state
+  ).toMatchObject({ unassigned: false });
   const issueType = config.entities!.find((t) => t.key === "issue")!;
   await sdk.entitySchema.createType({
     slug: "issue",

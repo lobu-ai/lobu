@@ -1,10 +1,28 @@
 import type { ReactionClient, ReactionContext } from "@lobu/connector-sdk";
-/** Explicit installation inputs, stored on the Automation, never shared IDs. */
+/** The owner is the tracker's creator (the default export looks it up each
+ * run), never a shared ID. */
 export interface HealthScope {
   ownerUserId: string;
   workspaces: string[];
   connection: string;
 }
+
+/** The runtime passes no reaction params, so the swept scope ships with the module. */
+export const HEALTH_SCOPE: Omit<HealthScope, "ownerUserId"> = {
+  connection: "lobu-product-activity-db",
+  workspaces: [
+    "buremba",
+    "business-ontology-lab",
+    "funeral-business",
+    "improvado-pilot",
+    "legal",
+    "lobu-cloud",
+    "lobu-team",
+    "market",
+    "peaka-demo",
+    "ycombinator",
+  ],
+};
 
 export const HEALTH_PREFIX = "workspace-health:";
 const CAP = 5000;
@@ -37,7 +55,8 @@ WITH owned AS (
     jsonb_build_object('status', a.status, 'triggers', a.triggers, 'tags', a.tags,
       'paused_at', a.schedule_auto_paused_at, 'failures', a.consecutive_scheduled_failures,
       'next_run_at', a.next_run_at, 'success_at', a.last_run_completed_at,
-      'executor', a.execution_config->'executor'->>'kind')
+      'executor', a.execution_config->'executor'->>'kind',
+      'unassigned', a.managed_agent_id IS NULL AND a.device_worker_id IS NULL)
   FROM automations a JOIN owned o ON o.id = a.organization_id WHERE a.status = 'active'
   UNION ALL
   SELECT o.slug, o.id, 'feed', f.id::text, COALESCE(f.display_name, f.feed_key),
@@ -85,9 +104,28 @@ export interface HealthResource {
     connection_status?: string;
     auth_status?: string;
     last_sync_status?: string;
-    executor?: string;
+    executor?: string | null;
+    /** No managed agent and no device pin. */
+    unassigned?: boolean;
   };
 }
+
+/** The server's externalAutomationPredicate: an explicit external executor, or
+ * no agent, no device and no script executor. External MCP clients claim these. */
+const runsExternally = (s: HealthResource["state"]) =>
+  s.executor === "external" ||
+  (s.unassigned === true && s.executor !== "script");
+
+/** One issue for the whole external lane: every external client stopped claiming. */
+const EXTERNAL_LANE = {
+  // md5('workspace-health:v1:external-lane'); readers expect 32-hex fingerprints.
+  fingerprint: "66639378994d08c81fbc81875f4e58d7",
+  culprit: `${HEALTH_PREFIX}external-lane`,
+  name: "External Automation clients stopped claiming work",
+  minOverdue: 3,
+  // A week-old stuck Automation is its own issue, not evidence of a lane outage.
+  recentSuccess: 7 * 24 * 3_600_000,
+};
 
 export function healthProblem(r: HealthResource, now: Date): string | null {
   const s = r.state;
@@ -113,6 +151,50 @@ export function healthProblem(r: HealthResource, now: Date): string | null {
       return "connection_unavailable";
   }
   return null;
+}
+
+/** The status change a fresh sighting makes to an existing health issue. */
+function sightedStatus(issue: IssueRecord, now: Date): Record<string, unknown> {
+  if (issue.status === "resolved")
+    return { status: "regressed", regressed_at: now.toISOString() };
+  if (
+    issue.status === "ignored" &&
+    issue.ignore_until &&
+    Date.parse(issue.ignore_until) <= now.getTime()
+  )
+    return { status: "ongoing" };
+  if (
+    issue.status === "new" &&
+    now.getTime() - Date.parse(issue.first_seen ?? "") >= 7 * 86_400_000
+  )
+    return { status: "ongoing" };
+  return {};
+}
+
+/** Recovery needs a success after the problem was last seen, never quiet. */
+const recoveredSince = (issue: IssueRecord, successAt: string | undefined) =>
+  !["resolved", "ignored"].includes(issue.status) &&
+  Date.parse(successAt ?? "") >
+    Date.parse(issue.last_seen ?? issue.first_seen ?? "");
+
+function autoResolve(
+  issue: IssueRecord,
+  message: string,
+  now: Date
+): IssueChange {
+  return {
+    action: "update",
+    id: issue.id,
+    fingerprint: issue.fingerprint,
+    expected: { status: issue.status },
+    metadata: {
+      status: "resolved",
+      resolution: "auto",
+      resolved_at: now.toISOString(),
+      observed_at: now.toISOString(),
+      message,
+    },
+  };
 }
 
 /** A quiet log or changed schedule is not recovery. Connection readiness alone
@@ -160,56 +242,133 @@ export function planHealthChanges(
           },
         });
       } else {
-        if (issue.status === "resolved") {
-          metadata.status = "regressed";
-          metadata.regressed_at = now.toISOString();
-        } else if (
-          issue.status === "ignored" &&
-          issue.ignore_until &&
-          Date.parse(issue.ignore_until) <= now.getTime()
-        )
-          metadata.status = "ongoing";
-        else if (
-          issue.status === "new" &&
-          now.getTime() - Date.parse(issue.first_seen ?? "") >= 7 * 86_400_000
-        )
-          metadata.status = "ongoing";
         changes.push({
           action: "update",
           id: issue.id,
           fingerprint: r.fingerprint,
-          metadata,
+          metadata: { ...metadata, ...sightedStatus(issue, now) },
           expected: { status: issue.status },
         });
       }
-    } else if (
-      issue &&
-      !["resolved", "ignored"].includes(issue.status) &&
-      Date.parse(r.state.success_at ?? "") >
-        Date.parse(issue.last_seen ?? issue.first_seen ?? "")
-    ) {
-      changes.push({
-        action: "update",
-        id: issue.id,
-        fingerprint: r.fingerprint,
-        expected: { status: issue.status },
-        metadata: {
-          status: "resolved",
-          resolution: "auto",
-          resolved_at: now.toISOString(),
-          observed_at: now.toISOString(),
-          message,
-        },
-      });
+    } else if (issue && recoveredSince(issue, r.state.success_at)) {
+      changes.push(autoResolve(issue, message, now));
     }
   }
+  const lane = planExternalLane(
+    resources,
+    byFingerprint.get(EXTERNAL_LANE.fingerprint),
+    now
+  );
+  if (lane) changes.push(lane);
   return changes;
 }
 
+/**
+ * Every external Automation is claimed by an outside MCP client, and so is the
+ * digest that would tell a human. Several recently healthy ones overdue at once
+ * means the lane itself stopped, so one critical issue pages directly.
+ */
+function planExternalLane(
+  resources: HealthResource[],
+  issue: IssueRecord | undefined,
+  now: Date
+): IssueChange | null {
+  if (issue?.deleted) return null;
+  const external = resources.filter(
+    (r) => r.kind === "automation" && runsExternally(r.state)
+  );
+  const stalled = external.filter(
+    (r) =>
+      healthProblem(r, now) === "overdue" &&
+      now.getTime() - Date.parse(r.state.success_at ?? "") <=
+        EXTERNAL_LANE.recentSuccess
+  );
+  const perWorkspace = new Map<string, number>();
+  for (const r of stalled)
+    perWorkspace.set(r.workspace, (perWorkspace.get(r.workspace) ?? 0) + 1);
+  // Overdue implies a parseable next_run_at.
+  const since = stalled.length
+    ? new Date(
+        Math.min(...stalled.map((r) => Date.parse(r.state.next_run_at ?? "")))
+      ).toISOString()
+    : null;
+  const message = JSON.stringify({
+    resource: "external-lane",
+    problem: stalled.length >= EXTERNAL_LANE.minOverdue ? "stalled" : null,
+    overdue: stalled.length,
+    since,
+    workspaces: Object.fromEntries(perWorkspace),
+    automations: stalled
+      .slice(0, 50)
+      .map((r) => `${r.workspace}:${r.resource_id}`),
+  });
+  const { fingerprint, culprit, name } = EXTERNAL_LANE;
+  if (stalled.length < EXTERNAL_LANE.minOverdue) {
+    // Fewer overdue is not recovery: only a fresh external success is.
+    const proven =
+      issue &&
+      stalled.length === 0 &&
+      external.some((r) => recoveredSince(issue, r.state.success_at));
+    return proven ? autoResolve(issue, message, now) : null;
+  }
+  const where = [...perWorkspace].map(([w, n]) => `${w} (${n})`).join(", ");
+  const body = `${stalled.length} external Automations are overdue in ${where}, the oldest due since ${since}. Each completed a run within the last week, so the external clients that claim them have likely stopped. The digest runs on this lane too; check those clients directly.`;
+  const metadata: Record<string, unknown> = {
+    culprit,
+    message,
+    observed_at: now.toISOString(),
+    last_seen: now.toISOString(),
+    affected_orgs: perWorkspace.size,
+  };
+  if (!issue)
+    return {
+      action: "create",
+      fingerprint,
+      name,
+      metadata: {
+        ...metadata,
+        fingerprint,
+        status: "new",
+        kind: "system",
+        priority: "critical",
+        first_seen: now.toISOString(),
+      },
+      alert: {
+        kind: "new_high",
+        key: `issue-new:${fingerprint}:${now.toISOString()}`,
+        title: `New critical-priority issue: ${name}`,
+        body,
+      },
+    };
+  Object.assign(metadata, sightedStatus(issue, now));
+  // A new episode pages again at full priority, keyed by its regression.
+  const regressed = metadata.status === "regressed";
+  if (regressed) metadata.priority = "critical";
+  return {
+    action: "update",
+    id: issue.id,
+    fingerprint,
+    metadata,
+    expected: { status: issue.status },
+    ...(regressed
+      ? {
+          alert: {
+            kind: "regressed" as const,
+            key: `issue:${fingerprint}:regressed:${now.toISOString()}`,
+            title: `Issue regressed: ${name}`,
+            body,
+          },
+        }
+      : {}),
+  };
+}
+
+/** A truncated snapshot fails whole. A listed workspace that is gone or no
+ * longer owned only drops its own rows, and is reported instead. */
 export async function readHealthSnapshot(
   client: ReactionClient,
   scope: HealthScope
-): Promise<HealthResource[]> {
+): Promise<{ resources: HealthResource[]; error: string | null }> {
   const rows = (await client.query(healthSnapshotSql(scope), {
     connection: scope.connection,
   })) as HealthResource[];
@@ -221,11 +380,12 @@ export async function readHealthSnapshot(
     rows.filter((r) => r.kind === "scope").map((r) => r.workspace)
   );
   const missing = scope.workspaces.filter((s) => !owned.has(s));
-  if (missing.length > 0)
-    throw new Error(
-      `Health scope workspaces are no longer owned: ${missing.join(", ")}`
-    );
-  return rows;
+  return {
+    resources: rows,
+    error: missing.length
+      ? `Health scope workspaces are no longer owned: ${missing.join(", ")}`
+      : null,
+  };
 }
 
 /**
@@ -959,14 +1119,17 @@ export async function runIssueTracker(
   )) as Array<{ n: number }>;
 
   // Finish all reads before writing: source/ownership failures cannot close issues.
-  // The health sweep is supplementary. A failed or partial snapshot contributes
-  // zero health findings — it must never abort occurrence ingestion, and missing
-  // rows must never auto-resolve a health issue. Surface it once per day instead.
+  // The health sweep is supplementary. A failed snapshot contributes zero health
+  // findings and a partial one only its owned workspaces' — it must never abort
+  // occurrence ingestion, and missing rows must never auto-resolve a health
+  // issue. Surface the gap once per day instead.
   let health: HealthResource[] = [];
   let healthError: string | null = initialHealthError ?? null;
   if (healthScope) {
     try {
-      health = await readHealthSnapshot(client, healthScope);
+      const snapshot = await readHealthSnapshot(client, healthScope);
+      health = snapshot.resources;
+      healthError = snapshot.error ?? healthError;
     } catch (error) {
       healthError = error instanceof Error ? error.message : String(error);
     }
@@ -1096,11 +1259,14 @@ async function applyChange(
 export default async function trackIssues(
   ctx: ReactionContext,
   client: ReactionClient,
-  params?: { health?: Omit<HealthScope, "ownerUserId"> }
+  // Production calls (ctx, client); explicit params are for tests and evals.
+  params: { health?: Omit<HealthScope, "ownerUserId"> } = {
+    health: HEALTH_SCOPE,
+  }
 ): Promise<Record<string, unknown>> {
   let health: HealthScope | undefined;
   let healthError: string | null = null;
-  if (params?.health) {
+  if (params.health) {
     // The owner lookup uses the same health source as the snapshot. It is
     // part of the supplementary path: a revoked/unavailable source must not
     // prevent occurrence ingestion, so both are guarded together.

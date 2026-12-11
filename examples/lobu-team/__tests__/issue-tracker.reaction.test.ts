@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildIssueRepair } from "../scripts/build-issue-repair";
 import trackIssues, {
+  HEALTH_SCOPE,
   type HealthResource,
   healthProblem,
   type IssueRecord,
@@ -834,19 +835,83 @@ describe("runIssueTracker", () => {
       expect.objectContaining({ title: "Issue tracker health sweep failed" })
     );
   });
+
+  test("the default entrypoint sweeps the shipped scope when the runtime passes no params", async () => {
+    const client = {
+      operations: { listRuns: async () => ({ runs: [] }) },
+      query: async (text: string, options?: { connection?: string }) => {
+        if (options?.connection === HEALTH_SCOPE.connection) {
+          if (text.includes("SELECT created_by FROM automations"))
+            return [{ created_by: "synthetic-owner" }];
+          if (text.includes("health_snapshot"))
+            return HEALTH_SCOPE.workspaces.map((workspace) => ({
+              workspace,
+              kind: "scope",
+              resource_id: workspace,
+              fingerprint: FP(0),
+              name: workspace,
+              state: {},
+            }));
+        }
+        if (text.includes("count(*)")) return [{ n: 0 }];
+        return [];
+      },
+    };
+    // The production executor calls the default export with (ctx, client).
+    const result = (await trackIssues(
+      {
+        window: { automation_id: 1, run_id: 1 },
+        organization_id: "synthetic-org",
+      } as never,
+      client as never
+    )) as { health_error: string | null; health_workspaces: string[] };
+    expect(result.health_error).toBeNull();
+    expect(result.health_workspaces).toEqual(HEALTH_SCOPE.workspaces);
+  });
 });
 
-test("a missing scope workspace is named in the snapshot error", async () => {
-  const client = {
-    query: async () => [{ workspace: "kept", kind: "scope" }],
+test("a workspace no longer owned is reported while owned ones stay swept", async () => {
+  const overdue: HealthResource = {
+    workspace: "kept",
+    kind: "automation",
+    resource_id: "1",
+    fingerprint: FP(51),
+    name: "Kept work",
+    state: { triggers: [{}], next_run_at: ago(2) },
   };
-  await expect(
-    readHealthSnapshot(client as never, {
-      ownerUserId: "synthetic-owner",
-      connection: "synthetic",
-      workspaces: ["kept", "removed"],
-    })
-  ).rejects.toThrow("Health scope workspaces are no longer owned: removed");
+  const client = {
+    operations: { listRuns: async () => ({ runs: [] }) },
+    query: async (text: string) => {
+      if (text.includes("health_snapshot"))
+        return [{ ...overdue, kind: "scope", resource_id: "kept" }, overdue];
+      if (text.includes("count(*)")) return [{ n: 0 }];
+      return [];
+    },
+  };
+  const scope = {
+    ownerUserId: "synthetic-owner",
+    connection: "synthetic",
+    workspaces: ["kept", "removed"],
+  };
+  const snapshot = await readHealthSnapshot(client as never, scope);
+  expect(snapshot.resources.map((r) => r.workspace)).toEqual(["kept", "kept"]);
+  expect(snapshot.error).toContain("removed");
+  expect(snapshot.error).not.toContain("kept");
+  const result = (await runIssueTracker(
+    { window: { automation_id: 1, run_id: 1 } } as never,
+    client as never,
+    true,
+    scope
+  )) as {
+    health_error: string | null;
+    health_workspaces: string[];
+    changes: Array<{ action: string; fingerprint: string }>;
+  };
+  expect(result.health_error).toContain("removed");
+  expect(result.health_workspaces).toEqual(["kept"]);
+  expect(result.changes).toContainEqual(
+    expect.objectContaining({ action: "create", fingerprint: FP(51) })
+  );
 });
 
 describe("workspace health conditions", () => {
@@ -948,6 +1013,144 @@ describe("workspace health conditions", () => {
         NOW
       )
     ).toEqual([]);
+  });
+});
+
+describe("external lane stall", () => {
+  // md5('workspace-health:v1:external-lane')
+  const LANE = "66639378994d08c81fbc81875f4e58d7";
+  const job = (
+    n: number,
+    state: HealthResource["state"] = {},
+    workspace = "synthetic-a"
+  ): HealthResource => ({
+    workspace,
+    kind: "automation",
+    resource_id: String(n),
+    fingerprint: FP(100 + n),
+    name: `External work ${n}`,
+    state: {
+      triggers: [{}],
+      unassigned: true,
+      executor: null,
+      next_run_at: ago(3 + n),
+      success_at: ago(4 + n),
+      ...state,
+    },
+  });
+  const stalled = [job(1), job(2), job(3, {}, "synthetic-b")];
+  const lane = (resources: HealthResource[], issues: IssueRecord[] = []) =>
+    planHealthChanges(resources, issues, NOW).filter(
+      (c) => c.fingerprint === LANE
+    );
+  const laneIssue = (overrides: Partial<IssueRecord>) =>
+    issue({
+      fingerprint: LANE,
+      culprit: "workspace-health:external-lane",
+      priority: "critical",
+      first_seen: ago(5),
+      last_seen: ago(1),
+      ...overrides,
+    });
+
+  test("three recently claimed external Automations overdue at once page once", () => {
+    const [created, ...rest] = lane(stalled);
+    expect(rest).toEqual([]);
+    expect(created).toMatchObject({
+      action: "create",
+      metadata: {
+        fingerprint: LANE,
+        culprit: "workspace-health:external-lane",
+        kind: "system",
+        priority: "critical",
+        status: "new",
+        affected_orgs: 2,
+      },
+      alert: { key: `issue-new:${LANE}:${NOW.toISOString()}` },
+    });
+    if (created?.action !== "create") throw new Error("expected a create");
+    expect(JSON.parse(String(created.metadata.message))).toMatchObject({
+      overdue: 3,
+      since: ago(6),
+      workspaces: { "synthetic-a": 2, "synthetic-b": 1 },
+    });
+    for (const fact of ["synthetic-a", "synthetic-b", ago(6)])
+      expect(created.alert?.body).toContain(fact);
+    // Each overdue Automation keeps its own issue as well.
+    expect(
+      planHealthChanges(stalled, [], NOW).filter((c) => c.action === "create")
+    ).toHaveLength(4);
+  });
+
+  test("two, chronically stale, managed or script Automations never page", () => {
+    const [a, b] = stalled as [HealthResource, HealthResource];
+    expect(lane([a, b])).toEqual([]);
+    for (const state of [
+      { success_at: ago(24 * 8) },
+      { success_at: undefined },
+      { unassigned: false },
+      { executor: "script" },
+      { next_run_at: ago(0.5) },
+    ])
+      expect(lane([a, b, job(3, state)])).toEqual([]);
+    // An explicit external executor is external even with an agent assigned.
+    expect(
+      lane([a, b, job(3, { unassigned: false, executor: "external" })])
+    ).toHaveLength(1);
+  });
+
+  test("an open stall refreshes quietly and resolves only on a newer external success", () => {
+    const open = laneIssue({ status: "new" });
+    const [ongoing] = lane(stalled, [open]);
+    expect(ongoing).toMatchObject({
+      action: "update",
+      metadata: { last_seen: NOW.toISOString() },
+    });
+    expect(ongoing).not.toHaveProperty("alert");
+    expect(ongoing).not.toHaveProperty("metadata.status");
+    const caughtUp = (success_at: string) =>
+      stalled.map((r) =>
+        job(
+          Number(r.resource_id),
+          { next_run_at: ago(-1), success_at },
+          r.workspace
+        )
+      );
+    // Due times moved without a success after last_seen: still open.
+    expect(lane(caughtUp(ago(2)), [open])).toEqual([]);
+    // A newer success while one is still overdue is not recovery either.
+    expect(lane([...caughtUp(ago(0.1)).slice(1), stalled[0]!], [open])).toEqual(
+      []
+    );
+    // An empty snapshot proves nothing.
+    expect(lane([], [open])).toEqual([]);
+    expect(lane(caughtUp(ago(0.1)), [open])[0]).toMatchObject({
+      metadata: { status: "resolved", resolution: "auto" },
+    });
+    // Occurrence logic never demotes, ages or resolves it.
+    expect(plan([], [{ ...open, last_seen: ago(24 * 30) }])).toEqual([]);
+  });
+
+  test("a resolved stall that returns regresses and pages again", () => {
+    const resolved = laneIssue({
+      status: "resolved",
+      priority: "high",
+      resolved_at: ago(2),
+      last_seen: ago(3),
+    });
+    expect(lane(stalled, [resolved])[0]).toMatchObject({
+      action: "update",
+      metadata: {
+        status: "regressed",
+        regressed_at: NOW.toISOString(),
+        priority: "critical",
+      },
+      alert: {
+        kind: "regressed",
+        key: `issue:${LANE}:regressed:${NOW.toISOString()}`,
+      },
+    });
+    expect(lane(stalled, [{ ...resolved, deleted: true }])).toEqual([]);
   });
 });
 
