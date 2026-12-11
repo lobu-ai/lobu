@@ -82,6 +82,7 @@ describe('get_content render — event auto-default template', () => {
 
   it('synthesizes a json_template for an empty metadata-only event of a schema-bearing kind', async () => {
     const [item] = await buildContentItems({
+      readRestrictions: [],
       sql: getTestDb(),
       organizationId: orgId,
       ownerSlug: null,
@@ -111,6 +112,7 @@ describe('get_content render — event auto-default template', () => {
   it('keeps structured event data separate from routing metadata', async () => {
     const data = { amount: 42, stage: 'review', approved: false };
     const [item] = await buildContentItems({
+      readRestrictions: [],
       sql: getTestDb(), organizationId: orgId, ownerSlug: null,
       baseUrl: undefined, includePrivateAttribution: false,
       rawContent: [row({
@@ -125,6 +127,7 @@ describe('get_content render — event auto-default template', () => {
 
   it('carries the resolved interaction registry with an authored event template', async () => {
     const [item] = await buildContentItems({
+      readRestrictions: [],
       sql: getTestDb(),
       organizationId: orgId,
       ownerSlug: null,
@@ -149,6 +152,7 @@ describe('get_content render — event auto-default template', () => {
 
   it('leaves a kind without a metadataSchema as a plain empty event', async () => {
     const [item] = await buildContentItems({
+      readRestrictions: [],
       sql: getTestDb(),
       organizationId: orgId,
       ownerSlug: null,
@@ -170,6 +174,7 @@ describe('get_content render — event auto-default template', () => {
 
   it('does not touch an event that already has body content or a template', async () => {
     const [textItem, templated] = await buildContentItems({
+      readRestrictions: [],
       sql: getTestDb(),
       organizationId: orgId,
       ownerSlug: null,

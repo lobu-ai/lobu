@@ -349,8 +349,10 @@ async function getContentImpl(
   }
 
   // Agent/automation: entity read policy (same envelope as manage_entity /
-  // search_memory). Humans skip — role ACL is separate.
-  let pendingReadRestrictions: EntityReadRestrictions = [];
+  // search_memory). Humans skip — role ACL is separate. Every content strategy
+  // below applies these in SQL, so an event linked to a blocked record never
+  // reaches a page, a count, a supersede chain, or a thread parent.
+  let readRestrictions: EntityReadRestrictions = [];
   if (ctx.agentId || ctx.actingAutomationId) {
     const actor = await resolveActingPrincipal(getDb(), {
       organizationId: ctx.organizationId,
@@ -360,7 +362,7 @@ async function getContentImpl(
     });
     if (actor.kind !== 'user') {
       const restrictions = await entityReadRestrictions(sql, ctx, actor);
-      if (pendingOnly) pendingReadRestrictions = restrictions;
+      readRestrictions = restrictions;
       const assertReadable = async (records: Array<{ id: number | string }>) => {
         if ((await filterEntityReadRows(sql, records, restrictions)).length !== records.length) {
           throw new ToolUserError('Policy denies reading one or more requested entities for this principal.', 403);
@@ -667,7 +669,7 @@ async function getContentImpl(
     if (pendingOnly) {
       ({ rawContent, total, pageInfo } = await fetchPendingContent({
         args, sql, visibilityScope, excludeWorkspaceAudit, excludeOperationalTrail,
-        restrictions: pendingReadRestrictions, limit, offset, signal: ctx.abortSignal,
+        restrictions: readRestrictions, limit, offset, signal: ctx.abortSignal,
       }));
     } else if (isExactIdRead) {
       ({ rawContent, total, chainTotal, pageInfo } = await fetchByContentIds({
@@ -677,6 +679,7 @@ async function getContentImpl(
         visibilityScope,
         excludeWorkspaceAudit,
         excludeOperationalTrail,
+        restrictions: readRestrictions,
         limit,
         offset,
         signal: ctx.abortSignal,
@@ -695,6 +698,7 @@ async function getContentImpl(
         mcpActivity,
         excludeWorkspaceAudit,
         excludeOperationalTrail,
+        restrictions: readRestrictions,
         limit,
         offset,
         signal: ctx.abortSignal,
@@ -738,6 +742,7 @@ async function getContentImpl(
           exclude_operational_trail: true,
         }),
         visibility_scope: visibilityScope,
+        read_restrictions: readRestrictions,
         signal: ctx.abortSignal,
       };
 
@@ -774,6 +779,7 @@ async function getContentImpl(
         ...(args.client_ids?.length && { client_id: args.client_ids }),
         ...(mcpActivity && { mcp_activity: mcpActivity }),
         visibility_scope: visibilityScope,
+        read_restrictions: readRestrictions,
         run_id: args.run_id,
         analyzed_by_automation_id: args.analyzed_by_automation_id,
         exclude_automation_id: args.exclude_automation_id,
@@ -909,6 +915,7 @@ async function getContentImpl(
         mcpActivity,
         excludeWorkspaceAudit,
         excludeOperationalTrail,
+        restrictions: readRestrictions,
         signal: ctx.abortSignal,
       });
     }
@@ -921,6 +928,7 @@ async function getContentImpl(
       ownerSlug,
       baseUrl,
       includePrivateAttribution: ctx.memberRole != null,
+      readRestrictions,
       ...(pendingOnly && { indexingStatus: 'pending' }),
     });
     refreshEventArtifactDownloadUrls({

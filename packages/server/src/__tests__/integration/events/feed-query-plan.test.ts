@@ -143,7 +143,7 @@ describe('activity feed queries stay organization-bounded', () => {
     const captured: CapturedQuery[] = [];
     const page = await listContentInternal(
       capturingClient(getTestDb(), captured),
-      { organization_id: feedOrgId, sort_by: 'date', sort_order: 'desc' },
+      { read_restrictions: [], organization_id: feedOrgId, sort_by: 'date', sort_order: 'desc' },
       30,
       0
     );
@@ -180,7 +180,7 @@ describe('activity feed queries stay organization-bounded', () => {
     const result = await searchContentBySingleQuery(
       capturingClient(getTestDb(), captured),
       'plan-marker',
-      { organization_id: feedOrgId, sort_by: 'score', limit: 30 }
+      { read_restrictions: [], organization_id: feedOrgId, sort_by: 'score', limit: 30 }
     );
     expect(result.total).toBe(FEED_EVENTS);
     const search = captured.find((c) => /filtered_ids AS/.test(c.query));
@@ -196,6 +196,7 @@ describe('activity feed queries stay organization-bounded', () => {
       capturingClient(getTestDb(), captured),
       'corp',
       {
+        read_restrictions: [],
         organization_id: feedOrgId,
         sort_by: 'score',
         limit: 30,
@@ -238,6 +239,7 @@ describe('activity feed queries stay organization-bounded', () => {
     // PostgreSQL delays only substring candidate generation. The keyword arm
     // can still find the scoped results for this query.
     const result = await searchContentBySingleQuery(sql, 'plan-marker', {
+      read_restrictions: [],
       organization_id: feedOrgId,
       sort_by: 'score',
       limit: 5,
@@ -261,6 +263,7 @@ describe('activity feed queries stay organization-bounded', () => {
       capturingClient(sql, captured),
       'plan-marker',
       {
+        read_restrictions: [],
         organization_id: feedOrgId,
         agent_id: 'plan-agent',
         sort_by: 'score',
@@ -336,6 +339,7 @@ describe('activity feed queries stay organization-bounded', () => {
       capturingClient(sql, captured),
       'zz', // no text arms: every returned result must come from vector recall
       {
+        read_restrictions: [],
         organization_id: feedOrgId,
         visibility_scope: { organizationId: feedOrgId, userId: user.id },
         exclude_internal_ops: true,
@@ -359,6 +363,7 @@ describe('activity feed queries stay organization-bounded', () => {
 
     const strictCapture: CapturedQuery[] = [];
     const strict = await searchContentBySingleQuery(capturingClient(sql, strictCapture), '', {
+      read_restrictions: [],
       organization_id: feedOrgId,
       visibility_scope: { organizationId: feedOrgId, userId: user.id },
       exclude_internal_ops: true,
@@ -410,6 +415,7 @@ describe('activity feed queries stay organization-bounded', () => {
       FROM inserted
     `;
     const smallOptions = {
+      read_restrictions: [],
       organization_id: tinyOrg.id,
       visibility_scope: { organizationId: tinyOrg.id, userId: user.id },
       exclude_internal_ops: true,
@@ -422,6 +428,7 @@ describe('activity feed queries stay organization-bounded', () => {
     const exact = await searchContentBySingleQuery(sql, '', smallOptions);
     const smallCapture: CapturedQuery[] = [];
     const approximate = await searchContentBySingleQuery(capturingClient(sql, smallCapture), '', {
+      read_restrictions: [],
       ...smallOptions,
       approximate_candidate_search: true,
     });

@@ -412,7 +412,7 @@ describe('getContent > resource filters intersect every stored read', () => {
   it('preserves recorded authors and does not expose creator identities to anonymous reads', async () => {
     const sql = getTestDb();
     const [row] = await sql`SELECT * FROM events WHERE id = ${ids[0]}`;
-    const render = (raw: typeof row, privateAttribution: boolean) => buildContentItems({ sql, rawContent: [raw as never], organizationId: ctx.organizationId, ownerSlug: null, baseUrl: undefined, includePrivateAttribution: privateAttribution });
+    const render = (raw: typeof row, privateAttribution: boolean) => buildContentItems({ readRestrictions: [], sql, rawContent: [raw as never], organizationId: ctx.organizationId, ownerSlug: null, baseUrl: undefined, includePrivateAttribution: privateAttribution });
     expect((await render(row, false))[0].author_name).toBeNull();
     expect((await render({ ...row, author_name: 'Recorded actor' }, true))[0].author_name).toBe('Recorded actor');
     await sql`UPDATE events SET created_by = NULL WHERE id = ${ids[0]}`;

@@ -23,6 +23,7 @@ function capturingSql(queries: string[]): DbClient {
 async function recallQuery(agentId?: string): Promise<string> {
   const queries: string[] = [];
   await searchContentBySingleQuery(capturingSql(queries), 'fixture recall', {
+    read_restrictions: [],
     organization_id: 'fixture-org',
     query_embedding: [1, 0, 0],
     sort_by: 'score',
@@ -50,6 +51,7 @@ describe('recall candidate routing', () => {
     async (agentId) => {
       const queries: string[] = [];
       await searchContentBySingleQuery(capturingSql(queries), 'fixture recall', {
+        read_restrictions: [],
         organization_id: 'fixture-org',
         query_embedding: [1, 0, 0],
         sort_by: 'score',
@@ -97,6 +99,7 @@ describe('recall candidate routing', () => {
       begin: async (...args: unknown[]) => (args.at(-1) as (tx: DbClient) => Promise<unknown>)(tx),
     } as unknown as DbClient;
     await expect(searchContentBySingleQuery(sql, 'fixture recall', {
+      read_restrictions: [],
       organization_id: 'fixture-org',
       query_embedding: [1, 0, 0],
       sort_by: 'score',

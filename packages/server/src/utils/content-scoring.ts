@@ -1,3 +1,4 @@
+import type { EntityReadRestrictions } from '../authz/entity-read-policy';
 import { getDb, pgTextArray } from '../db/client';
 import { automationNameColumn, automationNameJoin } from './automation-attribution-sql';
 import {
@@ -19,6 +20,7 @@ import {
 } from './content-search/classification';
 import { buildSemanticTypeFilterSql } from './content-search/params';
 import { buildEventResourceFilterClause } from './content-search/resource-filter';
+import { buildEventReadPolicyClause } from './content-search/visibility';
 import {
   type McpActivityScope,
   mcpActivityFilterSql,
@@ -88,6 +90,8 @@ interface NormalizedScoreFilters {
    * `content_ids` / `include_superseded` branches in `get_content.ts`.
    */
   visibility_scope?: { organizationId: string; userId: string | null; personalMemoryPrincipal?: string | null };
+  /** The caller's record read blocks; see `ContentSearchOptions.read_restrictions`. */
+  read_restrictions: EntityReadRestrictions;
 }
 
 /**
@@ -152,7 +156,7 @@ interface NormalizedScoreContent {
 async function buildFilterConditionsAndJoins(
   sql: DbClient,
   entityId: number,
-  filters?: NormalizedScoreFilters,
+  filters: NormalizedScoreFilters,
   baseParamIndex: number = 1,
   entityScopes?: EntityIdentityScope[]
 ): Promise<{
@@ -350,16 +354,20 @@ async function buildFilterConditionsAndJoins(
     }
   }
 
-  const resource = buildEventResourceFilterClause(filters ?? {}, paramIndex);
+  const resource = buildEventResourceFilterClause(filters, paramIndex);
   filterConditions.push(...resource.conditions);
   params.push(...resource.params);
+  paramIndex += resource.params.length;
+  const readPolicy = buildEventReadPolicyClause(filters.read_restrictions, paramIndex);
+  filterConditions.push(readPolicy.predicate('f'));
+  params.push(...readPolicy.params);
   return { filterConditions, additionalJoins, params, dropAll };
 }
 export async function getNormalizedScoreContent(
   entityId: number,
   limit: number = 50,
   offset: number = 0,
-  filters?: NormalizedScoreFilters
+  filters: NormalizedScoreFilters
 ): Promise<NormalizedScoreContent[]> {
   const sql = getDb();
 
@@ -588,7 +596,7 @@ export async function getNormalizedScoreContent(
  */
 export async function getNormalizedScoreContentCount(
   entityId: number,
-  filters?: NormalizedScoreFilters
+  filters: NormalizedScoreFilters
 ): Promise<number> {
   const sql = getDb();
 
