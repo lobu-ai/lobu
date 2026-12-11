@@ -532,9 +532,10 @@ export class OAuthClientsStore {
    *
    * The inventory lists a registration for as long as the organization is its
    * home or any token row, live or dead, still names it, so a finished login
-   * otherwise stays listed as disconnected forever. This drops the
-   * organization from those dead rows: a row that names another organization
-   * too only loses this one, and the rest are deleted. The registration row
+   * otherwise stays listed as disconnected until the daily sweep deletes its
+   * rows 30 days after they end (`scheduled/sweep-ended-oauth-tokens.ts`).
+   * This drops the organization from those dead rows: a row that names another
+   * organization too only loses this one, and the rest are deleted. The registration row
    * itself stays, because other organizations and the app's own cached client
    * ID may still use it, and events keep naming it.
    *
