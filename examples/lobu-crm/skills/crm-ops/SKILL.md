@@ -50,7 +50,7 @@ Never change `stage` without the matching event.
 
 ## Weekly digest (used by the funnel-digest Automation)
 
-A Slack message, in this shape — keep it short:
+A short notification, in this shape:
 1. **One line at the top: the single recommended action this week.**
 2. Funnel snapshot: counts per stage, and what moved (new leads, stage changes, new/updated pilots).
 3. Top-of-funnel: stars / X mentions / HN+PH activity since last digest.

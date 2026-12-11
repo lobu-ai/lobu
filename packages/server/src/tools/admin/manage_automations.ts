@@ -824,7 +824,7 @@ async function queueAutomationWriteForApproval(
   // Automation exists. Event cards and peek reuse the same native review.
   const approvalUrl = buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl);
 
-  // One destination, never the org-wide fan-out — see resolveApprovalChatOrigin.
+  // At most one chat destination — see resolveApprovalChatOrigin.
   const chatOrigin = await resolveApprovalChatOrigin(ctx);
   const actionOrigin = await resolveActionOrigin(ctx);
   notifyActionApprovalNeeded({

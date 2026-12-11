@@ -648,7 +648,7 @@ describe('operation policy at durable dispatch', () => {
     expect(notifications).toHaveLength(1);
     expect(notifications[0].metadata).toMatchObject({
       resource_id: String(current.id),
-      delivery_request: { context: { decisionRunId: id, deliveryScope: 'targeted' } },
+      delivery_request: { context: { decisionRunId: id }, targets: [] },
     });
     expect(await sql`SELECT id FROM runs WHERE organization_id = ${organizationId}
       AND action_key = ${NOTIFICATION_DELIVERY_TASK}

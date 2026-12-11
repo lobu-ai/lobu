@@ -18,13 +18,10 @@ import type { ActionOrigin } from "./action-card-state";
 import { createNotificationForUsers, getOrgSlug } from "./service";
 import { resolveRunDeciderUserId } from "../tools/admin/run-decider";
 
-/**
- * Notification content minus the org id and delivery scope (the dispatch
- * helpers stamp both).
- */
+/** Notification content minus the org id (the dispatch helpers stamp it). */
 type OrgNotification = Omit<
 	Parameters<typeof createNotificationForUsers>[1],
-	"organizationId" | "deliveryScope"
+	"organizationId"
 >;
 
 type FieldChangeApprovalDetails = {
@@ -415,9 +412,8 @@ async function getOrgAdminUserIds(organizationId: string, sql: DbClient = getDb(
  * what varies is recipient resolution — admins (with the org slug fetched for
  * URL building) vs an explicit user — kept explicit per trigger.
  *
- * Every trigger addresses specific people, so delivery is always targeted: it
- * reaches their inbox, an owner DM, or an explicit chat origin, never every
- * channel bound to the org's agents. See CreateNotificationParams.deliveryScope.
+ * Every trigger addresses specific people: it reaches their inbox, an owner
+ * DM, or an explicit chat origin. See resolveNotificationDeliveryPlan.
  */
 async function sendNotification(
 	orgId: string,
@@ -428,7 +424,6 @@ async function sendNotification(
 	await createNotificationForUsers(userIds, {
 		organizationId: orgId,
 		...notification,
-		deliveryScope: "targeted",
 	}, transaction);
 	if (!transaction) emit(orgId, { keys: ["notifications", "notifications-unread-count"] });
 }

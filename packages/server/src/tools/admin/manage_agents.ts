@@ -768,7 +768,7 @@ async function queueWriteForApproval(
   // an existing resource's editable settings page.
   const approvalUrl = buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl);
 
-  // One destination, never the org-wide fan-out — see resolveApprovalChatOrigin.
+  // At most one chat destination — see resolveApprovalChatOrigin.
   const chatOrigin = await resolveApprovalChatOrigin(ctx);
   const actionOrigin = await resolveActionOrigin(ctx);
   notifyActionApprovalNeeded({
