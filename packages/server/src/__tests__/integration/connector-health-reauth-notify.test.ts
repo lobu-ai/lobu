@@ -30,16 +30,34 @@ async function seedConn(
   userId: string,
   connectorKey: string,
   slug: string,
+  authProfileId: number | null = null,
+  visibility: 'org' | 'private' = 'org',
 ): Promise<number> {
   const sql = getTestDb();
   const [row] = await sql`
     INSERT INTO connections (
       organization_id, connector_key, slug, display_name, status,
-      created_by, visibility, created_at, updated_at
+      created_by, visibility, auth_profile_id, created_at, updated_at
     ) VALUES (
       ${orgId}, ${connectorKey}, ${slug}, ${`Conn ${slug}`}, 'active',
-      ${userId}, 'org', ${OLD}, ${OLD}
+      ${userId}, ${visibility}, ${authProfileId}, ${OLD}, ${OLD}
     )
+    RETURNING id
+  `;
+  return Number(row.id);
+}
+
+async function seedAuthProfile(
+  orgId: string,
+  connectorKey: string,
+  slug: string,
+  profileKind: 'env' | 'oauth_account',
+): Promise<number> {
+  const sql = getTestDb();
+  const [row] = await sql`
+    INSERT INTO auth_profiles (
+      organization_id, connector_key, slug, display_name, profile_kind, status
+    ) VALUES (${orgId}, ${connectorKey}, ${slug}, ${slug}, ${profileKind}, 'active')
     RETURNING id
   `;
   return Number(row.id);
@@ -75,16 +93,16 @@ async function seedFailingFeed(
 async function authNotifsFor(
   orgId: string,
   connectionId: number,
-): Promise<Array<{ id: number; title: string; semantic_type: string }>> {
+): Promise<Array<{ id: number; title: string; semantic_type: string; fix: string | null }>> {
   const sql = getTestDb();
   return (await sql`
-    SELECT e.id, e.title, e.semantic_type
+    SELECT e.id, e.title, e.semantic_type, e.payload_data ->> 'fix' AS fix
     FROM events e
     WHERE e.organization_id = ${orgId}
       AND EXISTS (SELECT 1 FROM notification_targets nt WHERE nt.event_id = e.id)
       AND e.metadata->>'notification_type' = 'browser_auth_expired'
       AND e.metadata->>'resource_id' = ${String(connectionId)}
-  `) as unknown as Array<{ id: number; title: string; semantic_type: string }>;
+  `) as unknown as Array<{ id: number; title: string; semantic_type: string; fix: string | null }>;
 }
 
 async function stoppedNotifsFor(
@@ -124,6 +142,12 @@ describe('connector-health → browser-auth-expired notification', () => {
       organization_id: orgId,
       feeds_schema: { transactions: {} },
     });
+    // Revolut collects through the site session in the paired browser.
+    await getTestDb()`
+      UPDATE connector_definitions
+      SET browser = ${getTestDb().json({ origins: ['https://app.revolut.com'] })}
+      WHERE key = 'revolut' AND organization_id = ${orgId}
+    `;
 
     // (A) Expired site session — should notify. The code decides; the text
     // names no sign-in at all.
@@ -195,6 +219,8 @@ describe('connector-health → browser-auth-expired notification', () => {
     // Kind-backed: the event carries its content kind, and the chat card is
     // built from that kind's template rather than a hand-rolled body.
     expect(authNotifs[0].semantic_type).toBe(BROWSER_SESSION_EXPIRED_KIND);
+    // A browser-run connector is renewed by signing in on the site.
+    expect(authNotifs[0].fix).toMatch(/chrome extension/i);
 
     // The owner is a target of that notification.
     const sql = getTestDb();
@@ -287,5 +313,54 @@ describe('connector-health → browser-auth-expired notification', () => {
       SELECT unhealthy_alerted_at FROM connections WHERE id = ${connId}
     `) as unknown as Array<{ unhealthy_alerted_at: Date | null }>;
     expect(afterRetry.unhealthy_alerted_at).not.toBeNull();
+  });
+
+  // The source rejecting a stored credential is renewed where that credential
+  // lives, not in the browser; a source with no sign-in at all has none to renew.
+  it('points each sign-in failure at what the connection actually signs in with', async () => {
+    for (const [key, name] of [
+      ['dataforseo', 'DataForSEO'],
+      ['github', 'GitHub'],
+      ['hackernews', 'Hacker News'],
+    ]) {
+      await createTestConnectorDefinition({
+        key,
+        name,
+        organization_id: orgId,
+        feeds_schema: { items: {} },
+      });
+    }
+    const apiKeyProfile = await seedAuthProfile(orgId, 'dataforseo', 'dataforseo-key', 'env');
+    const apiKeyConn = await seedConn(orgId, ownerId, 'dataforseo', 'dataforseo-token', apiKeyProfile);
+    const accountProfile = await seedAuthProfile(orgId, 'github', 'github-account', 'oauth_account');
+    // A personal account grant is private to its owner.
+    const accountConn = await seedConn(
+      orgId,
+      ownerId,
+      'github',
+      'github-oauth',
+      accountProfile,
+      'private',
+    );
+    const publicConn = await seedConn(orgId, ownerId, 'hackernews', 'hackernews-public');
+    for (const connId of [apiKeyConn, accountConn, publicConn]) {
+      await seedFailingFeed(orgId, connId, 'items', 'HTTP 401 Unauthorized', 'AUTH_INVALID');
+    }
+
+    const res = await runConnectorHealthCheck();
+    expect(res.authNotified).toBe(2);
+
+    const [apiKey] = await authNotifsFor(orgId, apiKeyConn);
+    expect(apiKey.fix).toContain('dataforseo-key');
+    expect(apiKey.fix).not.toMatch(/chrome/i);
+
+    const [account] = await authNotifsFor(orgId, accountConn);
+    expect(account.fix).not.toMatch(/chrome/i);
+    expect(account.fix).toMatch(/reconnect/i);
+
+    // Nothing to sign in to: an ordinary stop, relayed with the source's error.
+    expect(await authNotifsFor(orgId, publicConn)).toHaveLength(0);
+    const [stopped] = await stoppedNotifsFor(orgId, publicConn);
+    expect(stopped.payload_text).toContain('HTTP 401 Unauthorized');
   });
 });

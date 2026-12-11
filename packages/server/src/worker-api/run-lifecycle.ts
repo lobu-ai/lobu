@@ -357,7 +357,7 @@ async function persistSyncAuthUpdate(
 					orgId: connection.organization_id,
 					connectionId,
 					connectorKey: connection.connector_key,
-					authProfileSlug: authProfile.slug,
+					authProfile: { slug: authProfile.slug, kind: authProfile.profile_kind },
 				};
 			}
 		} else if (authProfile?.profile_kind === "interactive") {

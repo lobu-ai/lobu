@@ -48,7 +48,8 @@
  *   already fires from `worker-api/run-lifecycle` when the browser session goes
  *   unusable. The `needsSignIn` check below still covers the other shape — a
  *   connector that fails with a sign-in code while its auth profile is still
- *   marked active.
+ *   marked active — when the connection has a sign-in to renew, which also
+ *   decides the advice the notice gives (see `signInToRenew`).
  * - **Device liveness** is a new failing signal: a connection pinned to a device
  *   worker that has not polled for `deviceOfflineHours` is collecting nothing,
  *   which this scan previously could not see until the 7-day `no_recent_sync`
@@ -110,6 +111,26 @@ import { connectorHasAutoSyncableFeedsSql } from './connection-health-semantics'
  */
 function needsSignIn(code: string | null): boolean {
   return code === 'AUTH_MISSING' || code === 'AUTH_INVALID';
+}
+
+/**
+ * What a person renews when the source rejects a connection's sign-in: the
+ * stored credential it runs with (an API key or account grant, named by its
+ * auth profile), or the site session in the paired browser for a connector
+ * that collects through one (a live `browser_session` profile is that same
+ * session). A connection with neither has nothing to sign in to — a public
+ * source answering 401/403 — so its stop is an ordinary one, reported with
+ * the source's own error. Null means there is no sign-in to renew.
+ */
+function signInToRenew(
+  rows: FeedHealthRow[]
+): { authProfile?: { slug: string; kind: string } } | null {
+  const { auth_profile_slug: slug, auth_profile_kind: kind } = rows[0];
+  if (slug && kind && kind !== 'browser_session') return { authProfile: { slug, kind } };
+  if (kind === 'browser_session' || rows.some((row) => row.connector_uses_browser === true)) {
+    return {};
+  }
+  return null;
 }
 
 /**
@@ -365,6 +386,11 @@ interface FeedHealthRow {
    *  found, preserving the fail-closed zero-feed alert. */
   connector_has_auto_syncable_feeds: boolean | null;
   auth_profile_status: string | null;
+  auth_profile_slug: string | null;
+  auth_profile_kind: string | null;
+  /** The selected definition declares a browser: it collects through the
+   *  site session in the paired browser. */
+  connector_uses_browser: boolean | null;
   /** Device pinned but silent for longer than `cfg.deviceOfflineHours`, or its
    *  worker row is gone entirely. */
   device_stale: boolean | null;
@@ -425,6 +451,9 @@ async function loadConnectionHealthRows(
       COALESCE(c.config ->> 'consent_only' = 'true', false) AS consent_only,
       cd.has_auto_syncable_feeds AS connector_has_auto_syncable_feeds,
       ap.status AS auth_profile_status,
+      ap.slug AS auth_profile_slug,
+      ap.profile_kind AS auth_profile_kind,
+      cd.uses_browser AS connector_uses_browser,
       -- Fails CLOSED on a missing/blank worker row: a connection pinned to a
       -- worker that is no longer there is collecting nothing either. (The FK is
       -- ON DELETE SET NULL and the reaper refuses to delete a worker a live
@@ -511,7 +540,8 @@ async function loadConnectionHealthRows(
         -- Shared with list_feeds; see feedWebhookDrivenSql for why a bare
         -- IS NOT NULL on the webhook key is not equivalent.
         ${sql.unsafe(feedWebhookDrivenSql('definition', 'f'))} AS feed_webhook_driven,
-        ${sql.unsafe(connectorHasAutoSyncableFeedsSql('definition'))} AS has_auto_syncable_feeds
+        ${sql.unsafe(connectorHasAutoSyncableFeedsSql('definition'))} AS has_auto_syncable_feeds,
+        definition.browser IS NOT NULL AS uses_browser
       FROM connector_definitions definition
       WHERE definition.key = c.connector_key
         AND definition.organization_id = c.organization_id
@@ -1015,7 +1045,10 @@ export async function runConnectorHealthCheck(
     // the episode for good. On failure both roll back and the next tick
     // retries; the scan itself moves on to the next connection.
     const summary = stoppedCollectingSummary(detail);
-    const authExpired = reason !== 'acl_failed' && needsSignIn(detail.lastErrorCode);
+    const renewal = reason !== 'acl_failed' && needsSignIn(detail.lastErrorCode)
+      ? signInToRenew(connectionRows)
+      : null;
+    const authExpired = renewal !== null;
     let claimed: boolean;
     try {
       claimed = await sql.begin(async (tx) => {
@@ -1036,6 +1069,7 @@ export async function runConnectorHealthCheck(
               orgId: first.organization_id,
               connectionId,
               connectorKey: first.connector_key,
+              authProfile: renewal.authProfile,
             },
             tx
           );

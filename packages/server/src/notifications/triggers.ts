@@ -702,24 +702,30 @@ export async function notifyBrowserAuthExpired(params: {
 	connectionId: number;
 	connectorKey: string;
 	/**
-	 * Set for custom connectors that store a `browser_session` auth profile.
-	 * Omitted for extension-scrape connectors
-	 * (e.g. Revolut, LinkedIn) that reuse the live browser session and have no
-	 * stored auth profile — those just need the user to re-login on the site.
+	 * The stored credential the user renews: a cookie `browser_session`, an
+	 * API key (`env`), or an account grant (`oauth_account`). Omitted for
+	 * connectors that reuse the live session in the paired browser (e.g.
+	 * Revolut, LinkedIn) — those just need the user to re-login on the site.
 	 */
-	authProfileSlug?: string | null;
+	authProfile?: { slug: string; kind: string } | null;
 }, transaction?: DbClient): Promise<void> {
+	const profile = params.authProfile;
+	const fix = !profile
+		? `Open ${params.connectorKey} in the browser where your Lobu Chrome extension runs and sign in.`
+		: profile.kind === "oauth_account"
+			? `Reconnect the ${params.connectorKey} account from this connection.`
+			: `Refresh auth profile ${profile.slug} using the connector’s authorization instructions.`;
 	await notifyOrgAdmins(params.orgId, (orgSlug) => ({
 		type: "browser_auth_expired",
 		title: `${params.connectorKey} needs sign-in`,
-		body: "Syncing has stopped until the session is renewed.",
+		body: "Syncing has stopped until its sign-in is renewed.",
 		semanticType: BROWSER_SESSION_EXPIRED_KIND,
 		payloadData: {
 			connector: params.connectorKey,
-			status: "Session expired — syncing stopped",
-			fix: params.authProfileSlug
-				? `Refresh auth profile ${params.authProfileSlug} using the connector’s authorization instructions.`
-				: `Open ${params.connectorKey} in the browser where your Lobu Chrome extension runs and sign in.`,
+			status: !profile || profile.kind === "browser_session"
+				? "Session expired — syncing stopped"
+				: "Sign-in rejected — syncing stopped",
+			fix,
 		},
 		resourceType: "connection",
 		resourceId: String(params.connectionId),
