@@ -146,6 +146,10 @@ JQ
 # Accept one JSON object with optional surrounding prose/fences. Never choose
 # arbitrarily between multiple verdicts. json's decoder handles escaped quotes
 # and braces in evidence strings, which hand-written brace scanners got wrong.
+# Blank `verification.checked` notes are dropped: they are optional context, and
+# a BB reviewer child (which gets no CLI-enforced output schema) has ended the
+# list with "" and failed an otherwise complete pass. `missing` is never
+# touched, so a malformed gap still fails closed.
 extract_json_verdict() {
   printf '%s\n' "$1" | python3 -c '
 import json, sys
@@ -166,6 +170,13 @@ while i < len(raw):
     i = end
 if len(objects) != 1:
     sys.exit(1)
-print(json.dumps(objects[0]))
+verdict = objects[0]
+verification = verdict.get("verification") if isinstance(verdict, dict) else None
+if isinstance(verification, dict) and isinstance(verification.get("checked"), list):
+    verification["checked"] = [
+        note for note in verification["checked"]
+        if not (isinstance(note, str) and not note.strip())
+    ]
+print(json.dumps(verdict))
 '
 }
