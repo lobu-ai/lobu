@@ -31,6 +31,7 @@ export async function recordSourceFeedFailure(
 ): Promise<void> {
   await sql`UPDATE feeds SET consecutive_failures = consecutive_failures + 1,
     last_error = ${message},
+    last_error_code = NULL,
     next_run_at = ${feedRetryAtSql(sql, sql`consecutive_failures`)}
     WHERE id = ${task.feedId} AND organization_id = ${task.organizationId}
       AND status = 'active' AND deleted_at IS NULL
@@ -201,7 +202,7 @@ export async function runSourceFeedListener(task: SourceFeedListenerTask): Promi
 
     // Only a valid browser delivery confirms recovery. Keep the failure count
     // through setup, and do not erase a rejected page received during setup.
-    await sql`UPDATE feeds SET last_error = NULL,
+    await sql`UPDATE feeds SET last_error = NULL, last_error_code = NULL,
       next_run_at = now() + (${feedBackoff.baseMs}::bigint || ' milliseconds')::interval
       WHERE id = ${task.feedId} AND organization_id = ${task.organizationId}
         AND COALESCE(config, '{}'::jsonb) = ${sql.json(config)}::jsonb

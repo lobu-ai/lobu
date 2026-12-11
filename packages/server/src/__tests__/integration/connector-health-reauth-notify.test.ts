@@ -4,9 +4,11 @@
  * When a connection goes unhealthy because its SITE SESSION expired (e.g. an
  * extension-scrape connector like Revolut whose Revolut login lapsed), the
  * health scan must notify the org's admins to re-login — on top of the operator
- * log alert. A connection that's unhealthy for a NON-auth reason (offline
- * device / transport) must NOT produce a sign-in notification. And the notice
- * fires once per unhealthy episode (deduped by the unhealthy_alerted_at claim).
+ * log alert. The feed's typed `last_error_code` decides, never the error text:
+ * a connection that's unhealthy for a NON-auth reason (offline device /
+ * transport), or whose text merely reads like a sign-in failure, must NOT
+ * produce a sign-in notification. And the notice fires once per unhealthy
+ * episode (deduped by the unhealthy_alerted_at claim).
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -48,16 +50,17 @@ async function seedFailingFeed(
   connectionId: number,
   feedKey: string,
   lastError: string,
+  lastErrorCode: string | null,
 ): Promise<void> {
   const sql = getTestDb();
   await sql`
     INSERT INTO feeds (
       organization_id, connection_id, feed_key, status,
       last_sync_status, last_sync_at, consecutive_failures, last_error,
-      created_at, updated_at
+      last_error_code, created_at, updated_at
     ) VALUES (
       ${orgId}, ${connectionId}, ${feedKey}, 'active',
-      'failed', ${new Date()}, 5, ${lastError}, NOW(), NOW()
+      'failed', ${new Date()}, 5, ${lastError}, ${lastErrorCode}, NOW(), NOW()
     )
   `;
 }
@@ -105,6 +108,7 @@ describe('connector-health → browser-auth-expired notification', () => {
   let ownerId: string;
   let authConnId: number;
   let offlineConnId: number;
+  let uncodedConnId: number;
   let neverStartedConnId: number;
 
   beforeAll(async () => {
@@ -121,13 +125,15 @@ describe('connector-health → browser-auth-expired notification', () => {
       feeds_schema: { transactions: {} },
     });
 
-    // (A) Expired site session — should notify.
+    // (A) Expired site session — should notify. The code decides; the text
+    // names no sign-in at all.
     authConnId = await seedConn(orgId, ownerId, 'revolut', 'revolut-auth');
     await seedFailingFeed(
       orgId,
       authConnId,
       'transactions',
-      'Revolut session needs sign-in (redirected to https://sso.revolut.com/signin)',
+      'Revolut redirected to its start page (https://app.revolut.com/start)',
+      'AUTH_MISSING',
     );
 
     // (B) Offline device / transport — unhealthy, but NOT an auth failure.
@@ -142,6 +148,18 @@ describe('connector-health → browser-auth-expired notification', () => {
       offlineConnId,
       'transactions',
       'No online paired Owletto Chrome extension in this organization. Pair a Chrome extension first (and make sure it is running).',
+      'UPSTREAM_UNAVAILABLE',
+    );
+
+    // (D) Text that reads like a sign-in failure, with no sign-in code — the
+    // connector never said a person must sign in, so this is a stopped notice.
+    uncodedConnId = await seedConn(orgId, ownerId, 'revolut', 'revolut-uncoded');
+    await seedFailingFeed(
+      orgId,
+      uncodedConnId,
+      'transactions',
+      'Revolut session expired; sign in again',
+      null,
     );
   });
 
@@ -187,6 +205,9 @@ describe('connector-health → browser-auth-expired notification', () => {
 
     // The offline-device connection produced NO browser-auth-expired notification.
     expect(await authNotifsFor(orgId, offlineConnId)).toHaveLength(0);
+    // Nor did sign-in wording without the code.
+    expect(flagged.has(uncodedConnId)).toBe(true);
+    expect(await authNotifsFor(orgId, uncodedConnId)).toHaveLength(0);
   });
 
   it('tells the admins a collecting connection stopped, with its last error', async () => {
@@ -205,6 +226,10 @@ describe('connector-health → browser-auth-expired notification', () => {
 
     // The expired session got its specific notice, not this one as well.
     expect(await stoppedNotifsFor(orgId, authConnId)).toHaveLength(0);
+    // Uncoded sign-in wording is an ordinary stop, relayed with its text.
+    const uncoded = await stoppedNotifsFor(orgId, uncodedConnId);
+    expect(uncoded).toHaveLength(1);
+    expect(uncoded[0].payload_text).toContain('Revolut session expired');
   });
 
   it('does not report a connection that never collected as stopped', async () => {
@@ -234,7 +259,13 @@ describe('connector-health → browser-auth-expired notification', () => {
   it('retries a notification that failed to persist on the next scan', async () => {
     const sql = getTestDb();
     const connId = await seedConn(orgId, ownerId, 'revolut', 'revolut-retry');
-    await seedFailingFeed(orgId, connId, 'transactions', 'Upstream returned HTTP 502');
+    await seedFailingFeed(
+      orgId,
+      connId,
+      'transactions',
+      'Upstream returned HTTP 502',
+      'UPSTREAM_UNAVAILABLE',
+    );
 
     const failed = await runConnectorHealthCheck({
       notifyStopped: async () => {

@@ -30,6 +30,7 @@
  * the failure.
  */
 
+import type { ToolErrorCode } from '@lobu/core';
 import { maybeEmitFeedAutoPausedAfterFailure } from '../automations/platform-events';
 import type { DbClient } from '../db/client';
 import { nextRunAt as nextRunAtFromCron } from '../utils/cron';
@@ -57,13 +58,14 @@ interface SqlTag<TFragment> {
  */
 export function feedSyncFailureAssignments<TFragment>(
   sql: SqlTag<TFragment>,
-  params: { errorMessage: string | null; nextRun: TFragment }
+  params: { errorMessage: string | null; errorCode: ToolErrorCode | null; nextRun: TFragment }
 ): TFragment {
   const pauseThreshold = feedBackoff.pauseThreshold;
   return sql`
     last_sync_at = current_timestamp,
     last_sync_status = 'failed',
     last_error = ${params.errorMessage},
+    last_error_code = ${params.errorCode},
     consecutive_failures = consecutive_failures + 1,
     first_failure_at = COALESCE(first_failure_at, current_timestamp),
     status = CASE WHEN consecutive_failures + 1 >= ${pauseThreshold} THEN 'paused' ELSE status END,
@@ -101,6 +103,8 @@ export async function applyFeedSyncFailure(
   params: {
     feedId: number;
     errorMessage: string | null;
+    /** The failure's typed code, stored beside `last_error`. */
+    errorCode: ToolErrorCode | null;
     runId: number;
   }
 ): Promise<RecordedFeedSyncFailure | null> {
@@ -119,6 +123,7 @@ export async function applyFeedSyncFailure(
     UPDATE feeds
     SET ${feedSyncFailureAssignments(sql, {
       errorMessage: params.errorMessage,
+      errorCode: params.errorCode,
       nextRun: sql`${nextRun}`,
     })}
     WHERE id = ${params.feedId}

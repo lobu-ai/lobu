@@ -301,6 +301,15 @@ realtime subscriptions merely by implementing an on-demand `read` handler.
   its remaining claims.
 - **No real credentials in code.** Secrets flow through `ctx.credentials` /
   `ctx.config`; workers never receive durable stored credentials.
+- **Sign-in failures carry a code.** When a sync stops because a person must
+  sign in, throw an error whose own `code` says so:
+  `Object.assign(new Error(reason), { code: 'AUTH_MISSING' })` when the source
+  is signed out (a login wall, a failed session check), `'AUTH_INVALID'` when
+  it rejects the credential or account it was given. Lobu stores the code with
+  the feed's last error, and connection health sends the admins a "needs
+  sign-in" notice only on these codes, never on the message. A failure a
+  signed-in account can clear without signing in (a security check, a rate
+  limit) throws without one and gets the ordinary "needs attention" notice.
 
 ### Upgrade compatibility: fleet credential containment
 

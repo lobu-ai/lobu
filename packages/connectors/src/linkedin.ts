@@ -2536,8 +2536,11 @@ export async function prepareLinkedInComment(
     throw new Error("prepare_comment: navigate did not return tab_id");
   }
   if (isLinkedInAuthWall(nav.current_url)) {
-    throw new Error(
-      `Not logged into LinkedIn (landed on ${nav.current_url}). Sign in in the paired Chrome profile, then retry.`
+    throw Object.assign(
+      new Error(
+        `Not logged into LinkedIn (landed on ${nav.current_url}). Sign in in the paired Chrome profile, then retry.`
+      ),
+      { code: "AUTH_MISSING" as const }
     );
   }
 
@@ -2769,8 +2772,11 @@ export async function verifyLinkedInStagedComment(
     throw new Error("verify_staged_comment: navigate did not return tab_id");
   }
   if (isLinkedInAuthWall(nav.current_url)) {
-    throw new Error(
-      `Not logged into LinkedIn (landed on ${nav.current_url}). Sign in in the paired Chrome profile, then retry.`
+    throw Object.assign(
+      new Error(
+        `Not logged into LinkedIn (landed on ${nav.current_url}). Sign in in the paired Chrome profile, then retry.`
+      ),
+      { code: "AUTH_MISSING" as const }
     );
   }
 
@@ -3284,7 +3290,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
     name: "LinkedIn",
     description:
       "Read LinkedIn feeds, notifications, and recent inbox messages through paired Chrome. Subscribe to source changes, store 1:1 message history on the people you talk to, answer direct messages, manage your network (connection requests, follows), and prepare message, post, or comment drafts for human submission.",
-    version: "3.28.0",
+    version: "3.29.0",
     faviconDomain: "linkedin.com",
     // Live feeds bind a signed-in Chrome account.
     browser: {
@@ -4572,8 +4578,11 @@ export default class LinkedInConnector extends ConnectorRuntime<
     });
 
     if (!loggedIn) {
-      throw new Error(
-        "Not logged into LinkedIn. Sign in to linkedin.com in the paired Chrome profile, then re-run the sync."
+      throw Object.assign(
+        new Error(
+          "Not logged into LinkedIn. Sign in to linkedin.com in the paired Chrome profile, then re-run the sync."
+        ),
+        { code: "AUTH_MISSING" as const }
       );
     }
     if (rows.length === 0) {

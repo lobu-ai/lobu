@@ -371,4 +371,30 @@ describe('executor heartbeats (lobu#860)', () => {
     expect(reported[1]).not.toHaveProperty('error_code');
     expect(reported[2]).toMatchObject({ run_id: 403, status: 'failed', error_message: 'Delivery refused', error_code: 'ACTION_FAILED' });
   });
+
+  test('a failed sync reports the code its execution error names, and none otherwise', async () => {
+    const reported: Array<Record<string, unknown>> = [];
+    const client = {
+      ...makeStubClient(),
+      async complete(req: Record<string, unknown>) {
+        reported.push(req);
+      },
+    };
+    const diagnostics = { exitCode: 1, exitSignal: null, outputTail: '', exitReason: 'error_message' as const };
+    executeCompiledConnectorMock.mockImplementationOnce(async () => {
+      throw new ConnectorExecutionError('Sign in to the site', { ...diagnostics, code: 'AUTH_MISSING' });
+    });
+    executeCompiledConnectorMock.mockImplementationOnce(async () => {
+      throw new ConnectorExecutionError('Connector threw', diagnostics);
+    });
+    for (const runId of [501, 502]) {
+      // biome-ignore lint/suspicious/noExplicitAny: minimal job and env
+      await executeRun(client as any, { run_id: runId, run_type: 'sync', connector_key: 'fake', feed_key: 'items', compiled_code: 'compiled-code' } as any, {} as any, {
+        executor: { execute: executeCompiledConnectorMock },
+      });
+    }
+    expect(reported[0]).toMatchObject({ run_id: 501, status: 'failed', error_code: 'AUTH_MISSING' });
+    expect(reported[1]).toMatchObject({ run_id: 502, status: 'failed' });
+    expect(reported[1]).not.toHaveProperty('error_code');
+  });
 });

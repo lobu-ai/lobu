@@ -1014,6 +1014,11 @@ async function handleUpdateFeed(
             WHEN ${hasStatusArg} AND last_error = ${OAUTH_SCOPE_PAUSE_LAST_ERROR} THEN NULL
             ELSE last_error
           END,
+          last_error_code = CASE
+            WHEN ${restartListener} THEN NULL
+            WHEN ${hasStatusArg} AND last_error = ${OAUTH_SCOPE_PAUSE_LAST_ERROR} THEN NULL
+            ELSE last_error_code
+          END,
           consecutive_failures = CASE WHEN ${resuming || restartListener} THEN 0 ELSE consecutive_failures END,
           first_failure_at = CASE WHEN ${resuming || restartListener} THEN NULL ELSE first_failure_at END,
           updated_at = NOW()

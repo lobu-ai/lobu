@@ -2233,7 +2233,7 @@ export async function handleUpdate(
         const syncKeys = Object.keys(feedsSchema ?? {}).filter(key => feedOperations(feedsSchema, key).includes('sync'));
         // Only OAuth's own pause marker is resumable; unmarked manual pauses stay put.
         await tx`
-          UPDATE feeds SET status = 'active', last_error = NULL,
+          UPDATE feeds SET status = 'active', last_error = NULL, last_error_code = NULL,
             next_run_at = CASE WHEN schedule IS NOT NULL AND feed_key = ANY(${pgTextArray(syncKeys)}::text[])
               THEN COALESCE(next_run_at, NOW()) ELSE NULL END,
             updated_at = NOW()

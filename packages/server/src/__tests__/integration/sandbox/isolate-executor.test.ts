@@ -75,6 +75,7 @@ interface LaneError extends Error {
 	httpStatus?: number;
 	outputTail?: string;
 	pgCode?: string;
+	code?: string;
 }
 
 interface Captured {
@@ -1331,6 +1332,23 @@ describe("isolate lane: fixture connector", () => {
 		expect(failure.message).toBe("fixture database failure");
 		expect(failure.exitReason).toBe("error_message");
 		expect(classifyPushdownFailure(failure)).toBe(classification);
+	});
+
+	it.each([
+		["AUTH_MISSING", "AUTH_MISSING"],
+		["AUTH_INVALID", "AUTH_INVALID"],
+		// Only the sign-in codes cross; any other code a connector claims is dropped.
+		["RATE_LIMITED", undefined],
+	])("carries a connector-declared %s across the native executor", async (code, expected) => {
+		const compiledCode = `module.exports = { default: class {
+  async execute() {}
+  async sync(ctx) {
+    throw Object.assign(new Error('fixture sign-in failure'), { code: ctx.config.code });
+  }
+}};`;
+		const failure = await failViaRuntime(compiledCode, syncJob({ code }));
+		expect(failure.message).toBe("fixture sign-in failure");
+		expect(failure.code).toBe(expected);
 	});
 
 	it("forwards console output through the redactor", async () => {
