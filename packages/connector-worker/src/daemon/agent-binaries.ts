@@ -24,7 +24,8 @@ import {
 
 /** Search prefixes for CLI discovery — mirrors the Mac app's detector list. */
 export function searchDirs(): string[] {
-  const home = homedir();
+  // HOME first, as Node's homedir() does; Bun's ignores a changed HOME.
+  const home = process.env.HOME || homedir();
   return [
     `${home}/.local/bin`,
     `${home}/.bun/bin`,
@@ -48,6 +49,20 @@ export function locateBinary(name: string, dirs?: string[]): string | null {
     if (existsSync(candidate)) return candidate;
   }
   return null;
+}
+
+/**
+ * The PATH a spawned agent CLI runs with. Discovery also searches
+ * `searchDirs()`, so a CLI found there must resolve its own interpreter from
+ * there too: npm/bun installs are `#!/usr/bin/env node` scripts, and a
+ * GUI-launched daemon's minimal PATH has no `node` (the child exits 127).
+ * Missing discovery dirs go first, as a login shell orders them; dirs the PATH
+ * already lists keep their position.
+ */
+export function agentProcessPath(currentPath: string | undefined): string {
+  const entries = (currentPath || '/usr/bin:/bin').split(':').filter(Boolean);
+  const missing = searchDirs().filter((dir) => !entries.includes(dir));
+  return [...missing, ...entries].join(':');
 }
 
 /**

@@ -1,5 +1,14 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { SessionUpdate, ToolCallContent } from '@agentclientprotocol/sdk';
@@ -448,6 +457,75 @@ describe('Automation ACP turn', () => {
     }
   }, 15_000);
 
+  test('an app-launched daemon with a minimal PATH runs an env-shebang agent whose interpreter discovery found', async () => {
+    // A GUI-launched daemon gets PATH=/usr/bin:/bin. Discovery still finds a
+    // CLI under a fallback dir such as ~/.local/bin, but an npm/bun-installed
+    // CLI is a `#!/usr/bin/env node` script: its interpreter must resolve from
+    // the same dirs, or the child exits 127 before speaking ACP.
+    const dir = mkdtempSync(path.join(tmpdir(), 'lobu-acp-minimal-path-'));
+    const home = path.join(dir, 'home');
+    const binDir = path.join(home, '.local', 'bin');
+    mkdirSync(binDir, { recursive: true });
+    symlinkSync(process.execPath, path.join(binDir, 'lobu-test-interpreter'));
+    const { script, trace } = fakeAcpAgent(dir);
+    const launcher = path.join(dir, 'agent');
+    writeFileSync(
+      launcher,
+      `#!/usr/bin/env lobu-test-interpreter\nimport ${JSON.stringify(script)};\n`,
+      'utf8'
+    );
+    chmodSync(launcher, 0o755);
+    const saved = { HOME: process.env.HOME, PATH: process.env.PATH };
+    process.env.HOME = home;
+    process.env.PATH = '/usr/bin:/bin';
+    try {
+      const result = await runAcpTurn({
+        agentKind: 'codex',
+        adapter: { command: launcher, env: { FAKE_ACP_TRACE: trace } },
+        cwd: dir,
+        prompt: 'Finish Automation 99',
+        mcp: { url: 'https://lobu.test/mcp/team', bearer: 'run-token' },
+        timeoutMs: 5_000,
+        onSessionReady: async () => {},
+      });
+
+      expect(result.error ?? "").not.toContain("No such file or directory");
+      expect(result.exitReason).toBe('ok');
+    } finally {
+      process.env.HOME = saved.HOME;
+      process.env.PATH = saved.PATH;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  for (const adapter of [
+    { name: 'exits', body: 'exit 127', exitReason: 'crash', error: 'status=127' },
+    { name: 'never answers', body: 'exec sleep 30', exitReason: 'timeout', error: 'timed out' },
+  ] as const) {
+    test(`an adapter that ${adapter.name} before initialize ends the turn within its deadline`, async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), 'lobu-acp-setup-bound-'));
+      const launcher = path.join(dir, 'agent');
+      writeFileSync(launcher, `#!/bin/sh\n${adapter.body}\n`, 'utf8');
+      chmodSync(launcher, 0o755);
+      try {
+        const result = await runAcpTurn({
+          agentKind: 'codex',
+          adapter: { command: launcher },
+          cwd: dir,
+          prompt: 'Finish Automation 99',
+          mcp: { url: 'https://lobu.test/mcp/team', bearer: 'run-token' },
+          timeoutMs: 1_000,
+          onSessionReady: async () => {},
+        });
+
+        expect(result.exitReason).toBe(adapter.exitReason);
+        expect(result.error).toContain(adapter.error);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }, 15_000);
+  }
+
   test('isolates OpenCode project/global settings while preserving its explicit adapter env', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'lobu-opencode-acp-isolation-'));
     const { script, trace } = fakeAcpAgent(dir);
@@ -609,7 +687,8 @@ describe('Automation ACP turn', () => {
         cwd: dir,
         prompt: 'Wait until the deadline',
         mcp: { url: 'https://lobu.test/mcp/team', bearer: 'run-token' },
-        timeoutMs: 50,
+        // The same budget also bounds setup, so leave room for the adapter to spawn.
+        timeoutMs: 2_000,
         onSessionReady: async () => {},
       });
 

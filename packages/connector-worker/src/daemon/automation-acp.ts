@@ -11,6 +11,7 @@ import type {
   Usage,
 } from '@agentclientprotocol/sdk';
 import type { AgentKind } from '@lobu/core/contracts/worker/device-automation';
+import { agentProcessPath } from './agent-binaries.js';
 import {
   releaseSupervisor,
   spawnSupervisedCli,
@@ -223,12 +224,42 @@ function delay(ms: number): Promise<void> {
   });
 }
 
+interface TurnControl {
+  reached: Promise<'timeout' | 'cancel'>;
+  stop: () => void;
+}
+
+/** A deadline that also ends on daemon cancellation; `stop` disarms both. */
+function turnControl(timeoutMs: number, abortSignal: AbortSignal | undefined): TurnControl {
+  let stop = () => {};
+  const reached = new Promise<'timeout' | 'cancel'>((resolve) => {
+    const timer = setTimeout(() => resolve('timeout'), timeoutMs);
+    timer.unref?.();
+    const onAbort = () => resolve('cancel');
+    if (abortSignal?.aborted) onAbort();
+    else abortSignal?.addEventListener('abort', onAbort, { once: true });
+    stop = () => {
+      clearTimeout(timer);
+      abortSignal?.removeEventListener('abort', onAbort);
+    };
+  });
+  return { reached, stop };
+}
+
+/** The setup deadline or cancellation fired before the prompt started. */
+class AcpTurnInterrupted extends Error {
+  constructor(readonly reason: 'timeout' | 'cancel') {
+    super(`ACP turn ${reason} before its prompt started`);
+  }
+}
+
 /** Run one Automation prompt through a provider's stable ACP v1 entrypoint. */
 export async function runAcpTurn(
   options: AcpTurnOptions
 ): Promise<AcpTurnResult> {
   const started = Date.now();
   const env: NodeJS.ProcessEnv = { ...process.env, ...options.adapter.env };
+  env.PATH = agentProcessPath(env.PATH);
   delete env.WORKER_API_TOKEN;
   delete env.LOBU_API_TOKEN;
   delete env.LOBU_MEMORY_URL;
@@ -266,7 +297,27 @@ export async function runAcpTurn(
   let promptResponse: PromptResponse | undefined;
   let timedOut = false;
   let cancelled = false;
+  let interruptedBeforePrompt = false;
   let workflowError: unknown;
+
+  // Setup gets its own bound, as long as the prompt's: an adapter that dies or
+  // stalls before answering `initialize` would otherwise hold the run past its
+  // deadline indefinitely. The prompt keeps its own deadline from its start.
+  const setupControl = turnControl(options.timeoutMs, options.abortSignal);
+  let promptControl: TurnControl | undefined;
+  const beforePrompt = async <T>(request: Promise<T>): Promise<T> => {
+    const outcome = await Promise.race([
+      request.then((value) => ({ kind: 'value' as const, value })),
+      setupControl.reached.then((reason) => ({ kind: 'control' as const, reason })),
+      supervised.targetExit.then((target) => ({ kind: 'exit' as const, target })),
+    ]);
+    if (outcome.kind === 'value') return outcome.value;
+    if (outcome.kind === 'control') throw new AcpTurnInterrupted(outcome.reason);
+    throw new Error(
+      outcome.target.error ?? `${options.agentKind} ACP adapter exited before its session was ready ` +
+        `(status=${outcome.target.exitCode}, signal=${outcome.target.signalCode ?? 'none'})`
+    );
+  };
 
   const app = acp
     .client({ name: 'lobu-device-daemon' })
@@ -324,11 +375,11 @@ export async function runAcpTurn(
     );
     connection = app.connect(stream);
     const ctx = connection.agent;
-    const initialized = await ctx.request(acp.methods.agent.initialize, {
+    const initialized = await beforePrompt(ctx.request(acp.methods.agent.initialize, {
       protocolVersion: acp.PROTOCOL_VERSION,
       clientCapabilities: { session: { configOptions: {} } },
       clientInfo: { name: 'lobu-device-daemon', version: '1' },
-    });
+    }));
     if (initialized.protocolVersion !== acp.PROTOCOL_VERSION) {
       throw new Error(
         `${options.agentKind} ACP negotiated unsupported protocol ${initialized.protocolVersion}`
@@ -351,63 +402,51 @@ export async function runAcpTurn(
       if (initialized.agentCapabilities?.sessionCapabilities?.resume == null) {
         throw new Error(`${options.agentKind} ACP adapter does not support session/resume`);
       }
-      await ctx.request(acp.methods.agent.session.resume, {
+      await beforePrompt(ctx.request(acp.methods.agent.session.resume, {
         sessionId: options.resumeSessionId,
         cwd: options.cwd,
         mcpServers,
         ...(sessionMeta ? { _meta: sessionMeta } : {}),
-      });
+      }));
       sessionId = options.resumeSessionId;
     } else {
-      const created = (await ctx.request(acp.methods.agent.session.new, {
+      const created = (await beforePrompt(ctx.request(acp.methods.agent.session.new, {
         cwd: options.cwd,
         mcpServers,
         ...(sessionMeta ? { _meta: sessionMeta } : {}),
-      })) as NewSessionResponse;
+      }))) as NewSessionResponse;
       sessionId = created.sessionId;
     }
     transcript.setSession(sessionId);
 
     // Persist the exact id before the prompt can mutate the workspace. A failed
     // checkpoint aborts the turn instead of creating an unresumable session.
-    await options.onSessionReady(sessionId);
+    await beforePrompt(options.onSessionReady(sessionId));
     if (options.model) {
-      await ctx.request(acp.methods.agent.session.setConfigOption, {
+      await beforePrompt(ctx.request(acp.methods.agent.session.setConfigOption, {
         sessionId,
         configId: 'model',
         value: options.model,
-      });
+      }));
     }
     const mode = options.mode ?? options.adapter.defaultMode;
     if (mode) {
-      await ctx.request(acp.methods.agent.session.setMode, { sessionId, modeId: mode });
+      await beforePrompt(ctx.request(acp.methods.agent.session.setMode, { sessionId, modeId: mode }));
     }
     if (options.effort && options.adapter.effortConfigId) {
-      await ctx.request(acp.methods.agent.session.setConfigOption, {
+      await beforePrompt(ctx.request(acp.methods.agent.session.setConfigOption, {
         sessionId,
         configId: options.adapter.effortConfigId,
         value: options.effort,
-      });
+      }));
     }
 
+    setupControl.stop();
+    promptControl = turnControl(options.timeoutMs, options.abortSignal);
+    const control = promptControl.reached;
     const prompt = ctx.request(acp.methods.agent.session.prompt, {
       sessionId,
       prompt: [{ type: 'text', text: options.prompt }],
-    });
-    const control = new Promise<'timeout' | 'cancel'>((resolve) => {
-      const timer = setTimeout(() => resolve('timeout'), options.timeoutMs);
-      timer.unref?.();
-      const onAbort = () => {
-        clearTimeout(timer);
-        resolve('cancel');
-      };
-      if (options.abortSignal?.aborted) onAbort();
-      else options.abortSignal?.addEventListener('abort', onAbort, { once: true });
-      const clearControl = () => {
-        clearTimeout(timer);
-        options.abortSignal?.removeEventListener('abort', onAbort);
-      };
-      prompt.then(clearControl, clearControl);
     });
     const outcome = await Promise.race([
       prompt.then((response) => ({ kind: 'response' as const, response })),
@@ -437,8 +476,16 @@ export async function runAcpTurn(
       await ctx.request(acp.methods.agent.session.close, { sessionId }).catch(() => {});
     }
   } catch (error) {
-    workflowError = error;
+    if (error instanceof AcpTurnInterrupted) {
+      interruptedBeforePrompt = true;
+      timedOut = error.reason === 'timeout';
+      cancelled = error.reason === 'cancel';
+    } else {
+      workflowError = error;
+    }
   } finally {
+    setupControl.stop();
+    promptControl?.stop();
     connection?.close();
     proc.stdin.end();
     const graceful = await waitForTargetExit(supervised.targetExit, ADAPTER_EXIT_GRACE_MS);
@@ -464,6 +511,20 @@ export async function runAcpTurn(
       sessionId,
       // A rejected resume leaves `sessionId` set but no session bound, and
       // serializing then would mask the real failure with a second throw.
+      transcriptJsonl: transcript.hasSession ? transcript.toJsonl() : '',
+    };
+  }
+  if (interruptedBeforePrompt) {
+    return {
+      output: assistantOutput,
+      error: timedOut
+        ? `${options.agentKind} ACP turn timed out after ${Math.trunc(options.timeoutMs / 1000)}s before its prompt started`
+        : null,
+      exitCode: null,
+      exitSignal: 'SIGTERM',
+      exitReason: cancelled ? 'cancelled' : 'timeout',
+      durationMs,
+      sessionId,
       transcriptJsonl: transcript.hasSession ? transcript.toJsonl() : '',
     };
   }

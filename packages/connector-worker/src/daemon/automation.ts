@@ -44,7 +44,7 @@ import type {
   WorkerExitReason,
 } from '@lobu/core/contracts/worker/protocol';
 import { redactOutput } from '@lobu/connector-sdk/redact';
-import { locateBinary, searchDirs } from './agent-binaries.js';
+import { agentProcessPath, locateBinary } from './agent-binaries.js';
 import {
   releaseSupervisor,
   spawnSupervisedCli,
@@ -498,12 +498,7 @@ export async function runCli(
     delete env.WORKER_API_TOKEN;
     for (const [key, value] of Object.entries(mcpEnv)) env[key] = value;
     for (const [key, value] of Object.entries(access.env)) env[key] = value;
-    // GUI/app-launched daemons can have a stripped PATH; re-add common installs.
-    const extraPath = searchDirs().join(':');
-    const currentPath = env.PATH ?? '/usr/bin:/bin';
-    if (!currentPath.includes('/.local/bin')) {
-      env.PATH = `${extraPath}:${currentPath}`;
-    }
+    env.PATH = agentProcessPath(env.PATH);
 
     const supervised = spawnSupervisedCli(binary, args, env);
     const proc = supervised.supervisor;
