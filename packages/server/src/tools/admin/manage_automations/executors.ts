@@ -122,3 +122,25 @@ export async function assertAutomationExecutorsAuthorized(
     await assertAgentExists(sql, organizationId, defaults.agentId);
   }
 }
+
+/**
+ * A macOS device mints each agent_kind run's session from the managed agent
+ * (`requiresRunScopedAgentSession` in worker-api/poll.ts), so without one every
+ * run fails at claim. Headless devices keep their instructions-only path.
+ * Call after assertAutomationExecutorsAuthorized has vetted the device id.
+ */
+export async function assertDeviceAgentRunSessionResolves(
+  sql: DbClient,
+  defaults: AutomationExecutorDefaults
+): Promise<void> {
+  if (!defaults.agentKind || !defaults.deviceWorkerId || defaults.agentId) return;
+  const rows = await sql<{ platform: string | null }>`
+    SELECT platform FROM device_workers WHERE id = ${defaults.deviceWorkerId}::uuid LIMIT 1
+  `;
+  if (rows[0]?.platform !== 'macos') return;
+  throw new ToolUserError(
+    'A macOS device Automation that runs agent_kind needs managed_agent_id; the device mints the run session from that agent. Set managed_agent_id, or remove agent_kind.',
+    400,
+    'VALIDATION'
+  );
+}

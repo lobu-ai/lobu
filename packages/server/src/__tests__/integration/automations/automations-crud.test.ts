@@ -1288,6 +1288,89 @@ describe('automation CRUD', () => {
     });
   });
 
+  // A macOS device mints each agent_kind run's session from managed_agent_id
+  // (worker-api/poll.ts), so the config without one fails every run at claim.
+  describe('device agent_kind run session', () => {
+    async function seedDevice(platform: string, worker: string): Promise<string> {
+      const sql = getTestDb();
+      const rows = (await sql`
+        INSERT INTO device_workers (user_id, worker_id, platform, capabilities, label, organization_id)
+        VALUES (${ownerUserId}, ${worker}, ${platform}, ${sql.json([])}, 'Agent Kind Device', ${ownerOrgId})
+        RETURNING id
+      `) as unknown as Array<{ id: string }>;
+      return String(rows[0].id);
+    }
+    const rejected = { httpStatus: 400, code: 'VALIDATION' };
+
+    it('rejects a macOS agent_kind create without managed_agent_id and accepts it with one', async () => {
+      const deviceId = await seedDevice('macos', 'agent-kind-mac-create');
+      const base = {
+        action: 'create' as const,
+        entity_id: entityId,
+        name: 'Mac Agent Kind',
+        prompt: 'x',
+        device_worker_id: deviceId,
+        agent_kind: 'codex' as const,
+      };
+      await expect(
+        owner.automations.manage({ ...base, slug: 'mac-agent-kind-no-agent' })
+      ).rejects.toMatchObject(rejected);
+
+      const created = (await owner.automations.manage({
+        ...base,
+        slug: 'mac-agent-kind-with-agent',
+        managed_agent_id: agentId,
+      })) as { automation_id: string };
+      expect(created.automation_id).toBeDefined();
+      await owner.automations.delete({ automation_ids: [created.automation_id] });
+    });
+
+    it('accepts a headless agent_kind create without managed_agent_id', async () => {
+      const deviceId = await seedDevice('headless', 'agent-kind-headless-create');
+      const created = (await owner.automations.manage({
+        action: 'create',
+        entity_id: entityId,
+        slug: 'headless-agent-kind-no-agent',
+        name: 'Headless Agent Kind',
+        prompt: 'x',
+        device_worker_id: deviceId,
+        agent_kind: 'codex',
+      })) as { automation_id: string };
+      expect(created.automation_id).toBeDefined();
+      await owner.automations.delete({ automation_ids: [created.automation_id] });
+    });
+
+    it('rejects updates that leave a macOS agent_kind Automation without managed_agent_id', async () => {
+      const sql = getTestDb();
+      const macId = await seedDevice('macos', 'agent-kind-mac-update');
+      const headlessId = await seedDevice('headless', 'agent-kind-headless-update');
+      const created = (await owner.automations.manage({
+        action: 'create',
+        entity_id: entityId,
+        slug: 'mac-agent-kind-update',
+        name: 'Mac Agent Kind Update',
+        prompt: 'x',
+        managed_agent_id: agentId,
+        device_worker_id: macId,
+        agent_kind: 'codex',
+      })) as { automation_id: string };
+      const update = (patch: Record<string, unknown>) =>
+        owner.automations.manage({ action: 'update', automation_id: created.automation_id, ...patch });
+
+      await expect(update({ managed_agent_id: null })).rejects.toMatchObject(rejected);
+      // Moving onto a headless device first, then back onto the Mac without an agent.
+      await update({ device_worker_id: headlessId, managed_agent_id: null });
+      await expect(update({ device_worker_id: macId })).rejects.toMatchObject(rejected);
+
+      const [row] = await sql`
+        SELECT managed_agent_id, device_worker_id::text AS device_worker_id
+        FROM automations WHERE id = ${created.automation_id}
+      `;
+      expect(row).toEqual({ managed_agent_id: null, device_worker_id: headlessId });
+      await owner.automations.delete({ automation_ids: [created.automation_id] });
+    });
+  });
+
   describe('create_from_version executor cloning', () => {
     async function seedDevice(worker: string): Promise<string> {
       const sql = getTestDb();

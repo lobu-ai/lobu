@@ -56,6 +56,7 @@ import {
   type AutomationTriggerInput,
   assertAutomationExecutorsAuthorized,
   assertAutomationExecutorsResolve,
+  assertDeviceAgentRunSessionResolves,
   resolveAutomationExecutor,
 } from './executors';
 import { getErrorMessage } from '@lobu/core';
@@ -274,6 +275,7 @@ export async function handleCreate(
     executorDefaults,
     ctx
   );
+  await assertDeviceAgentRunSessionResolves(sql, executorDefaults);
   const deliveryTarget = args.delivery_target
     ? await assertAutomationDeliveryTarget(
         sql,
@@ -657,6 +659,7 @@ export async function handleUpdate(
     effectiveDefaults,
     ctx
   );
+  await assertDeviceAgentRunSessionResolves(sql, effectiveDefaults);
 
   await assertAutomationScriptExecutor({
     executionConfig: effectiveExecutionConfig, ...effectiveDefaults,
