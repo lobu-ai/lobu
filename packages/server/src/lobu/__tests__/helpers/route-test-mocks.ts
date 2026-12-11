@@ -12,11 +12,11 @@
  * (`bun test src/lobu/__tests__`), while each file passed alone.
  *
  * Fix: install ONE process-wide mock per specifier, closing over these shared
- * mutable stashes. Each test file sets its per-test values on the stashes in
- * `beforeEach` — bun runs files sequentially in a single process, so there is
- * no cross-talk.
+ * mutable stashes. The stashes outlive each file, so `installRouteTestMocks`
+ * also resets them when every file starts: a file that never sets a field
+ * sees the default, not the value the previous file in the process left.
  */
-import { mock } from 'bun:test';
+import { beforeAll, mock } from 'bun:test';
 
 export interface AuthStash {
   user: { id: string; name: string; email: string; emailVerified: boolean } | null;
@@ -28,14 +28,18 @@ export interface AuthStash {
   memberRole: string | null;
 }
 
+function defaultAuthStash(): AuthStash {
+  return {
+    user: { id: 'u1', name: 'Test', email: 'u1@test', emailVerified: true },
+    organizationId: 'org-a',
+    authSource: 'session',
+    mcpAuthInfo: null,
+    memberRole: 'owner',
+  };
+}
+
 /** Mutable holder the mocked `mcpAuth` middleware copies onto the Hono context. */
-export const authStash: AuthStash = {
-  user: { id: 'u1', name: 'Test', email: 'u1@test', emailVerified: true },
-  organizationId: 'org-a',
-  authSource: 'session',
-  mcpAuthInfo: null,
-  memberRole: 'owner',
-};
+export const authStash: AuthStash = defaultAuthStash();
 
 /**
  * Mutable holder for whatever `getChatInstanceManager()` should return —
@@ -60,9 +64,15 @@ let installed = false;
 /**
  * Idempotent: the module mocks are installed once per process, bound to the
  * shared stashes above. Call at the top of every test file that imports
- * `../agent-routes.js` (directly or transitively), BEFORE that import runs.
+ * `../agent-routes.js` (directly or transitively), BEFORE that import runs and
+ * before the file registers its own hooks, so the per-file reset runs first.
  */
 export function installRouteTestMocks(): void {
+  beforeAll(() => {
+    Object.assign(authStash, defaultAuthStash());
+    chatManagerStash.manager = null;
+    coreServicesStash.services = null;
+  });
   if (installed) return;
   installed = true;
 
