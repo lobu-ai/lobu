@@ -436,6 +436,95 @@ describe("automation contract", () => {
 		);
 	});
 
+	it("bounds an agent-chosen arrival range at a datetime's instant and keeps a date's whole day", async () => {
+		const { workspace, api, entityId, automationId } =
+			await createAutomatedAutomation();
+
+		// All stored on one UTC day: the requested range selects `created_at`.
+		const stored: Record<string, number> = {};
+		for (const [key, at] of [
+			["early", "2026-01-02T09:00:00.000Z"],
+			["inside", "2026-01-02T11:00:00.000Z"],
+			["atUntil", "2026-01-02T12:00:00.000Z"],
+			["late", "2026-01-02T15:00:00.000Z"],
+		] as const) {
+			stored[key] = (
+				await createTestEvent({
+					entity_id: entityId,
+					organization_id: workspace.org.id,
+					content: `Arrival ${key}`,
+					occurred_at: new Date(at),
+					created_at: new Date(at),
+				})
+			).id;
+		}
+
+		type Preview = {
+			window_start: string;
+			window_end: string;
+			content: Array<{ id: number }>;
+		};
+		const instants = (await api.knowledge.read({
+			automation_id: automationId,
+			since: "2026-01-02T10:00:00.000Z",
+			until: "2026-01-02T12:00:00.000Z",
+			limit: 50,
+		})) as Preview;
+		expect(instants.window_start).toBe("2026-01-02T10:00:00.000Z");
+		// `until` is inclusive, so the exclusive end is the millisecond after it.
+		expect(instants.window_end).toBe("2026-01-02T12:00:00.001Z");
+		expect(new Set(instants.content.map((item) => Number(item.id)))).toEqual(
+			new Set([stored.inside, stored.atUntil])
+		);
+
+		const day = (await api.knowledge.read({
+			automation_id: automationId,
+			since: "2026-01-02",
+			until: "2026-01-02",
+			limit: 50,
+		})) as Preview;
+		expect(day.window_start).toBe("2026-01-02T00:00:00.000Z");
+		expect(day.window_end).toBe("2026-01-03T00:00:00.000Z");
+		expect(new Set(day.content.map((item) => Number(item.id)))).toEqual(
+			new Set(Object.values(stored))
+		);
+	});
+
+	it("filters Automation windows by a datetime at its instant", async () => {
+		const { sql, workspace, api, automationId } =
+			await createAutomatedAutomation();
+		await sql`
+      INSERT INTO runs (
+        organization_id, run_type, automation_id, status, outcome,
+        approved_input, action_output, run_metadata, created_at, completed_at
+      ) VALUES (
+        ${workspace.org.id}, 'automation', ${automationId}, 'completed', 'scoreable',
+        ${sql.json({
+					window_start: "2026-01-02T10:00:00.000Z",
+					window_end: "2026-01-02T12:00:00.000Z",
+				})},
+        ${sql.json({ summary: "Late-morning window" })},
+        ${sql.json({ content_analyzed: 0 })}, NOW(), NOW()
+      )
+    `;
+		const windowCount = async (range: Record<string, string>) =>
+			(
+				(await api.automations.get({
+					automation_id: String(automationId),
+					...range,
+				})) as { windows: unknown[] }
+			).windows.length;
+
+		// Datetimes before the window opens or after it closes exclude it, even
+		// on the same UTC day.
+		expect(await windowCount({ content_until: "2026-01-02T09:00:00.000Z" })).toBe(0);
+		expect(await windowCount({ content_since: "2026-01-02T13:00:00.000Z" })).toBe(0);
+		// That day as a date overlaps it.
+		expect(
+			await windowCount({ content_since: "2026-01-02", content_until: "2026-01-02" })
+		).toBe(1);
+	});
+
 	it("links exact signed content IDs and a successful manual window resumes an auto-pause", async () => {
 		const { sql, workspace, api, entityId, automationId } =
 			await createAutomatedAutomation();

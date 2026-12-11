@@ -13,7 +13,7 @@ import {
   buildRunFilter,
   groupClassificationFilters,
 } from '../content-query-filters';
-import { parseDateAlias, toEndOfDay } from '../date-aliases';
+import { parseDateAlias, parseUntilDate } from '../date-aliases';
 import { validateNumericId } from '../sql-validation';
 import {
   buildClassificationExistsClauses,
@@ -326,7 +326,7 @@ export async function listContentInternal(
   const includeTotal = options.include_total !== false;
 
   const sinceDate = options.since ? parseDateAlias(options.since).date : null;
-  const untilDate = options.until ? toEndOfDay(parseDateAlias(options.until).date) : null;
+  const untilDate = options.until ? parseUntilDate(options.until) : null;
   const futureClause = buildFutureOccurredAtClause(untilDate, cursor);
   const connectionIdsArray =
     options.connection_ids && options.connection_ids.length > 0 ? options.connection_ids : null;

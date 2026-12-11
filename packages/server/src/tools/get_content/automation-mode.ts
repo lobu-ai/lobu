@@ -23,6 +23,7 @@ import { AUTOMATION_READ_MAX_BYTES, finalizeDynamicQueryRows } from '../../utils
 import logger from '../../utils/logger';
 import { runMetric } from '../../metrics/run-metric';
 import { getRecentFeedbackSummary } from '../../utils/automation-feedback';
+import { parseDateAlias, parseUntilDate } from '../../utils/date-aliases';
 import { getAvailableOperations, getPastReactionsSummary } from '../../utils/automation-reactions';
 import { deriveAutomationExtractionSchema } from '../../utils/automation-extraction-schema';
 import {
@@ -30,7 +31,6 @@ import {
   computePendingWindow,
   describeUnclaimedArrivals,
   foldUnprocessedRanges,
-  parseAutomationWindowDate,
   readArrivalHorizon,
   readLastCompletedWindowStart,
   readPendingWindow,
@@ -936,8 +936,8 @@ export async function handleAutomationMode(
     arrivalMark = pending.windowStart;
     lastCompletedWindowStart = pending.lastCompletedWindowStart;
     ({ windowStart, windowEnd } = requestedArrivalWindow(
-      parseAutomationWindowDate(args.since),
-      parseAutomationWindowDate(args.until),
+      parseDateAlias(args.since).date,
+      parseUntilDate(args.until),
       horizon
     ));
     if (windowEnd <= windowStart) {

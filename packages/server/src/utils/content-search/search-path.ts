@@ -17,7 +17,7 @@ import {
   buildRunFilter,
   groupClassificationFilters,
 } from '../content-query-filters';
-import { parseDateAlias, toEndOfDay } from '../date-aliases';
+import { parseDateAlias, parseUntilDate } from '../date-aliases';
 import {
   embeddingModelSqlLiteral,
   generateQueryEmbedding,
@@ -369,7 +369,7 @@ export async function searchContentBySingleQuery(
     : 0.3;
 
   const sinceDate = options.since ? parseDateAlias(options.since).date : null;
-  const untilDate = options.until ? toEndOfDay(parseDateAlias(options.until).date) : null;
+  const untilDate = options.until ? parseUntilDate(options.until) : null;
   const connectionIdsArray =
     options.connection_ids && options.connection_ids.length > 0 ? options.connection_ids : null;
   const feedIdsArray =

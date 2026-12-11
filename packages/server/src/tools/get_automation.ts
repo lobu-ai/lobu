@@ -32,7 +32,7 @@ import {
   STANDARD_IDENTITY_NAMESPACES,
   type EntityIdentityScope,
 } from '../utils/content-search';
-import { toEndOfDay } from '../utils/date-aliases';
+import { parseDateAlias, parseUntilDate } from '../utils/date-aliases';
 import { parseJsonObject } from '@lobu/core';
 import logger from '../utils/logger';
 import { parsePositiveIntegerId, ToolUserError } from '../utils/errors';
@@ -52,7 +52,6 @@ import {
   ensureIsoString,
   ensureNumber,
   foldUnprocessedRanges,
-  parseAutomationWindowDate,
   parseBigintArray,
   readPendingWindow,
 } from '../utils/window-utils';
@@ -82,7 +81,7 @@ export const GetAutomationSchema = Type.Object({
   content_until: Type.Optional(
     Type.String({
       description:
-        'Filter windows until this date. Supports: ISO 8601 ("2025-01-31"), named aliases ("today", "yesterday"), or relative ("7d", "30d", "1m", "1y")',
+        'Filter windows until this date. Supports: ISO 8601 ("2025-01-31"), named aliases ("today", "yesterday"), or relative ("7d", "30d", "1m", "1y"). A date or alias includes that whole UTC day; a full datetime ("2025-01-31T12:00:00Z") bounds at that exact instant.',
     })
   ),
   template_version: Type.Optional(
@@ -347,11 +346,11 @@ async function getAutomationImpl(
   let parsedUntil: string | undefined;
 
   if (args.content_since) {
-    parsedSince = parseAutomationWindowDate(args.content_since).toISOString();
+    parsedSince = parseDateAlias(args.content_since).date.toISOString();
   }
 
   if (args.content_until) {
-    parsedUntil = toEndOfDay(parseAutomationWindowDate(args.content_until)).toISOString();
+    parsedUntil = parseUntilDate(args.content_until).toISOString();
   }
 
   const whereClauses: string[] = [
