@@ -360,20 +360,15 @@ export async function buildRuntimeComponents() {
         !vendorManifests.some(([, pkg]) => pkg.dependencies?.[name])
       )
         continue;
+      // Look in the install directories themselves. Resolving the package's
+      // entry point fails for one that only exports an ESM entry.
       const require = createRequire(join(root, "package.json"));
-      let source = dirname(realpathSync(require.resolve(name)));
-      while (true) {
-        const path = join(source, "package.json");
-        if (
-          existsSync(path) &&
-          JSON.parse(readFileSync(path, "utf8")).name === name
-        )
-          break;
-        const parent = dirname(source);
-        if (parent === source)
-          throw new Error(`Cannot locate installed package ${name}`);
-        source = parent;
-      }
+      const installed = (require.resolve.paths(name) ?? [])
+        .map((path) => join(path, name))
+        .find((path) => existsSync(join(path, "package.json")));
+      if (!installed)
+        throw new Error(`Cannot locate installed package ${name}`);
+      const source = realpathSync(installed);
       if (
         JSON.parse(readFileSync(join(source, "package.json"), "utf8"))
           .version !== version
