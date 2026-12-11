@@ -206,8 +206,11 @@ function idsToRead(hits: readonly Row[]): number[] {
 }
 
 /**
- * One matching entity as JSON: its identity and its metadata, which is where an
- * entity's own facts live, bounded so one large record cannot take the block.
+ * One matching entity as JSON: what a follow-up read needs to find it (id and
+ * workspace), and its metadata, which is where an entity's own facts live,
+ * bounded so one large record cannot take the block. Its slug and identity
+ * group are left out: any read of the entity returns them, and here they only
+ * take room from its facts.
  */
 function entityLine(match: Row): string | null {
   const name = stringOf(match.name);
@@ -216,9 +219,7 @@ function entityLine(match: Row): string | null {
     id: match.id,
     name,
     type: match.type,
-    slug: match.slug,
     workspace: match.workspace_slug,
-    identity: match.identity,
     metadata: match.metadata,
   }).replaceAll("</", "<\\/");
   return `- ${bounded(json, ENTITY_LINE_MAX_CHARS - 2)}`;
@@ -247,9 +248,6 @@ function searchNotes(found: unknown): string | null {
       ? (result.coverage as Row)
       : {};
   const partial = stringOf(coverage.status) === "partial";
-  const pending = Number.isSafeInteger(coverage.semantic_pending)
-    ? (coverage.semantic_pending as number)
-    : 0;
   const types = rowsOf(coverage, "source_entity_types").map((source) => {
     const type = stringOf(source.entity_type);
     const where = [type, stringOf(source.workspace_slug)].filter(Boolean);
@@ -262,17 +260,13 @@ function searchNotes(found: unknown): string | null {
     const workspace = stringOf(feed.workspace_slug);
     return `${name} (feed_id ${String(feed.feed_id)}${workspace ? `, ${workspace}` : ""})`;
   });
-  if (!partial && pending <= 0 && types.length === 0 && feeds.length === 0) {
+  if (!partial && types.length === 0 && feeds.length === 0) {
     return null;
   }
   const lines: string[] = [];
   if (partial) {
     const reason = stringOf(coverage.reason);
     lines.push(`Search coverage: partial${reason ? ` (${reason})` : ""}.`);
-  }
-  if (pending > 0) {
-    const more = coverage.semantic_pending_capped === true ? " or more" : "";
-    lines.push(`${pending}${more} records are not indexed yet.`);
   }
   if (types.length > 0) {
     const more = coverage.more_source_entity_types === true;
