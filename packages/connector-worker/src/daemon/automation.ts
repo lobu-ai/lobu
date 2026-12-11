@@ -30,7 +30,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
-import { PROVIDER_BALANCE_EXHAUSTED } from '@lobu/core';
+import { type AgentErrorCode, PROVIDER_BALANCE_EXHAUSTED } from '@lobu/core';
 import {
   type AgentKind,
   type AgentSpec,
@@ -163,6 +163,8 @@ export interface ExecutorResult {
   exitCode: number | null;
   exitSignal: string | null;
   exitReason: WorkerExitReason;
+  /** The provider fault the agent's adapter reported by type, behind `error`. */
+  errorCode?: AgentErrorCode;
   durationMs: number;
   /** Present for an ACP turn; cumulative across finalize rounds. */
   transcriptJsonl?: string;
@@ -1065,6 +1067,7 @@ export async function deliverExitReport(
         exit_code: result.exitCode,
         exit_signal: result.exitSignal,
         exit_reason: result.exitReason,
+        error_code: result.errorCode,
         finalize_attempt: finalizeAttempt,
       });
     } catch (err) {
