@@ -1,8 +1,10 @@
 import type { AutomationReadback } from "../scripts/configure-product-activity";
 import { readFileSync } from "node:fs";
+import type { ReactionClient, ReactionContext } from "@lobu/connector-sdk";
 import type { AutomationClaimNextWindowContext } from "@lobu/core/contracts/tools/manage-automations";
 import { beforeEach, expect, test } from "vitest";
 import { materializeDueAutomationRuns } from "../../../packages/server/src/automations/automation";
+import { executeReaction } from "../../../packages/server/src/automations/reaction-executor";
 import type { DbClient } from "../../../packages/server/src/db/client";
 import { claimPendingAutomationRun } from "../../../packages/server/src/runs/queue-service";
 import { buildClientSDK } from "../../../packages/server/src/sandbox/client-sdk";
@@ -19,6 +21,8 @@ import {
   ownerToolContext,
 } from "../../../packages/server/src/__tests__/setup/test-fixtures";
 import { TestWorkspace } from "../../../packages/server/src/__tests__/setup/test-mcp-client";
+import { runIssueTracker } from "../issue-tracker.reaction";
+import config from "../lobu.config";
 import {
   configureLiveProductActivityDigest,
   configureProductActivityDigest,
@@ -572,4 +576,154 @@ test("external live-source migration preserves its executor and commits product 
     AND metadata->>'automation_output' = 'product_progress'`;
   expect(rows).toHaveLength(1);
   expect(rows[0].metadata).toMatchObject(progress.metadata);
+
+  // An error series reaches the digest only as the Issue tracker's record:
+  // the real tracker writes it, the installed reaction reads it back.
+  const sdk = buildClientSDK(
+    ownerToolContext(workspace.org.id, workspace.users.owner.id),
+    { ENVIRONMENT: "test" }
+  );
+  const issueType = config.entities?.find((type) => type.key === "issue");
+  if (!issueType) throw new Error("issue type missing from lobu.config");
+  await sdk.entitySchema.createType({
+    slug: issueType.key,
+    name: issueType.name ?? "Issue",
+    metadata_schema: { type: "object", properties: issueType.properties },
+  });
+  const fingerprint = "0123456789abcdef0123456789abcdef";
+  const seen = new Date().toISOString();
+  const occurrence = {
+    fingerprint,
+    kind: "system",
+    issue_title: "Error: Synthetic quota reached",
+    issue_culprit: "tool synthetic_tool",
+    message: "Synthetic quota reached",
+    first_seen_at: seen,
+    last_seen_at: seen,
+    seen_2h: "4",
+    seen_24h: "4",
+    seen_14d: "4",
+    max_orgs: "1",
+    max_users: "1",
+    releases_2h: ["rel-a"],
+    last_release: "rel-a",
+    sample_trace_id: "synthetic-trace",
+  };
+  await runIssueTracker(
+    {
+      window: {
+        run_id: 1,
+        automation_id: 1,
+        window_start: seen,
+        window_end: seen,
+      },
+    } as Parameters<typeof runIssueTracker>[0],
+    {
+      ...sdk,
+      query: (query: string, options?: { connection?: string }) =>
+        options?.connection === "lobu-analytics"
+          ? Promise.resolve([occurrence])
+          : sdk.query(query, options),
+    } as unknown as ReactionClient,
+    false
+  );
+  const [installed] =
+    await sql`SELECT reaction_script_compiled FROM automations WHERE id = ${id}`;
+  const issueItem = (content: string, key = fingerprint) => ({
+    title: "Synthetic quota",
+    content,
+    metadata: { topic: { kind: "issue", key } },
+  });
+  const deliver = async (digests: unknown[]) => {
+    await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '1 second' WHERE id = ${id}`;
+    const claim = await workspace.owner.automations.claimNextWindow({
+      automation_id: id,
+    });
+    if (!("context" in claim)) throw new Error("Expected an external claim");
+    const window = {
+      automation_id: Number(id),
+      run_id: claim.run_id,
+      window_start: claim.context.window_start,
+      window_end: claim.context.window_end,
+    };
+    // Completion enforces the topic contract before anything is persisted.
+    for (const topic of [
+      undefined,
+      { kind: "issue", key: fingerprint, state: "resolved" },
+      { kind: "issue", key: "quota-series" },
+    ])
+      await expect(
+        workspace.owner.automations.completeWindow({
+          automation_id: id,
+          run_id: claim.run_id,
+          window_token: claim.context.window_token,
+          extracted_data: {
+            digests: [{ content: "Untyped", metadata: { topic } }],
+            log_progress: [],
+            product_progress: [],
+          },
+        })
+      ).rejects.toThrow("extraction contract");
+    const extracted_data = { digests, log_progress: [], product_progress: [] };
+    await workspace.owner.automations.completeWindow({
+      automation_id: id,
+      run_id: claim.run_id,
+      window_token: claim.context.window_token,
+      extracted_data,
+    });
+    const result = await executeReaction({
+      compiledScript: installed.reaction_script_compiled,
+      context: {
+        window,
+        automation: {
+          id: Number(id),
+          slug: "product-activity-digest",
+          name: "Synthetic external analyst",
+          version: 1,
+        },
+        organization_id: workspace.org.id,
+        organization_slug: workspace.org.slug,
+        extracted_data,
+        trigger_signals: [],
+        entities: [],
+      } as unknown as ReactionContext,
+      env: { ENVIRONMENT: "test" },
+    });
+    expect(result, result.error).toMatchObject({ success: true });
+    return { window, result: result.returnValue };
+  };
+  const first = await deliver([
+    issueItem("SDK quota reached at 02:15."),
+    issueItem("A failure the tracker never admitted.", "f".repeat(32)),
+  ]);
+  const key = `product-activity-digest:${id}:issue:${fingerprint}:new:${first.window.window_end.slice(0, 10)}`;
+  expect(first.result).toEqual({
+    delivered: [key],
+    repeated: [],
+    dropped: [
+      { kind: "issue", key: "f".repeat(32), reason: "no_issue_record" },
+    ],
+  });
+  const reworded = await deliver([
+    issueItem("SDK quota reached twice more, at 02:30 and 02:45."),
+  ]);
+  // A repeat that crosses a UTC midnight is that day's one reminder instead.
+  const sameDay =
+    reworded.window.window_end.slice(0, 10) ===
+    first.window.window_end.slice(0, 10);
+  if (sameDay)
+    expect(reworded.result).toMatchObject({ delivered: [], repeated: [key] });
+  const notifications = await sql`
+    SELECT payload_text FROM events
+    WHERE organization_id = ${workspace.org.id} AND semantic_type = 'notification'
+      AND metadata->>'_lobu_idempotency_key' LIKE ${`product-activity-digest:${id}:%`}
+    ORDER BY id`;
+  expect(notifications.map((row) => row.payload_text)).toEqual(
+    sameDay
+      ? ["SDK quota reached at 02:15."]
+      : [
+          "SDK quota reached at 02:15.",
+          "SDK quota reached twice more, at 02:30 and 02:45.",
+        ]
+  );
 });
