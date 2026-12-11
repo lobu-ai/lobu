@@ -78,8 +78,8 @@ import {
 import {
   LINKEDIN_ALLOWED_ORIGINS,
   LINKEDIN_HOME_URL,
-  LINKEDIN_LOGGED_OUT_ERROR,
   LINKEDIN_LOGGED_OUT_WHEN,
+  linkedInLoggedOutResult,
 } from "./linkedin-browser-script.js";
 
 // ── Types ──────────────────────────────────────────────────────
@@ -861,12 +861,7 @@ async function readMyLinkedInActivity(
     // after each scrape, so reuse LinkedIn's anchor tab across these reads.
     persistent: true,
   });
-  if (!profile.loggedIn) {
-    return {
-      success: false,
-      error: LINKEDIN_LOGGED_OUT_ERROR,
-    };
-  }
+  if (!profile.loggedIn) return linkedInLoggedOutResult();
   const slug = linkedInProfileSlugFromUrl(profile.landedUrl);
   // Author slugs are stored in normalizeLinkedInSlug's canonical form (still
   // percent-encoded), so ownership compares against that form, not `slug`.
@@ -896,12 +891,7 @@ async function readMyLinkedInActivity(
       allowedOrigins: LINKEDIN_ALLOWED_ORIGINS,
       persistent: true,
     });
-    if (!loggedIn) {
-      return {
-        success: false,
-        error: LINKEDIN_LOGGED_OUT_ERROR,
-      };
-    }
+    if (!loggedIn) return linkedInLoggedOutResult();
     for (const event of buildHomeFeedEvents(rows, new Date())) {
       const metadata = (event.metadata ?? {}) as Record<string, unknown>;
       const authorSlug = metadata.author_linkedin_slug;
@@ -963,12 +953,7 @@ async function readHomeFeed(ctx: ActionContext): Promise<ActionResult> {
     // window gives LinkedIn a fresh rendering surface and closes after reading.
     persistent: false,
   });
-  if (!loggedIn) {
-    return {
-      success: false,
-      error: LINKEDIN_LOGGED_OUT_ERROR,
-    };
-  }
+  if (!loggedIn) return linkedInLoggedOutResult();
   const items: Array<Record<string, unknown>> = [];
   // Count only emitted events without a URL: unresolved scrape rows may
   // never become events (dropped as noise), so counting rows would inflate
@@ -3290,7 +3275,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
     name: "LinkedIn",
     description:
       "Read LinkedIn feeds, notifications, and recent inbox messages through paired Chrome. Subscribe to source changes, store 1:1 message history on the people you talk to, answer direct messages, manage your network (connection requests, follows), and prepare message, post, or comment drafts for human submission.",
-    version: "3.29.0",
+    version: "3.29.1",
     faviconDomain: "linkedin.com",
     // Live feeds bind a signed-in Chrome account.
     browser: {
@@ -4478,9 +4463,12 @@ export default class LinkedInConnector extends ConnectorRuntime<
       });
       return { success: true, output: { ...output, status: "prepared" } };
     } catch (error) {
+      // Keep a sign-in code: operation recovery reads it, never the text.
+      const code = (error as { code?: unknown } | null)?.code;
       return {
         success: false,
         error: error instanceof Error ? error.message : String(error),
+        ...(code === "AUTH_MISSING" || code === "AUTH_INVALID" ? { error_code: code } : {}),
       };
     }
   }

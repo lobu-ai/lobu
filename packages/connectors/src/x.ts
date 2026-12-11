@@ -3932,7 +3932,7 @@ export default class XConnector extends ConnectorRuntime {
 		name: "X (Twitter)",
 		description:
 			"Fetches tweets, browser-visible like history, bookmarks, and DMs through the X API v2 or the paired Lobu Chrome extension, reads the chronological Following timeline live through the X API, captures notification references and the accounts you follow, reads and answers DMs live in the paired browser, and likes posts or follows accounts there. Links social actors into the person and company graph.",
-		version: "3.21.0",
+		version: "3.21.1",
 		faviconDomain: "x.com",
 		browser: {
 			origins: ["https://x.com", "https://twitter.com"],
@@ -4485,9 +4485,14 @@ export default class XConnector extends ConnectorRuntime {
 			});
 			return { success: true, output: { ...output } };
 		} catch (error) {
+			// Keep a sign-in code: operation recovery reads it, never the text.
+			const code = (error as { code?: unknown } | null)?.code;
 			return {
 				success: false,
 				error: error instanceof Error ? error.message : String(error),
+				...(code === "AUTH_MISSING" || code === "AUTH_INVALID"
+					? { error_code: code }
+					: {}),
 			};
 		}
 	}
