@@ -837,7 +837,10 @@ describe("Revolut Finance snapshots", () => {
         feedKey: "balances",
         browser: dispatcher,
       } as never)
-    ).rejects.toThrow(/no investment data returned/);
+    ).rejects.toMatchObject({
+      message: expect.stringMatching(/no investment data returned/),
+      code: "AUTH_MISSING",
+    });
     expect(calls.some((call) => call.action === "network_intercept_stop")).toBe(
       true
     );
@@ -949,7 +952,10 @@ describe("Revolut retail completeness and sign-in", () => {
         checkpoint: {},
         browser: dispatcher,
       } as never)
-    ).rejects.toThrow(/sign.in|passcode/i);
+    ).rejects.toMatchObject({
+      message: expect.stringMatching(/sign.in|passcode/i),
+      code: "AUTH_MISSING",
+    });
   });
 
   test.each([

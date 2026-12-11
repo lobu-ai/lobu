@@ -777,6 +777,9 @@ export function transactionToEvent(t: RevolutTransaction): EventEnvelope {
 
 /** Raised when the retail API is unauthenticated (passcode / SSO sign-in wall). */
 export class RevolutAuthWallError extends Error {
+  /** Connector health reads this code, never the message, to ask for sign-in. */
+  readonly code = "AUTH_MISSING" as const;
+
   constructor(landedUrl: string, dataKind = "transactions") {
     super(
       `Revolut session needs sign-in (no ${dataKind} returned from ${landedUrl}). Enter your Revolut passcode in the focused Chrome window; the next sync will use the authenticated session.`
@@ -1289,7 +1292,7 @@ export default class RevolutTransactionsConnector extends ConnectorRuntime {
     name: "Revolut",
     description:
       "Syncs exact Revolut transactions and current Invest balances through your paired Owletto Chrome session, with no separate connector login.",
-    version: "4.9.0",
+    version: "4.9.1",
     faviconDomain: "app.revolut.com",
     browser: {
       origins: [

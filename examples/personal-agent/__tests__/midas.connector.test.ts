@@ -561,7 +561,10 @@ describe("MidasConnector.sync", () => {
         checkpoint: {},
         browser: dispatcher,
       } as never)
-    ).rejects.toThrow(/sign-in/i);
+    ).rejects.toMatchObject({
+      message: expect.stringMatching(/sign-in/i),
+      code: "AUTH_MISSING",
+    });
     expect(calls).toContain("show_notification");
   });
 
@@ -578,24 +581,28 @@ describe("MidasConnector.sync", () => {
     ).rejects.toThrow(/does not support sync/);
   });
 
-  test("throws when dashboard text cannot be parsed", async () => {
+  // A soft-logged-out page renders no redirect; only its text asks for sign-in.
+  test.each([
+    ["empty shell, no sections", undefined],
+    ["Giriş yap", "AUTH_MISSING"],
+  ])("throws when dashboard text %p cannot be parsed", async (text, code) => {
     const dispatcher = {
       dispatch: async (action: string) => {
         if (action === "navigate") {
           return { tab_id: 1, current_url: MIDAS_DASHBOARD_URL };
         }
-        return { value: "empty shell, no sections" };
+        return { value: text };
       },
     };
     const connector = new MidasConnector();
-    await expect(
-      runSync(connector, {
-        feedKey: "assets",
-        config: {},
-        checkpoint: {},
-        browser: dispatcher,
-      } as never)
-    ).rejects.toThrow(/Failed to parse Midas dashboard/);
+    const error = await runSync(connector, {
+      feedKey: "assets",
+      config: {},
+      checkpoint: {},
+      browser: dispatcher,
+    } as never).catch((err: unknown) => err as Error & { code?: string });
+    expect(error.message).toMatch(/Failed to parse Midas dashboard/);
+    expect(error.code).toBe(code);
   });
 });
 
@@ -646,7 +653,10 @@ test("reports sign-in when SSO navigation interrupts the dashboard read", async 
       checkpoint: {},
       browser: dispatcher,
     } as never)
-  ).rejects.toThrow(/session needs sign-in/);
+  ).rejects.toMatchObject({
+    message: expect.stringMatching(/session needs sign-in/),
+    code: "AUTH_MISSING",
+  });
   expect(diagnostic).toBe("https://sso.getmidas.com/giris");
   expect(calls).toContain("show_notification");
 });

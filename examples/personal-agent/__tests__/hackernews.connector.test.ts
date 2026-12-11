@@ -122,6 +122,9 @@ describe("prepareHnComment", () => {
         itemUrl: "42954035",
         body: "hello",
       })
-    ).rejects.toThrow(/Not logged into Hacker News/);
+    ).rejects.toMatchObject({
+      message: expect.stringMatching(/Not logged into Hacker News/),
+      code: "AUTH_MISSING",
+    });
   });
 });
