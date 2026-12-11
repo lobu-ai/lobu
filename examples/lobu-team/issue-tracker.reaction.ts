@@ -55,6 +55,10 @@ WITH owned AS (
     jsonb_build_object('status', a.status, 'triggers', a.triggers, 'tags', a.tags,
       'paused_at', a.schedule_auto_paused_at, 'failures', a.consecutive_scheduled_failures,
       'next_run_at', a.next_run_at, 'success_at', a.last_run_completed_at,
+      'active_run', EXISTS (SELECT 1 FROM runs r
+        WHERE r.automation_id = a.id AND r.organization_id = a.organization_id
+          AND r.run_type = 'automation' AND r.status IN ('claimed', 'running')
+          AND r.expires_at > CURRENT_TIMESTAMP),
       'executor', a.execution_config->'executor'->>'kind',
       'unassigned', a.managed_agent_id IS NULL AND a.device_worker_id IS NULL)
   FROM automations a JOIN owned o ON o.id = a.organization_id WHERE a.status = 'active'
@@ -105,6 +109,8 @@ export interface HealthResource {
     auth_status?: string;
     last_sync_status?: string;
     executor?: string | null;
+    /** A claimed or running Automation with an unexpired execution lease. */
+    active_run?: boolean;
     /** No managed agent and no device pin. */
     unassigned?: boolean;
   };
@@ -134,7 +140,8 @@ export function healthProblem(r: HealthResource, now: Date): string | null {
     if (s.paused_at) return "schedule_auto_paused";
     // Triggerless Automations are valid manual jobs. Absence of a schedule is
     // not enough to infer an outage or invent a schedule for its owner.
-    if (overdue) return "overdue";
+    // Completion advances next_run_at; a valid lease can hold it in the past.
+    if (overdue && !s.active_run) return "overdue";
     if ((s.failures ?? 0) >= 3) return "repeated_failures";
   } else if (r.kind === "feed") {
     if ((s.failures ?? 0) >= 3)
@@ -202,7 +209,8 @@ function autoResolve(
 export function planHealthChanges(
   resources: HealthResource[],
   issues: IssueRecord[],
-  now: Date
+  now: Date,
+  snapshotComplete = true
 ): IssueChange[] {
   const changes: IssueChange[] = [];
   const byFingerprint = new Map(issues.map((i) => [i.fingerprint, i]));
@@ -257,10 +265,30 @@ export function planHealthChanges(
   const lane = planExternalLane(
     resources,
     byFingerprint.get(EXTERNAL_LANE.fingerprint),
-    now
+    now,
+    snapshotComplete
   );
   if (lane) changes.push(lane);
   return changes;
+}
+
+/** Overdue work this episode could have admitted: healthy within the week
+ * before it began. Work already stale then (or never run) has its own issue
+ * and must not pin the lane open, or the next outage would refresh silently. */
+function outstandingIn(
+  issue: IssueRecord,
+  overdue: HealthResource[]
+): HealthResource[] {
+  const start = Math.max(
+    Date.parse(issue.first_seen ?? ""),
+    Date.parse(issue.regressed_at ?? "") || 0
+  );
+  if (Number.isNaN(start)) return overdue;
+  return overdue.filter(
+    (r) =>
+      Date.parse(r.state.success_at ?? "") >=
+      start - EXTERNAL_LANE.recentSuccess
+  );
 }
 
 /**
@@ -271,17 +299,20 @@ export function planHealthChanges(
 function planExternalLane(
   resources: HealthResource[],
   issue: IssueRecord | undefined,
-  now: Date
+  now: Date,
+  snapshotComplete: boolean
 ): IssueChange | null {
   if (issue?.deleted) return null;
   const external = resources.filter(
     (r) => r.kind === "automation" && runsExternally(r.state)
   );
-  const stalled = external.filter(
+  const overdue = external.filter((r) => healthProblem(r, now) === "overdue");
+  // Recent success admits a new lane outage; aging evidence cannot prove that
+  // the outstanding overdue work in an existing episode has recovered.
+  const stalled = overdue.filter(
     (r) =>
-      healthProblem(r, now) === "overdue" &&
       now.getTime() - Date.parse(r.state.success_at ?? "") <=
-        EXTERNAL_LANE.recentSuccess
+      EXTERNAL_LANE.recentSuccess
   );
   const perWorkspace = new Map<string, number>();
   for (const r of stalled)
@@ -304,10 +335,12 @@ function planExternalLane(
   });
   const { fingerprint, culprit, name } = EXTERNAL_LANE;
   if (stalled.length < EXTERNAL_LANE.minOverdue) {
-    // Fewer overdue is not recovery: only a fresh external success is.
+    // Unobserved workspaces and outstanding episode work block recovery, even
+    // when that work's admission evidence aged out of the seven-day window.
     const proven =
       issue &&
-      stalled.length === 0 &&
+      snapshotComplete &&
+      outstandingIn(issue, overdue).length === 0 &&
       external.some((r) => recoveredSince(issue, r.state.success_at));
     return proven ? autoResolve(issue, message, now) : null;
   }
@@ -1143,7 +1176,7 @@ export async function runIssueTracker(
       createdLastHour,
       waiting
     ),
-    ...planHealthChanges(health, issues, now),
+    ...planHealthChanges(health, issues, now, healthError === null),
   ];
   // Every status write records when it happened, in the same write. Readers
   // name a lifecycle episode by it: escalated_at moves only with an alert.

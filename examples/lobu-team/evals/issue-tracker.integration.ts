@@ -455,7 +455,9 @@ it("files silent overdue work in owned scope and requires successful recovery", 
 
 it("pages once when recently claimed external Automations stop being claimed", async () => {
   const { ctx, org } = await seedOwnerContext();
-  const sdk = buildClientSDK(ctx, {} as Env);
+  const sdk = buildClientSDK(ctx, {
+    JWT_SECRET: "synthetic-external-lane-test-signing-key",
+  } as Env);
   const sql = getTestDb();
   const issueType = config.entities!.find((type) => type.key === "issue")!;
   await sdk.entitySchema.createType({
@@ -481,8 +483,7 @@ it("pages once when recently claimed external Automations stop being claimed", a
     if (!("automation_id" in created)) throw new Error("Unexpected approval");
     ids.push(Number(created.automation_id));
   }
-  // Claimed hours ago, then nothing: the lane stopped.
-  await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '2 hours',
+  await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '50 minutes',
     last_run_completed_at = NOW() - INTERVAL '3 hours' WHERE id IN ${sql(ids)}`;
   const client = {
     ...sdk,
@@ -505,6 +506,22 @@ it("pages once when recently claimed external Automations stop being claimed", a
   const pages = () =>
     sql`SELECT id FROM events WHERE organization_id = ${org.id}
       AND metadata->>'_lobu_idempotency_key' LIKE ${"issue-new:66639378994d08c81fbc81875f4e58d7:%"}`;
+  // Schedule cursors stay overdue while clients hold valid execution leases.
+  const runIds: number[] = [];
+  for (const id of ids) {
+    const claim = await sdk.automations.claimNextWindow({
+      automation_id: String(id),
+      lease_seconds: 3600,
+    });
+    if (!("run_id" in claim)) throw new Error("Expected an external claim");
+    runIds.push(Number(claim.run_id));
+  }
+  await trackIssues(context, client, { health });
+  expect(await lane()).toBeUndefined();
+  expect(await pages()).toHaveLength(0);
+  // Expired claims no longer prove that a client is processing due work.
+  await sql`UPDATE runs SET expires_at = NOW() - INTERVAL '1 minute'
+    WHERE id IN ${sql(runIds)}`;
   await trackIssues(context, client, { health });
   expect((await lane())?.metadata).toMatchObject({
     status: "new",
@@ -515,9 +532,33 @@ it("pages once when recently claimed external Automations stop being claimed", a
   // Still stalled: refreshed, not paged again.
   await trackIssues(context, client, { health });
   expect(await pages()).toHaveLength(1);
+  // The admission window can expire while the same jobs are still overdue.
+  const healthy = await sdk.automations.create({
+    slug: "healthy-external",
+    name: "Healthy external work",
+    prompt: "Process independent work",
+  });
+  if (!("automation_id" in healthy)) throw new Error("Unexpected approval");
+  await sql`UPDATE automations SET next_run_at = NOW() + INTERVAL '1 hour',
+    last_run_completed_at = NOW() WHERE id = ${Number(healthy.automation_id)}`;
+  // Two days into the episode, these jobs' last successes age past a week.
+  const twoDaysAgo = new Date(Date.now() - 2 * 86_400_000).toISOString();
+  await sql`UPDATE entities
+    SET metadata = jsonb_set(metadata, '{first_seen}', to_jsonb(${twoDaysAgo}::text))
+    WHERE organization_id = ${org.id}
+      AND metadata->>'fingerprint' = '66639378994d08c81fbc81875f4e58d7'`;
+  await sql`UPDATE automations SET last_run_completed_at = NOW() - INTERVAL '8 days'
+    WHERE id IN ${sql(ids)}`;
+  await trackIssues(context, client, { health });
+  expect((await lane())?.metadata?.status).toBe("new");
   // Clients claim again: due times move and runs complete.
   await sql`UPDATE automations SET next_run_at = NOW() + INTERVAL '1 hour',
     last_run_completed_at = NOW() WHERE id IN ${sql(ids)}`;
+  // A healthy observed subset cannot prove recovery for an unobserved workspace.
+  await trackIssues(context, client, {
+    health: { ...health, workspaces: [org.slug, "synthetic-unobserved"] },
+  });
+  expect((await lane())?.metadata?.status).toBe("new");
   await trackIssues(context, client, { health });
   expect((await lane())?.metadata?.status).toBe("resolved");
 });

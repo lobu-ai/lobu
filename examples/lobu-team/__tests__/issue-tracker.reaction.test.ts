@@ -871,6 +871,7 @@ describe("runIssueTracker", () => {
 });
 
 test("a workspace no longer owned is reported while owned ones stay swept", async () => {
+  const laneFingerprint = "66639378994d08c81fbc81875f4e58d7";
   const overdue: HealthResource = {
     workspace: "kept",
     kind: "automation",
@@ -883,8 +884,34 @@ test("a workspace no longer owned is reported while owned ones stay swept", asyn
     operations: { listRuns: async () => ({ runs: [] }) },
     query: async (text: string) => {
       if (text.includes("health_snapshot"))
-        return [{ ...overdue, kind: "scope", resource_id: "kept" }, overdue];
+        return [
+          { ...overdue, kind: "scope", resource_id: "kept" },
+          overdue,
+          {
+            ...overdue,
+            resource_id: "2",
+            fingerprint: FP(52),
+            state: {
+              unassigned: true,
+              next_run_at: ago(-1),
+              success_at: ago(0.1),
+            },
+          },
+        ];
       if (text.includes("count(*)")) return [{ n: 0 }];
+      if (text.includes("FROM entities"))
+        return [
+          {
+            id: 7,
+            metadata: {
+              fingerprint: laneFingerprint,
+              culprit: "workspace-health:external-lane",
+              status: "new",
+              priority: "critical",
+              last_seen: ago(1),
+            },
+          },
+        ];
       return [];
     },
   };
@@ -894,7 +921,11 @@ test("a workspace no longer owned is reported while owned ones stay swept", asyn
     workspaces: ["kept", "removed"],
   };
   const snapshot = await readHealthSnapshot(client as never, scope);
-  expect(snapshot.resources.map((r) => r.workspace)).toEqual(["kept", "kept"]);
+  expect(snapshot.resources.map((r) => r.workspace)).toEqual([
+    "kept",
+    "kept",
+    "kept",
+  ]);
   expect(snapshot.error).toContain("removed");
   expect(snapshot.error).not.toContain("kept");
   const result = (await runIssueTracker(
@@ -911,6 +942,9 @@ test("a workspace no longer owned is reported while owned ones stay swept", asyn
   expect(result.health_workspaces).toEqual(["kept"]);
   expect(result.changes).toContainEqual(
     expect.objectContaining({ action: "create", fingerprint: FP(51) })
+  );
+  expect(result.changes.some((c) => c.fingerprint === laneFingerprint)).toBe(
+    false
   );
 });
 
@@ -1099,6 +1133,20 @@ describe("external lane stall", () => {
     ).toHaveLength(1);
   });
 
+  test("active execution leases keep overdue cursors out of the stall count", () => {
+    const running = stalled.map((r) => ({
+      ...r,
+      state: { ...r.state, active_run: true },
+    }));
+    expect(lane(running)).toEqual([]);
+    expect(lane([stalled[0]!, stalled[1]!, running[2]!])).toEqual([]);
+    expect(running.map((r) => healthProblem(r, NOW))).toEqual([
+      null,
+      null,
+      null,
+    ]);
+  });
+
   test("an open stall refreshes quietly and resolves only on a newer external success", () => {
     const open = laneIssue({ status: "new" });
     const [ongoing] = lane(stalled, [open]);
@@ -1129,6 +1177,33 @@ describe("external lane stall", () => {
     });
     // Occurrence logic never demotes, ages or resolves it.
     expect(plan([], [{ ...open, last_seen: ago(24 * 30) }])).toEqual([]);
+  });
+
+  test("expired admission evidence cannot resolve an outstanding stall", () => {
+    // Opened two days ago, when these had succeeded within the week.
+    const open = laneIssue({ status: "ongoing", first_seen: ago(48) });
+    const stale = stalled.map((r) => ({
+      ...r,
+      state: { ...r.state, success_at: ago(24 * 8) },
+    }));
+    const healthy = job(4, {
+      next_run_at: ago(-1),
+      success_at: ago(0.1),
+    });
+    for (const count of [1, 2, 3])
+      expect(lane([...stale.slice(0, count), healthy], [open])).toEqual([]);
+    // The admission threshold still applies to a new episode.
+    expect(lane([...stale, healthy])).toEqual([]);
+  });
+
+  test("work already stale before the episode cannot pin it open", () => {
+    const open = laneIssue({ status: "ongoing", first_seen: ago(48) });
+    // Last succeeded more than a week before the episode began.
+    const chronic = job(5, { success_at: ago(24 * 20) });
+    const healthy = job(4, { next_run_at: ago(-1), success_at: ago(0.1) });
+    expect(lane([chronic, healthy], [open])[0]).toMatchObject({
+      metadata: { status: "resolved", resolution: "auto" },
+    });
   });
 
   test("a resolved stall that returns regresses and pages again", () => {
