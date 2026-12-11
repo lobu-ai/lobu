@@ -315,3 +315,97 @@ describe('getContent > chronological feed ordering (NULL + future occurred_at)',
     expect(alpha).toBe(1);
   });
 });
+
+/**
+ * `until` names either a calendar day or an instant. A date-only value or a
+ * day alias includes the whole UTC day; a datetime bounds at exactly that
+ * instant. Widening a datetime to the end of its day let a read "as of noon"
+ * admit the afternoon's events. Every read shape that parses the bound is
+ * covered: the chronological list, text search, and the handler-parsed
+ * superseded and entity score reads.
+ */
+describe('getContent > a datetime `until` bounds at its instant', () => {
+  let org: Awaited<ReturnType<typeof createTestOrganization>>;
+  let user: Awaited<ReturnType<typeof createTestUser>>;
+  let entity: Awaited<ReturnType<typeof createTestEntity>>;
+  const ids: Record<'morning' | 'noon' | 'evening' | 'nextDay', number> = {
+    morning: 0,
+    noon: 0,
+    evening: 0,
+    nextDay: 0,
+  };
+
+  function ctx(): ToolContext {
+    return {
+      organizationId: org.id,
+      userId: user.id,
+      memberRole: 'owner',
+      isAuthenticated: true,
+      tokenType: 'oauth',
+      scopedToOrg: false,
+      allowCrossOrg: true,
+      scopes: ['mcp:read'],
+    } as ToolContext;
+  }
+
+  beforeAll(async () => {
+    org = await createTestOrganization({ name: 'Until Bound Org' });
+    user = await createTestUser({ email: 'until-bound@example.com' });
+    await addUserToOrganization(user.id, org.id, 'owner');
+    entity = await createTestEntity({ name: 'Until Bound Entity', organization_id: org.id });
+
+    // A fixed past day, so whether two events share a UTC day never depends
+    // on when the suite runs.
+    const at = {
+      morning: '2024-03-15T09:00:00.000Z',
+      noon: '2024-03-15T12:00:00.000Z',
+      evening: '2024-03-15T18:00:00.000Z',
+      nextDay: '2024-03-16T09:00:00.000Z',
+    } as const;
+    for (const key of Object.keys(at) as Array<keyof typeof at>) {
+      ids[key] = (
+        await createTestEvent({
+          organization_id: org.id,
+          entity_id: entity.id,
+          title: `ledger ${key}`,
+          content: `quarterly ledger reconciliation ${key}`,
+          occurred_at: new Date(at[key]),
+        })
+      ).id;
+    }
+  });
+
+  const shapes = [
+    ['the chronological list', { sort_by: 'date', sort_order: 'desc' }],
+    ['text search', { query: 'ledger reconciliation' }],
+    ['the superseded read', { include_superseded: true }],
+    ['the entity score read', { sort_by: 'score' }],
+  ] as const;
+
+  async function read(shape: Record<string, unknown>, range: Record<string, string>) {
+    const result = await getContent(
+      { entity_id: entity.id, limit: 100, ...shape, ...range } as never,
+      {} as never,
+      ctx()
+    );
+    return new Set(result.content.map((item) => Number(item.id)));
+  }
+
+  it.each(shapes)('%s stops a datetime `until` at that instant', async (_name, shape) => {
+    for (const until of ['2024-03-15T12:00:00.000Z', '2024-03-15T14:00:00+02:00']) {
+      expect(await read(shape, { until })).toEqual(new Set([ids.morning, ids.noon]));
+    }
+  });
+
+  it.each(shapes)('%s keeps the whole day for a date-only `until`', async (_name, shape) => {
+    expect(await read(shape, { until: '2024-03-15' })).toEqual(
+      new Set([ids.morning, ids.noon, ids.evening])
+    );
+  });
+
+  it.each(shapes)('%s starts a datetime `since` at that instant', async (_name, shape) => {
+    expect(
+      await read(shape, { since: '2024-03-15T12:00:00.000Z', until: '2024-03-15' })
+    ).toEqual(new Set([ids.noon, ids.evening]));
+  });
+});

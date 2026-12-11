@@ -11,6 +11,10 @@
  * The server process's local timezone is an accident of where it runs and must
  * not change what the same input means on a laptop versus production.
  *
+ * An alias, a relative distance, or a date-only value names a whole day; a
+ * datetime names one instant. Range ends keep that difference: `until` includes
+ * a named day through its last millisecond but stops a datetime at its instant.
+ *
  * Parsing and calendar arithmetic are Temporal's: its ISO 8601 grammar rejects
  * impossible dates and times, and month arithmetic clamps (Mar 31 minus one
  * month is Feb 28) instead of rolling over into the next month the way `Date`
@@ -19,8 +23,13 @@
 
 import { Temporal } from '@js-temporal/polyfill';
 
+/** What an input names: a whole UTC calendar day, or one instant. */
+type DatePrecision = 'day' | 'instant';
+
 interface ParsedDateAlias {
+  /** Midnight UTC of the named day, or the instant itself. */
   date: Date;
+  precision: DatePrecision;
   originalInput: string;
 }
 
@@ -61,17 +70,25 @@ export function parseDateAlias(alias: string, referenceDate: Date = new Date()):
 
   const named = NAMED_ALIASES.get(lowered);
   if (named) {
-    return { date: utcDayStartBefore(referenceDate, named), originalInput: alias };
+    return {
+      date: utcDayStartBefore(referenceDate, named),
+      precision: 'day',
+      originalInput: alias,
+    };
   }
 
   const relative = parseRelativeAlias(lowered);
   if (relative) {
-    return { date: utcDayStartBefore(referenceDate, relative), originalInput: alias };
+    return {
+      date: utcDayStartBefore(referenceDate, relative),
+      precision: 'day',
+      originalInput: alias,
+    };
   }
 
-  const instant = parseIsoInstant(unquoted);
-  if (instant) {
-    return { date: instant, originalInput: alias };
+  const iso = parseIsoDate(unquoted);
+  if (iso) {
+    return { ...iso, originalInput: alias };
   }
 
   throw new Error(
@@ -95,21 +112,43 @@ function parseRelativeAlias(value: string): CalendarOffset | null {
 }
 
 /**
- * An ISO 8601 date or datetime as an instant. A string with an offset (`Z`,
- * `+03`, `+03:00`) is that instant; one without is read as UTC wall time.
+ * An ISO 8601 date or datetime. A string with an offset (`Z`, `+03`, `+03:00`)
+ * is that instant; one without is read as UTC wall time, and names a whole day
+ * when it carries no time of day.
  */
-function parseIsoInstant(value: string): Date | null {
+function parseIsoDate(value: string): Pick<ParsedDateAlias, 'date' | 'precision'> | null {
   try {
-    return new Date(Temporal.Instant.from(value).epochMilliseconds);
+    // Temporal admits an offset only after a time of day, so this is an instant.
+    return {
+      date: new Date(Temporal.Instant.from(value).epochMilliseconds),
+      precision: 'instant',
+    };
   } catch {
     // No offset, or not ISO 8601 at all: try it as UTC wall time.
   }
+  let wallTime: Temporal.PlainDateTime;
   try {
-    return new Date(
-      Temporal.PlainDateTime.from(value).toZonedDateTime('UTC').epochMilliseconds
-    );
+    wallTime = Temporal.PlainDateTime.from(value);
   } catch {
     return null;
+  }
+  return {
+    date: new Date(wallTime.toZonedDateTime('UTC').epochMilliseconds),
+    precision: writesTimeOfDay(value) ? 'instant' : 'day',
+  };
+}
+
+/**
+ * Whether an ISO string Temporal accepted as a wall-clock datetime wrote a time
+ * of day. `PlainDateTime` fills a date-only value in with midnight; `PlainTime`
+ * rejects it, so its grammar is the test rather than a second hand-rolled one.
+ */
+function writesTimeOfDay(value: string): boolean {
+  try {
+    Temporal.PlainTime.from(value);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -123,11 +162,17 @@ function utcDayStartBefore(reference: Date, offset: CalendarOffset): Date {
 }
 
 /**
- * Convert a date to the end of its UTC day (23:59:59.999Z)
- * Used for "until" date filters to include the entire day
+ * The last instant an `until` input includes.
+ *
+ * A named day (an alias, a relative distance, or a date-only value) is included
+ * whole, through 23:59:59.999Z, so "until 2025-01-31" keeps the 31st. A
+ * datetime bounds at that instant: widening it to the end of its day would let
+ * a read as of noon admit the afternoon.
  */
-export function toEndOfDay(date: Date): Date {
-  const d = new Date(date);
-  d.setUTCHours(23, 59, 59, 999);
-  return d;
+export function parseUntilDate(value: string, referenceDate: Date = new Date()): Date {
+  const { date, precision } = parseDateAlias(value, referenceDate);
+  if (precision === 'instant') return date;
+  const end = new Date(date);
+  end.setUTCHours(23, 59, 59, 999);
+  return end;
 }

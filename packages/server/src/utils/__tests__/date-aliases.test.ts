@@ -7,8 +7,8 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { foldUnprocessedRanges, parseAutomationWindowDate } from '../window-utils';
-import { parseDateAlias, toEndOfDay } from '../date-aliases';
+import { foldUnprocessedRanges } from '../window-utils';
+import { parseDateAlias, parseUntilDate } from '../date-aliases';
 
 const iso = (d: Date) => d.toISOString();
 
@@ -85,6 +85,22 @@ describe.each(['UTC', 'Pacific/Kiritimati', 'America/Los_Angeles'])('in process 
       );
     });
 
+    it('names a day unless a time of day was written', () => {
+      for (const day of ['today', 'last_month', '7d', '1y', '2025-01-15', '20250115', '"2025-01-15"']) {
+        expect(parseDateAlias(day, ref).precision).toBe('day');
+      }
+      for (const instant of [
+        '2025-01-15T00:00:00',
+        '2025-01-15T00:00:00Z',
+        '2025-01-15 12:30',
+        '2025-01-15T10',
+        '2025-01-15T10:00:00+03',
+        '2025-01-15t10:00:00z',
+      ]) {
+        expect(parseDateAlias(instant, ref).precision).toBe('instant');
+      }
+    });
+
     it('rejects invalid input', () => {
       expect(() => parseDateAlias('foobar', ref)).toThrow('Invalid date alias');
       expect(() => parseDateAlias('2025-99-99', ref)).toThrow();
@@ -100,18 +116,20 @@ describe.each(['UTC', 'Pacific/Kiritimati', 'America/Los_Angeles'])('in process 
     });
   });
 
-  it('toEndOfDay closes the UTC day', () => {
-    const d = new Date('2025-06-15T08:00:00Z');
-    expect(iso(toEndOfDay(d))).toBe('2025-06-15T23:59:59.999Z');
-    expect(iso(d)).toBe('2025-06-15T08:00:00.000Z');
-  });
+  describe('parseUntilDate', () => {
+    it('includes a named day through its last UTC millisecond', () => {
+      expect(iso(parseUntilDate('2025-01-15', ref))).toBe('2025-01-15T23:59:59.999Z');
+      expect(iso(parseUntilDate('today', ref))).toBe('2025-06-15T23:59:59.999Z');
+      expect(iso(parseUntilDate('yesterday', ref))).toBe('2025-06-14T23:59:59.999Z');
+      expect(iso(parseUntilDate('7d', ref))).toBe('2025-06-08T23:59:59.999Z');
+    });
 
-  it('an Automation window boundary uses the parsed UTC day', () => {
-    expect(iso(parseAutomationWindowDate('2025-06-15'))).toBe('2025-06-15T00:00:00.000Z');
-    expect(iso(parseAutomationWindowDate('0099-01-15'))).toBe('0099-01-15T00:00:00.000Z');
-    expect(iso(parseAutomationWindowDate('2025-06-15T23:30:00-08:00'))).toBe(
-      '2025-06-16T00:00:00.000Z'
-    );
+    it('stops a datetime at that instant, midnight included', () => {
+      expect(iso(parseUntilDate('2025-01-15T12:00:00.000Z', ref))).toBe('2025-01-15T12:00:00.000Z');
+      expect(iso(parseUntilDate('2025-01-15T14:00:00+02:00', ref))).toBe('2025-01-15T12:00:00.000Z');
+      expect(iso(parseUntilDate('2025-01-15T12:00', ref))).toBe('2025-01-15T12:00:00.000Z');
+      expect(iso(parseUntilDate('2025-01-15T00:00:00Z', ref))).toBe('2025-01-15T00:00:00.000Z');
+    });
   });
 
   it('month ranges close on the last millisecond of the UTC month', () => {

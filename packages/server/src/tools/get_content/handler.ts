@@ -40,7 +40,7 @@ import {
   getNormalizedScoreContentCount,
 } from '../../utils/content-scoring';
 import { searchContentByText } from '../../utils/content-search';
-import { parseDateAlias, toEndOfDay } from '../../utils/date-aliases';
+import { parseDateAlias, parseUntilDate } from '../../utils/date-aliases';
 import logger from '../../utils/logger';
 import { requireOrgReadAccess, requireReadAccess } from '../../utils/organization-access';
 import { resolvePublicGatewayUrl } from '../../utils/public-origin';
@@ -489,7 +489,7 @@ async function getContentImpl(
 
     const entityId = args.entity_id;
     const sinceDate = args.since ? parseDateAlias(args.since).date : null;
-    const untilDate = args.until ? toEndOfDay(parseDateAlias(args.until).date) : null;
+    const untilDate = args.until ? parseUntilDate(args.until) : null;
 
     // Run org-slug lookup and entity-info lookup in parallel — they're
     // independent and on a high-RTT DB the serial form pays the round-trip

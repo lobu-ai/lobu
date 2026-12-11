@@ -150,7 +150,7 @@ export const GetContentSchema = Type.Object({
   until: Type.Optional(
     Type.String({
       description:
-        'Filter events published until this date. Supports: ISO 8601 ("2025-01-31"), named aliases ("today", "yesterday"), or relative ("7d", "30d", "1m", "1y"). When used with automation_id, also sets window_end in the generated token.',
+        'Filter events published until this date. Supports: ISO 8601 ("2025-01-31"), named aliases ("today", "yesterday"), or relative ("7d", "30d", "1m", "1y"). A date or alias includes that whole UTC day; a full datetime ("2025-01-31T12:00:00Z") bounds at that exact instant. When used with automation_id, also sets window_end in the generated token.',
     })
   ),
   min_similarity: Type.Optional(
