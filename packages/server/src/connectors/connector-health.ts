@@ -52,7 +52,9 @@
  * - **Device liveness** is a new failing signal: a connection pinned to a device
  *   worker that has not polled for `deviceOfflineHours` is collecting nothing,
  *   which this scan previously could not see until the 7-day `no_recent_sync`
- *   rule (and only if the feed had ever succeeded).
+ *   rule (and only if the feed had ever succeeded). It counts only while the
+ *   connection has a feed waiting on that device (see `feedAwaitsDevice`): a
+ *   connection whose every feed is idle misses nothing while its device sleeps.
  * - Rule C (`no_recent_sync`) measures the newest successful sync across
  *   EXPECTED feeds only, so a feed that cannot sync can no longer mask a dead
  *   capability, and only across feeds something dispatches again (a cron or a
@@ -366,6 +368,9 @@ interface FeedHealthRow {
   /** Device pinned but silent for longer than `cfg.deviceOfflineHours`, or its
    *  worker row is gone entirely. */
   device_stale: boolean | null;
+  /** The feed has work waiting to run: a due time, or a sync run not yet
+   *  finished (a manual or Automation trigger inserts a pending run). */
+  has_queued_work: boolean;
   device_pinned: boolean;
   /** Pinned device worker's last poll; NULL when unpinned or never seen. */
   device_last_seen_at: Date | string | null;
@@ -434,6 +439,16 @@ async function loadConnectionHealthRows(
       ) AS device_stale,
       c.device_worker_id IS NOT NULL AS device_pinned,
       dw.last_seen_at AS device_last_seen_at,
+      -- Point lookup per feed on idx_runs_active_sync_per_feed (at most one
+      -- active sync run per feed), never a scan of the feed's run history.
+      (
+        f.next_run_at IS NOT NULL
+        OR EXISTS (
+          SELECT 1 FROM public.runs r
+          WHERE r.feed_id = f.id AND r.run_type = 'sync'
+            AND r.status IN ('pending', 'claimed', 'running')
+        )
+      ) AS has_queued_work,
       f.id AS feed_id,
       cd.feed_operations AS operations,
       cd.feed_webhook_driven AS webhook_driven,
@@ -542,8 +557,9 @@ interface ClassifiedFeed {
   expected: boolean;
   /** Expected feed that is currently failing: an unpinned last attempt failed,
    *  failures reached the threshold, its pinned device has been silent past
-   *  `cfg.deviceOfflineHours`, OR its schedule kept running with nothing
-   *  finishing for `cfg.stallGraceHours`. */
+   *  `cfg.deviceOfflineHours` while the connection has work waiting on it, OR
+   *  its schedule kept running with nothing finishing for
+   *  `cfg.stallGraceHours`. */
   failing: boolean;
   /** Expected feed failing PERSISTENTLY (past the failure threshold, on a
    *  long-silent device, or stalled) — the only signal that feeds the degraded ratio, so one
@@ -608,10 +624,23 @@ function feedStallState(
   return row.last_sync_status === 'pending' ? 'held' : null;
 }
 
+/**
+ * Would this feed run now if its pinned device answered? It is active and has
+ * work queued, a cron, or a webhook route (a dispatchable sync feed or a live
+ * listener). A paused feed runs nothing until someone resumes it, and a feed
+ * with none of these synced once at auto-wire and nothing runs it again.
+ */
+function feedAwaitsDevice(row: FeedHealthRow): boolean {
+  if (row.feed_status !== 'active') return false;
+  if (row.has_queued_work || row.webhook_driven === true) return true;
+  return row.operations?.includes('sync') === true && Boolean(row.schedule);
+}
+
 function classifyFeed(
   row: FeedHealthRow,
   cfg: ConnectorHealthConfig,
-  nowMs: number
+  nowMs: number,
+  connectionAwaitsDevice: boolean
 ): ClassifiedFeed {
   const cf = Number(row.consecutive_failures ?? 0);
   const input = {
@@ -642,8 +671,12 @@ function classifyFeed(
   // A connection pinned to a device worker that has been silent for days is
   // collecting nothing, however healthy its stored sync columns look. See
   // `DEVICE_OFFLINE_HOURS` for why this is not the semantics module's
-  // dispatch-grade 120s `attention='device_offline'`.
-  const deviceStale = row.device_stale === true;
+  // dispatch-grade 120s `attention='device_offline'`. The silence fails every
+  // expected feed only while some feed of the connection is waiting on the
+  // device. Measured on prod 2026-12-11: 35 browser-extension connections on
+  // a long-silent device had no cron, no due time, no unfinished run and no
+  // failed feed, and their admins were told every feed was failing.
+  const deviceStale = row.device_stale === true && connectionAwaitsDevice;
   const stallState = expected ? feedStallState(row, cfg, nowMs) : null;
   const stalled = stallState === 'stalled';
 
@@ -788,8 +821,13 @@ function classify(
   let expectedError: { text: string; code: string | null } | null = null;
   let listenerOnStaleDevice = false;
 
+  // Decided per connection, not per feed: once one feed is waiting on a silent
+  // device the whole connection is dark, and counting its idle siblings as
+  // healthy would hide that outage below Rules A and D.
+  const connectionAwaitsDevice = feeds.some(feedAwaitsDevice);
+
   for (const row of feeds) {
-    const feed = classifyFeed(row, cfg, nowMs);
+    const feed = classifyFeed(row, cfg, nowMs, connectionAwaitsDevice);
     if (feed.listenerOnStaleDevice) listenerOnStaleDevice = true;
     if (!feed.expected) continue;
 
@@ -930,8 +968,10 @@ export async function runConnectorHealthCheck(
     if (!classified) {
       // An overdue feed mid-retry or on a sleeping device has no verdict yet.
       // Leave any open episode standing until a run actually finishes.
+      const awaitsDevice = connectionRows.some(feedAwaitsDevice);
       const holding = connectionRows.some(
-        (row) => row.feed_id != null && classifyFeed(row, cfg, nowMs).holdsEpisode
+        (row) =>
+          row.feed_id != null && classifyFeed(row, cfg, nowMs, awaitsDevice).holdsEpisode
       );
       if (holding) continue;
       // Healthy: re-arm the alert if it was previously flagged. The conditional
