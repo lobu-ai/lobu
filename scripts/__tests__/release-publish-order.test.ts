@@ -800,21 +800,26 @@ describe("deployment images are published only after the candidate passes", () =
       "build-app",
       "build-worker",
       "build-embeddings-service",
+      "build-view-validator",
     ]) {
-      const build = steps(file, id).find((step) =>
+      // A platform leg pushes by digest only, so no build can publish a tag.
+      const build = steps(file, `${id}-platform`).find((step) =>
         step.uses?.startsWith("docker/build-push-action@")
       );
-      const metadata = steps(file, id).find((step) =>
-        step.uses?.startsWith("docker/metadata-action@")
+      expect(build?.with?.tags).toBeUndefined();
+      expect(build?.with?.push).toBeUndefined();
+      expect(String(build?.with?.outputs)).toContain("push-by-digest=true");
+      // The candidate job tags CANDIDATE_TAG over its own legs' digests.
+      const candidate = steps(file, id).find(
+        (step) => step.run === "bash scripts/assemble-image-candidate.sh"
       );
-      expect(metadata?.with?.tags).toBe(
-        "type=raw,value=${{ env.CANDIDATE_TAG }}\n"
+      expect(candidate?.env?.DIGESTS).toBe(
+        `\${{ toJSON(needs.${id}-platform.outputs) }}`
       );
-      expect(build?.with?.tags).toBe("${{ steps.meta.outputs.tags }}");
       expect(
         (job(file, id) as Job & { outputs: Record<string, string> }).outputs
           .digest
-      ).toBe("${{ steps.build.outputs.digest }}");
+      ).toBe("${{ steps.candidate.outputs.digest }}");
     }
   });
 
@@ -963,6 +968,154 @@ if (args.includes(process.env.FAIL_IMAGE)) process.exit(23);
     const result = promote(env);
     expect(result.code).not.toBe(0);
     expect(result.calls).toEqual([]);
+  });
+});
+
+describe("candidate assembly command", () => {
+  const image = "registry.example.test/app";
+  const candidate = `${image}:candidate-9-1`;
+  const digest = (fill: string) => `sha256:${fill.repeat(64)}`;
+  const amd64 = { platform: "linux/amd64", arch: "amd64" };
+  const arm64 = { platform: "linux/arm64", arch: "arm64" };
+  /** What the registry answers for the candidate: an index with attestations. */
+  const served = (...platforms: string[]) => ({
+    mediaType: "application/vnd.oci.image.index.v1+json",
+    digest: digest("e"),
+    manifests: [...platforms, "unknown/unknown"].map((platform) => {
+      const [os, architecture] = platform.split("/");
+      return { platform: { os, architecture } };
+    }),
+  });
+
+  function assemble(
+    platforms: object[],
+    digests: Record<string, string>,
+    manifest: object
+  ) {
+    const temp = mkdtempSync(join(tmpdir(), "image-candidate-"));
+    const log = join(temp, "docker.jsonl");
+    const output = join(temp, "github-output");
+    writeFileSync(log, "");
+    writeFileSync(output, "");
+    writeFileSync(
+      join(temp, "docker"),
+      `#!/usr/bin/env node
+const { appendFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+appendFileSync(process.env.DOCKER_LOG, JSON.stringify(args) + "\\n");
+if (args[2] === "inspect") process.stdout.write(process.env.SERVED_MANIFEST);
+`,
+      { mode: 0o755 }
+    );
+    try {
+      const result = spawnSync(
+        "bash",
+        ["scripts/assemble-image-candidate.sh"],
+        {
+          cwd: root,
+          env: {
+            ...process.env,
+            IMAGE: image,
+            CANDIDATE_TAG: "candidate-9-1",
+            PLATFORMS: JSON.stringify(platforms),
+            DIGESTS: JSON.stringify(digests),
+            SERVED_MANIFEST: JSON.stringify(manifest),
+            GITHUB_OUTPUT: output,
+            PATH: `${temp}:${process.env.PATH}`,
+            DOCKER_LOG: log,
+          },
+          encoding: "utf8",
+        }
+      );
+      return {
+        code: result.status,
+        stderr: result.stderr,
+        output: readFileSync(output, "utf8"),
+        calls: readFileSync(log, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as string[]),
+      };
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  }
+
+  it.each([
+    {
+      name: "a main push's lone amd64 leg",
+      platforms: [amd64],
+      digests: { amd64: digest("a") },
+    },
+    {
+      name: "a release's amd64 and arm64 legs",
+      platforms: [amd64, arm64],
+      digests: { arm64: digest("b"), amd64: digest("a") },
+    },
+  ])("tags $name as the candidate and reports the served digest", ({
+    platforms,
+    digests,
+  }) => {
+    const result = assemble(
+      platforms,
+      digests,
+      served(...platforms.map((leg) => leg.platform))
+    );
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.calls).toEqual([
+      [
+        "buildx",
+        "imagetools",
+        "create",
+        "--prefer-index=false",
+        "--tag",
+        candidate,
+        ...platforms.map(
+          (leg) => `${image}@${digests[leg.arch as keyof typeof digests]}`
+        ),
+      ],
+      [
+        "buildx",
+        "imagetools",
+        "inspect",
+        "--format",
+        "{{json .Manifest}}",
+        candidate,
+      ],
+    ]);
+    expect(result.output).toBe(`digest=${digest("e")}\n`);
+  });
+
+  it.each([
+    { name: "a lost arm64 leg", digests: { amd64: digest("a") } },
+    { name: "no leg at all", digests: {} },
+    {
+      name: "an unrequested leg",
+      digests: {
+        amd64: digest("a"),
+        arm64: digest("b"),
+        riscv64: digest("c"),
+      },
+    },
+  ])("tags nothing for $name", ({ digests }) => {
+    const result = assemble(
+      [amd64, arm64],
+      digests,
+      served("linux/amd64", "linux/arm64")
+    );
+    expect(result.code).not.toBe(0);
+    expect(result.calls).toEqual([]);
+    expect(result.output).toBe("");
+  });
+
+  it("reports no digest when the registry does not serve a requested platform", () => {
+    const result = assemble(
+      [amd64, arm64],
+      { amd64: digest("a"), arm64: digest("b") },
+      served("linux/amd64")
+    );
+    expect(result.code).not.toBe(0);
+    expect(result.output).toBe("");
   });
 });
 
