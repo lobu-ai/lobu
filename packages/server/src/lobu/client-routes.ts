@@ -298,6 +298,10 @@ routes.get("/", mcpAuth, async (c) => {
 					linkedUserEntitySlug: linkedMemberSlug ?? null,
 					details: {
 						softwareVersion: client.software_version ?? null,
+						// How the app's newest grant here was issued. A device-login
+						// app reconnects by redoing its device login, a
+						// browser-redirect app from its own settings.
+						authorizationGrantType: client.authorization_grant_type,
 						redirectUris: client.redirect_uris,
 						activeTokenCount: client.active_token_count,
 						clientInfo,

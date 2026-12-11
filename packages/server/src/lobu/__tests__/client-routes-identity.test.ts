@@ -98,10 +98,10 @@ async function seed(): Promise<void> {
     await sql`
       INSERT INTO oauth_tokens (
         id, token_type, token_hash, client_id, user_id, organization_id,
-        scope, expires_at, created_at
+        scope, expires_at, created_at, authorization_grant_type
       ) VALUES (
         ${`tok_${clientId}`}, 'access', ${`hash_${clientId}`}, ${clientId}, ${USER}, ${ORG},
-        'mcp:read', now() + interval '1 hour', now()
+        'mcp:read', now() + interval '1 hour', now(), 'authorization_code'
       )
       ON CONFLICT (id) DO NOTHING
     `;
@@ -113,6 +113,7 @@ interface ListedClient {
   title: string | null;
   drivenBy: string | null;
   linkedUserEntitySlug: string | null;
+  details: { authorizationGrantType?: string | null } | null;
 }
 
 async function listClients(): Promise<Map<string, ListedClient>> {
@@ -163,6 +164,35 @@ describe('MCP client identity', () => {
     for (const clientId of [MAC_CLIENT, CHATGPT_CLIENT]) {
       expect(clients.get(clientId)?.linkedUserEntitySlug).toBe(members[0].slug);
     }
+  });
+
+  test('reports how each app signed in, so the page can say how to reconnect', async () => {
+    // The Agents page tells a device-login app (the Lobu CLI, or an agent
+    // following auth.md) to redo its device login, and a browser-redirect app
+    // to reconnect from its own settings. It decides that from this field,
+    // which the route never sent, so every app got the browser message.
+    const CLI_CLIENT = 'mcp_client_lobu_cli';
+    const { getDb } = await import('../../db/client.js');
+    const sql = getDb();
+    await sql`
+      INSERT INTO oauth_clients (id, client_name, software_id, redirect_uris)
+      VALUES (${CLI_CLIENT}, 'Lobu CLI', 'lobu-cli', ARRAY[]::text[])
+    `;
+    await sql`
+      INSERT INTO oauth_tokens (
+        id, token_type, token_hash, client_id, user_id, organization_id,
+        scope, expires_at, created_at, authorization_grant_type
+      ) VALUES (
+        ${`tok_${CLI_CLIENT}`}, 'access', ${`hash_${CLI_CLIENT}`}, ${CLI_CLIENT}, ${USER}, ${ORG},
+        'mcp:read', now() + interval '1 hour', now(), 'device_code'
+      )
+    `;
+
+    const clients = await listClients();
+
+    expect(clients.get(CLI_CLIENT)?.details?.authorizationGrantType).toBe('device_code');
+    expect(clients.get(MAC_CLIENT)?.details?.authorizationGrantType).toBe('authorization_code');
+    expect(clients.get(CHATGPT_CLIENT)?.details?.authorizationGrantType).toBe('authorization_code');
   });
 
   test('no client is classified as first-party by its self-asserted name', async () => {
