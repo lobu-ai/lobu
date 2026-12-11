@@ -187,7 +187,10 @@ function autoResolve(
 }
 
 /** A quiet log or changed schedule is not recovery. Connection readiness alone
- * likewise cannot prove a feed read; its issues stay open for human/agent proof. */
+ * likewise cannot prove a feed read; its issues stay open for human/agent proof.
+ * A health issue closes only on an observed recovery or by hand. One whose
+ * resource left the snapshot, or whose rule was retired, stays open for a
+ * person to resolve: a missing row never proves recovery. */
 export function planHealthChanges(
   resources: HealthResource[],
   issues: IssueRecord[],
