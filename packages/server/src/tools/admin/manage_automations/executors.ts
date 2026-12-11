@@ -122,3 +122,26 @@ export async function assertAutomationExecutorsAuthorized(
     await assertAgentExists(sql, organizationId, defaults.agentId);
   }
 }
+
+/**
+ * A macOS device mints each run's session from the managed agent, whether
+ * agent_kind names a CLI or leaves the device default
+ * (`requiresRunScopedAgentSession` in worker-api/poll.ts). Platform only, by
+ * design stricter than poll's capability gate: capabilities are re-advertised
+ * on every poll, platform is fixed at the first one. A never-polled device
+ * (null platform) passes. Code Automations reject any device pin earlier.
+ */
+export async function assertMacosDevicePinHasManagedAgent(
+  sql: DbClient,
+  defaults: Pick<AutomationExecutorDefaults, 'agentId' | 'deviceWorkerId'>
+): Promise<void> {
+  if (!defaults.deviceWorkerId || defaults.agentId) return;
+  const rows = await sql<{ platform: string | null }>`
+    SELECT platform FROM device_workers WHERE id = ${defaults.deviceWorkerId}::uuid LIMIT 1
+  `;
+  if (rows[0]?.platform !== 'macos') return;
+  throw new ToolUserError(
+    "An Automation pinned to a macOS device needs managed_agent_id; the device mints each run's session from that agent.",
+    422
+  );
+}

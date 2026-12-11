@@ -1288,6 +1288,104 @@ describe('automation CRUD', () => {
     });
   });
 
+  // A macOS device mints each run's session from managed_agent_id (worker-api/
+  // poll.ts), with or without agent_kind, so a Mac pin without one fails every
+  // run at claim. Every write path that yields an Automation is checked.
+  describe('device agent_kind run session', () => {
+    async function seedDevice(platform: string, worker: string): Promise<string> {
+      const sql = getTestDb();
+      const rows = (await sql`
+        INSERT INTO device_workers (user_id, worker_id, platform, capabilities, label, organization_id)
+        VALUES (${ownerUserId}, ${worker}, ${platform}, ${sql.json([])}, 'Agent Kind Device', ${ownerOrgId})
+        RETURNING id
+      `) as unknown as Array<{ id: string }>;
+      return String(rows[0].id);
+    }
+    const rejected = { httpStatus: 422, message: expect.stringMatching(/macOS device/) };
+    const createPinned = (slug: string, deviceId: string, extra: Record<string, unknown> = {}) =>
+      owner.automations.manage({
+        action: 'create', entity_id: entityId, slug, name: slug, prompt: 'x',
+        device_worker_id: deviceId, ...extra,
+      }) as Promise<{ automation_id: string }>;
+
+    it('rejects a macOS pin without managed_agent_id, with or without agent_kind', async () => {
+      const deviceId = await seedDevice('macos', 'agent-kind-mac-create');
+      await expect(createPinned('mac-no-agent', deviceId)).rejects.toMatchObject(rejected);
+      await expect(
+        createPinned('mac-no-agent-kind', deviceId, { agent_kind: 'codex' })
+      ).rejects.toMatchObject(rejected);
+
+      const created = await createPinned('mac-with-agent', deviceId, { managed_agent_id: agentId });
+      expect(created.automation_id).toBeDefined();
+      await owner.automations.delete({ automation_ids: [created.automation_id] });
+    });
+
+    it('accepts a headless pin without managed_agent_id', async () => {
+      const deviceId = await seedDevice('headless', 'agent-kind-headless-create');
+      const created = await createPinned('headless-no-agent', deviceId, { agent_kind: 'codex' });
+      expect(created.automation_id).toBeDefined();
+      await owner.automations.delete({ automation_ids: [created.automation_id] });
+    });
+
+    it('rejects updates that leave a macOS pin without managed_agent_id', async () => {
+      const sql = getTestDb();
+      const macId = await seedDevice('macos', 'agent-kind-mac-update');
+      const headlessId = await seedDevice('headless', 'agent-kind-headless-update');
+      const created = await createPinned('mac-update', macId, { managed_agent_id: agentId });
+      const update = (patch: Record<string, unknown>) =>
+        owner.automations.manage({ action: 'update', automation_id: created.automation_id, ...patch });
+
+      await expect(update({ managed_agent_id: null })).rejects.toMatchObject(rejected);
+      // Moving onto a headless device first, then back onto the Mac without an agent.
+      await update({ device_worker_id: headlessId, managed_agent_id: null });
+      await expect(update({ device_worker_id: macId })).rejects.toMatchObject(rejected);
+
+      const [row] = await sql`
+        SELECT managed_agent_id, device_worker_id::text AS device_worker_id
+        FROM automations WHERE id = ${created.automation_id}
+      `;
+      expect(row).toEqual({ managed_agent_id: null, device_worker_id: headlessId });
+      await owner.automations.delete({ automation_ids: [created.automation_id] });
+    });
+
+    it('rejects every write that would keep or copy a stored macOS pin without managed_agent_id', async () => {
+      const sql = getTestDb();
+      const macId = await seedDevice('macos', 'agent-kind-mac-stored');
+      const created = await createPinned('mac-stored', macId, { managed_agent_id: agentId });
+      // A row stored before this validation existed.
+      await sql`UPDATE automations SET managed_agent_id = NULL WHERE id = ${created.automation_id}`;
+      const [stored] = await sql<{ current_version_id: number }[]>`
+        SELECT current_version_id FROM automations WHERE id = ${created.automation_id}
+      `;
+      const target = (await owner.entities.create({
+        entity_type: 'company',
+        name: 'Mac Pin Clone Target',
+      })) as { entity: { id: number } };
+
+      await expect(
+        owner.automations.manage({ action: 'update', automation_id: created.automation_id, tags: ['unrelated'] })
+      ).rejects.toMatchObject(rejected);
+      await expect(
+        owner.automations.createFromVersion({
+          version_id: Number(stored.current_version_id),
+          entity_ids: [target.entity.id],
+        })
+      ).rejects.toMatchObject(rejected);
+      await expect(
+        owner.automations.createVersion({ automation_id: created.automation_id, prompt: 'y' })
+      ).rejects.toMatchObject(rejected);
+
+      const [after] = await sql<{ n: number; current_version_id: number }[]>`
+        SELECT
+          (SELECT COUNT(*)::int FROM automations WHERE automation_group_id = a.automation_group_id) AS n,
+          a.current_version_id
+        FROM automations a WHERE a.id = ${created.automation_id}
+      `;
+      expect(after).toEqual({ n: 1, current_version_id: stored.current_version_id });
+      await owner.automations.delete({ automation_ids: [created.automation_id] });
+    });
+  });
+
   describe('create_from_version executor cloning', () => {
     async function seedDevice(worker: string): Promise<string> {
       const sql = getTestDb();

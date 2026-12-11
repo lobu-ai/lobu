@@ -47,7 +47,7 @@ describe("Automation trigger execution contract", () => {
         INSERT INTO device_workers (
           user_id, worker_id, platform, capabilities, label, organization_id
         ) VALUES (
-          ${workspace.users.owner.id}, 'externally-leased-trigger-device', 'macos',
+          ${workspace.users.owner.id}, 'externally-leased-trigger-device', 'headless',
           ${sql.json({})}, 'Externally Leased Device', ${workspace.org.id}
         )
         RETURNING id::text AS id
@@ -209,7 +209,7 @@ describe("Automation trigger execution contract", () => {
       INSERT INTO device_workers (
         user_id, worker_id, platform, capabilities, label, organization_id
       ) VALUES (
-        ${workspace.users.owner.id}, 'trigger-device-a', 'macos',
+        ${workspace.users.owner.id}, 'trigger-device-a', 'headless',
         ${sql.json({})}, 'Device A', ${workspace.org.id}
       )
       RETURNING id::text AS id
