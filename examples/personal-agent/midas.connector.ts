@@ -48,6 +48,125 @@ export const MIDAS_DASHBOARD_TEXT_EXPRESSION = `(async () => {
   return bodyText();
 })()`;
 
+export interface MidasAccountPanelProjection {
+  cash_usd?: string;
+  cash_try?: string;
+  account_total?: string;
+  account_total_currency?: string;
+  error?: string;
+}
+
+export interface MidasAccountFields {
+  cash_usd?: number;
+  cash_try?: number;
+  account_total_usd?: number;
+}
+
+type MidasAccountField = keyof MidasAccountFields;
+
+/**
+ * Strictly parse a non-negative amount from the Turkish Atlas UI. Panel
+ * observations are optional: malformed, annotated, or wrong-currency values
+ * stay unknown instead of being coerced to zero.
+ */
+export function parseMidasPanelMoney(
+  raw: unknown,
+  currency: "USD" | "TRY"
+): number | undefined {
+  if (typeof raw !== "string") return undefined;
+  const text = raw.trim().replace(/\s+/g, "");
+  const symbol = currency === "USD" ? "$" : "₺";
+  if (!text.startsWith(symbol)) return undefined;
+  const amount = text.slice(symbol.length);
+  if (!/^(?:0|[1-9]\d*|[1-9]\d{0,2}(?:\.\d{3})+),\d{2}$/.test(amount)) {
+    return undefined;
+  }
+  const parsed = Number(amount.replace(/\./g, "").replace(",", "."));
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+export function parseMidasAccountPanel(
+  panel: MidasAccountPanelProjection | null | undefined
+): MidasAccountFields {
+  if (!panel || typeof panel !== "object") return {};
+  const fields: MidasAccountFields = {};
+  const cashUsd = parseMidasPanelMoney(panel.cash_usd, "USD");
+  const cashTry = parseMidasPanelMoney(panel.cash_try, "TRY");
+  const accountTotalUsd =
+    panel.account_total_currency === "USD"
+      ? parseMidasPanelMoney(panel.account_total, "USD")
+      : undefined;
+  if (cashUsd !== undefined) fields.cash_usd = cashUsd;
+  if (cashTry !== undefined) fields.cash_try = cashTry;
+  if (accountTotalUsd !== undefined) {
+    fields.account_total_usd = accountTotalUsd;
+  }
+  return fields;
+}
+
+/**
+ * Runs after the positions capture. It scopes every lookup to the single
+ * investment-account sheet and exact list labels, and never clicks the total's
+ * currency selector. Duplicate labels are ambiguous and therefore omitted.
+ */
+export const MIDAS_ACCOUNT_PANEL_EXPRESSION = `(async () => {
+  const norm = (value) => String(value ?? "").replace(/\\s+/g, " ").trim();
+  const findDialog = () => {
+    const matches = [...document.querySelectorAll('[role="dialog"][data-slot="sheet-content"]')]
+      .filter((dialog) => norm(dialog.querySelector('h2[data-slot="sheet-title"]')?.textContent) === "Yatırım hesabı");
+    return matches.length === 1 ? matches[0] : null;
+  };
+  let dialog = findDialog();
+  if (!dialog) {
+    const openers = [...document.querySelectorAll('button[data-gtm-handle="nav-portfolio-open"]')];
+    if (openers.length !== 1) return { error: "account_panel_opener_ambiguous" };
+    openers[0].click();
+  }
+  const deadline = Date.now() + 12000;
+  let result = {};
+  do {
+    dialog = findDialog();
+    if (dialog) {
+      result = {};
+      let totalReady = false;
+      const cash = { USD: [], TRY: [] };
+      for (const label of dialog.querySelectorAll('dt[data-slot="list-view-label"]')) {
+        if (norm(label.textContent) !== "Nakit bakiye") continue;
+        const section = norm(label.closest('dl[data-slot="list-view"]')?.previousElementSibling?.textContent);
+        const currency = section === "ABD doları" ? "USD" : section === "Türk lirası" ? "TRY" : null;
+        const value = label.nextElementSibling;
+        if (!currency || !value?.matches('dd[data-slot="list-view-value"]')) continue;
+        cash[currency].push(norm(value.textContent));
+      }
+      if (
+        cash.USD.length === 1 &&
+        /^\\$(?:0|[1-9]\\d*|[1-9]\\d{0,2}(?:\\.\\d{3})+),\\d{2}$/.test(cash.USD[0].replace(/\\s/g, ""))
+      ) {
+        result.cash_usd = cash.USD[0];
+      }
+      if (
+        cash.TRY.length === 1 &&
+        /^₺(?:0|[1-9]\\d*|[1-9]\\d{0,2}(?:\\.\\d{3})+),\\d{2}$/.test(cash.TRY[0].replace(/\\s/g, ""))
+      ) {
+        result.cash_try = cash.TRY[0];
+      }
+      const totals = [...dialog.querySelectorAll('button[aria-label="Para birimini değiştir"]')];
+      if (totals.length === 1) {
+        const total = norm(totals[0].textContent);
+        const compactTotal = total.replace(/\\s/g, "");
+        totalReady = /^(?:\\$|₺)(?:0|[1-9]\\d*|[1-9]\\d{0,2}(?:\\.\\d{3})+),\\d{2}$/.test(compactTotal);
+        if (totalReady && /^\\$/.test(compactTotal)) {
+          result.account_total = total;
+          result.account_total_currency = "USD";
+        }
+      }
+      if (result.cash_usd && result.cash_try && totalReady) return result;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  } while (Date.now() < deadline);
+  return result;
+})()`;
+
 export type MidasMarket = "US" | "TR";
 
 export interface MidasHolding {
@@ -94,6 +213,8 @@ export interface MidasCheckpoint {
    * incomplete in a scrape carry prior identities forward until fully rendered.
    */
   active_holdings?: MidasHoldingIdentity[];
+  /** Last incomplete field set whose notification dispatch resolved successfully. */
+  account_fields_missing?: MidasAccountField[];
 }
 
 /**
@@ -444,8 +565,22 @@ function checkpointHoldings(
   return [...byOrigin.values()];
 }
 
+function validMidasAccountFields(
+  value: MidasAccountFields
+): MidasAccountFields {
+  const fields: MidasAccountFields = {};
+  for (const key of ["cash_usd", "cash_try", "account_total_usd"] as const) {
+    const amount = value[key];
+    if (typeof amount === "number" && Number.isFinite(amount) && amount >= 0) {
+      fields[key] = amount;
+    }
+  }
+  return fields;
+}
+
 export function balanceToEvent(
-  snapshot: Pick<MidasDashboardSnapshot, "total_usd" | "total_try">,
+  snapshot: Pick<MidasDashboardSnapshot, "total_usd" | "total_try"> &
+    MidasAccountFields,
   occurredAt: Date = new Date()
 ): EventEnvelope {
   return {
@@ -459,6 +594,7 @@ export function balanceToEvent(
       balance: snapshot.total_usd,
       currency: "USD",
       total_try: snapshot.total_try,
+      ...validMidasAccountFields(snapshot),
     },
   };
 }
@@ -543,6 +679,9 @@ export default class MidasConnector extends ConnectorRuntime<MidasCheckpoint> {
                 balance: { type: "number" },
                 currency: { type: "string" },
                 total_try: { type: "number" },
+                cash_usd: { type: "number" },
+                cash_try: { type: "number" },
+                account_total_usd: { type: "number" },
               },
             },
           },
@@ -654,6 +793,56 @@ export default class MidasConnector extends ConnectorRuntime<MidasCheckpoint> {
       );
     }
 
+    let panelFailed = false;
+    const panelObservation = await dispatcher
+      .dispatch<{ value?: MidasAccountPanelProjection }>("evaluate", {
+        tab_id: nav.tab_id,
+        expression: MIDAS_ACCOUNT_PANEL_EXPRESSION,
+        allowed_origins: [...MIDAS_ALLOWED_ORIGINS],
+      })
+      .catch(() => {
+        panelFailed = true;
+        return null;
+      });
+    if (panelObservation?.value?.error) panelFailed = true;
+    const accountFields = parseMidasAccountPanel(panelObservation?.value);
+    const accountFieldNames: MidasAccountField[] = [
+      "cash_usd",
+      "cash_try",
+      "account_total_usd",
+    ];
+    const missingFields = accountFieldNames.filter(
+      (field) => accountFields[field] === undefined
+    );
+    const previousAnnouncedMissing = ctx.checkpoint?.account_fields_missing;
+    const coverageChanged =
+      !Array.isArray(previousAnnouncedMissing) ||
+      previousAnnouncedMissing.length !== missingFields.length ||
+      previousAnnouncedMissing.some(
+        (field, index) => field !== missingFields[index]
+      );
+    let announcedMissing =
+      missingFields.length === 0 ? undefined : previousAnnouncedMissing;
+    if (missingFields.length > 0 && coverageChanged) {
+      try {
+        const notice = await dispatcher.dispatch<{ shown?: boolean }>(
+          "show_notification",
+          {
+            notification_id: "midas-account-coverage",
+            title: "Midas account sync is incomplete",
+            message: `Account fields unavailable: ${missingFields.join(", ")}. Holdings were captured; missing cash is unknown, not zero.`,
+            click_url: MIDAS_DASHBOARD_URL,
+          }
+        );
+        // Chrome without notification permission completes the call but shows
+        // nothing; only a notice the user saw counts as announced.
+        if (notice?.shown === true) announcedMissing = missingFields;
+      } catch {
+        // Best effort: retain the prior successfully announced set so the next
+        // sync retries this changed set instead of suppressing it forever.
+      }
+    }
+
     const occurredAt = new Date();
     const activeHoldings: MidasHoldingIdentity[] = snapshot.holdings.map(
       ({ type, symbol, currency }) => ({ type, symbol, currency })
@@ -679,12 +868,15 @@ export default class MidasConnector extends ConnectorRuntime<MidasCheckpoint> {
     const events: EventEnvelope[] = [
       ...snapshot.holdings.map((h) => holdingToEvent(h, occurredAt)),
       ...closedEvents,
-      balanceToEvent(snapshot, occurredAt),
+      balanceToEvent({ ...snapshot, ...accountFields }, occurredAt),
     ];
 
     const checkpoint: MidasCheckpoint = {
       last_run: occurredAt.toISOString(),
       active_holdings: [...activeHoldings, ...preservedHoldings],
+      ...(announcedMissing === undefined
+        ? {}
+        : { account_fields_missing: announcedMissing }),
     };
 
     await ctx.commit(events, checkpoint);
@@ -698,6 +890,16 @@ export default class MidasConnector extends ConnectorRuntime<MidasCheckpoint> {
         markets_complete: snapshot.markets_complete,
         total_usd: snapshot.total_usd,
         total_try: snapshot.total_try,
+        account_fields_observed: accountFieldNames.filter(
+          (field) => accountFields[field] !== undefined
+        ),
+        account_fields_missing: missingFields,
+        account_coverage_complete: missingFields.length === 0,
+        account_panel_status: panelFailed
+          ? "capture_failed"
+          : missingFields.length > 0
+            ? "incomplete"
+            : "complete",
         backend: "extension-dom",
       },
     };

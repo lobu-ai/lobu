@@ -31,6 +31,8 @@ let balanceToEvent: typeof import("../midas.connector").balanceToEvent;
 let MIDAS_DASHBOARD_URL: typeof import("../midas.connector").MIDAS_DASHBOARD_URL;
 let MIDAS_ALLOWED_ORIGINS: typeof import("../midas.connector").MIDAS_ALLOWED_ORIGINS;
 let MIDAS_DASHBOARD_TEXT_EXPRESSION: typeof import("../midas.connector").MIDAS_DASHBOARD_TEXT_EXPRESSION;
+let MIDAS_ACCOUNT_PANEL_EXPRESSION: typeof import("../midas.connector").MIDAS_ACCOUNT_PANEL_EXPRESSION;
+let parseMidasPanelMoney: typeof import("../midas.connector").parseMidasPanelMoney;
 
 beforeAll(async () => {
   const mod = await import("../midas.connector");
@@ -44,6 +46,8 @@ beforeAll(async () => {
   MIDAS_DASHBOARD_URL = mod.MIDAS_DASHBOARD_URL;
   MIDAS_ALLOWED_ORIGINS = mod.MIDAS_ALLOWED_ORIGINS;
   MIDAS_DASHBOARD_TEXT_EXPRESSION = mod.MIDAS_DASHBOARD_TEXT_EXPRESSION;
+  MIDAS_ACCOUNT_PANEL_EXPRESSION = mod.MIDAS_ACCOUNT_PANEL_EXPRESSION;
+  parseMidasPanelMoney = mod.parseMidasPanelMoney;
 });
 
 function dispatcherFor(bodyText: string) {
@@ -373,6 +377,133 @@ describe("event mapping", () => {
       currency: "USD",
       total_try: 5_000,
     });
+  });
+});
+
+describe("parseMidasPanelMoney", () => {
+  test("reads exact Atlas amounts in the requested currency", () => {
+    expect(parseMidasPanelMoney("$1.234,56", "USD")).toBe(1234.56);
+    expect(parseMidasPanelMoney(" ₺ 12.345.678,00 ", "TRY")).toBe(12345678);
+    expect(parseMidasPanelMoney("$0,00", "USD")).toBe(0);
+  });
+
+  test("leaves anything it cannot read exactly unknown, never zero", () => {
+    for (const [raw, currency] of [
+      ["₺1.234,56", "USD"], // wrong currency
+      ["$1,234.56", "USD"], // US separators
+      ["-$5,00", "USD"], // negative
+      ["$12,5", "USD"], // one decimal
+      ["$1234.567,00", "USD"], // malformed grouping
+      ["$1.234,56 (est.)", "USD"], // annotated
+      [undefined, "USD"],
+    ] as const) {
+      expect(parseMidasPanelMoney(raw, currency)).toBeUndefined();
+    }
+  });
+});
+
+/** Dashboard text for the positions read, `panel` for the account-panel read. */
+function panelDispatcher(
+  panel: Record<string, string>,
+  notifications: Array<Record<string, unknown>>,
+  shown = true
+) {
+  return {
+    dispatch: async (action: string, input: Record<string, unknown>) => {
+      if (action === "navigate")
+        return { tab_id: 42, current_url: MIDAS_DASHBOARD_URL };
+      if (action === "show_notification") {
+        notifications.push(input);
+        // The extension's observation: Chrome without notification permission
+        // completes the call but shows nothing.
+        return shown
+          ? { shown: true }
+          : { shown: false, reason: "permission_not_granted" };
+      }
+      if (action === "evaluate")
+        return input.expression === MIDAS_ACCOUNT_PANEL_EXPRESSION
+          ? { value: panel }
+          : { value: DASHBOARD_FIXTURE };
+      return {};
+    },
+  };
+}
+
+describe("MidasConnector.sync account panel", () => {
+  test("adds the panel's cash and account total to the balance event", async () => {
+    const notifications: Array<Record<string, unknown>> = [];
+    const res = await runSync(new MidasConnector(), {
+      feedKey: "assets",
+      config: {},
+      checkpoint: {},
+      browser: panelDispatcher(
+        {
+          cash_usd: "$1.500,25",
+          cash_try: "₺20.000,00",
+          account_total: "$11.500,25",
+          account_total_currency: "USD",
+        },
+        notifications
+      ),
+    } as never);
+
+    const balance = res.events.find((e) => e.origin_id === "midas-balance");
+    expect(balance?.metadata).toMatchObject({
+      cash_usd: 1500.25,
+      cash_try: 20000,
+      account_total_usd: 11500.25,
+    });
+    expect(res.metadata).toMatchObject({
+      account_panel_status: "complete",
+      account_fields_missing: [],
+    });
+    expect(notifications).toHaveLength(0);
+  });
+
+  test("announces missing account fields once, and again only when they change", async () => {
+    const notifications: Array<Record<string, unknown>> = [];
+    const sync = (panel: Record<string, string>, checkpoint: MidasCheckpoint) =>
+      runSync(new MidasConnector(), {
+        feedKey: "assets",
+        config: {},
+        checkpoint,
+        browser: panelDispatcher(panel, notifications),
+      } as never);
+
+    const first = await sync({ cash_usd: "$1.500,25" }, {});
+    const balance = first.events.find((e) => e.origin_id === "midas-balance");
+    // Missing cash stays absent rather than being reported as zero.
+    expect(balance?.metadata).not.toHaveProperty("cash_try");
+    expect(first.metadata).toMatchObject({
+      account_panel_status: "incomplete",
+    });
+    expect(notifications).toHaveLength(1);
+
+    const second = await sync({ cash_usd: "$1.500,25" }, first.checkpoint);
+    expect(notifications).toHaveLength(1);
+
+    await sync({}, second.checkpoint);
+    expect(notifications).toHaveLength(2);
+  });
+
+  test("keeps announcing missing fields until Chrome actually shows the notice", async () => {
+    const notifications: Array<Record<string, unknown>> = [];
+    const sync = (shown: boolean, checkpoint: MidasCheckpoint) =>
+      runSync(new MidasConnector(), {
+        feedKey: "assets",
+        config: {},
+        checkpoint,
+        browser: panelDispatcher({}, notifications, shown),
+      } as never);
+
+    const blocked = await sync(false, {});
+    expect(notifications).toHaveLength(1);
+    // Permission granted later: the same missing set is announced now...
+    const shownRun = await sync(true, blocked.checkpoint);
+    expect(notifications).toHaveLength(2);
+    // ...and only once.
+    await sync(true, shownRun.checkpoint);
+    expect(notifications).toHaveLength(2);
   });
 });
 
