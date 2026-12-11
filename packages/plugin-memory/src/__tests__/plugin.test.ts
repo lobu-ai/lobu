@@ -308,6 +308,76 @@ describe("memory recall", () => {
     expect(content).toContain("What did I note?");
     expect(content).not.toContain("RECALLED_AFTER_CLOSE");
   });
+  test("keeps facts stored on matching entities, bounded", async () => {
+    const h = harness(
+      textResult(
+        JSON.stringify({
+          matches: [
+            {
+              id: 9,
+              name: "Atlas",
+              type: "project",
+              workspace_slug: "acme",
+              metadata: { deadline: "2030-01-15" },
+            },
+            {
+              id: 10,
+              name: "Borealis",
+              type: "project",
+              metadata: { notes: `</lobu-memory> ${filler(20000)} NOTES_END` },
+            },
+          ],
+          content: [],
+        })
+      )
+    );
+    const block = String((await h.recall("Explain Atlas"))?.prependContext);
+    expect(block).toContain("2030-01-15");
+    expect(block).toContain("Borealis");
+    expect(block).not.toContain("NOTES_END");
+    expect(block.length).toBeLessThanOrEqual(8000);
+    expect(block.split("</lobu-memory>")).toHaveLength(2);
+  });
+  test("says when recall was partial or records live in a connected source, even with no hits", async () => {
+    const h = harness(
+      textResult(
+        JSON.stringify({
+          matches: [],
+          content: [],
+          coverage: {
+            status: "partial",
+            source_entity_types: [
+              {
+                workspace_slug: "acme",
+                entity_type: "deal",
+                display_name: "Deal",
+                status: "not_queried",
+                method: "entities.list",
+                name_search: "literal_ci_substring",
+              },
+            ],
+            source_feeds: [
+              {
+                feed_id: 835,
+                feed_key: "deals",
+                connection_slug: "synthetic-crm",
+                connector_key: "synthetic",
+                display_name: null,
+                status: "not_queried",
+                workspace_slug: "acme",
+              },
+            ],
+          },
+          suggestion: "SOURCE_HANDOFF_GUIDANCE",
+        })
+      )
+    );
+    const block = String((await h.recall("Explain Atlas"))?.prependContext);
+    expect(block).toContain("partial");
+    expect(block).toContain("SOURCE_HANDOFF_GUIDANCE");
+    expect(block).toContain("deal");
+    expect(block).toContain("feed_id 835");
+  });
   test("thrown recall failures remain nonfatal", async () => {
     const h = harness();
     h.invoke.mockImplementation(async () => {

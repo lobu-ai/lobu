@@ -31,6 +31,10 @@ const MEMORY_READ_LIMIT = 2_000;
 const RECALL_BUDGET_CHARS = 8_000;
 /** Less room than this is not worth a cut record: it rarely holds an answer. */
 const MIN_CUT_RECORD_CHARS = 400;
+/** Most characters of one matching entity, whose facts live in its metadata. */
+const ENTITY_LINE_MAX_CHARS = 800;
+/** Most characters of the search's coverage and recovery guidance. */
+const SEARCH_NOTES_MAX_CHARS = 1_200;
 /**
  * Most characters each role keeps in a capture, JSON quoting included.
  *
@@ -74,6 +78,13 @@ function withoutRecall(text: string): string {
 // "<\/", so quoted text can never close a <lobu-memory> block early.
 function quoted(text: string): string {
   return JSON.stringify(text).replaceAll("</", "<\\/");
+}
+
+/** Keeps the head of text that is already safe to show, marking a cut. */
+function bounded(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const marker = " [... truncated ...]";
+  return text.slice(0, max - marker.length) + marker;
 }
 
 // The budget includes JSON escaping; the excerpt keeps the opening and ending.
@@ -194,6 +205,96 @@ function idsToRead(hits: readonly Row[]): number[] {
   return ids;
 }
 
+/**
+ * One matching entity as JSON: its identity and its metadata, which is where an
+ * entity's own facts live, bounded so one large record cannot take the block.
+ */
+function entityLine(match: Row): string | null {
+  const name = stringOf(match.name);
+  if (!name) return null;
+  const json = JSON.stringify({
+    id: match.id,
+    name,
+    type: match.type,
+    slug: match.slug,
+    workspace: match.workspace_slug,
+    identity: match.identity,
+    metadata: match.metadata,
+  }).replaceAll("</", "<\\/");
+  return `- ${bounded(json, ENTITY_LINE_MAX_CHARS - 2)}`;
+}
+
+/** Most connected sources named in the notes; the rest are counted. */
+const SOURCE_LIST_MAX = 5;
+
+function listed(items: readonly string[], more: boolean): string {
+  const shown = items.slice(0, SOURCE_LIST_MAX);
+  const rest = items.length - shown.length;
+  const suffix = rest > 0 ? ` and ${rest} more` : more ? " and more" : "";
+  return `${shown.join("; ")}${suffix}`;
+}
+
+/**
+ * What the search says about its own reach, when recall is not the whole
+ * story: local recall was partial, or some records live only in a connected
+ * source and must be read there. Empty when there is nothing to recover.
+ */
+function searchNotes(found: unknown): string | null {
+  const result =
+    typeof found === "object" && found !== null ? (found as Row) : {};
+  const coverage =
+    typeof result.coverage === "object" && result.coverage !== null
+      ? (result.coverage as Row)
+      : {};
+  const partial = stringOf(coverage.status) === "partial";
+  const pending = Number.isSafeInteger(coverage.semantic_pending)
+    ? (coverage.semantic_pending as number)
+    : 0;
+  const types = rowsOf(coverage, "source_entity_types").map((source) => {
+    const type = stringOf(source.entity_type);
+    const where = [type, stringOf(source.workspace_slug)].filter(Boolean);
+    return `${stringOf(source.display_name) || type} (${where.join(", ")})`;
+  });
+  const feeds = rowsOf(coverage, "source_feeds").map((feed) => {
+    const name =
+      stringOf(feed.display_name) ||
+      [stringOf(feed.connection_slug), stringOf(feed.feed_key)].join("/");
+    const workspace = stringOf(feed.workspace_slug);
+    return `${name} (feed_id ${String(feed.feed_id)}${workspace ? `, ${workspace}` : ""})`;
+  });
+  if (!partial && pending <= 0 && types.length === 0 && feeds.length === 0) {
+    return null;
+  }
+  const lines: string[] = [];
+  if (partial) {
+    const reason = stringOf(coverage.reason);
+    lines.push(`Search coverage: partial${reason ? ` (${reason})` : ""}.`);
+  }
+  if (pending > 0) {
+    const more = coverage.semantic_pending_capped === true ? " or more" : "";
+    lines.push(`${pending}${more} records are not indexed yet.`);
+  }
+  if (types.length > 0) {
+    const more = coverage.more_source_entity_types === true;
+    lines.push(
+      `Not searched; these records live in a connected source: ${listed(types, more)}.`
+    );
+  }
+  if (feeds.length > 0) {
+    const more = coverage.more_source_feeds === true;
+    lines.push(
+      `Not searched; these connected feeds are read on request: ${listed(feeds, more)}.`
+    );
+  }
+  const suggestion = stringOf(result.suggestion);
+  if (suggestion) lines.push(suggestion);
+  // Server guidance can echo the query; "</" is escaped as in quoted text.
+  return bounded(
+    lines.join("\n").replaceAll("</", "<\\/"),
+    SEARCH_NOTES_MAX_CHARS
+  );
+}
+
 const RECALL_HEAD = [
   "<lobu-memory>",
   "Use these long-term memories only when directly relevant to the user's request.",
@@ -203,12 +304,14 @@ const RECALL_HEAD = [
 const RECALL_TAIL = "</lobu-memory>";
 
 /**
- * The recall block: matching records, then memories in rank order, each with
- * its date and its quoted text, until the block reaches the budget. The memory
- * that does not fit is cut to fit, and the rest are left out.
+ * The recall block: matching entities and the search's notes, then memories in
+ * rank order, each with its date and its quoted text, until the block reaches
+ * the budget. The memory that does not fit is cut to fit, and the rest are
+ * left out.
  */
 function renderRecall(
-  matches: readonly string[],
+  entities: readonly string[],
+  notes: string | null,
   memories: readonly RecalledMemory[]
 ): string | null {
   const lines: string[] = [];
@@ -219,11 +322,11 @@ function renderRecall(
     lines.push(line);
     used += line.length + 1;
   };
-  const matchLines = matches.map((match) => `- ${match}`);
-  if (matchLines.length > 0 && fits("Matching records:")) {
-    add("Matching records:");
-    for (const line of matchLines) if (fits(line)) add(line);
+  if (entities.length > 0 && fits("Matching entities:")) {
+    add("Matching entities:");
+    for (const line of entities) if (fits(line)) add(line);
   }
+  if (notes && fits(`Search notes:\n${notes}`)) add(`Search notes:\n${notes}`);
   let heading = "Memories, most relevant first:";
   for (const memory of memories) {
     const prefix = memory.label ? `- ${memory.label}: ` : "- ";
@@ -380,6 +483,7 @@ export function createMemoryPlugin(
         if (typeof found === "string") {
           const block = renderRecall(
             [],
+            null,
             found ? [{ label: "", text: found }] : []
           );
           return block ? { prependContext: block } : undefined;
@@ -431,12 +535,11 @@ export function createMemoryPlugin(
           const text = stringOf(message.text);
           if (text) memories.push(memoryOf(message, text));
         }
-        const matches = rowsOf(found, "matches").flatMap((match) => {
-          const name = stringOf(match.name).slice(0, 200);
-          const type = stringOf(match.type);
-          return name ? [type ? `${name} (${type})` : name] : [];
+        const entities = rowsOf(found, "matches").flatMap((match) => {
+          const line = entityLine(match);
+          return line ? [line] : [];
         });
-        const block = renderRecall(matches, memories);
+        const block = renderRecall(entities, searchNotes(found), memories);
         return block ? { prependContext: block } : undefined;
       },
       agentEnd: (event, context: PluginRuntimeContext) => {
