@@ -86,7 +86,7 @@ if [ "$NODE_MAJOR" -ne 26 ]; then
 fi
 
 # Isolate ALL global CLI state under a throwaway HOME. The CLI reads/writes
-# ~/.config/lobu/{config,credentials,threads}.json,
+# ~/.config/lobu/{config,credentials,threads}.json and oauth-clients/,
 # and the embedded Postgres data dir defaults to ~/.lobu/pgdata. Overriding HOME
 # contains every one of those in $RUN_DIR so the gate never clobbers the dev's
 # real contexts/login (and gives a fresh DB each run).

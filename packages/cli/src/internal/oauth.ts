@@ -46,7 +46,7 @@ export interface RegisteredClient {
   clientSecret?: string;
 }
 
-interface DeviceAuthorization {
+export interface DeviceAuthorization {
   deviceCode: string;
   userCode: string;
   verificationUri: string;
@@ -76,7 +76,9 @@ interface UserInfo {
 export class OAuthError extends Error {
   constructor(
     public readonly code: string,
-    message: string
+    message: string,
+    /** RFC 6749 §5.2 `error` code the issuer answered with, when it sent one. */
+    public readonly oauthError?: string
   ) {
     super(message);
     this.name = "OAuthError";
@@ -145,7 +147,11 @@ export async function registerClient(
   });
 
   if (!body.ok) {
-    throw new OAuthError("registration_failed", body.errorMessage);
+    throw new OAuthError(
+      "registration_failed",
+      body.errorMessage,
+      pickString(body.data, "error")
+    );
   }
   const clientId = pickString(body.data, "client_id");
   if (!clientId) {
@@ -163,7 +169,11 @@ export async function startDeviceAuthorization(
 ): Promise<DeviceAuthorization> {
   const body = await postJson(endpoint, withClient(client, { scope: SCOPE }));
   if (!body.ok) {
-    throw new OAuthError("device_authorization_failed", body.errorMessage);
+    throw new OAuthError(
+      "device_authorization_failed",
+      body.errorMessage,
+      pickString(body.data, "error")
+    );
   }
 
   const deviceCode = pickString(body.data, "device_code");
@@ -280,6 +290,21 @@ export function isTransientRefreshFailure(error: unknown): boolean {
   return (
     error instanceof OAuthError &&
     (error.code === "refresh_failed" || error.code === "invalid_token_response")
+  );
+}
+
+/**
+ * The issuer refused the client itself rather than the request: it no longer
+ * knows the client_id (`invalid_client`, e.g. the registration was deleted with
+ * the workspace it was homed in) or the registration may not run this grant
+ * (`unauthorized_client`). A fresh registration fixes either; a network, scope
+ * or server failure says nothing about the registration.
+ */
+export function isClientRejection(error: unknown): boolean {
+  return (
+    error instanceof OAuthError &&
+    (error.oauthError === "invalid_client" ||
+      error.oauthError === "unauthorized_client")
   );
 }
 

@@ -1,8 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 // The artifact smoke runs this same flow against the isolated npm install.
@@ -178,4 +186,323 @@ describe("device-code login under Node", () => {
       }
     }, 45_000);
   }
+});
+
+describe("OAuth client registration across logins", () => {
+  // Mirrors the Lobu issuer: registration is open (RFC 7591) and the device
+  // authorization endpoint answers an unknown client_id with 400
+  // `invalid_client` (`authenticateClient` in server/src/auth/oauth/provider.ts).
+  async function withIssuer(
+    run: (issuer: {
+      lobu: (...args: string[]) => Promise<void>;
+      registeredNames: string[];
+      deviceClientIds: string[];
+      forget: (clientId: string) => void;
+      /** Answer the next `count` discoveries together, so those logins overlap. */
+      holdDiscovery: (count: number) => void;
+      configFile: (name: string) => string;
+    }) => Promise<void>,
+    {
+      // Hold registration answers until this many have arrived, so the logins
+      // that sent them save at the same moment.
+      registerBarrier = 1,
+      registrationDelayMs = 0,
+      // How long each `invalid_client` answer waits, in arrival order.
+      rejectionDelaysMs = [],
+    }: {
+      registerBarrier?: number;
+      registrationDelayMs?: number;
+      rejectionDelaysMs?: number[];
+    } = {}
+  ) {
+    const scratch = await mkdtemp(join(tmpdir(), "lobu-login-reuse-"));
+    const registeredNames: string[] = [];
+    const deviceClientIds: string[] = [];
+    const known = new Set<string>();
+    let rejections = 0;
+    let discoveryHold:
+      | { remaining: number; release: () => void; all: Promise<void> }
+      | undefined;
+    let releaseRegistrations: () => void = () => undefined;
+    const registrationsArrived = new Promise<void>((resolve) => {
+      releaseRegistrations = resolve;
+    });
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const { origin, pathname } = new URL(request.url);
+        switch (pathname) {
+          case "/.well-known/oauth-authorization-server":
+            if (discoveryHold) {
+              const hold = discoveryHold;
+              if (--hold.remaining === 0) {
+                discoveryHold = undefined;
+                hold.release();
+              }
+              await hold.all;
+            }
+            return Response.json({
+              issuer: origin,
+              registration_endpoint: `${origin}/register`,
+              device_authorization_endpoint: `${origin}/device`,
+              token_endpoint: `${origin}/token`,
+              revocation_endpoint: `${origin}/revoke`,
+              userinfo_endpoint: `${origin}/userinfo`,
+              grant_types_supported: [
+                "urn:ietf:params:oauth:grant-type:device_code",
+              ],
+            });
+          case "/register": {
+            const body = (await request.json()) as { client_name: string };
+            registeredNames.push(body.client_name);
+            const clientId = `client-${registeredNames.length}`;
+            known.add(clientId);
+            if (registeredNames.length >= registerBarrier) {
+              releaseRegistrations();
+            }
+            await registrationsArrived;
+            await delay(registrationDelayMs);
+            return Response.json(
+              { client_id: clientId, client_secret: `secret-${clientId}` },
+              { status: 201 }
+            );
+          }
+          case "/device": {
+            const { client_id } = (await request.json()) as {
+              client_id: string;
+            };
+            deviceClientIds.push(client_id);
+            if (!known.has(client_id)) {
+              await delay(rejectionDelaysMs[rejections++] ?? 0);
+              return Response.json(
+                {
+                  error: "invalid_client",
+                  error_description: "Unknown client_id",
+                },
+                { status: 400 }
+              );
+            }
+            return Response.json({
+              device_code: "test-device",
+              user_code: "TEST-CODE",
+              verification_uri: `${origin}/approve`,
+              expires_in: 900,
+              interval: 1,
+            });
+          }
+          case "/token":
+            return Response.json({
+              access_token: "test-access",
+              refresh_token: "test-refresh",
+              expires_in: 3600,
+            });
+          case "/revoke":
+            return new Response(null, { status: 200 });
+          case "/userinfo":
+            return Response.json({
+              sub: "test-user",
+              email: "test@example.com",
+            });
+          default:
+            return new Response("Not found", { status: 404 });
+        }
+      },
+    });
+    const lobu = async (...args: string[]) => {
+      const child = spawn("node", [cli, ...args], {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          HOME: scratch,
+          LOBU_API_URL: server.url.origin,
+          LOBU_CONTEXT: "lobu",
+          LOBU_API_TOKEN: "",
+          CI: undefined,
+        },
+      });
+      let output = "";
+      child.stdout.on("data", (chunk) => {
+        output += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        output += chunk;
+      });
+      const exitCode = await new Promise<number | null>((done, reject) => {
+        child.on("error", reject);
+        child.on("close", done);
+      });
+      expect({ args, exitCode, output }).toMatchObject({ exitCode: 0 });
+    };
+    try {
+      await run({
+        lobu,
+        registeredNames,
+        deviceClientIds,
+        forget: (clientId) => known.delete(clientId),
+        holdDiscovery: (count) => {
+          let release: () => void = () => undefined;
+          const all = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          discoveryHold = { remaining: count, release, all };
+        },
+        configFile: (name) => join(scratch, ".config/lobu", name),
+      });
+    } finally {
+      server.stop(true);
+      await rm(scratch, { recursive: true, force: true });
+    }
+  }
+
+  async function savedClientId(configFile: (name: string) => string) {
+    const saved = JSON.parse(
+      await readFile(configFile("credentials.json"), "utf8")
+    );
+    return saved.contexts.lobu.oauth.clientId as string;
+  }
+
+  test("a logout between two logins keeps one registration", async () => {
+    await withIssuer(async ({ lobu, registeredNames, configFile }) => {
+      await lobu("login");
+      await lobu("logout");
+      await expect(readFile(configFile("credentials.json"))).rejects.toThrow();
+      await lobu("login");
+
+      expect(registeredNames).toEqual(["Lobu CLI"]);
+      expect(await savedClientId(configFile)).toBe("client-1");
+      // The kept registration carries a client secret, so it is as private as
+      // the credentials file.
+      const saved = await readdir(configFile("oauth-clients"));
+      expect(saved).toHaveLength(1);
+      expect(
+        (await stat(join(configFile("oauth-clients"), saved[0]))).mode & 0o777
+      ).toBe(0o600);
+    });
+  }, 45_000);
+
+  test("a registration the issuer no longer knows is replaced exactly once", async () => {
+    await withIssuer(
+      async ({
+        lobu,
+        registeredNames,
+        deviceClientIds,
+        forget,
+        configFile,
+      }) => {
+        await lobu("login");
+        forget("client-1");
+        await lobu("login", "--force");
+
+        expect(registeredNames).toEqual(["Lobu CLI", "Lobu CLI"]);
+        expect(deviceClientIds).toEqual(["client-1", "client-1", "client-2"]);
+        expect(await savedClientId(configFile)).toBe("client-2");
+
+        // The replacement is what later logins reuse.
+        await lobu("logout");
+        await lobu("login");
+        expect(registeredNames).toHaveLength(2);
+        expect(await savedClientId(configFile)).toBe("client-2");
+      }
+    );
+  }, 60_000);
+
+  test("each client name keeps its own registration", async () => {
+    await withIssuer(async ({ lobu, registeredNames, configFile }) => {
+      await lobu("login");
+      await lobu(
+        "login",
+        "--force",
+        "--client-name",
+        "Market pipeline supervisor"
+      );
+      expect(await savedClientId(configFile)).toBe("client-2");
+      await lobu("login", "--force");
+
+      expect(registeredNames).toEqual([
+        "Lobu CLI",
+        "Market pipeline supervisor",
+      ]);
+      expect(await savedClientId(configFile)).toBe("client-1");
+    });
+  }, 60_000);
+
+  test("concurrent logins under different client names keep every registration", async () => {
+    const names = [
+      "Lobu CLI",
+      "Market pipeline supervisor",
+      "Nightly digest",
+      "Inbox triage",
+    ];
+    await withIssuer(
+      async ({ lobu, registeredNames }) => {
+        await Promise.all(
+          names.map((name) => lobu("login", "--force", "--client-name", name))
+        );
+        expect([...registeredNames].sort()).toEqual([...names].sort());
+
+        for (const name of names) {
+          await lobu("login", "--force", "--client-name", name);
+        }
+        expect(registeredNames).toHaveLength(names.length);
+      },
+      { registerBarrier: names.length }
+    );
+  }, 90_000);
+
+  test("concurrent logins under one client name register once", async () => {
+    await withIssuer(
+      async ({ lobu, registeredNames, deviceClientIds, holdDiscovery }) => {
+        holdDiscovery(2);
+        await Promise.all([
+          lobu("login", "--context", "first"),
+          lobu("login", "--context", "second"),
+        ]);
+
+        expect(registeredNames).toEqual(["Lobu CLI"]);
+        expect(deviceClientIds).toEqual(["client-1", "client-1"]);
+      },
+      { registrationDelayMs: 500 }
+    );
+  }, 45_000);
+
+  test("a late rejection keeps the replacement another login saved", async () => {
+    await withIssuer(
+      async ({
+        lobu,
+        registeredNames,
+        deviceClientIds,
+        forget,
+        holdDiscovery,
+        configFile,
+      }) => {
+        await lobu("login");
+        forget("client-1");
+        holdDiscovery(2);
+        await Promise.all([
+          lobu("login", "--context", "first"),
+          lobu("login", "--context", "second"),
+        ]);
+
+        // Both offered client-1 before either rejection arrived. The first
+        // rejection registered client-2; the late one found it saved and used
+        // it instead of registering again.
+        expect(registeredNames).toEqual(["Lobu CLI", "Lobu CLI"]);
+        expect([...deviceClientIds].sort()).toEqual([
+          "client-1",
+          "client-1",
+          "client-1",
+          "client-2",
+          "client-2",
+        ]);
+        const dir = configFile("oauth-clients");
+        const files = await readdir(dir);
+        expect(files).toHaveLength(1);
+        expect(
+          JSON.parse(await readFile(join(dir, files[0]), "utf8")).clientId
+        ).toBe("client-2");
+      },
+      { rejectionDelaysMs: [500, 1500] }
+    );
+  }, 45_000);
 });
