@@ -460,6 +460,126 @@ export class OAuthClientsStore {
   }
 
   /**
+   * Remove a registration an organization no longer uses from its connected-
+   * apps inventory, the explicit end of a revoked or expired login.
+   *
+   * The inventory lists a registration for as long as the organization is its
+   * home or any token row, live or dead, still names it, so a finished login
+   * otherwise stays listed as disconnected forever. This drops the
+   * organization from those dead rows: a row that names another organization
+   * too only loses this one, and the rest are deleted. The registration row
+   * itself stays, because other organizations and the app's own cached client
+   * ID may still use it, and events keep naming it.
+   *
+   * Refuses with `connected`, changing nothing, while the organization holds a
+   * live token or an unexpired code, for any user. It takes the registration
+   * mutex every token-issuing path takes, so no grant can land between that
+   * check and the removal. When the same app authorizes again, its new grant
+   * lists it as connected.
+   */
+  async forgetClientForOrganization(params: {
+    clientId: string;
+    organizationId: string;
+    removedBy: string | null;
+  }): Promise<'forgotten' | 'connected' | 'absent'> {
+    const { clientId, organizationId } = params;
+    const organization = pgTextArray([organizationId]);
+    return this.sql.begin(async (tx) => {
+      const [client] = await tx<{ client_name: string | null; software_id: string | null }>`
+        SELECT client_name, software_id FROM oauth_clients WHERE id = ${clientId} FOR UPDATE
+      `;
+      if (!client) return 'absent';
+
+      const [grant] = await tx<{ live: boolean }>`
+        SELECT (
+          EXISTS (
+            SELECT 1 FROM oauth_tokens
+            WHERE client_id = ${clientId}
+              AND (organization_id = ${organizationId} OR granted_organization_ids @> ${organization}::text[])
+              AND revoked_at IS NULL
+              AND expires_at > NOW()
+          )
+          OR EXISTS (
+            SELECT 1 FROM oauth_authorization_codes
+            WHERE client_id = ${clientId}
+              AND (organization_id = ${organizationId} OR granted_organization_ids @> ${organization}::text[])
+              AND expires_at > NOW()
+          )
+          OR EXISTS (
+            SELECT 1 FROM oauth_device_codes
+            WHERE client_id = ${clientId}
+              AND (organization_id = ${organizationId} OR granted_organization_ids @> ${organization}::text[])
+              AND status IN ('pending', 'approved')
+              AND expires_at > NOW()
+          )
+        ) AS live
+      `;
+      if (grant.live) return 'connected';
+
+      // A legacy row without a grant snapshot names only its organization_id.
+      const narrowed = await tx<{ user_id: string; created_at: Date }>`
+        UPDATE oauth_tokens
+        SET
+          granted_organization_ids = array_remove(granted_organization_ids, ${organizationId}),
+          organization_id = NULLIF(organization_id, ${organizationId})
+        WHERE client_id = ${clientId}
+          AND (organization_id = ${organizationId} OR granted_organization_ids @> ${organization}::text[])
+          AND cardinality(array_remove(
+            array_remove(COALESCE(granted_organization_ids, ARRAY[]::text[]) || organization_id, ${organizationId}),
+            NULL
+          )) > 0
+        RETURNING user_id, created_at
+      `;
+      const deleted = await tx<{ user_id: string; created_at: Date }>`
+        DELETE FROM oauth_tokens
+        WHERE client_id = ${clientId}
+          AND (organization_id = ${organizationId} OR granted_organization_ids @> ${organization}::text[])
+        RETURNING user_id, created_at
+      `;
+      const detached = await tx`
+        UPDATE oauth_clients SET organization_id = NULL, updated_at = NOW()
+        WHERE id = ${clientId} AND organization_id = ${organizationId}
+        RETURNING id
+      `;
+      if (narrowed.length === 0 && deleted.length === 0 && detached.length === 0) {
+        return 'absent';
+      }
+      // Without a live grant these sessions can no longer authenticate; drop
+      // them so nothing in the organization still shows the app as active.
+      await tx`
+        DELETE FROM mcp_sessions
+        WHERE client_id = ${clientId} AND organization_id = ${organizationId}
+      `;
+
+      // The token rows were the only record of who granted the app access and
+      // when; the audit event carries that forward.
+      const grants = [...narrowed, ...deleted];
+      // A long-lived login leaves a token pair per refresh, so no spread here.
+      const lastGrantAt = grants.reduce(
+        (latest, row) => Math.max(latest, new Date(row.created_at).getTime()),
+        0
+      );
+      await recordLifecycleEvent(
+        {
+          organizationId,
+          entityType: 'client',
+          op: 'deleted',
+          entityId: clientId,
+          summary: `Connected app "${client.client_name || clientId}" removed`,
+          extra: {
+            software_id: client.software_id,
+            granted_by_user_ids: [...new Set(grants.map((row) => row.user_id))],
+            last_granted_at: lastGrantAt > 0 ? new Date(lastGrantAt).toISOString() : null,
+          },
+          createdBy: params.removedBy,
+        },
+        tx
+      );
+      return 'forgotten';
+    });
+  }
+
+  /**
    * Widen one person's live login for a client: add a workspace to its grant
    * and, when `level` is higher, raise its MCP scope. The mirror of
    * {@link revokeClientForOrganization}: it edits the live token rows (and any
