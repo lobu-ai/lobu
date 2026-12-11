@@ -133,6 +133,7 @@ const all = {
   chromeExt: "true",
   mac: "true",
   connector: "true",
+  tooling: "true",
 };
 const none = Object.fromEntries(Object.keys(all).map((key) => [key, "false"]));
 
@@ -200,11 +201,39 @@ describe("CI executes the complete event diff", () => {
       "packages/plugin-api/src/index.ts",
       { ...none, packages: "true", connector: "true" },
     ],
-    ["scripts/ci-paths.mjs", { ...all, frontend: "false" }],
+    ["scripts/ci-paths.mjs", { ...all, frontend: "false", tooling: "false" }],
+    // Review, land and UI-review tooling run only on developer machines and
+    // in their own tests, which live in `unit` and format-lint.
+    ["scripts/lib/review-reviewer.sh", { ...none, tooling: "true" }],
+    ["scripts/lib/__tests__/review-skip.test.sh", { ...none, tooling: "true" }],
+    ["scripts/land.sh", { ...none, tooling: "true" }],
+    ["scripts/ui-review.ts", { ...none, tooling: "true" }],
+    // Any other script keeps every suite that can consume it.
+    [
+      "scripts/build-packages.mjs",
+      { ...none, packages: "true", connector: "true" },
+    ],
   ])("selects the consumers of %s", (path, expected) => {
     const { cwd, base } = fixture();
     commit(cwd, path as string);
     expect(filter(cwd, base)).toEqual(expected);
+  });
+
+  it("runs every suite when tooling changes alongside runtime code", () => {
+    const { cwd, base } = fixture();
+    commit(cwd, "scripts/lib/review-reviewer.sh");
+    commit(cwd, "packages/server/src/server.ts");
+    expect(filter(cwd, base, "pull_request")).toEqual({
+      ...none,
+      packages: "true",
+      tooling: "true",
+    });
+  });
+
+  it("still runs the tests of the tooling it skips the suites for", () => {
+    // `bun test scripts` in `unit` is the only CI run of the review and land
+    // TypeScript tests, so the job must not be gated on `packages` alone.
+    expect(ci.jobs.unit!.if).toContain("needs.paths.outputs.tooling == 'true'");
   });
 
   it("includes every commit in a multi-commit push", () => {

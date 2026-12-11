@@ -21,6 +21,35 @@ const groups = {
   },
 };
 
+// Developer and agent workflow tooling: the review gate, landing, UI-review
+// proof and task worktrees. Nothing in the runtime, the backend integration
+// suites, the frontend build or the connector images runs these. Their own
+// tests run in `unit` (`bun test scripts`) and in format-lint's shell tests,
+// so a change confined to them selects `tooling` rather than every suite.
+// Listed by exact path or file-name prefix; anything unlisted under scripts/
+// keeps full coverage.
+const devToolingFiles = new Set([
+  "scripts/review.sh",
+  "scripts/land.sh",
+  "scripts/ctx.sh",
+  "scripts/task-setup.sh",
+  "scripts/task-clean.sh",
+  "scripts/ui-review.ts",
+  "scripts/ui-review-agent.sh",
+  "scripts/lib/ui-review-proof.ts",
+  "scripts/__tests__/land-command.test.ts",
+  "scripts/__tests__/review-output-schema.test.ts",
+  "scripts/__tests__/ui-review-command.test.ts",
+  "scripts/__tests__/ui-review-proof.test.ts",
+]);
+const devToolingPrefixes = [
+  "scripts/lib/review-",
+  "scripts/lib/__tests__/review-",
+];
+const isDevTooling = (path) =>
+  devToolingFiles.has(path) ||
+  devToolingPrefixes.some((prefix) => path.startsWith(prefix));
+
 function changedPaths() {
   const { EVENT_NAME, BASE_SHA, BEFORE_SHA } = process.env;
   const base = EVENT_NAME === "pull_request" ? BASE_SHA : BEFORE_SHA;
@@ -62,8 +91,14 @@ if (!patterns || !process.env.GITHUB_OUTPUT) {
   );
 }
 const changed = changedPaths();
-for (const [key, pattern] of Object.entries(patterns)) {
-  const selected =
-    changed === null || changed.some((path) => pattern.test(path));
+const consumed = changed?.filter((path) => !isDevTooling(path)) ?? null;
+const selections = Object.entries(patterns).map(([key, pattern]) => [
+  key,
+  consumed === null || consumed.some((path) => pattern.test(path)),
+]);
+if (process.argv[2] === "suites") {
+  selections.push(["tooling", changed === null || changed.some(isDevTooling)]);
+}
+for (const [key, selected] of selections) {
   appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${selected}\n`);
 }
