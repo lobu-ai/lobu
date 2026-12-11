@@ -239,6 +239,10 @@ const issue = defineEntityType({
     sample_trace_id: text("Sample trace"),
     observed_at: time("Counters observed at"),
     escalated_at: time("Escalated at"),
+    status_changed_at: time(
+      "Status changed at",
+      "When the tracker last wrote or observed a status change"
+    ),
     regressed_at: time("Regressed at"),
     resolved_at: time("Resolved at"),
     resolution: Type.Optional(

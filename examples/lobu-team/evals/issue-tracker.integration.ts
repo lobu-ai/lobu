@@ -113,6 +113,10 @@ it("creates, refreshes and regresses one issue per fingerprint without touching 
       seen_24h: 4,
     },
   });
+  // Every status write is stamped in the same write, alerted or not.
+  expect(
+    Date.parse(created.metadata.status_changed_at as string)
+  ).toBeGreaterThan(Date.parse(created.metadata.first_seen as string));
 
   // An agent triages and a person resolves it; the next run only refreshes.
   const resolvedAt = new Date(Date.now() - 60_000).toISOString();
@@ -147,6 +151,9 @@ it("creates, refreshes and regresses one issue per fingerprint without touching 
     resolved_at: resolvedAt,
     last_release: "rel-b",
   });
+  expect(after[0].metadata.status_changed_at).toBe(
+    after[0].metadata.regressed_at
+  );
 
   // Moved back to resolved on the board: only status changes. The run stamps
   // the resolution instead of re-alerting off the stale resolved_at.
@@ -157,6 +164,10 @@ it("creates, refreshes and regresses one issue per fingerprint without touching 
   expect(await run(false)).toMatchObject({ created: 0, updated: 1, alerts: 0 });
   const [reResolved] = await issues();
   expect(reResolved.metadata.status).toBe("resolved");
+  // The board's move is observed by this run, which stamps when it saw it.
+  expect(reResolved.metadata.status_changed_at).toBe(
+    reResolved.metadata.resolved_at
+  );
   expect(Date.parse(reResolved.metadata.resolved_at as string)).toBeGreaterThan(
     Date.parse(reResolved.metadata.regressed_at as string)
   );
