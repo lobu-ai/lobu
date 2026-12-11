@@ -1115,7 +1115,7 @@ describe("external lane stall", () => {
     ).toHaveLength(4);
   });
 
-  test("two, chronically stale or agent/device-assigned Automations never page", () => {
+  test("two, chronically stale, or assigned and never externally claimed Automations do not page", () => {
     const [a, b] = stalled as [HealthResource, HealthResource];
     expect(lane([a, b])).toEqual([]);
     for (const state of [
@@ -1125,6 +1125,13 @@ describe("external lane stall", () => {
       { next_run_at: ago(0.5) },
     ])
       expect(lane([a, b, job(3, state)])).toEqual([]);
+    // An agent-owned Automation that external clients claim is on the lane.
+    const claimed = job(3, { unassigned: false, external_claimed: true });
+    expect(lane([a, b, claimed])).toHaveLength(1);
+    // And while it is overdue, the lane has not recovered.
+    const open = laneIssue({ status: "ongoing" });
+    const healthy = job(4, { next_run_at: ago(-1), success_at: ago(0.1) });
+    expect(lane([claimed, healthy], [open])).toEqual([]);
   });
 
   test("active execution leases keep overdue cursors out of the stall count", () => {

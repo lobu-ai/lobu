@@ -484,7 +484,7 @@ it("files silent overdue work in owned scope and requires successful recovery", 
 });
 
 it("pages once when recently claimed external Automations stop being claimed", async () => {
-  const { ctx, org } = await seedOwnerContext();
+  const { ctx, org, user } = await seedOwnerContext();
   const sdk = buildClientSDK(ctx, {
     JWT_SECRET: "synthetic-external-lane-test-signing-key",
   } as Env);
@@ -547,6 +547,13 @@ it("pages once when recently claimed external Automations stop being claimed", a
     if (!("run_id" in claim)) throw new Error("Expected an external claim");
     runIds.push(Number(claim.run_id));
   }
+  // An agent-owned Automation stays on the lane while external clients claim it.
+  const agent = await createTestAgent({
+    organizationId: org.id,
+    ownerUserId: user.id,
+  });
+  await sql`UPDATE automations SET managed_agent_id = ${agent.agentId}
+    WHERE id = ${ids[0]!}`;
   await trackIssues(context, client, { health });
   expect(await lane()).toBeUndefined();
   expect(await pages()).toHaveLength(0);

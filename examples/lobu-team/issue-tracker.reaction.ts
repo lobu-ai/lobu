@@ -59,7 +59,11 @@ WITH owned AS (
         WHERE r.automation_id = a.id AND r.organization_id = a.organization_id
           AND r.run_type = 'automation' AND r.status IN ('claimed', 'running')
           AND r.expires_at > CURRENT_TIMESTAMP),
-      'unassigned', a.managed_agent_id IS NULL AND a.device_worker_id IS NULL)
+      'unassigned', a.managed_agent_id IS NULL AND a.device_worker_id IS NULL,
+      'external_claimed', EXISTS (SELECT 1 FROM runs r
+        WHERE r.automation_id = a.id AND r.organization_id = a.organization_id
+          AND r.run_type = 'automation' AND r.claimed_by LIKE 'external:%'
+          AND r.created_at > CURRENT_TIMESTAMP - INTERVAL '7 days'))
   FROM automations a JOIN owned o ON o.id = a.organization_id WHERE a.status = 'active'
   UNION ALL
   SELECT o.slug, o.id, 'feed', f.id::text, COALESCE(f.display_name, f.feed_key),
@@ -111,15 +115,18 @@ export interface HealthResource {
     active_run?: boolean;
     /** No managed agent and no device pin. */
     unassigned?: boolean;
+    /** An external MCP client claimed one of its runs in the last week. */
+    external_claimed?: boolean;
   };
 }
 
-/** External MCP clients claim Automations with no agent and no device. The
- * server's externalAutomationPredicate also reads the executor kind, but that
- * lives in execution_config beside script bodies, which the health source's
- * allowlist role does not grant. An explicit external executor with an agent
- * assigned is missed here; enough unassigned ones stall in a lane outage. */
-const runsExternally = (s: HealthResource["state"]) => s.unassigned === true;
+/** External MCP clients claim Automations with no agent and no device, and
+ * agent-owned ones whose executor is external. That executor kind lives in
+ * execution_config beside script bodies, which the health source's allowlist
+ * role does not grant, so the claims themselves identify those. The window
+ * matches the stall's recent-success window: a stalled one was claimed then. */
+const runsExternally = (s: HealthResource["state"]) =>
+  s.unassigned === true || s.external_claimed === true;
 
 /** One issue for the whole external lane: every external client stopped claiming. */
 const EXTERNAL_LANE = {
