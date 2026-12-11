@@ -40,6 +40,8 @@ import {
   CANDIDATE_VECTOR_LIMIT,
   COLLAPSE_POOL_FACTOR,
   COLLAPSE_POOL_MAX,
+  KEYWORD_RANK_HALF,
+  KEYWORD_STATISTICS_ROWS,
   QUERY_WORD_LIMIT,
   SUBSTRING_QUERY_MAX_CHARS,
   SUBSTRING_RECALL_LOCK_NAMESPACE,
@@ -546,7 +548,6 @@ export async function searchContentBySingleQuery(
           ${orgScope.sql}${entityTypesClause.sql}`;
 
   const textDocumentExpr = buildSearchDocumentExpr('f');
-  const resultDocumentExpr = buildSearchDocumentExpr('fi');
   // A query past SUBSTRING_QUERY_MAX_CHARS has no substring arm: no row holds
   // it verbatim, and the trigram scan reads every trigram's matches to say so.
   // Escape user text before adding the surrounding wildcards. Use ! as the
@@ -596,20 +597,61 @@ export async function searchContentBySingleQuery(
   const searchWhereSQL = `${matchCondition}
           AND ${standardFiltersSQL}`;
 
-  // Text relevance in [0, 1]: half substring match, half full-text rank.
-  // For hybrid search, discount repeated matches in long documents before
-  // bounding the rank with rank / (rank + 1). Use the same length adjustment
-  // before the full-text candidate cap so focused matches reach this blend.
+  // Text relevance in [0, 1]: the row's keyword rank (`keywordRankCtes`), and
+  // at least half for a row that holds the whole query verbatim.
+  // For hybrid search, discount repeated matches in long documents. Use the
+  // same length adjustment before the full-text candidate cap so focused
+  // matches reach this blend.
   const lengthNormalization = 1; // Divide by 1 + log(document length).
-  const boundedNormalization = 32;
-  const rankNormalization = hasEmbedding
-    ? lengthNormalization | boundedNormalization
-    : boundedNormalization;
+  const rankNormalization = hasEmbedding ? lengthNormalization : 0;
   const rankedSubstringMatch = hasEmbedding ? 'fi.substring_match' : substringMatchFor('fi');
   const textRankExpr = `
-    (CASE WHEN LENGTH($1) > 0 AND ${rankedSubstringMatch} THEN 0.5 ELSE 0.0 END)
-    + CASE WHEN LENGTH($1) > 0 THEN 0.5 * COALESCE(ts_rank_cd(${resultDocumentExpr}, ${queryTsquery}, ${rankNormalization}), 0) ELSE 0 END
+    (CASE WHEN LENGTH($1) > 0 AND ${rankedSubstringMatch} THEN 0.5 + 0.5 * fi.keyword_rank ELSE fi.keyword_rank END)
   `;
+  // Keyword rank of every row in `source`, in [0, 1), as `target.keyword_rank`.
+  // Each query word adds its rank in the row, weighted by how few rows hold
+  // the word next to the query's rarest word: a name or a number most rows
+  // lack counts in full, a word most of them share for little. The sum is
+  // bounded with sum / (sum + KEYWORD_RANK_HALF).
+  // The word weights are counted on at most KEYWORD_STATISTICS_ROWS rows spread
+  // over the id space, which keeps that pass constant while every row is still
+  // ranked. OFFSET 0 keeps each subquery from being flattened into its
+  // consumer, where the count and the rank would run once per reference.
+  const keywordRankCtes = (source: string, target: string) => `keyword_statistics AS MATERIALIZED (
+        SELECT src.search_tsv
+        FROM ${source} src
+        ORDER BY (src.id % 997), src.id
+        LIMIT ${KEYWORD_STATISTICS_ROWS}
+      ),
+      query_words AS MATERIALIZED (
+        SELECT word.query, (word.rarity / MAX(word.rarity) OVER ())::float8 AS weight
+        FROM (
+          SELECT lexeme.query,
+            LN(1 + (rows.total - lexeme.matches + 0.5) / (lexeme.matches + 0.5)) AS rarity
+          FROM (
+            SELECT l.query,
+              (SELECT COUNT(*) FROM keyword_statistics ks WHERE ks.search_tsv @@ l.query) AS matches
+            FROM (
+              SELECT quote_literal(lexeme)::tsquery AS query
+              FROM unnest(tsvector_to_array(to_tsvector('english',
+                translate(COALESCE($${baseParamIdx}::text, ''), '|', ' ')))) AS lexeme
+            ) l
+            OFFSET 0
+          ) lexeme
+          CROSS JOIN (SELECT COUNT(*) AS total FROM keyword_statistics) rows
+        ) word
+      ),
+      ${target} AS (
+        SELECT ranked.*,
+          COALESCE(ranked.keyword_score / (ranked.keyword_score + ${KEYWORD_RANK_HALF}), 0) AS keyword_rank
+        FROM (
+          SELECT src.*,
+            (SELECT SUM(qw.weight * ts_rank(src.search_tsv, qw.query, ${rankNormalization}))
+              FROM query_words qw) AS keyword_score
+          FROM ${source} src
+          OFFSET 0
+        ) ranked
+      )`;
   let similarityExpr: string;
   let combinedScoreExpr: string;
   let searchExtraColumns: string;
@@ -825,19 +867,22 @@ export async function searchContentBySingleQuery(
           AND iwf.run_id = $6::int
         WHERE ${whereSql}`;
   const exactFilteredIdsBody = filteredIdsSelect(searchWhereSQL);
-  const nonDateFilteredIdsCteSql = `filtered_ids AS (
+  // A score search ranks every matched row, so each one gets a keyword rank.
+  const matchedIdsCteSql = `matched_ids AS (
         ${
           useCandidatePath
             ? filteredIdsSelect(standardFiltersSQL, 'JOIN search_candidates sc ON sc.id = f.id')
             : exactFilteredIdsBody
         }
       )`;
+  const nonDateFilteredIdsCteSql = `${matchedIdsCteSql},
+      ${keywordRankCtes('matched_ids', 'filtered_ids')}`;
 
   // An opted-out caller skips the exact count; the column stays (NULL) so the
   // final select's shape does not depend on the option.
   const fullCountCteSql = includeTotal
     ? `full_count AS (
-        SELECT COUNT(*) as total_count FROM filtered_ids
+        SELECT COUNT(*) as total_count FROM ${useDateFeed ? 'filtered_ids' : 'matched_ids'}
       )`
     : `full_count AS (
         SELECT NULL::bigint as total_count
@@ -858,7 +903,7 @@ export async function searchContentBySingleQuery(
   const collapsePoolLimit = Math.min(validatedLimit * COLLAPSE_POOL_FACTOR, COLLAPSE_POOL_MAX);
   const collapsedIdsCteSql = collapseIdentical
     ? `collapsed_ids AS (
-        SELECT pool.id, pool.score, pool.occurred_at, pool.created_at, pool.title, pool.payload_text, pool.best_sim, pool.substring_match, pool.search_tsv
+        SELECT pool.id, pool.score, pool.occurred_at, pool.created_at, pool.title, pool.payload_text, pool.best_sim, pool.substring_match, pool.search_tsv, pool.keyword_rank
         FROM (
           SELECT ranked.*, ROW_NUMBER() OVER (
             PARTITION BY ranked.title, ranked.payload_text,
@@ -917,12 +962,22 @@ export async function searchContentBySingleQuery(
         LIMIT ${validatedLimit}
       )`;
 
+  // The date feed orders by time, so it ranks only the page it returns, and
+  // weighs the query's words on that page.
   const querySQL = useDateFeed
     ? `
       WITH RECURSIVE filtered_ids AS (
         ${exactFilteredIdsBody}
       ),
       ${fullCountCteSql},
+      page_ids AS (
+        SELECT fi.*
+        FROM filtered_ids fi
+        WHERE 1=1 ${cursorClause.sql}
+        ORDER BY ${buildDateCandidateOrderBy(cursor, 'fi')}
+        LIMIT $${limitParamIdx}
+      ),
+      ${keywordRankCtes('page_ids', 'ranked_page')},
       candidate_set AS (
         SELECT
           fi.id,
@@ -931,10 +986,7 @@ export async function searchContentBySingleQuery(
           ${textRankExpr} as text_rank,
           ${similarityExpr} as similarity,
           ${combinedScoreExpr} as combined_score
-        FROM filtered_ids fi
-        WHERE 1=1 ${cursorClause.sql}
-        ORDER BY ${buildDateCandidateOrderBy(cursor, 'fi')}
-        LIMIT $${limitParamIdx}
+        FROM ranked_page fi
       ),
       result_set AS (
         SELECT
@@ -1018,8 +1070,8 @@ export async function searchContentBySingleQuery(
     // ever runs on the exact path: no search_candidates CTE, and params end
     // before the cursor/limit/offset tail.
     const countSQL = `
-      WITH RECURSIVE ${nonDateFilteredIdsCteSql}
-      SELECT COUNT(*) as total_count FROM filtered_ids`;
+      WITH RECURSIVE ${matchedIdsCteSql}
+      SELECT COUNT(*) as total_count FROM matched_ids`;
     const countParams = queryParams.slice(0, cursorBaseParamIdx - 1);
     const countRows = await boundedQuery(sql, countSQL, countParams, exactRead);
     emptyPageTotal = parseInt(String(countRows[0]?.total_count ?? '0'), 10);
