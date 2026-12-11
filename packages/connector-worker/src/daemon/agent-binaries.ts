@@ -56,13 +56,14 @@ export function locateBinary(name: string, dirs?: string[]): string | null {
  * `searchDirs()`, so a CLI found there must resolve its own interpreter from
  * there too: npm/bun installs are `#!/usr/bin/env node` scripts, and a
  * GUI-launched daemon's minimal PATH has no `node` (the child exits 127).
- * Missing discovery dirs go first, as a login shell orders them; dirs the PATH
- * already lists keep their position.
+ * Missing discovery dirs are appended, in the order `locateBinary` searches:
+ * an interpreter the inherited PATH already resolves must keep winning over a
+ * different install under a fallback dir.
  */
 export function agentProcessPath(currentPath: string | undefined): string {
   const entries = (currentPath || '/usr/bin:/bin').split(':').filter(Boolean);
   const missing = searchDirs().filter((dir) => !entries.includes(dir));
-  return [...missing, ...entries].join(':');
+  return [...entries, ...missing].join(':');
 }
 
 /**
