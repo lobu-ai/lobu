@@ -13,6 +13,8 @@ export const HEALTH_SCOPE: Omit<HealthScope, "ownerUserId"> = {
   workspaces: [
     "buremba",
     "business-ontology-lab",
+    "emre-lorena-home",
+    "family-office",
     "funeral-business",
     "improvado-pilot",
     "legal",
