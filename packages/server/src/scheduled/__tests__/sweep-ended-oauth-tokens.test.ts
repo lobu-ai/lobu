@@ -7,7 +7,7 @@
  */
 
 import { beforeAll, beforeEach, describe, expect, test } from 'bun:test';
-import { getDb } from '../../db/client';
+import { getDb, pgTextArray } from '../../db/client';
 import {
   ensureDbForGatewayTests,
   resetTestDatabase,
@@ -77,7 +77,7 @@ describe('sweepEndedOAuthTokens', () => {
     await seedToken('rotated-parent', { expiresInDays: 59, revokedDaysAgo: 31, rotated: true });
     await seedToken('live-child', { expiresInDays: 59, parentTokenId: 'rotated-parent' });
 
-    const deleted = await sweepEndedOAuthTokens();
+    const result = await sweepEndedOAuthTokens();
 
     expect(await remainingTokens()).toEqual([
       { id: 'expired-5d', parent_token_id: null },
@@ -85,7 +85,7 @@ describe('sweepEndedOAuthTokens', () => {
       { id: 'live-child', parent_token_id: null },
       { id: 'revoked-5d', parent_token_id: null },
     ]);
-    expect(deleted).toBe(3);
+    expect(result.deletedTokens).toBe(3);
   });
 
   test('keeps deleting in batches until no ended token remains', async () => {
@@ -94,9 +94,54 @@ describe('sweepEndedOAuthTokens', () => {
       await seedToken(`expired-${i}`, { expiresInDays: -40 });
     }
 
-    const deleted = await sweepEndedOAuthTokens(3);
+    const result = await sweepEndedOAuthTokens(3);
 
     expect(await remainingTokens()).toEqual([{ id: 'live', parent_token_id: null }]);
-    expect(deleted).toBe(7);
+    expect(result.deletedTokens).toBe(7);
+  });
+
+  test('detaches a workspace-homed app the sweep leaves with nothing, and only that app', async () => {
+    // A homed app stays on its workspace's Agents list after its last token
+    // row is swept, but the list takes its owner from those rows. Without
+    // them it shows as an ownerless entry that "Remove all" cannot group, so
+    // the sweep ends the home too, as Remove does. A new grant re-homes it.
+    const sql = getDb();
+    await sql`
+      INSERT INTO organization (id, name, slug)
+      VALUES ('sweep-org', 'sweep-org', 'sweep-org')
+    `;
+    const apps = ['swept', 'keeps-recent-token', 'pending-device-code', 'unhomed'];
+    for (const app of apps) {
+      await sql`
+        INSERT INTO oauth_clients (id, redirect_uris, client_name, token_endpoint_auth_method, organization_id)
+        VALUES (${app}, '{}'::text[], ${app}, 'none', ${app === 'unhomed' ? null : 'sweep-org'})
+      `;
+    }
+    const token = (id: string, clientId: string, expiresInDays: number) => sql`
+      INSERT INTO oauth_tokens (id, token_type, token_hash, client_id, user_id, organization_id, expires_at)
+      VALUES (${id}, 'refresh', ${`hash-${id}`}, ${clientId}, ${USER_ID}, 'sweep-org',
+        now() + ${expiresInDays}::int * interval '1 day')
+    `;
+    await token('swept-old', 'swept', -40);
+    await token('recent-old', 'keeps-recent-token', -40);
+    await token('recent-new', 'keeps-recent-token', -5);
+    await token('pending-old', 'pending-device-code', -40);
+    await sql`
+      INSERT INTO oauth_device_codes (device_code, user_code, client_id, scope, expires_at)
+      VALUES ('pending-dc', 'PEND-0001', 'pending-device-code', 'mcp:read', now() + interval '10 minutes')
+    `;
+
+    const result = await sweepEndedOAuthTokens();
+
+    const homes = await sql`
+      SELECT id, organization_id FROM oauth_clients WHERE id = ANY(${pgTextArray(apps)}::text[]) ORDER BY id
+    `;
+    expect(homes).toEqual([
+      { id: 'keeps-recent-token', organization_id: 'sweep-org' },
+      { id: 'pending-device-code', organization_id: 'sweep-org' },
+      { id: 'swept', organization_id: null },
+      { id: 'unhomed', organization_id: null },
+    ]);
+    expect(result.detachedClients).toBe(1);
   });
 });
