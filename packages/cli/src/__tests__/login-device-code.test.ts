@@ -10,6 +10,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 // The artifact smoke runs this same flow against the isolated npm install.
@@ -197,16 +198,31 @@ describe("OAuth client registration across logins", () => {
       registeredNames: string[];
       deviceClientIds: string[];
       forget: (clientId: string) => void;
+      /** Answer the next `count` discoveries together, so those logins overlap. */
+      holdDiscovery: (count: number) => void;
       configFile: (name: string) => string;
     }) => Promise<void>,
-    // Hold registration answers until this many have arrived, so the logins
-    // that sent them save at the same moment.
-    { registerBarrier = 1 }: { registerBarrier?: number } = {}
+    {
+      // Hold registration answers until this many have arrived, so the logins
+      // that sent them save at the same moment.
+      registerBarrier = 1,
+      registrationDelayMs = 0,
+      // How long each `invalid_client` answer waits, in arrival order.
+      rejectionDelaysMs = [],
+    }: {
+      registerBarrier?: number;
+      registrationDelayMs?: number;
+      rejectionDelaysMs?: number[];
+    } = {}
   ) {
     const scratch = await mkdtemp(join(tmpdir(), "lobu-login-reuse-"));
     const registeredNames: string[] = [];
     const deviceClientIds: string[] = [];
     const known = new Set<string>();
+    let rejections = 0;
+    let discoveryHold:
+      | { remaining: number; release: () => void; all: Promise<void> }
+      | undefined;
     let releaseRegistrations: () => void = () => undefined;
     const registrationsArrived = new Promise<void>((resolve) => {
       releaseRegistrations = resolve;
@@ -218,6 +234,14 @@ describe("OAuth client registration across logins", () => {
         const { origin, pathname } = new URL(request.url);
         switch (pathname) {
           case "/.well-known/oauth-authorization-server":
+            if (discoveryHold) {
+              const hold = discoveryHold;
+              if (--hold.remaining === 0) {
+                discoveryHold = undefined;
+                hold.release();
+              }
+              await hold.all;
+            }
             return Response.json({
               issuer: origin,
               registration_endpoint: `${origin}/register`,
@@ -238,6 +262,7 @@ describe("OAuth client registration across logins", () => {
               releaseRegistrations();
             }
             await registrationsArrived;
+            await delay(registrationDelayMs);
             return Response.json(
               { client_id: clientId, client_secret: `secret-${clientId}` },
               { status: 201 }
@@ -249,6 +274,7 @@ describe("OAuth client registration across logins", () => {
             };
             deviceClientIds.push(client_id);
             if (!known.has(client_id)) {
+              await delay(rejectionDelaysMs[rejections++] ?? 0);
               return Response.json(
                 {
                   error: "invalid_client",
@@ -314,6 +340,13 @@ describe("OAuth client registration across logins", () => {
         registeredNames,
         deviceClientIds,
         forget: (clientId) => known.delete(clientId),
+        holdDiscovery: (count) => {
+          let release: () => void = () => undefined;
+          const all = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          discoveryHold = { remaining: count, release, all };
+        },
         configFile: (name) => join(scratch, ".config/lobu", name),
       });
     } finally {
@@ -416,4 +449,60 @@ describe("OAuth client registration across logins", () => {
       { registerBarrier: names.length }
     );
   }, 90_000);
+
+  test("concurrent logins under one client name register once", async () => {
+    await withIssuer(
+      async ({ lobu, registeredNames, deviceClientIds, holdDiscovery }) => {
+        holdDiscovery(2);
+        await Promise.all([
+          lobu("login", "--context", "first"),
+          lobu("login", "--context", "second"),
+        ]);
+
+        expect(registeredNames).toEqual(["Lobu CLI"]);
+        expect(deviceClientIds).toEqual(["client-1", "client-1"]);
+      },
+      { registrationDelayMs: 500 }
+    );
+  }, 45_000);
+
+  test("a late rejection keeps the replacement another login saved", async () => {
+    await withIssuer(
+      async ({
+        lobu,
+        registeredNames,
+        deviceClientIds,
+        forget,
+        holdDiscovery,
+        configFile,
+      }) => {
+        await lobu("login");
+        forget("client-1");
+        holdDiscovery(2);
+        await Promise.all([
+          lobu("login", "--context", "first"),
+          lobu("login", "--context", "second"),
+        ]);
+
+        // Both offered client-1 before either rejection arrived. The first
+        // rejection registered client-2; the late one found it saved and used
+        // it instead of registering again.
+        expect(registeredNames).toEqual(["Lobu CLI", "Lobu CLI"]);
+        expect([...deviceClientIds].sort()).toEqual([
+          "client-1",
+          "client-1",
+          "client-1",
+          "client-2",
+          "client-2",
+        ]);
+        const dir = configFile("oauth-clients");
+        const files = await readdir(dir);
+        expect(files).toHaveLength(1);
+        expect(
+          JSON.parse(await readFile(join(dir, files[0]), "utf8")).clientId
+        ).toBe("client-2");
+      },
+      { rejectionDelaysMs: [500, 1500] }
+    );
+  }, 45_000);
 });

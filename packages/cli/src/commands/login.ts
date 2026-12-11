@@ -25,7 +25,7 @@ import {
   revokeToken,
   startDeviceAuthorization,
 } from "../internal/oauth.js";
-import { loadOAuthClient, saveOAuthClient } from "../internal/oauth-clients.js";
+import { savedOrNewOAuthClient } from "../internal/oauth-clients.js";
 
 interface LoginOptions {
   token?: string;
@@ -425,7 +425,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
  * registered at the issuer under `clientName`, and register one only when there
  * is none. Logging out keeps the registration, so logging in again does not add
  * another app to the workspace. A registration the issuer refuses (deleted,
- * say) is dropped and replaced once.
+ * say) is replaced once, unless another login already replaced it.
  */
 async function authorizeDevice(params: {
   registrationEndpoint: string;
@@ -435,32 +435,30 @@ async function authorizeDevice(params: {
 }): Promise<{ client: RegisteredClient; authorization: DeviceAuthorization }> {
   const { registrationEndpoint, deviceAuthorizationEndpoint, clientName } =
     params;
-  const saved = await loadOAuthClient(registrationEndpoint, clientName);
-  if (saved) {
-    try {
-      const authorization = await startDeviceAuthorization(
-        deviceAuthorizationEndpoint,
-        saved
-      );
-      return { client: saved, authorization };
-    } catch (error) {
-      if (!isClientRejection(error)) throw error;
-      await saveOAuthClient(registrationEndpoint, clientName, null);
-    }
-  }
+  const clientFor = (rejected?: RegisteredClient) =>
+    savedOrNewOAuthClient(
+      registrationEndpoint,
+      clientName,
+      () => registerClient(registrationEndpoint, params.cliVersion, clientName),
+      rejected
+    );
 
-  const client = await registerClient(
-    registrationEndpoint,
-    params.cliVersion,
-    clientName
-  );
-  // Saved before the user approves: an abandoned login still reuses it later.
-  await saveOAuthClient(registrationEndpoint, clientName, client);
+  const client = await clientFor();
+  try {
+    const authorization = await startDeviceAuthorization(
+      deviceAuthorizationEndpoint,
+      client
+    );
+    return { client, authorization };
+  } catch (error) {
+    if (!isClientRejection(error)) throw error;
+  }
+  const replacement = await clientFor(client);
   const authorization = await startDeviceAuthorization(
     deviceAuthorizationEndpoint,
-    client
+    replacement
   );
-  return { client, authorization };
+  return { client: replacement, authorization };
 }
 
 /**

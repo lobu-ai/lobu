@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { readFile, rm } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { atomicWriteFile } from "@lobu/core";
+import lockfile from "proper-lockfile";
 import { LOBU_CONFIG_DIR } from "./context.js";
 import type { RegisteredClient } from "./oauth.js";
 
@@ -13,11 +14,8 @@ import type { RegisteredClient } from "./oauth.js";
  * registration on the workspace's Agents page as a disconnected app. A
  * registration belongs to the issuer that minted it, and `--client-name` asks
  * for one of its own, so each (registration endpoint, client name) pair gets
- * its own file. Concurrent logins under different names then never rewrite
- * each other's entry; two racing under the same name can each register, which
- * costs one extra registration and nothing else. Files are written with the
- * same 0600 permissions as credentials.json because a registration can carry a
- * client secret.
+ * its own file, written by atomic rename with the same 0600 permissions as
+ * credentials.json because a registration can carry a client secret.
  */
 const OAUTH_CLIENTS_DIR = join(LOBU_CONFIG_DIR, "oauth-clients");
 
@@ -38,18 +36,67 @@ function registrationFile(
   return join(OAUTH_CLIENTS_DIR, `${key}.json`);
 }
 
+/**
+ * The registration saved for this issuer and client name, else a new one from
+ * `register`, saved before returning. Pass `rejected` once the issuer refused
+ * that client: it is replaced only if it is still the saved one, so a login
+ * whose rejection arrives late reuses another login's replacement instead of
+ * registering over it. A failed `register` leaves the saved file untouched.
+ *
+ * Concurrent logins for the same file serialize here, so they register once.
+ * The lock covers only this cache step, never the wait for the user.
+ */
+export async function savedOrNewOAuthClient(
+  registrationEndpoint: string,
+  clientName: string,
+  register: () => Promise<RegisteredClient>,
+  rejected?: RegisteredClient
+): Promise<RegisteredClient> {
+  const file = registrationFile(registrationEndpoint, clientName);
+  await mkdir(OAUTH_CLIENTS_DIR, { recursive: true, mode: 0o700 });
+  let release: () => Promise<void>;
+  try {
+    // The ensure-deps-installed lock timing, with the runtime-components stale
+    // window so a crashed holder's lock expires inside the 60s retry budget.
+    release = await lockfile.lock(file, {
+      realpath: false,
+      stale: 60_000,
+      update: 10_000,
+      retries: { retries: 300, minTimeout: 200, maxTimeout: 200 },
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ELOCKED") throw error;
+    throw new Error(
+      "Another `lobu login` on this machine is still registering with this server. Try again in a minute."
+    );
+  }
+  try {
+    const saved = await loadOAuthClient(file, registrationEndpoint, clientName);
+    if (saved && saved.clientId !== rejected?.clientId) return saved;
+    const client = await register();
+    const entry: SavedRegistration = {
+      registrationEndpoint,
+      clientName,
+      clientId: client.clientId,
+      ...(client.clientSecret ? { clientSecret: client.clientSecret } : {}),
+    };
+    await atomicWriteFile(file, JSON.stringify(entry, null, 2));
+    return client;
+  } finally {
+    await release();
+  }
+}
+
 /** A missing or unreadable file means no registration: the cost is one new one. */
-export async function loadOAuthClient(
+async function loadOAuthClient(
+  file: string,
   registrationEndpoint: string,
   clientName: string
 ): Promise<RegisteredClient | null> {
   let saved: Partial<SavedRegistration>;
   try {
     saved = JSON.parse(
-      await readFile(
-        registrationFile(registrationEndpoint, clientName),
-        "utf-8"
-      )
+      await readFile(file, "utf-8")
     ) as Partial<SavedRegistration>;
   } catch {
     return null;
@@ -65,24 +112,4 @@ export async function loadOAuthClient(
   return typeof saved.clientSecret === "string" && saved.clientSecret !== ""
     ? { clientId: saved.clientId, clientSecret: saved.clientSecret }
     : { clientId: saved.clientId };
-}
-
-/** Save a registration for later logins, or forget it when `client` is null. */
-export async function saveOAuthClient(
-  registrationEndpoint: string,
-  clientName: string,
-  client: RegisteredClient | null
-): Promise<void> {
-  const file = registrationFile(registrationEndpoint, clientName);
-  if (!client) {
-    await rm(file, { force: true });
-    return;
-  }
-  const saved: SavedRegistration = {
-    registrationEndpoint,
-    clientName,
-    clientId: client.clientId,
-    ...(client.clientSecret ? { clientSecret: client.clientSecret } : {}),
-  };
-  await atomicWriteFile(file, JSON.stringify(saved, null, 2));
 }
