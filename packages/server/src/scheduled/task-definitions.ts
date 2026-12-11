@@ -45,6 +45,9 @@ export interface AdmissionRetryTaskPayload {
 /** Anonymous daily install ping (telemetry/install-ping.ts). */
 export const INSTALL_PING_TASK = 'install-telemetry-ping';
 const INSTALL_PING_TASK_QUEUE = `task:${INSTALL_PING_TASK}`;
+/** Daily cleanup of OAuth tokens that ended more than 30 days ago. */
+export const SWEEP_ENDED_OAUTH_TOKENS_TASK = 'sweep-ended-oauth-tokens';
+const SWEEP_ENDED_OAUTH_TOKENS_TASK_QUEUE = `task:${SWEEP_ENDED_OAUTH_TOKENS_TASK}`;
 const WORKSPACE_PURGE_TASK_QUEUE = `task:${WORKSPACE_PURGE_TASK}`;
 const SOURCE_FEED_LISTENER_TASK_QUEUE = `task:${SOURCE_FEED_LISTENER_TASK}`;
 export const AUTOMATION_REACTION_TASK_QUEUE =
@@ -80,6 +83,9 @@ export function taskQueueName(name: string): string {
   }
   if (name === INSTALL_PING_TASK) {
     return INSTALL_PING_TASK_QUEUE;
+  }
+  if (name === SWEEP_ENDED_OAUTH_TOKENS_TASK) {
+    return SWEEP_ENDED_OAUTH_TOKENS_TASK_QUEUE;
   }
   if (name === OPERATION_ADMISSION_RETRY_TASK) {
     return OPERATION_ADMISSION_RETRY_TASK_QUEUE;

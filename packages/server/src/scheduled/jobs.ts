@@ -51,6 +51,7 @@ import { TaskScheduler } from './task-scheduler';
 import {
   ENTITY_APPROVAL_TASK,
   INSTALL_PING_TASK,
+  SWEEP_ENDED_OAUTH_TOKENS_TASK,
   AUTOMATION_REACTION_TASK,
   AUTOMATION_DIGEST_TASK,
   AUTOMATION_SCRIPT_TASK,
@@ -238,7 +239,7 @@ function registerMaintenanceTasks(
   // and what still reads ended rows live in scheduled/sweep-ended-oauth-tokens.ts.
   // Daily, off-peak, distinct minute from the other nightly reapers.
   scheduler.register(
-    'sweep-ended-oauth-tokens',
+    SWEEP_ENDED_OAUTH_TOKENS_TASK,
     async () => {
       const deleted = await sweepEndedOAuthTokens();
       if (deleted > 0) {
