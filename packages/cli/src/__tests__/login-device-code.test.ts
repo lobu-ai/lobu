@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -191,12 +198,19 @@ describe("OAuth client registration across logins", () => {
       deviceClientIds: string[];
       forget: (clientId: string) => void;
       configFile: (name: string) => string;
-    }) => Promise<void>
+    }) => Promise<void>,
+    // Hold registration answers until this many have arrived, so the logins
+    // that sent them save at the same moment.
+    { registerBarrier = 1 }: { registerBarrier?: number } = {}
   ) {
     const scratch = await mkdtemp(join(tmpdir(), "lobu-login-reuse-"));
     const registeredNames: string[] = [];
     const deviceClientIds: string[] = [];
     const known = new Set<string>();
+    let releaseRegistrations: () => void = () => undefined;
+    const registrationsArrived = new Promise<void>((resolve) => {
+      releaseRegistrations = resolve;
+    });
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -220,6 +234,10 @@ describe("OAuth client registration across logins", () => {
             registeredNames.push(body.client_name);
             const clientId = `client-${registeredNames.length}`;
             known.add(clientId);
+            if (registeredNames.length >= registerBarrier) {
+              releaseRegistrations();
+            }
+            await registrationsArrived;
             return Response.json(
               { client_id: clientId, client_secret: `secret-${clientId}` },
               { status: 201 }
@@ -322,9 +340,11 @@ describe("OAuth client registration across logins", () => {
       expect(await savedClientId(configFile)).toBe("client-1");
       // The kept registration carries a client secret, so it is as private as
       // the credentials file.
-      expect((await stat(configFile("oauth-clients.json"))).mode & 0o777).toBe(
-        0o600
-      );
+      const saved = await readdir(configFile("oauth-clients"));
+      expect(saved).toHaveLength(1);
+      expect(
+        (await stat(join(configFile("oauth-clients"), saved[0]))).mode & 0o777
+      ).toBe(0o600);
     });
   }, 45_000);
 
@@ -373,4 +393,27 @@ describe("OAuth client registration across logins", () => {
       expect(await savedClientId(configFile)).toBe("client-1");
     });
   }, 60_000);
+
+  test("concurrent logins under different client names keep every registration", async () => {
+    const names = [
+      "Lobu CLI",
+      "Market pipeline supervisor",
+      "Nightly digest",
+      "Inbox triage",
+    ];
+    await withIssuer(
+      async ({ lobu, registeredNames }) => {
+        await Promise.all(
+          names.map((name) => lobu("login", "--force", "--client-name", name))
+        );
+        expect([...registeredNames].sort()).toEqual([...names].sort());
+
+        for (const name of names) {
+          await lobu("login", "--force", "--client-name", name);
+        }
+        expect(registeredNames).toHaveLength(names.length);
+      },
+      { registerBarrier: names.length }
+    );
+  }, 90_000);
 });
