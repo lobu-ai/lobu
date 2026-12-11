@@ -744,9 +744,12 @@ export default class DataForSeoConnector extends ConnectorRuntime {
         return await this.accountBalance(ctx);
       return { success: false, error: `Unknown action '${ctx.actionKey}'` };
     } catch (err) {
+      // Keep the credential code: operation recovery reads it, never the text.
+      const code = (err as { code?: unknown } | null)?.code;
       return {
         success: false,
         error: err instanceof Error ? err.message : String(err),
+        ...(code === "AUTH_INVALID" ? { error_code: code } : {}),
       };
     }
   }

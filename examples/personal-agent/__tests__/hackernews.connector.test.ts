@@ -6,9 +6,11 @@ import { connectorSdkMock } from "./connector-sdk.mock";
 // as the other connector tests here — see connector-sdk.mock.ts.
 mock.module("@lobu/connector-sdk", connectorSdkMock);
 
-const { normalizeHnItemId, prepareHnComment } = await import(
-  "../hackernews.connector"
-);
+const {
+  default: HackerNewsConnector,
+  normalizeHnItemId,
+  prepareHnComment,
+} = await import("../hackernews.connector");
 
 function makeDispatcher() {
   const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
@@ -105,7 +107,7 @@ describe("prepareHnComment", () => {
     expect(calls.some((c) => c.action === "click_ref")).toBe(false);
   });
 
-  test("throws when not logged into HN", async () => {
+  test("fails with a sign-in code when not logged into HN", async () => {
     const dispatcher = {
       dispatch: async (action: string) => {
         if (action === "navigate") {
@@ -117,14 +119,15 @@ describe("prepareHnComment", () => {
         return { ok: true };
       },
     };
-    await expect(
-      prepareHnComment(dispatcher as never, {
-        itemUrl: "42954035",
-        body: "hello",
-      })
-    ).rejects.toMatchObject({
-      message: expect.stringMatching(/Not logged into Hacker News/),
-      code: "AUTH_MISSING",
+    const result = await new HackerNewsConnector().execute({
+      actionKey: "prepare_comment",
+      input: { item_id: "42954035", body: "hello" },
+      browser: dispatcher,
+    } as never);
+    expect(result).toMatchObject({
+      success: false,
+      error: expect.stringMatching(/Not logged into Hacker News/),
+      error_code: "AUTH_MISSING",
     });
   });
 });

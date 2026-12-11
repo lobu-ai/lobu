@@ -643,9 +643,12 @@ export default class HackerNewsConnector extends ConnectorRuntime {
       });
       return { success: true, output: { ...output } };
     } catch (error) {
+      // Keep the sign-in code: operation recovery reads it, never the text.
+      const code = (error as { code?: unknown } | null)?.code;
       return {
         success: false,
         error: error instanceof Error ? error.message : String(error),
+        ...(code === "AUTH_MISSING" ? { error_code: code } : {}),
       };
     }
   }

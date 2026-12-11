@@ -348,6 +348,7 @@ describe("DataForSEO actions", () => {
     const refused = await run(403);
     expect(unauthorized.success).toBe(false);
     expect(unauthorized.error).toContain("DATAFORSEO_PASSWORD");
+    expect(unauthorized.error_code).toBe("AUTH_INVALID");
     expect(refused.success).toBe(false);
     expect(refused.error).not.toContain("DATAFORSEO_PASSWORD");
     expect(refused.error).toContain("blocked by synthetic proxy");
