@@ -35,7 +35,7 @@ let normalizeXPostUrl: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let isReplySubmitLabel: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
-let isXAuthWall: any;
+let assertXPageOpen: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let prepareXReply: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
@@ -66,7 +66,7 @@ beforeAll(async () => {
 	XConnector = mod.default;
 	normalizeXPostUrl = mod.normalizeXPostUrl;
 	isReplySubmitLabel = mod.isReplySubmitLabel;
-	isXAuthWall = mod.isXAuthWall;
+	assertXPageOpen = mod.assertXPageOpen;
 	prepareXReply = mod.prepareXReply;
 	truncateHandoffReason = mod.truncateHandoffReason;
 	buildInjectHandoffBannerExpression = mod.buildInjectHandoffBannerExpression;
@@ -910,6 +910,28 @@ describe("XConnector definition", () => {
 				{ pathname: "/login" },
 			),
 		).toBeNull();
+	});
+
+	// X keeps the session (twid cookie) on a locked account and redirects
+	// x.com/home to its check page. A null here moves the connection to
+	// pending_auth and tells the user to sign in, which does not unlock it.
+	test("reports X's account check as a challenge, not a sign-out", async () => {
+		const probe = new Function(
+			"document",
+			"location",
+			`return ${new XConnector().definition.browser.accountProbe.expression}`,
+		);
+		expect(
+			await probe(
+				{ cookie: "twid=u%3D123456", querySelector: () => null },
+				{ pathname: "/account/access" },
+			),
+		).toEqual({
+			__lobu_browser_interruption: {
+				reason: "challenge_required",
+				message: expect.stringContaining("x.com/account/access"),
+			},
+		});
 	});
 	test("declares search, account, and extension-only home timeline feeds", () => {
 		const def = new XConnector().definition;
@@ -2312,6 +2334,32 @@ describe("XConnector home_feed", () => {
 		await expect(runSync(connector, ctx)).rejects.toThrow(/Not logged into X/);
 	});
 
+	// The cs_scrape result prod recorded while X had the account locked: the
+	// page still counted as signed in and the run "succeeded" with 0 posts.
+	test("fails on X's account check instead of syncing an empty timeline", async () => {
+		const dispatcher = {
+			dispatch: async () => ({
+				tab_id: 1,
+				cs_scrape: true,
+				result: {
+					host: "x.com",
+					rows: [],
+					count: 0,
+					loggedIn: true,
+					landedUrl: "https://x.com/account/access",
+				},
+			}),
+		};
+		await expect(
+			runSync(new XConnector(), {
+				feedKey: "home_feed",
+				config: {},
+				checkpoint: {},
+				browser: dispatcher,
+			}),
+		).rejects.toThrow(/x\.com\/account\/access/);
+	});
+
 	test("home_feed configSchema accepts min_scrolls + max_scrolls", () => {
 		const props = new XConnector().definition.feeds.home_feed.configSchema
 			.properties as Record<string, { type?: string }>;
@@ -2550,30 +2598,38 @@ describe("normalizeXPostUrl", () => {
 	});
 });
 
-describe("isXAuthWall", () => {
-	test("matches the pages X bounces a signed-out session to", () => {
+describe("assertXPageOpen", () => {
+	test("rejects the pages X sends a signed-out session to", () => {
 		for (const url of [
 			"https://x.com/login",
 			"https://x.com/i/flow/login",
 			"https://x.com/i/flow/login?redirect_after_login=%2Fhome",
 			"https://x.com/i/flow/signup",
-			"https://x.com/account/access",
 		]) {
-			expect(isXAuthWall(url)).toBe(true);
+			expect(() => assertXPageOpen(url)).toThrow(/Not logged into X/);
 		}
+	});
+
+	test("names X's account check separately from a sign-out", () => {
+		expect(() => assertXPageOpen("https://x.com/account/access")).toThrow(
+			/x\.com\/account\/access/,
+		);
+		expect(() => assertXPageOpen("https://x.com/account/access")).not.toThrow(
+			/Not logged into X/,
+		);
 	});
 
 	// @LoginRadius is a real account. A substring test reads its permalink as an
 	// auth wall and kills the run on a signed-in page.
 	test("does not mistake a handle that starts with 'login' for the login page", () => {
-		expect(
-			isXAuthWall("https://x.com/LoginRadius/status/2083959735481716957"),
-		).toBe(false);
-		expect(isXAuthWall("https://x.com/LoginRadius")).toBe(false);
-		expect(isXAuthWall("https://x.com/i/web/status/2083959735481716957")).toBe(
-			false,
-		);
-		expect(isXAuthWall(undefined)).toBe(false);
+		for (const url of [
+			"https://x.com/LoginRadius/status/2083959735481716957",
+			"https://x.com/LoginRadius",
+			"https://x.com/i/web/status/2083959735481716957",
+			undefined,
+		]) {
+			expect(assertXPageOpen(url)).toBe(true);
+		}
 	});
 });
 

@@ -544,13 +544,30 @@ interface HomeFeedRow {
 	published_at?: string;
 }
 
+/** Where X holds a still-signed-in account it locked until a person completes its check. */
+const X_ACCOUNT_CHECK_PATH = "/account/access";
+
+// Relayed to the user as is. A locked account is still signed in, so this names
+// X's check and avoids sign-in wording, which connector health would report as
+// "needs sign-in".
+const X_ACCOUNT_CHECK_MESSAGE =
+	"X locked this account until a person completes its check at x.com/account/access. Open X in the Chrome profile paired with Lobu, finish the check, then retry.";
+
+/** Pages X shows instead of the requested one, matched on a path segment boundary. */
+const X_AUTH_WALL_PATHS = [
+	"/login",
+	"/i/flow/login",
+	"/i/flow/signup",
+	X_ACCOUNT_CHECK_PATH,
+] as const;
+
 /**
  * Selectors for the virtualized x.com/home DOM. These live here, not in the
  * extension — the scrape engine is site-agnostic.
  */
 const HOME_FEED_SCRAPE_CONFIG = {
 	scroll: { max: 8, stall: 3, waitMs: 1500 },
-	loggedOutWhen: { pathRegex: "/(login|i/flow/login)\\b" },
+	loggedOutWhen: { pathRegex: `^(?:${X_AUTH_WALL_PATHS.join("|")})(?:/|$)` },
 	rowSelector: 'article[data-testid="tweet"]',
 	id: {
 		source: "field",
@@ -2340,7 +2357,7 @@ async function syncViaExtension(args: {
 		},
 		url,
 		parseResponse,
-		checkAuth: (currentUrl) => !isXAuthWall(currentUrl),
+		checkAuth: assertXPageOpen,
 	});
 
 	return finalizeSyncResult(
@@ -2556,7 +2573,7 @@ async function syncLikedTweetsViaExtension(
 		},
 		url: likesUrl,
 		parseResponse,
-		checkAuth: (currentUrl) => !isXAuthWall(currentUrl),
+		checkAuth: assertXPageOpen,
 		triggerNextPage: cursorReplayTrigger(pages, "likes", parserErrors),
 	});
 
@@ -2653,7 +2670,7 @@ async function syncFollowingViaExtension(
 		},
 		url: followingUrl,
 		parseResponse,
-		checkAuth: (currentUrl) => !isXAuthWall(currentUrl),
+		checkAuth: assertXPageOpen,
 		triggerNextPage: cursorReplayTrigger(pages, "following", parserErrors),
 	});
 
@@ -2940,7 +2957,7 @@ async function syncDirectMessagesViaExtension(
 			}
 			return parseBrowserDmResponse(_url, json, authUserId);
 		},
-		checkAuth: (currentUrl) => !isXAuthWall(currentUrl),
+		checkAuth: assertXPageOpen,
 	});
 
 	return finalizeDmSyncResult(result.items, checkpoint, {
@@ -2960,7 +2977,11 @@ async function syncHomeFeedViaDomScrape(
 	checkpoint: XCheckpoint,
 ): Promise<XSyncPage> {
 	const maxScrolls = readScrollBudget(config, { defaultMax: 10, cap: 30 });
-	const { items: rows, loggedIn } = await extensionDomScrape<HomeFeedRow>({
+	const {
+		items: rows,
+		loggedIn,
+		landedUrl,
+	} = await extensionDomScrape<HomeFeedRow>({
 		dispatcher: requireXBrowser(ctx),
 		url: "https://x.com/home",
 		config: {
@@ -2971,6 +2992,7 @@ async function syncHomeFeedViaDomScrape(
 		allowedOrigins: X_ALLOWED_ORIGINS,
 	});
 
+	assertXPageOpen(landedUrl);
 	if (!loggedIn) {
 		throw new Error(
 			"Not logged into X. Sign in to x.com in the paired Chrome profile, then re-run the sync.",
@@ -3312,25 +3334,33 @@ export function normalizeXPostUrl(raw: string): string | null {
 }
 
 /**
- * URLs X bounces signed-out sessions to: /login, /i/flow/login, /i/flow/signup
- * and /account/access.
+ * Throws when X showed one of its walls instead of the requested page: its
+ * account check, or a sign-in page. Returns true so it also serves as
+ * extensionNetworkSync's checkAuth, whose own failure reads as a sign-out.
  *
  * Matched on the path with a segment boundary, not as a substring: an X handle
  * may start with "login" (e.g. @LoginRadius), and a bare `includes("/login")`
  * reads https://x.com/loginradius/status/123 as an auth wall and kills the run
  * on a perfectly signed-in page.
  */
-export function isXAuthWall(url: string | undefined): boolean {
-	if (!url) return false;
+export function assertXPageOpen(url: string | undefined): true {
+	if (!url) return true;
 	let path: string;
 	try {
 		path = new URL(url).pathname.toLowerCase();
 	} catch {
-		return false;
+		return true;
 	}
-	return ["/login", "/i/flow/login", "/i/flow/signup", "/account/access"].some(
+	const wall = X_AUTH_WALL_PATHS.find(
 		(wall) => path === wall || path.startsWith(`${wall}/`),
 	);
+	if (wall === X_ACCOUNT_CHECK_PATH) throw new Error(X_ACCOUNT_CHECK_MESSAGE);
+	if (wall) {
+		throw new Error(
+			`Not logged into X (landed on ${url}). Sign in to x.com in the paired Chrome profile, then retry.`,
+		);
+	}
+	return true;
 }
 
 /** Labels that would *submit* a reply. prepare_reply must never click these. */
@@ -3436,11 +3466,7 @@ export async function prepareXReply(
 	if (typeof tabId !== "number") {
 		throw new Error("prepare_reply: navigate did not return tab_id");
 	}
-	if (isXAuthWall(nav.current_url)) {
-		throw new Error(
-			`Not logged into X (landed on ${nav.current_url}). Sign in in the paired Chrome profile, then retry.`,
-		);
-	}
+	assertXPageOpen(nav.current_url);
 
 	// `wait_for_load` fires long before the SPA paints — the document reports
 	// readyState "complete" with an empty body. Wait on the composer itself.
@@ -3642,11 +3668,7 @@ async function readyXLiveTab(
 		persistent: true,
 		wait_for_load: true,
 	});
-	if (isXAuthWall(nav.current_url)) {
-		throw new Error(
-			"X is not signed in on the paired Chrome. Sign in at https://x.com, then retry.",
-		);
-	}
+	assertXPageOpen(nav.current_url);
 	if (typeof nav.tab_id !== "number") {
 		throw new Error("Chrome did not return an X tab id");
 	}
@@ -3904,7 +3926,7 @@ export default class XConnector extends ConnectorRuntime {
 		name: "X (Twitter)",
 		description:
 			"Fetches tweets, browser-visible like history, bookmarks, and DMs through the X API v2 or the paired Lobu Chrome extension, reads the chronological Following timeline live through the X API, captures notification references and the accounts you follow, reads and answers DMs live in the paired browser, and likes posts or follows accounts there. Links social actors into the person and company graph.",
-		version: "3.19.0",
+		version: "3.20.0",
 		faviconDomain: "x.com",
 		browser: {
 			origins: ["https://x.com", "https://twitter.com"],
@@ -3912,13 +3934,19 @@ export default class XConnector extends ConnectorRuntime {
 			accountProbe: {
 				url: "https://x.com/home",
 				// twid is the signed-in user id, not a bearer credential or mutable handle.
+				// X's account check keeps twid, so it is reported as a challenge
+				// before the identity is read; a null would mark the login expired.
 				expression: `(async () => {
           for (let i = 0; i < 40; i++) {
+            const path = location.pathname.toLowerCase();
+            if (path === ${JSON.stringify(X_ACCOUNT_CHECK_PATH)} || path.startsWith(${JSON.stringify(`${X_ACCOUNT_CHECK_PATH}/`)})) {
+              return { __lobu_browser_interruption: { reason: 'challenge_required', message: ${JSON.stringify(X_ACCOUNT_CHECK_MESSAGE)} } };
+            }
             const profile = document.querySelector('[data-testid=AppTabBar_Profile_Link]');
             const raw = document.cookie.split('; ').find(cookie => cookie.startsWith('twid='));
             const identity = raw ? decodeURIComponent(raw.slice(5)) : '';
             if (profile && /^u=[0-9]+$/.test(identity)) return { accountId: identity.slice(2) };
-            if (/login|signup|account\\/access/.test(location.pathname)) return null;
+            if (/login|signup/.test(location.pathname)) return null;
             await new Promise(resolve => setTimeout(resolve, 250));
           }
           return null;
