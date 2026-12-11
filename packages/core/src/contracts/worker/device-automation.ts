@@ -78,16 +78,21 @@ export interface AgentSpec {
 /**
  * Lobu tools an unattended device Automation run may call without a person
  * answering a permission prompt: read-only discovery and reads, plus `run_sdk`
- * for completion. Both the CLI `--allowedTools` flag and the Claude Code ACP
- * adapter read this list, so the two launch paths cannot drift apart. The
+ * for completion. Every launch path derives its allowlist from this one list
+ * (the CLI `--allowedTools` flag, the Claude Code ACP adapter, and the daemon's
+ * answer to a Codex ACP tool approval), so they cannot drift apart. The
  * dispatch prompt directs SQL drill-downs to `query_sql`, so it must be here.
  */
-export const DEVICE_AGENT_LOBU_TOOLS: readonly string[] = [
-  "mcp__lobu__search_sdk",
-  "mcp__lobu__query_sdk",
-  "mcp__lobu__query_sql",
-  "mcp__lobu__run_sdk",
+export const DEVICE_AGENT_LOBU_TOOL_NAMES: readonly string[] = [
+  "search_sdk",
+  "query_sdk",
+  "query_sql",
+  "run_sdk",
 ];
+
+/** Claude Code's names for {@link DEVICE_AGENT_LOBU_TOOL_NAMES} on its `lobu` MCP server. */
+export const DEVICE_AGENT_LOBU_TOOLS: readonly string[] =
+  DEVICE_AGENT_LOBU_TOOL_NAMES.map((name) => `mcp__lobu__${name}`);
 
 /** Supported device-side agent CLI launch contracts. */
 export const DEVICE_AGENT_SPECS: readonly AgentSpec[] = [

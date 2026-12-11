@@ -2,6 +2,7 @@ import { hostname } from 'node:os';
 import {
   AGENT_KINDS,
   type AgentKind,
+  DEVICE_AGENT_LOBU_TOOL_NAMES,
   DEVICE_AGENT_LOBU_TOOLS,
 } from '@lobu/core/contracts/worker/device-automation';
 import type { PollResponse } from '@lobu/core/contracts/worker/protocol';
@@ -313,6 +314,67 @@ export async function executeAdvertisedConnectorRun(
   return executeNativeBridgeRun(client, dependencies.bridge, job);
 }
 
+/**
+ * ACP launch contracts for the agent CLIs found on this Mac. Each grants the
+ * run's Lobu tools without a prompt and nothing else: Claude Code through its
+ * own allowlist, Codex through the daemon's answer to each tool approval, and
+ * OpenCode through its existing unattended `--auto` semantics.
+ */
+export function macDeviceAcpAdapters(paths: {
+  codex: string | null;
+  claude: string | null;
+  openCode: string | null;
+}): AutomationAcpAdapters {
+  const adapters: AutomationAcpAdapters = {};
+  if (paths.codex) {
+    adapters.codex = {
+      command: process.execPath,
+      args: packagedDaemonArgs(INTERNAL_ACP_ADAPTER_ARG, 'codex'),
+      env: { CODEX_PATH: paths.codex },
+      defaultMode: 'agent',
+      effortConfigId: 'reasoning_effort',
+      // Codex asks before each MCP call that is not read-only, so `run_sdk`
+      // (and with it `completeWindow`) needs the daemon's answer.
+      preapprovedMcpTools: DEVICE_AGENT_LOBU_TOOL_NAMES,
+    };
+  }
+  if (paths.claude) {
+    adapters['claude-code'] = {
+      command: process.execPath,
+      args: packagedDaemonArgs(INTERNAL_ACP_ADAPTER_ARG, 'claude-code'),
+      env: {
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        CLAUDE_CODE_EXECUTABLE: paths.claude,
+      },
+      effortConfigId: 'effort',
+      mcpServerName: 'lobu',
+      sessionMeta: {
+        claudeCode: {
+          options: {
+            allowedTools: [...DEVICE_AGENT_LOBU_TOOLS],
+            settingSources: [],
+          },
+        },
+      },
+    };
+  }
+  if (paths.openCode) {
+    adapters.opencode = {
+      command: paths.openCode,
+      args: ['acp', '--pure'],
+      env: {
+        OPENCODE_DISABLE_AUTOUPDATE: '1',
+        OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+      },
+      autoApprovePermissions: true,
+      effortConfigId: 'effort',
+      isolateXdgConfig: true,
+      mcpServerName: 'lobu',
+    };
+  }
+  return adapters;
+}
+
 export function createMacDeviceDaemon(
   options: ValidatedMacDeviceDaemonOptions,
   dependencies: {
@@ -356,50 +418,11 @@ export function createMacDeviceDaemon(
       ? { advertisementProvider: dependencies.advertisementProvider }
       : {}),
   });
-  const acpAdapters: AutomationAcpAdapters = {};
-  if (codexPath) {
-    acpAdapters.codex = {
-      command: process.execPath,
-      args: packagedDaemonArgs(INTERNAL_ACP_ADAPTER_ARG, 'codex'),
-      env: { CODEX_PATH: codexPath },
-      defaultMode: 'agent',
-      effortConfigId: 'reasoning_effort',
-    };
-  }
-  if (claudePath) {
-    acpAdapters['claude-code'] = {
-      command: process.execPath,
-      args: packagedDaemonArgs(INTERNAL_ACP_ADAPTER_ARG, 'claude-code'),
-      env: {
-        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
-        CLAUDE_CODE_EXECUTABLE: claudePath,
-      },
-      effortConfigId: 'effort',
-      mcpServerName: 'lobu',
-      sessionMeta: {
-        claudeCode: {
-          options: {
-            allowedTools: [...DEVICE_AGENT_LOBU_TOOLS],
-            settingSources: [],
-          },
-        },
-      },
-    };
-  }
-  if (openCodePath) {
-    acpAdapters.opencode = {
-      command: openCodePath,
-      args: ['acp', '--pure'],
-      env: {
-        OPENCODE_DISABLE_AUTOUPDATE: '1',
-        OPENCODE_DISABLE_PROJECT_CONFIG: '1',
-      },
-      autoApprovePermissions: true,
-      effortConfigId: 'effort',
-      isolateXdgConfig: true,
-      mcpServerName: 'lobu',
-    };
-  }
+  const acpAdapters = macDeviceAcpAdapters({
+    codex: codexPath,
+    claude: claudePath,
+    openCode: openCodePath,
+  });
   const automationConfig: AutomationExecutorConfig = {
     heartbeatIntervalMs: 30000,
     timeoutMs: 600000,

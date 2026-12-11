@@ -18,6 +18,7 @@ import type { PollResponse } from '@lobu/core/contracts/worker/protocol';
 import { executeAutomationRun, runCli } from '../daemon/automation.js';
 import { type ExecutorClient, WorkerClient } from '../daemon/client.js';
 import { AcpTranscript, runAcpTurn } from '../daemon/automation-acp.js';
+import { macDeviceAcpAdapters } from '../daemon/mac-device-daemon.js';
 
 function fakeAcpAgent(dir: string, toolUpdates?: SessionUpdate[]): { script: string; trace: string } {
   const script = path.join(dir, 'fake-acp-agent.mjs');
@@ -111,7 +112,24 @@ function traceLines(trace: string): Array<Record<string, unknown>> {
     .map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
-function permissionAcpAgent(dir: string): { script: string; trace: string } {
+/**
+ * Asks one permission, shaped like Codex ACP: an MCP call is announced as a
+ * `tool_call` naming its server and tool, then approved under the same id.
+ */
+function permissionAcpAgent(
+  dir: string,
+  announced?: { server: string; tool: string }
+): { script: string; trace: string } {
+  const announcement = announced
+    ? {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-1',
+        title: `mcp.${announced.server}.${announced.tool}`,
+        kind: 'execute',
+        status: 'pending',
+        rawInput: { server: announced.server, tool: announced.tool, arguments: {} },
+      }
+    : null;
   const script = path.join(dir, 'permission-acp-agent.mjs');
   const trace = path.join(dir, 'permission-trace.jsonl');
   writeFileSync(
@@ -134,18 +152,25 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     send({ id: message.id, result: { sessionId: 'permission-session' } });
   } else if (message.method === 'session/prompt') {
     promptId = message.id;
+    const announcement = ${JSON.stringify(announcement)};
+    if (announcement) {
+      send({ method: 'session/update', params: { sessionId: 'permission-session', update: announcement } });
+    }
     send({ id: 700, method: 'session/request_permission', params: {
       sessionId: 'permission-session',
-      toolCall: { toolCallId: 'tool-1', title: 'Run command' },
+      toolCall: announcement
+        ? { toolCallId: announcement.toolCallId, kind: 'execute', status: 'pending' }
+        : { toolCallId: 'command-1', title: 'Run command' },
       options: [
-        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
-        { optionId: 'reject', name: 'Reject', kind: 'reject_once' }
+        { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'allow_always', name: "Allow and Don't Ask Again", kind: 'allow_always' },
+        { optionId: 'decline', name: 'Decline', kind: 'reject_once' }
       ]
     } });
   } else if (message.id === 700) {
     fs.writeFileSync(trace, JSON.stringify(message.result));
     send({ id: promptId, result: { stopReason: 'end_turn' } });
-  } else if (message.method === 'session/close') {
+  } else if (message.method === 'session/close' || message.method === 'session/set_mode') {
     send({ id: message.id, result: {} });
   }
 }
@@ -611,21 +636,51 @@ describe('Automation ACP turn', () => {
     }
   }, 15_000);
 
+  // The Mac daemon's real adapter table, launched against the fake agent.
+  const macAdapters = macDeviceAcpAdapters({
+    codex: '/opt/test/codex',
+    claude: '/opt/test/claude',
+    openCode: '/opt/test/opencode',
+  });
   for (const policy of [
-    { agentKind: 'opencode', autoApprovePermissions: true, optionId: 'allow' },
-    { agentKind: 'claude-code', autoApprovePermissions: false, optionId: 'reject' },
+    { agentKind: 'opencode', asks: 'a command', optionId: 'allow_always' },
+    { agentKind: 'claude-code', asks: 'a command', optionId: 'decline' },
+    { agentKind: 'codex', asks: 'a command', optionId: 'decline' },
+    {
+      agentKind: 'codex',
+      asks: 'a Lobu tool',
+      announced: { server: 'lobu-memory', tool: 'run_sdk' },
+      optionId: 'allow_once',
+    },
+    {
+      agentKind: 'codex',
+      asks: 'an unlisted Lobu tool',
+      announced: { server: 'lobu-memory', tool: 'save_memory' },
+      optionId: 'decline',
+    },
+    {
+      agentKind: 'codex',
+      asks: 'a listed tool on another MCP server',
+      announced: { server: 'github', tool: 'run_sdk' },
+      optionId: 'decline',
+    },
   ] as const) {
-    test(`${policy.agentKind} ${policy.optionId}s ACP permission requests`, async () => {
+    test(`${policy.agentKind} answers ${policy.optionId} when asked for ${policy.asks}`, async () => {
       const dir = mkdtempSync(path.join(tmpdir(), `lobu-${policy.agentKind}-permission-`));
-      const { script, trace } = permissionAcpAgent(dir);
+      const { script, trace } = permissionAcpAgent(
+        dir,
+        'announced' in policy ? policy.announced : undefined
+      );
+      const adapter = macAdapters[policy.agentKind];
+      if (!adapter) throw new Error(`no ${policy.agentKind} adapter`);
       try {
         const result = await runAcpTurn({
           agentKind: policy.agentKind,
           adapter: {
+            ...adapter,
             command: process.execPath,
             args: [script],
             env: { FAKE_ACP_TRACE: trace },
-            autoApprovePermissions: policy.autoApprovePermissions,
           },
           cwd: dir,
           prompt: 'Use a tool',

@@ -38,6 +38,12 @@ export interface AutomationAcpAdapter {
   effortConfigId?: string;
   /** Preserve OpenCode's existing unattended `--auto` permission semantics. */
   autoApprovePermissions?: boolean;
+  /**
+   * Tools on the run's own Lobu MCP server that this agent may call when it
+   * asks permission per call (Codex). Each is allowed once; anything else stays
+   * rejected.
+   */
+  preapprovedMcpTools?: readonly string[];
   /** Hide ambient global/project configuration while keeping provider auth data. */
   isolateXdgConfig?: boolean;
   /** Provider extension metadata forwarded on both session/new and session/resume. */
@@ -199,6 +205,24 @@ export class AcpTranscript {
   }
 }
 
+/**
+ * Whether a permission request is for a pre-approved tool on the run's own Lobu
+ * MCP server. Codex announces each MCP call as a `tool_call` whose `rawInput`
+ * names its `server` and `tool`, then asks approval under the same
+ * `toolCallId`. A request that cannot be tied to such a call (a shell command,
+ * a file edit, a tool on another MCP server) is not one.
+ */
+function isPreapprovedMcpCall(
+  call: ToolCall | undefined,
+  serverName: string,
+  preapprovedTools: readonly string[]
+): boolean {
+  const input = call?.rawInput;
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) return false;
+  const { server, tool } = input as { server?: unknown; tool?: unknown };
+  return server === serverName && typeof tool === 'string' && preapprovedTools.includes(tool);
+}
+
 function collectStderr(stream: NodeJS.ReadableStream): Promise<string> {
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
@@ -319,14 +343,23 @@ export async function runAcpTurn(
     );
   };
 
+  const mcpServerName = options.adapter.mcpServerName ?? 'lobu-memory';
   const app = acp
     .client({ name: 'lobu-device-daemon' })
     .onRequest(acp.methods.client.session.requestPermission, ({ params }) => {
+      // `allow_once`, never `allow_always`, for a pre-approved call: Codex
+      // persists "always" into the person's own Codex configuration.
       const selected = options.adapter.autoApprovePermissions
         ? params.options.find((option) => option.kind === 'allow_always') ??
           params.options.find((option) => option.kind === 'allow_once')
-        : params.options.find((option) => option.kind === 'reject_once') ??
-          params.options.find((option) => option.kind === 'reject_always');
+        : isPreapprovedMcpCall(
+              tools.get(params.toolCall.toolCallId),
+              mcpServerName,
+              options.adapter.preapprovedMcpTools ?? []
+            )
+          ? params.options.find((option) => option.kind === 'allow_once')
+          : params.options.find((option) => option.kind === 'reject_once') ??
+            params.options.find((option) => option.kind === 'reject_always');
       return selected
         ? { outcome: { outcome: 'selected' as const, optionId: selected.optionId } }
         : { outcome: { outcome: 'cancelled' as const } };
@@ -393,7 +426,7 @@ export async function runAcpTurn(
     const mcpServers = [
       {
         type: 'http' as const,
-        name: options.adapter.mcpServerName ?? 'lobu-memory',
+        name: mcpServerName,
         url: options.mcp.url,
         headers: [{ name: 'Authorization', value: `Bearer ${options.mcp.bearer}` }],
       },
