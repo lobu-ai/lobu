@@ -47,7 +47,8 @@ interface TypedTurnFailure {
 /**
  * The typed failure an opted-in adapter attaches to a failed turn's prompt
  * response. That response still says `end_turn`, so this is what tells the
- * two apart.
+ * two apart. Only `severity: 'error'` failed the turn: Codex also leaves the
+ * `warning` of a retry it recovered from on a turn that completed.
  */
 function typedTurnFailure(response: PromptResponse | undefined): TypedTurnFailure | undefined {
   const meta = response?._meta as
@@ -55,7 +56,7 @@ function typedTurnFailure(response: PromptResponse | undefined): TypedTurnFailur
     | null
     | undefined;
   const failure = meta?.jetbrains?.air?.sessionFailure;
-  if (typeof failure?.category !== 'string') return undefined;
+  if (failure?.severity !== 'error' || typeof failure.category !== 'string') return undefined;
   return {
     category: failure.category,
     ...(typeof failure.title === 'string' && failure.title.trim() ? { title: failure.title } : {}),

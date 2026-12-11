@@ -877,6 +877,42 @@ describe('Automation ACP turn', () => {
     }
   }, 15_000);
 
+  test('a completed turn carrying a recovered-retry warning still completes', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'lobu-acp-recovered-warning-'));
+    const { script, trace } = fakeAcpAgent(dir);
+    try {
+      const result = await runAcpTurn({
+        agentKind: 'codex',
+        adapter: {
+          command: process.execPath,
+          args: [script],
+          env: {
+            FAKE_ACP_TRACE: trace,
+            // Codex keeps the warning of a retry it recovered from on the
+            // completed turn's response.
+            FAKE_ACP_PROMPT_FAILURE: JSON.stringify({
+              category: 'limit',
+              severity: 'warning',
+              title: 'Reconnecting... 1/5',
+              actions: [],
+            }),
+          },
+        },
+        cwd: dir,
+        prompt: 'Do the work.',
+        mcp: { url: 'https://lobu.test/mcp/team', bearer: 'run-token' },
+        timeoutMs: 5_000,
+        onSessionReady: async () => {},
+      });
+
+      expect(result.exitReason).toBe('ok');
+      expect(result.error).toBeNull();
+      expect(result.errorCode).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   test('reports an adapter that cannot sign in to its provider as a provider auth failure', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'lobu-acp-auth-required-'));
     const { script, trace } = fakeAcpAgent(dir);
