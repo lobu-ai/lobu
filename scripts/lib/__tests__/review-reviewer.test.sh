@@ -141,6 +141,23 @@ $parser_input
 if extract_json_verdict '{} {}' >/dev/null 2>&1; then fail 'ambiguous verdicts accepted'; fi
 if extract_json_verdict 'unfinished {' >/dev/null 2>&1; then fail 'malformed verdict accepted'; fi
 
+# A blank `checked` note carries nothing, so it must not fail an otherwise
+# complete verdict (a BB reviewer child ended its list with "" twice in a row
+# and the gate refused a pass). `missing` stays strict: an unreadable gap is
+# never silently dropped into a pass.
+schema_jq="$(review_verdict_predicate)"
+tree="$(printf '%040d' 0)"
+blank_checked="{\"decision\":\"pass\",\"findings\":[],\"verification\":{\"tree\":\"$tree\",\"checked\":[\"Reviewed the diff.\",\"\",\"  \"],\"missing\":[]}}"
+parsed="$(extract_json_verdict "$blank_checked")" || fail 'verdict with a blank checked note was not recovered'
+printf '%s\n' "$parsed" | jq -e "$schema_jq" >/dev/null || fail "blank checked notes must not invalidate a verdict: $parsed"
+[ "$(printf '%s' "$parsed" | jq -c .verification.checked)" = '["Reviewed the diff."]' ] ||
+  fail "only blank checked notes may be dropped: $parsed"
+blank_missing="{\"decision\":\"pass\",\"findings\":[],\"verification\":{\"tree\":\"$tree\",\"checked\":[\"Reviewed the diff.\"],\"missing\":[\"\"]}}"
+parsed="$(extract_json_verdict "$blank_missing")" || fail 'verdict with a blank missing gap was not parsed'
+if printf '%s\n' "$parsed" | jq -e "$schema_jq" >/dev/null; then
+  fail 'a blank missing gap must keep the verdict invalid'
+fi
+
 # Submodule guard (review_refuse_submodule): both scripts must refuse a start
 # inside a submodule checkout before touching GitHub or a reviewer CLI.
 submodule_tmp="$(mktemp -d "${TMPDIR:-/tmp}/lobu-review-submodule-test.XXXXXX")"
