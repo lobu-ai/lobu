@@ -315,8 +315,20 @@ describe("image and artifact gates", () => {
   });
 
   it("builds independent candidates in parallel and smokes the worker digest before promotion", () => {
-    for (const id of ["build-app", "build-worker", "build-embeddings-service"])
-      expect(images.jobs[id]!.needs).toEqual(["generate-tag"]);
+    // Every image's platform legs start together; each candidate waits only
+    // for its own legs, never for another image.
+    for (const id of [
+      "build-app",
+      "build-worker",
+      "build-embeddings-service",
+      "build-view-validator",
+    ]) {
+      expect(images.jobs[`${id}-platform`]!.needs).toEqual(["generate-tag"]);
+      expect(images.jobs[id]!.needs).toEqual([
+        "generate-tag",
+        `${id}-platform`,
+      ]);
+    }
     expect(images.jobs["connector-parity-smoke"]!.needs).toEqual([
       "generate-tag",
       "build-worker",
