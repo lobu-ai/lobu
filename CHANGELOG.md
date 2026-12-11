@@ -26,6 +26,28 @@ upgrading. Find them with `list_feeds` (`status: "paused"`) and resume each one
 you want with `update_feed` (`status: "active"`). Re-entering credentials
 through a connect link needs at least one enabled feed on the connection.
 
+## [27.1.0](https://github.com/lobu-ai/lobu/compare/lobu-v27.0.0...lobu-v27.1.0) (2026-12-11)
+
+
+### Features
+
+* **email:** point the welcome email at the first task ([#5432](https://github.com/lobu-ai/lobu/issues/5432)) ([05dc4da](https://github.com/lobu-ai/lobu/commit/05dc4da2579581bb30f6d6bd1aaf6e039d6a19a6))
+* **memory:** index passages from long sources ([#5434](https://github.com/lobu-ai/lobu/issues/5434)) ([f77840b](https://github.com/lobu-ai/lobu/commit/f77840bd9087e90c46f2702378ac9990b0028bf6))
+
+
+### Bug Fixes
+
+* **auth:** keep a sign-in for 30 days instead of 7 ([#5424](https://github.com/lobu-ai/lobu/issues/5424)) ([81acb74](https://github.com/lobu-ai/lobu/commit/81acb74e44d962b2bfd867f16ad8e7b576a8da93))
+* **automations:** let change-set lookups use the idempotency key index ([#5425](https://github.com/lobu-ai/lobu/issues/5425)) ([e0fe56b](https://github.com/lobu-ai/lobu/commit/e0fe56bdc56eeee28ed27c380e1482d1cf339da2))
+* **chat:** link a chat in one workspace at a time ([#5435](https://github.com/lobu-ai/lobu/issues/5435)) ([fb64054](https://github.com/lobu-ai/lobu/commit/fb64054b0bd77f16d6e42a54e1247e290f5ef65c))
+* **device:** let device agent Automations run end to end ([#5437](https://github.com/lobu-ai/lobu/issues/5437)) ([11d669a](https://github.com/lobu-ai/lobu/commit/11d669a2ab132d01485208a059394d36e6e9d129))
+* **linkedin:** verify draft recipients on direct conversation links ([#5427](https://github.com/lobu-ai/lobu/issues/5427)) ([4537735](https://github.com/lobu-ai/lobu/commit/45377350bcd24a7e6d3d5769e1bce7cbcf8f061c))
+* **linkedin:** verify multiline draft text from browser paragraphs ([#5428](https://github.com/lobu-ai/lobu/issues/5428)) ([1f78944](https://github.com/lobu-ai/lobu/commit/1f789443d5f94de64fd0669b48668ab0ca4d9dab))
+* **mcp:** bound each MCP conversation's session list to its live transports ([#5419](https://github.com/lobu-ai/lobu/issues/5419)) ([608fddf](https://github.com/lobu-ai/lobu/commit/608fddfe7818b293e35392b7dd7fe570e633f08e))
+* **mcp:** record the owner on notifications sent from an MCP call ([#5418](https://github.com/lobu-ai/lobu/issues/5418)) ([60090a6](https://github.com/lobu-ai/lobu/commit/60090a6f048c705f219005decb7120f58f19a2a4))
+* **memory:** preserve source literals in recall previews ([#5429](https://github.com/lobu-ai/lobu/issues/5429)) ([689b1ed](https://github.com/lobu-ai/lobu/commit/689b1ed68b2842f655a4e0c4874c55a02afd7225))
+* **mobile:** stop iOS zoom on dropdowns and respect the home bar in the installed app ([#5423](https://github.com/lobu-ai/lobu/issues/5423)) ([fa05d30](https://github.com/lobu-ai/lobu/commit/fa05d308568ca1e3cfe93ac573702487b30dece2))
+
 ## [27.0.0](https://github.com/lobu-ai/lobu/compare/lobu-v26.1.0...lobu-v27.0.0) (2026-12-08)
 
 
