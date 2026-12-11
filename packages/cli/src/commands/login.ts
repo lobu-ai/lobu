@@ -11,9 +11,11 @@ import {
 } from "../internal/index.js";
 import {
   bumpInterval,
+  type DeviceAuthorization,
   DEVICE_CODE_GRANT_TYPE,
   discoverOAuth,
   fetchUserInfo,
+  isClientRejection,
   LOBU_CLI_CLIENT_NAME,
   type OAuthDiscovery,
   OAuthError,
@@ -23,16 +25,21 @@ import {
   revokeToken,
   startDeviceAuthorization,
 } from "../internal/oauth.js";
+import { loadOAuthClient, saveOAuthClient } from "../internal/oauth-clients.js";
 
 interface LoginOptions {
   token?: string;
   context?: string;
   force?: boolean;
-  /** Forwarded to RFC 7591 dynamic client registration as `software_version`. */
+  /**
+   * Sent as RFC 7591 `software_version` when this login registers a client. A
+   * reused registration keeps the version that registered it.
+   */
   cliVersion?: string;
   /**
    * RFC 7591 `client_name` the approval page shows the user. Defaults to the
-   * terminal CLI; the helper bundled in Lobu.app passes its own name.
+   * terminal CLI; the helper bundled in Lobu.app passes its own name. Each name
+   * keeps its own registration per issuer.
    */
   clientName?: string;
   /**
@@ -173,19 +180,16 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
   console.log(chalk.dim(`\n  Context: ${target.name}`));
   console.log(chalk.dim(`  Issuer:  ${discovery.issuer}`));
 
-  const client = await tryOAuthStep(() =>
-    registerClient(
+  const started = await tryOAuthStep(() =>
+    authorizeDevice({
       registrationEndpoint,
-      options.cliVersion ?? "unknown",
-      options.clientName ?? LOBU_CLI_CLIENT_NAME
-    )
+      deviceAuthorizationEndpoint,
+      clientName: options.clientName ?? LOBU_CLI_CLIENT_NAME,
+      cliVersion: options.cliVersion ?? "unknown",
+    })
   );
-  if (!client) return;
-
-  const authorization = await tryOAuthStep(() =>
-    startDeviceAuthorization(deviceAuthorizationEndpoint, client)
-  );
-  if (!authorization) return;
+  if (!started) return;
+  const { client, authorization } = started;
 
   // Headless email "user_claimed" login (auth.md): instead of showing a code
   // for a human at this terminal, ask the server to email an approval link to
@@ -414,6 +418,49 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
   } finally {
     detach();
   }
+}
+
+/**
+ * Start the device authorization with the client this machine already
+ * registered at the issuer under `clientName`, and register one only when there
+ * is none. Logging out keeps the registration, so logging in again does not add
+ * another app to the workspace. A registration the issuer refuses (deleted,
+ * say) is dropped and replaced once.
+ */
+async function authorizeDevice(params: {
+  registrationEndpoint: string;
+  deviceAuthorizationEndpoint: string;
+  clientName: string;
+  cliVersion: string;
+}): Promise<{ client: RegisteredClient; authorization: DeviceAuthorization }> {
+  const { registrationEndpoint, deviceAuthorizationEndpoint, clientName } =
+    params;
+  const saved = await loadOAuthClient(registrationEndpoint, clientName);
+  if (saved) {
+    try {
+      const authorization = await startDeviceAuthorization(
+        deviceAuthorizationEndpoint,
+        saved
+      );
+      return { client: saved, authorization };
+    } catch (error) {
+      if (!isClientRejection(error)) throw error;
+      await saveOAuthClient(registrationEndpoint, clientName, null);
+    }
+  }
+
+  const client = await registerClient(
+    registrationEndpoint,
+    params.cliVersion,
+    clientName
+  );
+  // Saved before the user approves: an abandoned login still reuses it later.
+  await saveOAuthClient(registrationEndpoint, clientName, client);
+  const authorization = await startDeviceAuthorization(
+    deviceAuthorizationEndpoint,
+    client
+  );
+  return { client, authorization };
 }
 
 /**
