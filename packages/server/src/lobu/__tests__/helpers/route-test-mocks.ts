@@ -12,11 +12,12 @@
  * (`bun test src/lobu/__tests__`), while each file passed alone.
  *
  * Fix: install ONE process-wide mock per specifier, closing over these shared
- * mutable stashes. Each test file sets its per-test values on the stashes in
- * `beforeEach` — bun runs files sequentially in a single process, so there is
- * no cross-talk.
+ * mutable stashes. The stashes outlive each file too, so every file that calls
+ * `installRouteTestMocks()` gets a `beforeEach` that restores the defaults
+ * before its own hooks set per-test values. A file that leans on a default then
+ * sees the default, not the user an earlier file in the same process signed in.
  */
-import { mock } from 'bun:test';
+import { beforeEach, mock } from 'bun:test';
 
 export interface AuthStash {
   user: { id: string; name: string; email: string; emailVerified: boolean } | null;
@@ -28,14 +29,18 @@ export interface AuthStash {
   memberRole: string | null;
 }
 
+function defaultAuth(): AuthStash {
+  return {
+    user: { id: 'u1', name: 'Test', email: 'u1@test', emailVerified: true },
+    organizationId: 'org-a',
+    authSource: 'session',
+    mcpAuthInfo: null,
+    memberRole: 'owner',
+  };
+}
+
 /** Mutable holder the mocked `mcpAuth` middleware copies onto the Hono context. */
-export const authStash: AuthStash = {
-  user: { id: 'u1', name: 'Test', email: 'u1@test', emailVerified: true },
-  organizationId: 'org-a',
-  authSource: 'session',
-  mcpAuthInfo: null,
-  memberRole: 'owner',
-};
+export const authStash: AuthStash = defaultAuth();
 
 /**
  * Mutable holder for whatever `getChatInstanceManager()` should return —
@@ -58,11 +63,17 @@ export const coreServicesStash: { services: any } = { services: null };
 let installed = false;
 
 /**
- * Idempotent: the module mocks are installed once per process, bound to the
- * shared stashes above. Call at the top of every test file that imports
- * `../agent-routes.js` (directly or transitively), BEFORE that import runs.
+ * The module mocks are installed once per process, bound to the shared stashes
+ * above; each call also registers the calling file's stash reset. Call at the
+ * top of every test file that imports `../agent-routes.js` (directly or
+ * transitively), BEFORE that import runs.
  */
 export function installRouteTestMocks(): void {
+  beforeEach(() => {
+    Object.assign(authStash, defaultAuth());
+    chatManagerStash.manager = null;
+    coreServicesStash.services = null;
+  });
   if (installed) return;
   installed = true;
 
