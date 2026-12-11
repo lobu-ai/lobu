@@ -1924,9 +1924,8 @@ describe("agent turn on the isolate lane", () => {
 		const captures = memoryCalls.filter((call) => call.tool === "save_memory");
 		expect(captures).toHaveLength(1);
 		expect(captures[0]?.body.content).toBe([
-			"Conversation excerpts, not a full transcript. Use the original conversation transcript as primary evidence.",
-			'User (verbatim excerpt): "Remember this original user request"',
-			'Assistant (generated response, not user assertions): "Hello from the isolate"',
+			'User (verbatim): "Remember this original user request"',
+			'Assistant (verbatim, generated response, not user assertions): "Hello from the isolate"',
 		].join("\n"));
 	}, 120_000);
 
@@ -1969,7 +1968,7 @@ describe("agent turn on the isolate lane", () => {
 		expect(recall?.body).toMatchObject({
 			query: "what did we decide about pricing?",
 			include_content: true,
-			content_limit: 6,
+			content_limit: 50,
 			include_connections: false,
 			limit: 3,
 		});
@@ -2011,8 +2010,8 @@ describe("agent turn on the isolate lane", () => {
 		expect(save?.body).toMatchObject({ semantic_type: "observation" });
 		expect((save?.body as { metadata?: unknown }).metadata).toBeUndefined();
 		const content = String(save?.body.content);
-		expect(content).toContain('User (verbatim excerpt): "what did we decide about pricing?"');
-		expect(content).toContain('Assistant (generated response, not user assertions): "Hello from the isolate"');
+		expect(content).toContain('User (verbatim): "what did we decide about pricing?"');
+		expect(content).toContain('Assistant (verbatim, generated response, not user assertions): "Hello from the isolate"');
 		// The recall block the hook injected must NOT be saved back: the plugin
 		// strips its own envelope so memory does not eat its own output.
 		expect(content).not.toContain("<lobu-memory>");

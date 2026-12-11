@@ -630,7 +630,7 @@ describe('agent turn producer', () => {
     app.onError((error, c) => { serverErrors.push(String(error)); return c.json({ error: String(error) }, 500); });
     app.use('/lobu/mcp/*', async (c, next) => {
       const name = c.req.path.split('/').at(-1);
-      if (name === 'search_memory' || name === 'save_memory') steps.push(name);
+      if (name === 'search_memory' || name === 'read_knowledge' || name === 'save_memory') steps.push(name);
       await next();
     });
     app.route('/lobu/mcp', proxy.getApp());
@@ -667,7 +667,9 @@ describe('agent turn producer', () => {
         apiUrl: origin, workerId: 'synthetic-memory-worker', authToken: 'synthetic-memory-fleet',
         capabilities: { agent_turn: true },
       });
-      const firstMessage = 'The Cerulean sentinel deadline is Tuesday.';
+      // Longer than a search snippet: its last sentence reaches the model only
+      // when recall reads the remembered record whole.
+      const firstMessage = `The Cerulean sentinel deadline is Tuesday. ${'Planning notes follow here. '.repeat(80)}Last step: bring the violet folder.`;
       const prompts = [firstMessage, 'Cerulean sentinel deadline'];
       for (const [index, prompt] of prompts.entries()) {
         const conversationId = `synthetic-memory-conversation-${index}`;
@@ -704,15 +706,20 @@ describe('agent turn producer', () => {
           const remembered = JSON.stringify(requests[1].messages);
           expect(requests[1].messages.filter((message: { role: string }) => message.role === 'user')).toHaveLength(1);
           expect(remembered).toContain('<lobu-memory>');
-          expect(remembered).toContain(firstMessage);
+          expect(remembered).toContain('bring the violet folder');
           expect(captures[0].payload_text).not.toContain('Tuesday');
+          expect(captures[0].payload_text).not.toContain('violet folder');
           const snapshot = (await runRow(Number(run.id))).action_input.result?.session_jsonl;
           expect(snapshot).toEqual(expect.any(String));
           expect(snapshot).not.toContain('Tuesday');
         }
       }
       expect(requests).toHaveLength(2);
-      expect(steps).toEqual(['search_memory', 'provider', 'save_memory', 'search_memory', 'provider', 'save_memory']);
+      // The first search finds nothing to read; the second reads its ranked hit.
+      expect(steps).toEqual([
+        'search_memory', 'provider', 'save_memory',
+        'search_memory', 'read_knowledge', 'provider', 'save_memory',
+      ]);
     } finally {
       if (previousDispatcher === undefined) delete process.env.DISPATCHER_URL;
       else process.env.DISPATCHER_URL = previousDispatcher;

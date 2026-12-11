@@ -697,9 +697,10 @@ export const AgentTurnPollPayloadSchema = Type.Object({
     /**
      * Long-term memory for this turn: `@lobu/plugin-memory`'s recall hook
      * before the model runs and its capture hook after it answers. Both reach
-     * `search_memory` / `save_memory` on the named MCP server, over the SAME
-     * route and the SAME bearer every other tool call takes — so a turn with
-     * memory still carries exactly one credential and reaches one host.
+     * `search_memory`, `read_knowledge` and `save_memory` on the named MCP
+     * server, over the SAME route and the SAME bearer every other tool call
+     * takes — so a turn with memory still carries exactly one credential and
+     * reaches one host.
      *
      * Absent → the turn recalls nothing and captures nothing, which is what a
      * turn whose agent has no Lobu MCP server gets.
