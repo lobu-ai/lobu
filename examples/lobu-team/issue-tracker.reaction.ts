@@ -31,7 +31,11 @@ const quote = (s: string) => `'${s.replaceAll("'", "''")}'`;
 
 /** Bounded configuration snapshots only; no run/event history scans. Ownership
  * is rechecked on every sweep. The allowlist comes from the installing caller's
- * authorized workspaces, not every org visible through the production source. */
+ * authorized workspaces, not every org visible through the production source.
+ * Reads only columns the source role is granted, never `execution_config`, so
+ * it cannot tell which Automations run on the external lane. A lane outage
+ * reaches this tracker as an issue occurrence from the server's
+ * schedule-overdue sweep instead, which classifies the lane exactly. */
 export function healthSnapshotSql(scope: HealthScope): string {
   if (
     !scope.ownerUserId ||
