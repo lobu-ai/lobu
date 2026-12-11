@@ -394,8 +394,9 @@ function registerMaintenanceTasks(
   // A schedule that stopped running without failing — an external-executor
   // Automation no client claims, or one the dispatcher never materializes —
   // moves neither the failure counter nor auto-pause. Tell the admins once per
-  // stalled cursor. Single-claimant per tick; deduped on the events
-  // idempotency index.
+  // stalled cursor (and an external schedule's owner by email), and report
+  // stalled external schedules to the issue rollup every tick. Single-claimant
+  // per tick; notices dedupe on the events idempotency index.
   scheduler.register(
     'automation-schedule-overdue-notifications',
     async () => {

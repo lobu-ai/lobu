@@ -2,7 +2,8 @@ import { render } from '@react-email/render';
 import type { Env } from '@lobu/connector-sdk';
 import type { ReactElement } from 'react';
 
-type EmailCategory = 'auth' | 'invite';
+/** `notice` is an account notice (an Automation stopped running); it sends as auth mail. */
+type EmailCategory = 'auth' | 'invite' | 'notice';
 
 interface TransactionalEmailInput {
   env: Env;
@@ -20,7 +21,7 @@ interface TransactionalEmailResult {
 
 function resolveFrom(env: Env, category: EmailCategory, override?: string): string | null {
   if (override) return override;
-  const configured = category === 'auth' ? env.EMAIL_FROM_AUTH : env.EMAIL_FROM_INVITES;
+  const configured = category === 'invite' ? env.EMAIL_FROM_INVITES : env.EMAIL_FROM_AUTH;
   if (configured) return configured;
   return null;
 }
@@ -67,7 +68,7 @@ export async function sendTransactionalEmail(
 
   const from = resolveFrom(env, category, fromOverride);
   if (!from) {
-    const requiredVar = category === 'auth' ? 'EMAIL_FROM_AUTH' : 'EMAIL_FROM_INVITES';
+    const requiredVar = category === 'invite' ? 'EMAIL_FROM_INVITES' : 'EMAIL_FROM_AUTH';
     throw new Error(`${requiredVar} is required for ${category} email delivery.`);
   }
 
