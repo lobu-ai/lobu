@@ -39,8 +39,10 @@ candidate="${IMAGE}:${CANDIDATE_TAG}"
 docker buildx imagetools create --prefer-index=false --tag "$candidate" "${refs[@]}"
 
 manifest=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$candidate")
-# Read back what the registry now serves: the candidate must resolve every
-# requested platform, or a host of that platform could not pull it.
+# Read back what the registry now serves, and keep it in the job log: the
+# candidate must resolve every requested platform, or a host of that platform
+# could not pull it.
+jq . <<<"$manifest"
 if ! jq -e --argjson platforms "$PLATFORMS" '
   [.manifests[]?.platform | "\(.os)/\(.architecture)"] as $served
   | all($platforms[].platform; . as $wanted | $served | any(. == $wanted))
