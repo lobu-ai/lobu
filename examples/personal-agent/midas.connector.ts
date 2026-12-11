@@ -825,13 +825,18 @@ export default class MidasConnector extends ConnectorRuntime<MidasCheckpoint> {
       missingFields.length === 0 ? undefined : previousAnnouncedMissing;
     if (missingFields.length > 0 && coverageChanged) {
       try {
-        await dispatcher.dispatch("show_notification", {
-          notification_id: "midas-account-coverage",
-          title: "Midas account sync is incomplete",
-          message: `Account fields unavailable: ${missingFields.join(", ")}. Holdings were captured; missing cash is unknown, not zero.`,
-          click_url: MIDAS_DASHBOARD_URL,
-        });
-        announcedMissing = missingFields;
+        const notice = await dispatcher.dispatch<{ shown?: boolean }>(
+          "show_notification",
+          {
+            notification_id: "midas-account-coverage",
+            title: "Midas account sync is incomplete",
+            message: `Account fields unavailable: ${missingFields.join(", ")}. Holdings were captured; missing cash is unknown, not zero.`,
+            click_url: MIDAS_DASHBOARD_URL,
+          }
+        );
+        // Chrome without notification permission completes the call but shows
+        // nothing; only a notice the user saw counts as announced.
+        if (notice?.shown === true) announcedMissing = missingFields;
       } catch {
         // Best effort: retain the prior successfully announced set so the next
         // sync retries this changed set instead of suppressing it forever.

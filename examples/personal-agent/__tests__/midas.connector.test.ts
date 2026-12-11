@@ -405,7 +405,8 @@ describe("parseMidasPanelMoney", () => {
 /** Dashboard text for the positions read, `panel` for the account-panel read. */
 function panelDispatcher(
   panel: Record<string, string>,
-  notifications: Array<Record<string, unknown>>
+  notifications: Array<Record<string, unknown>>,
+  shown = true
 ) {
   return {
     dispatch: async (action: string, input: Record<string, unknown>) => {
@@ -413,7 +414,11 @@ function panelDispatcher(
         return { tab_id: 42, current_url: MIDAS_DASHBOARD_URL };
       if (action === "show_notification") {
         notifications.push(input);
-        return {};
+        // The extension's observation: Chrome without notification permission
+        // completes the call but shows nothing.
+        return shown
+          ? { shown: true }
+          : { shown: false, reason: "permission_not_granted" };
       }
       if (action === "evaluate")
         return input.expression === MIDAS_ACCOUNT_PANEL_EXPRESSION
@@ -478,6 +483,26 @@ describe("MidasConnector.sync account panel", () => {
     expect(notifications).toHaveLength(1);
 
     await sync({}, second.checkpoint);
+    expect(notifications).toHaveLength(2);
+  });
+
+  test("keeps announcing missing fields until Chrome actually shows the notice", async () => {
+    const notifications: Array<Record<string, unknown>> = [];
+    const sync = (shown: boolean, checkpoint: MidasCheckpoint) =>
+      runSync(new MidasConnector(), {
+        feedKey: "assets",
+        config: {},
+        checkpoint,
+        browser: panelDispatcher({}, notifications, shown),
+      } as never);
+
+    const blocked = await sync(false, {});
+    expect(notifications).toHaveLength(1);
+    // Permission granted later: the same missing set is announced now...
+    const shownRun = await sync(true, blocked.checkpoint);
+    expect(notifications).toHaveLength(2);
+    // ...and only once.
+    await sync(true, shownRun.checkpoint);
     expect(notifications).toHaveLength(2);
   });
 });
