@@ -58,12 +58,7 @@ WITH owned AS (
       'active_run', EXISTS (SELECT 1 FROM runs r
         WHERE r.automation_id = a.id AND r.organization_id = a.organization_id
           AND r.run_type = 'automation' AND r.status IN ('claimed', 'running')
-          AND r.expires_at > CURRENT_TIMESTAMP),
-      'unassigned', a.managed_agent_id IS NULL AND a.device_worker_id IS NULL,
-      'external_claimed', EXISTS (SELECT 1 FROM runs r
-        WHERE r.automation_id = a.id AND r.organization_id = a.organization_id
-          AND r.run_type = 'automation' AND r.claimed_by LIKE 'external:%'
-          AND r.created_at > CURRENT_TIMESTAMP - INTERVAL '7 days'))
+          AND r.expires_at > CURRENT_TIMESTAMP))
   FROM automations a JOIN owned o ON o.id = a.organization_id WHERE a.status = 'active'
   UNION ALL
   SELECT o.slug, o.id, 'feed', f.id::text, COALESCE(f.display_name, f.feed_key),
@@ -113,31 +108,8 @@ export interface HealthResource {
     last_sync_status?: string;
     /** A claimed or running Automation with an unexpired execution lease. */
     active_run?: boolean;
-    /** No managed agent and no device pin. */
-    unassigned?: boolean;
-    /** An external MCP client claimed one of its runs in the last week. */
-    external_claimed?: boolean;
   };
 }
-
-/** External MCP clients claim Automations with no agent and no device, and
- * agent-owned ones whose executor is external. That executor kind lives in
- * execution_config beside script bodies, which the health source's allowlist
- * role does not grant, so the claims themselves identify those. The window
- * matches the stall's recent-success window: a stalled one was claimed then. */
-const runsExternally = (s: HealthResource["state"]) =>
-  s.unassigned === true || s.external_claimed === true;
-
-/** One issue for the whole external lane: every external client stopped claiming. */
-const EXTERNAL_LANE = {
-  // md5('workspace-health:v1:external-lane'); readers expect 32-hex fingerprints.
-  fingerprint: "66639378994d08c81fbc81875f4e58d7",
-  culprit: `${HEALTH_PREFIX}external-lane`,
-  name: "External Automation clients stopped claiming work",
-  minOverdue: 3,
-  // A week-old stuck Automation is its own issue, not evidence of a lane outage.
-  recentSuccess: 7 * 24 * 3_600_000,
-};
 
 export function healthProblem(r: HealthResource, now: Date): string | null {
   const s = r.state;
@@ -215,8 +187,7 @@ function autoResolve(
 export function planHealthChanges(
   resources: HealthResource[],
   issues: IssueRecord[],
-  now: Date,
-  snapshotComplete = true
+  now: Date
 ): IssueChange[] {
   const changes: IssueChange[] = [];
   const byFingerprint = new Map(issues.map((i) => [i.fingerprint, i]));
@@ -268,138 +239,7 @@ export function planHealthChanges(
       changes.push(autoResolve(issue, message, now));
     }
   }
-  const lane = planExternalLane(
-    resources,
-    byFingerprint.get(EXTERNAL_LANE.fingerprint),
-    now,
-    snapshotComplete
-  );
-  if (lane) changes.push(lane);
   return changes;
-}
-
-/** Overdue work this episode could have admitted: healthy within the week
- * before it began. Work already stale then (or never run) has its own issue
- * and must not pin the lane open, or the next outage would refresh silently. */
-function outstandingIn(
-  issue: IssueRecord,
-  overdue: HealthResource[]
-): HealthResource[] {
-  const start = Math.max(
-    Date.parse(issue.first_seen ?? ""),
-    Date.parse(issue.regressed_at ?? "") || 0
-  );
-  if (Number.isNaN(start)) return overdue;
-  return overdue.filter(
-    (r) =>
-      Date.parse(r.state.success_at ?? "") >=
-      start - EXTERNAL_LANE.recentSuccess
-  );
-}
-
-/**
- * Every external Automation is claimed by an outside MCP client, and so is the
- * digest that would tell a human. Several recently healthy ones overdue at once
- * means the lane itself stopped, so one critical issue pages directly.
- */
-function planExternalLane(
-  resources: HealthResource[],
-  issue: IssueRecord | undefined,
-  now: Date,
-  snapshotComplete: boolean
-): IssueChange | null {
-  if (issue?.deleted) return null;
-  const external = resources.filter(
-    (r) => r.kind === "automation" && runsExternally(r.state)
-  );
-  const overdue = external.filter((r) => healthProblem(r, now) === "overdue");
-  // Recent success admits a new lane outage; aging evidence cannot prove that
-  // the outstanding overdue work in an existing episode has recovered.
-  const stalled = overdue.filter(
-    (r) =>
-      now.getTime() - Date.parse(r.state.success_at ?? "") <=
-      EXTERNAL_LANE.recentSuccess
-  );
-  const perWorkspace = new Map<string, number>();
-  for (const r of stalled)
-    perWorkspace.set(r.workspace, (perWorkspace.get(r.workspace) ?? 0) + 1);
-  // Overdue implies a parseable next_run_at.
-  const since = stalled.length
-    ? new Date(
-        Math.min(...stalled.map((r) => Date.parse(r.state.next_run_at ?? "")))
-      ).toISOString()
-    : null;
-  const message = JSON.stringify({
-    resource: "external-lane",
-    problem: stalled.length >= EXTERNAL_LANE.minOverdue ? "stalled" : null,
-    overdue: stalled.length,
-    since,
-    workspaces: Object.fromEntries(perWorkspace),
-    automations: stalled
-      .slice(0, 50)
-      .map((r) => `${r.workspace}:${r.resource_id}`),
-  });
-  const { fingerprint, culprit, name } = EXTERNAL_LANE;
-  if (stalled.length < EXTERNAL_LANE.minOverdue) {
-    // Unobserved workspaces and outstanding episode work block recovery, even
-    // when that work's admission evidence aged out of the seven-day window.
-    const proven =
-      issue &&
-      snapshotComplete &&
-      outstandingIn(issue, overdue).length === 0 &&
-      external.some((r) => recoveredSince(issue, r.state.success_at));
-    return proven ? autoResolve(issue, message, now) : null;
-  }
-  const where = [...perWorkspace].map(([w, n]) => `${w} (${n})`).join(", ");
-  const body = `${stalled.length} external Automations are overdue in ${where}, the oldest due since ${since}. Each completed a run within the last week, so the external clients that claim them have likely stopped. The digest runs on this lane too; check those clients directly.`;
-  const metadata: Record<string, unknown> = {
-    culprit,
-    message,
-    observed_at: now.toISOString(),
-    last_seen: now.toISOString(),
-    affected_orgs: perWorkspace.size,
-  };
-  if (!issue)
-    return {
-      action: "create",
-      fingerprint,
-      name,
-      metadata: {
-        ...metadata,
-        fingerprint,
-        status: "new",
-        kind: "system",
-        priority: "critical",
-        first_seen: now.toISOString(),
-      },
-      alert: {
-        kind: "new_high",
-        key: `issue-new:${fingerprint}:${now.toISOString()}`,
-        title: `New critical-priority issue: ${name}`,
-        body,
-      },
-    };
-  Object.assign(metadata, sightedStatus(issue, now));
-  // A new episode pages again at full priority, keyed by its regression.
-  const regressed = metadata.status === "regressed";
-  if (regressed) metadata.priority = "critical";
-  return {
-    action: "update",
-    id: issue.id,
-    fingerprint,
-    metadata,
-    expected: { status: issue.status },
-    ...(regressed
-      ? {
-          alert: {
-            kind: "regressed" as const,
-            key: `issue:${fingerprint}:regressed:${now.toISOString()}`,
-            title: `Issue regressed: ${name}`,
-            body,
-          },
-        }
-      : {}),
-  };
 }
 
 /** A truncated snapshot fails whole. A listed workspace that is gone or no
@@ -1182,7 +1022,7 @@ export async function runIssueTracker(
       createdLastHour,
       waiting
     ),
-    ...planHealthChanges(health, issues, now, healthError === null),
+    ...planHealthChanges(health, issues, now),
   ];
   // Every status write records when it happened, in the same write. Readers
   // name a lifecycle episode by it: escalated_at moves only with an alert.

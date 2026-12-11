@@ -871,7 +871,6 @@ describe("runIssueTracker", () => {
 });
 
 test("a workspace no longer owned is reported while owned ones stay swept", async () => {
-  const laneFingerprint = "66639378994d08c81fbc81875f4e58d7";
   const overdue: HealthResource = {
     workspace: "kept",
     kind: "automation",
@@ -884,34 +883,8 @@ test("a workspace no longer owned is reported while owned ones stay swept", asyn
     operations: { listRuns: async () => ({ runs: [] }) },
     query: async (text: string) => {
       if (text.includes("health_snapshot"))
-        return [
-          { ...overdue, kind: "scope", resource_id: "kept" },
-          overdue,
-          {
-            ...overdue,
-            resource_id: "2",
-            fingerprint: FP(52),
-            state: {
-              unassigned: true,
-              next_run_at: ago(-1),
-              success_at: ago(0.1),
-            },
-          },
-        ];
+        return [{ ...overdue, kind: "scope", resource_id: "kept" }, overdue];
       if (text.includes("count(*)")) return [{ n: 0 }];
-      if (text.includes("FROM entities"))
-        return [
-          {
-            id: 7,
-            metadata: {
-              fingerprint: laneFingerprint,
-              culprit: "workspace-health:external-lane",
-              status: "new",
-              priority: "critical",
-              last_seen: ago(1),
-            },
-          },
-        ];
       return [];
     },
   };
@@ -921,11 +894,7 @@ test("a workspace no longer owned is reported while owned ones stay swept", asyn
     workspaces: ["kept", "removed"],
   };
   const snapshot = await readHealthSnapshot(client as never, scope);
-  expect(snapshot.resources.map((r) => r.workspace)).toEqual([
-    "kept",
-    "kept",
-    "kept",
-  ]);
+  expect(snapshot.resources.map((r) => r.workspace)).toEqual(["kept", "kept"]);
   expect(snapshot.error).toContain("removed");
   expect(snapshot.error).not.toContain("kept");
   const result = (await runIssueTracker(
@@ -943,9 +912,6 @@ test("a workspace no longer owned is reported while owned ones stay swept", asyn
   expect(result.changes).toContainEqual(
     expect.objectContaining({ action: "create", fingerprint: FP(51) })
   );
-  expect(result.changes.some((c) => c.fingerprint === laneFingerprint)).toBe(
-    false
-  );
 });
 
 describe("workspace health conditions", () => {
@@ -959,6 +925,13 @@ describe("workspace health conditions", () => {
     fingerprint: FP(42),
     name: "Synthetic work",
     state,
+  });
+  test("a valid execution lease holds the schedule cursor without being overdue", () => {
+    const due = { triggers: [{}], next_run_at: ago(2) };
+    expect(
+      healthProblem(resource({ ...due, active_run: true }), NOW)
+    ).toBeNull();
+    expect(healthProblem(resource(due), NOW)).toBe("overdue");
   });
   test("detects silent, paused and repeated failures without charging transient retries", () => {
     expect(
@@ -1047,186 +1020,6 @@ describe("workspace health conditions", () => {
         NOW
       )
     ).toEqual([]);
-  });
-});
-
-describe("external lane stall", () => {
-  // md5('workspace-health:v1:external-lane')
-  const LANE = "66639378994d08c81fbc81875f4e58d7";
-  const job = (
-    n: number,
-    state: HealthResource["state"] = {},
-    workspace = "synthetic-a"
-  ): HealthResource => ({
-    workspace,
-    kind: "automation",
-    resource_id: String(n),
-    fingerprint: FP(100 + n),
-    name: `External work ${n}`,
-    state: {
-      triggers: [{}],
-      unassigned: true,
-      next_run_at: ago(3 + n),
-      success_at: ago(4 + n),
-      ...state,
-    },
-  });
-  const stalled = [job(1), job(2), job(3, {}, "synthetic-b")];
-  const lane = (resources: HealthResource[], issues: IssueRecord[] = []) =>
-    planHealthChanges(resources, issues, NOW).filter(
-      (c) => c.fingerprint === LANE
-    );
-  const laneIssue = (overrides: Partial<IssueRecord>) =>
-    issue({
-      fingerprint: LANE,
-      culprit: "workspace-health:external-lane",
-      priority: "critical",
-      first_seen: ago(5),
-      last_seen: ago(1),
-      ...overrides,
-    });
-
-  test("three recently claimed external Automations overdue at once page once", () => {
-    const [created, ...rest] = lane(stalled);
-    expect(rest).toEqual([]);
-    expect(created).toMatchObject({
-      action: "create",
-      metadata: {
-        fingerprint: LANE,
-        culprit: "workspace-health:external-lane",
-        kind: "system",
-        priority: "critical",
-        status: "new",
-        affected_orgs: 2,
-      },
-      alert: { key: `issue-new:${LANE}:${NOW.toISOString()}` },
-    });
-    if (created?.action !== "create") throw new Error("expected a create");
-    expect(JSON.parse(String(created.metadata.message))).toMatchObject({
-      overdue: 3,
-      since: ago(6),
-      workspaces: { "synthetic-a": 2, "synthetic-b": 1 },
-    });
-    for (const fact of ["synthetic-a", "synthetic-b", ago(6)])
-      expect(created.alert?.body).toContain(fact);
-    // Each overdue Automation keeps its own issue as well.
-    expect(
-      planHealthChanges(stalled, [], NOW).filter((c) => c.action === "create")
-    ).toHaveLength(4);
-  });
-
-  test("two, chronically stale, or assigned and never externally claimed Automations do not page", () => {
-    const [a, b] = stalled as [HealthResource, HealthResource];
-    expect(lane([a, b])).toEqual([]);
-    for (const state of [
-      { success_at: ago(24 * 8) },
-      { success_at: undefined },
-      { unassigned: false },
-      { next_run_at: ago(0.5) },
-    ])
-      expect(lane([a, b, job(3, state)])).toEqual([]);
-    // An agent-owned Automation that external clients claim is on the lane.
-    const claimed = job(3, { unassigned: false, external_claimed: true });
-    expect(lane([a, b, claimed])).toHaveLength(1);
-    // And while it is overdue, the lane has not recovered.
-    const open = laneIssue({ status: "ongoing" });
-    const healthy = job(4, { next_run_at: ago(-1), success_at: ago(0.1) });
-    expect(lane([claimed, healthy], [open])).toEqual([]);
-  });
-
-  test("active execution leases keep overdue cursors out of the stall count", () => {
-    const running = stalled.map((r) => ({
-      ...r,
-      state: { ...r.state, active_run: true },
-    }));
-    expect(lane(running)).toEqual([]);
-    expect(lane([stalled[0]!, stalled[1]!, running[2]!])).toEqual([]);
-    expect(running.map((r) => healthProblem(r, NOW))).toEqual([
-      null,
-      null,
-      null,
-    ]);
-  });
-
-  test("an open stall refreshes quietly and resolves only on a newer external success", () => {
-    const open = laneIssue({ status: "new" });
-    const [ongoing] = lane(stalled, [open]);
-    expect(ongoing).toMatchObject({
-      action: "update",
-      metadata: { last_seen: NOW.toISOString() },
-    });
-    expect(ongoing).not.toHaveProperty("alert");
-    expect(ongoing).not.toHaveProperty("metadata.status");
-    const caughtUp = (success_at: string) =>
-      stalled.map((r) =>
-        job(
-          Number(r.resource_id),
-          { next_run_at: ago(-1), success_at },
-          r.workspace
-        )
-      );
-    // Due times moved without a success after last_seen: still open.
-    expect(lane(caughtUp(ago(2)), [open])).toEqual([]);
-    // A newer success while one is still overdue is not recovery either.
-    expect(lane([...caughtUp(ago(0.1)).slice(1), stalled[0]!], [open])).toEqual(
-      []
-    );
-    // An empty snapshot proves nothing.
-    expect(lane([], [open])).toEqual([]);
-    expect(lane(caughtUp(ago(0.1)), [open])[0]).toMatchObject({
-      metadata: { status: "resolved", resolution: "auto" },
-    });
-    // Occurrence logic never demotes, ages or resolves it.
-    expect(plan([], [{ ...open, last_seen: ago(24 * 30) }])).toEqual([]);
-  });
-
-  test("expired admission evidence cannot resolve an outstanding stall", () => {
-    // Opened two days ago, when these had succeeded within the week.
-    const open = laneIssue({ status: "ongoing", first_seen: ago(48) });
-    const stale = stalled.map((r) => ({
-      ...r,
-      state: { ...r.state, success_at: ago(24 * 8) },
-    }));
-    const healthy = job(4, {
-      next_run_at: ago(-1),
-      success_at: ago(0.1),
-    });
-    for (const count of [1, 2, 3])
-      expect(lane([...stale.slice(0, count), healthy], [open])).toEqual([]);
-    // The admission threshold still applies to a new episode.
-    expect(lane([...stale, healthy])).toEqual([]);
-  });
-
-  test("work already stale before the episode cannot pin it open", () => {
-    const open = laneIssue({ status: "ongoing", first_seen: ago(48) });
-    // Last succeeded more than a week before the episode began.
-    const chronic = job(5, { success_at: ago(24 * 20) });
-    const healthy = job(4, { next_run_at: ago(-1), success_at: ago(0.1) });
-    expect(lane([chronic, healthy], [open])[0]).toMatchObject({
-      metadata: { status: "resolved", resolution: "auto" },
-    });
-  });
-
-  test("a resolved stall that returns regresses and pages again", () => {
-    const resolved = laneIssue({
-      status: "resolved",
-      priority: "high",
-      resolved_at: ago(2),
-      last_seen: ago(3),
-    });
-    expect(lane(stalled, [resolved])[0]).toMatchObject({
-      action: "update",
-      metadata: {
-        status: "regressed",
-        regressed_at: NOW.toISOString(),
-        priority: "critical",
-      },
-      alert: {
-        kind: "regressed",
-        key: `issue:${LANE}:regressed:${NOW.toISOString()}`,
-      },
-    });
-    expect(lane(stalled, [{ ...resolved, deleted: true }])).toEqual([]);
   });
 });
 
