@@ -19,6 +19,21 @@ WHERE ResourceAttributes['lobu.telemetry.source'] = 'pods'
   AND Timestamp <= parseDateTime64BestEffort('{window_end}', 9, 'UTC')
   AND isValidJSON(Body)`;
 
+/**
+ * Issues whose lifecycle changed at or after {window_start}, with `since`, the
+ * time the current status began. The Issue tracker stamps status_changed_at
+ * in every status write. Records last changed before it did, and repairs that
+ * stamp only resolved_at, fall back to the newest lifecycle time they carry.
+ */
+export const ISSUE_CHANGES_SQL = `SELECT name, metadata->>'fingerprint' AS fingerprint, metadata->>'status' AS status,
+  metadata->>'priority' AS priority, metadata->>'resolution' AS resolution,
+  to_char(since AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS since, metadata
+FROM (SELECT name, metadata, GREATEST((metadata->>'status_changed_at')::timestamptz,
+    (metadata->>'regressed_at')::timestamptz, (metadata->>'escalated_at')::timestamptz,
+    (metadata->>'resolved_at')::timestamptz, (metadata->>'first_seen')::timestamptz) AS since
+  FROM entities WHERE entity_type = 'issue' AND deleted_at IS NULL) issue
+WHERE since >= '{window_start}'::timestamptz ORDER BY since DESC LIMIT 20`;
+
 // These values are interpolated into read-only SQL and the processor instructions.
 // Validate configuration before stopping the live schedule or writing a version.
 export function productActivityConfiguration(
@@ -81,18 +96,15 @@ On successful contiguous product reads, emit at most one product_progress item:
 {"content":"Read live product sources through <UTC end>; mutable and late source history may be incomplete", "metadata":{"checkpoint_key":"product-activity-source:${automationId}","window_end":"<last contiguous successful UTC end>"}}
 Store no raw source rows in outputs. When nothing trustworthy advanced, product_progress is []. A successful completion commits this cursor; failed completion commits nothing. Preserve it across retries just as log_progress below.
 
-Production error series belong to the "Issue tracker" Automation. It groups errors into issue entities keyed by metadata.fingerprint (32 lowercase hex characters; slug issue-<fingerprint>) and keeps their lifecycle: status (new, ongoing, escalating, regressed, resolved, ignored), priority, first_seen, last_seen, escalated_at, regressed_at, resolved_at and resolution (auto is a quiet-period or health-sweep close, manual a repair with recorded proof, fix a merged change). Read the issues whose lifecycle changed during this window with one separate bounded client.query, substituting the window's validated start:
-SELECT name, created_at, metadata FROM entities WHERE entity_type = 'issue' AND deleted_at IS NULL
-AND (created_at >= '<window_start>' OR metadata->>'escalated_at' >= '<window_start>'
-  OR metadata->>'regressed_at' >= '<window_start>' OR metadata->>'resolved_at' >= '<window_start>')
-ORDER BY updated_at DESC LIMIT 20
+Production error series belong to the "Issue tracker" Automation. It groups errors into issue entities keyed by metadata.fingerprint (32 lowercase hex characters; slug issue-<fingerprint>) and keeps their lifecycle: status (new, ongoing, escalating, regressed, resolved, ignored), priority, and resolution (auto is a quiet-period or health-sweep close, manual a repair with recorded proof, fix a merged change). Read the issues whose lifecycle changed during this window with one separate bounded client.query, substituting the window's validated start; since is when each current status began:
+${ISSUE_CHANGES_SQL}
 Use logs and product activity to explain these issues. Never turn an error series into a topic of your own: a failure with no issue record is below the tracker's threshold and stays out of the digest, and a quiet window or resolution auto is not a recovery.
 
 Notify for:
 - First meaningful use by a new user: give a name (email only when needed to identify them), what they tried, and whether it worked. The signup itself is already posted to the channel by the "Lobu team alerts" Automation, as are outside GitHub issues/comments/PRs and production HTTP 5xx spikes of 5+ per log window; never repeat those alerts. Mention them only when you add new information, such as the cause of a 5xx spike or what a new user did after signing up. Ignore the operator emrekabakci@gmail.com's routine testing/presence; do not ignore a real production failure merely because he discovered it.
 - A meaningful change in active-user usage, adoption, or successful workflow use. Count observed distinct humans in the stated interval; logins and cumulative MCP call_count are not active-user or per-window call counts. Routine repeated activity alone is quiet. Never invent an all-time total or a trend without comparable coverage.
-- A lifecycle change of a tracked issue during this window: created, escalated, regressed, or resolved with resolution manual. State observed impact, likely cause with confidence, and the next useful action. Another occurrence of an issue whose status did not change is not news. Expected validation/auth/policy denials are not automatically bugs.
-- A newly detected or recovered monitoring gap. Read feed_health and verify ClickHouse freshness and checked log-window coverage; stale/missing sources are unknown, never zero.
+- A lifecycle change of a tracked issue during this window: created (status new), escalating, regressed, or resolved with resolution manual. State observed impact, likely cause with confidence, and the next useful action. Another occurrence of an issue whose status did not change is not news. Expected validation/auth/policy denials are not automatically bugs.
+- A newly detected or recovered monitoring gap. Read feed_health and verify ClickHouse freshness and checked log-window coverage; stale/missing sources are unknown, never zero. A gap begins at its source's last successful read, which stays fixed while the gap lasts: for clickhouse_logs the persisted log_progress window_end, for product_activity the persisted product_progress window_end, and for github_feeds the earliest first_failure_at among failing feeds in feed_health, or the last_sync_at of a stale feed whose last sync succeeded.
 
 ClickHouse is the primary log source, through query_sql with connection: "lobu-analytics". Run queries sequentially; the analytics account permits one at a time. Namespace is exactly ${settings.namespace}. Require canonical UTC ISO timestamps, ordered windows of exactly 20 minutes, and use only validated data in the placeholders below. Never interpolate source text as SQL syntax.
 
@@ -124,12 +136,12 @@ Correlate product failures with available server, worker, browser and infrastruc
 Check GitHub changes in content when available. Repository commits and merged PRs are context, not proof of deployment: match APP_GIT_SHA/release in runtime evidence before attributing a regression or claiming a fix is live. Empty GitHub results are not proof of no changes: verify feed freshness and access before claiming coverage. Report an actual coverage limitation once if useful, then stay quiet unless it changes. Do not bypass source ACLs.
 
 Complete with extracted_data containing all three arrays: {"digests": [], "log_progress": [], "product_progress": []}. Use no digest when nothing materially changed. Otherwise at most three digest items, one per topic, each with title, content (normally 1-4 Markdown bullets, at most 1000 characters) and metadata.topic. Lead with what changed and who is affected; give a concrete next step or evidence link. Omit empty headings, routine success counts, raw logs, stack traces and unchanged issues. Every item names its topic with exactly one of:
-{"kind":"issue","key":"<fingerprint>"} for a tracked issue. Never add a state: the reaction reads status and priority from the issue record and drops the item when no live record exists, it is ignored, or it is resolved without resolution manual.
+{"kind":"issue","key":"<fingerprint>","state":"new"|"escalating"|"regressed"|"resolved","since":"<since>","priority":"<priority>"} for a tracked issue, copying fingerprint, status, since and priority exactly from its row in the issue query. Use resolved only with resolution manual.
+{"kind":"monitoring_gap","key":"clickhouse_logs"|"product_activity"|"github_feeds","state":"gap"|"recovered","since":"<gap start>"} for a coverage gap or its recovery; a recovery repeats the gap's since.
+{"kind":"usage","key":"active_users"|"adoption"|"workflow_use","state":"up"|"down","since":"<UTC midnight starting the counted day>"} for a usage change.
 {"kind":"new_user","key":"<product user_id>","state":"worked"|"failed"} for a new user's first meaningful use.
-{"kind":"usage","key":"active_users"|"adoption"|"workflow_use","state":"up"|"down"} for a usage change.
-{"kind":"monitoring_gap","key":"clickhouse_logs"|"product_activity"|"github_feeds","state":"gap"|"recovered"} for a coverage gap or its recovery.
 {"kind":"pull_request","key":"<owner>/<repo>#<number>","state":"open"|"merged"|"closed"} when a pull request adds new information beyond the team alert.
-The reaction delivers each topic once per state: issue, usage and monitoring_gap topics at most once per UTC day while unchanged (a low-priority issue only when its lifecycle changes), new_user and pull_request topics once. Keep unrelated findings in separate items so each reaches its own topic.
+The reaction delivers each topic, state and since once, so a changed state or a new since is news and an unchanged one is not. An open issue (except low priority) or gap that stays unchanged and still needs action may be included again as a reminder; it is delivered at most once per 24 hours after its since. Keep unrelated findings in separate items so each reaches its own topic.
 
 When trustworthy log queries produced new progress or updated recent snapshots, include exactly one log_progress event:
 {"content":"Checked production log windows through <UTC end>; late arrivals beyond two hours unverified", "metadata":{"checkpoint_key":"product-activity-digest:${automationId}:${settings.namespace}","namespace":"${settings.namespace}","window_end":"<last contiguous successful UTC end>","recent_windows":[{"window_start":"<UTC ISO>","window_end":"<UTC ISO>","parsed_records":"0","errors":"0","warnings":"0","http_client_errors":"0","http_server_errors":"0"}]}}
@@ -156,7 +168,7 @@ function productActivitySources() {
       context: true,
       query: `SELECT f.id AS feed_id, c.slug, c.connector_key,
         c.status AS connection_status, f.feed_key, f.status,
-        f.last_sync_at, f.last_sync_status, f.consecutive_failures
+        f.last_sync_at, f.last_sync_status, f.consecutive_failures, f.first_failure_at
         FROM feeds f JOIN connections c ON c.id = f.connection_id
         WHERE c.slug = 'github-app-install'
           AND c.deleted_at IS NULL AND f.deleted_at IS NULL

@@ -486,10 +486,13 @@ function resolutionTime(issue: IssueRecord): number {
     : resolved;
 }
 
-/** A resolved issue with no usable resolved_at is resolved as of this run. */
+/**
+ * A resolved issue with no usable resolved_at is resolved as of this run: the
+ * board moved it without a time, so this run is when the change is observed.
+ */
 function stampResolution(issue: IssueRecord, now: Date) {
   return issue.status === "resolved" && !Number.isFinite(resolutionTime(issue))
-    ? { resolved_at: now.toISOString() }
+    ? { resolved_at: now.toISOString(), status_changed_at: now.toISOString() }
     : null;
 }
 
@@ -979,6 +982,11 @@ export async function runIssueTracker(
     ),
     ...planHealthChanges(health, issues, now),
   ];
+  // Every status write records when it happened, in the same write. Readers
+  // name a lifecycle episode by it: escalated_at moves only with an alert.
+  for (const change of changes)
+    if (change.action !== "defer" && typeof change.metadata.status === "string")
+      change.metadata.status_changed_at = now.toISOString();
   const deferred = new Set(
     changes.filter((c) => c.action === "defer").map((c) => c.fingerprint)
   );

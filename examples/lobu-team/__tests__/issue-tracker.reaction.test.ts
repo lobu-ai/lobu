@@ -566,7 +566,10 @@ describe("issue lifecycle", () => {
   });
 
   test("a board resolution without its time is stamped, then can regress", () => {
-    const stamped = { resolved_at: NOW.toISOString() };
+    const stamped = {
+      resolved_at: NOW.toISOString(),
+      status_changed_at: NOW.toISOString(),
+    };
     // Resolved on the board: only status changed.
     const [seen] = plan([occ()], [issue({ status: "resolved" })]);
     expect(seen).toMatchObject({ metadata: stamped });

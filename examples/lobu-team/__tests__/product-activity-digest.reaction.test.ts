@@ -12,22 +12,25 @@ const validate = addFormats(
 ).compile(input);
 
 const FP = "0123456789abcdef0123456789abcdef";
+const OTHER = "fedcba9876543210fedcba9876543210";
 const USER = "SyntheticUser0000000000000000001";
 
 type Digest = { title?: string; content: string; metadata?: unknown };
 type Issue = Record<string, string>;
 
 /**
- * A workspace as the reaction sees it: Issue tracker records it can read and
- * a notification inbox that, like the server, delivers each idempotency key
+ * A workspace as the reaction sees it: the Issue tracker's records, and a
+ * notification inbox that, like the server, delivers each idempotency key
  * once and answers a repeat with the existing notification.
  */
-function workspace(issues: Record<string, Issue> = {}) {
+function workspace(issues: Record<string, Issue> = { [FP]: {} }) {
   const validateSend = getArgsValidator(notify)!;
   const delivered: Array<{ key: string; title: string; body: string }> = [];
+  let unavailableFor: string | null = null;
   const client = {
     query: async (_sql: string) =>
       Object.entries(issues).map(([fingerprint, metadata]) => ({
+        slug: `issue-${fingerprint}`,
         metadata: { fingerprint, ...metadata },
       })),
     notifications: {
@@ -37,6 +40,10 @@ function workspace(issues: Record<string, Issue> = {}) {
         body: string;
       }) => {
         validateSend({ action: "send", ...args });
+        if (args.body === unavailableFor) {
+          unavailableFor = null;
+          throw new Error("delivery unavailable");
+        }
         const prior = delivered.findIndex(
           (d) => d.key === args.idempotency_key
         );
@@ -52,29 +59,53 @@ function workspace(issues: Record<string, Issue> = {}) {
     },
   } as unknown as ReactionClient;
   let runId = 77;
-  const window = (digests: Digest[], day = "2026-10-01") => {
+  /** A completed run; calling it again is the reaction task's retry. */
+  const run = (digests: Digest[], windowEnd = "2026-10-01T00:20:00.000Z") => {
     expect(validate({ digests })).toBe(true);
-    return reaction(
-      {
-        extracted_data: { digests, log_progress: [] },
-        window: {
-          automation_id: 42,
-          run_id: runId++,
-          window_start: `${day}T00:00:00.000Z`,
-          window_end: `${day}T00:20:00.000Z`,
-        },
-      } as unknown as ReactionContext,
-      client
-    );
+    const end = Date.parse(windowEnd);
+    const context = {
+      extracted_data: { digests, log_progress: [] },
+      window: {
+        automation_id: 42,
+        run_id: runId++,
+        window_start: new Date(end - 1_200_000).toISOString(),
+        window_end: windowEnd,
+      },
+    } as unknown as ReactionContext;
+    return () => reaction(context, client);
   };
-  return { issues, delivered, window };
+  return {
+    issues,
+    delivered,
+    run,
+    window: (digests: Digest[], windowEnd?: string) =>
+      run(digests, windowEnd)(),
+    /** The next send of this body fails, as a transient outage would. */
+    failNext: (body: string) => {
+      unavailableFor = body;
+    },
+  };
 }
 
-const issueItem = (content: string, key = FP): Digest => ({
+const issue = (
+  content: string,
+  state: string,
+  since: string,
+  priority = "medium",
+  key = FP
+): Digest => ({
   title: "Production issue",
   content,
-  metadata: { topic: { kind: "issue", key } },
+  metadata: { topic: { kind: "issue", key, state, since, priority } },
 });
+const gap = (content: string, state: string, since: string): Digest => ({
+  content,
+  metadata: {
+    topic: { kind: "monitoring_gap", key: "clickhouse_logs", state, since },
+  },
+});
+const bodies = (w: ReturnType<typeof workspace>) =>
+  w.delivered.map((d) => d.body);
 
 describe("production digest delivery", () => {
   test("an uneventful check sends nothing", async () => {
@@ -83,124 +114,250 @@ describe("production digest delivery", () => {
     expect(w.delivered).toEqual([]);
   });
 
-  test("a reworded repeat of an unchanged issue is delivered once per day", async () => {
-    const w = workspace({ [FP]: { status: "ongoing", priority: "medium" } });
-    await w.window([issueItem("SDK quota hit again at 02:15.")]);
-    await w.window([
-      issueItem("SDK quota hit twice more, at 02:30 and 02:45."),
+  test("an unchanged issue speaks once, then at most once per 24 hours after it began", async () => {
+    const w = workspace();
+    const since = "2026-10-01T23:00:00.000Z";
+    await w.window(
+      [issue("Quota failures are spreading.", "escalating", since)],
+      "2026-10-01T23:20:00.000Z"
+    );
+    // Reworded, past UTC midnight, and with the same instant in another offset.
+    await w.window(
+      [
+        issue(
+          "Quota failures keep spreading.",
+          "escalating",
+          "2026-10-02T01:00:00+02:00"
+        ),
+      ],
+      "2026-10-02T00:20:00.000Z"
+    );
+    await w.window(
+      [issue("Still spreading.", "escalating", since)],
+      "2026-10-02T22:40:00.000Z"
+    );
+    await w.window(
+      [issue("Still spreading a day later.", "escalating", since)],
+      "2026-10-02T23:20:00.000Z"
+    );
+    expect(bodies(w)).toEqual([
+      "Quota failures are spreading.",
+      "Still spreading a day later.",
     ]);
-    expect(w.delivered.map((d) => d.body)).toEqual([
-      "SDK quota hit again at 02:15.",
-    ]);
-    await w.window([issueItem("SDK quota hit again at 00:15.")], "2026-10-02");
-    expect(w.delivered).toHaveLength(2);
   });
 
-  test("a low-priority series speaks only when its tracker state changes", async () => {
-    const w = workspace({
-      [FP]: {
-        status: "ongoing",
-        priority: "low",
-        first_seen: "2026-09-20T04:34:28.000Z",
-      },
-    });
-    for (const day of ["2026-10-01", "2026-10-02", "2026-10-03"])
-      await w.window([issueItem(`Quota hit again on ${day}.`)], day);
-    expect(w.delivered).toHaveLength(1);
-    // The tracker resolves it after a quiet fortnight: not a recovery.
-    Object.assign(w.issues[FP]!, {
-      status: "resolved",
-      resolution: "auto",
-      resolved_at: "2026-10-17T00:00:00.000Z",
-    });
-    await w.window([issueItem("Quota series recovered.")], "2026-10-17");
-    expect(w.delivered).toHaveLength(1);
-    Object.assign(w.issues[FP]!, {
-      status: "regressed",
-      regressed_at: "2026-10-20T01:00:00.000Z",
-    });
-    await w.window([issueItem("Quota hits are back.")], "2026-10-20");
-    await w.window([issueItem("Quota hit again.")], "2026-10-21");
-    expect(w.delivered.map((d) => d.body)).toEqual([
-      "Quota hit again on 2026-10-01.",
+  test("a low-priority issue speaks only when its lifecycle changes", async () => {
+    const w = workspace();
+    const since = "2026-09-30T04:00:00.000Z";
+    for (const end of [
+      "2026-10-01T00:20:00.000Z",
+      "2026-10-02T00:20:00.000Z",
+      "2026-10-03T00:20:00.000Z",
+    ])
+      await w.window(
+        [issue(`Quota hit again by ${end}.`, "new", since, "low")],
+        end
+      );
+    await w.window(
+      [
+        issue(
+          "Quota hits are back.",
+          "regressed",
+          "2026-10-20T01:00:00.000Z",
+          "low"
+        ),
+      ],
+      "2026-10-20T01:20:00.000Z"
+    );
+    expect(bodies(w)).toEqual([
+      "Quota hit again by 2026-10-01T00:20:00.000Z.",
       "Quota hits are back.",
     ]);
   });
 
-  test("a tracker state change gets through the same day", async () => {
-    const w = workspace({ [FP]: { status: "new", priority: "high" } });
-    await w.window([issueItem("New failure.")]);
-    w.issues[FP]!.status = "escalating";
-    await w.window([issueItem("Failure is spreading.")]);
-    expect(w.delivered).toHaveLength(2);
+  test("a regression after a same-day recovery is a new episode", async () => {
+    const w = workspace();
+    await w.window(
+      [
+        issue(
+          "Run failures are back.",
+          "regressed",
+          "2026-10-01T01:00:00.000Z"
+        ),
+      ],
+      "2026-10-01T01:20:00.000Z"
+    );
+    await w.window(
+      [issue("Repaired and verified.", "resolved", "2026-10-01T02:00:00.000Z")],
+      "2026-10-01T02:20:00.000Z"
+    );
+    await w.window(
+      [
+        issue(
+          "Run failures returned.",
+          "regressed",
+          "2026-10-01T03:00:00.000Z"
+        ),
+      ],
+      "2026-10-01T03:20:00.000Z"
+    );
+    await w.window(
+      [
+        issue(
+          "Run failures continue.",
+          "regressed",
+          "2026-10-01T03:00:00.000Z"
+        ),
+      ],
+      "2026-10-01T03:40:00.000Z"
+    );
+    expect(bodies(w)).toEqual([
+      "Run failures are back.",
+      "Repaired and verified.",
+      "Run failures returned.",
+    ]);
   });
 
-  test("an issue is reported only from a live tracker record that supports it", async () => {
-    const ignored = "11111111111111111111111111111111";
-    const fixed = "22222222222222222222222222222222";
-    const repaired = "33333333333333333333333333333333";
-    const w = workspace({
-      [ignored]: { status: "ignored", priority: "medium" },
-      [fixed]: { status: "resolved", resolution: "fix", priority: "medium" },
-      [repaired]: {
-        status: "resolved",
-        resolution: "manual",
-        priority: "high",
-      },
-    });
-    const result = await w.window([
-      issueItem(
-        "A failure with no issue record.",
-        "ffffffffffffffffffffffffffffffff"
-      ),
-      issueItem("An ignored failure.", ignored),
-      issueItem("A merged fix, not yet observed.", fixed),
+  test("a gap that returns after a recovery is a new gap; only an open gap reminds", async () => {
+    const w = workspace({});
+    const first = "2026-10-01T01:00:00.000Z";
+    const second = "2026-10-01T03:00:00.000Z";
+    await w.window(
+      [gap("Logs stale.", "gap", first)],
+      "2026-10-01T01:20:00.000Z"
+    );
+    await w.window(
+      [gap("Logs still stale.", "gap", first)],
+      "2026-10-01T01:40:00.000Z"
+    );
+    await w.window(
+      [gap("Logs are fresh again.", "recovered", first)],
+      "2026-10-01T02:20:00.000Z"
+    );
+    await w.window(
+      [gap("Logs stale again.", "gap", second)],
+      "2026-10-01T03:20:00.000Z"
+    );
+    await w.window(
+      [gap("Logs stale for a day.", "gap", second)],
+      "2026-10-02T03:20:00.000Z"
+    );
+    await w.window(
+      [gap("Logs recovered yesterday.", "recovered", first)],
+      "2026-10-02T03:40:00.000Z"
+    );
+    expect(bodies(w)).toEqual([
+      "Logs stale.",
+      "Logs are fresh again.",
+      "Logs stale again.",
+      "Logs stale for a day.",
     ]);
+  });
+
+  test("a retried run repeats its own keys, whatever the tracker did since", async () => {
+    const w = workspace({
+      [FP]: { status: "new", priority: "medium" },
+      [OTHER]: { status: "new", priority: "medium" },
+    });
+    const since = "2026-10-01T00:05:00.000Z";
+    const completed = w.run([
+      issue("Quota failures started.", "new", since),
+      issue("Exports started failing.", "new", since, "medium", OTHER),
+    ]);
+    w.failNext("Exports started failing.");
+    await expect(completed()).rejects.toThrow("delivery unavailable");
+    // Before the retry the tracker escalates one and the board ignores the other.
+    Object.assign(w.issues[FP]!, {
+      status: "escalating",
+      status_changed_at: "2026-10-01T00:30:00.000Z",
+    });
+    w.issues[OTHER]!.status = "ignored";
+    const retried = await completed();
+    expect(retried.repeated).toHaveLength(1);
+    expect(retried.delivered).toHaveLength(1);
+    // The escalation's own key is still free for the run that reports it.
+    await w.window(
+      [
+        issue(
+          "Quota failures are spreading.",
+          "escalating",
+          "2026-10-01T00:30:00.000Z"
+        ),
+      ],
+      "2026-10-01T00:40:00.000Z"
+    );
+    expect(bodies(w)).toEqual([
+      "Quota failures started.",
+      "Exports started failing.",
+      "Quota failures are spreading.",
+    ]);
+  });
+
+  test("an issue item names a tracker record and an episode begun by the window's end", async () => {
+    const w = workspace();
+    const result = await w.window(
+      [
+        issue("Not tracked.", "new", "2026-10-01T00:00:00.000Z", "high", OTHER),
+        issue("From the future.", "new", "2026-10-01T00:30:00.000Z"),
+      ],
+      "2026-10-01T00:20:00.000Z"
+    );
     expect(result.dropped.map((d) => d.reason)).toEqual([
       "no_issue_record",
-      "status_ignored",
-      "resolution_without_proof",
+      "since_after_window",
     ]);
-    await w.window([issueItem("The repaired workflow succeeded.", repaired)]);
-    expect(w.delivered.map((d) => d.body)).toEqual([
-      "The repaired workflow succeeded.",
-    ]);
+    expect(w.delivered).toEqual([]);
   });
 
-  test("one-time facts are delivered once per state; gaps remind daily", async () => {
-    const w = workspace();
+  test("one-time facts are delivered once per state; usage once per counted day", async () => {
+    const w = workspace({});
     const firstUse = (state: string, content: string): Digest => ({
       content,
       metadata: { topic: { kind: "new_user", key: USER, state } },
     });
-    const gap = (state: string, content: string): Digest => ({
+    const usage = (since: string, content: string): Digest => ({
       content,
       metadata: {
-        topic: { kind: "monitoring_gap", key: "clickhouse_logs", state },
+        topic: { kind: "usage", key: "active_users", state: "up", since },
       },
     });
+    const pr = (content: string): Digest => ({
+      content,
+      metadata: {
+        topic: {
+          kind: "pull_request",
+          key: "synthetic-org/synthetic.repo#42",
+          state: "merged",
+        },
+      },
+    });
+    const day1 = "2026-10-01T00:00:00.000Z";
     await w.window([
       firstUse("worked", "First calls succeeded."),
-      gap("gap", "Logs stale."),
+      usage(day1, "More people active."),
+      pr("The fix merged."),
     ]);
     await w.window(
       [
         firstUse("worked", "First use, reworded."),
-        gap("gap", "Logs still stale."),
+        usage(day1, "Still more active."),
+        pr("The fix merged, reworded."),
       ],
-      "2026-10-02"
+      "2026-10-02T00:20:00.000Z"
     );
     await w.window(
-      [firstUse("failed", "Their next run failed.")],
-      "2026-10-02"
+      [
+        firstUse("failed", "Their next run failed."),
+        usage("2026-10-02T00:00:00.000Z", "More again today."),
+      ],
+      "2026-10-02T00:40:00.000Z"
     );
-    await w.window([gap("recovered", "Logs are fresh again.")], "2026-10-02");
-    expect(w.delivered.map((d) => d.body)).toEqual([
+    expect(bodies(w)).toEqual([
       "First calls succeeded.",
-      "Logs stale.",
-      "Logs still stale.",
+      "More people active.",
+      "The fix merged.",
       "Their next run failed.",
-      "Logs are fresh again.",
+      "More again today.",
     ]);
   });
 
@@ -212,11 +369,9 @@ describe("production digest delivery", () => {
       "😀".repeat(1000),
       `${"x".repeat(999)}😀`,
     ]) {
-      const digests = [
-        { content, metadata: { topic: { kind: "issue", key: FP } } },
-      ];
+      const digests = [issue(content, "new", "2026-10-01T00:00:00.000Z")];
       if (!validate({ digests })) continue;
-      const w = workspace({ [FP]: { status: "new", priority: "high" } });
+      const w = workspace();
       await w.window(digests);
       expect(w.delivered[0]!.body.length).toBeLessThanOrEqual(1000);
       expect(w.delivered[0]!.body.endsWith("\ud83d")).toBe(false);
@@ -224,9 +379,12 @@ describe("production digest delivery", () => {
   });
 
   test("accepted Unicode titles pass the real notification validator", async () => {
-    const w = workspace({ [FP]: { status: "new", priority: "high" } });
+    const w = workspace();
     await w.window([
-      { ...issueItem("A meaningful update."), title: "😀".repeat(160) },
+      {
+        ...issue("A meaningful update.", "new", "2026-10-01T00:00:00.000Z"),
+        title: "😀".repeat(160),
+      },
     ]);
     expect(w.delivered).toHaveLength(1);
   });
@@ -236,12 +394,26 @@ describe("production digest delivery", () => {
       content,
       metadata: { topic },
     });
+    const since = "2026-10-01T00:00:00.000Z";
+    const tracked = {
+      kind: "issue",
+      key: FP,
+      state: "new",
+      since,
+      priority: "low",
+    };
     expect(validate({ digests: [] })).toBe(true);
     for (const topic of [
-      { kind: "issue", key: FP },
+      tracked,
+      { ...tracked, since: "2026-10-01T02:00:00+02:00" },
       { kind: "new_user", key: USER, state: "failed" },
-      { kind: "usage", key: "active_users", state: "up" },
-      { kind: "monitoring_gap", key: "github_feeds", state: "recovered" },
+      { kind: "usage", key: "active_users", state: "up", since },
+      {
+        kind: "monitoring_gap",
+        key: "github_feeds",
+        state: "recovered",
+        since,
+      },
       {
         kind: "pull_request",
         key: "synthetic-org/synthetic.repo#42",
@@ -249,25 +421,43 @@ describe("production digest delivery", () => {
       },
     ])
       expect(validate({ digests: [item(topic)] })).toBe(true);
+    const { since: _since, ...unmarked } = tracked;
+    const { priority: _priority, ...unranked } = tracked;
     for (const digests of [
       [{ content: "no topic" }],
       [{ content: "no topic", metadata: {} }],
-      [item({ kind: "issue", key: FP }, "")],
-      [item({ kind: "issue", key: FP }, "x".repeat(1001))],
-      [item({ kind: "issue", key: "quota-series" })],
-      [item({ kind: "issue", key: FP, state: "resolved" })],
-      [item({ kind: "error", key: "quota" })],
+      [item(tracked, "")],
+      [item(tracked, "x".repeat(1001))],
+      [item({ ...tracked, key: "quota-series" })],
+      [item(unmarked)],
+      [item(unranked)],
+      [item({ ...tracked, state: "ongoing" })],
+      [item({ ...tracked, state: "ignored" })],
+      [item({ ...tracked, since: "yesterday" })],
+      [item({ kind: "error", key: "quota", state: "new" })],
       [item({ kind: "new_user", key: USER })],
-      [item({ kind: "usage", key: "signups", state: "up" })],
+      [item({ kind: "new_user", key: USER, state: "worked", since })],
+      [item({ kind: "usage", key: "active_users", state: "up" })],
+      [item({ kind: "usage", key: "signups", state: "up", since })],
+      [
+        item({
+          kind: "usage",
+          key: "active_users",
+          state: "up",
+          since,
+          priority: "high",
+        }),
+      ],
       [
         item({
           kind: "monitoring_gap",
           key: "clickhouse_logs",
           state: "fixed",
+          since,
         }),
       ],
       [item({ kind: "pull_request", key: "42", state: "merged" })],
-      Array.from({ length: 4 }, () => item({ kind: "issue", key: FP })),
+      Array.from({ length: 4 }, () => item(tracked)),
     ])
       expect(validate({ digests })).toBe(false);
   });

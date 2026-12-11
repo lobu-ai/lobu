@@ -4,65 +4,101 @@ import type { ReactionClient, ReactionContext } from "@lobu/connector-sdk";
 // advancing the product arrival checkpoint. Counts stay lossless UInt64 strings.
 const counter = { type: "string", pattern: "^(0|[1-9][0-9]*)$", maxLength: 20 };
 const timestamp = { type: "string", format: "date-time", maxLength: 24 };
+// A copied instant may carry an offset; delivery identity canonicalizes it.
+const instant = { type: "string", format: "date-time", maxLength: 35 };
 
 /**
- * What a digest item is about. The Issue tracker Automation owns error series
- * as `issue` records keyed by fingerprint, so an issue item names only the
- * record; its state is read from that record, never from the item. The other
- * kinds are the prompt's remaining "Notify for" subjects, each with a closed
- * key and state. `daily` kinds may remind once per UTC day while unchanged;
- * the rest are one-time facts, delivered once per key and state.
+ * What a digest item is about. Delivery identity is built only from the
+ * persisted item and run, never from live state, so a retried reaction repeats
+ * its keys exactly. `since` marks the episode: when the reported state began,
+ * copied from the source that recorded it (the Issue tracker's lifecycle
+ * time, a gap's last successful read). A later change is a new `since` and so
+ * a new message. `reminds` lists the open states an unchanged episode may
+ * repeat once per 24 hours after `since`.
  */
 const TOPICS = {
-  issue: { key: { pattern: "^[0-9a-f]{32}$" } },
+  issue: {
+    key: { pattern: "^[0-9a-f]{32}$" },
+    states: ["new", "escalating", "regressed", "resolved"],
+    since: true,
+    priority: true,
+    reminds: ["new", "escalating", "regressed"],
+  },
   new_user: {
     key: { pattern: "^[A-Za-z0-9_-]{8,64}$" },
     states: ["worked", "failed"],
-    daily: false,
   },
   usage: {
     key: { enum: ["active_users", "adoption", "workflow_use"] },
     states: ["up", "down"],
-    daily: true,
+    since: true,
   },
   monitoring_gap: {
     key: { enum: ["clickhouse_logs", "product_activity", "github_feeds"] },
     states: ["gap", "recovered"],
-    daily: true,
+    since: true,
+    reminds: ["gap"],
   },
   pull_request: {
     key: {
       pattern: "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}#[1-9][0-9]{0,9}$",
     },
     states: ["open", "merged", "closed"],
-    daily: false,
   },
 } as const;
 
 type TopicKind = keyof typeof TOPICS;
-type Topic = { kind: TopicKind; key: string; state?: string };
+type Topic = {
+  kind: TopicKind;
+  key: string;
+  state: string;
+  since?: string;
+  priority?: string;
+};
+type Definition = {
+  key: object;
+  states: readonly string[];
+  since?: boolean;
+  priority?: boolean;
+  reminds?: readonly string[];
+};
+const DEFINITIONS: Record<TopicKind, Definition> = TOPICS;
+
+const PRIORITIES = ["critical", "high", "medium", "low"];
 
 // `if`/`then` rather than `oneOf`: completion validates with removeAdditional,
-// which would strip `state` while trying the branch that lacks it.
+// which would strip fields while trying a branch that lacks them.
 const topic = {
   type: "object",
   properties: {
     kind: { enum: Object.keys(TOPICS) },
     key: { type: "string", minLength: 1, maxLength: 160 },
     state: { type: "string" },
+    since: instant,
+    priority: { enum: PRIORITIES },
   },
-  required: ["kind", "key"],
+  required: ["kind", "key", "state"],
   additionalProperties: false,
-  allOf: Object.entries(TOPICS).map(([kind, t]) => ({
+  allOf: Object.entries(DEFINITIONS).map(([kind, t]) => ({
     if: { properties: { kind: { const: kind } }, required: ["kind"] },
     // biome-ignore lint/suspicious/noThenProperty: JSON Schema conditional keyword.
-    then:
-      "states" in t
-        ? {
-            properties: { key: t.key, state: { enum: t.states } },
-            required: ["state"],
-          }
-        : { properties: { key: t.key }, not: { required: ["state"] } },
+    then: {
+      properties: { key: t.key, state: { enum: t.states } },
+      required: [
+        ...(t.since ? ["since"] : []),
+        ...(t.priority ? ["priority"] : []),
+      ],
+      ...(t.since && t.priority
+        ? {}
+        : {
+            not: {
+              anyOf: [
+                ...(t.since ? [] : [{ required: ["since"] }]),
+                ...(t.priority ? [] : [{ required: ["priority"] }]),
+              ],
+            },
+          }),
+    },
   })),
 };
 
@@ -167,56 +203,7 @@ export const input = {
   additionalProperties: false,
 };
 
-interface IssueRecord {
-  status?: string;
-  priority?: string;
-  resolution?: string;
-  first_seen?: string;
-  escalated_at?: string;
-  regressed_at?: string;
-  resolved_at?: string;
-}
-
-const REPORTED_ISSUE_STATES = new Set([
-  "new",
-  "ongoing",
-  "escalating",
-  "regressed",
-  "resolved",
-]);
-
-/**
- * The state and suppression period of an issue item, from its tracker record,
- * or the reason it is not reported. The tracker resolves a quiet series after
- * 14 days (`auto`) and a merged change (`fix`) without observing recovery;
- * only a repair records proof (`manual`).
- */
-function issueDelivery(
-  issue: IssueRecord | undefined,
-  day: string
-): { state: string; period: string } | { drop: string } {
-  if (!issue) return { drop: "no_issue_record" };
-  const status = issue.status ?? "";
-  if (!REPORTED_ISSUE_STATES.has(status)) return { drop: `status_${status}` };
-  if (status === "resolved" && issue.resolution !== "manual")
-    return { drop: "resolution_without_proof" };
-  if (issue.priority !== "low") return { state: status, period: day };
-  // Low priority gets no daily reminder: the period is the day of the latest
-  // lifecycle change the tracker recorded.
-  const changed = [
-    issue.first_seen,
-    issue.escalated_at,
-    issue.regressed_at,
-    issue.resolved_at,
-  ]
-    .map((at) => Date.parse(at ?? ""))
-    .filter(Number.isFinite);
-  if (changed.length === 0) return { drop: "no_lifecycle_time" };
-  return {
-    state: status,
-    period: new Date(Math.max(...changed)).toISOString().slice(0, 10),
-  };
-}
+const DAY = 86_400_000;
 
 // The notification validator counts UTF-16 units; JSON Schema counts code points.
 const bound = (text: string, max: number) =>
@@ -248,11 +235,14 @@ export default async (
   const automationId = Number(ctx.window.automation_id);
   if (!Number.isSafeInteger(automationId) || automationId <= 0)
     throw new Error("Invalid Automation ID");
-  // The completed window's end, not the wall clock, so a retry reuses its keys.
+  // The run's persisted window end, never the wall clock: a retry reuses it.
   const windowEnd = Date.parse(ctx.window.window_end);
   if (!Number.isFinite(windowEnd)) throw new Error("Invalid window end");
-  const day = new Date(windowEnd).toISOString().slice(0, 10);
 
+  // An issue item must name a record the Issue tracker created. Only its
+  // identity is checked: the slug outlives a soft delete, and the item's
+  // state is the one the analyst read, so a later change cannot alter what a
+  // completed run reports.
   const fingerprints = [
     ...new Set(
       digests
@@ -261,47 +251,51 @@ export default async (
         .map((t) => t.key)
     ),
   ];
-  const issues = new Map<string, IssueRecord>();
+  const tracked = new Set<string>();
   if (fingerprints.length > 0) {
     // Completion validated each key; recheck before inlining it as a literal.
     const fingerprint = new RegExp(TOPICS.issue.key.pattern);
     if (!fingerprints.every((fp) => fingerprint.test(fp)))
       throw new Error("Invalid issue fingerprint");
-    // The tracker names each record issue-<fingerprint>: an indexed lookup.
     const rows = (await client.query(`
-      SELECT metadata FROM entities
-      WHERE entity_type = 'issue' AND deleted_at IS NULL
+      SELECT slug FROM entities
+      WHERE entity_type = 'issue'
         AND slug IN (${fingerprints.map((fp) => `'issue-${fp}'`).join(", ")})
-    `)) as Array<{ metadata: (IssueRecord & { fingerprint?: string }) | null }>;
-    for (const { metadata } of rows)
-      if (metadata?.fingerprint) issues.set(metadata.fingerprint, metadata);
+    `)) as Array<{ slug: string }>;
+    for (const { slug } of rows) tracked.add(slug.slice("issue-".length));
   }
 
   for (const digest of digests) {
-    const { kind, key, state } = digest.metadata.topic;
-    const definition = TOPICS[kind];
-    let delivery: { state: string; period: string | null };
-    if (kind === "issue") {
-      const issue = issueDelivery(issues.get(key), day);
-      if ("drop" in issue) {
-        result.dropped.push({ kind, key, reason: issue.drop });
-        continue;
-      }
-      delivery = issue;
-    } else {
-      delivery = {
-        state: state ?? "",
-        period: "daily" in definition && definition.daily ? day : null,
-      };
+    const { kind, key, state, since, priority } = digest.metadata.topic;
+    const definition = DEFINITIONS[kind];
+    if (kind === "issue" && !tracked.has(key)) {
+      result.dropped.push({ kind, key, reason: "no_issue_record" });
+      continue;
     }
-    const idempotencyKey = [
+    const parts: Array<string | number> = [
       "product-activity-digest",
       automationId,
       kind,
       key,
-      delivery.state,
-      ...(delivery.period ? [delivery.period] : []),
-    ].join(":");
+      state,
+    ];
+    if (since !== undefined) {
+      const began = Date.parse(since);
+      // An episode cannot begin after the window that reports it.
+      if (!Number.isFinite(began) || began > windowEnd) {
+        result.dropped.push({ kind, key, reason: "since_after_window" });
+        continue;
+      }
+      parts.push(new Date(began).toISOString());
+      // An unchanged open episode repeats at most once per 24 hours after it
+      // began; a low-priority issue only when its lifecycle changes.
+      const reminder =
+        definition.reminds?.includes(state) && priority !== "low"
+          ? Math.floor((windowEnd - began) / DAY)
+          : 0;
+      if (reminder > 0) parts.push(`reminder-${reminder}`);
+    }
+    const idempotencyKey = parts.join(":");
     const sent = await client.notifications.send({
       title: bound(digest.title || "Lobu production", 160),
       body: bound(digest.content, 1000),

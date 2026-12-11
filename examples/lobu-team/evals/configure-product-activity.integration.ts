@@ -23,6 +23,7 @@ import {
 import { TestWorkspace } from "../../../packages/server/src/__tests__/setup/test-mcp-client";
 import { runIssueTracker } from "../issue-tracker.reaction";
 import config from "../lobu.config";
+import { ISSUE_CHANGES_SQL } from "../product-activity-digest.prompt";
 import {
   configureLiveProductActivityDigest,
   configureProductActivityDigest,
@@ -577,8 +578,9 @@ test("external live-source migration preserves its executor and commits product 
   expect(rows).toHaveLength(1);
   expect(rows[0].metadata).toMatchObject(progress.metadata);
 
-  // An error series reaches the digest only as the Issue tracker's record:
-  // the real tracker writes it, the installed reaction reads it back.
+  // An error series reaches the digest only as an Issue tracker record: the
+  // real tracker writes it, the prompt's issue query names its episode, and
+  // the installed reaction delivers from the persisted run alone.
   const sdk = buildClientSDK(
     ownerToolContext(workspace.org.id, workspace.users.owner.id),
     { ENVIRONMENT: "test" }
@@ -592,7 +594,7 @@ test("external live-source migration preserves its executor and commits product 
   });
   const fingerprint = "0123456789abcdef0123456789abcdef";
   const seen = new Date().toISOString();
-  const occurrence = {
+  let occurrence = {
     fingerprint,
     kind: "system",
     issue_title: "Error: Synthetic quota reached",
@@ -609,48 +611,73 @@ test("external live-source migration preserves its executor and commits product 
     last_release: "rel-a",
     sample_trace_id: "synthetic-trace",
   };
-  await runIssueTracker(
-    {
-      window: {
-        run_id: 1,
-        automation_id: 1,
-        window_start: seen,
-        window_end: seen,
-      },
-    } as Parameters<typeof runIssueTracker>[0],
-    {
-      ...sdk,
-      query: (query: string, options?: { connection?: string }) =>
-        options?.connection === "lobu-analytics"
-          ? Promise.resolve([occurrence])
-          : sdk.query(query, options),
-    } as unknown as ReactionClient,
-    false
-  );
+  const track = () =>
+    runIssueTracker(
+      {
+        window: {
+          run_id: 1,
+          automation_id: 1,
+          window_start: seen,
+          window_end: seen,
+        },
+      } as Parameters<typeof runIssueTracker>[0],
+      {
+        ...sdk,
+        query: (query: string, options?: { connection?: string }) =>
+          options?.connection === "lobu-analytics"
+            ? Promise.resolve([occurrence])
+            : sdk.query(query, options),
+      } as unknown as ReactionClient,
+      false
+    );
+  type IssueChange = {
+    fingerprint: string;
+    status: string;
+    priority: string;
+    since: string;
+    metadata: Record<string, unknown>;
+  };
+  const changedSince = async (start: string) =>
+    (await sdk.query(
+      ISSUE_CHANGES_SQL.replaceAll("{window_start}", start)
+    )) as IssueChange[];
+  const topicOf = (row: IssueChange) => ({
+    kind: "issue",
+    key: row.fingerprint,
+    state: row.status,
+    since: row.since,
+    priority: row.priority,
+  });
+  const after = (iso: string) => new Date(Date.parse(iso) + 1).toISOString();
+
+  await track();
+  const [opened] = await changedSince(seen);
+  expect(opened).toMatchObject({
+    fingerprint,
+    status: "new",
+    priority: "medium",
+  });
+
   const [installed] =
     await sql`SELECT reaction_script_compiled FROM automations WHERE id = ${id}`;
-  const issueItem = (content: string, key = fingerprint) => ({
+  const item = (content: string, topic: Record<string, unknown>) => ({
     title: "Synthetic quota",
     content,
-    metadata: { topic: { kind: "issue", key } },
+    metadata: { topic },
   });
+  /** Claim, complete and react to one window; `retry` reruns its reaction. */
   const deliver = async (digests: unknown[]) => {
     await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '1 second' WHERE id = ${id}`;
     const claim = await workspace.owner.automations.claimNextWindow({
       automation_id: id,
     });
     if (!("context" in claim)) throw new Error("Expected an external claim");
-    const window = {
-      automation_id: Number(id),
-      run_id: claim.run_id,
-      window_start: claim.context.window_start,
-      window_end: claim.context.window_end,
-    };
     // Completion enforces the topic contract before anything is persisted.
+    const { since: _since, ...unmarked } = topicOf(opened);
     for (const topic of [
       undefined,
-      { kind: "issue", key: fingerprint, state: "resolved" },
-      { kind: "issue", key: "quota-series" },
+      unmarked,
+      { ...topicOf(opened), key: "quota-series" },
     ])
       await expect(
         workspace.owner.automations.completeWindow({
@@ -671,59 +698,93 @@ test("external live-source migration preserves its executor and commits product 
       window_token: claim.context.window_token,
       extracted_data,
     });
-    const result = await executeReaction({
-      compiledScript: installed.reaction_script_compiled,
-      context: {
-        window,
-        automation: {
-          id: Number(id),
-          slug: "product-activity-digest",
-          name: "Synthetic external analyst",
-          version: 1,
-        },
-        organization_id: workspace.org.id,
-        organization_slug: workspace.org.slug,
-        extracted_data,
-        trigger_signals: [],
-        entities: [],
-      } as unknown as ReactionContext,
-      env: { ENVIRONMENT: "test" },
-    });
-    expect(result, result.error).toMatchObject({ success: true });
-    return { window, result: result.returnValue };
+    const context = {
+      window: {
+        automation_id: Number(id),
+        run_id: claim.run_id,
+        window_start: claim.context.window_start,
+        window_end: claim.context.window_end,
+      },
+      automation: {
+        id: Number(id),
+        slug: "product-activity-digest",
+        name: "Synthetic external analyst",
+        version: 1,
+      },
+      organization_id: workspace.org.id,
+      organization_slug: workspace.org.slug,
+      extracted_data,
+      trigger_signals: [],
+      entities: [],
+    } as unknown as ReactionContext;
+    const retry = async () => {
+      const run = await executeReaction({
+        compiledScript: installed.reaction_script_compiled,
+        context,
+        env: { ENVIRONMENT: "test" },
+      });
+      expect(run, run.error).toMatchObject({ success: true });
+      return run.returnValue;
+    };
+    return { result: await retry(), retry };
+  };
+  const untracked = {
+    kind: "issue",
+    key: "f".repeat(32),
+    reason: "no_issue_record",
   };
   const first = await deliver([
-    issueItem("SDK quota reached at 02:15."),
-    issueItem("A failure the tracker never admitted.", "f".repeat(32)),
+    item("SDK quota reached at 02:15.", topicOf(opened)),
+    item("A failure the tracker never admitted.", {
+      ...topicOf(opened),
+      key: untracked.key,
+    }),
   ]);
-  const key = `product-activity-digest:${id}:issue:${fingerprint}:new:${first.window.window_end.slice(0, 10)}`;
+  const createdKey = `product-activity-digest:${id}:issue:${fingerprint}:new:${opened.since}`;
   expect(first.result).toEqual({
-    delivered: [key],
+    delivered: [createdKey],
     repeated: [],
-    dropped: [
-      { kind: "issue", key: "f".repeat(32), reason: "no_issue_record" },
-    ],
+    dropped: [untracked],
   });
-  const reworded = await deliver([
-    issueItem("SDK quota reached twice more, at 02:30 and 02:45."),
+
+  // A medium-priority spike escalates without an alert, so escalated_at stays
+  // unset; the issue query still finds the transition.
+  occurrence = { ...occurrence, seen_2h: "40", seen_24h: "45", seen_14d: "60" };
+  await track();
+  const [escalated] = await changedSince(after(opened.since));
+  expect(escalated).toMatchObject({ status: "escalating", priority: "medium" });
+  expect(escalated.metadata.escalated_at).toBeUndefined();
+
+  // Retrying the completed first run after that change repeats its own key.
+  expect(await first.retry()).toEqual({
+    delivered: [],
+    repeated: [createdKey],
+    dropped: [untracked],
+  });
+  const second = await deliver([
+    item("SDK quota failures are spreading.", topicOf(escalated)),
   ]);
-  // A repeat that crosses a UTC midnight is that day's one reminder instead.
-  const sameDay =
-    reworded.window.window_end.slice(0, 10) ===
-    first.window.window_end.slice(0, 10);
-  if (sameDay)
-    expect(reworded.result).toMatchObject({ delivered: [], repeated: [key] });
+  const escalatedKey = `product-activity-digest:${id}:issue:${fingerprint}:escalating:${escalated.since}`;
+  expect(second.result).toEqual({
+    delivered: [escalatedKey],
+    repeated: [],
+    dropped: [],
+  });
+  // A soft delete keeps the record's identity: a retry still repeats.
+  await sql`UPDATE entities SET deleted_at = NOW()
+    WHERE organization_id = ${workspace.org.id} AND slug = ${`issue-${fingerprint}`}`;
+  expect(await second.retry()).toEqual({
+    delivered: [],
+    repeated: [escalatedKey],
+    dropped: [],
+  });
   const notifications = await sql`
     SELECT payload_text FROM events
     WHERE organization_id = ${workspace.org.id} AND semantic_type = 'notification'
       AND metadata->>'_lobu_idempotency_key' LIKE ${`product-activity-digest:${id}:%`}
     ORDER BY id`;
-  expect(notifications.map((row) => row.payload_text)).toEqual(
-    sameDay
-      ? ["SDK quota reached at 02:15."]
-      : [
-          "SDK quota reached at 02:15.",
-          "SDK quota reached twice more, at 02:30 and 02:45.",
-        ]
-  );
+  expect(notifications.map((row) => row.payload_text)).toEqual([
+    "SDK quota reached at 02:15.",
+    "SDK quota failures are spreading.",
+  ]);
 });
