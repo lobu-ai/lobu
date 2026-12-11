@@ -1,11 +1,21 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { SessionUpdate, ToolCallContent } from '@agentclientprotocol/sdk';
 import { parseSessionEntries } from '@lobu/core';
+import { DEVICE_AGENT_SPECS_BY_KIND } from '@lobu/core/contracts/worker/device-automation';
 import type { PollResponse } from '@lobu/core/contracts/worker/protocol';
-import { executeAutomationRun } from '../daemon/automation.js';
+import { executeAutomationRun, runCli } from '../daemon/automation.js';
 import { type ExecutorClient, WorkerClient } from '../daemon/client.js';
 import { AcpTranscript, runAcpTurn } from '../daemon/automation-acp.js';
 
@@ -448,6 +458,116 @@ describe('Automation ACP turn', () => {
     }
   }, 15_000);
 
+  // An npm/bun-installed CLI is a `#!/usr/bin/env node` script, so the child
+  // resolves its interpreter from the PATH it is spawned with. Discovery
+  // searches the inherited PATH first and fallback dirs such as ~/.local/bin
+  // second; the child's PATH must keep that order on both spawn arms.
+  for (const daemon of [
+    {
+      // A GUI-launched daemon gets PATH=/usr/bin:/bin: without the fallback
+      // dirs the child exits 127 before it starts.
+      name: 'an app-launched daemon with a minimal PATH runs an env-shebang agent whose interpreter discovery found',
+      inheritedInterpreter: false,
+    },
+    {
+      // A shell-launched daemon already resolves a working interpreter; a
+      // different install under a fallback dir must not displace it.
+      name: 'a daemon whose PATH already resolves the interpreter keeps it ahead of the discovery fallbacks',
+      inheritedInterpreter: true,
+    },
+  ] as const) {
+    for (const arm of ['acp', 'cli'] as const) {
+      test(`${arm}: ${daemon.name}`, async () => {
+        const dir = mkdtempSync(path.join(tmpdir(), 'lobu-agent-path-'));
+        const home = path.join(dir, 'home');
+        const fallbackDir = path.join(home, '.local', 'bin');
+        mkdirSync(fallbackDir, { recursive: true });
+        const fallbackInterpreter = path.join(fallbackDir, 'lobu-test-interpreter');
+        let inheritedPath = '/usr/bin:/bin';
+        if (daemon.inheritedInterpreter) {
+          writeFileSync(fallbackInterpreter, '#!/bin/sh\nexit 42\n', 'utf8');
+          chmodSync(fallbackInterpreter, 0o755);
+          const configuredDir = path.join(dir, 'configured-bin');
+          mkdirSync(configuredDir);
+          symlinkSync(process.execPath, path.join(configuredDir, 'lobu-test-interpreter'));
+          inheritedPath = `${configuredDir}:${inheritedPath}`;
+        } else {
+          symlinkSync(process.execPath, fallbackInterpreter);
+        }
+        const { script, trace } = fakeAcpAgent(dir);
+        const launcher = path.join(dir, 'agent');
+        writeFileSync(
+          launcher,
+          `#!/usr/bin/env lobu-test-interpreter\n${
+            arm === 'acp' ? `import ${JSON.stringify(script)};` : "console.log('CLI finished');"
+          }\n`,
+          'utf8'
+        );
+        chmodSync(launcher, 0o755);
+        const saved = { HOME: process.env.HOME, PATH: process.env.PATH };
+        process.env.HOME = home;
+        process.env.PATH = inheritedPath;
+        try {
+          const result =
+            arm === 'acp'
+              ? await runAcpTurn({
+                  agentKind: 'codex',
+                  adapter: { command: launcher, env: { FAKE_ACP_TRACE: trace } },
+                  cwd: dir,
+                  prompt: 'Finish Automation 99',
+                  mcp: { url: 'https://lobu.test/mcp/team', bearer: 'run-token' },
+                  timeoutMs: 5_000,
+                  onSessionReady: async () => {},
+                })
+              : await runCli(
+                  DEVICE_AGENT_SPECS_BY_KIND.get('pi')!,
+                  'Finish Automation 99',
+                  undefined,
+                  { wiring: undefined, env: {} },
+                  5_000,
+                  launcher
+                );
+
+          expect(result.error).toBeNull();
+          expect(result.exitReason).toBe('ok');
+          expect(result.output.trim()).toBe(arm === 'acp' ? 'ACP finished' : 'CLI finished');
+        } finally {
+          process.env.HOME = saved.HOME;
+          process.env.PATH = saved.PATH;
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }, 15_000);
+    }
+  }
+
+  for (const adapter of [
+    { name: 'exits', body: 'exit 127', exitReason: 'crash', error: 'status=127' },
+    { name: 'never answers', body: 'exec sleep 30', exitReason: 'timeout', error: 'timed out' },
+  ] as const) {
+    test(`an adapter that ${adapter.name} before initialize ends the turn within its deadline`, async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), 'lobu-acp-setup-bound-'));
+      const launcher = path.join(dir, 'agent');
+      writeFileSync(launcher, `#!/bin/sh\n${adapter.body}\n`, 'utf8');
+      chmodSync(launcher, 0o755);
+      try {
+        const result = await runAcpTurn({
+          agentKind: 'codex',
+          adapter: { command: launcher },
+          cwd: dir,
+          prompt: 'Finish Automation 99',
+          mcp: { url: 'https://lobu.test/mcp/team', bearer: 'run-token' },
+          timeoutMs: 1_000,
+          onSessionReady: async () => {},
+        });
+
+        expect(result.exitReason).toBe(adapter.exitReason);
+        expect(result.error).toContain(adapter.error);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }, 15_000);
+  }
+
   test('isolates OpenCode project/global settings while preserving its explicit adapter env', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'lobu-opencode-acp-isolation-'));
     const { script, trace } = fakeAcpAgent(dir);
@@ -609,7 +729,8 @@ describe('Automation ACP turn', () => {
         cwd: dir,
         prompt: 'Wait until the deadline',
         mcp: { url: 'https://lobu.test/mcp/team', bearer: 'run-token' },
-        timeoutMs: 50,
+        // The same budget also bounds setup, so leave room for the adapter to spawn.
+        timeoutMs: 2_000,
         onSessionReady: async () => {},
       });
 

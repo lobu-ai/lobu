@@ -2,6 +2,7 @@ import { hostname } from 'node:os';
 import {
   AGENT_KINDS,
   type AgentKind,
+  DEVICE_AGENT_LOBU_TOOLS,
 } from '@lobu/core/contracts/worker/device-automation';
 import type { PollResponse } from '@lobu/core/contracts/worker/protocol';
 import { executeAutomationRun, type AutomationExecutorConfig } from './automation.js';
@@ -378,13 +379,7 @@ export function createMacDeviceDaemon(
       sessionMeta: {
         claudeCode: {
           options: {
-            // Discovery is read-only and must work before a run can use the SDK.
-            // Keep in sync with the headless `--allowedTools` list in core's DEVICE_AGENT_SPECS.
-            allowedTools: [
-              'mcp__lobu__search_sdk',
-              'mcp__lobu__query_sdk',
-              'mcp__lobu__run_sdk',
-            ],
+            allowedTools: [...DEVICE_AGENT_LOBU_TOOLS],
             settingSources: [],
           },
         },

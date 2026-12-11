@@ -75,6 +75,20 @@ export interface AgentSpec {
   trailingArgs: string[];
 }
 
+/**
+ * Lobu tools an unattended device Automation run may call without a person
+ * answering a permission prompt: read-only discovery and reads, plus `run_sdk`
+ * for completion. Both the CLI `--allowedTools` flag and the Claude Code ACP
+ * adapter read this list, so the two launch paths cannot drift apart. The
+ * dispatch prompt directs SQL drill-downs to `query_sql`, so it must be here.
+ */
+export const DEVICE_AGENT_LOBU_TOOLS: readonly string[] = [
+  "mcp__lobu__search_sdk",
+  "mcp__lobu__query_sdk",
+  "mcp__lobu__query_sql",
+  "mcp__lobu__run_sdk",
+];
+
 /** Supported device-side agent CLI launch contracts. */
 export const DEVICE_AGENT_SPECS: readonly AgentSpec[] = [
   {
@@ -82,16 +96,14 @@ export const DEVICE_AGENT_SPECS: readonly AgentSpec[] = [
     binaryName: "claude",
     promptDelivery: { kind: "flag", flag: "-p" },
     // Automation runs have a narrow completion contract; do not merge in the
-    // user's global MCP config, and pre-approve only read-only SDK discovery
-    // plus the two completion tools. Keep in sync with the Claude Code ACP
-    // adapter's allowedTools in connector-worker's mac-device-daemon.
+    // user's global MCP config, and pre-approve only DEVICE_AGENT_LOBU_TOOLS.
     mcpDelivery: {
       kind: "claude-config-file",
       flag: "--mcp-config",
       extraArgs: [
         "--strict-mcp-config",
         "--allowedTools",
-        "mcp__lobu__search_sdk,mcp__lobu__query_sdk,mcp__lobu__run_sdk",
+        DEVICE_AGENT_LOBU_TOOLS.join(","),
       ],
     },
     headlessArgs: [],
