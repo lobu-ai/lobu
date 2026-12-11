@@ -491,20 +491,33 @@ routes.delete("/mcp/:clientId", mcpAuth, async (c) => {
 		}
 
 		// A registration can carry grants for several people, so scope the
-		// operation to the owner represented by this inventory row.
+		// operation to the owner represented by this inventory row. A
+		// registration with no live grant is left alone and not reported.
+		const revokedClientIds: string[] = [];
 		for (const id of targetIds) {
-			await clientsStore.revokeClientForOrganization(
-				id,
+			const outcome = await clientsStore.revokeConnectedClientForOrganization({
+				clientId: id,
 				organizationId,
-				target.owner_user_id,
-			);
+				userId: target.owner_user_id,
+			});
+			if (outcome !== "revoked") continue;
+			revokedClientIds.push(id);
 			await revokeInMemoryMcpSessionsForClient(
 				id,
 				organizationId,
 				target.owner_user_id,
 			);
 		}
-		return c.json({ success: true, revokedClientIds: targetIds });
+		if (revokedClientIds.length === 0) {
+			return c.json(
+				{
+					error: "This app is already disconnected. Remove it instead.",
+					code: "client_disconnected",
+				},
+				409,
+			);
+		}
+		return c.json({ success: true, revokedClientIds });
 	});
 });
 
