@@ -281,7 +281,7 @@ function scheduledExecutionOverdue(
  * creation, which is why such a feed can show one successful sync and still be
  * unreachable forever after.
  */
-function hasNoDispatchPath(input: FeedHealthSemanticsInput): boolean {
+export function hasNoDispatchPath(input: FeedHealthSemanticsInput): boolean {
   return (
     input.operations?.includes('sync') === true &&
     !isScheduled(input) &&

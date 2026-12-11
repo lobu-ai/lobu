@@ -480,7 +480,7 @@ describe('connector-health alerter', () => {
       orgId, userId, connectorKey: 'github', slug, createdAt: OLD,
     });
     await seedFeed({
-      orgId, connectionId: connection.id, feedKey: 'a',
+      orgId, connectionId: connection.id, feedKey: 'a', schedule: '0 3 * * *',
       lastSyncStatus: 'success', lastSyncAt: new Date(Date.now() - 9 * day),
     });
     // Claiming a new run changes status to pending and clears last_error,
@@ -498,6 +498,21 @@ describe('connector-health alerter', () => {
     `;
     const result = await runConnectorHealthCheck();
     expect(reasonFor(result.details, connection.id) ?? null).toBe(reason);
+  });
+
+  // A feed with no cron and no dispatchable webhook syncs once, when its
+  // connection is wired, and nothing runs it again. Its old success is not a
+  // collector that stopped, so Rule C must not report the connection as stale.
+  it('does not call a connection stale on a feed nothing can dispatch again', async () => {
+    const connection = await seedConnection({
+      orgId, userId, connectorKey: 'spotify', slug: 'wired-once', createdAt: OLD,
+    });
+    await seedFeed({
+      orgId, connectionId: connection.id, feedKey: 'a',
+      lastSyncStatus: 'success', lastSyncAt: new Date(Date.now() - 9 * 24 * 60 * 60 * 1000),
+    });
+    const result = await runConnectorHealthCheck();
+    expect(reasonFor(result.details, connection.id)).toBeUndefined();
   });
 
   it('does not flag a connection whose feeds an operator paused cleanly', async () => {
@@ -1333,12 +1348,12 @@ describe('connector-health alerter', () => {
 
   // DEFECT B control: a connection that is genuinely stale (Rule C) must KEEP
   // its alert, while a healthy connection carrying a leftover marker gets it
-  // cleared. Mirrors prod 387 (true positive) vs 342/347 (stale markers).
+  // cleared.
   it('clears a stale marker on a healthy connection but keeps a true positive', async () => {
     const sql = getTestDb();
     const day = 24 * 60 * 60 * 1000;
 
-    // Healthy but carrying a leftover alert (prod 347 / 342 shape).
+    // Healthy but carrying a leftover alert.
     const staleMarker = await seedConnection({
       orgId,
       userId,
@@ -1355,7 +1370,8 @@ describe('connector-health alerter', () => {
       consecutiveFailures: 0,
     });
 
-    // Genuinely stale — newest success older than NO_SYNC_DAYS (prod 387).
+    // Genuinely stale — a scheduled feed whose newest success is older than
+    // NO_SYNC_DAYS.
     const trueStale = await seedConnection({
       orgId,
       userId,
@@ -1367,6 +1383,7 @@ describe('connector-health alerter', () => {
       orgId,
       connectionId: trueStale.id,
       feedKey: 'a',
+      schedule: '0 * * * *',
       lastSyncStatus: 'success',
       lastSyncAt: new Date(Date.now() - 10 * day),
       consecutiveFailures: 0,

@@ -55,7 +55,9 @@
  *   rule (and only if the feed had ever succeeded).
  * - Rule C (`no_recent_sync`) measures the newest successful sync across
  *   EXPECTED feeds only, so a feed that cannot sync can no longer mask a dead
- *   capability.
+ *   capability, and only across feeds something dispatches again (a cron or a
+ *   dispatchable webhook). A feed with neither syncs once, when device
+ *   auto-wire stamps `next_run_at`, so its last success only ages.
  *
  * ## Why `execution_mode === 'scheduled'` is NOT the expected predicate
  *
@@ -94,7 +96,7 @@ import { emit } from '../events/emitter';
 import logger from '../utils/logger';
 import { nextRunAt as nextRunAtFromCron } from '../utils/cron';
 import { aclConnectionIdSql, isAclErrorMessage } from '../authz/acl-observability';
-import { deriveFeedHealthSemantics, feedWebhookDrivenSql } from './feed-health-semantics';
+import { deriveFeedHealthSemantics, feedWebhookDrivenSql, hasNoDispatchPath } from './feed-health-semantics';
 import { connectorHasAutoSyncableFeedsSql } from './connection-health-semantics';
 
 /**
@@ -145,9 +147,10 @@ const ZERO_FEEDS_GRACE_HOURS = 48;
  * with zero runs and no feed; the same shape hides a run that is created but
  * never claimed, which is silent by construction.
  *
- * This is the exact complement of Rule C's own guard — `newestSyncAtMs === null`
- * versus its `!== null` — so between them every expected-feed connection is
- * covered and neither can claim a connection the other does.
+ * Rule C dates from a success and this rule from the absence of any finished
+ * sync, so neither can claim a connection the other does. A connection whose
+ * only successes are on feeds nothing dispatches again is neither's: it is not
+ * collecting, but nothing about it stopped.
  *
  * Deliberately NOT keyed on cumulative `feeds.items_collected`, which would also
  * catch "syncs fine, emits nothing". That reads as a defect but is routine — a
@@ -158,8 +161,8 @@ const NEVER_COLLECTED_GRACE_HOURS = 48;
 
 /**
  * A connection that was collecting (at least one feed has a past successful
- * sync) but whose newest successful sync across all feeds is older than this is
- * flagged as "stopped collecting".
+ * sync) but whose newest successful sync across its expected, dispatchable
+ * feeds is older than this is flagged as "stopped collecting".
  */
 const NO_SYNC_DAYS = 7;
 
@@ -545,6 +548,10 @@ interface ClassifiedFeed {
    *  long-silent device, or stalled) — the only signal that feeds the degraded ratio, so one
    *  transiently failing feed on a small connection stays quiet. */
   persistent: boolean;
+  /** Something runs this feed again on its own: a cron or a dispatchable
+   *  webhook. Only these date Rule C, since a feed with neither syncs once at
+   *  auto-wire and nothing runs it again. */
+  redispatchable: boolean;
   /** Overdue expected feed whose outcome cannot be judged right now (a run
    *  in flight, or its device asleep); it holds an open alert episode instead
    *  of recovering it. */
@@ -606,7 +613,7 @@ function classifyFeed(
   nowMs: number
 ): ClassifiedFeed {
   const cf = Number(row.consecutive_failures ?? 0);
-  const semantics = deriveFeedHealthSemantics({
+  const input = {
     operations: row.operations,
     store: row.store,
     status: row.feed_status,
@@ -617,18 +624,17 @@ function classifyFeed(
     consecutive_failures: cf,
     connection_status: row.connection_status,
     auth_profile_status: row.auth_profile_status,
-  });
+  };
+  const semantics = deriveFeedHealthSemantics(input);
 
   const operatorPausedClean = row.feed_status === 'paused' && cf === 0;
   const syncable = row.operations?.includes('sync') === true;
-  // `no_trigger` is deliberately NOT excluded here, though the argument for
-  // excluding it is easy to make (the feed cannot sync, so counting it lets
-  // Rule C report a working connector as stale). Whether a dispatch-less feed
-  // is worth paging about is a paging decision, and this file's header records
-  // that such decisions are made here against prod measurements of what
-  // actually fires — which this change does not have. The feed-level
-  // `attention` is what surfaces the state to an operator; changing who gets
-  // paged is a separate, evidence-backed change.
+  // `no_trigger` is deliberately NOT excluded here: a dispatch-less feed still
+  // pages when it fails or its device goes silent. Only its freshness is
+  // ignored (`redispatchable` below). Measured on prod 2026-12-11: of 15
+  // flagged browser-extension connections with an online device, 14 had no
+  // failed feed and no cron. Their feeds synced once at auto-wire, nothing ran
+  // them again, and Rule C called them stopped seven days later.
   const expected =
     syncable && semantics.attention !== 'needs_auth' && !operatorPausedClean;
 
@@ -665,6 +671,7 @@ function classifyFeed(
     expected,
     failing,
     persistent,
+    redispatchable: !hasNoDispatchPath(input),
     holdsEpisode: stallState === 'held',
     listenerOnStaleDevice,
   };
@@ -794,7 +801,7 @@ function classify(
     // A claim overwrites status, but the matching completed run still proves
     // the outcome at last_sync_at. Missing/pruned evidence stays unknown.
     const preservesLastSuccess = row.last_sync_status === 'pending' && row.last_sync_succeeded;
-    if ((row.last_sync_status === 'success' || preservesLastSuccess) && row.last_sync_at) {
+    if (feed.redispatchable && (row.last_sync_status === 'success' || preservesLastSuccess) && row.last_sync_at) {
       const syncMs = tsTimeOrNull(row.last_sync_at);
       if (syncMs !== undefined && (newestSyncAtMs === null || syncMs > newestSyncAtMs)) {
         newestSyncAtMs = syncMs;
@@ -841,8 +848,10 @@ function classify(
     nowMs - newestSyncAtMs > cfg.noSyncDays * 24 * 60 * 60 * 1000
   ) {
     // Rule C: was collecting but stopped — newest successful sync across
-    // EXPECTED feeds is older than NO_SYNC_DAYS. Scoped to expected feeds so a
-    // feed that can never sync cannot keep the timestamp fresh forever.
+    // EXPECTED, redispatchable feeds is older than NO_SYNC_DAYS. Scoped to
+    // expected feeds so a feed that can never sync cannot keep the timestamp
+    // fresh forever, and to redispatchable ones so a feed that synced once at
+    // auto-wire cannot age into a false "stopped".
     reason = 'no_recent_sync';
   } else if (
     !everFinishedASync &&
