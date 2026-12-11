@@ -406,3 +406,193 @@ describe('shared OAuth registration', () => {
     expect(await liveTokenUsers()).toEqual([BOB]);
   });
 });
+
+/**
+ * `?forget=true` removes a registration this workspace no longer uses from its
+ * connected-apps inventory. A revoked or expired login otherwise stays listed
+ * as "disconnected" forever, because dead token rows still name the workspace.
+ */
+describe('DELETE /clients/mcp/:clientId?forget=true', () => {
+  const OTHER_ORG = 'org-clients-other';
+  const DEAD = 'mcp_cli_logged_out';
+
+  async function listed(): Promise<Array<{ id: string; status: string }>> {
+    const routes = await importClientRoutes();
+    const res = await routes.request('/');
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      clients: Array<{ id: string; kind: string; status: string }>;
+    };
+    return body.clients
+      .filter((client) => client.kind === 'mcp')
+      .map(({ id, status }) => ({ id, status }));
+  }
+
+  async function insertToken(params: {
+    id: string;
+    clientId: string;
+    organizationId: string | null;
+    grantedOrganizationIds: string[];
+    tokenType?: 'access' | 'refresh';
+    revoked?: boolean;
+  }): Promise<void> {
+    const { getDb, pgTextArray } = await import('../../db/client.js');
+    await getDb()`
+      INSERT INTO oauth_tokens (
+        id, token_type, token_hash, client_id, user_id, organization_id,
+        granted_organization_ids, authorization_grant_type, scope, expires_at,
+        revoked_at, created_at
+      ) VALUES (
+        ${params.id}, ${params.tokenType ?? 'access'}, ${`hash_${params.id}`},
+        ${params.clientId}, ${USER}, ${params.organizationId},
+        ${pgTextArray(params.grantedOrganizationIds)}::text[], 'device_code',
+        'mcp:read', now() + interval '1 hour',
+        ${params.revoked === false ? null : new Date()}, now()
+      )
+    `;
+  }
+
+  beforeEach(async () => {
+    await resetTestDatabase();
+    await seed();
+    authStash.organizationId = ORG;
+    authStash.memberRole = 'owner';
+    const { getDb } = await import('../../db/client.js');
+    const sql = getDb();
+    await sql`
+      INSERT INTO organization (id, name, slug)
+      VALUES (${OTHER_ORG}, ${OTHER_ORG}, ${OTHER_ORG})
+    `;
+    // The shape `lobu logout` leaves behind: a registration with no home
+    // workspace whose only link to this one is its revoked token pair.
+    await sql`
+      INSERT INTO oauth_clients (id, client_name, redirect_uris, software_id)
+      VALUES (${DEAD}, 'Approval test', ARRAY[]::text[], 'lobu-cli')
+    `;
+    for (const tokenType of ['access', 'refresh'] as const) {
+      await insertToken({
+        id: `tok_${DEAD}_${tokenType}`,
+        clientId: DEAD,
+        organizationId: ORG,
+        grantedOrganizationIds: [ORG],
+        tokenType,
+      });
+    }
+  });
+
+  test('a logged-out registration is removed, audited, and returns when it signs in again', async () => {
+    expect(await listed()).toContainEqual({ id: DEAD, status: 'disconnected' });
+
+    // Revoking it again changes nothing, so it can never leave the list that way.
+    const routes = await importClientRoutes();
+    await routes.request(`/mcp/${DEAD}`, { method: 'DELETE' });
+    expect(await listed()).toContainEqual({ id: DEAD, status: 'disconnected' });
+
+    const res = await routes.request(`/mcp/${DEAD}?forget=true`, {
+      method: 'DELETE',
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      success: true,
+      removedClientIds: [DEAD],
+      skippedConnectedClientIds: [],
+    });
+    expect((await listed()).map((client) => client.id)).not.toContain(DEAD);
+
+    const { getDb } = await import('../../db/client.js');
+    const audit = await getDb()`
+      SELECT created_by, metadata->>'entity_id' AS entity_id
+      FROM events
+      WHERE organization_id = ${ORG} AND origin_type = 'client_deleted'
+    `;
+    expect(audit).toEqual([{ created_by: USER, entity_id: DEAD }]);
+
+    const again = await routes.request(`/mcp/${DEAD}?forget=true`, {
+      method: 'DELETE',
+    });
+    expect(again.status).toBe(404);
+
+    // The same registration authorizing again is a fresh connected row.
+    await insertToken({
+      id: 'tok_relogin',
+      clientId: DEAD,
+      organizationId: ORG,
+      grantedOrganizationIds: [ORG],
+      revoked: false,
+    });
+    expect(await listed()).toContainEqual({ id: DEAD, status: 'connected' });
+  });
+
+  test('a connected registration is refused and keeps its grant', async () => {
+    const routes = await importClientRoutes();
+    const res = await routes.request('/mcp/mcp_chatgpt_a?forget=true', {
+      method: 'DELETE',
+    });
+    expect(res.status).toBe(409);
+    expect(await liveTokenIds()).toEqual([
+      'mcp_chatgpt_a',
+      'mcp_chatgpt_b',
+      'mcp_other',
+    ]);
+  });
+
+  test('removal is per workspace: another workspace keeps its view of a shared registration', async () => {
+    await insertToken({
+      id: 'tok_shared_dead',
+      clientId: 'mcp_other',
+      organizationId: ORG,
+      grantedOrganizationIds: [ORG, OTHER_ORG],
+    });
+    const { getDb } = await import('../../db/client.js');
+    await getDb()`
+      UPDATE oauth_tokens SET revoked_at = now() WHERE client_id = 'mcp_other'
+    `;
+
+    const routes = await importClientRoutes();
+    const res = await routes.request('/mcp/mcp_other?forget=true', {
+      method: 'DELETE',
+    });
+    expect(res.status).toBe(200);
+    expect((await listed()).map((client) => client.id)).not.toContain('mcp_other');
+
+    authStash.organizationId = OTHER_ORG;
+    expect(await listed()).toEqual([{ id: 'mcp_other', status: 'disconnected' }]);
+  });
+
+  test('scope=all removes the dead registrations of an app and keeps its live one', async () => {
+    const { getDb } = await import('../../db/client.js');
+    await getDb()`
+      UPDATE oauth_tokens SET revoked_at = now() WHERE client_id = 'mcp_chatgpt_b'
+    `;
+
+    const routes = await importClientRoutes();
+    const res = await routes.request('/mcp/mcp_chatgpt_a?forget=true&scope=all', {
+      method: 'DELETE',
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      success: true,
+      removedClientIds: ['mcp_chatgpt_b'],
+      skippedConnectedClientIds: ['mcp_chatgpt_a'],
+    });
+    const ids = (await listed()).map((client) => client.id);
+    expect(ids).toContain('mcp_chatgpt_a');
+    expect(ids).not.toContain('mcp_chatgpt_b');
+  });
+
+  test('only owners and admins may remove, and forget takes only true', async () => {
+    const routes = await importClientRoutes();
+    authStash.memberRole = 'member';
+    const denied = await routes.request(`/mcp/${DEAD}?forget=true`, {
+      method: 'DELETE',
+    });
+    expect(denied.status).toBe(403);
+
+    authStash.memberRole = 'admin';
+    const invalid = await routes.request(`/mcp/${DEAD}?forget=yes`, {
+      method: 'DELETE',
+    });
+    expect(invalid.status).toBe(400);
+    expect(await listed()).toContainEqual({ id: DEAD, status: 'disconnected' });
+  });
+});

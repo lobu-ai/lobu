@@ -327,6 +327,12 @@ routes.delete("/mcp/:clientId", mcpAuth, async (c) => {
 		if (!clientId) {
 			return c.json({ error: "Client ID is required" }, 400);
 		}
+		// `forget=true` removes a disconnected registration from this
+		// workspace's inventory instead of revoking a connected one.
+		const forget = c.req.query("forget");
+		if (forget !== undefined && forget !== "true") {
+			return c.json({ error: "forget only accepts true" }, 400);
+		}
 		const sql = getDb();
 
 		const rows = await sql`
@@ -453,9 +459,39 @@ routes.delete("/mcp/:clientId", mcpAuth, async (c) => {
 			if (ids.length > 0) targetIds = ids;
 		}
 
+		const clientsStore = new OAuthClientsStore(sql);
+		if (forget === "true") {
+			// Unlike revoke, removal covers every person's grants: another
+			// person's dead grant would otherwise keep the registration listed.
+			// A live registration is skipped, never revoked.
+			const removedBy = (c.get("user") as { id: string } | undefined)?.id ?? null;
+			const removedClientIds: string[] = [];
+			const skippedConnectedClientIds: string[] = [];
+			for (const id of targetIds) {
+				const outcome = await clientsStore.forgetClientForOrganization({
+					clientId: id,
+					organizationId,
+					removedBy,
+				});
+				if (outcome === "forgotten") removedClientIds.push(id);
+				if (outcome === "connected") skippedConnectedClientIds.push(id);
+			}
+			if (removedClientIds.length === 0) {
+				return skippedConnectedClientIds.length > 0
+					? c.json(
+							{
+								error: "This app is still connected. Revoke it before removing it.",
+								code: "client_connected",
+							},
+							409,
+						)
+					: c.json({ error: "Client not found" }, 404);
+			}
+			return c.json({ success: true, removedClientIds, skippedConnectedClientIds });
+		}
+
 		// A registration can carry grants for several people, so scope the
 		// operation to the owner represented by this inventory row.
-		const clientsStore = new OAuthClientsStore(sql);
 		for (const id of targetIds) {
 			await clientsStore.revokeClientForOrganization(
 				id,
