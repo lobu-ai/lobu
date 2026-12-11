@@ -26,6 +26,41 @@ upgrading. Find them with `list_feeds` (`status: "paused"`) and resume each one
 you want with `update_feed` (`status: "active"`). Re-entering credentials
 through a connect link needs at least one enabled feed on the connection.
 
+## [28.0.0](https://github.com/lobu-ai/lobu/compare/lobu-v27.1.0...lobu-v28.0.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **notifications:** an Automation with a null delivery_target, or a notifications.send / notify call without connection_id, no longer posts to every bound channel in the org; it lands in the in-app inbox only. Set the Automation's delivery_target (or pass connection_id) to keep chat delivery.
+
+### Features
+
+* **clients:** let an admin remove a disconnected app from the workspace ([#5440](https://github.com/lobu-ai/lobu/issues/5440)) ([e3cb5f1](https://github.com/lobu-ai/lobu/commit/e3cb5f10dce4180c12884e4d6ffdf41097b31086))
+* **oauth:** sweep tokens that ended more than 30 days ago ([#5452](https://github.com/lobu-ai/lobu/issues/5452)) ([daf21f7](https://github.com/lobu-ai/lobu/commit/daf21f7827809aa4d1028f60ed09b575fc52d41c))
+* **plugin-memory:** recall whole memories into a 2,000-token budget and capture whole turns ([#5454](https://github.com/lobu-ai/lobu/issues/5454)) ([5170793](https://github.com/lobu-ai/lobu/commit/5170793c3fbf7030889a262e2d638d4b3a794d68))
+
+
+### Bug Fixes
+
+* **automations:** report stalled external schedules and email their owner ([#5463](https://github.com/lobu-ai/lobu/issues/5463)) ([5c24e0f](https://github.com/lobu-ai/lobu/commit/5c24e0fcf89c58cac24a3cf6be096f4d0b548647))
+* **automations:** require managed_agent_id for every macOS device pin ([#5441](https://github.com/lobu-ai/lobu/issues/5441)) ([deac656](https://github.com/lobu-ai/lobu/commit/deac656f63ec941cc4a2be2116137228553ac57a))
+* **clients:** refuse to revoke an app that is already disconnected ([#5451](https://github.com/lobu-ai/lobu/issues/5451)) ([021cfde](https://github.com/lobu-ai/lobu/commit/021cfde679b253ba29abcb14fb6aef8acfbe3db6))
+* **clients:** report each app's grant type so device logins get the right reconnect advice ([#5449](https://github.com/lobu-ai/lobu/issues/5449)) ([7a0e44e](https://github.com/lobu-ai/lobu/commit/7a0e44e628dbc3a738ecd7ccb269d7916170c15e))
+* **cli:** reuse the OAuth client registration across logins ([#5453](https://github.com/lobu-ai/lobu/issues/5453)) ([9b348e4](https://github.com/lobu-ai/lobu/commit/9b348e43c2c7a1420d2a7b7ec5569d9888f514fd))
+* **connector-health:** date no_recent_sync only from feeds something runs again ([#5464](https://github.com/lobu-ai/lobu/issues/5464)) ([91784cc](https://github.com/lobu-ai/lobu/commit/91784ccee43784124771a35271a44da5e2962465))
+* **connectors:** report X's account lock instead of an empty sync or expired login ([#5461](https://github.com/lobu-ai/lobu/issues/5461)) ([8d09063](https://github.com/lobu-ai/lobu/commit/8d09063044d545ea5125d8f1160c6f0760151e38))
+* **device:** attribute a Mac Automation's provider limit by its typed failure ([#5450](https://github.com/lobu-ai/lobu/issues/5450)) ([119c0e4](https://github.com/lobu-ai/lobu/commit/119c0e4192bd9baa35e0cf2e7f1990e34df42e52))
+* **device:** let a Codex Automation call its Lobu tools on the Mac ([#5448](https://github.com/lobu-ai/lobu/issues/5448)) ([6422457](https://github.com/lobu-ai/lobu/commit/642245787aa2f7f08ab32c481c7ef80b0386fa49))
+* **lobu-team:** key digest delivery on Issue tracker lifecycle episodes ([#5442](https://github.com/lobu-ai/lobu/issues/5442)) ([6c0ebfa](https://github.com/lobu-ai/lobu/commit/6c0ebfac7bd8c69eddb7ac8a475688eee0f62074))
+* **lobu-team:** read health without execution_config; leave lane outages to the server ([#5457](https://github.com/lobu-ai/lobu/issues/5457)) ([016954d](https://github.com/lobu-ai/lobu/commit/016954d2222e741a6e379ae73cee9be4409f3074))
+* **lobu-team:** ship the issue tracker's health scope and page on an external-lane stall ([#5455](https://github.com/lobu-ai/lobu/issues/5455)) ([9fe3449](https://github.com/lobu-ai/lobu/commit/9fe3449f0b4b93a1a58d6e7db4cc0dc48412e5c6))
+* **memory:** bound until at a full datetime's instant ([#5438](https://github.com/lobu-ai/lobu/issues/5438)) ([9cb9f78](https://github.com/lobu-ai/lobu/commit/9cb9f78f262c157a9d9acca365c1228c1d88f14d))
+* **notifications:** deliver untargeted notifications to the inbox only ([#5456](https://github.com/lobu-ai/lobu/issues/5456)) ([fb4d440](https://github.com/lobu-ai/lobu/commit/fb4d440e0cb2b91c3a176c74216f5b089756e7ec))
+* **oauth:** end the workspace home of apps the token sweep leaves empty ([#5459](https://github.com/lobu-ai/lobu/issues/5459)) ([f616d59](https://github.com/lobu-ai/lobu/commit/f616d5908d036c8cdce69aad1268bcf8062bdaad))
+* **plugin-memory:** leave entity slug, identity group and index backlog out of recall ([#5458](https://github.com/lobu-ai/lobu/issues/5458)) ([690e351](https://github.com/lobu-ai/lobu/commit/690e3513cc1502e65db0b66c6a1f61a4799d49f3))
+* **review:** drop blank checked notes before validating a verdict ([#5460](https://github.com/lobu-ai/lobu/issues/5460)) ([8e052ab](https://github.com/lobu-ai/lobu/commit/8e052ab71ef439d5cd796b74b64505f8139e434d))
+* **test:** reset route-test stashes before each test in every file ([#5446](https://github.com/lobu-ai/lobu/issues/5446)) ([716dd67](https://github.com/lobu-ai/lobu/commit/716dd67eb1798a5bffc00516fc1167159625b15f))
+
 ## [27.1.0](https://github.com/lobu-ai/lobu/compare/lobu-v27.0.0...lobu-v27.1.0) (2026-12-11)
 
 
