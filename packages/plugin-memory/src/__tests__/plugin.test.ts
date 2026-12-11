@@ -317,8 +317,14 @@ describe("memory recall", () => {
               id: 9,
               name: "Atlas",
               type: "project",
+              slug: "atlas-platform-migration",
               workspace_slug: "acme",
-              metadata: { deadline: "2030-01-15" },
+              // A full identity group: lookup plumbing the model cannot act on.
+              identity: {
+                root_id: 100_000,
+                member_ids: Array.from({ length: 26 }, (_, i) => 100_000 + i),
+              },
+              metadata: { notes: filler(600), deadline: "2030-01-15" },
             },
             {
               id: 10,
