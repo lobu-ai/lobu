@@ -1,6 +1,6 @@
 {
   "name": "@lobu/views",
-  "version": "27.1.0",
+  "version": "28.0.0",
   "description": "Authoring runtime for Lobu views — React modules rendered in the sandboxed MCP Apps frame",
   "type": "module",
   "main": "dist/index.js",

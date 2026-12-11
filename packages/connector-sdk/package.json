@@ -1,6 +1,6 @@
 {
   "name": "@lobu/connector-sdk",
-  "version": "27.1.0",
+  "version": "28.0.0",
   "description": "Lobu memory SDK — build pluggable connectors for Lobu memory",
   "type": "module",
   "main": "dist/index.js",
