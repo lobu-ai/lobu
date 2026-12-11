@@ -1,11 +1,13 @@
 /**
- * Content ranking bounds text rank to [0, 1] before blending it with cosine similarity.
+ * Content ranking keeps text rank in [0, 1] before blending it with cosine similarity.
  *
- * combined_score weights text 0.4 and similarity 0.6. ts_rank_cd is unbounded,
- * so a term repeated through a long body used to outscore a strong semantic
- * match, and a row with no embedding used to fall back to the UNWEIGHTED text
- * score and outrank an embedded row with the same text match. Both the exact
- * and the recall candidate paths share the scoring expression.
+ * combined_score weights text 0.4 and similarity 0.6. Text rank adds up the
+ * query words a row holds, each weighed by how few rows hold it, on a fixed
+ * scale below 1. A term repeated through a long body must not outscore a
+ * strong semantic match, a row with no embedding must not outrank an embedded
+ * row with the same text match, and a question's everyday words must not
+ * outweigh the one name it asks about. Both the exact and the recall candidate
+ * paths share the scoring expression.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -116,6 +118,17 @@ describe('content search ranking scale', () => {
     for (let i = 0; i < CANDIDATE_VECTOR_LIMIT; i++) {
       await seed(`archive-${i}`, 'Archive transcript', transcript);
     }
+
+    // One row names the person the question is about; the rest share the
+    // question's everyday words and hold more of them.
+    await seed('named', 'Decision', 'Velmora chose Thursday.');
+    for (let i = 0; i < 40; i++) {
+      await seed(
+        `routine-${i}`,
+        'Routine note',
+        'Weekly project meeting schedule: the team reviews the project meeting agenda.'
+      );
+    }
   });
 
   afterAll(() => {
@@ -170,6 +183,22 @@ describe('content search ranking scale', () => {
     async (candidate) => {
       const rows = await rank('copperwing tripod', vec({ 4: 1 }), candidate);
       expect(Number(rows[0]?.id)).toBe(ids.focused);
+    }
+  );
+
+  it.each([false, true])(
+    'a word few rows hold outweighs words most rows share (candidate=%s)',
+    async (candidate) => {
+      const rows = await rank(
+        'what did velmora decide about the weekly project meeting schedule',
+        vec({ 4: 1 }),
+        candidate
+      );
+      expect(Number(rows[0]?.id)).toBe(ids.named);
+      for (const row of rows) {
+        expect(Number(row.text_rank)).toBeGreaterThan(0);
+        expect(Number(row.text_rank)).toBeLessThanOrEqual(1);
+      }
     }
   );
 
