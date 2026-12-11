@@ -172,6 +172,7 @@ export async function failClaimedWorkerRun(params: {
       recordedFeedFailure = await applyFeedSyncFailure(tx, {
         feedId: Number(row.feed_id),
         errorMessage: params.errorMessage,
+        errorCode: null,
         runId: params.runId,
       });
     }
@@ -1113,6 +1114,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
             UPDATE feeds f
             SET last_sync_status = 'pending',
                 last_error = NULL,
+                last_error_code = NULL,
                 updated_at = current_timestamp
             FROM claimed_run claimed
             WHERE claimed.run_type = 'sync'

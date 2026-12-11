@@ -148,7 +148,7 @@ export default class RedditConnector extends ConnectorRuntime {
     name: 'Reddit',
     description:
       "Fetches posts and comments from Reddit subreddits or search queries, the connected user's home feed, and inbox notification references.",
-    version: '1.4.0',
+    version: '1.5.0',
     faviconDomain: 'reddit.com',
     authSchema: {
       methods: [
@@ -867,7 +867,10 @@ export default class RedditConnector extends ConnectorRuntime {
     });
     const data = await http.json<{ name?: string }>('https://oauth.reddit.com/api/v1/me');
     if (!data.name) {
-      throw new Error('Reddit /api/v1/me returned no username. Set "username" in feed config or re-authenticate.');
+      throw Object.assign(
+        new Error('Reddit /api/v1/me returned no username. Set "username" in feed config or re-authenticate.'),
+        { code: 'AUTH_INVALID' as const }
+      );
     }
     return data.name;
   }

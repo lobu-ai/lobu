@@ -2599,24 +2599,35 @@ describe("normalizeXPostUrl", () => {
 });
 
 describe("assertXPageOpen", () => {
-	test("rejects the pages X sends a signed-out session to", () => {
+	const thrownBy = (url: string): Error & { code?: string } => {
+		try {
+			assertXPageOpen(url);
+		} catch (error) {
+			return error as Error & { code?: string };
+		}
+		throw new Error(`assertXPageOpen accepted ${url}`);
+	};
+
+	test("rejects the pages X sends a signed-out session to as a sign-in", () => {
 		for (const url of [
 			"https://x.com/login",
 			"https://x.com/i/flow/login",
 			"https://x.com/i/flow/login?redirect_after_login=%2Fhome",
 			"https://x.com/i/flow/signup",
 		]) {
-			expect(() => assertXPageOpen(url)).toThrow(/Not logged into X/);
+			const error = thrownBy(url);
+			expect(error.message).toMatch(/Not logged into X/);
+			// Connector health sends the "needs sign-in" notice on this code.
+			expect(error.code).toBe("AUTH_MISSING");
 		}
 	});
 
 	test("names X's account check separately from a sign-out", () => {
-		expect(() => assertXPageOpen("https://x.com/account/access")).toThrow(
-			/x\.com\/account\/access/,
-		);
-		expect(() => assertXPageOpen("https://x.com/account/access")).not.toThrow(
-			/Not logged into X/,
-		);
+		const error = thrownBy("https://x.com/account/access");
+		expect(error.message).toMatch(/x\.com\/account\/access/);
+		expect(error.message).not.toMatch(/Not logged into X/);
+		// The account is still signed in, so it must not draw a sign-in notice.
+		expect(error.code).toBeUndefined();
 	});
 
 	// @LoginRadius is a real account. A substring test reads its permalink as an

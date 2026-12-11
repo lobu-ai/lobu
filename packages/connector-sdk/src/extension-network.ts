@@ -216,8 +216,10 @@ export async function extensionNetworkSync<TItem>(opts: {
     );
 
     if (opts.checkAuth && !opts.checkAuth(navObs.current_url)) {
-      throw new Error(
-        'extensionNetworkSync: auth check failed — Chrome session is not logged in to this site'
+      // The code is the platform's signal that a person must sign in.
+      throw Object.assign(
+        new Error('extensionNetworkSync: auth check failed — Chrome session is not logged in to this site'),
+        { code: 'AUTH_MISSING' as const }
       );
     }
 

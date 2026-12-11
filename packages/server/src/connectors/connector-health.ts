@@ -46,9 +46,9 @@
  * - **`needs_auth` feeds are excluded**: the user must sign in, which is not an
  *   infra incident, and the user-facing notification for that transition
  *   already fires from `worker-api/run-lifecycle` when the browser session goes
- *   unusable. The `isBrowserAuthExpiredError` fallback below still covers the
- *   other shape — a connector that fails with a session-expired error while its
- *   auth profile is still marked active.
+ *   unusable. The `needsSignIn` check below still covers the other shape — a
+ *   connector that fails with a sign-in code while its auth profile is still
+ *   marked active.
  * - **Device liveness** is a new failing signal: a connection pinned to a device
  *   worker that has not polled for `deviceOfflineHours` is collecting nothing,
  *   which this scan previously could not see until the 7-day `no_recent_sync`
@@ -100,17 +100,14 @@ import { deriveFeedHealthSemantics, feedWebhookDrivenSql, hasNoDispatchPath } fr
 import { connectorHasAutoSyncableFeedsSql } from './connection-health-semantics';
 
 /**
- * Does this feed error look like an expired/invalid site session (the user must
- * re-login), rather than infra/transport (offline device, network, 5xx)? Used
- * to fire a user-facing "needs sign-in" notification on top of the operator
- * alert. Kept deliberately tight so device-offline ("No online paired Owletto
- * Chrome extension …") and generic failures are NOT misclassified as auth.
+ * Did the feed's last failure need a person to sign in, rather than an
+ * infra/transport fix (offline device, network, 5xx)? Read off the typed code
+ * stored beside `last_error` (`feeds.last_error_code`): signed out, or the
+ * source rejected the credential or account it was given. Used to fire a
+ * user-facing "needs sign-in" notification on top of the operator alert.
  */
-const AUTH_EXPIRED_RE =
-  /(sign[\s-]?in|\bsso\b|re-?auth|reauthenticat|session\s+(?:expired|needs|invalid|timed)|cookies?[\s\S]{0,30}expired|authentication\s+failed|unauthor|login\s+required|not\s+logged\s*in)/i;
-
-export function isBrowserAuthExpiredError(lastError: string | null | undefined): boolean {
-  return !!lastError && AUTH_EXPIRED_RE.test(lastError);
+function needsSignIn(code: string | null): boolean {
+  return code === 'AUTH_MISSING' || code === 'AUTH_INVALID';
 }
 
 /**
@@ -290,6 +287,8 @@ export interface UnhealthyConnection {
   failingFeedCount: number;
   lastSyncAt: string | null;
   lastError: string | null;
+  /** Typed code stored with `lastError` (`feeds.last_error_code`). */
+  lastErrorCode: string | null;
 }
 
 export interface ConnectorHealthResult {
@@ -384,6 +383,7 @@ interface FeedHealthRow {
   last_sync_succeeded: boolean;
   consecutive_failures: string;
   last_error: string | null;
+  last_error_code: string | null;
   acl_state_failed: boolean;
   connection_error_message: string | null;
 }
@@ -455,6 +455,7 @@ async function loadConnectionHealthRows(
       ) ELSE false END AS last_sync_succeeded,
       f.consecutive_failures,
       f.last_error,
+      f.last_error_code,
       -- Fails CLOSED: the connection's ACL graph is fail-closed. The ACL sync
       -- stamps freshness_state='failed' on authz_source_acl_state when it cannot
       -- refresh membership (dead token, OAuth consent never completed) — a
@@ -710,6 +711,7 @@ function classify(
   failingFeedCount: number;
   newestSyncAt: string | null;
   lastError: string | null;
+  lastErrorCode: string | null;
 } | null {
   const feeds = rows.filter((r) => r.feed_id != null);
   const feedCount = feeds.length;
@@ -725,6 +727,7 @@ function classify(
       failingFeedCount: 0,
       newestSyncAt: null,
       lastError,
+      lastErrorCode: null,
     };
   }
 
@@ -762,6 +765,7 @@ function classify(
       failingFeedCount: 0,
       newestSyncAt: null,
       lastError: null,
+      lastErrorCode: null,
     };
   }
 
@@ -780,8 +784,8 @@ function classify(
   // signal — the same definition `feed-health-semantics.ts` uses for
   // `never_run`.
   let everFinishedASync = false;
-  let failingError: string | null = null;
-  let expectedError: string | null = null;
+  let failingError: { text: string; code: string | null } | null = null;
+  let expectedError: { text: string; code: string | null } | null = null;
   let listenerOnStaleDevice = false;
 
   for (const row of feeds) {
@@ -790,10 +794,10 @@ function classify(
     if (!feed.expected) continue;
 
     expectedCount += 1;
-    if (!expectedError && row.last_error) expectedError = row.last_error;
+    if (!expectedError && row.last_error) expectedError = { text: row.last_error, code: row.last_error_code };
     if (feed.failing) {
       failingExpectedCount += 1;
-      if (!failingError && row.last_error) failingError = row.last_error;
+      if (!failingError && row.last_error) failingError = { text: row.last_error, code: row.last_error_code };
     }
     if (feed.persistent) persistentCount += 1;
 
@@ -826,6 +830,7 @@ function classify(
       failingFeedCount: 0,
       newestSyncAt: null,
       lastError: null,
+      lastErrorCode: null,
     };
   }
 
@@ -875,7 +880,8 @@ function classify(
     feedCount,
     failingFeedCount: failingExpectedCount,
     newestSyncAt: newestSyncAtMs === null ? null : new Date(newestSyncAtMs).toISOString(),
-    lastError,
+    lastError: lastError?.text ?? null,
+    lastErrorCode: lastError?.code ?? null,
   };
 }
 
@@ -955,6 +961,7 @@ export async function runConnectorHealthCheck(
       failingFeedCount: classified.failingFeedCount,
       lastSyncAt: classified.newestSyncAt,
       lastError: classified.lastError,
+      lastErrorCode: classified.lastErrorCode,
     };
     result.details.push(detail);
 
@@ -968,8 +975,7 @@ export async function runConnectorHealthCheck(
     // the episode for good. On failure both roll back and the next tick
     // retries; the scan itself moves on to the next connection.
     const summary = stoppedCollectingSummary(detail);
-    const authExpired =
-      reason !== 'acl_failed' && isBrowserAuthExpiredError(detail.lastError);
+    const authExpired = reason !== 'acl_failed' && needsSignIn(detail.lastErrorCode);
     let claimed: boolean;
     try {
       claimed = await sql.begin(async (tx) => {

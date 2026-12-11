@@ -1453,6 +1453,11 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 				? parseDependencyUnavailableError(req.error_message)
 				: null;
 		if (dependencyUnavailable) req.error_message = dependencyUnavailable.message;
+		// The failure's typed code: a dependency marker's, else the worker's.
+		const failureCode =
+			req.status === "failed"
+				? (dependencyUnavailable?.code ?? toToolErrorCode(req.error_code) ?? null)
+				: null;
 		if (req.output_tail) req.output_tail = stripNul(req.output_tail);
 
 		const denied = await authorizeRunForWorker(c, req.run_id, req.worker_id);
@@ -1518,7 +1523,15 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 	          output_tail = ${req.output_tail ?? null},
 	          exit_code = ${req.exit_code ?? null},
 	          exit_signal = ${req.exit_signal ?? null},
-	          exit_reason = ${req.exit_reason ?? null}`
+	          exit_reason = ${req.exit_reason ?? null}${
+							failureCode
+								? tx`,
+	          -- Typed only when the worker's failure is the error this run records.
+	          run_metadata = CASE WHEN error_message IS NULL
+	                         THEN COALESCE(run_metadata, '{}'::jsonb) || ${tx.json({ error_code: failureCode })}::jsonb
+	                         ELSE run_metadata END`
+								: tx``
+						}`
 						: tx`,
 	          items_collected = ${req.items_collected ?? 0},
 	          error_message = ${req.error_message ?? null},${dryGuardedCheckpoint}`,
@@ -1534,6 +1547,10 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 
 			if (updatedRuns.length === 0) return null;
 			const recordedError = updatedRuns[0].error_message;
+			// The code describes the worker's failure, so it is stored only when
+			// that failure is the recorded error (a batch rejection /stream
+			// recorded first outranks it, and carries no code).
+			const recordedCode = recordedError === (req.error_message ?? null) ? failureCode : null;
 
 			// Update the feed's sync state
 			const runRows = updatedRuns;
@@ -1604,6 +1621,7 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 					await tx`
 	          UPDATE feeds
 	          SET last_error = ${recordedError},
+	              last_error_code = ${recordedCode},
 	              next_run_at = ${
 									schedule
 										? tx`${nextRun}::timestamptz`
@@ -1618,6 +1636,7 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 					recordedFailure = await applyFeedSyncFailure(tx, {
 						feedId,
 						errorMessage: recordedError,
+						errorCode: recordedCode,
 						runId: req.run_id,
 					});
 				} else {
@@ -1628,6 +1647,7 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 	        SET last_sync_at = current_timestamp,
 	            last_sync_status = 'success',
 	            last_error = NULL,
+	            last_error_code = NULL,
 	            consecutive_failures = 0,
 	            first_failure_at = NULL,
 	            items_collected = items_collected + ${req.items_collected ?? 0},

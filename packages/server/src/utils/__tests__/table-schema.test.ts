@@ -268,7 +268,9 @@ describe('QUERYABLE_SCHEMA vs database (drift detection)', () => {
       'authorization_grant_type',
       'rotated_at',
     ]),
-    feeds: new Set(['checkpoint']),
+    // last_error_code is the typed code connector health reads beside
+    // last_error; query_sql does not offer it until a reader needs it.
+    feeds: new Set(['checkpoint', 'last_error_code']),
     // next_window_start is internal scheduler coordination state, exposed through
     // the Automation contract as pending_analysis.next_window rather than raw query_sql. The
     // latest-completion scalar is the rest of that same scheduler-internal

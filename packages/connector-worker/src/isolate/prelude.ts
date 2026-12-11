@@ -345,10 +345,12 @@ var exports = module.exports;
     if (error instanceof Error) {
       var desc = { name: String(error.name || 'Error'), message: String(error.message), stack: typeof error.stack === 'string' ? error.stack : undefined };
       if (typeof error.status === 'number' && error.status >= 100 && error.status < 600) desc.httpStatus = error.status;
-      // A deliberately withheld source read (SourceWithheldError, or any error
-      // whose own code is 'withheld'). SQLSTATE travels separately so it cannot
-      // be mistaken for a connector outcome. Ambiguous E-prefixed errnos stay opaque.
-      if (Object.prototype.hasOwnProperty.call(error, 'code') && error.code === 'withheld') desc.code = 'withheld';
+      // A connector-declared outcome on the error's own code: a deliberately
+      // withheld source read (SourceWithheldError), or a source that needs a
+      // person to sign in (AUTH_MISSING / AUTH_INVALID). SQLSTATE travels
+      // separately so it cannot be mistaken for a connector outcome. Ambiguous
+      // E-prefixed errnos stay opaque.
+      if (Object.prototype.hasOwnProperty.call(error, 'code') && (error.code === 'withheld' || error.code === 'AUTH_MISSING' || error.code === 'AUTH_INVALID')) desc.code = error.code;
       if (Object.prototype.hasOwnProperty.call(error, 'code') && typeof error.code === 'string' && /^[0-9A-Z]{5}$/.test(error.code) && error.code.charAt(0) !== 'E') desc.pgCode = error.code;
       if (hostFailureCodes.has(error)) desc.hostCode = hostFailureCodes.get(error);
       return desc;

@@ -130,6 +130,10 @@ export async function syncOAuthConnectionsForAuthProfile(
               THEN ${OAUTH_SCOPE_PAUSE_LAST_ERROR}
             ELSE f.last_error
           END,
+          last_error_code = CASE
+            WHEN f.status = 'active' THEN NULL
+            ELSE f.last_error_code
+          END,
           updated_at = NOW()
       FROM connections c
       WHERE f.connection_id = c.id
@@ -221,6 +225,7 @@ export async function syncOAuthConnectionsForAuthProfile(
         SET status = 'paused',
             next_run_at = NULL,
             last_error = ${OAUTH_SCOPE_PAUSE_LAST_ERROR},
+            last_error_code = NULL,
             updated_at = NOW()
         WHERE id = ${row.id}
           AND status = 'active'
@@ -234,6 +239,7 @@ export async function syncOAuthConnectionsForAuthProfile(
               ELSE NULL
             END,
             last_error = NULL,
+            last_error_code = NULL,
             updated_at = NOW()
         WHERE id = ${row.id}
           AND status = 'paused'
@@ -243,6 +249,7 @@ export async function syncOAuthConnectionsForAuthProfile(
       await sql`
         UPDATE feeds
         SET last_error = NULL,
+            last_error_code = NULL,
             updated_at = NOW()
         WHERE id = ${row.id}
           AND status = 'active'

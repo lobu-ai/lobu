@@ -940,6 +940,13 @@ export const CompleteRequestSchema = Type.Composite([
     status: Type.Union([Type.Literal("success"), Type.Literal("failed")]),
     items_collected: Type.Optional(Type.Integer()),
     error_message: Type.Optional(Type.String()),
+    /**
+     * Why a `failed` sync failed, as a typed code, when the worker can tell
+     * from structure (an HTTP status, a host step's code, or a code the
+     * connector declared). Carried as a plain string on the wire like
+     * `/complete-action`'s: the gateway ignores a value it does not know.
+     */
+    error_code: Type.Optional(Type.Unsafe<ToolErrorCode>(Type.String())),
     checkpoint: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
     more: Type.Optional(Type.Boolean()),
     auth_update: Type.Optional(Type.Record(Type.String(), Type.Unknown())),

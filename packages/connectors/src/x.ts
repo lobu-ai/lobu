@@ -548,8 +548,8 @@ interface HomeFeedRow {
 const X_ACCOUNT_CHECK_PATH = "/account/access";
 
 // Relayed to the user as is. A locked account is still signed in, so this names
-// X's check and avoids sign-in wording, which connector health would report as
-// "needs sign-in".
+// X's check and its throw carries no sign-in code, which connector health would
+// report as "needs sign-in".
 const X_ACCOUNT_CHECK_MESSAGE =
 	"X locked this account until a person completes its check at x.com/account/access. Open X in the Chrome profile paired with Lobu, finish the check, then retry.";
 
@@ -2994,8 +2994,11 @@ async function syncHomeFeedViaDomScrape(
 
 	assertXPageOpen(landedUrl);
 	if (!loggedIn) {
-		throw new Error(
-			"Not logged into X. Sign in to x.com in the paired Chrome profile, then re-run the sync.",
+		throw Object.assign(
+			new Error(
+				"Not logged into X. Sign in to x.com in the paired Chrome profile, then re-run the sync.",
+			),
+			{ code: "AUTH_MISSING" as const },
 		);
 	}
 
@@ -3356,8 +3359,11 @@ export function assertXPageOpen(url: string | undefined): true {
 	);
 	if (wall === X_ACCOUNT_CHECK_PATH) throw new Error(X_ACCOUNT_CHECK_MESSAGE);
 	if (wall) {
-		throw new Error(
-			`Not logged into X (landed on ${url}). Sign in to x.com in the paired Chrome profile, then retry.`,
+		throw Object.assign(
+			new Error(
+				`Not logged into X (landed on ${url}). Sign in to x.com in the paired Chrome profile, then retry.`,
+			),
+			{ code: "AUTH_MISSING" as const },
 		);
 	}
 	return true;
@@ -3926,7 +3932,7 @@ export default class XConnector extends ConnectorRuntime {
 		name: "X (Twitter)",
 		description:
 			"Fetches tweets, browser-visible like history, bookmarks, and DMs through the X API v2 or the paired Lobu Chrome extension, reads the chronological Following timeline live through the X API, captures notification references and the accounts you follow, reads and answers DMs live in the paired browser, and likes posts or follows accounts there. Links social actors into the person and company graph.",
-		version: "3.20.0",
+		version: "3.21.0",
 		faviconDomain: "x.com",
 		browser: {
 			origins: ["https://x.com", "https://twitter.com"],

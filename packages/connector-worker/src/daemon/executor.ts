@@ -479,6 +479,7 @@ async function executeSyncRun(
     log.error(`[executor] Sync run ${run_id} failed:`, error);
 
     const diag = extractExecutionDiagnostics(error);
+    const errorCode = executionFailureCode(error);
 
     terminalPayload = {
       run_id,
@@ -486,6 +487,7 @@ async function executeSyncRun(
       status: 'failed',
       items_collected: itemsCollectedSoFar,
       error_message: errorMessage,
+      ...(errorCode ? { error_code: errorCode } : {}),
       ...(diag ?? {}),
     };
     executionError = errorMessage;

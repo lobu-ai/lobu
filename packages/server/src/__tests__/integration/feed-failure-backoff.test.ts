@@ -276,7 +276,7 @@ describe('feed failure backoff + auto-pause (#2033)', () => {
 
     const after = (await sql`
       SELECT status, consecutive_failures, last_sync_status, last_sync_at,
-             first_failure_at, last_error, next_run_at
+             first_failure_at, last_error, last_error_code, next_run_at
       FROM feeds WHERE id = ${feedId}
     `) as Array<{
       status: string;
@@ -285,6 +285,7 @@ describe('feed failure backoff + auto-pause (#2033)', () => {
       last_sync_at: Date | string | null;
       first_failure_at: Date | string | null;
       last_error: string | null;
+      last_error_code: string | null;
       next_run_at: Date | string | null;
     }>;
 
@@ -296,6 +297,8 @@ describe('feed failure backoff + auto-pause (#2033)', () => {
     );
     expect(after[0].first_failure_at).toBeNull();
     expect(after[0].last_error).toBe('The selected browser is offline.');
+    // The dependency reason's catalog code, stored beside the text it types.
+    expect(after[0].last_error_code).toBe('UPSTREAM_UNAVAILABLE');
     expect(after[0].next_run_at).not.toBeNull();
   });
 
@@ -453,6 +456,49 @@ describe('feed failure backoff + auto-pause (#2033)', () => {
     // is being applied on a sub-minute-failing feed.
     const secondsOut = Number(after[0].seconds_out);
     expect(secondsOut).toBeGreaterThan(1.5);
+  });
+
+  it('stores the typed code a failed sync reports on the feed and the run, and drops an unknown one', async () => {
+    const sql = getTestDb();
+    const org = await createTestOrganization();
+    const connId = await insertConnection(org.id);
+
+    async function fail(
+      errorCode: string,
+      priorRunError: string | null = null,
+    ): Promise<{ feedCode: string | null; runCode: string | null }> {
+      const feedId = await insertFeed(org.id, connId, 0);
+      const runId = await insertRunningRun(org.id, connId, feedId);
+      if (priorRunError) {
+        await sql`UPDATE runs SET error_message = ${priorRunError} WHERE id = ${runId}`;
+      }
+      const { ctx, result } = mockWorkerCtx({
+        run_id: runId,
+        worker_id: WORKER_ID,
+        status: 'failed',
+        items_collected: 0,
+        error_message: 'redirected to the start page',
+        error_code: errorCode,
+      });
+      await completeWorkerJob(ctx);
+      expect(result().body).toEqual({ success: true });
+      const [row] = (await sql`
+        SELECT f.last_error_code AS feed_code, r.run_metadata->>'error_code' AS run_code
+        FROM feeds f JOIN runs r ON r.id = ${runId}
+        WHERE f.id = ${feedId}
+      `) as Array<{ feed_code: string | null; run_code: string | null }>;
+      return { feedCode: row.feed_code, runCode: row.run_code };
+    }
+
+    expect(await fail('AUTH_INVALID')).toEqual({ feedCode: 'AUTH_INVALID', runCode: 'AUTH_INVALID' });
+    // The worker is a trust boundary: only catalog codes are stored.
+    expect(await fail('NOT_A_CODE')).toEqual({ feedCode: null, runCode: null });
+    // A batch rejection /stream already recorded is the run's error; the
+    // worker's code describes a different failure, so neither side takes it.
+    expect(await fail('AUTH_INVALID', 'batch rejected: event 3 has no origin_id')).toEqual({
+      feedCode: null,
+      runCode: null,
+    });
   });
 
   it('5a: backoff grows with consecutive_failures (10 failures > 2 failures)', async () => {
@@ -1069,6 +1115,7 @@ describe('feed failure backoff + auto-pause (#2033)', () => {
       SET items_collected = 7,
           checkpoint = ${sql.json({ cursor: 'before' })},
           last_error = 'stale failure',
+          last_error_code = 'AUTH_MISSING',
           first_failure_at = current_timestamp - INTERVAL '1 hour'
       WHERE id = ${feedId}
     `;
@@ -1085,13 +1132,14 @@ describe('feed failure backoff + auto-pause (#2033)', () => {
 
     const [feed] = (await sql`
       SELECT items_collected, checkpoint, last_sync_status, last_error,
-             consecutive_failures, first_failure_at
+             last_error_code, consecutive_failures, first_failure_at
       FROM feeds WHERE id = ${feedId}
     `) as Array<{
       items_collected: number;
       checkpoint: Record<string, unknown> | null;
       last_sync_status: string | null;
       last_error: string | null;
+      last_error_code: string | null;
       consecutive_failures: number;
       first_failure_at: Date | string | null;
     }>;
@@ -1102,6 +1150,7 @@ describe('feed failure backoff + auto-pause (#2033)', () => {
     expect(feed.last_sync_status).toBe('success');
     // A success also clears the failure episode.
     expect(feed.last_error).toBeNull();
+    expect(feed.last_error_code).toBeNull();
     expect(Number(feed.consecutive_failures)).toBe(0);
     expect(feed.first_failure_at).toBeNull();
   });
