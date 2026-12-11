@@ -348,9 +348,23 @@ describe("DataForSEO actions", () => {
     const refused = await run(403);
     expect(unauthorized.success).toBe(false);
     expect(unauthorized.error).toContain("DATAFORSEO_PASSWORD");
+    expect(unauthorized.error_code).toBe("AUTH_INVALID");
     expect(refused.success).toBe(false);
     expect(refused.error).not.toContain("DATAFORSEO_PASSWORD");
     expect(refused.error).toContain("blocked by synthetic proxy");
+
+    // A sync stops on the same rejection with a typed code, which connector
+    // health reads to ask for new credentials instead of paging an outage.
+    await expect(
+      runSync(
+        rankConnector(async () => new Response("", { status: 401 })),
+        {
+          feedKey: "rank_tracking",
+          config: { ...credentials, keywords: ["alpha"] },
+          checkpoint: null,
+        }
+      )
+    ).rejects.toMatchObject({ code: "AUTH_INVALID" });
   });
 });
 

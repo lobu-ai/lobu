@@ -121,7 +121,7 @@ export default class GlassdoorConnector extends ConnectorRuntime {
     name: "Glassdoor",
     description:
       "Reads employee reviews from Glassdoor through the paired Chrome extension.",
-    version: "2.1.1",
+    version: "2.1.2",
     faviconDomain: "glassdoor.com",
     browser: {
       origins: ["https://www.glassdoor.com", "https://www.glassdoor.co.uk"],
@@ -203,8 +203,11 @@ export default class GlassdoorConnector extends ConnectorRuntime {
     });
 
     if (!loggedIn) {
-      throw new Error(
-        "Glassdoor reviews could not be read — a login or bot wall blocked the page. Open glassdoor.com in the paired Chrome profile, sign in, then re-run."
+      throw Object.assign(
+        new Error(
+          "Glassdoor reviews could not be read — a login or bot wall blocked the page. Open glassdoor.com in the paired Chrome profile, sign in, then re-run."
+        ),
+        { code: "AUTH_MISSING" as const }
       );
     }
 

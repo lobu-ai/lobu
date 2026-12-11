@@ -502,7 +502,7 @@ export default class MidasConnector extends ConnectorRuntime<MidasCheckpoint> {
     name: "Midas",
     description:
       "Syncs Midas portfolio holdings via the Owletto Chrome extension.",
-    version: "1.1.2",
+    version: "1.1.4",
     faviconDomain: "atlas.getmidas.com",
     browser: {
       origins: ["https://atlas.getmidas.com", "https://sso.getmidas.com"],
@@ -577,10 +577,13 @@ export default class MidasConnector extends ConnectorRuntime<MidasCheckpoint> {
     if (isMidasAuthWall(landedUrl)) {
       await notifyMidasAuthWall(dispatcher);
       // Redact query/fragment: an auth-wall URL may carry code/state/tokens.
-      throw new Error(
-        `Midas session needs sign-in (landed on ${safeDiagnosticUrl(
-          landedUrl
-        )}). Sign in at atlas.getmidas.com in this Chrome profile, then re-run the sync.`
+      throw Object.assign(
+        new Error(
+          `Midas session needs sign-in (landed on ${safeDiagnosticUrl(
+            landedUrl
+          )}). Sign in at atlas.getmidas.com in this Chrome profile, then re-run the sync.`
+        ),
+        { code: "AUTH_MISSING" as const }
       );
     }
 
@@ -611,8 +614,11 @@ export default class MidasConnector extends ConnectorRuntime<MidasCheckpoint> {
         .catch(() => null);
       if (location?.value && isMidasAuthWall(location.value)) {
         await notifyMidasAuthWall(dispatcher);
-        throw new Error(
-          "Midas session needs sign-in. Sign in at atlas.getmidas.com in this Chrome profile, then re-run the sync."
+        throw Object.assign(
+          new Error(
+            "Midas session needs sign-in. Sign in at atlas.getmidas.com in this Chrome profile, then re-run the sync."
+          ),
+          { code: "AUTH_MISSING" as const }
         );
       }
       throw error;
@@ -630,8 +636,11 @@ export default class MidasConnector extends ConnectorRuntime<MidasCheckpoint> {
       // the session is soft-logged-out without a hard redirect.
       if (/giriş yap|sign in|log in|login/i.test(bodyText)) {
         await notifyMidasAuthWall(dispatcher);
-        throw new Error(
-          "Failed to parse Midas dashboard — page looks unauthenticated. Sign in at atlas.getmidas.com and re-run."
+        throw Object.assign(
+          new Error(
+            "Failed to parse Midas dashboard — page looks unauthenticated. Sign in at atlas.getmidas.com and re-run."
+          ),
+          { code: "AUTH_MISSING" as const }
         );
       }
       throw new Error(
