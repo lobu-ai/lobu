@@ -3634,7 +3634,7 @@ describe("prepare_comment helpers", () => {
     expect(action?.inputSchema?.properties).not.toHaveProperty(
       "browser_connection_id"
     );
-    expect(c.definition.version).toBe("3.29.0");
+    expect(c.definition.version).toBe("3.29.1");
     expect(String(action?.description ?? "")).toMatch(
       /NEVER opens a tab or submits/i
     );
@@ -3868,7 +3868,7 @@ describe("prepare_comment helpers", () => {
     expect(log).not.toContain("focus_tab");
   });
 
-  test("prepareLinkedInComment fails closed on auth wall", async () => {
+  test("prepare_comment fails closed on auth wall with a sign-in code", async () => {
     const dispatcher = {
       dispatch: async (key: string) => {
         if (key === "navigate") {
@@ -3880,12 +3880,18 @@ describe("prepare_comment helpers", () => {
         throw new Error(`unexpected ${key}`);
       },
     };
-    await expect(
-      prepareLinkedInComment(dispatcher, {
-        postUrl: "1234567890123",
-        body: "x",
-      })
-    ).rejects.toThrow(/Not logged into LinkedIn/);
+    const result = await new LinkedInConnector().execute({
+      actionKey: "prepare_comment",
+      input: { activity_id: "7312345678901234567", body: "x" },
+      credentials: null,
+      config: {},
+      browser: dispatcher,
+    });
+    expect(result).toMatchObject({
+      success: false,
+      error: expect.stringMatching(/Not logged into LinkedIn/),
+      error_code: "AUTH_MISSING",
+    });
   });
 
   test("prepareLinkedInComment requires the exact activated page without selecting a browser", async () => {
@@ -4207,6 +4213,7 @@ describe("prepare_comment helpers", () => {
     });
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/Not logged into LinkedIn/);
+    expect(result.error_code).toBe("AUTH_MISSING");
     expect(result.output).toBeUndefined();
     expect(scrapes).toBe(authWallAt);
   });
@@ -4235,6 +4242,7 @@ describe("prepare_comment helpers", () => {
     });
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/Not logged into LinkedIn/);
+    expect(result.error_code).toBe("AUTH_MISSING");
   });
 
   test("read_home_feed paginates the inner feed without expanding comment threads", async () => {

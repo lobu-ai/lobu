@@ -2949,15 +2949,22 @@ describe("prepareXReply", () => {
 	});
 
 	test("reports the auth wall instead of typing into a logged-out page", async () => {
-		const { dispatcher } = stagingDispatcher({
+		const { dispatcher, calls } = stagingDispatcher({
 			currentUrl: "https://x.com/i/flow/login",
 		});
-		await expect(
-			prepareXReply(dispatcher, {
-				tweetUrl: "2083959735481716957",
-				body: "hi",
-			}),
-		).rejects.toThrow(/Not logged into X/);
+		const result = await new XConnector().execute({
+			actionKey: "prepare_reply",
+			input: { tweet_id: "2083959735481716957", body: "hi" },
+			credentials: null,
+			config: {},
+			browser: dispatcher,
+		});
+		expect(result).toMatchObject({
+			success: false,
+			error: expect.stringMatching(/Not logged into X/),
+			error_code: "AUTH_MISSING",
+		});
+		expect(calls.some((call) => call.action === "click_ref")).toBe(false);
 	});
 });
 

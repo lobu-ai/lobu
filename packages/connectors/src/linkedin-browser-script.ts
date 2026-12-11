@@ -1,3 +1,5 @@
+import type { ActionResult } from "@lobu/connector-sdk";
+
 export const LINKEDIN_HOME_URL = "https://www.linkedin.com/feed/foryou/";
 
 /** Keep data inert in generated browser code, including an HTML script context. */
@@ -20,5 +22,13 @@ export const LINKEDIN_LOGGED_OUT_WHEN = {
   pathRegex: "/(login|authwall|uas/login|checkpoint|signup)\\b",
 } as const;
 
-export const LINKEDIN_LOGGED_OUT_ERROR =
-  "Not logged into LinkedIn. Sign in to linkedin.com in the paired Chrome profile, then retry.";
+/** An action's result when the paired Chrome is signed out of LinkedIn.
+ *  Operation recovery reads the code, never the text. */
+export function linkedInLoggedOutResult(): ActionResult {
+  return {
+    success: false,
+    error:
+      "Not logged into LinkedIn. Sign in to linkedin.com in the paired Chrome profile, then retry.",
+    error_code: "AUTH_MISSING",
+  };
+}
