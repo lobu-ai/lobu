@@ -12,10 +12,12 @@ import type { RegisteredClient } from "./oauth.js";
  * They live apart from credentials.json because `lobu logout` deletes the
  * login, and a login that registered a new client every time left each old
  * registration on the workspace's Agents page as a disconnected app. A
- * registration belongs to the issuer that minted it, and `--client-name` asks
- * for one of its own, so each (registration endpoint, client name) pair gets
- * its own file, written by atomic rename with the same 0600 permissions as
- * credentials.json because a registration can carry a client secret.
+ * registration belongs to the server that minted it, and `--client-name` asks
+ * for one of its own, so each (server origin, client name) pair gets its own
+ * file, written by atomic rename with the same 0600 permissions as
+ * credentials.json because a registration can carry a client secret. The file
+ * also records the registration endpoint discovery returned; a server that
+ * moves it gets a fresh registration.
  */
 const OAUTH_CLIENTS_DIR = join(LOBU_CONFIG_DIR, "oauth-clients");
 
@@ -26,18 +28,16 @@ interface SavedRegistration {
   clientSecret?: string;
 }
 
-function registrationFile(
-  registrationEndpoint: string,
-  clientName: string
-): string {
+/** `server` is the origin login fetched discovery from (the context URL's). */
+function registrationFile(server: string, clientName: string): string {
   const key = createHash("sha256")
-    .update(JSON.stringify([registrationEndpoint, clientName]))
+    .update(JSON.stringify([server, clientName]))
     .digest("hex");
   return join(OAUTH_CLIENTS_DIR, `${key}.json`);
 }
 
 /**
- * The registration saved for this issuer and client name, else a new one from
+ * The registration saved for this server and client name, else a new one from
  * `register`, saved before returning. Pass `rejected` once the issuer refused
  * that client: it is replaced only if it is still the saved one, so a login
  * whose rejection arrives late reuses another login's replacement instead of
@@ -46,13 +46,15 @@ function registrationFile(
  * Concurrent logins for the same file serialize here, so they register once.
  * The lock covers only this cache step, never the wait for the user.
  */
-export async function savedOrNewOAuthClient(
-  registrationEndpoint: string,
-  clientName: string,
-  register: () => Promise<RegisteredClient>,
-  rejected?: RegisteredClient
-): Promise<RegisteredClient> {
-  const file = registrationFile(registrationEndpoint, clientName);
+export async function savedOrNewOAuthClient(params: {
+  server: string;
+  registrationEndpoint: string;
+  clientName: string;
+  register: () => Promise<RegisteredClient>;
+  rejected?: RegisteredClient;
+}): Promise<RegisteredClient> {
+  const { registrationEndpoint, clientName, rejected } = params;
+  const file = registrationFile(params.server, clientName);
   await mkdir(OAUTH_CLIENTS_DIR, { recursive: true, mode: 0o700 });
   let release: () => Promise<void>;
   try {
@@ -73,7 +75,7 @@ export async function savedOrNewOAuthClient(
   try {
     const saved = await loadOAuthClient(file, registrationEndpoint, clientName);
     if (saved && saved.clientId !== rejected?.clientId) return saved;
-    const client = await register();
+    const client = await params.register();
     const entry: SavedRegistration = {
       registrationEndpoint,
       clientName,

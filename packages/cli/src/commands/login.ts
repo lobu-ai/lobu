@@ -182,6 +182,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
 
   const started = await tryOAuthStep(() =>
     authorizeDevice({
+      server: new URL(target.url).origin,
       registrationEndpoint,
       deviceAuthorizationEndpoint,
       clientName: options.clientName ?? LOBU_CLI_CLIENT_NAME,
@@ -428,6 +429,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
  * say) is replaced once, unless another login already replaced it.
  */
 async function authorizeDevice(params: {
+  server: string;
   registrationEndpoint: string;
   deviceAuthorizationEndpoint: string;
   clientName: string;
@@ -436,12 +438,14 @@ async function authorizeDevice(params: {
   const { registrationEndpoint, deviceAuthorizationEndpoint, clientName } =
     params;
   const clientFor = (rejected?: RegisteredClient) =>
-    savedOrNewOAuthClient(
+    savedOrNewOAuthClient({
+      server: params.server,
       registrationEndpoint,
       clientName,
-      () => registerClient(registrationEndpoint, params.cliVersion, clientName),
-      rejected
-    );
+      register: () =>
+        registerClient(registrationEndpoint, params.cliVersion, clientName),
+      rejected,
+    });
 
   const client = await clientFor();
   try {
