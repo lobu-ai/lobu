@@ -88,6 +88,48 @@ function verifyClientSecret(secret: string, storedHash: string): boolean {
 }
 
 /**
+ * Whether the organization still holds a grant this registration can use: a
+ * live token, an unexpired authorization code, or a pending or approved device
+ * code. `userId` narrows it to one person's grants. Callers hold the
+ * registration lock, so no grant can land after the answer.
+ */
+async function hasLiveGrant(
+  tx: DbClient,
+  params: { clientId: string; organizationId: string; userId?: string | null }
+): Promise<boolean> {
+  const { clientId, organizationId, userId } = params;
+  const organization = pgTextArray([organizationId]);
+  const [grant] = await tx<{ live: boolean }>`
+    SELECT (
+      EXISTS (
+        SELECT 1 FROM oauth_tokens
+        WHERE client_id = ${clientId}
+          AND (organization_id = ${organizationId} OR granted_organization_ids @> ${organization}::text[])
+          AND revoked_at IS NULL
+          AND expires_at > NOW()
+          ${userId ? tx`AND user_id = ${userId}` : tx``}
+      )
+      OR EXISTS (
+        SELECT 1 FROM oauth_authorization_codes
+        WHERE client_id = ${clientId}
+          AND (organization_id = ${organizationId} OR granted_organization_ids @> ${organization}::text[])
+          AND expires_at > NOW()
+          ${userId ? tx`AND user_id = ${userId}` : tx``}
+      )
+      OR EXISTS (
+        SELECT 1 FROM oauth_device_codes
+        WHERE client_id = ${clientId}
+          AND (organization_id = ${organizationId} OR granted_organization_ids @> ${organization}::text[])
+          AND status IN ('pending', 'approved')
+          AND expires_at > NOW()
+          ${userId ? tx`AND user_id = ${userId}` : tx``}
+      )
+    ) AS live
+  `;
+  return grant.live;
+}
+
+/**
  * OAuth Clients Store
  *
  * Handles dynamic client registration and client lookup.
@@ -460,6 +502,31 @@ export class OAuthClientsStore {
   }
 
   /**
+   * Revoke one person's grants, or everyone's without `userId`, only while the
+   * organization still holds a live one. Returns `disconnected`, changing
+   * nothing, when it holds none, so a revoke never reports success for an app
+   * that had already signed out. The check runs under the registration lock
+   * every token-issuing path takes, so no grant can land between the two.
+   */
+  async revokeConnectedClientForOrganization(params: {
+    clientId: string;
+    organizationId: string;
+    userId: string | null;
+  }): Promise<'revoked' | 'disconnected'> {
+    const { clientId, organizationId, userId } = params;
+    return this.sql.begin(async (tx) => {
+      const [client] = await tx`
+        SELECT id FROM oauth_clients WHERE id = ${clientId} FOR UPDATE
+      `;
+      if (!client || !(await hasLiveGrant(tx, { clientId, organizationId, userId }))) {
+        return 'disconnected';
+      }
+      await this.revokeClientForOrganization(clientId, organizationId, userId, tx);
+      return 'revoked';
+    });
+  }
+
+  /**
    * Remove a registration an organization no longer uses from its connected-
    * apps inventory, the explicit end of a revoked or expired login.
    *
@@ -490,31 +557,7 @@ export class OAuthClientsStore {
       `;
       if (!client) return 'absent';
 
-      const [grant] = await tx<{ live: boolean }>`
-        SELECT (
-          EXISTS (
-            SELECT 1 FROM oauth_tokens
-            WHERE client_id = ${clientId}
-              AND (organization_id = ${organizationId} OR granted_organization_ids @> ${organization}::text[])
-              AND revoked_at IS NULL
-              AND expires_at > NOW()
-          )
-          OR EXISTS (
-            SELECT 1 FROM oauth_authorization_codes
-            WHERE client_id = ${clientId}
-              AND (organization_id = ${organizationId} OR granted_organization_ids @> ${organization}::text[])
-              AND expires_at > NOW()
-          )
-          OR EXISTS (
-            SELECT 1 FROM oauth_device_codes
-            WHERE client_id = ${clientId}
-              AND (organization_id = ${organizationId} OR granted_organization_ids @> ${organization}::text[])
-              AND status IN ('pending', 'approved')
-              AND expires_at > NOW()
-          )
-        ) AS live
-      `;
-      if (grant.live) return 'connected';
+      if (await hasLiveGrant(tx, { clientId, organizationId })) return 'connected';
 
       // A legacy row without a grant snapshot names only its organization_id.
       const narrowed = await tx<{ user_id: string; created_at: Date }>`
