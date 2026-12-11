@@ -89,7 +89,9 @@ async function callMcpTool(
   timeoutMs = TOOL_CALL_TIMEOUT_MS,
   supportsImages = true,
   imageBudget?: ToolImageBudget,
-  inputRunId?: number
+  inputRunId?: number,
+  /** Ask for the raw JSON result whatever the tool. */
+  rawJson = false
 ): Promise<ToolResult> {
   const url = `${gatewayUrl}/mcp/${encodeURIComponent(tool.mcpId)}/tools/${encodeURIComponent(tool.name)}`;
   let response: Response;
@@ -102,7 +104,7 @@ async function callMcpTool(
         // A retrieval result is summarised into the tool trace from its
         // structured body; capture validates the save receipt. The gateway
         // renders markdown unless asked.
-        ...(isRetrievalTool(tool.name) || tool.name === 'save_memory' ? { 'x-mcp-format': 'json' } : {}),
+        ...(rawJson || isRetrievalTool(tool.name) || tool.name === 'save_memory' ? { 'x-mcp-format': 'json' } : {}),
         // The steered input this call answers. The gateway verifies it against
         // the turn's stored inputs before a write keys on its message; absent
         // means the turn's own (owner) input.
@@ -409,7 +411,14 @@ export async function runAgentTurn(
               credential,
               { mcpId, name: toolName, description: '', inputSchema: {} },
               args,
-              options?.timeoutMs
+              options?.timeoutMs,
+              undefined,
+              undefined,
+              undefined,
+              // The hooks parse every result. The gateway's REST route returns
+              // only `content`, so a tool that renders markdown by default
+              // (read_knowledge) must be asked for JSON.
+              true
             ).then((result) => ({ ...result, content: [{ type: 'text' as const, text: joinText(result.content) }] })),
           logger: guestLogger,
         })

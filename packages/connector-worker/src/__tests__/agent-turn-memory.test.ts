@@ -68,10 +68,12 @@ test('captures then recalls in a genuinely fresh native session with scripted me
     }
     requests.push(String(init?.body)); return answer();
   }) as typeof fetch;
-  const first = await runAgentTurn({...input, userMessage: `Atlas heartbeat plan: ${'detail '.repeat(600)}Correction: Tuesday, not Monday.`}, () => undefined);
+  const plan = `Atlas heartbeat plan: ${'detail '.repeat(600)}Correction: Tuesday, not Monday.`;
+  const first = await runAgentTurn({...input, userMessage: plan}, () => undefined);
   expect(first.sessionJsonl).toContain('Correction: Tuesday, not Monday.');
-  expect(saved).toContain('Correction: Tuesday, not Monday.'); expect(saved).toContain('not user assertions');
-  expect(saved).not.toContain('SYSTEM_NOT_MEMORY'); expect(saved.length).toBeLessThanOrEqual(2000);
+  // An ordinary message is captured whole, not as an excerpt.
+  expect(saved).toContain(JSON.stringify(plan)); expect(saved).toContain('not user assertions');
+  expect(saved).not.toContain('SYSTEM_NOT_MEMORY'); expect(saved).not.toContain('truncated');
   const second = await runAgentTurn({...input, sessionJsonl: '', userMessage: 'What is my Atlas heartbeat deadline?'}, () => undefined);
   const sent = JSON.parse(requests[1]!);
   expect(sent.messages.filter((m: {role: string}) => m.role === 'user')).toHaveLength(1);
