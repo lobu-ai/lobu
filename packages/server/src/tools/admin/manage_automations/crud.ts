@@ -56,7 +56,7 @@ import {
   type AutomationTriggerInput,
   assertAutomationExecutorsAuthorized,
   assertAutomationExecutorsResolve,
-  assertDeviceAgentRunSessionResolves,
+  assertMacosDevicePinHasManagedAgent,
   resolveAutomationExecutor,
 } from './executors';
 import { getErrorMessage } from '@lobu/core';
@@ -275,7 +275,6 @@ export async function handleCreate(
     executorDefaults,
     ctx
   );
-  await assertDeviceAgentRunSessionResolves(sql, executorDefaults);
   const deliveryTarget = args.delivery_target
     ? await assertAutomationDeliveryTarget(
         sql,
@@ -325,6 +324,7 @@ export async function handleCreate(
   if (reactionScriptCompiled) {
     assertAutomationModuleConfiguration({ ...args, outputs, reaction_input_schema: reactionInputSchema }, await inspectAutomationScriptExports(reactionScriptCompiled));
   }
+  await assertMacosDevicePinHasManagedAgent(sql, executorDefaults);
 
   const createdBy = ctx.userId ?? 'system';
 
@@ -659,7 +659,6 @@ export async function handleUpdate(
     effectiveDefaults,
     ctx
   );
-  await assertDeviceAgentRunSessionResolves(sql, effectiveDefaults);
 
   await assertAutomationScriptExecutor({
     executionConfig: effectiveExecutionConfig, ...effectiveDefaults,
@@ -775,6 +774,11 @@ export async function handleUpdate(
         triggers: args.triggers !== undefined ? triggerWrite.triggers : locked.triggers,
       }, await inspectAutomationScriptExports(lockedRows[0].reaction_script_compiled));
     }
+    // Under the row lock: concurrent patches cannot each pass against the old row.
+    await assertMacosDevicePinHasManagedAgent(tx, {
+      agentId: args.managed_agent_id !== undefined ? args.managed_agent_id : locked.managed_agent_id,
+      deviceWorkerId: args.device_worker_id !== undefined ? args.device_worker_id : locked.device_worker_id,
+    });
     const lockedTriggersValueEqual =
       args.triggers === undefined ||
       automationTriggersEqual(locked.triggers ?? [], triggerWrite.triggers);
@@ -1221,6 +1225,7 @@ export async function handleCreateFromVersion(
         await assertAutomationScriptExecutor({ executionConfig: version.execution_config, ...cloneDefaults,
           triggers: cloneTriggers as AutomationTrigger[], skills: version.skills as unknown[] | null,
           outputs: clonedOutputs, validateSource: false });
+        await assertMacosDevicePinHasManagedAgent(tx, cloneDefaults);
         // `tags` is a text[] column read under fetch_types:false, so postgres.js
         // hands back a raw array literal string (e.g. "{}" or "{system:chat-link}"),
         // not a JS array. Parse it before filtering.

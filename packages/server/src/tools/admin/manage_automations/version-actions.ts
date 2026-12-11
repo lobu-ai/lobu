@@ -23,6 +23,7 @@ import {
   type AutomationTriggerInput,
   assertAutomationExecutorsAuthorized,
   assertAutomationExecutorsResolve,
+  assertMacosDevicePinHasManagedAgent,
 } from './executors';
 import {
   assertOutputEntityTypesExist,
@@ -358,6 +359,10 @@ export async function handleCreateVersion(
           ...row, prompt, skills, outputs,
           triggers: args.triggers !== undefined ? triggerWrite.triggers : row.triggers,
         }, await inspectAutomationScriptExports(row.reaction_script_compiled));
+        await assertMacosDevicePinHasManagedAgent(tx, {
+          agentId: row.managed_agent_id as string | null,
+          deviceWorkerId: row.device_worker_id as string | null,
+        });
       }
     }
     const persistedCurrentVersionId = preimage?.current_version_id != null
