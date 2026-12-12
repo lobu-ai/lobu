@@ -86,7 +86,7 @@ describe('org-wide feed paging (owner-only scope + include_total)', () => {
   });
 
   const feed = (extra: Record<string, unknown> = {}) =>
-    searchContentByText(null, { organization_id: feedOrg.id, limit: 4, ...extra });
+    searchContentByText(null, { read_restrictions: [], organization_id: feedOrg.id, limit: 4, ...extra });
 
   const cursorOf = (row: { id: number; occurred_at: string | null; created_at: string }) => ({
     occurred_at: new Date(row.occurred_at ?? row.created_at).toISOString(),
@@ -197,6 +197,7 @@ describe('org-wide feed paging (owner-only scope + include_total)', () => {
 
   it('include_total=false on the text-search path returns total null with a correct has_more', async () => {
     const first = await searchContentByText('searchable-marker', {
+      read_restrictions: [],
       organization_id: feedOrg.id,
       limit: 10,
       sort_by: 'score',
@@ -207,6 +208,7 @@ describe('org-wide feed paging (owner-only scope + include_total)', () => {
     expect(first.page.has_more).toBe(true);
 
     const last = await searchContentByText('searchable-marker', {
+      read_restrictions: [],
       organization_id: feedOrg.id,
       limit: 10,
       offset: 10,
@@ -218,6 +220,7 @@ describe('org-wide feed paging (owner-only scope + include_total)', () => {
     expect(last.page.has_more).toBe(false);
 
     const counted = await searchContentByText('searchable-marker', {
+      read_restrictions: [],
       organization_id: feedOrg.id,
       limit: 10,
       sort_by: 'score',
@@ -230,6 +233,7 @@ describe('org-wide feed paging (owner-only scope + include_total)', () => {
     const seen: number[] = [];
     for (let offset = 0; offset < expectedAsc.length + 4; offset += 4) {
       const page = await searchContentByText('searchable-marker', {
+        read_restrictions: [],
         organization_id: feedOrg.id,
         sort_by: 'date',
         sort_order: 'asc',
@@ -247,6 +251,7 @@ describe('org-wide feed paging (owner-only scope + include_total)', () => {
 
   it.each([true, false])('paginates text search with cursors and include_total=%s', async (includeTotal) => {
     const options = {
+      read_restrictions: [],
       organization_id: feedOrg.id,
       sort_by: 'date' as const,
       limit: 4,
@@ -263,6 +268,7 @@ describe('org-wide feed paging (owner-only scope + include_total)', () => {
       if (!page.page.has_more) break;
       const cursor = cursorOf(page.content[page.content.length - 1]);
       page = await searchContentByText('searchable-marker', {
+        read_restrictions: [],
         ...options,
         before_occurred_at: cursor.occurred_at,
         before_id: cursor.id,
@@ -272,6 +278,7 @@ describe('org-wide feed paging (owner-only scope + include_total)', () => {
 
     const cursor = cursorOf(page.content[0]);
     const newer = await searchContentByText('searchable-marker', {
+      read_restrictions: [],
       ...options,
       after_occurred_at: cursor.occurred_at,
       after_id: cursor.id,
@@ -284,6 +291,7 @@ describe('org-wide feed paging (owner-only scope + include_total)', () => {
 
   it('keeps the exact search total on an empty offset page', async () => {
     const page = await searchContentByText('searchable-marker', {
+      read_restrictions: [],
       organization_id: feedOrg.id,
       sort_by: 'score',
       limit: 4,

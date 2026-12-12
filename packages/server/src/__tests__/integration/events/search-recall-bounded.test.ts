@@ -183,6 +183,7 @@ describe('recall query budget', () => {
       // Recall and exact search each read the word statistics under their own bound.
       for (const recall of [true, false]) {
         const result = await searchContentByText(prompt, {
+          read_restrictions: [],
           organization_id: org.id,
           limit: 5,
           sort_by: 'score',
@@ -216,6 +217,7 @@ describe('recall query budget', () => {
     const found = async (query: string, recall: boolean) =>
       (
         await searchContentByText(query, {
+          read_restrictions: [],
           organization_id: org.id,
           limit: 5,
           sort_by: 'score',
@@ -258,6 +260,7 @@ describe('recall query budget', () => {
     for (const recall of [false, true]) {
       for (const marker of markers) {
         const result = await searchContentByText(marker, {
+          read_restrictions: [],
           organization_id: org.id,
           limit: 5,
           sort_by: 'score',
@@ -310,6 +313,7 @@ describe('recall query budget', () => {
       )?.[1] ?? 0);
       const failuresBefore = timeoutFailures();
       const direct = searchContentByText('budget probe', {
+        read_restrictions: [],
         organization_id: org.id,
         limit: 5,
         sort_by: 'score',

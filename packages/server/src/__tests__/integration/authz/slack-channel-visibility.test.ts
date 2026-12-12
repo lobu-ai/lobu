@@ -1155,6 +1155,7 @@ describe("slack channel visibility gate (e2e via search_memory)", () => {
       contentAgentId: undefined,
       contentLimit: 20,
       workspaceSlug: org.slug,
+      readRestrictions: [],
     } as unknown as RecallContext;
 
     // A member sees only her own channel (#eng), never #secret.

@@ -76,6 +76,7 @@ import { buildEntityTypesFilterClause } from './entity-types-filter';
 import {
   buildAnalyzedByAutomationClause,
   buildConnectionVisibilityClause,
+  buildEventReadPolicyClause,
   buildExcludeAutomationClause,
   buildOrgScopeWhere,
   buildProducedByAutomationClause,
@@ -494,7 +495,11 @@ export async function searchContentBySingleQuery(
     );
     classificationClause = { sql: `AND ${sourceOnly.clause}`, params: sourceOnly.params };
   }
-  const baseParamIdx = classificationParamIdx + classificationClause.params.length;
+  // The caller's read policy binds before the ranked tsquery so the substring
+  // candidate read, which takes the params below baseParamIdx, carries it too.
+  const readPolicyParamIdx = classificationParamIdx + classificationClause.params.length;
+  const readPolicyClause = buildEventReadPolicyClause(options.read_restrictions, readPolicyParamIdx);
+  const baseParamIdx = readPolicyParamIdx + readPolicyClause.params.length;
   // The query's ranked words, always bound (NULL when it has none).
   const queryTsquery = `to_tsquery('english', $${baseParamIdx}::text)`;
   const vectorParamIdx = hasEmbedding ? baseParamIdx + 1 : null;
@@ -545,7 +550,7 @@ export async function searchContentBySingleQuery(
           }
           ${classificationClause.sql}
           ${resourceClause.sql}
-          ${orgScope.sql}${entityTypesClause.sql}`;
+          ${orgScope.sql}${entityTypesClause.sql}${readPolicyClause.sql}`;
 
   const textDocumentExpr = buildSearchDocumentExpr('f');
   // A query past SUBSTRING_QUERY_MAX_CHARS has no substring arm: no row holds
@@ -716,11 +721,12 @@ export async function searchContentBySingleQuery(
       ? `, ${RECALL_SNIPPET_SQL} AS recall_snippet`
       : ''),
     orderBy: orderByExpr,
+    readPolicy: readPolicyClause.predicate,
   });
 
   const searchThreadCteSql = buildThreadMetaCteSql(
     '$2',
-    'result_set',
+    readPolicyClause.predicate,
     searchEntityLinkSqlForP
   );
   const latestClassificationsCteSql = buildLatestClassificationsCteSql();
@@ -1046,6 +1052,7 @@ export async function searchContentBySingleQuery(
     ...searchEntityLinkParams,
     ...resourceClause.params,
     ...classificationClause.params,
+    ...readPolicyClause.params,
     queryTsqueries.ranked,
     ...(hasEmbedding ? [toVectorLiteral(queryEmbedding!), minSimilarity] : []),
     ...cursorClause.params,

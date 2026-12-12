@@ -138,6 +138,7 @@ describe('content search ranking scale', () => {
 
   async function rank(query: string, queryEmbedding: number[], candidate: boolean) {
     const res = await searchContentByText(query, {
+      read_restrictions: [],
       organization_id: orgId,
       query_embedding: queryEmbedding,
       sort_by: 'score',
@@ -204,6 +205,7 @@ describe('content search ranking scale', () => {
 
   it('keeps text-only results ranked when no query embedding is available', async () => {
     const result = await searchContentByText('zephyrine', {
+      read_restrictions: [],
       organization_id: orgId,
       sort_by: 'score',
       limit: 10,
@@ -223,6 +225,7 @@ describe('content search ranking scale', () => {
     'vector-only weighting gives unembedded text matches no bonus (candidate=%s)',
     async (candidate) => {
       const result = await searchContentByText('quillback', {
+        read_restrictions: [],
         organization_id: orgId,
         query_embedding: vec({ 2: 1 }),
         vector_weight: 1,

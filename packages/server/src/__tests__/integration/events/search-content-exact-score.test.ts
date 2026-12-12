@@ -86,6 +86,7 @@ describe('searchContentByText > exact org-wide score semantics', () => {
         },
       });
     const options = {
+      read_restrictions: [],
       organization_id: org.id,
       query_embedding: axisVec(0),
       min_similarity: 0.9,
@@ -94,6 +95,7 @@ describe('searchContentByText > exact org-wide score semantics', () => {
     };
     const withoutPreviews = await searchContentBySingleQuery(sql, 'semanticneedle', options);
     const result = await searchContentBySingleQuery(wrap(sql), 'semanticneedle', {
+      read_restrictions: [],
       ...options, include_recall_snippet: true,
     });
     const ranks = (rows: typeof result.content) =>
@@ -142,6 +144,7 @@ describe('searchContentByText > exact org-wide score semantics', () => {
     });
 
     const result = await searchContentByText('moonbase', {
+      read_restrictions: [],
       organization_id: org.id,
       limit: 10,
       sort_by: 'score',
@@ -164,6 +167,7 @@ describe('searchContentByText > exact org-wide score semantics', () => {
     }
 
     const result = await searchContentByText('pagerneedle', {
+      read_restrictions: [],
       organization_id: org.id,
       limit: 10,
       offset: 200,
@@ -175,6 +179,7 @@ describe('searchContentByText > exact org-wide score semantics', () => {
     expect(result.page.has_more).toBe(false);
 
     const emptyLaterPage = await searchContentByText('pagerneedle', {
+      read_restrictions: [],
       organization_id: org.id,
       limit: 10,
       offset: 300,
@@ -224,6 +229,7 @@ describe('searchContentByText > exact org-wide score semantics', () => {
     });
 
     const result = await searchContentByText(null, {
+      read_restrictions: [],
       organization_id: org.id,
       connection_ids: [targetConnection.id],
       limit: 10,
@@ -256,6 +262,7 @@ describe('searchContentByText > exact org-wide score semantics', () => {
       embedding: axisVec(1),
     });
     const result = await searchContentByText('rankneedle', {
+      read_restrictions: [],
       organization_id: org.id,
       limit: 10,
       min_similarity: 0.99,
@@ -287,6 +294,7 @@ describe('searchContentByText > exact org-wide score semantics', () => {
     // With an empty text query the LENGTH($1) > 0 guards must fire; otherwise
     // ILIKE '%%' would match the orthogonal decoys too.
     const result = await searchContentByText(null, {
+      read_restrictions: [],
       organization_id: org.id,
       limit: 10,
       min_similarity: 0.3,
@@ -326,11 +334,11 @@ describe('searchContentByText > exact org-wide score semantics', () => {
       });
     }
 
-    const bigram = await searchContentByText('zx', { organization_id: org.id, limit: 50 });
+    const bigram = await searchContentByText('zx', { read_restrictions: [], organization_id: org.id, limit: 50 });
     expect(bigram.content.map((item) => item.id)).toEqual([bigramMatch.id]);
     expect(bigram.total).toBe(1);
 
-    const single = await searchContentByText('q', { organization_id: org.id, limit: 50 });
+    const single = await searchContentByText('q', { read_restrictions: [], organization_id: org.id, limit: 50 });
     expect(single.content.map((item) => item.id)).toEqual([singleMatch.id]);
     expect(single.total).toBe(1);
   });
@@ -347,7 +355,7 @@ describe('searchContentByText > exact org-wide score semantics', () => {
     }
 
     for (const query of [null, '', '   ']) {
-      const result = await searchContentByText(query, { organization_id: org.id, limit: 50 });
+      const result = await searchContentByText(query, { read_restrictions: [], organization_id: org.id, limit: 50 });
       expect(result.total).toBe(2);
       expect(result.content).toHaveLength(2);
     }
