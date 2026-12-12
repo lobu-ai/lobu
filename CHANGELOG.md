@@ -26,6 +26,20 @@ upgrading. Find them with `list_feeds` (`status: "paused"`) and resume each one
 you want with `update_feed` (`status: "active"`). Re-entering credentials
 through a connect link needs at least one enabled feed on the connection.
 
+## [28.0.1](https://github.com/lobu-ai/lobu/compare/lobu-v28.0.0...lobu-v28.0.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **ci:** build release arm64 images on native arm64 runners ([#5475](https://github.com/lobu-ai/lobu/issues/5475)) ([beca9ee](https://github.com/lobu-ai/lobu/commit/beca9ee38232b2d41f241d41765c928f76b28169))
+* **ci:** release on whichever of CI and images finishes last ([#5466](https://github.com/lobu-ai/lobu/issues/5466)) ([3aa9880](https://github.com/lobu-ai/lobu/commit/3aa988089e46dd1b7f5053d542ad57605f9452f5))
+* **connector-health:** decide "needs sign-in" from a typed failure code, not the error text ([#5465](https://github.com/lobu-ai/lobu/issues/5465)) ([b7b55bc](https://github.com/lobu-ai/lobu/commit/b7b55bcabbbd2417a704e03400b05cb1e6a548cc))
+* **connector-health:** give sign-in advice that fits how the connection signs in ([#5473](https://github.com/lobu-ai/lobu/issues/5473)) ([869d602](https://github.com/lobu-ai/lobu/commit/869d6029335d3d38ed810c6374796261ab09d945))
+* **connector-health:** page a silent device only while a feed waits on it ([#5469](https://github.com/lobu-ai/lobu/issues/5469)) ([e41eb13](https://github.com/lobu-ai/lobu/commit/e41eb13a684266247c8bd51b495ff95266261cb9))
+* **connectors:** report LinkedIn and X action sign-in failures with a typed code ([#5472](https://github.com/lobu-ai/lobu/issues/5472)) ([965e161](https://github.com/lobu-ai/lobu/commit/965e161b142229ec391f872159aef366fbc0dfe3))
+* **examples:** bring the Midas connector up to the version running in prod ([#5474](https://github.com/lobu-ai/lobu/issues/5474)) ([ca0fe64](https://github.com/lobu-ai/lobu/commit/ca0fe64bf0ef70ada0b3a83c5cb578a5549e7876))
+* **examples:** tag example connectors' sign-in failures with a typed code ([#5470](https://github.com/lobu-ai/lobu/issues/5470)) ([478d3c7](https://github.com/lobu-ai/lobu/commit/478d3c708b642f14ea228b53284cc09c88921d79))
+
 ## [28.0.0](https://github.com/lobu-ai/lobu/compare/lobu-v27.1.0...lobu-v28.0.0) (2026-12-11)
 
 
