@@ -49,6 +49,7 @@ const env = {
   TMPDIR: work,
   LANG: "C",
   NO_COLOR: "1",
+  LOBU_TELEMETRY: "0",
   DATABASE_URL: home,
   HOST: "127.0.0.1",
   PORT: String(port),
