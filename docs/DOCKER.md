@@ -39,9 +39,9 @@ Running `lobu run` inside your own container instead of this image? It provision
 | `WORKER_ALLOWED_DOMAINS` | Optional | Default empty = workers have no internet. Comma-separated allowlist, or `*` for unrestricted (not recommended in prod). See `.env.example` for the full pattern. |
 | `LOBU_HTTP_EGRESS_ALLOW_HOSTS` | Optional | Default empty. Comma-separated **exact** hostnames or IP literals (no wildcards, CIDRs, ports, paths, or IPv6 brackets) that connector code may `fetch` even though they resolve to a private address, e.g. another container on your Docker network (`inventory-api,10.0.0.9`). Covers every connector run (feed sync, source reads, `query_sql` pushdown, operations, listeners, webhook registration); set it on the server and on any standalone connector-worker. Cloud metadata addresses stay refused, plaintext credentials go only to a named private IP literal or `localhost` (a named service must use HTTPS for them), and an invalid entry fails the run rather than widening anything. Ignored under `LOBU_CLOUD_MODE`. Database sockets use `LOBU_DB_EGRESS_ALLOW_HOSTS` instead (see `docs/database-connectors.md`). |
 
-## Apple Silicon (M1/M2/M3) note
+## Apple Silicon and other arm64 hosts
 
-The published image is currently amd64-only. Docker on Apple Silicon refuses to pull mismatched-architecture images unless you opt into emulation. Uncomment the `platform: linux/amd64` line in `docker-compose.example.yml` to run it via Rosetta — slightly slower but functional. A multi-arch image is planned; once published, drop the override.
+Release images (`latest` and the `X.Y.Z` version tags) are published for both `linux/amd64` and `linux/arm64`, so Docker on Apple Silicon, Graviton or Ampere pulls a native arm64 image and needs no `platform` override. Ordinary main-branch builds publish amd64 only, and their timestamp tags look the same as the ones release builds publish. Before pinning a timestamp tag on an arm64 host, check what it serves with `docker buildx imagetools inspect ghcr.io/lobu-ai/lobu-app:<tag>`; if it lists only `linux/amd64`, add `platform: linux/amd64` to the service and it runs under emulation.
 
 ## Boot errors and how to read them
 

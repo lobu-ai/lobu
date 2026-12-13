@@ -38,7 +38,6 @@ services:
     # Pin a published version for reproducible deploys:
     #   image: ghcr.io/lobu-ai/lobu-app:X.Y.Z
     image: ghcr.io/lobu-ai/lobu-app:latest
-    # platform: linux/amd64  # required on Apple Silicon until multi-arch image lands (see GitHub Issues)
     container_name: lobu-app
     ports:
       - "8787:8787"
