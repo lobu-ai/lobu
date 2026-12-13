@@ -1,11 +1,13 @@
 import { generateWorkerToken, mintGatewayMcpToken } from '@lobu/core';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { buildAutomationRunWorkerAccess } from '../../../gateway/services/run-worker-access';
 import { clearInMemoryMcpSessionsForTests } from '../../../mcp-handler';
 import { buildClientSDK } from '../../../sandbox/client-sdk';
 import type { Env } from '../../../index';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
+  createAutomationResultRun,
   createTestAgent,
   createTestEntity,
   createTestOrganization,
@@ -71,7 +73,9 @@ describe('worker MCP session agent identity', () => {
   /** Mirror the gateway proxy handshake, whose initialize metadata omits agentId. */
   async function initWorkerMcpSession(options?: {
     clientInfoAgentId?: string;
+    token?: string;
   }): Promise<string> {
+    const token = options?.token ?? workerToken;
     const initResponse = await post(`/mcp/${org.slug}`, {
       body: {
         jsonrpc: '2.0',
@@ -87,7 +91,7 @@ describe('worker MCP session agent identity', () => {
         },
         id: 0,
       },
-      token: workerToken,
+      token,
       headers: { 'X-Lobu-Memory-Direct-Auth': '1' },
     });
     expect(initResponse.status).toBe(200);
@@ -105,7 +109,7 @@ describe('worker MCP session agent identity', () => {
     expect(initBody.result?.instructions).not.toContain('### Writes and approvals');
     await post(`/mcp/${org.slug}`, {
       body: { jsonrpc: '2.0', method: 'notifications/initialized' },
-      token: workerToken,
+      token,
       headers: {
         'X-Lobu-Memory-Direct-Auth': '1',
         'mcp-session-id': sessionId,
@@ -189,6 +193,77 @@ describe('worker MCP session agent identity', () => {
     `;
     expect(run.approval_status).toBe('pending');
     expect(run.action_input.requester).toEqual({ kind: 'agent', id: AGENT_ID, userId: user.id });
+  });
+
+  it("attributes an Automation run's writes to the run its token was minted for", async () => {
+    const human = buildClientSDK({ ...ownerToolContext(org.id, user.id), tokenType: 'session' }, {} as Env);
+    await human.entitySchema.createRelType({ slug: 'handed_to', name: 'Handed to' });
+    await human.entitySchema.addRule({ slug: 'handed_to', source_entity_type_slug: 'person', target_entity_type_slug: 'person' });
+    const automationRun = async (slug: string) => {
+      const created = (await human.automations.create({
+        slug,
+        prompt: 'Work the handed-over record.',
+        managed_agent_id: AGENT_ID,
+      })) as { automation_id: string };
+      const automationId = Number(created.automation_id);
+      const runId = await createAutomationResultRun({
+        automationId,
+        organizationId: org.id,
+        windowStart: '2026-01-01T00:00:00.000Z',
+        windowEnd: '2026-01-08T00:00:00.000Z',
+        createdBy: user.id,
+      });
+      return { automationId, runId };
+    };
+    const running = await automationRun('handoff-worker');
+    const bystander = await automationRun('handoff-bystander');
+    // The per-run credential a device-pinned Automation's local CLI receives.
+    const { token } = buildAutomationRunWorkerAccess({
+      agentId: AGENT_ID,
+      automationId: running.automationId,
+      runId: running.runId,
+      organizationId: org.id,
+    });
+    const sessionId = await initWorkerMcpSession({ token });
+    const [task, first, second] = await Promise.all(
+      ['Handoff task', 'First assignee', 'Second assignee'].map((name) =>
+        createTestEntity({ name, entity_type: 'person', organization_id: org.id, created_by: user.id })
+      )
+    );
+
+    // Undeclared: the agent forgot `automation_source`.
+    await callTool(sessionId, 'manage_entity', {
+      action: 'link',
+      from_entity_id: task.id,
+      to_entity_id: first.id,
+      relationship_type_slug: 'handed_to',
+    }, token);
+    // Declared as another Automation of the same agent.
+    await callTool(sessionId, 'manage_entity', {
+      action: 'link',
+      from_entity_id: task.id,
+      to_entity_id: second.id,
+      relationship_type_slug: 'handed_to',
+      automation_source: { automation_id: bystander.automationId, run_id: bystander.runId },
+    }, token);
+
+    // The audit row is what the workspace-event loop guard reads its causal
+    // ancestry from, so both writes must name the run the token was minted for.
+    const rows = await getTestDb()<{ automation_id: string | null; acting_run_id: string | null }[]>`
+      SELECT automation_id, metadata->>'acting_run_id' AS acting_run_id
+      FROM events
+      WHERE organization_id = ${org.id}
+        AND metadata->>'_lobu_event_type' = 'relationship.linked'
+        AND metadata->>'fromEntityId' = ${String(task.id)}
+      ORDER BY id
+    `;
+    expect(rows.map((row) => ({
+      automationId: row.automation_id == null ? null : Number(row.automation_id),
+      actingRunId: row.acting_run_id == null ? null : Number(row.acting_run_id),
+    }))).toEqual([
+      { automationId: running.automationId, actingRunId: running.runId },
+      { automationId: running.automationId, actingRunId: running.runId },
+    ]);
   });
 
   it('binds the token-verified agent even when initialize clientInfo names a different agent', async () => {

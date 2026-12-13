@@ -889,8 +889,13 @@ Two things to know before relying on it:
 
 **Attribution prefers the trusted session.** A reaction's session carries
 `ctx.actingAutomationId` / `ctx.actingRunId`, stamped by the reaction executor.
-`save_content` and `manage_entity` resolve credit through
-`resolveAutomationAttribution`, which prefers that stamped pair. Without it, a
+A hosted Automation turn and a device-pinned Automation's local CLI call MCP
+with a signed Automation-run worker token, whose conversation id names the run
+it was minted for; that pair is trusted the same way. `save_content`,
+`manage_entity`, and the ambient audit scope every tool and SDK call runs under
+resolve credit through `resolveAutomationAttribution`, which prefers the session
+pair over any declaration. Their writes therefore carry the run's causal
+ancestry whether or not the agent declares `automation_source`. Without one, a
 declared `automation_source` is accepted only when the Automation belongs to the
 organization and owns the declared Automation run. Connector rules are
 stricter: `manage_operations` execute treats the declared Automation as the
