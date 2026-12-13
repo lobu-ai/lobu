@@ -52,7 +52,7 @@ export const SaveContentSchema = Type.Object({
   semantic_type: Type.Optional(
     Type.String({
       description:
-        "Semantic type (e.g. note, summary, decision, identity, observation). Preferred.",
+        "Must be a kind this workspace accepts: the built-in memory kinds are note, fact, decision, preference, identity, observation, summary, todo and event, and by default other values are rejected unless the workspace or a linked record's type registers them. Omit to save a note.",
     })
   ),
   payload_type: Type.Optional(
