@@ -599,11 +599,10 @@ export async function searchContentBySingleQuery(
 
   // Text relevance in [0, 1]: the row's keyword rank (`keywordRankCtes`), and
   // at least half for a row that holds the whole query verbatim.
-  // For hybrid search, discount repeated matches in long documents. Use the
-  // same length adjustment before the full-text candidate cap so focused
-  // matches reach this blend.
+  // Discount repeated matches in long documents, with or without a query
+  // embedding. Use the same length adjustment before the full-text candidate
+  // cap so focused matches reach this ranking.
   const lengthNormalization = 1; // Divide by 1 + log(document length).
-  const rankNormalization = hasEmbedding ? lengthNormalization : 0;
   const rankedSubstringMatch = hasEmbedding ? 'fi.substring_match' : substringMatchFor('fi');
   const textRankExpr = `
     (CASE WHEN LENGTH($1) > 0 AND ${rankedSubstringMatch} THEN 0.5 + 0.5 * fi.keyword_rank ELSE fi.keyword_rank END)
@@ -646,7 +645,7 @@ export async function searchContentBySingleQuery(
           COALESCE(ranked.keyword_score / (ranked.keyword_score + ${KEYWORD_RANK_HALF}), 0) AS keyword_rank
         FROM (
           SELECT src.*,
-            (SELECT SUM(qw.weight * ts_rank(src.search_tsv, qw.query, ${rankNormalization}))
+            (SELECT SUM(qw.weight * ts_rank(src.search_tsv, qw.query, ${lengthNormalization}))
               FROM query_words qw) AS keyword_score
           FROM ${source} src
           OFFSET 0
