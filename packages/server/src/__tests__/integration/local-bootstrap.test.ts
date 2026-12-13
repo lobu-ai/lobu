@@ -132,6 +132,7 @@ describe('production authentication bootstrap', () => {
       ['--import', 'tsx', '--input-type=module', '-e', script], {
         cwd: process.cwd(), timeout: 45_000, maxBuffer: 2 * 1024 * 1024,
         env: {
+          LOBU_TELEMETRY: '0',
           PATH: process.env.PATH!, DATABASE_URL: process.env.DATABASE_URL!,
           ENCRYPTION_KEY: process.env.ENCRYPTION_KEY!, NODE_ENV: 'production',
           LOBU_SINGLE_USER: 'false', LOBU_DISABLE_EMBEDDED_WORKER: '1',

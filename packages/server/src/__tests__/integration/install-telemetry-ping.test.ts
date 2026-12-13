@@ -115,6 +115,8 @@ describe('install telemetry ping', () => {
       { NODE_ENV: 'test' },
       { NODE_ENV: 'test', LOBU_INSTALL_ORIGIN: 'install' },
       { NODE_ENV: 'production', CI: 'true' },
+      { CI: 'true', LOBU_INSTALL_ORIGIN: 'install', LOBU_TELEMETRY: '1' },
+      { NODE_ENV: 'test', LOBU_TELEMETRY: '1' },
       { NODE_ENV: 'production', LOBU_INSTALL_ORIGIN: 'checkout' },
     ]) {
       await sendInstallPing(getDb(), { ...env, LOBU_TELEMETRY_URL: url });

@@ -70,7 +70,9 @@ note "boot"
 # hatch would boot too, but it takes a different startup branch than prod does,
 # and the point of this gate is to exercise the path operators actually run.
 # Throwaway: the container and its database are destroyed at the end of the job.
+# Docker does not inherit the runner's CI flag. This database is never an install.
 CID=$(docker run -d --network host \
+  -e "LOBU_TELEMETRY=0" \
   -e "DATABASE_URL=${DATABASE_URL}" \
   -e "JWT_SECRET=app-image-smoke-not-a-real-secret" \
   -e "BETTER_AUTH_SECRET=$(openssl rand -base64 32)" \
