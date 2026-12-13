@@ -365,7 +365,7 @@ export type SaveMemoryData = {
      */
     author?: string;
     /**
-     * Semantic type (e.g. note, summary, decision, identity, observation). Preferred.
+     * Must be a kind this workspace accepts: the built-in memory kinds are note, fact, decision, preference, identity, observation, summary, todo and event, and by default other values are rejected unless the workspace or a linked record's type registers them. Omit to save a note.
      */
     semantic_type?: string;
     /**
