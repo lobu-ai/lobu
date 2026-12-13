@@ -41,7 +41,7 @@ Running `lobu run` inside your own container instead of this image? It provision
 
 ## Apple Silicon and other arm64 hosts
 
-Release images (`latest` and the `X.Y.Z` version tags) are published for both `linux/amd64` and `linux/arm64`, so Docker on Apple Silicon, Graviton or Ampere pulls a native arm64 image and needs no `platform` override. Only the per-commit tags that main-branch builds publish (timestamp tags such as `20261212-002424-004592`) are amd64-only; to run one of those on an arm64 host, add `platform: linux/amd64` to the service and it runs under emulation.
+Release images (`latest` and the `X.Y.Z` version tags) are published for both `linux/amd64` and `linux/arm64`, so Docker on Apple Silicon, Graviton or Ampere pulls a native arm64 image and needs no `platform` override. Ordinary main-branch builds publish amd64 only, and their timestamp tags look the same as the ones release builds publish. Before pinning a timestamp tag on an arm64 host, check what it serves with `docker buildx imagetools inspect ghcr.io/lobu-ai/lobu-app:<tag>`; if it lists only `linux/amd64`, add `platform: linux/amd64` to the service and it runs under emulation.
 
 ## Boot errors and how to read them
 
