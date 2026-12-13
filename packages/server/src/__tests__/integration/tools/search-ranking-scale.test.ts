@@ -136,10 +136,10 @@ describe('content search ranking scale', () => {
     else process.env.EMBEDDINGS_MODEL = originalModel;
   });
 
-  async function rank(query: string, queryEmbedding: number[], candidate: boolean) {
+  async function rank(query: string, queryEmbedding: number[] | null, candidate: boolean) {
     const res = await searchContentByText(query, {
       organization_id: orgId,
-      query_embedding: queryEmbedding,
+      ...(queryEmbedding && { query_embedding: queryEmbedding }),
       sort_by: 'score',
       limit: 10,
       ...(candidate && { approximate_candidate_search: true }),
@@ -178,13 +178,16 @@ describe('content search ranking scale', () => {
     }
   );
 
-  it.each([false, true])(
-    'ranks concentrated matches above longer transcripts (candidate=%s)',
-    async (candidate) => {
-      const rows = await rank('copperwing tripod', vec({ 4: 1 }), candidate);
-      expect(Number(rows[0]?.id)).toBe(ids.focused);
-    }
-  );
+  // Without a query embedding, search ranks by text alone and must apply the
+  // same length adjustment as the hybrid blend.
+  it.each([
+    { search: 'exact', embedding: vec({ 4: 1 }), candidate: false },
+    { search: 'candidate', embedding: vec({ 4: 1 }), candidate: true },
+    { search: 'text-only', embedding: null, candidate: false },
+  ])('ranks concentrated matches above longer transcripts ($search)', async ({ embedding, candidate }) => {
+    const rows = await rank('copperwing tripod', embedding, candidate);
+    expect(Number(rows[0]?.id)).toBe(ids.focused);
+  });
 
   it.each([false, true])(
     'a word few rows hold outweighs words most rows share (candidate=%s)',
@@ -208,9 +211,10 @@ describe('content search ranking scale', () => {
       sort_by: 'score',
       limit: 10,
     });
+    // One mention in a short note outranks the term repeated through a long body.
     expect(result.content.map((row) => Number(row.id))).toEqual([
-      ids.repeated,
       ids.semantic,
+      ids.repeated,
     ]);
     for (const row of result.content) {
       expect(Number(row.text_rank)).toBeGreaterThan(0);
