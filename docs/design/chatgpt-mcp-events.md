@@ -1,13 +1,17 @@
 # ChatGPT MCP Events: integration boundary and plan
 
 Status: proposed integration, not a shipped capability. This document does not
-authorize or implement API, SDK, schema, or deployment changes.
+authorize or implement API, SDK, schema, or deployment changes. Building it is
+on hold until ChatGPT is named as a receiver; see
+[outbound-event-delivery.md](outbound-event-delivery.md) for that decision and
+for the signed sender this adapter would reuse.
 
 Evidence checked on 2026-10-08 against `origin/main` at
 [`a6c4752b783bf6c9fd9b821be10c15c3f5ecfeab`](https://github.com/lobu-ai/lobu/tree/a6c4752b783bf6c9fd9b821be10c15c3f5ecfeab).
 The source checkout was refreshed before inspection. Production operation,
-unmerged branches, and a live ChatGPT subscription were not tested. Revalidate
-this baseline before implementation.
+unmerged branches, and a live ChatGPT subscription were not tested. The external
+contract section was rechecked against the guide on 2026-12-14. Revalidate this
+baseline before implementation.
 
 ## Decision
 
@@ -58,11 +62,14 @@ every subscription.
 
 ## External contract to target
 
-The [OpenAI MCP Events guide][openai-events], checked on 2026-10-08, requires
-protocol `2026-07-28`, an `events` capability from `server/discover`, and
-`events/list`, `events/subscribe`, and `events/unsubscribe` on the authenticated
-MCP endpoint. ChatGPT uses verified HTTPS callbacks with Standard Webhooks
-signatures, not polling or streaming. Subscriptions persist, refresh, expire,
+The [OpenAI MCP Events guide][openai-events], rechecked on 2026-12-14, accepts
+either Streamable HTTP with `initialize`, where the server adds `events` to the
+capabilities in its `initialize` response, or MCP 2.0 HTTP (protocol
+`2026-07-28`), where `events` comes from `server/discover`. Lobu already serves
+the `initialize` handshake, so Events does not need a protocol upgrade. Either
+way, the server implements `events/list`, `events/subscribe`, and
+`events/unsubscribe` on the authenticated MCP endpoint. ChatGPT uses verified
+HTTPS callbacks with Standard Webhooks signatures, not polling or streaming. Subscriptions persist, refresh, expire,
 and can be stopped. Deliver one event per request, at most 256 KiB, preserving
 its event ID across retries. A `2xx` means receipt, not completed execution;
 `410` and `413` are not retryable. Supported testing surfaces include Work
@@ -72,19 +79,20 @@ not copy an evolving draft into a second local protocol specification.
 
 ## Proposed implementation slices
 
-### 1. Add protocol support without breaking existing clients
+### 1. Advertise Events on the existing handshake
 
-Implement a genuine modern request path and discovery response alongside the
-existing compatibility path. Do not simply change the shared version constant:
-the current handler, session recovery, CLI/proxy clients, and tests encode
-legacy semantics. Keep their working tool and resource flows intact. The Apps UI
-bridge version is a separate negotiation surface.
-
-Use the same tool execution and authorization funnels on both protocol paths.
-Before advertising Events, prove the new discovery and methods reach the real
-authenticated endpoint, with the same workspace grants and no alternate bypass.
-Protocol compatibility can ship separately, but must not advertise an event
+Add `events` to the `initialize` capabilities and serve the three `events/*`
+methods on the current endpoint. Keep the existing tool, resource, and session
+recovery flows intact. Prove the methods reach the real authenticated endpoint,
+with the same workspace grants and no alternate bypass. Never advertise an event
 whose registration and delivery are not implemented.
+
+An MCP 2.0 (`2026-07-28`) path with `server/discover` is optional and separate.
+If it is added later, build it alongside the current path. Do not simply change
+the shared version constant: the current handler, session recovery, CLI/proxy
+clients, and tests encode the `initialize` semantics. Use the same tool
+execution and authorization funnels on both paths. The Apps UI bridge version is
+a separate negotiation surface.
 
 ### 2. Project a small, governed event catalog
 
@@ -184,7 +192,7 @@ These are future tests, not results claimed by this documentation PR.
 
 | Boundary | Required proof |
 | --- | --- |
-| Protocol | Real modern discovery and event calls succeed; existing legacy tools, resources, Apps, and session recovery remain supported. |
+| Protocol | `initialize` advertises `events` and the `events/*` calls succeed; existing tools, resources, Apps, and session recovery remain supported. If an MCP 2.0 path is added, its discovery succeeds too. |
 | Ownership | Cross-workspace, wrong-recipient, wrong-client, and revoked-source cases fail closed through real authenticated routes. |
 | Lifecycle | Equivalent registrations are idempotent; refresh, key rotation, expiration, unsubscribe, and access loss affect queued attempts correctly. |
 | Callback security | Invalid secrets/challenges, DNS rebinding, non-public addresses, redirects, oversized bodies, and slow receivers are refused without data leakage. |
