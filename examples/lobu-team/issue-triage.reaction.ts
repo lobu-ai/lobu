@@ -39,6 +39,7 @@ interface WindowReport {
   id: number;
   title: string | null;
   report_key: string;
+  submission_key: string | null;
   failure_fingerprint: string | null;
 }
 
@@ -80,9 +81,15 @@ export default async function triageIssueReport(
   const decisions = ctx.extracted_data.reports as Decision[];
   if (!Array.isArray(decisions))
     throw new Error("Expected a list of issue triage decisions");
+  // The inbox stamps the sender and a digest of the complete title, body and
+  // data. Only trust that pair on its original event. Keep the origin-based
+  // report key separate for evidence, replay and delivery.
   const reports = (await client.query(`
     SELECT e.id, e.title,
       md5(e.origin_id) AS report_key,
+      CASE WHEN e.metadata->>'_lobu_inbox_origin_id' = e.origin_id
+        THEN (e.metadata->'inbox_submission')::text || ':' || (e.metadata->>'inbox_fingerprint')
+      END AS submission_key,
       e.payload_data->'evidence'->>'failure_fingerprint' AS failure_fingerprint
     FROM events e
     WHERE e.semantic_type = 'product.issue'
@@ -127,6 +134,12 @@ export default async function triageIssueReport(
     run_id: id(ctx.window.run_id),
   };
   const results: Array<{ report_id: number; task_id: number }> = [];
+  // Resolve explicit matches before creating fallback tasks. Retries rebuild
+  // this window-local index from each report's durable decision.
+  const taskBySubmission = new Map<string, number>();
+  work.sort(
+    (a, b) => Number(!!b.decision.task_id) - Number(!!a.decision.task_id)
+  );
   for (const { report, decision } of work) {
     const reportId = id(Number(report.id));
     if (!/^[0-9a-f]{32}$/.test(report.report_key))
@@ -163,8 +176,11 @@ export default async function triageIssueReport(
         `)) as Array<{ id: number }>;
         if (tracked) issueId = id(Number(tracked.id));
       }
-      let matchedTaskId = decision.task_id;
-      const targets = [matchedTaskId, issueId].filter(
+      // Recheck a reused task too: a prior decision can outlive its target.
+      const sharedTaskId = report.submission_key
+        ? taskBySubmission.get(report.submission_key)
+        : undefined;
+      const targets = [decision.task_id, sharedTaskId, issueId].filter(
         (value): value is number => value !== undefined
       );
       if (targets.length) {
@@ -177,12 +193,10 @@ export default async function triageIssueReport(
           records.some(
             (row) => Number(row.id) === target && row.entity_type === expected
           );
-        // A match that is not an accessible record of its kind is dropped:
-        // the report gets its own task instead of failing the whole window.
-        if (!accessible(matchedTaskId, "task")) matchedTaskId = undefined;
+        if (accessible(decision.task_id, "task")) taskId = decision.task_id;
+        else if (accessible(sharedTaskId, "task")) taskId = sharedTaskId;
         if (!accessible(issueId, "issue")) issueId = undefined;
       }
-      taskId = matchedTaskId;
       if (!taskId) {
         const slug = `issue-report-${report.report_key}`;
         const find = () =>
@@ -242,6 +256,8 @@ export default async function triageIssueReport(
       if (!saved || !Number.isSafeInteger(saved.id) || saved.id <= 0)
         throw new Error("Issue report evidence was not saved");
     }
+    if (report.submission_key)
+      taskBySubmission.set(report.submission_key, id(Number(taskId)));
     await client.notifications.send({
       title: "Lobu issue reported",
       body: "A reported issue has been attached to a team task. Review its source evidence before changing issue lifecycle or affected-user counts.",

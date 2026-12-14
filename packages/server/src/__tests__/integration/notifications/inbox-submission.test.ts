@@ -490,17 +490,28 @@ describe('published notification inbox end to end', () => {
     const issue = await f.receiverSdk.entities.create({ entity_type: 'issue', name: 'OperationFailed in linkedin.send_connection_request',
       slug: `issue-${fingerprint}`, metadata: { fingerprint, status: 'new', kind: 'system', seen_24h: 2 } });
     if (!issue.entity) throw new Error('Missing issue');
-    const receipt = Number((await f.sdk.notifications.submit({ ...f.message, idempotency_key: 'fingerprinted-report',
-      data: { ...ISSUE_DATA, evidence: { run_ids: [101, 108], failure_fingerprint: fingerprint } } })).receipt);
+    const task = await f.receiverSdk.entities.create({ entity_type: 'task', name: 'Existing investigation',
+      metadata: { status: 'open', kind: 'bug' } });
+    if (!task.entity) throw new Error('Missing task');
+    const receipts: number[] = [];
+    for (const key of ['original', 'repeat']) {
+      receipts.push(Number((await f.sdk.notifications.submit({ ...f.message, idempotency_key: key,
+        data: { ...ISSUE_DATA, evidence: { run_ids: [101, 108], failure_fingerprint: fingerprint } } })).receipt));
+    }
     const claimed = await claimTriage(f);
-    // The model found no issue; the cited fingerprint still names it.
-    const context = triageContext(f, claimed, [{ report_id: receipt, summary: 'Reported connect failure; not yet reproduced.', kind: 'bug' }]);
-    expect(await triageIssueReport(context, f.receiverSdk as unknown as ReactionClient))
-      .toMatchObject({ reports: [{ report_id: receipt, task_id: expect.any(Number) }] });
-    const [evidence] = await f.sql`SELECT ${issue.entity.id}::bigint = ANY(entity_ids) AS linked_issue, payload_data FROM events
+    // Only the later decision finds the existing task. Neither names the telemetry issue.
+    const context = triageContext(f, claimed, receipts.map((report_id, index) => ({ report_id,
+      summary: 'Reported connect failure; not yet reproduced.', kind: 'bug', task_id: index ? task.entity!.id : undefined })));
+    const client = f.receiverSdk as unknown as ReactionClient;
+    const result = await triageIssueReport(context, client);
+    expect(await triageIssueReport(context, client)).toEqual(result);
+    const evidence = await f.sql`SELECT ${issue.entity.id}::bigint = ANY(entity_ids) AS linked_issue, payload_data FROM events
       WHERE organization_id = ${f.receiver.org.id} AND metadata->>'_lobu_idempotency_key' LIKE 'issue-triage:%'`;
-    expect(evidence.linked_issue).toBe(true);
-    expect(evidence.payload_data).toMatchObject({ issue_id: issue.entity.id, verification: 'user_reported' });
+    expect(evidence).toHaveLength(2);
+    for (const row of evidence) {
+      expect(row.linked_issue).toBe(true);
+      expect(row.payload_data).toMatchObject({ task_id: task.entity.id, issue_id: issue.entity.id, verification: 'user_reported' });
+    }
     const [unchanged] = await f.sql`SELECT metadata FROM entities WHERE id = ${issue.entity.id}`;
     expect(unchanged.metadata).toMatchObject({ seen_24h: 2, status: 'new' });
   });
@@ -508,16 +519,23 @@ describe('published notification inbox end to end', () => {
   it('triages a burst of reports in one external window and books a quiet window as a no-op', async () => {
     const f = await fixture();
     const receiptIds: number[] = [];
-    for (let index = 0; index < 3; index++) {
-      const receipt = await f.sdk.notifications.submit({ ...f.message, title: `Synthetic burst report ${index}`,
-        data: { ...ISSUE_DATA, references: ['https://example.com/' + 'a'.repeat(8000)] }, idempotency_key: `burst-${index}` });
+    const other = await seedOwnerContext({ orgName: 'Another synthetic workspace' });
+    const large = { ...f.message, data: { ...ISSUE_DATA, references: ['https://example.com/' + 'a'.repeat(8000)] } };
+    // A missing decision, two identical submissions, changed evidence, and a different sender.
+    for (const [sdk, message] of [
+      [f.sdk, { ...large, title: 'Untriaged report' }],
+      [f.sdk, large], [f.sdk, large],
+      [f.sdk, { ...large, data: { ...large.data, evidence: { run_ids: [102] } } }],
+      [buildClientSDK(other.ctx, TEST_ENV), large],
+    ] as const) {
+      const receipt = await sdk.notifications.submit({ ...message, idempotency_key: `burst-${receiptIds.length}` });
       receiptIds.push(Number(receipt.receipt));
     }
     const claimed = await claimTriage(f);
     expect((claimed.context.sources?.reports as Array<{ id: number }>).map((report) => Number(report.id)).sort())
       .toEqual([...receiptIds].sort());
     // Arrives after the claimed window closed, so it belongs to the next one.
-    const late = Number((await f.sdk.notifications.submit({ ...f.message, title: 'Synthetic late report',
+    const late = Number((await f.sdk.notifications.submit({ ...large,
       idempotency_key: 'burst-late' })).receipt);
     const decide = (ids: number[]) => ids.map((report_id) => ({ report_id,
       summary: 'Synthetic user-reported failure; verification pending.', kind: 'bug' }));
@@ -531,9 +549,12 @@ describe('published notification inbox end to end', () => {
     // The client skips the first report and decides one outside its window:
     // the skipped report still gets a task and the late one waits its turn.
     await completeAndReact(claimed, [...receiptIds.slice(1), late]);
-    const triaged = await f.sql`SELECT (payload_data->>'report_id')::bigint AS report_id FROM events
+    const triaged = await f.sql`SELECT (payload_data->>'report_id')::bigint AS report_id, payload_data->>'task_id' AS task_id FROM events
       WHERE organization_id = ${f.receiver.org.id} AND metadata->>'_lobu_idempotency_key' LIKE 'issue-triage:%'`;
     expect(triaged.map((row) => Number(row.report_id)).sort((a, b) => a - b)).toEqual([...receiptIds].sort((a, b) => a - b));
+    const taskIds = receiptIds.map((id) => triaged.find((row) => Number(row.report_id) === id)!.task_id);
+    expect(taskIds[2]).toBe(taskIds[1]);
+    expect(new Set(taskIds).size).toBe(receiptIds.length - 1);
     // The late report is the next window's only arrival.
     await f.sql`UPDATE events SET created_at = ${claimed.context.window_end}::timestamptz + interval '1 millisecond' WHERE id = ${late}`;
     await f.sql`UPDATE automations SET next_run_at = now() - interval '1 minute' WHERE id = ${f.triageId}`;
@@ -543,7 +564,8 @@ describe('published notification inbox end to end', () => {
     await completeAndReact(next, [late]);
     const tasks = await f.sql`SELECT e.id FROM entities e JOIN entity_types t ON t.id = e.entity_type_id
       WHERE e.organization_id = ${f.receiver.org.id} AND t.slug = 'task'`;
-    expect(tasks).toHaveLength(receiptIds.length + 1);
+    // One shared task in the first window, one fresh task for the later occurrence.
+    expect(tasks).toHaveLength(receiptIds.length);
     // Reaction writes are not reports: a quiet window needs no client.
     await f.sql`UPDATE automations SET next_run_at = now() - interval '1 minute' WHERE id = ${f.triageId}`;
     expect(await f.receiverSdk.automations.claimNextWindow({ automation_id: String(f.triageId) }))
