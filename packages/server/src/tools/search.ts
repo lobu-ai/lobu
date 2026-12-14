@@ -2584,33 +2584,10 @@ async function searchWorkspaceImpl(
         args.metadata_filter ? await loadMemberMetadataSchema(ctx.organizationId) : null
       ).emailField;
 
-  let [results, recall] = await Promise.all([
+  const [results, recall] = await Promise.all([
     queryEntities(query, args, env, connectionScope, readRestrictions, hiddenMemberEmailField),
     recallFor(),
   ]);
-
-  // Partial-query variants are fuzzy recovery; `fuzzy: false` means exact name or identifier only.
-  if (results.length === 0 && query && (args.fuzzy ?? true) && !args.query_embedding?.length) {
-    const fallbackQueries = expandSearchQueries(query, {
-      maxVariants: 8,
-    }).slice(1);
-    for (const fallbackQuery of fallbackQueries) {
-      results = await queryEntities(
-        fallbackQuery.slice(0, 200).trim() || null,
-        args,
-        env,
-        connectionScope,
-        readRestrictions,
-        hiddenMemberEmailField
-      );
-      if (results.length > 0) {
-        logger.info(
-          `[search] Recovered entity matches for "${query}" via fallback variant "${fallbackQuery}"`
-        );
-        break;
-      }
-    }
-  }
 
   if (results.length > 0) {
     const readable = await filterEntitiesByReadPolicy(ctx, [...results], readRestrictions);
@@ -2759,8 +2736,13 @@ async function queryEntities(
     return paramIdx++;
   };
 
-  // Query text param — only push when we have a text query
-  const queryParamIdx = query ? addParam(query) : null;
+  // The full query is first. Exact and vector searches never try partial names.
+  const variants = query && fuzzyEnabled && !hasEmbedding
+    ? expandSearchQueries(query, { maxVariants: 8 }).map(term => term.slice(0, 200).trim())
+    : [];
+  const variantsIdx = variants.length > 1 ? addParam(pgTextArray(variants)) : null;
+  const querySql = variantsIdx ? 'variant.term' : query ? `$${addParam(query)}` : null;
+  const lowerQuery = variantsIdx ? 'parsed.folded' : `LOWER(${querySql})`;
 
   // Embedding param — only push when we have an embedding (avoids null::vector type error)
   const embeddingParamIdx = embedding?.length ? addParam(toVectorLiteral(embedding)) : null;
@@ -2781,12 +2763,12 @@ async function queryEntities(
   const hiddenMemberEmailIdentitySql =
     memberSlugIdx === null ? '' : ` AND NOT (ei.namespace = 'email' AND et.slug = $${memberSlugIdx})`;
   const identifierExactSql =
-    queryParamIdx !== null
-      ? `EXISTS (SELECT 1 FROM entity_identities ei WHERE ei.entity_id = e.id AND ei.organization_id = $${orgParamIdx} AND lower(ei.identifier) = lower($${queryParamIdx}) AND ei.deleted_at IS NULL${hiddenMemberEmailIdentitySql})`
+    querySql !== null
+      ? `EXISTS (SELECT 1 FROM entity_identities ei WHERE ei.entity_id = e.id AND ei.organization_id = $${orgParamIdx} AND lower(ei.identifier) = ${lowerQuery} AND ei.deleted_at IS NULL${hiddenMemberEmailIdentitySql})`
       : 'FALSE';
 
   // Query match condition: text match OR vector match
-  if (query) {
+  if (querySql) {
     if (fuzzyEnabled) {
       // `min_similarity` is the caller-facing knob whose schema declares it
       // applies to BOTH fuzzy entity-name matching and recalled content. This
@@ -2824,14 +2806,15 @@ async function queryEntities(
       // identifier arms are explicit evidence and stay ungated.
       const wordsCoveredSql = (words: string, text: string) =>
         `NOT EXISTS (SELECT 1 FROM unnest(tsvector_to_array(to_tsvector('simple', ${words}))) AS term(word) WHERE word_similarity(term.word, LOWER(${text})) < $${minSimParamIdx}::numeric)`;
-      const namedByQuerySql = `(${wordsCoveredSql('e.name', `$${queryParamIdx}`)} OR ${wordsCoveredSql(`$${queryParamIdx}`, 'e.name')})`;
-      const textCondition = `(LOWER(e.name) LIKE '%' || LOWER($${queryParamIdx}) || '%' OR LOWER(e.name) = LOWER($${queryParamIdx}) OR (similarity(LOWER(e.name), LOWER($${queryParamIdx})) > $${minSimParamIdx}::numeric AND ${namedByQuerySql}) OR e.content_tsv @@ websearch_to_tsquery('english', $${queryParamIdx}) OR ${identifierExactSql})`;
+      const namedByQuerySql = `(${wordsCoveredSql('e.name', querySql)} OR ${wordsCoveredSql(querySql, 'e.name')})`;
+      const tsQuery = variantsIdx ? 'parsed.tsquery' : `websearch_to_tsquery('english', ${querySql})`;
+      const textCondition = `(LOWER(e.name) LIKE '%' || ${lowerQuery} || '%' OR LOWER(e.name) = ${lowerQuery} OR (similarity(LOWER(e.name), ${lowerQuery}) > $${minSimParamIdx}::numeric AND ${namedByQuerySql}) OR e.content_tsv @@ ${tsQuery} OR ${identifierExactSql})`;
       conditions.push(
         hasEmbedding ? `(${textCondition} OR e.embedding IS NOT NULL)` : textCondition
       );
     } else {
       conditions.push(
-        `(LOWER(e.name) = LOWER($${queryParamIdx}) OR ${identifierExactSql})`
+        `(LOWER(e.name) = ${lowerQuery} OR ${identifierExactSql})`
       );
     }
   } else if (hasEmbedding) {
@@ -2897,16 +2880,16 @@ async function queryEntities(
     // cannot overwhelm cosine similarity (which ranges from -1 to 1).
     vectorSimExpr = `CASE WHEN e.embedding IS NOT NULL THEN 1 - (e.embedding <=> $${embeddingParamIdx}::vector) ELSE 0 END`;
     const textRankExpr =
-      queryParamIdx !== null
-        ? `COALESCE(ts_rank_cd(e.content_tsv, websearch_to_tsquery('english', $${queryParamIdx}), 32), 0)`
+      querySql !== null
+        ? `COALESCE(ts_rank_cd(e.content_tsv, websearch_to_tsquery('english', ${querySql}), 32), 0)`
         : '0';
     const nameSimExpr =
-      queryParamIdx !== null ? `similarity(LOWER(e.name), LOWER($${queryParamIdx}))` : '0';
+      querySql !== null ? `similarity(LOWER(e.name), ${lowerQuery})` : '0';
     scoreExpr = `CASE WHEN ${identifierExactSql} THEN 1.0 ELSE (${vectorSimExpr}) * 0.6 + (${textRankExpr}) * 0.3 + (${nameSimExpr}) * 0.1 END`;
     matchReason = 'vector_blend';
-  } else if (fuzzyEnabled && queryParamIdx !== null) {
+  } else if (fuzzyEnabled && querySql !== null) {
     vectorSimExpr = 'NULL';
-    scoreExpr = `CASE WHEN LOWER(e.name) = LOWER($${queryParamIdx}) OR ${identifierExactSql} THEN 1.0 ELSE similarity(LOWER(e.name), LOWER($${queryParamIdx})) END`;
+    scoreExpr = `CASE WHEN LOWER(e.name) = ${lowerQuery} OR ${identifierExactSql} THEN 1.0 ELSE similarity(LOWER(e.name), ${lowerQuery}) END`;
     matchReason = 'fuzzy_match';
   } else {
     vectorSimExpr = 'NULL';
@@ -2922,18 +2905,41 @@ async function queryEntities(
   const childReadPredicate = entityReadPolicySql(readRestrictions, 'c', params);
   // Rank actual matching records within their group before paging. The selected
   // record keeps its own name and metadata; the descriptor identifies its root.
-  const rows = await sql.unsafe<EntityQueryRow>(
-    `WITH candidates AS MATERIALIZED (
+  const rankedPage = `WITH candidates AS MATERIALIZED (
       SELECT e.id, e.organization_id, ${identityRootIdSql('e.id')} AS identity_root_id,
         ${scoreExpr} AS match_score, ${vectorSimExpr} AS vector_similarity
       ${entityJoinsSql(parentReadPredicate)} WHERE ${whereClause}
     ), ranked AS (
       SELECT *, row_number() OVER (PARTITION BY identity_root_id ORDER BY match_score DESC, id ASC) AS group_rank
       FROM candidates
-    ), page AS (
-      SELECT * FROM ranked WHERE group_rank = 1
-      ORDER BY (organization_id = $${orgParamIdx}) DESC, match_score DESC, id ASC LIMIT ${limit}
     )
+    SELECT * FROM ranked WHERE group_rank = 1
+    ORDER BY (organization_id = $${orgParamIdx}) DESC, match_score DESC, id ASC LIMIT ${limit}`;
+
+  // Plan the identity and visibility joins once. Each nonempty variant yields
+  // one bounded page so LIMIT 1 can stop at the first hit without mixing scores
+  // across variants. OFFSET 0 keeps Postgres from inlining the parse into the
+  // entity scan and rebuilding the tsquery for every row.
+  const page = variantsIdx
+    ? `SELECT hit.id, hit.match_score, NULL AS vector_similarity
+       FROM (
+         SELECT hits.*
+         FROM unnest($${variantsIdx}::text[]) WITH ORDINALITY AS variant(term, position)
+         CROSS JOIN LATERAL (
+           SELECT lower(variant.term) AS folded, websearch_to_tsquery('english', variant.term) AS tsquery
+           OFFSET 0
+         ) parsed
+         CROSS JOIN LATERAL (
+           SELECT array_agg(id ORDER BY id) AS ids, array_agg(match_score ORDER BY id) AS scores
+           FROM (${rankedPage}) matches
+           HAVING count(*) > 0
+         ) hits
+         ORDER BY variant.position LIMIT 1
+       ) winner
+       CROSS JOIN LATERAL unnest(winner.ids, winner.scores) AS hit(id, match_score)`
+    : rankedPage;
+  const rows = await sql.unsafe<EntityQueryRow>(
+    `WITH page AS (${page})
     SELECT ${entitySelectColumns(orgParamIdx, scope, visibility.sql, childReadPredicate)}, page.match_score,
       '${matchReason}' AS match_reason, page.vector_similarity
     ${entityJoinsSql(parentReadPredicate)} JOIN page ON page.id = e.id
