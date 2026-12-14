@@ -17,6 +17,7 @@ import {
 import { buildClassificationOrderSql } from '../../utils/content-search/classification';
 import { buildSemanticTypeFilterSql } from '../../utils/content-search/params';
 import { buildEventResourceFilterClause } from '../../utils/content-search/resource-filter';
+import { buildEventReadPolicyClause } from '../../utils/content-search/visibility';
 import {
   INTERNAL_OPS_EXCLUSION_SQL,
   mcpActivityFilterSql,
@@ -325,6 +326,12 @@ export async function fetchByContentIds(opts: {
   excludeWorkspaceAudit?: boolean;
   /** Hide the operational trail from readers outside a public workspace. */
   excludeOperationalTrail?: boolean;
+  /**
+   * The caller's record read blocks. The handler checks only the requested
+   * ids; this withholds every other member of their supersede chains that
+   * links a record the caller may not read.
+   */
+  restrictions: EntityReadRestrictions;
   limit: number;
   offset: number;
   /** The caller's lifetime. Its abort cancels these statements on Postgres. */
@@ -337,6 +344,7 @@ export async function fetchByContentIds(opts: {
     visibilityScope,
     excludeWorkspaceAudit,
     excludeOperationalTrail,
+    restrictions,
     limit,
     offset,
   } = opts;
@@ -374,7 +382,9 @@ export async function fetchByContentIds(opts: {
 
   const resource = buildEventResourceFilterClause(args, queryParams.length + 1);
   queryParams.push(...resource.params);
-  const where = `${idFilter} ${scope.sql} ${resource.sql}`;
+  const readPolicy = buildEventReadPolicyClause(restrictions, queryParams.length + 1);
+  queryParams.push(...readPolicy.params);
+  const where = `${idFilter} ${scope.sql} ${resource.sql}${readPolicy.sql}`;
 
   // Read the full chain from `events` (not the masked view — superseded rows are
   // what we're here for). The list query JOINs resolved_ids so it can order by
@@ -569,6 +579,8 @@ export async function fetchIncludeSuperseded(opts: {
   excludeWorkspaceAudit?: boolean;
   /** Hide the operational trail from readers outside a public workspace. */
   excludeOperationalTrail?: boolean;
+  /** The caller's record read blocks; see `ContentSearchOptions.read_restrictions`. */
+  restrictions: EntityReadRestrictions;
   limit: number;
   offset: number;
   /** The caller's lifetime. Its abort cancels these statements on Postgres. */
@@ -587,6 +599,7 @@ export async function fetchIncludeSuperseded(opts: {
     mcpActivity,
     excludeWorkspaceAudit,
     excludeOperationalTrail,
+    restrictions,
     limit,
     offset,
   } = opts;
@@ -749,6 +762,7 @@ export async function fetchIncludeSuperseded(opts: {
   const resource = buildEventResourceFilterClause(args, queryParams.length + 1, 'e');
   conditions.push(...resource.conditions);
   queryParams.push(...resource.params);
+  conditions.push(eventReadPolicySql(restrictions, 'e', queryParams));
   const orderDirection = args.sort_order === 'asc' ? 'ASC' : 'DESC';
   const orderBySql = `e.occurred_at ${orderDirection} NULLS LAST, e.id ${orderDirection}`;
 
@@ -810,6 +824,8 @@ export async function fetchClassificationStats(opts: {
   excludeWorkspaceAudit?: boolean;
   /** Hide the operational trail from readers outside a public workspace. */
   excludeOperationalTrail?: boolean;
+  /** The caller's record read blocks: a withheld event must not skew the distribution. */
+  restrictions: EntityReadRestrictions;
   /** The caller's lifetime. Its abort cancels these statements on Postgres. */
   signal?: AbortSignal;
 }): Promise<NonNullable<GetContentResult['classification_stats']>> {
@@ -824,6 +840,7 @@ export async function fetchClassificationStats(opts: {
     mcpActivity,
     excludeWorkspaceAudit,
     excludeOperationalTrail,
+    restrictions,
   } = opts;
   const read = { signal: opts.signal, statementTimeoutMs: CONTENT_READ_STATEMENT_TIMEOUT_MS };
 
@@ -948,6 +965,7 @@ export async function fetchClassificationStats(opts: {
   const resource = buildEventResourceFilterClause(args, paramIndex);
   conditions.push(...resource.conditions);
   params.push(...resource.params);
+  conditions.push(eventReadPolicySql(restrictions, 'f', params));
 
   // Stats query WITHOUT classification filters (to show full distribution)
   const statsQueryResult = await boundedQuery(

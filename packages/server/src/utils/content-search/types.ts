@@ -2,6 +2,7 @@
  * Shared types and helpers for content search.
  */
 
+import type { EntityReadRestrictions } from '../../authz/entity-read-policy';
 import type { ClassificationFilter } from '../content-query-filters';
 import type { McpActivityScope } from './sql-fragments';
 
@@ -25,6 +26,13 @@ export interface ContentSearchOptions {
    * Events with `connection_id IS NULL` are always visible.
    */
   visibility_scope?: { organizationId: string; userId: string | null; personalMemoryPrincipal?: string | null };
+  /**
+   * The caller's agent/Automation record read blocks (`entityReadRestrictions`).
+   * Events linked to a record the caller may not read are withheld from every
+   * candidate set, before ranking and LIMIT. Humans pass `[]`. Required so a new
+   * read path cannot skip them by omission.
+   */
+  read_restrictions: EntityReadRestrictions;
   /**
    * Exclude workspace-identity audit events (`metadata.category='workspace'`).
    * These carry member emails / invitation details and are emitted for

@@ -42,6 +42,7 @@ import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
+  createTestAgent,
   createTestConnection,
   createTestConnectorDefinition,
   createTestEntity,
@@ -841,6 +842,8 @@ describe('search_memory > recall contract', () => {
    * search found the row, the agent's own search returned `content: []`.
    */
   it('recalls a memory the calling agent saved through the tool', async () => {
+    // A bound agent exists in its workspace; a missing one reads nothing.
+    await createTestAgent({ organizationId: org.id, ownerUserId: user.id, agentId: 'recall-contract-agent' });
     const agentCtx = {
       organizationId: org.id,
       userId: user.id,
@@ -877,6 +880,9 @@ describe('search_memory > recall contract', () => {
    * making one agent's own memory reachable.
    */
   it('does not leak an agent-saved memory to a different agent', async () => {
+    for (const agentId of ['memory-writer-agent', 'memory-reader-agent']) {
+      await createTestAgent({ organizationId: org.id, ownerUserId: user.id, agentId });
+    }
     const writer = {
       organizationId: org.id,
       userId: user.id,

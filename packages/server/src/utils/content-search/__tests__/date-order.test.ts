@@ -114,6 +114,7 @@ describe('chronological search SQL', () => {
       begin: async (...args: unknown[]) => (args.at(-1) as (tx: DbClient) => Promise<unknown>)(sql),
     } as unknown as DbClient;
     await searchContentBySingleQuery(sql, 'fixture marker', {
+      read_restrictions: [],
       organization_id: 'fixture-org',
       sort_by: 'date',
       sort_order: 'asc',

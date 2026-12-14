@@ -140,7 +140,9 @@ const FINAL_JOINS_WITH_CLASSIFICATIONS_SQL = `${FINAL_JOINS_SQL}
       LEFT JOIN latest_classifications lc_all ON lc_all.event_id = f.id
       LEFT JOIN classify_facet fcl_all ON lc_all.classifier_id = fcl_all.id`;
 
-const PARENT_ROOT_JOINS_SQL = `
+// A result row's parent and root are other events: the caller's read policy
+// applies to them exactly as to the row, so a withheld one contributes nothing.
+const parentRootJoinsSql = (readPolicy: (alias: string) => string) => `
       LEFT JOIN LATERAL (
         SELECT p.author_name, p.title, p.payload_text, p.occurred_at, p.source_url, p.score
         FROM current_event_records p
@@ -148,6 +150,7 @@ const PARENT_ROOT_JOINS_SQL = `
           AND f.origin_parent_id IS NOT NULL
           AND p.connection_id = f.connection_id
           AND p.origin_id = f.origin_parent_id
+          AND ${readPolicy('p')}
         ORDER BY p.occurred_at DESC NULLS LAST, p.id DESC
         LIMIT 1
       ) p ON true
@@ -158,6 +161,7 @@ const PARENT_ROOT_JOINS_SQL = `
           AND tm.depth > 0
           AND root.connection_id = f.connection_id
           AND root.origin_id = tm.root_origin_id
+          AND ${readPolicy('root')}
         ORDER BY root.occurred_at DESC NULLS LAST, root.id DESC
         LIMIT 1
       ) root ON true`;
@@ -176,6 +180,8 @@ export function buildFinalSelect(opts: {
   withClassifications: boolean;
   extraColumns?: string;
   orderBy: string;
+  /** The caller's event read policy for an alias (`buildEventReadPolicyClause().predicate`). */
+  readPolicy: (alias: string) => string;
 }): string {
   const classificationCol = opts.withClassifications
     ? CLASSIFICATION_COLUMNS_SQL
@@ -192,7 +198,7 @@ export function buildFinalSelect(opts: {
 ${CONTEXT_CASE_SQL}
       FROM result_set rs
       JOIN current_event_records f ON f.id = rs.id${joins}
-${PARENT_ROOT_JOINS_SQL}
+${parentRootJoinsSql(opts.readPolicy)}
       ORDER BY ${opts.orderBy}`;
 }
 

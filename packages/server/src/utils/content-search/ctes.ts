@@ -8,7 +8,8 @@ import { entityLinkMatchSql } from './entity-link';
 
 export function buildThreadMetaCteSql(
   entityIdParam: string,
-  resultSetAlias = 'result_set',
+  /** The caller's event read policy for an alias: the walk never climbs through a withheld parent. */
+  readPolicy: (alias: string) => string,
   entityLinkSql?: string
 ): string {
   // Pre-built scope-aware fragment beats the legacy 7-branch UNION when the
@@ -32,7 +33,7 @@ export function buildThreadMetaCteSql(
         f.origin_id as root_origin_id,
         0 as depth,
         ARRAY[COALESCE(f.origin_id, CAST(f.id AS VARCHAR))] as path
-      FROM ${resultSetAlias} rs
+      FROM result_set rs
       JOIN current_event_records f ON f.id = rs.id
 
       UNION ALL
@@ -53,6 +54,7 @@ export function buildThreadMetaCteSql(
         AND tc.origin_parent_id IS NOT NULL
         AND tc.depth < 25
         AND ${entityFilter}
+        AND ${readPolicy('p')}
         AND NOT (COALESCE(p.origin_id, CAST(p.id AS VARCHAR)) = ANY(tc.path))
     ),
     thread_meta AS (

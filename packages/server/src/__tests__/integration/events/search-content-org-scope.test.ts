@@ -125,6 +125,7 @@ describe('searchContentByText > org-scope visibility', () => {
     await sql`SELECT 1`;
 
     const result = await searchContentByText(null, {
+      read_restrictions: [],
       organization_id: callerOrg.id,
       limit: 50,
     });
@@ -134,6 +135,7 @@ describe('searchContentByText > org-scope visibility', () => {
 
   it('finds events linked via entity_ids in the caller org', async () => {
     const result = await searchContentByText(null, {
+      read_restrictions: [],
       organization_id: callerOrg.id,
       limit: 50,
     });
@@ -143,6 +145,7 @@ describe('searchContentByText > org-scope visibility', () => {
 
   it('finds events ingested through a connection in the caller org', async () => {
     const result = await searchContentByText(null, {
+      read_restrictions: [],
       organization_id: callerOrg.id,
       limit: 50,
     });
@@ -152,6 +155,7 @@ describe('searchContentByText > org-scope visibility', () => {
 
   it('does not leak events that belong entirely to another org', async () => {
     const result = await searchContentByText(null, {
+      read_restrictions: [],
       organization_id: callerOrg.id,
       limit: 50,
     });
@@ -161,6 +165,7 @@ describe('searchContentByText > org-scope visibility', () => {
 
   it('keeps an event another org owns out, even when it tags our entity', async () => {
     const result = await searchContentByText(null, {
+      read_restrictions: [],
       organization_id: callerOrg.id,
       limit: 50,
     });
@@ -170,6 +175,7 @@ describe('searchContentByText > org-scope visibility', () => {
 
   it('the other org sees only the events it owns', async () => {
     const result = await searchContentByText(null, {
+      read_restrictions: [],
       organization_id: otherOrg.id,
       limit: 50,
     });
@@ -194,7 +200,7 @@ describe('searchContentByText > org-scope visibility', () => {
     });
     const recall = (principal: string | null) => gatherLocalRecall({ organizationId: callerOrg.id, principal }, {
       query: 'backlog', workspaceSlug: callerOrg.slug, contentLimit: 5,
-      contentAgentId: undefined, sourceEntityTypes: { readRestrictions: [] },
+      contentAgentId: undefined, readRestrictions: [], sourceEntityTypes: {},
     });
 
     const model = getConfiguredEmbeddingModel();

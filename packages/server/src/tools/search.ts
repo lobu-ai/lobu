@@ -1465,6 +1465,7 @@ async function fetchContentSnippets(
   workspaceSlug: string,
   query: string | null,
   contentLimit: number,
+  readRestrictions: EntityReadRestrictions,
   env?: Env,
   queryEmbedding?: number[],
   agentId?: string,
@@ -1502,6 +1503,9 @@ async function fetchContentSnippets(
         userId: gate.principal,
         personalMemoryPrincipal: gate.personalMemoryPrincipal,
       },
+      // An agent's or Automation's record read blocks withhold linked events
+      // from the candidate set, so a blocked event cannot take a recall slot.
+      read_restrictions: readRestrictions,
       limit: contentLimit,
       // The caller's `min_similarity` is the advertised recall floor (schema:
       // 0.0-1.0, default 0.3). It used to be hardcoded to 0.4 here, so the knob
@@ -1755,12 +1759,16 @@ export interface RecallContext {
   /** Workspace provenance attached to every returned local row. */
   workspaceSlug: string;
   /**
+   * The caller's entity read policy. Recalled content linked to a record it
+   * may not read is withheld, and an unreadable type is never named in
+   * coverage. Humans pass `[]`.
+   */
+  readRestrictions: EntityReadRestrictions;
+  /**
    * List live source-backed entity types in coverage. Omitted (no discovery)
-   * for entity-id reads; the caller's entity read policy is required so an
-   * unreadable type is never named.
+   * for entity-id reads.
    */
   sourceEntityTypes?: {
-    readRestrictions: EntityReadRestrictions;
     /** An explicit `entity_type` argument narrows discovery to that type. */
     entityType?: string;
   };
@@ -1847,9 +1855,10 @@ type SourceEntityTypeDiscovery = { types: SourceEntityTypeCoverage[]; more: bool
 async function discoverSourceEntityTypes(
   gate: AuthzScope,
   workspaceSlug: string,
+  readRestrictions: EntityReadRestrictions,
   options: NonNullable<RecallContext['sourceEntityTypes']>
 ): Promise<SourceEntityTypeDiscovery> {
-  const { readRestrictions, entityType } = options;
+  const { entityType } = options;
   if (readRestrictions.some((rule) => rule.entity_id === null && rule.entity_type_slug === null)) {
     return { types: [], more: false };
   }
@@ -1990,8 +1999,8 @@ function semanticPendingFieldsFrom(coverage?: SemanticPendingCoverage): Semantic
 
 /** Bound the count to queued work. Publish it only after the current model's history is reconciled. */
 async function countSemanticPending(gate: AuthzScope, ctx: RecallContext): Promise<SemanticPendingCoverage> {
-  const restrictions = ctx.sourceEntityTypes?.readRestrictions;
-  if (!restrictions) return {};
+  if (!ctx.sourceEntityTypes) return {};
+  const restrictions = ctx.readRestrictions;
   const model = getConfiguredEmbeddingModel();
   const params: unknown[] = [gate.organizationId, model, ctx.contentAgentId ?? null];
   const visibility = buildConnectionVisibilityClause({
@@ -2084,6 +2093,7 @@ export async function gatherLocalRecall(
     ctx.workspaceSlug,
     ctx.query,
     ctx.contentLimit,
+    ctx.readRestrictions,
     ctx.env,
     ctx.queryEmbedding,
     ctx.contentAgentId,
@@ -2100,7 +2110,7 @@ export async function gatherLocalRecall(
   // Entity-scoped recall is an id read: it names no live type to hand off.
   const sourceEntityTypesPromise =
     ctx.sourceEntityTypes && ctx.entityId == null
-      ? discoverSourceEntityTypes(gate, ctx.workspaceSlug, ctx.sourceEntityTypes)
+      ? discoverSourceEntityTypes(gate, ctx.workspaceSlug, ctx.readRestrictions, ctx.sourceEntityTypes)
       : null;
   const [contentResult, conversationResult, sourceFeedsResult, sourceEntityTypesResult, semanticPending] =
     await Promise.allSettled([
@@ -2490,10 +2500,8 @@ async function searchWorkspaceImpl(
           // owner/admin).
           excludeWorkspaceAudit: !canReadWorkspaceIdentity(ctx),
           excludeOperationalTrail: isPublicReader(ctx),
-          sourceEntityTypes: {
-            readRestrictions,
-            ...(args.entity_type ? { entityType: args.entity_type } : {}),
-          },
+          readRestrictions,
+          sourceEntityTypes: args.entity_type ? { entityType: args.entity_type } : {},
         })
       : Promise.resolve({});
   // ========================================

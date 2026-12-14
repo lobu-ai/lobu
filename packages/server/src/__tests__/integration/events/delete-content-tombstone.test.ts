@@ -85,6 +85,7 @@ describe('deleteContent (tombstone) > end-to-end', () => {
     // Default search via current_event_records must not surface the
     // original anymore (NOT EXISTS newer.supersedes_event_id = e.id).
     const search = await searchContentByText(null, {
+      read_restrictions: [],
       organization_id: callerOrg.id,
       limit: 100,
     });
