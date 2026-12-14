@@ -1,9 +1,10 @@
 import { readFile } from 'node:fs/promises';
-import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../../index';
 import { buildClientSDK } from '../../../sandbox/client-sdk';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { addUserToOrganization, createTestAgent, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
+import { addUserToOrganization, createTestAgent, createTestPAT, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
+import { mcpListTools, mcpToolsCall } from '../../setup/test-helpers';
 import { ensureMemberEntityType } from '../../../utils/member-entity-type';
 import { activateWorkspaceEventTask } from '../../../automations/workspace-event';
 import { deleteNotification } from '../../../notifications/service';
@@ -418,6 +419,69 @@ describe('published notification inbox end to end', () => {
     const listed = await f.sdk.notifications.listInboxes({ organization: f.receiver.org.slug });
     expect(listed.inboxes).toEqual([expect.objectContaining({ key: 'product.issue',
       input_schema: expect.objectContaining({ required: ['kind', 'expected', 'actual'] }) })]);
+  });
+
+  it('routes MCP feedback through the same published inbox and retry boundary as the SDK', async ({ onTestFinished }) => {
+    const f = await fixture();
+    // Generated fixture slugs can include uppercase base64 characters, unlike deployment slugs.
+    const organization = 'synthetic-feedback-receiver';
+    await f.sql`UPDATE organization SET slug = ${organization} WHERE id = ${f.receiver.org.id}`;
+    const credentials = async (scope: string) => ({
+      token: (await createTestPAT(f.sender.user.id, f.sender.org.id, { scope })).token,
+      orgSlug: f.sender.org.slug,
+    });
+    const writer = await credentials('mcp:read mcp:write');
+    const reader = await credentials('mcp:read');
+    const listed = async (auth: typeof writer) =>
+      (await mcpListTools(auth)).tools.some((tool) => tool.name === 'send_feedback');
+    const { kind, expected, actual, evidence } = ISSUE_DATA;
+    const report = { title: f.message.title, kind, expected, actual, evidence };
+    const submit = (args: Record<string, unknown>, auth = writer) => mcpToolsCall('send_feedback', args, auth);
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    vi.stubEnv('LOBU_ISSUE_INBOX', '');
+    expect(await listed(writer)).toBe(false);
+    await expect(submit(report)).rejects.toThrow();
+    vi.stubEnv('LOBU_ISSUE_INBOX', `${organization}/${f.message.inbox}`);
+    expect(await listed(writer)).toBe(true);
+    expect(await listed(reader)).toBe(false);
+    await expect(submit(report, reader)).rejects.toThrow();
+    await expect(submit({ ...report, organization: f.sender.org.slug })).rejects.toThrow();
+    await expect(submit({ ...report, evidence: { run_ids: [0] } })).rejects.toThrow();
+    const accepted = await submit(report);
+    expect(accepted).toMatchObject({ status: 'received', receipt: expect.any(String) });
+    expect((await submit({ evidence, actual, expected, kind, title: report.title })).receipt).toBe(accepted.receipt);
+    const key = 'synthetic-shared-retry';
+    const keyed = await submit({ ...report, idempotency_key: key });
+    expect(await f.sdk.notifications.submit({ organization, inbox: f.message.inbox, title: report.title,
+      data: { kind, expected, actual, evidence }, idempotency_key: key })).toMatchObject({
+      status: 'received', receipt: keyed.receipt,
+    });
+    await expect(submit({ ...report, actual: 'Changed report', idempotency_key: key })).rejects.toThrow();
+    const claimed = await claimTriage(f);
+    expect(claimed.context.sources?.reports).toHaveLength(2);
+    expect(claimed.context.sources?.reports).toEqual(expect.arrayContaining([accepted, keyed].map(({ receipt }) =>
+      expect.objectContaining({ id: Number(receipt), payload_data: { kind, expected, actual, evidence },
+        inbox_submission: expect.objectContaining({ organization_id: f.sender.org.id }) }))));
+
+    // An inbox with its own schema still takes custom reports through the SDK;
+    // send_feedback's fixed data fails its validation and stores nothing.
+    const [member] = await f.sql`SELECT event_kinds FROM entity_types
+      WHERE organization_id = ${f.receiver.org.id} AND slug = '$member'`;
+    await f.receiverSdk.entitySchema.updateType({ slug: '$member', event_kinds: {
+      ...(member.event_kinds as Record<string, unknown>),
+      'support.ticket': { inbox: { accept_from: 'authenticated_workspaces', recipients: 'admins' }, metadataSchema: {
+        type: 'object', properties: { severity: { enum: ['low', 'high'] }, summary: { type: 'string' } },
+        required: ['severity'], additionalProperties: false } },
+    } });
+    vi.stubEnv('LOBU_ISSUE_INBOX', `${organization}/support.ticket`);
+    expect(await listed(writer)).toBe(true);
+    await expect(submit({ ...report, idempotency_key: 'synthetic-custom-schema' }))
+      .rejects.toThrow('does not match the published inbox schema');
+    const custom = await f.sdk.notifications.submit({ organization, inbox: 'support.ticket', title: report.title,
+      data: { severity: 'high', summary: 'Synthetic custom report' }, idempotency_key: 'synthetic-custom-schema' });
+    expect(custom).toMatchObject({ status: 'received', receipt: expect.any(String) });
+    expect(await f.sql`SELECT payload_data FROM events WHERE organization_id = ${f.receiver.org.id}
+      AND semantic_type = 'support.ticket'`).toEqual([{ payload_data: { severity: 'high', summary: 'Synthetic custom report' } }]);
   });
 
   it('links a report that cites a failure fingerprint to that telemetry issue', async () => {

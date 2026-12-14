@@ -70,11 +70,11 @@ export function issueReportingInstructions(
   target: IssueInbox | null = issueInbox()
 ): string {
   const destination = target
-    ? `- Send it from your current workspace with \`run_sdk\` → \`client.${issueInboxCall(target)}\`, reusing the idempotency key on retry; \`notifications.listInboxes({ organization: "${target.organization}" })\` returns the \`data\` schema.`
+    ? `- If \`send_feedback\` is listed, use it from your workspace (title, kind, expected, actual, optional evidence). For richer reports use \`run_sdk\` → \`client.${issueInboxCall(target)}\`; \`notifications.listInboxes({ organization: "${target.organization}" })\` returns the \`data\` schema.`
     : '- Find an inbox with `notifications.listInboxes({ organization: "<recipient-workspace>" })` from your current workspace and send with `run_sdk` → `client.notifications.submit({ organization, inbox, title, body, data, idempotency_key })`, reusing the key on retry; with none, keep the draft.';
   return [
     '### Reporting Lobu issues',
-    "- When Lobu looks broken, inconsistent, missing a capability or wrongly documented, offer once to file an issue as you would on GitHub: expected vs. actual, what you ruled out, a suggested fix, and evidence (run IDs, a failed run's `failure_fingerprint`). Send only the report the user approved (an Automation needs explicit authorization), without secrets or other people's personal details.",
+    "- For Lobu bugs, inconsistencies, missing features or docs gaps, offer once to report. Show the exact report and send only with approval (Automations need explicit authorization). Omit secrets and personal details. Cite run IDs and failure_fingerprint when available.",
     destination,
   ].join('\n');
 }
