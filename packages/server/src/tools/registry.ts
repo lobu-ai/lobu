@@ -28,6 +28,7 @@ import type { CaptureIdentity } from '../gateway/routes/internal/capture-mode';
 import type { AgentTurnIdentity } from './turn-write-idempotency';
 import type { ChatSenderReach } from '../auth/oauth/types';
 import type { Env } from '../index';
+import { issueInbox } from '../operations/issue-inbox';
 import { LOBU_INTERACTION_RESOURCE_URI } from '../mcp-app-resource-uris';
 import { LOBU_VIEWS_RESOURCE_URI } from '../views/views';
 import { ADMIN_TOOLS } from './admin';
@@ -67,6 +68,7 @@ import {
 } from './sdk_run';
 import { SdkSearchResultSchema, SdkSearchSchema, sdkSearch } from './sdk_search';
 import { PublicSearchSchema, SearchSchema, search, UnifiedSearchResultSchema } from './search';
+import { sendFeedbackTool } from './send-feedback';
 import { withValidatedArgs } from './validate-args';
 
 // ============================================
@@ -522,12 +524,13 @@ const AGENT_TOOLS: ToolDefinition[] = [
 ];
 
 /**
- * Presentation tools listed only on MCP `tools/list`. They stay executable by
+ * Tools listed only on MCP `tools/list`. They stay executable by
  * name for MCP dispatch, but are absent from `AGENT_TOOL_NAMES`,
  * `getAllTools`, `getRawDispatchTools`, and `REST_DISPATCH_TOOL_NAMES`, keeping
  * them out of REST, OpenAPI, and the ClientSDK.
  */
-const MCP_APP_TOOLS: ToolDefinition[] = [
+const MCP_ONLY_TOOLS: ToolDefinition[] = [
+  sendFeedbackTool,
   {
     name: 'get_approval',
     workspaceTarget: 'workspace',
@@ -669,9 +672,9 @@ const INTERNAL_DISPATCH_TOOLS: ToolDefinition[] = [
   },
 ];
 
-const ALL_MCP_TOOLS: ToolDefinition[] = [...AGENT_TOOLS, ...MCP_APP_TOOLS];
+const ALL_MCP_TOOLS: ToolDefinition[] = [...AGENT_TOOLS, ...MCP_ONLY_TOOLS];
 const ALL_DISPATCH_TOOLS: ToolDefinition[] = [...AGENT_TOOLS, ...INTERNAL_DISPATCH_TOOLS];
-const ALL_EXECUTABLE_TOOLS: ToolDefinition[] = [...ALL_DISPATCH_TOOLS, ...MCP_APP_TOOLS];
+const ALL_EXECUTABLE_TOOLS: ToolDefinition[] = [...ALL_DISPATCH_TOOLS, ...MCP_ONLY_TOOLS];
 
 export const AGENT_TOOL_NAMES: ReadonlySet<string> = new Set(AGENT_TOOLS.map((tool) => tool.name));
 
@@ -888,9 +891,14 @@ type ListedToolOptions = {
  */
 export function getMcpTools(options?: ListedToolOptions) {
   const tools = getListedTools(ALL_MCP_TOOLS, options);
+  const target = issueInbox();
   // Never mutate cached schemas: a bound connection may list immediately after
   // an account connection in the same process.
-  return tools.map((tool) => {
+  const available = target ? tools : tools.filter((tool) => tool.name !== sendFeedbackTool.name);
+  return available.map((entry) => {
+    const tool = entry.name === sendFeedbackTool.name && target
+      ? { ...entry, description: `${entry.description} Recipient: ${target.organization}/${target.inbox}.` }
+      : entry;
     const required = [...(tool.inputSchema.required ?? [])];
     // Ask MCP callers for readable activity headings without rejecting older
     // callers: dispatch still validates the original, title-optional schema.

@@ -383,7 +383,9 @@ describe('account MCP dispatch', () => {
     expect(refused.result.content[0].text).toContain(second.slug);
   });
 
-  it('advertises workspace targets only when no bound or sole live grant exists and returns actionable errors', async () => {
+  it('advertises workspace targets only when no bound or sole live grant exists and returns actionable errors', async ({ onTestFinished }) => {
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    vi.stubEnv('LOBU_ISSUE_INBOX', 'synthetic-support/issue.report');
     const user = await createTestUser({});
     await addUserToOrganization(user.id, first.id, 'owner');
     await addUserToOrganization(user.id, second.id, 'member');
@@ -395,7 +397,7 @@ describe('account MCP dispatch', () => {
     });
     const checkSelectors = async (bearer: string, required: boolean, orgSlug?: string) => {
       const listed = await mcpRequest('tools/list', {}, { token: bearer, orgSlug });
-      for (const [name, field] of [['save_memory', 'workspace'], ['query_sql', 'workspace'], ['get_approval', 'workspace']]) {
+      for (const [name, field] of [['save_memory', 'workspace'], ['query_sql', 'workspace'], ['get_approval', 'workspace'], ['send_feedback', 'workspace']]) {
         const tool = listed.result.tools.find((item: any) => item.name === name);
         expect(tool, name).toBeDefined();
         // A required key absent from `properties` is an invalid schema hosts reject.

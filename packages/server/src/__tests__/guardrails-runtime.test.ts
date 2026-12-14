@@ -1480,7 +1480,7 @@ describe("Inbound MCP — app-targeted pre-tool guardrails on Lobu's own tools",
     }
   });
 
-  it("notifications: the receiving workspace's inbox is checked before it is listed or written", async () => {
+  it("notifications: the receiving workspace's inbox is checked before it is listed or written", async ({ onTestFinished }) => {
     await ensureMemberEntityType(orgB.id);
     const sql = getTestDb();
     const inbox = {
@@ -1506,6 +1506,11 @@ describe("Inbound MCP — app-targeted pre-tool guardrails on Lobu's own tools",
       ),
     });
     expect(submitted.content[0]!.text).toContain('Tool call blocked by policy.');
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    vi.stubEnv('LOBU_ISSUE_INBOX', `${orgB.slug}/inbound_probe`);
+    expectBlocked(await call('send_feedback', {
+      title: 'Probe', kind: 'bug', expected: 'Probe completes', actual: 'Probe fails',
+    }));
     expect(await sql`SELECT 1 FROM notification_targets nt JOIN events e ON e.id = nt.event_id
       WHERE e.organization_id = ${orgB.id}`).toHaveLength(0);
   });

@@ -99,10 +99,10 @@ export function failedOperationNextAction(
 				"Do not substitute raw browser or shell steps for this operation without the user's consent. Tell the user what failed.",
 			].filter(Boolean).join(" ");
 	if (!outcome.recorded || !target) return base;
-	const report = `${issueInboxCall(target)} with data.evidence.failure_fingerprint and the run IDs; notifications.listInboxes({ organization: "${target.organization}" }) returns the report schema. Leave out other people's personal details.`;
+	const report = `With approval, use send_feedback with the run IDs and evidence.failure_fingerprint. For more detail, use ${issueInboxCall(target)} with data.evidence.failure_fingerprint. Get its schema from notifications.listInboxes({ organization: "${target.organization}" }). Omit secrets and personal details.`;
 	return recovery
-		? `${base} Then report it so the connector gets fixed: ${report} Put the controls you used, by their visible labels, in data.diagnosis.checked.`
-		: `${base} If Lobu itself looks broken, offer the user a Lobu issue report: ${report}`;
+		? `${base} Offer to report it so the connector gets fixed. ${report} For a detailed report put the controls you used, by their visible labels, in data.diagnosis.checked.`
+		: `${base} If Lobu itself looks broken, offer the user a Lobu issue report. ${report}`;
 }
 
 /**
