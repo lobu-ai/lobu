@@ -330,7 +330,13 @@ export function macDeviceAcpAdapters(paths: {
     adapters.codex = {
       command: process.execPath,
       args: packagedDaemonArgs(INTERNAL_ACP_ADAPTER_ARG, 'codex'),
-      env: { CODEX_PATH: paths.codex },
+      env: {
+        CODEX_PATH: paths.codex,
+        // Codex otherwise exposes the person's ChatGPT apps as tools, including
+        // a Lobu app linked to their account. Those calls run as the person,
+        // never ask the daemon for approval, and cost this run's attribution.
+        CODEX_CONFIG: JSON.stringify({ features: { apps: false } }),
+      },
       defaultMode: 'agent',
       effortConfigId: 'reasoning_effort',
       // Codex asks before each MCP call that is not read-only, so `run_sdk`

@@ -106,6 +106,11 @@ export interface AutomationAcpAdapter {
 
 export type AutomationAcpAdapters = Partial<Record<AcpAgentKind, AutomationAcpAdapter>>;
 
+/** The name an ACP session gives the run's own Lobu MCP server. */
+export function acpLobuMcpServerName(adapter: AutomationAcpAdapter): string {
+  return adapter.mcpServerName ?? 'lobu-memory';
+}
+
 export interface AcpTurnOptions {
   agentKind: AcpAgentKind;
   adapter: AutomationAcpAdapter;
@@ -395,7 +400,7 @@ export async function runAcpTurn(
     );
   };
 
-  const mcpServerName = options.adapter.mcpServerName ?? 'lobu-memory';
+  const mcpServerName = acpLobuMcpServerName(options.adapter);
   const app = acp
     .client({ name: 'lobu-device-daemon' })
     .onRequest(acp.methods.client.session.requestPermission, ({ params }) => {
