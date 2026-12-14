@@ -650,11 +650,13 @@ Connector ingestion can separately activate matching `source: "connector"`
 triggers through its resolved catalog. This explicit producer boundary prevents
 every knowledge write from accidentally becoming a workflow command.
 
-A change made inside an Automation run carries that run's causal ancestry,
-exactly as a declared output does. Linking a record from inside a run, for
-example to hand a task to another agent's Automation, is one more hop in the
-same chain: the depth cap applies, and an Automation already in the chain is not
-activated again by it.
+A change made through an Automation run's own signed session carries that
+run's causal ancestry, exactly as a declared output does. Linking a record that
+way, for example to hand a task to another agent's Automation, is one more hop
+in the same chain: the depth cap applies, and an Automation already in the
+chain is not activated again by it. The same agent writing through any other
+Lobu connection, such as the person's own OAuth app, writes as that person: the
+change is not attributed to the run and starts a new chain.
 
 ```mermaid
 flowchart LR
