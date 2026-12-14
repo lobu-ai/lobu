@@ -261,7 +261,7 @@ describe('executor heartbeats (lobu#860)', () => {
     expect(client.__heartbeats).toBeGreaterThanOrEqual(2);
   });
 
-  test('a failed embedding request keeps complete events and retries the entire interrupted event', async () => {
+  test('a failed embedding request keeps the one vector each finished event got', async () => {
     const completeEmbeddings = mock<ExecutorClient['completeEmbeddings']>(async () => {});
     const client = {
       ...makeStubClient(),
@@ -270,6 +270,7 @@ describe('executor heartbeats (lobu#860)', () => {
         return [
           { id: 1, title: null, content: 'Short note' },
           { id: 2, title: null, content: 'More operational context. '.repeat(140) },
+          { id: 3, title: null, content: 'Another short note' },
         ];
       },
     };
@@ -279,12 +280,15 @@ describe('executor heartbeats (lobu#860)', () => {
     });
 
     const result = await executeRun(client as any, {
-      run_id: 201, run_type: 'embed_backfill', action_input: { event_ids: [1, 2] },
+      run_id: 201, run_type: 'embed_backfill', action_input: { event_ids: [1, 2, 3] },
     } as any, {} as any);
 
-    expect(result).toEqual({ itemsCollected: 1, error: 'synthetic model failure' });
+    expect(result).toEqual({ itemsCollected: 2, error: 'synthetic model failure' });
     expect(completeEmbeddings.mock.calls[0]?.[0]).toMatchObject({
-      embeddings: [{ event_id: 1, chunk_index: 0, embedding: vector, embedding_model: 'test-model' }],
+      embeddings: [
+        { event_id: 1, chunk_index: 0, embedding: vector, embedding_model: 'test-model' },
+        { event_id: 2, chunk_index: 0, embedding: vector, embedding_model: 'test-model' },
+      ],
       error_message: 'synthetic model failure',
     });
   });
