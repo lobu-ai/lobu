@@ -64,6 +64,11 @@ describe('per-record entity read envelope', () => {
     expect((await getEntityCountsByTypes([typeInput], ctx)).get(typeInput.id)).toBe(2);
     const search = await h.agent.knowledge.search({ query: 'Needle', limit: 2 }) as UnifiedSearchResult;
     expect(search.matches.map(row => Number(row.id)).sort((a, b) => a - b)).toEqual([first, second]);
+    // A match on the denied "Secret Root" variant must not stop recovery at an empty page.
+    const recovered = await h.agent.knowledge.search({
+      query: 'Does the Secret Root precede Needle?', min_similarity: 1, limit: 2,
+    }) as UnifiedSearchResult;
+    expect(recovered.matches).toEqual(search.matches);
     const discovered = await h.agent.entities.discoverDuplicates({ entity_type: 'asset' });
     expect(discovered.candidates_scanned).toBe(2);
     expect(discovered.components[0].candidate_entity_ids).toEqual([first, second]);
