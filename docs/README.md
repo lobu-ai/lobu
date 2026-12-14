@@ -17,6 +17,10 @@ docs below for shipped semantics.
   existing event, Automation, and delivery infrastructure; verified boundaries,
   implementation slices, and acceptance criteria (not a shipped contract).
 
+- **`design/outbound-event-delivery.md`** — decided: no outbound webhook sender
+  until a real receiver exists; the approved contract shape for a signed,
+  retried `outbound-webhook` connector that MCP Events would reuse.
+
 - **`design/discoverable-connections.md`** — proposed `discoverable` connection
   visibility: members can ask a private connection's owner for help, the
   owner's Automation researches privately, and only an authorized reply is
