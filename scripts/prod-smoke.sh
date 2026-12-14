@@ -186,38 +186,18 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 5. MCP is mounted and CHALLENGES. 401/403 is the pass: it proves the handler
-#    is wired AND that it refuses anonymous callers. A 200 here would mean prod
-#    is serving MCP unauthenticated, which is worse than a 404.
+# 5. Verify the gateway challenge and OAuth responses, including their origin.
+# An intermediary can return 403 before Lobu sees the request.
 # ---------------------------------------------------------------------------
-note "MCP mount"
-mcp_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 \
-  -X POST -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
-  "${BASE}/mcp")
-case "$mcp_code" in
-  401|403) ok "/mcp challenged an anonymous call (HTTP ${mcp_code})" ;;
-  404)     bad "/mcp returned 404 — MCP handler is not mounted" ;;
-  200)     bad "/mcp answered an ANONYMOUS initialize with 200 — auth is not enforced" ;;
-  *)       bad "/mcp unexpected HTTP ${mcp_code}" ;;
-esac
-
-# ---------------------------------------------------------------------------
-# 6. OAuth discovery. MCP clients (ChatGPT, Claude Desktop, Cursor) bootstrap
-#    from this document; if it stops resolving, every browser-managed client
-#    silently fails to connect while /mcp itself still looks healthy.
-# ---------------------------------------------------------------------------
-note "OAuth discovery"
-oauth_code=$(curl -s -o /tmp/prod-smoke-oauth.json -w '%{http_code}' --max-time 20 \
-  "${BASE}/.well-known/oauth-authorization-server")
-if [ "$oauth_code" = "200" ] && grep -q "issuer" /tmp/prod-smoke-oauth.json 2>/dev/null; then
-  ok "/.well-known/oauth-authorization-server serves an issuer"
+note "MCP and OAuth"
+if node "$(dirname "$0")/mcp-edge-smoke.mjs" "$BASE"; then
+  ok "MCP challenge and OAuth discovery"
 else
-  bad "/.well-known/oauth-authorization-server -> HTTP ${oauth_code}"
+  bad "MCP or OAuth wire checks failed"
 fi
 
 # ---------------------------------------------------------------------------
-# 7. TLS expiry. A certificate is the one dependency that breaks with no deploy
+# 6. TLS expiry. A certificate is the one dependency that breaks with no deploy
 #    and no code change, and it takes the whole surface down at once.
 # ---------------------------------------------------------------------------
 note "TLS"
@@ -241,7 +221,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 8. The delivered MCP widget, rendered against a synthetic host. Only its
+# 7. The delivered MCP widget, rendered against a synthetic host. Only its
 #    public shell and assets are fetched; every tool notification stays inside
 #    the local browser, so nothing is written to prod.
 # ---------------------------------------------------------------------------
