@@ -28,10 +28,9 @@ assert_auto_selected() {
 }
 
 assert_auto_selected codex
-assert_auto_selected claude CODEX_THREAD_ID=thread-1
-assert_auto_selected claude CODEX_MANAGED_PACKAGE_ROOT=/tmp/codex
-assert_auto_selected claude CODEX_CI=1
-assert_auto_selected codex CODEX_CI=0
+assert_auto_selected codex CODEX_THREAD_ID=thread-1
+assert_auto_selected codex CODEX_MANAGED_PACKAGE_ROOT=/tmp/codex
+assert_auto_selected codex CODEX_CI=1
 
 [ "$(CODEX_THREAD_ID=thread-1 review_select_reviewer codex)" = "codex" ] ||
   fail "codex override was not honored"

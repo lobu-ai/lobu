@@ -13,7 +13,7 @@
 #   ./scripts/review.sh --base develop  # override base
 #   BASE=develop ./scripts/review.sh    # env-var override
 #   ./scripts/review.sh --resume <handoff.json> --instructions <text-file>
-#   ./scripts/review.sh --full          # force the cross-harness review
+#   ./scripts/review.sh --full          # force the independent review
 #                                       # (same as REVIEWER_MODE=full)
 #
 # Runs in $PWD — assumes deps installed. Push the branch first: the CI
@@ -25,8 +25,8 @@
 # available, so branch protection can require the local agent review.
 # If there's no PR, the verdict still prints locally.
 #
-# Reviewer selection: Codex harnesses run Claude, while other environments
-# (including Claude Code) run Codex. Override with REVIEWER_CLI=codex|claude.
+# Reviewer selection: Codex reviews by default in every harness, because it is
+# the stricter reviewer. Override with REVIEWER_CLI=codex|claude.
 # Auth uses the operator's selected CLI auth for the local review verdict, and
 # `gh auth token` for GitHub (optional — missing auth just skips posting).
 # Commit statuses use the legacy Statuses API because `gh api check-runs`
@@ -82,7 +82,7 @@ CLAUDE_REVIEW_EFFORT="${CLAUDE_REVIEW_EFFORT:-high}"
 CODEX_REVIEW_MODEL="${CODEX_REVIEW_MODEL:-}"
 CODEX_REVIEW_EFFORT="${CODEX_REVIEW_EFFORT:-xhigh}"
 REVIEWER_CLI="${REVIEWER_CLI:-auto}"
-# light (default): skip the cross-harness reviewer for small safe-class diffs
+# light (default): skip the independent reviewer for small safe-class diffs
 # (inert docs, small snapshots/additive-tests/exact model swaps, or a pure
 # Owletto pointer bump). full: always run the model review locally.
 # REVIEWER_SHADOW=1 runs the full reviewer on a would-be-skipped diff and logs
@@ -227,7 +227,7 @@ post_skip_comment() {
   [ -n "$pr_number" ] || return 0
   existing="$(gh api "repos/lobu-ai/lobu/issues/$pr_number/comments" --paginate --jq ".[] | select(.body | startswith(\"$SKIP_MARKER\")) | .id" | head -n1)"
   body="$SKIP_MARKER
-**Cross-harness review skipped** — $description.
+**Independent review skipped** — $description.
 
 The deterministic CI suites remain required checks and still gate the merge. Run \`REVIEWER_MODE=full make review\` to force the independent review."
   if [ -n "$existing" ]; then
@@ -372,7 +372,7 @@ REVIEW_RUN_DIR="$(mktemp -d /tmp/lobu-review.XXXXXX)"
 echo ">> review run: $REVIEW_RUN_DIR"
 
 # --- safe-class skip ---------------------------------------------------------
-# REVIEWER_MODE=light (default) skips the cross-harness reviewer for small
+# REVIEWER_MODE=light (default) skips the independent reviewer for small
 # diffs confined to the path/content-gated safe classes in review-skip.sh. The
 # deterministic CI suites still run as their own required checks; only the
 # independent LLM verdict is skipped, and it is posted under its own marker so
@@ -386,11 +386,11 @@ REVIEW_SKIP_ELIGIBLE=0
 if [ -z "$RESUME_FILE" ] && [ -z "$(git status --porcelain)" ] && [ "$REVIEWER_MODE" != "full" ] && review_classify_diff "$BASE_BRANCH"; then
   REVIEW_SKIP_ELIGIBLE=1
   if [ "$REVIEWER_SHADOW" != "1" ]; then
-    SKIP_DESCRIPTION="Skipped cross-harness review: $REVIEW_SKIP_REASON"
+    SKIP_DESCRIPTION="Skipped independent review: $REVIEW_SKIP_REASON"
     echo ""
     echo "=========================================="
     echo "verdict: $SKIP_DESCRIPTION"
-    echo "  (pass REVIEWER_MODE=full to force the cross-harness review)"
+    echo "  (pass REVIEWER_MODE=full to force the independent review)"
     echo "=========================================="
     if ! ci_run_green_for_head; then
       finalize_review_status pending "Safe-class change; waiting for CI on $HEAD_SHA"
