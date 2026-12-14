@@ -88,6 +88,10 @@ import {
 // scope took 0.84s exact versus 7.4s through the global index. A 4K window also
 // keeps the eligibility probe bounded for larger scopes that retain ANN.
 const EXACT_RECALL_SCOPE_LIMIT = 4096;
+// One full search_memory page of saved knowledge can compete alongside
+// the ordinary lexical candidates. Apply the same visibility filters once.
+const SAVED_CANDIDATE_LIMIT = 50;
+const SAVED_KNOWLEDGE_SQL = `f.semantic_type IN ('decision', 'preference', 'fact', 'note', 'observation')`;
 
 // Leave most of the recall deadline for keyword/vector retrieval and ranking.
 const SUBSTRING_RECALL_TIMEOUT_MS = 1200;
@@ -359,6 +363,13 @@ export async function searchContentBySingleQuery(
     read,
   });
   const fulltextTsquery = queryTsqueries.candidates;
+  const collapseIdentical =
+    options.collapse_identical_content === true &&
+    !useDateFeed &&
+    options.sort_by !== 'date' &&
+    effectiveOffset === 0;
+  const mixSaved = useCandidatePath && collapseIdentical && options.vector_weight !== 1 &&
+    fulltextTsquery?.includes(' | ');
   // Clamp to [0, 1] so a caller can't produce an always-true / always-false
   // predicate with an out-of-range value. Non-numeric input falls back to the
   // default. The parameter is still bound (not interpolated) below for defense
@@ -828,7 +839,21 @@ export async function searchContentBySingleQuery(
       // costs a top-N sort over every FTS-matching row, which is why the
       // searched words are first cut to the match budget. Words too common for
       // that budget leave no fulltext arm at all.
-      if (fulltextTsquery !== null) {
+      if (mixSaved) {
+        // Share the GIN scan and the expensive rank calculation. Keep this
+        // spool narrow: neither bodies nor vectors belong in the match set.
+        const tsq = `to_tsquery('english', $${tsqueryParamIdx})`;
+        branches.push(`WITH lexical_hits AS MATERIALIZED (
+            SELECT f.id, ${SAVED_KNOWLEDGE_SQL} AS saved,
+              ts_rank_cd(f.search_tsv, ${tsq}, ${lengthNormalization}) AS relevance
+            FROM current_event_records f
+            ${candidateFilterJoins}
+            WHERE f.search_tsv @@ ${tsq} AND ${standardFiltersSQL}
+          )
+          (SELECT id FROM lexical_hits ORDER BY relevance DESC, id DESC LIMIT ${CANDIDATE_VECTOR_LIMIT})
+          UNION ALL
+          (SELECT id FROM lexical_hits WHERE saved ORDER BY relevance DESC, id DESC LIMIT ${SAVED_CANDIDATE_LIMIT})`);
+      } else if (fulltextTsquery !== null) {
         branches.push(textCandidates(
           'f.id',
           `f.search_tsv @@ to_tsquery('english', $${tsqueryParamIdx})`,
@@ -855,7 +880,7 @@ export async function searchContentBySingleQuery(
       `;
   }
 
-  const filteredIdsSelect = (whereSql: string, candidateJoin = '') => `SELECT f.id, f.score, f.occurred_at, f.created_at, f.title, f.payload_text, ${bestSimSelect} AS best_sim, ${substringMatchSelect} AS substring_match, f.search_tsv
+  const filteredIdsSelect = (whereSql: string, candidateJoin = '') => `SELECT f.id, f.score, f.occurred_at, f.created_at, f.title, f.payload_text, ${bestSimSelect} AS best_sim, ${substringMatchSelect} AS substring_match, f.search_tsv${mixSaved ? `, ${SAVED_KNOWLEDGE_SQL} AS saved` : ''}
         FROM current_event_records f
         ${candidateJoin}
         ${scoringJoins}
@@ -894,15 +919,17 @@ export async function searchContentBySingleQuery(
     : `rp.combined_score DESC, (rp.id % 997) ASC, COALESCE(rp.occurred_at, rp.created_at) DESC, rp.id DESC`;
   // Bound the window before comparing content. Rows without text stay separate:
   // their title alone does not prove the content is the same.
-  const collapseIdentical =
-    options.collapse_identical_content === true &&
-    !useDateFeed &&
-    !preferChronologicalOrdering &&
-    effectiveOffset === 0;
-  const collapsePoolLimit = Math.min(validatedLimit * COLLAPSE_POOL_FACTOR, COLLAPSE_POOL_MAX);
+  // The candidate union is already bounded below COLLAPSE_POOL_MAX. A
+  // score-only cut here would discard the extra branch before diversification.
+  const collapsePoolLimit = mixSaved
+    ? COLLAPSE_POOL_MAX
+    : Math.min(validatedLimit * COLLAPSE_POOL_FACTOR, COLLAPSE_POOL_MAX);
   const collapsedIdsCteSql = collapseIdentical
     ? `collapsed_ids AS (
         SELECT pool.id, pool.score, pool.occurred_at, pool.created_at, pool.title, pool.payload_text, pool.best_sim, pool.substring_match, pool.search_tsv, pool.keyword_rank
+          ${mixSaved ? `, pool.pool_score, COALESCE(pool.saved, false) AND EXISTS (
+            SELECT 1 FROM query_words qw WHERE pool.search_tsv @@ qw.query OFFSET 1
+          ) AS multi_word_memory` : ''}
         FROM (
           SELECT ranked.*, ROW_NUMBER() OVER (
             PARTITION BY ranked.title, ranked.payload_text,
@@ -920,7 +947,19 @@ export async function searchContentBySingleQuery(
       ),
       `
     : '';
-  const rankedSource = collapseIdentical ? 'collapsed_ids' : 'filtered_ids';
+  // Give the nth saved match that spans two distinct query lexemes a chance
+  // just before general hit 2n. Never demote it below its own score position.
+  // Odd priorities break ties without changing the score exposed to callers.
+  const rankedSource = mixSaved ? `(
+        SELECT fi.*, LEAST(
+          2 * ROW_NUMBER() OVER relevance,
+          CASE WHEN fi.multi_word_memory
+            THEN 4 * COUNT(*) FILTER (WHERE fi.multi_word_memory) OVER relevance - 1 END
+        ) AS priority
+        FROM collapsed_ids fi
+        WINDOW relevance AS (ORDER BY fi.pool_score DESC, ${innerScoreTiebreaker})
+      )` : collapseIdentical ? 'collapsed_ids' : 'filtered_ids';
+  const selectionOrder = mixSaved ? 'fi.priority' : resultSetOrderBy;
   const nonDateResultSetSql = includeTotal
     ? `result_set AS (
         SELECT
@@ -931,7 +970,7 @@ export async function searchContentBySingleQuery(
           (SELECT total_count FROM full_count) as total_count,
           NULL::bigint as cursor_fetched_count
         FROM ${rankedSource} fi
-        ORDER BY ${resultSetOrderBy}
+        ORDER BY ${selectionOrder}
         LIMIT $${limitParamIdx}
         OFFSET $${offsetParamIdx}
       )`
@@ -943,8 +982,9 @@ export async function searchContentBySingleQuery(
           ${textRankExpr} as text_rank,
           ${similarityExpr} as similarity,
           ${combinedScoreExpr} as combined_score
+          ${mixSaved ? ', fi.priority' : ''}
         FROM ${rankedSource} fi
-        ORDER BY ${resultSetOrderBy}
+        ORDER BY ${selectionOrder}
         LIMIT $${limitParamIdx}
         OFFSET $${offsetParamIdx}
       ),
@@ -957,7 +997,7 @@ export async function searchContentBySingleQuery(
           NULL::bigint as total_count,
           (SELECT COUNT(*) FROM result_probe) as cursor_fetched_count
         FROM result_probe rp
-        ORDER BY ${probeOrderBy}
+        ORDER BY ${mixSaved ? 'rp.priority' : probeOrderBy}
         LIMIT ${validatedLimit}
       )`;
 

@@ -243,6 +243,73 @@ describe('content search ranking scale', () => {
     }
   );
 
+  it('recalls a saved decision linking two names through a full pool of single-name hits', async () => {
+    const query = 'Corvella acquisition Nerith';
+    const queryEmbedding = vec({ 5: 1 });
+    const memory = {
+      organizationId: orgId,
+      entityIds: [entityId],
+      semanticType: 'decision',
+      title: 'Nerith partnership',
+      content: `Corvella could buy the company. We chose to stay independent. ${'Supporting background. '.repeat(50)}`,
+      embedding: vec({ 5: 0.6, 6: 0.8 }),
+      embeddingModel: MODEL,
+    };
+    const decision = await insertEvent({ ...memory, originId: 'ranking-scale-decision' });
+    const weakerCopy = await insertEvent({
+      ...memory, originId: 'ranking-scale-copy', embedding: vec({ 6: 1 }),
+    });
+    const singleTerm = await insertEvent({
+      ...memory, originId: 'ranking-scale-single', content: 'Nerith quarterly update.',
+      embedding: vec({ 6: 1 }),
+    });
+    // Both top-200 branches can fill before reaching the decision. Vary
+    // the texts so identical-content collapse cannot solve this case.
+    for (let i = 0; i < CANDIDATE_VECTOR_LIMIT; i++) {
+      const term = ['Nerith', 'Corvella', 'Acquisition'][i % 3];
+      await seed(`visit-${i}`, `${term} profile ${i}`, `${term} visit ${i}`, vec({ 5: 0.8, 6: 0.6 }));
+    }
+    const recall = async (text: string, limit: number) => {
+      const result = await search(
+        {
+          query: text,
+          query_embedding: queryEmbedding,
+          content_limit: limit,
+          include_connections: false,
+          include_public_catalogs: false,
+        },
+        {} as Parameters<typeof search>[1],
+        ctx
+      );
+      return result.content ?? [];
+    };
+
+    const hits = await recall(query, 5);
+    expect(hits).toHaveLength(5);
+    const hitIds = hits.map((hit) => hit.id);
+    expect(hitIds).toContain(decision.id);
+    expect(hits.find((hit) => hit.id === decision.id)?.text_content).toContain('stay independent');
+    expect(hitIds).not.toContain(weakerCopy.id);
+    expect(hitIds).not.toContain(singleTerm.id);
+    expect(new Set(hitIds).size).toBe(5);
+    const scores = hits.map((hit) => hit.match_score);
+    expect(scores).toEqual([...scores].sort((a, b) => b - a));
+    expect((await recall(query, 1))[0]?.id).toBe(hitIds[0]);
+    expect((await recall('Corvella visit 199', 1))[0]?.id).toBe(ids['visit-199']);
+
+    const page = await searchContentByText(query, {
+      organization_id: orgId,
+      query_embedding: queryEmbedding,
+      approximate_candidate_search: true,
+      collapse_identical_content: true,
+      sort_by: 'score',
+      limit: 5,
+      include_total: true,
+    });
+    expect(page.content.map((row) => Number(row.id))).toEqual(hitIds);
+    expect(page.page?.has_more).toBe(true);
+  });
+
   it('entity search ranks a semantic match above repeated keywords', async () => {
     const semantic = await createTestEntity({ name: 'Semantic profile', organization_id: orgId });
     const repeated = await createTestEntity({ name: 'Repeated profile', organization_id: orgId });
