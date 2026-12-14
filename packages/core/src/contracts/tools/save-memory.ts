@@ -35,7 +35,7 @@ export const SaveContentSchema = Type.Object({
         ),
       ]),
       {
-        description: `Records this content is about. Each entry is a record id, or { name } with the record's exact full name. A name links only when exactly one record in this workspace has that name; otherwise it is returned in \`unlinked\` and the content is still saved. Reference only records the content is substantially about, at most ${MAX_ENTITY_NAMES} names. Omit for org-scoped content.`,
+        description: `Records this content is about. Each entry is a record id, or { name } with the record's exact full name. A name links only when exactly one record in this workspace has that name; otherwise it is returned in \`unlinked\` and the content is still saved. Reference only records the content is substantially about, at most ${MAX_ENTITY_NAMES} names. Omit for org-scoped content. Lobu also links each save to your own member record when you have one in this workspace, so the result's \`entity_ids\` can include a record you did not pass.`,
       }
     )
   ),
