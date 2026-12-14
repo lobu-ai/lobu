@@ -1,19 +1,14 @@
 #!/usr/bin/env bash
 
-review_is_codex_harness() {
-  [ -n "${CODEX_THREAD_ID:-}" ] ||
-    [ -n "${CODEX_MANAGED_PACKAGE_ROOT:-}" ] ||
-    [ "${CODEX_CI:-}" = "1" ]
-}
-
+# `auto` always selects the Codex reviewer, whichever harness wrote the code.
+# Reviewer strictness tracks the reviewer model, not whether it matches the
+# author: across Nov-Dec 2026 first reviews, GPT blocked 34-40% of PRs from
+# either vendor and Opus 19%, and blind grading found the extra GPT blocks were
+# real bugs at the same rate as Claude's.
 review_select_reviewer() {
   case "$1" in
     auto)
-      if review_is_codex_harness; then
-        printf 'claude\n'
-      else
-        printf 'codex\n'
-      fi
+      printf 'codex\n'
       ;;
     codex|claude)
       printf '%s\n' "$1"
