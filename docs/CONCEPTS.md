@@ -204,10 +204,13 @@ flowchart LR
    Kinds with `updatedEvent: true` also emit `<kind>.updated` when a supersede
    carries strictly newer `occurred_at` activity. Unchanged and volatile-only
    updates stay quiet.
-   Workspace triggers fire only on **newly persisted declared event outputs**
-   from another Automation. Ordinary knowledge saves and connector-ingested
-   events do not activate workspace-source triggers; connector events activate
-   only matching connector-source triggers. Schedules match by cron.
+   Workspace triggers fire only on new events from a writer that takes part in
+   activation: another Automation's **declared event output**, a **platform
+   change event** such as `entity.updated` or `relationship.linked`, a **view
+   action's** declared event, or a **published inbox** submission. Ordinary
+   knowledge saves and connector-ingested events do not activate
+   workspace-source triggers; connector events activate only matching
+   connector-source triggers. Schedules match by cron.
 3. **Run.** The matched Automation's run is queued and claimed. A **window** run
    reads its bounded data window; a **turn** run processes one delivery.
    `queue` keeps activations separate; `coalesce` merges pending inputs up to

@@ -53,12 +53,10 @@ Paths below refer to the baseline revision above, not a production assertion.
 | [Platform event catalog][catalog] and [event write funnel][insert-event] | Platform lifecycle events have a catalog and activation path, including `queueWorkspaceEventActivationInTransaction`. Workspace activation is not limited to declared Automation outputs. |
 | [Notification service][notifications] and [delivery records][delivery] | Existing durable notification tasks, per-destination attempts, idempotency identities, and provider-acceptance projection. |
 
-One documentation caveat matters: the output-only description in parts of
-`AUTOMATIONS.md` is narrower than the platform-event implementation. Do not
-turn that prose into a claim that platform lifecycle subscriptions are absent.
-Trace the actual producer and authorization path for each event selected for
-external exposure. Ordinary content writes are not thereby promised to activate
-every subscription.
+`AUTOMATIONS.md` (Automation-to-Automation chaining) lists the writers that
+activate workspace triggers. Still trace the actual producer and authorization
+path for each event selected for external exposure. Ordinary content writes are
+not thereby promised to activate every subscription.
 
 ## External contract to target
 

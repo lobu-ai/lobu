@@ -592,7 +592,7 @@ execution and busy policy wins.
 | No trigger | Explicit manual/API/SDK runs | Window | Existing run policy |
 | `schedule` | Time-based analysis | Window | Coalesce |
 | `event`, `source: "connector"` | Authenticated connector deliveries such as a Slack message or GitHub PR | Turn | Queue |
-| `event`, `source: "workspace"` | A declared durable event output from another Automation | Window | Coalesce |
+| `event`, `source: "workspace"` | A workspace event: another Automation's declared output, a record or relationship change, a view action, or an inbox submission ([which writers activate](#automation-to-automation-chaining)) | Window | Coalesce |
 
 `event` is one public trigger primitive; `source` records its provenance.
 Existing connector triggers that omit `source` remain readable and normalize to
@@ -608,7 +608,8 @@ rows, volatile-only updates and reformats with the same activity time stay quiet
 The original kind remains insert-only; subscribe to both types to hear both.
 Literal kind slugs across the connector's feeds win collisions, and updated
 keys over 100 characters are omitted. Entity-type `eventKinds` describe durable
-workspace semantics and are the catalog for workspace-sourced events.
+workspace semantics. Together with the platform change events listed under
+chaining below, they are the catalog for workspace-sourced events.
 
 The generic `webhook` connector exposes `delivery.received`. Its authenticated
 JSON row and matching Automation run commit together, so low-latency webhook
@@ -625,19 +626,37 @@ The UI mirrors this contract: choose **Event**, select either **Current
 workspace** or an active connection as the **Source**, then choose one or more
 catalog events in the searchable **Events** multi-select. New Event triggers
 default to the current workspace. Its catalog combines the declared event kinds
-in that organization; an optional entity-type filter lives under **Trigger
+in that organization with the platform change events; an optional entity-type filter lives under **Trigger
 options** for the narrower case. One trigger may group events only when they
 share the same source, filters, and run options.
 
 ## Automation-to-Automation chaining
 
-Only newly persisted events from a declared Automation output activate
-triggers with `source: "workspace"`. Ordinary `save_memory` calls, connector
-ingestion, and arbitrary rows already in `events` do not activate those
-workspace-source triggers. Connector ingestion can separately activate matching
-`source: "connector"` triggers through its resolved catalog. This explicit
-producer boundary prevents every knowledge write from accidentally becoming a
-workflow command.
+Triggers with `source: "workspace"` fire only on new events from a writer that
+takes part in activation:
+
+- A declared event output from another Automation's completed window.
+- A platform change event, named `<subject>.<op>`: `entity.updated`,
+  `relationship.linked`, `relationship.unlinked`, `relationship.updated`, and
+  workspace configuration, identity and lifecycle changes
+  (`automations/platform-event-catalog.ts`). Entity creates and deletes emit
+  none.
+- The event a view action declares with `emits`.
+- A submission to a published notification inbox.
+
+Ordinary `save_memory` and `knowledge.save` writes, connector ingestion, and
+arbitrary rows already in `events` do not activate workspace-source triggers.
+Connector ingestion can separately activate matching `source: "connector"`
+triggers through its resolved catalog. This explicit producer boundary prevents
+every knowledge write from accidentally becoming a workflow command.
+
+A change made through an Automation run's own signed session carries that
+run's causal ancestry, exactly as a declared output does. Linking a record that
+way, for example to hand a task to another agent's Automation, is one more hop
+in the same chain: the depth cap applies, and an Automation already in the
+chain is not activated again by it. The same agent writing through any other
+Lobu connection, such as the person's own OAuth app, writes as that person: the
+change is not attributed to the run and starts a new chain.
 
 ```mermaid
 flowchart LR
