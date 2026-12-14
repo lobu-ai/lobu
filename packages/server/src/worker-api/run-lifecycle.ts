@@ -2877,8 +2877,10 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 		publishedActionArtifactIds = [];
 		const organizationId = (updatedRuns[0] as any)?.organization_id;
 
+		// Content was invalidated by the card supersede, which named the card on
+		// commit; an unnamed content key here would re-read every open event page.
 		if (organizationId) {
-			emit(organizationId, { keys: ["contents-filtered", "notifications"] });
+			emit(organizationId, { keys: ["notifications"] });
 		}
 
 		if (req.status === "success") logger.info(

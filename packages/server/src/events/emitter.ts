@@ -11,9 +11,13 @@
  *   their own `origin`.
  * - `notifyEventContentChanged()` — the event write funnel. Issued on the
  *   writer's own SQL handle, so inside a transaction Postgres delivers it on
- *   COMMIT and drops it on ROLLBACK, and identical payloads in one
- *   transaction collapse into one notification. No origin: every replica,
- *   including the writer's, receives it through LISTEN.
+ *   COMMIT and drops it on ROLLBACK. No origin: every replica, including the
+ *   writer's, receives it through LISTEN.
+ *
+ * A content invalidation names the events it changed (`event:<id>`), so an
+ * open event page re-reads only for its own versions while feeds re-read for
+ * any. One that names none means any event may have changed, so a delivered
+ * batch names events only when it can name every content change in it.
  *
  * NOTIFYs sent while a replica's listener connection is down are lost. When
  * the listener re-subscribes, every local subscriber gets a `resync` and its
@@ -34,6 +38,10 @@ export interface InvalidationEvent {
 
 /** Content cache root the frontend listens on for event writes. */
 export const CONTENT_INVALIDATION_KEY = 'contents-filtered';
+/** Prefix of the key naming one stored event a content invalidation changed. */
+const EVENT_KEY_PREFIX = 'event:';
+/** Past this many named events a batch names none, and clients re-read all. */
+export const MAX_NAMED_EVENTS = 100;
 
 const CHANNEL = 'workspace_invalidation';
 /** Trailing window that collapses a burst of autocommit event writes. */
@@ -50,6 +58,8 @@ interface NotifyMessage {
 const listeners = new Map<string, Set<Listener>>();
 const origin = randomUUID();
 const pending = new Map<string, Set<string>>();
+/** Orgs whose pending batch holds a content change that named no event. */
+const unnamedContent = new Set<string>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let listening: Promise<void> | null = null;
 
@@ -69,9 +79,16 @@ function dispatch(organizationId: string, event: InvalidationEvent): void {
 function flushPending(): void {
   flushTimer = null;
   const batch = [...pending];
+  const unnamed = new Set(unnamedContent);
   pending.clear();
-  for (const [organizationId, keys] of batch) {
-    dispatch(organizationId, { keys: [...keys] });
+  unnamedContent.clear();
+  for (const [organizationId, keySet] of batch) {
+    let keys = [...keySet];
+    const named = keys.filter((key) => key.startsWith(EVENT_KEY_PREFIX)).length;
+    if (unnamed.has(organizationId) || named > MAX_NAMED_EVENTS) {
+      keys = keys.filter((key) => !key.startsWith(EVENT_KEY_PREFIX));
+    }
+    dispatch(organizationId, { keys });
   }
 }
 
@@ -91,8 +108,13 @@ function onNotify(payload: unknown): void {
     keys = new Set();
     pending.set(message.org, keys);
   }
-  for (const key of message.keys) {
-    if (typeof key === 'string') keys.add(key);
+  const incoming = message.keys.filter((key): key is string => typeof key === 'string');
+  for (const key of incoming) keys.add(key);
+  if (
+    incoming.includes(CONTENT_INVALIDATION_KEY) &&
+    !incoming.some((key) => key.startsWith(EVENT_KEY_PREFIX))
+  ) {
+    unnamedContent.add(message.org);
   }
   flushTimer ??= setTimeout(flushPending, COALESCE_MS);
 }
@@ -162,15 +184,23 @@ export function emit(organizationId: string, event: InvalidationEvent): void {
 }
 
 /**
- * Invalidate content caches for an event's organization. Run it on the SAME
- * handle that wrote the event so the notification commits or rolls back with
- * the write.
+ * Invalidate content caches for an event's organization, naming the event and
+ * the version it supersedes: a page showing that lineage knows one of the two.
+ * Run it on the SAME handle that wrote the event so the notification commits
+ * or rolls back with the write.
  */
 export async function notifyEventContentChanged(sql: DbClient, eventId: number): Promise<void> {
   await sql`
     SELECT pg_notify(
       ${CHANNEL},
-      json_build_object('org', e.organization_id, 'keys', json_build_array(${CONTENT_INVALIDATION_KEY}::text))::text
+      json_build_object(
+        'org', e.organization_id,
+        'keys', to_json(array_remove(ARRAY[
+          ${CONTENT_INVALIDATION_KEY}::text,
+          ${EVENT_KEY_PREFIX}::text || e.id,
+          ${EVENT_KEY_PREFIX}::text || e.supersedes_event_id
+        ], NULL))
+      )::text
     )
     FROM events e
     WHERE e.id = ${eventId} AND e.organization_id IS NOT NULL
