@@ -496,13 +496,26 @@ export function buildLinkedInNetworkExpression(
       await closeMenu(top.more);
       return limited;
     }
-    // Connect is a link to LinkedIn's invite route; clicking it reloads the tab,
-    // so the connector opens the route itself and sends from there.
+    // Some headers and More menus now render Connect as a link back to the
+    // member. Keep the same invitation dialog and its target check in both
+    // layouts without clicking a control that might send immediately.
     const link = controls.invite.closest('a[href]');
-    if (!link || !link.href.startsWith('https://www.linkedin.com/preload/custom-invite/'))
+    if (!enabled(link) || !enabled(controls.invite))
+      throw unrecognized('LinkedIn Connect option has no enabled invitation link');
+    const invite = new URL(link.href);
+    if (invite.origin !== 'https://www.linkedin.com' || invite.username || invite.password)
       throw unrecognized('LinkedIn Connect option has no invitation link');
+    if (invite.pathname !== '/preload/custom-invite/') {
+      const member = /^\/in\/([^/]+)\/?$/.exec(invite.pathname);
+      if (!member || invite.href !== invite.origin + invite.pathname ||
+          !link.getAttribute('href').trim() || pathOf(invite.pathname) !== req.path ||
+          pathOf(location.pathname) !== req.path || location.origin !== invite.origin)
+        throw unrecognized('LinkedIn Connect option does not match the requested profile');
+      invite.pathname = '/preload/custom-invite/';
+      invite.searchParams.set('vanityName', decoded(member[1]));
+    }
     await closeMenu(top.more);
-    return { ...state, changed: false, invite_url: link.href };
+    return { ...state, changed: false, invite_url: invite.href };
     } catch (error) {
       // The read after a write and the invitation list report the error as is.
       if (error && error.unrecognized && req.op !== 'read' && req.op !== 'list')

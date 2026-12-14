@@ -33,6 +33,8 @@ function linkedIn(
   member: Partial<Member> = {},
   options: {
     emailRequired?: boolean;
+    connectHref?: string;
+    connectDisabled?: boolean;
     persist?: boolean;
     signedIn?: string;
     company?: { following: boolean };
@@ -152,6 +154,11 @@ function linkedIn(
     };
   };
 
+  const connectLink = (menu: boolean) => {
+    if (menu && options.connectHref === undefined)
+      return `<a role="menuitem" href="${INVITE}"><div aria-label="Invite Ada Example to connect">Connect</div></a>`;
+    return `<a ${menu ? 'role="menuitem"' : ""} href="${options.connectHref ?? INVITE}" aria-disabled="${!!options.connectDisabled}" aria-label="Invite Ada Example to connect">Connect</a>`;
+  };
   const profileTop = () => {
     const top = doc.getElementById("top")!;
     doc.querySelector('[role="menu"]')?.remove();
@@ -189,7 +196,7 @@ function linkedIn(
     if (options.header === "buttons") {
       const action =
         page.relation === "none"
-          ? `<a href="${INVITE}" aria-label="Invite Ada Example to connect">Connect</a>`
+          ? connectLink(false)
           : page.relation === "pending"
             ? '<button aria-label="Pending, click to withdraw invitation sent to Ada Example">Pending</button>'
             : "";
@@ -233,7 +240,7 @@ ${action}
       }
       const item =
         page.relation === "none"
-          ? `<a role="menuitem" href="${INVITE}"><div aria-label="Invite Ada Example to connect">Connect</div></a>`
+          ? connectLink(true)
           : page.relation === "pending"
             ? '<div role="menuitem" aria-label="Pending, click to withdraw invitation sent to Ada Example">Pending</div>'
             : page.relation === "connected"
@@ -401,6 +408,45 @@ ${options.emailRequired ? '<label>Email <input name="email" type="email"></label
     calls.filter((call) => call.key === "navigate" && call.input.new_tab).length;
   return { world, win, calls, ctx, run, tabsClosed, holdLock, lockWaiters: () => lockWaiters };
 }
+
+for (const header of ["menu", "buttons"] as const) {
+  test(`invites once when the ${header} Connect link points to the member profile`, async () => {
+    const li = linkedIn({}, { header, connectHref: PROFILE });
+    const input = { profile_url: PROFILE, note: "Hello Ada" };
+    expect(await li.run("send_connection_request", input)).toMatchObject({
+      success: true,
+      output: { relation: "pending", changed: true, verified: true, requests_sent_today: 1 },
+    });
+    expect(li.world.member.invitation?.note).toBe(input.note);
+    expect(await li.run("send_connection_request", input)).toMatchObject({
+      success: true,
+      output: { changed: false, verified: true },
+    });
+    expect(li.world.invitationsSent).toBe(1);
+    expect(li.world.foreignClicks).toEqual([]);
+    expect(li.tabsClosed()).toBe(true);
+  }, SLOW);
+}
+
+test("refuses disabled, foreign and ambiguous profile links", async () => {
+  for (const options of [
+    { connectHref: PROFILE, connectDisabled: true },
+    { connectHref: "" },
+    { connectHref: "#" },
+    { connectHref: PROFILE + "#unrelated" },
+    { connectHref: PROFILE.replace("ada-example", "somebody-else") },
+    { connectHref: PROFILE.replace("www.linkedin.com", "other.example") },
+    { connectHref: PROFILE + "details/" },
+    { connectHref: PROFILE + "?other=member" },
+  ]) {
+    const li = linkedIn({}, options);
+    expect(await li.run("send_connection_request", { profile_url: PROFILE })).toMatchObject({
+      success: false, output: { code: "page_unrecognized" },
+    });
+    expect(li.world.invitationsSent).toBe(0);
+    expect(li.tabsClosed()).toBe(true);
+  }
+}, SLOW);
 
 test(
   "sends a connection request with a note from the invite route, once",
