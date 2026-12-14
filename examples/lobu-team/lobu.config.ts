@@ -14,6 +14,12 @@ import {
 } from "@lobu/cli/config";
 import type ClickHouseAnalyticsConnector from "./clickhouse-analytics.connector.ts";
 import type DataForSeoConnector from "./dataforseo.connector.ts";
+import {
+  FEEDBACK_KIND_ENUM,
+  FEEDBACK_REQUIRED,
+  FeedbackEvidence,
+  feedbackText,
+} from "../../packages/server/src/notifications/feedback-data.ts";
 import type IssueTrackerReaction from "./issue-tracker.reaction.ts";
 import { productUsers } from "./product-users.ts";
 import type IssueTriageReaction from "./issue-triage.reaction.ts";
@@ -314,30 +320,11 @@ const issueInbox = defineEntityType({
       metadataSchema: {
         type: "object",
         properties: {
-          kind: {
-            enum: ["bug", "inconsistency", "feature", "docs"],
-            description:
-              "bug: Lobu failed. inconsistency: Lobu contradicts its docs or another surface. feature: a capability you needed is missing. docs: guidance is missing or wrong.",
-          },
-          expected: { type: "string", minLength: 1, maxLength: 1000 },
-          actual: { type: "string", minLength: 1, maxLength: 1000 },
-          evidence: {
-            type: "object",
-            properties: {
-              run_ids: {
-                type: "array",
-                maxItems: 20,
-                items: { type: "integer", minimum: 1 },
-              },
-              failure_fingerprint: {
-                type: "string",
-                pattern: "^[0-9a-f]{32}$",
-                description: "failure_fingerprint from a failed operation run.",
-              },
-              error_code: { type: "string", pattern: "^[A-Za-z0-9_]{1,64}$" },
-            },
-            additionalProperties: false,
-          },
+          // The MCP send_feedback data, which an inbox named in LOBU_ISSUE_INBOX must accept.
+          kind: FEEDBACK_KIND_ENUM,
+          expected: feedbackText(),
+          actual: feedbackText(),
+          evidence: FeedbackEvidence,
           diagnosis: {
             type: "object",
             properties: {
@@ -355,7 +342,7 @@ const issueInbox = defineEntityType({
             items: { type: "string", format: "uri", pattern: "^https?://" },
           },
         },
-        required: ["kind", "expected", "actual"],
+        required: FEEDBACK_REQUIRED,
         additionalProperties: false,
       },
     },

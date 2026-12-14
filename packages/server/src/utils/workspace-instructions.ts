@@ -70,7 +70,7 @@ export function issueReportingInstructions(
   target: IssueInbox | null = issueInbox()
 ): string {
   const destination = target
-    ? `- Use \`send_feedback\` from your workspace (title, kind, expected, actual, optional evidence). For richer reports use \`run_sdk\` → \`client.${issueInboxCall(target)}\`.`
+    ? `- If \`send_feedback\` is listed, use it from your workspace (title, kind, expected, actual, optional evidence). For richer reports use \`run_sdk\` → \`client.${issueInboxCall(target)}\`; \`notifications.listInboxes({ organization: "${target.organization}" })\` returns the \`data\` schema.`
     : '- Find an inbox with `notifications.listInboxes({ organization: "<recipient-workspace>" })` from your current workspace and send with `run_sdk` → `client.notifications.submit({ organization, inbox, title, body, data, idempotency_key })`, reusing the key on retry; with none, keep the draft.';
   return [
     '### Reporting Lobu issues',

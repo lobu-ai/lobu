@@ -462,6 +462,26 @@ describe('published notification inbox end to end', () => {
     expect(claimed.context.sources?.reports).toEqual(expect.arrayContaining([accepted, keyed].map(({ receipt }) =>
       expect.objectContaining({ id: Number(receipt), payload_data: { kind, expected, actual, evidence },
         inbox_submission: expect.objectContaining({ organization_id: f.sender.org.id }) }))));
+
+    // An inbox with its own schema still takes custom reports through the SDK;
+    // send_feedback's fixed data fails its validation and stores nothing.
+    const [member] = await f.sql`SELECT event_kinds FROM entity_types
+      WHERE organization_id = ${f.receiver.org.id} AND slug = '$member'`;
+    await f.receiverSdk.entitySchema.updateType({ slug: '$member', event_kinds: {
+      ...(member.event_kinds as Record<string, unknown>),
+      'support.ticket': { inbox: { accept_from: 'authenticated_workspaces', recipients: 'admins' }, metadataSchema: {
+        type: 'object', properties: { severity: { enum: ['low', 'high'] }, summary: { type: 'string' } },
+        required: ['severity'], additionalProperties: false } },
+    } });
+    vi.stubEnv('LOBU_ISSUE_INBOX', `${organization}/support.ticket`);
+    expect(await listed(writer)).toBe(true);
+    await expect(submit({ ...report, idempotency_key: 'synthetic-custom-schema' }))
+      .rejects.toThrow('does not match the published inbox schema');
+    const custom = await f.sdk.notifications.submit({ organization, inbox: 'support.ticket', title: report.title,
+      data: { severity: 'high', summary: 'Synthetic custom report' }, idempotency_key: 'synthetic-custom-schema' });
+    expect(custom).toMatchObject({ status: 'received', receipt: expect.any(String) });
+    expect(await f.sql`SELECT payload_data FROM events WHERE organization_id = ${f.receiver.org.id}
+      AND semantic_type = 'support.ticket'`).toEqual([{ payload_data: { severity: 'high', summary: 'Synthetic custom report' } }]);
   });
 
   it('links a report that cites a failure fingerprint to that telemetry issue', async () => {

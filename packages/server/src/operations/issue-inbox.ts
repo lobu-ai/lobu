@@ -9,6 +9,14 @@ import { TOOL_ERRORS, type ToolErrorCode } from "@lobu/core";
  * as `<organization>/<inbox>`. Unset (the self-hosted default) means there is
  * nowhere to report, and agents are not told to report. The value is
  * `lobu-team/product.issue` on Lobu Cloud.
+ *
+ * The MCP `send_feedback` tool sends a fixed data shape to this inbox
+ * (`notifications/feedback-data.ts`), so the inbox's published schema must
+ * accept it: declare `kind`, `expected`, `actual` and `evidence` with those
+ * limits and require nothing else. Richer fields stay optional, sent through
+ * `notifications.submit`. An inbox with a different schema still receives
+ * reports that way, after `notifications.listInboxes` returns its schema;
+ * `send_feedback` calls to it fail validation without storing anything.
  */
 export interface IssueInbox {
 	organization: string;
@@ -99,7 +107,7 @@ export function failedOperationNextAction(
 				"Do not substitute raw browser or shell steps for this operation without the user's consent. Tell the user what failed.",
 			].filter(Boolean).join(" ");
 	if (!outcome.recorded || !target) return base;
-	const report = `With approval, use send_feedback with the run IDs and evidence.failure_fingerprint. For more detail, use ${issueInboxCall(target)} with data.evidence.failure_fingerprint. Get its schema from notifications.listInboxes({ organization: "${target.organization}" }). Omit secrets and personal details.`;
+	const report = `With approval, send ${issueInboxCall(target)} with data.evidence.failure_fingerprint and the run IDs; notifications.listInboxes({ organization: "${target.organization}" }) returns the report schema. An MCP client that lists send_feedback can send a short report with it instead. Omit secrets and personal details.`;
 	return recovery
 		? `${base} Offer to report it so the connector gets fixed. ${report} For a detailed report put the controls you used, by their visible labels, in data.diagnosis.checked.`
 		: `${base} If Lobu itself looks broken, offer the user a Lobu issue report. ${report}`;
