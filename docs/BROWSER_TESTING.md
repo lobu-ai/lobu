@@ -1,6 +1,6 @@
 # Browser-driven verification (authenticated)
 
-For any UI verification that needs a signed-in session (past the auth wall), mint a session cookie from the DB and drive the **paired Owletto extension** through the Lobu connector-operations bridge (`lobu call manage_operations`, or the SDK `operations` namespace). This runs in the user's real logged-in Chrome — no separate headless browser, no CDP, no extra browser tooling to install.
+For any UI verification that needs a signed-in session (past the auth wall), mint a session cookie from the DB and drive the **paired Lobu extension** through the Lobu connector-operations bridge (`lobu call manage_operations`, or the SDK `operations` namespace). This runs in the user's real logged-in Chrome — no separate headless browser, no CDP, no extra browser tooling to install.
 
 ## Scope
 
@@ -137,9 +137,9 @@ Chrome ops: `navigate` (reuses an agent tab on the same site, `new_tab`, an exis
 
 Successful `click_ref`, `type_ref`, `press_key`, `hover_ref`, `scroll`, and `select_option` results carry `outcome` (`confirmed`, `no_change` or `unverifiable`) based on what the extension observes after the action. Read operations such as `list_tabs` and `get_accessibility_tree` do not carry it. A JS dialog intercepted by the extension is never answered automatically: the interrupted action fails, and its failed result carries `output.dialog` (`dialog_id`, type and message). In `run_sdk` the thrown error's `details.output.dialog` holds it, and an uncaught failure returns it as the result's `error.details.output.dialog`; `operations.getRun` reads the same `output` back later. Answer it with `handle_dialog`, passing the reported `tab_id`, `dialog_id`, and `accept` choice. An unanswered dialog is handed to the user after two minutes.
 
-## Driving the paired Owletto extension (connector debugging)
+## Driving the paired Lobu extension (connector debugging)
 
-The recipe above drives the same **paired Owletto extension** that extension-scrape connectors (Revolut, LinkedIn) use — the Chrome that holds the user's live sessions. Anything said there applies: `operations.execute` → `dispatchChromeActionToExtension` → device-worker queue → the paired extension. No deploy required.
+The recipe above drives the same **paired Lobu extension** that extension-scrape connectors (Revolut, LinkedIn) use — the Chrome that holds the user's live sessions. Anything said there applies: `operations.execute` → `dispatchChromeActionToExtension` → device-worker queue → the paired extension. No deploy required.
 
 The standalone `lobu connector run` command has been retired. Use the connector-operations bridge above for device-worker connectors; they do not need a browser auth profile.
 
