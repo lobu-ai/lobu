@@ -373,4 +373,78 @@ describe("searchLiveConnectors (search_sdk connector intent search)", () => {
 		// spuriously match on the word 'connect' inside connector descriptions).
 		expect(await searchLiveConnectors("connect a source", env, ctx, makeDeps())).toEqual([]);
 	});
+
+	it("ranks cross-workspace connector hits by relevance while keeping single-workspace order", async () => {
+		const workspaces = [
+			{ id: "org-alpha-synthetic", slug: "alpha-synthetic", name: "Alpha Synthetic", role: "member", personal: false },
+			{ id: "org-beta-synthetic", slug: "beta-synthetic", name: "Beta Synthetic", role: "member", personal: false },
+			{ id: "org-gamma-synthetic", slug: "gamma-synthetic", name: "Gamma Synthetic", role: "member", personal: true },
+		];
+		const acmeConnector = {
+			id: "synthetic.acme",
+			name: "Acme",
+			detail: { description: "Account sync", feeds_schema: { pages: {} } },
+		};
+		const notesConnector = {
+			id: "synthetic.notes",
+			name: "Notes",
+			detail: { description: "Works alongside synthetic acme", feeds_schema: { notes: {} } },
+		};
+		const installedByOrg: Record<string, unknown> = {
+			[workspaces[0].id]: { installed: { connectors: { items: [acmeConnector] } } },
+			[workspaces[1].id]: { installed: { connectors: { items: [acmeConnector] } } },
+			[workspaces[2].id]: { installed: { connectors: { items: [acmeConnector, notesConnector] } } },
+		};
+		const connectionsByOrg: Record<string, Record<string, Array<{ status: string }>>> = {
+			[workspaces[0].id]: {},
+			[workspaces[1].id]: { "synthetic.acme": [{ status: "active" }] },
+			[workspaces[2].id]: { "synthetic.acme": [{ status: "active" }] },
+		};
+		const deps = makeDeps();
+		deps.listLiveGrantedOrganizations = async () => workspaces as never;
+		deps.manageCatalog = (async (args: { action: string }, _env: Env, context: ToolContext) =>
+			args.action === "list_catalog"
+				? { catalogs: { connectors: { entries: [] } } }
+				: installedByOrg[context.organizationId]) as never;
+		deps.manageConnections = (async (
+			args: { connector_key?: string; status?: string },
+			_env: Env,
+			context: ToolContext
+		) => {
+			const rows = connectionsByOrg[context.organizationId]?.[args.connector_key ?? ""] ?? [];
+			return { connections: args.status ? rows.filter((c) => c.status === args.status) : rows };
+		}) as never;
+		const account = {
+			...ctx,
+			organizationId: null,
+			memberRole: null,
+			allowCrossOrg: true,
+			grantedOrganizationIds: workspaces.map((w) => w.id),
+		} as AccountToolContext;
+
+		const hits = await searchLiveConnectors("acme", env, account, deps);
+		expect(hits).toHaveLength(4);
+		expect(hits[0]).toContain("Workspace gamma-synthetic");
+		expect(hits[0]).toContain("connector 'synthetic.acme'");
+		expect(hits[0]).toContain("CONNECTED");
+		expect(hits[1]).toContain("Workspace beta-synthetic");
+		expect(hits[1]).toContain("connector 'synthetic.acme'");
+		expect(hits[1]).toContain("CONNECTED");
+		expect(hits[2]).toContain("Workspace alpha-synthetic");
+		expect(hits[2]).toContain("connector 'synthetic.acme'");
+		expect(hits[2]).not.toContain("CONNECTED");
+		expect(hits[3]).toContain("Workspace gamma-synthetic");
+		expect(hits[3]).toContain("connector 'synthetic.notes'");
+
+		const singleWorkspace = await searchLiveConnectors(
+			"acme",
+			env,
+			{ ...ctx, organizationId: workspaces[2].id } as ToolContext,
+			deps
+		);
+		expect(singleWorkspace).toHaveLength(2);
+		expect(singleWorkspace[0]).toContain("connector 'synthetic.acme'");
+		expect(singleWorkspace[0]).toContain("CONNECTED");
+		expect(singleWorkspace[1]).toContain("connector 'synthetic.notes'");
+	});
 });
