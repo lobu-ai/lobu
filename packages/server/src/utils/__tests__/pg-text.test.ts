@@ -1,23 +1,28 @@
 import { describe, expect, it } from "vitest";
-import { stripNul, stripNulDeep } from "../strip-nul";
+import { toPgText, toPgTextDeep } from "../pg-text";
 
-describe("stripNul", () => {
+describe("toPgText", () => {
   it("returns the string unchanged when there is no NUL", () => {
-    expect(stripNul("hello")).toBe("hello");
+    expect(toPgText("hello")).toBe("hello");
   });
 
   it("removes NUL bytes", () => {
-    expect(stripNul("a\u0000b")).toBe("ab");
+    expect(toPgText("a\u0000b")).toBe("ab");
+  });
+
+  it("replaces a lone surrogate jsonb rejects but keeps a whole emoji", () => {
+    expect(toPgText("fire 🔥".slice(0, 6))).toBe("fire �");
+    expect(toPgText("🔥".slice(1) + " fire 🔥")).toBe("� fire 🔥");
   });
 
   it("leaves other control chars (e.g. the jsonb-safe SOH delimiter) intact", () => {
-    expect(stripNul("2026-06-27T23:00:00.000Z\u0001li_connection_x")).toBe(
+    expect(toPgText("2026-06-27T23:00:00.000Z\u0001li_connection_x")).toBe(
       "2026-06-27T23:00:00.000Z\u0001li_connection_x",
     );
   });
 });
 
-describe("stripNulDeep", () => {
+describe("toPgTextDeep", () => {
   it("strips NUL from a nested connector checkpoint (the LinkedIn takeout bug)", () => {
     // Reproduces the exact payload that 500ed /api/workers/complete with
     // "unsupported Unicode escape sequence": a composite cursor whose delimiter
@@ -26,7 +31,7 @@ describe("stripNulDeep", () => {
       last_connections_timestamp:
         "2026-06-27T23:00:00.000Z\u0000li_connection_abc",
     };
-    expect(stripNulDeep(checkpoint)).toEqual({
+    expect(toPgTextDeep(checkpoint)).toEqual({
       last_connections_timestamp:
         "2026-06-27T23:00:00.000Zli_connection_abc",
     });
@@ -36,13 +41,13 @@ describe("stripNulDeep", () => {
     const input = {
       ["k\u0000ey"]: ["a\u0000b", { c: "d\u0000e" }],
     };
-    expect(stripNulDeep(input)).toEqual({ key: ["ab", { c: "de" }] });
+    expect(toPgTextDeep(input)).toEqual({ key: ["ab", { c: "de" }] });
   });
 
   it("passes primitives and non-plain objects through untouched", () => {
-    expect(stripNulDeep(42)).toBe(42);
-    expect(stripNulDeep(null)).toBe(null);
+    expect(toPgTextDeep(42)).toBe(42);
+    expect(toPgTextDeep(null)).toBe(null);
     const d = new Date(0);
-    expect(stripNulDeep(d)).toBe(d);
+    expect(toPgTextDeep(d)).toBe(d);
   });
 });

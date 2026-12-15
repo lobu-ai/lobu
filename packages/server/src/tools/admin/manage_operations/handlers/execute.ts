@@ -87,7 +87,7 @@ import {
 	materializeActionOutputAttachments,
 } from "../../../../utils/inline-attachments";
 import { insertEvent } from "../../../../utils/insert-event";
-import { stripNul, stripNulDeep } from "../../../../utils/strip-nul";
+import { toPgText, toPgTextDeep } from "../../../../utils/pg-text";
 import { buildResourcePermalink } from "../../../../utils/url-builder";
 import { appendAccessFix, buildPolicyFix } from "../../../access-fix";
 import { trackAutomationReaction } from "../../../../utils/automation-reactions";
@@ -154,10 +154,10 @@ async function failRunInline(
 	// raw text, so the message can carry NUL (0x00) that Postgres rejects (see
 	// streamContent). Strip it at the terminal write the local_action and
 	// mcp_tool backends share; executeHttpOperation sanitizes its own response.
-	const message = stripNul(errorMsg);
+	const message = toPgText(errorMsg);
 	const reported =
 		output && Object.keys(output).length > 0
-			? (stripNulDeep(output) as Record<string, unknown>)
+			? (toPgTextDeep(output) as Record<string, unknown>)
 			: undefined;
 	if (!deferTerminalWrite) {
 		const held = await terminalizeInlineOperationRun(
@@ -198,7 +198,7 @@ async function completeRunInline(
 	// Same NUL strip as failRunInline — `output` is connector- or upstream-MCP-
 	// produced and lands in the jsonb `action_output` column. Sanitize before
 	// returning too: approve's deferred phase 2 persists this value itself.
-	const sanitized = stripNulDeep(output) as Record<string, unknown>;
+	const sanitized = toPgTextDeep(output) as Record<string, unknown>;
 	// Inline runs publish their attachments for the same reason the worker lane
 	// does it in /complete-action: `action_output` is jsonb that goes straight
 	// back to the caller, so inline base64 would put a connector's file bytes in
@@ -404,7 +404,7 @@ async function executeLocalActionInline(
 			claimedBy,
 			undefined,
 			executionFailureCode(error),
-			error instanceof ConnectorExecutionError ? { outputTail: stripNul(error.outputTail), exitReason: error.exitReason } : undefined,
+			error instanceof ConnectorExecutionError ? { outputTail: toPgText(error.outputTail), exitReason: error.exitReason } : undefined,
 		);
 	}
 }

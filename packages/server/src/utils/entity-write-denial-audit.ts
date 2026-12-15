@@ -9,7 +9,7 @@ import { ToolUserError } from "./errors";
 import { insertConnectionlessAuditEvent } from "./insert-event";
 import logger from "./logger";
 import { isUniqueViolation } from "./pg-errors";
-import { stripNul } from "./strip-nul";
+import { toPgText } from "./pg-text";
 import { eventClientId } from "../auth/event-client-id";
 
 export interface EntityWriteDenialDescription {
@@ -91,7 +91,7 @@ export async function recordEntityWriteDenial(
 	// insertEvent strips NUL from originId before deriving the persisted key, so
 	// strip here too or the reconciliation SELECT below looks up a key that was
 	// never stored.
-	const idempotencyKey = `${AUDIT_IDEMPOTENCY_KEY_PREFIX}${stripNul(originId)}`;
+	const idempotencyKey = `${AUDIT_IDEMPOTENCY_KEY_PREFIX}${toPgText(originId)}`;
 	const event = {
 		entityIds: sameOrgEntityIds,
 		organizationId,

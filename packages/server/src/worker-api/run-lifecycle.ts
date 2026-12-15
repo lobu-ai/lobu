@@ -87,7 +87,7 @@ import { operationFailureMessage, recordOperationFailure } from "../runs/operati
 import { recordSyncFailure, type SyncFailure } from "../runs/sync-failure";
 import { getLocalActionOutputFiles } from "../operations/connector-operations";
 import { reconcileConnectorRelationshipClaims } from "../utils/relationship-claims";
-import { stripNul, stripNulDeep } from "../utils/strip-nul";
+import { toPgText, toPgTextDeep } from "../utils/pg-text";
 import {
 	isBrowserConnectorKey,
 	sanitizeBrowserActionOutput,
@@ -1215,7 +1215,7 @@ export async function streamContent(c: Context<{ Bindings: Env }>) {
 		// Item payloads go through insertEvent which already sanitizes; the
 		// checkpoint writes below are raw sql.json, so strip it here.
 		if (batch.checkpoint) {
-			batch.checkpoint = stripNulDeep(batch.checkpoint) as Record<
+			batch.checkpoint = toPgTextDeep(batch.checkpoint) as Record<
 				string,
 				unknown
 			>;
@@ -1332,7 +1332,7 @@ export async function streamContent(c: Context<{ Bindings: Env }>) {
 			// rejected_items details. Keep the diagnosis where it is still complete;
 			// failed completion carries this same error into the feed's last_error.
 			const compact = (value: string, limit: number) =>
-				stripNul(browserRun ? sanitizeBrowserText(value) ?? "" : value)
+				toPgText(browserRun ? sanitizeBrowserText(value) ?? "" : value)
 					.replace(/\s+/g, " ")
 					.trim().slice(0, limit);
 			const details = rejectedItems.slice(0, 5).map(({ id, errors }) =>
@@ -1436,18 +1436,18 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 		// the raw subprocess stdout tail and error_message its failure text, so
 		// both carry whatever bytes the OS shell emitted.
 		if (req.checkpoint) {
-			req.checkpoint = stripNulDeep(req.checkpoint) as Record<string, unknown>;
+			req.checkpoint = toPgTextDeep(req.checkpoint) as Record<string, unknown>;
 		}
 		if (req.checkpoint?.source_ack != null && !Value.Check(FeedSourceAckSchema, req.checkpoint.source_ack)) {
 			return c.json({ error: "Invalid source acknowledgment checkpoint" }, 400);
 		}
 		if (req.auth_update) {
-			req.auth_update = stripNulDeep(req.auth_update) as Record<
+			req.auth_update = toPgTextDeep(req.auth_update) as Record<
 				string,
 				unknown
 			>;
 		}
-		if (req.error_message) req.error_message = stripNul(req.error_message);
+		if (req.error_message) req.error_message = toPgText(req.error_message);
 		const dependencyUnavailable =
 			req.status === "failed"
 				? parseDependencyUnavailableError(req.error_message)
@@ -1458,7 +1458,7 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 			req.status === "failed"
 				? (dependencyUnavailable?.code ?? toToolErrorCode(req.error_code) ?? null)
 				: null;
-		if (req.output_tail) req.output_tail = stripNul(req.output_tail);
+		if (req.output_tail) req.output_tail = toPgText(req.output_tail);
 
 		const denied = await authorizeRunForWorker(c, req.run_id, req.worker_id);
 		if (denied) return denied;
@@ -1875,9 +1875,9 @@ export async function completeAutomationRun(c: Context<{ Bindings: Env }>) {
 	// (0x00) that Postgres rejects (see streamContent). Strip once here: these
 	// two feed every downstream write — output_tail, the resume nudge's tail,
 	// error_message, and the completion lifecycle event.
-	if (typeof body.error === "string") body.error = stripNul(body.error);
+	if (typeof body.error === "string") body.error = toPgText(body.error);
 	const hasError = typeof body.error === "string" && body.error.trim() !== "";
-	const output = typeof body.output === "string" ? stripNul(body.output) : "";
+	const output = typeof body.output === "string" ? toPgText(body.output) : "";
 	const durationMs =
 		typeof body.duration_ms === "number" && Number.isFinite(body.duration_ms)
 			? Math.max(0, Math.floor(body.duration_ms))
@@ -2398,7 +2398,7 @@ export async function completeEmbeddings(c: Context<{ Bindings: Env }>) {
 
 		const sql = getDb();
 		// Worker-reported text, so strip NUL first (see streamContent).
-		const workerError = req.error_message ? stripNul(req.error_message) : undefined;
+		const workerError = req.error_message ? toPgText(req.error_message) : undefined;
 
 		if (!req.embeddings || req.embeddings.length === 0) {
 			if (workerError) {
@@ -2577,8 +2577,8 @@ export async function completeAuthRun(c: Context<{ Bindings: Env }>) {
 		// Strip NUL (0x00) from the worker-reported exit diagnostics before they
 		// hit Postgres (see streamContent): output_tail is the raw subprocess
 		// stdout tail and error_message its failure text.
-		if (req.error_message) req.error_message = stripNul(req.error_message);
-		if (req.output_tail) req.output_tail = stripNul(req.output_tail);
+		if (req.error_message) req.error_message = toPgText(req.error_message);
+		if (req.output_tail) req.output_tail = toPgText(req.output_tail);
 
 		// Ownership gate — a worker can only finalize runs it claimed. Mirrors the
 		// other /complete handlers. Without it a leaked worker token could finalize
@@ -2718,12 +2718,12 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 		// subprocess bytes, so both the jsonb action_output and the text
 		// error_message can arrive with a NUL an OS shell emitted.
 		if (req.action_output) {
-			req.action_output = stripNulDeep(req.action_output) as Record<
+			req.action_output = toPgTextDeep(req.action_output) as Record<
 				string,
 				unknown
 			>;
 		}
-		if (req.error_message) req.error_message = stripNul(req.error_message);
+		if (req.error_message) req.error_message = toPgText(req.error_message);
 		// Only a failure carries a code, and only one the catalog knows: a worker
 		// on a newer catalog must not fail its own completion over it.
 		let errorCode = req.status === "failed" ? toToolErrorCode(req.error_code) : undefined;

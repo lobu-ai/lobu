@@ -7,7 +7,7 @@ import { resolveActingPrincipal, listEntityApprovalPolicies } from '../authz/ent
 import { evaluateConnectorPolicy } from '../authz/connector-policy';
 import { listOperations } from '../operations/connector-operations';
 import logger from './logger';
-import { stripNulDeep } from './strip-nul';
+import { toPgTextDeep } from './pg-text';
 
 /**
  * Fetch available connection operations for a set of entity IDs.
@@ -193,7 +193,7 @@ export function reactionScriptResultFields(
   const bytes = Buffer.byteLength(json, 'utf8');
   if (bytes > REACTION_RESULT_MAX_BYTES) return { result_omitted: { bytes } };
   // jsonb rejects NUL, and a failed insert would drop the whole log row.
-  return { result: stripNulDeep(JSON.parse(json)) };
+  return { result: toPgTextDeep(JSON.parse(json)) };
 }
 
 /**

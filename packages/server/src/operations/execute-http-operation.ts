@@ -10,7 +10,7 @@ import {
 	resolveCredentialsByConnectionId,
 } from "../mcp-proxy/credential-resolver";
 import { readResponseTextWithLimit } from "../utils/bounded-response";
-import { stripNul, stripNulDeep } from "../utils/strip-nul";
+import { toPgText, toPgTextDeep } from "../utils/pg-text";
 import type { OperationDescriptor } from "./types";
 
 const DEFAULT_HTTP_OPERATION_FETCH_TIMEOUT_MS = 120_000;
@@ -144,7 +144,7 @@ async function failRun(
 ): Promise<HttpOperationExecutionResult> {
 	// Upstream response text reaches here through getErrorMessage, so the
 	// message can carry NUL (0x00) that Postgres rejects (see streamContent).
-	const message = stripNul(errorMessage);
+	const message = toPgText(errorMessage);
 	if (!deferTerminalWrite) {
 		// Same lease fence as the completed/failed lanes below: a config refusal
 		// or a thrown request still terminalizes the run, and must not overwrite
@@ -200,7 +200,7 @@ function requestAbortSignal(parent?: AbortSignal): {
 }
 
 async function readHttpOperationResponse(response: Response): Promise<string> {
-	return stripNul(
+	return toPgText(
 		await readResponseTextWithLimit(
 			response,
 			MAX_HTTP_OPERATION_RESPONSE_BYTES,
@@ -329,7 +329,7 @@ export async function executeHttpOperation(
 		} catch {
 			// Keep non-JSON responses as text.
 		}
-		parsedBody = stripNulDeep(parsedBody);
+		parsedBody = toPgTextDeep(parsedBody);
 		const output = { body: parsedBody } as Record<string, unknown>;
 		const metadata: Record<string, unknown> = {
 			http_status: response.status,

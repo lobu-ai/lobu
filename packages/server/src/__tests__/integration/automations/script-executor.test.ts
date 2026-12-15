@@ -905,6 +905,19 @@ describe('Automation script executor', () => {
     });
   });
 
+  it('saves metadata holding half of an emoji instead of failing the jsonb write', async () => {
+    // A code-unit slice keeps only the emoji's high surrogate. Postgres rejects
+    // that lone \ud83d escape in jsonb, which failed the run as INTERNAL.
+    const { sql, workspace, runId, taskRunId, payload } = await dispatchedScript(
+      'export default async (_ctx, client) => { const text = "fire 🔥".slice(0, 6); await client.knowledge.save({ semantic_type: "note", title: "Synthetic split emoji", content: "One post.", metadata: { snapshot: { posts: [{ text }] } } }); };'
+    );
+    await runAutomationScriptTask(payload, TEST_ENV, taskRunId);
+    const [run] = await sql`SELECT status, error_message FROM runs WHERE id = ${runId}`;
+    expect(run).toMatchObject({ status: 'completed', error_message: null });
+    const [saved] = await sql`SELECT metadata FROM events WHERE organization_id = ${workspace.org.id} AND title = 'Synthetic split emoji'`;
+    expect(saved!.metadata.snapshot).toEqual({ posts: [{ text: 'fire �' }] });
+  });
+
   it('runs preparation through the real durable task queue before admitting analysis', async () => {
     const seed = await seedPreparedAutomation('export async function prepare(ctx, client) { return { calculated: await client.query("SELECT 19 + 23 AS total") }; }');
     const queue = new RunsQueue();

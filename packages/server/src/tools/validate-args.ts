@@ -22,7 +22,7 @@ import { FormatRegistry } from '@sinclair/typebox';
 import { TypeCompiler, type TypeCheck } from '@sinclair/typebox/compiler';
 import { Value } from '@sinclair/typebox/value';
 import { ToolUserError } from '../utils/errors';
-import { stripNul } from '../utils/strip-nul';
+import { toPgText } from '../utils/pg-text';
 
 // typebox's Value.Check FAILS (returns false) on any `format` constraint that
 // isn't registered — there is no permissive default. Register every format
@@ -125,9 +125,10 @@ function normalizeArgs(value: unknown): unknown {
   // Postgres text columns and tsquery cannot contain NUL (0x00): a string
   // carrying one raises `invalid byte sequence for encoding "UTF8": 0x00`,
   // which would leak from any tool that passes the value into SQL (surfaced by
-  // the tool-input fuzz against resolve_path). Strip it at the single tool-arg
-  // chokepoint so no handler has to defend against it individually.
-  if (typeof value === 'string') return stripNul(value);
+  // the tool-input fuzz against resolve_path). A lone UTF-16 surrogate breaks
+  // jsonb the same way. Normalize both at the single tool-arg chokepoint so no
+  // handler has to defend against them individually.
+  if (typeof value === 'string') return toPgText(value);
   if (value instanceof Date) return value.toISOString();
   if (Array.isArray(value)) return value.map(normalizeArgs);
   if (value && typeof value === 'object') {
@@ -136,7 +137,7 @@ function normalizeArgs(value: unknown): unknown {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value)) {
         if (v === undefined) continue;
-        const key = stripNul(k);
+        const key = toPgText(k);
         // `out[key] = …` invokes the `__proto__` accessor for a key named
         // `__proto__`, mutating the prototype instead of creating an own key —
         // so `Object.keys` never sees it and rejectUnknownKeys can't reject it
