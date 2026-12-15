@@ -10,12 +10,14 @@
  * its counts, get_content list / exact-ID / query reads (the public REST
  * search), and search_memory recall. Members keep seeing them.
  *
- * The same boundary covers the platform change log. A signed-out reader could
- * list every "Entity updated", config and lifecycle row of a public workspace,
- * including the ones about member records, which those readers are refused:
- * "Entity updated: name" carried a member's old and new name and a link row
- * named the member's record. What a member saves stays public, although every
- * save is bound to its author's member record.
+ * The same boundary covers the `change` kind, which the platform writes about
+ * how a workspace is run. A signed-out reader could list every "Entity
+ * updated", config and lifecycle row of a public workspace and read each
+ * `lobu apply` receipt with the manifest it carries. Some of those rows are
+ * about member records, which these readers are refused: "Entity updated:
+ * name" carried a member's old and new name and a link row named the member's
+ * record. What a member saves as knowledge stays public, although every save
+ * is bound to its author's member record.
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -285,6 +287,44 @@ describe('operational trail > public-read exclusion', () => {
     opsChangeIds = changeLog.filter(isOps).map((row) => Number(row.id));
     trailIds.push(...changeLog.filter((row) => !isOps(row)).map((row) => Number(row.id)));
 
+    // `change` rows that the change-log writer did not write, so they carry no
+    // stamp: the `lobu apply` receipt, a feed auto-pause, and an edit row in
+    // the shape written before the stamp existed.
+    const deploymentReceiptId = (
+      await createTestEvent({
+        organization_id: org.id,
+        title: 'Deployment 1a2b3c4d — 0 created, 1 updated, 0 deleted',
+        content: 'warehouse manifest applied',
+        semantic_type: 'change',
+        origin_type: 'deployment',
+        metadata: { category: 'deployment', apply_id: 'apl_1a2b3c4d5e6f', status: 'succeeded' },
+      })
+    ).id;
+    const unstampedEditId = (
+      await createTestEvent({
+        organization_id: org.id,
+        entity_id: entity.id,
+        title: 'Entity updated: canonical_domain',
+        content: 'warehouse canonical_domain changed',
+        semantic_type: 'change',
+        metadata: {
+          changes: { canonical_domain: { old: 'old.example.test', new: 'new.example.test' } },
+        },
+      })
+    ).id;
+    const feedAutoPauseId = (
+      await createTestEvent({
+        organization_id: org.id,
+        title: 'Feed auto-paused after 20 consecutive failures: warehouse listings',
+        content: 'warehouse listings feed auto-paused',
+        semantic_type: 'change',
+        origin_type: 'feed_updated',
+        metadata: { category: 'lifecycle', entity_type: 'feed', op: 'updated' },
+      })
+    ).id;
+    trailIds.push(deploymentReceiptId, unstampedEditId);
+    opsChangeIds.push(feedAutoPauseId);
+
     // What the member saves is knowledge, and the save is bound to her record.
     const member = buildClientSDK(
       { ...ownerToolContext(org.id, alice.id), memberRole: 'member', tokenType: 'session' },
@@ -300,6 +340,16 @@ describe('operational trail > public-read exclusion', () => {
       SELECT ${memberRecordId} = ANY(entity_ids) AS bound FROM events WHERE id = ${memberSavedNoteId}
     `;
     expect(savedRow.bound).toBe(true);
+
+    // `change` is also a built-in kind a member can save. It goes with the
+    // rest of the kind: members read it, readers outside do not.
+    const savedChange = (await member.knowledge.save({
+      entity_ids: [entity.id],
+      semantic_type: 'change',
+      title: 'Warehouse lease terms changed',
+      content: 'Warehouse lease terms changed to a five year minimum.',
+    })) as { id: number };
+    trailIds.push(Number(savedChange.id));
   });
 
   function expectKnowledgeOnly(ids: Set<number>) {
@@ -314,7 +364,7 @@ describe('operational trail > public-read exclusion', () => {
     for (const id of trailIds) expect(ids.has(id)).toBe(true);
 
     const changes = await listIds(memberCtx(), { semantic_type: ['change'] });
-    expect(opsChangeIds).toHaveLength(2);
+    expect(opsChangeIds).toHaveLength(3);
     for (const id of opsChangeIds) expect(changes.has(id)).toBe(true);
 
     const boot = await bootstrap(memberCtx());
@@ -403,6 +453,9 @@ describe('operational trail > public-read exclusion', () => {
       'Entity updated',
       'Relationship linked',
       'Member "Alice',
+      'Deployment 1a2b3c4d',
+      'Feed auto-paused',
+      'lease terms changed',
     ]) {
       expect(served).not.toContain(leaked);
     }

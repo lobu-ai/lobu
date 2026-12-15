@@ -41,9 +41,8 @@ export function internalOpsExclusionSql(alias: string): string {
 export const INTERNAL_OPS_EXCLUSION_SQL = internalOpsExclusionSql('f');
 
 /**
- * Rows a public workspace never publishes to readers outside it: the
- * operational trail rather than knowledge. Matched on system-written columns
- * that `save_content` cannot set:
+ * What runs leave behind, matched on system-written columns that
+ * `save_content` cannot set:
  *
  *   - interactive cards — operation runs and their approvals, questions,
  *     link buttons and UI suggestions all carry an `interaction_type`;
@@ -56,24 +55,39 @@ export const INTERNAL_OPS_EXCLUSION_SQL = internalOpsExclusionSql('f');
  *   - automation receipts — `semantic_type 'change_set'`, the "applied N
  *     entities" row a window writes about itself. It is run bookkeeping, not
  *     something the workspace published.
- *   - the platform change log — every `<subject>.<op>` row (see
- *     {@link changeLogExclusionSql}). It records how the workspace is run:
- *     old and new field values, feed and Automation config, token, device and
- *     member lifecycle. It also names records these readers are refused, such
- *     as member records.
- *
- * Unlike INTERNAL_OPS_EXCLUSION_SQL this is an access boundary: an explicit
- * semantic_type filter does not lift it.
  */
 // `interaction_type` is NOT NULL: compare the bare column so the planner uses
 // its statistics. Wrapped in COALESCE it estimated a few hundred matching rows
 // and nested-looped the anti-join (64s for a 300k-event public list read).
-export function operationalTrailExclusionSql(alias: string): string {
-  return `(${alias}.interaction_type = 'none'
+function runArtifactExclusionSql(alias: string): string {
+  return `${alias}.interaction_type = 'none'
            AND ${alias}.semantic_type IS DISTINCT FROM 'change_set'
            AND jsonb_typeof(${alias}.metadata->'notification_type') IS DISTINCT FROM 'string'
-           AND ${changeLogExclusionSql(alias)}
-           AND NOT EXISTS (SELECT 1 FROM notification_targets nt WHERE nt.event_id = ${alias}.id))`;
+           AND NOT EXISTS (SELECT 1 FROM notification_targets nt WHERE nt.event_id = ${alias}.id)`;
+}
+
+/**
+ * Rows a public workspace never publishes to readers outside it: the
+ * operational trail rather than knowledge. That is what runs leave behind
+ * (see {@link runArtifactExclusionSql}) and the whole `change` kind.
+ *
+ * `change` is the kind the platform writes about how a workspace is run: old
+ * and new field values, schema, feed and Automation config, token, device and
+ * member lifecycle, feed auto-pauses, and the `lobu apply` receipt that
+ * carries the applied manifest. It also names records these readers are
+ * refused, such as member records. The kind is excluded as a whole, not by one
+ * writer's stamp: the deployment receipt and the feed auto-pause row are
+ * written without the change-log stamp, and so was every row older than it.
+ * `change` is also a built-in kind a member can save ("Entity field changes
+ * and audit trail"); such a save is hidden from outside readers with the rest
+ * of the kind, never exposed.
+ *
+ * Unlike INTERNAL_OPS_EXCLUSION_SQL this is an access boundary: an explicit
+ * semantic_type filter does not lift it.
+ */
+export function operationalTrailExclusionSql(alias: string): string {
+  return `(${runArtifactExclusionSql(alias)}
+           AND ${alias}.semantic_type IS DISTINCT FROM 'change')`;
 }
 
 /**
@@ -96,16 +110,17 @@ function changeLogExclusionSql(alias: string): string {
 }
 
 /**
- * Run bookkeeping that recall leaves out by default: the same rows as the
- * operational trail (interactive cards, notifications, Automation receipts,
- * the platform change log). Their titles name the entities they touched
- * ("Entity updated: band, health, …", "Review task field: Draft"), so they
- * title-match ahead of the memory a query is after.
+ * Run bookkeeping that recall leaves out by default: what runs leave behind
+ * (interactive cards, notifications, Automation receipts) plus the platform
+ * change log. Their titles name the entities they touched ("Entity updated:
+ * band, health, …", "Review task field: Draft"), so they title-match ahead of
+ * the memory a query is after.
  *
- * Here it is a discovery filter like INTERNAL_OPS_EXCLUSION_SQL, not an access
- * boundary: an explicit semantic_type filter lifts it for a member.
+ * A discovery filter like INTERNAL_OPS_EXCLUSION_SQL, not an access boundary:
+ * an explicit semantic_type filter lifts it.
  */
-export const RECALL_BOOKKEEPING_EXCLUSION_SQL = operationalTrailExclusionSql('f');
+export const RECALL_BOOKKEEPING_EXCLUSION_SQL = `(${runArtifactExclusionSql('f')}
+           AND ${changeLogExclusionSql('f')})`;
 
 const CONTEXT_CASE_SQL = `
         CASE
