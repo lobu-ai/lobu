@@ -18,8 +18,20 @@ import { loadProjectLink, saveProjectLink } from "../internal/project-link";
 
 describe("isPortFree", () => {
   test("returns true for a port nothing is holding", async () => {
-    // Pick a high port, almost certainly free.
-    const port = 49152 + Math.floor(Math.random() * 10_000);
+    const server = createServer();
+    await new Promise<void>((resolve) =>
+      server.listen({ port: 0, host: "127.0.0.1" }, () => resolve())
+    );
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      server.close();
+      throw new Error("expected AddressInfo");
+    }
+    const port = address.port;
+    await new Promise<void>((resolve) => {
+      server.once("close", () => resolve());
+      server.close();
+    });
     expect(await isPortFree(port)).toBe(true);
   });
 
