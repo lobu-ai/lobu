@@ -5,17 +5,24 @@ import type { PlatformConnection } from "../../gateway/connections/types";
 import GoogleCalendarConnector from "@lobu/connectors/google_calendar";
 import { createIsolateConnectorCompiler } from "@lobu/connector-worker/compile";
 import { fileInputSchema } from "@lobu/connector-sdk";
+import { createHmac } from "node:crypto";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { createServer, type IncomingHttpHeaders } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MCP_PROTOCOL_VERSION, REDACTED_SENTINEL } from "@lobu/core";
+import * as egress from "@lobu/connector-worker/egress";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Env } from "../../index";
 import * as dbClient from "../../db/client";
 import { createAutomationRun } from "../../runs/queue-service";
 import { BROWSER_GROUP_TITLE_PREFIX } from "../../worker-api/browser-action-context";
+import { manageAuthProfiles } from "../../tools/admin/manage_auth_profiles";
 import { manageConnections } from "../../tools/admin/manage_connections";
+import { runStandardWebhookDeliveryAttempt } from "../../operations/standard-webhook-delivery";
+import { STANDARD_WEBHOOK_DELIVERY_TASK, type StandardWebhookDeliveryTaskPayload } from "../../scheduled/task-definitions";
 import { manageOperations } from "../../tools/admin/manage_operations";
 import type { ToolContext } from "../../tools/registry";
 import { createAuthProfile } from "../../utils/auth-profiles";
@@ -2788,6 +2795,319 @@ describe("operations.execute backend lifecycle", () => {
 			} else {
 				process.env.HTTP_OPERATION_FETCH_TIMEOUT_MS = previousTimeout;
 			}
+		}
+	});
+});
+
+describe("operations.execute standard_webhook delivery", () => {
+	// Synthetic: 32 bytes, base64-encoded behind the Standard Webhooks prefix.
+	const SIGNING_KEY = Buffer.from("synthetic-standard-webhook-key!!");
+	const SECRET = `whsec_${SIGNING_KEY.toString("base64")}`;
+	const RECEIVER_HOST = "hooks.example.test";
+	const RECEIVER_BODY = "receiver-response-body-is-never-stored";
+	let orgId: string;
+	let ownerId: string;
+	let whCtx: ToolContext;
+	let receiverPort: number;
+	let closeReceiver: () => Promise<void>;
+	let restoreEgress: () => void;
+	let destinationSeq = 0;
+	const received: Array<{ path: string; headers: IncomingHttpHeaders; body: string }> = [];
+	const replies: number[] = [];
+	let readLogs: () => string;
+
+	beforeAll(async () => {
+		const seeded = await seedOwnerContext({ orgName: "Standard Webhook Org" });
+		orgId = seeded.org.id;
+		ownerId = seeded.user.id;
+		whCtx = { ...seeded.ctx, baseUrl: "https://gateway.test/lobu" } as ToolContext;
+		const server = createServer((req, res) => {
+			const chunks: Buffer[] = [];
+			req.on("data", (chunk: Buffer) => chunks.push(chunk));
+			req.on("end", () => {
+				received.push({ path: req.url ?? "", headers: req.headers, body: Buffer.concat(chunks).toString("utf8") });
+				res.statusCode = replies.shift() ?? 200;
+				res.end(RECEIVER_BODY);
+			});
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		receiverPort = (server.address() as AddressInfo).port;
+		closeReceiver = () => new Promise((resolve) => server.close(() => resolve()));
+		// The guarded transport refuses loopback, so the public test host is
+		// forwarded to the local receiver; every other URL takes the real guard.
+		const guarded = egress.fetchCredentialedPublicUrl;
+		const spy = vi.spyOn(egress, "fetchCredentialedPublicUrl").mockImplementation(async (input, init) => {
+			const url = new URL(String(input));
+			if (url.hostname !== RECEIVER_HOST) return guarded(input, init);
+			return fetch(`http://127.0.0.1:${receiverPort}${url.pathname}`, init);
+		});
+		const stdout = vi.spyOn(process.stdout, "write");
+		const stderr = vi.spyOn(process.stderr, "write");
+		readLogs = () => [...stdout.mock.calls, ...stderr.mock.calls].map(([chunk]) => String(chunk)).join("");
+		restoreEgress = () => {
+			spy.mockRestore();
+			stdout.mockRestore();
+			stderr.mockRestore();
+		};
+	});
+
+	afterAll(async () => {
+		restoreEgress();
+		await closeReceiver();
+	});
+
+	async function createDestination(url = `https://${RECEIVER_HOST}/hooks/${destinationSeq + 1}`): Promise<number> {
+		destinationSeq += 1;
+		const profile = await manageAuthProfiles({
+			action: "create_auth_profile", connector_key: "outbound-webhook", profile_kind: "env",
+			display_name: `Destination ${destinationSeq}`, slug: `destination-${destinationSeq}`,
+			credentials: { url, signing_secret: SECRET },
+		}, {} as Env, whCtx);
+		if (!("auth_profile" in profile)) throw new Error(JSON.stringify(profile));
+		const created = await manageConnections({
+			action: "create", connector_key: "outbound-webhook",
+			auth_profile_slug: profile.auth_profile.slug, display_name: `Destination ${destinationSeq}`,
+		}, {} as Env, whCtx);
+		if (!("connection" in created)) throw new Error(JSON.stringify(created));
+		return Number((created.connection as { id: number }).id);
+	}
+
+	function deliver(connectionId: number, eventId: number, idempotencyKey?: string) {
+		return manageOperations({
+			action: "execute", connection_id: connectionId, operation_key: "deliver",
+			input: { event_id: eventId, name: "relationship.linked" },
+			...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+		}, {} as Env, whCtx) as Promise<{ status: string; run_id: number; error?: string }>;
+	}
+
+	/** Work the run's attempt tasks the way the scheduler does, ignoring their delay. */
+	async function drainAttempts(runId: number, between?: (attempt: number) => Promise<void>): Promise<number> {
+		const sql = getTestDb();
+		for (let worked = 0; worked < 20; worked++) {
+			const [task] = await sql<{ id: number; action_input: { payload: StandardWebhookDeliveryTaskPayload } }>`
+				SELECT id, action_input FROM runs
+				WHERE run_type = 'task' AND action_key = ${STANDARD_WEBHOOK_DELIVERY_TASK} AND status = 'pending'
+					AND (action_input->'payload'->>'runId')::bigint = ${runId}
+				ORDER BY id LIMIT 1
+			`;
+			if (!task) return worked;
+			await sql`UPDATE runs SET status = 'completed', completed_at = now() WHERE id = ${task.id}`;
+			if (worked > 0) await between?.(task.action_input.payload.attempt);
+			await runStandardWebhookDeliveryAttempt(task.action_input.payload);
+		}
+		throw new Error("Delivery kept scheduling attempts");
+	}
+
+	async function runRow(runId: number) {
+		const [run] = await getTestDb()<{
+			status: string;
+			action_output: Record<string, unknown> | null;
+			error_code: string | null;
+		}>`SELECT status, action_output, run_metadata->>'error_code' AS error_code FROM runs WHERE id = ${runId}`;
+		return run;
+	}
+
+	function standardWebhookSignature(key: Buffer, headers: IncomingHttpHeaders, body: string): string {
+		return `v1,${createHmac("sha256", key).update(`${headers["webhook-id"]}.${headers["webhook-timestamp"]}.${body}`).digest("base64")}`;
+	}
+
+	it("signs every attempt, keeps one webhook-id and body across 503, 503, 200, and replays a repeated key", async () => {
+		const connectionId = await createDestination();
+		received.length = 0;
+		replies.length = 0;
+		replies.push(503, 503, 200);
+		const queued = await deliver(connectionId, 4242, "zap:1:4242");
+		expect(queued).toMatchObject({ status: "in_progress", run_id: expect.any(Number) });
+		// Non-terminal until the delivery ends, and parked for the gateway only.
+		expect(await runRow(queued.run_id)).toMatchObject({ status: "pending", action_output: null });
+
+		expect(await drainAttempts(queued.run_id)).toBe(3);
+		expect(received).toHaveLength(3);
+		const [first] = received;
+		const body = JSON.parse(first.body);
+		expect(body).toEqual({
+			eventId: first.headers["webhook-id"], name: "relationship.linked",
+			timestamp: expect.any(String), data: { event_id: 4242 },
+		});
+		for (const request of received) {
+			expect(request.path).toBe(`/hooks/${destinationSeq}`);
+			expect(request.headers["content-type"]).toBe("application/json");
+			expect(request.headers["webhook-id"]).toBe(first.headers["webhook-id"]);
+			expect(request.body).toBe(first.body);
+			expect(Number(request.headers["webhook-timestamp"])).toBeGreaterThan(Date.now() / 1000 - 300);
+			// A Standard Webhooks verifier accepts it under this secret only.
+			expect(request.headers["webhook-signature"]).toBe(standardWebhookSignature(SIGNING_KEY, request.headers, request.body));
+			expect(request.headers["webhook-signature"]).not.toBe(
+				standardWebhookSignature(Buffer.from("another-synthetic-signing-key!!!"), request.headers, request.body));
+		}
+		expect(await runRow(queued.run_id)).toEqual({
+			status: "completed",
+			action_output: { webhook_id: first.headers["webhook-id"], attempts: 3, last_status: 200, outcome: "received" },
+			error_code: null,
+		});
+		const fetched = await manageOperations({ action: "get_run", run_id: queued.run_id }, {} as Env, whCtx);
+		expect(fetched).toMatchObject({ run: { status: "completed", output: { outcome: "received", attempts: 3 } } });
+
+		// The same idempotency key is the same delivery: no second run, no POST.
+		const replay = await deliver(connectionId, 4242, "zap:1:4242");
+		expect(replay).toMatchObject({ status: "completed", run_id: queued.run_id });
+		expect(await drainAttempts(queued.run_id)).toBe(0);
+		expect(received).toHaveLength(3);
+	});
+
+	it("retries 429 and 5xx, then ends exhausted after eight attempts", async () => {
+		const connectionId = await createDestination();
+		received.length = 0;
+		replies.length = 0;
+		replies.push(429, 500, 502, 503, 504, 500, 500, 500);
+		const queued = await deliver(connectionId, 7);
+		expect(await drainAttempts(queued.run_id)).toBe(8);
+		expect(received).toHaveLength(8);
+		expect(new Set(received.map((request) => request.headers["webhook-id"])).size).toBe(1);
+		expect(await runRow(queued.run_id)).toMatchObject({
+			status: "failed",
+			action_output: { attempts: 8, last_status: 500, outcome: "exhausted", code: "delivery_exhausted" },
+			error_code: "UPSTREAM_UNAVAILABLE",
+		});
+	});
+
+	it("ends a delivery on 410 as revoked for good, and refuses later deliveries to that destination", async () => {
+		const connectionId = await createDestination();
+		received.length = 0;
+		replies.length = 0;
+		replies.push(503, 410);
+		const queued = await deliver(connectionId, 8);
+		expect(await drainAttempts(queued.run_id)).toBe(2);
+		expect(await runRow(queued.run_id)).toMatchObject({
+			status: "failed",
+			action_output: { attempts: 2, last_status: 410, outcome: "revoked", code: "destination_revoked" },
+			error_code: "PRECONDITION_FAILED",
+		});
+		const [connection] = await getTestDb()`SELECT status FROM connections WHERE id = ${connectionId}`;
+		expect(connection.status).toBe("revoked");
+		const later = await deliver(connectionId, 9);
+		expect(later).toMatchObject({ error: "Connection is revoked, must be active" });
+		expect(received).toHaveLength(2);
+	});
+
+	it("ends any other 4xx as rejected after one attempt", async () => {
+		const connectionId = await createDestination();
+		received.length = 0;
+		replies.length = 0;
+		replies.push(413);
+		const queued = await deliver(connectionId, 10);
+		expect(await drainAttempts(queued.run_id)).toBe(1);
+		expect(await runRow(queued.run_id)).toMatchObject({
+			status: "failed",
+			action_output: { attempts: 1, last_status: 413, outcome: "rejected", code: "destination_rejected" },
+			error_code: "ACTION_FAILED",
+		});
+	});
+
+	it("queues a delivery only once an Ask rule's approval lands, then delivers it", async () => {
+		const connectionId = await createDestination();
+		received.length = 0;
+		replies.length = 0;
+		await upsertEntityApprovalPolicy(orgId, {
+			resourceClass: "connector_action", connectionId, effects: { execute: "approval" },
+		});
+		const queued = await deliver(connectionId, 13);
+		expect(queued).toMatchObject({ status: "pending_approval" });
+		expect(await drainAttempts(queued.run_id)).toBe(0);
+		expect(received).toHaveLength(0);
+
+		const approved = await manageOperations({ action: "approve", run_id: queued.run_id }, {} as Env, whCtx);
+		expect(approved).toMatchObject({ run_id: queued.run_id, message: "Operation approved and queued, waiting for execution." });
+		expect(await runRow(queued.run_id)).toMatchObject({ status: "pending", action_output: null });
+		expect(await drainAttempts(queued.run_id)).toBe(1);
+		expect(received).toHaveLength(1);
+		expect(await runRow(queued.run_id)).toMatchObject({
+			status: "completed",
+			action_output: { attempts: 1, last_status: 200, outcome: "received" },
+		});
+	});
+
+	it("blocks a private destination in the guarded transport before any connection opens", async () => {
+		const connectionId = await createDestination(`https://127.0.0.1:${receiverPort}/private`);
+		received.length = 0;
+		replies.length = 0;
+		const queued = await deliver(connectionId, 11);
+		expect(await drainAttempts(queued.run_id)).toBe(1);
+		expect(received).toHaveLength(0);
+		expect(await runRow(queued.run_id)).toMatchObject({
+			status: "failed",
+			action_output: { attempts: 0, last_status: null, outcome: "rejected", code: "egress_blocked" },
+			error_code: "PRECONDITION_FAILED",
+		});
+	});
+
+	it("refuses a delivery on a device-pinned connection, so no worker sees its destination", async () => {
+		const connectionId = await createDestination();
+		const sql = getTestDb();
+		const [device] = await sql`
+			INSERT INTO device_workers (user_id, worker_id, platform, capabilities, label, organization_id, last_seen_at)
+			VALUES (${ownerId}, 'standard-webhook-pinned-mac', 'macos', ${sql.json(["computer_use"])}, 'Pinned Mac', ${orgId}, NOW())
+			RETURNING id
+		`;
+		await sql`UPDATE connections SET device_worker_id = ${device.id}::uuid WHERE id = ${connectionId}`;
+		await expect(deliver(connectionId, 14)).rejects.toThrow("The gateway sends this delivery. Clear the connection's device pin to deliver.");
+		const runs = await sql`SELECT id FROM runs WHERE connection_id = ${connectionId}`;
+		expect(runs).toHaveLength(0);
+	});
+
+	it.each(["policy block", "url change", "connection delete"] as const)(
+		"stops a delivery as revoked when its access ends between attempts (%s)",
+		async (revocation) => {
+			const connectionId = await createDestination();
+			received.length = 0;
+			replies.length = 0;
+			replies.push(503, 200);
+			const queued = await deliver(connectionId, 12);
+			const sql = getTestDb();
+			expect(await drainAttempts(queued.run_id, async () => {
+				if (revocation === "policy block") {
+					await upsertEntityApprovalPolicy(orgId, {
+						resourceClass: "connector_action", connectionId, effects: { execute: "deny" },
+					});
+				} else if (revocation === "url change") {
+					const [row] = await sql`SELECT ap.slug FROM auth_profiles ap JOIN connections c ON c.auth_profile_id = ap.id WHERE c.id = ${connectionId}`;
+					const updated = await manageAuthProfiles({
+						action: "update_auth_profile", auth_profile_slug: row.slug,
+						credentials: { url: `https://${RECEIVER_HOST}/moved`, signing_secret: SECRET },
+					}, {} as Env, whCtx);
+					expect(updated).not.toHaveProperty("error");
+				} else {
+					const deleted = await manageConnections({ action: "delete", connection_id: connectionId }, {} as Env, whCtx);
+					expect(deleted).toMatchObject({ deleted: true });
+				}
+			})).toBe(2);
+			expect(received).toHaveLength(1);
+			// Deleting the connection cancels its active runs in the same commit,
+			// so the parked delivery is never claimed again; otherwise the
+			// recheck before the next attempt ends it.
+			expect(await runRow(queued.run_id)).toMatchObject(revocation === "connection delete"
+				? { status: "cancelled", action_output: null }
+				: {
+						status: "failed",
+						action_output: { attempts: 1, last_status: 503, outcome: "revoked", code: "destination_revoked" },
+						error_code: "PRECONDITION_FAILED",
+					});
+		},
+	);
+
+	it("keeps the destination url and signing secret out of run output, events, task payloads and logs", async () => {
+		const sql = getTestDb();
+		const rows = await sql<{ text: string }>`
+			SELECT row_to_json(r)::text AS text FROM runs r WHERE r.organization_id = ${orgId}
+			UNION ALL
+			SELECT row_to_json(e)::text FROM events e WHERE e.organization_id = ${orgId}
+		`;
+		expect(rows.length).toBeGreaterThan(0);
+		const persisted = rows.map((row) => row.text).join("\n");
+		const logs = readLogs();
+		for (const forbidden of [SECRET, SIGNING_KEY.toString("base64"), RECEIVER_HOST, RECEIVER_BODY]) {
+			expect(persisted).not.toContain(forbidden);
+			expect(logs).not.toContain(forbidden);
 		}
 	});
 });

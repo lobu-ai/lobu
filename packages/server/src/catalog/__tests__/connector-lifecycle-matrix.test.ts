@@ -18,6 +18,7 @@ const EXPECTED_BUNDLED_CONNECTORS = [
 	"linkedin",
 	"market.quotes",
 	"microsoft.outlook",
+	"outbound-webhook",
 	"postgres",
 	"producthunt",
 	"reddit",
@@ -75,14 +76,21 @@ describe("bundled connector lifecycle matrix", () => {
 		const definitions = await listCatalogConnectorDefinitions();
 		const isChatTransport = (raw: unknown) =>
 			(raw as { delivery?: unknown }).delivery === "chat_transport";
+		const isStandardWebhook = (raw: unknown) =>
+			(raw as { delivery?: unknown }).delivery === "standard_webhook";
 		const actionCounts = Object.fromEntries(
 			definitions
 				.map((definition) => [
 					definition.key,
-					Object.values(definition.actions_schema ?? {}).filter((raw) => !isChatTransport(raw)).length,
+					Object.values(definition.actions_schema ?? {}).filter((raw) => !isChatTransport(raw) && !isStandardWebhook(raw)).length,
 				] as const)
 				.filter(([, count]) => count > 0),
 		);
+		// The gateway's Standard Webhooks sender delivers these; connector code never runs.
+		const standardWebhook = definitions
+			.filter((definition) => Object.values(definition.actions_schema ?? {}).some(isStandardWebhook))
+			.map((definition) => [definition.key, Object.keys(definition.actions_schema ?? {})]);
+		expect(Object.fromEntries(standardWebhook)).toEqual({ "outbound-webhook": ["deliver"] });
 		// Chat platforms the gateway's chat transport delivers for: their one
 		// action is the agent's out-of-conversation send_message.
 		const chatTransport = definitions
