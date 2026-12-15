@@ -46,7 +46,7 @@ import { runLeaseFence } from "../runs/run-lease";
 import { classifyRunOutcome } from "../runs/run-outcome";
 import { AGENT_TURN_MAX_REQUEUES, AGENT_TURN_TOOL_LOG_MAX, agentTurnTraceMayHaveActed, insertAgentTurnResponse, agentTurnClaimEligible, isStaleAgentTurnReport, lockAgentTurnRun, pendingAgentTurnInputs, releaseNextAgentTurn, resetAgentTurnAdmission, turnMarkerDeployment, type NativeTurnRun } from "../runs/agent-turn-inputs";
 import { errorMessage } from "../utils/errors";
-import { stripNul } from "../utils/strip-nul";
+import { toPgText } from "../utils/pg-text";
 import { authorizeRunForWorker } from "./shared";
 
 const logger = createLogger("agent-turn-worker-api");
@@ -777,7 +777,7 @@ function stableStringify(value: unknown): string {
 /**
  * The stable semantic identity of one agent-turn completion: everything the
  * terminal transition durably records, normalised the way it is stored
- * (`stripNul` on prose, `null` for absent optionals, receipts and traces in
+ * (`toPgText` on prose, `null` for absent optionals, receipts and traces in
  * order). Transport noise — timestamps, attempt counters — is excluded, so an
  * at-least-once retry of the same completion hashes identically while a
  * rewritten answer, a different receipt set, or a flipped status does not.
@@ -791,7 +791,7 @@ function stableStringify(value: unknown): string {
  */
 function agentTurnCompletionHash(body: CompleteAgentTurnRequest): string {
   const nul = (value: string | undefined | null): string | null =>
-    typeof value === "string" ? stripNul(value) : null;
+    typeof value === "string" ? toPgText(value) : null;
   const canonical = {
     status: body.status,
     text: nul(body.text ?? null),
@@ -892,7 +892,7 @@ export async function completeAgentTurnRun(c: Context<{ Bindings: Env }>) {
   if (denied) return denied;
   const snapshot = body.status === 'completed' || body.session_jsonl !== undefined
     ? parseTurnSnapshot(body.session_jsonl) : undefined;
-  const text = typeof body.text === 'string' ? stripNul(body.text) : '';
+  const text = typeof body.text === 'string' ? toPgText(body.text) : '';
   const sql = getDb();
   const result = await sql.begin(async (tx) => {
     const run = await lockAgentTurnRun(tx, body.run_id, true);
@@ -944,7 +944,7 @@ export async function completeAgentTurnRun(c: Context<{ Bindings: Env }>) {
         }
       }
     }
-    const reported = cancelling ? 'agent turn cancelled' : invalid ?? (typeof body.error === 'string' ? stripNul(body.error).trim() : '');
+    const reported = cancelling ? 'agent turn cancelled' : invalid ?? (typeof body.error === 'string' ? toPgText(body.error).trim() : '');
     const status = cancelling ? 'cancelled' : body.status === 'failed' || invalid ? 'failed' : 'completed';
     // Rendering needs the code; `classifyRunOutcome` deliberately does NOT get
     // the message-derived one. It derives the same code from the same message
@@ -992,7 +992,7 @@ export async function completeAgentTurnRun(c: Context<{ Bindings: Env }>) {
     const perInput = status === 'completed' && consumed.some((receipt) => receipt.response_text !== undefined);
     const completedFollowers: NativeTurnRun[] = [];
     for (const receipt of consumed) {
-      const responseText = perInput ? stripNul(receipt.response_text ?? '') : text;
+      const responseText = perInput ? toPgText(receipt.response_text ?? '') : text;
       const [follower] = await tx<NativeTurnRun>`UPDATE runs SET status = 'completed', completed_at = now(), outcome = 'scoreable', exit_reason = 'ok',
         output_tail = ${responseText ? responseText.slice(-MAX_OUTPUT_TAIL) : null},
         run_metadata = COALESCE(run_metadata, '{}'::jsonb) || ${tx.json({
@@ -1038,7 +1038,7 @@ export async function completeAgentTurnRun(c: Context<{ Bindings: Env }>) {
         ...(status !== 'completed' ? { skipUnknownInput: true } : {}),
       });
     }
-    const ownerFirstError = typeof body.first_error === 'string' ? stripNul(body.first_error).trim() : '';
+    const ownerFirstError = typeof body.first_error === 'string' ? toPgText(body.first_error).trim() : '';
     await insertAgentTurnResponse(tx, run, {
       // `tools_used` is forwarded as sent, NOT defaulted to `[]`. Absent and
       // empty are different claims downstream: absent cannot prove a miss, empty
@@ -1082,15 +1082,15 @@ export async function completeAgentTurnRun(c: Context<{ Bindings: Env }>) {
     for (const [index, follower] of completedFollowers.entries()) {
       const receipt = consumed[index]!;
       const followerReply = follower.action_input?.reply;
-      const followerResponse = stripNul(receipt.response_text ?? '').trim();
+      const followerResponse = toPgText(receipt.response_text ?? '').trim();
       if (!followerReply || !followerResponse) {
         throw new Error('consumed input has no reply envelope or response');
       }
       await insertAgentTurnResponse(tx, follower, {
         finalText: followerResponse,
         ...(receipt.tools_used ? { toolsUsed: receipt.tools_used } : {}),
-        ...(typeof receipt.first_error === 'string' && stripNul(receipt.first_error).trim()
-          ? { firstToolError: stripNul(receipt.first_error).trim() } : {}),
+        ...(typeof receipt.first_error === 'string' && toPgText(receipt.first_error).trim()
+          ? { firstToolError: toPgText(receipt.first_error).trim() } : {}),
         processedMessageIds: [followerReply.message_id],
       });
     }
