@@ -286,7 +286,8 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
   });
 
   // Microsoft's identity platform issues a refresh token for `offline_access`
-  // but leaves that scope out of the token response's `scope`.
+  // but leaves that scope out of the token response's `scope`. A sign-in that
+  // ends pending must return as failed and record the missing scope.
   it.each([
     ['activates', 'synthetic-refresh-token', 'active'],
     ['keeps pending', undefined, 'pending_auth'],
@@ -307,18 +308,47 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const result = await s.client.connect({ connector_key: offlineKey, app_auth_profile_slug: app.slug }) as
       { connection_id: number; connect_url: string };
     const token = new URL(result.connect_url).pathname.split('/').at(-3)!;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const provider = (grantRefreshToken: string | undefined) => (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       if (url === 'https://provider.example/token') {
-        return Response.json({ access_token: 'synthetic-offline-token', scope: BASE, ...(refreshToken ? { refresh_token: refreshToken } : {}) });
+        return Response.json({ access_token: 'synthetic-offline-token', scope: BASE, ...(grantRefreshToken ? { refresh_token: grantRefreshToken } : {}) });
       }
       if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-offline-user' });
       return originalFetch(input, init);
     }) as typeof fetch;
-    await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-offline-code`, {}, {} as Env);
-    const [row] = await sql`SELECT c.status, ap.status AS profile_status FROM connections c
-      JOIN auth_profiles ap ON ap.id = c.auth_profile_id WHERE c.id = ${result.connection_id}`;
-    expect(row).toEqual({ status: expected, profile_status: expected });
+    const returned = (response: Response, param: string) =>
+      new URL(response.headers.get('location')!, 'https://gateway.example').searchParams.get(param);
+    const outcome = async () => (await sql`SELECT c.status, c.error_message, ap.status AS profile_status FROM connections c
+      JOIN auth_profiles ap ON ap.id = c.auth_profile_id WHERE c.id = ${result.connection_id}`)[0];
+    globalThis.fetch = provider(refreshToken);
+    const callback = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-offline-code`, {}, {} as Env);
+    expect(callback.status).toBe(302);
+    expect(returned(callback, 'auth_result')).toBe(expected === 'active' ? 'connected' : 'failed');
+    const row = await outcome();
+    expect(row).toMatchObject({ status: expected, profile_status: expected });
+    if (expected === 'active') expect(row.error_message).toBeNull();
+    else {
+      expect(row.error_message).toContain('offline_access');
+      expect(row.error_message).not.toContain(BASE);
+      // The same connection gets a fresh link, and a sign-in that completes clears the error.
+      const retry = await s.client.reauthenticate(result.connection_id) as { connection_id: number; connect_url: string };
+      expect(retry.connection_id).toBe(result.connection_id);
+      globalThis.fetch = provider('synthetic-refresh-token');
+      const retried = await connectRoutes.request(`/oauth/callback?state=${new URL(retry.connect_url).pathname.split('/').at(-3)}&code=synthetic-retry-code`, {}, {} as Env);
+      expect(returned(retried, 'auth_result')).toBe('connected');
+      expect(await outcome()).toEqual({ status: 'active', error_message: null, profile_status: 'active' });
+      globalThis.fetch = provider(refreshToken);
+    }
+
+    // A standalone account sign-in, bound to no connection, reports its profile's outcome.
+    const standalone = await manageAuthProfiles({ action: 'create_auth_profile', connector_key: offlineKey,
+      profile_kind: 'oauth_account', display_name: 'Synthetic offline account', app_auth_profile_slug: app.slug },
+      {} as Env, s.ctx) as { connect_url: string; auth_profile: { slug: string } };
+    const standaloneCallback = await connectRoutes.request(
+      `/oauth/callback?state=${new URL(standalone.connect_url).pathname.split('/').at(-3)}&code=synthetic-standalone-code`, {}, {} as Env);
+    expect(returned(standaloneCallback, 'error')).toBe(expected === 'active' ? null : 'failed');
+    const [profile] = await sql`SELECT status FROM auth_profiles WHERE organization_id = ${s.org.id} AND slug = ${standalone.auth_profile.slug}`;
+    expect(profile.status).toBe(expected);
   });
 
   it('keeps ordinary connections and feeds intact when managed OAuth is enabled', async () => {
@@ -520,7 +550,9 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const callback = await connectRoutes.request(`/oauth/callback?state=${callbackState}&code=synthetic-concurrent-code`, {}, {} as Env);
     expect(exchanged).toBe(true);
     expect(callback.status).toBe(302);
-    expect(callback.headers.get('location')).not.toContain('auth_result=failed');
+    // A grant left pending returns as failed, never as connected.
+    expect(new URL(callback.headers.get('location')!).searchParams.get('auth_result'))
+      .toBe(authorizedScopes.length ? 'connected' : 'failed');
     const connected = await state(initial.connection_id);
     expect(connected.connection.status).toBe(authorizedScopes.length ? 'active' : 'pending_auth');
     expect(connected.connection.auth_data.granted_scopes).toEqual(authorizedScopes);

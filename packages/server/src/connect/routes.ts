@@ -1257,8 +1257,49 @@ async function handleOAuthCallback(
 
   if (!committed) return c.redirect(await oauthResultUrl(tokenRow, baseUrl, 'failed'));
 
-  if (resolvedAuthProfileId) {
-    await syncOAuthConnectionsForAuthProfile(tokenRow.organization_id, resolvedAuthProfileId);
+  const reconciled = resolvedAuthProfileId
+    ? await syncOAuthConnectionsForAuthProfile(tokenRow.organization_id, resolvedAuthProfileId)
+    : null;
+
+  // Reconciliation moves a grant that lacks a required scope back to
+  // pending_auth. Report the stored outcome, not the exchange: a sign-in that
+  // did not end active must not say it connected. Paused is a lifecycle state.
+  const [outcome] = tokenRow.connection_id
+    ? ((await sql`
+        SELECT status FROM connections
+        WHERE id = ${tokenRow.connection_id} AND organization_id = ${tokenRow.organization_id}
+      `) as Array<{ status: string }>)
+    : resolvedAuthProfileId
+      ? ((await sql`
+          SELECT status FROM auth_profiles
+          WHERE id = ${resolvedAuthProfileId} AND organization_id = ${tokenRow.organization_id}
+        `) as Array<{ status: string }>)
+      : [];
+  if (outcome && outcome.status !== 'active' && outcome.status !== 'paused') {
+    const missingScopes = reconciled?.missingScopes ?? [];
+    logger.warn(
+      {
+        connection_id: tokenRow.connection_id,
+        auth_profile_id: resolvedAuthProfileId,
+        connector_key: tokenRow.connector_key,
+        status: outcome.status,
+        requested_scopes: requestedScopes,
+        granted_scopes: reconciled?.grantedScopes ?? grantedScopes,
+        missing_scopes: missingScopes,
+      },
+      'OAuth sign-in completed without activating the grant'
+    );
+    if (tokenRow.connection_id && missingScopes.length > 0) {
+      await sql`
+        UPDATE connections
+        SET error_message = ${`Sign-in did not grant the required permissions: ${missingScopes.join(', ')}. Reconnect and approve all requested access.`},
+            updated_at = NOW()
+        WHERE id = ${tokenRow.connection_id}
+          AND organization_id = ${tokenRow.organization_id}
+          AND status NOT IN ('active', 'paused')
+      `;
+    }
+    return c.redirect(await oauthResultUrl(tokenRow, baseUrl, 'failed'));
   }
 
   // Rovo tokens target the MCP resource, not api.atlassian.com. Once the token
