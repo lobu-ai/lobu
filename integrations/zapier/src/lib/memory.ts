@@ -34,7 +34,7 @@ function text(value: unknown): string | null {
 }
 
 /** Lobu returns some timestamps as JS Date strings; Zapier wants ISO 8601. */
-function isoDate(value: unknown): string | null {
+export function isoDate(value: unknown): string | null {
   if (typeof value !== "string" && !(value instanceof Date)) return null;
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
@@ -101,21 +101,12 @@ export async function readMemories(
   });
 }
 
-/** Read one memory by id, or null when it is missing or not visible. */
-export async function readMemory(
-  z: ZObject,
-  workspace: string,
-  id: number
-): Promise<Memory | null> {
-  const [memory] = await readMemories(z, workspace, [id]);
-  return memory ?? null;
-}
-
 /**
- * The newest saved memories, newest first. The id is the stored event id.
- * That is a stable dedupe key here: a saved memory never resyncs, and
- * editing one stores a new version under a new id, which is a new memory.
- * Connector rows, whose ids change on resync, are left out.
+ * The newest saved memories, newest first, current versions only. Zapier
+ * dedupes on the id, the stored event id. A saved memory never resyncs, so
+ * the id is stable; editing one stores a new version under a new id, which
+ * Zapier sees as a new memory. Connector rows, whose ids change on resync,
+ * are left out.
  */
 export async function listRecentMemories(
   z: ZObject,

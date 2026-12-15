@@ -4,7 +4,7 @@ import type {
   Bundle,
   ZObject,
 } from "zapier-platform-core";
-import { lobuUrl, mcpResource } from "./lib/config.js";
+import { lobuUrl } from "./lib/config.js";
 
 /**
  * Read and write memory, plus the profile that lists the granted
@@ -35,7 +35,9 @@ async function requestToken(
       ...grant,
       client_id: process.env.CLIENT_ID,
       client_secret: process.env.CLIENT_SECRET,
-      resource: mcpResource(),
+      // Lobu binds every token to its MCP endpoint (RFC 8707) and requires
+      // the same resource on the authorize, token and refresh requests.
+      resource: lobuUrl("/mcp"),
     },
   });
   const data = (response.data ?? {}) as TokenResponse;
@@ -87,12 +89,12 @@ const authorizeUrl = async (_z: ZObject, bundle: Bundle) => {
     state: String(bundle.inputData.state),
     response_type: "code",
     scope: SCOPES,
-    resource: mcpResource(),
+    resource: lobuUrl("/mcp"),
   }).toString();
   return url.href;
 };
 
-export type Profile = {
+type Profile = {
   sub: string;
   email?: string;
   name?: string;
@@ -112,20 +114,14 @@ export async function getProfile(z: ZObject): Promise<Profile> {
 
 const test = (z: ZObject) => getProfile(z);
 
-export const connectionLabel = async (_z: ZObject, bundle: Bundle) => {
-  const { name, email } = bundle.inputData as unknown as Profile;
-  if (name && email) return `${name} (${email})`;
-  return email ?? name ?? "";
-};
-
-/** Sends the access token to Lobu, but never to the token endpoint. */
+/** Sends the access token on every request. */
 export const includeBearerToken: BeforeRequestMiddleware = (
   request,
   _z,
   bundle
 ) => {
   const token = bundle.authData?.access_token;
-  if (token && request.url !== lobuUrl("/oauth/token")) {
+  if (token) {
     request.headers = { ...request.headers, Authorization: `Bearer ${token}` };
   }
   return request;
@@ -134,7 +130,8 @@ export const includeBearerToken: BeforeRequestMiddleware = (
 export default {
   type: "oauth2",
   test,
-  connectionLabel,
+  // Fields of the test result, the signed-in user's profile.
+  connectionLabel: "{{email}}",
   oauth2Config: {
     authorizeUrl,
     getAccessToken,

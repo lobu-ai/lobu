@@ -6,9 +6,7 @@
   "type": "module",
   "exports": "./dist/index.js",
   "scripts": {
-    "build": "rimraf ./dist ./build && tsc",
-    "_zapier-build": "rimraf ./dist ./build && tsc",
-    "typecheck": "tsc --noEmit -p tsconfig.test.json",
+    "_zapier-build": "rm -rf dist && tsc",
     "test": "tsc --noEmit -p tsconfig.test.json && vitest --run"
   },
   "dependencies": {
@@ -16,7 +14,6 @@
   },
   "devDependencies": {
     "@types/node": "^22.19.0",
-    "rimraf": "^5.0.10",
     "typescript": "^5.8.3",
     "vitest": "4.1.11"
   }

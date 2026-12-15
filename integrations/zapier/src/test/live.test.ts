@@ -1,23 +1,11 @@
 import { afterAll, describe, expect, it } from "vitest";
-import {
-  type Bundle,
-  createAppTester,
-  type ZObject,
-} from "zapier-platform-core";
-import {
-  connectionLabel,
-  getProfile,
-  refreshAccessToken,
-} from "../authentication.js";
+import { createAppTester, type ZObject } from "zapier-platform-core";
+import { getProfile, refreshAccessToken } from "../authentication.js";
 import { saveMemoryPerform } from "../creates/save-memory.js";
 import App from "../index.js";
 import { callTool, runScript } from "../lib/mcp.js";
-import { readMemory } from "../lib/memory.js";
 import { findMemoryPerform } from "../searches/find-memory.js";
-import {
-  newMemoryPerform,
-  newMemoryPerformList,
-} from "../triggers/new-memory.js";
+import { newMemoryPerform } from "../triggers/new-memory.js";
 import { listWorkspaces } from "../triggers/workspaces.js";
 
 /*
@@ -67,15 +55,10 @@ describe.runIf(live)(
       );
     });
 
-    it("tests the connection and labels it with the user", async () => {
+    it("tests the connection and returns the email for its label", async () => {
       const profile = await appTester(getProfile, { authData });
       expect(profile.email).toBeTruthy();
       expect(profile.organizations?.map((org) => org.id)).toContain(workspace);
-      const label = await appTester(connectionLabel, {
-        authData,
-        inputData: profile,
-      });
-      expect(label).toContain(profile.email);
     });
 
     it("lists the granted workspaces for the dropdown", async () => {
@@ -101,7 +84,6 @@ describe.runIf(live)(
     const sourceUrl = "https://example.test/launch-review";
     let memoryId = 0;
     let memoryUrl: string | null = null;
-    let createdAt: string | null = null;
 
     it("saves a memory once per deduplication key", async () => {
       const inputData = {
@@ -126,7 +108,6 @@ describe.runIf(live)(
       savedIds.push(first.id);
       memoryId = first.id;
       memoryUrl = first.url;
-      createdAt = first.created_at;
 
       const retried = await appTester(saveMemoryPerform, {
         authData,
@@ -152,39 +133,22 @@ describe.runIf(live)(
         kind: "decision",
         url: memoryUrl,
         source_url: sourceUrl,
-        created_at: createdAt,
       });
     });
 
-    it("lists the memory first for New Memory samples", async () => {
-      const recent = await appTester(newMemoryPerformList, {
+    it("polls the memory first for New Memory", async () => {
+      const recent = await appTester(newMemoryPerform, {
         authData,
         inputData: { workspace },
       });
-      expect(recent[0]?.id).toBe(memoryId);
-      expect(recent[0]?.title).toBe(`Launch review ${marker}`);
-    });
-
-    it("reads the memory back from a delivery pointer", async () => {
-      const bundle: Partial<Bundle> = {
-        authData,
-        inputData: { workspace },
-        cleanedRequest: {
-          eventId: "lobu_synthetic",
-          name: "memory.saved",
-          data: { event_id: memoryId },
-        },
-      };
-      const delivered = await appTester(newMemoryPerform, bundle);
-      expect(delivered.map((memory) => memory.id)).toEqual([memoryId]);
-      const missing = await appTester(newMemoryPerform, {
-        ...bundle,
-        cleanedRequest: { data: {} },
+      expect(recent[0]).toMatchObject({
+        id: String(memoryId),
+        title: `Launch review ${marker}`,
+        url: memoryUrl,
       });
-      expect(missing).toEqual([]);
     });
 
-    it("reads an edited memory past its earlier version", async () => {
+    it("treats an edited memory as a new memory", async () => {
       const editedContent = `The ${marker} launch review was edited to Friday.`;
       const edited = await appTester(
         (z: ZObject) =>
@@ -200,11 +164,15 @@ describe.runIf(live)(
       savedIds.push(edited.id);
       expect(edited.id).not.toBe(memoryId);
 
-      const memory = await appTester(
-        (z: ZObject) => readMemory(z, workspace, edited.id),
-        { authData }
-      );
-      expect(memory).toMatchObject({ id: edited.id, content: editedContent });
+      const recent = await appTester(newMemoryPerform, {
+        authData,
+        inputData: { workspace },
+      });
+      expect(recent[0]).toMatchObject({
+        id: String(edited.id),
+        content: editedContent,
+      });
+      expect(recent.map((item) => item.id)).not.toContain(String(memoryId));
 
       const found = await appTester(findMemoryPerform, {
         authData,

@@ -1,5 +1,5 @@
 import type { HttpResponse, ZObject } from "zapier-platform-core";
-import { mcpResource } from "./config.js";
+import { lobuUrl } from "./config.js";
 
 const PROTOCOL_VERSION = "2025-06-18";
 const CLIENT_INFO = { name: "lobu-zapier", version: "1.0.0" };
@@ -62,7 +62,7 @@ export async function callTool<T>(
   name: string,
   args: Record<string, unknown>
 ): Promise<T> {
-  const url = mcpResource();
+  const url = lobuUrl("/mcp");
   const headers: Record<string, string> = {
     "content-type": "application/json",
     accept: "application/json, text/event-stream",

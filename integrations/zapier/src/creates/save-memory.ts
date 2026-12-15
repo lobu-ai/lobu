@@ -1,11 +1,21 @@
 import { type Bundle, defineCreate, type ZObject } from "zapier-platform-core";
 import { callTool } from "../lib/mcp.js";
-import { MEMORY_KINDS, readMemory } from "../lib/memory.js";
+import { isoDate, MEMORY_KINDS } from "../lib/memory.js";
 import { workspaceField } from "../triggers/workspaces.js";
 
+/**
+ * What save_memory returns. On a repeated deduplication key it is the memory
+ * stored the first time, with `created: false`, never the retry's input.
+ */
 interface SaveMemoryResult {
   id?: number;
+  title?: string | null;
+  payload_text?: string;
+  semantic_type?: string;
+  view_url?: string;
+  source_url?: string | null;
   created?: boolean;
+  created_at?: string;
 }
 
 function optional(value: unknown): string | undefined {
@@ -39,23 +49,15 @@ export const saveMemoryPerform = async (z: ZObject, bundle: Bundle) => {
       502
     );
   }
-  const memory = await readMemory(z, String(input.workspace), saved.id);
-  if (!memory) {
-    throw new z.errors.Error(
-      "Lobu did not return the saved memory.",
-      "invalid_response",
-      502
-    );
-  }
   return {
-    id: memory.id,
-    title: memory.title,
-    content: memory.content,
-    kind: memory.kind,
-    url: memory.url,
-    source_url: memory.source_url,
+    id: saved.id,
+    title: saved.title ?? null,
+    content: saved.payload_text ?? "",
+    kind: saved.semantic_type ?? null,
+    url: saved.view_url ?? null,
+    source_url: saved.source_url ?? null,
     created: saved.created !== false,
-    created_at: memory.created_at,
+    created_at: isoDate(saved.created_at),
   };
 };
 
