@@ -41,7 +41,7 @@ import {
 import { type ConnectTokenRow, resolveConnectToken } from '../utils/connect-tokens';
 import { isManagedAuthLenderSlug } from '../workspace/managed-auth-discovery';
 import logger from '../utils/logger';
-import { connectionAccountStamp, lockOAuthAccountBinding, syncOAuthConnectionsForAuthProfile } from '../utils/oauth-connection-state';
+import { connectionAccountStamp, lockOAuthAccountBinding, OAUTH_MISSING_PERMISSIONS_ERROR_PREFIX, syncOAuthConnectionsForAuthProfile } from '../utils/oauth-connection-state';
 import {
   isPersonalCredentialKind,
   resolveOAuthAppClientCredentials,
@@ -1292,7 +1292,7 @@ async function handleOAuthCallback(
     if (tokenRow.connection_id && missingScopes.length > 0) {
       await sql`
         UPDATE connections
-        SET error_message = ${`Sign-in did not grant the required permissions: ${missingScopes.join(', ')}. Reconnect and approve all requested access.`},
+        SET error_message = ${`${OAUTH_MISSING_PERMISSIONS_ERROR_PREFIX}${missingScopes.join(', ')}. Reconnect and approve all requested access.`},
             updated_at = NOW()
         WHERE id = ${tokenRow.connection_id}
           AND organization_id = ${tokenRow.organization_id}

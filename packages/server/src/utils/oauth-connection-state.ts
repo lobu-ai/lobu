@@ -18,6 +18,8 @@ import {
 
 export const OAUTH_SCOPE_PAUSE_LAST_ERROR =
   'Required OAuth scopes are missing; reconnect the connection to grant access.';
+export const OAUTH_MISSING_PERMISSIONS_ERROR_PREFIX =
+  'Sign-in did not grant the required permissions: ';
 
 /** Serialize consent against the account owner and its existing app binding. */
 export async function lockOAuthAccountBinding(
@@ -326,6 +328,11 @@ export async function syncOAuthConnectionsForAuthProfile(
       await tx`
         UPDATE connections
         SET status = ${nextStatus},
+            error_message = CASE
+              WHEN ${nextStatus === 'active'} AND starts_with(error_message, ${OAUTH_MISSING_PERMISSIONS_ERROR_PREFIX})
+                THEN NULL
+              ELSE error_message
+            END,
             account_id = ${connectionAccountStamp(tx, { organizationId,
               connectorKey: tx`connections.connector_key`, connectionId: row.id, account: current.account_id })},
             updated_at = NOW()

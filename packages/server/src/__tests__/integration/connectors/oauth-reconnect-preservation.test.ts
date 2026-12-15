@@ -1039,30 +1039,49 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     expect(response.headers.get('location')).toContain(`/connectors/${KEY}/${s.connection.id}`);
   });
 
-  it('reconnecting through any connection that shares the account renews it for all of them', async () => {
+  it.each(['connection', 'profile'] as const)('reconnecting through a shared %s renews the account and clears only missing-permissions errors', async (target) => {
     const s = await seed();
     const sql = getTestDb();
     const second = await manageConnections({ action: 'connect', connector_key: KEY, auth_profile_slug: s.profile.slug,
       app_auth_profile_slug: s.app.slug, slug: 'synthetic-shared-account-connection' }, {} as Env, s.ctx) as { connection_id: number };
+    const unrelated = await manageConnections({ action: 'connect', connector_key: KEY, auth_profile_slug: s.profile.slug,
+      app_auth_profile_slug: s.app.slug, slug: 'synthetic-unrelated-error-connection' }, {} as Env, s.ctx) as { connection_id: number };
+    const unrelatedError = 'Synthetic upstream sync failure';
+    await sql`UPDATE connections SET error_message = ${unrelatedError} WHERE id = ${unrelated.connection_id}`;
     const ids = [s.connection.id, second.connection_id];
     await sql`UPDATE connections SET status = 'revoked' WHERE id IN (${ids[0]}, ${ids[1]})`;
+    let grantedScopes = [OLD];
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url === 'https://provider.example/token') return Response.json({ access_token: 'synthetic-renewed-token', refresh_token: 'synthetic-renewed-refresh', scope: [BASE, OLD].join(' '), expires_in: 3600 });
+      if (url === 'https://provider.example/token') return Response.json({ access_token: 'synthetic-renewed-token', refresh_token: 'synthetic-renewed-refresh', scope: grantedScopes.join(' '), expires_in: 3600 });
       if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-provider-user' });
       return originalFetch(input, init);
     }) as typeof fetch;
-    const result = await s.client.reauthenticate(second.connection_id) as { connect_url: string };
+    const partial = await s.client.reauthenticate(s.connection.id) as { connect_url: string };
+    const failed = await connectRoutes.request(`/oauth/callback?state=${new URL(partial.connect_url).pathname.split('/').at(-3)}&code=synthetic-partial-code`, {}, {} as Env);
+    expect(new URL(failed.headers.get('location')!).searchParams.get('auth_result')).toBe('failed');
+    const [pending] = await sql`SELECT status, error_message FROM connections WHERE id = ${s.connection.id}`;
+    expect(pending.status).toBe('pending_auth');
+    expect(pending.error_message).toContain(BASE);
+    // Reconciliation must retain this diagnostic while the grant is incomplete.
+    await syncOAuthConnectionsForAuthProfile(s.org.id, s.profile.id);
+    expect((await sql`SELECT error_message FROM connections WHERE id = ${s.connection.id}`)[0].error_message).toBe(pending.error_message);
+    grantedScopes = [BASE, OLD];
+    const result = await (target === 'connection'
+      ? s.client.reauthenticate(second.connection_id)
+      : manageAuthProfiles({ action: 'update_auth_profile', auth_profile_slug: s.profile.slug, reconnect: true }, {} as Env, s.ctx)) as { connect_url: string };
     const token = new URL(result.connect_url).pathname.split('/').at(-3)!;
     const response = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-code`, {}, {} as Env);
     expect(response.status).toBe(302);
     expect(response.headers.get('location')).not.toContain('auth_result=failed');
     const service = new CredentialService(sql);
     for (const id of ids) {
-      const [row] = await sql`SELECT status, auth_profile_id FROM connections WHERE id = ${id}`;
-      expect(row).toMatchObject({ status: 'active', auth_profile_id: s.profile.id });
+      const [row] = await sql`SELECT status, auth_profile_id, error_message FROM connections WHERE id = ${id}`;
+      expect(row).toMatchObject({ status: 'active', auth_profile_id: s.profile.id, error_message: null });
       expect(await service.getConnectionTokens(id, s.profile.account_id!)).toMatchObject({ accessToken: 'synthetic-renewed-token' });
     }
+    expect((await sql`SELECT status, error_message FROM connections WHERE id = ${unrelated.connection_id}`)[0])
+      .toEqual({ status: 'active', error_message: unrelatedError });
     const stamped = await sql`SELECT id FROM connections WHERE id IN (${ids[0]}, ${ids[1]}) AND account_id = ${s.profile.account_id}`;
     expect(stamped).toEqual([{ id: s.connection.id }]);
   });
