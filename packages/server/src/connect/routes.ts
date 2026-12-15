@@ -953,9 +953,15 @@ async function handleOAuthCallback(
   // Incremental grants can include sibling scopes. Store only this flow's
   // scopes on both the profile and its isolated account, which sync reads back.
   const requestedScopes = normalizeScopeList(authConfig.requestedScopes ?? authConfig.scopes);
-  const grantedScopes = normalizeScopeList(tokens.scope).filter((scope) =>
-    hasAllScopes(requestedScopes, [scope])
-  );
+  // A token response may leave `scope` out only when the grant is identical to
+  // the request (RFC 6749 section 5.1), so an absent value is this flow's full
+  // request. Reading it as an empty grant sends the connection straight back
+  // to pending_auth for every provider that follows that rule. With nothing
+  // requested the grant is the provider's default and stays unrecorded (NULL).
+  const grantedScopes =
+    tokens.scope === null
+      ? requestedScopes
+      : normalizeScopeList(tokens.scope).filter((scope) => hasAllScopes(requestedScopes, [scope]));
 
   const actorUserId = (await resolveConnectActorUserId(c, tokenRow.created_by)) ?? 'connect-flow';
 
@@ -1044,7 +1050,7 @@ async function handleOAuthCallback(
         ${tokens.accessToken},
         ${tokens.refreshToken},
         ${expiresAt},
-        ${tokens.scope === null ? null : grantedScopes.join(' ')},
+        ${tokens.scope === null && grantedScopes.length === 0 ? null : grantedScopes.join(' ')},
         NOW(), NOW()
       )
       ON CONFLICT ("providerId", "accountId") DO UPDATE SET
