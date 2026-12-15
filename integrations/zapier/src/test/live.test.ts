@@ -11,7 +11,8 @@ import {
 } from "../authentication.js";
 import { saveMemoryPerform } from "../creates/save-memory.js";
 import App from "../index.js";
-import { runScript } from "../lib/mcp.js";
+import { callTool, runScript } from "../lib/mcp.js";
+import { readMemory } from "../lib/memory.js";
 import { findMemoryPerform } from "../searches/find-memory.js";
 import {
   newMemoryPerform,
@@ -181,6 +182,37 @@ describe.runIf(live)(
         cleanedRequest: { data: {} },
       });
       expect(missing).toEqual([]);
+    });
+
+    it("reads an edited memory past its earlier version", async () => {
+      const editedContent = `The ${marker} launch review was edited to Friday.`;
+      const edited = await appTester(
+        (z: ZObject) =>
+          callTool<{ id: number }>(z, "save_memory", {
+            workspace,
+            content: editedContent,
+            title: `Launch review ${marker}`,
+            semantic_type: "decision",
+            supersedes_event_id: memoryId,
+          }),
+        { authData }
+      );
+      savedIds.push(edited.id);
+      expect(edited.id).not.toBe(memoryId);
+
+      const memory = await appTester(
+        (z: ZObject) => readMemory(z, workspace, edited.id),
+        { authData }
+      );
+      expect(memory).toMatchObject({ id: edited.id, content: editedContent });
+
+      const found = await appTester(findMemoryPerform, {
+        authData,
+        inputData: { workspace, query: `${marker} edited to Friday` },
+      });
+      expect(found.find((item) => item.id === edited.id)?.content).toBe(
+        editedContent
+      );
     });
   }
 );

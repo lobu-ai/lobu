@@ -74,7 +74,23 @@ export async function readMemories(
     title: "Read memories for Zapier",
     input: { workspace, ids },
     body: `  const ws = await client.org(input.workspace);
-  return ws.knowledge.read({ content_ids: input.ids, limit: input.ids.length });`,
+  const pending = new Set(input.ids);
+  const content = [];
+  let offset = 0;
+  while (pending.size > 0) {
+    // An id read returns each memory's whole edit history, oldest first, so
+    // the requested version can sit on a later page.
+    const result = await ws.knowledge.read({
+      content_ids: input.ids, limit: 100, offset,
+    });
+    const rows = result.content ?? [];
+    for (const row of rows) {
+      if (pending.delete(Number(row.id))) content.push(row);
+    }
+    if (!result.page?.has_more || rows.length === 0) break;
+    offset += rows.length;
+  }
+  return { content };`,
   });
   const rows = new Map(
     (result?.content ?? []).map((row) => [Number(row.id), row] as const)
