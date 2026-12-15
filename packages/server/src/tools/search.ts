@@ -41,7 +41,11 @@ import {
   connectionLinkedToBusinessEntitySql,
 } from '../authz/channel-about';
 import { entityLinkMatchSql, searchContentByText } from '../utils/content-search';
-import { INTERNAL_OPS_EXCLUSION_SQL, RECALL_BOOKKEEPING_EXCLUSION_SQL } from '../utils/content-search/sql-fragments';
+import {
+  INTERNAL_OPS_EXCLUSION_SQL,
+  operationalTrailExclusionSql,
+  RECALL_BOOKKEEPING_EXCLUSION_SQL,
+} from '../utils/content-search/sql-fragments';
 import { boundedQuery } from '../utils/bounded-read';
 import { toNumberOrUndefined } from '../utils/content-search/types';
 import { CONTENT_RECALL_SNIPPET_CHARS } from '../utils/content-read-bounds';
@@ -2026,6 +2030,7 @@ async function countSemanticPending(gate: AuthzScope, ctx: RecallContext): Promi
           AND ${needsEmbeddingSql('f', model)}
           AND ${INTERNAL_OPS_EXCLUSION_SQL}
           AND ${RECALL_BOOKKEEPING_EXCLUSION_SQL}
+          ${ctx.excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('f')}` : ''}
           AND ${readPredicate}
           ${ctx.excludeWorkspaceAudit ? `AND NOT (f.metadata ? '_lobu_workspace_audit')` : ''}
           ${visibility.sql}

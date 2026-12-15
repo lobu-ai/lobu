@@ -41,9 +41,8 @@ export function internalOpsExclusionSql(alias: string): string {
 export const INTERNAL_OPS_EXCLUSION_SQL = internalOpsExclusionSql('f');
 
 /**
- * Rows a public workspace never publishes to readers outside it: the
- * operational trail rather than knowledge. Matched on system-written columns
- * that `save_content` cannot set:
+ * What runs leave behind, matched on system-written columns that
+ * `save_content` cannot set:
  *
  *   - interactive cards — operation runs and their approvals, questions,
  *     link buttons and UI suggestions all carry an `interaction_type`;
@@ -56,18 +55,39 @@ export const INTERNAL_OPS_EXCLUSION_SQL = internalOpsExclusionSql('f');
  *   - automation receipts — `semantic_type 'change_set'`, the "applied N
  *     entities" row a window writes about itself. It is run bookkeeping, not
  *     something the workspace published.
- *
- * Unlike INTERNAL_OPS_EXCLUSION_SQL this is an access boundary: an explicit
- * semantic_type filter does not lift it.
  */
 // `interaction_type` is NOT NULL: compare the bare column so the planner uses
 // its statistics. Wrapped in COALESCE it estimated a few hundred matching rows
 // and nested-looped the anti-join (64s for a 300k-event public list read).
-export function operationalTrailExclusionSql(alias: string): string {
-  return `(${alias}.interaction_type = 'none'
+function runArtifactExclusionSql(alias: string): string {
+  return `${alias}.interaction_type = 'none'
            AND ${alias}.semantic_type IS DISTINCT FROM 'change_set'
            AND jsonb_typeof(${alias}.metadata->'notification_type') IS DISTINCT FROM 'string'
-           AND NOT EXISTS (SELECT 1 FROM notification_targets nt WHERE nt.event_id = ${alias}.id))`;
+           AND NOT EXISTS (SELECT 1 FROM notification_targets nt WHERE nt.event_id = ${alias}.id)`;
+}
+
+/**
+ * Rows a public workspace never publishes to readers outside it: the
+ * operational trail rather than knowledge. That is what runs leave behind
+ * (see {@link runArtifactExclusionSql}) and the whole `change` kind.
+ *
+ * `change` is the kind the platform writes about how a workspace is run: old
+ * and new field values, schema, feed and Automation config, token, device and
+ * member lifecycle, feed auto-pauses, and the `lobu apply` receipt that
+ * carries the applied manifest. It also names records these readers are
+ * refused, such as member records. The kind is excluded as a whole, not by one
+ * writer's stamp: the deployment receipt and the feed auto-pause row are
+ * written without the change-log stamp, and so was every row older than it.
+ * `change` is also a built-in kind a member can save ("Entity field changes
+ * and audit trail"); such a save is hidden from outside readers with the rest
+ * of the kind, never exposed.
+ *
+ * Unlike INTERNAL_OPS_EXCLUSION_SQL this is an access boundary: an explicit
+ * semantic_type filter does not lift it.
+ */
+export function operationalTrailExclusionSql(alias: string): string {
+  return `(${runArtifactExclusionSql(alias)}
+           AND ${alias}.semantic_type IS DISTINCT FROM 'change')`;
 }
 
 /**
@@ -90,7 +110,7 @@ function changeLogExclusionSql(alias: string): string {
 }
 
 /**
- * Run bookkeeping that recall leaves out by default: the operational trail
+ * Run bookkeeping that recall leaves out by default: what runs leave behind
  * (interactive cards, notifications, Automation receipts) plus the platform
  * change log. Their titles name the entities they touched ("Entity updated:
  * band, health, …", "Review task field: Draft"), so they title-match ahead of
@@ -99,12 +119,13 @@ function changeLogExclusionSql(alias: string): string {
  * A discovery filter like INTERNAL_OPS_EXCLUSION_SQL, not an access boundary:
  * an explicit semantic_type filter lifts it.
  */
-export const RECALL_BOOKKEEPING_EXCLUSION_SQL = `(${operationalTrailExclusionSql('f')}
+export const RECALL_BOOKKEEPING_EXCLUSION_SQL = `(${runArtifactExclusionSql('f')}
            AND ${changeLogExclusionSql('f')})`;
 
 const CONTEXT_CASE_SQL = `
         CASE
           WHEN f.origin_parent_id IS NOT NULL
+            AND p.id IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM result_set rs2 JOIN current_event_records f2 ON rs2.id = f2.id WHERE f2.origin_id = f.origin_parent_id)
           THEN jsonb_build_object(
             'author_name', p.author_name,
@@ -118,6 +139,7 @@ const CONTEXT_CASE_SQL = `
         END as parent_context,
         CASE
           WHEN tm.depth > 0
+            AND root.id IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM result_set rs2 JOIN current_event_records f2 ON rs2.id = f2.id WHERE f2.origin_id = tm.root_origin_id)
           THEN jsonb_build_object(
             'author_name', root.author_name,
@@ -140,27 +162,31 @@ const FINAL_JOINS_WITH_CLASSIFICATIONS_SQL = `${FINAL_JOINS_SQL}
       LEFT JOIN latest_classifications lc_all ON lc_all.event_id = f.id
       LEFT JOIN classify_facet fcl_all ON lc_all.classifier_id = fcl_all.id`;
 
-const PARENT_ROOT_JOINS_SQL = `
+function parentRootJoinsSql(excludeOperationalTrail: boolean): string {
+  return `
       LEFT JOIN LATERAL (
-        SELECT p.author_name, p.title, p.payload_text, p.occurred_at, p.source_url, p.score
+        SELECT p.id, p.author_name, p.title, p.payload_text, p.occurred_at, p.source_url, p.score
         FROM current_event_records p
         WHERE f.connection_id IS NOT NULL
           AND f.origin_parent_id IS NOT NULL
           AND p.connection_id = f.connection_id
           AND p.origin_id = f.origin_parent_id
+          ${excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('p')}` : ''}
         ORDER BY p.occurred_at DESC NULLS LAST, p.id DESC
         LIMIT 1
       ) p ON true
       LEFT JOIN LATERAL (
-        SELECT root.author_name, root.title, root.occurred_at, root.source_url, root.score
+        SELECT root.id, root.author_name, root.title, root.occurred_at, root.source_url, root.score
         FROM current_event_records root
         WHERE f.connection_id IS NOT NULL
           AND tm.depth > 0
           AND root.connection_id = f.connection_id
           AND root.origin_id = tm.root_origin_id
+          ${excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('root')}` : ''}
         ORDER BY root.occurred_at DESC NULLS LAST, root.id DESC
         LIMIT 1
       ) root ON true`;
+}
 
 const BASE_COLUMNS_SQL = `f.id, f.entity_ids, f.connection_id, f.feed_id, f.feed_key, f.automation_id, fd.display_name as feed_name, ${automationNameColumn('f')} as automation_name, ${boundedPayloadTextSql('f')}, f.title, f.author_name, f.source_url, f.occurred_at, f.semantic_type,
           f.connector_key as platform, f.origin_id, f.origin_parent_id, f.score, f.metadata, f.payload_type, ${boundedJsonSql('f', 'payload_data')}, ${boundedJsonSql('f', 'payload_template')}, ${boundedAttachmentsSql('f')}, f.origin_type,
@@ -176,6 +202,7 @@ export function buildFinalSelect(opts: {
   withClassifications: boolean;
   extraColumns?: string;
   orderBy: string;
+  excludeOperationalTrail?: boolean;
 }): string {
   const classificationCol = opts.withClassifications
     ? CLASSIFICATION_COLUMNS_SQL
@@ -192,7 +219,7 @@ export function buildFinalSelect(opts: {
 ${CONTEXT_CASE_SQL}
       FROM result_set rs
       JOIN current_event_records f ON f.id = rs.id${joins}
-${PARENT_ROOT_JOINS_SQL}
+${parentRootJoinsSql(opts.excludeOperationalTrail ?? false)}
       ORDER BY ${opts.orderBy}`;
 }
 

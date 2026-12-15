@@ -726,12 +726,14 @@ export async function searchContentBySingleQuery(
       ? `, ${RECALL_SNIPPET_SQL} AS recall_snippet`
       : ''),
     orderBy: orderByExpr,
+    excludeOperationalTrail: options.exclude_operational_trail,
   });
 
   const searchThreadCteSql = buildThreadMetaCteSql(
     '$2',
     'result_set',
-    searchEntityLinkSqlForP
+    searchEntityLinkSqlForP,
+    options.exclude_operational_trail
   );
   const latestClassificationsCteSql = buildLatestClassificationsCteSql();
   const ctes = needClassifications
