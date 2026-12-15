@@ -401,7 +401,13 @@ describe('MCP active transport lifetime', () => {
       const decoder = new TextDecoder();
       let json = '';
       for (let tick = 0; tick < 9; tick++) {
-        if (tick) await vi.advanceTimersByTimeAsync(15_000);
+        if (tick) {
+          // Advancing the interval clock doesn't drain Postgres I/O. Observe
+          // each renewal before testing that cancellation stops future ones.
+          await ageRow();
+          await vi.advanceTimersByTimeAsync(15_000);
+          await expectRefreshed();
+        }
         const chunk = decoder.decode((await reader.read()).value);
         expect(chunk).toMatch(/^[ \r\n\t]+$/);
         json += chunk;
