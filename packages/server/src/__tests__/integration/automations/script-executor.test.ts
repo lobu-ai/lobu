@@ -915,7 +915,7 @@ describe('Automation script executor', () => {
     const [run] = await sql`SELECT status, error_message FROM runs WHERE id = ${runId}`;
     expect(run).toMatchObject({ status: 'completed', error_message: null });
     const [saved] = await sql`SELECT metadata FROM events WHERE organization_id = ${workspace.org.id} AND title = 'Synthetic split emoji'`;
-    expect(saved!.metadata.snapshot).toEqual({ posts: [{ text: 'fire �' }] });
+    expect(saved!.metadata.snapshot).toEqual({ posts: [{ text: 'fire \uFFFD' }] });
   });
 
   it('runs preparation through the real durable task queue before admitting analysis', async () => {

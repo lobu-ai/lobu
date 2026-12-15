@@ -11,8 +11,8 @@ describe("toPgText", () => {
   });
 
   it("replaces a lone surrogate jsonb rejects but keeps a whole emoji", () => {
-    expect(toPgText("fire 🔥".slice(0, 6))).toBe("fire �");
-    expect(toPgText("🔥".slice(1) + " fire 🔥")).toBe("� fire 🔥");
+    expect(toPgText("fire 🔥".slice(0, 6))).toBe("fire \uFFFD");
+    expect(toPgText("🔥".slice(1) + " fire 🔥")).toBe("\uFFFD fire 🔥");
   });
 
   it("leaves other control chars (e.g. the jsonb-safe SOH delimiter) intact", () => {
