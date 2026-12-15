@@ -770,13 +770,16 @@ function createServerForContext(
         : formatToolResult(name, publicResult, { includeRawJson: false });
       // A direct client learns here, about once a minute, what is waiting for
       // it: as `structuredContent.attention` for clients that read structured
-      // results, and as a text line for those that read content. Managed
+      // results, and as a text line for those that read content. The line
+      // ends the result's own text block instead of taking a block of its
+      // own: a host that hands its model a single text block of a result
+      // would otherwise deliver the notice in place of the result. Managed
       // agents run inside the work itself, and raw-JSON callers are internal
       // machine clients that parse the first block. A bare account session
       // has no workspace of its own, so it covers each workspace the call
       // acted in.
       const attention = rawJson ? [] : await readAttentionFor(callAuthCtx, actedIn);
-      const noticeContent = attention.map((entry) => ({ type: 'text' as const, text: describeAttention(entry) }));
+      const content = [{ type: 'text' as const, text: withAttentionNotice(text, attention) }, ...attachedContent];
       // When the tool declares an `outputSchema`, also return the result as
       // `structuredContent` (MCP spec: declaring outputSchema implies the result
       // is structured — and a spec-compliant client validates it against the
@@ -834,7 +837,7 @@ function createServerForContext(
         const structured = validateToolResult(tool.outputSchema, publicResult);
         if (structured !== null) {
           return {
-            content: [{ type: 'text' as const, text }, ...attachedContent, ...noticeContent],
+            content,
             structuredContent: {
               ...(structured as Record<string, unknown>),
               ...(attention.length > 0 && { attention }),
@@ -848,7 +851,7 @@ function createServerForContext(
         logger.error({ tool_name: name }, '[mcp] Tool result did not match its output schema');
       }
       return {
-        content: [{ type: 'text' as const, text }, ...attachedContent, ...noticeContent],
+        content,
         _meta: resultMeta,
         ...(softError ? { isError: true } : {}),
       };
@@ -1123,6 +1126,12 @@ async function readAttentionFor(
     }
   }
   return entries;
+}
+
+/** A tool result's text, followed by one line per workspace with something waiting. */
+function withAttentionNotice(text: string, attention: AttentionEntry[]): string {
+  if (attention.length === 0) return text;
+  return `${text}\n\n${attention.map(describeAttention).join('\n')}`;
 }
 
 /**

@@ -463,10 +463,17 @@ describe('external Automation activity', () => {
       ...(options.agentId && { agentId: options.agentId }),
     } satisfies McpSession;
   }
+  /** The text of a tool result, which is a single block: some hosts hand their model only one. */
+  function resultText(response: { result: { content: Array<{ type: string; text?: string }> } }): string {
+    const texts = response.result.content.filter((block) => block.type === 'text').map((block) => block.text);
+    expect(texts).toHaveLength(1);
+    return texts[0]!;
+  }
   /**
    * What a tool call says is waiting in the test workspace. Clients read either
    * structured results or text content, so both must say it, and the
    * structured result must still match the output schema the tool advertises.
+   * In text it is a line after the result, inside the result's own block.
    */
   async function attention(session: McpSession, call: { name: string; arguments: Record<string, unknown> } =
     { name: 'query_sql', arguments: { sql: 'SELECT 1 AS one' } }): Promise<AttentionEntry | null> {
@@ -478,9 +485,10 @@ describe('external Automation activity', () => {
     const validate = addFormats(new Ajv({ strict: false })).compile(advertised);
     expect(validate(structured), JSON.stringify(validate.errors)).toBe(true);
     const entry = structured.attention?.find((item) => item.workspace === orgSlug) ?? null;
-    const blocks = response.result.content as Array<{ type: string; text: string }>;
-    const line = blocks.slice(1).find((block) => block.text.startsWith(`Lobu (${orgSlug}):`))?.text ?? null;
-    expect(line).toBe(entry && describeAttention(entry));
+    const lines = resultText(response).split('\n');
+    const at = lines.findIndex((line) => line.startsWith(`Lobu (${orgSlug}):`));
+    expect(at < 0 ? null : lines[at]).toBe(entry && describeAttention(entry));
+    if (entry) expect(at).toBeGreaterThan(0);
     return entry;
   }
   const waiting = (automations_due: number, unread_notifications: number) =>
@@ -504,6 +512,12 @@ describe('external Automation activity', () => {
     const first = await createExternal();
     expect(await attention(owner)).toBeNull();
     expect(await attention(await fresh())).toEqual(waiting(1, 0));
+    // The rows and the notice reach a host that keeps one text block.
+    const rows = await mcpRequest('tools/call',
+      { name: 'query_sql', arguments: { sql: `SELECT 'synthetic-row' AS marker` } }, await fresh());
+    expect(resultText(rows)).toContain('synthetic-row');
+    expect(resultText(rows)).toContain(describeAttention(waiting(1, 0)));
+    expect(rows.result.structuredContent.attention).toEqual([waiting(1, 0)]);
 
     const { eventId } = await createNotificationForUsers([ctx.userId!], {
       organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic attention notice' });
