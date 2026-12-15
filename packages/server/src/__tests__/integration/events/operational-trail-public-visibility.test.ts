@@ -9,17 +9,28 @@
  * must not get those rows from any read path: the public page bootstrap and
  * its counts, get_content list / exact-ID / query reads (the public REST
  * search), and search_memory recall. Members keep seeing them.
+ *
+ * The same boundary covers the platform change log. A signed-out reader could
+ * list every "Entity updated", config and lifecycle row of a public workspace,
+ * including the ones about member records, which those readers are refused:
+ * "Entity updated: name" carried a member's old and new name and a link row
+ * named the member's record. What a member saves stays public, although every
+ * save is bound to its author's member record.
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';
 import { createNotificationForUsers, deleteNotification } from '../../../notifications/service';
+import type { Env } from '../../../index';
 import { buildPublicPageModel } from '../../../public-pages';
+import { buildClientSDK } from '../../../sandbox/client-sdk';
 import { getContent } from '../../../tools/get_content';
 import type { ToolContext } from '../../../tools/registry';
 import { resolvePath } from '../../../tools/resolve_path';
 import { search } from '../../../tools/search';
 import { searchContentByText } from '../../../utils/content-search';
 import { getEnvFromProcess } from '../../../utils/env';
+import { recordLifecycleEvent } from '../../../utils/insert-event';
+import { ensureMemberEntity } from '../../../utils/member-entity';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -28,6 +39,7 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
+  ownerToolContext,
   seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
@@ -44,6 +56,8 @@ describe('operational trail > public-read exclusion', () => {
   let approvalNoticeId: number;
   let unboundOperationCardId: number;
   let trailIds: number[];
+  let opsChangeIds: number[];
+  let memberSavedNoteId: number;
 
   function anonymousCtx(): ToolContext {
     return {
@@ -207,11 +221,91 @@ describe('operational trail > public-read exclusion', () => {
     await sql`
       INSERT INTO notification_targets (event_id, user_id) VALUES (${approvalNoticeId}, ${alice.id})
     `;
+
+    // The platform change log, written by the product's own writers: a
+    // member's record edited and linked through the SDK (the edit row names
+    // the member, the link row names the member's record), an edit to a
+    // record these readers can open, the config row for the new relationship
+    // type, and a lifecycle row that has no record link at all, only the
+    // member's name in its title.
+    const ownerUser = await createTestUser({ email: 'owner-operational-trail@example.com' });
+    await addUserToOrganization(ownerUser.id, org.id, 'owner');
+    await ensureMemberEntity({
+      organizationId: org.id,
+      userId: alice.id,
+      name: 'Alice Warehouse',
+      email: 'alice-operational-trail@example.com',
+      role: 'member',
+    });
+    const [memberRecord] = await sql<{ id: number }[]>`
+      SELECT e.id FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
+      WHERE e.organization_id = ${org.id} AND et.slug = '$member' AND e.deleted_at IS NULL
+    `;
+    const memberRecordId = Number(memberRecord.id);
+    const owner = buildClientSDK(
+      { ...ownerToolContext(org.id, ownerUser.id), tokenType: 'session' },
+      {} as Env
+    );
+    await owner.entities.update({ entity_id: memberRecordId, name: 'Alice Warehouse Lead' });
+    await owner.entities.update({ entity_id: entity.id, content: 'Warehouse market overview' });
+    await owner.entitySchema.createRelType({ slug: 'managed_by', name: 'Managed by' });
+    await owner.entities.link({
+      from_entity_id: entity.id,
+      to_entity_id: memberRecordId,
+      relationship_type_slug: 'managed_by',
+    });
+    await recordLifecycleEvent(
+      {
+        organizationId: org.id,
+        entityType: 'member',
+        op: 'created',
+        entityId: alice.id,
+        summary: 'Member "Alice Warehouse" added',
+      },
+      sql
+    );
+    const changeLog = await sql<{ id: number; event_type: string; category: string | null }[]>`
+      SELECT id, metadata->>'_lobu_event_type' AS event_type, metadata->>'category' AS category
+      FROM events
+      WHERE organization_id = ${org.id} AND metadata ? '_lobu_event_type'
+      ORDER BY id
+    `;
+    expect(changeLog.map((row) => row.event_type)).toEqual(
+      expect.arrayContaining([
+        'entity.updated',
+        'relationship.linked',
+        'relationship-type.created',
+        'member.created',
+      ])
+    );
+    // Config and lifecycle rows stay out of a member's default list; members
+    // reach them with an explicit semantic_type filter.
+    const isOps = (row: { category: string | null }) =>
+      row.category === 'config' || row.category === 'lifecycle';
+    opsChangeIds = changeLog.filter(isOps).map((row) => Number(row.id));
+    trailIds.push(...changeLog.filter((row) => !isOps(row)).map((row) => Number(row.id)));
+
+    // What the member saves is knowledge, and the save is bound to her record.
+    const member = buildClientSDK(
+      { ...ownerToolContext(org.id, alice.id), memberRole: 'member', tokenType: 'session' },
+      {} as Env
+    );
+    const saved = (await member.knowledge.save({
+      entity_ids: [entity.id],
+      title: 'Warehouse vacancy fell to 3%',
+      content: 'Warehouse vacancy fell to 3% in the north zone.',
+    })) as { id: number };
+    memberSavedNoteId = Number(saved.id);
+    const [savedRow] = await sql<{ bound: boolean }[]>`
+      SELECT ${memberRecordId} = ANY(entity_ids) AS bound FROM events WHERE id = ${memberSavedNoteId}
+    `;
+    expect(savedRow.bound).toBe(true);
   });
 
   function expectKnowledgeOnly(ids: Set<number>) {
     expect(ids.has(knowledgeId)).toBe(true);
-    for (const id of trailIds) expect(ids.has(id)).toBe(false);
+    expect(ids.has(memberSavedNoteId)).toBe(true);
+    for (const id of [...trailIds, ...opsChangeIds]) expect(ids.has(id)).toBe(false);
   }
 
   it('member sees the operational trail (list, bootstrap)', async () => {
@@ -219,21 +313,25 @@ describe('operational trail > public-read exclusion', () => {
     expect(ids.has(knowledgeId)).toBe(true);
     for (const id of trailIds) expect(ids.has(id)).toBe(true);
 
+    const changes = await listIds(memberCtx(), { semantic_type: ['change'] });
+    expect(opsChangeIds).toHaveLength(2);
+    for (const id of opsChangeIds) expect(changes.has(id)).toBe(true);
+
     const boot = await bootstrap(memberCtx());
-    expect(boot.ids.has(operationCardId)).toBe(true);
-    expect(boot.total).toBe(6);
+    expect(trailIds.some((id) => boot.ids.has(id))).toBe(true);
+    expect(boot.total).toBe(trailIds.length + 2);
   });
 
   it.each(publicReaders)('%s org-home bootstrap lists and counts knowledge only', async (_, ctx) => {
     const boot = await bootstrap(ctx());
     expectKnowledgeOnly(boot.ids);
-    expect(boot.total).toBe(1);
+    expect(boot.total).toBe(2);
   });
 
   it.each(publicReaders)('%s entity-page bootstrap lists and counts knowledge only', async (_, ctx) => {
     const boot = await bootstrap(ctx(), `/${org.slug}/${entity.entity_type}/${entity.name.toLowerCase().replace(/\s+/g, '-')}`);
     expectKnowledgeOnly(boot.ids);
-    expect(boot.total).toBe(1);
+    expect(boot.total).toBe(2);
   });
 
   it.each(publicReaders)('%s get_content org-wide list excludes the trail', async (_, ctx) => {
@@ -245,7 +343,9 @@ describe('operational trail > public-read exclusion', () => {
   });
 
   it.each(publicReaders)('%s exact-ID read excludes the trail', async (_, ctx) => {
-    expectKnowledgeOnly(await listIds(ctx(), { content_ids: [knowledgeId, ...trailIds] }));
+    expectKnowledgeOnly(
+      await listIds(ctx(), { content_ids: [knowledgeId, memberSavedNoteId, ...opsChangeIds, ...trailIds] })
+    );
   });
 
   it.each(publicReaders)('%s query read (public REST search) excludes the trail', async (_, ctx) => {
@@ -253,8 +353,8 @@ describe('operational trail > public-read exclusion', () => {
   });
 
   it.each(publicReaders)('%s cannot lift the boundary with a semantic_type filter', async (_, ctx) => {
-    const ids = await listIds(ctx(), { semantic_type: ['operation', 'connector_operation_approval'] });
-    for (const id of trailIds) expect(ids.has(id)).toBe(false);
+    const ids = await listIds(ctx(), { semantic_type: ['operation', 'connector_operation_approval', 'change'] });
+    for (const id of [...trailIds, ...opsChangeIds]) expect(ids.has(id)).toBe(false);
   });
 
   it.each(publicReaders)('%s search_memory recall excludes the trail', async (_, ctx) => {
@@ -264,7 +364,7 @@ describe('operational trail > public-read exclusion', () => {
       ctx()
     );
     const ids = new Set((result.content ?? []).map((c) => c.id));
-    for (const id of trailIds) expect(ids.has(id)).toBe(false);
+    for (const id of [...trailIds, ...opsChangeIds]) expect(ids.has(id)).toBe(false);
   });
 
   it('search path honours exclude_operational_trail', async () => {
@@ -278,7 +378,7 @@ describe('operational trail > public-read exclusion', () => {
     });
     const ids = filtered.content.map((r) => Number(r.id));
     expect(ids).toContain(knowledgeId);
-    for (const id of trailIds) expect(ids).not.toContain(id);
+    for (const id of [...trailIds, ...opsChangeIds]) expect(ids).not.toContain(id);
   });
 
   it.each([
@@ -295,7 +395,15 @@ describe('operational trail > public-read exclusion', () => {
     // serialized window.__LOBU_PUBLIC_BOOTSTRAP__ payload.
     const served = `${model?.bodyHtml}\n${JSON.stringify(model?.bootstrap)}`;
     expect(served).toContain('Warehouse rents rose 4% in Q3');
-    for (const leaked of ['send_message', 'needs approval', 'evaluate — rejected', 'Automation applied']) {
+    for (const leaked of [
+      'send_message',
+      'needs approval',
+      'evaluate — rejected',
+      'Automation applied',
+      'Entity updated',
+      'Relationship linked',
+      'Member "Alice',
+    ]) {
       expect(served).not.toContain(leaked);
     }
   });

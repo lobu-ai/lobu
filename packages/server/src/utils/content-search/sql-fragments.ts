@@ -56,6 +56,11 @@ export const INTERNAL_OPS_EXCLUSION_SQL = internalOpsExclusionSql('f');
  *   - automation receipts — `semantic_type 'change_set'`, the "applied N
  *     entities" row a window writes about itself. It is run bookkeeping, not
  *     something the workspace published.
+ *   - the platform change log — every `<subject>.<op>` row (see
+ *     {@link changeLogExclusionSql}). It records how the workspace is run:
+ *     old and new field values, feed and Automation config, token, device and
+ *     member lifecycle. It also names records these readers are refused, such
+ *     as member records.
  *
  * Unlike INTERNAL_OPS_EXCLUSION_SQL this is an access boundary: an explicit
  * semantic_type filter does not lift it.
@@ -67,6 +72,7 @@ export function operationalTrailExclusionSql(alias: string): string {
   return `(${alias}.interaction_type = 'none'
            AND ${alias}.semantic_type IS DISTINCT FROM 'change_set'
            AND jsonb_typeof(${alias}.metadata->'notification_type') IS DISTINCT FROM 'string'
+           AND ${changeLogExclusionSql(alias)}
            AND NOT EXISTS (SELECT 1 FROM notification_targets nt WHERE nt.event_id = ${alias}.id))`;
 }
 
@@ -90,17 +96,16 @@ function changeLogExclusionSql(alias: string): string {
 }
 
 /**
- * Run bookkeeping that recall leaves out by default: the operational trail
- * (interactive cards, notifications, Automation receipts) plus the platform
- * change log. Their titles name the entities they touched ("Entity updated:
- * band, health, …", "Review task field: Draft"), so they title-match ahead of
- * the memory a query is after.
+ * Run bookkeeping that recall leaves out by default: the same rows as the
+ * operational trail (interactive cards, notifications, Automation receipts,
+ * the platform change log). Their titles name the entities they touched
+ * ("Entity updated: band, health, …", "Review task field: Draft"), so they
+ * title-match ahead of the memory a query is after.
  *
- * A discovery filter like INTERNAL_OPS_EXCLUSION_SQL, not an access boundary:
- * an explicit semantic_type filter lifts it.
+ * Here it is a discovery filter like INTERNAL_OPS_EXCLUSION_SQL, not an access
+ * boundary: an explicit semantic_type filter lifts it for a member.
  */
-export const RECALL_BOOKKEEPING_EXCLUSION_SQL = `(${operationalTrailExclusionSql('f')}
-           AND ${changeLogExclusionSql('f')})`;
+export const RECALL_BOOKKEEPING_EXCLUSION_SQL = operationalTrailExclusionSql('f');
 
 const CONTEXT_CASE_SQL = `
         CASE
