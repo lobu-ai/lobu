@@ -679,7 +679,7 @@ describe('OAuth-protected MCP connector installation', () => {
 
     const callbackResponse = await connectRoutes.request(
       `/oauth/callback?state=${encodeURIComponent(
-        String((signIn as { connect_token: string }).connect_token)
+        authorizeUrl.searchParams.get('state')!
       )}&code=approved-code`
     );
     expect(callbackResponse.status).toBe(302);
