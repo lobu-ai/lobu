@@ -2,6 +2,8 @@ import { expect, test } from 'bun:test';
 import { syntheticImage } from '../../../../../scripts/__tests__/fixtures/synthetic-image';
 import { MAX_TOOL_IMAGE_BYTES, MAX_TOOL_IMAGES } from '@lobu/plugin-toolkit';
 import { mcpImagesForResourceLinks, mcpResourceLinksForSdkReturnValue } from '../../mcp-media-resources';
+import { describeAttention } from '../../mcp-attention-notice';
+import { withAttachedTextAndAttention } from '../../mcp-handler';
 
 function result(id = 42) {
   return { action: 'get_run', run: { id, output: { attachments: [{ artifact_id: 'synthetic-artifact', filename: 'shot.png', mime_type: 'image/png', size_bytes: 100 }] } } };
@@ -44,6 +46,36 @@ test.each(['missing', 'invalid', 'denied'])('reports %s images without retrying 
   expect(content.some(part => part.type === 'image')).toBe(false);
   expect(JSON.stringify(content)).toContain('Image not delivered');
   expect(JSON.stringify(content)).not.toContain('private error detail');
+});
+
+test('keeps the result text in one block with attached image notes folded in', async () => {
+  const payload = 'synthetic payload';
+  const data = syntheticImage().bytes.toString('base64');
+  const image = { type: 'image' as const, mimeType: 'image/png', data };
+  const link = links()[0]!;
+  const secondLink = { ...link, uri: 'lobu://run/42/attachment/1' };
+
+  expect(withAttachedTextAndAttention(payload, [], [])).toEqual([{ type: 'text', text: payload }]);
+
+  const undelivered = await mcpImagesForResourceLinks([link], async () => null);
+  const note = undelivered.find((block): block is { type: 'text'; text: string } => block.type === 'text')!.text;
+  expect(withAttachedTextAndAttention(payload, undelivered, [])).toEqual([
+    { type: 'text', text: `${payload}\n${note}` },
+  ]);
+
+  const attached = await mcpImagesForResourceLinks([link, secondLink], async (uri) =>
+    uri === link.uri ? { contents: [{ mimeType: 'image/png', blob: data }] } : null);
+  const mixedNote = attached.find((block): block is { type: 'text'; text: string } => block.type === 'text')!.text;
+  expect(withAttachedTextAndAttention(payload, attached, [])).toEqual([
+    { type: 'text', text: `${payload}\n${mixedNote}` },
+    image,
+  ]);
+
+  const attention = { workspace: 'synthetic-workspace', automations_due: 1, unread_notifications: 0 };
+  expect(withAttachedTextAndAttention(payload, attached, [attention])).toEqual([
+    { type: 'text', text: `${payload}\n${mixedNote}\n\n${describeAttention(attention)}` },
+    image,
+  ]);
 });
 
 test('does not read foreign URLs, oversize artifacts, duplicate links or unlimited failures', async () => {

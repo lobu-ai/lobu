@@ -25,6 +25,7 @@ import {
   McpError,
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
+  type CallToolResult,
   type Notification as McpNotification,
   type Request as McpRequest,
   type Result as McpResult,
@@ -779,7 +780,9 @@ function createServerForContext(
       // has no workspace of its own, so it covers each workspace the call
       // acted in.
       const attention = rawJson ? [] : await readAttentionFor(callAuthCtx, actedIn);
-      const content = [{ type: 'text' as const, text: withAttentionNotice(text, attention) }, ...attachedContent];
+      const content = rawJson
+        ? [{ type: 'text' as const, text }, ...attachedContent]
+        : withAttachedTextAndAttention(text, attachedContent, attention);
       // When the tool declares an `outputSchema`, also return the result as
       // `structuredContent` (MCP spec: declaring outputSchema implies the result
       // is structured — and a spec-compliant client validates it against the
@@ -1132,6 +1135,25 @@ async function readAttentionFor(
 function withAttentionNotice(text: string, attention: AttentionEntry[]): string {
   if (attention.length === 0) return text;
   return `${text}\n\n${attention.map(describeAttention).join('\n')}`;
+}
+
+/**
+ * A result's one text block: payload, then any attached text notes on their
+ * own lines, then attention lines. Image and resource_link blocks stay after
+ * it in their original order. Some hosts hand the model only one text block,
+ * so a separate note block would replace the payload.
+ */
+export function withAttachedTextAndAttention(
+  text: string,
+  attachedContent: CallToolResult['content'],
+  attention: AttentionEntry[]
+): CallToolResult['content'] {
+  const notes = attachedContent.flatMap(block => block.type === 'text' ? [block.text] : []);
+  const withNotes = notes.length === 0 ? text : `${text}\n${notes.join('\n')}`;
+  return [
+    { type: 'text', text: withAttentionNotice(withNotes, attention) },
+    ...attachedContent.filter(block => block.type !== 'text'),
+  ];
 }
 
 /**
