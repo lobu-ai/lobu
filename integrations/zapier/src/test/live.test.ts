@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createAppTester, type ZObject } from "zapier-platform-core";
 import { getProfile, refreshAccessToken } from "../authentication.js";
 import { saveMemoryPerform } from "../creates/save-memory.js";
@@ -16,7 +16,9 @@ import { listWorkspaces } from "../triggers/workspaces.js";
  *   LOBU_REFRESH_TOKEN  its refresh token
  *   LOBU_WORKSPACE      a workspace id the token was granted
  *   CLIENT_ID, CLIENT_SECRET  the OAuth client, for the refresh test
- * Memories it saves are deleted at the end.
+ *   LOBU_ADMIN_TOKEN    a token with admin access to the same workspace, to
+ *                       change its memory kinds, which this app cannot do
+ * Memories it saves are deleted and the memory kinds restored at the end.
  */
 const env = process.env;
 const live = Boolean(
@@ -25,7 +27,8 @@ const live = Boolean(
     env.LOBU_REFRESH_TOKEN &&
     env.LOBU_WORKSPACE &&
     env.CLIENT_ID &&
-    env.CLIENT_SECRET
+    env.CLIENT_SECRET &&
+    env.LOBU_ADMIN_TOKEN
 );
 
 const appTester = createAppTester(App);
@@ -36,23 +39,67 @@ const authData = {
 };
 const savedIds: number[] = [];
 
+/** The kinds save_memory accepts in a workspace, or null for any kind. */
+type MemoryKinds = Record<string, unknown> | null;
+
+function setMemoryKinds(kinds: MemoryKinds) {
+  return appTester(
+    (z: ZObject) =>
+      runScript(z, {
+        tool: "run_sdk",
+        title: "Set memory kinds for a Zapier test",
+        input: { workspace, kinds },
+        body: `  const ws = await client.org(input.workspace);
+  return ws.entitySchema.updateType({ slug: "$member", event_kinds: input.kinds });`,
+      }),
+    { authData: { access_token: env.LOBU_ADMIN_TOKEN ?? "" } }
+  );
+}
+
+/**
+ * Records Lobu keeps for itself that, like saved memories, have no
+ * connection: one per tool call (this poll's own included) and the change log.
+ */
+function platformRecords(memories: Array<{ kind: string | null }>) {
+  return memories.filter(({ kind }) => kind === "audit" || kind === "change");
+}
+
 describe.runIf(live)(
   "Lobu app against a live server",
   { timeout: 60_000 },
   () => {
-    afterAll(async () => {
-      if (savedIds.length === 0) return;
-      await appTester(
+    let originalKinds: MemoryKinds | undefined;
+
+    beforeAll(async () => {
+      originalKinds = await appTester(
         (z: ZObject) =>
-          runScript(z, {
-            tool: "run_sdk",
-            title: "Delete Zapier test memories",
-            input: { workspace, ids: savedIds },
+          runScript<MemoryKinds>(z, {
+            tool: "query_sdk",
+            title: "Read memory kinds for a Zapier test",
+            input: { workspace },
             body: `  const ws = await client.org(input.workspace);
-  return ws.knowledge.delete({ content_ids: input.ids });`,
+  const { entity_type } = await ws.entitySchema.getType("$member");
+  return entity_type.event_kinds;`,
           }),
         { authData }
       );
+    });
+
+    afterAll(async () => {
+      if (savedIds.length > 0) {
+        await appTester(
+          (z: ZObject) =>
+            runScript(z, {
+              tool: "run_sdk",
+              title: "Delete Zapier test memories",
+              input: { workspace, ids: savedIds },
+              body: `  const ws = await client.org(input.workspace);
+  return ws.knowledge.delete({ content_ids: input.ids });`,
+            }),
+          { authData }
+        );
+      }
+      if (originalKinds !== undefined) await setMemoryKinds(originalKinds);
     });
 
     it("tests the connection and returns the email for its label", async () => {
@@ -195,6 +242,43 @@ describe.runIf(live)(
       savedIds.push(saved.id);
       expect(saved.content).toBe(large);
       expect(saved.source_url).toBe(sourceUrl);
+    });
+
+    it("polls saved memories, not tool calls, when any kind is accepted", async () => {
+      await setMemoryKinds(null);
+      const saved = await appTester(saveMemoryPerform, {
+        authData,
+        inputData: { workspace, content: `The ${marker} any-kind note.` },
+      });
+      savedIds.push(saved.id);
+
+      const recent = await appTester(newMemoryPerform, {
+        authData,
+        inputData: { workspace },
+      });
+      expect(recent[0]).toMatchObject({ id: String(saved.id), kind: "note" });
+      expect(platformRecords(recent)).toEqual([]);
+    });
+
+    it("polls a memory saved with a kind the workspace added", async () => {
+      const kind = `zapier_live_${Date.now()}`;
+      await setMemoryKinds({
+        ...originalKinds,
+        [kind]: { description: "A kind added by the Zapier live test" },
+      });
+      const saved = await appTester(saveMemoryPerform, {
+        authData,
+        inputData: { workspace, content: `The ${marker} custom note.`, kind },
+      });
+      savedIds.push(saved.id);
+      expect(saved.kind).toBe(kind);
+
+      const recent = await appTester(newMemoryPerform, {
+        authData,
+        inputData: { workspace },
+      });
+      expect(recent[0]).toMatchObject({ id: String(saved.id), kind });
+      expect(platformRecords(recent)).toEqual([]);
     });
   }
 );

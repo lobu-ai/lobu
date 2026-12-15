@@ -1,7 +1,7 @@
 import type { ZObject } from "zapier-platform-core";
 import { runScript } from "./mcp.js";
 
-/** The memory kinds every Lobu workspace accepts (save_memory's contract). */
+/** The built-in memory kinds (save_memory's contract). */
 export const MEMORY_KINDS = [
   "note",
   "fact",
@@ -121,16 +121,26 @@ export async function listRecentMemories(
   workspace: string,
   limit: number
 ): Promise<Memory[]> {
-  // shortcut: built-in kinds only and the newest 50 by date, so custom kinds
-  // never trigger and a backdated save can miss the window,
+  // shortcut: the newest 50 by date, so a backdated save can miss the window,
+  // and a workspace that accepts any kind polls only the built-in kinds,
   // upgrade when knowledge.read can list saved memories by stored order
   const ids = await runScript<number[]>(z, {
     tool: "query_sdk",
     title: "List recent memories for Zapier",
-    input: { workspace, kinds: MEMORY_KINDS, limit },
+    input: { workspace, builtInKinds: MEMORY_KINDS, limit },
     body: `  const ws = await client.org(input.workspace);
+  // The kinds save_memory accepts here, less the two Lobu writes for itself
+  // without a connection: one audit record per tool call, this poll's
+  // included, and the change log. A workspace without a list accepts any
+  // kind, but an unfiltered page fills with those records.
+  const { entity_type } = await ws.entitySchema.getType("$member");
+  const registry = entity_type?.event_kinds;
+  const kinds = registry
+    ? Object.keys(registry).filter((kind) => kind !== "audit" && kind !== "change")
+    : input.builtInKinds;
+  if (kinds.length === 0) return [];
   const result = await ws.knowledge.read({
-    semantic_type: input.kinds,
+    semantic_type: kinds,
     sort_by: "date",
     sort_order: "desc",
     limit: input.limit,

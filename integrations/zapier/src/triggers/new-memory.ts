@@ -18,7 +18,7 @@ export default defineTrigger({
   display: {
     label: "New Memory",
     description:
-      "Triggers when a memory is saved to a workspace. Editing a memory saves a new version, which triggers again. Memories saved with a custom kind that your workspace added don't trigger it yet, and a memory saved with a past date can be missed once the workspace has more than 50 memories dated after it.",
+      "Triggers when a memory is saved to a workspace. Editing a memory saves a new version, which triggers again. A memory saved with a past date can be missed once the workspace has more than 50 memories dated after it.",
   },
   operation: {
     type: "polling",
