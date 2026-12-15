@@ -62,7 +62,9 @@ npx @lobu/cli@latest connect opencode
 Complete OAuth when prompted, connect the sources you want to share, and ask your agent to use
 Lobu when it needs shared context.
 
-The same MCP endpoint works with **Claude Code, Codex, OpenCode, Antigravity, ChatGPT, Claude Desktop, Cursor**, and custom MCP clients. Run `lobu connect` to detect a client, install the supported MCP and skill bundle, or get the exact native handoff when the host requires UI setup. Authentication happens in that agent on first use.
+The same MCP endpoint works with **Claude Code, Codex, OpenCode, Antigravity, ChatGPT, Claude Desktop, Gemini, Cursor**, and custom MCP clients. Run `lobu connect` to detect a client, install the supported MCP and skill bundle, or get the exact native handoff when the host requires UI setup. Authentication happens in that agent on first use.
+
+Gemini’s web app installs Lobu from a prefilled link: [add Lobu to Gemini](https://gemini.google.com/customize/connectors?mcp_url=https:%2F%2Flobu.ai%2Fmcp) (a public HTTPS endpoint and a personal Google account are required).
 
 Setup guides: [Claude](https://lobu.ai/connect-from/claude-code/) · [ChatGPT](https://lobu.ai/connect-from/chatgpt/) · [Codex](https://lobu.ai/connect-from/codex/) · [Grok](https://lobu.ai/connect-from/grok/)
 

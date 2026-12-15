@@ -239,7 +239,9 @@ lobu connect antigravity --url <mcp-url>
 lobu connect opencode --url <mcp-url>
 ```
 
-Run `lobu connect --url <mcp-url>` without a client id to choose interactively. For ChatGPT, Claude Desktop, Cursor, and other browser-managed clients, the same command applies the safe local configuration it can and prints the exact remaining client handoff. Complete OAuth in the client, not through a separate Lobu CLI login.
+Run `lobu connect --url <mcp-url>` without a client id to choose interactively. For ChatGPT, Claude Desktop, Gemini, Cursor, and other browser-managed clients, the same command applies the safe local configuration it can and prints the exact remaining client handoff. Complete OAuth in the client, not through a separate Lobu CLI login.
+
+Gemini’s web app installs Lobu from a prefilled link: `https://gemini.google.com/customize/connectors?mcp_url=<encoded-mcp-url>`, where the value is percent-encoded with the scheme colon left raw (`https:%2F%2F…`). The equivalent manual path is Customize → Connectors → + Custom. It needs a public HTTPS endpoint and a personal Google account, so localhost or a self-hosted HTTP endpoint must go through a tunnel first.
 
 ## Browser-Authenticated Connectors
 
