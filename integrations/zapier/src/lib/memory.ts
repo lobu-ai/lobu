@@ -1,0 +1,130 @@
+import type { ZObject } from "zapier-platform-core";
+import { runScript } from "./mcp.js";
+
+/** The memory kinds every Lobu workspace accepts (save_memory's contract). */
+export const MEMORY_KINDS = [
+  "note",
+  "fact",
+  "decision",
+  "preference",
+  "identity",
+  "observation",
+  "summary",
+  "todo",
+  "event",
+] as const;
+
+/** One memory as Zapier sees it: flat, with ISO dates. */
+export type Memory = {
+  id: number;
+  title: string | null;
+  content: string;
+  kind: string | null;
+  url: string | null;
+  source_url: string | null;
+  author: string | null;
+  occurred_at: string | null;
+  created_at: string | null;
+};
+
+type Row = Record<string, unknown>;
+
+function text(value: unknown): string | null {
+  return typeof value === "string" && value !== "" ? value : null;
+}
+
+/** Lobu returns some timestamps as JS Date strings; Zapier wants ISO 8601. */
+export function isoDate(value: unknown): string | null {
+  if (typeof value !== "string" && !(value instanceof Date)) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+export function toMemory(row: Row): Memory {
+  return {
+    id: Number(row.id),
+    title: text(row.title),
+    content: text(row.text_content) ?? text(row.payload_text) ?? "",
+    kind: text(row.semantic_type),
+    url: text(row.permalink),
+    source_url: text(row.source_url),
+    author: text(row.author_name),
+    occurred_at: isoDate(row.occurred_at),
+    created_at: isoDate(row.created_at),
+  };
+}
+
+/** A memory someone saved, as opposed to a row a connector synced in. */
+function isSavedMemory(row: Row): boolean {
+  return row.connection_id === null || row.connection_id === undefined;
+}
+
+/**
+ * Read one memory by id. A missing id, or one this connection cannot see,
+ * returns null rather than throwing.
+ */
+export async function readMemory(
+  z: ZObject,
+  workspace: string,
+  id: number
+): Promise<Memory | null> {
+  const result = await runScript<{ content?: Row[] }>(z, {
+    tool: "query_sdk",
+    title: "Read a memory for Zapier",
+    input: { workspace, id },
+    body: `  const ws = await client.org(input.workspace);
+  return ws.knowledge.read({ content_ids: [input.id] });`,
+  });
+  const row = result?.content?.find((item) => Number(item.id) === id);
+  return row ? toMemory(row) : null;
+}
+
+/**
+ * The newest saved memories, newest first. The id is the stored event id.
+ * That is a stable dedupe key here: a saved memory never resyncs, and
+ * editing one stores a new version under a new id, which is a new memory.
+ * Connector rows, whose ids change on resync, are left out.
+ */
+export async function listRecentMemories(
+  z: ZObject,
+  workspace: string,
+  limit: number
+): Promise<Memory[]> {
+  const result = await runScript<{ content?: Row[] }>(z, {
+    tool: "query_sdk",
+    title: "List recent memories for Zapier",
+    input: { workspace, kinds: MEMORY_KINDS, limit },
+    body: `  const ws = await client.org(input.workspace);
+  return ws.knowledge.read({
+    semantic_type: input.kinds,
+    sort_by: "date",
+    sort_order: "desc",
+    limit: input.limit,
+  });`,
+  });
+  return (result?.content ?? []).filter(isSavedMemory).map(toMemory);
+}
+
+export const MEMORY_SAMPLE: Memory = {
+  id: 1234,
+  title: "Launch review moved",
+  content: "The launch review moved to Thursday.",
+  kind: "note",
+  url: "https://app.lobu.ai/acme/events/1234",
+  source_url: null,
+  author: null,
+  occurred_at: "2026-12-15T16:45:17.061Z",
+  created_at: "2026-12-15T16:45:17.062Z",
+};
+
+export const MEMORY_OUTPUT_FIELDS = [
+  { key: "id", label: "Memory ID", type: "integer" },
+  { key: "title", label: "Title" },
+  { key: "content", label: "Content" },
+  { key: "kind", label: "Kind" },
+  { key: "url", label: "Lobu URL" },
+  { key: "source_url", label: "Source URL" },
+  { key: "author", label: "Author" },
+  { key: "occurred_at", label: "Occurred At", type: "datetime" },
+  { key: "created_at", label: "Created At", type: "datetime" },
+] as const;

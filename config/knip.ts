@@ -182,6 +182,10 @@ const config: KnipConfig = {
         // Example test suites run in CI (`bun test examples/personal-agent`,
         // `bun test examples/brand-intelligence`) and locally for the rest.
         "examples/**/__tests__/**/*.ts",
+        // The Zapier app is its own package outside the workspace. Zapier
+        // loads the compiled index; its tests run through `zapier test`.
+        "integrations/zapier/src/index.ts",
+        "integrations/zapier/src/test/*.test.ts",
       ],
     },
   },
