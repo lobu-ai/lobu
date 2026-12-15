@@ -18,6 +18,8 @@ import {
 
 export const OAUTH_SCOPE_PAUSE_LAST_ERROR =
   'Required OAuth scopes are missing; reconnect the connection to grant access.';
+export const OAUTH_MISSING_PERMISSIONS_ERROR_PREFIX =
+  'Sign-in did not grant the required permissions: ';
 
 /** Serialize consent against the account owner and its existing app binding. */
 export async function lockOAuthAccountBinding(
@@ -103,13 +105,25 @@ export function connectionAccountStamp(
     ))`;
 }
 
+/** The grant a reconciliation judged under the profile lock. */
+interface OAuthGrantReconciliation {
+  grantedScopes: string[];
+  /** The connector's required scopes that grant does not cover. */
+  missingScopes: string[];
+}
+
+/**
+ * Reconcile profile, connection and feed status with the account's grant.
+ * Returns the grant it judged, or null when it judged none (no account, or a
+ * rebind since the first read, which reconciles on its own).
+ */
 export async function syncOAuthConnectionsForAuthProfile(
   organizationId: string,
   authProfileId: number
-): Promise<void> {
+): Promise<OAuthGrantReconciliation | null> {
   const sql = getDb();
   const authProfile = await getAuthProfileById(organizationId, authProfileId);
-  if (!authProfile || authProfile.profile_kind !== 'oauth_account') return;
+  if (!authProfile || authProfile.profile_kind !== 'oauth_account') return null;
   await assertOAuthAccountGrant(sql, authProfile);
 
   if (!authProfile.account_id) {
@@ -142,7 +156,7 @@ export async function syncOAuthConnectionsForAuthProfile(
         AND c.deleted_at IS NULL
         AND f.deleted_at IS NULL
     `;
-    return;
+    return null;
   }
 
   const [connectorRow] = await sql`
@@ -261,7 +275,7 @@ export async function syncOAuthConnectionsForAuthProfile(
   // Lock the profile, then its connections: the order consent and a rejected
   // refresh take. Decide from the profile as it is now, since either may have
   // committed after the read above.
-  await withTransaction(undefined, async (tx) => {
+  return withTransaction(undefined, async (tx) => {
     const [current] = await tx<{
       slug: string;
       status: string;
@@ -276,7 +290,7 @@ export async function syncOAuthConnectionsForAuthProfile(
       FOR UPDATE
     `;
     // A rebind since the read above reconciles with its own account's scopes.
-    if (!current?.account_id || current.account_id !== authProfile.account_id) return;
+    if (!current?.account_id || current.account_id !== authProfile.account_id) return null;
 
     // A profile revoked because the provider rejected its grant stays revoked:
     // stored scopes still look sufficient, but only a reconnect, which sets the
@@ -314,11 +328,20 @@ export async function syncOAuthConnectionsForAuthProfile(
       await tx`
         UPDATE connections
         SET status = ${nextStatus},
+            error_message = CASE
+              WHEN ${nextStatus === 'active'} AND starts_with(error_message, ${OAUTH_MISSING_PERMISSIONS_ERROR_PREFIX})
+                THEN NULL
+              ELSE error_message
+            END,
             account_id = ${connectionAccountStamp(tx, { organizationId,
               connectorKey: tx`connections.connector_key`, connectionId: row.id, account: current.account_id })},
             updated_at = NOW()
         WHERE id = ${row.id}
       `;
     }
+    return {
+      grantedScopes: grant.grantedScopes,
+      missingScopes: requiredScopes.filter((scope) => !hasAllScopes(grant.grantedScopes, [scope])),
+    };
   });
 }
