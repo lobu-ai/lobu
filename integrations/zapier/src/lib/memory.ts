@@ -129,14 +129,17 @@ export async function listRecentMemories(
     title: "List recent memories for Zapier",
     input: { workspace, builtInKinds: MEMORY_KINDS, limit },
     body: `  const ws = await client.org(input.workspace);
-  // The kinds save_memory accepts here, less the two Lobu writes for itself
-  // without a connection: one audit record per tool call, this poll's
-  // included, and the change log. A workspace without a list accepts any
-  // kind, but an unfiltered page fills with those records.
+  // The kinds save_memory accepts here, less three that would fill the page
+  // with rows that aren't saved memories: an audit record per tool call (this
+  // poll's included) and the change log, both without a connection, and
+  // content, the kind connector sync stores an item under when it names
+  // none. A workspace without a list accepts any kind, but an unfiltered
+  // page fills with the same rows.
+  const skipped = ["audit", "change", "content"];
   const { entity_type } = await ws.entitySchema.getType("$member");
   const registry = entity_type?.event_kinds;
   const kinds = registry
-    ? Object.keys(registry).filter((kind) => kind !== "audit" && kind !== "change")
+    ? Object.keys(registry).filter((kind) => !skipped.includes(kind))
     : input.builtInKinds;
   if (kinds.length === 0) return [];
   const result = await ws.knowledge.read({

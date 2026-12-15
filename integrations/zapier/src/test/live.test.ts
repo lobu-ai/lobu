@@ -86,20 +86,23 @@ describe.runIf(live)(
     });
 
     afterAll(async () => {
-      if (savedIds.length > 0) {
-        await appTester(
-          (z: ZObject) =>
-            runScript(z, {
-              tool: "run_sdk",
-              title: "Delete Zapier test memories",
-              input: { workspace, ids: savedIds },
-              body: `  const ws = await client.org(input.workspace);
+      try {
+        if (savedIds.length > 0) {
+          await appTester(
+            (z: ZObject) =>
+              runScript(z, {
+                tool: "run_sdk",
+                title: "Delete Zapier test memories",
+                input: { workspace, ids: savedIds },
+                body: `  const ws = await client.org(input.workspace);
   return ws.knowledge.delete({ content_ids: input.ids });`,
-            }),
-          { authData }
-        );
+              }),
+            { authData }
+          );
+        }
+      } finally {
+        if (originalKinds !== undefined) await setMemoryKinds(originalKinds);
       }
-      if (originalKinds !== undefined) await setMemoryKinds(originalKinds);
     });
 
     it("tests the connection and returns the email for its label", async () => {
