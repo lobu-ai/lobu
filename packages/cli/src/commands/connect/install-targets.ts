@@ -46,6 +46,17 @@ function shellQuote(value: string): string {
     : `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
+/** Gemini's web app prefills its custom-connector form from `mcp_url`. */
+function geminiConnectorUrl(mcpUrl: string): string | null {
+  try {
+    if (new URL(mcpUrl).protocol !== "https:") return null;
+  } catch {
+    return null;
+  }
+  const encoded = encodeURIComponent(mcpUrl).replace("%3A", ":");
+  return `https://gemini.google.com/customize/connectors?mcp_url=${encoded}`;
+}
+
 function serverNameForEndpoint(mcpUrl: string): string {
   try {
     const pathSegments = new URL(mcpUrl).pathname
@@ -188,6 +199,7 @@ export const CONNECT_TARGET_IDS = [
   "antigravity",
   "cursor",
   "chatgpt",
+  "gemini",
   "claude-desktop",
 ] as const;
 
@@ -345,6 +357,18 @@ export function buildConnectPlan(
         commands: [],
         instructions: `Open Settings, enable developer mode, create a custom MCP connector named Lobu using ${mcpUrl}, and complete OAuth.`,
       };
+    case "gemini": {
+      const connectorUrl = geminiConnectorUrl(mcpUrl);
+      return {
+        id,
+        name: "Gemini",
+        mode: "manual",
+        commands: [],
+        instructions: connectorUrl
+          ? `Open ${connectorUrl} to add Lobu to Gemini, sign in, and approve access to this workspace.`
+          : "Gemini needs a public HTTPS MCP server URL. Open https://gemini.google.com/customize/connectors, choose + Custom, name it Lobu, and add the server URL.",
+      };
+    }
     case "claude-desktop":
       return {
         id,
