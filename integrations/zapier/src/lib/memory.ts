@@ -121,6 +121,9 @@ export async function listRecentMemories(
   workspace: string,
   limit: number
 ): Promise<Memory[]> {
+  // shortcut: built-in kinds only and the newest 50 by date, so custom kinds
+  // never trigger and a backdated save can miss the window,
+  // upgrade when knowledge.read can list saved memories by stored order
   const ids = await runScript<number[]>(z, {
     tool: "query_sdk",
     title: "List recent memories for Zapier",
