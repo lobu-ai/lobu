@@ -94,32 +94,49 @@ describe.runIf(live)(
     });
 
     const marker = `zapier-live-${Date.now()}`;
+    const content = `The ${marker} launch review moved to Thursday. `.repeat(
+      30
+    );
+    const sourceUrl = "https://example.test/launch-review";
     let memoryId = 0;
+    let memoryUrl: string | null = null;
+    let createdAt: string | null = null;
 
     it("saves a memory once per deduplication key", async () => {
       const inputData = {
         workspace,
-        content: `The ${marker} launch review moved to Thursday.`,
+        content,
         title: `Launch review ${marker}`,
         kind: "decision",
+        source_url: sourceUrl,
         idempotency_key: marker,
       };
       const first = await appTester(saveMemoryPerform, { authData, inputData });
       expect(first.id).toBeGreaterThan(0);
       expect(first.kind).toBe("decision");
       expect(first.created).toBe(true);
+      expect(first.content).toBe(content);
+      expect(first.title).toBe(inputData.title);
+      expect(first.source_url).toBe(sourceUrl);
+      expect(first.url).toBeTruthy();
       expect(new Date(String(first.created_at)).toISOString()).toBe(
         first.created_at
       );
       savedIds.push(first.id);
       memoryId = first.id;
+      memoryUrl = first.url;
+      createdAt = first.created_at;
 
       const retried = await appTester(saveMemoryPerform, {
         authData,
-        inputData,
+        inputData: {
+          ...inputData,
+          content: "This retry content must not be returned.",
+          title: "Changed retry title",
+          source_url: "https://example.test/retry",
+        },
       });
-      expect(retried.id).toBe(first.id);
-      expect(retried.created).toBe(false);
+      expect(retried).toEqual({ ...first, created: false });
     });
 
     it("finds the memory by its text", async () => {
@@ -128,6 +145,14 @@ describe.runIf(live)(
         inputData: { workspace, query: `${marker} launch review` },
       });
       expect(found.map((memory) => memory.id)).toContain(memoryId);
+      expect(found.find((memory) => memory.id === memoryId)).toMatchObject({
+        title: `Launch review ${marker}`,
+        content,
+        kind: "decision",
+        url: memoryUrl,
+        source_url: sourceUrl,
+        created_at: createdAt,
+      });
     });
 
     it("lists the memory first for New Memory samples", async () => {

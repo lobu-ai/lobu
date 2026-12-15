@@ -34,13 +34,13 @@ function text(value: unknown): string | null {
 }
 
 /** Lobu returns some timestamps as JS Date strings; Zapier wants ISO 8601. */
-export function isoDate(value: unknown): string | null {
+function isoDate(value: unknown): string | null {
   if (typeof value !== "string" && !(value instanceof Date)) return null;
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
-export function toMemory(row: Row): Memory {
+function toMemory(row: Row): Memory {
   return {
     id: Number(row.id),
     title: text(row.title),
@@ -60,23 +60,39 @@ function isSavedMemory(row: Row): boolean {
 }
 
 /**
- * Read one memory by id. A missing id, or one this connection cannot see,
- * returns null rather than throwing.
+ * Read whole memories by id in one call, in the order given. Ids that are
+ * missing, or that this connection cannot see, are left out.
  */
+export async function readMemories(
+  z: ZObject,
+  workspace: string,
+  ids: number[]
+): Promise<Memory[]> {
+  if (ids.length === 0) return [];
+  const result = await runScript<{ content?: Row[] }>(z, {
+    tool: "query_sdk",
+    title: "Read memories for Zapier",
+    input: { workspace, ids },
+    body: `  const ws = await client.org(input.workspace);
+  return ws.knowledge.read({ content_ids: input.ids, limit: input.ids.length });`,
+  });
+  const rows = new Map(
+    (result?.content ?? []).map((row) => [Number(row.id), row] as const)
+  );
+  return ids.flatMap((id) => {
+    const row = rows.get(id);
+    return row ? [toMemory(row)] : [];
+  });
+}
+
+/** Read one memory by id, or null when it is missing or not visible. */
 export async function readMemory(
   z: ZObject,
   workspace: string,
   id: number
 ): Promise<Memory | null> {
-  const result = await runScript<{ content?: Row[] }>(z, {
-    tool: "query_sdk",
-    title: "Read a memory for Zapier",
-    input: { workspace, id },
-    body: `  const ws = await client.org(input.workspace);
-  return ws.knowledge.read({ content_ids: [input.id] });`,
-  });
-  const row = result?.content?.find((item) => Number(item.id) === id);
-  return row ? toMemory(row) : null;
+  const [memory] = await readMemories(z, workspace, [id]);
+  return memory ?? null;
 }
 
 /**

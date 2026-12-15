@@ -4,7 +4,7 @@ import {
   MEMORY_OUTPUT_FIELDS,
   MEMORY_SAMPLE,
   type Memory,
-  toMemory,
+  readMemories,
 } from "../lib/memory.js";
 import { workspaceField } from "../triggers/workspaces.js";
 
@@ -20,12 +20,15 @@ export const findMemoryPerform = async (
   if (!query) {
     throw new z.errors.Error("Search Text is required.", "invalid_input", 400);
   }
+  const workspace = String(bundle.inputData.workspace);
   const result = await callTool<SearchResult>(z, "search_memory", {
-    workspace: String(bundle.inputData.workspace),
+    workspace,
     query,
     limit: 10,
   });
-  return (result?.content ?? []).map(toMemory);
+  // Search returns ranked excerpts; read the whole memories, keeping rank.
+  const ids = (result?.content ?? []).map((match) => Number(match.id));
+  return readMemories(z, workspace, ids);
 };
 
 export default defineSearch({

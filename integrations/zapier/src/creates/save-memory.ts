@@ -1,14 +1,11 @@
 import { type Bundle, defineCreate, type ZObject } from "zapier-platform-core";
 import { callTool } from "../lib/mcp.js";
-import { isoDate, MEMORY_KINDS } from "../lib/memory.js";
+import { MEMORY_KINDS, readMemory } from "../lib/memory.js";
 import { workspaceField } from "../triggers/workspaces.js";
 
 interface SaveMemoryResult {
   id?: number;
-  semantic_type?: string;
-  view_url?: string;
   created?: boolean;
-  created_at?: unknown;
 }
 
 function optional(value: unknown): string | undefined {
@@ -42,15 +39,23 @@ export const saveMemoryPerform = async (z: ZObject, bundle: Bundle) => {
       502
     );
   }
+  const memory = await readMemory(z, String(input.workspace), saved.id);
+  if (!memory) {
+    throw new z.errors.Error(
+      "Lobu did not return the saved memory.",
+      "invalid_response",
+      502
+    );
+  }
   return {
-    id: saved.id,
-    title: title ?? null,
-    content,
-    kind: saved.semantic_type ?? kind ?? "note",
-    url: saved.view_url ?? null,
-    source_url: sourceUrl ?? null,
+    id: memory.id,
+    title: memory.title,
+    content: memory.content,
+    kind: memory.kind,
+    url: memory.url,
+    source_url: memory.source_url,
     created: saved.created !== false,
-    created_at: isoDate(saved.created_at),
+    created_at: memory.created_at,
   };
 };
 
