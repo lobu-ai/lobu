@@ -78,8 +78,9 @@ describe.runIf(live)(
     });
 
     const marker = `zapier-live-${Date.now()}`;
+    // Over 4,000 characters, where Lobu's listings cut text short.
     const content = `The ${marker} launch review moved to Thursday. `.repeat(
-      30
+      100
     );
     const sourceUrl = "https://example.test/launch-review";
     let memoryId = 0;
@@ -144,6 +145,7 @@ describe.runIf(live)(
       expect(recent[0]).toMatchObject({
         id: String(memoryId),
         title: `Launch review ${marker}`,
+        content,
         url: memoryUrl,
       });
     });
@@ -181,6 +183,18 @@ describe.runIf(live)(
       expect(found.find((item) => item.id === edited.id)?.content).toBe(
         editedContent
       );
+    });
+
+    it("returns the content of a save too large to echo back", async () => {
+      // Past 480 KiB, save_memory answers with a receipt without the content.
+      const large = `${marker} `.repeat(20_000);
+      const saved = await appTester(saveMemoryPerform, {
+        authData,
+        inputData: { workspace, content: large, source_url: sourceUrl },
+      });
+      savedIds.push(saved.id);
+      expect(saved.content).toBe(large);
+      expect(saved.source_url).toBe(sourceUrl);
     });
   }
 );

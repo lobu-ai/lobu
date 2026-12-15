@@ -54,11 +54,6 @@ function toMemory(row: Row): Memory {
   };
 }
 
-/** A memory someone saved, as opposed to a row a connector synced in. */
-function isSavedMemory(row: Row): boolean {
-  return row.connection_id === null || row.connection_id === undefined;
-}
-
 /**
  * Read whole memories by id in one call, in the order given. Ids that are
  * missing, or that this connection cannot see, are left out.
@@ -85,7 +80,20 @@ export async function readMemories(
     });
     const rows = result.content ?? [];
     for (const row of rows) {
-      if (pending.delete(Number(row.id))) content.push(row);
+      if (!pending.delete(Number(row.id))) continue;
+      // Only what Zapier outputs, with one copy of the text, to stay under
+      // the script output cap. text_content repeats payload_text here.
+      content.push({
+        id: row.id,
+        title: row.title,
+        text_content: row.text_content ?? row.payload_text,
+        semantic_type: row.semantic_type,
+        permalink: row.permalink,
+        source_url: row.source_url,
+        author_name: row.author_name,
+        occurred_at: row.occurred_at,
+        created_at: row.created_at,
+      });
     }
     if (!result.page?.has_more || rows.length === 0) break;
     offset += rows.length;
@@ -113,19 +121,24 @@ export async function listRecentMemories(
   workspace: string,
   limit: number
 ): Promise<Memory[]> {
-  const result = await runScript<{ content?: Row[] }>(z, {
+  const ids = await runScript<number[]>(z, {
     tool: "query_sdk",
     title: "List recent memories for Zapier",
     input: { workspace, kinds: MEMORY_KINDS, limit },
     body: `  const ws = await client.org(input.workspace);
-  return ws.knowledge.read({
+  const result = await ws.knowledge.read({
     semantic_type: input.kinds,
     sort_by: "date",
     sort_order: "desc",
     limit: input.limit,
-  });`,
   });
-  return (result?.content ?? []).filter(isSavedMemory).map(toMemory);
+  // Saved memories only: connector rows have a connection.
+  return (result.content ?? [])
+    .filter((row) => row.connection_id == null)
+    .map((row) => row.id);`,
+  });
+  // Listings cut text at 4,000 characters, so read the memories whole.
+  return readMemories(z, workspace, (ids ?? []).map(Number));
 }
 
 export const MEMORY_SAMPLE: Memory = {

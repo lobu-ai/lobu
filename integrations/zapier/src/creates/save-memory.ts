@@ -1,11 +1,12 @@
 import { type Bundle, defineCreate, type ZObject } from "zapier-platform-core";
 import { callTool } from "../lib/mcp.js";
-import { isoDate, MEMORY_KINDS } from "../lib/memory.js";
+import { isoDate, MEMORY_KINDS, readMemories } from "../lib/memory.js";
 import { workspaceField } from "../triggers/workspaces.js";
 
 /**
  * What save_memory returns. On a repeated deduplication key it is the memory
- * stored the first time, with `created: false`, never the retry's input.
+ * stored the first time, with `created: false`, never the retry's input. A
+ * save past 480 KiB gets a compact receipt without the content and source URL.
  */
 interface SaveMemoryResult {
   id?: number;
@@ -49,13 +50,26 @@ export const saveMemoryPerform = async (z: ZObject, bundle: Bundle) => {
       502
     );
   }
+  let { payload_text: storedContent, source_url: storedSourceUrl } = saved;
+  if (storedContent === undefined) {
+    const [memory] = await readMemories(z, String(input.workspace), [saved.id]);
+    if (!memory) {
+      throw new z.errors.Error(
+        "Lobu did not return the saved memory.",
+        "invalid_response",
+        502
+      );
+    }
+    storedContent = memory.content;
+    storedSourceUrl = memory.source_url;
+  }
   return {
     id: saved.id,
     title: saved.title ?? null,
-    content: saved.payload_text ?? "",
+    content: storedContent,
     kind: saved.semantic_type ?? null,
     url: saved.view_url ?? null,
-    source_url: saved.source_url ?? null,
+    source_url: storedSourceUrl ?? null,
     created: saved.created !== false,
     created_at: isoDate(saved.created_at),
   };
