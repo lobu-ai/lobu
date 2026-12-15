@@ -587,6 +587,16 @@ describe('OAuth-protected MCP connector installation', () => {
         if (registrationFails) return new Response('unavailable', { status: 503 });
         return jsonResponse({ client_id: 'optional-client', token_endpoint_auth_method: 'none' });
       }
+      if (href === 'https://auth.example.com/token') {
+        // Grants exactly what was requested, so it leaves `scope` out of the
+        // response, as RFC 6749 section 5.1 allows.
+        return jsonResponse({
+          access_token: 'optional-access-token',
+          refresh_token: 'optional-refresh-token',
+          expires_in: 3600,
+          token_type: 'Bearer',
+        });
+      }
       throw new Error(`Unexpected fetch: ${href}`);
     }) as typeof fetch;
 
@@ -666,6 +676,26 @@ describe('OAuth-protected MCP connector installation', () => {
     expect(authorizeUrl.searchParams.get('client_id')).toBe('optional-client');
     expect(authorizeUrl.searchParams.get('scope')).toBe('mcp:tools');
     expect(authorizeUrl.searchParams.get('resource')).toBe(optionalUrl);
+
+    const callbackResponse = await connectRoutes.request(
+      `/oauth/callback?state=${encodeURIComponent(
+        authorizeUrl.searchParams.get('state')!
+      )}&code=approved-code`
+    );
+    expect(callbackResponse.status).toBe(302);
+    const signedInId = Number((signIn as { connection_id: number }).connection_id);
+    const [signedIn] = (await sql`
+      SELECT status FROM connections WHERE id = ${signedInId}
+    `) as Array<{ status: string }>;
+    expect(signedIn.status).toBe('active');
+    const available = (await manageOperations(
+      { action: 'list_available', connection_id: signedInId },
+      TEST_ENV,
+      ctx
+    )) as { operations: Array<Record<string, unknown>> };
+    expect(available.operations).toEqual([
+      expect.objectContaining({ operation_key: 'web_search', readiness: 'ready' }),
+    ]);
   });
 
   it('stamps the source-readable Jira issues feed onto an Atlassian Rovo MCP install', async () => {

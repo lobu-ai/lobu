@@ -433,7 +433,13 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     }
   });
 
-  it('preserves an open PKCE flow and cumulative scopes when pending setup is retried concurrently', async () => {
+  it.each([
+    { scopeResponse: 'explicit', consent: 'original' },
+    { scopeResponse: 'omitted', consent: 'original' },
+    { scopeResponse: 'omitted', consent: 'reopened' },
+    { scopeResponse: 'omitted', consent: 'legacy' },
+    { scopeResponse: 'empty', consent: 'original' },
+  ])('preserves an open PKCE flow with $scopeResponse scopes from $consent consent when pending setup is retried concurrently', async ({ scopeResponse, consent }) => {
     const s = await seed();
     const sql = getTestDb();
     await sql`UPDATE connector_definitions SET auth_schema = jsonb_set(auth_schema, '{methods,0,usePkce}', 'true') WHERE organization_id = ${s.org.id} AND key = ${KEY}`;
@@ -478,8 +484,7 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     expect(saved.auth_config.requestedScopes).toEqual(expect.arrayContaining([BASE, OLD, EXTRA]));
     expect(saved.auth_config.scopes).toEqual(saved.auth_config.requestedScopes);
     const authorization = new URL(response.headers.get('location')!);
-    const authorizedScopes = authorization.searchParams.get('scope')!.split(' ');
-    expect(authorizedScopes).toEqual([BASE]);
+    expect(authorization.searchParams.get('scope')!.split(' ')).toEqual([BASE]);
     const challenge = authorization.searchParams.get('code_challenge');
     expect(generateCodeChallenge(saved.auth_config.pkceCodeVerifier)).toBe(challenge);
     const reopened = await connectRoutes.request(path, {}, {} as Env);
@@ -487,6 +492,9 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const nextAuthorization = new URL(reopened.headers.get('location')!);
     expect(nextAuthorization.searchParams.get('scope')?.split(' ').sort()).toEqual([BASE, OLD, EXTRA].sort());
     expect(nextAuthorization.searchParams.get('code_challenge')).toBe(challenge);
+    const completedAuthorization = consent === 'reopened' ? nextAuthorization : authorization;
+    const authorizedScopes = consent === 'legacy' || scopeResponse === 'empty'
+      ? [] : completedAuthorization.searchParams.get('scope')!.split(' ');
     let exchanged = false;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
@@ -494,19 +502,31 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
         exchanged = true;
         const verifier = new URLSearchParams(String(init?.body)).get('code_verifier');
         if (!verifier || generateCodeChallenge(verifier) !== challenge) return Response.json({ error: 'invalid_grant' }, { status: 400 });
-        return Response.json({ access_token: 'synthetic-concurrent-token', scope: authorizedScopes.join(' ') });
+        return Response.json({ access_token: 'synthetic-concurrent-token',
+          ...(scopeResponse === 'omitted' ? {} : { scope: authorizedScopes.join(' ') }) });
       }
       if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-concurrent-user' });
       return originalFetch(input, init);
     }) as typeof fetch;
-    const callback = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-concurrent-code`, {}, {} as Env);
+    if (scopeResponse === 'explicit') {
+      for (const invalidState of [`${token}.unknown-attempt`, `${token}.`, `${completedAuthorization.searchParams.get('state')}.extra`]) {
+        const rejected = await connectRoutes.request(`/oauth/callback?state=${invalidState}&code=synthetic-concurrent-code`, {}, {} as Env);
+        expect(rejected.status).toBe(400);
+        const [unchanged] = await sql`SELECT auth_profile_id, account_id FROM connections WHERE id = ${initial.connection_id}`;
+        expect(unchanged).toMatchObject({ auth_profile_id: null, account_id: null });
+      }
+    }
+    const callbackState = consent === 'legacy' ? token : completedAuthorization.searchParams.get('state');
+    const callback = await connectRoutes.request(`/oauth/callback?state=${callbackState}&code=synthetic-concurrent-code`, {}, {} as Env);
     expect(exchanged).toBe(true);
     expect(callback.status).toBe(302);
     expect(callback.headers.get('location')).not.toContain('auth_result=failed');
     const connected = await state(initial.connection_id);
-    expect(connected.connection.status).toBe('active');
+    expect(connected.connection.status).toBe(authorizedScopes.length ? 'active' : 'pending_auth');
     expect(connected.connection.auth_data.granted_scopes).toEqual(authorizedScopes);
     expect(connected.connection.auth_data.requested_scopes).toEqual(saved.auth_config.requestedScopes);
+    const [account] = await sql`SELECT scope FROM account WHERE id = ${connected.connection.account_id}`;
+    expect(account.scope).toBe(consent === 'legacy' ? null : authorizedScopes.join(' '));
   });
 
   it('answers an expired link in a browser with a page, or the connection for a signed-in member', async () => {

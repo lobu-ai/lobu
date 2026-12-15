@@ -14,6 +14,7 @@
  * - GET  /connect/oauth/client-metadata.json → public OAuth client metadata document
  */
 
+import { randomUUID } from 'node:crypto';
 import { getCurrentSpan } from '@lobu/core';
 import { type Context, Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
@@ -88,6 +89,8 @@ interface OAuthAuthConfig {
   pkceCodeVerifier?: string;
   redirectUri?: string;
   requestedScopes?: string[];
+  /** Immutable scope snapshots keyed by the attempt carried in OAuth state. */
+  authorizationAttempts?: Record<string, string[]>;
   /** Historical scopes omitted from this request (undeclared, not revoked). */
   droppedHistoricalScopes?: string[];
   scopeSelection?: string;
@@ -752,12 +755,13 @@ connectRoutes.get('/:token/oauth/start', requireConnectToken, async (c) => {
     if (pkceCodeVerifier) pkceCodeVerifier = stored.auth_config.pkceCodeVerifier;
   }
 
+  const authorizationAttempt = randomUUID();
   const authUrl = buildAuthorizationUrl({
     provider: authConfig.provider,
     clientId,
     redirectUri,
     scopes: authConfig.scopes ?? [],
-    state: token,
+    state: `${token}.${authorizationAttempt}`,
     authorizationUrl: authConfig.authorizationUrl,
     authParams: authConfig.authParams,
     codeChallenge: pkceCodeVerifier ? buildPkceChallenge(pkceCodeVerifier) : undefined,
@@ -767,6 +771,22 @@ connectRoutes.get('/:token/oauth/start', requireConnectToken, async (c) => {
   if (!authUrl) {
     return c.json({ error: `Unsupported OAuth provider: ${authConfig.provider}` }, 400);
   }
+
+  // A pending link can be retried with more scopes while an earlier consent
+  // page is still open. Keep each redirect's actual request, including any
+  // provider scope override, so its callback never infers a later request.
+  const authorizationScopes = normalizeScopeList(new URL(authUrl).searchParams.get('scope'));
+  const sql = getDb();
+  const savedAttempt = await sql`
+    UPDATE connect_tokens
+    SET auth_config = COALESCE(auth_config, '{}'::jsonb)
+      || jsonb_build_object('authorizationAttempts',
+        COALESCE(auth_config->'authorizationAttempts', '{}'::jsonb)
+        || ${sql.json({ [authorizationAttempt]: authorizationScopes })}::jsonb)
+    WHERE token = ${token} AND status = 'pending' AND expires_at > NOW()
+    RETURNING id
+  `;
+  if (savedAttempt.length !== 1) return c.json({ error: 'Invalid or expired connect token' }, 404);
 
   // Audit what actually leaves the server: with no callback, a provider-side
   // refusal is otherwise invisible. Correlate by token row, never by bearer,
@@ -808,14 +828,15 @@ connectRoutes.get('/oauth/callback', async (c) => {
   if (new URL(c.req.url).searchParams.getAll('state').length > 1) {
     return c.json({ error: 'Invalid OAuth state' }, 400);
   }
-  const token = c.req.query('state');
+  const state = c.req.query('state');
   const code = c.req.query('code');
   const error = c.req.query('error');
 
-  if (!token) {
+  if (!state) {
     return c.json({ error: 'Missing state parameter' }, 400);
   }
 
+  const [token, authorizationAttempt, ...extraState] = state.split('.');
   const tokenRow = await resolveConnectToken(token);
   if (!tokenRow) {
     // The provider and workspace come from Better Auth's stored state. Its
@@ -826,6 +847,14 @@ connectRoutes.get('/oauth/callback', async (c) => {
       return serveAuthRequest(auth, loginRequest);
     }
     return unusableConnectLink(c, token);
+  }
+  const authConfig = tokenRow.auth_config as OAuthAuthConfig | null;
+  const authorizationScopes = authorizationAttempt
+    ? authConfig?.authorizationAttempts?.[authorizationAttempt]
+    : undefined;
+  if (extraState.length > 0 ||
+      (authorizationAttempt !== undefined && !Array.isArray(authorizationScopes))) {
+    return c.json({ error: 'Invalid OAuth state' }, 400);
   }
   // The callback is unauthenticated, so the request span has no session to
   // name the workspace or user. The connect token does; without them a
@@ -850,12 +879,12 @@ connectRoutes.get('/oauth/callback', async (c) => {
   if (!code) {
     return c.json({ error: 'Missing authorization code' }, 400);
   }
-  const authConfig = tokenRow.auth_config as OAuthAuthConfig | null;
   return handleOAuthCallback(
     c,
     tokenRow,
     code,
-    authConfig?.redirectUri || getSharedOAuthCallbackUrl(baseUrl)
+    authConfig?.redirectUri || getSharedOAuthCallbackUrl(baseUrl),
+    authorizationScopes
   );
 });
 
@@ -873,7 +902,8 @@ async function handleOAuthCallback(
   c: Context<ConnectTokenEnv, string>,
   tokenRow: ConnectTokenRow,
   code: string,
-  redirectUri: string
+  redirectUri: string,
+  authorizationScopes?: string[]
 ) {
   const token = tokenRow.token;
   const authConfig = tokenRow.auth_config as OAuthAuthConfig | null;
@@ -953,9 +983,11 @@ async function handleOAuthCallback(
   // Incremental grants can include sibling scopes. Store only this flow's
   // scopes on both the profile and its isolated account, which sync reads back.
   const requestedScopes = normalizeScopeList(authConfig.requestedScopes ?? authConfig.scopes);
-  const grantedScopes = normalizeScopeList(tokens.scope).filter((scope) =>
-    hasAllScopes(requestedScopes, [scope])
-  );
+  // RFC 6749 section 5.1 lets the token response omit an unchanged scope.
+  // Infer only the scopes sent by this authorization attempt; pending setup
+  // may now request more. Older states without a snapshot cannot infer scopes.
+  const grantedScopes = normalizeScopeList(tokens.scope ?? authorizationScopes)
+    .filter((scope) => hasAllScopes(requestedScopes, [scope]));
 
   const actorUserId = (await resolveConnectActorUserId(c, tokenRow.created_by)) ?? 'connect-flow';
 
@@ -1044,7 +1076,7 @@ async function handleOAuthCallback(
         ${tokens.accessToken},
         ${tokens.refreshToken},
         ${expiresAt},
-        ${tokens.scope === null ? null : grantedScopes.join(' ')},
+        ${tokens.scope === null && grantedScopes.length === 0 ? null : grantedScopes.join(' ')},
         NOW(), NOW()
       )
       ON CONFLICT ("providerId", "accountId") DO UPDATE SET
