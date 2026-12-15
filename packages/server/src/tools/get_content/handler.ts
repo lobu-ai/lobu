@@ -921,6 +921,7 @@ async function getContentImpl(
       ownerSlug,
       baseUrl,
       includePrivateAttribution: ctx.memberRole != null,
+      excludeOperationalTrail,
       ...(pendingOnly && { indexingStatus: 'pending' }),
     });
     refreshEventArtifactDownloadUrls({

@@ -37,6 +37,8 @@ import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
+  createTestConnection,
+  createTestConnectorDefinition,
   createTestEntity,
   createTestEvent,
   createTestOrganization,
@@ -60,6 +62,7 @@ describe('operational trail > public-read exclusion', () => {
   let trailIds: number[];
   let opsChangeIds: number[];
   let memberSavedNoteId: number;
+  let memberChangeId: number;
 
   function anonymousCtx(): ToolContext {
     return {
@@ -280,6 +283,7 @@ describe('operational trail > public-read exclusion', () => {
         'member.created',
       ])
     );
+    memberChangeId = Number(changeLog.find((row) => row.event_type === 'entity.updated')!.id);
     // Config and lifecycle rows stay out of a member's default list; members
     // reach them with an explicit semantic_type filter.
     const isOps = (row: { category: string | null }) =>
@@ -332,6 +336,7 @@ describe('operational trail > public-read exclusion', () => {
     );
     const saved = (await member.knowledge.save({
       entity_ids: [entity.id],
+      parent_event_id: memberChangeId,
       title: 'Warehouse vacancy fell to 3%',
       content: 'Warehouse vacancy fell to 3% in the north zone.',
     })) as { id: number };
@@ -402,6 +407,33 @@ describe('operational trail > public-read exclusion', () => {
     expectKnowledgeOnly(await listIds(ctx(), { query: QUERY }));
   });
 
+  it.each(publicReaders)('%s cannot read a hidden change through reply context', async (_, ctx) => {
+    for (const args of [
+      { content_ids: [memberSavedNoteId] },
+      { sort_by: 'date' },
+      { sort_by: 'score' },
+      { query: QUERY },
+      { include_superseded: true, entity_id: entity.id },
+    ]) {
+      const result = await getContent({ limit: 100, ...args } as never, {} as Env, ctx());
+      const note = result.content.find((item) => item.id === memberSavedNoteId);
+      expect(note).toBeDefined();
+      expect(note!.parent_context).toBeNull();
+      expect(JSON.stringify(result.content)).not.toContain('Alice Warehouse');
+    }
+  });
+
+  it('keeps readable parent context for a workspace member', async () => {
+    const result = await getContent(
+      { content_ids: [memberSavedNoteId] } as never, {} as Env, memberCtx()
+    );
+    const [parent] = await getTestDb()`SELECT title, payload_text FROM events WHERE id = ${memberChangeId}`;
+    expect(result.content[0].parent_context).toMatchObject({ title: parent.title });
+    expect(result.content[0].parent_context!.text_content).toContain(
+      String(parent.payload_text).slice(0, 200)
+    );
+  });
+
   it.each(publicReaders)('%s cannot lift the boundary with a semantic_type filter', async (_, ctx) => {
     const ids = await listIds(ctx(), { semantic_type: ['operation', 'connector_operation_approval', 'change'] });
     for (const id of [...trailIds, ...opsChangeIds]) expect(ids.has(id)).toBe(false);
@@ -458,6 +490,69 @@ describe('operational trail > public-read exclusion', () => {
       'lease terms changed',
     ]) {
       expect(served).not.toContain(leaked);
+    }
+  });
+
+  it('applies the boundary to connected parent and root context in list and search SQL', async () => {
+    await createTestConnectorDefinition({ key: 'context-test', name: 'Context test' });
+    const connection = await createTestConnection({
+      organization_id: org.id,
+      connector_key: 'context-test',
+    });
+    const root = await createTestEvent({
+      organization_id: org.id,
+      connection_id: connection.id,
+      semantic_type: 'change',
+      title: 'Threadcontext private change',
+      content: 'Threadcontext private edited value',
+    });
+    const reply = await createTestEvent({
+      organization_id: org.id,
+      connection_id: connection.id,
+      semantic_type: 'note',
+      title: 'Threadcontext public reply',
+      content: 'Threadcontext public reply body',
+    });
+    const descendant = await createTestEvent({
+      organization_id: org.id,
+      connection_id: connection.id,
+      semantic_type: 'note',
+      title: 'Threadcontext public descendant',
+      content: 'Threadcontext public descendant body',
+    });
+    const sql = getTestDb();
+    await sql`UPDATE events SET origin_parent_id = ${root.origin_id} WHERE id = ${reply.id}`;
+    await sql`UPDATE events SET origin_parent_id = ${reply.origin_id} WHERE id = ${descendant.id}`;
+
+    for (const query of [null, 'threadcontext']) {
+      const options = {
+        organization_id: org.id,
+        connection_ids: [connection.id],
+        semantic_type: 'note',
+        sort_by: 'date' as const,
+        sort_order: 'desc' as const,
+        limit: 100,
+      };
+      const member = await searchContentByText(query, options);
+      expect(member.content.find((item) => item.id === reply.id)!.parent_context).toMatchObject({
+        title: 'Threadcontext private change',
+        text_content: 'Threadcontext private edited value',
+      });
+      const outside = await searchContentByText(query, {
+        ...options,
+        exclude_operational_trail: true,
+      });
+      expect(outside.content.find((item) => item.id === reply.id)!.parent_context).toBeNull();
+      expect(outside.content.find((item) => item.id === descendant.id)!.root_context).toBeNull();
+      expect(JSON.stringify(outside.content)).not.toContain('Threadcontext private');
+      const page = await searchContentByText(query, {
+        ...options,
+        exclude_operational_trail: true,
+        limit: 1,
+      });
+      expect(page.content[0].id).toBe(descendant.id);
+      expect(page.content[0].parent_context).toMatchObject({ title: 'Threadcontext public reply' });
+      expect(page.content[0].root_context).toMatchObject({ title: 'Threadcontext public reply' });
     }
   });
 });

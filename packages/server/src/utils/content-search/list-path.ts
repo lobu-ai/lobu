@@ -82,6 +82,7 @@ async function executeListQuery(args: {
   countParams: any[];
   entityId: number | null;
   threadEntityLinkSqlForP: string | undefined;
+  excludeOperationalTrail?: boolean;
   needClassifications: boolean;
   useDateFeed: boolean;
   cursor: ReturnType<typeof resolveDateCursor>;
@@ -124,7 +125,9 @@ async function executeListQuery(args: {
   const limitIdx = queryBaseParams.length + 1;
   const offsetIdx = queryBaseParams.length + 2;
   const validatedLimit = validateNumericId(args.limit, 'limit');
-  const threadMetaCteSql = buildThreadMetaCteSql('$1', 'result_set', args.threadEntityLinkSqlForP);
+  const threadMetaCteSql = buildThreadMetaCteSql(
+    '$1', 'result_set', args.threadEntityLinkSqlForP, args.excludeOperationalTrail
+  );
   const ctes = args.needClassifications
     ? `${threadMetaCteSql},\n      ${args.latestClassificationsCteSql}`
     : threadMetaCteSql;
@@ -381,6 +384,7 @@ export async function listContentInternal(
       withClassifications,
       extraColumns: listExtraColumns,
       orderBy: orderByForFinalSelect,
+      excludeOperationalTrail: options.exclude_operational_trail,
     });
 
   if (hasClassificationFilters && filtersBySlug) {
@@ -526,6 +530,7 @@ export async function listContentInternal(
       countParams: allFilterParams,
       entityId: entityId ?? null,
       threadEntityLinkSqlForP: threadEntityLinkSql,
+      excludeOperationalTrail: options.exclude_operational_trail,
       needClassifications,
       useDateFeed,
       cursor,
@@ -661,6 +666,7 @@ export async function listContentInternal(
     orgWideRangeSql: buildEffectiveAtRangeSql('$3::timestamptz', '$4::timestamptz'),
     countParams,
     threadEntityLinkSqlForP: standardEntityLinkSqlForP,
+    excludeOperationalTrail: options.exclude_operational_trail,
     needClassifications,
     useDateFeed,
     cursor,

@@ -125,6 +125,7 @@ export const RECALL_BOOKKEEPING_EXCLUSION_SQL = `(${runArtifactExclusionSql('f')
 const CONTEXT_CASE_SQL = `
         CASE
           WHEN f.origin_parent_id IS NOT NULL
+            AND p.id IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM result_set rs2 JOIN current_event_records f2 ON rs2.id = f2.id WHERE f2.origin_id = f.origin_parent_id)
           THEN jsonb_build_object(
             'author_name', p.author_name,
@@ -138,6 +139,7 @@ const CONTEXT_CASE_SQL = `
         END as parent_context,
         CASE
           WHEN tm.depth > 0
+            AND root.id IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM result_set rs2 JOIN current_event_records f2 ON rs2.id = f2.id WHERE f2.origin_id = tm.root_origin_id)
           THEN jsonb_build_object(
             'author_name', root.author_name,
@@ -160,27 +162,31 @@ const FINAL_JOINS_WITH_CLASSIFICATIONS_SQL = `${FINAL_JOINS_SQL}
       LEFT JOIN latest_classifications lc_all ON lc_all.event_id = f.id
       LEFT JOIN classify_facet fcl_all ON lc_all.classifier_id = fcl_all.id`;
 
-const PARENT_ROOT_JOINS_SQL = `
+function parentRootJoinsSql(excludeOperationalTrail: boolean): string {
+  return `
       LEFT JOIN LATERAL (
-        SELECT p.author_name, p.title, p.payload_text, p.occurred_at, p.source_url, p.score
+        SELECT p.id, p.author_name, p.title, p.payload_text, p.occurred_at, p.source_url, p.score
         FROM current_event_records p
         WHERE f.connection_id IS NOT NULL
           AND f.origin_parent_id IS NOT NULL
           AND p.connection_id = f.connection_id
           AND p.origin_id = f.origin_parent_id
+          ${excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('p')}` : ''}
         ORDER BY p.occurred_at DESC NULLS LAST, p.id DESC
         LIMIT 1
       ) p ON true
       LEFT JOIN LATERAL (
-        SELECT root.author_name, root.title, root.occurred_at, root.source_url, root.score
+        SELECT root.id, root.author_name, root.title, root.occurred_at, root.source_url, root.score
         FROM current_event_records root
         WHERE f.connection_id IS NOT NULL
           AND tm.depth > 0
           AND root.connection_id = f.connection_id
           AND root.origin_id = tm.root_origin_id
+          ${excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('root')}` : ''}
         ORDER BY root.occurred_at DESC NULLS LAST, root.id DESC
         LIMIT 1
       ) root ON true`;
+}
 
 const BASE_COLUMNS_SQL = `f.id, f.entity_ids, f.connection_id, f.feed_id, f.feed_key, f.automation_id, fd.display_name as feed_name, ${automationNameColumn('f')} as automation_name, ${boundedPayloadTextSql('f')}, f.title, f.author_name, f.source_url, f.occurred_at, f.semantic_type,
           f.connector_key as platform, f.origin_id, f.origin_parent_id, f.score, f.metadata, f.payload_type, ${boundedJsonSql('f', 'payload_data')}, ${boundedJsonSql('f', 'payload_template')}, ${boundedAttachmentsSql('f')}, f.origin_type,
@@ -196,6 +202,7 @@ export function buildFinalSelect(opts: {
   withClassifications: boolean;
   extraColumns?: string;
   orderBy: string;
+  excludeOperationalTrail?: boolean;
 }): string {
   const classificationCol = opts.withClassifications
     ? CLASSIFICATION_COLUMNS_SQL
@@ -212,7 +219,7 @@ export function buildFinalSelect(opts: {
 ${CONTEXT_CASE_SQL}
       FROM result_set rs
       JOIN current_event_records f ON f.id = rs.id${joins}
-${PARENT_ROOT_JOINS_SQL}
+${parentRootJoinsSql(opts.excludeOperationalTrail ?? false)}
       ORDER BY ${opts.orderBy}`;
 }
 

@@ -5,11 +5,13 @@
 
 import { buildClassificationOrderSql } from './classification';
 import { entityLinkMatchSql } from './entity-link';
+import { operationalTrailExclusionSql } from './sql-fragments';
 
 export function buildThreadMetaCteSql(
   entityIdParam: string,
   resultSetAlias = 'result_set',
-  entityLinkSql?: string
+  entityLinkSql?: string,
+  excludeOperationalTrail = false
 ): string {
   // Pre-built scope-aware fragment beats the legacy 7-branch UNION when the
   // caller has already pre-fetched scopes; fall back to the legacy form for
@@ -53,6 +55,7 @@ export function buildThreadMetaCteSql(
         AND tc.origin_parent_id IS NOT NULL
         AND tc.depth < 25
         AND ${entityFilter}
+        ${excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('p')}` : ''}
         AND NOT (COALESCE(p.origin_id, CAST(p.id AS VARCHAR)) = ANY(tc.path))
     ),
     thread_meta AS (

@@ -12,6 +12,7 @@ import {
   eventArtifactBinding,
 } from '../../gateway/files/artifact-store';
 import { toNumberOrUndefined } from '../../utils/content-search/types';
+import { operationalTrailExclusionSql } from '../../utils/content-search/sql-fragments';
 import { resolveEntityRender } from '../../utils/default-entity-template';
 import { getConfiguredEmbeddingModel, indexingStatusSql } from '../../utils/embeddings';
 import { resolveEventKindData, resolveEventKindDefinition } from '../../utils/event-kind-validation';
@@ -242,6 +243,8 @@ export async function buildContentItems(opts: {
   ownerSlug: string | null;
   baseUrl: string | undefined;
   includePrivateAttribution: boolean;
+  /** Apply the caller's access boundary to parent-context reads too. */
+  excludeOperationalTrail?: boolean;
   /** Status already checked by the same snapshot that selected every row. */
   indexingStatus?: IndexingStatus;
 }): Promise<ReadKnowledgeItem[]> {
@@ -252,6 +255,7 @@ export async function buildContentItems(opts: {
     ownerSlug,
     baseUrl,
     includePrivateAttribution,
+    excludeOperationalTrail = false,
     indexingStatus,
   } = opts;
 
@@ -338,9 +342,10 @@ export async function buildContentItems(opts: {
     organizationId !== null && uniqueParentIds.length > 0
       ? sql`
         SELECT origin_id, author_name, title, payload_text, occurred_at, source_url, score
-        FROM current_event_records
+        FROM current_event_records p
         WHERE origin_id = ANY(${pgTextArray(uniqueParentIds)}::text[])
           AND organization_id = ${organizationId}
+          ${sql.unsafe(excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('p')}` : '')}
         LIMIT ${uniqueParentIds.length}
       `
       : Promise.resolve([] as Array<Record<string, unknown>>),
