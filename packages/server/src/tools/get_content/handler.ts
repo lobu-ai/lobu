@@ -64,7 +64,12 @@ import {
   hydrateToolInvocationRequests,
   refreshEventArtifactDownloadUrls,
 } from './render';
-import { GetContentSchema, type GetContentArgs, getIncludeSupersededValidationErrors } from './schema';
+import {
+  GetContentSchema,
+  type GetContentArgs,
+  getIncludeSupersededValidationErrors,
+  getListingOnlyErrors,
+} from './schema';
 import type { ContentRow, GetContentResult, IdRow, ReadKnowledgeItem } from './types';
 import { handleAutomationMode } from './automation-mode';
 import { readAutomationChanges } from './changes';
@@ -282,6 +287,11 @@ async function getContentImpl(
   const pgSql = createDbClientFromEnv(env);
   const sql = getDb();
   const baseUrl = getPublicWebUrl(ctx.requestUrl, ctx.baseUrl);
+
+  const listingOnlyErrors = getListingOnlyErrors(args);
+  if (listingOnlyErrors.length > 0) {
+    throw new ToolUserError(listingOnlyErrors.join(' '), 400);
+  }
 
   const pendingOnly = args.indexing_status === 'pending';
   if (pendingOnly) {
@@ -604,7 +614,8 @@ async function getContentImpl(
     // 0. If content_ids provided -> simple direct query by IDs (bypasses other filters except entity_id)
     // 1. If search query provided -> searchContentByText (chronological feed when sort_by=date+desc)
     // 2. If no query + sort_by=score -> use getNormalizedScoreContent
-    // 3. If no query + sort_by=date -> use searchContentByText with date sorting
+    // 3. If no query + sort_by=date|created -> use searchContentByText's listing
+    //    (date: occurrence time, created: stored time)
     let rawContent: ContentRow[];
     // Exact-id and include_superseded reads always count; automation mode
     // handles its totals separately.
@@ -731,6 +742,7 @@ async function getContentImpl(
         ...(args.event_category && { event_category: args.event_category }),
         ...(args.resource_kind && { resource_kind: args.resource_kind }),
         ...(args.resource_id && { resource_id: args.resource_id }),
+        ...(args.saved_only && { saved_only: true }),
         ...(excludeWorkspaceAudit && {
           exclude_workspace_audit: true,
         }),
@@ -793,6 +805,7 @@ async function getContentImpl(
         resource_id: args.resource_id,
         entity_types: args.entity_types,
         interaction_status: args.interaction_status,
+        saved_only: args.saved_only,
         // Keep the default non-owner/admin feed focused on content. This is
         // a discovery filter, not an access boundary: explicit semantic_type
         // reads still include the operational trail.

@@ -60,6 +60,7 @@ import { withTurnIdempotencyKey } from './turn-write-idempotency';
 import { withValidatedArgs } from './validate-args';
 import { buildEventViewUrl } from './view-urls';
 import { eventClientId } from '../auth/event-client-id';
+import { SAVED_CONTENT_ORIGIN_PREFIX } from '../utils/content-search/sql-fragments';
 
 // Leave headroom below the 512 KiB MCP App snapshot ceiling for the receipt,
 // tool name, and snapshot envelope. Larger events remain exactly readable by
@@ -588,7 +589,7 @@ async function saveContentImpl(
   }
 
   // 6. Insert into events
-  const externalId = `uc_${crypto.randomUUID()}`;
+  const externalId = `${SAVED_CONTENT_ORIGIN_PREFIX}${crypto.randomUUID()}`;
 
   // Reserved delivery metadata is added only after the caller-authored event
   // metadata passes its event-kind schema. It is platform bookkeeping, not a

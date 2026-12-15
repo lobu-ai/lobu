@@ -122,6 +122,16 @@ function changeLogExclusionSql(alias: string): string {
 export const RECALL_BOOKKEEPING_EXCLUSION_SQL = `(${runArtifactExclusionSql('f')}
            AND ${changeLogExclusionSql('f')})`;
 
+/** Origin-id prefix save_content mints for every memory version it stores. */
+export const SAVED_CONTENT_ORIGIN_PREFIX = 'uc_';
+
+/**
+ * `saved_only`: rows save_content wrote. No other writer mints this prefix,
+ * and a connector's own origin ids only ever sit on rows with a connection.
+ */
+export const SAVED_CONTENT_SQL = `(f.connection_id IS NULL
+           AND starts_with(f.origin_id, '${SAVED_CONTENT_ORIGIN_PREFIX}'))`;
+
 const CONTEXT_CASE_SQL = `
         CASE
           WHEN f.origin_parent_id IS NOT NULL

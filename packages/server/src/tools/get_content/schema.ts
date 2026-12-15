@@ -32,6 +32,57 @@ export {
   PublicGetContentSchema,
 } from '@lobu/core/contracts/tools/read-knowledge';
 
+/** Reads that never reach the plain listing (relevance search, requested
+ *  ids, supersede history, an Automation window, the indexing queue, change
+ *  cursors, a live source). */
+const NON_LISTING_ARGS = [
+  'query',
+  'automation_id',
+  'indexing_status',
+  'view',
+  'record',
+] as const satisfies ReadonlyArray<keyof GetContentArgs>;
+
+const DATE_CURSOR_ARGS = [
+  'before_occurred_at',
+  'before_id',
+  'after_occurred_at',
+  'after_id',
+] as const satisfies ReadonlyArray<keyof GetContentArgs>;
+
+function nonListingArgs(args: Partial<GetContentArgs>): string[] {
+  const present: string[] = NON_LISTING_ARGS.filter((key) => args[key] !== undefined);
+  if (args.content_ids && args.content_ids.length > 0) present.push('content_ids');
+  if (args.include_superseded) present.push('include_superseded');
+  return present;
+}
+
+/**
+ * `sort_by=created` and `saved_only` only apply to the plain listing, so a
+ * read that takes another path is refused rather than silently answered in
+ * another order or over other rows. The date cursor pages `date` order, so it
+ * is refused with `created` but works with `saved_only`.
+ */
+export function getListingOnlyErrors(args: Partial<GetContentArgs>): string[] {
+  const errors: string[] = [];
+  if (args.sort_by === 'created') {
+    const conflicts = [
+      ...nonListingArgs(args),
+      ...DATE_CURSOR_ARGS.filter((key) => args[key] !== undefined),
+    ];
+    if (conflicts.length > 0) {
+      errors.push(`sort_by=created cannot be combined with ${conflicts.join(', ')}.`);
+    }
+  }
+  if (args.saved_only) {
+    const conflicts = nonListingArgs(args);
+    if (conflicts.length > 0) {
+      errors.push(`saved_only cannot be combined with ${conflicts.join(', ')}.`);
+    }
+  }
+  return errors;
+}
+
 export function getIncludeSupersededValidationErrors(args: Partial<GetContentArgs>): string[] {
   const errors: string[] = [];
 

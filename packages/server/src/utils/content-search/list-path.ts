@@ -25,6 +25,7 @@ import type { EntityIdentityScope } from './entity-link';
 import {
   RECALL_BOOKKEEPING_EXCLUSION_SQL,
   INTERNAL_OPS_EXCLUSION_SQL,
+  SAVED_CONTENT_SQL,
   buildFinalSelect,
   deduplicateWithClassifications,
   operationalTrailExclusionSql,
@@ -472,6 +473,7 @@ export async function listContentInternal(
         exclude_operational_trail: options.exclude_operational_trail,
         exclude_internal_ops: options.exclude_internal_ops,
         exclude_recall_bookkeeping: options.exclude_recall_bookkeeping,
+        saved_only: options.saved_only,
       }
     );
 
@@ -656,6 +658,7 @@ export async function listContentInternal(
               ? `AND ${RECALL_BOOKKEEPING_EXCLUSION_SQL}`
               : ''
           }
+          ${options.saved_only ? `AND ${SAVED_CONTENT_SQL}` : ''}
           ${excludeClause.sql}
           ${producedFilterClause.sql}
           ${analyzedFilterClause.sql}

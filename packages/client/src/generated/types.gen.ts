@@ -7301,9 +7301,9 @@ export type ReadKnowledgeData = {
      */
     engagement_max?: number;
     /**
-     * Sort content by: date (newest first) or score (cross-platform smart ranking). Search queries respect date sorting for chronological feed browsing; score sorting remains relevance-weighted. Default: score
+     * Sort content by: date (newest first), score (cross-platform smart ranking), or created (when Lobu stored the row; an edit stores a new version, so an edited item lists as new). Search queries respect date sorting for chronological feed browsing; score sorting remains relevance-weighted. created is for plain listings: it cannot be combined with query, content_ids, date cursors, include_superseded, automation_id, indexing_status, view, or record. Default: score
      */
-    sort_by?: "date" | "score";
+    sort_by?: "date" | "score" | "created";
     /**
      * Sort order: asc (ascending) or desc (descending). Default: desc
      */
@@ -7312,6 +7312,10 @@ export type ReadKnowledgeData = {
      * Count every match for workspace listings/search (default: true; account activity reports page size). Pass false on an infinite feed to skip the exact count: `total` is then null and page.has_more is computed from one extra fetched row. Ignored by content_ids, include_superseded, and automation_id reads, which always count.
      */
     include_total?: boolean;
+    /**
+     * When true, list only memories saved with save_memory (the knowledge.save / save_content path), leaving out connector items, change-log and audit rows, notifications and other platform records. For plain listings: it cannot be combined with query, content_ids, include_superseded, automation_id, indexing_status, view, or record. Pair with sort_by=created to read saved memories in the order they were stored.
+     */
+    saved_only?: boolean;
     /**
      * When true and listing entity content without a query, include superseded historical events in addition to current records. Useful for explicit historical lookups such as original or previous values.
      */
