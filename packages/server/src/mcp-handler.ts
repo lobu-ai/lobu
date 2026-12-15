@@ -237,6 +237,8 @@ export async function revokeInMemoryMcpSessionsForClient(
 // Build a low-level Server wired to our tool registry + auth context
 // ---------------------------------------------------------------------------
 
+type JsonHeartbeat = { tick(): void; abort(): void };
+
 /** HTTP context follows SDK dispatch without sharing state between requests. */
 const mcpRequestContext = new AsyncLocalStorage<{
   rawJson: boolean;
@@ -244,6 +246,7 @@ const mcpRequestContext = new AsyncLocalStorage<{
   /** Verified authority and attribution belong to this HTTP request. */
   authCtx: AuthContext;
   renewActivity?: () => Promise<boolean>;
+  jsonHeartbeat?: JsonHeartbeat;
 }>();
 
 /**
@@ -1422,7 +1425,7 @@ function normalizeAcceptHeader(req: Request): Request {
 // SSE heartbeat - keeps the GET stream alive through proxies/load balancers
 // that would otherwise close idle connections (e.g. Traefik default 5 s).
 // -----------------------------------------------------------------------------
-const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
+const MCP_HEARTBEAT_INTERVAL_MS = 15_000;
 
 export function withSSEHeartbeat(
   response: Response,
@@ -1504,7 +1507,7 @@ export function withSSEHeartbeat(
       .then(() => terminated ? undefined : onActivity?.())
       .catch(abortWriter)
       .finally(() => { heartbeatPending = false; });
-  }, SSE_HEARTBEAT_INTERVAL_MS);
+  }, MCP_HEARTBEAT_INTERVAL_MS);
   intervalId.unref();
 
   detachAbortBridge = bindRequestAbortToStream(signal, adapter);
@@ -1551,10 +1554,11 @@ async function refreshTransportActivity(
 async function withRequestActivity<T>(signal: AbortSignal, handler: () => T | Promise<T>): Promise<T> {
   const context = mcpRequestContext.getStore();
   if (!context?.renewActivity) return handler();
-  const { renewActivity } = context;
+  const { renewActivity, jsonHeartbeat } = context;
   let timer: ReturnType<typeof setInterval> | undefined;
   let refreshing = false;
   const stop = () => {
+    if (signal.aborted || context.signal.aborted) jsonHeartbeat?.abort();
     if (timer) clearInterval(timer);
     timer = undefined;
     signal.removeEventListener('abort', stop);
@@ -1564,7 +1568,9 @@ async function withRequestActivity<T>(signal: AbortSignal, handler: () => T | Pr
   // its JSON response, leaving handleRequest pending. Own renewal here instead.
   if (!signal.aborted && !context.signal.aborted) {
     timer = setInterval(async () => {
-      if (refreshing || !timer) return;
+      if (!timer) return;
+      jsonHeartbeat?.tick();
+      if (refreshing) return;
       refreshing = true;
       try {
         if (!(await renewActivity())) stop();
@@ -1573,7 +1579,7 @@ async function withRequestActivity<T>(signal: AbortSignal, handler: () => T | Pr
       } finally {
         refreshing = false;
       }
-    }, SSE_HEARTBEAT_INTERVAL_MS);
+    }, MCP_HEARTBEAT_INTERVAL_MS);
     timer.unref();
     signal.addEventListener('abort', stop, { once: true });
     context.signal.addEventListener('abort', stop, { once: true });
@@ -1585,6 +1591,55 @@ async function withRequestActivity<T>(signal: AbortSignal, handler: () => T | Pr
   }
 }
 
+// An established session's SDK handler produces HTTP 200 with one JSON value
+// (including JSON-RPC errors). Only start the response once a dispatched
+// handler has actually reached its first renewal. Short requests, admission
+// failures and notifications retain the SDK's original status and headers.
+function withJsonHeartbeat(
+  sessionId: string,
+  dispatch: (heartbeat: JsonHeartbeat) => Promise<Response>
+): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let cancelled = false;
+    const abort = () => {
+      cancelled = true;
+      stream?.error(new DOMException('MCP request cancelled', 'AbortError'));
+    };
+    const tick = () => {
+      if (cancelled) return;
+      if (!stream) {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) { stream = controller; },
+          cancel() { cancelled = true; },
+        });
+        resolve(new Response(body, { headers: {
+          'content-type': 'application/json',
+          'mcp-session-id': sessionId,
+          // Compression or buffering can hold the heartbeat until EOF.
+          'cache-control': 'no-store, no-transform',
+          'x-accel-buffering': 'no',
+        } }));
+      }
+      // JSON permits leading whitespace. Queue at most one unread heartbeat.
+      if (stream && (stream.desiredSize ?? 0) > 0) stream.enqueue(Uint8Array.of(32));
+    };
+    dispatch({ tick, abort }).then(async response => {
+      if (!stream) return resolve(response);
+      if (cancelled) return;
+      if (response.status !== 200 || !response.body) throw new Error('Unexpected MCP JSON response');
+      const bytes = await response.arrayBuffer();
+      if (!cancelled) {
+        stream.enqueue(new Uint8Array(bytes));
+        stream.close();
+      }
+    }).catch(error => {
+      if (stream) stream.error(error);
+      else reject(error);
+    });
+  });
+}
+
 // POST responses are JSON; only the standalone GET notification stream is SSE.
 async function handleTransportRequest(
   transport: WebStandardStreamableHTTPServerTransport,
@@ -1593,7 +1648,8 @@ async function handleTransportRequest(
   agentTurn: AgentTurnIdentity | null,
   authCtx: AuthContext
 ): Promise<Response> {
-  const response = await mcpRequestContext.run({
+  const dispatch = (jsonHeartbeat?: JsonHeartbeat) => mcpRequestContext.run({
+    jsonHeartbeat,
     rawJson: req.headers.get('x-mcp-format')?.toLowerCase() === 'json',
     signal: req.signal,
     authCtx: {
@@ -1605,6 +1661,10 @@ async function handleTransportRequest(
     renewActivity: req.method === 'POST' && transport.sessionId
       ? () => refreshTransportActivity(transport) : undefined,
   }, () => transport.handleRequest(req));
+  if (req.method === 'POST' && transport.sessionId) {
+    return withJsonHeartbeat(transport.sessionId, dispatch);
+  }
+  const response = await dispatch();
   // Inject SSE heartbeat pings to keep the stream alive through proxies.
   // Thread the inbound request's AbortSignal so abnormal disconnects clear
   // the interval (same root cause as PR #833/#845).

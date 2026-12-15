@@ -371,7 +371,7 @@ describe('MCP active transport lifetime', () => {
     await response.body!.cancel().catch(() => undefined);
   });
 
-  it.each(['completion', 'throw', 'abort'] as const)('refreshes in-flight JSON POSTs and stops after %s', async ending => {
+  it.each(['completion', 'throw', 'abort', 'cancel'] as const)('keeps a slow JSON POST alive and stops after %s', async ending => {
     const started = deferred();
     const release = deferred();
     entry.server.setRequestHandler(PingRequestSchema, async () => {
@@ -381,18 +381,46 @@ describe('MCP active transport lifetime', () => {
       return {};
     });
     const ctrl = new AbortController();
-    const pending = app.fetch(request('POST', ctrl.signal, { jsonrpc: '2.0', id: 2, method: 'ping' }), env);
+    const req = request('POST', ctrl.signal, { jsonrpc: '2.0', id: 2, method: 'ping' });
+    req.headers.set('accept-encoding', 'gzip');
+    const pending = app.fetch(req, env);
     try {
       await started.promise;
       await ageRow();
       await vi.advanceTimersByTimeAsync(15_000);
       await expectRefreshed();
-      if (ending === 'abort') ctrl.abort();
-      else {
+      // A proxy must see bytes while the handler is still running. A database
+      // renewal alone leaves the HTTP connection idle until the proxy drops it.
+      const response = await Promise.race([pending, nextTurn().then(() => null)]);
+      expect(response, 'no response before the handler finished').not.toBeNull();
+      expect(response!.status).toBe(200);
+      expect(response!.headers.get('content-type')).toContain('application/json');
+      expect(response!.headers.get('mcp-session-id')).toBe(sessionId);
+      expect(response!.headers.has('content-encoding')).toBe(false);
+      const reader = response!.body!.getReader();
+      const decoder = new TextDecoder();
+      let json = '';
+      for (let tick = 0; tick < 9; tick++) {
+        if (tick) await vi.advanceTimersByTimeAsync(15_000);
+        const chunk = decoder.decode((await reader.read()).value);
+        expect(chunk).toMatch(/^[ \r\n\t]+$/);
+        json += chunk;
+      }
+      if (ending === 'abort' || ending === 'cancel') {
+        if (ending === 'abort') ctrl.abort();
+        else await app.fetch(request('POST', new AbortController().signal, {
+          jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 },
+        }), env);
+        await expect(reader.read()).rejects.toThrow();
+      } else {
         release.resolve();
-        const response = await pending;
-        expect(response.status).toBe(200);
-        const body = await response.json();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          json += decoder.decode(value, { stream: true });
+        }
+        const body = JSON.parse(json + decoder.decode());
+        expect(body.id).toBe(2);
         if (ending === 'throw') expect(body.error.message).toBe('handler failed');
         else expect(body.result).toEqual({});
       }
