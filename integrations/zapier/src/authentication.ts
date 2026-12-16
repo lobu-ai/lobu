@@ -33,8 +33,10 @@ async function requestToken(
     },
     body: {
       ...grant,
+      // A public client: PKCE instead of a secret. Lobu expires a client
+      // secret a year after registration, which would disconnect every Zap.
+      // Lobu rotates the refresh token on each refresh instead.
       client_id: process.env.CLIENT_ID,
-      client_secret: process.env.CLIENT_SECRET,
       // Lobu binds every token to its MCP endpoint (RFC 8707) and requires
       // the same resource on the authorize, token and refresh requests.
       resource: lobuUrl("/mcp"),

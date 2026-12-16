@@ -24,7 +24,8 @@ export const findMemoryPerform = async (
   const result = await callTool<SearchResult>(z, "search_memory", {
     workspace,
     query,
-    limit: 10,
+    // content_limit caps the memories; limit only caps entity matches.
+    content_limit: 10,
   });
   // Search returns ranked excerpts; read the whole memories, keeping rank.
   const ids = (result?.content ?? []).map((match) => Number(match.id));

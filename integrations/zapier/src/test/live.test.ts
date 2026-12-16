@@ -14,7 +14,7 @@ import { listWorkspaces } from "../triggers/workspaces.js";
  *   LOBU_ACCESS_TOKEN   an access token minted for this app's OAuth client
  *   LOBU_REFRESH_TOKEN  its refresh token
  *   LOBU_WORKSPACE      a workspace id the token was granted
- *   CLIENT_ID, CLIENT_SECRET  the OAuth client, for the refresh test
+ *   CLIENT_ID           the public OAuth client, for the refresh test
  * Memories it saves are deleted at the end.
  */
 const env = process.env;
@@ -23,8 +23,7 @@ const live = Boolean(
     env.LOBU_ACCESS_TOKEN &&
     env.LOBU_REFRESH_TOKEN &&
     env.LOBU_WORKSPACE &&
-    env.CLIENT_ID &&
-    env.CLIENT_SECRET
+    env.CLIENT_ID
 );
 
 const appTester = createAppTester(App);
@@ -35,9 +34,23 @@ const authData = {
 };
 const savedIds: number[] = [];
 
+// A new memory ranks in search only once its embedding lands, seconds after
+// the save, so retry until it shows up.
+async function findEventually(query: string, id: number) {
+  for (let attempt = 1; ; attempt++) {
+    const found = await appTester(findMemoryPerform, {
+      authData,
+      inputData: { workspace, query },
+    });
+    const match = found.find((memory) => memory.id === id);
+    if (match || attempt === 30) return match;
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+  }
+}
+
 describe.runIf(live)(
   "Lobu app against a live server",
-  { timeout: 60_000 },
+  { timeout: 120_000 },
   () => {
     afterAll(async () => {
       if (savedIds.length === 0) return;
@@ -69,11 +82,13 @@ describe.runIf(live)(
       const refreshed = await appTester(refreshAccessToken, { authData });
       expect(refreshed.access_token).toBeTruthy();
       expect(refreshed.access_token).not.toBe(authData.access_token);
+      expect(refreshed.refresh_token).not.toBe(authData.refresh_token);
       const profile = await appTester(getProfile, {
         authData: { ...authData, ...refreshed },
       });
       expect(profile.sub).toBeTruthy();
       authData.access_token = String(refreshed.access_token);
+      authData.refresh_token = String(refreshed.refresh_token);
     });
 
     const marker = `zapier-live-${Date.now()}`;
@@ -122,12 +137,8 @@ describe.runIf(live)(
     });
 
     it("finds the memory by its text", async () => {
-      const found = await appTester(findMemoryPerform, {
-        authData,
-        inputData: { workspace, query: `${marker} launch review` },
-      });
-      expect(found.map((memory) => memory.id)).toContain(memoryId);
-      expect(found.find((memory) => memory.id === memoryId)).toMatchObject({
+      const found = await findEventually(`${marker} launch review`, memoryId);
+      expect(found).toMatchObject({
         title: `Launch review ${marker}`,
         content,
         kind: "decision",
@@ -152,13 +163,11 @@ describe.runIf(live)(
       savedIds.push(edited.id);
       expect(edited.id).not.toBe(memoryId);
 
-      const found = await appTester(findMemoryPerform, {
-        authData,
-        inputData: { workspace, query: `${marker} edited to Friday` },
-      });
-      expect(found.find((item) => item.id === edited.id)?.content).toBe(
-        editedContent
+      const found = await findEventually(
+        `${marker} edited to Friday`,
+        edited.id
       );
+      expect(found?.content).toBe(editedContent);
     });
 
     it("returns the content of a save too large to echo back", async () => {
