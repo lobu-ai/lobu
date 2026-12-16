@@ -6,12 +6,14 @@ import {
   resetTestDatabase,
   seedAgentRow,
 } from "../../gateway/__tests__/helpers/db-setup";
+import { AgentSettingsStore } from "../../gateway/auth/settings/agent-settings-store";
 import type { CoreServices } from "../../gateway/services/core-services";
 import {
   createThreadForAgent,
   enqueueAgentMessage,
 } from "../../gateway/services/agent-threads";
 import { runtimeConnectionIdToSlug } from "../../lobu/stores/connections-projection";
+import { createPostgresAgentConfigStore } from "../../lobu/stores/postgres-stores";
 import { createTestAutomationSubscription } from "../../__tests__/setup/automation-subscriptions";
 import {
   addUserToOrganization,
@@ -32,6 +34,7 @@ const USER = "user-wake-delivery";
  * producer is captured; the session manager throws on any access so a fall
  * through to the api-platform path (createThreadForAgent / enqueueAgentMessage)
  * is observable as a rejection rather than silently running the legacy path.
+ * Agent settings are read from the same store production resolves a model from.
  */
 function fakeCoreServices(enqueued: MessagePayload[]): CoreServices {
   const sessionManager = new Proxy(
@@ -50,6 +53,8 @@ function fakeCoreServices(enqueued: MessagePayload[]): CoreServices {
       },
     }),
     getSessionManager: () => sessionManager,
+    getAgentSettingsStore: () =>
+      new AgentSettingsStore(createPostgresAgentConfigStore()),
   } as unknown as CoreServices;
 }
 
@@ -208,10 +213,40 @@ describe("runWakeAgentTask chat delivery dispatch", () => {
     );
 
     expect(enqueued).toHaveLength(1);
-    expect(enqueued[0].agentOptions).toEqual({ model: "openai/gpt-5" });
+    expect(enqueued[0].agentOptions.model).toBe("openai/gpt-5");
   });
 
-  test("leaves agentOptions empty when no per-schedule model is set", async () => {
+  test("runs on the agent's default model when no per-schedule model is set", async () => {
+    await seedChatConnection({ id: "conn-real" });
+    const sql = getDb();
+    await sql`
+      UPDATE agents SET models = ${sql.json(["claude/claude-sonnet-4-5"])}
+      WHERE organization_id = ${ORG} AND id = ${AGENT}
+    `;
+    const enqueued: MessagePayload[] = [];
+    const delivery = {
+      platform: "slack",
+      connectionId: "conn-real",
+      channelId: "C-real",
+      conversationId: "slack:C-real:123",
+      teamId: null,
+      userId: USER,
+    };
+
+    await runWakeAgentTask(fakeCoreServices(enqueued), payload(delivery));
+    // A per-schedule model still wins over the agent's default.
+    await runWakeAgentTask(
+      fakeCoreServices(enqueued),
+      payload(delivery, { model: "openai/gpt-5" })
+    );
+
+    expect(enqueued.map((message) => message.agentOptions.model)).toEqual([
+      "claude/claude-sonnet-4-5",
+      "openai/gpt-5",
+    ]);
+  });
+
+  test("still posts a chat wake that resolves no model, so the refusal reaches the chat", async () => {
     await seedChatConnection({ id: "conn-real" });
     const enqueued: MessagePayload[] = [];
 
@@ -228,7 +263,7 @@ describe("runWakeAgentTask chat delivery dispatch", () => {
     );
 
     expect(enqueued).toHaveLength(1);
-    expect(enqueued[0].agentOptions).toEqual({});
+    expect(enqueued[0].agentOptions.model).toBeUndefined();
   });
 
   test("forwards a real teamId through to the message payload", async () => {
@@ -367,6 +402,7 @@ test("internal API-thread dispatch forwards a supplied model in agentOptions", a
         return "queued";
       },
     },
+    agentSettingsStore: { getSettings: async () => null },
   } as unknown as Parameters<typeof enqueueAgentMessage>[0];
 
   await enqueueAgentMessage(
@@ -425,6 +461,16 @@ test("#2: enqueueAgentMessage threads the session's organizationId to the TOP-LE
         return "queued";
       },
     },
+    // The agent id exists in every org: only org-B's row carries this model.
+    agentSettingsStore: {
+      getSettings: async (
+        _agentId: string,
+        scope?: { organizationId?: string }
+      ) =>
+        scope?.organizationId === "org-B"
+          ? { models: ["claude/claude-sonnet-4-5"] }
+          : { models: ["openai/gpt-5"] },
+    },
   } as unknown as Parameters<typeof enqueueAgentMessage>[0];
 
   await enqueueAgentMessage(deps, {
@@ -435,6 +481,8 @@ test("#2: enqueueAgentMessage threads the session's organizationId to the TOP-LE
   // Top-level org (not just platformMetadata) so the gate resolves org-B, not
   // an id-only cross-org read.
   expect(enqueued[0].organizationId).toBe("org-B");
+  // The agent's default model is read from that same org's row.
+  expect(enqueued[0].agentOptions.model).toBe("claude/claude-sonnet-4-5");
 });
 
 describe("validateDeliveryAuthorization team predicate", () => {
