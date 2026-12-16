@@ -1607,6 +1607,32 @@ describe('operator LOBU_HTTP_EGRESS_ALLOW_HOSTS for MCP upstreams', () => {
     expect(upstream.requests()).toBe(0);
   });
 
+  it('ignores the variable under cloud mode', async () => {
+    process.env.LOBU_HTTP_EGRESS_ALLOW_HOSTS = '127.0.0.1';
+    process.env.LOBU_CLOUD_MODE = 'true';
+    const upstream = await startLoopbackMcpServer();
+    await expect(probeMcpServer(upstream.url)).rejects.toThrow(/private\/internal address/i);
+    const blocked = await ssrfBlockResponse(
+      { id: 'loopback', upstreamUrl: upstream.url },
+      'loopback',
+      'agent-loopback'
+    );
+    expect(blocked?.status).toBe(403);
+    expect(upstream.requests()).toBe(0);
+  });
+
+  it('keeps a cloud metadata address refused even when the variable names it', async () => {
+    process.env.LOBU_HTTP_EGRESS_ALLOW_HOSTS = '169.254.169.254';
+    const metadata = 'http://169.254.169.254/mcp';
+    await expect(probeMcpServer(metadata)).rejects.toThrow(/private\/internal address/i);
+    const blocked = await ssrfBlockResponse(
+      { id: 'metadata', upstreamUrl: metadata },
+      'metadata',
+      'agent-loopback'
+    );
+    expect(blocked?.status).toBe(403);
+  });
+
   it('still refuses another private host while 127.0.0.1 is allowed', async () => {
     process.env.LOBU_HTTP_EGRESS_ALLOW_HOSTS = '127.0.0.1';
     const other = 'http://10.0.0.1:9000/mcp';

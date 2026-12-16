@@ -12,13 +12,9 @@ import {
   stripIpv6Brackets,
 } from '@lobu/connector-sdk/ip-reachability';
 import {
-  EgressDispatcher,
   fetchCredentialedPublicUrl,
   fetchPublicUrl,
-  parseCredentialedHttpsUrl,
-  parseExemptHosts,
 } from '@lobu/connector-worker/egress';
-import { isCloudMode } from '../utils/cloud-mode';
 import { errorMessage } from '../utils/errors';
 import logger from '../utils/logger';
 import { TtlCache } from '../utils/ttl-cache';
@@ -43,6 +39,7 @@ import {
   parseJsonRpcResponse,
   readResponseBody,
 } from './http-response';
+import { operatorMcpEgressDispatcher } from './operator-egress';
 import type {
   DiscoveredTool,
   JsonRpcResponse,
@@ -50,29 +47,6 @@ import type {
   McpOAuthMetadata,
   McpProxyConfig,
 } from './types';
-
-function operatorHttpExemptHosts(): string[] {
-  if (isCloudMode()) return [];
-  return parseExemptHosts(
-    process.env.LOBU_HTTP_EGRESS_ALLOW_HOSTS,
-    'LOBU_HTTP_EGRESS_ALLOW_HOSTS'
-  );
-}
-
-let cachedExemptHostsKey: string | null = null;
-let cachedOperatorDispatcher: EgressDispatcher | undefined;
-
-function operatorEgressDispatcher(): EgressDispatcher | undefined {
-  const exemptHosts = operatorHttpExemptHosts();
-  const key = JSON.stringify(exemptHosts);
-  if (key !== cachedExemptHostsKey) {
-    cachedExemptHostsKey = key;
-    cachedOperatorDispatcher = exemptHosts.length > 0
-      ? new EgressDispatcher({ exemptHosts })
-      : undefined;
-  }
-  return cachedOperatorDispatcher;
-}
 
 const FETCH_TIMEOUT_INIT_MS = 10_000;
 const FETCH_TIMEOUT_TOOL_MS = 30_000;
@@ -102,25 +76,14 @@ async function fetchMcpResponse(
   });
   try {
     if (typeof init.body === 'string') assertRequestBodySize(init.body);
-    const useCredentialedTransport =
-      credentialed || new Headers(init.headers).has('Authorization');
-    const dispatcher = operatorEgressDispatcher();
-    const requestInit = { ...init, signal: scope.signal };
-    let response: Response;
-    if (!useCredentialedTransport) {
-      response = await fetchPublicUrl(url, requestInit, dispatcher);
-    } else if (!dispatcher) {
-      response = await fetchCredentialedPublicUrl(url, requestInit);
-    } else {
-      if (init.redirect === 'follow') {
-        throw new Error('Credential-bearing requests cannot automatically follow redirects');
-      }
-      response = await fetchPublicUrl(
-        parseCredentialedHttpsUrl(url),
-        { ...requestInit, redirect: init.redirect ?? 'error' },
-        dispatcher
-      );
-    }
+    const fetchUrl = credentialed || new Headers(init.headers).has('Authorization')
+      ? fetchCredentialedPublicUrl
+      : fetchPublicUrl;
+    const response = await fetchUrl(
+      url,
+      { ...init, signal: scope.signal },
+      operatorMcpEgressDispatcher()
+    );
     responseStatus = response.status;
     const responseHadBody = response.body !== null;
     const bounded = await readResponseBody(response, {
@@ -710,7 +673,6 @@ export function assertSafeUrl(url: string): void {
   // WHATWG URL keeps IPv6 hostnames bracketed (`[::1]`). Strip brackets so the
   // shared guard sees the bare literal.
   const hostname = stripIpv6Brackets(parsed.hostname.toLowerCase());
-  const dispatcher = operatorEgressDispatcher();
 
   // IP literals (in any spelling) go through the canonical SSRF guard — the
   // same `isReservedIp` the gateway egress proxy uses. This closes the gap the
@@ -729,6 +691,7 @@ export function assertSafeUrl(url: string): void {
 
   // An exact `LOBU_HTTP_EGRESS_ALLOW_HOSTS` entry lowers this host to the
   // transport's allow-private floor; metadata and malformed values stay refused.
+  const dispatcher = operatorMcpEgressDispatcher();
   if (dispatcher) {
     try {
       dispatcher.assertReachable(hostname);
