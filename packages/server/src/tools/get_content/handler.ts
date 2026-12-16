@@ -860,9 +860,17 @@ async function getContentImpl(
           503,
           'UPSTREAM_UNAVAILABLE'
         );
+      // A token caller (an agent or the SDK) reads the hint and can retry the
+      // page. The web feed pages by offset and shows no partial state, so a
+      // session or anonymous read keeps the retryable failure: paging on from
+      // a partial page would skip the rows the skipped arm later returns.
+      const acceptsPartial = ctx.tokenType === 'oauth' || ctx.tokenType === 'pat';
       const search = async (query: string | null, options = searchOptions) => {
         const result = await searchContentByText(query, options, env);
-        if (result.partial_recall) partialRecall = true;
+        if (result.partial_recall) {
+          if (!acceptsPartial) throw incompleteSearch();
+          partialRecall = true;
+        }
         return result;
       };
 
@@ -998,8 +1006,7 @@ async function getContentImpl(
     await stampPendingProposalCounts(sql, ctx.organizationId, contentItems);
 
     // A partial page never claims to be the last one: the skipped arm may hold
-    // further matches, so a caller that pages on has_more keeps reading. The
-    // next read either returns them or ends the listing with a complete page.
+    // further matches. The hint tells the caller to retry this page first.
     if (partialRecall) pageInfo = { ...pageInfo, has_more: true };
 
     const result: GetContentResult = {
@@ -1070,7 +1077,9 @@ async function getContentImpl(
       hints.push(`${total - (offset + contentItems.length)} more results available.`);
     }
     if (partialRecall) {
-      hints.push('Search was partial: some matches may be missing. Retry for the full ranking.');
+      hints.push(
+        'Search was partial: some matches may be missing. Retry this page before reading the next one.'
+      );
     }
     if (result.entity_summary) {
       hints.push(`Results span ${result.entity_summary.length} entities. Use entity_id to focus.`);

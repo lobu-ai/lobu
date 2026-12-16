@@ -355,6 +355,15 @@ describe('activity feed queries stay organization-bounded', () => {
           httpStatus: 503,
           retryable: true,
         });
+        // The web feed pages by offset and cannot show a partial state, so a
+        // session read keeps the retryable failure even when rows survive.
+        await expect(
+          getContent(
+            { query: 'xrarecorpz', limit: 50, since: since.toISOString() } as never,
+            env,
+            { ...ctx, tokenType: 'session' }
+          )
+        ).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE', httpStatus: 503, retryable: true });
         const partial = await read({ query: 'xrarecorpz', limit: 50 });
         expect(partial.content).toHaveLength(4);
         expect(partial.content.every((row) => row.origin_id.startsWith('own-'))).toBe(true);
