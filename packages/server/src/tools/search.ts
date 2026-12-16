@@ -194,7 +194,7 @@ const ContentSnippetSchema = Type.Object({
   similarity: Type.Optional(Type.Number()),
   match_score: Type.Number({
     description:
-      'Content ranking score, highest first: 0.4 x text relevance + 0.6 x vector similarity (text relevance alone when the query has no embedding). May be negative. Exact ID matches score 1; unranked listings score 0.',
+      'Content ranking score, highest first: 0.7 x text relevance + 0.3 x vector similarity (text relevance alone when the query has no embedding). May be negative. Exact ID matches score 1; unranked listings score 0.',
   }),
   entity_ids: Type.Array(Type.Integer()),
   workspace_slug: Type.String(),

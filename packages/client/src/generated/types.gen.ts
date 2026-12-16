@@ -234,7 +234,7 @@ export type SearchMemoryResponses = {
       occurred_at: string | null;
       similarity?: number;
       /**
-       * Content ranking score, highest first: 0.4 x text relevance + 0.6 x vector similarity (text relevance alone when the query has no embedding). May be negative. Exact ID matches score 1; unranked listings score 0.
+       * Content ranking score, highest first: 0.7 x text relevance + 0.3 x vector similarity (text relevance alone when the query has no embedding). May be negative. Exact ID matches score 1; unranked listings score 0.
        */
       match_score: number;
       entity_ids: Array<number>;
