@@ -285,6 +285,12 @@ export interface AgentTurnMemory {
   mcpId: string;
   /** The agent the capture is attributed to. */
   agentId: string;
+  /**
+   * What recall searches for instead of `userMessage`, stated by the producer
+   * for a turn whose message is not itself a question (an Automation dispatch).
+   * Absent → `userMessage`. Empty → no recall for this turn.
+   */
+  recallQuery?: string;
 }
 
 /** One command sent to the remote runtime sandbox, and what came back. */

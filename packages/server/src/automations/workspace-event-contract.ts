@@ -89,6 +89,39 @@ export function isWorkspaceEventTriggerSignal(
   );
 }
 
+/** `turn.memory.recall_query`'s ceiling in the worker turn envelope. */
+const DISPATCH_RECALL_QUERY_MAX_CHARS = 2_000;
+
+/**
+ * What pre-turn memory recall searches for on an Automation run. The dispatch
+ * message opens with fixed text, so searching with the message itself returns
+ * the same rows for every run. This is built from the same parts as
+ * `buildDispatchMessage`'s prompt: what the connector event says first, then
+ * the Automation's own instructions. A workspace event signal is a pointer and
+ * carries no text.
+ *
+ * Empty when the run has neither, which tells the turn to skip recall. It
+ * lives here rather than beside the prompt so the turn producer can call it
+ * without importing the dispatch runtime.
+ */
+export function buildDispatchRecallQuery(params: {
+  payload: { trigger_signal?: unknown; trigger_signals?: unknown };
+  automationInstructions?: string | null;
+}): string {
+  const parts: string[] = [];
+  for (const signal of automationTriggerSignals(params.payload)) {
+    if (!signal || typeof signal !== 'object' || isWorkspaceEventTriggerSignal(signal)) continue;
+    const { label, input_text } = signal as { label?: unknown; input_text?: unknown };
+    for (const text of [label, input_text]) {
+      if (typeof text === 'string' && text.trim()) parts.push(text.trim());
+    }
+  }
+  if (typeof params.automationInstructions === 'string' && params.automationInstructions.trim()) {
+    parts.push(params.automationInstructions.trim());
+  }
+  return parts.join('\n').slice(0, DISPATCH_RECALL_QUERY_MAX_CHARS).trim();
+}
+
 /** Merge ancestry from coalesced upstream workspace-event deliveries. */
 export function deriveWorkspaceEventCausality(
   signals: readonly unknown[],

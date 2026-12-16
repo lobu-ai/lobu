@@ -568,7 +568,11 @@ export async function runAgentTurn(
     // attachment. Awaited rather than fired: a turn that starts before its
     // files exist would report them missing.
     if (built.workspace && built.canReadFiles) await seedWorkspace(built.workspace, input);
-    const recalled = memory ? await memory.recall(input.userMessage, agent.state.messages) : '';
+    // The producer's query when it stated one (an empty one skips recall),
+    // else what the person said.
+    const recalled = memory
+      ? await memory.recall(input.memory?.recallQuery ?? input.userMessage, agent.state.messages)
+      : '';
     transientContext = [
       recalled,
       input.ephemeralContext?.trim()

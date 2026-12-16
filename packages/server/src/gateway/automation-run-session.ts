@@ -28,6 +28,7 @@ import type { AutomationSkillSnapshot } from "../automations/skill-snapshots.js"
 import { resolveRunSkills } from "../skills/run-skills.js";
 import { parseAutomationRunConversationId } from "./permissions/automation-run-intent.js";
 import { AUTOMATION_RUN_TYPES_PG } from "../runs/run-types.js";
+import { buildDispatchRecallQuery } from "../automations/workspace-event-contract.js";
 
 export const AUTOMATION_RUN_SOURCE = "automation-run";
 
@@ -78,14 +79,20 @@ interface AutomationRunScope {
 export async function resolveAutomationRunContext(
 	args: AutomationRunScope,
 	db: DbClient = getDb(),
-): Promise<{ skills: AutomationSkillSnapshot[]; requiresWindowCompletion: boolean }> {
+): Promise<{
+	skills: AutomationSkillSnapshot[];
+	requiresWindowCompletion: boolean;
+	/** What the run's pre-turn memory recall searches for; empty skips recall. */
+	recallQuery: string;
+}> {
 	const intent = parseAutomationRunConversationId(args.conversationId);
 	if (!intent || !args.organizationId) {
 		throw new Error("Automation run token is missing its pinned-skill scope");
 	}
 
 	const rows = await db`
-		SELECT version.skills, automation_run.approved_input->>'trigger_execution' AS trigger_execution
+		SELECT version.skills, version.prompt, automation_run.approved_input,
+		       automation_run.approved_input->>'trigger_execution' AS trigger_execution
 		FROM runs automation_run
 		JOIN automations automation
 		  ON automation.id = automation_run.automation_id
@@ -105,8 +112,16 @@ export async function resolveAutomationRunContext(
 	if (rows.length !== 1) {
 		throw new Error("Automation run's pinned version was not found");
 	}
+	const approvedInput: unknown = rows[0]?.approved_input;
 	return {
 		skills: resolveRunSkills({ kind: "automation_version", skills: rows[0]?.skills }),
 		requiresWindowCompletion: rows[0]?.trigger_execution !== "turn",
+		recallQuery: buildDispatchRecallQuery({
+			payload:
+				approvedInput && typeof approvedInput === "object" && !Array.isArray(approvedInput)
+					? approvedInput
+					: {},
+			automationInstructions: rows[0]?.prompt,
+		}),
 	};
 }

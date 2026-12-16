@@ -82,3 +82,24 @@ test('captures then recalls in a genuinely fresh native session with scripted me
   expect(saves[1]!.content).not.toContain('Correction: Tuesday, not Monday.');
   expect(info.mock.calls.filter(([message]) => String(message).includes('Captured conversation'))).toHaveLength(2);
 });
+
+test.each([
+  ['searches with the query the producer stated, not the message', 'Quarterly vendor report', ['Quarterly vendor report']],
+  ['skips recall on an empty stated query and still captures', '', []],
+] as const)('recall %s', async (_label, recallQuery, expected) => {
+  const searches: unknown[] = []; let saves = 0;
+  globalThis.fetch = (async (url, init) => {
+    if (String(url).endsWith('/search_memory')) {
+      searches.push(JSON.parse(String(init?.body)).query);
+      return Response.json({...textResult(''), isError: false});
+    }
+    if (String(url).endsWith('/save_memory')) {
+      saves += 1;
+      return Response.json({...textResult('receipt'), isError: false, structuredContent: receipt});
+    }
+    return answer();
+  }) as typeof fetch;
+  await runAgentTurn({...input, memory: {...input.memory!, recallQuery}}, () => undefined);
+  expect(searches).toEqual([...expected]);
+  expect(saves).toBe(1);
+});
