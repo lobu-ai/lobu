@@ -28,7 +28,7 @@ import type { AutomationSkillSnapshot } from "../automations/skill-snapshots.js"
 import { resolveRunSkills } from "../skills/run-skills.js";
 import { parseAutomationRunConversationId } from "./permissions/automation-run-intent.js";
 import { AUTOMATION_RUN_TYPES_PG } from "../runs/run-types.js";
-import { buildDispatchRecallQuery } from "../automations/automation.js";
+import { buildDispatchRecallQuery } from "../automations/workspace-event-contract.js";
 
 export const AUTOMATION_RUN_SOURCE = "automation-run";
 
