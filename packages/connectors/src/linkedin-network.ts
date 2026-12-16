@@ -14,10 +14,8 @@ import type {
   ChromeActionDispatcher,
 } from "@lobu/connector-sdk";
 import { requireBrowser } from "@lobu/connector-sdk";
-import {
-  LINKEDIN_ALLOWED_ORIGINS,
-  linkedInScriptArgument,
-} from "./linkedin-browser-script.js";
+import { inertScriptArgument } from "./_social-draft/script-argument.js";
+import { LINKEDIN_ALLOWED_ORIGINS } from "./linkedin-browser-script.js";
 import { canonicalCompanyUrl, canonicalProfileUrl } from "./linkedin-search.js";
 
 /**
@@ -97,7 +95,7 @@ export function buildLinkedInNetworkExpression(
   request: LinkedInNetworkRequest
 ): string {
   return String.raw`(async () => {
-    const req = ${linkedInScriptArgument(request)};
+    const req = ${inertScriptArgument(request)};
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     const shown = el => !!el && el.getClientRects().length > 0;
     const text = el => (el && (el.innerText || el.textContent) || '').trim();

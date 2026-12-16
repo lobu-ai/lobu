@@ -65,6 +65,11 @@ import {
 	type SyncResult,
 	truncateHandoffReason as truncateSharedHandoffReason,
 } from "@lobu/connector-sdk";
+import {
+	draftActionResult,
+	prepareActivatedDraft,
+} from "./_social-draft/activated-draft.js";
+import { inertScriptArgument } from "./_social-draft/script-argument.js";
 import { xDirectMessagesProgram } from "./x-dm-adapter.js";
 import { parseXHandleInput, setXFollow, setXLike } from "./x-like-follow.js";
 
@@ -3243,7 +3248,8 @@ const dmMetadataSchema = {
 
 // ── prepare_reply handoff (browser stage, human submits) ───────
 //
-// Mirrors `linkedin.prepare_comment`. There is deliberately no URL-based path:
+// Runs on the shared page-activated draft runner (`_social-draft/`), like
+// `linkedin.prepare_comment`. There is deliberately no URL-based path:
 // X ignores the `?text=` prefill parameter on /intent/post, /intent/tweet and
 // /compose/post alike, with and without `in_reply_to` (verified 2026-08-02
 // against the signed-in app). The only way to put text in X's composer is to
@@ -3443,8 +3449,9 @@ export async function prepareXReply(
 		);
 	}
 
-	// Single chokepoint for every dispatch this action makes: it refuses submit
-	// clicks and strips the private guard token before dispatch.
+	// Single chokepoint for every dispatch this action makes, the shared
+	// runner's included: it refuses submit clicks and strips the private guard
+	// token before dispatch.
 	const safeDispatch: ChromeActionDispatcher = {
 		dispatch: async (action_key, action_input) => {
 			if (action_key === "click_ref") {
@@ -3460,20 +3467,68 @@ export async function prepareXReply(
 		},
 	};
 
-	const nav = await safeDispatch.dispatch<{
-		tab_id?: number;
-		current_url?: string;
-	}>("navigate", {
-		url: tweetUrl,
-		require_page_activation: true,
-		allowed_origins: X_ALLOWED_ORIGINS,
-	});
-	const tabId = nav.tab_id;
-	if (typeof tabId !== "number") {
-		throw new Error("prepare_reply: navigate did not return tab_id");
-	}
-	assertXPageOpen(nav.current_url);
+	const reasonPreview = truncateHandoffReason(opts.reason);
+	const { tabId, stage, bannerShown } = await prepareActivatedDraft(
+		safeDispatch,
+		{
+			url: tweetUrl,
+			body,
+			allowedOrigins: X_ALLOWED_ORIGINS,
+			tabUnavailable: "prepare_reply: navigate did not return tab_id",
+			assertPageOpen: assertXPageOpen,
+			stage: (tabId) => stageXReply(safeDispatch, tabId, body),
+			// X normalizes the composer content, so a draft handed to us in NFD
+			// comes back re-composed; the shared comparison accepts that.
+			mismatch: (staged) =>
+				`prepare_reply: composer content does not match the draft (staged ${staged.length} chars, expected ${body.length}). Nothing was submitted.`,
+			banner:
+				opts.banner !== false
+					? buildInjectHandoffBannerExpression({ reason: reasonPreview })
+					: undefined,
+		},
+	);
 
+	// X's own verdict, not ours. Still `prepared: true` — the draft IS in the
+	// composer and the human is about to look at it, so trimming it there beats
+	// throwing away work over a limit we cannot compute correctly.
+	const submitBlocked = stage.submit_enabled === false;
+
+	return {
+		prepared: true,
+		tab_id: tabId,
+		tweet_url: tweetUrl,
+		body,
+		method: "type_ref",
+		staged_text: stage.staged_text,
+		banner_shown: bannerShown,
+		...(reasonPreview ? { reason_preview: reasonPreview } : {}),
+		submitted: false,
+		submit_blocked: submitBlocked,
+		message: submitBlocked
+			? `Reply draft staged on ${tweetUrl}, but X has Reply disabled — most likely over its weighted character limit (URLs count 23, CJK/emoji count 2). Trim it in the tab, then click Reply yourself.`
+			: `Reply draft staged on ${tweetUrl}. Review and click Reply yourself — Lobu never submits.`,
+	};
+}
+
+/**
+ * Focus X's reply composer through the accessibility tree, type the draft
+ * with type_ref, and read the composer back for the runner to verify.
+ *
+ * X stays on ref-based typing rather than a DOM page program: type_ref types
+ * through Chrome's own text input, which X's composer accepts, and every click
+ * is a dispatch that safeDispatch can refuse. A page program could click
+ * anything from inside the page, out of the guard's reach.
+ */
+async function stageXReply(
+	safeDispatch: ChromeActionDispatcher,
+	tabId: number,
+	body: string,
+): Promise<{
+	prepared: true;
+	submitted: false;
+	staged_text: string;
+	submit_enabled?: boolean | null;
+}> {
 	// `wait_for_load` fires long before the SPA paints — the document reports
 	// readyState "complete" with an empty body. Wait on the composer itself.
 	await safeDispatch.dispatch("wait_for_selector", {
@@ -3574,59 +3629,11 @@ export async function prepareXReply(
 		await_promise: true,
 		allowed_origins: X_ALLOWED_ORIGINS,
 	});
-	const staged = read.value?.staged_text?.trim() ?? "";
-	// Compare in NFC: X normalizes the composer content, so a draft handed to us
-	// in NFD comes back re-composed and would fail a raw `!==` even though it is
-	// staged exactly as asked.
-	if (staged.normalize("NFC") !== body.normalize("NFC")) {
-		throw new Error(
-			`prepare_reply: composer content does not match the draft (staged ${staged.length} chars, expected ${body.length}). Nothing was submitted.`,
-		);
-	}
-
-	// Banner AFTER the match check: if the draft did not land we throw above, and
-	// a banner claiming "Lobu staged this reply" would be a lie on a page that
-	// has no draft on it.
-	const reasonPreview = truncateHandoffReason(opts.reason);
-	let bannerShown = false;
-	if (opts.banner !== false) {
-		try {
-			const bannerOut = await safeDispatch.dispatch<{
-				value?: { ok?: boolean; anchored?: boolean };
-				exception?: string;
-			}>("evaluate", {
-				tab_id: tabId,
-				expression: buildInjectHandoffBannerExpression({
-					reason: reasonPreview,
-				}),
-				await_promise: true,
-				allowed_origins: X_ALLOWED_ORIGINS,
-			});
-			bannerShown = bannerOut.value?.ok === true && !bannerOut.exception;
-		} catch {
-			// Banner is best-effort; the draft is already staged.
-		}
-	}
-
-	// X's own verdict, not ours. Still `prepared: true` — the draft IS in the
-	// composer and the human is about to look at it, so trimming it there beats
-	// throwing away work over a limit we cannot compute correctly.
-	const submitBlocked = read.value?.submit_enabled === false;
-
 	return {
 		prepared: true,
-		tab_id: tabId,
-		tweet_url: tweetUrl,
-		body,
-		method: "type_ref",
-		staged_text: staged,
-		banner_shown: bannerShown,
-		...(reasonPreview ? { reason_preview: reasonPreview } : {}),
 		submitted: false,
-		submit_blocked: submitBlocked,
-		message: submitBlocked
-			? `Reply draft staged on ${tweetUrl}, but X has Reply disabled — most likely over its weighted character limit (URLs count 23, CJK/emoji count 2). Trim it in the tab, then click Reply yourself.`
-			: `Reply draft staged on ${tweetUrl}. Review and click Reply yourself — Lobu never submits.`,
+		staged_text: read.value?.staged_text?.trim() ?? "",
+		submit_enabled: read.value?.submit_enabled,
 	};
 }
 
@@ -3653,15 +3660,6 @@ const X_LIVE_MESSAGE_COLUMNS = [
 	{ name: "content_kind", type: "string" },
 	{ name: "occurred_at", type: "string" },
 ];
-
-/** Keep data inert in generated page code, including an HTML script context. */
-function xScriptArgument(value: unknown): string {
-	const literal = JSON.stringify(JSON.stringify(value)).replace(
-		/[<>\u2028\u2029]/g,
-		(char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
-	);
-	return `JSON.parse(${literal})`;
-}
 
 async function readyXLiveTab(
 	dispatcher: ChromeActionDispatcher,
@@ -3706,7 +3704,7 @@ async function invokeXDirectMessages<T>(
 		exception?: { description?: string } | unknown;
 	}>("evaluate", {
 		tab_id: tabId,
-		expression: `(() => { (${xDirectMessagesProgram.toString()})(); return globalThis.__lobuXDirectMessagesV1.${op}(${xScriptArgument({ ...input, account_id: accountId })}); })()`,
+		expression: `(() => { (${xDirectMessagesProgram.toString()})(); return globalThis.__lobuXDirectMessagesV1.${op}(${inertScriptArgument({ ...input, account_id: accountId })}); })()`,
 		await_promise: true,
 	});
 	if (result.exception || !result.value) {
@@ -4475,15 +4473,17 @@ export default class XConnector extends ConnectorRuntime {
 			if (!tweetRef) {
 				return { success: false, error: "tweet_url or tweet_id is required" };
 			}
-			const output = await prepareXReply(requireXBrowser(ctx), {
-				tweetUrl: tweetRef,
-				body,
-				banner: ctx.input.banner !== false,
-				...(typeof ctx.input.reason === "string"
-					? { reason: ctx.input.reason }
-					: {}),
-			});
-			return { success: true, output: { ...output } };
+			const browser = requireXBrowser(ctx);
+			return await draftActionResult(async () => ({
+				...(await prepareXReply(browser, {
+					tweetUrl: tweetRef,
+					body,
+					banner: ctx.input.banner !== false,
+					...(typeof ctx.input.reason === "string"
+						? { reason: ctx.input.reason }
+						: {}),
+				})),
+			}));
 		} catch (error) {
 			// Keep a sign-in code: operation recovery reads it, never the text.
 			const code = (error as { code?: unknown } | null)?.code;

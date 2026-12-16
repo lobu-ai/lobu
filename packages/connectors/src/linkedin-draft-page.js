@@ -1,10 +1,36 @@
+// LinkedIn's draft page programs: the site half of the shared page-activated
+// draft runner (_social-draft/). Every LinkedIn composer selector lives in
+// this file, at the top of the program that uses it.
+//
 // Serialized into the activated LinkedIn page with Function.prototype.toString(),
-// so it stays plain JS: no syntax a transform would rewrite, no outer bindings.
+// so each program stays plain JS: no syntax a transform would rewrite, no outer
+// bindings. Each receives its input and the shared page kit.
+
 /** Serialized as one closed function; never clicks Send/Post or presses Enter. */
-export async function fillLinkedInDraft(input) {
-  function fail(message) {
-    throw new Error(`LinkedIn draft: ${message}`);
-  }
+export async function fillLinkedInDraft(input, kit) {
+  const selectors = {
+    message: {
+      selectedRow: ".msg-conversations-container__convo-item-link--active",
+      selectedRowName: ".msg-conversation-listitem__participant-names",
+      thread: ".msg-thread",
+      threadTitle: ".msg-entity-lockup__entity-title",
+      threadMessages:
+        '.msg-s-event-listitem[data-event-urn^="urn:li:msg_message:"]',
+      editor: '.msg-form [contenteditable="true"][role="textbox"]',
+      attachment:
+        '.msg-form__attachment, .msg-form__attachments [data-attachment-id], input[type="file"]:disabled',
+    },
+    post: {
+      openComposer: '[role="dialog"] [contenteditable="true"]',
+      opener: 'button, a[href="https://www.linkedin.com/preload/sharebox/?"]',
+      openerText: "Start a post",
+      editor:
+        '[role="dialog"] [contenteditable="true"][role="textbox"], [role="dialog"] .ql-editor[contenteditable="true"]',
+      dialog: '[role="dialog"]',
+      attachment: 'input[type="file"]:disabled, [data-attachment-id]',
+    },
+  };
+  const { fail } = kit;
   if (location.href !== input.url)
     fail("The activated page is not the requested draft target");
   const visible = (element) =>
@@ -28,7 +54,7 @@ export async function fillLinkedInDraft(input) {
       const target = decodeThreadToken(location.pathname.split("/").at(-2));
       if (!target) return false;
       const messages = thread.querySelectorAll(
-        '.msg-s-event-listitem[data-event-urn^="urn:li:msg_message:"]'
+        selectors.message.threadMessages
       );
       return (
         messages.length > 0 &&
@@ -46,24 +72,18 @@ export async function fillLinkedInDraft(input) {
     const name = (element) =>
       (element?.textContent ?? "").replace(/\s+/g, " ").trim();
     const selected = [
-      ...document.querySelectorAll(
-        ".msg-conversations-container__convo-item-link--active"
-      ),
+      ...document.querySelectorAll(selectors.message.selectedRow),
     ].filter(visible);
-    const threads = [...document.querySelectorAll(".msg-thread")].filter(
-      visible
-    );
+    const threads = [
+      ...document.querySelectorAll(selectors.message.thread),
+    ].filter(visible);
     if (threads.length !== 1) fail("Exactly one conversation must be open");
     const headers = [
-      ...threads[0].querySelectorAll(".msg-entity-lockup__entity-title"),
+      ...threads[0].querySelectorAll(selectors.message.threadTitle),
     ].filter(visible);
     const selectedName =
       selected.length === 1
-        ? name(
-            selected[0].querySelector(
-              ".msg-conversation-listitem__participant-names"
-            )
-          )
+        ? name(selected[0].querySelector(selectors.message.selectedRowName))
         : "";
     const headerName = headers.length === 1 ? name(headers[0]) : "";
     const matchesRecipient =
@@ -73,39 +93,30 @@ export async function fillLinkedInDraft(input) {
     if (!headerName || !matchesRecipient)
       fail("The selected conversation does not match the requested recipient");
     const editors = [
-      ...threads[0].querySelectorAll(
-        '.msg-form [contenteditable="true"][role="textbox"]'
-      ),
+      ...threads[0].querySelectorAll(selectors.message.editor),
     ].filter(visible);
     if (editors.length !== 1)
       fail("The conversation message composer is unavailable");
     editor = editors[0];
-    if (
-      threads[0].querySelector(
-        '.msg-form__attachment, .msg-form__attachments [data-attachment-id], input[type="file"]:disabled'
-      )
-    ) {
+    if (threads[0].querySelector(selectors.message.attachment)) {
       fail("The conversation already has an attachment draft");
     }
   } else if (input.kind === "prepare_post") {
-    if (document.querySelector('[role="dialog"] [contenteditable="true"]'))
+    if (document.querySelector(selectors.post.openComposer))
       fail("A composer is already open; finish or close it first");
     const buttons = [
-      ...document.querySelectorAll(
-        'button, a[href="https://www.linkedin.com/preload/sharebox/?"]'
-      ),
+      ...document.querySelectorAll(selectors.post.opener),
     ].filter(
       (button) =>
-        visible(button) && button.textContent?.trim() === "Start a post"
+        visible(button) &&
+        button.textContent?.trim() === selectors.post.openerText
     );
     if (buttons.length !== 1)
       fail("The personal post composer entry point is unavailable");
     buttons[0].click();
     for (let attempt = 0; attempt < 40; attempt++) {
       const editors = [
-        ...document.querySelectorAll(
-          '[role="dialog"] [contenteditable="true"][role="textbox"], [role="dialog"] .ql-editor[contenteditable="true"]'
-        ),
+        ...document.querySelectorAll(selectors.post.editor),
       ].filter(visible);
       if (editors.length === 1) {
         editor = editors[0];
@@ -114,54 +125,15 @@ export async function fillLinkedInDraft(input) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     if (!editor) fail("The personal post composer did not open");
-    const dialog = editor.closest('[role="dialog"]');
-    if (
-      !dialog ||
-      dialog.querySelector('input[type="file"]:disabled, [data-attachment-id]')
-    )
+    const dialog = editor.closest(selectors.post.dialog);
+    if (!dialog || dialog.querySelector(selectors.post.attachment))
       fail("The post composer is not an empty text draft");
   } else fail("Unsupported draft action");
   if (!editor || location.href !== input.url)
     fail("The activated target changed");
-  if (
-    (editor.textContent ?? "").trim() ||
-    editor.querySelector("img,video,audio,[contenteditable=false]")
-  )
-    fail("The composer already contains a draft");
-  editor.focus();
-  if (!document.execCommand("insertText", false, input.body))
-    fail("The browser could not fill the draft");
-  const normalized = (value) => value.replace(/\r\n/g, "\n").trim();
-  const expected = normalized(input.body);
-  // Chrome's plain-text insertion uses one block per line. innerText adds
-  // layout breaks around paragraphs and empty blocks, so read those lines
-  // from the DOM when the editor has Chrome's plain insertion structure.
-  function insertedLines(element) {
-    const blocks = [...element.childNodes];
-    const lines = [];
-    if (blocks[0]?.nodeType === Node.TEXT_NODE)
-      lines.push(blocks.shift().textContent);
-    if (blocks.length === 0) return null;
-    for (const block of blocks) {
-      if (block.nodeName !== "P" && block.nodeName !== "DIV") return null;
-      if (
-        block.childElementCount > 0 &&
-        !(block.childNodes.length === 1 && block.firstChild.nodeName === "BR")
-      )
-        return null;
-      lines.push(block.textContent);
-    }
-    return lines.join("\n");
-  }
-  const inserted = expected.includes("\n") ? insertedLines(editor) : null;
-  // Chrome can store spaces at line boundaries as nonbreaking spaces.
-  const textMatches =
-    inserted === null
-      ? normalized(editor.innerText ?? editor.textContent ?? "") === expected
-      : normalized(inserted.replace(/\u00a0/g, " ")) ===
-        expected.replace(/\u00a0/g, " ");
-  if (!textMatches)
-    fail("The draft text could not be verified; review the composer");
+  kit.refuseExistingDraft(editor);
+  kit.insertDraftText(editor, input.body);
+  kit.verifyDraftText(editor, input.body);
   return {
     prepared: true,
     submitted: false,
@@ -171,4 +143,116 @@ export async function fillLinkedInDraft(input) {
         ? "Draft ready. Review it and click Send in LinkedIn."
         : "Draft ready. Review it and click Post in LinkedIn.",
   };
+}
+
+/**
+ * Open the post's comment composer if collapsed, then fill it. A composer
+ * that already holds this draft is reported prepared without retyping; any
+ * other existing text is preserved and refused.
+ */
+export async function fillLinkedInComment(input, kit) {
+  const composerSelectors = [
+    ".comments-comment-box-comment__text-editor .ql-editor",
+    ".comments-comment-box__form .ql-editor",
+    "form.comments-comment-box__form div.ql-editor",
+    "div.comments-comment-texteditor .ql-editor",
+    'div.ql-editor[contenteditable="true"]',
+    'div[role="textbox"][contenteditable="true"]',
+    'div[contenteditable="true"][aria-label*="comment" i]',
+    'div[contenteditable="true"][data-placeholder*="comment" i]',
+  ];
+  const commentRegions =
+    '.comments-comment-box, .feed-shared-update-v2__comments-container, [class*="comments-comment"]';
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function visible(el) {
+    if (!el) return false;
+    const s = window.getComputedStyle(el);
+    if (s.display === "none" || s.visibility === "hidden" || s.opacity === "0")
+      return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  function findComposer() {
+    for (const sel of composerSelectors) {
+      try {
+        const el = document.querySelector(sel);
+        if (el && visible(el)) return el;
+      } catch {}
+    }
+    // Broader: any visible contenteditable textbox in a comments region.
+    for (const region of document.querySelectorAll(commentRegions)) {
+      const el = region.querySelector('[contenteditable="true"]');
+      if (el && visible(el)) return el;
+    }
+    return null;
+  }
+
+  // SAFETY: never click submit controls. Only the human posts.
+  function isSubmitLabel(label) {
+    const n = String(label || "").replace(/\s+/g, " ").trim();
+    if (/^(post|submit|send|publish|share)$/i.test(n)) return true;
+    if (/^(post|submit|send)\s+(comment|reply)$/i.test(n)) return true;
+    return false;
+  }
+  function isOpenLabel(label) {
+    if (isSubmitLabel(label)) return false;
+    const n = String(label || "").replace(/\s+/g, " ").trim();
+    return (
+      /^comment$/i.test(n) ||
+      /^comments$/i.test(n) ||
+      /^comment on /i.test(n) ||
+      /^leave a comment/i.test(n) ||
+      /^post a comment/i.test(n)
+    );
+  }
+
+  function openComposer() {
+    if (findComposer()) return true;
+    const nodes = Array.from(
+      document.querySelectorAll('button, [role="button"]')
+    );
+    for (const el of nodes) {
+      if (!visible(el)) continue;
+      const label = (
+        el.getAttribute("aria-label") ||
+        el.innerText ||
+        el.textContent ||
+        ""
+      )
+        .replace(/\s+/g, " ")
+        .trim();
+      if (isSubmitLabel(label)) continue;
+      if (isOpenLabel(label)) {
+        el.click();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  openComposer();
+  await sleep(600);
+  let composer = findComposer();
+  if (!composer) {
+    openComposer();
+    await sleep(800);
+    composer = findComposer();
+  }
+  if (!composer)
+    return { prepared: false, submitted: false, reason: "composer_not_found" };
+  if (kit.holdsDraft(composer)) {
+    return kit.holdsThisDraft(composer, input.body)
+      ? { prepared: true, submitted: false, reason: "already_prepared" }
+      : { prepared: false, submitted: false, reason: "existing_draft" };
+  }
+  kit.insertDraftText(composer, input.body);
+  await sleep(100);
+  kit.verifyDraftText(composer, input.body);
+  // Scroll composer into view so the human sees the draft. Do NOT click Post.
+  try {
+    composer.scrollIntoView({ block: "center", behavior: "smooth" });
+  } catch {}
+  return { prepared: true, submitted: false, reason: "typed" };
 }

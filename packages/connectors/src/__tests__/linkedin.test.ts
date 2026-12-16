@@ -26,7 +26,6 @@ let resolveHomeFeedPostUrls: any;
 let isGenericLinkedInFeedUrl: any;
 let isLinkedInAuthWall: any;
 let prepareLinkedInComment: any;
-let buildFillCommentExpression: any;
 let buildInjectHandoffBannerExpression: any;
 let truncateHandoffReason: any;
 let normalizeCommentMatchText: any;
@@ -94,7 +93,6 @@ beforeAll(async () => {
   isGenericLinkedInFeedUrl = mod.isGenericLinkedInFeedUrl;
   isLinkedInAuthWall = mod.isLinkedInAuthWall;
   prepareLinkedInComment = mod.prepareLinkedInComment;
-  buildFillCommentExpression = mod.buildFillCommentExpression;
   buildInjectHandoffBannerExpression = mod.buildInjectHandoffBannerExpression;
   truncateHandoffReason = mod.truncateHandoffReason;
   normalizeCommentMatchText = mod.normalizeCommentMatchText;
@@ -3586,18 +3584,6 @@ describe("prepare_comment helpers", () => {
     ).toBe(false);
   });
 
-  test("buildFillCommentExpression embeds body safely and never auto-submits", () => {
-    const expr = buildFillCommentExpression('hello "world"\nline2');
-    expect(expr).toContain('hello \\"world\\"');
-    expect(expr).toContain("insertText");
-    expect(expr).toContain("isSubmitLabel");
-    expect(expr).toContain("submitted: false");
-    expect(expr).not.toMatch(
-      /dispatchKeyEvent|key:\s*['"]Enter['"]|Meta\+Enter/i
-    );
-    expect(expr).toContain("composer_not_found");
-  });
-
   test("truncateHandoffReason caps length for the banner", () => {
     expect(truncateHandoffReason("  short  ")).toBe("short");
     expect(truncateHandoffReason("")).toBeUndefined();
@@ -3793,11 +3779,7 @@ describe("prepare_comment helpers", () => {
           if (evaluateCalls === 1) {
             expect(expr).toContain("Great insight — thanks for sharing.");
             return {
-              value: {
-                ok: true,
-                reason: "typed",
-                preview: "Great insight — thanks for sharing.",
-              },
+              value: { prepared: true, submitted: false, reason: "typed" },
             };
           }
           // Banner inject
@@ -3907,7 +3889,9 @@ describe("prepare_comment helpers", () => {
           };
         }
         if (key === "evaluate") {
-          return { value: { ok: true, reason: "typed", preview: "Nice post" } };
+          return {
+            value: { prepared: true, submitted: false, reason: "typed" },
+          };
         }
         return {};
       },
@@ -3954,7 +3938,7 @@ describe("prepare_comment helpers", () => {
           if (key === "wait_for_selector") return {};
           if (key === "evaluate") {
             return {
-              value: { ok: true, reason: "typed", preview: "Nice post" },
+              value: { prepared: true, submitted: false, reason: "typed" },
             };
           }
           return {};
@@ -4467,7 +4451,9 @@ describe("prepare_comment helpers", () => {
             };
           }
           if (key === "evaluate") {
-            return { value: { ok: true, preview: "Nice post" } };
+            return {
+              value: { prepared: true, submitted: false, reason: "typed" },
+            };
           }
           return {};
         },
@@ -4503,7 +4489,9 @@ describe("prepare_comment helpers", () => {
             };
           }
           if (key === "evaluate") {
-            return { value: { ok: true, preview: "Nice post" } };
+            return {
+              value: { prepared: true, submitted: false, reason: "typed" },
+            };
           }
           return {};
         },

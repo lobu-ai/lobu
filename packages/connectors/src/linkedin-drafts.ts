@@ -4,10 +4,15 @@ import {
   type ActionResult,
 } from "@lobu/connector-sdk";
 import {
-  LINKEDIN_HOME_URL,
-  linkedInScriptArgument,
-} from "./linkedin-browser-script.js";
+  draftActionResult,
+  prepareActivatedDraft,
+  runDraftPageProgram,
+} from "./_social-draft/activated-draft.js";
+import { LINKEDIN_HOME_URL } from "./linkedin-browser-script.js";
 import { fillLinkedInDraft } from "./linkedin-draft-page.js";
+
+/** Prefix for LinkedIn page-program failures. */
+export const LINKEDIN_DRAFT_LABEL = "LinkedIn draft";
 
 export function linkedInDraftUrl(
   kind: string,
@@ -33,41 +38,28 @@ export function linkedInDraftUrl(
 export async function prepareLinkedInDraft(
   ctx: ActionContext
 ): Promise<ActionResult> {
-  try {
+  return draftActionResult(async () => {
     const body =
       typeof ctx.input.body === "string" ? ctx.input.body.trim() : "";
     if (!body || body.length > 3000)
       throw new Error("body must contain 1–3000 characters");
     const url = linkedInDraftUrl(ctx.actionKey, ctx.input);
     const browser = requireBrowser(ctx);
-    const nav = await browser.dispatch<{ tab_id?: number }>("navigate", {
+    const { tabId, stage } = await prepareActivatedDraft(browser, {
       url,
-      require_page_activation: true,
+      body,
+      tabUnavailable: "The activated LinkedIn page is unavailable",
+      stage: async (tabId) => {
+        const result = await runDraftPageProgram(browser, tabId, {
+          run: fillLinkedInDraft,
+          input: { kind: ctx.actionKey, url, body },
+          label: LINKEDIN_DRAFT_LABEL,
+        });
+        return (result.exception ?? result.value) as
+          | Record<string, unknown>
+          | undefined;
+      },
     });
-    if (typeof nav.tab_id !== "number")
-      throw new Error("The activated LinkedIn page is unavailable");
-    const result = await browser.dispatch<{
-      value?: Record<string, unknown>;
-      exception?: unknown;
-    }>("evaluate", {
-      tab_id: nav.tab_id,
-      await_promise: true,
-      expression: `(${fillLinkedInDraft.toString()})(${linkedInScriptArgument({ kind: ctx.actionKey, url, body })})`,
-    });
-    if (
-      result.exception ||
-      result.value?.prepared !== true ||
-      result.value?.submitted !== false
-    ) {
-      throw new Error(
-        `Draft could not be verified: ${JSON.stringify(result.exception ?? result.value)}`
-      );
-    }
-    return { success: true, output: { ...result.value, tab_id: nav.tab_id } };
-  } catch (error) {
-    return {
-      success: false,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
+    return { ...stage, tab_id: tabId };
+  });
 }
