@@ -49,8 +49,10 @@ describe("account security through Better Auth HTTP", () => {
 		expect(signup.response.status).toBe(200);
 		const setup = await owner.request("/two-factor/enable", { password });
 		expect(setup.response.status).toBe(200);
-		expect((await owner.request("/two-factor/verify-totp", { code: totp(setup.body.totpURI) })).response.status).toBe(200);
-		return { auth, owner, userId: signup.body.user.id as string, uri: setup.body.totpURI as string, codes: setup.body.backupCodes as string[] };
+		const uri = setup.body.totpURI as string;
+		const enrollmentCode = totp(uri);
+		expect((await owner.request("/two-factor/verify-totp", { code: enrollmentCode })).response.status).toBe(200);
+		return { auth, owner, userId: signup.body.user.id as string, uri, enrollmentCode, codes: setup.body.backupCodes as string[] };
 	}
 
 	it("requires a recent owner session and rejects remembered-device and OTP bypasses", async () => {
@@ -104,19 +106,24 @@ describe("account security through Better Auth HTTP", () => {
 	});
 
 	it("admits one of two concurrent recovery-code submissions and prevents TOTP replay", async () => {
-		const { auth, uri, codes } = await enrolled();
+		const now = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+		const { auth, userId, uri, enrollmentCode, codes } = await enrolled();
 		const browsers = [new Browser(auth), new Browser(auth)];
 		for (const browser of browsers) await browser.request("/sign-in/email", { email: "factor@example.test", password });
 		const attempts = await Promise.all(browsers.map((browser) => browser.request("/two-factor/verify-backup-code", { code: codes[0] })));
 		expect(attempts.filter((attempt) => attempt.response.status === 200)).toHaveLength(1);
 		const sessions = await Promise.all(browsers.map((browser) => browser.request("/get-session")));
 		expect(sessions.filter((session) => session.body?.user)).toHaveLength(1);
+		// The enrollment code is still valid in the adjacent period, but already used.
+		clock.mockReturnValue(now + 30_000);
 		const replay = new Browser(auth);
 		await replay.request("/sign-in/email", { email: "factor@example.test", password });
-		expect((await replay.request("/two-factor/verify-totp", { code: totp(uri) })).response.status).toBe(401);
+		expect((await replay.request("/two-factor/verify-totp", { code: enrollmentCode })).response.status).toBe(401);
 		expect((await replay.request("/get-session")).body).toBeNull();
 		await replay.request("/sign-in/email", { email: "factor@example.test", password });
-		expect((await replay.request("/two-factor/verify-totp", { code: totp(uri, 1) })).response.status).toBe(200);
+		expect((await replay.request("/two-factor/verify-totp", { code: totp(uri) })).response.status).toBe(200);
+		expect((await replay.request("/get-session")).body?.user?.id).toBe(userId);
 	});
 
 	it("applies the account limit across client IPs and rejects unavailable shared enforcement", async () => {
