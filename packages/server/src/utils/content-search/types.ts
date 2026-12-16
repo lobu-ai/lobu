@@ -107,7 +107,7 @@ export interface ContentSearchOptions {
   classification_source?: 'user' | 'embedding' | 'llm'; // Filter by classification source
 
   // Sorting options
-  sort_by?: 'date' | 'score'; // Sort by date or engagement score (default: date)
+  sort_by?: 'date' | 'score' | 'created'; // Sort by date, engagement score, or stored time (default: date)
   sort_order?: 'asc' | 'desc'; // Sort order (default: desc)
   before_occurred_at?: string; // Chronological cursor anchor for older results
   before_id?: number; // Stable tie-breaker for before_occurred_at

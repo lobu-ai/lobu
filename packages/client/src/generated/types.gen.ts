@@ -7301,9 +7301,9 @@ export type ReadKnowledgeData = {
      */
     engagement_max?: number;
     /**
-     * Sort content by: date (newest first) or score (cross-platform smart ranking). Search queries respect date sorting for chronological feed browsing; score sorting remains relevance-weighted. Default: score
+     * Sort content by: date (newest first), score (cross-platform smart ranking), or created (when Lobu stored the row; an edit stores a new version, so an edited item lists as new). Search queries respect date sorting for chronological feed browsing; score sorting remains relevance-weighted. created is for plain listings: it cannot be combined with query, content_ids, date cursors, include_superseded, automation_id, indexing_status, view, or record. Default: score
      */
-    sort_by?: "date" | "score";
+    sort_by?: "date" | "score" | "created";
     /**
      * Sort order: asc (ascending) or desc (descending). Default: desc
      */

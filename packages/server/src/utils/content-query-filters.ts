@@ -110,18 +110,18 @@ export function buildRunFilter(
  * Used in raw SQL queries where ORDER BY cannot be parameterized
  *
  * Includes secondary and tertiary sort keys for stable ordering:
- * - Primary: score or date (user-selected)
+ * - Primary: score, date, or stored time (user-selected)
  * - Secondary: occurred_at DESC (newest first for tied scores)
  * - Tertiary: f.id DESC (absolute stability for identical timestamps)
  *
- * @param sortBy - Primary sort field: 'date' or 'score'
+ * @param sortBy - Primary sort field: 'date', 'score', or 'created'
  * @param sortOrder - Sort direction: 'asc' or 'desc'
  * @param tableAlias - Table alias (default: 'f')
  * @param context - Query context for field references
  * @returns SQL ORDER BY clause (without "ORDER BY" keyword)
  */
 export function buildOrderByClause(
-  sortBy: 'date' | 'score' = 'date',
+  sortBy: 'date' | 'score' | 'created' = 'date',
   sortOrder: 'asc' | 'desc' = 'desc',
   tableAlias: string = 'f',
   context: 'result_set' | 'final_select' = 'result_set'
@@ -136,6 +136,12 @@ export function buildOrderByClause(
   // pinning a straggler NULL row to the top of the activity feed.
   if (sortBy === 'score') {
     return `${alias}.score ${validSortOrder}, COALESCE(${alias}.occurred_at, ${alias}.created_at) DESC, ${alias}.id DESC`;
+  }
+  // When Lobu stored the row. created_at is NOT NULL and an edit stores a new
+  // version with its own created_at, so an edited row lists as new. An
+  // org-wide read scans idx_events_live_org_created in this order.
+  if (sortBy === 'created') {
+    return `${alias}.created_at ${validSortOrder}, ${alias}.id ${validSortOrder}`;
   }
   return `COALESCE(${alias}.occurred_at, ${alias}.created_at) ${validSortOrder}, ${alias}.id ${validSortOrder}`;
 }

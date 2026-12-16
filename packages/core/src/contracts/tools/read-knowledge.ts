@@ -247,11 +247,14 @@ export const GetContentSchema = Type.Object({
     })
   ),
   sort_by: Type.Optional(
-    Type.Union([Type.Literal("date"), Type.Literal("score")], {
-      description:
-        "Sort content by: date (newest first) or score (cross-platform smart ranking). Search queries respect date sorting for chronological feed browsing; score sorting remains relevance-weighted. Default: score",
-      default: "score",
-    })
+    Type.Union(
+      [Type.Literal("date"), Type.Literal("score"), Type.Literal("created")],
+      {
+        description:
+          "Sort content by: date (newest first), score (cross-platform smart ranking), or created (when Lobu stored the row; an edit stores a new version, so an edited item lists as new). Search queries respect date sorting for chronological feed browsing; score sorting remains relevance-weighted. created is for plain listings: it cannot be combined with query, content_ids, date cursors, include_superseded, automation_id, indexing_status, view, or record. Default: score",
+        default: "score",
+      }
+    )
   ),
   sort_order: Type.Optional(
     Type.Union([Type.Literal("asc"), Type.Literal("desc")], {
