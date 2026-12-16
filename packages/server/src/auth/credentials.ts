@@ -9,6 +9,7 @@ import type { DbClient } from '../db/client';
 import { oauthAccountAppMismatch, oauthAccountGrantError, oauthAccountOwnershipError } from '../authz/oauth-account-ownership';
 import { scrubDiagnosticValue } from '@lobu/core';
 import { fetchCredentialedPublicUrl } from '@lobu/connector-worker/egress';
+import { operatorMcpEgressDispatcher } from '../mcp-proxy/operator-egress';
 import {
   isOAuthGrantRejection,
   readConnectorOAuthResponse,
@@ -46,14 +47,16 @@ function refreshLockTag(accountId: string): string {
   return `oauth_account_refresh:${accountId}`;
 }
 
-type RefreshParams = {
+export type OAuthRefreshConfig = {
   tokenUrl: string;
   clientId: string;
   clientSecret?: string;
-  refreshToken: string;
   authMethod?: 'client_secret_post' | 'client_secret_basic' | 'none';
   resource?: string;
+  /** Derived from the installed definition, never from the OAuth resource parameter. */
+  mcpUpstream?: boolean;
 };
+type RefreshParams = OAuthRefreshConfig & { refreshToken: string };
 type RefreshedTokens = { accessToken: string; expiresAt: Date; refreshToken?: string };
 type RejectedGrantConnection = { id: number; organization_id: string; connector_key: string };
 
@@ -156,13 +159,7 @@ export class CredentialService {
   async getConnectionTokens(
     connectionId: number,
     accountId: string,
-    oauthConfig?: {
-      tokenUrl: string;
-      clientId: string;
-      clientSecret?: string;
-      authMethod?: 'client_secret_post' | 'client_secret_basic' | 'none';
-      resource?: string;
-    },
+    oauthConfig?: OAuthRefreshConfig,
     opts?: { rejectedAccessToken?: string }
   ): Promise<CredentialTokens | null> {
     const result = await this.sql`
@@ -260,13 +257,7 @@ export class CredentialService {
    */
   async confirmGrantUsable(
     accountId: string,
-    oauthConfig: {
-      tokenUrl: string;
-      clientId: string;
-      clientSecret?: string;
-      authMethod?: 'client_secret_post' | 'client_secret_basic' | 'none';
-      resource?: string;
-    }
+    oauthConfig: OAuthRefreshConfig
   ): Promise<boolean> {
     await this.refreshAccountUnderLock(accountId, oauthConfig);
     const [account] = await this.sql`
@@ -286,13 +277,7 @@ export class CredentialService {
    */
   private async refreshAccountUnderLock(
     accountId: string,
-    oauthConfig: {
-      tokenUrl: string;
-      clientId: string;
-      clientSecret?: string;
-      authMethod?: 'client_secret_post' | 'client_secret_basic' | 'none';
-      resource?: string;
-    },
+    oauthConfig: OAuthRefreshConfig,
     opts?: { rejectedAccessToken?: string }
   ): Promise<RefreshedTokens | null> {
     let grantRejected = false;
@@ -406,7 +391,8 @@ export class CredentialService {
       tokenOrigin = new URL(params.tokenUrl).origin;
       // This is the connector-account refresh path: tokenUrl is persisted from
       // connector OAuth metadata, not the operator-trusted gateway login
-      // provider configuration. Pin its DNS and never redirect credentials.
+      // provider configuration. Only installed MCP connectors can opt into the
+      // operator's private hosts. All token requests pin DNS and refuse redirects.
       const result = await withConnectorOAuthDeadline(async (signal) => {
         const response = await fetchCredentialedPublicUrl(params.tokenUrl, {
           method: 'POST',
@@ -414,7 +400,7 @@ export class CredentialService {
           body,
           redirect: 'error',
           signal,
-        });
+        }, params.mcpUpstream ? operatorMcpEgressDispatcher() : undefined);
         // A read error must not hide the HTTP status or turn an expected
         // rejection into error telemetry.
         if (!response.ok) {

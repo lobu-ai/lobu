@@ -56,8 +56,8 @@ import {
 import {
   ATLASSIAN_JIRA_ISSUES_FEED_KEY,
   isAtlassianMcpConfig,
-  normalizeMcpProxyConfig,
 } from '../../operations/atlassian-mcp-feed';
+import { normalizeMcpProxyConfig } from '../../mcp-proxy/config';
 import { createSyncRun, describeSyncRunSkip } from '../../runs/queue-service';
 import { getAuthProfileById } from '../../utils/auth-profiles';
 import {

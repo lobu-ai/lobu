@@ -39,6 +39,7 @@ import {
   parseJsonRpcResponse,
   readResponseBody,
 } from './http-response';
+import { operatorMcpEgressDispatcher } from './operator-egress';
 import type {
   DiscoveredTool,
   JsonRpcResponse,
@@ -78,7 +79,11 @@ async function fetchMcpResponse(
     const fetchUrl = credentialed || new Headers(init.headers).has('Authorization')
       ? fetchCredentialedPublicUrl
       : fetchPublicUrl;
-    const response = await fetchUrl(url, { ...init, signal: scope.signal });
+    const response = await fetchUrl(
+      url,
+      { ...init, signal: scope.signal },
+      operatorMcpEgressDispatcher()
+    );
     responseStatus = response.status;
     const responseHadBody = response.body !== null;
     const bounded = await readResponseBody(response, {
@@ -674,20 +679,28 @@ export function assertSafeUrl(url: string): void {
   // previous hand-rolled regex variant left open: NAT64 (`64:ff9b::7f00:1`) and
   // hex-form IPv4-mapped IPv6 (`::ffff:7f00:1`) were not matched here. A value
   // that looks like an IP literal but won't parse fails closed (blocked).
-  if (isReservedIp(hostname)) {
-    throw new Error(`URL points to a private/internal address: ${hostname}`);
-  }
-
-  // Hostname forms the IP guard can't see (these never reach `net.isIP`):
-  // bare `localhost` and the `.local` / `.internal` private DNS suffixes.
-  if (
+  const blocked =
+    isReservedIp(hostname) ||
+    // Hostname forms the IP guard can't see (these never reach `net.isIP`):
+    // bare `localhost` and the `.local` / `.internal` private DNS suffixes.
     hostname === 'localhost' ||
     hostname.endsWith('.localhost') ||
     hostname.endsWith('.local') ||
-    hostname.endsWith('.internal')
-  ) {
-    throw new Error(`URL points to a private/internal address: ${hostname}`);
+    hostname.endsWith('.internal');
+  if (!blocked) return;
+
+  // An exact `LOBU_HTTP_EGRESS_ALLOW_HOSTS` entry lowers this host to the
+  // transport's allow-private floor; metadata and malformed values stay refused.
+  const dispatcher = operatorMcpEgressDispatcher();
+  if (dispatcher) {
+    try {
+      dispatcher.assertReachable(hostname);
+      return;
+    } catch {
+      // The host is not exempt (or is still refused at the floor).
+    }
   }
+  throw new Error(`URL points to a private/internal address: ${hostname}`);
 }
 
 function normalizeUrlForComparison(value: string): string {

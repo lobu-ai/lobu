@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { MCP_PROTOCOL_VERSION } from '@lobu/core';
 import type { Env } from '../../../index';
 import { connectRoutes } from '../../../connect/routes';
+import { resolveCredentialsByConnectionId } from '../../../mcp-proxy/credential-resolver';
 import { manageConnections } from '../../../tools/admin/manage_connections';
 import { manageCatalog } from '../../../tools/admin/manage_catalog';
 import { manageOperations } from '../../../tools/admin/manage_operations';
@@ -60,9 +61,15 @@ describe('OAuth-protected MCP connector installation', () => {
     }
     __resetPublicOriginCachesForTests();
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
-  it('discovers OAuth, registers one app client, and returns a user consent URL', async () => {
+  it.each([
+    ['https://auth.example.com/token', ''],
+    ['https://127.0.0.1/token', '127.0.0.1'],
+  ])('discovers OAuth, registers a client, connects and refreshes through %s', async (tokenUrl, hosts) => {
+    vi.stubEnv('LOBU_CLOUD_MODE', 'false');
+    vi.stubEnv('LOBU_HTTP_EGRESS_ALLOW_HOSTS', hosts);
     let registrationCount = 0;
     let registrationBody: Record<string, unknown> | null = null;
     globalThis.fetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
@@ -134,7 +141,7 @@ describe('OAuth-protected MCP connector installation', () => {
         return jsonResponse({
           issuer: authorizationServer,
           authorization_endpoint: 'https://auth.example.com/authorize',
-          token_endpoint: 'https://auth.example.com/token',
+          token_endpoint: tokenUrl,
           registration_endpoint: registrationUrl,
           token_endpoint_auth_methods_supported: ['none'],
           code_challenge_methods_supported: ['S256'],
@@ -148,7 +155,11 @@ describe('OAuth-protected MCP connector installation', () => {
           token_endpoint_auth_method: 'none',
         });
       }
-      if (href === 'https://auth.example.com/token') {
+      if (href === tokenUrl) {
+        const params = new URLSearchParams(String(init?.body));
+        if (params.get('grant_type') === 'refresh_token' && params.get('refresh_token') === 'mcp-refresh-token') {
+          return jsonResponse({ access_token: 'rotated-token', expires_in: 3600 });
+        }
         return jsonResponse({
           access_token: 'mcp-access-token',
           refresh_token: 'mcp-refresh-token',
@@ -396,6 +407,11 @@ describe('OAuth-protected MCP connector installation', () => {
     };
     expect(got.connection.has_operations).toBe(true);
     expect(got.connection.operations_summary).toMatchObject(expectedSummary);
+
+    const refreshed = await resolveCredentialsByConnectionId(connectionId, org.id, {
+      rejectedAccessToken: 'mcp-access-token',
+    });
+    expect(refreshed?.accessToken).toBe('rotated-token');
 
     const listed = (await manageConnections(
       { action: 'list', connector_key: 'mcp.mcp-example-com' },
