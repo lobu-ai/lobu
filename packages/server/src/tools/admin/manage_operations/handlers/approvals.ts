@@ -15,14 +15,15 @@ import type { Static } from "@sinclair/typebox";
 import { resolveRunConnectorPolicy } from "../../../../authz/operation-run-policy";
 import { POLICY_CLASSIFY_METADATA_KEY, type PolicyClassifyLookup, storedPolicyClassify } from "../../../../authz/policy-classify";
 import { EntityRowValidationError } from "../../../../authz/entity-row-validation";
-import { DEVICE_ACTION_QUEUE_BUDGET_MS, DEVICE_BACKGROUND_ACTION_QUEUE_BUDGET_MS } from "../../../../config/intervals";
-import { type DbClient, getDb, parsePgNumberArray, pgTextArray } from "../../../../db/client";
+import { intervals, DEVICE_ACTION_QUEUE_BUDGET_MS, DEVICE_BACKGROUND_ACTION_QUEUE_BUDGET_MS } from "../../../../config/intervals";
+import { ownerReviewAdapter, prepareOwnerReview, staleReview, verifiedOwnerReview } from "../../../../operations/owner-review";
+import { type DbClient, getDb, parsePgNumberArray, pgBigintArray, pgTextArray } from "../../../../db/client";
 import type { Env } from "../../../../index";
 import { getOperationForConnection } from "../../../../operations/connector-operations";
 import { validateOperationInput } from "../../../../operations/input-validation";
 import type { OperationDescriptor } from "../../../../operations/types";
 import { operationFailureRunMetadata, recordOperationFailure } from "../../../../runs/operation-failure";
-import { insertEvent } from "../../../../utils/insert-event";
+import { insertEvent, stableJson } from "../../../../utils/insert-event";
 import { recordEntityWriteDenial } from "../../../../utils/entity-write-denial-audit";
 import logger from "../../../../utils/logger";
 import {
@@ -1377,11 +1378,31 @@ export async function handleApprove(
 	const contractError = await heldRunContractError(sql, ctx.organizationId, pendingRun, resolved);
 	if (contractError) return withFailureCode({ error: contractError.message }, contractError.code);
 
+	const adapter = ownerReviewAdapter(pendingRun.connector_key, pendingRun.action_key);
+	const original = pendingRun.action_input ?? {};
+	const review = adapter && verifiedOwnerReview(adapter, ctx.organizationId, pendingRun.connection_id, original, pendingRun.run_metadata);
+	if (adapter) {
+		if (!review || resolved.operation.backend !== "local_action" ||
+			resolved.connection.connector_key !== pendingRun.connector_key ||
+			(args.input && stableJson(args.input) !== stableJson(original) &&
+				stableJson(args.input) !== stableJson(review.fields))) {
+			return withFailureCode({ error: staleReview }, "VALIDATION");
+		}
+		// Hosted app cards retain their OAuth token type after capability
+		// verification; use the same human-decision gate as every approval.
+		if (review.owner !== ctx.userId || !isHumanDecision(ctx) || !ctx.isAuthenticated) {
+			return withFailureCode({ error: "Only the connection owner can approve this operation." }, "PERMISSION");
+		}
+	}
+
+	// Web cards echo the displayed fields; chat buttons send only the run id.
+	// Neither is an edit. Retain the original request for policy and retries.
+	const edit = review ? undefined : args.input;
 	// Recheck the persisted requesting principal, not the human approver,
 	// guardrails included, before any (possibly edited) input is dispatched.
 	// No transaction is open yet, so the connector may be asked who sees it,
 	// and an edited input's classify conditions may be asked of the model.
-	const classify: PolicyClassifyLookup | undefined = args.input
+	const classify: PolicyClassifyLookup | undefined = edit
 		? { live: true, results: storedPolicyClassify(pendingRun.run_metadata) }
 		: undefined;
 	const policy = await resolveRunConnectorPolicy({
@@ -1389,7 +1410,7 @@ export async function handleApprove(
 		runId: args.run_id,
 		sql,
 		destination: { live: true, seen: [] },
-		edit: args.input && classify ? { input: args.input, classify } : undefined,
+		edit: edit && classify ? { input: edit, classify } : undefined,
 	});
 	if (policy?.effect === "deny") {
 		const why = policy.reason === "allowlist"
@@ -1435,7 +1456,7 @@ export async function handleApprove(
 		return withFailureCode({ error: `${why} The approval was cancelled.`, policy: explanation }, "PERMISSION");
 	}
 
-	const approvedInput = args.input ?? pendingRun.action_input ?? {};
+	const approvedInput = edit ?? pendingRun.action_input ?? {};
 	const validationError = validateOperationInput(
 		resolved.operation,
 		approvedInput,
@@ -1444,6 +1465,13 @@ export async function handleApprove(
 		return withFailureCode({
 			error: `Invalid input for operation '${resolved.operation.operation_key}': ${validationError}`,
 		}, "VALIDATION");
+	}
+
+	// Verify outside the transaction. The worker rechecks using the actual
+	// sending credentials, even if the mailbox changes after this decision.
+	if (adapter && review) {
+		const live = await prepareOwnerReview(adapter, ctx.organizationId, pendingRun.connection_id, original, review.owner);
+		if (live.digest !== review.digest) return withFailureCode({ error: staleReview }, "VALIDATION");
 	}
 
 	// Phase 1 (atomic): claim the run (approval_status → approved) AND write the
@@ -1485,7 +1513,8 @@ export async function handleApprove(
 			UPDATE runs
 			SET approval_status = 'approved'
 				${runningSet},
-				action_input = ${args.input ? tx.json(args.input) : tx`action_input`},
+				${adapter && review ? tx`approved_input = ${tx.json(adapter.dispatch(original, review.fields))},` : tx``}
+				action_input = ${edit ? tx.json(edit) : tx`action_input`},
 				run_metadata = ${classify
 					? tx`COALESCE(run_metadata, '{}'::jsonb) || ${tx.json({ [POLICY_CLASSIFY_METADATA_KEY]: classify.results })}::jsonb`
 					: tx`run_metadata`}
@@ -1493,6 +1522,10 @@ export async function handleApprove(
 				AND organization_id = ${ctx.organizationId}
 				AND approval_status = 'pending'
 				AND run_type = 'action'
+				${review ? tx`AND created_at > clock_timestamp() - ${intervals.pendingApprovalTtlDays} * interval '1 day'
+				  AND ${runDeciderUserIdSql(tx)} = ${review.owner}
+				  AND action_input = ${tx.json(original)}::jsonb
+				  AND run_metadata->'owner_review' = ${tx.json(review)}::jsonb` : tx``}
 				AND ${approvalDeadlineOpen(tx)}
 			RETURNING id, connection_id, action_key, action_input, created_by_user_id, claimed_by, run_metadata
 		`;
@@ -1505,7 +1538,7 @@ export async function handleApprove(
 			"confirmed",
 			(operation) => `${operation} — executing`,
 			(operation) => `Operation confirmed: ${operation} — waiting for execution`,
-			args.input ? { approved_input: args.input } : {},
+			edit ? { approved_input: edit } : {},
 			reviewer,
 			tx,
 		);
@@ -1799,6 +1832,8 @@ export async function handleReject(
 				AND organization_id = ${ctx.organizationId}
 				AND approval_status = 'pending'
 				AND run_type = 'action'
+				AND (NOT COALESCE(run_metadata ? 'owner_review', false) OR
+					(${isHumanDecision(ctx) && ctx.isAuthenticated} AND ${runDeciderUserIdSql(tx)} = ${ctx.userId}))
 				AND ${approvalDeadlineOpen(tx)}
 			RETURNING id, action_key
 		`;
@@ -1997,6 +2032,13 @@ export async function handleApproveBatch(
 		}, "VALIDATION");
 	}
 	await requireBatchApprovalAuthority("approve", runIds, ctx);
+	const sql = getDb();
+	if (runIds.length && (await sql`
+		SELECT 1 FROM runs WHERE organization_id = ${ctx.organizationId}
+		  AND id = ANY(${pgBigintArray(runIds)}::bigint[]) AND run_metadata ? 'owner_review' LIMIT 1
+	`).length) {
+		return withFailureCode({ error: "The connection owner must review this operation individually." }, "PERMISSION");
+	}
 	if (runIds.length === 0) {
 		return {
 			action: "approve_batch",

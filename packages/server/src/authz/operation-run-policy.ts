@@ -9,6 +9,7 @@ import { DEVICE_FEED_READ_ACTION_KEY, SOURCE_FEED_SUBSCRIPTION_METADATA_KEY, isS
 import { sourceFeedSubscriptions } from '../runs/source-feed-subscriptions';
 import { getOperationForConnection } from '../operations/connector-operations';
 import { operationCardLabel, supersedeActionEvent } from '../tools/admin/approval-events';
+import { ownerReviewAdapter, ownerReviewMatchesClaim, staleReview } from '../operations/owner-review';
 import { connectorApprovalMetadata } from '../operations/operation-run-card';
 import { type ActionApprovalNotificationContext, notifyActionApprovalNeeded } from '../notifications/triggers';
 import { insertEvent } from '../utils/insert-event';
@@ -309,7 +310,15 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   if (policy === null) return true;
   let quotaRefusal: string | undefined;
   let quotaCard: QuotaBlock['quota'];
-  if (runClearedHold(policy.effect, run)) {
+  const cleared = runClearedHold(policy.effect, run);
+  const adapter = ownerReviewAdapter(run.connector_key, run.action_key);
+  // A newly imposed hold needs a new provider snapshot outside this lock.
+  // An existing decision must still bind the exact dispatch and current owner.
+  const needsReview = adapter && policy.effect !== 'deny' && (!cleared ||
+    (run.approval_status === 'approved'
+      ? !await ownerReviewMatchesClaim(sql, adapter, organizationId, run)
+      : run.run_metadata?.owner_review != null));
+  if (cleared && !needsReview) {
     if (policy.reason === 'parent_approval' || run.dry_run) return true;
     const span = createSpan('operation.quota.admission', {
       'lobu.operation.claim_path': params.claimedBy ? 'inline' : 'worker',
@@ -339,8 +348,8 @@ export async function applyRunConnectorPolicyAtClaim(params: {
 
   // An unreadable usage limit, or a failing custom one under Block, settles the
   // run like a Block, never retried by the next claim.
-  const blocked = policy.effect === 'deny' || quotaRefusal !== undefined;
-  const message = quotaRefusal ?? (blocked
+  const blocked = policy.effect === 'deny' || quotaRefusal !== undefined || !!needsReview;
+  const message = needsReview ? staleReview : quotaRefusal ?? (blocked
     ? policy.reason === 'allowlist' && run.action_key
       ? allowlistRefusal(run.action_key)
       : `Current policy blocks this operation${connectorPolicyNoteSuffix(policy)}`
@@ -367,7 +376,7 @@ export async function applyRunConnectorPolicyAtClaim(params: {
   const status = blocked ? 'rejected' : 'pending_approval';
   const title = (operation: string) => `${operation} — ${blocked ? 'blocked by policy' : 'pending approval'}`;
   const metadata = {
-    policy: explainConnectorPolicy(quotaRefusal ? { ...policy, effect: 'deny' } : policy, await resolvePolicyPrincipal(sql, organizationId,
+    policy: explainConnectorPolicy(quotaRefusal || needsReview ? { ...policy, effect: 'deny' } : policy, await resolvePolicyPrincipal(sql, organizationId,
       { kind: run.policy_principal_kind, id: run.policy_principal_id })),
     ...(resolved ? connectorApprovalMetadata(connectionName, resolved.operation, run.action_input ?? {}) : {}),
     ...(quotaCard ? { quota: quotaCard } : {}),
