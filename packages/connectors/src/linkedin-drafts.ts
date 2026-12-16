@@ -4,15 +4,11 @@ import {
   type ActionResult,
 } from "@lobu/connector-sdk";
 import {
-  draftActionResult,
   prepareActivatedDraft,
   runDraftPageProgram,
 } from "./_social-draft/activated-draft.js";
 import { LINKEDIN_HOME_URL } from "./linkedin-browser-script.js";
 import { fillLinkedInDraft } from "./linkedin-draft-page.js";
-
-/** Prefix for LinkedIn page-program failures. */
-export const LINKEDIN_DRAFT_LABEL = "LinkedIn draft";
 
 export function linkedInDraftUrl(
   kind: string,
@@ -38,7 +34,7 @@ export function linkedInDraftUrl(
 export async function prepareLinkedInDraft(
   ctx: ActionContext
 ): Promise<ActionResult> {
-  return draftActionResult(async () => {
+  try {
     const body =
       typeof ctx.input.body === "string" ? ctx.input.body.trim() : "";
     if (!body || body.length > 3000)
@@ -49,17 +45,18 @@ export async function prepareLinkedInDraft(
       url,
       body,
       tabUnavailable: "The activated LinkedIn page is unavailable",
-      stage: async (tabId) => {
-        const result = await runDraftPageProgram(browser, tabId, {
+      stage: (tabId) =>
+        runDraftPageProgram(browser, tabId, {
           run: fillLinkedInDraft,
           input: { kind: ctx.actionKey, url, body },
-          label: LINKEDIN_DRAFT_LABEL,
-        });
-        return (result.exception ?? result.value) as
-          | Record<string, unknown>
-          | undefined;
-      },
+          label: "LinkedIn draft",
+        }),
     });
-    return { ...stage, tab_id: tabId };
-  });
+    return { success: true, output: { ...stage, tab_id: tabId } };
+  } catch (error) {
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
 }

@@ -1,13 +1,11 @@
 // Serialized into an activated page with Function.prototype.toString(), so
-// each function stays plain JS: no syntax a transform would rewrite, no outer
-// bindings. The runner hands draftTextMatches to draftPageKit for that reason.
+// each function stays plain JS with no outer bindings; the runner hands
+// draftTextMatches to draftPageKit for that reason.
 
 /**
- * Whether a composer's read-back text is the requested draft. Editors store
- * the same text differently: CRLF or LF line ends, the nonbreaking spaces
- * Chrome writes at line boundaries, surrounding whitespace, and Unicode
- * composition (X re-composes NFD input to NFC). Runs in the connector for
- * drafts typed through the browser, and in the page through draftPageKit.
+ * Whether a composer's read-back is the draft, ignoring how editors store the
+ * same text: CRLF, Chrome's nonbreaking spaces at line boundaries, surrounding
+ * whitespace, and Unicode composition (X re-composes NFD input to NFC).
  */
 export function draftTextMatches(expected, actual) {
   const canonical = (value) =>
@@ -20,10 +18,8 @@ export function draftTextMatches(expected, actual) {
 }
 
 /**
- * Page-side helpers every site's draft page program receives as its second
- * argument. Site programs keep only site specifics: how to open the composer,
- * its selectors, and the submit control they must never touch. Nothing here
- * clicks, submits or presses Enter. `label` prefixes every failure.
+ * Page-side helpers every site page program receives as its second argument.
+ * Nothing here clicks, submits or presses Enter. `label` prefixes failures.
  */
 export function draftPageKit(textMatches, label) {
   function fail(message) {

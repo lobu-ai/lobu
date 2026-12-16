@@ -62,15 +62,11 @@ import {
   type LinkedInInboxCheckpoint,
 } from "./linkedin-inbox.js";
 import {
-  draftActionResult,
   prepareActivatedDraft,
   runDraftPageProgram,
 } from "./_social-draft/activated-draft.js";
 import { fillLinkedInComment } from "./linkedin-draft-page.js";
-import {
-  LINKEDIN_DRAFT_LABEL,
-  prepareLinkedInDraft,
-} from "./linkedin-drafts.js";
+import { prepareLinkedInDraft } from "./linkedin-drafts.js";
 import {
   decodeLinkedInRedirect,
   LinkedInInputError,
@@ -2368,23 +2364,23 @@ async function stageLinkedInComment(
   } catch {
     // Non-fatal — the DOM fill below still checks the composer.
   }
-  let result: Awaited<ReturnType<typeof runDraftPageProgram>> | undefined;
+  let stage: Record<string, unknown> | undefined;
   try {
-    result = await runDraftPageProgram(dispatcher, tabId, {
+    stage = await runDraftPageProgram(dispatcher, tabId, {
       run: fillLinkedInComment,
       input: { body },
-      label: LINKEDIN_DRAFT_LABEL,
+      label: "LinkedIn comment",
       allowedOrigins: LINKEDIN_ALLOWED_ORIGINS,
     });
   } catch {
     // Failure is reported below; never fill an editor whose contents cannot be checked.
   }
-  if (result?.value?.reason === "existing_draft") {
+  if (stage?.reason === "existing_draft") {
     throw new Error(
       "prepare_comment: preserving your existing draft; clear it before preparing another comment"
     );
   }
-  return result?.exception ? undefined : result?.value;
+  return stage;
 }
 
 /**
@@ -4298,15 +4294,13 @@ export default class LinkedInConnector extends ConnectorRuntime<
 
       const reason =
         typeof ctx.input.reason === "string" ? ctx.input.reason.trim() : "";
-      return await draftActionResult(async () => ({
-        ...(await prepareLinkedInComment(dispatcher, {
-          postUrl: normalizedPostUrl,
-          body,
-          reason: reason || undefined,
-          banner: ctx.input.banner !== false,
-        })),
-        status: "prepared",
-      }));
+      const output = await prepareLinkedInComment(dispatcher, {
+        postUrl: normalizedPostUrl,
+        body,
+        reason: reason || undefined,
+        banner: ctx.input.banner !== false,
+      });
+      return { success: true, output: { ...output, status: "prepared" } };
     } catch (error) {
       // Keep a sign-in code: operation recovery reads it, never the text.
       const code = (error as { code?: unknown } | null)?.code;

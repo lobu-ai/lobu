@@ -1,13 +1,9 @@
-// LinkedIn's draft page programs: the site half of the shared page-activated
-// draft runner (_social-draft/). Every LinkedIn composer selector lives in
-// this file, at the top of the program that uses it.
-//
 // Serialized into the activated LinkedIn page with Function.prototype.toString(),
 // so each program stays plain JS: no syntax a transform would rewrite, no outer
-// bindings. Each receives its input and the shared page kit.
-
+// bindings. Each gets its input and the shared page kit (_social-draft/).
 /** Serialized as one closed function; never clicks Send/Post or presses Enter. */
 export async function fillLinkedInDraft(input, kit) {
+  // Every composer selector, in one place for when LinkedIn's markup changes.
   const selectors = {
     message: {
       selectedRow: ".msg-conversations-container__convo-item-link--active",

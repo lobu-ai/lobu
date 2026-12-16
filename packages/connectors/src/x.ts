@@ -65,10 +65,7 @@ import {
 	type SyncResult,
 	truncateHandoffReason as truncateSharedHandoffReason,
 } from "@lobu/connector-sdk";
-import {
-	draftActionResult,
-	prepareActivatedDraft,
-} from "./_social-draft/activated-draft.js";
+import { prepareActivatedDraft } from "./_social-draft/activated-draft.js";
 import { inertScriptArgument } from "./_social-draft/script-argument.js";
 import { xDirectMessagesProgram } from "./x-dm-adapter.js";
 import { parseXHandleInput, setXFollow, setXLike } from "./x-like-follow.js";
@@ -3511,24 +3508,15 @@ export async function prepareXReply(
 }
 
 /**
- * Focus X's reply composer through the accessibility tree, type the draft
- * with type_ref, and read the composer back for the runner to verify.
- *
- * X stays on ref-based typing rather than a DOM page program: type_ref types
- * through Chrome's own text input, which X's composer accepts, and every click
- * is a dispatch that safeDispatch can refuse. A page program could click
- * anything from inside the page, out of the guard's reach.
+ * Type the reply through the accessibility tree and read the composer back.
+ * Not a DOM page program: type_ref is Chrome's own text input, which X's
+ * composer accepts, and every click stays a dispatch safeDispatch can refuse.
  */
 async function stageXReply(
 	safeDispatch: ChromeActionDispatcher,
 	tabId: number,
 	body: string,
-): Promise<{
-	prepared: true;
-	submitted: false;
-	staged_text: string;
-	submit_enabled?: boolean | null;
-}> {
+) {
 	// `wait_for_load` fires long before the SPA paints — the document reports
 	// readyState "complete" with an empty body. Wait on the composer itself.
 	await safeDispatch.dispatch("wait_for_selector", {
@@ -4473,17 +4461,15 @@ export default class XConnector extends ConnectorRuntime {
 			if (!tweetRef) {
 				return { success: false, error: "tweet_url or tweet_id is required" };
 			}
-			const browser = requireXBrowser(ctx);
-			return await draftActionResult(async () => ({
-				...(await prepareXReply(browser, {
-					tweetUrl: tweetRef,
-					body,
-					banner: ctx.input.banner !== false,
-					...(typeof ctx.input.reason === "string"
-						? { reason: ctx.input.reason }
-						: {}),
-				})),
-			}));
+			const output = await prepareXReply(requireXBrowser(ctx), {
+				tweetUrl: tweetRef,
+				body,
+				banner: ctx.input.banner !== false,
+				...(typeof ctx.input.reason === "string"
+					? { reason: ctx.input.reason }
+					: {}),
+			});
+			return { success: true, output: { ...output } };
 		} catch (error) {
 			// Keep a sign-in code: operation recovery reads it, never the text.
 			const code = (error as { code?: unknown } | null)?.code;

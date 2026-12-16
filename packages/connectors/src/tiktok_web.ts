@@ -11,7 +11,6 @@ import {
 	type FeedReadResult,
 	type RuntimeConnectorDefinition,
 } from "@lobu/connector-sdk";
-import { prepareActivatedDraft } from "./_social-draft/activated-draft.js";
 import { tiktokPage } from "./tiktok-web-page.js";
 import { tiktokInboxPage } from "./tiktok-inbox-page.js";
 
@@ -267,21 +266,16 @@ export default class TikTokConnector extends ConnectorRuntime {
 				if (typeof body !== "string" || !body.trim()) throw new Error("Comment body is required");
 				// Page activation preserves query parameters and fragments, unlike source permalinks.
 				const activatedUrl = new URL(String(ctx.input.post_url)).href;
-				const { tabId } = await prepareActivatedDraft(browser, {
-					url: activatedUrl, body, allowedOrigins: ORIGINS, tabUnavailable: "User-owned post tab is not active",
-					stage: async tabId => {
-						await page(browser, tabId, "open_comment", { url });
-						const tree = await browser.dispatch("get_accessibility_tree", { tab_id: tabId, filter: "interactive", allowed_origins: ORIGINS });
-						const editors = (Array.isArray(tree.tree) ? tree.tree : []).map(object).filter(node => node.role === "textbox");
-						if (editors.length !== 1 || typeof tree.document_epoch !== "number" || typeof editors[0]?.ref_id !== "number") throw new Error("TikTok comment textbox is ambiguous");
-						await browser.dispatch("type_ref", { tab_id: tabId, ref: { document_epoch: tree.document_epoch, ref_id: editors[0].ref_id }, text: body, clear_first: false, allowed_origins: ORIGINS });
-						// TikTok keeps the body untrimmed and compares it exactly, stricter than the runner's read-back.
-						const staged = await page(browser, tabId, "comment_text", { url });
-						if (staged.text !== body) throw new Error("TikTok comment draft did not match the requested text; review it in the browser");
-						return { prepared: true, submitted: false };
-					},
-				});
-				return { success: true, output: { prepared: true, submitted: false, post_url: activatedUrl, tab_id: tabId, body } };
+				const nav = await browser.dispatch("navigate", { url: activatedUrl, require_page_activation: true, allowed_origins: ORIGINS });
+				if (typeof nav.tab_id !== "number") throw new Error("User-owned post tab is not active");
+				await page(browser, nav.tab_id, "open_comment", { url });
+				const tree = await browser.dispatch("get_accessibility_tree", { tab_id: nav.tab_id, filter: "interactive", allowed_origins: ORIGINS });
+				const editors = (Array.isArray(tree.tree) ? tree.tree : []).map(object).filter(node => node.role === "textbox");
+				if (editors.length !== 1 || typeof tree.document_epoch !== "number" || typeof editors[0]?.ref_id !== "number") throw new Error("TikTok comment textbox is ambiguous");
+				await browser.dispatch("type_ref", { tab_id: nav.tab_id, ref: { document_epoch: tree.document_epoch, ref_id: editors[0].ref_id }, text: body, clear_first: false, allowed_origins: ORIGINS });
+				const staged = await page(browser, nav.tab_id, "comment_text", { url });
+				if (staged.text !== body) throw new Error("TikTok comment draft did not match the requested text; review it in the browser");
+				return { success: true, output: { prepared: true, submitted: false, post_url: activatedUrl, tab_id: nav.tab_id, body } };
 			}
 			if (ctx.actionKey !== "set_like" && ctx.actionKey !== "inspect_post") throw new Error("Unsupported TikTok action");
 			if (ctx.actionKey === "set_like" && typeof ctx.input.liked !== "boolean") throw new Error("liked must be a boolean");
