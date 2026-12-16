@@ -251,6 +251,65 @@ describe('activity feed queries stay organization-bounded', () => {
     expect(plan.some((node) => node['Node Type'] === 'BitmapOr')).toBe(false);
   });
 
+  it('exact hybrid totals skip unrelated events and count each matching event once', async () => {
+    const sql = getTestDb();
+    const embedding = Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0);
+    // One substring hit also matches by vector. A vector-only hit has two
+    // matching chunks. Another model and another organization must not count.
+    await sql`
+      INSERT INTO event_embeddings (event_id, embedding_model, chunk_index, embedding)
+      SELECT id, CASE WHEN origin_id = 'own-6' THEN 'other-model' ELSE 'Xenova/bge-base-en-v1.5' END,
+        chunk, (CASE WHEN chunk = 0 THEN '[1,1' ELSE '[1,0' END || repeat(',0', 766) || ']')::vector
+      FROM events CROSS JOIN generate_series(0, 1) AS chunk
+      WHERE organization_id = ${feedOrgId} AND origin_id IN ('own-1', 'own-5', 'own-6')
+    `;
+    try {
+      await sql`ANALYZE event_embeddings`;
+      const captured: CapturedQuery[] = [];
+      const options = { organization_id: feedOrgId, sort_by: 'score' as const, query_embedding: embedding };
+      const result = await searchContentBySingleQuery(capturingClient(sql, captured), 'corp', {
+        ...options, include_total: true,
+      });
+      expect(result.total).toBe(5);
+      expect(result.content.map((row) => row.origin_id).sort()).toEqual([
+        'own-1', 'own-2', 'own-3', 'own-4', 'own-5',
+      ]);
+      expect(result.content.find((row) => row.origin_id === 'own-5')?.similarity).toBeCloseTo(1);
+      const search = captured.find((c) => /filtered_ids AS/.test(c.query));
+      if (!search) throw new Error('hybrid search did not issue a search query');
+      const plan = await planOf(search, true);
+      const probes = plan.filter((node) => node['Relation Name'] === 'event_embeddings')
+        .reduce((sum, node) => sum + (node['Actual Loops'] ?? 0), 0);
+      expect(probes).toBeLessThan(100);
+
+      // Compare with the exhaustive uncounted path, including score ties,
+      // overlapping text arms, vector-only hits and the last partial page.
+      for (const [query, total] of [['corp', 5], ['plan-marker', FEED_EVENTS], ['xrarecorpz extra', 5], ['', 2]] as const) {
+        const reference = await searchContentBySingleQuery(sql, query, {
+          ...options, include_total: false, limit: 5,
+        });
+        const page = await searchContentBySingleQuery(sql, query, {
+          ...options, include_total: true, limit: 3, offset: 2,
+        });
+        const scores = (rows: typeof page.content) =>
+          rows.map(({ id, similarity, combined_score }) => ({ id, similarity, combined_score }));
+        expect(scores(page.content)).toEqual(scores(reference.content.slice(2)));
+        expect(page.total).toBe(total);
+      }
+
+      const statements: CapturedQuery[] = [];
+      const pastEnd = await searchContentBySingleQuery(capturingClient(sql, statements), 'corp', {
+        ...options, include_total: true, include_classifications: true, offset: 5,
+      });
+      expect(pastEnd).toMatchObject({ total: 5, content: [], page: { has_more: false } });
+      expect(statements.filter((s) => s.query.includes('event_embeddings'))).toHaveLength(1);
+    } finally {
+      await sql`DELETE FROM event_embeddings WHERE event_id IN (
+        SELECT id FROM events WHERE organization_id = ${feedOrgId} AND origin_id IN ('own-1', 'own-5', 'own-6')
+      )`;
+    }
+  });
+
   it('substring recall bounds scanned history when a globally common term is rare in scope', async () => {
     const captured: CapturedQuery[] = [];
     const result = await searchContentBySingleQuery(
