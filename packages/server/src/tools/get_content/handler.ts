@@ -847,9 +847,23 @@ async function getContentImpl(
         signal: ctx.abortSignal,
       };
 
+      const search = async (query: string | null, options = searchOptions) => {
+        const result = await searchContentByText(query, options, env);
+        // This envelope has no partial-coverage field. An incomplete primary
+        // or rewritten search cannot establish pagination, even with hits.
+        if (result.partial_recall) {
+          throw new ToolUserError(
+            'Search retrieval was incomplete. Retry shortly.',
+            503,
+            'UPSTREAM_UNAVAILABLE'
+          );
+        }
+        return result;
+      };
+
       // Primary single-query search. A capable agent already phrases its own
       // search query, so this is the path the vast majority of calls take.
-      const result = await searchContentByText(args.query ?? null, searchOptions, env);
+      const result = await search(args.query ?? null);
       rawContent = result.content;
       total = result.total;
       pageInfo = result.page;
@@ -901,7 +915,7 @@ async function getContentImpl(
         // and deep pages must not be reported as exhausted.
         let poolTruncated = false;
         for (const variant of variants) {
-          const variantResult = await searchContentByText(variant, fusionOptions, env);
+          const variantResult = await search(variant, fusionOptions);
           fuseInto(variantResult.content);
           poolTruncated ||= variantResult.content.length >= fetchLimit;
         }

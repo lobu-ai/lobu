@@ -17,6 +17,7 @@ import type { DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
 import { getContent } from '../../../tools/get_content';
 import type { ToolContext } from '../../../tools/registry';
+import { SUBSTRING_RECALL_LOCK_NAMESPACE, SUBSTRING_RECALL_SLOTS } from '../../../utils/content-search/fts';
 import { listContentInternal } from '../../../utils/content-search/list-path';
 import { runBoundedRecallQuery, searchContentBySingleQuery } from '../../../utils/content-search/search-path';
 import { initWorkspaceProvider } from '../../../workspace';
@@ -341,6 +342,25 @@ describe('activity feed queries stay organization-bounded', () => {
           env,
           ctx
         );
+
+      // Busy admission slots leave substring-only matches invisible. Neither
+      // an empty page nor surviving keyword hits establish complete pagination.
+      await getTestDb().begin(async (tx) => {
+        await tx`SELECT pg_advisory_xact_lock(${SUBSTRING_RECALL_LOCK_NAMESPACE}::int, slot)
+          FROM generate_series(1, ${SUBSTRING_RECALL_SLOTS}::int) AS slots(slot)`;
+        for (const query of ['corp', 'plan-marker']) {
+          await expect(read({ query, limit: 500, include_total: false })).rejects.toMatchObject({
+            code: 'UPSTREAM_UNAVAILABLE',
+            httpStatus: 503,
+            retryable: true,
+          });
+        }
+      });
+      const recovered = await read({ query: 'corp', limit: 500, include_total: false });
+      expect(recovered.content.map((row) => row.origin_id).sort()).toEqual([
+        'own-1', 'own-2', 'own-3', 'own-4',
+      ]);
+      expect(recovered.page.has_more).toBe(false);
 
       // The timeout this guards needs millions of rows. What a test can hold
       // is its cause: the read must rank a bounded pool, not every match. Page
