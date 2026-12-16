@@ -12,7 +12,11 @@
  * reads the event; they diverge).
  */
 
+import { fileURLToPath } from "node:url";
+import { createIsolateConnectorCompiler } from "@lobu/connector-worker/compile";
+import { executeCompiledConnector } from "@lobu/connector-worker/executor/runtime";
 import { HTTPException } from "hono/http-exception";
+import { SCOPE_CHECK_NOT_APPLICABLE } from "../../auth/tool-access";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
 import postgres from "postgres";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -23,6 +27,7 @@ import {
 	SOURCE_FEED_READ_METADATA_KEY,
 } from "../../lib/device-feed-read-protocol";
 import { queueAgentAsk } from "../../notifications/ask";
+import { post } from "../setup/test-helpers";
 import { manageOperations } from "../../tools/admin/manage_operations";
 import type { ToolContext } from "../../tools/registry";
 import { createAuthProfile } from "../../utils/auth-profiles";
@@ -32,6 +37,8 @@ import { failClaimedWorkerRun } from "../../worker-api/poll";
 import { initWorkspaceProvider } from "../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../setup/test-db";
 import {
+	addUserToOrganization,
+	createTestUser,
 	createTestAgent,
 	createTestConnection,
 	createTestConnectorDefinition,
@@ -43,6 +50,8 @@ import {
 // Counts how many times the external POST /items mutation actually ran, so a
 // retry that re-executes the mutation is detectable (it must run exactly once).
 let postItemsCalls = 0;
+let replyParent = "original";
+const sentReplies: string[] = [];
 
 /**
  * Runs once, inside the external POST — exactly the window between the gateway
@@ -368,6 +377,23 @@ describe("approval-run transition atomicity", () => {
 			vi.fn(
 				async (input: string | URL | Request, init?: RequestInit) => {
 					const url = String(input);
+					if (url === "https://www.googleapis.com/gmail/v1/users/me/profile") {
+						if (!replyParent) return new Response(null, { status: 503 });
+						return Response.json({ emailAddress: "mailbox@example.com" });
+					}
+					if (url.startsWith("https://www.googleapis.com/gmail/v1/users/me/threads/thread-1?")) {
+						return Response.json({ id: "thread-1", messages: [{
+							id: replyParent, internalDate: "1000", payload: { headers: [
+								{ name: "Reply-To", value: "reply@example.com" },
+								{ name: "Subject", value: "Contract" },
+							] },
+						}] });
+					}
+					if (url === "https://www.googleapis.com/gmail/v1/users/me/messages/send" && init?.method === "POST") {
+						const message = await new Response(init.body).json();
+						sentReplies.push(Buffer.from(message.raw, "base64url").toString("utf8"));
+						return Response.json({ id: "sent", threadId: "thread-1" });
+					}
 					if (url === "https://api.example.test/openapi.json") {
 						return new Response(
 							JSON.stringify({
@@ -433,6 +459,114 @@ describe("approval-run transition atomicity", () => {
 		await getTestDb().unsafe(DROP_FAIL_PENDING_TRIGGER);
 		await getTestDb().unsafe(DROP_FAIL_FAILED_TRIGGER);
 		vi.unstubAllGlobals();
+	});
+
+	it("binds a queued Gmail reply to its mailbox owner, exact message and single decision", async () => {
+		const sql = getTestDb();
+		const key = "google.gmail";
+		const version = "1.0.0-test-approval";
+		const source = fileURLToPath(new URL("../../../../connectors/src/google_gmail.ts", import.meta.url));
+		await createTestConnectorDefinition({
+			key, version, name: "Gmail", organization_id: orgId, auth_schema: { methods: [{ type: "oauth", provider: "test" }] },
+		});
+		await sql`UPDATE connector_definitions SET actions_schema = ${sql.json({
+			reply: { name: "Reply", kind: "write", input_schema: { type: "object", required: ["thread_id", "body"] } },
+		})} WHERE organization_id = ${orgId} AND key = ${key}`;
+		const compiled = await createIsolateConnectorCompiler().compileConnectorForIsolateFromFile(source);
+		await sql`UPDATE connector_versions SET compiled_code = ${compiled}
+			WHERE connector_key = ${key} AND version = ${version}`;
+		const mail = await createTestConnection({
+			organization_id: orgId, connector_key: key, created_by: userId, visibility: "private",
+		});
+		await sql`UPDATE connections SET auth_profile_id = (SELECT auth_profile_id FROM connections WHERE id = ${connectionId})
+			WHERE id = ${mail.id}`;
+		await upsertEntityApprovalPolicy(orgId, {
+			resourceClass: "connector_action", connectionId: mail.id, effects: { execute: "approval" },
+		});
+		const input = { thread_id: "thread-1", body: "Confirmed.", cc: "copy@example.com" };
+		const queue = (idempotency_key: string) => manageOperations({
+			action: "execute", connection_id: mail.id, operation_key: "reply", input, idempotency_key,
+		}, {} as Env, humanCtx) as Promise<{ run_id: number; status: string }>;
+		const session: ToolContext = { ...humanCtx, tokenType: "session", scopes: [...SCOPE_CHECK_NOT_APPLICABLE] };
+		const approve = (run_id: number, ctx = session, edit?: Record<string, unknown>) =>
+			manageOperations({ action: "approve", run_id, input: edit }, {} as Env, ctx) as Promise<{ approved?: boolean; error?: string }>;
+		const queued = await queue("reply-1");
+		expect(queued.status).toBe("pending_approval");
+		const id = queued.run_id;
+		const [card] = await sql`SELECT metadata, interaction_input, interaction_input_schema FROM current_event_records
+			WHERE run_id = ${id} AND interaction_type = 'approval' AND semantic_type = 'operation'`;
+		expect(Object.fromEntries(card.metadata.review_fields.map((f: { key: string; value: string }) => [f.key, f.value])))
+			.toMatchObject({ input_from: "mailbox@example.com", input_to: "reply@example.com", input_cc: input.cc,
+				input_subject: "Re: Contract", input_parent_message_id: "original", input_thread_id: input.thread_id, input_body: input.body });
+		for (const field of Object.keys(card.interaction_input)) {
+			expect(card.interaction_input_schema.properties[field].readOnly).toBe(true);
+		}
+		const admin = await createTestUser({});
+		await addUserToOrganization(admin.id, orgId, "admin");
+		const otherAdmin = { ...session, userId: admin.id, memberRole: "admin" } as ToolContext;
+		expect((await approve(id, humanCtx)).approved).not.toBe(true);
+		expect((await approve(id, otherAdmin)).approved).not.toBe(true);
+		expect(await manageOperations({ action: "reject", run_id: id }, {} as Env, otherAdmin)).toHaveProperty("error");
+		expect(await manageOperations({
+			action: "approve_batch", scope: { connection_id: mail.id },
+		}, {} as Env, session)).toHaveProperty("error");
+		expect((await approve(id, { ...session, clientId: "delegated" })).approved).not.toBe(true);
+		expect((await approve(id, session, { ...input, body: "Changed" })).approved).not.toBe(true);
+		expect((await approve(id, session, { ...card.interaction_input, to: "other@example.com" })).approved).not.toBe(true);
+		replyParent = "changed";
+		expect((await queue("reply-1")).run_id).toBe(id);
+		expect((await approve(id)).approved).not.toBe(true);
+		const expired = await queue("reply-expired");
+		await sql`UPDATE runs SET created_at = NOW() - interval '30 days' WHERE id = ${expired.run_id}`;
+		expect((await approve(expired.run_id)).approved).not.toBe(true);
+		const legacy = await queue("reply-legacy");
+		await sql`UPDATE runs SET run_metadata = '{}'::jsonb WHERE id = ${legacy.run_id}`;
+		expect((await approve(legacy.run_id)).approved).not.toBe(true);
+		const fresh = await queue("reply-2");
+		const [freshCard] = await sql`SELECT interaction_input FROM current_event_records
+			WHERE run_id = ${fresh.run_id} AND interaction_type = 'approval' AND semantic_type = 'operation'`;
+		const owner = { ...session, memberRole: "member" } as ToolContext;
+		const click = () => approve(fresh.run_id, owner, freshCard.interaction_input);
+		const outcomes = await Promise.allSettled([click(), click()]);
+		expect(outcomes.filter(outcome => outcome.status === "fulfilled" && outcome.value.approved)).toHaveLength(1);
+		expect((await queue("reply-2")).run_id).toBe(fresh.run_id);
+		const worker = {
+			headers: { authorization: "Bearer test-approval-fleet" },
+			env: { WORKER_API_TOKEN: "test-approval-fleet" },
+		};
+		const worker_id = "approval-worker";
+		const poll = async () => (await post("/api/workers/poll", { ...worker, body: { worker_id } })).json();
+		const job = await poll();
+		expect(job.run_id).toBe(fresh.run_id);
+		expect(job.action_input.approved_reply.review).toMatchObject({ ...input, to: "reply@example.com", parent_message_id: "changed" });
+		expect((await poll()).run_id).toBeUndefined();
+		const result = await executeCompiledConnector({
+			compiledCode: job.compiled_code ?? compiled,
+			job: {
+				mode: "action", runId: String(job.run_id), actionKey: job.action_key, actionInput: job.action_input,
+				credentials: job.credentials, config: {}, env: {},
+			},
+		});
+		if (result.mode !== "action") throw new Error("Expected an action result");
+		expect(result.error).toBeUndefined();
+		expect(result.output.message_id).toBe("sent");
+		expect(sentReplies).toHaveLength(1);
+		expect(sentReplies[0]).toContain("To: reply@example.com");
+		expect(sentReplies[0]).toContain("Subject: Re: Contract");
+		const completed = await post("/api/workers/complete-action", {
+			...worker, body: { worker_id, run_id: fresh.run_id, status: "success", action_output: result.output },
+		});
+		expect(completed.status).toBe(200);
+		// A pre-upgrade server could approve a run without the frozen dispatch
+		// envelope. A new worker claim must never fall back to the raw input.
+		await sql`UPDATE runs SET approval_status = 'approved' WHERE id = ${legacy.run_id}`;
+		expect((await poll()).run_id).toBeUndefined();
+		const [old] = await sql`SELECT status FROM runs WHERE id = ${legacy.run_id}`;
+		expect(old.status).toBe("cancelled");
+		replyParent = "";
+		expect(await queue("reply-2")).toMatchObject({ status: "completed", run_id: fresh.run_id });
+		expect((await poll()).run_id).toBeUndefined();
+		expect(sentReplies).toHaveLength(1);
 	});
 
 	it("terminal event write failure rolls back the run's completed state", async () => {

@@ -476,6 +476,8 @@ export type ActionApprovalNotificationContext = Pick<Parameters<typeof notifyAct
 	"connectionId" | "channelId" | "teamId" | "requesterUserId" | "mcpActivity" | "actionOrigin">;
 
 export async function notifyActionApprovalNeeded(params: {
+	/** A private decision goes to the verified connection owner alone. */
+	exclusiveOwner?: string;
 	orgId: string;
 	runId: number;
 	actionKey: string;
@@ -523,7 +525,7 @@ export async function notifyActionApprovalNeeded(params: {
 		params.runId,
 		params.orgId,
 	);
-	await notifyOrgAdmins(params.orgId, (orgSlug) => {
+	const build = (orgSlug: string | null): OrgNotification => {
 		// Run-scoped, via the shared permalink resolver — same reasoning as the
 		// approval_url: the pending event is superseded on approve→complete, but the
 		// run link stays valid across the chain. (baseUrl omitted → relative link,
@@ -558,10 +560,11 @@ export async function notifyActionApprovalNeeded(params: {
 			resourceType: "event",
 			resourceId: String(params.eventId),
 			resourceUrl,
-			connectionId: params.connectionId,
-			channelId: params.channelId,
-			teamId: params.teamId,
-			ownerUserId: resolveApprovalDmTarget(params),
+			// With no linked owner DM, leave the decision in the owner's inbox.
+			connectionId: params.exclusiveOwner ? undefined : params.connectionId,
+			channelId: params.exclusiveOwner ? undefined : params.channelId,
+			teamId: params.exclusiveOwner ? undefined : params.teamId,
+			ownerUserId: params.exclusiveOwner ?? resolveApprovalDmTarget(params),
 			// A run persisted before the activity carried its owner reloads
 			// without one; the verified requester made that MCP call.
 			mcpActivity: params.mcpActivity
@@ -572,7 +575,13 @@ export async function notifyActionApprovalNeeded(params: {
 				: params.mcpActivity,
 			actionOrigin: params.actionOrigin,
 		};
-	}, transaction, deciderUserId);
+	};
+	if (params.exclusiveOwner) {
+		if (deciderUserId !== params.exclusiveOwner) throw new Error("Connection owner changed during review");
+		await sendNotification(params.orgId, [deciderUserId], build(await getOrgSlug(params.orgId, transaction)), transaction);
+	} else {
+		await notifyOrgAdmins(params.orgId, build, transaction, deciderUserId);
+	}
 }
 
 /** Deep-link into a single connection (settings / re-auth), not the connectors list. */
