@@ -1018,6 +1018,7 @@ export async function publicRestGetConnector(c: Context<{ Bindings: Env }>) {
       FROM feeds f
       JOIN connections c ON c.id = f.connection_id
       WHERE f.organization_id = ${organizationId}
+        AND c.organization_id = ${organizationId}
         AND c.connector_key = ${connectorKey}
         AND c.deleted_at IS NULL
         AND f.deleted_at IS NULL

@@ -38,6 +38,7 @@ type ConnectorGroupsResult = {
 
 type FeedListResult = {
 	feeds?: Array<{ id: number; connection_id: number }>;
+	total?: number;
 };
 
 function ids(rows: Array<{ id: number }> | undefined): number[] {
@@ -53,6 +54,9 @@ describe("manage_connections and manage_feeds list filters", () => {
 	let publicPendingConnectionId: number;
 	let orgFeedId: number;
 	let memberPrivateFeedId: number;
+	let adminPrivateFeedId: number;
+	let crossWorkspaceFeedId: number;
+	let missingFeedId: number;
 
 	beforeAll(async () => {
 		await cleanupTestDatabase();
@@ -162,6 +166,7 @@ describe("manage_connections and manage_feeds list filters", () => {
 			WHERE connection_id = ANY(${pgBigintArray([
 				orgConnectionId,
 				memberPrivateConnectionId,
+				adminPrivateConnectionId,
 			])}::bigint[])
 			ORDER BY id
 		`) as unknown as Array<{ id: number; connection_id: number }>;
@@ -174,6 +179,42 @@ describe("manage_connections and manage_feeds list filters", () => {
 				(feed) => Number(feed.connection_id) === memberPrivateConnectionId,
 			)?.id,
 		);
+		adminPrivateFeedId = Number(
+			feedRows.find(
+				(feed) => Number(feed.connection_id) === adminPrivateConnectionId,
+			)?.id,
+		);
+
+		// A feed stored in this workspace can point at a connection owned by
+		// another workspace (chat channel materialization does this). It must
+		// stay invisible to callers here through the feeds read paths.
+		const otherWorkspace = await TestWorkspace.create({
+			name: "Connection Filters Other Org",
+		});
+		const otherWorkspaceConnectionId = Number(
+			(
+				await createTestConnection({
+					organization_id: otherWorkspace.org.id,
+					connector_key: "github",
+					display_name: "Other Org GitHub",
+					created_by: otherWorkspace.users.owner.id,
+					visibility: "org",
+					createDefaultFeed: false,
+				})
+			).id,
+		);
+		const [crossWorkspaceFeed] = (await sql`
+			INSERT INTO feeds (
+				organization_id, connection_id, feed_key, display_name, status,
+				entity_ids, created_at, updated_at
+			) VALUES (
+				${workspace.org.id}, ${otherWorkspaceConnectionId}, 'cross_workspace',
+				'Cross Workspace Feed', 'active', ARRAY[]::bigint[], NOW(), NOW()
+			)
+			RETURNING id
+		`) as unknown as Array<{ id: number }>;
+		crossWorkspaceFeedId = Number(crossWorkspaceFeed.id);
+		missingFeedId = crossWorkspaceFeedId + 1_000_000;
 	});
 
 	it("filters connections by explicit connection_ids", async () => {
@@ -223,6 +264,88 @@ describe("manage_connections and manage_feeds list filters", () => {
 		})) as FeedListResult;
 
 		expect(ids(result.feeds)).toEqual([memberPrivateFeedId]);
+	});
+
+	it("hides feeds whose connection belongs to another workspace", async () => {
+		const memberList = (await workspace.member.feeds.list({
+			feed_ids: [crossWorkspaceFeedId],
+		})) as FeedListResult;
+		expect(ids(memberList.feeds)).toEqual([]);
+		expect(memberList.total).toBe(0);
+
+		const ownerList = (await workspace.owner.feeds.list({
+			feed_ids: [crossWorkspaceFeedId],
+		})) as FeedListResult;
+		expect(ids(ownerList.feeds)).toEqual([]);
+		expect(ownerList.total).toBe(0);
+
+		const memberRead = await workspace.member.feeds.manage({
+			action: "read_feed",
+			feed_id: crossWorkspaceFeedId,
+		});
+		const missingRead = await workspace.member.feeds.manage({
+			action: "read_feed",
+			feed_id: missingFeedId,
+		});
+		expect(memberRead).toEqual(missingRead);
+		expect(memberRead).toMatchObject({
+			error: "Feed not found",
+			error_code: "NOT_FOUND",
+		});
+
+		const ownerRead = await workspace.owner.feeds.manage({
+			action: "read_feed",
+			feed_id: crossWorkspaceFeedId,
+		});
+		expect(ownerRead).toEqual(missingRead);
+	});
+
+	it("keeps feeds readable when their connection belongs to the caller workspace", async () => {
+		const listed = (await workspace.member.feeds.list({
+			feed_ids: [orgFeedId, memberPrivateFeedId],
+		})) as FeedListResult;
+		expect(ids(listed.feeds)).toEqual([orgFeedId, memberPrivateFeedId]);
+		expect(listed.total).toBe(2);
+
+		const read = (await workspace.member.feeds.manage({
+			action: "read_feed",
+			feed_id: orgFeedId,
+		})) as { action?: string; feed?: { id?: number } };
+		expect(read.action).toBe("read_feed");
+		expect(Number(read.feed?.id)).toBe(orgFeedId);
+	});
+
+	it("hides feeds on connections hidden by connection visibility", async () => {
+		const memberList = (await workspace.member.feeds.list({
+			feed_ids: [adminPrivateFeedId],
+		})) as FeedListResult;
+		expect(ids(memberList.feeds)).toEqual([]);
+		expect(memberList.total).toBe(0);
+
+		const memberRead = await workspace.member.feeds.manage({
+			action: "read_feed",
+			feed_id: adminPrivateFeedId,
+		});
+		const missingRead = await workspace.member.feeds.manage({
+			action: "read_feed",
+			feed_id: missingFeedId,
+		});
+		expect(memberRead).toEqual(missingRead);
+		expect(memberRead).toMatchObject({
+			error: "Feed not found",
+			error_code: "NOT_FOUND",
+		});
+
+		const adminList = (await workspace.admin.feeds.list({
+			feed_ids: [adminPrivateFeedId],
+		})) as FeedListResult;
+		expect(ids(adminList.feeds)).toEqual([adminPrivateFeedId]);
+		const adminRead = (await workspace.admin.feeds.manage({
+			action: "read_feed",
+			feed_id: adminPrivateFeedId,
+		})) as { action?: string; feed?: { id?: number } };
+		expect(adminRead.action).toBe("read_feed");
+		expect(Number(adminRead.feed?.id)).toBe(adminPrivateFeedId);
 	});
 
 	it("applies connection visibility to connector groups", async () => {
