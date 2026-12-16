@@ -44,7 +44,7 @@ export const QuerySqlSchema = Type.Object({
   sql: Type.String({
     minLength: 1,
     description:
-      'Base SELECT query. With no connection, table references are scoped to your organization. Discover queryable tables and column types with information_schema.tables and information_schema.columns. ORDER BY, LIMIT and window functions are supported inside the query; pagination and sort are added outside it via sort_by, limit and offset.',
+      'Base SELECT query. With no connection, table references are scoped to your organization. Discover queryable tables and column types with information_schema.tables and information_schema.columns. Connections, feeds and entities (including entity-type slug views) include soft-deleted rows; add deleted_at IS NULL to read live rows only. ORDER BY, LIMIT and window functions are supported inside the query; pagination and sort are added outside it via sort_by, limit and offset.',
   }),
   window_token: Type.Optional(Type.String({
     minLength: 1,
