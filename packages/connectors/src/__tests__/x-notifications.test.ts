@@ -113,7 +113,8 @@ function browser(response: (url: URL) => unknown = () => listing()) {
 					outputs.push(value);
 					return { value };
 				} catch (error) {
-					return { exception: { description: String(error) } };
+					// Like the host: a page throw fails the evaluate step.
+					throw new Error(String(error));
 				}
 			}
 			throw new Error(`Unexpected action ${action}`);

@@ -38,7 +38,8 @@ function draftPage(html: string, url = threadUrl, target = url) {
       try {
         return { value: await dom.window.eval(input.expression) };
       } catch (error) {
-        return { exception: { description: String(error) } };
+        // Like the host: a page throw fails the evaluate step.
+        throw new Error(String(error));
       }
     },
   };
@@ -352,7 +353,6 @@ describe("LinkedIn human-submitted drafts", () => {
   test.each([
     { value: { prepared: true, submitted: true } },
     { value: { prepared: false, submitted: false } },
-    { exception: { description: "Error: LinkedIn draft: refused" } },
     {},
   ])("a page result that is not a prepared, unsubmitted draft fails: %j", async (evaluation) => {
     const result = await prepareLinkedInDraft({

@@ -65,7 +65,10 @@ import {
 	type SyncResult,
 	truncateHandoffReason as truncateSharedHandoffReason,
 } from "@lobu/connector-sdk";
-import { prepareActivatedDraft } from "./page-activated-draft.js";
+import {
+	draftPageKitExpression,
+	prepareActivatedDraft,
+} from "./page-activated-draft.js";
 import { inertScriptArgument } from "./inert-script-argument.js";
 import { xDirectMessagesProgram } from "./x-dm-adapter.js";
 import { parseXHandleInput, setXFollow, setXLike } from "./x-like-follow.js";
@@ -3394,17 +3397,46 @@ interface XA11yNode {
  * it enforces and we deliberately do not model, above all its weighted character
  * count (URLs = 23 each, CJK/emoji = 2). With non-empty text in the box, a
  * disabled button means X will not accept this draft as written.
+ *
+ * `holds_draft` applies the shared draft rule (text or embedded content) so
+ * the action can refuse a box the user already wrote in before typing. X puts
+ * attached photos, videos and GIFs beside the text box, in the composer that
+ * also holds the toolbar, so a media-only draft counts too.
  */
 function buildReadComposerExpression(): string {
 	return `(async () => {
   const box = document.querySelector('[data-testid="tweetTextarea_0"]');
   const btn = document.querySelector('[data-testid="tweetButtonInline"]')
     || document.querySelector('[data-testid="tweetButton"]');
+  let composer = box;
+  while (composer && !composer.querySelector('[data-testid="toolBar"]'))
+    composer = composer.parentElement;
+  const hasMedia = Boolean(composer?.querySelector('[data-testid="attachments"]'));
   return {
     staged_text: box ? box.innerText.replace(/\\n+$/, "") : null,
+    holds_draft: box ? ${draftPageKitExpression("prepare_reply")}.holdsDraft(box) || hasMedia : null,
     submit_enabled: btn ? btn.getAttribute("aria-disabled") !== "true" : null,
   };
 })()`;
+}
+
+async function readXReplyComposer(
+	dispatcher: ChromeActionDispatcher,
+	tabId: number,
+) {
+	const read = await dispatcher.dispatch<{
+		value?: {
+			staged_text?: string | null;
+			holds_draft?: boolean | null;
+			submit_enabled?: boolean | null;
+		};
+	}>("evaluate", {
+		tab_id: tabId,
+		expression: buildReadComposerExpression(),
+		await_promise: true,
+		allowed_origins: X_ALLOWED_ORIGINS,
+	});
+	return read.value ?? {};
 }
 
 /**
@@ -3446,24 +3478,7 @@ export async function prepareXReply(
 		);
 	}
 
-	// Single chokepoint for every dispatch this action makes, the shared
-	// runner's included: it refuses submit clicks and strips the private guard
-	// token before dispatch.
-	const safeDispatch: ChromeActionDispatcher = {
-		dispatch: async (action_key, action_input) => {
-			if (action_key === "click_ref") {
-				if (action_input.allowed_click !== "reply_open") {
-					throw new Error(
-						"prepare_reply: blocked click_ref — only focusing the reply composer is allowed (never Reply/Post)",
-					);
-				}
-			}
-			const input = { ...action_input };
-			delete input.allowed_click;
-			return dispatcher.dispatch(action_key, input);
-		},
-	};
-
+	const safeDispatch = guardXReplyDispatch(dispatcher);
 	const reasonPreview = truncateHandoffReason(opts.reason);
 	const { tabId, stage, bannerShown } = await prepareActivatedDraft(
 		safeDispatch,
@@ -3504,6 +3519,36 @@ export async function prepareXReply(
 		message: submitBlocked
 			? `Reply draft staged on ${tweetUrl}, but X has Reply disabled — most likely over its weighted character limit (URLs count 23, CJK/emoji count 2). Trim it in the tab, then click Reply yourself.`
 			: `Reply draft staged on ${tweetUrl}. Review and click Reply yourself — Lobu never submits.`,
+	};
+}
+
+/**
+ * The single chokepoint for every dispatch prepare_reply makes, the shared
+ * runner's included: it refuses key presses (Enter / Cmd+Enter submits a
+ * reply) and submit clicks, and strips the private guard token before
+ * dispatch.
+ */
+export function guardXReplyDispatch(
+	dispatcher: ChromeActionDispatcher,
+): ChromeActionDispatcher {
+	return {
+		dispatch: async (action_key, action_input) => {
+			if (action_key === "press_key") {
+				throw new Error(
+					"prepare_reply: blocked press_key — a key press can submit the reply (Enter / Cmd+Enter)",
+				);
+			}
+			if (action_key === "click_ref") {
+				if (action_input.allowed_click !== "reply_open") {
+					throw new Error(
+						"prepare_reply: blocked click_ref — only focusing the reply composer is allowed (never Reply/Post)",
+					);
+				}
+			}
+			const input = { ...action_input };
+			delete input.allowed_click;
+			return dispatcher.dispatch(action_key, input);
+		},
 	};
 }
 
@@ -3550,6 +3595,16 @@ async function stageXReply(
 	// the document. Re-extract and retry the whole focus-and-type sequence once;
 	// a second stale ref still fails loudly.
 	const stageDraftOnce = async () => {
+		// Never write over what the user (or an earlier run) left in the box.
+		// Checked on every attempt, before the composer is even focused.
+		const { holds_draft } = await readXReplyComposer(safeDispatch, tabId);
+		if (holds_draft !== false) {
+			throw new Error(
+				holds_draft
+					? "prepare_reply: The reply composer already contains a draft; finish or clear it in X, then retry. Nothing was typed."
+					: "prepare_reply: could not read the reply composer. Nothing was typed.",
+			);
+		}
 		const tree = await safeDispatch.dispatch<{
 			tree?: XA11yNode[];
 			document_epoch?: number;
@@ -3592,7 +3647,7 @@ async function stageXReply(
 			tab_id: tabId,
 			ref,
 			text: body,
-			clear_first: true,
+			clear_first: false,
 			allowed_origins: X_ALLOWED_ORIGINS,
 		});
 	};
@@ -3606,22 +3661,12 @@ async function stageXReply(
 		await stageDraftOnce();
 	}
 
-	const read = await safeDispatch.dispatch<{
-		value?: {
-			staged_text?: string | null;
-			submit_enabled?: boolean | null;
-		};
-	}>("evaluate", {
-		tab_id: tabId,
-		expression: buildReadComposerExpression(),
-		await_promise: true,
-		allowed_origins: X_ALLOWED_ORIGINS,
-	});
+	const read = await readXReplyComposer(safeDispatch, tabId);
 	return {
 		prepared: true,
 		submitted: false,
-		staged_text: read.value?.staged_text?.trim() ?? "",
-		submit_enabled: read.value?.submit_enabled,
+		staged_text: read.staged_text?.trim() ?? "",
+		submit_enabled: read.submit_enabled,
 	};
 }
 
@@ -3687,24 +3732,14 @@ async function invokeXDirectMessages<T>(
 	input: Record<string, unknown>,
 	accountId: string,
 ): Promise<T> {
-	const result = await dispatcher.dispatch<{
-		value?: T;
-		exception?: { description?: string } | unknown;
-	}>("evaluate", {
+	// A page throw fails the evaluate step, so dispatch rejects with its message.
+	const result = await dispatcher.dispatch<{ value?: T }>("evaluate", {
 		tab_id: tabId,
 		expression: `(() => { (${xDirectMessagesProgram.toString()})(); return globalThis.__lobuXDirectMessagesV1.${op}(${inertScriptArgument({ ...input, account_id: accountId })}); })()`,
 		await_promise: true,
 	});
-	if (result.exception || !result.value) {
-		const description = (
-			result.exception as { description?: unknown } | undefined
-		)?.description;
-		throw new Error(
-			typeof description === "string"
-				? description.split("\n")[0]
-				: `X direct messages ${op} failed: ${JSON.stringify(result.exception ?? "empty response")}`,
-		);
-	}
+	if (!result.value)
+		throw new Error(`X direct messages ${op} failed: empty response`);
 	return result.value;
 }
 

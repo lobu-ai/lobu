@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, mock, test } from "bun:test";
+import { JSDOM } from "jsdom";
 import { connectorSdkMock } from "./connector-sdk.mock";
 import { runSync } from "./sync-harness";
 
@@ -49,6 +50,7 @@ let readGraphqlCursor: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let replaceGraphqlCursor: any;
 let xGraphqlInterceptPattern: typeof import("../x").xGraphqlInterceptPattern;
+let guardXReplyDispatch: typeof import("../x").guardXReplyDispatch;
 
 beforeAll(async () => {
 	const mod = await import("../x");
@@ -74,6 +76,7 @@ beforeAll(async () => {
 	readGraphqlCursor = mod.readGraphqlCursor;
 	replaceGraphqlCursor = mod.replaceGraphqlCursor;
 	xGraphqlInterceptPattern = mod.xGraphqlInterceptPattern;
+	guardXReplyDispatch = mod.guardXReplyDispatch;
 });
 
 describe("X GraphQL response matching", () => {
@@ -2561,6 +2564,7 @@ function stagingDispatcher(
 					return {
 						value: {
 							staged_text: overrides.stagedText ?? typedText,
+							holds_draft: typedText !== "",
 							submit_enabled: overrides.submitEnabled ?? true,
 						},
 					};
@@ -2706,6 +2710,8 @@ describe("prepareXReply", () => {
 		const typed = calls.find((c) => c.action === "type_ref");
 		expect(typed?.input.text).toBe(body);
 		expect(typed?.input.ref).toEqual({ ref_id: 36, document_epoch: 3 });
+		// Omitting clear_first clears the box, which would destroy a user draft.
+		expect(typed?.input.clear_first).toBe(false);
 
 		// The only click is the one that focuses the composer.
 		const clicks = calls.filter((c) => c.action === "click_ref");
@@ -2738,6 +2744,99 @@ describe("prepareXReply", () => {
 
 		expect(result.prepared).toBe(true);
 		expect(result.submitted).toBe(false);
+	});
+
+	// The draft rule: never overwrite or append to what the user (or an earlier
+	// run) left in the reply box. The page's own read decides, before focusing.
+	// X renders attached media beside the text box, in the same composer as the
+	// toolbar, so a photo-only draft leaves the box itself empty.
+	const emptyBox =
+		'<div data-contents="true"><div data-block="true"><span><br data-text="true"></span></div></div>';
+	test.each([
+		{ box: "<span>my own half-written reply</span>", media: "", prepares: false },
+		{ box: '<img src="https://pbs.twimg.com/media/synthetic.jpg" alt="">', media: "", prepares: false },
+		{
+			box: emptyBox,
+			media:
+				'<div data-testid="attachments"><img src="https://pbs.twimg.com/media/synthetic.jpg" alt=""></div>',
+			prepares: false,
+		},
+		{ box: emptyBox, media: "", prepares: true },
+	])("reads the reply composer before typing: $box $media", async ({
+		box,
+		media,
+		prepares,
+	}) => {
+		const dom = new JSDOM(
+			`<div><div><div data-testid="tweetTextarea_0" contenteditable="true" role="textbox">${box}</div></div>${media}<div data-testid="toolBar"><button data-testid="tweetButtonInline">Reply</button></div></div>`,
+			{ runScripts: "outside-only" },
+		);
+		const page = dom.window;
+		page.HTMLElement.prototype.scrollIntoView = () => {};
+		Object.defineProperty(page.HTMLElement.prototype, "innerText", {
+			get() {
+				return this.textContent;
+			},
+		});
+		const { dispatcher, calls } = stagingDispatcher();
+		const replyBox = page.document.querySelector("[contenteditable]")!;
+		const body = "hi";
+		const attempt = prepareXReply(
+			{
+				dispatch: async (action: string, input: Record<string, unknown>) => {
+					if (action === "evaluate") {
+						calls.push({ action, input });
+						return { value: await page.eval(String(input.expression)) };
+					}
+					// Like the extension: clear_first (default true) replaces the box.
+					if (action === "type_ref")
+						replyBox.textContent =
+							input.clear_first === false
+								? `${replyBox.textContent}${input.text}`
+								: String(input.text);
+					return dispatcher.dispatch(action, input);
+				},
+			},
+			{ tweetUrl: "2083959735481716957", body, banner: false },
+		);
+		try {
+			if (prepares) {
+				expect((await attempt).staged_text).toBe(body);
+			} else {
+				await expect(attempt).rejects.toThrow(
+					/The reply composer already contains a draft/,
+				);
+				expect(
+					calls.filter(
+						(c) => c.action === "click_ref" || c.action === "type_ref",
+					),
+				).toEqual([]);
+				expect(replyBox.innerHTML).toBe(box);
+			}
+		} finally {
+			page.close();
+		}
+	});
+
+	// Enter / Cmd+Enter submits a reply, so no key press leaves this flow, and
+	// the only click allowed is the one that focuses the composer.
+	test.each([
+		{ action: "press_key", input: { key: "Enter" }, error: /blocked press_key/ },
+		{
+			action: "click_ref",
+			input: { ref: { ref_id: 29, document_epoch: 3 } },
+			error: /blocked click_ref/,
+		},
+	])("the dispatch guard refuses $action before it reaches the browser", async ({
+		action,
+		input,
+		error,
+	}) => {
+		const { dispatcher, calls } = stagingDispatcher();
+		await expect(
+			guardXReplyDispatch(dispatcher).dispatch(action, { tab_id: 42, ...input }),
+		).rejects.toThrow(error);
+		expect(calls).toEqual([]);
 	});
 
 	test("errors instead of typing when no textbox is on the page", async () => {
