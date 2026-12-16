@@ -11,12 +11,19 @@
  * an assertion.
  */
 
+import { createServer } from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { DbClient } from '../../../db/client';
+import type { Env } from '../../../index';
+import { getContent } from '../../../tools/get_content';
+import type { ToolContext } from '../../../tools/registry';
+import { SUBSTRING_RECALL_LOCK_NAMESPACE, SUBSTRING_RECALL_SLOTS } from '../../../utils/content-search/fts';
 import { listContentInternal } from '../../../utils/content-search/list-path';
 import { runBoundedRecallQuery, searchContentBySingleQuery } from '../../../utils/content-search/search-path';
+import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
+  addUserToOrganization,
   createTestConnection,
   createTestConnectorDefinition,
   createTestOrganization,
@@ -125,6 +132,7 @@ describe('activity feed queries stay organization-bounded', () => {
   let feedOrgId: string;
 
   beforeAll(async () => {
+    await initWorkspaceProvider();
     await cleanupTestDatabase();
     const sql = getTestDb();
     const feedOrg = await createTestOrganization({ name: 'Feed Plan Org' });
@@ -301,6 +309,96 @@ describe('activity feed queries stay organization-bounded', () => {
     expect(result.content.every((row) => row.origin_id.startsWith('own-'))).toBe(true);
     expect(result).toMatchObject({ partial_recall: true });
   });
+
+  it('read_knowledge ranks a bounded pool when a relevance search declines the total', async () => {
+    const reader = await createTestUser({ email: 'ranked-read-plan@example.com' });
+    await addUserToOrganization(reader.id, feedOrgId, 'owner');
+    const ctx: ToolContext = {
+      organizationId: feedOrgId,
+      userId: reader.id,
+      memberRole: 'owner',
+      isAuthenticated: true,
+      tokenType: 'oauth',
+      scopedToOrg: false,
+      allowCrossOrg: true,
+      scopes: ['mcp:read'],
+    };
+    const embedding = Array.from({ length: 768 }, (_, i) => (i === 0 ? 1 : 0));
+    const service = createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ embeddings: [embedding], dimensions: 768 }));
+    });
+    await new Promise<void>((resolve) => service.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = service.address();
+      if (!address || typeof address === 'string') throw new Error('embedding test server missing');
+      const env = { EMBEDDINGS_SERVICE_URL: `http://127.0.0.1:${address.port}` } as Env;
+      // Rows occur one minute apart, so the window holds about 3,000 of the
+      // organization's 8,000 matches.
+      const since = new Date(Date.now() - 3_000 * 60_000);
+      const read = (extra: Record<string, unknown>) =>
+        getContent(
+          { query: 'plan-marker', limit: 100, since: since.toISOString(), ...extra } as never,
+          env,
+          ctx
+        );
+
+      // Busy admission slots leave substring-only matches invisible. Neither
+      // an empty page nor surviving keyword hits establish complete pagination.
+      await getTestDb().begin(async (tx) => {
+        await tx`SELECT pg_advisory_xact_lock(${SUBSTRING_RECALL_LOCK_NAMESPACE}::int, slot)
+          FROM generate_series(1, ${SUBSTRING_RECALL_SLOTS}::int) AS slots(slot)`;
+        for (const query of ['corp', 'plan-marker']) {
+          await expect(read({ query, limit: 500, include_total: false })).rejects.toMatchObject({
+            code: 'UPSTREAM_UNAVAILABLE',
+            httpStatus: 503,
+            retryable: true,
+          });
+        }
+      });
+      const recovered = await read({ query: 'corp', limit: 500, include_total: false });
+      expect(recovered.content.map((row) => row.origin_id).sort()).toEqual([
+        'own-1', 'own-2', 'own-3', 'own-4',
+      ]);
+      expect(recovered.page.has_more).toBe(false);
+
+      // The timeout this guards needs millions of rows. What a test can hold
+      // is its cause: the read must rank a bounded pool, not every match. Page
+      // to the end and the pool is a fraction of the window's matches, with
+      // each row inside the caller's organization and time filter, seen once.
+      const seen = new Set<number>();
+      let offset = 0;
+      let page = await read({ include_total: false });
+      for (;;) {
+        expect(page.total).toBeNull();
+        for (const row of page.content) {
+          expect(row.origin_id).toMatch(/^own-/);
+          expect(new Date(row.occurred_at as string).getTime()).toBeGreaterThanOrEqual(since.getTime());
+          expect(seen.has(row.id)).toBe(false);
+          seen.add(row.id);
+        }
+        offset += 100;
+        if (!page.page.has_more || offset >= 2_000) break;
+        page = await read({ include_total: false, offset });
+      }
+      // More than one page, so the offset pages came from the same pool.
+      expect(seen.size).toBeGreaterThan(100);
+      expect(page.page.has_more).toBe(false);
+      expect(seen.size).toBeLessThan(1_000);
+
+      // Asking for the count keeps the exact read: every match in the window.
+      const counted = await read({ limit: 10 });
+      expect(counted.total).toBeGreaterThan(2_900);
+      expect(counted.total).toBeLessThanOrEqual(3_000);
+      // So does a chronological read, which still reaches the deep pages.
+      const chronological = await read({ include_total: false, sort_by: 'date', sort_order: 'asc', offset: 2_500 });
+      expect(chronological.content).toHaveLength(100);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        service.close((error) => (error ? reject(error) : resolve()))
+      );
+    }
+  }, 120_000);
 
   it("agent-scoped recall reads the agent's rows, not the organization history", async () => {
     const sql = getTestDb();
