@@ -6,7 +6,7 @@ import {
 import {
   prepareActivatedDraft,
   runDraftPageProgram,
-} from "./_social-draft/activated-draft.js";
+} from "./page-activated-draft.js";
 import { LINKEDIN_HOME_URL } from "./linkedin-browser-script.js";
 import { fillLinkedInDraft } from "./linkedin-draft-page.js";
 

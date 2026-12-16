@@ -17,7 +17,7 @@ import {
   type SyncResult,
 } from "@lobu/connector-sdk";
 import { linkedInInboxProgram } from "./linkedin-inbox-adapter.js";
-import { inertScriptArgument } from "./_social-draft/script-argument.js";
+import { inertScriptArgument } from "./inert-script-argument.js";
 import { LINKEDIN_HOME_URL } from "./linkedin-browser-script.js";
 
 export interface LinkedInInboxCheckpoint {

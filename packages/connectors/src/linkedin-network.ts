@@ -14,7 +14,7 @@ import type {
   ChromeActionDispatcher,
 } from "@lobu/connector-sdk";
 import { requireBrowser } from "@lobu/connector-sdk";
-import { inertScriptArgument } from "./_social-draft/script-argument.js";
+import { inertScriptArgument } from "./inert-script-argument.js";
 import { LINKEDIN_ALLOWED_ORIGINS } from "./linkedin-browser-script.js";
 import { canonicalCompanyUrl, canonicalProfileUrl } from "./linkedin-search.js";
 

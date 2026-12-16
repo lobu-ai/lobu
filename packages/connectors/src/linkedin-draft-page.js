@@ -1,6 +1,6 @@
 // Serialized into the activated LinkedIn page with Function.prototype.toString(),
 // so each program stays plain JS: no syntax a transform would rewrite, no outer
-// bindings. Each gets its input and the shared page kit (_social-draft/).
+// bindings. Each gets its input and the shared page kit (draft-page-kit.js).
 /** Serialized as one closed function; never clicks Send/Post or presses Enter. */
 export async function fillLinkedInDraft(input, kit) {
   // Every composer selector, in one place for when LinkedIn's markup changes.

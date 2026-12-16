@@ -64,7 +64,7 @@ import {
 import {
   prepareActivatedDraft,
   runDraftPageProgram,
-} from "./_social-draft/activated-draft.js";
+} from "./page-activated-draft.js";
 import { fillLinkedInComment } from "./linkedin-draft-page.js";
 import { prepareLinkedInDraft } from "./linkedin-drafts.js";
 import {

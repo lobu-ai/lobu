@@ -65,8 +65,8 @@ import {
 	type SyncResult,
 	truncateHandoffReason as truncateSharedHandoffReason,
 } from "@lobu/connector-sdk";
-import { prepareActivatedDraft } from "./_social-draft/activated-draft.js";
-import { inertScriptArgument } from "./_social-draft/script-argument.js";
+import { prepareActivatedDraft } from "./page-activated-draft.js";
+import { inertScriptArgument } from "./inert-script-argument.js";
 import { xDirectMessagesProgram } from "./x-dm-adapter.js";
 import { parseXHandleInput, setXFollow, setXLike } from "./x-like-follow.js";
 
@@ -3245,7 +3245,7 @@ const dmMetadataSchema = {
 
 // ── prepare_reply handoff (browser stage, human submits) ───────
 //
-// Runs on the shared page-activated draft runner (`_social-draft/`), like
+// Runs on the shared page-activated draft runner (`page-activated-draft.ts`), like
 // `linkedin.prepare_comment`. There is deliberately no URL-based path:
 // X ignores the `?text=` prefill parameter on /intent/post, /intent/tweet and
 // /compose/post alike, with and without `in_reply_to` (verified 2026-08-02

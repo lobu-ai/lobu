@@ -8,7 +8,7 @@
  */
 import type { ChromeActionDispatcher } from "@lobu/connector-sdk";
 import { draftPageKit, draftTextMatches } from "./draft-page-kit.js";
-import { inertScriptArgument } from "./script-argument.js";
+import { inertScriptArgument } from "./inert-script-argument.js";
 
 /** `staged_text` is a read-back from a draft typed through the browser. */
 interface DraftStage {

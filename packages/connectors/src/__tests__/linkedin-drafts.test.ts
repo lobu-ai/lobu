@@ -1,7 +1,7 @@
 import { describe, expect, mock, test } from "bun:test";
 import { JSDOM } from "jsdom";
 import { connectorSdkMock } from "./connector-sdk.mock";
-import { inertScriptArgument } from "../_social-draft/script-argument";
+import { inertScriptArgument } from "../inert-script-argument";
 
 mock.module("@lobu/connector-sdk", connectorSdkMock);
 const { linkedInDraftUrl, prepareLinkedInDraft } =
