@@ -44,7 +44,8 @@ function commentPage(html: string) {
       try {
         return { value: await dom.window.eval(input.expression) };
       } catch (error) {
-        return { exception: { description: String(error) } };
+        // Like the host: a page throw fails the evaluate step.
+        throw new Error(String(error));
       }
     },
   };

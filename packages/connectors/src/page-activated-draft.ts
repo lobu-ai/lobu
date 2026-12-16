@@ -78,16 +78,11 @@ export async function prepareActivatedDraft<S extends DraftStage>(
   let bannerShown = false;
   if (draft.banner) {
     try {
-      const out = await dispatcher.dispatch<{
-        value?: { ok?: boolean };
-        exception?: unknown;
-      }>("evaluate", {
-        tab_id: tabId,
-        expression: draft.banner,
-        await_promise: true,
-        ...fence,
-      });
-      bannerShown = out.value?.ok === true && !out.exception;
+      const out = await dispatcher.dispatch<{ value?: { ok?: boolean } }>(
+        "evaluate",
+        { tab_id: tabId, expression: draft.banner, await_promise: true, ...fence }
+      );
+      bannerShown = out.value?.ok === true;
     } catch {
       // Best-effort; the draft is already staged.
     }
@@ -95,10 +90,16 @@ export async function prepareActivatedDraft<S extends DraftStage>(
   return { tabId, stage, bannerShown };
 }
 
+/** The shared page kit as an expression, for page code to call directly. */
+export function draftPageKitExpression(label: string): string {
+  return `(${draftPageKit.toString()})(${draftTextMatches.toString()}, ${inertScriptArgument(label)})`;
+}
+
 /**
  * Run a site page program — plain JS serialized with toString(), called with
  * its input (passed verbatim) and the shared page kit — in the activated tab.
- * Returns its result, or the page exception for the runner to refuse.
+ * Returns its result. A page throw, including the kit's `fail()`, fails the
+ * evaluate step, so the dispatch rejects with the page's error message.
  */
 export async function runDraftPageProgram(
   dispatcher: ChromeActionDispatcher,
@@ -111,17 +112,16 @@ export async function runDraftPageProgram(
     allowedOrigins?: readonly string[];
   }
 ): Promise<Record<string, unknown> | undefined> {
-  const kit = `(${draftPageKit.toString()})(${draftTextMatches.toString()}, ${inertScriptArgument(program.label)})`;
-  const out = await dispatcher.dispatch<{
-    value?: Record<string, unknown>;
-    exception?: Record<string, unknown>;
-  }>("evaluate", {
-    tab_id: tabId,
-    await_promise: true,
-    expression: `(${program.run.toString()})(${inertScriptArgument(program.input)}, ${kit})`,
-    ...(program.allowedOrigins
-      ? { allowed_origins: program.allowedOrigins }
-      : {}),
-  });
-  return out.exception || out.value;
+  const out = await dispatcher.dispatch<{ value?: Record<string, unknown> }>(
+    "evaluate",
+    {
+      tab_id: tabId,
+      await_promise: true,
+      expression: `(${program.run.toString()})(${inertScriptArgument(program.input)}, ${draftPageKitExpression(program.label)})`,
+      ...(program.allowedOrigins
+        ? { allowed_origins: program.allowedOrigins }
+        : {}),
+    }
+  );
+  return out.value;
 }
