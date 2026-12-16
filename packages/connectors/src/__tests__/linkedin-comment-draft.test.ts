@@ -3,50 +3,116 @@ import { JSDOM } from "jsdom";
 import { connectorSdkMock } from "./connector-sdk.mock";
 
 mock.module("@lobu/connector-sdk", connectorSdkMock);
-let buildFillCommentExpression: (body: string) => string;
 let prepareLinkedInComment: typeof import("../linkedin").prepareLinkedInComment;
 beforeAll(async () => {
-  ({ buildFillCommentExpression, prepareLinkedInComment } = await import(
-    "../linkedin"
-  ));
+  ({ prepareLinkedInComment } = await import("../linkedin"));
 });
 
-test("a queued comment never overwrites text the user already entered", async () => {
-  const dom = new JSDOM(
-    '<div role="textbox" contenteditable="true">My existing comment</div>',
-    { runScripts: "outside-only" }
-  );
+const postUrl = "https://www.linkedin.com/feed/update/urn:li:activity:123456789/";
+
+/**
+ * A LinkedIn post page behind a page activation: navigate hands back the
+ * user's tab and evaluate runs the operation's expression in that page.
+ */
+function commentPage(html: string) {
+  const dom = new JSDOM(html, { url: postUrl, runScripts: "outside-only" });
   dom.window.HTMLElement.prototype.getBoundingClientRect = () =>
     ({ width: 100, height: 40 }) as any;
   dom.window.setTimeout = ((fn: () => void) => {
     fn();
     return 1;
   }) as any;
-  const composer = dom.window.document.querySelector("[contenteditable]")!;
   const commands: string[] = [];
+  const clicks: string[] = [];
+  dom.window.document.addEventListener("click", (event: Event) =>
+    clicks.push((event.target as HTMLElement).textContent ?? "")
+  );
   dom.window.document.execCommand = (
     command: string,
     _ui: boolean,
     text?: string
   ) => {
     commands.push(command);
-    if (command === "delete") composer.textContent = "";
-    if (command === "insertText") composer.textContent = text ?? "";
+    if (command === "insertText")
+      dom.window.document.activeElement!.textContent = text ?? "";
     return true;
   };
+  const browser: any = {
+    dispatch: async (key: string, input: any) => {
+      if (key === "navigate") return { tab_id: 1, current_url: postUrl };
+      if (key !== "evaluate") return {};
+      try {
+        return { value: await dom.window.eval(input.expression) };
+      } catch (error) {
+        return { exception: { description: String(error) } };
+      }
+    },
+  };
+  const prepare = (body: string) =>
+    prepareLinkedInComment(browser, { postUrl, body, banner: false });
+  return { dom, commands, clicks, prepare };
+}
+
+test("a queued comment never overwrites text the user already entered", async () => {
+  const { dom, commands, prepare } = commentPage(
+    '<div tabindex="0" role="textbox" contenteditable="true">My existing comment</div>'
+  );
+  const composer = dom.window.document.querySelector("[contenteditable]")!;
   try {
-    const result = await dom.window.eval(
-      buildFillCommentExpression("An automated draft")
+    await expect(prepare("An automated draft")).rejects.toThrow(
+      "existing draft"
     );
-    expect(result).toMatchObject({ ok: false, reason: "existing_draft" });
     expect(composer.textContent).toBe("My existing comment");
     expect(commands).toEqual([]);
     // A retry of the same draft is already prepared and is not retyped.
-    const retry = await dom.window.eval(
-      buildFillCommentExpression("My existing comment")
-    );
-    expect(retry).toMatchObject({ ok: true, reason: "already_prepared" });
+    expect(await prepare("My existing comment")).toMatchObject({
+      prepared: true,
+    });
     expect(commands).toEqual([]);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test("opens the comment composer, fills it, and never clicks Post", async () => {
+  const { dom, commands, clicks, prepare } = commentPage(
+    '<button>Post</button><button aria-label="Comment">Comment</button>'
+  );
+  dom.window.document
+    .querySelector('[aria-label="Comment"]')!
+    .addEventListener("click", () => {
+      dom.window.document.body.insertAdjacentHTML(
+        "beforeend",
+        '<div class="comments-comment-box"><div tabindex="0" role="textbox" contenteditable="true"></div><button>Post</button></div>'
+      );
+    });
+  try {
+    expect(await prepare("Great insight, thanks")).toMatchObject({
+      prepared: true,
+      method: "evaluate",
+    });
+    expect(
+      dom.window.document.querySelector('[role="textbox"]')?.textContent
+    ).toBe("Great insight, thanks");
+    expect(clicks).toEqual(["Comment"]);
+    expect(commands).toEqual(["insertText"]);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test("a comment that did not land as written is not reported staged", async () => {
+  const { dom, prepare } = commentPage(
+    '<div tabindex="0" role="textbox" contenteditable="true"></div>'
+  );
+  dom.window.document.execCommand = () => {
+    dom.window.document.activeElement!.textContent = "Great ins";
+    return true;
+  };
+  try {
+    await expect(prepare("Great insight, thanks")).rejects.toThrow(
+      "could not fill comment composer"
+    );
   } finally {
     dom.window.close();
   }
@@ -59,16 +125,14 @@ test("existing draft refusal cannot fall through to a destructive accessibility 
       calls.push(key);
       if (key === "navigate") return { tab_id: 1 };
       if (key === "evaluate")
-        return { value: { ok: false, reason: "existing_draft" } };
+        return {
+          value: { prepared: false, submitted: false, reason: "existing_draft" },
+        };
       return {};
     },
   };
   await expect(
-    prepareLinkedInComment(browser, {
-      postUrl:
-        "https://www.linkedin.com/feed/update/urn:li:activity:123456789/",
-      body: "A draft",
-    })
+    prepareLinkedInComment(browser, { postUrl, body: "A draft" })
   ).rejects.toThrow("existing draft");
   expect(calls).not.toContain("type_ref");
   expect(calls).not.toContain("get_accessibility_tree");
@@ -92,11 +156,7 @@ test("an unavailable DOM check cannot fall back to overwriting an unread editor"
     },
   };
   await expect(
-    prepareLinkedInComment(browser, {
-      postUrl:
-        "https://www.linkedin.com/feed/update/urn:li:activity:123456789/",
-      body: "A draft",
-    })
+    prepareLinkedInComment(browser, { postUrl, body: "A draft" })
   ).rejects.toThrow();
   expect(calls).not.toContain("type_ref");
 });

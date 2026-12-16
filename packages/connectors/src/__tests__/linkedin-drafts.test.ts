@@ -1,14 +1,17 @@
 import { describe, expect, mock, test } from "bun:test";
 import { JSDOM } from "jsdom";
 import { connectorSdkMock } from "./connector-sdk.mock";
-import { linkedInScriptArgument } from "../linkedin-browser-script";
+import { inertScriptArgument } from "../inert-script-argument";
 
 mock.module("@lobu/connector-sdk", connectorSdkMock);
 const { linkedInDraftUrl, prepareLinkedInDraft } =
   await import("../linkedin-drafts");
-const { fillLinkedInDraft } = await import("../linkedin-draft-page.js");
 const threadUrl = "https://www.linkedin.com/messaging/thread/synthetic-thread/";
 
+/**
+ * A LinkedIn page behind a page activation: navigate hands back the user's
+ * tab and evaluate runs the operation's expression in that page.
+ */
 function draftPage(html: string, url = threadUrl, target = url) {
   const dom = new JSDOM(html, { url, runScripts: "outside-only" });
   dom.window.HTMLElement.prototype.getClientRects = () =>
@@ -26,15 +29,40 @@ function draftPage(html: string, url = threadUrl, target = url) {
     dom.window.document.activeElement!.textContent = text ?? "";
     return true;
   };
+  const calls: Array<{ key: string; input: any }> = [];
+  const browser = {
+    dispatch: async (key: string, input: any) => {
+      calls.push({ key, input });
+      if (key === "navigate") return { tab_id: 1 };
+      if (key !== "evaluate") throw new Error(`unexpected ${key}`);
+      try {
+        return { value: await dom.window.eval(input.expression) };
+      } catch (error) {
+        return { exception: { description: String(error) } };
+      }
+    },
+  };
   return {
     dom,
     clicks,
+    calls,
     fill: (kind: string, body: string) =>
-      dom.window.eval(
-        `(${fillLinkedInDraft.toString()})(${linkedInScriptArgument({ kind, url: target, body })})`
-      ),
+      prepareLinkedInDraft({
+        actionKey: kind,
+        input:
+          kind === "prepare_message"
+            ? { conversation_url: target, body }
+            : { body },
+        browser,
+      } as any),
   };
 }
+
+const prepared = { success: true, output: { prepared: true, submitted: false } };
+const refused = (message: string) => ({
+  success: false,
+  error: expect.stringContaining(message),
+});
 
 // Current LinkedIn markup: the selected list item carries no thread href; only the
 // open thread's header names the counterpart.
@@ -48,7 +76,7 @@ describe("LinkedIn human-submitted drafts", () => {
     value.body =
       '</script ><script>globalThis.injected = true</script >\u2028\u2029`"\\';
     const dom = new JSDOM(
-      `<script>globalThis.input = ${linkedInScriptArgument(value)};</script>`,
+      `<script>globalThis.input = ${inertScriptArgument(value)};</script>`,
       { runScripts: "outside-only" }
     );
     try {
@@ -64,17 +92,17 @@ describe("LinkedIn human-submitted drafts", () => {
   });
 
   test("fills an empty exact conversation without clicking Send", async () => {
-    const { dom, fill, clicks } = draftPage(composer);
+    const { dom, fill, clicks, calls } = draftPage(composer);
     try {
-      expect(await fill("prepare_message", "Hello\nAlex")).toMatchObject({
-        prepared: true,
-        submitted: false,
-      });
+      expect(await fill("prepare_message", "Hello\nAlex")).toMatchObject(
+        prepared
+      );
       expect(
         dom.window.document.querySelector('[contenteditable="true"]')
           ?.textContent
       ).toBe("Hello\nAlex");
       expect(clicks).toEqual([]);
+      expect(calls.map((call) => call.key)).toEqual(["navigate", "evaluate"]);
     } finally {
       dom.window.close();
     }
@@ -118,16 +146,9 @@ describe("LinkedIn human-submitted drafts", () => {
       return true;
     };
     try {
-      if (prepares) {
-        expect(await fill("prepare_message", body)).toMatchObject({
-          prepared: true,
-          submitted: false,
-        });
-      } else {
-        await expect(fill("prepare_message", body)).rejects.toThrow(
-          "The draft text could not be verified"
-        );
-      }
+      expect(await fill("prepare_message", body)).toMatchObject(
+        prepares ? prepared : refused("The draft text could not be verified")
+      );
       expect(clicks).toEqual([]);
     } finally {
       dom.window.close();
@@ -153,16 +174,11 @@ describe("LinkedIn human-submitted drafts", () => {
       .replace('<form class="msg-form">', `${messages}<form class="msg-form">`);
     const { dom, fill, clicks } = draftPage(html, url);
     try {
-      if (prepares) {
-        expect(await fill("prepare_message", "Hello Alex")).toMatchObject({
-          prepared: true,
-          submitted: false,
-        });
-      } else {
-        await expect(fill("prepare_message", "Hello Alex")).rejects.toThrow(
-          "does not match the requested recipient"
-        );
-      }
+      expect(await fill("prepare_message", "Hello Alex")).toMatchObject(
+        prepares
+          ? prepared
+          : refused("does not match the requested recipient")
+      );
       expect(
         dom.window.document.querySelector('[contenteditable="true"]')
           ?.textContent
@@ -187,7 +203,9 @@ describe("LinkedIn human-submitted drafts", () => {
   ])("refuses existing drafts, ambiguity and attachments", async (html) => {
     const { dom, fill, clicks } = draftPage(html);
     try {
-      await expect(fill("prepare_message", "Hello")).rejects.toThrow();
+      expect(await fill("prepare_message", "Hello")).toMatchObject({
+        success: false,
+      });
       expect(clicks).toEqual([]);
     } finally {
       dom.window.close();
@@ -202,8 +220,8 @@ describe("LinkedIn human-submitted drafts", () => {
       threadUrl
     );
     try {
-      await expect(fill("prepare_message", "Hello")).rejects.toThrow(
-        "not the requested draft target"
+      expect(await fill("prepare_message", "Hello")).toMatchObject(
+        refused("not the requested draft target")
       );
       expect(
         dom.window.document.querySelector('[contenteditable="true"]')
@@ -228,10 +246,9 @@ describe("LinkedIn human-submitted drafts", () => {
         );
       });
     try {
-      expect(await fill("prepare_post", "A draft post")).toMatchObject({
-        prepared: true,
-        submitted: false,
-      });
+      expect(await fill("prepare_post", "A draft post")).toMatchObject(
+        prepared
+      );
       expect(clicks).toEqual(["Start a post"]);
     } finally {
       dom.window.close();
@@ -279,5 +296,21 @@ describe("LinkedIn human-submitted drafts", () => {
       input: { url: threadUrl, require_page_activation: true },
     });
     expect(calls.map((call) => call.key)).toEqual(["navigate", "evaluate"]);
+  });
+  test.each([
+    { value: { prepared: true, submitted: true } },
+    { value: { prepared: false, submitted: false } },
+    { exception: { description: "Error: LinkedIn draft: refused" } },
+    {},
+  ])("a page result that is not a prepared, unsubmitted draft fails: %j", async (evaluation) => {
+    const result = await prepareLinkedInDraft({
+      actionKey: "prepare_post",
+      input: { body: "Hello" },
+      browser: {
+        dispatch: async (key: string) =>
+          key === "navigate" ? { tab_id: 1 } : evaluation,
+      },
+    } as any);
+    expect(result).toMatchObject(refused("Draft could not be verified"));
   });
 });

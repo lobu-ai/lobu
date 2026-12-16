@@ -4,9 +4,10 @@ import {
   type ActionResult,
 } from "@lobu/connector-sdk";
 import {
-  LINKEDIN_HOME_URL,
-  linkedInScriptArgument,
-} from "./linkedin-browser-script.js";
+  prepareActivatedDraft,
+  runDraftPageProgram,
+} from "./page-activated-draft.js";
+import { LINKEDIN_HOME_URL } from "./linkedin-browser-script.js";
 import { fillLinkedInDraft } from "./linkedin-draft-page.js";
 
 export function linkedInDraftUrl(
@@ -40,30 +41,18 @@ export async function prepareLinkedInDraft(
       throw new Error("body must contain 1–3000 characters");
     const url = linkedInDraftUrl(ctx.actionKey, ctx.input);
     const browser = requireBrowser(ctx);
-    const nav = await browser.dispatch<{ tab_id?: number }>("navigate", {
+    const { tabId, stage } = await prepareActivatedDraft(browser, {
       url,
-      require_page_activation: true,
+      body,
+      tabUnavailable: "The activated LinkedIn page is unavailable",
+      stage: (tabId) =>
+        runDraftPageProgram(browser, tabId, {
+          run: fillLinkedInDraft,
+          input: { kind: ctx.actionKey, url, body },
+          label: "LinkedIn draft",
+        }),
     });
-    if (typeof nav.tab_id !== "number")
-      throw new Error("The activated LinkedIn page is unavailable");
-    const result = await browser.dispatch<{
-      value?: Record<string, unknown>;
-      exception?: unknown;
-    }>("evaluate", {
-      tab_id: nav.tab_id,
-      await_promise: true,
-      expression: `(${fillLinkedInDraft.toString()})(${linkedInScriptArgument({ kind: ctx.actionKey, url, body })})`,
-    });
-    if (
-      result.exception ||
-      result.value?.prepared !== true ||
-      result.value?.submitted !== false
-    ) {
-      throw new Error(
-        `Draft could not be verified: ${JSON.stringify(result.exception ?? result.value)}`
-      );
-    }
-    return { success: true, output: { ...result.value, tab_id: nav.tab_id } };
+    return { success: true, output: { ...stage, tab_id: tabId } };
   } catch (error) {
     return {
       success: false,
