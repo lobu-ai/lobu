@@ -60,7 +60,7 @@ import {
   mcpActivityScopeParam,
   operationalTrailExclusionSql,
 } from './sql-fragments';
-import { buildSemanticTypeFilterSql } from './params';
+import { buildSemanticTypeFilterSql, EFFECTIVE_AT_SQL } from './params';
 import {
   buildDateCandidateOrderBy,
   buildDateCursorClause,
@@ -528,13 +528,22 @@ export async function searchContentBySingleQuery(
   const entityFilterSQL = entityId != null
     ? `${searchEntityLinkSql} AND ($2::bigint IS NOT NULL)`
     : `($2::bigint IS NULL OR ${searchEntityLinkSql})`;
+  // Search filters occurrence time, never storage time. Exclude undated rows
+  // so the indexed expression equals occurred_at. Keep both range bounds
+  // even on one-sided windows: PostgreSQL estimates a lone inequality on
+  // this partial index expression at 1/3 of the rows and scans the workspace.
+  const windowSql = entityId == null && orgScope.sql && (sinceDate || untilDate)
+    ? `AND f.occurred_at IS NOT NULL AND ${EFFECTIVE_AT_SQL}
+             BETWEEN COALESCE($4::timestamptz, '-infinity'::timestamptz)
+                 AND COALESCE($5::timestamptz, 'infinity'::timestamptz)`
+    : `AND ($4::timestamptz IS NULL OR f.occurred_at >= $4::timestamptz)
+          AND ($5::timestamptz IS NULL OR f.occurred_at <= $5::timestamptz)`;
   const standardFiltersSQL = `${entityFilterSQL}
           AND ${connectionCondition}
           AND ${feedCondition}
           AND ${runCondition}
           AND ($3::text IS NULL OR f.connector_key = $3::text)
-          AND ($4::timestamptz IS NULL OR f.occurred_at >= $4::timestamptz)
-          AND ($5::timestamptz IS NULL OR f.occurred_at <= $5::timestamptz)
+          ${windowSql}
           AND ($6::int IS NULL OR iwf.run_id = $6::int)
           AND ($7::numeric IS NULL OR f.score >= $7::numeric)
           AND ($8::numeric IS NULL OR f.score <= $8::numeric)
