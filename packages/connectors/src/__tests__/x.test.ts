@@ -2748,13 +2748,27 @@ describe("prepareXReply", () => {
 
 	// The draft rule: never overwrite or append to what the user (or an earlier
 	// run) left in the reply box. The page's own read decides, before focusing.
+	// X renders attached media beside the text box, in the same composer as the
+	// toolbar, so a photo-only draft leaves the box itself empty.
+	const emptyBox =
+		'<div data-contents="true"><div data-block="true"><span><br data-text="true"></span></div></div>';
 	test.each([
-		{ box: "<span>my own half-written reply</span>", prepares: false },
-		{ box: '<img src="https://pbs.twimg.com/media/synthetic.jpg" alt="">', prepares: false },
-		{ box: '<div data-contents="true"><div data-block="true"><span><br data-text="true"></span></div></div>', prepares: true },
-	])("reads the reply box before typing: $box", async ({ box, prepares }) => {
+		{ box: "<span>my own half-written reply</span>", media: "", prepares: false },
+		{ box: '<img src="https://pbs.twimg.com/media/synthetic.jpg" alt="">', media: "", prepares: false },
+		{
+			box: emptyBox,
+			media:
+				'<div data-testid="attachments"><img src="https://pbs.twimg.com/media/synthetic.jpg" alt=""></div>',
+			prepares: false,
+		},
+		{ box: emptyBox, media: "", prepares: true },
+	])("reads the reply composer before typing: $box $media", async ({
+		box,
+		media,
+		prepares,
+	}) => {
 		const dom = new JSDOM(
-			`<div data-testid="tweetTextarea_0" contenteditable="true" role="textbox">${box}</div><button data-testid="tweetButtonInline">Reply</button>`,
+			`<div><div><div data-testid="tweetTextarea_0" contenteditable="true" role="textbox">${box}</div></div>${media}<div data-testid="toolBar"><button data-testid="tweetButtonInline">Reply</button></div></div>`,
 			{ runScripts: "outside-only" },
 		);
 		const page = dom.window;

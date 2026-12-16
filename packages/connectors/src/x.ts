@@ -3399,16 +3399,22 @@ interface XA11yNode {
  * disabled button means X will not accept this draft as written.
  *
  * `holds_draft` applies the shared draft rule (text or embedded content) so
- * the action can refuse a box the user already wrote in before typing.
+ * the action can refuse a box the user already wrote in before typing. X puts
+ * attached photos, videos and GIFs beside the text box, in the composer that
+ * also holds the toolbar, so a media-only draft counts too.
  */
 function buildReadComposerExpression(): string {
 	return `(async () => {
   const box = document.querySelector('[data-testid="tweetTextarea_0"]');
   const btn = document.querySelector('[data-testid="tweetButtonInline"]')
     || document.querySelector('[data-testid="tweetButton"]');
+  let composer = box;
+  while (composer && !composer.querySelector('[data-testid="toolBar"]'))
+    composer = composer.parentElement;
+  const hasMedia = Boolean(composer?.querySelector('[data-testid="attachments"]'));
   return {
     staged_text: box ? box.innerText.replace(/\\n+$/, "") : null,
-    holds_draft: box ? ${draftPageKitExpression("prepare_reply")}.holdsDraft(box) : null,
+    holds_draft: box ? ${draftPageKitExpression("prepare_reply")}.holdsDraft(box) || hasMedia : null,
     submit_enabled: btn ? btn.getAttribute("aria-disabled") !== "true" : null,
   };
 })()`;
