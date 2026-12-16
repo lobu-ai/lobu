@@ -8,7 +8,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { generateSecureToken, hashToken } from "../../../auth/oauth/utils";
 import type { DbClient } from "../../../db/client";
 import { getDb } from "../../../db/client";
@@ -33,6 +33,7 @@ import {
 	sweepStaleAutomationRuns,
 } from "../../../automations/automation";
 import { advanceAutomationSchedule } from "../../../automations/schedule-cursor";
+import { automationReactionIdempotencyKey } from "../../../automations/reaction-enqueue";
 import { runAutomationReactionTask } from "../../../automations/reaction-task";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
@@ -1282,6 +1283,112 @@ describe("automation contract", () => {
 			};
 			expect(dupeJson.status).toBe("completed");
 			expect(dupeJson.idempotent).toBe(true);
+		});
+
+		it.each([
+			{ code: "PROVIDER_QUOTA_EXHAUSTED", error: "Provider declined the request", retry: true },
+			{ code: undefined, error: "You've hit your session limit · resets 7pm (Europe/London)", retry: true },
+			{ code: "PROVIDER_AUTH", error: "429 Limit Exhausted", retry: false },
+			{ code: "PROVIDER_QUOTA_EXHAUSTED", error: "Quota exhausted", retry: false, repin: true },
+		])("reissues only the quota-rejected device window ($error)", async ({ code, error, retry, repin }) => {
+			const { sql, dbClient, workspace, automationId, api, entityId } = await createAutomatedAutomation();
+			await api.automations.setReactionScript({
+				automation_id: String(automationId),
+				reaction_script: "export default async function reaction() { return { ok: true }; }",
+			});
+			const workerId = "device-quota";
+			const { token } = await createWorkerPat(workspace.users.owner.id, workspace.org.id, workerId);
+			const [device] = await sql`
+        INSERT INTO device_workers (user_id, worker_id, organization_id, platform, capabilities)
+        VALUES (${workspace.users.owner.id}, ${workerId}, ${workspace.org.id}, 'macos', '{}'::jsonb)
+        RETURNING id
+      `;
+			await sql`
+        UPDATE automations SET device_worker_id = ${device.id}, agent_kind = 'claude-code',
+          next_window_start = date_trunc('milliseconds', now() - interval '3 hours')
+        WHERE id = ${automationId}
+      `;
+			const tick = () => materializeDueAutomationRuns({} as Env, dbClient, automationId);
+			const claim = async () => {
+				const response = await post("/api/workers/poll", {
+					token, body: { worker_id: workerId, agent_kinds: ["claude-code", "pi"], capabilities: {} },
+				});
+				expect(response.status).toBe(200);
+				const job = await response.json();
+				expect(job.run_type).toBe("automation");
+				return job.run_id as number;
+			};
+			// Move the settled horizon without racing the wall clock.
+			vi.stubEnv("AUTOMATION_ARRIVAL_SETTLE_MS", "3600000");
+			try {
+				expect((await tick()).runsCreated).toBe(1);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+			const first = await claim();
+			const [original] = await sql`SELECT approved_input FROM runs WHERE id = ${first}`;
+			const { window_start, window_end } = original.approved_input;
+			const report = () => post(`/api/workers/me/runs/${first}/complete-automation`, {
+				token, body: { worker_id: workerId, error, error_code: code, exit_reason: "error_message" },
+			});
+			expect(await (await report()).json()).toMatchObject({ status: "failed" });
+			expect((await tick()).runsCreated).toBe(0);
+			await createTestEvent({
+				entity_id: entityId, organization_id: workspace.org.id, content: "Arrived during the wait",
+				created_at: new Date(new Date(window_end).getTime() + 1000),
+			});
+			await sql`UPDATE automations SET next_run_at = now() - interval '1 minute' WHERE id = ${automationId}`;
+			if (repin) await sql`UPDATE automations SET agent_kind = 'pi' WHERE id = ${automationId}`;
+			if (retry) {
+				// When a widened freshness budget temporarily excludes the old end,
+				// a smaller claim would strand the rest of the original work.
+				vi.stubEnv("AUTOMATION_ARRIVAL_SETTLE_MS", "7200000");
+				try {
+					expect((await tick()).runsCreated).toBe(0);
+				} finally {
+					vi.unstubAllEnvs();
+				}
+			}
+			const ticks = await Promise.all([tick(), tick()]);
+			expect(ticks[0].runsCreated + ticks[1].runsCreated).toBe(1);
+			const second = await claim();
+			expect(second).not.toBe(first);
+			const read = async (run_id: number) => await api.knowledge.read({ automation_id: automationId, run_id }) as {
+				window_start: string; window_end: string; window_token: string;
+			};
+			const window = await read(second);
+			expect(window.window_start).toBe(window_start);
+			if (!retry) {
+				expect(Date.parse(window.window_end)).toBeGreaterThan(Date.parse(window_end));
+				return;
+			}
+			expect(window.window_end).toBe(window_end);
+			expect(await (await report()).json()).toMatchObject({ status: "failed", idempotent: true });
+			const complete = (run_id: number, window_token = window.window_token) => api.automations.completeWindow({
+				automation_id: String(automationId), run_id, window_token,
+				extracted_data: { summary: "Recovered" },
+			});
+			const stale = await generateWindowToken({
+				automation_id: automationId, run_id: first, window_start, window_end, content_count: 0, content_ids: [],
+			}, { JWT_SECRET: "test-jwt-secret-for-testing-only" } as Env);
+			await expect(complete(first, stale)).rejects.toThrow();
+			await expect(complete(second, stale)).rejects.toThrow();
+			expect(await complete(second)).toMatchObject({ run_id: second });
+			expect(await complete(second)).toMatchObject({ run_id: second });
+			const effects = await sql`
+        SELECT id FROM runs WHERE organization_id = ${workspace.org.id}
+          AND run_type = 'task' AND idempotency_key = ${automationReactionIdempotencyKey(second)}
+      `;
+			expect(effects).toHaveLength(1);
+			const [progress] = await sql`
+        SELECT next_window_start, consecutive_scheduled_failures FROM automations WHERE id = ${automationId}
+      `;
+			expect(new Date(progress.next_window_start).toISOString()).toBe(window_end);
+			expect(Number(progress.consecutive_scheduled_failures)).toBe(0);
+			expect((await tick()).runsCreated).toBe(1);
+			const remainder = await read(await claim());
+			expect(remainder.window_start).toBe(window_end);
+			expect(Date.parse(remainder.window_end)).toBeGreaterThan(Date.parse(window_end));
 		});
 
 		it.each(["HTTP 429", "Claude weekly limit", "typed adapter failure"])("complete-automation endpoint attributes %s to the provider and moves to the next tick", async (providerFailure) => {

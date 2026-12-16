@@ -24,7 +24,7 @@ import type {
 	StreamBatch,
 } from "@lobu/core/contracts/worker/protocol";
 import { ContentItemSchema, FeedSourceAckSchema, HeartbeatRequestSchema } from "@lobu/core/contracts/worker/protocol";
-import { type AgentErrorCode, toAgentErrorCode, toToolErrorCode } from "@lobu/core";
+import { type AgentErrorCode, classifyErrorMessage, toAgentErrorCode, toToolErrorCode } from "@lobu/core";
 import { Value } from "@sinclair/typebox/value";
 import type { Context } from "hono";
 import {
@@ -1898,6 +1898,8 @@ export async function completeAutomationRun(c: Context<{ Bindings: Env }>) {
             outcome = ${classifyRunOutcome({ status: "failed", errorCode, errorMessage: reason })},
             completed_at = current_timestamp,
             error_message = ${reason},
+            run_metadata = CASE WHEN ${errorCode ?? null}::text IS NULL THEN run_metadata
+              ELSE COALESCE(run_metadata, '{}'::jsonb) || jsonb_build_object('error_code', ${errorCode ?? null}::text) END,
             output_tail = ${output ? output.slice(-2000) : null},
             exit_code = ${body.exit_code ?? null},
             exit_signal = ${body.exit_signal ?? null},
@@ -1963,7 +1965,10 @@ export async function completeAutomationRun(c: Context<{ Bindings: Env }>) {
 	};
 
 	if (hasError) {
-		const transitioned = await failRun(body.error as string, toAgentErrorCode(body.error_code));
+		// Older device reports only carry the CLI error. Persist the decision
+		// here so the scheduler never has to reinterpret a provider message.
+		const reason = body.error as string;
+		const transitioned = await failRun(reason, toAgentErrorCode(body.error_code) ?? classifyErrorMessage(reason));
 		if (!transitioned) {
 			const finalRows = (await sql`
         SELECT status FROM runs WHERE id = ${runId} LIMIT 1

@@ -102,6 +102,7 @@ describe("classifyError", () => {
     for (const message of [
       "You've hit your weekly limit · resets Nov 8 at 5pm (Europe/London)",
       "You have hit your weekly limit",
+      "You've hit your session limit · resets 7pm (Europe/London)",
       "Internal error: You've hit your weekly limit · resets Nov 8 at 5pm (Europe/London)\nError: Query closed before response received",
     ]) {
       expect(classifyErrorMessage(message)).toBe("PROVIDER_QUOTA_EXHAUSTED");
