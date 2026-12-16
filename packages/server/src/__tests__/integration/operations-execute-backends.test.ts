@@ -1500,6 +1500,29 @@ describe("operations.execute backend lifecycle", () => {
 		expect(ungated).toMatchObject({ result: { status: "completed" }, handed: ["type_ref"] });
 		const updated = await stage("new-gated", typeRef({ require_empty: true, clear_first: false }), "0.9.21");
 		expect(updated).toMatchObject({ result: { status: "completed" }, handed: ["type_ref"] });
+
+		// A held type_ref is released under the input its reviewer approves, not
+		// the one it was saved with: an edit adding require_empty is refused for
+		// an older extension, and the run stays held, unchanged.
+		await sql`UPDATE device_workers SET app_version = '0.9.20' WHERE id = ${worker.id}::uuid`;
+		await upsertEntityApprovalPolicy(orgId, { resourceClass: "connector_action", operationKey: "chrome::type_ref", effects: { execute: "approval" } });
+		try {
+			const held = await manageOperations({
+				action: "execute", connection_id: Number(browserConnection.id), operation_key: "type_ref",
+				input: typeRef({ clear_first: false }).input, idempotency_key: "operation-backend-test:ref-contract:held",
+			}, {} as Env, ctx) as { status: string; run_id: number };
+			expect(held.status).toBe("pending_approval");
+			const approved = await manageOperations({
+				action: "approve", run_id: held.run_id, input: typeRef({ require_empty: true, clear_first: false }).input,
+			}, {} as Env, ctx) as Record<string, unknown>;
+			expect(approved.error).toContain("Update the Lobu Chrome extension to version 0.9.21");
+			expect(approved.error_code).toBe("PRECONDITION_FAILED");
+			const [heldRun] = await sql`SELECT status, approval_status, claimed_by, action_input FROM runs WHERE id = ${held.run_id}`;
+			expect(heldRun).toMatchObject({ status: "pending", approval_status: "pending", claimed_by: null });
+			expect(heldRun.action_input).not.toHaveProperty("require_empty");
+		} finally {
+			await upsertEntityApprovalPolicy(orgId, { resourceClass: "connector_action", operationKey: "chrome::type_ref", effects: { execute: "auto" } });
+		}
 	});
 
 	it("does not let an Automation use another member's private connection", async () => {

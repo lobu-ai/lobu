@@ -66,7 +66,7 @@ import { stableJson } from '../utils/insert-event';
 import logger from '../utils/logger';
 import { isUniqueViolation } from '../utils/pg-errors';
 import { ACTIVE_RUN_STATUSES, runStatusLiteral } from '../utils/run-statuses';
-import { chromeExtensionUpdateRequired, gatedChromeActionInput } from './chrome-action-floor';
+import { chromeActionFloorRefusal } from './chrome-action-floor';
 import { normalizePageActivationUrls } from './page-activation';
 import { readOperationFailureMarkers } from './operation-failure';
 import { newGatewayInlineOwner } from './run-lease';
@@ -387,14 +387,10 @@ export async function deviceManifestAdmissionError(
       code: 'PRECONDITION_FAILED',
     };
   }
-  const gate = action ? gatedChromeActionInput(connectorKey, action.key, action.input) : null;
-  if (gate) {
-    const [device] = await sql<{ app_version: string | null }>`
-      SELECT app_version FROM device_workers WHERE id = ${deviceWorkerId}::uuid
-    `;
-    const update = chromeExtensionUpdateRequired(gate, device?.app_version ?? null);
-    if (update) return { message: update, code: 'PRECONDITION_FAILED' };
-  }
+  const floorRefusal = action
+    ? await chromeActionFloorRefusal(sql, connectorKey, deviceWorkerId, action)
+    : null;
+  if (floorRefusal) return floorRefusal;
   if (!artifact.manifestBacked) return null;
   const [row] = await sql<{
     owner_user_id: string | null;

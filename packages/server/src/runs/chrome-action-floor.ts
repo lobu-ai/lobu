@@ -1,3 +1,4 @@
+import type { DbClient } from "../db/client";
 import { meetsClientVersionFloor } from "../worker-api/client-version-floor";
 
 const PLATFORM = "chrome-extension";
@@ -16,33 +17,37 @@ const GATED_INPUTS = [
 	{ action: "type_ref", input: "require_empty", floor: REF_CONTRACT_FLOOR },
 ] as const;
 
-type GatedInput = (typeof GATED_INPUTS)[number];
-
 /**
- * The version-gated input a Chrome action uses, or null when every extension
- * serves it. An input left out, null or false is not gated.
+ * Why a Chrome action must not be released to its pinned extension, or null
+ * when that extension serves every input it uses. An input left out, null or
+ * false is not gated. A device with no readable version cannot prove it serves
+ * a gated input, so it is refused.
+ *
+ * Every path that releases an action to a device asks with the input it is
+ * about to release: a new run, an approval (whose reviewer may have edited the
+ * input) and a confirmed check.
  */
-export function gatedChromeActionInput(
+export async function chromeActionFloorRefusal(
+	sql: DbClient,
 	connectorKey: string,
-	actionKey: string,
-	input: Record<string, unknown> | null,
-): GatedInput | null {
+	deviceWorkerId: string | null,
+	action: { key: string; input: Record<string, unknown> | null },
+): Promise<{ message: string; code: "PRECONDITION_FAILED" } | null> {
 	if (connectorKey !== "chrome") return null;
-	return (
-		GATED_INPUTS.find((gate) => {
-			if (gate.action !== actionKey) return false;
-			const value = input?.[gate.input];
-			return value != null && value !== false;
-		}) ?? null
-	);
-}
-
-/**
- * Why the pinned extension must be updated before it is sent the action, or
- * null when its version serves the input. A missing or unparseable version
- * cannot prove it does, so it is refused.
- */
-export function chromeExtensionUpdateRequired(gate: GatedInput, appVersion: string | null): string | null {
-	if (meetsClientVersionFloor(PLATFORM, appVersion, gate.floor)) return null;
-	return `Update the Lobu Chrome extension to version ${gate.floor.get(PLATFORM)} or newer to use ${gate.action} ${gate.input}, then reload it and retry.`;
+	const gate = GATED_INPUTS.find((candidate) => {
+		if (candidate.action !== action.key) return false;
+		const value = action.input?.[candidate.input];
+		return value != null && value !== false;
+	});
+	if (!gate) return null;
+	const [device] = deviceWorkerId
+		? await sql<{ app_version: string | null }>`
+			SELECT app_version FROM device_workers WHERE id = ${deviceWorkerId}::uuid
+		`
+		: [];
+	if (meetsClientVersionFloor(PLATFORM, device?.app_version ?? null, gate.floor)) return null;
+	return {
+		message: `Update the Lobu Chrome extension to version ${gate.floor.get(PLATFORM)} or newer to use ${gate.action} ${gate.input}, then reload it and retry.`,
+		code: "PRECONDITION_FAILED",
+	};
 }

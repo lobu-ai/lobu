@@ -1373,8 +1373,11 @@ export async function handleApprove(
 		}, "NOT_FOUND");
 	}
 
-	// Approval must not reinterpret a pending run under a newer contract.
-	const contractError = await heldRunContractError(sql, ctx.organizationId, pendingRun, resolved);
+	// Approval must not reinterpret a pending run under a newer contract, and
+	// the input it releases (the reviewer's edit, else the saved one) must be
+	// one the pinned device serves.
+	const approvedInput = args.input ?? pendingRun.action_input ?? {};
+	const contractError = await heldRunContractError(sql, ctx.organizationId, pendingRun, resolved, approvedInput);
 	if (contractError) return withFailureCode({ error: contractError.message }, contractError.code);
 
 	// Recheck the persisted requesting principal, not the human approver,
@@ -1435,7 +1438,6 @@ export async function handleApprove(
 		return withFailureCode({ error: `${why} The approval was cancelled.`, policy: explanation }, "PERMISSION");
 	}
 
-	const approvedInput = args.input ?? pendingRun.action_input ?? {};
 	const validationError = validateOperationInput(
 		resolved.operation,
 		approvedInput,
