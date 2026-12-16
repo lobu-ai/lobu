@@ -26,6 +26,9 @@ const ALL_CODES = Object.keys({
   PERMISSION: true,
   MANUAL_EDIT_NOT_ALLOWED: true,
   PRECONDITION_FAILED: true,
+  ACTION_FAILED: true,
+  STALE_REF: true,
+  FIELD_NOT_EMPTY: true,
   RATE_LIMITED: true,
   UPSTREAM_TIMEOUT: true,
   UPSTREAM_5XX: true,
@@ -46,6 +49,9 @@ describe('toolErrorHttpStatus', () => {
     expect(toolErrorHttpStatus('PERMISSION')).toBe(403);
     expect(toolErrorHttpStatus('MANUAL_EDIT_NOT_ALLOWED')).toBe(403);
     expect(toolErrorHttpStatus('PRECONDITION_FAILED')).toBe(409);
+    expect(toolErrorHttpStatus('ACTION_FAILED')).toBe(422);
+    expect(toolErrorHttpStatus('STALE_REF')).toBe(422);
+    expect(toolErrorHttpStatus('FIELD_NOT_EMPTY')).toBe(422);
     expect(toolErrorHttpStatus('RATE_LIMITED')).toBe(429);
     expect(toolErrorHttpStatus('VALIDATION')).toBe(400);
     // The CALLER's session is valid — only the connection's credentials are

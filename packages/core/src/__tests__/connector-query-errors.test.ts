@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   browserPageInterruption,
+  browserStepFailure,
   classifyToolError,
   isRetryable,
   isToolError,
@@ -41,6 +42,9 @@ describe("TOOL_ERRORS catalog", () => {
       "PERMISSION",
       "MANUAL_EDIT_NOT_ALLOWED",
       "PRECONDITION_FAILED",
+      "ACTION_FAILED",
+      "STALE_REF",
+      "FIELD_NOT_EMPTY",
       "INTERNAL",
     ] as ToolErrorCode[]) {
       expect(isRetryable(code)).toBe(false);
@@ -70,6 +74,31 @@ describe("toToolErrorCode", () => {
     expect(toToolErrorCode(429)).toBeUndefined();
     expect(toToolErrorCode(null)).toBeUndefined();
     expect(toToolErrorCode(undefined)).toBeUndefined();
+  });
+});
+
+describe("browserStepFailure", () => {
+  // The extension names why a ref action failed; the connector that
+  // dispatched it reads that code, so a stale ref can be re-snapshotted and a
+  // non-empty field left alone. A code outside the catalog is dropped.
+  test.each([
+    ["STALE_REF", "type_ref: stale ref (epoch 4)"],
+    ["FIELD_NOT_EMPTY", "type_ref: the field already holds content"],
+  ] as const)("keeps a step's %s and its message", (code, message) => {
+    const failure = browserStepFailure(
+      { error_code: code, error_message: message },
+      "fallback"
+    );
+    expect(isToolError(failure) && failure.code).toBe(code);
+    expect(failure.message).toBe(message);
+  });
+
+  test("drops a code outside the catalog", () => {
+    const failure = browserStepFailure(
+      { error_code: "NOT_A_CODE", error_message: "boom" },
+      "fallback"
+    );
+    expect(isToolError(failure)).toBe(false);
   });
 });
 

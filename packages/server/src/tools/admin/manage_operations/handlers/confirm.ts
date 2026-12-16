@@ -108,7 +108,7 @@ export async function handleConfirm(
 				error: `Operation '${run.action_key}' is no longer available for this connection.`,
 			}, "NOT_FOUND");
 		}
-		const contractError = await heldRunContractError(tx, ctx.organizationId, run, resolved);
+		const contractError = await heldRunContractError(tx, ctx.organizationId, run, resolved, run.action_input);
 		if (contractError) return withFailureCode({ error: contractError.message }, contractError.code);
 
 		const settle = (approvalStatus: "rejected" | "withdrawn", why: string) => tx`

@@ -1,5 +1,6 @@
 import type { DbClient } from "../../../../db/client";
 import type { getOperationForConnection } from "../../../../operations/connector-operations";
+import { chromeActionFloorRefusal } from "../../../../runs/chrome-action-floor";
 import { type DeviceAdmissionRefusal, deviceManifestAdmissionError } from "../../../../runs/queue-service";
 import { selectedConnectorVersionArtifactSql } from "../../../../utils/connector-execution-placement";
 
@@ -62,15 +63,21 @@ export async function loadHeldOperationRun(
  * A held run is released only under the contract it was created against.
  * Compare with the artifact of the run's own pinned version (the org's active
  * definition can move ahead of a pinned device), then check the original
- * execution pin against the run's recorded hash.
+ * execution pin against the run's recorded hash. `input` is the input being
+ * released, which an approver may have edited: it, not the saved one, must
+ * be one the pinned device serves.
  */
 export async function heldRunContractError(
 	sql: DbClient,
 	organizationId: string,
 	run: HeldOperationRun,
 	resolved: NonNullable<Awaited<ReturnType<typeof getOperationForConnection>>>,
+	input: Record<string, unknown> | null,
 ): Promise<DeviceAdmissionRefusal | null> {
-	if (run.connector_artifact_hash == null && resolved.connection.connector_manifest_hash == null) return null;
+	const action = { key: run.action_key, input };
+	if (run.connector_artifact_hash == null && resolved.connection.connector_manifest_hash == null) {
+		return chromeActionFloorRefusal(sql, run.connector_key, run.target_device_worker_id, action);
+	}
 	if (
 		run.connector_artifact_hash == null ||
 		run.connector_version == null ||
@@ -86,5 +93,6 @@ export async function heldRunContractError(
 		sql, organizationId, run.connection_id, run.connector_key,
 		run.connector_version, run.target_device_worker_id,
 		{ manifestBacked: true, manifestHash: run.connector_artifact_hash },
+		action,
 	);
 }
