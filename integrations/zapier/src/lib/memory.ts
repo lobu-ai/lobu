@@ -109,41 +109,6 @@ export async function readMemories(
   });
 }
 
-/**
- * The newest saved memories, newest first, current versions only. Zapier
- * dedupes on the id, the stored event id. A saved memory never resyncs, so
- * the id is stable; editing one stores a new version under a new id, which
- * Zapier sees as a new memory. Connector rows, whose ids change on resync,
- * are left out.
- */
-export async function listRecentMemories(
-  z: ZObject,
-  workspace: string,
-  limit: number
-): Promise<Memory[]> {
-  // shortcut: built-in kinds only and the newest 50 by date, so custom kinds
-  // never trigger and a backdated save can miss the window,
-  // upgrade when knowledge.read can list saved memories by stored order
-  const ids = await runScript<number[]>(z, {
-    tool: "query_sdk",
-    title: "List recent memories for Zapier",
-    input: { workspace, kinds: MEMORY_KINDS, limit },
-    body: `  const ws = await client.org(input.workspace);
-  const result = await ws.knowledge.read({
-    semantic_type: input.kinds,
-    sort_by: "date",
-    sort_order: "desc",
-    limit: input.limit,
-  });
-  // Saved memories only: connector rows have a connection.
-  return (result.content ?? [])
-    .filter((row) => row.connection_id == null)
-    .map((row) => row.id);`,
-  });
-  // Listings cut text at 4,000 characters, so read the memories whole.
-  return readMemories(z, workspace, (ids ?? []).map(Number));
-}
-
 export const MEMORY_SAMPLE: Memory = {
   id: 1234,
   title: "Launch review moved",
