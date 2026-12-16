@@ -518,7 +518,7 @@ function attributedPrompt(
   const helperPrompt = prompt
     .replaceAll('lobu call ', `${helperCommand} call `)
     .replaceAll(
-      'Prefer the local `lobu` CLI (same login as the Owletto menubar — credentials in ~/.config/lobu; no extra auth setup).',
+      'Prefer the local `lobu` CLI (same login as the Lobu menu bar app — credentials in ~/.config/lobu; no extra auth setup).',
       'Use the run-specific helper above for all Lobu access.'
     )
     .replaceAll(

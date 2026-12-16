@@ -301,7 +301,7 @@ linked records keep their own IDs and metadata.
 ### Cloud
 
 - `lobu login` — OAuth device-code login. Flags: `--token <pat>` (CI/CD), `-f` / `--force` (re-authenticate, revoking the existing session), `-q` / `--quiet` (suppress the spinner; bail immediately when non-interactive), `--email <address>` (headless login on a user's behalf: the server emails them an approval link), `--wait-for-approval` (keep polling for browser approval when supervised without a TTY), `--client-name <name>` (register the login as its own OAuth client, default `Lobu CLI`; the activity feed attributes the context's calls to that name, so give each app or script its own context, e.g. `lobu login --context market-supervisor --client-name "Market pipeline supervisor"`). Logins on one machine reuse one OAuth client registration per server and client name, saved under `~/.config/lobu/oauth-clients/`, so logging in again does not add another app to the workspace. `lobu logout` clears stored credentials and keeps that registration.
-- `lobu whoami` — current user and linked agent. `--json` emits the machine-readable session contract the Owletto Mac app reads.
+- `lobu whoami` — current user and linked agent. `--json` emits the machine-readable session contract the Lobu Mac app reads.
 - `lobu status` — agent status from the active org.
 - `lobu context {list,current,add,use,rm}` — manage named API contexts. `context add <name>` requires `--url` and accepts `--cwd` / `--lifecycle managed|external`; `context rm` is idempotent.
 - `lobu org {list,current,set,create}` — manage the active org. `org create <slug>` opens the browser to create an organization with the slug pre-filled (`-n` / `--name` sets the display name).
@@ -364,7 +364,7 @@ connection or Automation; `lobu daemon` therefore has no `--org` flag.
 Flags: `--api-url <url>` (gateway; defaults to your logged-in context),
 `--worker-id <id>` (defaults to `<platform>:<hostname>`, or a per-session id in
 a supported interactive agent), `--platform <name>` (defaults to `headless`;
-native macOS uses Owletto), `--capabilities <a,b>` (capabilities to advertise;
+native macOS uses the Lobu Mac app), `--capabilities <a,b>` (capabilities to advertise;
 default `os.shell`), `--label <name>` (device name on the Devices page;
 defaults to hostname), `--debug` (poll/heartbeat/retry detail), and
 `--no-interactive-session`.

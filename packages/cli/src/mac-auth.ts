@@ -17,7 +17,7 @@ const MAC_APP_CLIENT_NAME = "Lobu for Mac";
 const MAC_APP_RETURN_TO = "lobu://";
 
 /**
- * Small, self-contained CLI surface bundled with Owletto.app. The desktop app
+ * Small, self-contained CLI surface bundled with the Lobu Mac app. The desktop app
  * needs auth to remain compatible even when a separately installed global CLI
  * lags behind its Sparkle update. Keep this entrypoint limited to the commands
  * LobuCLISession invokes; local runtime commands continue to use the user's
@@ -29,7 +29,7 @@ async function runMacAuthCli(
   const version = process.env.LOBU_MAC_AUTH_CLI_VERSION ?? "0.0.0";
   const program = new Command()
     .name("lobu")
-    .description("Owletto's bundled Lobu authentication helper")
+    .description("Authentication helper bundled with the Lobu Mac app")
     .version(version);
 
   program
@@ -76,7 +76,7 @@ async function runMacAuthCli(
     .option("-c, --context <name>", "Use a named context")
     .option("--json", "Emit machine-readable session JSON")
     .action(async (options: { context?: string; json?: boolean }) => {
-      // This entrypoint is bundled inside Owletto and is the trusted native
+      // This entrypoint is bundled inside the Lobu Mac app and is the trusted native
       // credential bridge. The general `lobu whoami --json` stays token-free.
       await whoamiCommand({ ...options, includeTokens: true });
     });

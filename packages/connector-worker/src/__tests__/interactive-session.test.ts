@@ -582,7 +582,7 @@ describe('handoffToInteractiveSession', () => {
     expect(deliveredPrompt).toContain('Use the run-specific helper above for all Lobu access.');
     expect(deliveredPrompt).not.toContain('MCP is also fine if already wired');
     expect(deliveredPrompt).not.toContain('Finalize via lobu CLI or MCP');
-    expect(deliveredPrompt).not.toContain('same login as the Owletto menubar');
+    expect(deliveredPrompt).not.toContain('same login as the Lobu menu bar app');
     expect(deliveredPrompt).not.toContain('~/.config/lobu');
     expect(deliveredPrompt).not.toContain(bearer);
     expect(await Bun.file(delivery.helperPath).text()).not.toContain(bearer);

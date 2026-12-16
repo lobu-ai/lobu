@@ -327,7 +327,7 @@ export function deviceWindowContract(opts: {
     "Every call carries a short `title` naming it in the activity feed. The script is compiled as a module, so it must `export default` an async function — a top-level `return` or `await` is a compile error, not a runtime one:\n";
   const howToCall =
     access.kind === "cli"
-      ? `Prefer the local \`lobu\` CLI (same login as the Owletto menubar — credentials in ~/.config/lobu; no extra auth setup). ${moduleRule}`
+      ? `Prefer the local \`lobu\` CLI (same login as the Lobu menu bar app — credentials in ~/.config/lobu; no extra auth setup). ${moduleRule}`
       : `${runMcpAccessNote(access.server)} ${moduleRule}`;
   const closing =
     access.kind === "cli"

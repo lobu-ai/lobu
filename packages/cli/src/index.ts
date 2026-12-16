@@ -459,7 +459,10 @@ Memory:
     program
       .command("whoami")
       .description("Show current user and linked agent")
-      .option("--json", "Emit machine-readable session JSON (for Owletto Mac)")
+      .option(
+        "--json",
+        "Emit machine-readable session JSON (for the Lobu Mac app)"
+      )
       .option(
         "--include-tokens",
         "Include raw auth tokens (trusted local clients only)"
@@ -1204,7 +1207,7 @@ Memory:
     )
     .option(
       "--platform <name>",
-      "Device platform (defaults to headless; native macOS uses Owletto)"
+      "Device platform (defaults to headless; native macOS uses the Lobu Mac app)"
     )
     .option(
       "--no-interactive-session",
