@@ -681,7 +681,7 @@ export async function searchContentBySingleQuery(
 
   if (hasEmbedding) {
     // Clamp to [0, 1] so callers can't accidentally invert the weighting.
-    const vectorWeight = Math.max(0, Math.min(1, options.vector_weight ?? 0.6));
+    const vectorWeight = Math.max(0, Math.min(1, options.vector_weight ?? 0.3));
     const textWeight = 1 - vectorWeight;
     if (process.env.LOBU_DEBUG_SEARCH === '1') {
       logger.info(

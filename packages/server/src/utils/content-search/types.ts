@@ -116,9 +116,10 @@ export interface ContentSearchOptions {
 
   // Ranking tuning. combined_score = vector_weight*cosine + (1-vector_weight)*text_rank
   // whenever the query has an embedding; text_rank is in [0, 1] and a row with no
-  // comparable vector contributes cosine 0. Defaults to 0.6 (60% vector, 40% text) which
-  // matches the prior hard-coded weighting. Raise toward 1.0 for noisy/long-form content
-  // where text rank is dominated by stopword-like matches (e.g. conversational logs).
+  // comparable vector contributes cosine 0. Defaults to 0.3 (30% vector, 70% text): with the
+  // rarity-weighted keyword rank, 0.3 retrieved complete evidence for more DolphinBench
+  // requests than 0.6 (held-out 399: 194 -> 212) and was level on replayed production
+  // queries. Raise toward 1.0 for content where keyword overlap is uninformative.
   vector_weight?: number;
 
   // Pre-computed embedding for the query. When provided, skips the text→embedding

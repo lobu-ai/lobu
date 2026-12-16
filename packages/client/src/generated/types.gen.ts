@@ -7255,7 +7255,7 @@ export type ReadKnowledgeData = {
      */
     min_similarity?: number;
     /**
-     * Weight of vector similarity vs text rank in combined_score (0.0-1.0, default: 0.6). Higher values favor semantic match over keyword overlap. Only applies when a query and embeddings are both present.
+     * Weight of vector similarity vs text rank in combined_score (0.0-1.0, default: 0.3). Higher values favor semantic match over keyword overlap. Only applies when a query and embeddings are both present.
      */
     vector_weight?: number;
     /**
