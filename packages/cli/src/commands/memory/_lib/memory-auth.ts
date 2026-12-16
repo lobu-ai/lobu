@@ -1,12 +1,19 @@
 import {
   findContextByMemoryUrl,
   getActiveOrg,
+  getCurrentContextName,
   getMemoryUrl,
   getToken,
   resolveContext,
   setActiveOrg as setContextActiveOrg,
   setMemoryUrl as setContextMemoryUrl,
 } from "../../../internal/index.js";
+import { readMcpBinding, validateOrgSlug } from "../../../internal/context.js";
+import {
+  assertCredentialResource,
+  getContextToken,
+} from "../../../internal/credentials.js";
+import { ValidationError } from "./errors.js";
 
 export interface MemorySession {
   mcpUrl: string;
@@ -58,7 +65,10 @@ export function orgFromMcpUrl(mcpUrl: string): string | null {
 }
 
 export async function setActiveOrg(orgSlug: string, context?: string) {
-  await setContextActiveOrg(orgSlug, context);
+  await setContextActiveOrg(
+    orgSlug,
+    context ?? (await getCurrentContextName())
+  );
 }
 
 export async function setActiveMcpUrl(mcpUrl: string, context?: string) {
@@ -122,19 +132,70 @@ export async function resolveOrg(
   return getActiveOrg(context);
 }
 
-/**
- * The MCP URL a tool call goes to: the server URL scoped to the resolved org,
- * or the server URL as given when no org resolves (a runtime credential's URL
- * already names its org; see `resolveOrg`).
- */
-export async function resolveToolMcpUrl(options: {
+/** Exact endpoints carry the workspace separately from the OAuth audience. */
+export interface McpEndpoint {
+  url: string;
+  org?: string;
+  context?: string;
+  source?: "binding" | "runtime";
+}
+
+interface ToolTarget {
   url?: string;
   org?: string;
   context?: string;
-}): Promise<{ url: string; org: string | undefined }> {
+}
+
+/** Unbound REST discovery resolves its API URL independently of memory. */
+export async function resolveMcpOnlyEndpoint(
+  options: ToolTarget
+): Promise<McpEndpoint | undefined> {
+  if (hasRuntimeMcpAccess())
+    return { ...(await defaultToolEndpoint(options)), source: "runtime" };
+  const binding = await readMcpBinding(options.context);
+  if (!binding) return undefined;
+  const { name, resource } = binding;
+  const scoped = orgFromMcpUrl(resource);
+  const org = await resolveOrg(options.org, undefined, name);
+  if (org) validateOrgSlug(org);
+  if (scoped && org && scoped !== org) {
+    throw new ValidationError(
+      "The selected workspace conflicts with the saved MCP resource."
+    );
+  }
+  if (
+    [options.url, process.env.LOBU_MEMORY_URL?.trim() || undefined].some(
+      (override) => override !== undefined && override !== resource
+    )
+  ) {
+    throw new ValidationError(
+      "The requested URL conflicts with the saved MCP resource."
+    );
+  }
+  return {
+    url: resource,
+    org: scoped ?? org,
+    context: name,
+    source: "binding",
+  };
+}
+
+export async function resolveToolMcpUrl(
+  options: ToolTarget
+): Promise<McpEndpoint> {
+  return (
+    (await resolveMcpOnlyEndpoint(options)) ?? defaultToolEndpoint(options)
+  );
+}
+
+async function defaultToolEndpoint(options: ToolTarget): Promise<McpEndpoint> {
   const org = await resolveOrg(options.org, undefined, options.context);
   const base = await resolveServerUrl(options.url, options.context);
-  return { url: org ? mcpUrlForOrg(base, org) : base, org };
+  return {
+    url: org ? mcpUrlForOrg(base, org) : base,
+    org,
+    context: options.context,
+  };
 }
 
 /**
@@ -142,13 +203,42 @@ export async function resolveToolMcpUrl(options: {
  */
 export async function getUsableToken(
   mcpUrl?: string,
-  contextName?: string
+  contextName?: string,
+  exact = false
 ): Promise<{
   token: string;
   session: MemorySession;
   contextName: string;
 } | null> {
   let target = await resolveContext(contextName);
+  const binding = !hasRuntimeMcpAccess() && (await readMcpBinding(target.name));
+  if (binding || exact) {
+    if (!binding || !exact || mcpUrl !== binding.resource) {
+      throw new ValidationError(
+        "The request does not match the context's exact MCP resource."
+      );
+    }
+    // Never search other contexts by origin, mint a loopback login or clear
+    // an expired grant. Check both before refresh and after a concurrent rotation.
+    const name = binding.name;
+    let token = process.env.LOBU_API_TOKEN;
+    if (!token) {
+      await assertCredentialResource(name, mcpUrl);
+      token = (await getContextToken(name)) ?? undefined;
+      await assertCredentialResource(name, mcpUrl);
+    }
+    if (!token)
+      throw new ValidationError("No usable saved login for this MCP resource.");
+    return {
+      token,
+      contextName: name,
+      session: {
+        mcpUrl,
+        org: orgFromMcpUrl(mcpUrl) ?? undefined,
+        tokenType: "Bearer",
+      },
+    };
+  }
   const resolvedUrl = mcpUrl
     ? normalizeMcpUrl(mcpUrl)
     : await resolveServerUrl(undefined, target.name);

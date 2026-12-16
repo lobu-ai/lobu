@@ -11,14 +11,18 @@ import {
   LEGACY_DISPLAY_FIELDS,
 } from "../../_lib/apply/shared.js";
 import { isPlatformOwnedRelationshipSlug } from "../../_lib/platform-owned-types.js";
-import { ApiError, ValidationError } from "./errors.js";
+import {
+  ApiError,
+  isFailedToolPayload,
+  parseJsonObject,
+  ValidationError,
+} from "./errors.js";
 import {
   getUsableToken,
-  mcpUrlForOrg,
-  orgFromMcpUrl,
-  resolveOrg,
-  resolveServerUrl,
+  type McpEndpoint,
+  resolveToolMcpUrl,
 } from "./memory-auth.js";
+import { mcpRpc } from "./mcp.js";
 import { toolApiOriginForMcpUrl } from "../../../internal/context.js";
 import { printError, printText } from "../../../internal/output.js";
 import {
@@ -29,12 +33,10 @@ import {
   validateDataRecord,
 } from "./schema.js";
 
-interface SeedContext {
-  apiBaseUrl: string;
-  orgSlug: string;
-  token: string;
-  dryRun: boolean;
-}
+type SeedContext = { dryRun: boolean } & (
+  | { endpoint: McpEndpoint }
+  | { apiBaseUrl: string; orgSlug: string; token: string }
+);
 
 interface ParsedDataRecord {
   data: Record<string, unknown>;
@@ -148,6 +150,24 @@ async function callTool(
   toolName: string,
   args: Record<string, unknown>
 ): Promise<Record<string, unknown>> {
+  if ("endpoint" in ctx) {
+    // The gateway's JSON format returns the raw handler result in the
+    // first text block, including for tools without a structured schema.
+    const result = (await mcpRpc(
+      ctx.endpoint,
+      "tools/call",
+      {
+        name: toolName,
+        arguments: args,
+      },
+      { rawJson: true }
+    )) as { content?: Array<{ text?: string }> };
+    const text = result?.content?.[0]?.text;
+    if (!text || isFailedToolPayload(toolName, result)) {
+      throw new ApiError(text || `No result from ${toolName}`);
+    }
+    return parseJsonObject(text, `from ${toolName}`);
+  }
   const url = `${ctx.apiBaseUrl}/api/${ctx.orgSlug}/${toolName}`;
   const res = await fetch(url, {
     method: "POST",
@@ -448,41 +468,6 @@ async function seedDataRelationship(
   }
 }
 
-async function resolveAuth(
-  urlFlag?: string,
-  orgFlag?: string,
-  context?: string
-): Promise<{ token: string; mcpUrl: string; orgSlug: string }> {
-  const org = await resolveOrg(orgFlag, undefined, context);
-
-  if (org) {
-    const mcpUrl = mcpUrlForOrg(await resolveServerUrl(urlFlag, context), org);
-    const result = await getUsableToken(mcpUrl, context);
-    if (!result) throw new ValidationError("Not logged in. Run: lobu login");
-    return { token: result.token, mcpUrl, orgSlug: org };
-  }
-
-  const serverUrl = await resolveServerUrl(urlFlag, context);
-  const result = await getUsableToken(serverUrl || undefined, context);
-  if (!result) {
-    throw new ValidationError("Not logged in. Run: lobu login");
-  }
-
-  const resolvedOrg =
-    orgFromMcpUrl(result.session.mcpUrl) || result.session.org;
-  if (!resolvedOrg) {
-    throw new ValidationError(
-      "Cannot determine org. Use --org or set LOBU_MEMORY_ORG."
-    );
-  }
-
-  return {
-    token: result.token,
-    mcpUrl: result.session.mcpUrl,
-    orgSlug: resolvedOrg,
-  };
-}
-
 export interface SeedOptions {
   path?: string;
   dryRun?: boolean;
@@ -496,15 +481,24 @@ export async function seedMemoryWorkspace(
 ): Promise<void> {
   const { layout, state } = await resolveProjectLayout(opts.path);
 
-  const orgOverride = opts.org || layout.org;
-  const { token, mcpUrl, orgSlug } = await resolveAuth(
-    opts.url,
-    orgOverride,
-    opts.context
+  const orgSlug = opts.org || layout.org;
+  const endpoint = await resolveToolMcpUrl({ ...opts, org: orgSlug });
+  const auth = await getUsableToken(
+    endpoint.url,
+    endpoint.context,
+    endpoint.source === "binding"
   );
-  const apiBaseUrl = toolApiOriginForMcpUrl(mcpUrl);
+  if (!auth) throw new ValidationError("Not logged in. Run: lobu login");
   const dryRun = opts.dryRun ?? false;
-  const ctx: SeedContext = { apiBaseUrl, orgSlug, token, dryRun };
+  const ctx: SeedContext =
+    endpoint.source === "binding"
+      ? { endpoint, dryRun }
+      : {
+          apiBaseUrl: toolApiOriginForMcpUrl(endpoint.url),
+          orgSlug,
+          token: auth.token,
+          dryRun,
+        };
 
   printText(`Seeding org: ${orgSlug}${dryRun ? " (dry-run)" : ""}`);
   printText(`Config: ${layout.configPath}`);

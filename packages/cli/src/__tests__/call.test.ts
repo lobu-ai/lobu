@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { VIEW_WORKSPACE_META_KEY } from "@lobu/core/contracts/tools/view-runtime";
 
 import {
   assertCallTitle,
@@ -417,6 +418,192 @@ describe("titled SDK/SQL calls", () => {
     }
   });
 });
+
+test("a named context keeps one exact MCP audience across CLI invocations", async () => {
+  const home = mkdtempSync(join(tmpdir(), "lobu-resource-"));
+  const credentialFile = join(home, ".config/lobu/credentials.json");
+  const token = "synthetic-saved-grant";
+  const requests: string[] = [];
+  let redirect = false;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const path = new URL(req.url).pathname;
+      requests.push(path);
+      if (path === "/refresh") {
+        if (redirect) return Response.redirect(new URL("/wrong", req.url), 307);
+        return Response.json({
+          access_token: "wrong-audience",
+          resource: `${new URL(req.url).origin}/mcp/other`,
+        });
+      }
+      if (req.headers.get("authorization") !== `Bearer ${token}`)
+        return new Response(null, { status: 401 });
+      if (redirect && path === "/mcp")
+        return Response.redirect(new URL("/wrong", req.url), 307);
+      if (path === "/api/alpha/tools") return Response.json({ tools: [] });
+      if (path !== "/mcp" && path !== "/mcp/alpha")
+        return new Response(null, { status: 404 });
+      const { method, params } = (await req.json()) as {
+        method: string;
+        params?: {
+          name?: string;
+          arguments?: { action?: string };
+          _meta?: Record<string, string>;
+        };
+      };
+      if (method === "initialize")
+        return Response.json(
+          { result: { protocolVersion: "2025-03-26" } },
+          {
+            headers: { "mcp-session-id": "fixture" },
+          }
+        );
+      if (method === "notifications/initialized")
+        return new Response(null, { status: 202 });
+      if (method === "tools/list")
+        return Response.json({
+          result: { tools: [{ name: "search_memory" }] },
+        });
+      if (
+        method !== "tools/call" ||
+        params?.name !== "manage_automations" ||
+        params.arguments?.action !== "list" ||
+        (path === "/mcp" && params._meta?.[VIEW_WORKSPACE_META_KEY] !== "alpha")
+      )
+        return new Response(null, { status: 400 });
+      return Response.json({
+        result: { structuredContent: { automations: [] } },
+      });
+    },
+  });
+  const cli = resolve(import.meta.dir, "../../bin/lobu.js");
+  const run = async (
+    args: string[],
+    fail = false,
+    env: Record<string, string> = {}
+  ) => {
+    const child = Bun.spawn(["node", cli, ...args], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        LOBU_CONTEXT: "sample",
+        ...env,
+      },
+    });
+    const [code, out, err] = await Promise.all([
+      child.exited,
+      child.stdout.text(),
+      child.stderr.text(),
+    ]);
+    expect(out + err).not.toContain(token);
+    expect(code !== 0, out + err).toBe(fail);
+    return out;
+  };
+  const origin = server.url.origin;
+  const resource = `${origin}/mcp`;
+  const command = ["context", "mcp-resource"];
+  function saveLogin(audience: string, refresh?: string) {
+    const bytes = JSON.stringify({
+      version: 2,
+      contexts: {
+        sample: {
+          accessToken: token,
+          oauth: {
+            clientId: "test-client",
+            resource: audience,
+            tokenEndpoint: refresh,
+          },
+          ...(refresh && {
+            refreshToken: "test-refresh",
+            expiresAt: Date.now() - 1000,
+          }),
+        },
+        lobu: { accessToken: "unrelated" },
+      },
+    });
+    writeFileSync(credentialFile, bytes);
+    return bytes;
+  }
+  try {
+    await run(["context", "add", "sample", "--url", `${origin}/api/v1`]);
+    await run(["memory", "org", "set", "alpha", "-c", "sample"]);
+    const original = saveLogin(resource);
+    await run([...command, "set", `${resource}/alpha`], true);
+    expect(
+      JSON.parse(
+        await run(
+          [...command, "set", resource, "-c", "sample", "--json"],
+          false,
+          { LOBU_CONTEXT: "lobu" }
+        )
+      )
+    ).toEqual({ context: "sample", mcpResource: resource });
+    expect(
+      JSON.parse(await run([...command, "show", "--json"])).mcpResource
+    ).toBe(resource);
+    expect(
+      JSON.parse(await run([...command, "show", "--json", "-c", "lobu"]))
+        .mcpResource
+    ).toBeNull();
+    expect(requests).toHaveLength(0);
+    const list = ["call", "--list", "--json"];
+    expect(
+      JSON.parse(
+        await run(["call", "manage_automations", "--arg", "action=list"])
+      ).structuredContent.automations
+    ).toEqual([]);
+    expect(JSON.parse(await run(list)).tools).toHaveLength(1);
+    await run(["memory", "health"]);
+    expect(requests).toEqual(Array(9).fill("/mcp"));
+    requests.length = 0;
+    await run([...list, "--url", `${resource}/alpha`], true);
+    await run(
+      ["memory", "run", "--url", "https://other.example.test/mcp"],
+      true
+    );
+    await run(
+      [...list, "-c", "lobu", "--url", `${origin}/api/v1`, "--org", "alpha"],
+      true
+    );
+    await run(list, true, { LOBU_MEMORY_URL: `${resource}/alpha` });
+    await run(list, true, { LOBU_API_URL: "https://other.example.test" });
+    expect(requests).toHaveLength(0);
+    redirect = true;
+    await run(list, true);
+    expect(requests.splice(0)).toEqual(["/mcp"]);
+    expect(readFileSync(credentialFile, "utf8")).toBe(original);
+    saveLogin(resource, `${origin.replace("127.0.0.1", "localhost")}/refresh`);
+    await run(list, true);
+    expect(requests).toHaveLength(0);
+    const expired = saveLogin(resource, `${origin}/refresh`);
+    await run(list, true);
+    redirect = false;
+    await run(list, true);
+    expect(requests.splice(0)).toEqual(["/refresh", "/refresh"]);
+    expect(readFileSync(credentialFile, "utf8")).toBe(expired);
+    const scoped = saveLogin(`${resource}/alpha`);
+    await run(list, true);
+    await run([...command, "set", `${resource}/alpha`]);
+    await run([...list, "--org", "other"], true);
+    expect(requests).toHaveLength(0);
+    await run(["memory", "run", "manage_automations", '{"action":"list"}']);
+    expect(requests.splice(0)).toEqual(Array(3).fill("/mcp/alpha"));
+    expect(
+      JSON.parse(await run([...command, "clear", "--json"])).mcpResource
+    ).toBeNull();
+    expect(readFileSync(credentialFile, "utf8")).toBe(scoped);
+    await run([...list, "-c", "sample"]);
+    expect(requests).toEqual(["/api/alpha/tools"]);
+  } finally {
+    await server.stop(true);
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 30000);
 
 describe("runtime MCP credential (LOBU_API_TOKEN + LOBU_MEMORY_URL)", () => {
   const RUNTIME_URL = "https://runtime.example.test/mcp/team-org";
