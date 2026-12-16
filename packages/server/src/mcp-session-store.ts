@@ -15,6 +15,11 @@ export interface PersistedMcpSession {
   scopedToOrg: boolean;
   supportsMcpApps: boolean;
   supportsAppSandboxDomain: boolean;
+  /**
+   * Whether an OAuth scope denial stays a tool-level challenge (HTTP 200).
+   * Written once when the session row is created and never by a refresh.
+   */
+  toolLevelAuth: boolean;
   lastAccessedAt: number;
   expiresAt: number;
 }
@@ -53,6 +58,7 @@ export class McpSessionStore {
         scoped_to_org,
         supports_mcp_apps,
         supports_app_sandbox_domain,
+        tool_level_auth,
         last_accessed_at,
         expires_at
       ) VALUES (
@@ -66,6 +72,7 @@ export class McpSessionStore {
         ${session.scopedToOrg},
         ${session.supportsMcpApps},
         ${session.supportsAppSandboxDomain},
+        ${session.toolLevelAuth},
         ${new Date(session.lastAccessedAt)},
         ${new Date(session.expiresAt)}
       )
@@ -194,6 +201,7 @@ export class McpSessionStore {
         row.supports_app_sandbox_domain == null
           ? supportsMcpApps
           : fromBool(row.supports_app_sandbox_domain),
+      toolLevelAuth: row.tool_level_auth !== false,
       lastAccessedAt: fromDate(row.last_accessed_at) ?? Date.now(),
       expiresAt: fromDate(row.expires_at) ?? Date.now(),
     };

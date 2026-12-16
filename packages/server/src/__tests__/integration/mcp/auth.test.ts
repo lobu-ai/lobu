@@ -32,6 +32,7 @@ import { clearInMemoryMcpSessionsForTests } from '../../../mcp-handler';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
+  createAccountAccessToken,
   createExpiredAccessToken,
   createTestAccessToken,
   createTestAgent,
@@ -78,20 +79,6 @@ async function requestSpanAttributes<T>(request: () => Promise<T>) {
   } finally {
     await shutdownTracing();
   }
-}
-
-async function createAccountAccessToken(
-  userId: string,
-  grantedOrganizationId: string,
-  clientId: string,
-  options?: Parameters<typeof createTestAccessToken>[3]
-) {
-  const credentials = await createTestAccessToken(userId, grantedOrganizationId, clientId, options);
-  await getTestDb()`
-    UPDATE oauth_tokens SET organization_id = NULL
-    WHERE token_hash = ${hashToken(credentials.token)}
-  `;
-  return { token: credentials.token };
 }
 
 describe('MCP Authentication', () => {

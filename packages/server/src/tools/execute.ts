@@ -39,6 +39,8 @@ import { AccessDeniedError, bindGrantedWorkspace, enforceAdminToolAllowlist, enf
 import { grantedWorkspaceTargetsHint, pickSoleGrant, readDefaultableGrant, withGrantedWorkspaceTargets, workspaceSelectionError, workspaceTargetsHint } from './workspace-targets';
 import type { LiveGrantMembership } from '../auth/oauth/workspace-grants';
 import { recordToolInvocationAudit, recordWorkspaceActivityAudit } from './audit';
+import { accessRemedyOf } from './access-fix';
+import { markMcpScopeDenial } from './mcp-result-meta';
 import { getAccountContent } from './get_content';
 import { enforceInboundPreToolGuardrails } from './inbound-guardrails';
 import { getArgsValidator } from './validate-args';
@@ -286,7 +288,7 @@ export async function checkToolAccess(
   if (accountScope && (authCtx.allowCrossOrg || !authCtx.organizationId || toolName === 'list_organizations')) {
     if (!authCtx.isAuthenticated || !authCtx.userId) throw new Error('Authentication required.');
     if (!hasRequiredMcpScope(requiredAccess, authCtx.scopes)) {
-      throw new AccessDeniedError(
+      const error = new AccessDeniedError(
         scopeDenialMessage({
           subject: denialSubject(toolName, args),
           requiredAccess,
@@ -296,6 +298,7 @@ export async function checkToolAccess(
           accountScope: true,
         })
       );
+      throw markMcpScopeDenial(error, requiredAccess);
     }
     return requiredAccess;
   }
@@ -667,6 +670,12 @@ async function executeToolInSpan(
     return result;
   } catch (thrown) {
     const error = await withGrantedWorkspaceTargets(asReadTimeout(thrown));
+    // Workspace role denials need an admin, not a wider token. Once admitted,
+    // a handler can itself hit a permission check after changing state.
+    if (!handlerRun.admitted && error instanceof AccessDeniedError) {
+      const remedy = accessRemedyOf(error);
+      if (remedy?.kind === 'raise_access') markMcpScopeDenial(error, remedy.level);
+    }
     // Stamp the correlation id onto typed errors so the response boundaries can
     // surface `call_id` alongside the structured `code`/`retryable`.
     if (error instanceof ToolError || error instanceof ToolUserError) {

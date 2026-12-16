@@ -1,4 +1,18 @@
+import type { ToolAccessLevel } from '../auth/tool-access';
+
 const MCP_RESULT_META = Symbol('lobu.mcp-result-meta');
+const MCP_SCOPE_DENIAL = Symbol('lobu.mcp-scope-denial');
+
+/** Host proof of a scope refusal before any effect. Never infer this from public error metadata. */
+export function markMcpScopeDenial<T extends object>(result: T, level: ToolAccessLevel): T {
+  Object.defineProperty(result, MCP_SCOPE_DENIAL, { value: level });
+  return result;
+}
+
+export function mcpScopeDenial(result: unknown): ToolAccessLevel | undefined {
+  if (!result || typeof result !== 'object') return undefined;
+  return (result as { [MCP_SCOPE_DENIAL]?: ToolAccessLevel })[MCP_SCOPE_DENIAL];
+}
 
 type ResultWithMcpMeta = {
   [MCP_RESULT_META]?: Record<string, unknown>;

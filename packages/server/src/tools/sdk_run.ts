@@ -8,7 +8,7 @@ import {
 import { resolveSdkMaxAccessLevel } from "../auth/tool-access";
 import { captureEffect } from "../gateway/routes/internal/capture-mode";
 import { buildMcpBearerChallenge } from "../auth/oauth/resource-indicator";
-import { DISCOVERY_SCOPES } from "../auth/oauth/scopes";
+import { mcpUpgradeScope } from "../auth/oauth/scopes";
 import { bindGrantedWorkspace, isAdminOrOwnerRole } from "./access-control";
 import { AccessFixSchema, accessFixOf, appendAccessFix, buildAccessFix } from "./access-fix";
 import type { Env } from "../index";
@@ -28,7 +28,7 @@ import { describeInFlightDeviceWaits } from "../sandbox/device-wait-activity";
 import { withValidatedArgs } from "./validate-args";
 import { mcpResourceLinksForSdkReturnValue } from "../mcp-media-resources";
 import { attachMcpResultContent } from "./mcp-result-content";
-import { attachMcpResultMeta } from "./mcp-result-meta";
+import { attachMcpResultMeta, markMcpScopeDenial } from "./mcp-result-meta";
 import { ingestMcpFiles, McpHostFilesSchema, StoredInputFileSchema } from "../mcp-file-inputs";
 import { ToolUserError } from "../utils/errors";
 
@@ -570,25 +570,18 @@ async function runSandbox(
     (ctx.tokenType === "oauth" || ctx.tokenType === "pat") &&
     challengeRequestUrl
   ) {
-    // Scope on a progressive OAuth challenge is the complete replacement
-    // grant the client should request, not merely the missing delta. Sending
-    // only `mcp:admin` can discard read/write on clients that replace rather
-    // than merge grants. Restrict the carried-forward set to public auth-code
-    // scopes so first-party device/PAT grants never leak into a third-party
-    // authorization request.
-    const upgradeScopes = Array.from(
-      new Set([
-        ...(ctx.scopes ?? []).filter((scope) => DISCOVERY_SCOPES.includes(scope)),
-        "mcp:admin",
-      ]),
-    );
+    // Host files are persisted before the script starts. A host retry could
+    // ingest them twice even when the script itself did no work.
+    if (result.onlyScopeDenial && !hostFiles?.length && !dryRun) {
+      markMcpScopeDenial(mcpOutput, "admin");
+    }
     return attachMcpResultMeta(mcpOutput, {
       "mcp/www_authenticate": [
         buildMcpBearerChallenge(challengeRequestUrl, {
           error: "insufficient_scope",
           errorDescription:
             result.error?.message ?? "The token lacks the required MCP admin scope.",
-          scope: upgradeScopes.join(" "),
+          scope: mcpUpgradeScope(ctx.scopes, "mcp:admin"),
         }),
       ],
     });

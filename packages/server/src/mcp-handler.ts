@@ -34,6 +34,7 @@ import type { Context } from 'hono';
 import { z } from 'zod';
 import { OAuthClientsStore } from './auth/oauth/clients';
 import { buildMcpBearerChallenge, publicMcpRequestUrl } from './auth/oauth/resource-indicator';
+import { mcpUpgradeScope } from './auth/oauth/scopes';
 import { type AuthRejectReason, recordAuthRejection } from './auth/span-attributes';
 import {
   getRequiredAccessLevel,
@@ -77,7 +78,7 @@ import { resolveViewWorkspace } from './tools/open_view';
 import { pickSoleGrant, resolveSoleGrant } from './tools/workspace-targets';
 import { VIEW_WORKSPACE_META_KEY } from '@lobu/core/contracts/tools/view-runtime';
 import { getMcpResultContent } from './tools/mcp-result-content';
-import { getMcpResultMeta } from './tools/mcp-result-meta';
+import { getMcpResultMeta, mcpScopeDenial } from './tools/mcp-result-meta';
 import { MCP_APP_CAPABILITY_MAX_LENGTH } from './tools/mcp-app-capability';
 import { getMcpTools, getTool, isAuthorizationReadOnly } from './tools/registry';
 import { toMcpPublicSdkScriptResult } from './tools/sdk_run';
@@ -137,6 +138,8 @@ type SessionAuthContext = AuthContext & {
   instructions?: string;
   supportsMcpApps?: boolean;
   supportsAppSandboxDomain?: boolean;
+  /** Only `false` lets a scope denial answer HTTP 403; set once at initialize. */
+  toolLevelAuth?: boolean;
 };
 
 export function hostConversationIdFromMeta(value: unknown): string | null {
@@ -238,7 +241,7 @@ export async function revokeInMemoryMcpSessionsForClient(
 // Build a low-level Server wired to our tool registry + auth context
 // ---------------------------------------------------------------------------
 
-type JsonHeartbeat = { tick(): void; abort(): void };
+type JsonHeartbeat = { tick(): void; abort(): void; challenge?: string };
 
 /** HTTP context follows SDK dispatch without sharing state between requests. */
 const mcpRequestContext = new AsyncLocalStorage<{
@@ -248,6 +251,7 @@ const mcpRequestContext = new AsyncLocalStorage<{
   authCtx: AuthContext;
   renewActivity?: () => Promise<boolean>;
   jsonHeartbeat?: JsonHeartbeat;
+  singleOAuthCall?: boolean;
 }>();
 
 /**
@@ -672,6 +676,20 @@ function createServerForContext(
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const authCtx = forThisRequest(sessionAuthCtx);
     const { name, arguments: args } = request.params;
+    const recordScopeDenial = (result: unknown) => {
+      const level = mcpScopeDenial(result);
+      const context = mcpRequestContext.getStore();
+      if (!level || !context?.singleOAuthCall || !context.jsonHeartbeat) return;
+      // Recovered transports report a synthetic client name. The original
+      // session determines whether ChatGPT needs the challenge in _meta.
+      if (sessionAuthCtx.supportsAppSandboxDomain ||
+          sessionAuthCtx.toolLevelAuth !== false ||
+          Object.keys(request.params._meta ?? {}).some(key => key.startsWith('openai/'))) return;
+      context.jsonHeartbeat.challenge = buildMcpBearerChallenge(authCtx.requestUrl, {
+        error: 'insufficient_scope',
+        scope: mcpUpgradeScope(authCtx.scopes, `mcp:${level}`),
+      });
+    };
     const compatApprovalCapability =
       name === 'resolve_approval'
         ? capabilityFromCompatArgs(args, APPROVAL_CAPABILITY_META_KEY)
@@ -809,6 +827,7 @@ function createServerForContext(
       const attachedAuthChallenge =
         Array.isArray(attachedMeta?.['mcp/www_authenticate']) &&
         attachedMeta['mcp/www_authenticate'].length > 0;
+      if (attachedAuthChallenge) recordScopeDenial(result);
       const softError = isSoftErrorResult(publicResult) || attachedAuthChallenge;
       const uiResourceUri = (
         tool?.mcpMeta?.ui as { resourceUri?: unknown } | undefined
@@ -904,6 +923,7 @@ function createServerForContext(
       const errorMeta = scopeChallenge
         ? { 'mcp/www_authenticate': [scopeChallenge] }
         : undefined;
+      if (scopeChallenge) recordScopeDenial(error);
       return {
         content: [
           {
@@ -1034,6 +1054,16 @@ async function readServerDiscoverRequestId(
   }
 }
 
+/**
+ * Decided once, from the client that initializes the session. ChatGPT reads a
+ * scope denial from the tool result, and a client that does not name itself
+ * gets the same answer it always did.
+ */
+function keepsToolLevelAuth(clientInfo: Record<string, unknown> | null | undefined): boolean {
+  const name = typeof clientInfo?.name === 'string' ? clientInfo.name.trim() : '';
+  return !name || /chatgpt/i.test(name);
+}
+
 function buildPersistedSession(
   sessionId: string,
   authCtx: SessionAuthContext,
@@ -1052,6 +1082,7 @@ function buildPersistedSession(
     scopedToOrg: authCtx.scopedToOrg,
     supportsMcpApps: authCtx.supportsMcpApps ?? false,
     supportsAppSandboxDomain: authCtx.supportsAppSandboxDomain ?? false,
+    toolLevelAuth: authCtx.toolLevelAuth !== false,
     lastAccessedAt,
     expiresAt: lastAccessedAt + MCP_SESSION_MAX_AGE_MS,
   };
@@ -1360,6 +1391,7 @@ async function recoverSessionAuthContext(
   authCtx.requestedAgentId = persisted.requestedAgentId ?? authCtx.requestedAgentId;
   authCtx.supportsMcpApps = persisted.supportsMcpApps;
   authCtx.supportsAppSandboxDomain = persisted.supportsAppSandboxDomain;
+  authCtx.toolLevelAuth = persisted.toolLevelAuth;
   const bindingError = await syncAgentBinding(authCtx);
   if (bindingError) {
     return null;
@@ -1655,8 +1687,18 @@ function withJsonHeartbeat(
       // JSON permits leading whitespace. Queue at most one unread heartbeat.
       if (stream && (stream.desiredSize ?? 0) > 0) stream.enqueue(Uint8Array.of(32));
     };
-    dispatch({ tick, abort }).then(async response => {
-      if (!stream) return resolve(response);
+    const heartbeat: JsonHeartbeat = { tick, abort };
+    dispatch(heartbeat).then(async response => {
+      if (!stream) {
+        // Preserve the SDK's JSON-RPC bytes, id and session headers. Once a
+        // heartbeat has committed the 200, only the tool result can challenge.
+        if (heartbeat.challenge && response.status === 200 && response.body) {
+          const headers = new Headers(response.headers);
+          headers.set('www-authenticate', heartbeat.challenge);
+          return resolve(new Response(response.body, { status: 403, headers }));
+        }
+        return resolve(response);
+      }
       if (cancelled) return;
       if (response.status !== 200 || !response.body) throw new Error('Unexpected MCP JSON response');
       const bytes = await response.arrayBuffer();
@@ -1679,8 +1721,18 @@ async function handleTransportRequest(
   agentTurn: AgentTurnIdentity | null,
   authCtx: AuthContext
 ): Promise<Response> {
+  // Even a one-element array is a batch. The SDK can collapse its response
+  // to one object, so classify the original input and let the SDK validate
+  // that same parsed value. A parse failure follows the SDK's 400 path.
+  const parsedBody = req.method === 'POST' && transport.sessionId &&
+    authCtx.tokenType === 'oauth' && authCtx.isAuthenticated
+    ? await req.json().catch(() => undefined)
+    : undefined;
   const dispatch = (jsonHeartbeat?: JsonHeartbeat) => mcpRequestContext.run({
     jsonHeartbeat,
+    // Only the SDK's validated tools/call request handler can mark a denial.
+    singleOAuthCall: parsedBody !== undefined && !Array.isArray(parsedBody) &&
+      !/chatgpt/i.test(req.headers.get('user-agent') ?? ''),
     rawJson: req.headers.get('x-mcp-format')?.toLowerCase() === 'json',
     signal: req.signal,
     authCtx: {
@@ -1691,7 +1743,7 @@ async function handleTransportRequest(
     // Initialization has no persisted row yet and must not create one here.
     renewActivity: req.method === 'POST' && transport.sessionId
       ? () => refreshTransportActivity(transport) : undefined,
-  }, () => transport.handleRequest(req));
+  }, () => transport.handleRequest(req, { parsedBody }));
   if (req.method === 'POST' && transport.sessionId) {
     return withJsonHeartbeat(transport.sessionId, dispatch);
   }
@@ -2185,6 +2237,7 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
     await recordMcpClientActivity(c.env, authCtx, req, initialize);
     authCtx.supportsMcpApps = supportsMcpApps(initialize?.capabilities);
     authCtx.supportsAppSandboxDomain = supportsAppSandboxDomain(initialize?.capabilities);
+    authCtx.toolLevelAuth = keepsToolLevelAuth(initialize?.clientInfo);
     const { transport, server } = createSessionTransport(
       c.env,
       authCtx,
