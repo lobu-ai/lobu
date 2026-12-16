@@ -357,16 +357,28 @@ export function bumpInterval(interval: number, slowDown: boolean): number {
 
 function parseTokenResponse(data: Record<string, unknown>): TokenResponse {
   const accessToken = pickString(data, "access_token");
-  if (!accessToken) {
+  if (!accessToken || /[^!-~]/.test(accessToken)) {
     throw new OAuthError(
       "invalid_token_response",
-      "Token endpoint response was missing access_token."
+      "Token endpoint did not return a usable access token."
+    );
+  }
+  const expiresIn = pickNumber(data, "expires_in");
+  if (
+    data.expires_in !== undefined &&
+    (expiresIn === undefined ||
+      expiresIn <= 0 ||
+      !Number.isFinite(expiresIn * 1000))
+  ) {
+    throw new OAuthError(
+      "invalid_token_response",
+      "Token endpoint returned an invalid access token lifetime."
     );
   }
   return {
     accessToken,
     refreshToken: pickString(data, "refresh_token"),
-    expiresIn: pickNumber(data, "expires_in"),
+    expiresIn,
     resource: pickString(data, "resource"),
   };
 }

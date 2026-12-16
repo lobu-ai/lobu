@@ -414,7 +414,10 @@ Memory:
       .description("Authenticate with Lobu Cloud")
       .option("--token <token>", "Use API token directly (CI/CD)")
   )
-    .option("-f, --force", "Re-authenticate (revokes existing session)")
+    .option(
+      "-f, --force",
+      "Replace the current session only after login succeeds"
+    )
     .option(
       "-q, --quiet",
       "Suppress spinner; bail immediately if non-interactive (CI / backgrounded shells)"

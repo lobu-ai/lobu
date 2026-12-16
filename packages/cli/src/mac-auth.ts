@@ -37,7 +37,10 @@ async function runMacAuthCli(
     .description("Authenticate with Lobu Cloud")
     .option("-c, --context <name>", "Use a named context")
     .option("--token <token>", "Use API token directly")
-    .option("-f, --force", "Re-authenticate (revokes existing session)")
+    .option(
+      "-f, --force",
+      "Replace the current session only after login succeeds"
+    )
     .option("-q, --quiet", "Suppress spinner output")
     .option("--email <address>", "Email an out-of-band approval link")
     .option(

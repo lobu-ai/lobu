@@ -195,6 +195,9 @@ describe("OAuth client registration across logins", () => {
   async function withIssuer(
     run: (issuer: {
       lobu: (...args: string[]) => Promise<void>;
+      loginFails: (...args: string[]) => Promise<void>;
+      nextGrant: (result: "deny" | "cancel" | "reuse") => void;
+      activeTokens: Set<string>;
       registeredNames: string[];
       deviceClientIds: string[];
       forget: (clientId: string) => void;
@@ -218,6 +221,10 @@ describe("OAuth client registration across logins", () => {
     const scratch = await mkdtemp(join(tmpdir(), "lobu-login-reuse-"));
     const registeredNames: string[] = [];
     const deviceClientIds: string[] = [];
+    const activeTokens = new Set<string>();
+    let grant = 0;
+    let next: "deny" | "cancel" | "reuse" | undefined;
+    let cancelLogin: (() => void) | undefined;
     const known = new Set<string>();
     let rejections = 0;
     let discoveryHold:
@@ -291,14 +298,33 @@ describe("OAuth client registration across logins", () => {
               interval: 1,
             });
           }
-          case "/token":
+          case "/token": {
+            const outcome = next;
+            next = undefined;
+            if (outcome === "deny") {
+              return Response.json({ error: "access_denied" }, { status: 400 });
+            }
+            if (outcome === "cancel") {
+              // The supervisor cancels while the exchange is in flight.
+              cancelLogin?.();
+              await delay(100);
+            }
+            if (outcome !== "reuse") grant++;
+            const access = `access-${grant}`;
+            const refresh = `refresh-${grant}`;
+            activeTokens.add(access);
+            activeTokens.add(refresh);
             return Response.json({
-              access_token: "test-access",
-              refresh_token: "test-refresh",
+              access_token: access,
+              refresh_token: refresh,
               expires_in: 3600,
             });
-          case "/revoke":
+          }
+          case "/revoke": {
+            const { token } = (await request.json()) as { token: string };
+            activeTokens.delete(token);
             return new Response(null, { status: 200 });
+          }
           case "/userinfo":
             return Response.json({
               sub: "test-user",
@@ -309,7 +335,7 @@ describe("OAuth client registration across logins", () => {
         }
       },
     });
-    const lobu = async (...args: string[]) => {
+    const invoke = async (expectedExit: number, ...args: string[]) => {
       const child = spawn("node", [cli, ...args], {
         stdio: ["ignore", "pipe", "pipe"],
         env: {
@@ -321,6 +347,7 @@ describe("OAuth client registration across logins", () => {
           CI: undefined,
         },
       });
+      if (next === "cancel") cancelLogin = () => child.kill("SIGTERM");
       let output = "";
       child.stdout.on("data", (chunk) => {
         output += chunk;
@@ -332,11 +359,18 @@ describe("OAuth client registration across logins", () => {
         child.on("error", reject);
         child.on("close", done);
       });
-      expect({ args, exitCode, output }).toMatchObject({ exitCode: 0 });
+      expect({ args, exitCode, output }).toMatchObject({
+        exitCode: expectedExit,
+      });
     };
     try {
       await run({
-        lobu,
+        lobu: (...args) => invoke(0, ...args),
+        loginFails: (...args) => invoke(1, "login", "--force", ...args),
+        nextGrant: (result) => {
+          next = result;
+        },
+        activeTokens,
         registeredNames,
         deviceClientIds,
         forget: (clientId) => known.delete(clientId),
@@ -361,6 +395,57 @@ describe("OAuth client registration across logins", () => {
     );
     return saved.contexts.lobu.oauth.clientId as string;
   }
+
+  test("forced login keeps the working grant on denial or invalid input and retires it only on replacement", async () => {
+    await withIssuer(
+      async ({ lobu, loginFails, nextGrant, activeTokens, configFile }) => {
+        const saved = async () =>
+          JSON.parse(await readFile(configFile("credentials.json"), "utf8"))
+            .contexts.lobu;
+        await lobu("login");
+        const original = await saved();
+        const firstGrant = new Set([
+          original.accessToken,
+          original.refreshToken,
+        ]);
+        nextGrant("deny");
+        await loginFails();
+        expect(await saved()).toEqual(original);
+        expect(activeTokens).toEqual(firstGrant);
+        await loginFails("--token", " ");
+        expect(await saved()).toEqual(original);
+        expect(activeTokens).toEqual(firstGrant);
+
+        nextGrant("reuse");
+        await lobu("login", "--force");
+        expect(activeTokens).toEqual(firstGrant);
+        await lobu("login", "--force");
+        const replacement = await saved();
+        expect(replacement.accessToken).not.toBe(original.accessToken);
+        expect(activeTokens).toEqual(
+          new Set([replacement.accessToken, replacement.refreshToken])
+        );
+        await lobu("login", "--force", "--token", "synthetic-pat");
+        expect((await saved()).accessToken).toBe("synthetic-pat");
+        expect(activeTokens.size).toBe(0);
+      }
+    );
+  }, 45_000);
+
+  test("cancelling a forced login during the exchange preserves the previous session", async () => {
+    await withIssuer(
+      async ({ lobu, loginFails, nextGrant, activeTokens, configFile }) => {
+        await lobu("login");
+        const file = configFile("credentials.json");
+        const before = await readFile(file, "utf8");
+        const { accessToken, refreshToken } = JSON.parse(before).contexts.lobu;
+        nextGrant("cancel");
+        await loginFails("--wait-for-approval");
+        expect(await readFile(file, "utf8")).toBe(before);
+        expect(activeTokens).toEqual(new Set([accessToken, refreshToken]));
+      }
+    );
+  }, 30_000);
 
   test("a logout between two logins keeps one registration", async () => {
     await withIssuer(async ({ lobu, registeredNames, configFile }) => {
