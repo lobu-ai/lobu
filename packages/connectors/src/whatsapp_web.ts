@@ -155,19 +155,12 @@ async function injectAdapter(
   dispatcher: ChromeActionDispatcher,
   tabId: number
 ): Promise<void> {
-  const result = await dispatcher.dispatch<{
-    value?: unknown;
-    exception?: unknown;
-  }>("evaluate", {
+  // A page throw fails the evaluate step, so dispatch rejects with its message.
+  await dispatcher.dispatch("evaluate", {
     tab_id: tabId,
     expression: WHATSAPP_ADAPTER_INSTALL,
     await_promise: false,
   });
-  if (result.exception) {
-    throw new Error(
-      `WhatsApp adapter injection failed: ${JSON.stringify(result.exception).slice(0, 300)}`
-    );
-  }
 }
 
 async function ensureAdapter(
@@ -194,10 +187,7 @@ async function invokeAdapter<T extends object>(
     ...request,
     adapter_version: WHATSAPP_ADAPTER_VERSION,
   });
-  const result = await dispatcher.dispatch<{
-    value?: unknown;
-    exception?: unknown;
-  }>("evaluate", {
+  const result = await dispatcher.dispatch<{ value?: unknown }>("evaluate", {
     tab_id: tabId,
     expression: `(() => {
       const a = globalThis.__owlettoWhatsAppAdapterV1;
@@ -208,12 +198,6 @@ async function invokeAdapter<T extends object>(
     })()`,
     await_promise: true,
   });
-  if (result.exception) {
-    throw new WhatsAppAdapterError(
-      "adapter_failed",
-      JSON.stringify(result.exception).slice(0, 300)
-    );
-  }
   const response = result.value as
     | { ok?: boolean; error?: { state?: string; reason?: string } }
     | undefined;

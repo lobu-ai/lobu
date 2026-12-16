@@ -78,18 +78,14 @@ async function invoke<T>(
   op: "read" | "listen" | "send" | "lookup" | "history",
   input: Record<string, unknown>
 ): Promise<T> {
-  const result = await browser.dispatch<{ value?: T; exception?: unknown }>(
-    "evaluate",
-    {
-      tab_id: tabId,
-      expression: `(() => { (${linkedInInboxProgram.toString()})(); return globalThis.__lobuLinkedInInboxV1.${op}(${inertScriptArgument(input)}); })()`,
-      await_promise: true,
-    }
-  );
-  if (result.exception || !result.value)
-    throw new Error(
-      `LinkedIn source ${op} failed: ${JSON.stringify(result.exception ?? "empty response")}`
-    );
+  // A page throw fails the evaluate step, so dispatch rejects with its message.
+  const result = await browser.dispatch<{ value?: T }>("evaluate", {
+    tab_id: tabId,
+    expression: `(() => { (${linkedInInboxProgram.toString()})(); return globalThis.__lobuLinkedInInboxV1.${op}(${inertScriptArgument(input)}); })()`,
+    await_promise: true,
+  });
+  if (!result.value)
+    throw new Error(`LinkedIn source ${op} failed: "empty response"`);
   return result.value;
 }
 

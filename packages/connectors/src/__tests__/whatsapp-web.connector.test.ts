@@ -799,6 +799,34 @@ describe("readiness over the generic chrome bridge", () => {
     }
   });
 
+  it("fails the read with the page's error when installing the adapter throws", async () => {
+    const realNow = Date.now;
+    const dispatch = mock(async (action: string, input: Record<string, unknown>) => {
+      if (action === "navigate") return { tab_id: 42, current_url: input.url };
+      if (action !== "evaluate") return {};
+      const expression = String(input.expression ?? "");
+      if (expression.includes("a.version ===")) return { value: false };
+      if (expression.includes("a.invoke(")) {
+        return {
+          value: {
+            ok: false,
+            error: { state: "adapter_unavailable", reason: "not installed" },
+          },
+        };
+      }
+      Date.now = () => realNow() + 10 * 60_000;
+      // Like the host: a page throw fails the evaluate step.
+      throw new Error("ReferenceError: syntheticBinding is not defined");
+    });
+    try {
+      await expect(liveRead({ dispatch })).rejects.toThrow(
+        "ReferenceError: syntheticBinding is not defined"
+      );
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
   /**
    * WhatsApp's `require()` BLOCKS rather than throwing while its module graph is
    * still registering, so a readiness probe can hang with the adapter never
@@ -952,17 +980,28 @@ describe("actions", () => {
     });
   });
 
-  it("surfaces an adapter failure as an action error, not a throw", async () => {
-    const { dispatcher } = makeDispatcher({
-      probe: READY,
-      revoke_message: {
+  it.each([
+    [
+      "an adapter failure",
+      {
         ok: false,
         error: {
           state: "capability_unavailable",
           reason: "revoke unavailable",
         },
       },
-    });
+      "capability_unavailable",
+    ],
+    [
+      "a page throw",
+      () => {
+        // Like the host: a page throw fails the evaluate step.
+        throw new Error("TypeError: synthetic page failure");
+      },
+      "TypeError: synthetic page failure",
+    ],
+  ])("surfaces %s as an action error, not a throw", async (_, revoke_message, error) => {
+    const { dispatcher } = makeDispatcher({ probe: READY, revoke_message });
     const result = await connector.execute({
       actionKey: "revoke_message",
       input: { message_id: "3EB0" },
@@ -972,7 +1011,7 @@ describe("actions", () => {
       browser: dispatcher,
     } as never);
     expect(result.success).toBe(false);
-    expect(result.error).toMatch(/capability_unavailable/);
+    expect(result.error).toContain(error);
   });
 
   it.each([

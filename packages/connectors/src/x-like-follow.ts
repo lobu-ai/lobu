@@ -194,17 +194,13 @@ async function writeThenVerify<T>(
 		if (typeof tabId !== "number")
 			throw new Error("X scratch tab was not created");
 		const evaluate = async (state: boolean | null): Promise<T> => {
-			const result = await browser.dispatch<{
-				value?: unknown;
-				exception?: { description?: unknown };
-			}>("evaluate", {
+			// A page throw fails the evaluate step, so dispatch rejects with its
+			// message.
+			const result = await browser.dispatch<{ value?: unknown }>("evaluate", {
 				tab_id: tabId,
 				expression: build(state),
 				allowed_origins: origins,
 			});
-			const description = result.exception?.description;
-			if (typeof description === "string")
-				throw new Error(description.split("\n")[0]);
 			if (!valid(result.value)) throw new Error("X returned no verified state");
 			return result.value;
 		};
