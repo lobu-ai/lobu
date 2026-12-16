@@ -3552,6 +3552,9 @@ export function guardXReplyDispatch(
 	};
 }
 
+const EXISTING_X_REPLY_DRAFT =
+	"prepare_reply: The reply composer already contains a draft; finish or clear it in X, then retry. Nothing was typed.";
+
 /**
  * Type the reply through the accessibility tree and read the composer back.
  * Not a DOM page program: type_ref is Chrome's own text input, which X's
@@ -3571,46 +3574,33 @@ async function stageXReply(
 		allowed_origins: X_ALLOWED_ORIGINS,
 	});
 
-	// The a11y walker keeps only what is inside the viewport
-	// (accessibility-tree.js `keepElement` → `inViewport`), and X pushes the
-	// reply composer below the fold whenever the post is tall — one image is
-	// enough (measured 2026-08-03 on a photo post: innerHeight 779, composer
-	// top 830). Without this scroll the extraction below finds no textbox at
-	// all and the run dies with "could not locate the reply composer" on a page
-	// that plainly has one.
-	//
-	// `behavior: "instant"` rather than the default: a smooth scroll (X sets
-	// scroll-behavior in places, and the default resolves to the page's CSS)
-	// returns before the scroll finishes, so the a11y snapshot below could still
-	// be taken with the composer off-screen — the exact failure this scroll is
-	// here to prevent.
-	await safeDispatch.dispatch("evaluate", {
-		tab_id: tabId,
-		expression:
-			'document.querySelector(\'[data-testid="tweetTextarea_0"]\')?.scrollIntoView({ block: "center", behavior: "instant" })',
-		allowed_origins: X_ALLOWED_ORIGINS,
-	});
-
 	// Both click_ref and type_ref reject an accessibility ref after X re-renders
-	// the document. Re-extract and retry the whole focus-and-type sequence once;
-	// a second stale ref still fails loudly.
+	// the document (STALE_REF). Re-extract and retry the whole focus-and-type
+	// sequence once; a second stale ref still fails loudly.
 	const stageDraftOnce = async () => {
-		// Never write over what the user (or an earlier run) left in the box.
-		// Checked on every attempt, before the composer is even focused.
+		// Never write over what the user (or an earlier run) left in the reply.
+		// Checked on every attempt, before the composer is even focused. This
+		// read covers what type_ref's require_empty cannot see: X keeps attached
+		// media beside the text box, not in it.
 		const { holds_draft } = await readXReplyComposer(safeDispatch, tabId);
 		if (holds_draft !== false) {
 			throw new Error(
 				holds_draft
-					? "prepare_reply: The reply composer already contains a draft; finish or clear it in X, then retry. Nothing was typed."
+					? EXISTING_X_REPLY_DRAFT
 					: "prepare_reply: could not read the reply composer. Nothing was typed.",
 			);
 		}
+		// X pushes the reply composer below the fold whenever the post is tall,
+		// one image is enough (measured 2026-08-03 on a photo post: innerHeight
+		// 779, composer top 830), and the default snapshot keeps only what is in
+		// the viewport. click_ref and type_ref scroll their target into view.
 		const tree = await safeDispatch.dispatch<{
 			tree?: XA11yNode[];
 			document_epoch?: number;
 		}>("get_accessibility_tree", {
 			tab_id: tabId,
 			filter: "interactive",
+			include_offscreen: true,
 			allowed_origins: X_ALLOWED_ORIGINS,
 		});
 		const nodes = Array.isArray(tree.tree) ? tree.tree : [];
@@ -3643,21 +3633,29 @@ async function stageXReply(
 			allowed_click: "reply_open",
 			allowed_origins: X_ALLOWED_ORIGINS,
 		});
-		await safeDispatch.dispatch("type_ref", {
-			tab_id: tabId,
-			ref,
-			text: body,
-			clear_first: false,
-			allowed_origins: X_ALLOWED_ORIGINS,
-		});
+		// require_empty closes the gap between the read above and this step:
+		// text that reached the box since (the user typing, a restored draft) is
+		// refused in the page and nothing is typed.
+		try {
+			await safeDispatch.dispatch("type_ref", {
+				tab_id: tabId,
+				ref,
+				text: body,
+				require_empty: true,
+				clear_first: false,
+				allowed_origins: X_ALLOWED_ORIGINS,
+			});
+		} catch (error) {
+			if ((error as { code?: unknown } | null)?.code === "FIELD_NOT_EMPTY") {
+				throw new Error(EXISTING_X_REPLY_DRAFT);
+			}
+			throw error;
+		}
 	};
 	try {
 		await stageDraftOnce();
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		if (!/^(?:click_ref|type_ref): stale ref \(epoch \d+\)$/.test(message)) {
-			throw error;
-		}
+		if ((error as { code?: unknown } | null)?.code !== "STALE_REF") throw error;
 		await stageDraftOnce();
 	}
 

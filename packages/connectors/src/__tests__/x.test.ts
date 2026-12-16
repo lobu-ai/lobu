@@ -2518,6 +2518,8 @@ function stagingDispatcher(
 		stagedText?: string;
 		currentUrl?: string;
 		submitEnabled?: boolean;
+		/** The composer sits below the fold, so only an offscreen snapshot lists it. */
+		composerOffscreen?: boolean;
 		a11ySnapshots?: readonly [
 			{ refId: number; documentEpoch: number },
 			...Array<{ refId: number; documentEpoch: number }>,
@@ -2545,15 +2547,23 @@ function stagingDispatcher(
 					const snapshot =
 						snapshots[Math.min(treeReadCount, snapshots.length - 1)];
 					treeReadCount += 1;
+					// Like the extension's interactive filter: a node outside the
+					// viewport is left out unless include_offscreen asks for it.
+					const listsComposer =
+						!overrides.composerOffscreen || input.include_offscreen === true;
 					return {
 						document_epoch: snapshot.documentEpoch,
 						tree: [
 							{ ref_id: 29, role: "button", name: "5 Replies. Reply" },
-							{
-								ref_id: snapshot.refId,
-								role: "textbox",
-								name: overrides.composerName ?? "Post text",
-							},
+							...(listsComposer
+								? [
+										{
+											ref_id: snapshot.refId,
+											role: "textbox",
+											name: overrides.composerName ?? "Post text",
+										},
+									]
+								: []),
 						],
 					};
 				}
@@ -2710,8 +2720,10 @@ describe("prepareXReply", () => {
 		const typed = calls.find((c) => c.action === "type_ref");
 		expect(typed?.input.text).toBe(body);
 		expect(typed?.input.ref).toEqual({ ref_id: 36, document_epoch: 3 });
-		// Omitting clear_first clears the box, which would destroy a user draft.
+		// Omitting clear_first clears the box, which would destroy a user draft,
+		// and require_empty has the extension refuse a box that is not empty.
 		expect(typed?.input.clear_first).toBe(false);
+		expect(typed?.input.require_empty).toBe(true);
 
 		// The only click is the one that focuses the composer.
 		const clicks = calls.filter((c) => c.action === "click_ref");
@@ -2752,6 +2764,54 @@ describe("prepareXReply", () => {
 	// toolbar, so a photo-only draft leaves the box itself empty.
 	const emptyBox =
 		'<div data-contents="true"><div data-block="true"><span><br data-text="true"></span></div></div>';
+	/** An X reply composer in a page; evaluate runs there and type_ref writes to it. */
+	function replyComposerPage(box: string, media = "") {
+		const dom = new JSDOM(
+			`<div><div><div data-testid="tweetTextarea_0" contenteditable="true" role="textbox">${box}</div></div>${media}<div data-testid="toolBar"><button data-testid="tweetButtonInline">Reply</button></div></div>`,
+			{ runScripts: "outside-only" },
+		);
+		const page = dom.window;
+		Object.defineProperty(page.HTMLElement.prototype, "innerText", {
+			get() {
+				return this.textContent;
+			},
+		});
+		const { dispatcher, calls } = stagingDispatcher();
+		const replyBox = page.document.querySelector("[contenteditable]")!;
+		const hostError = (message: string, code: string) =>
+			Object.assign(new Error(message), { code });
+		const browser = {
+			dispatch: async (action: string, input: Record<string, unknown>) => {
+				if (action === "evaluate") {
+					calls.push({ action, input });
+					return { value: await page.eval(String(input.expression)) };
+				}
+				if (action === "type_ref") {
+					// Like the extension: require_empty needs an explicit
+					// clear_first: false and refuses a box holding text or media;
+					// clear_first (default true) replaces the box.
+					if (input.require_empty === true) {
+						if (input.clear_first !== false)
+							throw hostError("type_ref: 'require_empty' needs 'clear_first': false", "VALIDATION");
+						if (
+							replyBox.textContent?.trim() ||
+							replyBox.querySelector("img, video, audio, [contenteditable=false]")
+						)
+							throw hostError(
+								"type_ref: the field already holds content (require_empty); nothing was typed",
+								"FIELD_NOT_EMPTY",
+							);
+					}
+					replyBox.textContent =
+						input.clear_first === false
+							? `${replyBox.textContent}${input.text}`
+							: String(input.text);
+				}
+				return dispatcher.dispatch(action, input);
+			},
+		};
+		return { page, replyBox, calls, browser };
+	}
 	test.each([
 		{ box: "<span>my own half-written reply</span>", media: "", prepares: false },
 		{ box: '<img src="https://pbs.twimg.com/media/synthetic.jpg" alt="">', media: "", prepares: false },
@@ -2767,38 +2827,13 @@ describe("prepareXReply", () => {
 		media,
 		prepares,
 	}) => {
-		const dom = new JSDOM(
-			`<div><div><div data-testid="tweetTextarea_0" contenteditable="true" role="textbox">${box}</div></div>${media}<div data-testid="toolBar"><button data-testid="tweetButtonInline">Reply</button></div></div>`,
-			{ runScripts: "outside-only" },
-		);
-		const page = dom.window;
-		page.HTMLElement.prototype.scrollIntoView = () => {};
-		Object.defineProperty(page.HTMLElement.prototype, "innerText", {
-			get() {
-				return this.textContent;
-			},
-		});
-		const { dispatcher, calls } = stagingDispatcher();
-		const replyBox = page.document.querySelector("[contenteditable]")!;
+		const { page, replyBox, calls, browser } = replyComposerPage(box, media);
 		const body = "hi";
-		const attempt = prepareXReply(
-			{
-				dispatch: async (action: string, input: Record<string, unknown>) => {
-					if (action === "evaluate") {
-						calls.push({ action, input });
-						return { value: await page.eval(String(input.expression)) };
-					}
-					// Like the extension: clear_first (default true) replaces the box.
-					if (action === "type_ref")
-						replyBox.textContent =
-							input.clear_first === false
-								? `${replyBox.textContent}${input.text}`
-								: String(input.text);
-					return dispatcher.dispatch(action, input);
-				},
-			},
-			{ tweetUrl: "2083959735481716957", body, banner: false },
-		);
+		const attempt = prepareXReply(browser, {
+			tweetUrl: "2083959735481716957",
+			body,
+			banner: false,
+		});
 		try {
 			if (prepares) {
 				expect((await attempt).staged_text).toBe(body);
@@ -2813,6 +2848,31 @@ describe("prepareXReply", () => {
 				).toEqual([]);
 				expect(replyBox.innerHTML).toBe(box);
 			}
+		} finally {
+			page.close();
+		}
+	});
+
+	// The read above runs before the composer is focused. Text that lands in
+	// the box after it (the user typing, X restoring a saved draft on focus) is
+	// refused by the typing step itself, and nothing is added to it.
+	test("refuses a draft that appears between the read and the typing", async () => {
+		const { page, replyBox, browser } = replyComposerPage(emptyBox);
+		try {
+			const attempt = prepareXReply(
+				{
+					dispatch: async (action, input) => {
+						if (action === "click_ref")
+							replyBox.innerHTML = "<span>typed meanwhile</span>";
+						return browser.dispatch(action, input);
+					},
+				},
+				{ tweetUrl: "2083959735481716957", body: "hi", banner: false },
+			);
+			await expect(attempt).rejects.toThrow(
+				/The reply composer already contains a draft/,
+			);
+			expect(replyBox.textContent).toBe("typed meanwhile");
 		} finally {
 			page.close();
 		}
@@ -2859,6 +2919,10 @@ describe("prepareXReply", () => {
 	// X re-renders the timeline in place, so a ref captured before a render can
 	// go stale between get_accessibility_tree and click_ref. The action must
 	// re-extract and retry the click once instead of failing on a transient race.
+	// The host's STALE_REF code decides; the message is only a rendering of it
+	// (here the host's fallback when a step names no message).
+	const staleRef = (message: string) =>
+		Object.assign(new Error(message), { code: "STALE_REF" });
 	test("retries once when the composer click hits a stale a11y ref", async () => {
 		const { dispatcher, calls } = stagingDispatcher({
 			a11ySnapshots: [
@@ -2873,7 +2937,7 @@ describe("prepareXReply", () => {
 					if (action === "click_ref") {
 						clickAttempts += 1;
 						if (clickAttempts === 1) {
-							throw new Error("click_ref: stale ref (epoch 3)");
+							throw staleRef("Chrome action 'click_ref' failed");
 						}
 					}
 					return dispatcher.dispatch(action, input);
@@ -2906,7 +2970,7 @@ describe("prepareXReply", () => {
 					if (action === "type_ref") {
 						typeAttempts += 1;
 						if (typeAttempts === 1) {
-							throw new Error("type_ref: stale ref (epoch 3)");
+							throw staleRef("type_ref: stale ref (epoch 3)");
 						}
 					}
 					return dispatcher.dispatch(action, input);
@@ -2932,7 +2996,7 @@ describe("prepareXReply", () => {
 				{
 					dispatch: async (action, input) => {
 						if (action === "click_ref") {
-							throw new Error("click_ref: stale ref (epoch 3)");
+							throw staleRef("click_ref: stale ref (epoch 3)");
 						}
 						return dispatcher.dispatch(action, input);
 					},
@@ -3021,30 +3085,18 @@ describe("prepareXReply", () => {
 		expect(calls).toHaveLength(0);
 	});
 
-	// The a11y walker keeps only in-viewport nodes, and one image in the post is
-	// enough to push X's reply composer past the fold (measured: innerHeight
-	// 779, composer top 830). The extraction then finds no textbox and the run
-	// dies claiming the composer does not exist, on a page that plainly has one.
-	test("scrolls the composer into view BEFORE reading the accessibility tree", async () => {
-		const { dispatcher, calls } = stagingDispatcher();
-		await prepareXReply(dispatcher, {
+	// The a11y walker keeps only in-viewport nodes by default, and one image in
+	// the post is enough to push X's reply composer past the fold (measured:
+	// innerHeight 779, composer top 830). The extraction would then find no
+	// textbox and the run would die claiming the composer does not exist, on a
+	// page that plainly has one.
+	test("finds a reply composer below the fold", async () => {
+		const { dispatcher } = stagingDispatcher({ composerOffscreen: true });
+		const result = await prepareXReply(dispatcher, {
 			tweetUrl: "2083959735481716957",
 			body: "hi",
 		});
-		const scrollIdx = calls.findIndex(
-			(c) =>
-				c.action === "evaluate" &&
-				String(c.input.expression).includes("scrollIntoView"),
-		);
-		const treeIdx = calls.findIndex(
-			(c) => c.action === "get_accessibility_tree",
-		);
-		expect(scrollIdx).toBeGreaterThanOrEqual(0);
-		// Ordering is the whole point: scrolling after the snapshot fixes nothing.
-		expect(scrollIdx).toBeLessThan(treeIdx);
-		expect(String(calls[scrollIdx]?.input.expression)).toContain(
-			"tweetTextarea_0",
-		);
+		expect(result.prepared).toBe(true);
 	});
 
 	test("reports the auth wall instead of typing into a logged-out page", async () => {
