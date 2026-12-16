@@ -16,14 +16,17 @@ export async function fillLinkedInDraft(input, kit) {
       attachment:
         '.msg-form__attachment, .msg-form__attachments [data-attachment-id], input[type="file"]:disabled',
     },
+    // "Start a post" opens a native <dialog> holding a Tiptap editor.
     post: {
-      openComposer: '[role="dialog"] [contenteditable="true"]',
-      opener: 'button, a[href="https://www.linkedin.com/preload/sharebox/?"]',
-      openerText: "Start a post",
+      openComposer: 'dialog[open] [contenteditable="true"]',
+      opener: '[role="button"]',
+      openerName: "Start a post",
       editor:
-        '[role="dialog"] [contenteditable="true"][role="textbox"], [role="dialog"] .ql-editor[contenteditable="true"]',
-      dialog: '[role="dialog"]',
+        'dialog[open] .tiptap.ProseMirror[contenteditable="true"][role="textbox"]',
+      dialog: "dialog",
       attachment: 'input[type="file"]:disabled, [data-attachment-id]',
+      // Opening the composer routes the tab here.
+      composeUrl: "https://www.linkedin.com/sharing/compose",
     },
   };
   const { fail } = kit;
@@ -105,7 +108,8 @@ export async function fillLinkedInDraft(input, kit) {
     ].filter(
       (button) =>
         visible(button) &&
-        button.textContent?.trim() === selectors.post.openerText
+        (button.getAttribute("aria-label") ?? button.textContent)?.trim() ===
+          selectors.post.openerName
     );
     if (buttons.length !== 1)
       fail("The personal post composer entry point is unavailable");
@@ -125,7 +129,9 @@ export async function fillLinkedInDraft(input, kit) {
     if (!dialog || dialog.querySelector(selectors.post.attachment))
       fail("The post composer is not an empty text draft");
   } else fail("Unsupported draft action");
-  if (!editor || location.href !== input.url)
+  const expectedUrl =
+    input.kind === "prepare_post" ? selectors.post.composeUrl : input.url;
+  if (!editor || location.href !== expectedUrl)
     fail("The activated target changed");
   kit.refuseExistingDraft(editor);
   kit.insertDraftText(editor, input.body);
