@@ -1,5 +1,6 @@
 import { reconcileAutomationPreparationRuns } from './preparation-task';
 import { randomUUID } from "node:crypto";
+import { AgentErrorCode } from "@lobu/core";
 import {
 	resolveAutomationExecutor,
 	externalAutomationPredicate,
@@ -71,6 +72,7 @@ interface DueAutomationRow {
 	execution_config?: unknown;
 	/** Exact database cursor observed by the scheduled materializer. */
 	next_run_at?: string;
+	consecutive_scheduled_failures?: number;
 	id: number;
 	organization_id: string;
 	managed_agent_id: string | null;
@@ -272,7 +274,7 @@ async function enqueueAutomationRunForRecord(
 	dispatchSource: AutomationRunPayload["dispatch_source"],
 	sourceFingerprint?: string,
 	tx?: DbClient,
-	inspectedWindow?: { windowStart: Date; windowEnd: Date },
+	inspectedWindow?: { windowStart: Date; windowEnd: Date; truncated?: boolean },
 	boundedWindow?: BoundedExternalWindow,
 ): Promise<QueueAutomationRunResult> {
 	if ((automation.status ?? "active") !== "active") {
@@ -316,6 +318,7 @@ async function enqueueAutomationRunForRecord(
 				executor.kind === "device" ? executor.agentKind : null,
 			sourceFingerprint,
 			expectedWindowStart: inspectedWindow?.windowStart.toISOString(),
+			windowTruncated: inspectedWindow?.truncated,
 			boundedWindow,
 		};
 	const queued = tx
@@ -782,6 +785,32 @@ async function resetOrphanedAutomationRuns(
 	return { reset };
 }
 
+/** Only the last scheduled attempt owns a possible retry. A manual trigger
+ * or an intervening event cannot donate its range. The new run gets its own
+ * lease and all the usual admission checks; no failed run is reopened. */
+async function deviceQuotaRetryEnd(sql: DbClient, automation: DueAutomationRow, start: Date): Promise<Date | null> {
+	// Successful schedules never need a history lookup. A failed scheduled
+	// attempt increments this counter in the same transaction as its report.
+	if (!automation.device_worker_id || !automation.consecutive_scheduled_failures) return null;
+	const [last] = await sql`
+    SELECT status, run_metadata->>'error_code' AS code,
+           approved_input->>'window_start' AS window_start, approved_input->>'window_end' AS window_end,
+           approved_input->>'version_id' AS version_id, approved_input->>'device_worker_id' AS device_worker_id,
+           approved_input->>'agent_kind' AS agent_kind
+    FROM runs
+    WHERE organization_id = ${automation.organization_id} AND automation_id = ${automation.id}
+      AND run_type = 'automation' AND approved_input->>'dispatch_source' = 'scheduled'
+    ORDER BY id DESC LIMIT 1
+  `;
+	if (last?.status !== "failed" || last.code !== AgentErrorCode.PROVIDER_QUOTA_EXHAUSTED ||
+		last.window_start !== start.toISOString() || last.device_worker_id !== automation.device_worker_id ||
+		last.agent_kind !== automation.agent_kind || last.version_id !== (automation.current_version_id?.toString() ?? null)) {
+		return null;
+	}
+	const end = new Date(last.window_end);
+	return end > start ? end : null;
+}
+
 export async function materializeDueAutomationRuns(
 	_env: Env,
 	db?: DbClient,
@@ -806,7 +835,7 @@ export async function materializeDueAutomationRuns(
 			// backstop.
 			const dueAutomations = await sql<DueAutomationRow>`
 				SELECT w.id, w.organization_id, w.managed_agent_id, w.schedule, w.triggers, w.execution_config,
-				       w.entity_ids, w.created_by, w.current_version_id, w.next_run_at::text,
+				       w.entity_ids, w.created_by, w.current_version_id, w.next_run_at::text, w.consecutive_scheduled_failures,
                w.device_worker_id::text AS device_worker_id, w.agent_kind
         FROM automations w
         WHERE w.status = 'active'
@@ -896,10 +925,17 @@ export async function materializeDueAutomationRuns(
 			// whole cron period.
 			const pending = await computePendingWindow(sql, automation.id);
 			if (pending.windowEnd <= pending.windowStart) return "skipped";
+			// Pin before fingerprinting. A wider settle budget may have moved the
+			// horizon backwards; wait until the entire original range is safe.
+			const retryEnd = await deviceQuotaRetryEnd(sql, automation, pending.windowStart);
+			if (retryEnd && retryEnd > pending.windowEnd) return "skipped";
+			const window = retryEnd
+				? { ...pending, windowEnd: retryEnd, truncated: retryEnd < pending.windowEnd }
+				: pending;
 			let unchangedWindow: Awaited<ReturnType<typeof inspectUnchangedWindow>> = null;
 			let sourceFailure: string | undefined;
 			try {
-				unchangedWindow = await inspectUnchangedWindow(sql, automation, pending);
+				unchangedWindow = await inspectUnchangedWindow(sql, automation, window);
 			} catch (error) {
 				if (error instanceof AutomationScriptInfrastructureError) throw error;
 				sourceFailure = error instanceof Error ? error.message : String(error);
@@ -913,11 +949,14 @@ export async function materializeDueAutomationRuns(
             WHERE id = ${automation.id} AND status = 'active'
               AND next_run_at = ${automation.next_run_at}::text::timestamptz
               AND next_run_at <= current_timestamp
+              ${retryEnd ? tx`AND current_version_id IS NOT DISTINCT FROM ${automation.current_version_id ?? null}
+                AND device_worker_id = ${automation.device_worker_id ?? null}
+                AND agent_kind IS NOT DISTINCT FROM ${automation.agent_kind ?? null}` : tx``}
             FOR UPDATE
           `;
 				if (!due) return "skipped" as const;
 				const admitted = await enqueueAutomationRunForRecord(
-					sql, automation, "scheduled", unchangedWindow?.sourceFingerprint, tx, pending,
+					sql, automation, "scheduled", unchangedWindow?.sourceFingerprint, tx, window,
 				);
 				if (!admitted.created) return "skipped" as const;
 				// Permanent script-source admission failures are already terminal and
