@@ -3,6 +3,8 @@
 **Lobu is open source. Your tools, memory and Automations live in Lobu, so ChatGPT, Claude, Slack
 or any model you pick can use them. Self-host it or use Lobu Cloud.**
 
+**[Download Lobu for Mac](https://github.com/lobu-ai/lobu/releases/latest/download/Lobu.dmg)** · **[Add Lobu to Chrome](https://chromewebstore.google.com/detail/jhgcecbdpnoehfnhpdfihlchjddapepi)** · [Upgrading an older Mac install?](#mac-upgrade-notes)
+
 Switch models, use a cheaper one for routine work, or bring your own agent, and nothing has to be
 set up again. Under the hood, every tool call, data change, device signal, API event and
 conversation is recorded and linked to the person, project, customer or company it belongs to.
@@ -68,18 +70,6 @@ Gemini’s web app installs Lobu from a prefilled link: [add Lobu to Gemini](htt
 
 Setup guides: [Claude](https://lobu.ai/connect-from/claude-code/) · [ChatGPT](https://lobu.ai/connect-from/chatgpt/) · [Codex](https://lobu.ai/connect-from/codex/) · [Grok](https://lobu.ai/connect-from/grok/)
 
-Download Lobu: [Mac app](https://github.com/lobu-ai/lobu/releases/latest/download/Lobu.dmg) · [Chrome extension](https://chromewebstore.google.com/detail/jhgcecbdpnoehfnhpdfihlchjddapepi)
-
-> Upgrading a Mac install made before the `ai.lobu.mac` app identity? Install the
-> DMG by hand — the in-app updater does not carry an install across the bundle
-> identifier change. It replaces `/Applications/Lobu.app` in place; also delete
-> `/Applications/Owletto.app` if a pre-rename build is still there, since that one
-> sits at its own path. From 20.0.1 your settings and the app's device identity
-> carry across the rename, so device-pinned Automations keep running against the
-> same worker. Login Items and privacy grants cannot come with them — macOS keys
-> both to the bundle identifier — so the new app asks about Open at Login once and
-> re-prompts for each permission on first use.
-
 To test changes merged to `main`, run `bunx @lobu/cli@canary --help`. The
 `canary` tag moves only when a maintainer runs **Publish Packages** from `main`
 in GitHub Actions with channel `canary`; that run requires the commit's CI and
@@ -89,6 +79,19 @@ depending on it. Use `@latest` for stable releases. Canary versions include the
 full commit SHA so you can pin a preview when reproducing a bug. Package managers
 can cache the moving tag: copy the exact version from the successful workflow run,
 use it in place of `canary`, and confirm the installed version with `lobu --version`.
+
+### Mac upgrade notes
+
+If you installed Lobu before the switch to the `ai.lobu.mac` bundle identifier,
+[download the DMG](https://github.com/lobu-ai/lobu/releases/latest/download/Lobu.dmg)
+and install it manually. The in-app updater cannot cross that change. The new app
+replaces `/Applications/Lobu.app` in place. If you still have a separate
+`/Applications/Owletto.app` from before the rename, remove it too.
+
+Starting with 20.0.1, your settings and device identity carry over, so device-pinned
+Automations keep running on the same worker. macOS ties Login Items and privacy
+grants to the bundle identifier. Lobu asks about Open at Login once and requests
+each permission again on first use.
 
 ### Recall what the company knows
 
