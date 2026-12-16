@@ -17,10 +17,8 @@ import {
   type SyncResult,
 } from "@lobu/connector-sdk";
 import { linkedInInboxProgram } from "./linkedin-inbox-adapter.js";
-import {
-  LINKEDIN_HOME_URL,
-  linkedInScriptArgument,
-} from "./linkedin-browser-script.js";
+import { inertScriptArgument } from "./inert-script-argument.js";
+import { LINKEDIN_HOME_URL } from "./linkedin-browser-script.js";
 
 export interface LinkedInInboxCheckpoint {
   linkedin_inbox?: Record<string, unknown>;
@@ -84,7 +82,7 @@ async function invoke<T>(
     "evaluate",
     {
       tab_id: tabId,
-      expression: `(() => { (${linkedInInboxProgram.toString()})(); return globalThis.__lobuLinkedInInboxV1.${op}(${linkedInScriptArgument(input)}); })()`,
+      expression: `(() => { (${linkedInInboxProgram.toString()})(); return globalThis.__lobuLinkedInInboxV1.${op}(${inertScriptArgument(input)}); })()`,
       await_promise: true,
     }
   );

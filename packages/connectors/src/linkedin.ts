@@ -61,6 +61,11 @@ import {
   syncLinkedInDirectMessages,
   type LinkedInInboxCheckpoint,
 } from "./linkedin-inbox.js";
+import {
+  prepareActivatedDraft,
+  runDraftPageProgram,
+} from "./page-activated-draft.js";
+import { fillLinkedInComment } from "./linkedin-draft-page.js";
 import { prepareLinkedInDraft } from "./linkedin-drafts.js";
 import {
   decodeLinkedInRedirect,
@@ -2337,137 +2342,45 @@ export function buildInjectHandoffBannerExpression(opts: {
   });
 }
 
-/** JS expression: open the comment composer if collapsed, then fill it. */
-export function buildFillCommentExpression(body: string): string {
-  // JSON.stringify for safe embedding of the draft text.
-  const textLit = JSON.stringify(body);
-  return `(async()=>{
-  const text = ${textLit};
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-  function visible(el) {
-    if (!el) return false;
-    const s = window.getComputedStyle(el);
-    if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
-  }
-
-  function findComposer() {
-    const selectors = [
-      '.comments-comment-box-comment__text-editor .ql-editor',
-      '.comments-comment-box__form .ql-editor',
-      'form.comments-comment-box__form div.ql-editor',
-      'div.comments-comment-texteditor .ql-editor',
-      'div.ql-editor[contenteditable="true"]',
-      'div[role="textbox"][contenteditable="true"]',
-      'div[contenteditable="true"][aria-label*="comment" i]',
-      'div[contenteditable="true"][data-placeholder*="comment" i]',
-    ];
-    for (const sel of selectors) {
-      try {
-        const el = document.querySelector(sel);
-        if (el && visible(el)) return el;
-      } catch (_) {}
-    }
-    // Broader: any visible contenteditable textbox in a comments region.
-    const regions = document.querySelectorAll(
-      '.comments-comment-box, .feed-shared-update-v2__comments-container, [class*="comments-comment"]'
-    );
-    for (const region of regions) {
-      const el = region.querySelector('[contenteditable="true"]');
-      if (el && visible(el)) return el;
-    }
-    return null;
-  }
-
-  // SAFETY: never click submit controls. Only the human posts.
-  function isSubmitLabel(label) {
-    const n = String(label || '').replace(/\\s+/g, ' ').trim();
-    if (/^(post|submit|send|publish|share)$/i.test(n)) return true;
-    if (/^(post|submit|send)\\s+(comment|reply)$/i.test(n)) return true;
-    return false;
-  }
-  function isOpenLabel(label) {
-    if (isSubmitLabel(label)) return false;
-    const n = String(label || '').replace(/\\s+/g, ' ').trim();
-    return (
-      /^comment$/i.test(n) ||
-      /^comments$/i.test(n) ||
-      /^comment on /i.test(n) ||
-      /^leave a comment/i.test(n) ||
-      /^post a comment/i.test(n)
-    );
-  }
-
-  function openComposer() {
-    if (findComposer()) return true;
-    const nodes = Array.from(
-      document.querySelectorAll('button, [role="button"]')
-    );
-    for (const el of nodes) {
-      if (!visible(el)) continue;
-      const label = (
-        el.getAttribute('aria-label') ||
-        el.innerText ||
-        el.textContent ||
-        ''
-      )
-        .replace(/\\s+/g, ' ')
-        .trim();
-      if (isSubmitLabel(label)) continue;
-      if (isOpenLabel(label)) {
-        el.click();
-        return true;
-      }
-    }
-    return false;
-  }
-
-  openComposer();
-  await sleep(600);
-  let composer = findComposer();
-  if (!composer) {
-    openComposer();
-    await sleep(800);
-    composer = findComposer();
-  }
-  if (!composer) {
-    return { ok: false, reason: 'composer_not_found' };
-  }
-
-  const existing = (composer.innerText || composer.textContent || '').trim();
-  if (existing && existing !== text.trim()) {
-    return { ok: false, reason: 'existing_draft', submitted: false };
-  }
-  if (existing === text.trim()) {
-    return { ok: true, reason: 'already_prepared', preview: existing.slice(0, 120), submitted: false };
-  }
-  composer.focus();
+/**
+ * Fill the activated post's comment composer through the DOM, which can read
+ * the composer before writing. An accessibility textbox does not expose an
+ * existing draft, so there is no type_ref fallback.
+ */
+async function stageLinkedInComment(
+  dispatcher: ChromeActionDispatcher,
+  tabId: number,
+  body: string
+): Promise<Record<string, unknown> | undefined> {
+  // Give the post chrome a beat to hydrate the social-action bar.
   try {
-    document.execCommand('selectAll', false, undefined);
-    document.execCommand('delete', false, undefined);
-  } catch (_) {
-    composer.textContent = '';
+    await dispatcher.dispatch("wait_for_selector", {
+      tab_id: tabId,
+      selector:
+        'button, [role="button"], .feed-shared-social-action-bar, .comments-comment-box',
+      timeout_ms: 8000,
+      ...chromeOriginsInput(),
+    });
+  } catch {
+    // Non-fatal — the DOM fill below still checks the composer.
   }
-  // insertText only — never Enter / Cmd+Enter (those can submit on LinkedIn).
-  const inserted = document.execCommand('insertText', false, text);
-  if (!inserted) {
-    composer.textContent = text;
-    composer.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+  let stage: Record<string, unknown> | undefined;
+  try {
+    stage = await runDraftPageProgram(dispatcher, tabId, {
+      run: fillLinkedInComment,
+      input: { body },
+      label: "LinkedIn comment",
+      allowedOrigins: LINKEDIN_ALLOWED_ORIGINS,
+    });
+  } catch {
+    // Failure is reported below; never fill an editor whose contents cannot be checked.
   }
-  await sleep(100);
-  const got = (composer.innerText || composer.textContent || '').trim();
-  // Scroll composer into view so the human sees the draft. Do NOT click Post.
-  try { composer.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (_) {}
-  return {
-    ok: got.length > 0,
-    reason: got.length > 0 ? 'typed' : 'empty_after_type',
-    preview: got.slice(0, 120),
-    used_insert_text: !!inserted,
-    submitted: false,
-  };
-})()`;
+  if (stage?.reason === "existing_draft") {
+    throw new Error(
+      "prepare_comment: preserving your existing draft; clear it before preparing another comment"
+    );
+  }
+  return stage;
 }
 
 /**
@@ -2501,110 +2414,36 @@ export async function prepareLinkedInComment(
       `prepare_comment: invalid post_url / activity_id: ${JSON.stringify(opts.postUrl)}`
     );
   }
-  const banner = opts.banner !== false;
   const reasonPreview = truncateHandoffReason(opts.reason);
 
-  const nav = await dispatcher.dispatch<{
-    tab_id?: number;
-    current_url?: string;
-    title?: string;
-  }>("navigate", {
+  const { tabId, bannerShown } = await prepareActivatedDraft(dispatcher, {
     // LinkedIn rewrites /feed/update/<urn> to its trailing-slash form after
     // load, and an activated tab is only drivable on its exact URL, so the
     // caller's activation target is this same trailing-slash page URL.
     url: `${postUrl}/`,
-    require_page_activation: true,
-    ...chromeOriginsInput(),
+    body,
+    allowedOrigins: LINKEDIN_ALLOWED_ORIGINS,
+    tabUnavailable: "prepare_comment: navigate did not return tab_id",
+    assertPageOpen: (currentUrl) => {
+      if (isLinkedInAuthWall(currentUrl)) {
+        throw Object.assign(
+          new Error(
+            `Not logged into LinkedIn (landed on ${currentUrl}). Sign in in the paired Chrome profile, then retry.`
+          ),
+          { code: "AUTH_MISSING" as const }
+        );
+      }
+    },
+    stage: (tabId) => stageLinkedInComment(dispatcher, tabId, body),
+    notStaged: (stage) =>
+      stage?.submitted === true
+        ? "prepare_comment: fill expression reported submitted=true — aborting (must never auto-post)"
+        : "prepare_comment: could not fill comment composer (the DOM draft could not be verified). Is the post still available and commentable?",
+    banner:
+      opts.banner !== false
+        ? buildInjectHandoffBannerExpression({ reason: reasonPreview })
+        : undefined,
   });
-  const tabId = nav.tab_id;
-  if (typeof tabId !== "number") {
-    throw new Error("prepare_comment: navigate did not return tab_id");
-  }
-  if (isLinkedInAuthWall(nav.current_url)) {
-    throw Object.assign(
-      new Error(
-        `Not logged into LinkedIn (landed on ${nav.current_url}). Sign in in the paired Chrome profile, then retry.`
-      ),
-      { code: "AUTH_MISSING" as const }
-    );
-  }
-
-  // Give the post chrome a beat to hydrate the social-action bar.
-  try {
-    await dispatcher.dispatch("wait_for_selector", {
-      tab_id: tabId,
-      selector:
-        'button, [role="button"], .feed-shared-social-action-bar, .comments-comment-box',
-      timeout_ms: 8000,
-      ...chromeOriginsInput(),
-    });
-  } catch {
-    // Non-fatal — the DOM fill below still checks the composer.
-  }
-
-  // Fill only through the DOM, which can read the composer before writing. An
-  // accessibility textbox does not expose an existing draft, so there is no
-  // type_ref fallback.
-  let evalOut:
-    | {
-        value?: {
-          ok?: boolean;
-          reason?: string;
-          preview?: string;
-          submitted?: boolean;
-        };
-        exception?: string;
-      }
-    | undefined;
-  try {
-    evalOut = await dispatcher.dispatch<NonNullable<typeof evalOut>>(
-      "evaluate",
-      {
-        tab_id: tabId,
-        expression: buildFillCommentExpression(body),
-        await_promise: true,
-        ...chromeOriginsInput(),
-      }
-    );
-  } catch {
-    // Failure is reported below; never fill an editor whose contents cannot be checked.
-  }
-  const value = evalOut?.value;
-  if (value?.reason === "existing_draft") {
-    throw new Error(
-      "prepare_comment: preserving your existing draft; clear it before preparing another comment"
-    );
-  }
-  if (value?.submitted === true) {
-    throw new Error(
-      "prepare_comment: fill expression reported submitted=true — aborting (must never auto-post)"
-    );
-  }
-  if (evalOut?.exception || !value?.ok) {
-    throw new Error(
-      "prepare_comment: could not fill comment composer (the DOM draft could not be verified). Is the post still available and commentable?"
-    );
-  }
-
-  let bannerShown = false;
-  if (banner) {
-    try {
-      const bannerOut = await dispatcher.dispatch<{
-        value?: { ok?: boolean; anchored?: boolean };
-        exception?: string;
-      }>("evaluate", {
-        tab_id: tabId,
-        expression: buildInjectHandoffBannerExpression({
-          reason: reasonPreview,
-        }),
-        await_promise: true,
-        ...chromeOriginsInput(),
-      });
-      bannerShown = bannerOut.value?.ok === true && !bannerOut.exception;
-    } catch {
-      // Banner is best-effort; draft is already staged.
-    }
-  }
 
   return {
     prepared: true,
