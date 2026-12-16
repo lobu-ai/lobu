@@ -232,26 +232,76 @@ describe("LinkedIn human-submitted drafts", () => {
       dom.window.close();
     }
   });
-  test("post draft only clicks the personal composer opener", async () => {
-    const { dom, fill, clicks } = draftPage(
-      "<button>Start a post</button>",
+  // Current LinkedIn markup: "Start a post" is a div button that opens a native
+  // <dialog> (no role attribute) holding a Tiptap editor with one <p> per line.
+  const postComposer = (paragraphs: string) =>
+    `<dialog open><div class="tiptap ProseMirror" contenteditable="true" role="textbox" translate="no">${paragraphs}</div><button>Post</button></dialog>`;
+  const emptyEditor =
+    '<p class="is-empty is-editor-empty"><br class="ProseMirror-trailingBreak"></p>';
+  function postPage(restoredDraft = emptyEditor, openAlready = false) {
+    const page = draftPage(
+      `<div role="button" tabindex="0"><span>Start a post</span></div>${openAlready ? postComposer(restoredDraft) : ""}`,
       "https://www.linkedin.com/feed/foryou/"
     );
-    dom.window.document
-      .querySelector("button")!
-      .addEventListener("click", () => {
-        dom.window.document.body.insertAdjacentHTML(
+    const { document } = page.dom.window;
+    document
+      .querySelector('[role="button"]')!
+      .addEventListener("click", () =>
+        document.body.insertAdjacentHTML(
           "beforeend",
-          '<div role="dialog"><div tabindex="0" role="textbox" contenteditable="true"></div><button>Post</button></div>'
-        );
-      });
+          postComposer(restoredDraft)
+        )
+      );
+    document.execCommand = (_command: string, _show: boolean, text: string) => {
+      const lines = text.split("\n");
+      const editor = document.activeElement!;
+      editor.innerHTML = lines.map((line) => `<p>${line}</p>`).join("");
+      Object.defineProperty(editor, "innerText", { value: lines.join("\n\n") });
+      return true;
+    };
+    return page;
+  }
+  test("post draft opens the composer dialog and fills Tiptap's paragraphs", async () => {
+    const page = postPage();
     try {
-      expect(await fill("prepare_post", "A draft post")).toMatchObject(
+      expect(await page.fill("prepare_post", "line one\nline two")).toMatchObject(
         prepared
       );
-      expect(clicks).toEqual(["Start a post"]);
+      expect(
+        page.dom.window.document.querySelector("dialog .ProseMirror")?.innerHTML
+      ).toBe("<p>line one</p><p>line two</p>");
+      expect(page.clicks).toEqual(["Start a post"]);
     } finally {
-      dom.window.close();
+      page.dom.window.close();
+    }
+  });
+  test.each([
+    {
+      page: () => postPage(emptyEditor, true),
+      error: "A composer is already open",
+      clicks: [],
+    },
+    {
+      page: () => postPage("<p>Saved draft</p>"),
+      error: "The composer already contains a draft",
+      clicks: ["Start a post"],
+    },
+  ])("post draft refuses an open or restored composer: $error", async ({
+    page: open,
+    error,
+    clicks,
+  }) => {
+    const page = open();
+    try {
+      expect(await page.fill("prepare_post", "A draft post")).toMatchObject(
+        refused(error)
+      );
+      expect(page.clicks).toEqual(clicks);
+      expect(
+        page.dom.window.document.querySelector("dialog .ProseMirror")?.textContent
+      ).not.toContain("A draft post");
+    } finally {
+      page.dom.window.close();
     }
   });
   test("rejects off-site and generic message targets before browser dispatch", async () => {
