@@ -294,6 +294,14 @@ const WorkspaceCoverageSchema = Type.Object({
   more_source_feeds: Type.Boolean(),
   ...sourceEntityCoverageFields,
   ...semanticPendingFields,
+  hits_found: Type.Optional(Type.Integer({
+    minimum: 0,
+    description: 'Number of result items this workspace search produced across entity matches, content and conversation messages.',
+  })),
+  hits_returned: Type.Optional(Type.Integer({
+    minimum: 0,
+    description: 'Number of items in the merged response that came from this workspace; an item merged from several workspaces counts for each.',
+  })),
 });
 type WorkspaceCoverage = Static<typeof WorkspaceCoverageSchema>;
 
@@ -1308,6 +1316,37 @@ export function mergeFederatedSearchResults(
       : unavailableWorkspaceCoverage(targets[index], sourceEntityDiscoveryRan)
   );
   capSourceEntityTypesAcrossWorkspaces(workspaceCoverage);
+  if (workspaceCoverage.length > 1) {
+    const fulfilledCoverageBySlug = new Map<string, WorkspaceCoverage>();
+    settled.forEach((item, index) => {
+      if (item.status !== 'fulfilled') return;
+      const entry = workspaceCoverage[index];
+      if (!entry || entry.status === 'unavailable') return;
+      entry.hits_found =
+        item.value.matches.length +
+        (item.value.content?.length ?? 0) +
+        (item.value.conversation_messages?.length ?? 0);
+      entry.hits_returned = 0;
+      fulfilledCoverageBySlug.set(entry.workspace_slug, entry);
+    });
+    const addReturned = (workspaceSlug: string | null | undefined) => {
+      if (!workspaceSlug) return;
+      const entry = fulfilledCoverageBySlug.get(workspaceSlug);
+      if (entry) entry.hits_returned = (entry.hits_returned ?? 0) + 1;
+    };
+    for (const match of matches) addReturned(match.workspace_slug);
+    if (args.include_content ?? true) {
+      for (const snippet of content) {
+        for (const workspaceSlug of new Set([
+          snippet.workspace_slug,
+          ...(snippet.workspace_slugs ?? []),
+        ])) {
+          addReturned(workspaceSlug);
+        }
+      }
+    }
+    for (const message of conversationMessages) addReturned(message.workspace_slug);
+  }
   const status = workspaceCoverage.some((entry) => entry.status !== 'complete')
     ? 'partial'
     : 'complete';

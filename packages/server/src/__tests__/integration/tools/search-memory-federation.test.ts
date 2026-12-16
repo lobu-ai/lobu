@@ -14,6 +14,7 @@ import {
   UnifiedSearchResultSchema,
   search,
   highestGrantedRole,
+  type UnifiedSearchResult,
 } from '../../../tools/search';
 import type { ToolContext } from '../../../tools/registry';
 import { initWorkspaceProvider } from '../../../workspace';
@@ -941,6 +942,193 @@ describe('search_memory direct OAuth workspace federation', () => {
     expect(byId.get(textAndVector.id)!.match_score).toBeGreaterThan(0.48);
     expect(byId.get(negativeScore.id)!.similarity).toBeCloseTo(-1, 6);
     expect(byId.get(negativeScore.id)!.match_score).toBeLessThan(0);
+  });
+
+  it('reports per-workspace hits_found and hits_returned when federated content is cut', async () => {
+    const axis = (entries: Record<number, number>) => {
+      const v = new Array(768).fill(0);
+      for (const [i, value] of Object.entries(entries)) v[Number(i)] = value;
+      return v;
+    };
+    const queryEmbedding = axis({ 0: 1 });
+    for (let index = 0; index < 4; index++) {
+      await createTestEvent({
+        organization_id: orgA.id,
+        entity_id: atlasA.id,
+        content: `Quartz Beacon alpha note ${index}`,
+        embedding: axis({ 0: 1 }),
+      });
+    }
+    for (let index = 0; index < 2; index++) {
+      await createTestEvent({
+        organization_id: orgB.id,
+        entity_id: atlasB.id,
+        content: `Quartz Beacon beta note ${index}`,
+        embedding: axis({ 0: 0.4, 1: Math.sqrt(1 - 0.16) }),
+      });
+    }
+
+    const result = await search(
+      {
+        query: 'Quartz Beacon',
+        query_embedding: queryEmbedding,
+        include_public_catalogs: false,
+        include_connections: false,
+        content_limit: 2,
+      },
+      {} as Env,
+      context()
+    );
+    expectValidSearchResult(JSON.parse(JSON.stringify(result)));
+    const content = result.content ?? [];
+    expect(content).toHaveLength(2);
+    expect(content.every((item) => item.workspace_slug === orgA.slug)).toBe(true);
+
+    const entries = result.coverage?.workspaces ?? [];
+    expect(entries.map((entry) => entry.workspace_slug).sort()).toEqual(
+      [orgA.slug, orgB.slug].sort()
+    );
+    const entryA = entries.find((entry) => entry.workspace_slug === orgA.slug);
+    const entryB = entries.find((entry) => entry.workspace_slug === orgB.slug);
+    // Each shard already caps its own recall at content_limit.
+    expect(entryA?.hits_found).toBe(2);
+    expect(entryA?.hits_returned).toBe(2);
+    expect(entryB?.hits_found).toBe(2);
+    expect(entryB?.hits_returned).toBe(0);
+    expect(entryB?.hits_found ?? 0).toBeGreaterThan(0);
+    expect(entryB?.hits_returned ?? 0).toBeLessThan(entryB?.hits_found ?? 0);
+
+    const attributable = (slug: string) => {
+      const matches = result.matches.filter((match) => match.workspace_slug === slug).length;
+      const snippets = (result.content ?? []).filter((item) =>
+        new Set([item.workspace_slug, ...(item.workspace_slugs ?? [])]).has(slug)
+      ).length;
+      const messages = (result.conversation_messages ?? []).filter(
+        (message) => message.workspace_slug === slug
+      ).length;
+      return matches + snippets + messages;
+    };
+    for (const entry of entries) {
+      expect(entry.hits_returned).toBe(attributable(entry.workspace_slug));
+    }
+    expect(entryA?.hits_returned).toBe(attributable(orgA.slug));
+
+    const narrowed = await search(
+      {
+        query: 'Quartz Beacon',
+        query_embedding: queryEmbedding,
+        workspace: orgA.slug,
+        include_public_catalogs: false,
+        include_connections: false,
+        content_limit: 2,
+      },
+      {} as Env,
+      context()
+    );
+    expectValidSearchResult(JSON.parse(JSON.stringify(narrowed)));
+    const narrowedCoverage = JSON.stringify(narrowed.coverage ?? {});
+    expect(narrowedCoverage).not.toContain('hits_found');
+    expect(narrowedCoverage).not.toContain('hits_returned');
+    for (const entry of narrowed.coverage?.workspaces ?? []) {
+      expect(entry).not.toHaveProperty('hits_found');
+      expect(entry).not.toHaveProperty('hits_returned');
+    }
+  });
+
+  it('counts merged items once per workspace and omits counts for single or unavailable workspaces', () => {
+    const gamma = {
+      id: 'synthetic-gamma-org',
+      slug: 'synthetic-gamma',
+      name: 'Synthetic Gamma',
+      role: 'member',
+      personal: false,
+    };
+    const targets = [
+      { id: orgA.id, slug: orgA.slug, name: orgA.name, role: 'owner', personal: false },
+      { id: orgB.id, slug: orgB.slug, name: orgB.name, role: 'admin', personal: false },
+    ];
+    const shard = (
+      workspaceSlug: string,
+      content: Array<{ id: number; score: number }>
+    ): UnifiedSearchResult => ({
+      entity_type: null,
+      entity: null,
+      matches: [],
+      content: content.map(({ id, score }) => ({
+        id,
+        title: `Synthetic content ${id}`,
+        text_content: 'synthetic shared needle',
+        author_name: null,
+        source_url: null,
+        platform: 'lobu',
+        occurred_at: null,
+        match_score: score,
+        entity_ids: [],
+        workspace_slug: workspaceSlug,
+        workspace_slugs: [workspaceSlug],
+      })),
+      metadata: { total_matches: 0, page_size: 0 },
+    });
+    const args = { query: 'synthetic shared needle', include_content: true, content_limit: 2 };
+
+    const merged = mergeFederatedSearchResults(args, targets, [
+      {
+        status: 'fulfilled',
+        value: shard(orgA.slug, [
+          { id: 101, score: 0.9 },
+          { id: 102, score: 0.8 },
+        ]),
+      },
+      {
+        status: 'fulfilled',
+        value: shard(orgB.slug, [
+          { id: 101, score: 0.9 },
+          { id: 103, score: 0.1 },
+        ]),
+      },
+    ]);
+    expectValidSearchResult(merged);
+    expect(merged.content?.map((item) => item.id)).toEqual([101, 102]);
+    expect(merged.content?.[0]?.workspace_slugs).toEqual([orgA.slug, orgB.slug].sort());
+    expect(merged.coverage?.workspaces).toEqual([
+      expect.objectContaining({
+        workspace_slug: orgA.slug,
+        hits_found: 2,
+        hits_returned: 2,
+      }),
+      expect.objectContaining({
+        workspace_slug: orgB.slug,
+        hits_found: 2,
+        hits_returned: 1,
+      }),
+    ]);
+
+    const withFailure = mergeFederatedSearchResults(args, [...targets, gamma], [
+      { status: 'fulfilled', value: shard(orgA.slug, [{ id: 101, score: 0.9 }]) },
+      { status: 'rejected', reason: new Error('synthetic unavailable workspace') },
+      { status: 'fulfilled', value: shard(gamma.slug, [{ id: 104, score: 0.9 }]) },
+    ]);
+    expectValidSearchResult(withFailure);
+    const entryA = withFailure.coverage?.workspaces?.find(
+      (entry) => entry.workspace_slug === orgA.slug
+    );
+    const entryB = withFailure.coverage?.workspaces?.find(
+      (entry) => entry.workspace_slug === orgB.slug
+    );
+    const entryGamma = withFailure.coverage?.workspaces?.find(
+      (entry) => entry.workspace_slug === gamma.slug
+    );
+    expect(entryA).toMatchObject({ hits_found: 1, hits_returned: 1 });
+    expect(entryB).not.toHaveProperty('hits_found');
+    expect(entryB).not.toHaveProperty('hits_returned');
+    expect(entryGamma).toMatchObject({ hits_found: 1, hits_returned: 1 });
+
+    const single = mergeFederatedSearchResults(args, [targets[0]], [
+      { status: 'fulfilled', value: shard(orgA.slug, [{ id: 101, score: 0.9 }]) },
+    ]);
+    expectValidSearchResult(single);
+    expect(single.coverage?.workspaces?.[0]).not.toHaveProperty('hits_found');
+    expect(single.coverage?.workspaces?.[0]).not.toHaveProperty('hits_returned');
   });
 
   it('generates one shared recall embedding for all workspace shards', async () => {

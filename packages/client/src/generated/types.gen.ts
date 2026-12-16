@@ -323,6 +323,14 @@ export type SearchMemoryResponses = {
          * The pending count is a lower bound when true.
          */
         semantic_pending_capped?: boolean;
+        /**
+         * Number of result items this workspace search produced across entity matches, content and conversation messages.
+         */
+        hits_found?: number;
+        /**
+         * Number of items in the merged response that came from this workspace; an item merged from several workspaces counts for each.
+         */
+        hits_returned?: number;
       }>;
     };
     discovery_status?: "not_found" | "complete" | "discovering";
