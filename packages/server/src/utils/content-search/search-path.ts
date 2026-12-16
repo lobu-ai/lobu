@@ -324,11 +324,13 @@ export async function searchContentBySingleQuery(
   }
   const hasEmbedding = queryEmbedding !== null;
 
-  // Exact org-wide search keeps using `exactFilteredIdsBody` so title-only matches,
-  // filtered result sets, totals, and offsets retain their historical semantics.
-  // The bounded candidate path is opt-in for recall/search_memory snippets: the
-  // caller ignores exact totals/pagination and only needs a small set of highly
-  // relevant rows under the agent recall timeout.
+  // Exact org-wide search keeps using `exactFilteredIdsBody` so counted result
+  // sets and their offsets retain their historical semantics.
+  // The bounded candidate path is opt-in: search_memory snippets, and a
+  // read_knowledge relevance search that declined the exact count. Both need
+  // the most relevant rows under the recall timeout, not every match. A read
+  // without a total may page through the pool by offset; a counted one cannot,
+  // because the pool's size is not the match count.
   // A selective agent filter can make the global ANN candidate scan expensive.
   // Keep agent recall on the exact org-scoped path, under the same timeout.
   const useCandidatePath =
@@ -337,7 +339,7 @@ export async function searchContentBySingleQuery(
     entityId == null &&
     options.organization_id != null &&
     !useDateFeed &&
-    effectiveOffset === 0 &&
+    (effectiveOffset === 0 || !includeTotal) &&
     hasEmbedding;
   const hasTextCandidates = useCandidatePath && trimmedQuery.length >= 3;
   const hasSubstringCandidates = hasTextCandidates && trimmedQuery.length <= SUBSTRING_QUERY_MAX_CHARS;
@@ -1107,9 +1109,9 @@ export async function searchContentBySingleQuery(
 
   let emptyPageTotal: number | null = null;
   if (includeTotal && !useDateFeed && rawRows.length === 0 && effectiveOffset > 0) {
-    // The candidate path requires effectiveOffset === 0, so this block only
-    // ever runs on the exact path: no search_candidates CTE, and params end
-    // before the cursor/limit/offset tail.
+    // The candidate path takes an offset only without a total, so this block
+    // only ever runs on the exact path: no search_candidates CTE, and params
+    // end before the cursor/limit/offset tail.
     const countSQL = `
       WITH RECURSIVE ${matchedIdsCteSql}
       SELECT COUNT(*) as total_count FROM matched_ids`;

@@ -134,9 +134,10 @@ export interface ContentSearchOptions {
    */
   include_total?: boolean;
 
-  // Internal recall-only performance hint. When true, org-wide score searches may
-  // use a bounded hybrid candidate set instead of the exact full match set. Do
-  // not use for user-visible get_content pagination/totals.
+  // Internal performance hint. When true, org-wide score searches may use a
+  // bounded hybrid candidate set instead of the exact full match set, under the
+  // recall timeout. Its size is not a match count: never combine it with a
+  // user-visible total.
   approximate_candidate_search?: boolean;
   /** Internal search_memory projection, computed only for the final result rows.
    *  Does not change matching, ranking, or the bounded payload_text field. */

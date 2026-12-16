@@ -775,6 +775,12 @@ async function getContentImpl(
     } else {
       logger.info(`[get_content] ${args.query ? 'Search query provided' : 'Listing content'}`);
 
+      const rankedWithoutTotal =
+        !!args.query &&
+        (args.sort_by ?? 'score') === 'score' &&
+        !includeTotal &&
+        entityId == null &&
+        !args.agent_id;
       const searchOptions = {
         entity_id: args.entity_id,
         organization_id: ctx.organizationId,
@@ -832,12 +838,32 @@ async function getContentImpl(
         after_occurred_at: args.after_occurred_at,
         after_id: args.after_id,
         ...(!includeTotal && { include_total: false }),
+        // A relevance search that declined the exact count ranks a bounded
+        // candidate pool (the one search_memory reads) instead of every match
+        // in the workspace, so its cost does not grow with history. Every page
+        // of the read takes the same pool, and every filter above applies
+        // inside it. Counted, chronological, entity and agent reads stay exact.
+        ...(rankedWithoutTotal && { approximate_candidate_search: true }),
         signal: ctx.abortSignal,
+      };
+
+      const search = async (query: string | null, options = searchOptions) => {
+        const result = await searchContentByText(query, options, env);
+        // This envelope has no partial-coverage field. An incomplete primary
+        // or rewritten search cannot establish pagination, even with hits.
+        if (result.partial_recall) {
+          throw new ToolUserError(
+            'Search retrieval was incomplete. Retry shortly.',
+            503,
+            'UPSTREAM_UNAVAILABLE'
+          );
+        }
+        return result;
       };
 
       // Primary single-query search. A capable agent already phrases its own
       // search query, so this is the path the vast majority of calls take.
-      const result = await searchContentByText(args.query ?? null, searchOptions, env);
+      const result = await search(args.query ?? null);
       rawContent = result.content;
       total = result.total;
       pageInfo = result.page;
@@ -889,7 +915,7 @@ async function getContentImpl(
         // and deep pages must not be reported as exhausted.
         let poolTruncated = false;
         for (const variant of variants) {
-          const variantResult = await searchContentByText(variant, fusionOptions, env);
+          const variantResult = await search(variant, fusionOptions);
           fuseInto(variantResult.content);
           poolTruncated ||= variantResult.content.length >= fetchLimit;
         }
