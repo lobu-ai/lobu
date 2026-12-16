@@ -66,6 +66,7 @@ import { stableJson } from '../utils/insert-event';
 import logger from '../utils/logger';
 import { isUniqueViolation } from '../utils/pg-errors';
 import { ACTIVE_RUN_STATUSES, runStatusLiteral } from '../utils/run-statuses';
+import { chromeActionFloorRefusal } from './chrome-action-floor';
 import { normalizePageActivationUrls } from './page-activation';
 import { readOperationFailureMarkers } from './operation-failure';
 import { newGatewayInlineOwner } from './run-lease';
@@ -361,6 +362,10 @@ async function resolveActiveConnectorVersion(
  * whose devices are all offline (or whose pinned device is offline) asks for
  * the device to be woken; an artifact no device holds, or a pin that is online
  * but serves another artifact, keeps the manifest text.
+ *
+ * An action whose input needs a newer Chrome extension than the pinned one is
+ * refused here rather than sent: an older extension would ignore the input
+ * and act without it.
  */
 export async function deviceManifestAdmissionError(
   sql: DbClient,
@@ -369,7 +374,8 @@ export async function deviceManifestAdmissionError(
   connectorKey: string,
   connectorVersion: string,
   deviceWorkerId: string | null,
-  artifact: { manifestBacked: boolean; manifestHash: string | null }
+  artifact: { manifestBacked: boolean; manifestHash: string | null },
+  action?: { key: string; input: Record<string, unknown> | null }
 ): Promise<DeviceAdmissionRefusal | null> {
   const pinError = describeMissingBrowserExecutionPin(connectorKey, deviceWorkerId);
   if (pinError) return { message: pinError, code: 'PRECONDITION_FAILED' };
@@ -381,6 +387,10 @@ export async function deviceManifestAdmissionError(
       code: 'PRECONDITION_FAILED',
     };
   }
+  const floorRefusal = action
+    ? await chromeActionFloorRefusal(sql, connectorKey, deviceWorkerId, action)
+    : null;
+  if (floorRefusal) return floorRefusal;
   if (!artifact.manifestBacked) return null;
   const [row] = await sql<{
     owner_user_id: string | null;
@@ -1712,7 +1722,8 @@ export async function createConnectorOperationRun(params: {
   const admissionError = params.approvalMode === 'device'
     ? await deviceManifestAdmissionError(
         sql, params.organizationId, params.connectionId, params.connectorKey,
-        connectorVersion, targetDeviceWorkerId, resolved
+        connectorVersion, targetDeviceWorkerId, resolved,
+        { key: params.operationKey, input: params.operationInput }
       )
     : null;
 

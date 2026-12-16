@@ -275,6 +275,8 @@ describe("describeError grouping", () => {
 describe("classifyErrorKind", () => {
   test("derives the kind from a code or status, defaulting to system", () => {
     expect(classifyErrorKind("VALIDATION", null)).toBe("user");
+    expect(classifyErrorKind("STALE_REF", null)).toBe("user");
+    expect(classifyErrorKind("FIELD_NOT_EMPTY", null)).toBe("user");
     expect(classifyErrorKind("RATE_LIMITED", 500)).toBe("dependency");
     expect(classifyErrorKind("PROVIDER_QUOTA", null)).toBe("dependency");
     expect(classifyErrorKind("23505", 404)).toBe("user");

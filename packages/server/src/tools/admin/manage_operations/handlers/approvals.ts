@@ -1374,10 +1374,6 @@ export async function handleApprove(
 		}, "NOT_FOUND");
 	}
 
-	// Approval must not reinterpret a pending run under a newer contract.
-	const contractError = await heldRunContractError(sql, ctx.organizationId, pendingRun, resolved);
-	if (contractError) return withFailureCode({ error: contractError.message }, contractError.code);
-
 	const adapter = ownerReviewAdapter(pendingRun.connector_key, pendingRun.action_key);
 	const original = pendingRun.action_input ?? {};
 	const review = adapter && verifiedOwnerReview(adapter, ctx.organizationId, pendingRun.connection_id, original, pendingRun.run_metadata);
@@ -1398,6 +1394,12 @@ export async function handleApprove(
 	// Web cards echo the displayed fields; chat buttons send only the run id.
 	// Neither is an edit. Retain the original request for policy and retries.
 	const edit = review ? undefined : args.input;
+	// Approval must not reinterpret a pending run under a newer contract, and
+	// the input it releases (the reviewer's edit, else the saved one) must be
+	// one the pinned device serves.
+	const approvedInput = edit ?? pendingRun.action_input ?? {};
+	const contractError = await heldRunContractError(sql, ctx.organizationId, pendingRun, resolved, approvedInput);
+	if (contractError) return withFailureCode({ error: contractError.message }, contractError.code);
 	// Recheck the persisted requesting principal, not the human approver,
 	// guardrails included, before any (possibly edited) input is dispatched.
 	// No transaction is open yet, so the connector may be asked who sees it,
@@ -1456,7 +1458,6 @@ export async function handleApprove(
 		return withFailureCode({ error: `${why} The approval was cancelled.`, policy: explanation }, "PERMISSION");
 	}
 
-	const approvedInput = edit ?? pendingRun.action_input ?? {};
 	const validationError = validateOperationInput(
 		resolved.operation,
 		approvedInput,

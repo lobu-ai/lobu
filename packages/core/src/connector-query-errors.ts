@@ -54,6 +54,18 @@ export type ToolErrorCode =
    * UPSTREAM_UNAVAILABLE, not this.
    */
   | "ACTION_FAILED"
+  /**
+   * A browser ref action's ref no longer resolves: the page re-rendered or
+   * navigated, or a newer snapshot replaced it. Take a fresh accessibility
+   * snapshot and act on its ref (HTTP 422).
+   */
+  | "STALE_REF"
+  /**
+   * `type_ref` with `require_empty` met a field that already holds text or
+   * embedded content, so nothing was typed. Leave the field alone, or clear it
+   * deliberately before typing (HTTP 422).
+   */
+  | "FIELD_NOT_EMPTY"
   // ── transient: the same call may succeed on retry ──
   /** Upstream throttled the request (HTTP 429 / too many requests). */
   | "RATE_LIMITED"
@@ -116,6 +128,15 @@ export const TOOL_ERRORS: Record<ToolErrorCode, ToolErrorSpec> = {
     retryable: false,
     message:
       "The action ran and its target refused it; change the input or the target's state before retrying.",
+  },
+  STALE_REF: {
+    retryable: false,
+    message:
+      "The element reference no longer resolves; take a new accessibility snapshot and use its ref.",
+  },
+  FIELD_NOT_EMPTY: {
+    retryable: false,
+    message: "The field already holds content, so nothing was typed.",
   },
   RATE_LIMITED: {
     retryable: true,
