@@ -258,6 +258,14 @@ function transformCorePublish(pkg) {
 }
 
 function transformCliPublish(pkg) {
+  // npm can silently select an obsolete release on an unpinned install if
+  // latest's engines.node excludes the host. Publish the runtime requirement
+  // separately for update notices. bin/lobu.js checks it before loading dist.
+  // The workspace and the separately packed native runtimes keep their gate.
+  pkg.lobuRuntimeNode = pkg.engines.node;
+  delete pkg.engines.node;
+  if (!Object.keys(pkg.engines).length) delete pkg.engines;
+
   // Carry the repository's Ora patch through npm installs without install hooks.
   // npm links local packages without installing their dependencies.
   const ora = JSON.parse(

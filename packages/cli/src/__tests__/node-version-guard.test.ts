@@ -93,11 +93,14 @@ describe("bin/lobu.js Node gate", () => {
   // installed. defineProperty is required — process.versions.node is read-only.
   const binEntry = join(import.meta.dir, "..", "..", "bin", "lobu.js");
 
-  test("exits non-zero with an explicit message on Node 25", () => {
+  test.each([
+    "20.19.2",
+    "25.9.0",
+  ])("rejects Node %s before importing the CLI", (version) => {
     const proc = spawnSync(NODE, [binEntry, "--version"], {
       env: {
         ...process.env,
-        NODE_OPTIONS: `--require ${spoofPreload("25.9.0")}`,
+        NODE_OPTIONS: `--require ${spoofPreload(version)}`,
       },
       encoding: "utf8",
     });
@@ -105,7 +108,7 @@ describe("bin/lobu.js Node gate", () => {
 
     // The explicit, actionable message — NOT the raw undici crash.
     expect(out).toContain("Node.js 26.x");
-    expect(out).toContain("25.9.0");
+    expect(out).toContain(version);
     expect(out).not.toContain("File is not defined");
     expect(proc.status).not.toBe(0);
   });
@@ -324,6 +327,8 @@ describe("server.bundle.mjs Node gate (direct `node bundle` path)", () => {
     import.meta.dir,
     "..",
     "..",
+    "..",
+    "server",
     "dist",
     "server.bundle.mjs"
   );

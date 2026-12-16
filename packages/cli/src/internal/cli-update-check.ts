@@ -66,6 +66,7 @@ export async function checkForCliUpdate(
     if (!response.ok) return null;
     const manifest = (await response.json()) as {
       version?: unknown;
+      lobuRuntimeNode?: unknown;
       engines?: { node?: unknown };
     } | null;
     const latest =
@@ -74,7 +75,8 @@ export async function checkForCliUpdate(
     // A release can raise its Node requirement, and the CLI refuses to start
     // on any other Node. Name both, so nobody installs a CLI this machine's
     // Node can't run and takes the daemon down with it.
-    const engine = manifest?.engines?.node;
+    // Older releases advertised the runtime constraint on the launcher itself.
+    const engine = manifest?.lobuRuntimeNode ?? manifest?.engines?.node;
     const node =
       typeof engine === "string"
         ? `; ${latest} needs Node ${engine} and this machine runs Node ${nodeVersion}`
