@@ -203,6 +203,7 @@ export function buildFinalSelect(opts: {
   extraColumns?: string;
   orderBy: string;
   excludeOperationalTrail?: boolean;
+  keepEmptyPageTotal?: boolean;
 }): string {
   const classificationCol = opts.withClassifications
     ? CLASSIFICATION_COLUMNS_SQL
@@ -218,7 +219,7 @@ export function buildFinalSelect(opts: {
         tm.depth,
 ${CONTEXT_CASE_SQL}
       FROM result_set rs
-      JOIN current_event_records f ON f.id = rs.id${joins}
+      ${opts.keepEmptyPageTotal ? 'LEFT JOIN' : 'JOIN'} current_event_records f ON f.id = rs.id${joins}
 ${parentRootJoinsSql(opts.excludeOperationalTrail ?? false)}
       ORDER BY ${opts.orderBy}`;
 }

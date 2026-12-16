@@ -599,12 +599,13 @@ export async function searchContentBySingleQuery(
   // and scans the same payload once for matching and again for ranking.
   // OFFSET 0 keeps that cheap lateral projection from being flattened back
   // into its consumers. Text-only searches keep their indexable predicate.
-  const scoringJoins = hasEmbedding ? `
+  const chunkScoreJoin = `
         CROSS JOIN LATERAL (
           SELECT MAX(1 - (emb.embedding <=> ${vecParam})) AS best_sim
           FROM event_embeddings emb
           WHERE emb.event_id = f.id AND ${modelScopeFor('emb')}
-        ) chunk_score
+        ) chunk_score`;
+  const scoringJoins = hasEmbedding ? `${chunkScoreJoin}
         CROSS JOIN LATERAL (
           SELECT (LENGTH($1) > 0 AND ${substringMatchFor('f')}) AS substring_match
           OFFSET 0
@@ -666,8 +667,10 @@ export async function searchContentBySingleQuery(
           COALESCE(ranked.keyword_score / (ranked.keyword_score + ${KEYWORD_RANK_HALF}), 0) AS keyword_rank
         FROM (
           SELECT src.*,
-            (SELECT SUM(qw.weight * ts_rank(src.search_tsv, qw.query, ${lengthNormalization}))
-              FROM query_words qw) AS keyword_score
+            CASE WHEN src.search_tsv IS NOT NULL THEN (
+              SELECT SUM(qw.weight * ts_rank(src.search_tsv, qw.query, ${lengthNormalization}))
+              FROM query_words qw
+            ) END AS keyword_score
           FROM ${source} src
           OFFSET 0
         ) ranked
@@ -732,7 +735,9 @@ export async function searchContentBySingleQuery(
       : `${combinedScoreExpr} DESC, ${innerScoreTiebreaker}`;
   }
 
+  const keepEmptyPageTotal = includeTotal && !useDateFeed;
   const searchFinalSelect = buildFinalSelect({
+    keepEmptyPageTotal,
     withClassifications: !!needClassifications,
     extraColumns: searchExtraColumns + (options.include_recall_snippet
       ? `, ${RECALL_SNIPPET_SQL} AS recall_snippet`
@@ -769,15 +774,15 @@ export async function searchContentBySingleQuery(
   // (`useCandidatePath`, decided above.)
   let searchCandidatesCteSql = '';
   let substringCandidateSql: string | undefined;
-  if (useCandidatePath) {
-    // Optional keyword and substring inputs follow the offset parameter.
-    // (useDateFeed is false here, so there is no cursor block before it).
-    const tsqueryParamIdx = offsetParamIdx + 1;
-    const candidateFilterJoins = `LEFT JOIN connections c ON c.id = f.connection_id
+  const filterJoins = `LEFT JOIN connections c ON c.id = f.connection_id
           LEFT JOIN automation_run_events iwf
             ON iwf.event_id = f.id
             AND ($6::int IS NOT NULL)
             AND iwf.run_id = $6::int`;
+  if (useCandidatePath) {
+    // Optional keyword and substring inputs follow the offset parameter.
+    // (useDateFeed is false here, so there is no cursor block before it).
+    const tsqueryParamIdx = offsetParamIdx + 1;
     const branches: string[] = [];
     // Count a bounded eligibility window, not workspace history or a planner
     // estimate. Visibility and every recall filter apply before the probe cap,
@@ -786,7 +791,7 @@ export async function searchContentBySingleQuery(
     const vectorScopeCtes = `vector_scope AS MATERIALIZED (
         SELECT f.id
         FROM current_event_records f
-        ${candidateFilterJoins}
+        ${filterJoins}
         WHERE ${standardFiltersSQL}
         LIMIT ${EXACT_RECALL_SCOPE_LIMIT + 1}
       ),
@@ -824,7 +829,7 @@ export async function searchContentBySingleQuery(
             JOIN LATERAL (
               SELECT f.id
               FROM current_event_records f
-              ${candidateFilterJoins}
+              ${filterJoins}
               WHERE f.id = emb.event_id AND ${standardFiltersSQL}
               OFFSET 0
             ) visible_event ON true
@@ -843,7 +848,7 @@ export async function searchContentBySingleQuery(
       // on the same events scan instead of joining events to itself.
       const textCandidates = (idSql: string, matchSql: string, orderSql: string) => `SELECT ${idSql} AS id
             FROM current_event_records f
-            ${candidateFilterJoins}
+            ${filterJoins}
             WHERE ${matchSql}
               AND ${standardFiltersSQL}
             ORDER BY ${orderSql}
@@ -861,7 +866,7 @@ export async function searchContentBySingleQuery(
             SELECT f.id, ${SAVED_KNOWLEDGE_SQL} AS saved,
               ts_rank_cd(f.search_tsv, ${tsq}, ${lengthNormalization}) AS relevance
             FROM current_event_records f
-            ${candidateFilterJoins}
+            ${filterJoins}
             WHERE f.search_tsv @@ ${tsq} AND ${standardFiltersSQL}
           )
           (SELECT id FROM lexical_hits ORDER BY relevance DESC, id DESC LIMIT ${CANDIDATE_VECTOR_LIMIT})
@@ -898,13 +903,42 @@ export async function searchContentBySingleQuery(
         FROM current_event_records f
         ${candidateJoin}
         ${scoringJoins}
-        LEFT JOIN connections c ON c.id = f.connection_id
-        LEFT JOIN automation_run_events iwf
-          ON iwf.event_id = f.id
-          AND ($6::int IS NOT NULL)
-          AND iwf.run_id = $6::int
+        ${filterJoins}
         WHERE ${whereSql}`;
-  const exactFilteredIdsBody = filteredIdsSelect(searchWhereSQL);
+  // An OR between the lateral score and the text predicates forces a payload
+  // scan and a chunk lookup on every scoped row. Let each text index find its
+  // own hits: a keyword match needn't decompress the body to check a phrase.
+  // The full join keeps overlaps once. The semi-join adds each vector-only
+  // event once, regardless of chunk count. All three use the same filters.
+  const indexedHybrid = hasEmbedding && includeTotal && !useCandidatePath && !useDateFeed &&
+    !collapseIdentical && options.organization_id != null && entityId == null && options.agent_id == null;
+  const hitColumns = `f.id, f.occurred_at, f.created_at, ${SAVED_KNOWLEDGE_SQL} AS saved`;
+  const scopedHits = (match: string, extra = '') => `SELECT ${hitColumns}${extra}
+            FROM current_event_records f
+            ${filterJoins}
+            WHERE LENGTH($1) > 0 AND ${match} AND ${standardFiltersSQL}`;
+  const exactFilteredIdsBody = indexedHybrid ? `
+        WITH text_hits AS MATERIALIZED (
+          SELECT id, COALESCE(k.occurred_at, s.occurred_at) AS occurred_at,
+            COALESCE(k.created_at, s.created_at) AS created_at, COALESCE(k.saved, s.saved) AS saved,
+            k.search_tsv, s.id IS NOT NULL AS substring_match
+          FROM (${scopedHits(`${textDocumentExpr} @@ ${queryTsquery}`, ', f.search_tsv')}) k
+          FULL JOIN (${scopedHits(substringMatchFor('f'))}) s USING (id)
+        )
+        SELECT f.*, chunk_score.best_sim
+        FROM (
+          SELECT t.*, true AS text_hit FROM text_hits t
+          UNION ALL
+          SELECT ${hitColumns}, NULL::tsvector, false, false
+          FROM current_event_records f
+          ${filterJoins}
+          WHERE ${standardFiltersSQL}
+            AND NOT EXISTS (SELECT 1 FROM text_hits t WHERE t.id = f.id)
+            AND EXISTS (SELECT 1 FROM event_embeddings e WHERE e.event_id = f.id AND ${modelScopeFor('e')})
+        ) f
+        ${chunkScoreJoin}
+        WHERE f.text_hit OR chunk_score.best_sim >= ${minSimilarityParam}`
+    : filteredIdsSelect(searchWhereSQL);
   // A score search ranks every matched row, so each one gets a keyword rank.
   const matchedIdsCteSql = `matched_ids AS (
         ${
@@ -976,17 +1010,19 @@ export async function searchContentBySingleQuery(
   const selectionOrder = mixSaved ? 'fi.priority' : resultSetOrderBy;
   const nonDateResultSetSql = includeTotal
     ? `result_set AS (
-        SELECT
-          fi.id,
-          ${textRankExpr} as text_rank,
-          ${similarityExpr} as similarity,
-          ${combinedScoreExpr} as combined_score,
-          (SELECT total_count FROM full_count) as total_count,
-          NULL::bigint as cursor_fetched_count
-        FROM ${rankedSource} fi
-        ORDER BY ${selectionOrder}
-        LIMIT $${limitParamIdx}
-        OFFSET $${offsetParamIdx}
+        SELECT page.*, fc.total_count, NULL::bigint AS cursor_fetched_count
+        FROM full_count fc
+        LEFT JOIN (
+          SELECT
+            fi.id,
+            ${textRankExpr} AS text_rank,
+            ${similarityExpr} AS similarity,
+            ${combinedScoreExpr} AS combined_score
+          FROM ${rankedSource} fi
+          ORDER BY ${selectionOrder}
+          LIMIT $${limitParamIdx}
+          OFFSET $${offsetParamIdx}
+        ) page ON true
       )`
     : `result_probe AS (
         SELECT
@@ -1115,26 +1151,11 @@ export async function searchContentBySingleQuery(
     queryParams.push(pgTextArray(ids ?? []));
   }
 
-  const rawRows: any[] = await read(querySQL, queryParams);
-
-  let emptyPageTotal: number | null = null;
-  if (includeTotal && !useDateFeed && rawRows.length === 0 && effectiveOffset > 0) {
-    // The candidate path takes an offset only without a total, so this block
-    // only ever runs on the exact path: no search_candidates CTE, and params
-    // end before the cursor/limit/offset tail.
-    const countSQL = `
-      WITH RECURSIVE ${matchedIdsCteSql}
-      SELECT COUNT(*) as total_count FROM matched_ids`;
-    const countParams = queryParams.slice(0, cursorBaseParamIdx - 1);
-    const countRows = await boundedQuery(sql, countSQL, countParams, exactRead);
-    emptyPageTotal = parseInt(String(countRows[0]?.total_count ?? '0'), 10);
-  }
-
-  const total = !includeTotal
-    ? null
-    : rawRows.length > 0
-      ? parseInt(String(rawRows[0].total_count ?? '0'), 10)
-      : (emptyPageTotal ?? 0);
+  const rows: any[] = await read(querySQL, queryParams);
+  const total = includeTotal ? parseInt(String(rows[0]?.total_count ?? '0'), 10) : null;
+  // An offset beyond the last hit still returns the count from that same
+  // snapshot. The null side of the left join is never a content record.
+  const rawRows = keepEmptyPageTotal && rows[0]?.id == null ? [] : rows;
   const content = needClassifications
     ? deduplicateWithClassifications(rawRows)
     : (rawRows as any as ContentSearchResult[]);
