@@ -29,6 +29,8 @@ import {
 import { queueAgentAsk } from "../../notifications/ask";
 import { post } from "../setup/test-helpers";
 import { manageOperations } from "../../tools/admin/manage_operations";
+import { getApproval, resolveApproval } from "../../tools/mcp_app";
+import { getMcpResultMeta } from "../../tools/mcp-result-meta";
 import type { ToolContext } from "../../tools/registry";
 import { createAuthProfile } from "../../utils/auth-profiles";
 import { insertEvent } from "../../utils/insert-event";
@@ -42,6 +44,7 @@ import {
 	createTestAgent,
 	createTestConnection,
 	createTestConnectorDefinition,
+	createTestOAuthClient,
 	createTestOrganization,
 	ownerToolContext,
 	seedOwnerContext,
@@ -488,6 +491,17 @@ describe("approval-run transition atomicity", () => {
 			action: "execute", connection_id: mail.id, operation_key: "reply", input, idempotency_key,
 		}, {} as Env, humanCtx) as Promise<{ run_id: number; status: string }>;
 		const session: ToolContext = { ...humanCtx, tokenType: "session", scopes: [...SCOPE_CHECK_NOT_APPLICABLE] };
+		const client = await createTestOAuthClient({ redirect_uris: ["https://chat.example.test/oauth/callback"] });
+		const hostedCtx: ToolContext = {
+			...humanCtx, clientId: client.client_id, mcpSessionId: "gmail-owner-app-session",
+			authorizationGrantType: "authorization_code",
+		};
+		const appContext = async (run_id: number): Promise<ToolContext> => {
+			const view = await getApproval({ run_id }, {} as Env, hostedCtx);
+			const capability = getMcpResultMeta(view)?.["lobu/approval-capability"];
+			expect(typeof capability).toBe("string");
+			return { ...hostedCtx, mcpAppApprovalCapability: capability as string };
+		};
 		const approve = (run_id: number, ctx = session, edit?: Record<string, unknown>) =>
 			manageOperations({ action: "approve", run_id, input: edit }, {} as Env, ctx) as Promise<{ approved?: boolean; error?: string }>;
 		const queued = await queue("reply-1");
@@ -504,7 +518,8 @@ describe("approval-run transition atomicity", () => {
 		const admin = await createTestUser({});
 		await addUserToOrganization(admin.id, orgId, "admin");
 		const otherAdmin = { ...session, userId: admin.id, memberRole: "admin" } as ToolContext;
-		expect((await approve(id, humanCtx)).approved).not.toBe(true);
+		expect((await approve(id, hostedCtx)).approved).not.toBe(true);
+		expect(await manageOperations({ action: "reject", run_id: id }, {} as Env, hostedCtx)).toHaveProperty("error");
 		expect((await approve(id, otherAdmin)).approved).not.toBe(true);
 		expect(await manageOperations({ action: "reject", run_id: id }, {} as Env, otherAdmin)).toHaveProperty("error");
 		expect(await manageOperations({
@@ -513,6 +528,11 @@ describe("approval-run transition atomicity", () => {
 		expect((await approve(id, { ...session, clientId: "delegated" })).approved).not.toBe(true);
 		expect((await approve(id, session, { ...input, body: "Changed" })).approved).not.toBe(true);
 		expect((await approve(id, session, { ...card.interaction_input, to: "other@example.com" })).approved).not.toBe(true);
+		const rejected = await queue("reply-app-reject");
+		await resolveApproval({ run_id: rejected.run_id, decision: "reject" }, {} as Env, await appContext(rejected.run_id));
+		const [rejectedRun] = await sql`SELECT approval_status, status FROM runs WHERE id = ${rejected.run_id}`;
+		expect(rejectedRun).toMatchObject({ approval_status: "rejected", status: "cancelled" });
+		expect((await currentApprovalCard(rejected.run_id, orgId))?.interaction_status).toBe("rejected");
 		replyParent = "changed";
 		expect((await queue("reply-1")).run_id).toBe(id);
 		expect((await approve(id)).approved).not.toBe(true);
@@ -525,10 +545,12 @@ describe("approval-run transition atomicity", () => {
 		const fresh = await queue("reply-2");
 		const [freshCard] = await sql`SELECT interaction_input FROM current_event_records
 			WHERE run_id = ${fresh.run_id} AND interaction_type = 'approval' AND semantic_type = 'operation'`;
-		const owner = { ...session, memberRole: "member" } as ToolContext;
-		const click = () => approve(fresh.run_id, owner, freshCard.interaction_input);
+		const owner = { ...await appContext(fresh.run_id), memberRole: "member" } as ToolContext;
+		const click = () => resolveApproval({
+			run_id: fresh.run_id, decision: "approve", input: freshCard.interaction_input,
+		}, {} as Env, owner);
 		const outcomes = await Promise.allSettled([click(), click()]);
-		expect(outcomes.filter(outcome => outcome.status === "fulfilled" && outcome.value.approved)).toHaveLength(1);
+		expect(outcomes.filter(outcome => outcome.status === "fulfilled")).toHaveLength(1);
 		expect((await queue("reply-2")).run_id).toBe(fresh.run_id);
 		const worker = {
 			headers: { authorization: "Bearer test-approval-fleet" },

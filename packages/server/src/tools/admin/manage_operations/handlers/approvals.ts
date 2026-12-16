@@ -1388,7 +1388,9 @@ export async function handleApprove(
 				stableJson(args.input) !== stableJson(review.fields))) {
 			return withFailureCode({ error: staleReview }, "VALIDATION");
 		}
-		if (review.owner !== ctx.userId || ctx.tokenType !== "session" || !ctx.isAuthenticated) {
+		// Hosted app cards retain their OAuth token type after capability
+		// verification; use the same human-decision gate as every approval.
+		if (review.owner !== ctx.userId || !isHumanDecision(ctx) || !ctx.isAuthenticated) {
 			return withFailureCode({ error: "Only the connection owner can approve this operation." }, "PERMISSION");
 		}
 	}
@@ -1831,7 +1833,7 @@ export async function handleReject(
 				AND approval_status = 'pending'
 				AND run_type = 'action'
 				AND (NOT COALESCE(run_metadata ? 'owner_review', false) OR
-					(${ctx.tokenType === 'session' && ctx.isAuthenticated} AND ${runDeciderUserIdSql(tx)} = ${ctx.userId}))
+					(${isHumanDecision(ctx) && ctx.isAuthenticated} AND ${runDeciderUserIdSql(tx)} = ${ctx.userId}))
 				AND ${approvalDeadlineOpen(tx)}
 			RETURNING id, action_key
 		`;
