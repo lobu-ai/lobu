@@ -3758,6 +3758,33 @@ describe("prepare_comment helpers", () => {
     expect(result.comments_scanned).toBe(1);
   });
 
+  test("verifyLinkedInStagedComment reports a page throw while scraping as the reason", async () => {
+    const dispatcher = {
+      dispatch: async (key: string, input: Record<string, unknown>) => {
+        if (key === "navigate") {
+          return {
+            tab_id: 3,
+            current_url:
+              "https://www.linkedin.com/feed/update/urn:li:activity:7312345678901234567",
+          };
+        }
+        if (key === "evaluate" && !String(input.expression).includes("load more comments")) {
+          // Like the host: a page throw fails the evaluate step.
+          throw new Error("TypeError: synthetic scrape failure");
+        }
+        return {};
+      },
+    };
+    const result = await verifyLinkedInStagedComment(dispatcher, {
+      postUrl: "7312345678901234567",
+      body: "the staged draft",
+      focus: false,
+    });
+    expect(result.verified).toBe(false);
+    expect(result.reason).toBe("TypeError: synthetic scrape failure");
+    expect(result.comments_scanned).toBe(0);
+  });
+
   test("prepareLinkedInComment stages via evaluate (primary) and never clicks Post", async () => {
     const log: Array<{ key: string; input: Record<string, unknown> }> = [];
     let evaluateCalls = 0;

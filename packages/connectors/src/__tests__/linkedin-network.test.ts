@@ -387,7 +387,8 @@ ${options.emailRequired ? '<label>Email <input name="email" type="email"></label
         try {
           return { value: await win.eval(input.expression) };
         } catch (error) {
-          return { exception: error instanceof Error ? error.message : String(error) };
+          // Like the host: a page throw fails the evaluate step.
+          throw new Error(String(error));
         }
       }
       if (key === "close_tab") return {};
@@ -714,6 +715,7 @@ test(
       ["set_follow", { target_url: COMPANY, following: true }],
       ["list_sent_invitations", {}],
     ] as const) {
+      // The page throws, so the failed evaluate step is the action's error.
       const result = await li.run(action, input);
       expect(result.success).toBe(false);
       expect(result.error).toContain("not the connected account");

@@ -528,23 +528,14 @@ async function evaluate<T>(
   tabId: number,
   request: LinkedInNetworkRequest
 ): Promise<T> {
-  const result = await browser.dispatch<{ value?: T; exception?: unknown }>(
-    "evaluate",
-    {
-      tab_id: tabId,
-      expression: buildLinkedInNetworkExpression(request),
-      allowed_origins: LINKEDIN_ALLOWED_ORIGINS,
-    }
-  );
-  if (result.exception || !result.value) {
-    // The page's own message already quotes its variable parts; quoting it
-    // again would make error grouping treat every failure as the same value.
-    const detail =
-      typeof result.exception === "string"
-        ? result.exception.replace(/^Error: /, "")
-        : JSON.stringify(result.exception ?? "empty response");
-    throw new Error(`LinkedIn ${request.op} failed: ${detail}`);
-  }
+  // A page throw fails the evaluate step, so dispatch rejects with its message.
+  const result = await browser.dispatch<{ value?: T }>("evaluate", {
+    tab_id: tabId,
+    expression: buildLinkedInNetworkExpression(request),
+    allowed_origins: LINKEDIN_ALLOWED_ORIGINS,
+  });
+  if (!result.value)
+    throw new Error(`LinkedIn ${request.op} failed: "empty response"`);
   return result.value;
 }
 

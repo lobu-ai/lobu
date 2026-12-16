@@ -2666,27 +2666,15 @@ export async function verifyLinkedInStagedComment(
 
   let comments: ScrapedComment[] = [];
   try {
+    // A page throw fails the evaluate step; the catch below reports it.
     const scrape = await dispatcher.dispatch<{
       value?: { comments?: unknown; count?: number };
-      exception?: string;
     }>("evaluate", {
       tab_id: tabId,
       expression: buildScrapeCommentsExpression(),
       await_promise: true,
       ...chromeOriginsInput(),
     });
-    if (scrape.exception) {
-      return {
-        verified: false,
-        post_url: postUrl,
-        body,
-        tab_id: tabId,
-        comments_scanned: 0,
-        reason: `scrape_exception: ${scrape.exception}`,
-        message:
-          "Could not scrape comments on the page. Open the post in Chrome and confirm the comment is visible.",
-      };
-    }
     const raw = scrape.value?.comments;
     if (Array.isArray(raw)) {
       comments = raw.filter(
@@ -3917,7 +3905,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
             reason: {
               type: "string",
               description:
-                "Present whenever verification did not succeed: why (e.g. missing_durable_post_id, no_matching_comment, no_comments_visible, scrape_exception).",
+                "Present whenever verification did not succeed: why (e.g. missing_durable_post_id, no_matching_comment, no_comments_visible).",
             },
             post_url: { type: "string" },
             body: { type: "string" },
