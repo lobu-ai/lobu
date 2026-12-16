@@ -74,12 +74,13 @@ describe('saveContent supported event formats', () => {
       payload_data: data, attachments, source_url: 'https://example.test/report',
     });
     const [stored] = await getTestDb()`
-      SELECT payload_type, payload_text, payload_data, payload_template, attachments, author_name
+      SELECT payload_type, payload_text, payload_data, payload_template, attachments, author_name,
+             origin_type
       FROM events WHERE id = ${result.id}
     `;
     expect(stored).toMatchObject({
       payload_type: 'markdown', payload_data: data, payload_template: null,
-      attachments, author_name: 'Synthetic author',
+      attachments, author_name: 'Synthetic author', origin_type: 'saved_memory',
     });
   });
 
@@ -410,11 +411,13 @@ describe('saveContent supported event formats', () => {
       )) as { id: number };
       expect(second.id).toBeGreaterThan(first.id);
 
-      const rows = await getTestDb()<{ id: number; client_id: string | null }>`
-        SELECT id, client_id FROM events WHERE id IN (${first.id}, ${second.id}) ORDER BY id
+      const rows = await getTestDb()<{ id: number; client_id: string | null; origin_type: string | null }>`
+        SELECT id, client_id, origin_type FROM events WHERE id IN (${first.id}, ${second.id}) ORDER BY id
       `;
       expect(rows).toHaveLength(2);
       expect(rows.every((row) => row.client_id === null)).toBe(true);
+      // An edit is a new saved version, stamped like the first.
+      expect(rows.map((row) => row.origin_type)).toEqual(['saved_memory', 'saved_memory']);
     });
   });
   it('infers no relationships from names in the saved text', async () => {

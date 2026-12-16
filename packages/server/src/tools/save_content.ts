@@ -60,6 +60,7 @@ import { withTurnIdempotencyKey } from './turn-write-idempotency';
 import { withValidatedArgs } from './validate-args';
 import { buildEventViewUrl } from './view-urls';
 import { eventClientId } from '../auth/event-client-id';
+import { SAVED_MEMORY_ORIGIN_TYPE } from '../utils/saved-memory-origin';
 
 // Leave headroom below the 512 KiB MCP App snapshot ceiling for the receipt,
 // tool name, and snapshot envelope. Larger events remain exactly readable by
@@ -726,6 +727,7 @@ async function saveContentImpl(
         entityIds: finalEntityIds,
         organizationId: ctx.organizationId,
         originId: externalId,
+        originType: SAVED_MEMORY_ORIGIN_TYPE,
         title: args.title,
         payloadType,
         content: args.content ?? null,
