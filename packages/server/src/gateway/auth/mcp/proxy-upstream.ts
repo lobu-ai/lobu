@@ -17,9 +17,13 @@ import {
 	parseJsonRpcResponse,
 } from "../../../mcp-proxy/http-response.js";
 import {
+	EgressDispatcher,
 	fetchPublicUrl,
 	isInternalUrl,
+	parseExemptHosts,
+	resolveEgressAddresses,
 } from "@lobu/connector-worker/egress";
+import { isCloudMode } from "../../../utils/cloud-mode.js";
 import {
 	buildSessionKey,
 	buildUpstreamHeaders,
@@ -30,6 +34,29 @@ import {
 } from "./proxy-shared.js";
 
 const logger = createLogger("mcp-proxy");
+
+function operatorHttpExemptHosts(): string[] {
+	if (isCloudMode()) return [];
+	return parseExemptHosts(
+		process.env.LOBU_HTTP_EGRESS_ALLOW_HOSTS,
+		"LOBU_HTTP_EGRESS_ALLOW_HOSTS",
+	);
+}
+
+let cachedExemptHostsKey: string | null = null;
+let cachedOperatorDispatcher: EgressDispatcher | undefined;
+
+function operatorEgressDispatcher(): EgressDispatcher | undefined {
+	const exemptHosts = operatorHttpExemptHosts();
+	const key = JSON.stringify(exemptHosts);
+	if (key !== cachedExemptHostsKey) {
+		cachedExemptHostsKey = key;
+		cachedOperatorDispatcher = exemptHosts.length > 0
+			? new EgressDispatcher({ exemptHosts })
+			: undefined;
+	}
+	return cachedOperatorDispatcher;
+}
 
 /**
  * An MCP upstream's HTTP 4xx: the upstream refused this caller or request (an
@@ -105,7 +132,19 @@ export async function ssrfBlockResponse(
 	mcpId: string,
 	agentId: string,
 ): Promise<Response | null> {
-	if (httpServer.internal || !(await isInternalUrl(httpServer.upstreamUrl))) {
+	if (httpServer.internal) return null;
+	const exemptHosts = operatorHttpExemptHosts();
+	if (exemptHosts.length > 0) {
+		try {
+			await resolveEgressAddresses(new URL(httpServer.upstreamUrl).hostname, {
+				exemptHosts,
+			});
+			return null;
+		} catch {
+			// Not reachable under the exemption policy; the block-private guard below decides.
+		}
+	}
+	if (!(await isInternalUrl(httpServer.upstreamUrl))) {
 		return null;
 	}
 	logger.warn("Blocked SSRF attempt to internal URL", {
@@ -271,7 +310,7 @@ export class McpUpstreamClient {
 			};
 			response = httpServer.internal
 				? await fetch(httpServer.upstreamUrl, request)
-				: await fetchPublicUrl(httpServer.upstreamUrl, request);
+				: await fetchPublicUrl(httpServer.upstreamUrl, request, operatorEgressDispatcher());
 		} catch (error) {
 			const normalized = normalizeMcpAbortError(error, abortScope.signal);
 			abortScope.cleanup();
