@@ -374,9 +374,16 @@ describe('getContent > a datetime `until` bounds at its instant', () => {
         })
       ).id;
     }
+    // Its storage time falls inside the window, but the event has no
+    // occurrence time. A workspace search must not silently substitute it.
+    await getTestDb()`
+      INSERT INTO events (organization_id, semantic_type, payload_text, occurred_at, created_at)
+      VALUES (${org.id}, 'content', 'quarterly ledger reconciliation undated', NULL, ${at.noon})
+    `;
   });
 
   const shapes = [
+    ['workspace text search', { entity_id: undefined, query: 'ledger reconciliation' }],
     ['the chronological list', { sort_by: 'date', sort_order: 'desc' }],
     ['text search', { query: 'ledger reconciliation' }],
     ['the superseded read', { include_superseded: true }],

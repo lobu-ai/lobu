@@ -316,6 +316,18 @@ describe('activity feed queries stay organization-bounded', () => {
       });
       expect(pastEnd).toMatchObject({ total: 6, content: [], page: { has_more: false } });
       expect(statements.filter((s) => s.query.includes('event_embeddings'))).toHaveLength(1);
+
+      // An occurrence window of 20 minutes contains the six hits. The
+      // stored dates are 60 days old, so created_at alone cannot bound it.
+      const windowed: CapturedQuery[] = [];
+      const recent = await searchContentBySingleQuery(capturingClient(sql, windowed), 'corp', {
+        ...options, include_total: true, since: new Date(Date.now() - 20 * 60_000).toISOString(),
+      });
+      expect(recent.total).toBe(result.total);
+      expect(recent.content.map((row) => row.id)).toEqual(result.content.map((row) => row.id));
+      const recentQuery = windowed.find((s) => s.query.includes('event_embeddings'));
+      if (!recentQuery) throw new Error('windowed search query missing');
+      expect(rowsRead(await planOf(recentQuery, true))).toBeLessThan(300);
     } finally {
       await sql`DELETE FROM event_embeddings WHERE event_id IN (
         SELECT id FROM events WHERE organization_id = ${feedOrgId}

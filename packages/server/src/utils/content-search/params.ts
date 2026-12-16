@@ -116,7 +116,7 @@ export function buildStandardWhereSql(
  * non-NULL occurred_at is its own COALESCE) and is what lets the index bound
  * the ordered scan to the window instead of filtering the org's whole history.
  */
-const EFFECTIVE_AT_SQL = 'COALESCE(f.occurred_at, f.created_at)';
+export const EFFECTIVE_AT_SQL = 'COALESCE(f.occurred_at, f.created_at)';
 
 /**
  * The redundant `since`/`until` restatement on EFFECTIVE_AT_SQL, for the date
