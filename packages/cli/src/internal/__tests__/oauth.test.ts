@@ -358,6 +358,23 @@ describe("oauth", () => {
   });
 
   describe("pollDeviceToken", () => {
+    test.each([
+      { access_token: "   " },
+      { access_token: "invalid\r\nheader" },
+      { access_token: "expired", expires_in: 0 },
+      { access_token: "expired", expires_in: -1 },
+      { access_token: "invalid-lifetime", expires_in: "unknown" },
+    ])("rejects an unusable replacement grant %j", async (response) => {
+      setFetch(() => jsonResponse(response));
+      await expect(
+        pollDeviceToken(
+          "https://issuer.example.com/token",
+          { clientId: "c" },
+          "device-code"
+        )
+      ).rejects.toMatchObject({ code: "invalid_token_response" });
+    });
+
     test("returns complete with parsed tokens on success", async () => {
       setFetch(() =>
         jsonResponse({

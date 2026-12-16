@@ -532,7 +532,7 @@ describe("lobu daemon", () => {
     const getToken = spyOn(credentials, "getContextToken")
       .mockResolvedValueOnce("oauth-stale-scope")
       .mockResolvedValueOnce("oauth-refreshed-scope");
-    const login = spyOn(loginModule, "loginCommand").mockResolvedValue();
+    const login = spyOn(loginModule, "loginCommand").mockResolvedValue(true);
     const fetchSpy = spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(jsonResponse({ error: "insufficient_scope" }, 403))
       .mockResolvedValueOnce(
@@ -578,7 +578,7 @@ describe("lobu daemon", () => {
     spyOn(credentials, "getContextToken").mockResolvedValue(
       "oauth-installation-login"
     );
-    const login = spyOn(loginModule, "loginCommand").mockResolvedValue();
+    const login = spyOn(loginModule, "loginCommand").mockResolvedValue(true);
     const fetchSpy = spyOn(globalThis, "fetch").mockResolvedValue(
       jsonResponse(
         {
@@ -596,8 +596,7 @@ describe("lobu daemon", () => {
       daemonCommand({ workerId: "headless:test-host" })
     ).rejects.toThrow(/User has no personal org to bind the device to/);
 
-    // `lobu login --force` revokes the stored credential on its way in, so a
-    // 403 that a fresh grant cannot clear must never be retried that way.
+    // A new grant cannot fix this account-level refusal.
     expect(login).not.toHaveBeenCalled();
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(start).not.toHaveBeenCalled();
@@ -612,7 +611,7 @@ describe("lobu daemon", () => {
     delete process.env.WORKER_API_TOKEN;
     spyOn(deviceState, "loadDeviceState").mockResolvedValue(null);
     spyOn(credentials, "getContextToken").mockResolvedValue(null);
-    const login = spyOn(loginModule, "loginCommand").mockResolvedValue();
+    const login = spyOn(loginModule, "loginCommand").mockResolvedValue(true);
     const fetchSpy = spyOn(globalThis, "fetch").mockResolvedValue(
       jsonResponse({})
     );
@@ -695,7 +694,7 @@ describe("lobu daemon", () => {
     const getToken = spyOn(credentials, "getContextToken")
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce("oauth-buremba");
-    const login = spyOn(loginModule, "loginCommand").mockResolvedValue();
+    const login = spyOn(loginModule, "loginCommand").mockResolvedValue(true);
     spyOn(deviceState, "loadDeviceState").mockResolvedValue(null);
     spyOn(deviceState, "saveDeviceState").mockResolvedValue();
     spyOn(deviceWizardModule, "deviceWizard").mockResolvedValue({
