@@ -246,12 +246,14 @@ describe("LinkedIn human-submitted drafts", () => {
     const { document } = page.dom.window;
     document
       .querySelector('[role="button"]')!
-      .addEventListener("click", () =>
+      .addEventListener("click", () => {
+        // Opening the composer routes the tab to /sharing/compose.
+        page.dom.window.history.pushState({}, "", "/sharing/compose");
         document.body.insertAdjacentHTML(
           "beforeend",
           postComposer(restoredDraft)
-        )
-      );
+        );
+      });
     document.execCommand = (_command: string, _show: boolean, text: string) => {
       const lines = text.split("\n");
       const editor = document.activeElement!;

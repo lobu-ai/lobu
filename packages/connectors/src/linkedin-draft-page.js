@@ -25,6 +25,8 @@ export async function fillLinkedInDraft(input, kit) {
         'dialog[open] .tiptap.ProseMirror[contenteditable="true"][role="textbox"]',
       dialog: "dialog",
       attachment: 'input[type="file"]:disabled, [data-attachment-id]',
+      // Opening the composer routes the tab here.
+      composeUrl: "https://www.linkedin.com/sharing/compose",
     },
   };
   const { fail } = kit;
@@ -127,7 +129,9 @@ export async function fillLinkedInDraft(input, kit) {
     if (!dialog || dialog.querySelector(selectors.post.attachment))
       fail("The post composer is not an empty text draft");
   } else fail("Unsupported draft action");
-  if (!editor || location.href !== input.url)
+  const expectedUrl =
+    input.kind === "prepare_post" ? selectors.post.composeUrl : input.url;
+  if (!editor || location.href !== expectedUrl)
     fail("The activated target changed");
   kit.refuseExistingDraft(editor);
   kit.insertDraftText(editor, input.body);
