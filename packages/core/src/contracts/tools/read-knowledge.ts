@@ -270,13 +270,6 @@ export const GetContentSchema = Type.Object({
       default: true,
     })
   ),
-  saved_only: Type.Optional(
-    Type.Boolean({
-      description:
-        "When true, list only memories saved with save_memory (the knowledge.save / save_content path), leaving out connector items, change-log and audit rows, notifications and other platform records. For plain listings: it cannot be combined with query, content_ids, include_superseded, automation_id, indexing_status, view, or record. Pair with sort_by=created to read saved memories in the order they were stored.",
-      default: false,
-    })
-  ),
   include_superseded: Type.Optional(
     Type.Boolean({
       description:

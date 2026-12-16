@@ -58,29 +58,19 @@ function nonListingArgs(args: Partial<GetContentArgs>): string[] {
 }
 
 /**
- * `sort_by=created` and `saved_only` only apply to the plain listing, so a
- * read that takes another path is refused rather than silently answered in
- * another order or over other rows. The date cursor pages `date` order, so it
- * is refused with `created` but works with `saved_only`.
+ * `sort_by=created` only applies to the plain listing, so a read that takes
+ * another path is refused rather than silently answered in another order. The
+ * date cursor pages `date` order, so it is refused too.
  */
 export function getListingOnlyErrors(args: Partial<GetContentArgs>): string[] {
-  const errors: string[] = [];
-  if (args.sort_by === 'created') {
-    const conflicts = [
-      ...nonListingArgs(args),
-      ...DATE_CURSOR_ARGS.filter((key) => args[key] !== undefined),
-    ];
-    if (conflicts.length > 0) {
-      errors.push(`sort_by=created cannot be combined with ${conflicts.join(', ')}.`);
-    }
-  }
-  if (args.saved_only) {
-    const conflicts = nonListingArgs(args);
-    if (conflicts.length > 0) {
-      errors.push(`saved_only cannot be combined with ${conflicts.join(', ')}.`);
-    }
-  }
-  return errors;
+  if (args.sort_by !== 'created') return [];
+  const conflicts = [
+    ...nonListingArgs(args),
+    ...DATE_CURSOR_ARGS.filter((key) => args[key] !== undefined),
+  ];
+  return conflicts.length > 0
+    ? [`sort_by=created cannot be combined with ${conflicts.join(', ')}.`]
+    : [];
 }
 
 export function getIncludeSupersededValidationErrors(args: Partial<GetContentArgs>): string[] {

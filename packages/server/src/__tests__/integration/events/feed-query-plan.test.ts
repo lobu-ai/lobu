@@ -25,7 +25,6 @@ import {
 
 const FEED_EVENTS = 8_000;
 const OTHER_EVENTS = 60_000;
-const SAVED_EVENTS = 5;
 
 interface CapturedQuery {
   query: string;
@@ -158,15 +157,6 @@ describe('activity feed queries stay organization-bounded', () => {
     // eligible hits have lower ids than the unrelated history, so a backwards
     // primary-key scan must walk all of that history to find fewer than its cap.
     await seed(otherOrg.id, 'other-', OTHER_EVENTS, OTHER_EVENTS);
-    // A few saved memories, stored and dated before the caller's other rows.
-    await sql`
-      INSERT INTO events (organization_id, semantic_type, payload_text, occurred_at, created_at, origin_id)
-      SELECT ${feedOrg.id}, 'note', 'saved memory ' || g,
-             now() - interval '90 days' - (g * interval '1 minute'),
-             now() - interval '90 days' - (g * interval '1 minute'),
-             'uc_plan-' || g
-      FROM generate_series(1, ${SAVED_EVENTS}) AS g
-    `;
     await sql`ANALYZE events`;
   }, 120_000);
 
@@ -182,7 +172,7 @@ describe('activity feed queries stay organization-bounded', () => {
       30,
       0
     );
-    expect(page.total).toBe(FEED_EVENTS + SAVED_EVENTS);
+    expect(page.total).toBe(FEED_EVENTS);
     expect(page.content).toHaveLength(30);
     expect(page.content.every((row) => row.origin_id.startsWith('own-'))).toBe(true);
     const count = captured.find((c) => /^\s*SELECT COUNT\(\*\) as total FROM current_event_records/.test(c.query));
@@ -238,33 +228,6 @@ describe('activity feed queries stay organization-bounded', () => {
     }
   );
 
-  it('a saved-memories page reads the saved rows, not the organization history', async () => {
-    const captured: CapturedQuery[] = [];
-    const page = await listContentInternal(
-      capturingClient(getTestDb(), captured),
-      {
-        organization_id: feedOrgId,
-        saved_only: true,
-        sort_by: 'created',
-        sort_order: 'desc',
-        include_total: false,
-      },
-      50,
-      0
-    );
-    expect(page.content.map((row) => row.origin_id)).toEqual(
-      Array.from({ length: SAVED_EVENTS }, (_, i) => `uc_plan-${i + 1}`)
-    );
-    const list = captured.find((c) => /page_probe AS/.test(c.query));
-    if (!list) throw new Error('saved-memories listing did not issue a list query');
-    const plan = await planOf(list, true);
-    expectOrgBounded(plan);
-    // None of the caller's newer rows is a saved memory; reading past them
-    // would walk the organization's history on every poll.
-    expect(rowsRead(plan)).toBeGreaterThan(0);
-    expect(rowsRead(plan)).toBeLessThanOrEqual(100);
-  });
-
   it('exact text search is bounded by an organization index', async () => {
     const captured: CapturedQuery[] = [];
     const result = await searchContentBySingleQuery(
@@ -311,11 +274,10 @@ describe('activity feed queries stay organization-bounded', () => {
       const loops = scan['Actual Loops'] ?? 0;
       // Per-loop row averages are rounded; many mostly-empty probes can
       // report zero rows. Bound probe count as well as rows, including rechecks.
-      // The caller's own history is every row it holds, saved memories included.
-      expect(loops).toBeLessThanOrEqual(FEED_EVENTS + SAVED_EVENTS);
+      expect(loops).toBeLessThanOrEqual(FEED_EVENTS);
       const examined = ((scan['Actual Rows'] ?? 0) + (scan['Rows Removed by Filter'] ?? 0)
         + (scan['Rows Removed by Index Recheck'] ?? 0)) * loops;
-      expect(examined).toBeLessThanOrEqual(FEED_EVENTS + SAVED_EVENTS);
+      expect(examined).toBeLessThanOrEqual(FEED_EVENTS);
     }
   });
 

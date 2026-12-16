@@ -7313,10 +7313,6 @@ export type ReadKnowledgeData = {
      */
     include_total?: boolean;
     /**
-     * When true, list only memories saved with save_memory (the knowledge.save / save_content path), leaving out connector items, change-log and audit rows, notifications and other platform records. For plain listings: it cannot be combined with query, content_ids, include_superseded, automation_id, indexing_status, view, or record. Pair with sort_by=created to read saved memories in the order they were stored.
-     */
-    saved_only?: boolean;
-    /**
      * When true and listing entity content without a query, include superseded historical events in addition to current records. Useful for explicit historical lookups such as original or previous values.
      */
     include_superseded?: boolean;

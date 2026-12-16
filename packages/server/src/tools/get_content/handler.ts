@@ -742,7 +742,6 @@ async function getContentImpl(
         ...(args.event_category && { event_category: args.event_category }),
         ...(args.resource_kind && { resource_kind: args.resource_kind }),
         ...(args.resource_id && { resource_id: args.resource_id }),
-        ...(args.saved_only && { saved_only: true }),
         ...(excludeWorkspaceAudit && {
           exclude_workspace_audit: true,
         }),
@@ -805,7 +804,6 @@ async function getContentImpl(
         resource_id: args.resource_id,
         entity_types: args.entity_types,
         interaction_status: args.interaction_status,
-        saved_only: args.saved_only,
         // Keep the default non-owner/admin feed focused on content. This is
         // a discovery filter, not an access boundary: explicit semantic_type
         // reads still include the operational trail.

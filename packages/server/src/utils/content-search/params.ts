@@ -8,7 +8,6 @@ import { pgTextArray } from '../../db/client';
 import {
   RECALL_BOOKKEEPING_EXCLUSION_SQL,
   INTERNAL_OPS_EXCLUSION_SQL,
-  SAVED_CONTENT_SQL,
   mcpActivityFilterSql,
   mcpActivityScopeParam,
   operationalTrailExclusionSql,
@@ -179,7 +178,6 @@ export function appendStandardEventFilters(
     | 'exclude_operational_trail'
     | 'exclude_internal_ops'
     | 'exclude_recall_bookkeeping'
-    | 'saved_only'
   > & { sinceDate?: Date | null; untilDate?: Date | null }
 ): { sinceParam: string | null; untilParam: string | null } {
   const alias = 'f';
@@ -235,9 +233,6 @@ export function appendStandardEventFilters(
   }
   if (filters.exclude_recall_bookkeeping && !filters.semantic_type) {
     conditions.push(RECALL_BOOKKEEPING_EXCLUSION_SQL);
-  }
-  if (filters.saved_only) {
-    conditions.push(SAVED_CONTENT_SQL);
   }
   if (filters.interaction_status) {
     params.push(filters.interaction_status);

@@ -24,7 +24,6 @@ import {
   mcpActivityFilterSql,
   mcpActivityScopeParam,
   operationalTrailExclusionSql,
-  SAVED_CONTENT_SQL,
 } from './content-search/sql-fragments';
 import type { DbClient } from '../db/client';
 import logger from './logger';
@@ -82,8 +81,6 @@ interface NormalizedScoreFilters {
    * An access boundary: an explicit semantic_type filter does not lift it.
    */
   exclude_operational_trail?: boolean;
-  /** Only rows save_content wrote (see SAVED_CONTENT_SQL). */
-  saved_only?: boolean;
   /**
    * Connection-visibility scope. Folds into the WHERE so events from
    * private connections the caller can't see don't appear in score-sorted
@@ -295,9 +292,6 @@ async function buildFilterConditionsAndJoins(
   }
   if (filters?.exclude_operational_trail) {
     filterConditions.push(operationalTrailExclusionSql('f'));
-  }
-  if (filters?.saved_only) {
-    filterConditions.push(SAVED_CONTENT_SQL);
   }
 
   // Classification filters share the single version-ID-aware builder used by

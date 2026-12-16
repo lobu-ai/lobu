@@ -107,8 +107,6 @@ export interface ContentSearchOptions {
   classification_source?: 'user' | 'embedding' | 'llm'; // Filter by classification source
 
   // Sorting options
-  /** Only rows save_content wrote (see SAVED_CONTENT_SQL). */
-  saved_only?: boolean;
   sort_by?: 'date' | 'score' | 'created'; // Sort by date, engagement score, or stored time (default: date)
   sort_order?: 'asc' | 'desc'; // Sort order (default: desc)
   before_occurred_at?: string; // Chronological cursor anchor for older results
