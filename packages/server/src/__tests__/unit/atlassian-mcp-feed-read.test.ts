@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it, mock } from "bun:test";
+import * as mcpClient from "../../mcp-proxy/client";
 
 const calls: Array<{
 	tool: string;
@@ -8,16 +9,7 @@ const calls: Array<{
 let responseMode: "normal" | "ambiguous-sites" | "malformed" | "missing-cursor" | "missing-exhaustion" = "normal";
 
 mock.module("../../mcp-proxy/client", () => ({
-	discoverTools: async () => [],
-	assertSafeUrl: () => undefined,
-	getMcpOAuthRequestedScopes: () => [],
-	selectMcpOAuthClientAuthMethod: () => "none",
-	registerMcpOAuthClient: async () => {
-		throw new Error("unused in Atlassian feed read test");
-	},
-	probeMcpServer: async () => {
-		throw new Error("unused in Atlassian feed read test");
-	},
+	...mcpClient,
 	callTool: async (
 		_connectorKey: string,
 		_config: unknown,

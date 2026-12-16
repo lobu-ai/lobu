@@ -2,9 +2,9 @@ import type { FeedReadResult, FeedReadWindow } from '@lobu/connector-sdk';
 import {
   ATLASSIAN_JIRA_ISSUES_FEED_KEY,
   isAtlassianMcpConfig,
-  normalizeMcpProxyConfig,
   readAtlassianMcpFeed,
 } from '../operations/atlassian-mcp-feed';
+import { normalizeMcpProxyConfig } from '../mcp-proxy/config';
 
 export interface SourceFeedAdapterParams {
   organizationId: string;

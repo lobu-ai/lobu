@@ -1,5 +1,5 @@
 import dns from 'node:dns/promises';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CredentialService } from '../../auth/credentials';
 import {
   CONNECTOR_OAUTH_REQUEST_TIMEOUT_MS,
@@ -9,10 +9,16 @@ import { exchangeCodeForTokens, fetchUserInfoWithRaw } from '../oauth-providers'
 
 const originalFetch = globalThis.fetch;
 
+beforeEach(() => {
+  vi.stubEnv('LOBU_CLOUD_MODE', 'false');
+  vi.stubEnv('LOBU_HTTP_EGRESS_ALLOW_HOSTS', '');
+});
+
 afterEach(() => {
   globalThis.fetch = originalFetch;
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 function cancellableBody(...chunks: Uint8Array[]) {
@@ -29,7 +35,7 @@ function cancellableBody(...chunks: Uint8Array[]) {
   return { body, wasCancelled: () => cancelled };
 }
 
-function exchange(tokenUrl: string) {
+function exchange(tokenUrl: string, mcpUpstream = false) {
   return exchangeCodeForTokens({
     provider: 'connector-oauth',
     code: 'authorization-code',
@@ -37,8 +43,80 @@ function exchange(tokenUrl: string) {
     clientSecret: 'client-secret',
     redirectUri: 'https://lobu.example/connect/oauth/callback',
     tokenUrl,
+    mcpUpstream,
   });
 }
+
+describe.each([
+  { flow: 'code exchange', request: exchange },
+  {
+    flow: 'token refresh',
+    request: (tokenUrl: string, mcpUpstream = false) => new CredentialService({} as never).refreshTokenGeneric({
+      tokenUrl,
+      mcpUpstream,
+      clientId: 'client-id',
+      clientSecret: 'client-secret',
+      refreshToken: 'refresh-token',
+    }),
+  },
+])('$flow with operator-approved private MCP hosts', ({ request: tokenRequest }) => {
+  const request = (url: string) => tokenRequest(url, true);
+  beforeEach(() => {
+    vi.stubEnv('LOBU_HTTP_EGRESS_ALLOW_HOSTS', '127.0.0.1');
+    globalThis.fetch = (async () => Response.json({
+      access_token: 'access-token',
+      refresh_token: 'rotated-refresh-token',
+      expires_in: 3600,
+    })) as typeof fetch;
+  });
+
+  it('keeps the same private token endpoint blocked for non-MCP connectors', async () => {
+    await expect(tokenRequest('https://127.0.0.1/token')).resolves.toBeNull();
+  });
+
+  it('accepts an explicitly allowlisted HTTPS token endpoint', async () => {
+    await expect(request('https://127.0.0.1/token')).resolves.toMatchObject({
+      accessToken: 'access-token',
+      refreshToken: 'rotated-refresh-token',
+    });
+  });
+
+  it.each([
+    'http://127.0.0.1/token',
+    'https://127.0.0.2/token',
+    'https://169.254.169.254/token',
+  ])('refuses credentials to %s despite the operator exemption', async (tokenUrl) => {
+    vi.stubEnv('LOBU_HTTP_EGRESS_ALLOW_HOSTS', '127.0.0.1,169.254.169.254');
+    await expect(request(tokenUrl)).resolves.toBeNull();
+  });
+
+  it('ignores the operator exemption in cloud mode', async () => {
+    vi.stubEnv('LOBU_CLOUD_MODE', 'true');
+    await expect(request('https://127.0.0.1/token')).resolves.toBeNull();
+  });
+
+  it('blocks the private endpoint when the operator removes the exemption', async () => {
+    await expect(request('https://127.0.0.1/token')).resolves.toMatchObject({
+      accessToken: 'access-token',
+    });
+    vi.stubEnv('LOBU_HTTP_EGRESS_ALLOW_HOSTS', '');
+    await expect(request('https://127.0.0.1/token')).resolves.toBeNull();
+  });
+
+  it('still rejects redirects from an allowlisted token endpoint', async () => {
+    let redirect: RequestRedirect | undefined;
+    globalThis.fetch = (async (_input, init) => {
+      redirect = init?.redirect;
+      return new Response(null, {
+        status: 307,
+        headers: { location: 'https://127.0.0.2/token' },
+      });
+    }) as typeof fetch;
+
+    await expect(request('https://127.0.0.1/token')).resolves.toBeNull();
+    expect(redirect).toBe('error');
+  });
+});
 
 describe('connector OAuth credential-request egress', () => {
   it('blocks literal-private token, refresh, and userinfo endpoints', async () => {

@@ -6,6 +6,7 @@ import { resolveAutomationEventCatalog } from "../automations/connector-derived"
 import { withPlatformAutomationEvents } from "../automations/platform-event-catalog";
 import { getModelProviderModules } from "../gateway/modules/module-system";
 import type { Env } from "../index";
+import { normalizeMcpProxyConfig } from "../mcp-proxy/config";
 import { orgContext } from "../lobu/stores/org-context";
 import { librarySkillsApplyingTo } from "../skills/workspace-skills";
 import { createPostgresAgentConfigStore } from "../lobu/stores/postgres-stores";
@@ -55,17 +56,11 @@ const configStore = createPostgresAgentConfigStore();
 function publicMcpConfig(
 	raw: Record<string, unknown> | null | undefined,
 ): Record<string, string> | null {
-	if (!raw) return null;
-	const upstreamUrl =
-		typeof raw.upstream_url === "string"
-			? raw.upstream_url
-			: typeof raw.upstreamUrl === "string"
-				? raw.upstreamUrl
-				: null;
-	if (!upstreamUrl) return null;
+	const config = normalizeMcpProxyConfig(raw);
+	if (!config) return null;
 	let parsed: URL;
 	try {
-		parsed = new URL(upstreamUrl);
+		parsed = new URL(config.upstream_url);
 	} catch {
 		return null;
 	}
@@ -80,15 +75,9 @@ function publicMcpConfig(
 	) {
 		return null;
 	}
-	const toolPrefix =
-		typeof raw.tool_prefix === "string"
-			? raw.tool_prefix
-			: typeof raw.toolPrefix === "string"
-				? raw.toolPrefix
-				: null;
 	return {
 		upstream_url: parsed.toString(),
-		...(toolPrefix ? { tool_prefix: toolPrefix } : {}),
+		...(config.tool_prefix ? { tool_prefix: config.tool_prefix } : {}),
 	};
 }
 

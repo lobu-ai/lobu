@@ -10,6 +10,7 @@ import type { FeedReadResult, FeedReadWindow } from '@lobu/connector-sdk';
  */
 
 import { callTool } from "../mcp-proxy/client";
+import { normalizeMcpProxyConfig } from "../mcp-proxy/config";
 import type { McpProxyConfig } from "../mcp-proxy/types";
 import {
 	pickUniqueJiraSite,
@@ -93,35 +94,7 @@ export function isAtlassianMcpUrl(url: string | null | undefined): boolean {
 export function isAtlassianMcpConfig(
 	raw: Record<string, unknown> | null | undefined,
 ): raw is Record<string, unknown> & { upstream_url: string } {
-	if (!raw) return false;
-	const upstream =
-		typeof raw.upstream_url === "string"
-			? raw.upstream_url
-			: typeof raw.upstreamUrl === "string"
-				? raw.upstreamUrl
-				: null;
-	return isAtlassianMcpUrl(upstream);
-}
-
-export function normalizeMcpProxyConfig(
-	raw: Record<string, unknown>,
-): McpProxyConfig | null {
-	const upstream =
-		typeof raw.upstream_url === "string"
-			? raw.upstream_url
-			: typeof raw.upstreamUrl === "string"
-				? raw.upstreamUrl
-				: null;
-	if (!upstream) return null;
-	return {
-		upstream_url: upstream,
-		tool_prefix:
-			typeof raw.tool_prefix === "string"
-				? raw.tool_prefix
-				: typeof raw.toolPrefix === "string"
-					? raw.toolPrefix
-					: "",
-	};
+	return isAtlassianMcpUrl(normalizeMcpProxyConfig(raw)?.upstream_url);
 }
 
 function asString(value: unknown): string | undefined {

@@ -55,9 +55,9 @@ import { buildConnectionAuthUrl, buildConnectionsUrl, getOrganizationSlug, getPu
 import { renderLobuPage } from '../gateway/auth/oauth-templates';
 import {
   ATLASSIAN_JIRA_ISSUES_FEED_KEY,
-  isAtlassianMcpConfig,
-  normalizeMcpProxyConfig,
+  isAtlassianMcpUrl,
 } from '../operations/atlassian-mcp-feed';
+import { normalizeMcpProxyConfig } from '../mcp-proxy/config';
 import { reconcileAtlassianMcpJiraSite } from './atlassian-mcp-site';
 import {
   jiraSiteConfigPatch,
@@ -921,6 +921,18 @@ async function handleOAuthCallback(
 
   const baseUrl = getBaseUrl(c);
 
+  const [mcpDefinition] = (await sql`
+    SELECT mcp_config
+    FROM connector_definitions
+    WHERE key = ${tokenRow.connector_key}
+      AND organization_id = ${tokenRow.organization_id}
+      AND status = 'active'
+    ORDER BY updated_at DESC
+    LIMIT 1
+  `) as Array<{ mcp_config: Record<string, unknown> | null }>;
+
+  // Select the transport from the active definition, never a caller-supplied resource.
+  const mcpConfig = normalizeMcpProxyConfig(mcpDefinition?.mcp_config);
   const tokens = await exchangeCodeForTokens({
     provider: authConfig.provider,
     code,
@@ -930,6 +942,7 @@ async function handleOAuthCallback(
     tokenUrl: authConfig.tokenUrl,
     tokenEndpointAuthMethod: authConfig.tokenEndpointAuthMethod,
     codeVerifier: authConfig.pkceCodeVerifier,
+    mcpUpstream: mcpConfig !== null,
     resource: authConfig.resource,
   });
 
@@ -943,18 +956,7 @@ async function handleOAuthCallback(
   // discovery failure or a multi-site grant does not fail OAuth; an ambiguous
   // connection must set config.cloud_id before its first Jira read.
   let jiraSite: JiraCloudSite | null = null;
-  const [mcpDefinition] = (await sql`
-    SELECT mcp_config
-    FROM connector_definitions
-    WHERE key = ${tokenRow.connector_key}
-      AND organization_id = ${tokenRow.organization_id}
-      AND status = 'active'
-    ORDER BY updated_at DESC
-    LIMIT 1
-  `) as Array<{ mcp_config: Record<string, unknown> | null }>;
-  const atlassianMcpConfig = isAtlassianMcpConfig(mcpDefinition?.mcp_config)
-    ? normalizeMcpProxyConfig(mcpDefinition.mcp_config)
-    : null;
+  const atlassianMcpConfig = isAtlassianMcpUrl(mcpConfig?.upstream_url) ? mcpConfig : null;
   if (tokenRow.connector_key === 'jira') {
     jiraSite = await resolveJiraCloudSite(tokens.accessToken);
     if (jiraSite) {

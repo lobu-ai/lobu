@@ -1,4 +1,5 @@
-import { CredentialService } from '../auth/credentials';
+import { CredentialService, type OAuthRefreshConfig } from '../auth/credentials';
+import { normalizeMcpProxyConfig } from '../mcp-proxy/config';
 import { resolveCloudCredential } from '../connect/cloud-credential';
 import { getBuiltinProviderConfig } from '../connect/oauth-providers';
 import { type DbClient, getDb } from '../db/client';
@@ -647,14 +648,6 @@ async function resolveAppInstallationCredential(
   };
 }
 
-type OAuthRefreshConfig = {
-  tokenUrl: string;
-  clientId: string;
-  clientSecret?: string;
-  authMethod?: 'client_secret_post' | 'client_secret_basic' | 'none';
-  resource?: string;
-};
-
 async function resolveExecutionOAuthConfig(
   organizationId: string,
   connectionId: number,
@@ -694,7 +687,7 @@ export async function resolveConnectorOAuthRefreshConfig(
 
   const row = rows[0] as {
     auth_schema: unknown;
-    mcp_config: unknown;
+    mcp_config: Record<string, unknown> | null;
   };
   const authSchema = normalizeConnectorAuthSchema(row.auth_schema);
   const oauthMethod = getOAuthAuthMethods(authSchema)[0];
@@ -720,18 +713,13 @@ export async function resolveConnectorOAuthRefreshConfig(
 
   const clientSecret = appValues[clientSecretKey];
   const authMethod = oauthMethod.tokenEndpointAuthMethod ?? builtin?.tokenEndpointAuthMethod;
-  const mcpConfig =
-    row.mcp_config && typeof row.mcp_config === 'object'
-      ? (row.mcp_config as Record<string, unknown>)
-      : null;
+  const upstream = normalizeMcpProxyConfig(row.mcp_config)?.upstream_url;
   return {
     tokenUrl,
     clientId,
     ...(clientSecret ? { clientSecret } : {}),
     ...(authMethod ? { authMethod } : {}),
-    ...(typeof mcpConfig?.upstream_url === 'string'
-      ? { resource: mcpConfig.upstream_url }
-      : {}),
+    ...(upstream ? { resource: upstream, mcpUpstream: true } : {}),
   };
 }
 
