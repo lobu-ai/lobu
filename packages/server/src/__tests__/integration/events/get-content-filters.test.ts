@@ -717,6 +717,7 @@ describe('getContent > exact MCP activity filter on sibling SQL paths', () => {
         client_ids: [clientId],
         mcp_activity_id: CONVERSATION_ID,
         limit: 100,
+        include_total: true,
       } as never,
       {} as never,
       ctx
@@ -1116,6 +1117,7 @@ describe('getContent > score path honours forwarded filters', () => {
         sort_by: 'score',
         semantic_type: [QUOTED_SEMANTIC_TYPE, BACKSLASH_SEMANTIC_TYPE],
         limit: 100,
+        include_total: true,
       } as never,
       {} as never,
       ctx
@@ -1175,7 +1177,7 @@ describe('getContent > score path honours forwarded filters', () => {
 
   it('total count matches the filtered rows, not the unfiltered set', async () => {
     const result = await getContent(
-      { entity_id: entityId, sort_by: 'score', client_ids: [CHATGPT], limit: 100 } as never,
+      { entity_id: entityId, sort_by: 'score', client_ids: [CHATGPT], limit: 100, include_total: true } as never,
       {} as never,
       ctx
     );
@@ -1238,7 +1240,7 @@ describe("getContent > entity query with sort_by=score searches instead of score
 
   it("filters by the query and counts only matches", async () => {
     const result = await getContent(
-      { entity_id: entityId, query: "physician", sort_by: "score", limit: 50 } as never,
+      { entity_id: entityId, query: "physician", sort_by: "score", limit: 50, include_total: true } as never,
       {} as never,
       ctx
     );
@@ -1247,7 +1249,7 @@ describe("getContent > entity query with sort_by=score searches instead of score
 
     // Vacuity guard: without the query the score listing still returns both.
     const listing = await getContent(
-      { entity_id: entityId, sort_by: "score", limit: 50 } as never,
+      { entity_id: entityId, sort_by: "score", limit: 50, include_total: true } as never,
       {} as never,
       ctx
     );

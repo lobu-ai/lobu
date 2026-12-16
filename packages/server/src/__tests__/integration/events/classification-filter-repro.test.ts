@@ -132,7 +132,7 @@ describe('#2214 classification_filters', () => {
 
   it('applies classification filters to unattached, entity-linked and connection-sourced rows', async () => {
     const result = await getContent(
-      { classification_filters: { 'repro-kind': ['alpha'] }, limit: 100 } as never,
+      { classification_filters: { 'repro-kind': ['alpha'] }, limit: 100, include_total: true } as never,
       {} as never,
       ctx
     );
@@ -143,7 +143,7 @@ describe('#2214 classification_filters', () => {
 
   it('a value with no matching classification returns nothing', async () => {
     const result = await getContent(
-      { classification_filters: { 'repro-kind': ['beta'] }, limit: 100 } as never,
+      { classification_filters: { 'repro-kind': ['beta'] }, limit: 100, include_total: true } as never,
       {} as never,
       ctx
     );
@@ -154,7 +154,7 @@ describe('#2214 classification_filters', () => {
   describe.each(['date', 'score'] as const)('%s-sorted text search', (sort_by) => {
     it('applies classification filters to unattached, entity-linked and connection-sourced rows', async () => {
       const result = await getContent(
-        { query: 'row', sort_by, classification_filters: { 'repro-kind': ['alpha'] }, limit: 100 },
+        { query: 'row', sort_by, classification_filters: { 'repro-kind': ['alpha'] }, limit: 100, include_total: true },
         {} as never,
         ctx
       );
@@ -168,7 +168,7 @@ describe('#2214 classification_filters', () => {
       { slug: 'missing-kind', value: 'alpha' },
     ])('returns nothing for $slug=$value', async ({ slug, value }) => {
       const result = await getContent(
-        { query: 'row', sort_by, classification_filters: { [slug]: [value] }, limit: 100 },
+        { query: 'row', sort_by, classification_filters: { [slug]: [value] }, limit: 100, include_total: true },
         {} as never,
         ctx
       );
@@ -180,7 +180,7 @@ describe('#2214 classification_filters', () => {
       'applies classification_source with label filters %j',
       async (classification_filters) => {
         const manual = await getContent(
-          { query: 'row', sort_by, classification_filters, classification_source: 'user', limit: 100 },
+          { query: 'row', sort_by, classification_filters, classification_source: 'user', limit: 100, include_total: true },
           {} as never,
           ctx
         );
@@ -189,7 +189,7 @@ describe('#2214 classification_filters', () => {
         expect(manual.total).toBe(expectedEventIds.length);
 
         const model = await getContent(
-          { query: 'row', sort_by, classification_filters, classification_source: 'llm', limit: 100 },
+          { query: 'row', sort_by, classification_filters, classification_source: 'llm', limit: 100, include_total: true },
           {} as never,
           ctx
         );
@@ -207,6 +207,7 @@ describe('#2214 classification_filters', () => {
         classification_filters: { 'repro-kind': ['alpha'] },
         offset: 100,
         limit: 1,
+        include_total: true,
       },
       {} as never,
       ctx

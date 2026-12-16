@@ -266,8 +266,8 @@ export const GetContentSchema = Type.Object({
   include_total: Type.Optional(
     Type.Boolean({
       description:
-        "Count every match for workspace listings/search (default: true; account activity reports page size). Pass false on an infinite feed to skip the exact count: `total` is then null and page.has_more is computed from one extra fetched row. Ignored by content_ids, include_superseded, and automation_id reads, which always count.",
-      default: true,
+        "Count every match of a workspace listing or search (default: false). Without it `total` is null and page.has_more, computed from one extra fetched row, says whether another page exists. The exact count reads every match and can be slow on a large workspace; a relevance search that asks for it ranks every match instead of a bounded pool. Account activity reports its page size, pending reads count up to 10,000, and content_ids, include_superseded, and automation_id reads always count.",
+      default: false,
     })
   ),
   include_superseded: Type.Optional(

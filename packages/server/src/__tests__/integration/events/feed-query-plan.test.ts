@@ -368,7 +368,8 @@ describe('activity feed queries stay organization-bounded', () => {
       // each row inside the caller's organization and time filter, seen once.
       const seen = new Set<number>();
       let offset = 0;
-      let page = await read({ include_total: false });
+      // The plain call: no total is counted unless the caller asks for it.
+      let page = await read({});
       for (;;) {
         expect(page.total).toBeNull();
         for (const row of page.content) {
@@ -379,7 +380,7 @@ describe('activity feed queries stay organization-bounded', () => {
         }
         offset += 100;
         if (!page.page.has_more || offset >= 2_000) break;
-        page = await read({ include_total: false, offset });
+        page = await read({ offset });
       }
       // More than one page, so the offset pages came from the same pool.
       expect(seen.size).toBeGreaterThan(100);
@@ -387,7 +388,7 @@ describe('activity feed queries stay organization-bounded', () => {
       expect(seen.size).toBeLessThan(1_000);
 
       // Asking for the count keeps the exact read: every match in the window.
-      const counted = await read({ limit: 10 });
+      const counted = await read({ limit: 10, include_total: true });
       expect(counted.total).toBeGreaterThan(2_900);
       expect(counted.total).toBeLessThanOrEqual(3_000);
       // So does a chronological read, which still reaches the deep pages.

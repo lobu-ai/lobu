@@ -57,7 +57,7 @@ export const GetContentResultSchema = Type.Object({
   content: Type.Array(ContentRowSchema),
   /**
    * Reported match count (account activity reports page size; query rewrites
-   * report the fetched candidate pool). null when `include_total: false`
+   * report the fetched candidate pool). null unless `include_total: true`
    * on a read that honors it (date/score listings and search); `page.has_more`
    * is then computed without counting.
    */
