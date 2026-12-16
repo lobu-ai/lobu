@@ -4,7 +4,7 @@ This page covers the self-hosted deployment (`lobu run` or the [Docker image](DO
 
 ## Threat model
 
-**Lobu is single-tenant.** Ownership is `(platform, userId)` — one Lobu instance serves your users / your bot, not adversarial third parties. Everything below is calibrated against that model. Do not deploy Lobu as a multi-tenant SaaS where mutually distrusting customers share an instance without first reviewing the gaps in this doc.
+**One Lobu instance has one operator.** Ownership is `(platform, userId)` — one Lobu instance serves your users / your bot, not adversarial third parties. An instance can hold many workspaces. They share one database and one gateway process and are kept apart by workspace-scoped authorization in the application, not by separate databases, processes, containers or machines; agent turns from different workspaces run as V8 isolates in the same process. Everything below is calibrated against that model. Do not deploy Lobu as a multi-tenant SaaS where mutually distrusting customers share an instance without first reviewing the gaps in this doc.
 
 What we protect against:
 - Prompt injection convincing an agent to misuse its tools.
@@ -140,4 +140,4 @@ Skills are executable, security-sensitive input:
 
 ## What changed from earlier docs
 
-Earlier versions of this page described Kubernetes pod isolation, NetworkPolicies, gVisor, Kata, and per-pod PVCs, and later ones described local worker subprocesses wrapped in `systemd-run --scope` with cgroup and loopback-only IP rules. Neither is shipped any more: an agent turn runs in a V8 isolate in the gateway process, so the boundary is the isolate's lack of Node bindings and of any network primitive rather than a per-process kernel rule. The earlier models were paying isolation costs for a multi-tenant deployment Lobu doesn't ship, and the subprocess model's kernel rules only ever applied on Linux hosts with a usable systemd user manager.
+Earlier versions of this page described Kubernetes pod isolation, NetworkPolicies, gVisor, Kata, and per-pod PVCs, and later ones described local worker subprocesses wrapped in `systemd-run --scope` with cgroup and loopback-only IP rules. Neither is shipped any more: an agent turn runs in a V8 isolate in the gateway process, so the boundary is the isolate's lack of Node bindings and of any network primitive rather than a per-process kernel rule. The earlier models were paying for per-tenant process isolation that Lobu doesn't ship, and the subprocess model's kernel rules only ever applied on Linux hosts with a usable systemd user manager.
