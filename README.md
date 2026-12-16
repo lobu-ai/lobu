@@ -3,7 +3,7 @@
 **Lobu is open source. Your tools, memory and Automations live in Lobu, so ChatGPT, Claude, Slack
 or any model you pick can use them. Self-host it or use Lobu Cloud.**
 
-**[Download Lobu for Mac](https://github.com/lobu-ai/lobu/releases/latest/download/Lobu.dmg)** · **[Add Lobu to Chrome](https://chromewebstore.google.com/detail/jhgcecbdpnoehfnhpdfihlchjddapepi)** · [Upgrading an older Mac install?](#mac-upgrade-notes)
+**[Download Lobu for Mac](https://github.com/lobu-ai/lobu/releases/latest/download/Lobu.dmg)** · **[Add Lobu to Chrome](https://chromewebstore.google.com/detail/jhgcecbdpnoehfnhpdfihlchjddapepi)**
 
 Switch models, use a cheaper one for routine work, or bring your own agent, and nothing has to be
 set up again. Under the hood, every tool call, data change, device signal, API event and
@@ -80,18 +80,8 @@ full commit SHA so you can pin a preview when reproducing a bug. Package manager
 can cache the moving tag: copy the exact version from the successful workflow run,
 use it in place of `canary`, and confirm the installed version with `lobu --version`.
 
-### Mac upgrade notes
-
-If you installed Lobu before the switch to the `ai.lobu.mac` bundle identifier,
-[download the DMG](https://github.com/lobu-ai/lobu/releases/latest/download/Lobu.dmg)
-and install it manually. The in-app updater cannot cross that change. The new app
-replaces `/Applications/Lobu.app` in place. If you still have a separate
-`/Applications/Owletto.app` from before the rename, remove it too.
-
-Starting with 20.0.1, your settings and device identity carry over, so device-pinned
-Automations keep running on the same worker. macOS ties Login Items and privacy
-grants to the bundle identifier. Lobu asks about Open at Login once and requests
-each permission again on first use.
+If an older Mac install can’t update, [install Lobu manually](https://github.com/lobu-ai/lobu/releases/latest/download/Lobu.dmg).
+Remove any leftover `/Applications/Owletto.app` and review Open at Login and permissions when prompted.
 
 ### Recall what the company knows
 

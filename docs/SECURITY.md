@@ -20,11 +20,9 @@ When a conversation uses a remote runtime, shell commands run on that machine. R
 
 ## What `isolated-vm` actually is
 
-`isolated-vm` is in [maintenance mode](https://github.com/laverdet/isolated-vm#project-status). The maintainer plans to support it for as long as technically feasible. When upgrading Node.js, check [version compatibility](https://github.com/laverdet/isolated-vm#compatibility) for both the server and the connector worker.
+Lobu uses `isolated-vm` for agent turns, server-side connector jobs and SDK scripts. The SDK script runner defaults to a 64 MB heap, 60 seconds, 200 SDK calls and 1 MiB of output. These limits do not provide [process isolation](https://github.com/laverdet/isolated-vm#security).
 
-Lobu uses `isolated-vm` for agent turns, server-side connector jobs and SDK scripts. Their budgets differ. For example, the SDK script runner defaults to a 64 MB heap, 60 seconds, 200 SDK calls and 1 MiB of output. These limits do not provide process isolation.
-
-Keep the runtime patched. [CVE-2022-39266](https://github.com/advisories/GHSA-2jjq-x548-rhpv) affected versions through 4.3.6 when consuming untrusted V8 cached data. The [upstream security guidance](https://github.com/laverdet/isolated-vm#security) recommends separating isolates from critical infrastructure.
+Keep Node.js and `isolated-vm` patched. Check [version compatibility](https://github.com/laverdet/isolated-vm#compatibility) for the server and connector worker before upgrading Node.js. Never load [V8 cached data from untrusted sources](https://github.com/advisories/GHSA-2jjq-x548-rhpv).
 
 ## Network egress
 
