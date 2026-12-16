@@ -45,7 +45,9 @@ describe('content search ranking scale', () => {
   let originalModel: string | undefined;
   const ids: Record<string, number> = {};
 
-  async function seed(key: string, title: string, content: string, embedding?: number[]) {
+  async function seed(
+    key: string, title: string, content: string, embedding?: number[], semanticType = 'content'
+  ) {
     const inserted = await insertEvent(
       {
         entityIds: [entityId],
@@ -54,7 +56,7 @@ describe('content search ranking scale', () => {
         title,
         content,
         occurredAt: new Date('2026-01-01T00:00:00Z'),
-        semanticType: 'content',
+        semanticType,
         originType: 'content',
         connectorKey: 'ranking-scale-connector',
         connectionId,
@@ -105,6 +107,10 @@ describe('content search ranking scale', () => {
       Array.from({ length: 30 }, () => 'zephyrine filler').join(' '),
       vec({ 1: 1 })
     );
+    // Same text and vector twice: once as a synced feed row, once as a saved fact.
+    const twin = 'Rollout plan for the marlowick migration.';
+    await seed('feedTwin', 'Marlowick plan', twin, vec({ 5: 1 }));
+    await seed('savedTwin', 'Marlowick plan', twin, vec({ 5: 1 }), 'fact');
     // Equal text match, one embedded (similarity 0.5) and one without a vector.
     const sameText = 'Status update about quillback.';
     await seed('embedded', 'Embedded update', sameText, vec({ 2: 0.5, 3: Math.sqrt(0.75) }));
@@ -222,6 +228,19 @@ describe('content search ranking scale', () => {
       expect(Number(row.combined_score)).toBe(Number(row.text_rank));
     }
   });
+
+  it.each([false, true])(
+    'saved knowledge outranks a feed row with the same text and vector (candidate=%s)',
+    async (candidate) => {
+      const rows = await rank('marlowick migration', vec({ 5: 1 }), candidate);
+      const saved = rows.find((row) => Number(row.id) === ids.savedTwin);
+      const feed = rows.find((row) => Number(row.id) === ids.feedTwin);
+      expect(Number(rows[0]?.id)).toBe(ids.savedTwin);
+      expect(Number(saved!.text_rank)).toBe(Number(feed!.text_rank));
+      expect(Number(saved!.combined_score)).toBeGreaterThan(Number(feed!.combined_score));
+      expect(Number(saved!.combined_score)).toBeLessThanOrEqual(1);
+    }
+  );
 
   it.each([false, true])(
     'vector-only weighting gives unembedded text matches no bonus (candidate=%s)',
