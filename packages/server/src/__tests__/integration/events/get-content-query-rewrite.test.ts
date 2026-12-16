@@ -242,7 +242,7 @@ describe('getContent > auto on-miss recall rescue', () => {
   it('(d) rescue fusion never exceeds the caller-supplied limit (and flags has_more)', async () => {
     cannedVariants = ['dermatologist', 'ENT', 'specialist'];
     const result = await getContent(
-      { entity_id: entity.id, query: 'physician', limit: 2 } as never,
+      { entity_id: entity.id, query: 'physician', limit: 2, include_total: true } as never,
       ENV as never,
       ctx()
     );

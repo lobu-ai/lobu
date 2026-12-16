@@ -620,7 +620,9 @@ async function getContentImpl(
     // Exact-id and include_superseded reads always count; automation mode
     // handles its totals separately.
     let total: number | null;
-    const includeTotal = args.include_total !== false;
+    // Listings and searches count only on request: the exact count reads
+    // every match, and `page.has_more` already answers "is there more".
+    const includeTotal = args.include_total === true;
     // Distinct-lineage count from the content_ids branch (one requested id can
     // resolve to a whole supersede chain). Surfaced as `chain_total` so callers
     // can distinguish "how many rows" (`total`) from "how many things I asked

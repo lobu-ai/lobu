@@ -294,7 +294,7 @@ describe('org-wide feed paging (owner-only scope + include_total)', () => {
     expect(page.page.has_more).toBe(false);
   });
 
-  it('read_knowledge: include_total=false surfaces total null; omitted stays exact', async () => {
+  it('read_knowledge: total is null unless include_total asks for the exact count', async () => {
     const ctx: ToolContext = {
       organizationId: feedOrg.id,
       userId: feedUserId,
@@ -306,7 +306,7 @@ describe('org-wide feed paging (owner-only scope + include_total)', () => {
       scopes: ['mcp:read'],
     };
     const optedOut = await getContent(
-      { limit: 4, sort_by: 'date', sort_order: 'desc', include_total: false } as never,
+      { limit: 4, sort_by: 'date', sort_order: 'desc' } as never,
       {} as never,
       ctx
     );
@@ -315,7 +315,7 @@ describe('org-wide feed paging (owner-only scope + include_total)', () => {
     expect(optedOut.hints).toContain('More results available.');
 
     const counted = await getContent(
-      { limit: 4, sort_by: 'date', sort_order: 'desc' } as never,
+      { limit: 4, sort_by: 'date', sort_order: 'desc', include_total: true } as never,
       {} as never,
       ctx
     );

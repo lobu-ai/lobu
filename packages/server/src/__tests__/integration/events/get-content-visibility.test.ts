@@ -221,7 +221,7 @@ describe('getContent > connection visibility folded into WHERE', () => {
 
   it('authed user sees their own private connection events plus org events plus system events', async () => {
     const result = await getContent(
-      { entity_id: entity.id, limit: 100, sort_by: 'date', sort_order: 'desc' } as never,
+      { entity_id: entity.id, limit: 100, sort_by: 'date', sort_order: 'desc', include_total: true } as never,
       {} as never,
       authedCtx(aliceUser.id)
     );
@@ -239,7 +239,7 @@ describe('getContent > connection visibility folded into WHERE', () => {
 
   it('authed user does NOT see other users private connection events', async () => {
     const result = await getContent(
-      { entity_id: entity.id, limit: 100, sort_by: 'date', sort_order: 'desc' } as never,
+      { entity_id: entity.id, limit: 100, sort_by: 'date', sort_order: 'desc', include_total: true } as never,
       {} as never,
       authedCtx(bobUser.id)
     );
@@ -253,7 +253,7 @@ describe('getContent > connection visibility folded into WHERE', () => {
 
   it('unauthed caller sees only org-visible connection events plus system events', async () => {
     const result = await getContent(
-      { entity_id: entity.id, limit: 100, sort_by: 'date', sort_order: 'desc' } as never,
+      { entity_id: entity.id, limit: 100, sort_by: 'date', sort_order: 'desc', include_total: true } as never,
       {} as never,
       unauthedCtx()
     );
@@ -278,6 +278,7 @@ describe('getContent > connection visibility folded into WHERE', () => {
         limit: 2,
         sort_by: 'date',
         sort_order: 'desc',
+        include_total: true,
       } as never,
       {} as never,
       ctx
@@ -295,6 +296,7 @@ describe('getContent > connection visibility folded into WHERE', () => {
         sort_order: 'desc',
         before_occurred_at: last.occurred_at,
         before_id: last.id,
+        include_total: true,
       } as never,
       {} as never,
       ctx
@@ -323,6 +325,7 @@ describe('getContent > connection visibility folded into WHERE', () => {
         limit: 2,
         sort_by: 'date',
         sort_order: 'desc',
+        include_total: true,
       } as never,
       {} as never,
       ctx
@@ -339,6 +342,7 @@ describe('getContent > connection visibility folded into WHERE', () => {
         sort_order: 'desc',
         before_occurred_at: last.occurred_at,
         before_id: last.id,
+        include_total: true,
       } as never,
       {} as never,
       ctx
@@ -397,7 +401,7 @@ describe('getContent > response shape (view_url present, stats opt-in)', () => {
     __setLocalFrontendForTests(false);
     try {
       const result = await getContent(
-        { entity_id: emptyEntity.id, limit: 50, sort_by: 'date', sort_order: 'desc' } as never,
+        { entity_id: emptyEntity.id, limit: 50, sort_by: 'date', sort_order: 'desc', include_total: true } as never,
         {} as never,
         ctx()
       );
@@ -423,6 +427,7 @@ describe('getContent > response shape (view_url present, stats opt-in)', () => {
         include_classification: 'summary',
         sort_by: 'date',
         sort_order: 'desc',
+        include_total: true,
       } as never,
       {} as never,
       ctx()
@@ -430,7 +435,7 @@ describe('getContent > response shape (view_url present, stats opt-in)', () => {
     expect(withStats.classification_stats).toBeDefined();
 
     const withoutStats = await getContent(
-      { entity_id: emptyEntity.id, limit: 50, sort_by: 'date', sort_order: 'desc' } as never,
+      { entity_id: emptyEntity.id, limit: 50, sort_by: 'date', sort_order: 'desc', include_total: true } as never,
       {} as never,
       ctx()
     );
@@ -748,6 +753,7 @@ describe('getContent > visibility matrix on sibling branches (content_ids/includ
         entity_id: entity.id,
         sort_by: 'score',
         limit: 100,
+        include_total: true,
       } as never,
       {} as never,
       authedCtx(aliceUser.id)
@@ -890,6 +896,7 @@ describe('getContent > visibility on the search / query path', () => {
         entity_id: entity.id,
         query: SHARED_TOKEN,
         limit: 100,
+        include_total: true,
       } as never,
       {} as never,
       authedCtx(aliceUser.id)
@@ -911,6 +918,7 @@ describe('getContent > visibility on the search / query path', () => {
         entity_id: entity.id,
         query: SHARED_TOKEN,
         limit: 100,
+        include_total: true,
       } as never,
       {} as never,
       authedCtx(bobUser.id)
@@ -930,6 +938,7 @@ describe('getContent > visibility on the search / query path', () => {
         entity_id: entity.id,
         query: SHARED_TOKEN,
         limit: 100,
+        include_total: true,
       } as never,
       {} as never,
       unauthedCtx()
@@ -955,6 +964,7 @@ describe('getContent > visibility on the search / query path', () => {
         limit: 2,
         offset: 0,
         sort_by: 'score',
+        include_total: true,
       } as never,
       {} as never,
       ctx
@@ -969,6 +979,7 @@ describe('getContent > visibility on the search / query path', () => {
         limit: 2,
         offset: 2,
         sort_by: 'score',
+        include_total: true,
       } as never,
       {} as never,
       ctx
@@ -1083,7 +1094,7 @@ describe('getContent > empty-entity short-circuit (perf regression guard)', () =
   it('empty entity: skips the heavy enrichment query (no candidate_set/thread_meta/latest_classifications scan)', async () => {
     const { result, queries } = await captureUnsafeSql(() =>
       getContent(
-        { entity_id: emptyEntity.id, limit: 50, sort_by: 'date', sort_order: 'desc' } as never,
+        { entity_id: emptyEntity.id, limit: 50, sort_by: 'date', sort_order: 'desc', include_total: true } as never,
         {} as never,
         ctx()
       )
@@ -1106,7 +1117,7 @@ describe('getContent > empty-entity short-circuit (perf regression guard)', () =
   it('populated entity: still issues the enrichment query and returns full content shape', async () => {
     const { result, queries } = await captureUnsafeSql(() =>
       getContent(
-        { entity_id: populatedEntity.id, limit: 50, sort_by: 'date', sort_order: 'desc' } as never,
+        { entity_id: populatedEntity.id, limit: 50, sort_by: 'date', sort_order: 'desc', include_total: true } as never,
         {} as never,
         ctx()
       )
@@ -1276,7 +1287,7 @@ describe('getContent > source attribution fields across query branches', () => {
       embedding: Array.from({ length: 768 }, () => Math.random()),
     });
     const result = await getContent(
-      { entity_id: entity.id, limit: 100, sort_by: 'date', sort_order: 'desc' } as never,
+      { entity_id: entity.id, limit: 100, sort_by: 'date', sort_order: 'desc', include_total: true } as never,
       {} as never,
       ctx(user.id)
     );

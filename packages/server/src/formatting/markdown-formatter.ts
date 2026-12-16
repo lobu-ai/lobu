@@ -1276,7 +1276,7 @@ function formatGetContentResult(result: any, _options: FormatterOptions): string
     past_feedback,
   } = result;
 
-  // total is null when the caller opted out of counting (include_total: false).
+  // total is null unless the caller asked for the count (include_total: true).
   const totalLabel = total == null ? 'total not counted' : `${total} total`;
   let md = `# \uD83D\uDCDD Content (${totalLabel})\n\n`;
 
