@@ -250,7 +250,7 @@ export async function refreshTokens(
   tokenEndpoint: string,
   client: RegisteredClient,
   refreshToken: string,
-  options: { resource?: string } = {}
+  options: { resource?: string; exact?: boolean } = {}
 ): Promise<TokenResponse | null> {
   const body = await postJson(
     tokenEndpoint,
@@ -258,7 +258,8 @@ export async function refreshTokens(
       grant_type: GRANT_REFRESH_TOKEN,
       refresh_token: refreshToken,
       ...(options.resource ? { resource: options.resource } : {}),
-    })
+    }),
+    options.exact ? "error" : undefined
   );
   if (!body.ok) {
     const code = pickString(body.data, "error");
@@ -394,12 +395,14 @@ type JsonResult =
 
 async function postJson(
   url: string,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  redirect?: RequestInit["redirect"]
 ): Promise<JsonResult> {
   let response: Response;
   try {
     response = await fetch(url, {
       method: "POST",
+      ...(redirect ? { redirect } : {}),
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json",

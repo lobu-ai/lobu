@@ -155,7 +155,7 @@ describe("memory auth URL resolution", () => {
 
     try {
       await expect(
-        mcpRpc("https://lobu.ai/mcp/acme", "tools/list")
+        mcpRpc({ url: "https://lobu.ai/mcp/acme" }, "tools/list")
       ).rejects.toThrow(/using context "prod"/);
     } finally {
       globalThis.fetch = originalFetch;

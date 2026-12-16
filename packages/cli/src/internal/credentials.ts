@@ -11,6 +11,7 @@ import {
 import {
   DEFAULT_CONTEXT_NAME,
   LOBU_CONFIG_DIR,
+  readMcpBinding,
   resolveContext,
   setActiveOrg,
 } from "./context.js";
@@ -69,6 +70,21 @@ export async function saveCredentials(
     creds
   );
   credentialsCache.set(target.name, creds);
+}
+
+/** Older logins and PATs may have no recorded audience. Never reinterpret
+ * an issuer's explicit resource, even on the same gateway. */
+export async function assertCredentialResource(name: string, resource: string) {
+  checkAudience(await loadCredentials(name), resource);
+}
+
+function checkAudience(creds: Credentials | null, resource: string) {
+  const audience = creds?.oauth?.resource;
+  if (audience !== undefined && audience !== resource) {
+    throw new Error(
+      "The saved credential was authorized for a different MCP resource."
+    );
+  }
 }
 
 export async function clearCredentials(contextName?: string): Promise<void> {
@@ -306,6 +322,18 @@ async function attemptRefresh(
 ): Promise<Credentials | null> {
   if (!credentialCanRefresh(creds)) return null;
 
+  const binding = await readMcpBinding(target.name);
+  if (binding) {
+    checkAudience(creds, binding.resource);
+    if (
+      URL.parse(creds.oauth.tokenEndpoint)?.origin !==
+      new URL(binding.resource).origin
+    ) {
+      throw new Error(
+        "The saved refresh endpoint is outside the bound gateway."
+      );
+    }
+  }
   const refreshed = await refreshTokens(
     creds.oauth.tokenEndpoint,
     { clientId: creds.oauth.clientId, clientSecret: creds.oauth.clientSecret },
@@ -313,9 +341,22 @@ async function attemptRefresh(
     // Replay the RFC 8707 indicator the grant was minted with. Without it the
     // issuer rejects a resource-scoped refresh outright (invalid_grant). An
     // unbound grant must send no indicator at all, so pass nothing.
-    ...(creds.oauth.resource ? [{ resource: creds.oauth.resource }] : [])
+    ...(binding
+      ? [{ resource: creds.oauth.resource, exact: true }]
+      : creds.oauth.resource
+        ? [{ resource: creds.oauth.resource }]
+        : [])
   );
   if (!refreshed) return null;
+  if (
+    binding &&
+    refreshed.resource !== undefined &&
+    refreshed.resource !== binding.resource
+  ) {
+    throw new Error(
+      "The refreshed grant has a different MCP resource. Your saved login was kept."
+    );
+  }
 
   const updated: Credentials = {
     ...creds,

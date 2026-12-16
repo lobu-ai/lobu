@@ -50,6 +50,9 @@ interface LobuContextEntry {
   url: string;
   activeOrg?: string;
   memoryUrl?: string;
+  // Keep even a malformed binding until explicitly cleared. Dropping it on
+  // read would silently switch the next authenticated call back to REST.
+  mcpResource?: unknown;
   lifecycle?: "managed" | "external";
   cwd?: string;
 }
@@ -70,6 +73,7 @@ interface StoredContextEntry {
   apiUrl?: unknown;
   activeOrg?: unknown;
   memoryUrl?: unknown;
+  mcpResource?: unknown;
   lifecycle?: unknown;
   cwd?: unknown;
   server?: unknown;
@@ -139,6 +143,79 @@ export async function getMemoryUrl(contextName?: string): Promise<string> {
   const config = await loadContextConfig();
   const name = contextName || config.currentContext;
   return normalizeApiUrl(defaultMemoryUrlForContext(config.contexts[name]));
+}
+
+/** Require the canonical identifier itself. URL parsing alone would silently
+ * rewrite dot segments, backslashes, userinfo or an empty query/fragment. */
+export function validateMcpResource(value: unknown, gateway: string): string {
+  const url = typeof value === "string" ? URL.parse(value) : null;
+  const slug = url?.pathname.match(/^\/mcp\/([^/]+)$/)?.[1];
+  if (
+    !url ||
+    value !== url.origin + url.pathname ||
+    (url.pathname !== "/mcp" && (!slug || !ORG_SLUG_PATTERN.test(slug))) ||
+    (url.protocol !== "https:" &&
+      !(
+        url.protocol === "http:" &&
+        ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+      ))
+  ) {
+    throw new Error(
+      "Use an exact HTTPS URL ending in /mcp or /mcp/<workspace>. HTTP is allowed on loopback only."
+    );
+  }
+  if (url.origin !== apiUrlToGatewayOrigin(gateway)) {
+    throw new Error(
+      "The MCP resource must use the saved context's gateway origin."
+    );
+  }
+  return value;
+}
+
+async function selectedContext(contextName?: string) {
+  const config = await loadContextConfig();
+  const name =
+    contextName?.trim() ||
+    process.env.LOBU_CONTEXT?.trim() ||
+    config.currentContext;
+  const entry = Object.hasOwn(config.contexts, name)
+    ? config.contexts[name]
+    : undefined;
+  return { config, name, entry };
+}
+
+export async function readMcpBinding(contextName?: string) {
+  const { name, entry } = await selectedContext(contextName);
+  if (entry?.mcpResource === undefined) return undefined;
+  const resource = validateMcpResource(entry.mcpResource, entry.url);
+  const override = process.env.LOBU_API_URL?.trim();
+  if (
+    override &&
+    apiUrlToGatewayOrigin(override) !== apiUrlToGatewayOrigin(entry.url)
+  ) {
+    throw new Error("LOBU_API_URL conflicts with this context's MCP resource.");
+  }
+  return { name, resource };
+}
+
+export async function contextMcpResource(
+  contextName?: string,
+  update?: string | null
+): Promise<{ context: string; mcpResource: string | null }> {
+  const { config, name, entry } = await selectedContext(contextName);
+  if (!entry) throw new Error(`Unknown context "${name}".`);
+  if (update !== undefined) {
+    if (update === null) delete entry.mcpResource;
+    else entry.mcpResource = validateMcpResource(update, entry.url);
+    await saveContextConfig(config);
+  }
+  return {
+    context: name,
+    mcpResource:
+      entry.mcpResource === undefined
+        ? null
+        : validateMcpResource(entry.mcpResource, entry.url),
+  };
 }
 
 export async function setActiveOrg(
@@ -229,12 +306,15 @@ export async function addContext(
   const config = await loadContextConfig();
   const previous = config.contexts[trimmedName];
   // Re-registering a running named context must not erase lifecycle ownership.
-  // Org and memory targeting are still reset by the refreshed registration.
+  // An exact binding can only be moved by explicitly clearing it first.
   const entry: LobuContextEntry = {
     url: normalizeAndValidateApiUrl(url),
     ...(previous?.lifecycle ? { lifecycle: previous.lifecycle } : {}),
     ...(previous?.cwd ? { cwd: previous.cwd } : {}),
   };
+  if (previous?.mcpResource !== undefined) {
+    entry.mcpResource = validateMcpResource(previous.mcpResource, entry.url);
+  }
   const lifecycle = normalizeLifecycle(server?.lifecycle);
   const cwd = server?.cwd?.trim();
   // `cwd` only takes effect for managed contexts — getServerConfig() drops
@@ -341,6 +421,7 @@ function normalizeContextEntry(
   if (activeOrg) entry.activeOrg = activeOrg;
   const memoryUrl = normalizeString(raw.memoryUrl);
   if (memoryUrl) entry.memoryUrl = memoryUrl;
+  if (raw.mcpResource !== undefined) entry.mcpResource = raw.mcpResource;
   const lifecycle = normalizeLifecycle(raw.lifecycle) ?? legacyServer.lifecycle;
   if (lifecycle) entry.lifecycle = lifecycle;
   const cwd = normalizeString(raw.cwd) ?? legacyServer.cwd;
@@ -513,6 +594,8 @@ export async function findContextByUrl(
   const normalizedSearch = normalizeApiUrl(apiUrl);
 
   for (const [name, context] of Object.entries(config.contexts)) {
+    // REST --url must not silently select a different context's MCP grant.
+    if (context.mcpResource !== undefined) continue;
     if (normalizeApiUrl(context.url) === normalizedSearch) {
       return contextToResolvedContext(name, context);
     }
@@ -572,6 +655,9 @@ export async function findContextByMemoryUrl(
   const normalizedSearch = normalizeMemoryBaseUrl(memoryUrl);
 
   for (const [name, context] of Object.entries(config.contexts)) {
+    // An exact credential is available only through its selected context,
+    // never through a base-URL match from an unrelated context.
+    if (context.mcpResource !== undefined) continue;
     const candidate = normalizeMemoryBaseUrl(
       defaultMemoryUrlForContext(context)
     );
