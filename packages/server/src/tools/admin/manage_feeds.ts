@@ -48,7 +48,7 @@ import { resolveAutomationConnectionVisibilityUserId } from '../../authz/automat
 import { reconcileAtlassianMcpJiraSite } from '../../connect/atlassian-mcp-site';
 import { deriveFeedHealthSemantics, feedTriggerEligibilitySql, feedWebhookDrivenSql } from '../../connectors/feed-health-semantics';
 import { feedDefinitionSelection } from '../../connectors/feed-definition-selection';
-import { getDb, pgBigintArray } from '../../db/client';
+import { type DbClient, getDb, pgBigintArray } from '../../db/client';
 import type { Env } from '../../index';
 import {
   classifyPushdownFailure,
@@ -216,12 +216,28 @@ const MAX_BATCH_READ_TIMEOUT_MS = 30_000;
 // Action Handlers
 // ============================================
 
+// Connection-visibility gate for the user-facing feed metadata reads (mirrors
+// manage_connections crud handleList/Get): owners/admins see all; everyone else
+// gets the shared connection-visibility predicate (anonymous → org-only).
+async function feedConnectionVisibilitySql(
+  sql: DbClient,
+  ctx: ToolContext,
+): Promise<string | null> {
+  if (await callerIsAdmin(sql, ctx)) return null;
+  const scope = {
+    ...authzScopeFromToolContext(ctx),
+    principal: await resolveAutomationConnectionVisibilityUserId(ctx, sql),
+  };
+  return compileConnectionRowVisibility(scope, 'c');
+}
+
 async function handleListFeeds(
   args: Static<typeof ListFeedsAction>,
   ctx: ToolContext,
 ): Promise<ManageFeedsResult> {
   const sql = getDb();
   const { organizationId } = ctx;
+  const visibilityFilter = await feedConnectionVisibilitySql(sql, ctx);
   const limit = args.limit ?? 50;
   const offset = args.offset ?? 0;
   // Filtering, displayed capabilities and the overshoot count use the same
@@ -237,7 +253,10 @@ async function handleListFeeds(
   // Filter predicates built ONCE and shared between the page query and the
   // overshoot fallback count, so the two can never diverge. `where` starts with
   // a TRUE seed so every real condition appends uniformly with AND.
-  let where = sql`f.organization_id = ${organizationId} AND c.deleted_at IS NULL AND f.deleted_at IS NULL`;
+  let where = sql`f.organization_id = ${organizationId} AND c.organization_id = ${organizationId} AND c.deleted_at IS NULL AND f.deleted_at IS NULL`;
+  if (visibilityFilter) {
+    where = sql`${where} ${sql.unsafe(visibilityFilter)}`;
+  }
   if (args.connection_id) {
     where = sql`${where} AND f.connection_id = ${args.connection_id}`;
   }
@@ -541,12 +560,8 @@ async function handleReadFeed(
   const { organizationId } = ctx;
   // Connection-visibility gate (mirrors manage_connections crud handleList/Get):
   // read_feed is in PUBLIC_READ_ACTIONS, so feed metadata is content an
-  // anonymous caller could otherwise pull by guessing a feed_id. Owners/admins
-  // see all; everyone else gets the shared connection-visibility predicate
-  // (anonymous → org-only).
-  const visibilityFilter = (await callerIsAdmin(sql, ctx))
-    ? sql``
-    : sql`${sql.unsafe(compileConnectionRowVisibility({ ...authzScopeFromToolContext(ctx), principal: await resolveAutomationConnectionVisibilityUserId(ctx, sql) }, 'c'))}`;
+  // anonymous caller could otherwise pull by guessing a feed_id.
+  const visibilityFilter = await feedConnectionVisibilitySql(sql, ctx);
 
   const rows = (await sql`
     SELECT ${sql.unsafe(publicFeedColumnList('f'))},
@@ -567,9 +582,10 @@ async function handleReadFeed(
     JOIN connections c ON c.id = f.connection_id
     WHERE f.id = ${args.feed_id}
       AND f.organization_id = ${organizationId}
+      AND c.organization_id = ${organizationId}
       AND c.deleted_at IS NULL
       AND f.deleted_at IS NULL
-      ${visibilityFilter}
+      ${visibilityFilter ? sql`${sql.unsafe(visibilityFilter)}` : sql``}
   `) as Array<Record<string, unknown>>;
   if (rows.length === 0) return withFailureCode({ error: 'Feed not found' }, 'NOT_FOUND');
   const [feed] = await toPublicFeeds(organizationId, [rows[0]]);
