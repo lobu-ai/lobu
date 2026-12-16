@@ -86,5 +86,6 @@ export async function heldRunContractError(
 		sql, organizationId, run.connection_id, run.connector_key,
 		run.connector_version, run.target_device_worker_id,
 		{ manifestBacked: true, manifestHash: run.connector_artifact_hash },
+		{ key: run.action_key, input: run.action_input },
 	);
 }

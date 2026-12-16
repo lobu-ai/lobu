@@ -46,6 +46,8 @@ export function toolErrorHttpStatus(code: ToolErrorCode): number {
     case 'PRECONDITION_FAILED':
       return 409;
     case 'ACTION_FAILED':
+    case 'STALE_REF':
+    case 'FIELD_NOT_EMPTY':
       return 422;
     case 'RATE_LIMITED':
       return 429;

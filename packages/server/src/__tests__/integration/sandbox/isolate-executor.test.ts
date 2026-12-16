@@ -46,6 +46,7 @@ import {
 	type IsolatedVm,
 	loadIsolatedVm,
 } from "@lobu/connector-worker/isolate";
+import { browserStepFailure } from "@lobu/core";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { dbEgressConfig } from "../../../utils/cloud-mode";
 import { classifyPushdownFailure } from "../../../lib/connector-pushdown";
@@ -729,6 +730,45 @@ describe("isolate lane: fixture connector", () => {
 		expect(checkpointOf(sync)).toEqual({
 			observation: { actionKey: "list_tabs", echoed: { from: "sync", allowed_origins: ["https://example.com"] }, tabs: [{ id: 1 }, { id: 2 }] },
 		});
+	});
+
+	// The daemon client rejects a failed browser step with browserStepFailure;
+	// its typed code must reach the connector's own catch, so a connector can
+	// re-snapshot on STALE_REF or leave a FIELD_NOT_EMPTY draft alone.
+	it.each(["STALE_REF", "FIELD_NOT_EMPTY"])("hands a browser step's %s to the connector that dispatched it", async (code) => {
+		const compiledCode = `module.exports = { default: class {
+  async sync() {}
+  async execute(ctx) {
+    try {
+      await ctx.browser.dispatch('type_ref', { ref: { document_epoch: 4, ref_id: 9 }, text: 'x' });
+    } catch (e) {
+      return { success: true, output: { code: e.code, message: e.message } };
+    }
+    return { success: true, output: {} };
+  }
+}};`;
+		const executor = new IsolateExecutor({ timeoutMs: 60_000, logSink: () => {} });
+		const result = await executor.execute(
+			compiledCode,
+			{
+				mode: "action",
+				actionKey: "stage",
+				runId: "41",
+				actionInput: {},
+				config: {},
+				browser: { origins: ["https://example.com"] },
+				credentials: null,
+				sessionState: null,
+				env: {},
+			},
+			{
+				...captureHooks(emptyCapture()),
+				onChromeDispatch: async () => {
+					throw browserStepFailure({ error_code: code, error_message: "type_ref: refused" }, "fallback");
+				},
+			},
+		);
+		expect(result).toEqual({ mode: "action", output: { code, message: "type_ref: refused" } });
 	});
 
 	it("returns action output and reports a refused action in the result", async () => {
