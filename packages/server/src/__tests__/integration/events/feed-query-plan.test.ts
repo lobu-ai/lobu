@@ -15,6 +15,7 @@ import { createServer } from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
+import { formatToolResult } from '../../../formatting/markdown-formatter';
 import { getContent } from '../../../tools/get_content';
 import type { ToolContext } from '../../../tools/registry';
 import { SUBSTRING_RECALL_LOCK_NAMESPACE, SUBSTRING_RECALL_SLOTS } from '../../../utils/content-search/fts';
@@ -343,24 +344,41 @@ describe('activity feed queries stay organization-bounded', () => {
           ctx
         );
 
-      // Busy admission slots leave substring-only matches invisible. Neither
-      // an empty page nor surviving keyword hits establish complete pagination.
+      // Busy admission slots leave substring-only matches invisible. An empty
+      // answer is refused, since it cannot say "no match". Surviving keyword
+      // hits are returned and marked partial.
       await getTestDb().begin(async (tx) => {
         await tx`SELECT pg_advisory_xact_lock(${SUBSTRING_RECALL_LOCK_NAMESPACE}::int, slot)
           FROM generate_series(1, ${SUBSTRING_RECALL_SLOTS}::int) AS slots(slot)`;
-        for (const query of ['corp', 'plan-marker']) {
-          await expect(read({ query, limit: 500, include_total: false })).rejects.toMatchObject({
-            code: 'UPSTREAM_UNAVAILABLE',
-            httpStatus: 503,
-            retryable: true,
-          });
-        }
+        await expect(read({ query: 'corp', limit: 500 })).rejects.toMatchObject({
+          code: 'UPSTREAM_UNAVAILABLE',
+          httpStatus: 503,
+          retryable: true,
+        });
+        // The web feed pages by offset and cannot show a partial state, so a
+        // session read keeps the retryable failure even when rows survive.
+        await expect(
+          getContent(
+            { query: 'xrarecorpz', limit: 50, since: since.toISOString() } as never,
+            env,
+            { ...ctx, tokenType: 'session' }
+          )
+        ).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE', httpStatus: 503, retryable: true });
+        const partial = await read({ query: 'xrarecorpz', limit: 50 });
+        expect(partial.content).toHaveLength(4);
+        expect(partial.content.every((row) => row.origin_id.startsWith('own-'))).toBe(true);
+        // Never the last page while an arm is missing.
+        expect(partial.page.has_more).toBe(true);
+        expect(partial.hints?.some((hint) => hint.startsWith('Search was partial'))).toBe(true);
+        const markdown = formatToolResult('read_knowledge', partial, { includeRawJson: false });
+        for (const hint of partial.hints ?? []) expect(markdown).toContain(hint);
       });
       const recovered = await read({ query: 'corp', limit: 500, include_total: false });
       expect(recovered.content.map((row) => row.origin_id).sort()).toEqual([
         'own-1', 'own-2', 'own-3', 'own-4',
       ]);
       expect(recovered.page.has_more).toBe(false);
+      expect(recovered.hints?.some((hint) => hint.startsWith('Search was partial')) ?? false).toBe(false);
 
       // The timeout this guards needs millions of rows. What a test can hold
       // is its cause: the read must rank a bounded pool, not every match. Page
