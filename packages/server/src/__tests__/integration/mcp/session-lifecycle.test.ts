@@ -34,7 +34,7 @@ function session(sessionId: string): PersistedMcpSession {
     sessionId, userId: null, clientId: null, organizationId: null,
     memberRole: null, requestedAgentId: null, isAuthenticated: false,
     scopedToOrg: false, supportsMcpApps: false, supportsAppSandboxDomain: false,
-    lastAccessedAt: Date.now(), expiresAt: Date.now() + HOUR,
+    toolLevelAuth: true, lastAccessedAt: Date.now(), expiresAt: Date.now() + HOUR,
   };
 }
 
@@ -96,11 +96,12 @@ describe('MCP expiry maintenance', () => {
   }, 3000);
 
   it('refreshActivity updates timestamps only, monotonically, without resurrecting rows', async () => {
-    const initial = session('activity');
+    const initial = { ...session('activity'), toolLevelAuth: false };
     await store.upsertSession(initial);
     const newer = { ...initial, memberRole: 'admin', supportsMcpApps: true,
       lastAccessedAt: initial.lastAccessedAt + HOUR, expiresAt: initial.expiresAt + HOUR };
-    await store.refreshSession(newer);
+    // The scope-denial answer is fixed at creation; a refresh cannot change it.
+    await store.refreshSession({ ...newer, toolLevelAuth: true });
     expect(await store.refreshActivity(initial.sessionId)).toBe(true);
     expect(await store.getSession(initial.sessionId)).toEqual(newer);
 

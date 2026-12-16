@@ -8,10 +8,10 @@
  * Exercised over a real OAuth MCP session, the way ChatGPT/Claude reach it.
  */
 import { beforeAll, describe, expect, it } from 'vitest';
-import { hashToken } from '../../../auth/oauth/utils';
-import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
+import { cleanupTestDatabase } from '../../setup/test-db';
 import {
   addUserToOrganization,
+  createAccountAccessToken,
   createTestAccessToken,
   createTestOAuthClient,
   createTestOrganization,
@@ -83,11 +83,8 @@ describe('MCP scope denial guidance', () => {
   // The remediation wording is pinned by unit/scope-denial-message.test.ts;
   // this suite pins the wire shape over a real OAuth MCP session.
   it.each(['/mcp', `/mcp/${ORG_SLUG}`])('challenges a single OAuth call at %s without losing its result', async path => {
-    const token = await oauthToken(owner.id, 'mcp:read');
-    if (path === '/mcp') {
-      // Account grants select from the grant set and have no default target.
-      await getTestDb()`UPDATE oauth_tokens SET organization_id = NULL WHERE token_hash = ${hashToken(token)}`;
-    }
+    const createToken = path === '/mcp' ? createAccountAccessToken : createTestAccessToken;
+    const { token } = await createToken(owner.id, org.id, client.client_id, { scope: 'mcp:read' });
     const { status, challenge, body } = await send(token, save, path);
     expect(status).toBe(403);
     expect(challenge).toMatch(/^Bearer /);

@@ -138,6 +138,8 @@ type SessionAuthContext = AuthContext & {
   instructions?: string;
   supportsMcpApps?: boolean;
   supportsAppSandboxDomain?: boolean;
+  /** Only `false` lets a scope denial answer HTTP 403; set once at initialize. */
+  toolLevelAuth?: boolean;
 };
 
 export function hostConversationIdFromMeta(value: unknown): string | null {
@@ -678,9 +680,10 @@ function createServerForContext(
       const level = mcpScopeDenial(result);
       const context = mcpRequestContext.getStore();
       if (!level || !context?.singleOAuthCall || !context.jsonHeartbeat) return;
-      // ChatGPT handles tool-level authentication via the result's _meta.
+      // Recovered transports report a synthetic client name. The original
+      // session determines whether ChatGPT needs the challenge in _meta.
       if (sessionAuthCtx.supportsAppSandboxDomain ||
-          /chatgpt/i.test(server.getClientVersion()?.name ?? '') ||
+          sessionAuthCtx.toolLevelAuth !== false ||
           Object.keys(request.params._meta ?? {}).some(key => key.startsWith('openai/'))) return;
       context.jsonHeartbeat.challenge = buildMcpBearerChallenge(authCtx.requestUrl, {
         error: 'insufficient_scope',
@@ -1051,6 +1054,16 @@ async function readServerDiscoverRequestId(
   }
 }
 
+/**
+ * Decided once, from the client that initializes the session. ChatGPT reads a
+ * scope denial from the tool result, and a client that does not name itself
+ * gets the same answer it always did.
+ */
+function keepsToolLevelAuth(clientInfo: Record<string, unknown> | null | undefined): boolean {
+  const name = typeof clientInfo?.name === 'string' ? clientInfo.name.trim() : '';
+  return !name || /chatgpt/i.test(name);
+}
+
 function buildPersistedSession(
   sessionId: string,
   authCtx: SessionAuthContext,
@@ -1069,6 +1082,7 @@ function buildPersistedSession(
     scopedToOrg: authCtx.scopedToOrg,
     supportsMcpApps: authCtx.supportsMcpApps ?? false,
     supportsAppSandboxDomain: authCtx.supportsAppSandboxDomain ?? false,
+    toolLevelAuth: authCtx.toolLevelAuth !== false,
     lastAccessedAt,
     expiresAt: lastAccessedAt + MCP_SESSION_MAX_AGE_MS,
   };
@@ -1377,6 +1391,7 @@ async function recoverSessionAuthContext(
   authCtx.requestedAgentId = persisted.requestedAgentId ?? authCtx.requestedAgentId;
   authCtx.supportsMcpApps = persisted.supportsMcpApps;
   authCtx.supportsAppSandboxDomain = persisted.supportsAppSandboxDomain;
+  authCtx.toolLevelAuth = persisted.toolLevelAuth;
   const bindingError = await syncAgentBinding(authCtx);
   if (bindingError) {
     return null;
@@ -2222,6 +2237,7 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
     await recordMcpClientActivity(c.env, authCtx, req, initialize);
     authCtx.supportsMcpApps = supportsMcpApps(initialize?.capabilities);
     authCtx.supportsAppSandboxDomain = supportsAppSandboxDomain(initialize?.capabilities);
+    authCtx.toolLevelAuth = keepsToolLevelAuth(initialize?.clientInfo);
     const { transport, server } = createSessionTransport(
       c.env,
       authCtx,
