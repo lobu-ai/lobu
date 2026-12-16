@@ -711,6 +711,16 @@ export const AgentTurnPollPayloadSchema = Type.Object({
         mcp_id: Type.String({ minLength: 1 }),
         /** The agent a captured observation is attributed to. */
         agent_id: Type.String({ minLength: 1 }),
+        /**
+         * What recall searches for, when `message_text` is not it. An
+         * Automation run's message is a dispatch prompt that opens with fixed
+         * text, so the producer, which still holds the run's event and
+         * instructions, states the query here.
+         *
+         * Absent → recall searches with `message_text`. Empty → the turn has
+         * nothing worth searching for and recall is skipped; capture still runs.
+         */
+        recall_query: Type.Optional(Type.String({ maxLength: 2_000 })),
       })
     ),
     /**

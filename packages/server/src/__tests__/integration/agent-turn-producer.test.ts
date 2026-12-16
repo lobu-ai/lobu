@@ -42,6 +42,7 @@ import { type AssembledChatBridge, startAssembledChatBridge, waitFor } from '../
 import { resetRateLimiterForTests } from '../../utils/rate-limiter';
 import { __resetPublicOriginCachesForTests } from '../../utils/public-origin';
 import { createTestAutomationSubscription } from '../setup/automation-subscriptions';
+import { buildDispatchMessage } from '../../automations/automation';
 import { createInteractionRoutes } from '../../gateway/routes/internal/interactions';
 import { enqueueAgentTurn,
   cancelAgentTurn,
@@ -644,6 +645,7 @@ describe('agent turn producer', () => {
     const previousDispatcher = process.env.DISPATCHER_URL;
     const requests: Array<Record<string, any>> = [];
     const steps: string[] = [];
+    const searches: string[] = [];
     const serverErrors: string[] = [];
     const configService = new McpConfigService({
       lobuMemory: { resolveOrgSlug: async (_agentId, organizationId) => {
@@ -658,6 +660,7 @@ describe('agent turn producer', () => {
     app.use('/lobu/mcp/*', async (c, next) => {
       const name = c.req.path.split('/').at(-1);
       if (name === 'search_memory' || name === 'read_knowledge' || name === 'save_memory') steps.push(name);
+      if (name === 'search_memory') searches.push(String((await c.req.raw.clone().json()).query));
       await next();
     });
     app.route('/lobu/mcp', proxy.getApp());
@@ -747,6 +750,30 @@ describe('agent turn producer', () => {
         'search_memory', 'provider', 'save_memory',
         'search_memory', 'read_knowledge', 'provider', 'save_memory',
       ]);
+
+      // An Automation run's message is its dispatch prompt, whose opening is
+      // the same for every run. Its recall searches for the event instead.
+      const event = { ...connectorSignal, label: 'Cerulean sentinel deadline', input_text: '' };
+      const dispatched = await automationMessage('turn', { organizationId: org.id, instructions: '', signals: [event] });
+      expect(await enqueueMessage({
+        ...dispatched, userId: owner.id, messageId: 'synthetic-memory-message-automation',
+        agentOptions: { model: 'compatible/compatible-model' },
+      }, {
+        agentSettings: settingsStore, gatewayUrl: `${origin}/lobu`,
+        catalog: catalogFor(provider), mcp: { configService, proxy },
+      })).toBeUndefined();
+      const result = await executeRun(client, await client.poll(), {}, {
+        executor: new IsolateExecutor({ allowedDomains: ['127.0.0.1'], timeoutMs: 20_000 }),
+        timeoutMs: 20_000,
+      });
+      expect(result.error).toBeUndefined();
+      expect(serverErrors).toEqual([]);
+      expect(searches.at(-1)).toBe(event.label);
+      // The model still receives the dispatch prompt, now with what the
+      // event is about recalled beside it.
+      const sent = JSON.stringify(requests.at(-1)!.messages);
+      expect(sent).toContain(JSON.stringify(dispatched.messageText).slice(1, -1));
+      expect(sent).toContain('bring the violet folder');
     } finally {
       if (previousDispatcher === undefined) delete process.env.DISPATCHER_URL;
       else process.env.DISPATCHER_URL = previousDispatcher;
@@ -1819,10 +1846,18 @@ describe('agent turn producer', () => {
     expect(run.action_input.turn.system_prompt).not.toContain('Use query_sdk before run_sdk.');
   });
 
-  async function automationMessage(execution: 'window' | 'turn' = 'window') {
+  /**
+   * One queued Automation run and the message its dispatcher posts for it,
+   * built by the dispatcher's own `buildDispatchMessage`.
+   */
+  async function automationMessage(
+    execution: 'window' | 'turn' = 'window',
+    run: { organizationId?: string; instructions?: string; signals?: Array<Record<string, unknown>> } = {},
+  ) {
     const sql = getTestDb();
-    const org = await createTestOrganization();
+    const org = run.organizationId ? { id: run.organizationId } : await createTestOrganization();
     const author = await createTestUser({ name: 'Tool Policy Author' });
+    const instructions = run.instructions ?? 'Complete the window.';
     const [automation] = await sql<{ id: number }>`
       INSERT INTO automations (organization_id, created_by, automation_group_id, name, slug, managed_agent_id)
       VALUES (${org.id}, ${author.id}, 0, 'Tool policy', 'tool-policy', ${AGENT_ID}) RETURNING id
@@ -1831,19 +1866,65 @@ describe('agent turn producer', () => {
     await sql`UPDATE automations SET automation_group_id = ${automationId} WHERE id = ${automationId}`;
     const [version] = await sql<{ id: number }>`
       INSERT INTO automation_versions (automation_id, version, name, created_by, prompt, skills)
-      VALUES (${automationId}, 1, 'Tool policy', ${author.id}, 'Complete the window.', ${sql.json([])}) RETURNING id
+      VALUES (${automationId}, 1, 'Tool policy', ${author.id}, ${instructions}, ${sql.json([])}) RETURNING id
     `;
-    const [run] = await sql<{ id: number }>`
+    const payload = {
+      automation_id: automationId, agent_id: AGENT_ID, version_id: Number(version!.id),
+      window_start: '2026-01-01T00:00:00.000Z', window_end: '2026-01-02T00:00:00.000Z',
+      dispatch_source: run.signals ? 'event' as const : 'scheduled' as const,
+      trigger_execution: execution,
+      ...(run.signals ? { trigger_signals: run.signals } : {}),
+    };
+    const [queued] = await sql<{ id: number }>`
       INSERT INTO runs (organization_id, run_type, queue_name, status, automation_id, approved_input)
-      VALUES (${org.id}, 'automation', 'automations', 'running', ${automationId},
-        ${sql.json({ version_id: Number(version!.id), trigger_execution: execution })}) RETURNING id
+      VALUES (${org.id}, 'automation', 'automations', 'running', ${automationId}, ${sql.json(payload)}) RETURNING id
     `;
     return {
       ...messageFor(org.id),
-      conversationId: `${AGENT_ID}_automation_${automationId}_run_${Number(run!.id)}`,
+      conversationId: `${AGENT_ID}_automation_${automationId}_run_${Number(queued!.id)}`,
       platformMetadata: { source: 'automation-run' },
+      messageText: buildDispatchMessage({
+        automationId, runId: Number(queued!.id), agentId: AGENT_ID,
+        payload: payload as Parameters<typeof buildDispatchMessage>[0]['payload'],
+        automationInstructions: instructions,
+      }),
     };
   }
+
+  const connectorSignal = {
+    connector_key: 'synthetic', event_type: 'message', delivery_id: 'synthetic-delivery',
+    label: 'Quarterly vendor report', input_text: 'The Cerulean contract renewal is due on 31 March.',
+  };
+  const workspaceSignal = {
+    kind: 'event', source: 'workspace', event_id: 7, event_type: 'note', delivery_id: 'synthetic-pointer',
+    occurred_at: '2026-01-01T00:00:00.000Z', root_event_ids: [7], causal_automation_ids: [], depth: 1,
+  };
+  const instructions = 'Flag reports that mention a renewal deadline.';
+
+  it.each([
+    { label: 'a connector event by what the event says, then its instructions', execution: 'turn' as const,
+      signals: [connectorSignal], instructions,
+      expected: [connectorSignal.label, connectorSignal.input_text, instructions] },
+    { label: 'a workspace event pointer by its instructions', execution: 'turn' as const,
+      signals: [workspaceSignal], instructions, expected: [instructions] },
+    { label: 'a window by its instructions', execution: 'window' as const, instructions, expected: [instructions] },
+    { label: 'nothing when it has neither event text nor instructions', execution: 'window' as const,
+      instructions: '', expected: [] },
+  ])('an Automation run recalls $label', async ({ execution, signals, instructions, expected }) => {
+    const message = await automationMessage(execution, { instructions, ...(signals ? { signals } : {}) });
+    expect(await enqueueMessage(message, {
+      agentSettings: settingsStore, catalog: catalogFor(tokenEchoingModule()),
+      mcp: mcpFixture().mcp, gatewayUrl: GATEWAY_URL,
+    })).toBeUndefined();
+    const [run] = await agentTurnRuns();
+    const { message_text: prompt, memory } = run.action_input.turn as {
+      message_text: string; memory: { recall_query?: string };
+    };
+    // The whole query, in order: every run of one Automation no longer
+    // searches with the same opening lines of its dispatch prompt.
+    expect(memory.recall_query).toBe(expected.join('\n'));
+    if (expected.length > 0) expect(prompt.startsWith(memory.recall_query!)).toBe(false);
+  });
 
   it.each(['toolsConfig', 'allowedTools', 'disallowedTools'])('rejects retired %s settings before inference', async (key) => {
     const message = await automationMessage();

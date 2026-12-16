@@ -553,9 +553,18 @@ async function runAgentTurn(
               }
             : {}),
           // The memory hooks reach the same MCP route the tools do, so they
-          // need nothing on the wire but which server and which agent.
+          // need nothing on the wire but which server, which agent, and the
+          // recall query when the producer stated one.
           ...(turn.memory
-            ? { memory: { mcpId: turn.memory.mcp_id, agentId: turn.memory.agent_id } }
+            ? {
+                memory: {
+                  mcpId: turn.memory.mcp_id,
+                  agentId: turn.memory.agent_id,
+                  ...(turn.memory.recall_query !== undefined
+                    ? { recallQuery: turn.memory.recall_query }
+                    : {}),
+                },
+              }
             : {}),
           // pi's compaction settings and the flush that precedes it: the guest
           // decides and acts, the server records what it reports.

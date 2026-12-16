@@ -49,12 +49,13 @@ const CAPTURE_ROLE_MAX_CHARS = 16_000;
  * Most characters of a turn prompt that recall searches with. A search reads
  * no further usefully: the embedding model's 512-token window is about 2,000
  * English characters, the full-text arm ranks by at most 32 words, and a whole
- * prompt is never a literal substring of a memory. Without the cut an
- * Automation event turn searched with the entire event (tens of KB of email).
+ * prompt is never a literal substring of a memory.
  *
- * The cut keeps the prompt's head, which is where intent sits: a chat turn's
- * prompt is the person's own message, and an Automation dispatch states its
- * instructions before the event payload it embeds.
+ * The cut keeps the prompt's head: a chat turn's prompt is the person's own
+ * message, and it opens with what they are asking. A prompt that does not open
+ * with its subject cannot be fixed here. An Automation dispatch starts with
+ * fixed text, so its host passes the query it built from the run's event and
+ * instructions as this hook's prompt, or an empty one to skip recall.
  */
 const RECALL_QUERY_MAX_CHARS = 2_000;
 
