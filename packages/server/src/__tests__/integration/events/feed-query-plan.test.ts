@@ -255,14 +255,24 @@ describe('activity feed queries stay organization-bounded', () => {
   it('exact hybrid totals skip unrelated events and count each matching event once', async () => {
     const sql = getTestDb();
     const embedding = Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0);
-    // One substring hit also matches by vector. A vector-only hit has two
-    // matching chunks. Another model and another organization must not count.
+    // Cover text + legacy chunks, a legacy hit with no leading chunk, a
+    // current vector-only hit and a wrong-model hit. Only own-1 overlaps.
     await sql`
       INSERT INTO event_embeddings (event_id, embedding_model, chunk_index, embedding)
       SELECT id, CASE WHEN origin_id = 'own-6' THEN 'other-model' ELSE 'Xenova/bge-base-en-v1.5' END,
         chunk, (CASE WHEN chunk = 0 THEN '[1,1' ELSE '[1,0' END || repeat(',0', 766) || ']')::vector
       FROM events CROSS JOIN generate_series(0, 1) AS chunk
-      WHERE organization_id = ${feedOrgId} AND origin_id IN ('own-1', 'own-5', 'own-6')
+      WHERE organization_id = ${feedOrgId} AND (
+        origin_id IN ('own-1', 'own-6') OR (origin_id = 'own-5' AND chunk = 1)
+        OR (origin_id = 'own-7' AND chunk = 0)
+      )
+    `;
+    // Most indexed events have just one current-model vector. Include
+    // enough non-matches to expose a per-event best-chunk lookup.
+    await sql`
+      INSERT INTO event_embeddings (event_id, embedding_model, embedding)
+      SELECT id, 'Xenova/bge-base-en-v1.5', ('[0,1' || repeat(',0', 766) || ']')::vector
+      FROM events WHERE organization_id = ${feedOrgId} AND origin_id LIKE 'own-4___'
     `;
     try {
       await sql`ANALYZE event_embeddings`;
@@ -271,11 +281,13 @@ describe('activity feed queries stay organization-bounded', () => {
       const result = await searchContentBySingleQuery(capturingClient(sql, captured), 'corp', {
         ...options, include_total: true,
       });
-      expect(result.total).toBe(5);
+      expect(result.total).toBe(6);
       expect(result.content.map((row) => row.origin_id).sort()).toEqual([
-        'own-1', 'own-2', 'own-3', 'own-4', 'own-5',
+        'own-1', 'own-2', 'own-3', 'own-4', 'own-5', 'own-7',
       ]);
+      expect(result.content.find((row) => row.origin_id === 'own-1')?.similarity).toBeCloseTo(1);
       expect(result.content.find((row) => row.origin_id === 'own-5')?.similarity).toBeCloseTo(1);
+      expect(result.content.find((row) => row.origin_id === 'own-7')?.similarity).toBeCloseTo(Math.SQRT1_2);
       const search = captured.find((c) => /filtered_ids AS/.test(c.query));
       if (!search) throw new Error('hybrid search did not issue a search query');
       const plan = await planOf(search, true);
@@ -285,7 +297,7 @@ describe('activity feed queries stay organization-bounded', () => {
 
       // Compare with the exhaustive uncounted path, including score ties,
       // overlapping text arms, vector-only hits and the last partial page.
-      for (const [query, total] of [['corp', 5], ['plan-marker', FEED_EVENTS], ['xrarecorpz extra', 5], ['', 2]] as const) {
+      for (const [query, total] of [['corp', 6], ['plan-marker', FEED_EVENTS], ['xrarecorpz extra', 6], ['', 3]] as const) {
         const reference = await searchContentBySingleQuery(sql, query, {
           ...options, include_total: false, limit: 5,
         });
@@ -300,13 +312,14 @@ describe('activity feed queries stay organization-bounded', () => {
 
       const statements: CapturedQuery[] = [];
       const pastEnd = await searchContentBySingleQuery(capturingClient(sql, statements), 'corp', {
-        ...options, include_total: true, include_classifications: true, offset: 5,
+        ...options, include_total: true, include_classifications: true, offset: 6,
       });
-      expect(pastEnd).toMatchObject({ total: 5, content: [], page: { has_more: false } });
+      expect(pastEnd).toMatchObject({ total: 6, content: [], page: { has_more: false } });
       expect(statements.filter((s) => s.query.includes('event_embeddings'))).toHaveLength(1);
     } finally {
       await sql`DELETE FROM event_embeddings WHERE event_id IN (
-        SELECT id FROM events WHERE organization_id = ${feedOrgId} AND origin_id IN ('own-1', 'own-5', 'own-6')
+        SELECT id FROM events WHERE organization_id = ${feedOrgId}
+          AND (origin_id IN ('own-1', 'own-5', 'own-6', 'own-7') OR origin_id LIKE 'own-4___')
       )`;
     }
   });

@@ -779,17 +779,11 @@ export async function searchContentBySingleQuery(
             ON iwf.event_id = f.id
             AND ($6::int IS NOT NULL)
             AND iwf.run_id = $6::int`;
-  if (useCandidatePath) {
-    // Optional keyword and substring inputs follow the offset parameter.
-    // (useDateFeed is false here, so there is no cursor block before it).
-    const tsqueryParamIdx = offsetParamIdx + 1;
-    const branches: string[] = [];
-    // Count a bounded eligibility window, not workspace history or a planner
-    // estimate. Visibility and every recall filter apply before the probe cap,
-    // so a large workspace with a small permitted subset also gets exact recall.
-    // Both strategies run in the same statement and share its six-second cap.
-    const vectorScopeCtes = `vector_scope AS MATERIALIZED (
-        SELECT f.id
+  // Count a bounded eligibility window, not workspace history or a planner
+  // estimate. Use primary keys for small scopes on both search paths.
+  // This decides how to score vectors, never how many exact matches to keep.
+  const vectorScopeCtes = (columns: string) => `vector_scope AS MATERIALIZED (
+        SELECT ${columns}
         FROM current_event_records f
         ${filterJoins}
         WHERE ${standardFiltersSQL}
@@ -799,6 +793,11 @@ export async function searchContentBySingleQuery(
         SELECT COUNT(*) AS size FROM vector_scope
       ),
       `;
+  if (useCandidatePath) {
+    // Optional keyword and substring inputs follow the offset parameter.
+    // (useDateFeed is false here, so there is no cursor block before it).
+    const tsqueryParamIdx = offsetParamIdx + 1;
+    const branches: string[] = [];
     branches.push(`SELECT scoped.id FROM vector_scope scoped
           CROSS JOIN LATERAL (
             SELECT MIN(emb.embedding <=> ${vecParam}) AS dist
@@ -893,7 +892,7 @@ export async function searchContentBySingleQuery(
     // Each branch has its own ORDER BY/LIMIT and must therefore be
     // parenthesized for the UNION to parse. `UNION` (not UNION ALL) dedupes
     // ids that several sources surface — cheap over ≤200 rows per branch.
-    searchCandidatesCteSql = `${vectorScopeCtes}search_candidates AS (
+    searchCandidatesCteSql = `${vectorScopeCtes('f.id')}search_candidates AS (
         ${branches.map((b) => `(${b})`).join('\n        UNION\n        ')}
       ),
       `;
@@ -908,8 +907,7 @@ export async function searchContentBySingleQuery(
   // An OR between the lateral score and the text predicates forces a payload
   // scan and a chunk lookup on every scoped row. Let each text index find its
   // own hits: a keyword match needn't decompress the body to check a phrase.
-  // The full join keeps overlaps once. The semi-join adds each vector-only
-  // event once, regardless of chunk count. All three use the same filters.
+  // Full joins keep overlaps once. All three arms use the same filters.
   const indexedHybrid = hasEmbedding && includeTotal && !useCandidatePath && !useDateFeed &&
     !collapseIdentical && options.organization_id != null && entityId == null && options.agent_id == null;
   const hitColumns = `f.id, f.occurred_at, f.created_at, ${SAVED_KNOWLEDGE_SQL} AS saved`;
@@ -917,27 +915,48 @@ export async function searchContentBySingleQuery(
             FROM current_event_records f
             ${filterJoins}
             WHERE LENGTH($1) > 0 AND ${match} AND ${standardFiltersSQL}`;
+  // Current writers store just chunk zero, unique by event and model.
+  // Stream those scores straight from the join, so a broad search needn't
+  // re-probe the embedding index for each event. Only legacy chunk sets need
+  // a per-event maximum. The semi-join also handles sets missing chunk zero.
+  const hasOtherChunks = `EXISTS (
+              SELECT 1 FROM event_embeddings tail
+              WHERE tail.event_id = f.id AND ${modelScopeFor('tail')} AND tail.chunk_index <> 0
+            )`;
   const exactFilteredIdsBody = indexedHybrid ? `
-        WITH text_hits AS MATERIALIZED (
+        WITH ${vectorScopeCtes(hitColumns)}text_hits AS (
           SELECT id, COALESCE(k.occurred_at, s.occurred_at) AS occurred_at,
             COALESCE(k.created_at, s.created_at) AS created_at, COALESCE(k.saved, s.saved) AS saved,
             k.search_tsv, s.id IS NOT NULL AS substring_match
           FROM (${scopedHits(`${textDocumentExpr} @@ ${queryTsquery}`, ', f.search_tsv')}) k
           FULL JOIN (${scopedHits(substringMatchFor('f'))}) s USING (id)
-        )
-        SELECT f.*, chunk_score.best_sim
-        FROM (
-          SELECT t.*, true AS text_hit FROM text_hits t
-          UNION ALL
-          SELECT ${hitColumns}, NULL::tsvector, false, false
+        ),
+        vector_hits AS (
+          SELECT ${hitColumns}, 1 - (emb.embedding <=> ${vecParam}) AS best_sim
           FROM current_event_records f
+          JOIN event_embeddings emb ON emb.event_id = f.id AND ${modelScopeFor('emb')} AND emb.chunk_index = 0
           ${filterJoins}
-          WHERE ${standardFiltersSQL}
-            AND NOT EXISTS (SELECT 1 FROM text_hits t WHERE t.id = f.id)
-            AND EXISTS (SELECT 1 FROM event_embeddings e WHERE e.event_id = f.id AND ${modelScopeFor('e')})
-        ) f
-        ${chunkScoreJoin}
-        WHERE f.text_hit OR chunk_score.best_sim >= ${minSimilarityParam}`
+          WHERE (SELECT size FROM vector_scope_size) > ${EXACT_RECALL_SCOPE_LIMIT}
+            AND ${standardFiltersSQL} AND NOT ${hasOtherChunks}
+          UNION ALL
+          SELECT f.*, chunk_score.best_sim
+          FROM (
+            SELECT * FROM vector_scope
+            WHERE (SELECT size FROM vector_scope_size) <= ${EXACT_RECALL_SCOPE_LIMIT}
+            UNION ALL
+            SELECT ${hitColumns}
+            FROM current_event_records f
+            ${filterJoins}
+            WHERE (SELECT size FROM vector_scope_size) > ${EXACT_RECALL_SCOPE_LIMIT}
+              AND ${standardFiltersSQL} AND ${hasOtherChunks}
+          ) f
+          ${chunkScoreJoin}
+        )
+        SELECT id, COALESCE(t.occurred_at, v.occurred_at) AS occurred_at,
+          COALESCE(t.created_at, v.created_at) AS created_at, COALESCE(t.saved, v.saved) AS saved,
+          t.search_tsv, t.substring_match, v.best_sim
+        FROM vector_hits v FULL JOIN text_hits t USING (id)
+        WHERE t.id IS NOT NULL OR v.best_sim >= ${minSimilarityParam}`
     : filteredIdsSelect(searchWhereSQL);
   // A score search ranks every matched row, so each one gets a keyword rank.
   const matchedIdsCteSql = `matched_ids AS (
