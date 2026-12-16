@@ -15,6 +15,7 @@ import { createServer } from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
+import { formatToolResult } from '../../../formatting/markdown-formatter';
 import { getContent } from '../../../tools/get_content';
 import type { ToolContext } from '../../../tools/registry';
 import { SUBSTRING_RECALL_LOCK_NAMESPACE, SUBSTRING_RECALL_SLOTS } from '../../../utils/content-search/fts';
@@ -354,10 +355,14 @@ describe('activity feed queries stay organization-bounded', () => {
           httpStatus: 503,
           retryable: true,
         });
-        const partial = await read({ query: 'plan-marker', limit: 50 });
-        expect(partial.content).toHaveLength(50);
+        const partial = await read({ query: 'xrarecorpz', limit: 50 });
+        expect(partial.content).toHaveLength(4);
         expect(partial.content.every((row) => row.origin_id.startsWith('own-'))).toBe(true);
+        // Never the last page while an arm is missing.
+        expect(partial.page.has_more).toBe(true);
         expect(partial.hints?.some((hint) => hint.startsWith('Search was partial'))).toBe(true);
+        const markdown = formatToolResult('read_knowledge', partial, { includeRawJson: false });
+        for (const hint of partial.hints ?? []) expect(markdown).toContain(hint);
       });
       const recovered = await read({ query: 'corp', limit: 500, include_total: false });
       expect(recovered.content.map((row) => row.origin_id).sort()).toEqual([

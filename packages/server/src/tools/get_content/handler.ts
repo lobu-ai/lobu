@@ -997,6 +997,11 @@ async function getContentImpl(
     await revealSkillApprovalProposals(sql, ctx, contentItems);
     await stampPendingProposalCounts(sql, ctx.organizationId, contentItems);
 
+    // A partial page never claims to be the last one: the skipped arm may hold
+    // further matches, so a caller that pages on has_more keeps reading. The
+    // next read either returns them or ends the listing with a complete page.
+    if (partialRecall) pageInfo = { ...pageInfo, has_more: true };
+
     const result: GetContentResult = {
       content: contentItems,
       total,
