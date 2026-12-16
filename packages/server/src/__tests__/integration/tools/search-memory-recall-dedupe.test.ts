@@ -96,10 +96,11 @@ describe('search_memory recall collapses identical content', () => {
     });
     connectionId = connection.id;
 
-    // Eight copies of one notice, each its own source item, all the best match.
+    // Eight copies of one notice, each its own source item, all the best match
+    // on both the vector and the keyword side, so the order holds at any blend.
     for (let i = 0; i < 8; i++) {
       repeatedIds.push(
-        await seed(`repeated-${i}`, 'Repeated notice', 'Corvidane sync paused after failures.', vec({ 0: 1 }))
+        await seed(`repeated-${i}`, 'Corvidane notice', 'Corvidane sync paused: corvidane failures.', vec({ 0: 1 }))
       );
     }
     // Same title, different text: distinct content that must both survive.

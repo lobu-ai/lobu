@@ -234,7 +234,7 @@ export type SearchMemoryResponses = {
       occurred_at: string | null;
       similarity?: number;
       /**
-       * Content ranking score, highest first: 0.4 x text relevance + 0.6 x vector similarity (text relevance alone when the query has no embedding). May be negative. Exact ID matches score 1; unranked listings score 0.
+       * Content ranking score, highest first: 0.7 x text relevance + 0.3 x vector similarity (text relevance alone when the query has no embedding). May be negative. Exact ID matches score 1; unranked listings score 0.
        */
       match_score: number;
       entity_ids: Array<number>;
@@ -7255,7 +7255,7 @@ export type ReadKnowledgeData = {
      */
     min_similarity?: number;
     /**
-     * Weight of vector similarity vs text rank in combined_score (0.0-1.0, default: 0.6). Higher values favor semantic match over keyword overlap. Only applies when a query and embeddings are both present.
+     * Weight of vector similarity vs text rank in combined_score (0.0-1.0, default: 0.3). Higher values favor semantic match over keyword overlap. Only applies when a query and embeddings are both present.
      */
     vector_weight?: number;
     /**

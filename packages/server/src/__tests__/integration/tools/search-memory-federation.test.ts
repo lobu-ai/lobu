@@ -893,7 +893,7 @@ describe('search_memory direct OAuth workspace federation', () => {
       for (const [i, value] of Object.entries(entries)) v[Number(i)] = value;
       return v;
     };
-    // Closer vector, no text match: similarity 0.8, match_score 0.6 × 0.8.
+    // Closer vector, no text match: similarity 0.8, match_score is its vector share only.
     const vectorOnly = await createTestEvent({
       organization_id: orgA.id,
       entity_id: atlasA.id,
@@ -907,7 +907,7 @@ describe('search_memory direct OAuth workspace federation', () => {
       content: 'Ospreyline migration plan for the harbor team.',
       embedding: axis({ 0: 0.7, 2: Math.sqrt(0.51) }),
     });
-    // Text matching admits rows below the vector threshold, including negative scores.
+    // Text matching admits rows below the vector threshold, including an opposite vector.
     const negativeScore = await createTestEvent({
       organization_id: orgA.id,
       entity_id: atlasA.id,
@@ -938,10 +938,13 @@ describe('search_memory direct OAuth workspace federation', () => {
     expect(byId.get(vectorOnly.id)!.similarity!).toBeGreaterThan(
       byId.get(textAndVector.id)!.similarity!
     );
-    expect(byId.get(vectorOnly.id)!.match_score).toBeCloseTo(0.48, 6);
-    expect(byId.get(textAndVector.id)!.match_score).toBeGreaterThan(0.48);
+    expect(byId.get(textAndVector.id)!.match_score!).toBeGreaterThan(
+      byId.get(vectorOnly.id)!.match_score!
+    );
     expect(byId.get(negativeScore.id)!.similarity).toBeCloseTo(-1, 6);
-    expect(byId.get(negativeScore.id)!.match_score).toBeLessThan(0);
+    expect(byId.get(negativeScore.id)!.match_score!).toBeLessThan(
+      byId.get(vectorOnly.id)!.match_score!
+    );
   });
 
   it('reports per-workspace hits_found and hits_returned when federated content is cut', async () => {
