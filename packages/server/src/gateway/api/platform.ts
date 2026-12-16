@@ -18,6 +18,10 @@ import type { IMessageQueue } from "../infrastructure/queue/index.js";
 import { TERMINAL_DELIVERY_SEND_OPTS } from "../infrastructure/queue/index.js";
 import type { CoreServices, PlatformAdapter } from "../platform.js";
 import type { ResponseRenderer } from "../platform/response-renderer.js";
+import {
+  buildMessagePayload,
+  resolveAgentOptions,
+} from "../services/platform-helpers.js";
 import { ApiResponseRenderer } from "./response-renderer.js";
 
 const logger = createLogger("api-platform");
@@ -292,23 +296,29 @@ export class ApiPlatform implements PlatformAdapter {
       );
     }
 
-    // Enqueue message for worker processing
-    await queueProducer.enqueueMessage({
-      userId,
-      conversationId: agentId,
-      messageId,
-      channelId: agentId,
-      teamId: "api",
-      agentId: agentId,
-      organizationId,
-      botId: "lobu-api",
-      platform: "api",
-      messageText: message,
-      platformMetadata,
-      agentOptions: {
-        provider: session.provider || "claude",
-      },
-    });
+    // Enqueue message for worker processing. The agent's model resolves
+    // through the same layered fallback as every other entry point.
+    await queueProducer.enqueueMessage(
+      buildMessagePayload({
+        userId,
+        conversationId: agentId,
+        messageId,
+        channelId: agentId,
+        teamId: "api",
+        agentId: agentId,
+        organizationId,
+        botId: "lobu-api",
+        platform: "api",
+        messageText: message,
+        platformMetadata,
+        agentOptions: await resolveAgentOptions(
+          agentId,
+          { provider: session.provider || "claude" },
+          this.services.getAgentSettingsStore(),
+          organizationId
+        ),
+      })
+    );
 
     logger.info(`Queued message ${messageId} for agent ${agentId}`);
 

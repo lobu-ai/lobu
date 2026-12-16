@@ -88,7 +88,10 @@ import {
   createThreadForAgent,
   enqueueAgentMessage,
 } from '../gateway/services/agent-threads';
-import { buildMessagePayload } from '../gateway/services/platform-helpers';
+import { buildMessagePayload, resolveAgentOptions } from '../gateway/services/platform-helpers';
+import { QueueReportedError } from '../gateway/infrastructure/queue/types';
+import { emit } from '../events/emitter';
+import { buildAgentSettingsUrl, renderAgentError } from '../utils/url-builder';
 import { migrateLegacyPlaintextAuthData } from '../utils/auth-credential-secrets';
 import type { WorkspacePurgeTaskPayload } from '../workspace/deletion';
 import { runWorkspacePurgeTask } from '../workspace/purge';
@@ -746,6 +749,55 @@ export interface WakeAgentTaskPayload {
 }
 
 /**
+ * A wake that cannot run has nobody waiting on its reply, so the failure is
+ * reported where its owner looks. Returns the error that fails the task run:
+ * the run a schedule's `last_fired_run_id` names then carries the reason
+ * instead of reading `completed`. A schedule's creator is told too, or the
+ * org's admins once the creator has left or when an agent scheduled it.
+ *
+ * The queue retries the run before failing it and a recurring schedule fires
+ * again, so the notice is keyed per schedule, reason and day.
+ */
+async function wakeNotRunnable(
+  p: WakeAgentTaskPayload,
+  orgId: string,
+  failure: { code: string; reason: string; resourceUrl?: string | null }
+): Promise<QueueReportedError> {
+  logger.warn(
+    { scheduled_job_id: p.__scheduled_job_id, agent_id: p.agent_id, code: failure.code },
+    '[task] wake_agent could not run'
+  );
+  if (p.__scheduled_job_id) {
+    const sql = getDb();
+    const [schedule] = await sql<{ description: string }>`
+      SELECT description FROM scheduled_jobs
+      WHERE id = ${p.__scheduled_job_id} AND organization_id = ${orgId}
+    `;
+    const members = await sql<{ userId: string }>`
+      SELECT "userId" FROM "member"
+      WHERE "organizationId" = ${orgId}
+        AND ("userId" = ${p.__created_by_user ?? null} OR role IN ('admin', 'owner'))
+    `;
+    const creator = members.find((m) => m.userId === p.__created_by_user);
+    const userIds = creator ? [creator.userId] : members.map((m) => m.userId);
+    if (userIds.length > 0) {
+      await createNotificationForUsers(userIds, {
+        organizationId: orgId,
+        type: 'generic',
+        title: `Schedule "${schedule?.description ?? p.__scheduled_job_id}" could not wake agent ${p.agent_id}`,
+        body: failure.reason,
+        resourceUrl: failure.resourceUrl ?? null,
+        idempotencyKey: `scheduled-wake:not-runnable:${p.__scheduled_job_id}:${failure.code}:${new Date().toISOString().slice(0, 10)}`,
+      });
+      emit(orgId, { keys: ['notifications', 'notifications-unread-count'] });
+    }
+  }
+  return new QueueReportedError(
+    `wake_agent could not run for agent ${p.agent_id}: ${failure.reason}`
+  );
+}
+
+/**
  * Execute a `wake_agent` scheduled task: post the agent's reply back into the
  * originating chat channel when the ticker injected a trusted delivery context.
  * Invalid or revoked chat delivery fails; only a wake without a delivery
@@ -767,29 +819,29 @@ export async function runWakeAgentTask(
   // covers `created_by_agent` (the *scheduler*'s identity), not the
   // *target* of a wake_agent action. If a user scheduled a wake for
   // agent X and X was deleted, we'd silently enqueue a message for a
-  // ghost — so verify the target exists and auto-pause the schedule
-  // when it doesn't.
+  // ghost — so verify the target exists, and when it doesn't, auto-pause
+  // the schedule and fail the wake.
   const agentRows = (await sql`
     SELECT id FROM agents
     WHERE organization_id = ${orgId} AND id = ${p.agent_id}
     LIMIT 1
   `) as unknown as Array<{ id: string }>;
   if (agentRows.length === 0) {
-    logger.warn(
-      { scheduled_job_id: p.__scheduled_job_id, agent_id: p.agent_id },
-      '[task] wake_agent target agent no longer exists; pausing schedule'
-    );
     if (p.__scheduled_job_id) {
       await sql`UPDATE scheduled_jobs SET paused = true, updated_at = now() WHERE id = ${p.__scheduled_job_id}`;
     }
-    return;
+    throw await wakeNotRunnable(p, orgId, {
+      code: 'agent_missing',
+      reason: 'The agent no longer exists.',
+    });
   }
   const sessionManager = coreServices.getSessionManager();
   const queueProducer = coreServices.getQueueProducer();
+  const agentSettingsStore = coreServices.getAgentSettingsStore();
 
-  // Per-schedule model override (a `provider/model` ref or "auto"). Injected
-  // into agentOptions.model on both dispatch paths so `resolveAgentOptions`
-  // treats it as the winning override in the layered fallback.
+  // Per-schedule model override (a `provider/model` ref). Both dispatch paths
+  // hand it to `resolveAgentOptions` as the winning override of the layered
+  // fallback; without one the agent's default, then the org's, applies.
   const automationModel =
     typeof p.model === 'string' && p.model.trim() ? p.model.trim() : undefined;
 
@@ -845,7 +897,14 @@ export async function runWakeAgentTask(
           [CHAT_TURN_EVIDENCE_KEYS.senderVouched]:
             delivery.senderEvidence?.senderVouched === true,
         },
-        agentOptions: automationModel ? { model: automationModel } : {},
+        // A wake that resolves no model still goes out: the refusal is then
+        // posted in the chat this wake replies to.
+        agentOptions: await resolveAgentOptions(
+          p.agent_id,
+          automationModel ? { model: automationModel } : {},
+          agentSettingsStore,
+          orgId
+        ),
       })
     );
     return;
@@ -870,8 +929,8 @@ export async function runWakeAgentTask(
     );
     threadId = result.threadId;
   }
-  await enqueueAgentMessage(
-    { sessionManager, queueProducer },
+  const sent = await enqueueAgentMessage(
+    { sessionManager, queueProducer, agentSettingsStore },
     {
       threadId,
       messageText: p.prompt,
@@ -879,4 +938,16 @@ export async function runWakeAgentTask(
       model: automationModel,
     }
   );
+  if ('unrunnable' in sent) {
+    const agentId = p.agent_id;
+    const rendered = await renderAgentError(sent.unrunnable, undefined, {
+      'agent-settings': () =>
+        buildAgentSettingsUrl(coreServices.getPublicGatewayUrl(), orgId, agentId),
+    });
+    throw await wakeNotRunnable(p, orgId, {
+      code: sent.unrunnable,
+      reason: rendered.text,
+      resourceUrl: rendered.ctaUrl,
+    });
+  }
 }

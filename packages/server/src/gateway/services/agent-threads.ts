@@ -14,9 +14,15 @@
  * remain the single auth-gated entry point for external clients.
  */
 import { randomUUID } from "node:crypto";
-import { createLogger, generateWorkerTokenWithExpiry } from "@lobu/core";
+import {
+  AgentErrorCode,
+  createLogger,
+  generateWorkerTokenWithExpiry,
+} from "@lobu/core";
+import type { AgentSettingsStore } from "../auth/settings/agent-settings-store.js";
 import type { QueueProducer } from "../infrastructure/queue/queue-producer.js";
 import type { ISessionManager, ThreadSession } from "../session.js";
+import { resolveAgentOptions } from "./platform-helpers.js";
 
 const logger = createLogger("agent-threads");
 
@@ -119,27 +125,35 @@ interface EnqueueAgentMessageArgs {
   /** Free-form source tag for log lines / platformMetadata. */
   source?: string;
   /**
-   * Optional per-automation model override (a `provider/model` ref or "auto").
-   * When set it wins over the thread session's model; when omitted the
-   * session's model is used (which itself resolves the agent/org fallback).
+   * Optional per-schedule model override (a `provider/model` ref). When set it
+   * wins the layered fallback; when omitted the thread session's model, then
+   * the agent's default, then the org default apply (`resolveAgentOptions`).
    */
   model?: string;
 }
 
-interface EnqueueAgentMessageResult {
-  messageId: string;
-  jobId: string;
-}
+type EnqueueAgentMessageResult =
+  | { messageId: string; jobId: string }
+  /**
+   * Nothing was enqueued: the turn producer refuses this message with this
+   * code, and an internal thread has no client listening for the refusal.
+   */
+  | { unrunnable: AgentErrorCode };
 
 /**
  * Enqueue a message into an existing agent thread.
  *
  * Mirrors the direct-API path of `POST /api/v1/agents/:agentId/messages`:
- * resolves the session, touches it, and dispatches a `MessagePayload` to
- * the unified message queue. Throws if the thread does not exist.
+ * resolves the session, touches it, resolves the agent's options, and
+ * dispatches a `MessagePayload` to the unified message queue. Throws if the
+ * thread does not exist.
  */
 export async function enqueueAgentMessage(
-  deps: { sessionManager: ISessionManager; queueProducer: QueueProducer },
+  deps: {
+    sessionManager: ISessionManager;
+    queueProducer: QueueProducer;
+    agentSettingsStore: AgentSettingsStore;
+  },
   args: EnqueueAgentMessageArgs
 ): Promise<EnqueueAgentMessageResult> {
   const { sessionManager, queueProducer } = deps;
@@ -157,6 +171,27 @@ export async function enqueueAgentMessage(
   const channelId = session.channelId || `api_${session.userId}`;
   if (!session.organizationId) {
     throw new Error(`Thread ${threadId} is missing organization scope`);
+  }
+
+  // The layered fallback every entry point resolves through: this message's
+  // override, then the thread's model, then the agent's default, then the
+  // org's. It also carries the agent's network, nix and logging settings.
+  const {
+    networkConfig: settingsNetwork,
+    nixConfig,
+    ...agentOptions
+  } = await resolveAgentOptions(
+    realAgentId,
+    {
+      provider: session.provider || "claude",
+      model: args.model ?? session.model,
+      nixConfig: session.nixConfig,
+    },
+    deps.agentSettingsStore,
+    session.organizationId
+  );
+  if (!agentOptions.model) {
+    return { unrunnable: AgentErrorCode.NO_MODEL_CONFIGURED };
   }
 
   const jobId = await queueProducer.enqueueMessage({
@@ -183,11 +218,9 @@ export async function enqueueAgentMessage(
       source: args.source || "internal",
       dryRun: session.dryRun || false,
     },
-    agentOptions: {
-      provider: session.provider || "claude",
-      model: args.model ?? session.model,
-    },
-    networkConfig: session.networkConfig,
+    agentOptions,
+    networkConfig: session.networkConfig || settingsNetwork,
+    nixConfig,
   });
 
   return { messageId, jobId };

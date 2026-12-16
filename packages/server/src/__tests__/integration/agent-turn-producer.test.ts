@@ -31,6 +31,7 @@ import { startOtelWorker, startTestCollector, unusedLoopbackPort, type Transport
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as db from '../../db/client';
 import { ApiKeyProviderModule } from '../../gateway/auth/api-key-provider-module';
+import { ApiPlatform } from '../../gateway/api/platform';
 import type { AuthProfilesManager } from '../../gateway/auth/settings/auth-profiles-manager';
 import { ChatGPTOAuthModule } from '../../gateway/auth/chatgpt/chatgpt-oauth-module';
 import { ChatResponseBridge } from '../../gateway/connections/chat-response-bridge';
@@ -50,7 +51,13 @@ import { generateDeploymentName } from '../../gateway/orchestration/deployment-i
 import { intervals } from '../../config/intervals';
 import { chatTurnAccessInstructions, chatTurnAccessOf, chatTurnSender, chatTurnSenderContext, chatTurnUnlinkedSenderContext } from '../../gateway/orchestration/chat-turn-actor';
 import { decideDeviceAccess } from '../../authz/device-access';
-import { runWakeAgentTask } from '../../scheduled/jobs';
+import { runWakeAgentTask, type WakeAgentTaskPayload } from '../../scheduled/jobs';
+import { registerScheduledJobsTicker } from '../../scheduled/scheduled-jobs-service';
+import { WAKE_AGENT_TASK } from '../../scheduled/task-definitions';
+import { TaskScheduler } from '../../scheduled/task-scheduler';
+import { ConversationStateStore } from '../../gateway/connections/conversation-state-store';
+import { QueueProducer } from '../../gateway/infrastructure/queue/queue-producer';
+import { SessionManager, StateAdapterSessionStore } from '../../gateway/services/session-manager';
 import { manageSchedules } from '../../tools/admin/manage_schedules';
 import { reapStaleRuns } from '../../scheduled/check-stalled-executions';
 import { sweepStaleAgentTurnRuns } from '../../worker-api/agent-turn';
@@ -294,6 +301,26 @@ async function agentTurnRuns() {
     initiator_ref: Record<string, unknown> | null;
     created_by_user_id: string | null;
   }>;
+}
+
+/** A default the agent row carries, distinct from the model `messageFor` names. */
+const AGENT_DEFAULT_MODEL = 'claude/claude-sonnet-4-5-20250929';
+
+async function setAgentDefaultModel(organizationId: string, model: string) {
+  const sql = getTestDb();
+  await sql`
+    UPDATE agents SET models = ${sql.json([model])}
+    WHERE organization_id = ${organizationId} AND id = ${AGENT_ID}
+  `;
+}
+
+/** The settings store production reads an agent's default model from. */
+const storedAgentSettings = () => new AgentSettingsStore(createPostgresAgentConfigStore());
+
+const modelIdOf = (modelRef: string) => modelRef.slice(modelRef.indexOf('/') + 1);
+
+function turnModelOf(run: { action_input: Record<string, unknown> }): string {
+  return (run.action_input as { turn: { provider: { model_id: string } } }).turn.provider.model_id;
 }
 
 async function pollFleet(workerId: string, capabilities: Record<string, boolean>) {
@@ -5994,6 +6021,7 @@ describe('chat follow-up turns run as the sender who asked', () => {
       organizationId: org.id, userId: member.id, platform: 'slack', teamId: params.teamId, platformUserId: params.senderId,
     });
     await createTestAgent({ organizationId: org.id, agentId: AGENT_ID, ownerUserId: member.id });
+    await setAgentDefaultModel(org.id, AGENT_DEFAULT_MODEL);
     await insertChatConnectionRow({ id: CONNECTION, organizationId: org.id, agentId: AGENT_ID, platform: 'slack' });
 
     // The CLI routes a message as the Lobu user (`routePlatformMessage`); a
@@ -6059,6 +6087,7 @@ describe('chat follow-up turns run as the sender who asked', () => {
       getQueueProducer: () => ({ enqueueMessage: async (payload: MessagePayload) => { enqueued.push(payload); return 'queued'; } }),
       // Any touch of the API-thread path is a failure: a follow-up must reply in its chat.
       getSessionManager: () => new Proxy({}, { get() { throw new Error('API_PATH_REACHED'); } }),
+      getAgentSettingsStore: () => storedAgentSettings(),
     } as never, {
       __organization_id: org.id,
       __created_by_agent: job.created_by_agent,
@@ -6072,11 +6101,12 @@ describe('chat follow-up turns run as the sender who asked', () => {
 
     // The originating turn has answered by the time its follow-up fires.
     await getTestDb()`UPDATE runs SET status = 'completed', completed_at = now() WHERE id = ${origin.id}`;
-    // The harness has no org default model; the fixture message names one.
-    const produced = await enqueueMessage({ ...enqueued[0], agentOptions: messageFor(org.id).agentOptions }, deps());
+    // The follow-up names no model of its own: it runs on the agent's default.
+    const produced = await enqueueMessage(enqueued[0], deps());
     expect(produced).toBeUndefined();
     const turns = await agentTurnRuns();
     expect(turns).toHaveLength(2);
+    expect(turnModelOf(turns[1])).toBe(modelIdOf(AGENT_DEFAULT_MODEL));
     const claimsOf = (run: (typeof turns)[number]) =>
       verifyWorkerToken((run.action_input as { credential: string }).credential)!;
     return { member, original: claimsOf(turns[0]), followup: claimsOf(turns[1]), wake: enqueued[0] };
@@ -6129,6 +6159,208 @@ describe('chat follow-up turns run as the sender who asked', () => {
     expect(claims.source).toBe('scheduled-job');
     expect(claims.chatAccess).toBeUndefined();
     expect(chatTurnAccessOf(claims)).toBeNull();
+  });
+});
+
+describe('an entry point that names no model of its own', () => {
+  beforeEach(async () => {
+    await cleanupTestDatabase();
+    delete process.env.WORKER_API_TOKEN;
+  });
+
+  const realSessions = async () =>
+    new SessionManager(
+      new StateAdapterSessionStore(new ConversationStateStore(await createConnectedGatewayStateAdapter())),
+    );
+  const producerDeps = () => ({
+    agentSettings: settingsStore,
+    catalog: catalogFor(tokenEchoingModule()),
+    gatewayUrl: GATEWAY_URL,
+  });
+
+  /**
+   * An admin (or the agent itself, from a turn outside any chat) schedules a
+   * wake for the agent, due now, naming no model. Then fire it the way
+   * production does: the real ticker claims the row and spawns its task run,
+   * and the real scheduler runs the `wake_agent` handler off the runs queue
+   * with a real session store and message queue.
+   */
+  async function fireScheduledWake(
+    agentDefaultModel: string | null,
+    options: { cron?: string; agentDeletedBeforeFiring?: boolean; scheduledByAgent?: boolean } = {},
+  ) {
+    const sql = getTestDb();
+    const org = await createTestOrganization();
+    const creator = await createTestUser();
+    await addUserToOrganization(creator.id, org.id, 'admin');
+    // Another admin who did not create the schedule.
+    const otherAdmin = await createTestUser();
+    await addUserToOrganization(otherAdmin.id, org.id, 'owner');
+    await createTestAgent({ organizationId: org.id, agentId: AGENT_ID, ownerUserId: creator.id });
+    if (agentDefaultModel) await setAgentDefaultModel(org.id, agentDefaultModel);
+
+    const scheduled = await manageSchedules(
+      {
+        action: 'create',
+        description: 'Check the inbox',
+        run_at: new Date(Date.now() - 60_000).toISOString(),
+        ...(options.cron ? { cron: options.cron } : {}),
+        payload: { type: 'wake_agent', agent_id: AGENT_ID, prompt: 'check the inbox' },
+      } as never,
+      {} as never,
+      {
+        organizationId: org.id,
+        ...(options.scheduledByAgent
+          ? { userId: null, memberRole: null, agentId: AGENT_ID, clientId: 'lobu-worker', scopes: null, tokenType: 'session' }
+          : {
+              userId: creator.id, memberRole: 'admin', agentId: null, clientId: 'synthetic-client',
+              scopes: ['mcp:read', 'mcp:write', 'mcp:admin'], tokenType: 'pat',
+            }),
+        sourceContext: null,
+        isAuthenticated: true,
+        scopedToOrg: true,
+        allowCrossOrg: false,
+      } as never,
+    ) as { error?: string };
+    expect(scheduled.error).toBeUndefined();
+    if (options.agentDeletedBeforeFiring) {
+      await sql`DELETE FROM agents WHERE organization_id = ${org.id} AND id = ${AGENT_ID}`;
+    }
+
+    const queue = new RunsQueue();
+    const scheduler = new TaskScheduler(queue);
+    const producer = new QueueProducer(queue);
+    const sessions = await realSessions();
+    const services = {
+      getQueueProducer: () => producer,
+      getSessionManager: () => sessions,
+      getAgentSettingsStore: () => storedAgentSettings(),
+      getPublicGatewayUrl: () => GATEWAY_URL,
+    };
+    scheduler.register(WAKE_AGENT_TASK, (ctx) =>
+      runWakeAgentTask(services as never, ctx.payload as WakeAgentTaskPayload));
+    // The ticker registers one handler and spawns through the real scheduler.
+    const ticks = new Map<string, (ctx: { payload: unknown; taskRunId: number }) => Promise<void>>();
+    registerScheduledJobsTicker({
+      register: (name: string, handler: (ctx: { payload: unknown; taskRunId: number }) => Promise<void>) =>
+        ticks.set(name, handler),
+      spawn: scheduler.spawn.bind(scheduler),
+    } as never);
+
+    const scheduleRow = async () =>
+      (await sql<Array<{ paused: boolean; last_fired_run_id: number | string | null }>>`
+        SELECT paused, last_fired_run_id FROM scheduled_jobs WHERE organization_id = ${org.id}
+      `)[0]!;
+    // The run the schedule itself names as its last firing.
+    const wakeRun = async () =>
+      (await sql`
+        SELECT status, error_message, attempts FROM runs
+        WHERE id = ${Number((await scheduleRow()).last_fired_run_id)}
+      `)[0]!;
+    await queue.start();
+    try {
+      await producer.start();
+      await ticks.get('scheduled-jobs-tick')!({ payload: {}, taskRunId: 0 });
+      const fired = (await scheduleRow()).last_fired_run_id;
+      expect(fired).not.toBeNull();
+      // A failing task run is retried on the queue's backoff; retry at once here.
+      await sql`UPDATE runs SET retry_delay_seconds = 0 WHERE id = ${Number(fired)}`;
+      await scheduler.start();
+      await waitFor(async () => expect(['completed', 'failed']).toContain((await wakeRun()).status), 15_000);
+    } finally {
+      scheduler.stop();
+      await queue.stop();
+    }
+
+    const queued = (await sql`
+      SELECT action_input FROM runs WHERE queue_name = 'messages' AND run_type = 'chat_message' ORDER BY id
+    `).map((row) => row.action_input as MessagePayload);
+    const notices = await sql`
+      SELECT e.id, to_jsonb(array_agg(t.user_id ORDER BY t.user_id)) AS user_ids
+      FROM events e
+      JOIN notification_targets t ON t.event_id = e.id
+      WHERE e.organization_id = ${org.id}
+      GROUP BY e.id
+    `;
+    return { creator, otherAdmin, schedule: await scheduleRow(), wakeRun: await wakeRun(), queued, notices };
+  }
+
+  it("runs a scheduled wake on the agent's default model", async () => {
+    const { wakeRun, queued, notices } = await fireScheduledWake(AGENT_DEFAULT_MODEL);
+    expect(wakeRun.status).toBe('completed');
+    expect(queued).toHaveLength(1);
+    expect(queued[0].platformMetadata).toMatchObject({ source: 'scheduled-job' });
+
+    // The wake's own message reaches the producer exactly as it was queued.
+    const produced = await enqueueMessage(queued[0], producerDeps());
+    expect(produced).toBeUndefined();
+    const turns = await agentTurnRuns();
+    expect(turns).toHaveLength(1);
+    expect(turnModelOf(turns[0])).toBe(modelIdOf(AGENT_DEFAULT_MODEL));
+    expect(notices).toHaveLength(0);
+  });
+
+  it('fails a scheduled wake and tells its creator when no model is configured anywhere', async () => {
+    const { creator, wakeRun, queued, notices } = await fireScheduledWake(null);
+    // The schedule's last fired run says what went wrong.
+    expect(wakeRun.status).toBe('failed');
+    expect(wakeRun.error_message).toBeTruthy();
+    // No turn is queued for a refusal nobody would hear.
+    expect(queued).toHaveLength(0);
+    // The queue retried the run; the creator, not every admin, hears it once.
+    expect(Number(wakeRun.attempts)).toBeGreaterThan(0);
+    expect(notices).toHaveLength(1);
+    expect(notices[0].user_ids).toEqual([creator.id]);
+  });
+
+  it("tells the org's admins when the agent scheduled the wake itself", async () => {
+    const { creator, otherAdmin, wakeRun, notices } = await fireScheduledWake(null, { scheduledByAgent: true });
+    expect(wakeRun.status).toBe('failed');
+    expect(notices).toHaveLength(1);
+    expect([...notices[0].user_ids].sort()).toEqual([creator.id, otherAdmin.id].sort());
+  });
+
+  it('pauses a recurring schedule, fails the wake and tells its creator when the agent is gone', async () => {
+    const { creator, schedule, wakeRun, queued, notices } = await fireScheduledWake(AGENT_DEFAULT_MODEL, {
+      cron: '* * * * *',
+      agentDeletedBeforeFiring: true,
+    });
+    expect(schedule.paused).toBe(true);
+    expect(wakeRun.status).toBe('failed');
+    expect(wakeRun.error_message).toBeTruthy();
+    expect(queued).toHaveLength(0);
+    expect(notices).toHaveLength(1);
+    expect(notices[0].user_ids).toEqual([creator.id]);
+  });
+
+  it("runs a message sent through the API platform adapter on the agent's default model", async () => {
+    const org = await createTestOrganization();
+    await createTestAgent({ organizationId: org.id, agentId: AGENT_ID });
+    await setAgentDefaultModel(org.id, AGENT_DEFAULT_MODEL);
+    const sessions = await realSessions();
+    const enqueued: MessagePayload[] = [];
+    const platform = new ApiPlatform();
+    await platform.initialize({
+      getSseManager: () => ({}),
+      getInteractionService: () => ({ on: () => {} }),
+      getQueue: () => ({}),
+      getSessionManager: () => sessions,
+      getQueueProducer: () => ({ enqueueMessage: async (payload: MessagePayload) => { enqueued.push(payload); return 'queued'; } }),
+      getAgentSettingsStore: () => storedAgentSettings(),
+      getPublicGatewayUrl: () => GATEWAY_URL,
+    } as never);
+
+    await platform.sendMessage('synthetic-token', 'what is on today?', {
+      agentId: AGENT_ID, organizationId: org.id, channelId: AGENT_ID, conversationId: AGENT_ID,
+      teamId: 'api', callerUserId: 'user-turn',
+    });
+    expect(enqueued).toHaveLength(1);
+
+    const produced = await enqueueMessage(enqueued[0], producerDeps());
+    expect(produced).toBeUndefined();
+    const turns = await agentTurnRuns();
+    expect(turns).toHaveLength(1);
+    expect(turnModelOf(turns[0])).toBe(modelIdOf(AGENT_DEFAULT_MODEL));
   });
 });
 
