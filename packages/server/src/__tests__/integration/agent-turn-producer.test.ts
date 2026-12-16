@@ -63,6 +63,7 @@ import { reapStaleRuns } from '../../scheduled/check-stalled-executions';
 import { sweepStaleAgentTurnRuns } from '../../worker-api/agent-turn';
 import { failClaimedWorkerRun } from '../../worker-api/poll';
 import { newGatewayInlineOwner } from '../../runs/run-lease';
+import { lockAgentTurnRun } from '../../runs/agent-turn-inputs';
 import { Hono } from 'hono';
 import { authenticateWorker } from '../../gateway/routes/internal/middleware';
 import { McpProxy } from '../../gateway/auth/mcp/proxy';
@@ -1101,8 +1102,11 @@ describe('agent turn producer', () => {
         releaseCleanup();
       }
       const result = await running;
-      if (timing === 'cancel') expect(result.error).toBeTruthy();
-      else if (timing === 'mid') {
+      if (timing === 'cancel') {
+        expect(result.error).toBeTruthy();
+        expect(completions[0].response.status).toBe('cancelled');
+        expect((await runRow(ownerId)).status).toBe('cancelled');
+      } else if (timing === 'mid') {
         // The first completion landed (terminal stored, reply delivered) but
         // its response was destroyed, so the worker never heard the ack. It
         // re-sends the SAME completion, which the gateway acknowledges by its
@@ -1132,12 +1136,21 @@ describe('agent turn producer', () => {
         expect(completions[1].request).toEqual(completions[0].request);
         expect(completions[1].response).toMatchObject({ status: 'completed', idempotent: true });
       } else {
-        expect((await runRow(followerId)).status).toBe('pending');
+        const [follower] = await sql`SELECT status, run_at <= now() AS due FROM runs WHERE id = ${followerId}`;
+        expect(follower).toMatchObject({ status: 'pending', due: true });
         if (timing === 'late') {
           expect(lateOffer).toBe(true);
           expect(completions[0].request.consumed_inputs).toEqual([]);
+        } else {
+          // A heartbeat already in flight can take the conversation lock
+          // after cleanup commits. A one-shot claim must skip that lock.
+          await db.getDb().begin(async (tx) => {
+            await lockAgentTurnRun(tx, ownerId);
+            expect((await client.poll()).run_id).toBeUndefined();
+          });
         }
-        const successor = await client.poll();
+        // Use the fleet's held poll for the handoff in both cases.
+        const successor = await client.poll(undefined, { waitSeconds: 5 });
         expect(successor.run_id).toBe(followerId);
         const history = (successor.payload as { turn: { session_jsonl: string } }).turn.session_jsonl;
         if (timing === 'late') expect(history).toContain('Initial answer.');
