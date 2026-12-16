@@ -2709,6 +2709,8 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       headers: { 'mcp-session-id': sessionId },
       token: readlessToken,
     });
+    expect(response.status).toBe(200);
+    expect(response.headers.has('www-authenticate')).toBe(false);
     const body = await response.json();
     const challenge = body.result?._meta?.['mcp/www_authenticate']?.[0];
     expect(body.result?.isError).toBe(true);

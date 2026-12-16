@@ -185,6 +185,8 @@ interface RunScriptResult {
 	startedSideEffects: Array<{ path: string; access: MethodAccess; count: number }>;
 	/** Token scopes requested by post-role-check SDK denials during this run. */
 	requiredMcpScopes: Array<"mcp:admin">;
+	/** The uncaught error is the host's scope denial and no other effect could have started. */
+	onlyScopeDenial?: boolean;
 	/** What would lift the first access denial an SDK call hit during this run. */
 	accessRemedy: AccessRemedy | null;
 	sideEffectPreview: SdkCallTraceEntry[];
@@ -1124,6 +1126,8 @@ export async function runScript(
 	 */
 	const startedSideEffects = new Map<string, { access: MethodAccess; count: number }>();
 	const requiredMcpScopes = new Set<"mcp:admin">();
+	let scopeDenialToken: string | undefined;
+	let possibleEffects = 0;
 	let accessRemedy: AccessRemedy | null = null;
 	const trustedErrorClassifications = new Map<
 		string,
@@ -1321,14 +1325,17 @@ export async function runScript(
 		}
 		if (error instanceof McpScopeRequiredError) {
 			requiredMcpScopes.add(error.requiredScope);
+			const classificationToken = trustErrorClassification("PERMISSION");
+			if (path && METHOD_METADATA[path]?.access !== "read") {
+				scopeDenialToken = classificationToken;
+			}
 			const json = JSON.stringify({
 				__lobu_sdk_dispatch: 1,
 				ok: false,
 				error: {
 					name: error.name,
 					message: error.message,
-					classificationToken:
-						trustErrorClassification("PERMISSION"),
+					classificationToken,
 				},
 			});
 			return guardMessage(json) ? json : terminalEnvelope();
@@ -1542,6 +1549,10 @@ export async function runScript(
 				try {
 					assertActive();
 					sdkCalls++;
+					// Count before the first await: even a parallel call still
+					// resolving its workspace can go on to mutate it. The denied
+					// call itself counts once. Keep the public dispatch tally intact.
+					if (METHOD_METADATA[path]?.access !== "read") possibleEffects++;
 					if (sdkCalls > limits.sdkCallQuota) {
 						// Quota exhaustion is terminal (uncatchable) so a guest cannot
 						// catch the error and keep crossing payloads.
@@ -1855,6 +1866,8 @@ export async function runScript(
 					success: false,
 					logs,
 					error: classifyRuntimeError(scriptError ?? {}, hostErrorTrust, true),
+					onlyScopeDenial: possibleEffects === 1 && scopeDenialToken !== undefined &&
+						scriptError?.classificationToken === scopeDenialToken,
 					durationMs: Date.now() - started,
 					sdkCalls,
 					skippedCalls,

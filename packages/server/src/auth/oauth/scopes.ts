@@ -139,6 +139,11 @@ export function getMcpConnectionScopes(scopes: readonly string[]): string[] {
   return [...new Set([...scopes, 'profile:read'])];
 }
 
+/** A replacement grant must retain public scopes without advertising device-only permissions. */
+export function mcpUpgradeScope(scopes: readonly string[] | null | undefined, required: string): string {
+  return [...new Set([...(scopes ?? []).filter(scope => DISCOVERY_SCOPES.includes(scope)), required])].join(' ');
+}
+
 /** Default scopes as a space-separated string (for OAuth params) */
 export const DEFAULT_SCOPES_STRING = DEFAULT_SCOPES.join(' ');
 
