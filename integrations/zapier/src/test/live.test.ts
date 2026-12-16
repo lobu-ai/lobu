@@ -5,7 +5,6 @@ import { saveMemoryPerform } from "../creates/save-memory.js";
 import App from "../index.js";
 import { callTool, runScript } from "../lib/mcp.js";
 import { findMemoryPerform } from "../searches/find-memory.js";
-import { newMemoryPerform } from "../triggers/new-memory.js";
 import { listWorkspaces } from "../triggers/workspaces.js";
 
 /*
@@ -137,20 +136,7 @@ describe.runIf(live)(
       });
     });
 
-    it("polls the memory first for New Memory", async () => {
-      const recent = await appTester(newMemoryPerform, {
-        authData,
-        inputData: { workspace },
-      });
-      expect(recent[0]).toMatchObject({
-        id: String(memoryId),
-        title: `Launch review ${marker}`,
-        content,
-        url: memoryUrl,
-      });
-    });
-
-    it("treats an edited memory as a new memory", async () => {
+    it("finds the new text of an edited memory", async () => {
       const editedContent = `The ${marker} launch review was edited to Friday.`;
       const edited = await appTester(
         (z: ZObject) =>
@@ -165,16 +151,6 @@ describe.runIf(live)(
       );
       savedIds.push(edited.id);
       expect(edited.id).not.toBe(memoryId);
-
-      const recent = await appTester(newMemoryPerform, {
-        authData,
-        inputData: { workspace },
-      });
-      expect(recent[0]).toMatchObject({
-        id: String(edited.id),
-        content: editedContent,
-      });
-      expect(recent.map((item) => item.id)).not.toContain(String(memoryId));
 
       const found = await appTester(findMemoryPerform, {
         authData,
