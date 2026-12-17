@@ -314,14 +314,16 @@ describe('activity feed queries stay organization-bounded', () => {
       expect(plan.some((node) => node['Index Name'] === 'events_live_search_wide' &&
         (node['Actual Rows'] ?? 0) > 0)).toBe(true);
 
-      // Cost parallel workers as for a large workspace. Gathering separate
-      // scans before the join leaves every vector distance on one process.
+      // Let the small fixture qualify for parallel plans, then replay the
+      // search transaction's own planner settings before explaining its SQL.
       const scoredInWorkers = await sql.begin(async (tx) => {
         await tx`SET LOCAL max_parallel_workers_per_gather = 2`;
         await tx`SET LOCAL min_parallel_table_scan_size = 0`;
         await tx`SET LOCAL min_parallel_index_scan_size = 0`;
         await tx`SET LOCAL parallel_setup_cost = 0`;
-        await tx`SET LOCAL parallel_tuple_cost = 0`;
+        for (const stmt of captured) {
+          if (stmt.query.startsWith('SET LOCAL ')) await tx.unsafe(stmt.query, stmt.params as never[]);
+        }
         const rows = await tx.unsafe<{ 'QUERY PLAN': { Plan: PlanNode }[] }[]>(
           `EXPLAIN (VERBOSE, FORMAT JSON) ${search.query}`, search.params as never[]
         );
