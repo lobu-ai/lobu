@@ -30,6 +30,7 @@ import type { ChatSenderReach } from '../auth/oauth/types';
 import type { Env } from '../index';
 import { issueInbox } from '../operations/issue-inbox';
 import { LOBU_INTERACTION_RESOURCE_URI } from '../mcp-app-resource-uris';
+import type { ContentSearchResponse } from '../utils/content-search/types';
 import { LOBU_VIEWS_RESOURCE_URI } from '../views/views';
 import { ADMIN_TOOLS } from './admin';
 import { ListMetricsSchema, listMetrics } from './admin/list_metrics';
@@ -185,6 +186,8 @@ export interface ToolContext {
    * the reference, like {@link workspaceActivity}.
    */
   deviceWaits?: DeviceWaitActivity;
+  /** Identical bounded reads can overlap within one read-only SDK invocation. */
+  pendingKnowledgeSearches?: Map<string, Promise<ContentSearchResponse>>;
   /**
    * The directly invoked tool call, for inbound pre-tool guardrails
    * (`tools/inbound-guardrails.ts`). `executeTool` creates one per invocation;

@@ -865,8 +865,25 @@ async function getContentImpl(
       // session or anonymous read keeps the retryable failure: paging on from
       // a partial page would skip the rows the skipped arm later returns.
       const acceptsPartial = ctx.tokenType === 'oauth' || ctx.tokenType === 'pat';
+      const read = async (query: string | null, options: typeof searchOptions) => {
+        const pending = ctx.pendingKnowledgeSearches;
+        if (!pending || !rankedWithoutTotal) return searchContentByText(query, options, env);
+        // All calls in a query_sdk script share one lifetime. Key the actual
+        // search after authorization, including workspace, visibility, filters
+        // and pagination. Never reuse a completed read, even on failure.
+        const key = JSON.stringify([query, options]);
+        const existing = pending.get(key);
+        if (existing) return structuredClone(await existing);
+        const request = searchContentByText(query, options, env);
+        pending.set(key, request);
+        try {
+          return await request;
+        } finally {
+          pending.delete(key);
+        }
+      };
       const search = async (query: string | null, options = searchOptions) => {
-        const result = await searchContentByText(query, options, env);
+        const result = await read(query, options);
         if (result.partial_recall) {
           if (!acceptsPartial) throw incompleteSearch();
           partialRecall = true;

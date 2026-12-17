@@ -482,6 +482,7 @@ async function runSandbox(
   const sdkContext = {
     ...ctx,
     deviceWaits,
+    pendingKnowledgeSearches: mode === "read" ? new Map() : undefined,
     sdkBrowserInvocation: { nonce: randomUUID(), title: args.title ?? "" },
   };
   const result = await runScript({
