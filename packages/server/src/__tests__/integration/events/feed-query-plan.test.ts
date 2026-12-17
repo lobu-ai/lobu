@@ -87,6 +87,7 @@ interface PlanNode {
   'Index Cond'?: string;
   Filter?: string;
   'Recheck Cond'?: string;
+  'Plan Rows'?: number;
   'Actual Rows'?: number;
   'Actual Loops'?: number;
   'Rows Removed by Filter'?: number;
@@ -265,6 +266,42 @@ describe('activity feed queries stay organization-bounded', () => {
     const plan = await planOf(search);
     expectOrgBounded(plan);
     expect(plan.some((node) => node['Node Type'] === 'BitmapOr')).toBe(false);
+  });
+
+  it('estimates a search window from the rows it holds', async () => {
+    // The planner ignores the expression statistics of a partial index, so
+    // without whole-table statistics on the window expression it estimates
+    // every window at the same default fraction of the organization.
+    const searchWindow = async (minutes: number) => {
+      const captured: CapturedQuery[] = [];
+      const result = await searchContentBySingleQuery(
+        capturingClient(getTestDb(), captured),
+        'plan-marker',
+        {
+          organization_id: feedOrgId,
+          sort_by: 'score',
+          limit: 30,
+          since: new Date(Date.now() - minutes * 60_000).toISOString(),
+        }
+      );
+      const search = captured.find((c) => /filtered_ids AS/.test(c.query));
+      if (!search) throw new Error('search did not issue a filtered_ids query');
+      const windowScans = (await planOf(search)).filter((node) =>
+        /COALESCE\(.*occurred_at, .*created_at\) >=/.test(
+          `${node['Index Cond'] ?? ''} ${node['Recheck Cond'] ?? ''} ${node.Filter ?? ''}`
+        )
+      );
+      expect(windowScans.length).toBeGreaterThan(0);
+      return {
+        rows: result.total ?? 0,
+        estimate: Math.max(...windowScans.map((node) => node['Plan Rows'] ?? 0)),
+      };
+    };
+    const narrow = await searchWindow(80);
+    const wide = await searchWindow(FEED_EVENTS + 1);
+    expect(narrow.rows).toBeGreaterThan(0);
+    expect(wide.rows).toBeGreaterThan(90 * narrow.rows);
+    expect(wide.estimate).toBeGreaterThan(20 * narrow.estimate);
   });
 
   it('exact hybrid totals skip unrelated events and count each matching event once', async () => {
