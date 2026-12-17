@@ -722,10 +722,10 @@ export async function searchContentBySingleQuery(
   // Each query word adds its rank in the row, weighted by how few rows hold
   // the word next to the query's rarest word: a name or a number most rows
   // lack counts in full, a word most of them share for little. The sum is
-  // bounded with sum / (sum + KEYWORD_RANK_HALF). Give half the keyword
-  // credit for strength and half in proportion to distinct terms matched.
-  // A short title repeating one word cannot earn the full multi-term score.
-  // Single-term searches, complete matches and vector scores are unchanged.
+  // bounded with sum / (sum + KEYWORD_RANK_HALF). Scale the title advantage
+  // by distinct terms matched, down to half credit. Never fall below the
+  // score with title (A) weighted like body (B): separate messages can each
+  // supply one part of an answer. PostgreSQL orders the weights D,C,B,A.
   // The word weights are counted on at most KEYWORD_STATISTICS_ROWS rows spread
   // over the id space, which keeps that pass constant while every row is still
   // ranked. OFFSET 0 keeps each subquery from being flattened into its
@@ -756,15 +756,20 @@ export async function searchContentBySingleQuery(
       ),
       ${target} AS (
         SELECT ranked.*,
-          COALESCE(ranked.keyword_score / (ranked.keyword_score + ${KEYWORD_RANK_HALF})
-            * (0.5 + 0.5 * ranked.term_coverage), 0) AS keyword_rank
+          COALESCE(GREATEST(
+            ranked.body_weight_score / (ranked.body_weight_score + ${KEYWORD_RANK_HALF}),
+            ranked.keyword_score / (ranked.keyword_score + ${KEYWORD_RANK_HALF})
+              * (0.5 + 0.5 * ranked.term_coverage)
+          ), 0) AS keyword_rank
         FROM (
-          SELECT src.*, terms.keyword_score, terms.term_coverage
+          SELECT src.*, terms.keyword_score, terms.body_weight_score, terms.term_coverage
           FROM ${source} src
           CROSS JOIN LATERAL (
             SELECT SUM(qw.weight * ts_rank(src.search_tsv, qw.query, ${lengthNormalization})) AS keyword_score,
-              AVG((src.search_tsv @@ qw.query)::int)::float8 AS term_coverage
+              SUM(qw.weight * ts_rank('{0.1,0.2,0.4,0.4}', src.search_tsv, qw.query, ${lengthNormalization})) AS body_weight_score,
+              COUNT(*)::float8 / (SELECT NULLIF(COUNT(*), 0) FROM query_words) AS term_coverage
             FROM query_words qw
+            WHERE src.search_tsv @@ qw.query
           ) terms
           OFFSET 0
         ) ranked
