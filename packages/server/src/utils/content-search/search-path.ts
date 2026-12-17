@@ -622,22 +622,26 @@ export async function searchContentBySingleQuery(
   const entityFilterSQL = entityId != null
     ? `${searchEntityLinkSql} AND ($2::bigint IS NOT NULL)`
     : `($2::bigint IS NULL OR ${searchEntityLinkSql})`;
-  // Search filters occurrence time, never storage time. Exclude undated rows
-  // so the indexed expression equals occurred_at. Keep both range bounds
-  // even on one-sided windows: PostgreSQL estimates a lone inequality on
-  // this partial index expression at 1/3 of the rows and scans the workspace.
+  // Search filters occurrence time, never storage time. A bound excludes
+  // undated rows, so on a dated row the indexed expression equals occurred_at
+  // and both forms below select the same rows.
+  const rowWindowSql = `AND ($4::timestamptz IS NULL OR f.occurred_at >= $4::timestamptz)
+          AND ($5::timestamptz IS NULL OR f.occurred_at <= $5::timestamptz)`;
+  // A statement that must read the window uses the date index's expression.
+  // Keep both range bounds even on one-sided windows: PostgreSQL estimates a
+  // lone inequality on this partial index expression at 1/3 of the rows and
+  // scans the workspace.
   const windowSql = entityId == null && orgScope.sql && (sinceDate || untilDate)
     ? `AND f.occurred_at IS NOT NULL AND ${EFFECTIVE_AT_SQL}
              BETWEEN COALESCE($4::timestamptz, '-infinity'::timestamptz)
                  AND COALESCE($5::timestamptz, 'infinity'::timestamptz)`
-    : `AND ($4::timestamptz IS NULL OR f.occurred_at >= $4::timestamptz)
-          AND ($5::timestamptz IS NULL OR f.occurred_at <= $5::timestamptz)`;
-  const standardFiltersSQL = `${entityFilterSQL}
+    : rowWindowSql;
+  const filtersSql = (window: string) => `${entityFilterSQL}
           AND ${connectionCondition}
           AND ${feedCondition}
           AND ${runCondition}
           AND ($3::text IS NULL OR f.connector_key = $3::text)
-          ${windowSql}
+          ${window}
           AND ($6::int IS NULL OR iwf.run_id = $6::int)
           AND ($7::numeric IS NULL OR f.score >= $7::numeric)
           AND ($8::numeric IS NULL OR f.score <= $8::numeric)
@@ -670,6 +674,13 @@ export async function searchContentBySingleQuery(
           ${classificationClause.sql}
           ${resourceClause.sql}
           ${orgScope.sql}${entityTypesClause.sql}`;
+  const standardFiltersSQL = filtersSql(windowSql);
+  // Recall reads its candidates through their own indexes and keys. There the
+  // window only filters rows. PostgreSQL ignores a partial index's expression
+  // statistics, so it estimates any window on that expression at 0.5% of the
+  // rows. Given the indexed form, it read a 90-day window of 2.25M rows to
+  // check a few hundred candidates.
+  const candidateFiltersSQL = filtersSql(rowWindowSql);
 
   const textDocumentExpr = buildSearchDocumentExpr('f');
   // A query past SUBSTRING_QUERY_MAX_CHARS has no substring arm: no row holds
@@ -945,7 +956,7 @@ export async function searchContentBySingleQuery(
               SELECT f.id
               FROM current_event_records f
               ${filterJoins}
-              WHERE f.id = emb.event_id AND ${standardFiltersSQL}
+              WHERE f.id = emb.event_id AND ${candidateFiltersSQL}
               OFFSET 0
             ) visible_event ON true
             WHERE (SELECT size FROM vector_scope_size) > ${EXACT_RECALL_SCOPE_LIMIT}
@@ -965,7 +976,7 @@ export async function searchContentBySingleQuery(
             FROM current_event_records f
             ${filterJoins}
             WHERE ${matchSql}
-              AND ${standardFiltersSQL}
+              AND ${candidateFiltersSQL}
             ORDER BY ${orderSql}
             LIMIT ${CANDIDATE_VECTOR_LIMIT}`;
       // fulltext GIN — `@@` is index-served. Rank the STORED search_tsv before
@@ -982,7 +993,7 @@ export async function searchContentBySingleQuery(
               ts_rank_cd(f.search_tsv, ${tsq}, ${lengthNormalization}) AS relevance
             FROM current_event_records f
             ${filterJoins}
-            WHERE f.search_tsv @@ ${tsq} AND ${standardFiltersSQL}
+            WHERE f.search_tsv @@ ${tsq} AND ${candidateFiltersSQL}
           )
           (SELECT id FROM lexical_hits ORDER BY relevance DESC, id DESC LIMIT ${CANDIDATE_VECTOR_LIMIT})
           UNION ALL
@@ -1101,7 +1112,7 @@ export async function searchContentBySingleQuery(
   const matchedIdsCteSql = `matched_ids AS (
         ${
           useCandidatePath
-            ? filteredIdsSelect(standardFiltersSQL, 'JOIN search_candidates sc ON sc.id = f.id')
+            ? filteredIdsSelect(candidateFiltersSQL, 'JOIN search_candidates sc ON sc.id = f.id')
             : exactFilteredIdsBody
         }
       )`;

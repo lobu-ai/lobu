@@ -388,18 +388,15 @@ describe('activity feed queries stay organization-bounded', () => {
 
   it('substring recall bounds scanned history when a globally common term is rare in scope', async () => {
     const captured: CapturedQuery[] = [];
-    const result = await searchContentBySingleQuery(
-      capturingClient(getTestDb(), captured),
-      'corp',
-      {
-        organization_id: feedOrgId,
-        sort_by: 'score',
-        limit: 30,
-        include_total: false,
-        approximate_candidate_search: true,
-        query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
-      }
-    );
+    const options = {
+      organization_id: feedOrgId,
+      sort_by: 'score' as const,
+      limit: 30,
+      include_total: false,
+      approximate_candidate_search: true,
+      query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+    };
+    const result = await searchContentBySingleQuery(capturingClient(getTestDb(), captured), 'corp', options);
     // 'corp' occurs inside a lexeme, so only substring recall can find these
     // rows. Keep the caller's hits without admitting foreign rows.
     expect(result.content.map((row) => row.origin_id).sort()).toEqual([
@@ -422,6 +419,22 @@ describe('activity feed queries stay organization-bounded', () => {
         + (scan['Rows Removed by Index Recheck'] ?? 0)) * loops;
       expect(examined).toBeLessThanOrEqual(FEED_EVENTS);
     }
+
+    // An occurrence window that holds the whole organization must not cost
+    // more than no window: recall looks its candidates up, it never reads
+    // the window to find them.
+    const windowed: CapturedQuery[] = [];
+    const inWindow = await searchContentBySingleQuery(capturingClient(getTestDb(), windowed), 'corp', {
+      ...options,
+      since: new Date(Date.now() - 2 * FEED_EVENTS * 60_000).toISOString(),
+    });
+    expect(inWindow.content.map((row) => row.id)).toEqual(result.content.map((row) => row.id));
+    const recallRowsRead = async (statements: CapturedQuery[]) => {
+      const recall = statements.find((c) => /search_candidates AS/.test(c.query));
+      if (!recall) throw new Error('search did not issue a candidate query');
+      return rowsRead(await planOf(recall, true, true));
+    };
+    expect(await recallRowsRead(windowed)).toBeLessThanOrEqual(await recallRowsRead(captured));
   });
 
   it('uses a selective trigram probe and rechecks the whole phrase before the candidate limit', async () => {
