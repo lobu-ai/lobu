@@ -24,7 +24,7 @@ import {
   probeMcpServer,
   registerMcpOAuthClient,
 } from '../client';
-import { MCP_REQUEST_BODY_LIMIT } from '../http-response';
+import { MCP_REQUEST_BODY_LIMIT, MCP_TOOLS_LIST_MAX_PAGES } from '../http-response';
 
 const jsonResponse = (body: unknown, sessionId?: string) =>
   new Response(JSON.stringify(body), {
@@ -756,6 +756,139 @@ describe('discoverTools capability discovery', () => {
     expect(first.map((tool) => tool.originalName)).toEqual(['account_session_1']);
     expect(second.map((tool) => tool.originalName)).toEqual(['account_session_2']);
     expect(issuedSessions).toBe(2);
+  });
+});
+
+describe('tools/list pagination', () => {
+  const PAGED_MCP_URL = 'https://mcp.example.com/paged';
+
+  /**
+   * An MCP server that pages its `tools/list` catalog: `page` answers each
+   * request's cursor (undefined for the first page). Returns the cursors the
+   * server received, in order.
+   */
+  function mockPagedToolsServer(
+    page: (cursor: string | undefined) => { tools: string[]; nextCursor?: string; status?: number }
+  ): Array<string | undefined> {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as Awaited<ReturnType<typeof dns.lookup>>);
+    const cursors: Array<string | undefined> = [];
+    globalThis.fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as {
+        id?: unknown;
+        method?: string;
+        params?: { cursor?: string };
+      };
+      if (body.method === 'initialize') {
+        return jsonResponse(
+          {
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              protocolVersion: MCP_PROTOCOL_VERSION,
+              capabilities: { tools: {} },
+              serverInfo: { name: 'paged-tools', version: '1.0.0' },
+            },
+          },
+          'paged-session'
+        );
+      }
+      if (body.method === 'tools/list') {
+        cursors.push(body.params?.cursor);
+        const { tools, nextCursor, status } = page(body.params?.cursor);
+        if (status) return new Response('rejected', { status });
+        return jsonResponse({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            tools: tools.map((name) => ({ name, inputSchema: { type: 'object' } })),
+            ...(nextCursor ? { nextCursor } : {}),
+          },
+        });
+      }
+      return new Response(null, { status: 202 });
+    }) as typeof fetch;
+    return cursors;
+  }
+
+  /** List the paged server's tools through the gateway proxy's REST route. */
+  async function listThroughProxy(): Promise<Response> {
+    const token = generateWorkerToken('user-paged', 'conv-paged', 'deploy-paged', {
+      channelId: 'ch-paged',
+      agentId: 'agent-paged',
+      organizationId: 'org-paged',
+    });
+    const proxy = new McpProxy(
+      {
+        getHttpServer: async () => ({ id: 'paged', upstreamUrl: PAGED_MCP_URL }),
+        getAllHttpServers: async () => new Map(),
+      } as never,
+      {}
+    );
+    return proxy.getApp().request('/paged/tools', { headers: { Authorization: `Bearer ${token}` } });
+  }
+
+  it('follows nextCursor through every page for install, discovery, and the proxy listing', async () => {
+    const cursors = mockPagedToolsServer((cursor) => {
+      if (cursor === undefined) return { tools: ['agents_list', 'agents_get'], nextCursor: 'page-2' };
+      if (cursor === 'page-2') return { tools: ['creative_text_to_speech'] };
+      throw new Error(`unexpected cursor ${cursor}`);
+    });
+    const allTools = ['agents_list', 'agents_get', 'creative_text_to_speech'];
+
+    const probed = await probeMcpServer(PAGED_MCP_URL);
+    expect(probed.tools.map((tool) => tool.name)).toEqual(allTools);
+
+    const discovered = await discoverTools(
+      'paged-tools',
+      { upstream_url: PAGED_MCP_URL, tool_prefix: 'paged' },
+      'test-org-paged-tools'
+    );
+    expect(discovered.map((tool) => tool.originalName)).toEqual(allTools);
+
+    const listed = await listThroughProxy();
+    expect(listed.status, await listed.clone().text()).toBe(200);
+    expect(((await listed.json()).tools as Array<{ name: string }>).map((tool) => tool.name)).toEqual(
+      allTools
+    );
+
+    expect(cursors).toEqual([undefined, 'page-2', undefined, 'page-2', undefined, 'page-2']);
+  });
+
+  it('serves no tools through the proxy when a later page is rejected', async () => {
+    const cursors = mockPagedToolsServer((cursor) =>
+      cursor === undefined
+        ? { tools: ['agents_list'], nextCursor: 'page-2' }
+        : { tools: [], status: 401 }
+    );
+
+    const listed = await listThroughProxy();
+    expect(listed.status, await listed.clone().text()).toBe(200);
+    expect((await listed.json()).tools).toEqual([]);
+    expect(cursors).toEqual([undefined, 'page-2']);
+  });
+
+  it('fails closed instead of looping when a server repeats a cursor', async () => {
+    const cursors = mockPagedToolsServer(() => ({ tools: ['agents_list'], nextCursor: 'same' }));
+
+    await expect(probeMcpServer(PAGED_MCP_URL)).rejects.toThrow(
+      /MCP tools\/list repeated cursor/
+    );
+    expect(cursors).toEqual([undefined, 'same']);
+  });
+
+  it('fails closed after the page cap when a server never stops paging', async () => {
+    let issued = 0;
+    const cursors = mockPagedToolsServer(() => ({
+      tools: [`tool_${issued}`],
+      nextCursor: `page-${++issued}`,
+    }));
+
+    await expect(probeMcpServer(PAGED_MCP_URL)).rejects.toThrow(
+      /MCP tools\/list exceeded \d+ pages/
+    );
+    expect(cursors).toHaveLength(MCP_TOOLS_LIST_MAX_PAGES);
   });
 });
 

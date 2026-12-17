@@ -254,6 +254,44 @@ export function isMcpSessionError(message: unknown): boolean {
 	return typeof message === "string" && /not initialized|session not found/i.test(message);
 }
 
+/** Most `tools/list` pages one discovery follows before failing closed. */
+export const MCP_TOOLS_LIST_MAX_PAGES = 100;
+
+/**
+ * Collect a server's whole `tools/list` catalog. MCP list results are
+ * paginated: a page may carry an opaque `nextCursor`, sent back as
+ * `params.cursor` to fetch the next one, until a page omits it. `requestPage`
+ * sends one `tools/list` request (`page` counts from 1). Fails closed on a
+ * JSON-RPC error, a page without a `tools` array, a cursor the server already
+ * issued, or more than MCP_TOOLS_LIST_MAX_PAGES pages: a truncated catalog
+ * silently hides tools.
+ */
+export async function listAllMcpTools<T>(
+	requestPage: (
+		params: { cursor?: string },
+		page: number,
+	) => Promise<{ error?: { message: string }; result?: { tools?: T[]; nextCursor?: unknown } }>,
+): Promise<T[]> {
+	let tools: T[] = [];
+	const issuedCursors = new Set<string>();
+	let params: { cursor?: string } = {};
+	for (let page = 1; ; page++) {
+		const response = await requestPage(params, page);
+		if (response.error) throw new Error(`MCP tools/list failed: ${response.error.message}`);
+		const pageTools = response.result?.tools;
+		if (!Array.isArray(pageTools)) throw new Error("MCP tools/list response omitted tools");
+		tools = tools.concat(pageTools);
+		const nextCursor = response.result?.nextCursor;
+		if (typeof nextCursor !== "string" || nextCursor.length === 0) return tools;
+		if (issuedCursors.has(nextCursor)) throw new Error("MCP tools/list repeated cursor");
+		if (page >= MCP_TOOLS_LIST_MAX_PAGES) {
+			throw new Error(`MCP tools/list exceeded ${MCP_TOOLS_LIST_MAX_PAGES} pages`);
+		}
+		issuedCursors.add(nextCursor);
+		params = { cursor: nextCursor };
+	}
+}
+
 export async function readResponseBody(
 	response: Response,
 	options: { signal?: AbortSignal; limit?: number } = {},

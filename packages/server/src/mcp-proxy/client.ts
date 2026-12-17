@@ -32,6 +32,7 @@ import {
   MCP_REQUEST_BODY_LIMIT,
   MCP_RESPONSE_BODY_LIMIT,
   isMcpSessionError,
+  listAllMcpTools,
   logMcpTerminalOutcome,
   newMcpCallId,
   McpTransportError,
@@ -456,30 +457,22 @@ async function runDiscovery(
         return [];
       }
 
-      // Fetch tools/list
-      const response = await sendRequest(
-        config.upstream_url,
-        credentials,
-        orgId,
-        connectorKey,
-        JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'tools/list',
-          params: {},
-          id: 1,
-        }),
-        FETCH_TIMEOUT_TOOL_MS,
-        connectionId
+      const rawTools = await listAllMcpTools((params, page) =>
+        sendRequest(
+          config.upstream_url,
+          credentials,
+          orgId,
+          connectorKey,
+          JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'tools/list',
+            params,
+            id: page,
+          }),
+          FETCH_TIMEOUT_TOOL_MS,
+          connectionId
+        )
       );
-
-      if (response.error) {
-        throw new Error(`MCP tools/list failed: ${response.error.message}`);
-      }
-
-      const rawTools = response.result?.tools;
-      if (!Array.isArray(rawTools)) {
-        throw new Error('MCP tools/list response omitted tools');
-      }
       const prefix = config.tool_prefix;
 
       const tools: DiscoveredTool[] = rawTools.map((t) => ({
@@ -1099,29 +1092,14 @@ export async function probeMcpServer(upstreamUrl: string): Promise<{
   }
 
   // An advertised tools capability makes tools/list mandatory.
-  const toolsResponse = await send({
-    jsonrpc: '2.0',
-    method: 'tools/list',
-    params: {},
-    id: 1,
-  });
-  if (toolsResponse.error) {
-    throw new Error(`MCP tools/list failed: ${toolsResponse.error.message}`);
-  }
-  const tools = toolsResponse.result?.tools;
-  if (!Array.isArray(tools)) {
-    throw new Error('MCP tools/list response omitted tools');
-  }
-  const typedTools = tools as Array<{
-    name: string;
-    description?: string;
-    inputSchema?: Record<string, unknown>;
-  }>;
+  const tools = await listAllMcpTools((params, page) =>
+    send({ jsonrpc: '2.0', method: 'tools/list', params, id: page })
+  );
 
   return {
     serverInfo,
     instructions,
-    tools: typedTools,
+    tools,
     ...(await discoverAdvertisedOAuth(upstreamUrl)),
   };
 }
