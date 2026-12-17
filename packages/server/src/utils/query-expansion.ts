@@ -49,13 +49,16 @@ export function expandSearchQueries(
   options?: {
     maxVariants?: number;
   }
-): string[] {
+): { terms: string[]; namePhrases: string[] } {
   const queries: string[] = [prompt.trim()];
+  const namePhrases = new Set<string>();
 
-  const properNounMatches = prompt.match(/\b(?:[A-Z][a-z0-9]+(?:\s+[A-Z][a-z0-9]+){0,3})\b/g) ?? [];
-  for (const match of properNounMatches) {
+  const properNounMatches = prompt.matchAll(/\b(?:[A-Z][a-z0-9]+(?:\s+[A-Z][a-z0-9]+){0,3})\b/g);
+  for (const { 0: match, index } of properNounMatches) {
     if (QUESTION_WORDS.has(match.toLowerCase())) continue;
     queries.push(match);
+    // Sentence-initial capitalization alone is weak evidence of a name.
+    if (index !== 0 || match.includes(' ')) namePhrases.add(match.toLowerCase());
   }
 
   const lowerTokens = prompt
@@ -65,16 +68,16 @@ export function expandSearchQueries(
     .filter((token) => token.length >= 3 && !QUESTION_WORDS.has(token));
 
   if (lowerTokens.length > 0) {
-    queries.push(lowerTokens.join(' '));
+    namePhrases.add(lowerTokens.join(' '));
   }
 
   for (let i = 0; i < lowerTokens.length - 1; i += 1) {
-    queries.push(`${lowerTokens[i]} ${lowerTokens[i + 1]}`);
+    namePhrases.add(`${lowerTokens[i]} ${lowerTokens[i + 1]}`);
   }
 
-  for (const token of lowerTokens) {
-    queries.push(token);
-  }
-
-  return dedupe(queries).slice(0, options?.maxVariants ?? 8);
+  // Proper names, the question stripped of filler and adjacent pairs can
+  // identify part of a name. Isolated words left over from a longer question
+  // need a complete name or identifier match.
+  const terms = dedupe([...queries, ...namePhrases, ...lowerTokens]).slice(0, options?.maxVariants ?? 8);
+  return { terms, namePhrases: terms.slice(1).filter(term => namePhrases.has(term.toLowerCase())) };
 }

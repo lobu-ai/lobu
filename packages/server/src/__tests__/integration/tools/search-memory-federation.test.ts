@@ -866,6 +866,23 @@ describe('search_memory direct OAuth workspace federation', () => {
     expect(await matchNames('what did we promise Halvorsen Freight')).toEqual([named.name]);
     expect(await matchNames('what did we promise Halvorsen')).toEqual([named.name]);
     expect(await matchNames('who is 9876543210')).toEqual([phoneOwner.name]);
+
+    // A loose word from a longer question is not a name. Exercise substring,
+    // full-text and fuzzy matches, including records from a public catalog.
+    await createTestEntity({ name: 'AutoIndex', organization_id: catalog.id });
+    await createTestEntity({ name: 'Decide next steps on repairs', organization_id: orgA.id });
+    await createTestEntity({ name: 'Coastal Mail', organization_id: orgA.id });
+    const incidental = await createTestEntity({ name: 'Cobalt', organization_id: orgA.id });
+    await getTestDb()`UPDATE entities SET content = 'dispatcher' WHERE id = ${incidental.id}`;
+    expect(await matchNames('how does the auto-fix dispatcher work')).toEqual([]);
+    expect(await matchNames('what did we decide about search ranking')).toEqual([]);
+    expect(await matchNames('mail triage spam handling')).toEqual([]);
+    expect(await matchNames('Mail triage spam handling')).toEqual([]);
+    expect(await matchNames('auto')).toContain('AutoIndex');
+    expect(await matchNames('dispatcher')).toContain('Cobalt');
+    expect(await matchNames('what did we promise zentrova')).toEqual(['Zentrova']);
+    expect(await matchNames('who is halvorsen')).toEqual([named.name]);
+    expect(await matchNames('%_')).toEqual([]);
   });
 
   it('keeps agent-bound calls single-workspace and bounds children', async () => {

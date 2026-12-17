@@ -2311,7 +2311,7 @@ async function searchImpl(
   // on the per-workspace path, with no speculative query ahead of it.
   const phrase = args.query?.trim();
   const federatedPhrase = targets.length > 1 && phrase && phrase.length >= 16
-    ? new FederatedPhrase(phrase, targets.map(target => target.id))
+    ? new FederatedPhrase(phrase, targets.map(target => target.id), ctx.abortSignal)
     : undefined;
   const settled = await settleWithConcurrency(
     targets,
@@ -2796,10 +2796,10 @@ async function queryEntities(
   };
 
   // The full query is first. Exact and vector searches never try partial names.
-  const variants = query && fuzzyEnabled && !hasEmbedding
-    ? expandSearchQueries(query, { maxVariants: 8 }).map(term => term.slice(0, 200).trim())
-    : [];
-  const variantsIdx = variants.length > 1 ? addParam(pgTextArray(variants)) : null;
+  const { terms, namePhrases } = query && fuzzyEnabled && !hasEmbedding
+    ? expandSearchQueries(query, { maxVariants: 8 })
+    : { terms: [], namePhrases: [] };
+  const variantsIdx = terms.length > 1 ? addParam(pgTextArray(terms)) : null;
   const querySql = variantsIdx ? 'variant.term' : query ? `$${addParam(query)}` : null;
   const lowerQuery = variantsIdx ? 'parsed.folded' : `LOWER(${querySql})`;
 
@@ -2867,7 +2867,20 @@ async function queryEntities(
         `NOT EXISTS (SELECT 1 FROM unnest(tsvector_to_array(to_tsvector('simple', ${words}))) AS term(word) WHERE word_similarity(term.word, LOWER(${text})) < $${minSimParamIdx}::numeric)`;
       const namedByQuerySql = `(${wordsCoveredSql('e.name', querySql)} OR ${wordsCoveredSql(querySql, 'e.name')})`;
       const tsQuery = variantsIdx ? 'parsed.tsquery' : `websearch_to_tsquery('english', ${querySql})`;
-      const textCondition = `(LOWER(e.name) LIKE '%' || ${lowerQuery} || '%' OR LOWER(e.name) = ${lowerQuery} OR (similarity(LOWER(e.name), ${lowerQuery}) > $${minSimParamIdx}::numeric AND ${namedByQuerySql}) OR e.content_tsv @@ ${tsQuery} OR ${identifierExactSql})`;
+      const substring = `strpos(LOWER(e.name), ${lowerQuery}) > 0`;
+      const fullMatch = `(${substring} OR e.content_tsv @@ ${tsQuery}
+        OR (similarity(LOWER(e.name), ${lowerQuery}) > $${minSimParamIdx}::numeric AND ${namedByQuerySql}))`;
+      // Only the original query can match free text or a name fragment.
+      // A shortened phrase must occur as whole words in the name. A loose
+      // token such as "auto" in a question about auto-fix cannot match
+      // "AutoIndex" or an incidental mention in a description.
+      const match = variantsIdx
+        ? `CASE WHEN variant.position = 1 THEN ${fullMatch}
+             WHEN variant.term = ANY($${addParam(pgTextArray(namePhrases))}::text[]) THEN
+               ${substring} AND strict_word_similarity(${lowerQuery}, LOWER(e.name)) = 1
+             ELSE FALSE END`
+        : fullMatch;
+      const textCondition = `(LOWER(e.name) = ${lowerQuery} OR ${match} OR ${identifierExactSql})`;
       conditions.push(
         hasEmbedding ? `(${textCondition} OR e.embedding IS NOT NULL)` : textCondition
       );
@@ -2985,7 +2998,8 @@ async function queryEntities(
          SELECT hits.*
          FROM unnest($${variantsIdx}::text[]) WITH ORDINALITY AS variant(term, position)
          CROSS JOIN LATERAL (
-           SELECT lower(variant.term) AS folded, websearch_to_tsquery('english', variant.term) AS tsquery
+           SELECT lower(variant.term) AS folded,
+             CASE WHEN variant.position = 1 THEN websearch_to_tsquery('english', variant.term) END AS tsquery
            OFFSET 0
          ) parsed
          CROSS JOIN LATERAL (
