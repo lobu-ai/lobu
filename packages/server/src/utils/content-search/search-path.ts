@@ -931,17 +931,17 @@ export async function searchContentBySingleQuery(
   const fitsCover = `(COALESCE(cardinality(f.entity_ids), 0) <= 64
             AND octet_length(f.semantic_type) <= 128
             AND octet_length(f.organization_id) <= 256)`;
-  const vectorEvents = (predicate = '') => `SELECT ${hitColumns}
-          FROM current_event_records f
-          ${filterJoins}
-          WHERE ${standardFiltersSQL} ${predicate}`;
-  // Keep both scans parallelizable. The live columns in the size checks
-  // are non-null except entity_ids, so every row lands in exactly one arm.
+  // Keep visibility subqueries above the union. Putting them in both
+  // branches makes PostgreSQL gather the scans before joining embeddings
+  // and score every vector on the leader. The outer query applies the same
+  // filters once and projects only the event columns it needs from f.*.
   const vectorRows = useVectorCover
-    ? `${vectorEvents(`AND ${fitsCover}`)}
-          UNION ALL
-          ${vectorEvents(`AND NOT ${fitsCover}`)}`
-    : vectorEvents();
+    ? `(
+            SELECT f.* FROM current_event_records f WHERE ${fitsCover} ${orgScope.sql}
+            UNION ALL
+            SELECT f.* FROM current_event_records f WHERE NOT ${fitsCover} ${orgScope.sql}
+          )`
+    : 'current_event_records';
   const scopedHits = (match: string, extra = '') => `SELECT ${hitColumns}${extra}
             FROM current_event_records f
             ${filterJoins}
@@ -963,11 +963,12 @@ export async function searchContentBySingleQuery(
           FULL JOIN (${scopedHits(substringMatchFor('f'))}) s USING (id)
         ),
         vector_hits AS (
-          SELECT f.*, 1 - (emb.embedding <=> ${vecParam}) AS best_sim
-          FROM (${vectorRows}) f
+          SELECT ${hitColumns}, 1 - (emb.embedding <=> ${vecParam}) AS best_sim
+          FROM ${vectorRows} f
+          ${filterJoins}
           JOIN event_embeddings emb ON emb.event_id = f.id AND ${modelScopeFor('emb')} AND emb.chunk_index = 0
           WHERE (SELECT size FROM vector_scope_size) > ${EXACT_RECALL_SCOPE_LIMIT}
-            AND NOT ${hasOtherChunks}
+            AND ${standardFiltersSQL} AND NOT ${hasOtherChunks}
           UNION ALL
           SELECT f.*, chunk_score.best_sim
           FROM (
