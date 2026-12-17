@@ -426,26 +426,15 @@ const SOURCE_ENTITY_HANDOFF =
 const MORE_SOURCE_ENTITY_TYPES_HANDOFF =
   'More live entity types exist than are listed (`coverage.more_source_entity_types`); list them with `client.entitySchema.listTypes()`.';
 
-/** Finalize the public status after choosing recovery advice. A shortened
- * list is partial coverage, but repeating the search cannot expand it.
- * Keep any real retrieval failure, including when both happen together. */
+/** The type list describes live sources left unqueried. Its display cap
+ * never changes whether the local search completed. */
 function withSourceEntityHandoff<T extends UnifiedSearchResult>(result: T): T {
   const coverage = result.coverage;
   if (!coverage?.source_entity_types?.length) return result;
-  if (coverage.more_source_entity_types) {
-    for (const entry of coverage.workspaces ?? []) {
-      if (entry.more_source_entity_types && entry.status === 'complete') entry.status = 'partial';
-    }
-    if (coverage.status === 'complete') {
-      coverage.status = 'partial';
-      // Don't recommend creating a record that may exist in a live source.
-      if (!hasSearchHits(result)) {
-        result.discovery_status = 'discovering';
-        result.suggestion = undefined;
-      }
-      result.suggestion = [result.suggestion, 'Local search completed. The list of live record types is shortened.']
-        .filter(Boolean).join(' ');
-    }
+  if (coverage.more_source_entity_types && coverage.status === 'complete' && !hasSearchHits(result)) {
+    // Don't suggest creating a record that may exist in an unlisted live source.
+    result.discovery_status = 'discovering';
+    result.suggestion = undefined;
   }
   result.suggestion = [
     result.suggestion,

@@ -20,7 +20,7 @@ import { getContent } from '../../../tools/get_content';
 import type { ToolContext } from '../../../tools/registry';
 import { SUBSTRING_RECALL_LOCK_NAMESPACE, SUBSTRING_RECALL_SLOTS } from '../../../utils/content-search/fts';
 import { listContentInternal } from '../../../utils/content-search/list-path';
-import { runBoundedRecallQuery, searchContentBySingleQuery } from '../../../utils/content-search/search-path';
+import { runBoundedRecallQuery, searchContentBySingleQuery, selectQueryTsqueries } from '../../../utils/content-search/search-path';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -413,6 +413,37 @@ describe('activity feed queries stay organization-bounded', () => {
         + (scan['Rows Removed by Index Recheck'] ?? 0)) * loops;
       expect(examined).toBeLessThanOrEqual(FEED_EVENTS);
     }
+  });
+
+  it('uses a selective trigram probe and rechecks the whole phrase before the candidate limit', async () => {
+    const sql = getTestDb();
+    const org = await createTestOrganization({ name: 'Selective phrase' });
+    const core = 'Oriole %_ Meadow Quill';
+    const query = 'where was the ' + core;
+    await sql`INSERT INTO events (organization_id, semantic_type, payload_text, origin_id)
+      VALUES (${org.id}, 'content', ${query.toUpperCase()}, 'whole-phrase'),
+        (${org.id}, 'content', ${query.replace('%_', 'any')}, 'wildcard')`;
+    // More recent hits on the same words must not displace the one literal
+    // match. The original can still enter from the phrase arm after the
+    // full-text arm has filled with newer items.
+    await sql`INSERT INTO events (organization_id, semantic_type, payload_text, origin_id)
+      SELECT ${org.id}, 'content', ${core}, 'overlap-' || g FROM generate_series(1, 240) g`;
+    const captured: CapturedQuery[] = [];
+    const result = await searchContentBySingleQuery(capturingClient(sql, captured), query, {
+      organization_id: org.id,
+      sort_by: 'score',
+      limit: 5,
+      approximate_candidate_search: true,
+      query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+    });
+    expect(result.content[0]?.origin_id).toBe('whole-phrase');
+    const lookup = captured.find(c => c.query.includes('WHERE f.payload_text ILIKE'))!;
+    const rows = await runBoundedRecallQuery(sql, lookup.query, lookup.params);
+    expect(rows).toHaveLength(1);
+    const selection = await selectQueryTsqueries(query, {
+      candidateArm: true, read: (text, params) => runBoundedRecallQuery(sql, text, params),
+    });
+    expect(selection.substringProbe).toBe(core);
   });
 
   it('shares substring capacity across a burst without losing substring-only hits', async () => {
