@@ -18,8 +18,7 @@ import { type DbClient, getDb } from '../../../db/client';
 import type { Env } from '../../../index';
 import { formatToolResult } from '../../../formatting/markdown-formatter';
 import { getContent } from '../../../tools/get_content';
-import { querySdkScript } from '../../../tools/sdk_run';
-import type { ToolContext } from '../../../tools/registry';
+import { getTool, type ToolContext } from '../../../tools/registry';
 import { SUBSTRING_RECALL_LOCK_NAMESPACE, SUBSTRING_RECALL_SLOTS } from '../../../utils/content-search/fts';
 import { listContentInternal } from '../../../utils/content-search/list-path';
 import { FederatedPhrase, runBoundedRecallQuery, searchContentBySingleQuery, selectQueryTsqueries } from '../../../utils/content-search/search-path';
@@ -624,7 +623,7 @@ describe('activity feed queries stay organization-bounded', () => {
         if (text.includes('WHERE f.payload_text ILIKE')) scans++;
       };
       try {
-        const result = await querySdkScript({
+        const result = await getTool('query_sdk')!.handler({
           title: 'Read matching pages',
           script: `export default async (_ctx, client) => {
             const page = async (offset, workspace = client) => {
