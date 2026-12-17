@@ -31,7 +31,20 @@ const INJECTED_PROGRAMS = [
 function extractFunction(source: string, name: string): string {
 	const start = source.indexOf(`function ${name}(`);
 	expect(start, `${name} is not a top-level function in the bundle`).toBeGreaterThan(-1);
-	const open = source.indexOf("{", start);
+	// Default parameters can contain `{}` before the function body.
+	let parens = 0;
+	let paramsEnd = -1;
+	for (let index = source.indexOf("(", start); index < source.length; index += 1) {
+		if (source[index] === "(") parens += 1;
+		else if (source[index] === ")") {
+			parens -= 1;
+			if (parens === 0) {
+				paramsEnd = index;
+				break;
+			}
+		}
+	}
+	const open = source.indexOf("{", paramsEnd);
 	let depth = 0;
 	for (let index = open; index < source.length; index += 1) {
 		if (source[index] === "{") depth += 1;
@@ -93,4 +106,32 @@ describe("injected page programs survive bundling", () => {
 			).toBe("function");
 		});
 	}
+
+	it("google.maps: the compiled saved-list reader still runs in the page", async () => {
+		const file = findBundledConnectorFile("google.maps");
+		expect(file, "google.maps must ship in the image").not.toBeNull();
+		const compiled = await compileConnectorForIsolateFromFile(file as string);
+		const source = extractFunction(compiled, "mapsSavedPage");
+		for (const helper of ["__spreadValues", "__spreadProps", "__objRest", "__spreadArray", "__async"]) {
+			expect(source.includes(helper), `serialised mapsSavedPage references bundle-scope ${helper}`).toBe(false);
+		}
+		const buttons = [
+			{ innerText: "Saved", getAttribute: () => "Saved", scrollIntoView() {} },
+			{ innerText: "New list", getAttribute: () => "New list", scrollIntoView() {} },
+			{ innerText: "Example list\nPrivate·1 places", getAttribute: () => null, scrollIntoView() {} },
+		];
+		const previous = (globalThis as { document?: unknown }).document;
+		Object.assign(globalThis, { document: { querySelectorAll: () => buttons } });
+		try {
+			const run = new Function(
+				"command",
+				"args",
+				`"use strict"; return (${source})(command, args)`,
+			) as (command: string, args?: unknown) => unknown;
+			expect(run("status")).toMatchObject({ signedOut: false, hasSaved: true, hasListPanel: true });
+			expect(run("lists")).toEqual({ texts: buttons.map((button) => button.innerText) });
+		} finally {
+			Object.assign(globalThis, { document: previous });
+		}
+	});
 });
