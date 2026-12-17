@@ -43,7 +43,13 @@ describe('search_memory recall collapses identical content', () => {
   const ids: Record<string, number> = {};
   const repeatedIds: number[] = [];
 
-  async function seed(key: string, title: string | null, content: string | null, embedding: number[]) {
+  async function seed(
+    key: string,
+    title: string | null,
+    content: string | null,
+    embedding: number[],
+    sourceUrl?: string
+  ) {
     const inserted = await insertEvent(
       {
         entityIds: [entityId],
@@ -51,6 +57,7 @@ describe('search_memory recall collapses identical content', () => {
         originId: `recall-dedupe-${key}`,
         title,
         content,
+        sourceUrl,
         occurredAt: new Date('2026-01-01T00:00:00Z'),
         semanticType: 'content',
         originType: 'content',
@@ -220,6 +227,33 @@ describe('search_memory recall collapses identical content', () => {
       limit: 10,
     });
     expect(result.content.map((row) => Number(row.id)).sort()).toEqual(expectedIds.sort());
+  });
+
+  it('collapses text-less rows that share a title and a link', async () => {
+    const page = 'https://example.com/heron';
+    const copies = await Promise.all([
+      seed('link-copy-a', 'Heron', null, vec({ 8: 1 }), page),
+      seed('link-copy-b', 'Heron', '', vec({ 8: 1 }), page),
+      seed('link-copy-c', 'Heron', null, vec({ 8: 1 }), page),
+    ]);
+    // Same title on another page, or no title at all, is not the same item.
+    const distinct = await Promise.all([
+      seed('link-other-page', 'Heron', null, vec({ 8: 1 }), 'https://example.com/heron-2'),
+      seed('link-untitled-a', null, 'Heron', vec({ 8: 1 }), page),
+      seed('link-untitled-b', '', null, vec({ 8: 1 }), page),
+      seed('link-untitled-c', '', null, vec({ 8: 1 }), page),
+    ]);
+    const result = await searchContentByText('heron', {
+      organization_id: orgId,
+      query_embedding: vec({ 8: 1 }),
+      sort_by: 'score',
+      approximate_candidate_search: true,
+      collapse_identical_content: true,
+      limit: 10,
+    });
+    const resultIds = result.content.map((row) => Number(row.id));
+    expect(resultIds.filter((id) => copies.includes(id))).toHaveLength(1);
+    expect(resultIds.filter((id) => distinct.includes(id)).sort()).toEqual(distinct.sort());
   });
 
   it.each([

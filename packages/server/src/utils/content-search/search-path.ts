@@ -907,7 +907,7 @@ export async function searchContentBySingleQuery(
       `;
   }
 
-  const filteredIdsSelect = (whereSql: string, candidateJoin = '') => `SELECT f.id, f.score, f.occurred_at, f.created_at, f.title, f.payload_text, ${bestSimSelect} AS best_sim, ${substringMatchSelect} AS substring_match, f.search_tsv, ${SAVED_KNOWLEDGE_SQL} AS saved
+  const filteredIdsSelect = (whereSql: string, candidateJoin = '') => `SELECT f.id, f.score, f.occurred_at, f.created_at, f.title, f.payload_text, ${bestSimSelect} AS best_sim, ${substringMatchSelect} AS substring_match, f.search_tsv, ${SAVED_KNOWLEDGE_SQL} AS saved${collapseIdentical ? ', f.source_url' : ''}
         FROM current_event_records f
         ${candidateJoin}
         ${scoringJoins}
@@ -1015,8 +1015,9 @@ export async function searchContentBySingleQuery(
   const probeOrderBy = preferChronologicalOrdering
     ? buildOrderByClause('date', options.sort_order, 'rp', 'result_set')
     : `rp.combined_score DESC, (rp.id % 997) ASC, COALESCE(rp.occurred_at, rp.created_at) DESC, rp.id DESC`;
-  // Bound the window before comparing content. Rows without text stay separate:
-  // their title alone does not prove the content is the same.
+  // Bound the window before comparing content. A title alone does not prove
+  // the content is the same, so a row without text collapses only onto rows
+  // that also share its link; without a title or a link it stays separate.
   // The candidate union is already bounded below COLLAPSE_POOL_MAX. A
   // score-only cut here would discard the extra branch before diversification.
   const collapsePoolLimit = mixSaved
@@ -1030,8 +1031,12 @@ export async function searchContentBySingleQuery(
           ) AS multi_word_memory` : ''}
         FROM (
           SELECT ranked.*, ROW_NUMBER() OVER (
-            PARTITION BY ranked.title, ranked.payload_text,
-              CASE WHEN LENGTH(ranked.payload_text) > 0 THEN NULL ELSE ranked.id END
+            PARTITION BY ranked.title, NULLIF(ranked.payload_text, ''),
+              CASE
+                WHEN LENGTH(ranked.payload_text) > 0 THEN NULL
+                WHEN LENGTH(ranked.title) > 0 AND LENGTH(ranked.source_url) > 0 THEN ranked.source_url
+                ELSE ranked.id::text
+              END
             ORDER BY ranked.pool_score DESC, (ranked.id % 997) ASC, COALESCE(ranked.occurred_at, ranked.created_at) DESC, ranked.id DESC
           ) AS copy_rank
           FROM (
