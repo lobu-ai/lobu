@@ -908,7 +908,7 @@ export async function searchContentBySingleQuery(
             AND iwf.run_id = $6::int`;
   // Count a bounded eligibility window, not workspace history or a planner
   // estimate. Use primary keys for small scopes on both search paths.
-  // This decides how to score vectors, never how many exact matches to keep.
+  // This decides how to read candidates, never how many exact matches to keep.
   const vectorScopeCtes = (columns: string) => `vector_scope AS MATERIALIZED (
         SELECT ${columns}
         FROM current_event_records f
@@ -918,8 +918,7 @@ export async function searchContentBySingleQuery(
       ),
       vector_scope_size AS MATERIALIZED (
         SELECT COUNT(*) AS size FROM vector_scope
-      ),
-      `;
+      )`;
   if (useCandidatePath) {
     // Optional keyword and substring inputs follow the offset parameter.
     // (useDateFeed is false here, so there is no cursor block before it).
@@ -969,16 +968,40 @@ export async function searchContentBySingleQuery(
           ORDER BY MIN(dist)
           LIMIT ${CANDIDATE_VECTOR_LIMIT}`);
     if (hasTextCandidates) {
-      // Both indexed columns are projected directly by the live view. Read
-      // it once so the planner can combine text, workspace and live predicates
-      // on the same events scan instead of joining events to itself.
-      const textCandidates = (idSql: string, matchSql: string, orderSql: string) => `SELECT ${idSql} AS id
+      // A text arm reads its matches from one of two sources, chosen by the
+      // scope's size like the vector branches above. A scope within the limit
+      // holds every eligible row, so its rows, fetched by key, are the rows
+      // the arm's index would find, and no organization-wide matches are read.
+      // A larger scope uses the index: both indexed columns are projected
+      // directly by the live view. Read it once so the planner can combine
+      // text, workspace and live predicates on the same events scan instead
+      // of joining events to itself.
+      // The size test sits above each source, so the source it rejects never
+      // starts, and each source keeps the plan it would have on its own.
+      const indexSource = (columns: string, matchSql: string, tail: string) => `SELECT ${columns}
             FROM current_event_records f
             ${filterJoins}
             WHERE ${matchSql}
-              AND ${candidateFiltersSQL}
+              AND ${candidateFiltersSQL}${tail}`;
+      const textSources = (columns: string, matchSql: string, tail = '') => `(SELECT * FROM (
+            SELECT ${columns}
+            FROM vector_scope scoped
+            CROSS JOIN LATERAL (
+              SELECT f.* FROM current_event_records f WHERE f.id = scoped.id OFFSET 0
+            ) f
+            WHERE ${matchSql}${tail}
+            OFFSET 0
+          ) hits WHERE (SELECT size FROM vector_scope_size) <= ${EXACT_RECALL_SCOPE_LIMIT})
+          UNION ALL
+          (SELECT * FROM (
+            ${indexSource(columns, matchSql, tail)}
+            OFFSET 0
+          ) hits WHERE (SELECT size FROM vector_scope_size) > ${EXACT_RECALL_SCOPE_LIMIT})`;
+      const candidateTail = (orderSql: string) => `
             ORDER BY ${orderSql}
             LIMIT ${CANDIDATE_VECTOR_LIMIT}`;
+      const textCandidates = (idSql: string, matchSql: string, orderSql: string) =>
+        textSources(`${idSql} AS id`, matchSql, candidateTail(orderSql));
       // fulltext GIN — `@@` is index-served. Rank the STORED search_tsv before
       // the cap so the strongest matches survive CANDIDATE_VECTOR_LIMIT; this
       // costs a top-N sort over every FTS-matching row, which is why the
@@ -989,11 +1012,11 @@ export async function searchContentBySingleQuery(
         // spool narrow: neither bodies nor vectors belong in the match set.
         const tsq = `to_tsquery('english', $${tsqueryParamIdx})`;
         branches.push(`WITH lexical_hits AS MATERIALIZED (
-            SELECT f.id, ${SAVED_KNOWLEDGE_SQL} AS saved,
-              ts_rank_cd(f.search_tsv, ${tsq}, ${lengthNormalization}) AS relevance
-            FROM current_event_records f
-            ${filterJoins}
-            WHERE f.search_tsv @@ ${tsq} AND ${candidateFiltersSQL}
+            ${textSources(
+              `f.id, ${SAVED_KNOWLEDGE_SQL} AS saved,
+              ts_rank_cd(f.search_tsv, ${tsq}, ${lengthNormalization}) AS relevance`,
+              `f.search_tsv @@ ${tsq}`
+            )}
           )
           (SELECT id FROM lexical_hits ORDER BY relevance DESC, id DESC LIMIT ${CANDIDATE_VECTOR_LIMIT})
           UNION ALL
@@ -1012,7 +1035,14 @@ export async function searchContentBySingleQuery(
       if (hasSubstringCandidates) {
         // Keep bigint identifiers exact as they round-trip through the JS client.
         const match = phraseMatch(queryTsqueries.substringProbe ? `$${baseParamIdx}` : undefined);
-        substringCandidateSql = textCandidates('f.id::text', match, 'f.id + 0 DESC');
+        // This statement has to measure the scope itself. Only a time window
+        // keeps a large workspace's scope within the limit. Without one, a
+        // scope that fits means a small workspace, where the index source
+        // reads little and measuring would cost more than it saves.
+        substringCandidateSql = sinceDate || untilDate
+          ? `WITH ${vectorScopeCtes('f.id')}
+          ${textCandidates('f.id::text', match, 'f.id + 0 DESC')}`
+          : indexSource('f.id::text AS id', match, candidateTail('f.id + 0 DESC'));
         const substringParamIdx = tsqueryParamIdx + (fulltextTsquery === null ? 0 : 1);
         branches.push(`SELECT unnest($${substringParamIdx}::bigint[]) AS id`);
       }
@@ -1020,7 +1050,8 @@ export async function searchContentBySingleQuery(
     // Each branch has its own ORDER BY/LIMIT and must therefore be
     // parenthesized for the UNION to parse. `UNION` (not UNION ALL) dedupes
     // ids that several sources surface — cheap over ≤200 rows per branch.
-    searchCandidatesCteSql = `${vectorScopeCtes('f.id')}search_candidates AS (
+    searchCandidatesCteSql = `${vectorScopeCtes('f.id')},
+      search_candidates AS (
         ${branches.map((b) => `(${b})`).join('\n        UNION\n        ')}
       ),
       `;
@@ -1074,7 +1105,8 @@ export async function searchContentBySingleQuery(
               WHERE tail.event_id = f.id AND ${modelScopeFor('tail')} AND tail.chunk_index <> 0
             )`;
   const exactFilteredIdsBody = indexedHybrid ? `
-        WITH ${vectorScopeCtes(hitColumns)}text_hits AS (
+        WITH ${vectorScopeCtes(hitColumns)},
+        text_hits AS (
           SELECT id, COALESCE(k.occurred_at, s.occurred_at) AS occurred_at,
             COALESCE(k.created_at, s.created_at) AS created_at, COALESCE(k.saved, s.saved) AS saved,
             k.search_tsv, s.phrase_credit AS substring_match
