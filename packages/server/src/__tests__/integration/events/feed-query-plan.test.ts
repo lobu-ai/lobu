@@ -12,12 +12,13 @@
  */
 
 import { createServer } from 'node:http';
+import type postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
-import type { DbClient } from '../../../db/client';
+import { type DbClient, getDb } from '../../../db/client';
 import type { Env } from '../../../index';
 import { formatToolResult } from '../../../formatting/markdown-formatter';
 import { getContent } from '../../../tools/get_content';
-import type { ToolContext } from '../../../tools/registry';
+import { getTool, type ToolContext } from '../../../tools/registry';
 import { SUBSTRING_RECALL_LOCK_NAMESPACE, SUBSTRING_RECALL_SLOTS } from '../../../utils/content-search/fts';
 import { listContentInternal } from '../../../utils/content-search/list-path';
 import { FederatedPhrase, runBoundedRecallQuery, searchContentBySingleQuery, selectQueryTsqueries } from '../../../utils/content-search/search-path';
@@ -609,6 +610,44 @@ describe('activity feed queries stay organization-bounded', () => {
           env,
           ctx
         );
+
+      // Only identical, overlapping reads share a Postgres scan. A new
+      // workspace, a different page and a later read each need their own.
+      const other = await createTestOrganization({ name: 'Other ranked reads' });
+      await addUserToOrganization(reader.id, other.id, 'owner');
+      const foreign = await createTestEvent({ organization_id: other.id, content: 'smallcorp' });
+      const db = getDb() as unknown as postgres.Sql;
+      const debug = db.options.debug;
+      let scans = 0;
+      db.options.debug = (_connection, text) => {
+        if (text.includes('WHERE f.payload_text ILIKE')) scans++;
+      };
+      try {
+        const result = await getTool('query_sdk')!.handler({
+          title: 'Read matching pages',
+          script: `export default async (_ctx, client) => {
+            const page = async (offset, workspace = client) => {
+              const r = await workspace.knowledge.read({ query: 'corp', limit: 2, offset });
+              return r.content.map(row => row.id);
+            };
+            const other = await client.org(${JSON.stringify(other.slug)});
+            const pages = await Promise.all([page(0), page(0), page(2), page(0, other)]);
+            return [...pages, await page(0)];
+          }`,
+        }, env, { ...ctx, grantedOrganizationIds: [feedOrgId, other.id] }) as {
+          success: boolean; return_value: number[][];
+        };
+        expect(result.success, JSON.stringify(result)).toBe(true);
+        const [first, duplicate, next, separate, fresh] = result.return_value;
+        expect(first).toHaveLength(2);
+        expect(duplicate).toEqual(first);
+        expect(fresh).toEqual(first);
+        expect(new Set([...first, ...next]).size).toBe(4);
+        expect(separate).toEqual([foreign.id]);
+        expect(scans).toBe(4);
+      } finally {
+        db.options.debug = debug;
+      }
 
       // Busy admission slots leave substring-only matches invisible. An empty
       // answer is refused, since it cannot say "no match". Surviving keyword
