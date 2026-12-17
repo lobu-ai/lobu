@@ -879,6 +879,9 @@ describe('search_memory direct OAuth workspace federation', () => {
     await createTestEntity({ name: 'AutoIndex', organization_id: catalog.id });
     await createTestEntity({ name: 'AutoBot', organization_id: orgA.id });
     await createTestEntity({ name: 'Decide next steps on repairs', organization_id: orgA.id });
+    // Both words clear the trigram floor for "search ranking", yet
+    // neither word of this synthetic name actually appears in the question.
+    await createTestEntity({ name: 'Seam King', organization_id: orgA.id });
     await createTestEntity({ name: 'Coastal Mail', organization_id: orgA.id });
     const incidental = await createTestEntity({ name: 'Cobalt', organization_id: orgA.id });
     await getTestDb()`UPDATE entities SET content = 'dispatcher' WHERE id = ${incidental.id}`;
