@@ -17,7 +17,7 @@
 
 import { Dialect, ast, parse as parseSql } from '@polyglot-sql/sdk';
 import { type DbClient, pgTextArray } from '../db/client';
-import { boundedQuery, readQueryFailureMessage } from './bounded-read';
+import { asReadTimeout, boundedQuery, readQueryFailureMessage } from './bounded-read';
 import { QUERY_SQL_STATEMENT_TIMEOUT_MS } from './content-read-bounds';
 import { ToolUserError } from './errors';
 import logger from './logger';
@@ -1348,6 +1348,14 @@ export async function executeDataSources(
         results[name] = Array.isArray(rows) ? rows.slice(0, rowLimit) : [];
       } catch (err) {
 		if (options?.throwOnError) {
+			// A source Postgres stopped at its time cap is a timeout, not a
+			// row-value fault to look for in casts. The reader cannot narrow the
+			// Automation's declared query, so the advice names that source.
+			const timeout = asReadTimeout(
+				err,
+				`Narrow data source '${name}' in the Automation: this read runs that source's query as written.`
+			);
+			if (timeout !== err) throw timeout;
 			throw new Error(`Data source '${name}' failed: ${readQueryFailureMessage(err)}`);
 		}
         logger.warn(

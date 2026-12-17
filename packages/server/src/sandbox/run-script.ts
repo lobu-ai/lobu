@@ -37,6 +37,7 @@ import { withGrantedWorkspaceTargets } from "../tools/workspace-targets";
 import { type AccessFix, accessFixOf, type AccessRemedy, accessRemedyOf } from "../tools/access-fix";
 import { getSdkPreflight } from "./sdk-preflight";
 import type { SourceCompileDiagnostic } from "../utils/compiler-core";
+import { asReadTimeout } from "../utils/bounded-read";
 import { ToolUserError } from "../utils/errors";
 import { raceAbort } from "../utils/race-abort";
 
@@ -1308,8 +1309,11 @@ export async function runScript(
 
 	// Never reject a host Reference promise across a disposed isolate. Preserve
 	// typed SDK errors in envelopes, including failures during workspace lookup.
-	function sdkErrorEnvelope(error: unknown, path?: string): string | null {
+	// A statement Postgres stopped at its cap reaches the script as the same
+	// retryable timeout the MCP and REST boundaries answer with.
+	function sdkErrorEnvelope(thrown: unknown, path?: string): string | null {
 		if (terminated) return terminalEnvelope();
+		const error = asReadTimeout(thrown);
 		accessRemedy ??= accessRemedyOf(error);
 		if (error instanceof SandboxRuntimeFailure) {
 			const json = JSON.stringify({
