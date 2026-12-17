@@ -4,7 +4,7 @@
 
 import { buildEventResourceFilterClause } from './resource-filter';
 import { type DbClient } from '../../db/client';
-import { boundedQuery } from '../bounded-read';
+import { boundedQuery, boundedRead, cancellable } from '../bounded-read';
 import { CONTENT_READ_STATEMENT_TIMEOUT_MS } from '../content-read-bounds';
 import {
   buildConnectionFilter,
@@ -108,6 +108,21 @@ async function executeListQuery(args: {
       LEFT JOIN connections c ON c.id = f.connection_id
       ${joinSql}
       WHERE ${whereExpr}`;
+  // An org-wide count is bounded by `f.organization_id = $org`, which an
+  // org-leading live index always serves. For an organization holding most of
+  // the table, the planner prices a parallel scan of every organization's
+  // history, superseded versions included, within 1% of that index, because
+  // it cannot see that this organization's pages are cached and the rest are
+  // not. On prod, a 365-day count took 4.3–6.3s on the scan and 3.0–4.2s on
+  // the index. Ruling the sequential scan out for this statement alone keeps
+  // the count on the index; smaller organizations already get it.
+  const count = (signal = args.signal) =>
+    args.orgWide
+      ? boundedRead(sql, { signal, statementTimeoutMs: CONTENT_READ_STATEMENT_TIMEOUT_MS }, async (tx) => {
+          await tx.unsafe('SET LOCAL enable_seqscan = off');
+          return cancellable(tx.unsafe(countSql, countParams), signal);
+        })
+      : read(countSql, countParams, signal);
 
   const cursorClause = buildDateCursorClause(
     args.cursor,
@@ -239,7 +254,7 @@ async function executeListQuery(args: {
         throw error;
       });
     const [countResult, rows] = await Promise.all([
-      failFast(read(countSql, countParams, signal)),
+      failFast(count(signal)),
       failFast(read(querySQL, queryParams, signal)),
     ]);
     total = parseInt(String(countResult[0]?.total ?? '0'), 10);
@@ -252,7 +267,7 @@ async function executeListQuery(args: {
     // large events table even when result_set is empty server-side. Entities
     // can legitimately have zero content, and callers rely on exact totals
     // across cursor pages, so keep both semantics here.
-    const countResult = await read(countSql, countParams);
+    const countResult = await count();
     total = parseInt(String(countResult[0]?.total ?? '0'), 10);
     if (total === 0) return emptyResponse();
     rawRows = await read(querySQL, queryParams);
