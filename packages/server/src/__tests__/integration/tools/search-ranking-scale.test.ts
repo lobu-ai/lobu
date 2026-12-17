@@ -230,6 +230,19 @@ describe('content search ranking scale', () => {
     }
   });
 
+  it('keeps body evidence at full strength when a question spans two different messages', async () => {
+    await seed('site', 'Venue', 'Book the Prismfall auditorium.');
+    await seed('speaker', 'Speaker', 'Invite Solanwick to speak.');
+    const score = async (query: string, id: number) => {
+      const result = await rank(query, null, false);
+      return Number(result.find(row => Number(row.id) === id)!.text_rank);
+    };
+    // Keep the single-term controls out of the literal phrase bonus too.
+    const question = 'Prismfall and Solanwick';
+    expect(await score(question, ids.site)).toBeCloseTo(await score('where is Prismfall', ids.site), 6);
+    expect(await score(question, ids.speaker)).toBeCloseTo(await score('who is Solanwick', ids.speaker), 6);
+  });
+
   it.each([false, true])(
     'saved knowledge outranks a feed row with the same text and vector (candidate=%s)',
     async (candidate) => {

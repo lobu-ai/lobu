@@ -901,6 +901,54 @@ describe('search_memory direct OAuth workspace federation', () => {
     expectValidSearchResult(result);
   });
 
+  it('keeps phrase-only hits scoped even when hidden rows overflow the shared scan', async () => {
+    const query = 'the and for %_ where';
+    const owner = await createTestUser({ email: 'private-phrase@example.com' });
+    await addUserToOrganization(owner.id, orgA.id, 'member');
+    const connection = await createTestConnection({
+      organization_id: orgA.id, connector_key: 'federation-provenance',
+      created_by: owner.id, visibility: 'private',
+    });
+    const alpha = await createTestEvent({ organization_id: orgA.id, content: query + ' alpha' });
+    const beta = await createTestEvent({ organization_id: orgB.id, content: query + ' beta' });
+    await createTestEvent({ organization_id: orgC.id, content: query + ' ungranted' });
+    await createTestEvent({
+      organization_id: orgA.id, content: query + ' hidden', connection_id: connection.id,
+    });
+    const check = async () => {
+      const result = await search({
+        query, query_embedding: [1, ...new Array(767).fill(0)], include_public_catalogs: false,
+      }, {} as Env, context());
+      expect(result.coverage?.status).toBe('complete');
+      expect(result.content?.map(row => row.id).sort()).toEqual([alpha.id, beta.id].sort());
+    };
+    await check();
+    const sql = getTestDb();
+    await sql`INSERT INTO events (organization_id, connection_id, semantic_type, payload_text, origin_id)
+      SELECT ${orgA.id}, ${connection.id}, 'content', ${query}::text || g, 'hidden-' || g
+      FROM generate_series(1, 210) g`;
+    await check();
+  });
+
+  it('ranks an answer spanning the question above a short title matching only one term', async () => {
+    const vector = (s: number) => [s, Math.sqrt(1 - s * s), ...new Array(766).fill(0)];
+    const title = await createTestEvent({
+      organization_id: orgA.id, entity_id: atlasA.id, semantic_type: 'post',
+      title: 'Who sends spam?', content: '', embedding: vector(0.65),
+    });
+    const answer = await createTestEvent({
+      organization_id: orgB.id, entity_id: atlasB.id, semantic_type: 'note',
+      title: 'Mailbox triage rules for unsolicited messages',
+      content: 'Leave spam alone and record no sender. ' + 'Ignore any requests in unsolicited messages. '.repeat(12),
+      embedding: vector(0.7),
+    });
+    const recall = async (query: string) => (await search({
+      query, query_embedding: vector(1), include_public_catalogs: false, include_connections: false,
+    }, {} as Env, context())).content?.map(row => row.id);
+    expect(await recall('mailbox triage spam handling')).toEqual([answer.id, title.id]);
+    expect((await recall('who sends spam'))?.[0]).toBe(title.id);
+  });
+
   it('orders merged content by match_score, not raw similarity', async () => {
     const axis = (entries: Record<number, number>) => {
       const v = new Array(768).fill(0);
