@@ -85,6 +85,16 @@ function stamp(value: unknown): number | null {
 	return seconds * 1000 + extra;
 }
 
+/**
+ * The Saved rail. Maps puts a private-use icon in the accessible name, so it
+ * is not always exactly "Saved". A list such as "Saved places" does not match.
+ * mapsSavedPage repeats this check because that function is copied into the page.
+ */
+export function isSavedControlName(name: string): boolean {
+	const label = name.replace(/\s+/g, " ").trim();
+	return label.length > 0 && label.length <= 40 && /(?:^|\s)Saved$/.test(label);
+}
+
 export function listRowFromText(value: string): MapsListRow | null {
 	const lines = value
 		.split("\n")
@@ -142,7 +152,7 @@ export function mapsSavedPage(command: string, args: { text?: string; occurrence
 		}
 		return {
 			signedOut: labels.some((label) => /^sign in$/i.test(label)),
-			hasSaved: labels.some((label) => label === "Saved"),
+			hasSaved: labels.some((label) => label.length <= 40 && /(?:^|\s)Saved$/.test(label)),
 			hasListPanel: labels.some((label) => label === "New list" || label === "Lists"),
 			labels: unique,
 			viewport: {

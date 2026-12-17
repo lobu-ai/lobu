@@ -10,6 +10,7 @@ import {
 import {
 	assertCompleteList,
 	listNeedsRemainder,
+	isSavedControlName,
 	listRowFromText,
 	mapsSavedPage,
 	parseMapsList,
@@ -135,9 +136,13 @@ function chooseControl(tree: PageValue, view: { w: number; h: number } | null, a
 	return { ref_id: chosen.ref_id, document_epoch: tree.document_epoch };
 }
 
-function hasNamed(tree: PageValue, name: string): boolean {
+function treeHasSaved(tree: PageValue): boolean {
 	const nodes = Array.isArray(tree.tree) ? tree.tree : [];
-	return nodes.some((node) => node && typeof node === "object" && (node as { name?: unknown }).name === name);
+	return nodes.some((node) => {
+		if (!node || typeof node !== "object") return false;
+		const name = (node as { name?: unknown }).name;
+		return typeof name === "string" && isSavedControlName(name);
+	});
 }
 
 function listPanelOpen(status: PageValue, tree: PageValue): boolean {
@@ -156,9 +161,9 @@ async function waitForSaved(browser: ChromeActionDispatcher, tabId: number): Pro
 		last = await page(browser, tabId, "status");
 		if (last.signedOut === true) throw new Error("Google Maps is signed out in the paired browser");
 		const tree = await accessibility(browser, tabId);
-		if (hasNamed(tree, "Saved")) sawSaved = true;
+		if (treeHasSaved(tree)) sawSaved = true;
 		if (listPanelOpen(last, tree)) return;
-		const saved = chooseControl(tree, viewportOf(last), (name) => name === "Saved");
+		const saved = chooseControl(tree, viewportOf(last), isSavedControlName);
 		if (saved) {
 			try {
 				await browser.dispatch("click_ref", {

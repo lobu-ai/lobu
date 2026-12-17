@@ -386,6 +386,15 @@ describe("Maps saved page reader", () => {
 		expect(lists.texts).toContain("★\nExample list\nPrivate·1 places");
 		const status = runPage(`(${mapsSavedPage.toString()})("status", {})`) as { hasSaved: boolean; hasListPanel: boolean; signedOut: boolean };
 		expect(status).toMatchObject({ hasSaved: true, hasListPanel: true, signedOut: false });
+		const prefixed = runPage(`(${mapsSavedPage.toString()})("status", {})`, [
+			button("Saved", "\uE866 Saved"),
+			button("Saved places\nPrivate·1 places", "Saved places"),
+		]) as { hasSaved: boolean };
+		expect(prefixed.hasSaved).toBe(true);
+		const listOnly = runPage(`(${mapsSavedPage.toString()})("status", {})`, [
+			button("Saved places\nPrivate·1 places", "Saved places"),
+		]) as { hasSaved: boolean };
+		expect(listOnly.hasSaved).toBe(false);
 		const reveal = runPage(`(${mapsSavedPage.toString()})("reveal", ${JSON.stringify({ text: "★\nExample list\nPrivate·1 places" })})`);
 		expect(reveal).toEqual({ found: true });
 		let top = 0;
@@ -627,7 +636,7 @@ describe("Google Maps saved places sync", () => {
 						tree: [
 							{ name: "Saved", ref_id: 8, bbox: { x: -400, y: 200, w: 72, h: 64 } },
 							{ name: "Saved places", ref_id: 9 },
-							{ name: "Saved", ref_id: 3, bbox: { x: 0, y: 168, w: 72, h: 64 } },
+							{ name: "\uE866 Saved", ref_id: 3, bbox: { x: 0, y: 168, w: 72, h: 64 } },
 							{ name: "Saved places Private·1 places", ref_id: 2 },
 						],
 					};
