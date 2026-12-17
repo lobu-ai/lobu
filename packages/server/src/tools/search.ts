@@ -2873,13 +2873,15 @@ async function queryEntities(
       const fullMatch = `(${substring} OR e.content_tsv @@ ${tsQuery}
         OR (${similar} AND ${namedByQuerySql}))`;
       // Only the original query can match free text or a name fragment.
-      // An extracted phrase can contain typos, but the name must account
-      // for every word. Matching "auto" alone cannot explain "auto fix".
+      // An extracted phrase can contain typos, but every word must match
+      // and at least one word of a multiword phrase must be exact. Otherwise
+      // two unrelated fragments can clear both trigram floors together.
       const match = variantsIdx
         ? `CASE WHEN variant.position = 1 THEN ${fullMatch}
              WHEN variant.term = ANY($${addParam(pgTextArray(namePhrases))}::text[]) THEN
                (${substring} AND strict_word_similarity(${lowerQuery}, LOWER(e.name)) = 1)
-               OR (${similar} AND ${coversQuery})
+               OR (${similar} AND ${coversQuery} AND (cardinality(parsed.words) = 1
+                 OR parsed.words && tsvector_to_array(to_tsvector('simple', e.name))))
              ELSE FALSE END`
         : fullMatch;
       const textCondition = `(LOWER(e.name) = ${lowerQuery} OR ${match} OR ${identifierExactSql})`;
@@ -3001,6 +3003,7 @@ async function queryEntities(
          FROM unnest($${variantsIdx}::text[]) WITH ORDINALITY AS variant(term, position)
          CROSS JOIN LATERAL (
            SELECT lower(variant.term) AS folded,
+             tsvector_to_array(to_tsvector('simple', variant.term)) AS words,
              CASE WHEN variant.position = 1 THEN websearch_to_tsquery('english', variant.term) END AS tsquery
            OFFSET 0
          ) parsed
