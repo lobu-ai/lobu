@@ -501,6 +501,7 @@ describe('explicit feed source reads', () => {
       });
       expect(result.suggestion).toContain('Live source-backed records were not searched');
       expect(result.suggestion).toContain('client.entitySchema.listTypes()');
+      expect(result.suggestion).not.toMatch(/retry the search/i);
     });
 
     it('puts federated targets per workspace under one response-wide cap', async () => {
@@ -539,6 +540,8 @@ describe('explicit feed source reads', () => {
       // Local recall still matched; the handoff appears once regardless.
       expect(result.content?.map((item) => item.id)).toContain(localNoteId);
       expect(result.suggestion?.split('Live source-backed records were not searched')).toHaveLength(2);
+      expect(result.suggestion).not.toMatch(/retry the search/i);
+      expect(formatToolResult('search_memory', result, { includeRawJson: false })).toContain('client.entitySchema.listTypes()');
     }, 60_000);
   });
 

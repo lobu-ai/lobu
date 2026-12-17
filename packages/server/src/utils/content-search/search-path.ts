@@ -4,6 +4,7 @@
 
 import { setTimeout as delay } from 'node:timers/promises';
 import postgres from 'postgres';
+import { capturedInputSql } from '../../connectors/chrome-recall';
 import { buildEventResourceFilterClause } from './resource-filter';
 import type { Env } from '../../index';
 import { type DbClient, pgTextArray } from '../../db/client';
@@ -103,8 +104,8 @@ const savedLiftSql = (score: string) =>
 
 // Leave most of the recall deadline for keyword/vector retrieval and ranking.
 const SUBSTRING_RECALL_TIMEOUT_MS = 1200;
-// Let a burst of cheap searches reuse slots without queuing behind slow scans.
-const SUBSTRING_RECALL_RETRY_MS = 25;
+// Allow one wave ahead of us. Wait outside the pool with bounded backoff.
+const SUBSTRING_ADMISSION_DELAYS_MS = [25, 50, 100, 200, 250, 250, 250, 100];
 // Allow PostgreSQL's cancellation to arrive before the outer pool-wait deadline.
 const RECALL_CANCEL_GRACE_MS = 100;
 
@@ -150,7 +151,9 @@ async function readSubstringCandidates(
   remainingMs: number
 ): Promise<string[] | null> {
   const statementTimeoutMs = Math.min(remainingMs, SUBSTRING_RECALL_TIMEOUT_MS);
-  const timeout = AbortSignal.timeout(statementTimeoutMs);
+  // Keep the same per-scan cap and overall deadline. At most two waves
+  // (2.4s of the 6s budget) can precede keyword and vector ranking.
+  const timeout = AbortSignal.timeout(Math.min(remainingMs, 2 * SUBSTRING_RECALL_TIMEOUT_MS));
   const substringSignal = AbortSignal.any([signal, timeout]);
   let skipped: 'busy' | 'timeout';
   try {
@@ -166,9 +169,10 @@ async function readSubstringCandidates(
       return cancellable(tx.unsafe<{ id: string }>(query, params), substringSignal);
     });
     let rows = await tryRead();
-    if (rows === null) {
-      // The first transaction has ended, so the wait ties up no pooled connection.
-      await delay(SUBSTRING_RECALL_RETRY_MS, undefined, { signal: substringSignal });
+    for (const waitMs of SUBSTRING_ADMISSION_DELAYS_MS) {
+      if (rows !== null) break;
+      // Only retry a refused slot, never a query that actually ran.
+      await delay(waitMs, undefined, { signal: substringSignal });
       rows = await tryRead();
     }
     if (rows !== null) return rows.map(({ id }) => id);
@@ -620,7 +624,11 @@ export async function searchContentBySingleQuery(
           OFFSET 0
         ) text_match` : '';
   const bestSimSelect = hasEmbedding ? 'chunk_score.best_sim' : 'NULL';
-  const substringMatchSelect = hasEmbedding ? 'text_match.substring_match' : 'NULL';
+  // A captured query is searchable history. Reserve the phrase bonus for
+  // explicit source reads of that history. Keep the lookup predicate intact.
+  const phraseCredit = options.semantic_type || options.platform || connectionIdsArray || feedIdsArray ||
+    options.exclude_recall_bookkeeping ? 'true' : `${capturedInputSql} IS NOT TRUE`;
+  const substringMatchSelect = `(${substringMatchExpr} AND ${phraseCredit})`;
   const matchCondition = hasEmbedding
     ? `(${textMatchExpr} OR ${bestSimSelect} >= ${minSimilarityParam})`
     : textMatchExpr;
@@ -634,9 +642,8 @@ export async function searchContentBySingleQuery(
   // embedding. Use the same length adjustment before the full-text candidate
   // cap so focused matches reach this ranking.
   const lengthNormalization = 1; // Divide by 1 + log(document length).
-  const rankedSubstringMatch = hasEmbedding ? 'fi.substring_match' : substringMatchFor('fi');
   const textRankExpr = `
-    (CASE WHEN LENGTH($1) > 0 AND ${rankedSubstringMatch} THEN 0.5 + 0.5 * fi.keyword_rank ELSE fi.keyword_rank END)
+    (CASE WHEN LENGTH($1) > 0 AND fi.substring_match THEN 0.5 + 0.5 * fi.keyword_rank ELSE fi.keyword_rank END)
   `;
   // Keyword rank of every row in `source`, in [0, 1), as `target.keyword_rank`.
   // Each query word adds its rank in the row, weighted by how few rows hold
@@ -958,9 +965,9 @@ export async function searchContentBySingleQuery(
         WITH ${vectorScopeCtes(hitColumns)}text_hits AS (
           SELECT id, COALESCE(k.occurred_at, s.occurred_at) AS occurred_at,
             COALESCE(k.created_at, s.created_at) AS created_at, COALESCE(k.saved, s.saved) AS saved,
-            k.search_tsv, s.id IS NOT NULL AS substring_match
+            k.search_tsv, s.phrase_credit AS substring_match
           FROM (${scopedHits(`${textDocumentExpr} @@ ${queryTsquery}`, ', f.search_tsv')}) k
-          FULL JOIN (${scopedHits(substringMatchFor('f'))}) s USING (id)
+          FULL JOIN (${scopedHits(substringMatchFor('f'), `, ${phraseCredit} AS phrase_credit`)}) s USING (id)
         ),
         vector_hits AS (
           SELECT ${hitColumns}, 1 - (emb.embedding <=> ${vecParam}) AS best_sim

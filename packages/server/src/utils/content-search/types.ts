@@ -48,7 +48,7 @@ export interface ContentSearchOptions {
   exclude_internal_ops?: boolean;
   /**
    * Hide run bookkeeping — interactive cards, notifications, Automation
-   * receipts and the platform change log (see RECALL_BOOKKEEPING_EXCLUSION_SQL).
+   * receipts, the platform change log and captured typing (see RECALL_BOOKKEEPING_EXCLUSION_SQL).
    * Recall only. A discovery filter like exclude_internal_ops: an explicit
    * semantic_type filter lifts it.
    */
@@ -145,7 +145,7 @@ export interface ContentSearchOptions {
 
   /**
    * Recall-only: keep the best-ranked row per identical (title, payload_text)
-   * so returned snippets do not repeat the same title and text. Collapses
+   * or, for empty bodies, a shared nonempty title and source URL. Collapses
    * inside a bounded over-fetch of the score-ordered matches (see
    * COLLAPSE_POOL_* in fts.ts); `total` still counts uncollapsed matches.
    * Ignored for date-ordered, cursor, and offset reads.
