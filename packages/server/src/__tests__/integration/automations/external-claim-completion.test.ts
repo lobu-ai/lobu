@@ -10,7 +10,7 @@ import type { ToolContext } from '../../../tools/registry';
 import { handleClaimNextWindow } from '../../../tools/admin/manage_automations/claim-next-window';
 import { handleCompleteWindow } from '../../../tools/admin/manage_automations/complete-window';
 import { sweepStaleAutomationRuns } from '../../../automations/automation';
-import { classifyReadQueryFailure } from '../../../utils/bounded-read';
+import { asReadTimeout } from '../../../utils/bounded-read';
 
 const ENV = { JWT_SECRET: 'test-jwt-secret-for-testing-only' } as Env;
 
@@ -129,7 +129,7 @@ describe('external MCP claim then completion', () => {
     expect(finished).toMatchObject({ status: 'completed', claimed_by: run.claimed_by });
   });
 
-  it('fails a claim whose source Postgres stopped with the retryable timeout', async () => {
+  it('fails a claim whose source Postgres stopped with a timeout naming that source', async () => {
     const created = (await api.automations.create({
       entity_id: entityId,
       slug: 'external-claim-slow-source',
@@ -145,17 +145,19 @@ describe('external MCP claim then completion', () => {
       ],
       outputs: { signals: { event: 'observation' } },
     })) as { automation_id: string };
-    const timeout = classifyReadQueryFailure(
+    const generic = asReadTimeout(
       Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })
-    );
+    ) as Error;
 
-    await expect(api.automations.claimNextWindow({ automation_id: created.automation_id })).rejects.toMatchObject({
-      code: timeout.code,
-      retryable: true,
-      message: `Data source 'content' failed: ${timeout.message}`,
-    });
+    const failure = await api.automations
+      .claimNextWindow({ automation_id: created.automation_id })
+      .then(() => null, (error: unknown) => error as Error & { code?: string });
+    // The claimant cannot narrow the Automation's declared query, so the
+    // advice names that source instead of the caller's request.
+    expect(failure).toMatchObject({ code: 'UPSTREAM_TIMEOUT', message: expect.stringContaining("data source 'content'") });
+    expect(failure?.message).not.toBe(generic.message);
     const [failed] = await sql`SELECT status, error_message FROM runs WHERE automation_id = ${Number(created.automation_id)}`;
-    expect(failed).toMatchObject({ status: 'failed', error_message: expect.stringContaining(timeout.message) });
+    expect(failed).toMatchObject({ status: 'failed', error_message: expect.stringContaining(failure!.message) });
   }, 30_000);
 
   it('completes a claim opened under a DIFFERENT MCP session', async () => {
