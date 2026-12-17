@@ -34,7 +34,6 @@ let XConnector: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let normalizeXPostUrl: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
-let isReplySubmitLabel: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let assertXPageOpen: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
@@ -67,7 +66,6 @@ beforeAll(async () => {
 	isHomeFeedNoise = mod.isHomeFeedNoise;
 	XConnector = mod.default;
 	normalizeXPostUrl = mod.normalizeXPostUrl;
-	isReplySubmitLabel = mod.isReplySubmitLabel;
 	assertXPageOpen = mod.assertXPageOpen;
 	prepareXReply = mod.prepareXReply;
 	truncateHandoffReason = mod.truncateHandoffReason;
@@ -2518,6 +2516,7 @@ function stagingDispatcher(
 		stagedText?: string;
 		currentUrl?: string;
 		submitEnabled?: boolean;
+		typedOutcome?: "confirmed" | "no_change" | "unverifiable";
 		/** The composer sits below the fold, so only an offscreen snapshot lists it. */
 		composerOffscreen?: boolean;
 		a11ySnapshots?: readonly [
@@ -2569,10 +2568,11 @@ function stagingDispatcher(
 				}
 				case "type_ref":
 					typedText = input.text as string;
-					return { ok: true };
+					return { typed: typedText.length, outcome: overrides.typedOutcome ?? "confirmed" };
 				case "evaluate":
 					return {
 						value: {
+							composers: 1,
 							staged_text: overrides.stagedText ?? typedText,
 							holds_draft: typedText !== "",
 							submit_enabled: overrides.submitEnabled ?? true,
@@ -2654,25 +2654,6 @@ describe("assertXPageOpen", () => {
 			undefined,
 		]) {
 			expect(assertXPageOpen(url)).toBe(true);
-		}
-	});
-});
-
-describe("isReplySubmitLabel", () => {
-	test("matches the controls that would publish", () => {
-		for (const label of ["Reply", "Post", "Post all", "Tweet", "send"]) {
-			expect(isReplySubmitLabel(label)).toBe(true);
-		}
-	});
-
-	test("does not match the composer or unrelated chrome", () => {
-		for (const label of [
-			"Post text",
-			"5 Replies. Reply",
-			"Reply to thread",
-			"",
-		]) {
-			expect(isReplySubmitLabel(label)).toBe(false);
 		}
 	});
 });
@@ -2764,12 +2745,20 @@ describe("prepareXReply", () => {
 	// toolbar, so a photo-only draft leaves the box itself empty.
 	const emptyBox =
 		'<div data-contents="true"><div data-block="true"><span><br data-text="true"></span></div></div>';
-	/** An X reply composer in a page; evaluate runs there and type_ref writes to it. */
-	function replyComposerPage(box: string, media = "") {
-		const dom = new JSDOM(
-			`<div><div><div data-testid="tweetTextarea_0" contenteditable="true" role="textbox">${box}</div></div>${media}<div data-testid="toolBar"><button data-testid="tweetButtonInline">Reply</button></div></div>`,
-			{ runScripts: "outside-only" },
-		);
+	/** X's reply composer: the text box, attachments beside it, then the toolbar. */
+	const composerHtml = (
+		box: string,
+		{ media = "", obscured = false }: { media?: string; obscured?: boolean } = {},
+	) =>
+		`<div><div><div data-testid="tweetTextarea_0" contenteditable="true" role="textbox" aria-label="Post text"${obscured ? " data-obscured" : ""}>${box}</div></div>${media}<div data-testid="toolBar"><button data-testid="tweetButtonInline">Reply</button></div></div>`;
+	/**
+	 * A page the whole flow runs against: evaluate runs in it, the snapshot lists
+	 * its textboxes (data-obscured stands in for the extension's hit test), and
+	 * type_ref writes into the element its ref names, so typing into a box the
+	 * reads never checked shows up.
+	 */
+	function composerPage(html: string) {
+		const dom = new JSDOM(html, { runScripts: "outside-only" });
 		const page = dom.window;
 		Object.defineProperty(page.HTMLElement.prototype, "innerText", {
 			get() {
@@ -2777,16 +2766,41 @@ describe("prepareXReply", () => {
 			},
 		});
 		const { dispatcher, calls } = stagingDispatcher();
-		const replyBox = page.document.querySelector("[contenteditable]")!;
+		const reads: Array<Record<string, unknown>> = [];
+		const refs = new Map<number, Element>();
+		let epoch = 0;
 		const hostError = (message: string, code: string) =>
 			Object.assign(new Error(message), { code });
 		const browser = {
 			dispatch: async (action: string, input: Record<string, unknown>) => {
 				if (action === "evaluate") {
 					calls.push({ action, input });
-					return { value: await page.eval(String(input.expression)) };
+					const value = await page.eval(String(input.expression));
+					reads.push(value);
+					return { value };
+				}
+				if (action === "get_accessibility_tree") {
+					calls.push({ action, input });
+					epoch += 1;
+					refs.clear();
+					const tree = [...page.document.querySelectorAll('[role="textbox"]')].map(
+						(el, index) => {
+							refs.set(index + 1, el);
+							return {
+								ref_id: index + 1,
+								role: "textbox",
+								name: el.getAttribute("aria-label") ?? "",
+								...(el.hasAttribute("data-obscured") ? { obscured: true } : {}),
+							};
+						},
+					);
+					return { document_epoch: epoch, tree };
 				}
 				if (action === "type_ref") {
+					calls.push({ action, input });
+					const ref = input.ref as { ref_id: number; document_epoch: number };
+					const field = ref.document_epoch === epoch ? refs.get(ref.ref_id) : undefined;
+					if (!field) throw hostError("type_ref: stale ref", "STALE_REF");
 					// Like the extension: require_empty needs an explicit
 					// clear_first: false and refuses a box holding text or media;
 					// clear_first (default true) replaces the box.
@@ -2794,24 +2808,36 @@ describe("prepareXReply", () => {
 						if (input.clear_first !== false)
 							throw hostError("type_ref: 'require_empty' needs 'clear_first': false", "VALIDATION");
 						if (
-							replyBox.textContent?.trim() ||
-							replyBox.querySelector("img, video, audio, [contenteditable=false]")
+							field.textContent?.trim() ||
+							field.querySelector("img, video, audio, [contenteditable=false]")
 						)
 							throw hostError(
 								"type_ref: the field already holds content (require_empty); nothing was typed",
 								"FIELD_NOT_EMPTY",
 							);
 					}
-					replyBox.textContent =
+					field.textContent =
 						input.clear_first === false
-							? `${replyBox.textContent}${input.text}`
+							? `${field.textContent}${input.text}`
 							: String(input.text);
+					return { typed: String(input.text).length, outcome: "confirmed" };
 				}
 				return dispatcher.dispatch(action, input);
 			},
 		};
-		return { page, replyBox, calls, browser };
+		const boxes = () => [...page.document.querySelectorAll('[data-testid="tweetTextarea_0"]')];
+		return { page, calls, reads, boxes, browser };
 	}
+	const stageReply = (browser: {
+		dispatch: (action: string, input: Record<string, unknown>) => Promise<unknown>;
+	}) =>
+		prepareXReply(browser, {
+			tweetUrl: "2083959735481716957",
+			body: "hi",
+			banner: false,
+		});
+	const touchedComposer = (calls: Array<{ action: string }>) =>
+		calls.filter((c) => c.action === "click_ref" || c.action === "type_ref");
 	test.each([
 		{ box: "<span>my own half-written reply</span>", media: "", prepares: false },
 		{ box: '<img src="https://pbs.twimg.com/media/synthetic.jpg" alt="">', media: "", prepares: false },
@@ -2827,43 +2853,81 @@ describe("prepareXReply", () => {
 		media,
 		prepares,
 	}) => {
-		const { page, replyBox, calls, browser } = replyComposerPage(box, media);
-		const body = "hi";
-		const attempt = prepareXReply(browser, {
-			tweetUrl: "2083959735481716957",
-			body,
-			banner: false,
-		});
+		const { page, calls, reads, boxes, browser } = composerPage(composerHtml(box, { media }));
 		try {
 			if (prepares) {
-				expect((await attempt).staged_text).toBe(body);
+				expect((await stageReply(browser)).staged_text).toBe("hi");
+				expect(boxes()[0].textContent).toBe("hi");
 			} else {
-				await expect(attempt).rejects.toThrow(
+				await expect(stageReply(browser)).rejects.toThrow(
 					/The reply composer already contains a draft/,
 				);
-				expect(
-					calls.filter(
-						(c) => c.action === "click_ref" || c.action === "type_ref",
-					),
-				).toEqual([]);
-				expect(replyBox.innerHTML).toBe(box);
+				expect(touchedComposer(calls)).toEqual([]);
+				expect(boxes()[0].innerHTML).toBe(box);
+				// Browser action results are kept with the run: a refusal must not
+				// carry off the draft the user left in X.
+				expect(reads.some((read) => "staged_text" in read)).toBe(false);
 			}
 		} finally {
 			page.close();
 		}
 	});
 
-	// The read above runs before the composer is focused. Text that lands in
-	// the box after it (the user typing, X restoring a saved draft on focus) is
-	// refused by the typing step itself, and nothing is added to it.
+	// X's compose dialog over a reply box leaves two composer boxes in the
+	// page. No read can say which one a ref types into, so nothing is typed.
+	test("refuses while another composer is open over the reply box", async () => {
+		const { page, calls, boxes, browser } = composerPage(
+			composerHtml(emptyBox, { obscured: true }) + composerHtml(emptyBox),
+		);
+		try {
+			await expect(stageReply(browser)).rejects.toThrow(/holds 2 composers/);
+			expect(touchedComposer(calls)).toEqual([]);
+			expect(boxes().map((box) => box.innerHTML)).toEqual([emptyBox, emptyBox]);
+		} finally {
+			page.close();
+		}
+	});
+
+	// A covered "Post text" box (the extension's hit test) is not a candidate:
+	// the ref goes to the one box a user could reach, the one the reads checked.
+	test("types into the reachable composer, never a covered one", async () => {
+		const { page, boxes, browser } = composerPage(
+			`<div contenteditable="true" role="textbox" aria-label="Post text" data-obscured></div>${composerHtml(emptyBox)}`,
+		);
+		try {
+			await stageReply(browser);
+			expect(page.document.querySelector("[data-obscured]")?.textContent).toBe("");
+			expect(boxes()[0].textContent).toBe("hi");
+		} finally {
+			page.close();
+		}
+	});
+
+	// Attachments sit beside the box, in the composer holding the toolbar.
+	// Without that composer the draft cannot be read, so it is not empty.
+	test("refuses when the composer around the box cannot be found", async () => {
+		const { page, calls, browser } = composerPage(
+			`<div data-testid="tweetTextarea_0" contenteditable="true" role="textbox" aria-label="Post text">${emptyBox}</div>`,
+		);
+		try {
+			await expect(stageReply(browser)).rejects.toThrow(/could not read the reply composer/);
+			expect(touchedComposer(calls)).toEqual([]);
+		} finally {
+			page.close();
+		}
+	});
+
+	// The read above runs before the composer is focused. A draft X restores
+	// when the box takes focus (or the user typing) is caught by the read after
+	// the click, and require_empty refuses text that lands later still.
 	test("refuses a draft that appears between the read and the typing", async () => {
-		const { page, replyBox, browser } = replyComposerPage(emptyBox);
+		const { page, boxes, calls, browser } = composerPage(composerHtml(emptyBox));
 		try {
 			const attempt = prepareXReply(
 				{
 					dispatch: async (action, input) => {
 						if (action === "click_ref")
-							replyBox.innerHTML = "<span>typed meanwhile</span>";
+							boxes()[0].innerHTML = "<span>typed meanwhile</span>";
 						return browser.dispatch(action, input);
 					},
 				},
@@ -2872,7 +2936,8 @@ describe("prepareXReply", () => {
 			await expect(attempt).rejects.toThrow(
 				/The reply composer already contains a draft/,
 			);
-			expect(replyBox.textContent).toBe("typed meanwhile");
+			expect(boxes()[0].textContent).toBe("typed meanwhile");
+			expect(calls.some((c) => c.action === "type_ref")).toBe(false);
 		} finally {
 			page.close();
 		}
@@ -3006,14 +3071,33 @@ describe("prepareXReply", () => {
 		).rejects.toThrow(/stale ref/);
 	});
 
-	test("refuses when the located node is a submit control", async () => {
-		const { dispatcher } = stagingDispatcher({ composerName: "Reply" });
+	// Only the box X names "Post text" is the composer. Anything else, a submit
+	// control or the same box in another UI language, refuses rather than
+	// falling back to whichever textbox comes first.
+	test.each(["Reply", "Gönderi metni"])(
+		"refuses a textbox named %s instead of guessing",
+		async (composerName) => {
+			const { dispatcher, calls } = stagingDispatcher({ composerName });
+			await expect(
+				prepareXReply(dispatcher, {
+					tweetUrl: "2083959735481716957",
+					body: "hi",
+				}),
+			).rejects.toThrow(/could not locate the reply composer/);
+			expect(
+				calls.filter((c) => c.action === "click_ref" || c.action === "type_ref"),
+			).toEqual([]);
+		},
+	);
+
+	test("fails when the composer does not take the text", async () => {
+		const { dispatcher } = stagingDispatcher({ typedOutcome: "no_change" });
 		await expect(
 			prepareXReply(dispatcher, {
 				tweetUrl: "2083959735481716957",
 				body: "hi",
 			}),
-		).rejects.toThrow(/refusing to click/);
+		).rejects.toThrow(/did not take the text/);
 	});
 
 	test("fails loudly when the composer content does not match the draft", async () => {

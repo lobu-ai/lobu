@@ -3375,64 +3375,83 @@ export function assertXPageOpen(url: string | undefined): true {
 	return true;
 }
 
-/** Labels that would *submit* a reply. prepare_reply must never click these. */
-export function isReplySubmitLabel(name: string | undefined | null): boolean {
-	if (!name) return false;
-	const n = name.replace(/\s+/g, " ").trim();
-	return /^(reply|post|post all|tweet|send)$/i.test(n);
-}
-
 interface XA11yNode {
 	ref_id: number;
 	role?: string;
 	name?: string;
+	/** Something covers the element's centre (extension 0.9.24+); a user could not reach it. */
+	obscured?: boolean;
+	disabled?: boolean;
+}
+
+/** The accessible name X gives its composer text box. */
+const X_COMPOSER_NAME = "post text";
+
+/**
+ * Page code shared by both composer reads. `box` is X's composer text box when
+ * the tab holds exactly one, else null: with two (the compose dialog open over
+ * a reply box) no read can say which one a ref will type into. `composer` is
+ * the box's ancestor holding the toolbar; X keeps attached photos, videos and
+ * GIFs and the Reply button there, beside the box rather than in it.
+ */
+const X_REPLY_COMPOSER_JS = `
+  const boxes = document.querySelectorAll('[data-testid="tweetTextarea_0"]');
+  const box = boxes.length === 1 ? boxes[0] : null;
+  let composer = box;
+  while (composer && !composer.querySelector('[data-testid="toolBar"]'))
+    composer = composer.parentElement;`;
+
+/**
+ * The reply composer before anything is typed: how many composers the tab
+ * holds, and whether the reply one already holds a draft (the shared draft
+ * rule, text or embedded content, plus attachments beside the box). With no
+ * toolbar ancestor the attachments cannot be read, so `holds_draft` is null and
+ * the action refuses. Never the draft's text: browser action results are kept
+ * with the run, and a draft the user left in X is theirs.
+ */
+function buildReadComposerStateExpression(): string {
+	return `(async () => {${X_REPLY_COMPOSER_JS}
+  return {
+    composers: boxes.length,
+    holds_draft: composer
+      ? ${draftPageKitExpression("prepare_reply")}.holdsDraft(box) ||
+        Boolean(composer.querySelector('[data-testid="attachments"]'))
+      : null,
+  };
+})()`;
 }
 
 /**
- * Read back what actually landed in the composer, so the caller can fail loudly
- * instead of reporting a staged draft that is not there.
+ * Read back what landed in the composer after typing, so the caller can fail
+ * loudly instead of reporting a staged draft that is not there.
  *
  * `submit_enabled` is X's own verdict on the draft. We never click the button —
  * we read its `aria-disabled` because X disables it when the draft breaks a rule
  * it enforces and we deliberately do not model, above all its weighted character
  * count (URLs = 23 each, CJK/emoji = 2). With non-empty text in the box, a
  * disabled button means X will not accept this draft as written.
- *
- * `holds_draft` applies the shared draft rule (text or embedded content) so
- * the action can refuse a box the user already wrote in before typing. X puts
- * attached photos, videos and GIFs beside the text box, in the composer that
- * also holds the toolbar, so a media-only draft counts too.
  */
-function buildReadComposerExpression(): string {
-	return `(async () => {
-  const box = document.querySelector('[data-testid="tweetTextarea_0"]');
-  const btn = document.querySelector('[data-testid="tweetButtonInline"]')
-    || document.querySelector('[data-testid="tweetButton"]');
-  let composer = box;
-  while (composer && !composer.querySelector('[data-testid="toolBar"]'))
-    composer = composer.parentElement;
-  const hasMedia = Boolean(composer?.querySelector('[data-testid="attachments"]'));
+function buildReadStagedReplyExpression(): string {
+	return `(async () => {${X_REPLY_COMPOSER_JS}
+  const btn = composer?.querySelector(
+    '[data-testid="tweetButtonInline"], [data-testid="tweetButton"]',
+  );
   return {
+    composers: boxes.length,
     staged_text: box ? box.innerText.replace(/\\n+$/, "") : null,
-    holds_draft: box ? ${draftPageKitExpression("prepare_reply")}.holdsDraft(box) || hasMedia : null,
     submit_enabled: btn ? btn.getAttribute("aria-disabled") !== "true" : null,
   };
 })()`;
 }
 
-async function readXReplyComposer(
+async function readXReplyComposer<T>(
 	dispatcher: ChromeActionDispatcher,
 	tabId: number,
-) {
-	const read = await dispatcher.dispatch<{
-		value?: {
-			staged_text?: string | null;
-			holds_draft?: boolean | null;
-			submit_enabled?: boolean | null;
-		};
-	}>("evaluate", {
+	expression: string,
+): Promise<Partial<T>> {
+	const read = await dispatcher.dispatch<{ value?: Partial<T> }>("evaluate", {
 		tab_id: tabId,
-		expression: buildReadComposerExpression(),
+		expression,
 		await_promise: true,
 		allowed_origins: X_ALLOWED_ORIGINS,
 	});
@@ -3555,6 +3574,29 @@ export function guardXReplyDispatch(
 const EXISTING_X_REPLY_DRAFT =
 	"prepare_reply: The reply composer already contains a draft; finish or clear it in X, then retry. Nothing was typed.";
 
+/** Refuse unless the tab holds exactly one composer and it holds no draft. */
+async function assertEmptyXReplyComposer(
+	safeDispatch: ChromeActionDispatcher,
+	tabId: number,
+) {
+	const { composers, holds_draft } = await readXReplyComposer<{
+		composers: number;
+		holds_draft: boolean | null;
+	}>(safeDispatch, tabId, buildReadComposerStateExpression());
+	if (typeof composers === "number" && composers > 1) {
+		throw new Error(
+			`prepare_reply: the tab holds ${composers} composers (another one is open over the reply), so it cannot tell which one to type into. Close the other composer, then retry. Nothing was typed.`,
+		);
+	}
+	if (holds_draft !== false) {
+		throw new Error(
+			holds_draft
+				? EXISTING_X_REPLY_DRAFT
+				: "prepare_reply: could not read the reply composer. Nothing was typed.",
+		);
+	}
+}
+
 /**
  * Type the reply through the accessibility tree and read the composer back.
  * Not a DOM page program: type_ref is Chrome's own text input, which X's
@@ -3579,17 +3621,10 @@ async function stageXReply(
 	// sequence once; a second stale ref still fails loudly.
 	const stageDraftOnce = async () => {
 		// Never write over what the user (or an earlier run) left in the reply.
-		// Checked on every attempt, before the composer is even focused. This
-		// read covers what type_ref's require_empty cannot see: X keeps attached
-		// media beside the text box, not in it.
-		const { holds_draft } = await readXReplyComposer(safeDispatch, tabId);
-		if (holds_draft !== false) {
-			throw new Error(
-				holds_draft
-					? EXISTING_X_REPLY_DRAFT
-					: "prepare_reply: could not read the reply composer. Nothing was typed.",
-			);
-		}
+		// Checked before the composer is even focused. This read covers what
+		// type_ref's require_empty cannot see: X keeps attached media beside the
+		// text box, not in it.
+		await assertEmptyXReplyComposer(safeDispatch, tabId);
 		// X pushes the reply composer below the fold whenever the post is tall,
 		// one image is enough (measured 2026-08-03 on a photo post: innerHeight
 		// 779, composer top 830), and the default snapshot keeps only what is in
@@ -3604,27 +3639,25 @@ async function stageXReply(
 			allowed_origins: X_ALLOWED_ORIGINS,
 		});
 		const nodes = Array.isArray(tree.tree) ? tree.tree : [];
-		// X labels the reply box "Post text" today. Prefer that, but fall back to
-		// the first textbox so a relabel degrades instead of breaking — the
-		// submit-label check below is what keeps the fallback safe.
-		const textboxes = nodes.filter((n) => n.role === "textbox");
-		const composer =
-			textboxes.find((n) => /post text/i.test(n.name ?? "")) ?? textboxes[0];
-		if (!composer || typeof tree.document_epoch !== "number") {
+		// The page read saw exactly one composer box; the ref must name exactly
+		// one reachable box too, or the text could land in a box the read never
+		// checked. A relabel or another language matches nothing and refuses.
+		const candidates = nodes.filter(
+			(n) =>
+				n.role === "textbox" &&
+				n.name?.trim().toLowerCase() === X_COMPOSER_NAME &&
+				!n.obscured &&
+				!n.disabled,
+		);
+		if (candidates.length !== 1 || typeof tree.document_epoch !== "number") {
 			throw new Error(
-				"prepare_reply: could not locate the reply composer in the accessibility tree",
-			);
-		}
-		// Belt and braces: the a11y name is X's, not ours. If a relabelled node
-		// ever matches the textbox lookup, refuse rather than click a submit
-		// control.
-		if (isReplySubmitLabel(composer.name)) {
-			throw new Error(
-				`prepare_reply: refusing to click "${composer.name}" — that is a submit control, not the composer`,
+				candidates.length > 1
+					? `prepare_reply: found ${candidates.length} reply text boxes, so it cannot tell which one to type into. Close any other composer in the tab, then retry. Nothing was typed.`
+					: "prepare_reply: could not locate the reply composer in the accessibility tree. Nothing was typed.",
 			);
 		}
 		const ref = {
-			ref_id: composer.ref_id,
+			ref_id: candidates[0].ref_id,
 			document_epoch: tree.document_epoch,
 		};
 		await safeDispatch.dispatch("click_ref", {
@@ -3633,11 +3666,14 @@ async function stageXReply(
 			allowed_click: "reply_open",
 			allowed_origins: X_ALLOWED_ORIGINS,
 		});
-		// require_empty closes the gap between the read above and this step:
-		// text that reached the box since (the user typing, a restored draft) is
-		// refused in the page and nothing is typed.
+		// Focusing the box is when X restores a saved draft, media included, and
+		// media lands beside the box where require_empty cannot see it.
+		await assertEmptyXReplyComposer(safeDispatch, tabId);
+		// require_empty closes the remaining gap: text that reached the box since
+		// (the user typing) is refused in the page and nothing is typed.
+		let typed: { outcome?: string };
 		try {
-			await safeDispatch.dispatch("type_ref", {
+			typed = await safeDispatch.dispatch<{ outcome?: string }>("type_ref", {
 				tab_id: tabId,
 				ref,
 				text: body,
@@ -3651,6 +3687,11 @@ async function stageXReply(
 			}
 			throw error;
 		}
+		if (typed.outcome === "no_change") {
+			throw new Error(
+				"prepare_reply: the reply composer did not take the text. Nothing was typed.",
+			);
+		}
 	};
 	try {
 		await stageDraftOnce();
@@ -3659,7 +3700,16 @@ async function stageXReply(
 		await stageDraftOnce();
 	}
 
-	const read = await readXReplyComposer(safeDispatch, tabId);
+	const read = await readXReplyComposer<{
+		composers: number;
+		staged_text: string | null;
+		submit_enabled: boolean | null;
+	}>(safeDispatch, tabId, buildReadStagedReplyExpression());
+	if (read.composers !== 1) {
+		throw new Error(
+			`prepare_reply: the tab now holds ${read.composers ?? "no"} composers, so the typed reply could not be checked. Review the tab before posting. Nothing was submitted.`,
+		);
+	}
 	return {
 		prepared: true,
 		submitted: false,
