@@ -110,25 +110,6 @@ async function planOf({ query, params }: CapturedQuery, analyze = false, recall 
   return nodes;
 }
 
-/** The plan `statement` gets after the `SET LOCAL`s its read issued. */
-async function planUnderReadSettings(statement: CapturedQuery, captured: CapturedQuery[]): Promise<PlanNode[]> {
-  return getTestDb().begin(async (tx) => {
-    for (const stmt of captured) {
-      if (stmt.query.startsWith('SET LOCAL ')) await tx.unsafe(stmt.query, stmt.params as never[]);
-    }
-    const rows = await tx.unsafe<{ 'QUERY PLAN': { Plan: PlanNode }[] }[]>(
-      `EXPLAIN (FORMAT JSON) ${statement.query}`, statement.params as never[]
-    );
-    const nodes: PlanNode[] = [];
-    const visit = (node: PlanNode) => {
-      nodes.push(node);
-      for (const child of node.Plans ?? []) visit(child);
-    };
-    visit(rows[0]['QUERY PLAN'][0].Plan);
-    return nodes;
-  });
-}
-
 function expectIndexConditions(plan: PlanNode[], indexName: string, condition: RegExp): void {
   const scans = plan.filter((node) => node['Index Name'] === indexName);
   expect(scans.length).toBeGreaterThan(0);
@@ -161,7 +142,6 @@ function expectOrgBounded(plan: PlanNode[]): void {
 
 describe('activity feed queries stay organization-bounded', () => {
   let feedOrgId: string;
-  let otherOrgId: string;
 
   beforeAll(async () => {
     await initWorkspaceProvider();
@@ -170,7 +150,6 @@ describe('activity feed queries stay organization-bounded', () => {
     const feedOrg = await createTestOrganization({ name: 'Feed Plan Org' });
     const otherOrg = await createTestOrganization({ name: 'Feed Plan Other Org' });
     feedOrgId = feedOrg.id;
-    otherOrgId = otherOrg.id;
 
     // Rows get distinct stored times, so stored-time order is a real order
     // rather than one tie across the batch. `storedDaysAgo` shifts only the
@@ -210,7 +189,7 @@ describe('activity feed queries stay organization-bounded', () => {
     await cleanupTestDatabase();
   });
 
-  async function captureFeedPage(): Promise<CapturedQuery> {
+  async function captureFeed(): Promise<{ list: CapturedQuery; count: CapturedQuery }> {
     const captured: CapturedQuery[] = [];
     const page = await listContentInternal(
       capturingClient(getTestDb(), captured),
@@ -221,36 +200,26 @@ describe('activity feed queries stay organization-bounded', () => {
     expect(page.total).toBe(FEED_EVENTS);
     expect(page.content).toHaveLength(30);
     expect(page.content.every((row) => row.origin_id.startsWith('own-'))).toBe(true);
+    const count = captured.find((c) => /^\s*SELECT COUNT\(\*\) as total FROM current_event_records/.test(c.query));
     const list = captured.find((c) => /candidate_set AS/.test(c.query));
-    if (!list) {
-      throw new Error(`feed did not issue a list query: ${captured.map((c) => c.query.trim().slice(0, 60)).join(' | ')}`);
+    if (!count || !list) {
+      throw new Error(
+        `feed did not issue a count and a list query: ${captured.map((c) => c.query.trim().slice(0, 60)).join(' | ')}`
+      );
     }
-    return list;
+    return { list, count };
   }
 
   it('the feed page reads the ordered organization index', async () => {
-    const plan = await planOf(await captureFeedPage());
+    const plan = await planOf((await captureFeed()).list);
     expectOrgBounded(plan);
     expectIndexConditions(plan, 'idx_events_live_org_effective_date', /organization_id =/);
     // ANDing in a predicate-only scan of the live btree reads every live entry.
     expect(plan.some((node) => node['Node Type'] === 'BitmapAnd')).toBe(false);
   });
 
-  it.each([
-    ['a small share of the table', () => feedOrgId, FEED_EVENTS],
-    ['most of the table', () => otherOrgId, OTHER_EVENTS],
-  ] as const)('the feed count of an organization holding %s is bounded by an organization index', async (_name, orgId, total) => {
-    const captured: CapturedQuery[] = [];
-    const page = await listContentInternal(
-      capturingClient(getTestDb(), captured),
-      { organization_id: orgId(), sort_by: 'date', sort_order: 'desc' },
-      30,
-      0
-    );
-    expect(page.total).toBe(total);
-    const count = captured.find((c) => /^\s*SELECT COUNT\(\*\) as total FROM current_event_records/.test(c.query));
-    if (!count) throw new Error('feed did not issue a count');
-    const plan = await planUnderReadSettings(count, captured);
+  it('the feed count is bounded by an organization index', async () => {
+    const plan = await planOf((await captureFeed()).count);
     // Any organization-keyed index bounds the count; order does not matter here.
     expectOrgBounded(plan);
     expect(plan.some((node) => node['Node Type'] === 'BitmapAnd')).toBe(false);

@@ -108,18 +108,20 @@ async function executeListQuery(args: {
       LEFT JOIN connections c ON c.id = f.connection_id
       ${joinSql}
       WHERE ${whereExpr}`;
-  // An org-wide count is bounded by `f.organization_id = $org`, which an
-  // org-leading live index always serves. For an organization holding most of
-  // the table, the planner prices a parallel scan of every organization's
-  // history, superseded versions included, within 1% of that index, because
-  // it cannot see that this organization's pages are cached and the rest are
-  // not. On prod, a 365-day count took 4.3–6.3s on the scan and 3.0–4.2s on
-  // the index. Ruling the sequential scan out for this statement alone keeps
-  // the count on the index; smaller organizations already get it.
+  // An org-wide count reads the organization's live rows through an
+  // org-leading index, and on prod those pages are cached. For an organization
+  // holding most of the table, prod's random_page_cost (1.1) priced a parallel
+  // scan of every organization's history, superseded versions included,
+  // within 1% of a parallel scan of that index, and the planner took the
+  // table scan. Pricing a random page like a sequential one (1.0) describes
+  // cached reads. It moves that count to the index (365-day and unwindowed
+  // counts: 4.1–4.3s to 3.0–3.3s on prod) and leaves the plans of smaller
+  // organizations and filtered counts alone. The setting ends with this
+  // statement's transaction.
   const count = (signal = args.signal) =>
     args.orgWide
       ? boundedRead(sql, { signal, statementTimeoutMs: CONTENT_READ_STATEMENT_TIMEOUT_MS }, async (tx) => {
-          await tx.unsafe('SET LOCAL enable_seqscan = off');
+          await tx.unsafe('SET LOCAL random_page_cost = 1.0');
           return cancellable(tx.unsafe(countSql, countParams), signal);
         })
       : read(countSql, countParams, signal);
