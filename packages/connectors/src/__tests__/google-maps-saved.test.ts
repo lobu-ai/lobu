@@ -284,9 +284,30 @@ describe("Maps saved list parsing", () => {
 		expect(first.places[0]?.originId).not.toBe(second.places[0]?.originId);
 	});
 
+	test("keeps a saved pin that Maps returned without a name", () => {
+		const namedByFeature = parseMapsList(
+			listBody({ places: [place({ name: "", note: "Window seat" })], declared: 1 }),
+			"Private",
+		);
+		expect(namedByFeature.places[0]).toMatchObject({
+			originId: `${LIST_ID}:${CID}`,
+			name: "Saved place",
+			note: "Window seat",
+			sourceUrl: `https://www.google.com/maps?cid=${CID}`,
+		});
+		const namedByCoordinate = parseMapsList(
+			listBody({ places: [place({ name: "  ", cid: null, kg: null, note: "" })], declared: 1 }),
+			"Private",
+		);
+		expect(namedByCoordinate.places[0]).toMatchObject({
+			originId: `${LIST_ID}:@41.01000,28.97000`,
+			name: "Saved place",
+		});
+	});
+
 	test("rejects a place row that cannot be identified", () => {
 		expect(() => parseMapsList(listBody({ places: [place({ cid: null, kg: null, lat: null, lng: null })], declared: 1 }), "Private")).toThrow(/without an id/);
-		expect(() => parseMapsList(listBody({ places: [place({ name: "" })], declared: 1 }), "Private")).toThrow(/without a name/);
+		expect(() => parseMapsList(listBody({ places: [place({ name: "", cid: null, kg: null, lat: null, lng: null })], declared: 1 }), "Private")).toThrow(/without an id/);
 		const repeated = parseMapsList(
 			listBody({
 				places: [place({ name: "First", lat: null, lng: null }), place({ name: "Second", lat: 41.2, lng: 29.1 })],
@@ -426,6 +447,43 @@ describe("Google Maps saved places sync", () => {
 		});
 		expect(result).toEqual({ status: "complete", metadata: { items_found: 1, lists: 1 } });
 		expect(commits[0]?.events[0]?.metadata?.list_name).toBe("🍜 Food");
+	});
+
+	test("stores the payload list name when the drawer label differs", async () => {
+		const { result, commits } = await syncWith({
+			buttons: [button("Saved", "Saved"), button("New list", "New list"), button("Shortlabel\nPrivate·1 place")],
+			bodies: [listBody({ places: [place()], declared: 1, name: "Longer list name" })],
+		});
+		expect(result).toEqual({ status: "complete", metadata: { items_found: 1, lists: 1 } });
+		expect(commits[0]?.events[0]?.metadata?.list_name).toBe("Longer list name");
+	});
+
+	test("does not commit a list whose size is not the one that was opened", async () => {
+		const { dispatcher, calls } = harness({
+			buttons: [button("Saved", "Saved"), button("New list", "New list"), button("Example list\nPrivate·1 place")],
+			bodies: [listBody({
+				places: [place(), place({ name: "Second Cafe", cid: "1000000000002", kg: "/g/secondplace" })],
+				declared: 2,
+				name: "Example list",
+			})],
+		});
+		const { ctx, commits } = context(dispatcher);
+		const sync = new GoogleMapsConnector().definition.feeds?.saved_places.sync;
+		await expect(sync?.(ctx)).rejects.toThrow(/list of 2 places while reading a list of 1/);
+		expect(commits).toEqual([]);
+		expect(calls.at(-1)?.action).toBe("close_tab");
+	});
+
+	test("reads a list when the first open returns nothing", async () => {
+		let drains = 0;
+		const { result, commits } = await syncWith({
+			response: () => {
+				drains += 1;
+				return drains < 5 ? undefined : listBody({ places: [place()], declared: 1 });
+			},
+		});
+		expect(result).toEqual({ status: "complete", metadata: { items_found: 1, lists: 1 } });
+		expect(commits[0]?.events[0]?.origin_id).toBe(`${LIST_ID}:${CID}`);
 	});
 
 	test("commits one place and closes the scratch tab", async () => {

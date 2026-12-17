@@ -274,8 +274,9 @@ function parsePlace(row: unknown, listId: string, listName: string, visibility: 
 	const entry = asRecord(row);
 	const info = asRecord(entry?.[1]);
 	if (!entry || !info) throw new Error(`Maps list "${listName}" included a place without an id`);
-	const name = text(entry[2]);
-	if (!name) throw new Error(`Maps list "${listName}" included a place without a name`);
+	// A pin can be saved with a blank name. The note is not a stand-in: it
+	// changes without a new save and stays out of the event.
+	const name = text(entry[2]) || "Saved place";
 	const note = text(entry[3]);
 	const address = text(info[4]);
 	const latlng = asRecord(info[5]);

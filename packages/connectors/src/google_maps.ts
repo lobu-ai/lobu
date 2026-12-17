@@ -330,7 +330,11 @@ async function readListIndex(browser: ChromeActionDispatcher, tabId: number): Pr
 
 function openedList(body: string, row: OpenList): MapsSavedList {
 	const list = parseMapsList(body, row.visibility);
-	if (list.name !== row.name) throw new Error(`Opened "${list.name}" while reading "${row.name}"`);
+	// The drawer label can be a shorter line than the list's own name. The size is what
+	// the clicked row promised; the payload's name and id are what gets stored.
+	if (row.count != null && list.declared != null && list.declared !== row.count) {
+		throw new Error(`Google Maps opened a list of ${list.declared} places while reading a list of ${row.count}`);
+	}
 	return list;
 }
 
@@ -363,7 +367,16 @@ async function syncSavedPlaces(ctx: SyncContext): Promise<SyncResult> {
 			await ctx.commit([], pin);
 		}
 		for (const [index, row] of lists.entries()) {
-			const first = await captureList(browser, tabId, () => clickList(browser, tabId, row));
+			let first: { url: string; body: string };
+			try {
+				first = await captureList(browser, tabId, () => clickList(browser, tabId, row));
+			} catch (error) {
+				// The list row can be clicked while the drawer is still settling, and Maps then
+				// sends nothing. Go back to the index and read that list once more.
+				if (!(error instanceof Error) || error.message !== "Google Maps did not return the saved list") throw error;
+				await waitForSaved(browser, tabId);
+				first = await captureList(browser, tabId, () => clickList(browser, tabId, row));
+			}
 			let list = openedList(first.body, row);
 			if (listNeedsRemainder(list)) {
 				if (list.declared == null) assertCompleteList(list);
