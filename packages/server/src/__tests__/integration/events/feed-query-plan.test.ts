@@ -74,7 +74,7 @@ function capturingClient(
 
 function substringFault(fault: string) {
   return (query: string) => query.replace(
-    /WHERE ([a-z]+\.payload_text ILIKE)/,
+    /WHERE ([a-z]+\.payload_text ILIKE)/g,
     fault === 'failure' ? 'WHERE (SELECT 1 / 0) = 1 AND $1' : 'WHERE (SELECT pg_sleep(7)) IS NOT NULL AND $1'
   );
 }
@@ -472,6 +472,40 @@ describe('activity feed queries stay organization-bounded', () => {
       return rowsRead(await planOf(recall, true, true));
     };
     expect(await recallRowsRead(windowed)).toBeLessThanOrEqual(await recallRowsRead(captured));
+
+    // A window that fits the exact-scoring scope finds its text candidates
+    // among the rows it already read, not among the organization's matches,
+    // and finds the same ones. 'corp' matches only through the substring arm,
+    // 'plan-marker' through both text arms.
+    const [edge] = await getTestDb()`
+      SELECT occurred_at FROM events WHERE organization_id = ${feedOrgId} AND origin_id = 'own-30'`;
+    const since = new Date(edge.occurred_at as string);
+    const scope = 30;
+    const recent = { ...options, since: since.toISOString() };
+    const overScope: { query: string; statement: string; rows: number }[] = [];
+    for (const query of ['corp', 'plan-marker']) {
+      const statements: CapturedQuery[] = [];
+      const inRecent = await searchContentBySingleQuery(capturingClient(getTestDb(), statements), query, recent);
+      const exhaustive = await searchContentBySingleQuery(getTestDb(), query, {
+        ...recent, approximate_candidate_search: false,
+      });
+      const ranked = (rows: typeof inRecent.content) =>
+        rows.map(({ id, text_rank, combined_score }) => ({ id, text_rank, combined_score }));
+      expect(inRecent.content).toHaveLength(query === 'corp' ? 4 : scope);
+      expect(ranked(inRecent.content)).toEqual(ranked(exhaustive.content));
+      if (query === 'corp') {
+        expect(inRecent.content.map((row) => row.id)).toEqual(result.content
+          .filter((row) => new Date(row.occurred_at as string) >= since).map((row) => row.id));
+      }
+      for (const statement of statements) {
+        const kind = /search_candidates AS/.test(statement.query) ? 'recall'
+          : statement.query.includes('WHERE f.payload_text ILIKE') ? 'substring' : null;
+        if (!kind) continue;
+        const rows = rowsRead(await planOf(statement, true, true));
+        if (rows > scope) overScope.push({ query, statement: kind, rows });
+      }
+    }
+    expect(overScope).toEqual([]);
   });
 
   it('uses a selective trigram probe and rechecks the whole phrase before the candidate limit', async () => {
@@ -593,7 +627,7 @@ describe('activity feed queries stay organization-bounded', () => {
   it('shares substring capacity across a burst without losing substring-only hits', async () => {
     const sql = capturingClient(getTestDb(), [], (query) =>
       query.replace(
-        /WHERE ([a-z]+\.payload_text ILIKE)/,
+        /WHERE ([a-z]+\.payload_text ILIKE)/g,
         'WHERE (SELECT pg_sleep(0.6)) IS NOT NULL AND $1'
       )
     );
