@@ -1201,7 +1201,17 @@ export async function searchContentBySingleQuery(
     queryParams.push(pgTextArray(ids ?? []));
   }
 
-  const rows: any[] = await read(querySQL, queryParams);
+  // The covering join passes ids, dates and scores between workers. The
+  // default transfer cost outweighs PostgreSQL's estimate for reading and
+  // scoring a toasted vector. At 0.01 the 96k-vector benchmark split the
+  // distances across three processes (204–220 ms vs 395–408 ms serial).
+  // Leave worker limits, setup cost and other searches at their defaults.
+  const rows: any[] = useVectorCover && options.approximate_candidate_search !== true
+    ? await boundedRead(sql, exactRead, async (tx) => {
+        await tx.unsafe('SET LOCAL parallel_tuple_cost = 0.01');
+        return cancellable(tx.unsafe(querySQL, queryParams), exactRead.signal);
+      })
+    : await read(querySQL, queryParams);
   const total = includeTotal ? parseInt(String(rows[0]?.total_count ?? '0'), 10) : null;
   // An offset beyond the last hit still returns the count from that same
   // snapshot. The null side of the left join is never a content record.
