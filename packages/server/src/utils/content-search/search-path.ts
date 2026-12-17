@@ -920,6 +920,28 @@ export async function searchContentBySingleQuery(
   const indexedHybrid = hasEmbedding && includeTotal && !useCandidatePath && !useDateFeed &&
     !collapseIdentical && options.organization_id != null && entityId == null && options.agent_id == null;
   const hitColumns = `f.id, f.occurred_at, f.created_at, ${SAVED_KNOWLEDGE_SQL} AS saved`;
+  // Match the complementary predicates of events_live_search_cover / wide.
+  // Keep date windows and filters needing other event columns on the
+  // unsplit path so they can use their own indexes without a second scan.
+  const useVectorCover = indexedHybrid && !sinceDate && !untilDate &&
+    !feedIdsArray && !runIdsArray && !options.platform && !options.client_id &&
+    !options.mcp_activity && !options.interaction_status && !options.exclude_workspace_audit &&
+    !options.exclude_operational_trail && !options.exclude_internal_ops && !options.exclude_recall_bookkeeping &&
+    options.engagement_min == null && options.engagement_max == null && !producedClause.sql && !resourceClause.sql;
+  const fitsCover = `(COALESCE(cardinality(f.entity_ids), 0) <= 64
+            AND octet_length(f.semantic_type) <= 128
+            AND octet_length(f.organization_id) <= 256)`;
+  const vectorEvents = (predicate = '') => `SELECT ${hitColumns}
+          FROM current_event_records f
+          ${filterJoins}
+          WHERE ${standardFiltersSQL} ${predicate}`;
+  // Keep both scans parallelizable. The live columns in the size checks
+  // are non-null except entity_ids, so every row lands in exactly one arm.
+  const vectorRows = useVectorCover
+    ? `${vectorEvents(`AND ${fitsCover}`)}
+          UNION ALL
+          ${vectorEvents(`AND NOT ${fitsCover}`)}`
+    : vectorEvents();
   const scopedHits = (match: string, extra = '') => `SELECT ${hitColumns}${extra}
             FROM current_event_records f
             ${filterJoins}
@@ -941,12 +963,11 @@ export async function searchContentBySingleQuery(
           FULL JOIN (${scopedHits(substringMatchFor('f'))}) s USING (id)
         ),
         vector_hits AS (
-          SELECT ${hitColumns}, 1 - (emb.embedding <=> ${vecParam}) AS best_sim
-          FROM current_event_records f
+          SELECT f.*, 1 - (emb.embedding <=> ${vecParam}) AS best_sim
+          FROM (${vectorRows}) f
           JOIN event_embeddings emb ON emb.event_id = f.id AND ${modelScopeFor('emb')} AND emb.chunk_index = 0
-          ${filterJoins}
           WHERE (SELECT size FROM vector_scope_size) > ${EXACT_RECALL_SCOPE_LIMIT}
-            AND ${standardFiltersSQL} AND NOT ${hasOtherChunks}
+            AND NOT ${hasOtherChunks}
           UNION ALL
           SELECT f.*, chunk_score.best_sim
           FROM (
