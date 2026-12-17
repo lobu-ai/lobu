@@ -12,7 +12,7 @@
  */
 
 import { createServer } from 'node:http';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import type { DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
 import { formatToolResult } from '../../../formatting/markdown-formatter';
@@ -27,6 +27,7 @@ import {
   addUserToOrganization,
   createTestConnection,
   createTestConnectorDefinition,
+  createTestEvent,
   createTestOrganization,
   createTestUser,
 } from '../../setup/test-fixtures';
@@ -68,6 +69,13 @@ function capturingClient(
       },
     });
   return wrap(inner as unknown as DbClient);
+}
+
+function substringFault(fault: string) {
+  return (query: string) => query.replace(
+    /WHERE ([a-z]+\.payload_text ILIKE)/,
+    fault === 'failure' ? 'WHERE (SELECT 1 / 0) = 1 AND $1' : 'WHERE (SELECT pg_sleep(7)) IS NOT NULL AND $1'
+  );
 }
 
 interface PlanNode {
@@ -475,6 +483,62 @@ describe('activity feed queries stay organization-bounded', () => {
     expect(await runBoundedRecallQuery(sql, scans[0].query, scans[0].params)).toHaveLength(3);
   });
 
+  it.each(['failure', 'timeout'])('preserves keyword and vector hits after a shared phrase %s', async (fault) => {
+    const query = 'scarlet ptarmigan';
+    const embedding = Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0);
+    const orgs = await Promise.all(['A', 'B'].map(name =>
+      createTestOrganization({ name: 'Phrase ' + fault + name })));
+    const shared = new FederatedPhrase(query, orgs.map(org => org.id));
+    const captured: CapturedQuery[] = [];
+    const db = getTestDb();
+    const sql = capturingClient(db, captured, substringFault(fault));
+    for (const org of orgs) {
+      await createTestEvent({ organization_id: org.id, content: query, origin_id: 'keyword' });
+      const hit = await createTestEvent({ organization_id: org.id, content: 'flight', embedding, origin_id: 'vector' });
+      // The ANN plan test seeds its own vector for every event.
+      onTestFinished(async () => { await db`DELETE FROM event_embeddings WHERE event_id = ${hit.id}`; });
+    }
+    for (const org of orgs) {
+      const result = await searchContentBySingleQuery(sql, query, {
+        organization_id: org.id, sort_by: 'score', approximate_candidate_search: true,
+        federatedPhrase: shared, query_embedding: embedding,
+      });
+      expect(result.partial_recall).toBe(true);
+      expect(result.content.map(row => row.origin_id).sort()).toEqual(['keyword', 'vector']);
+    }
+    expect(captured.filter(c => c.query.includes('WHERE f.payload_text ILIKE'))).toHaveLength(1);
+  });
+
+  it('lets a workspace leave a shared phrase scan while request cancellation stops all waiters', async () => {
+    const query = 'the and for where';
+    const other = await createTestOrganization({ name: 'Phrase survivor' });
+    await createTestEvent({ organization_id: other.id, content: query, origin_id: 'survivor' });
+    for (const cancelRequest of [false, true]) {
+      const request = new AbortController();
+      const first = new AbortController();
+      const cancelled = cancelRequest ? request : first;
+      const reason = new Error('cancelled');
+      const sql = capturingClient(getTestDb(), [], text => {
+        if (text.includes('WHERE f.payload_text ILIKE')) cancelled.abort(reason);
+        return text;
+      });
+      const shared = new FederatedPhrase(query, [feedOrgId, other.id], request.signal);
+      const run = (organization_id: string, signal?: AbortSignal) =>
+        searchContentBySingleQuery(sql, query, {
+          organization_id, sort_by: 'score', approximate_candidate_search: true, signal,
+          federatedPhrase: shared, query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+        });
+      await expect(run(feedOrgId, first.signal)).rejects.toBe(reason);
+      if (cancelRequest) {
+        await expect(run(other.id)).rejects.toBe(request.signal.reason);
+      } else {
+        const result = await run(other.id);
+        expect(result.partial_recall).not.toBe(true);
+        expect(result.content.map(row => row.origin_id)).toEqual(['survivor']);
+      }
+    }
+  });
+
   it('shares substring capacity across a burst without losing substring-only hits', async () => {
     const sql = capturingClient(getTestDb(), [], (query) =>
       query.replace(
@@ -497,14 +561,9 @@ describe('activity feed queries stay organization-bounded', () => {
     }
   });
 
-  it('returns keyword candidates when PostgreSQL cancels substring retrieval', async () => {
-    const sql = capturingClient(getTestDb(), [], (query) =>
-      query.replace(
-        /WHERE ([a-z]+\.payload_text ILIKE)/,
-        'WHERE (SELECT pg_sleep(7)) IS NOT NULL AND $1'
-      )
-    );
-    // PostgreSQL delays only substring candidate generation. The keyword arm
+  it.each(['failure', 'timeout'])('returns keyword candidates after a scoped substring %s', async (fault) => {
+    const sql = capturingClient(getTestDb(), [], substringFault(fault));
+    // PostgreSQL fails only substring candidate generation. The keyword arm
     // can still find the scoped results for this query.
     const result = await searchContentBySingleQuery(sql, 'plan-marker', {
       organization_id: feedOrgId,

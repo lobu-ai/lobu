@@ -27,6 +27,7 @@ import {
 import { toVectorLiteral } from '../entity-management';
 import logger from '../logger';
 import { isQueryCanceled } from '../pg-errors';
+import { raceAbort } from '../race-abort';
 import { validateNumericId } from '../sql-validation';
 import {
   buildClassificationExistsClauses,
@@ -109,6 +110,12 @@ const SUBSTRING_ADMISSION_DELAYS_MS = [25, 50, 100, 200, 250, 250, 250, 100];
 // Allow PostgreSQL's cancellation to arrive before the outer pool-wait deadline.
 const RECALL_CANCEL_GRACE_MS = 100;
 
+function recordRecallFailure(error: unknown): void {
+  incrementCounter('lobu_recall_query_failures_total', {
+    sqlstate: error instanceof postgres.PostgresError ? error.code : 'unknown',
+  });
+}
+
 /**
  * Run a recall query inside its own transaction with the recall budget applied
  * via `SET LOCAL`, cancelled with the caller. Database failures (including
@@ -136,9 +143,7 @@ export async function runBoundedRecallQuery(
   } catch (error) {
     // A caller that left is not a recall failure.
     if (signal?.aborted) throw error;
-    incrementCounter('lobu_recall_query_failures_total', {
-      sqlstate: error instanceof postgres.PostgresError ? error.code : 'unknown',
-    });
+    recordRecallFailure(error);
     throw error;
   }
 }
@@ -147,14 +152,14 @@ async function readSubstringCandidates<T extends { id: string } = { id: string }
   sql: DbClient,
   query: string,
   params: unknown[],
-  signal: AbortSignal,
-  remainingMs: number
+  signal?: AbortSignal,
+  remainingMs = 2 * SUBSTRING_RECALL_TIMEOUT_MS
 ): Promise<T[] | null> {
   const statementTimeoutMs = Math.min(remainingMs, SUBSTRING_RECALL_TIMEOUT_MS);
   // Keep the same per-scan cap and overall deadline. At most two waves
   // (2.4s of the 6s budget) can precede keyword and vector ranking.
   const timeout = AbortSignal.timeout(Math.min(remainingMs, 2 * SUBSTRING_RECALL_TIMEOUT_MS));
-  const substringSignal = AbortSignal.any([signal, timeout]);
+  const substringSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let skipped: 'busy' | 'timeout';
   try {
     const tryRead = () => boundedRead(sql, { signal: substringSignal, statementTimeoutMs }, async (tx) => {
@@ -178,10 +183,15 @@ async function readSubstringCandidates<T extends { id: string } = { id: string }
     if (rows !== null) return rows;
     skipped = 'busy';
   } catch (error) {
-    signal.throwIfAborted();
+    signal?.throwIfAborted();
     const timedOut = timeout.aborted &&
       (error === timeout.reason || (error instanceof Error && error.cause === timeout.reason));
-    if (!timedOut && !isQueryCanceled(error)) throw error;
+    if (!timedOut && !isQueryCanceled(error)) {
+      // A failed optional scan still leaves keyword and vector retrieval.
+      // Count the failure once and report partial recall to every consumer.
+      recordRecallFailure(error);
+      return null;
+    }
     skipped = 'timeout';
   }
   incrementCounter('lobu_recall_substring_skipped_total', { reason: skipped });
@@ -210,13 +220,20 @@ type PhraseHit = { id: string; organization_id: string };
 export class FederatedPhrase {
   private pending?: Promise<PhraseHit[] | null>;
 
-  constructor(private readonly query: string, private readonly organizationIds: string[]) {}
+  constructor(
+    private readonly query: string,
+    private readonly organizationIds: string[],
+    private readonly requestSignal?: AbortSignal
+  ) {}
 
   async candidates(
     sql: DbClient, query: string, organizationId: string, probe: string | undefined,
-    signal: AbortSignal, remainingMs: number
+    signal: AbortSignal
   ): Promise<string[] | null | undefined> {
     if (query !== this.query || !this.organizationIds.includes(organizationId)) return undefined;
+    signal.throwIfAborted();
+    // The request owns the scan and its fixed cap. A workspace's remaining
+    // budget limits only its own wait, even if it started the scan.
     this.pending ??= readSubstringCandidates<PhraseHit>(
       sql,
       `SELECT f.id::text, f.organization_id FROM current_event_records f
@@ -224,9 +241,9 @@ export class FederatedPhrase {
          AND f.organization_id = ANY($2::text[])
        LIMIT ${CANDIDATE_VECTOR_LIMIT + 1}`,
       [query, pgTextArray(this.organizationIds), ...(probe ? [probe] : [])],
-      signal, remainingMs
+      this.requestSignal
     );
-    const rows = await this.pending;
+    const rows = await raceAbort(this.pending, signal);
     signal.throwIfAborted();
     if (rows === null) return null;
     // Overflow cannot be used as a per-workspace cap: another workspace or
@@ -1291,7 +1308,7 @@ export async function searchContentBySingleQuery(
   if (substringCandidateSql && recallSignal) {
     const probe = queryTsqueries.substringProbe;
     let ids = await options.federatedPhrase?.candidates(
-      sql, trimmedQuery, options.organization_id!, probe, recallSignal, remainingRecallMs()
+      sql, trimmedQuery, options.organization_id!, probe, recallSignal
     );
     if (ids === undefined) {
       const substringParams = queryParams.slice(0, baseParamIdx - 1);
