@@ -220,6 +220,27 @@ export interface QueryTsqueries {
   ranked: string | null;
   /** Recall's fulltext candidate arm: the ranked words cut to `CANDIDATE_TEXT_MATCH_BUDGET`. */
   candidates: string | null;
+  /** A literal part of the query for the trigram index, always rechecked in full. */
+  substringProbe?: string;
+}
+
+// Trigram GIN reads a posting list per trigram, including common question
+// words. A production question read 87k buffers vs 27k for the span of
+// its three rare terms. Keep the original punctuation, spacing and case.
+// Statistics select a necessary condition only, never decide membership.
+function substringProbe(query: string, words: QueryWordFrequency[]): string | undefined {
+  if (query.length > SUBSTRING_QUERY_MAX_CHARS || query.length < 32) return;
+  const rare = new Set(words.filter(w =>
+    w.floor_frequency != null && w.frequency == null && w.lexemes.length > 0
+  ).map(w => w.token));
+  if (rare.size < 3) return;
+  const matches = [...query.matchAll(/[a-z0-9]+/gi)].filter(m => rare.has(m[0].toLowerCase()));
+  if (new Set(matches.map(m => m[0].toLowerCase())).size < 3) return;
+  const first = matches[0];
+  const last = matches.at(-1);
+  if (!first || !last) return;
+  const span = query.slice(first.index, last.index + last[0].length);
+  return span.length >= 16 && span.length <= query.length - 10 ? span : undefined;
 }
 
 /** Runs one read under the calling search's own bound. */
@@ -255,7 +276,11 @@ export async function selectQueryTsqueries(
     frequencies.filter((word) => rankedSet.has(word.token)),
     options.budget
   );
-  return { ranked: tsquery(ranked), candidates: tsquery(candidates) };
+  return {
+    ranked: tsquery(ranked),
+    candidates: tsquery(candidates),
+    substringProbe: substringProbe(queryText, frequencies),
+  };
 }
 
 // This projection runs after result_set's limit, never while finding/ranking
@@ -586,9 +611,9 @@ export async function searchContentBySingleQuery(
   // it verbatim, and the trigram scan reads every trigram's matches to say so.
   // Escape user text before adding the surrounding wildcards. Use ! as the
   // escape character so backslashes in the query are also literal.
-  const substringMatchFor = (alias: string) =>
+  const substringMatchFor = (alias: string, param = '$1') =>
     trimmedQuery.length <= SUBSTRING_QUERY_MAX_CHARS
-      ? `${alias}.payload_text ILIKE '%' || replace(replace(replace($1, '!', '!!'), '%', '!%'), '_', '!_') || '%' ESCAPE '!'`
+      ? `${alias}.payload_text ILIKE '%' || replace(replace(replace(${param}, '!', '!!'), '%', '!%'), '_', '!_') || '%' ESCAPE '!'`
       : 'false';
   // Guard ILIKE/tsquery on non-empty $1 so an embedding-only call (trimmedQuery='')
   // doesn't degenerate to ILIKE '%%' (matches everything) — we want the vector
@@ -900,7 +925,13 @@ export async function searchContentBySingleQuery(
       // filtered bitmap/index access before the same newest-id candidate cap.
       if (hasSubstringCandidates) {
         // Keep bigint identifiers exact as they round-trip through the JS client.
-        substringCandidateSql = textCandidates('f.id::text', substringMatchFor('f'), 'f.id + 0 DESC');
+        // IS TRUE keeps the second comparison a heap recheck instead of a
+        // second GIN probe. Recheck before sorting or capping the results.
+        const literal = substringMatchFor('f');
+        const match = queryTsqueries.substringProbe
+          ? `${substringMatchFor('f', `$${baseParamIdx}`)} AND (${literal}) IS TRUE`
+          : literal;
+        substringCandidateSql = textCandidates('f.id::text', match, 'f.id + 0 DESC');
         const substringParamIdx = tsqueryParamIdx + (fulltextTsquery === null ? 0 : 1);
         branches.push(`SELECT unnest($${substringParamIdx}::bigint[]) AS id`);
       }
@@ -1205,8 +1236,10 @@ export async function searchContentBySingleQuery(
   if (fulltextTsquery !== null) queryParams.push(fulltextTsquery);
   let partialRecall = false;
   if (substringCandidateSql && recallSignal) {
+    const substringParams = queryParams.slice(0, baseParamIdx - 1);
+    if (queryTsqueries.substringProbe) substringParams.push(queryTsqueries.substringProbe);
     const ids = await readSubstringCandidates(
-      sql, substringCandidateSql, queryParams.slice(0, baseParamIdx - 1),
+      sql, substringCandidateSql, substringParams,
       recallSignal, remainingRecallMs()
     );
     partialRecall = ids === null;
