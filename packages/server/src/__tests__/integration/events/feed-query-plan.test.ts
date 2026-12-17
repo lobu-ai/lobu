@@ -15,6 +15,7 @@ import { createServer } from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
+import { formatToolResult } from '../../../formatting/markdown-formatter';
 import { getContent } from '../../../tools/get_content';
 import type { ToolContext } from '../../../tools/registry';
 import { SUBSTRING_RECALL_LOCK_NAMESPACE, SUBSTRING_RECALL_SLOTS } from '../../../utils/content-search/fts';
@@ -70,6 +71,7 @@ function capturingClient(
 }
 
 interface PlanNode {
+  Output?: string[];
   'Node Type': string;
   'Relation Name'?: string;
   'Index Name'?: string;
@@ -145,9 +147,10 @@ describe('activity feed queries stay organization-bounded', () => {
     const seed = (
       orgId: string,
       prefix: string,
-      count: number,
+      last: number,
       substringRows: number,
-      storedDaysAgo = 0
+      storedDaysAgo = 0,
+      first = 1
     ) => sql`
       INSERT INTO events (organization_id, semantic_type, payload_text, occurred_at, created_at, origin_id)
       SELECT ${orgId}, 'content', 'feed plan row ' || g || ' plan-marker'
@@ -155,16 +158,20 @@ describe('activity feed queries stay organization-bounded', () => {
              now() - (g * interval '1 minute'),
              now() - (${storedDaysAgo} * interval '1 day') - (g * interval '1 minute'),
              ${prefix} || g
-      FROM generate_series(1, ${count}) AS g
+      FROM generate_series(${first}::int, ${last}::int) AS g
     `;
     // The caller's rows were all stored before the other organization's
     // history, so a stored-time scan that is not org-bounded walks all of
     // that history before reaching the caller's newest row.
-    await seed(feedOrg.id, 'own-', FEED_EVENTS, 4, 60);
+    // Interleave batches so a random ordering of the two organization ids
+    // cannot make the heap appear perfectly clustered by organization.
+    await seed(feedOrg.id, 'own-', 4, 4, 60);
+    await seed(otherOrg.id, 'other-', OTHER_EVENTS / 2, OTHER_EVENTS);
+    await seed(feedOrg.id, 'own-', FEED_EVENTS, 4, 60, 5);
     // The substring is common globally but rare in the caller's scope. The
     // eligible hits have lower ids than the unrelated history, so a backwards
     // primary-key scan must walk all of that history to find fewer than its cap.
-    await seed(otherOrg.id, 'other-', OTHER_EVENTS, OTHER_EVENTS);
+    await seed(otherOrg.id, 'other-', OTHER_EVENTS, OTHER_EVENTS, 0, OTHER_EVENTS / 2 + 1);
     await sql`ANALYZE events`;
   }, 120_000);
 
@@ -251,6 +258,125 @@ describe('activity feed queries stay organization-bounded', () => {
     expect(plan.some((node) => node['Node Type'] === 'BitmapOr')).toBe(false);
   });
 
+  it('exact hybrid totals skip unrelated events and count each matching event once', async () => {
+    const sql = getTestDb();
+    const user = await createTestUser({ email: 'count-plan@example.com' });
+    const embedding = Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0);
+    // Cover text + legacy chunks, a legacy hit with no leading chunk, a
+    // current vector-only hit and a wrong-model hit. Only own-1 overlaps.
+    await sql`
+      INSERT INTO event_embeddings (event_id, embedding_model, chunk_index, embedding)
+      SELECT id, CASE WHEN origin_id = 'own-6' THEN 'other-model' ELSE 'Xenova/bge-base-en-v1.5' END,
+        chunk, (CASE WHEN chunk = 0 THEN '[1,1' ELSE '[1,0' END || repeat(',0', 766) || ']')::vector
+      FROM events CROSS JOIN generate_series(0, 1) AS chunk
+      WHERE organization_id = ${feedOrgId} AND (
+        origin_id IN ('own-1', 'own-6') OR (origin_id = 'own-5' AND chunk = 1)
+        OR (origin_id = 'own-7' AND chunk = 0)
+      )
+    `;
+    // Most indexed events have just one current-model vector. Include
+    // enough non-matches to expose a per-event best-chunk lookup.
+    await sql`
+      INSERT INTO event_embeddings (event_id, embedding_model, embedding)
+      SELECT id, 'Xenova/bge-base-en-v1.5', ('[0,1' || repeat(',0', 766) || ']')::vector
+      FROM events WHERE organization_id = ${feedOrgId} AND origin_id LIKE 'own-4___'
+    `;
+    try {
+      // A vector-only hit above the covering index's link bound must still
+      // participate in the same visibility checks, score and total.
+      await sql`UPDATE events SET entity_ids = ARRAY(SELECT generate_series(1, 400)::bigint)
+        WHERE organization_id = ${feedOrgId} AND origin_id = 'own-7'`;
+      await sql`VACUUM (ANALYZE) events`;
+      await sql`ANALYZE event_embeddings`;
+      const captured: CapturedQuery[] = [];
+      const options = {
+        organization_id: feedOrgId, sort_by: 'score' as const, query_embedding: embedding,
+        visibility_scope: { organizationId: feedOrgId, userId: user.id },
+      };
+      const result = await searchContentBySingleQuery(capturingClient(sql, captured), 'corp', {
+        ...options, include_total: true,
+      });
+      expect(result.total).toBe(6);
+      expect(result.content.map((row) => row.origin_id).sort()).toEqual([
+        'own-1', 'own-2', 'own-3', 'own-4', 'own-5', 'own-7',
+      ]);
+      expect(result.content.find((row) => row.origin_id === 'own-1')?.similarity).toBeCloseTo(1);
+      expect(result.content.find((row) => row.origin_id === 'own-5')?.similarity).toBeCloseTo(1);
+      expect(result.content.find((row) => row.origin_id === 'own-7')?.similarity).toBeCloseTo(Math.SQRT1_2);
+      const search = captured.find((c) => /filtered_ids AS/.test(c.query));
+      if (!search) throw new Error('hybrid search did not issue a search query');
+      const plan = await planOf(search, true);
+      const probes = plan.filter((node) => node['Relation Name'] === 'event_embeddings')
+        .reduce((sum, node) => sum + (node['Actual Loops'] ?? 0), 0);
+      expect(probes).toBeLessThan(100);
+      expect(plan.some((node) => node['Node Type'] === 'Index Only Scan' &&
+        node['Index Name'] === 'events_live_search_cover' && (node['Actual Rows'] ?? 0) > 0)).toBe(true);
+      expect(plan.some((node) => node['Index Name'] === 'events_live_search_wide' &&
+        (node['Actual Rows'] ?? 0) > 0)).toBe(true);
+
+      // Let the small fixture qualify for parallel plans, then replay the
+      // search transaction's own planner settings before explaining its SQL.
+      const scoredInWorkers = await sql.begin(async (tx) => {
+        await tx`SET LOCAL max_parallel_workers_per_gather = 2`;
+        await tx`SET LOCAL min_parallel_table_scan_size = 0`;
+        await tx`SET LOCAL min_parallel_index_scan_size = 0`;
+        await tx`SET LOCAL parallel_setup_cost = 0`;
+        for (const stmt of captured) {
+          if (stmt.query.startsWith('SET LOCAL ')) await tx.unsafe(stmt.query, stmt.params as never[]);
+        }
+        const rows = await tx.unsafe<{ 'QUERY PLAN': { Plan: PlanNode }[] }[]>(
+          `EXPLAIN (VERBOSE, FORMAT JSON) ${search.query}`, search.params as never[]
+        );
+        const parallelScore = (node: PlanNode, inWorker = false): boolean =>
+          (inWorker && !!node.Output?.some((expr) => expr.includes('<=>'))) ||
+          !!node.Plans?.some((child) => parallelScore(child, inWorker || node['Node Type'].startsWith('Gather')));
+        return parallelScore(rows[0]['QUERY PLAN'][0].Plan);
+      });
+      expect(scoredInWorkers).toBe(true);
+
+      // Compare with the exhaustive uncounted path, including score ties,
+      // overlapping text arms, vector-only hits and the last partial page.
+      for (const [query, total] of [['corp', 6], ['plan-marker', FEED_EVENTS], ['xrarecorpz extra', 6], ['', 3]] as const) {
+        const reference = await searchContentBySingleQuery(sql, query, {
+          ...options, include_total: false, limit: 5,
+        });
+        const page = await searchContentBySingleQuery(sql, query, {
+          ...options, include_total: true, limit: 3, offset: 2,
+        });
+        const scores = (rows: typeof page.content) =>
+          rows.map(({ id, similarity, combined_score }) => ({ id, similarity, combined_score }));
+        expect(scores(page.content)).toEqual(scores(reference.content.slice(2)));
+        expect(page.total).toBe(total);
+      }
+
+      const statements: CapturedQuery[] = [];
+      const pastEnd = await searchContentBySingleQuery(capturingClient(sql, statements), 'corp', {
+        ...options, include_total: true, include_classifications: true, offset: 6,
+      });
+      expect(pastEnd).toMatchObject({ total: 6, content: [], page: { has_more: false } });
+      expect(statements.filter((s) => s.query.includes('event_embeddings'))).toHaveLength(1);
+
+      // An occurrence window of 20 minutes contains the six hits. The
+      // stored dates are 60 days old, so created_at alone cannot bound it.
+      const windowed: CapturedQuery[] = [];
+      const recent = await searchContentBySingleQuery(capturingClient(sql, windowed), 'corp', {
+        ...options, include_total: true, since: new Date(Date.now() - 20 * 60_000).toISOString(),
+      });
+      expect(recent.total).toBe(result.total);
+      expect(recent.content.map((row) => row.id)).toEqual(result.content.map((row) => row.id));
+      const recentQuery = windowed.find((s) => s.query.includes('event_embeddings'));
+      if (!recentQuery) throw new Error('windowed search query missing');
+      expect(rowsRead(await planOf(recentQuery, true))).toBeLessThan(300);
+    } finally {
+      await sql`UPDATE events SET entity_ids = NULL
+        WHERE organization_id = ${feedOrgId} AND origin_id = 'own-7'`;
+      await sql`DELETE FROM event_embeddings WHERE event_id IN (
+        SELECT id FROM events WHERE organization_id = ${feedOrgId}
+          AND (origin_id IN ('own-1', 'own-5', 'own-6', 'own-7') OR origin_id LIKE 'own-4___')
+      )`;
+    }
+  });
+
   it('substring recall bounds scanned history when a globally common term is rare in scope', async () => {
     const captured: CapturedQuery[] = [];
     const result = await searchContentBySingleQuery(
@@ -286,6 +412,28 @@ describe('activity feed queries stay organization-bounded', () => {
       const examined = ((scan['Actual Rows'] ?? 0) + (scan['Rows Removed by Filter'] ?? 0)
         + (scan['Rows Removed by Index Recheck'] ?? 0)) * loops;
       expect(examined).toBeLessThanOrEqual(FEED_EVENTS);
+    }
+  });
+
+  it('shares substring capacity across a burst without losing substring-only hits', async () => {
+    const sql = capturingClient(getTestDb(), [], (query) =>
+      query.replace(
+        /WHERE ([a-z]+\.payload_text ILIKE)/,
+        'WHERE (SELECT pg_sleep(0.6)) IS NOT NULL AND $1'
+      )
+    );
+    const results = await Promise.all(Array.from({ length: SUBSTRING_RECALL_SLOTS * 2 }, () =>
+      searchContentBySingleQuery(sql, 'corp', {
+        organization_id: feedOrgId,
+        sort_by: 'score',
+        limit: 10,
+        approximate_candidate_search: true,
+        query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+      })
+    ));
+    for (const result of results) {
+      expect(result.partial_recall).not.toBe(true);
+      expect(result.content.map((row) => row.origin_id).sort()).toEqual(['own-1', 'own-2', 'own-3', 'own-4']);
     }
   });
 
@@ -343,24 +491,41 @@ describe('activity feed queries stay organization-bounded', () => {
           ctx
         );
 
-      // Busy admission slots leave substring-only matches invisible. Neither
-      // an empty page nor surviving keyword hits establish complete pagination.
+      // Busy admission slots leave substring-only matches invisible. An empty
+      // answer is refused, since it cannot say "no match". Surviving keyword
+      // hits are returned and marked partial.
       await getTestDb().begin(async (tx) => {
         await tx`SELECT pg_advisory_xact_lock(${SUBSTRING_RECALL_LOCK_NAMESPACE}::int, slot)
           FROM generate_series(1, ${SUBSTRING_RECALL_SLOTS}::int) AS slots(slot)`;
-        for (const query of ['corp', 'plan-marker']) {
-          await expect(read({ query, limit: 500, include_total: false })).rejects.toMatchObject({
-            code: 'UPSTREAM_UNAVAILABLE',
-            httpStatus: 503,
-            retryable: true,
-          });
-        }
+        await expect(read({ query: 'corp', limit: 500 })).rejects.toMatchObject({
+          code: 'UPSTREAM_UNAVAILABLE',
+          httpStatus: 503,
+          retryable: true,
+        });
+        // The web feed pages by offset and cannot show a partial state, so a
+        // session read keeps the retryable failure even when rows survive.
+        await expect(
+          getContent(
+            { query: 'xrarecorpz', limit: 50, since: since.toISOString() } as never,
+            env,
+            { ...ctx, tokenType: 'session' }
+          )
+        ).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE', httpStatus: 503, retryable: true });
+        const partial = await read({ query: 'xrarecorpz', limit: 50 });
+        expect(partial.content).toHaveLength(4);
+        expect(partial.content.every((row) => row.origin_id.startsWith('own-'))).toBe(true);
+        // Never the last page while an arm is missing.
+        expect(partial.page.has_more).toBe(true);
+        expect(partial.hints?.some((hint) => hint.startsWith('Search was partial'))).toBe(true);
+        const markdown = formatToolResult('read_knowledge', partial, { includeRawJson: false });
+        for (const hint of partial.hints ?? []) expect(markdown).toContain(hint);
       });
       const recovered = await read({ query: 'corp', limit: 500, include_total: false });
       expect(recovered.content.map((row) => row.origin_id).sort()).toEqual([
         'own-1', 'own-2', 'own-3', 'own-4',
       ]);
       expect(recovered.page.has_more).toBe(false);
+      expect(recovered.hints?.some((hint) => hint.startsWith('Search was partial')) ?? false).toBe(false);
 
       // The timeout this guards needs millions of rows. What a test can hold
       // is its cause: the read must rank a bounded pool, not every match. Page
@@ -468,6 +633,8 @@ describe('activity feed queries stay organization-bounded', () => {
       WHERE organization_id = ${feedOrgId} AND origin_id LIKE 'own-1%'`;
     await sql`UPDATE events SET connection_id = ${privateConnection.id}
       WHERE organization_id = ${feedOrgId} AND origin_id LIKE 'own-2%'`;
+    await sql`UPDATE events SET entity_ids = ARRAY(SELECT generate_series(1, 65)::bigint)
+      WHERE organization_id = ${feedOrgId} AND origin_id = 'own-2'`;
     // One visible exact match; all other exact vectors belong to the excluded
     // private/audit rows. A high similarity floor must not make ANN read every
     // lower-scoring embedding in an attempt to fill its candidate limit.
@@ -482,6 +649,20 @@ describe('activity feed queries stay organization-bounded', () => {
     });
     await sql`ANALYZE event_embeddings`;
     await sql`ANALYZE events`;
+
+    // Both ordinary and oversized private rows are exact vector matches.
+    // Neither may contribute to the page or to the count.
+    const counted = await searchContentBySingleQuery(sql, '', {
+      organization_id: feedOrgId,
+      visibility_scope: { organizationId: feedOrgId, userId: user.id },
+      semantic_type: 'content',
+      sort_by: 'score',
+      include_total: true,
+      query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+      min_similarity: 1,
+    });
+    expect(counted.total).toBe(1);
+    expect(counted.content.map((row) => row.origin_id)).toEqual(['own-3']);
 
     const captured: CapturedQuery[] = [];
     const result = await searchContentBySingleQuery(

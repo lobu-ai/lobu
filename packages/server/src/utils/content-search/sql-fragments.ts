@@ -3,6 +3,7 @@
  * helpers used by both the listing and search paths.
  */
 
+import { capturedInputSql } from '../../connectors/chrome-recall';
 import { parsePgTextArray, pgTextArray } from '../../db/client';
 import { automationNameColumn, automationNameJoin } from '../automation-attribution-sql';
 import type { ContentSearchResult } from './types';
@@ -112,15 +113,15 @@ function changeLogExclusionSql(alias: string): string {
 /**
  * Run bookkeeping that recall leaves out by default: what runs leave behind
  * (interactive cards, notifications, Automation receipts) plus the platform
- * change log. Their titles name the entities they touched ("Entity updated:
- * band, health, …", "Review task field: Draft"), so they title-match ahead of
- * the memory a query is after.
+ * change log and captured typing. These can repeat the names of the entities
+ * touched or even the question itself, outranking the answer.
  *
  * A discovery filter like INTERNAL_OPS_EXCLUSION_SQL, not an access boundary:
  * an explicit semantic_type filter lifts it.
  */
 export const RECALL_BOOKKEEPING_EXCLUSION_SQL = `(${runArtifactExclusionSql('f')}
-           AND ${changeLogExclusionSql('f')})`;
+           AND ${changeLogExclusionSql('f')}
+           AND ${capturedInputSql} IS NOT TRUE)`;
 
 const CONTEXT_CASE_SQL = `
         CASE
@@ -203,6 +204,7 @@ export function buildFinalSelect(opts: {
   extraColumns?: string;
   orderBy: string;
   excludeOperationalTrail?: boolean;
+  keepEmptyPageTotal?: boolean;
 }): string {
   const classificationCol = opts.withClassifications
     ? CLASSIFICATION_COLUMNS_SQL
@@ -218,7 +220,7 @@ export function buildFinalSelect(opts: {
         tm.depth,
 ${CONTEXT_CASE_SQL}
       FROM result_set rs
-      JOIN current_event_records f ON f.id = rs.id${joins}
+      ${opts.keepEmptyPageTotal ? 'LEFT JOIN' : 'JOIN'} current_event_records f ON f.id = rs.id${joins}
 ${parentRootJoinsSql(opts.excludeOperationalTrail ?? false)}
       ORDER BY ${opts.orderBy}`;
 }

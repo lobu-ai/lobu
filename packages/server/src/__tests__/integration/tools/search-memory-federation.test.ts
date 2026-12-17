@@ -130,6 +130,20 @@ describe('search_memory direct OAuth workspace federation', () => {
     };
   }
 
+  it('preserves zero for a content-only match in federated entity ranking', async () => {
+    const sql = getTestDb();
+    const zero = await createTestEntity({ name: 'Zebra', organization_id: orgA.id, created_by: user.id });
+    const good = await createTestEntity({ name: 'Mailbox', organization_id: orgB.id, created_by: user.id });
+    await sql`UPDATE entities SET content = 'mail' WHERE id = ${zero.id}`;
+    const result = await search(
+      { query: 'mail', fuzzy: true, include_content: false, include_public_catalogs: false, limit: 10 },
+      {} as Env,
+      context()
+    );
+    expect(result.matches.find(x => x.id === zero.id)?.match_score).toBe(0);
+    expect(result.matches[0]?.id).toBe(good.id);
+  });
+
   it('fans out omission, labels every facet, and leaves same-name matches ambiguous', async () => {
     const result = await search(
       {

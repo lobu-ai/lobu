@@ -628,6 +628,7 @@ async function getContentImpl(
     // can distinguish "how many rows" (`total`) from "how many things I asked
     // resolved to" (`chain_total`).
     let chainTotal: number | undefined;
+    let partialRecall = false;
     let pageInfo: GetContentResult['page'] = {
       limit,
       offset,
@@ -849,16 +850,26 @@ async function getContentImpl(
         signal: ctx.abortSignal,
       };
 
+      // The substring arm of a bounded search can be skipped under load. The
+      // keyword and vector arms still rank what they found, so their rows are
+      // returned with a hint. Only an empty answer is refused: it cannot tell
+      // "no match" from "the arm that would have matched did not run".
+      const incompleteSearch = () =>
+        new ToolUserError(
+          'Search retrieval was incomplete. Retry shortly.',
+          503,
+          'UPSTREAM_UNAVAILABLE'
+        );
+      // A token caller (an agent or the SDK) reads the hint and can retry the
+      // page. The web feed pages by offset and shows no partial state, so a
+      // session or anonymous read keeps the retryable failure: paging on from
+      // a partial page would skip the rows the skipped arm later returns.
+      const acceptsPartial = ctx.tokenType === 'oauth' || ctx.tokenType === 'pat';
       const search = async (query: string | null, options = searchOptions) => {
         const result = await searchContentByText(query, options, env);
-        // This envelope has no partial-coverage field. An incomplete primary
-        // or rewritten search cannot establish pagination, even with hits.
         if (result.partial_recall) {
-          throw new ToolUserError(
-            'Search retrieval was incomplete. Retry shortly.',
-            503,
-            'UPSTREAM_UNAVAILABLE'
-          );
+          if (!acceptsPartial) throw incompleteSearch();
+          partialRecall = true;
         }
         return result;
       };
@@ -866,6 +877,7 @@ async function getContentImpl(
       // Primary single-query search. A capable agent already phrases its own
       // search query, so this is the path the vast majority of calls take.
       const result = await search(args.query ?? null);
+      if (partialRecall && result.content.length === 0) throw incompleteSearch();
       rawContent = result.content;
       total = result.total;
       pageInfo = result.page;
@@ -930,6 +942,7 @@ async function getContentImpl(
         // size costs nothing; still honor the opt-out so `total` keeps one
         // meaning per request shape.
         total = includeTotal ? ranked.length : null;
+        if (partialRecall && ranked.length === 0) throw incompleteSearch();
         pageInfo = { limit, offset: 0, has_more: poolTruncated || ranked.length > limit };
       }
     }
@@ -991,6 +1004,10 @@ async function getContentImpl(
     // skill bodies gets the full proposal back from its run.
     await revealSkillApprovalProposals(sql, ctx, contentItems);
     await stampPendingProposalCounts(sql, ctx.organizationId, contentItems);
+
+    // A partial page never claims to be the last one: the skipped arm may hold
+    // further matches. The hint tells the caller to retry this page first.
+    if (partialRecall) pageInfo = { ...pageInfo, has_more: true };
 
     const result: GetContentResult = {
       content: contentItems,
@@ -1058,6 +1075,11 @@ async function getContentImpl(
       if (pageInfo.has_more) hints.push('More results available.');
     } else if (offset + contentItems.length < total) {
       hints.push(`${total - (offset + contentItems.length)} more results available.`);
+    }
+    if (partialRecall) {
+      hints.push(
+        'Search was partial: some matches may be missing. Retry this page before reading the next one.'
+      );
     }
     if (result.entity_summary) {
       hints.push(`Results span ${result.entity_summary.length} entities. Use entity_id to focus.`);

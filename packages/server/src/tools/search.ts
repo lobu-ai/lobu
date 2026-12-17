@@ -426,13 +426,26 @@ const SOURCE_ENTITY_HANDOFF =
 const MORE_SOURCE_ENTITY_TYPES_HANDOFF =
   'More live entity types exist than are listed (`coverage.more_source_entity_types`); list them with `client.entitySchema.listTypes()`.';
 
-/** Append the live-record handoff whenever coverage names a target, even when
- * local results matched: local side data must not hide the live source.
- * Idempotent, so a federated merge can reuse a shard's suggestion. */
+/** Finalize the public status after choosing recovery advice. A shortened
+ * list is partial coverage, but repeating the search cannot expand it.
+ * Keep any real retrieval failure, including when both happen together. */
 function withSourceEntityHandoff<T extends UnifiedSearchResult>(result: T): T {
   const coverage = result.coverage;
-  if (!coverage?.source_entity_types?.length || result.suggestion?.includes(SOURCE_ENTITY_HANDOFF)) {
-    return result;
+  if (!coverage?.source_entity_types?.length) return result;
+  if (coverage.more_source_entity_types) {
+    for (const entry of coverage.workspaces ?? []) {
+      if (entry.more_source_entity_types && entry.status === 'complete') entry.status = 'partial';
+    }
+    if (coverage.status === 'complete') {
+      coverage.status = 'partial';
+      // Don't recommend creating a record that may exist in a live source.
+      if (!hasSearchHits(result)) {
+        result.discovery_status = 'discovering';
+        result.suggestion = undefined;
+      }
+      result.suggestion = [result.suggestion, 'Local search completed. The list of live record types is shortened.']
+        .filter(Boolean).join(' ');
+    }
   }
   result.suggestion = [
     result.suggestion,
@@ -456,7 +469,7 @@ function withRecall<T extends UnifiedSearchResult>(
         : PARTIAL_RECALL_SUGGESTION;
     if (!hasSearchHits(result)) result.discovery_status = 'discovering';
   }
-  return withSourceEntityHandoff(result);
+  return result;
 }
 
 interface WorkspaceSearchExecution {
@@ -480,7 +493,8 @@ function applyCoverageScope(
   if (result.coverage) {
     result.coverage.scope = execution.coverageScope ?? 'current_workspace';
   }
-  return result;
+  // Federated searches apply the list cap once across all workspaces.
+  return execution.coverageScope === 'all_granted' ? result : withSourceEntityHandoff(result);
 }
 
 const FEDERATED_SEARCH_CONCURRENCY = 4;
@@ -698,7 +712,6 @@ function capSourceEntityTypesAcrossWorkspaces(entries: WorkspaceCoverage[]): voi
     entry.source_entity_types = kept;
     entry.more_source_entity_types = true;
     if (entry.source_entity_discovery === 'complete') entry.source_entity_discovery = 'partial';
-    if (entry.status === 'complete') entry.status = 'partial';
   }
 }
 
@@ -1994,8 +2007,7 @@ function buildCoverage(
     localRecallPartial ||
     queryEmbeddingUnavailable ||
     discovered.status === 'rejected' ||
-    (sourceEntityFields.source_entity_discovery !== undefined &&
-      sourceEntityFields.source_entity_discovery !== 'complete');
+    sourceEntityFields.source_entity_discovery === 'unavailable';
   return {
     scope: 'current_workspace',
     status: partial ? 'partial' : 'complete',
@@ -3128,7 +3140,8 @@ async function formatEntityResult(
       children_count: Number(row.children_count) || 0,
       automation_count: Number(row.automation_count) || 0,
     },
-    match_score: Number(row.match_score) || 1.0,
+    // An id lookup has no score. A content-only match can have zero name similarity.
+    match_score: Number(row.match_score ?? 1),
     match_reason: row.match_reason || 'exact_name',
   }));
 
