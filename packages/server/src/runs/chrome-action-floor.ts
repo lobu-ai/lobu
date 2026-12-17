@@ -3,18 +3,25 @@ import { meetsClientVersionFloor } from "../worker-api/client-version-floor";
 
 const PLATFORM = "chrome-extension";
 
-// Chrome extension 0.9.21 is the first release that honours these inputs. An
-// older one ignores an input it does not know (the chrome manifest's input
-// schemas allow extra properties), so get_accessibility_tree would quietly
-// return the viewport only, and type_ref would type into the field that
-// require_empty was sent to protect. Like the exact page-activation floor,
-// each is a client version floor of its own on the shared comparator: the
-// gate tracks the release that added the capability, not MIN_CLIENT_VERSION.
-const REF_CONTRACT_FLOOR = new Map([[PLATFORM, "0.9.21"]]);
+// An extension older than its floor ignores an input it does not know (the
+// chrome manifest's input schemas allow extra properties), so
+// get_accessibility_tree would quietly return the viewport only, and type_ref
+// would type into the field that require_empty was sent to protect. Like the
+// exact page-activation floor, each is a client version floor of its own on the
+// shared comparator: the gate tracks the release that delivers the capability,
+// not MIN_CLIENT_VERSION.
+//
+// include_offscreen arrived in 0.9.21. require_empty arrived then too, but only
+// 0.9.24 keeps its promise: it checks the field is still empty right before
+// inserting (a page can restore a draft into it on focus), and refuses a field
+// under a dialog or overlay, or one focus never reaches, instead of handing the
+// text to whatever holds focus.
+const OFFSCREEN_SNAPSHOT_FLOOR = new Map([[PLATFORM, "0.9.21"]]);
+const REQUIRE_EMPTY_FLOOR = new Map([[PLATFORM, "0.9.24"]]);
 
 const GATED_INPUTS = [
-	{ action: "get_accessibility_tree", input: "include_offscreen", floor: REF_CONTRACT_FLOOR },
-	{ action: "type_ref", input: "require_empty", floor: REF_CONTRACT_FLOOR },
+	{ action: "get_accessibility_tree", input: "include_offscreen", floor: OFFSCREEN_SNAPSHOT_FLOOR },
+	{ action: "type_ref", input: "require_empty", floor: REQUIRE_EMPTY_FLOOR },
 ] as const;
 
 /**

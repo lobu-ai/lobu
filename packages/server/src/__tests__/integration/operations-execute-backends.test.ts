@@ -1481,7 +1481,7 @@ describe("operations.execute backend lifecycle", () => {
 		expect(refused.result).toMatchObject({
 			status: "failed",
 			error_code: "PRECONDITION_FAILED",
-			error_message: expect.stringContaining("Update the Lobu Chrome extension to version 0.9.21"),
+			error_message: expect.stringContaining("Update the Lobu Chrome extension to version 0.9.24"),
 		});
 		// The step was recorded, terminal and typed, and never claimable.
 		const [step] = await sql`
@@ -1494,11 +1494,18 @@ describe("operations.execute backend lifecycle", () => {
 		const offscreen = await stage("old-offscreen", { action: "get_accessibility_tree", input: { include_offscreen: true } }, "0.9.20");
 		expect(offscreen).toMatchObject({ result: { status: "failed", error_code: "PRECONDITION_FAILED" }, handed: [] });
 
+		// Each input has its own floor: 0.9.23 serves include_offscreen, but not
+		// a require_empty that is only kept from 0.9.24 on.
+		const offscreenServed = await stage("mid-offscreen", { action: "get_accessibility_tree", input: { include_offscreen: true } }, "0.9.23");
+		expect(offscreenServed).toMatchObject({ result: { status: "completed" }, handed: ["get_accessibility_tree"] });
+		const requireEmptyRefused = await stage("mid-gated", typeRef({ require_empty: true, clear_first: false }), "0.9.23");
+		expect(requireEmptyRefused).toMatchObject({ result: { status: "failed", error_code: "PRECONDITION_FAILED" }, handed: [] });
+
 		// The same extension still serves type_ref without the gated input, and
 		// an updated one serves it with it.
 		const ungated = await stage("old-ungated", typeRef({ require_empty: false, clear_first: false }), "0.9.20");
 		expect(ungated).toMatchObject({ result: { status: "completed" }, handed: ["type_ref"] });
-		const updated = await stage("new-gated", typeRef({ require_empty: true, clear_first: false }), "0.9.21");
+		const updated = await stage("new-gated", typeRef({ require_empty: true, clear_first: false }), "0.9.24");
 		expect(updated).toMatchObject({ result: { status: "completed" }, handed: ["type_ref"] });
 
 		// A held type_ref is released under the input its reviewer approves, not
@@ -1515,7 +1522,7 @@ describe("operations.execute backend lifecycle", () => {
 			const approved = await manageOperations({
 				action: "approve", run_id: held.run_id, input: typeRef({ require_empty: true, clear_first: false }).input,
 			}, {} as Env, ctx) as Record<string, unknown>;
-			expect(approved.error).toContain("Update the Lobu Chrome extension to version 0.9.21");
+			expect(approved.error).toContain("Update the Lobu Chrome extension to version 0.9.24");
 			expect(approved.error_code).toBe("PRECONDITION_FAILED");
 			const [heldRun] = await sql`SELECT status, approval_status, claimed_by, action_input FROM runs WHERE id = ${held.run_id}`;
 			expect(heldRun).toMatchObject({ status: "pending", approval_status: "pending", claimed_by: null });
