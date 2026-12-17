@@ -304,6 +304,41 @@ describe('activity feed queries stay organization-bounded', () => {
     expect(wide.estimate).toBeGreaterThan(20 * narrow.estimate);
   });
 
+  it('estimates a feed window from the rows it holds', async () => {
+    // The window is one condition. Stated on occurred_at and again on the
+    // recency key, it was estimated as two independent ones: their
+    // selectivities multiplied, and a 1-day window on prod was estimated at
+    // 138 rows and read 25,009.
+    const captured: CapturedQuery[] = [];
+    const page = await listContentInternal(
+      capturingClient(getTestDb(), captured),
+      {
+        organization_id: feedOrgId,
+        sort_by: 'date',
+        sort_order: 'desc',
+        since: new Date(Date.now() - 2_000 * 60_000).toISOString(),
+      },
+      30,
+      0
+    );
+    const total = page.total ?? 0;
+    expect(total).toBeGreaterThan(1_900);
+    const statements = captured.filter((c) =>
+      /^\s*SELECT COUNT\(\*\) as total FROM current_event_records|candidate_set AS/.test(c.query)
+    );
+    expect(statements).toHaveLength(2);
+    for (const statement of statements) {
+      const windowScans = (await planOf(statement)).filter((node) =>
+        node['Relation Name'] === 'events' &&
+        /COALESCE\(.*occurred_at, .*created_at\) >=/.test(
+          `${node['Index Cond'] ?? ''} ${node['Recheck Cond'] ?? ''} ${node.Filter ?? ''}`
+        )
+      );
+      expect(windowScans.length).toBeGreaterThan(0);
+      for (const node of windowScans) expect(node['Plan Rows']).toBeGreaterThan(total / 20);
+    }
+  });
+
   it('exact hybrid totals skip unrelated events and count each matching event once', async () => {
     const sql = getTestDb();
     const user = await createTestUser({ email: 'count-plan@example.com' });

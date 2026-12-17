@@ -79,10 +79,13 @@ export function buildStandardParams(
  * this entity" — see `buildEntityLinkUnion`. Pre-computing it once and
  * passing it in avoids re-emitting (and re-planning) the 7-branch generic
  * UNION for every query.
+ *
+ * `windowOnRecencyKey` states the `$3`/`$4` window with
+ * buildOccurrenceWindowSql; pass it only when the read has a window.
  */
 export function buildStandardWhereSql(
   entityLinkSql: string,
-  opts?: { entityScoped?: boolean },
+  opts?: { entityScoped?: boolean; windowOnRecencyKey?: boolean },
 ): string {
   // Keep entity-scoped subqueries outside an OR so the planner can use a
   // semi-join. Retain a typed $1 reference: the link inlines the entity id,
@@ -90,10 +93,13 @@ export function buildStandardWhereSql(
   const linkExpr = opts?.entityScoped
     ? `${entityLinkSql} AND ($1::bigint IS NOT NULL)`
     : `($1::bigint IS NULL OR ${entityLinkSql})`;
+  const windowSql = opts?.windowOnRecencyKey
+    ? buildOccurrenceWindowSql('$3::timestamptz', '$4::timestamptz')
+    : `($3::timestamptz IS NULL OR f.occurred_at >= $3::timestamptz)
+          AND ($4::timestamptz IS NULL OR f.occurred_at <= $4::timestamptz)`;
   return `${linkExpr}
           AND ($2::text IS NULL OR f.connector_key = $2::text)
-          AND ($3::timestamptz IS NULL OR f.occurred_at >= $3::timestamptz)
-          AND ($4::timestamptz IS NULL OR f.occurred_at <= $4::timestamptz)
+          AND ${windowSql}
           AND ($5::int IS NULL OR iwf.run_id = $5::int)
           AND ($6::numeric IS NULL OR f.score >= $6::numeric)
           AND ($7::numeric IS NULL OR f.score <= $7::numeric)
@@ -111,26 +117,33 @@ export function buildStandardWhereSql(
 
 /**
  * The feed's recency key, spelled exactly as idx_events_live_org_effective_date
- * indexes it. A `since`/`until` bound on `f.occurred_at` alone is the filter's
- * meaning; the same bound restated on this expression is implied by it (a
- * non-NULL occurred_at is its own COALESCE) and is what lets the index bound
- * the ordered scan to the window instead of filtering the org's whole history.
+ * indexes it and events_effective_at_expr_stats describes it.
  */
 export const EFFECTIVE_AT_SQL = 'COALESCE(f.occurred_at, f.created_at)';
 
 /**
- * The redundant `since`/`until` restatement on EFFECTIVE_AT_SQL, for the date
- * feed's org-wide reads only (see buildDateCandidateSetSql). Each param is a
- * `$N::timestamptz` slot that may bind NULL, or null when the caller has none.
+ * A `since`/`until` window, stated once on the recency key, for reads bounded
+ * by `f.organization_id = $org`. The index then bounds its scan to the window
+ * and the statistics object estimates it.
+ *
+ * It selects the same rows as bounds on `f.occurred_at`: a bound excludes
+ * undated rows, and a dated row's key is its occurred_at. Never add those
+ * bounds as well. The planner treats the two as independent conditions and
+ * multiplies their selectivities, so a 1-day feed window on prod was
+ * estimated at 138 rows and read 25,009.
+ *
+ * Each param is a `$N::timestamptz` slot that may bind NULL, or null when the
+ * read has no such bound. Call it only when the read has a window: it always
+ * excludes undated rows.
  */
-export function buildEffectiveAtRangeSql(
+export function buildOccurrenceWindowSql(
   sinceParam: string | null,
   untilParam: string | null
 ): string {
-  const parts: string[] = [];
-  if (sinceParam) parts.push(`AND (${sinceParam} IS NULL OR ${EFFECTIVE_AT_SQL} >= ${sinceParam})`);
-  if (untilParam) parts.push(`AND (${untilParam} IS NULL OR ${EFFECTIVE_AT_SQL} <= ${untilParam})`);
-  return parts.join(' ');
+  const parts = ['f.occurred_at IS NOT NULL'];
+  if (sinceParam) parts.push(`(${sinceParam} IS NULL OR ${EFFECTIVE_AT_SQL} >= ${sinceParam})`);
+  if (untilParam) parts.push(`(${untilParam} IS NULL OR ${EFFECTIVE_AT_SQL} <= ${untilParam})`);
+  return parts.join(' AND ');
 }
 
 export const RUN_JOIN_SQL = `LEFT JOIN automation_run_events iwf
@@ -178,24 +191,33 @@ export function appendStandardEventFilters(
     | 'exclude_operational_trail'
     | 'exclude_internal_ops'
     | 'exclude_recall_bookkeeping'
-  > & { sinceDate?: Date | null; untilDate?: Date | null }
-): { sinceParam: string | null; untilParam: string | null } {
+  > & {
+    sinceDate?: Date | null;
+    untilDate?: Date | null;
+    /** State the window on the recency key; see buildOccurrenceWindowSql. */
+    windowOnRecencyKey?: boolean;
+  }
+): void {
   const alias = 'f';
-  let sinceParam: string | null = null;
-  let untilParam: string | null = null;
   if (filters.platform) {
     params.push(filters.platform);
     conditions.push(`${alias}.connector_key = $${params.length}`);
   }
+  let sinceParam: string | null = null;
+  let untilParam: string | null = null;
   if (filters.sinceDate) {
     params.push(filters.sinceDate.toISOString());
-    conditions.push(`${alias}.occurred_at >= $${params.length}`);
     sinceParam = `$${params.length}::timestamptz`;
   }
   if (filters.untilDate) {
     params.push(filters.untilDate.toISOString());
-    conditions.push(`${alias}.occurred_at <= $${params.length}`);
     untilParam = `$${params.length}::timestamptz`;
+  }
+  if (filters.windowOnRecencyKey && (sinceParam || untilParam)) {
+    conditions.push(buildOccurrenceWindowSql(sinceParam, untilParam));
+  } else {
+    if (sinceParam) conditions.push(`${alias}.occurred_at >= ${sinceParam}`);
+    if (untilParam) conditions.push(`${alias}.occurred_at <= ${untilParam}`);
   }
   if (filters.run_id != null) {
     params.push(filters.run_id);
@@ -257,5 +279,4 @@ export function appendStandardEventFilters(
   const resource = buildEventResourceFilterClause(filters, params.length + 1);
   conditions.push(...resource.conditions);
   params.push(...resource.params);
-  return { sinceParam, untilParam };
 }
