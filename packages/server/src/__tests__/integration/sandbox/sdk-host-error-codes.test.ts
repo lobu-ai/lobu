@@ -8,6 +8,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../../index';
 import type { AuthContext } from '../../../tools/execute';
+import { asReadTimeout } from '../../../utils/bounded-read';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
@@ -116,6 +117,62 @@ describe('SDK host user-input errors are typed', () => {
     const viaSdk = await call('query_sdk', { script: script(`client.query(${JSON.stringify(SLOW_SQL)})`) });
     expect(viaSdk.success).toBe(false);
     expect(viaSdk.error).toMatchObject({ code: viaSql.error_code, retryable: true, message: viaSql.error });
+  }, 30_000);
+
+  /**
+   * Run `call` while `events` is locked, then cancel the read it blocks on.
+   * Postgres cancelling the statement raises the same 57014 its statement
+   * timeout does, without waiting out the content read cap.
+   */
+  async function withCanceledEventsRead<T>(call: () => Promise<T>): Promise<T> {
+    const db = getTestDb();
+    const holder = await db.reserve();
+    await holder`BEGIN`;
+    await holder`LOCK TABLE events IN ACCESS EXCLUSIVE MODE`;
+    const [{ pid }] = await holder<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+    const pending = call();
+    try {
+      const deadline = Date.now() + 5000;
+      for (;;) {
+        // The call's own audit insert also waits on the lock and must finish.
+        const blocked = await db<{ pid: number }[]>`
+          SELECT pid FROM pg_stat_activity
+          WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> ${pid}
+            AND ltrim(query, E' \t\n') NOT ILIKE 'insert%'
+        `;
+        if (blocked.length > 0) {
+          for (const row of blocked) await db`SELECT pg_cancel_backend(${row.pid})`;
+          break;
+        }
+        if (Date.now() > deadline) throw new Error('No read blocked on the events lock');
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    } finally {
+      await holder`ROLLBACK`;
+      holder.release();
+    }
+    return pending;
+  }
+
+  it('reports a client.knowledge.read the database stopped as the retryable timeout query_sql returns', async () => {
+    const guidance = (asReadTimeout(Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })) as Error).message;
+    const since = new Date(Date.now() - 90 * 86_400_000).toISOString();
+    const read = `client.knowledge.read({ query: 'synthetic timeout probe', since: ${JSON.stringify(since)}, limit: 10 })`;
+    // What a script that catches the failure reads off it.
+    const caught = await withCanceledEventsRead(() => call('query_sdk', {
+      script: script(`${read}.then(() => 'incorrect success', (error) => ({ name: error.name, message: error.message }))`),
+    }));
+    expect(caught.success, JSON.stringify(caught)).toBe(true);
+    expect(caught.return_value).toEqual({ name: 'ToolUserError', message: guidance });
+
+    // What the agent reads when the script lets it propagate.
+    const uncaught = await withCanceledEventsRead(() => call('query_sdk', { script: script(read) }));
+    expect(uncaught.success).toBe(false);
+    expect(uncaught.error).toMatchObject({ code: 'UPSTREAM_TIMEOUT', retryable: true, message: guidance });
+
+    // Member SQL stopped at its cap answers the same.
+    const viaSql = await call('query_sql', { sql: SLOW_SQL });
+    expect(viaSql).toMatchObject({ error_code: 'UPSTREAM_TIMEOUT', error: guidance });
   }, 30_000);
 
   it('reports a client.org() target outside the grant as PERMISSION', async () => {

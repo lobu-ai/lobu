@@ -207,6 +207,8 @@ lobu memory run search_memory '{"query":"Acme"}' --org <org-slug>
 
 Use `search_memory` first when the user asks about a specific entity or workspace memory. Use `save_memory` to persist durable memory. To update existing knowledge, search first, then save with `supersedes_event_id` so the old row is tombstoned rather than deleted.
 
+Read a long time range in bounded windows: call `knowledge.read` once per window (for example month by month) with `since`/`until` and a modest `limit`, and finish each window's pages before starting the next. A read that fails with `UPSTREAM_TIMEOUT` is retryable, but not as the same call: retry it with a narrower window or a smaller `limit`. When a page's `hints` say the search was partial, retry that page, and narrow its window if it stays partial.
+
 ### Answering questions about a record
 
 Recent events can contain only counters or timestamp updates; a relevant linked record may hold the investigation, decision, or outcome. Use the existing read APIs to gather that context:

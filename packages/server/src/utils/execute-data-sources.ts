@@ -17,10 +17,11 @@
 
 import { Dialect, ast, parse as parseSql } from '@polyglot-sql/sdk';
 import { type DbClient, pgTextArray } from '../db/client';
-import { boundedQuery, readQueryFailureMessage } from './bounded-read';
+import { boundedQuery, classifyReadQueryFailure, readQueryFailureMessage } from './bounded-read';
 import { QUERY_SQL_STATEMENT_TIMEOUT_MS } from './content-read-bounds';
-import { ToolUserError } from './errors';
+import { ToolUserError, toolErrorHttpStatus } from './errors';
 import logger from './logger';
+import { isQueryCanceled } from './pg-errors';
 import {
   compileConnectionFkVisibility,
   compileConnectionRowVisibility,
@@ -1348,6 +1349,12 @@ export async function executeDataSources(
         results[name] = Array.isArray(rows) ? rows.slice(0, rowLimit) : [];
       } catch (err) {
 		if (options?.throwOnError) {
+			// A source Postgres stopped at its time cap is the retryable timeout
+			// every boundary reports, not a row-value fault to look for in casts.
+			if (isQueryCanceled(err)) {
+				const timeout = classifyReadQueryFailure(err);
+				throw new ToolUserError(`Data source '${name}' failed: ${timeout.message}`, toolErrorHttpStatus(timeout.code), timeout.code);
+			}
 			throw new Error(`Data source '${name}' failed: ${readQueryFailureMessage(err)}`);
 		}
         logger.warn(
