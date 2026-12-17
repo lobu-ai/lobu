@@ -490,7 +490,9 @@ function formatSourceEntityTypes(coverage: any): string {
   for (const type of types) {
     md += `- \`${type.entity_type}\` (${type.display_name}), workspace \`${type.workspace_slug}\`, name search: ${type.name_search}\n`;
   }
-  if (coverage.more_source_entity_types) md += '- More live entity types are available\n';
+  if (coverage.more_source_entity_types) {
+    md += '- This list is shortened. Use `client.entitySchema.listTypes()` in the workspace to see the rest.\n';
+  }
   return `${md}\n`;
 }
 
@@ -517,10 +519,10 @@ function formatContentSnippets(content: any[]): string {
 
   for (const item of content) {
     const title = item.title || '(untitled)';
-    const sim =
-      item.similarity != null ? ` (similarity: ${Number(item.similarity).toFixed(2)})` : '';
-
-    md += `### ${title}${sim}\n`;
+    const scores = [];
+    if (item.match_score != null) scores.push(`score ${Number(item.match_score).toFixed(3)}`);
+    if (item.similarity != null) scores.push(`similarity ${Number(item.similarity).toFixed(3)}`);
+    md += `### ${title}${scores.length ? ` (${scores.join(', ')})` : ''}\n`;
     if (item.platform) md += `**Platform**: ${item.platform}`;
     if (item.author_name) md += ` | **Author**: ${item.author_name}`;
     if (item.occurred_at) md += ` | **Date**: ${new Date(item.occurred_at).toLocaleDateString()}`;

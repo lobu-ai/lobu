@@ -415,6 +415,28 @@ describe('activity feed queries stay organization-bounded', () => {
     }
   });
 
+  it('shares substring capacity across a burst without losing substring-only hits', async () => {
+    const sql = capturingClient(getTestDb(), [], (query) =>
+      query.replace(
+        /WHERE ([a-z]+\.payload_text ILIKE)/,
+        'WHERE (SELECT pg_sleep(0.6)) IS NOT NULL AND $1'
+      )
+    );
+    const results = await Promise.all(Array.from({ length: SUBSTRING_RECALL_SLOTS * 2 }, () =>
+      searchContentBySingleQuery(sql, 'corp', {
+        organization_id: feedOrgId,
+        sort_by: 'score',
+        limit: 10,
+        approximate_candidate_search: true,
+        query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+      })
+    ));
+    for (const result of results) {
+      expect(result.partial_recall).not.toBe(true);
+      expect(result.content.map((row) => row.origin_id).sort()).toEqual(['own-1', 'own-2', 'own-3', 'own-4']);
+    }
+  });
+
   it('returns keyword candidates when PostgreSQL cancels substring retrieval', async () => {
     const sql = capturingClient(getTestDb(), [], (query) =>
       query.replace(

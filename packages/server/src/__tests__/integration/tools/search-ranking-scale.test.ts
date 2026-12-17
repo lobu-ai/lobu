@@ -1,7 +1,7 @@
 /**
  * Content ranking keeps text rank in [0, 1] before blending it with cosine similarity.
  *
- * combined_score weights text 0.4 and similarity 0.6. Text rank adds up the
+ * combined_score weights text 0.7 and similarity 0.3. Text rank adds up the
  * query words a row holds, each weighed by how few rows hold it, on a fixed
  * scale below 1. A term repeated through a long body must not outscore a
  * strong semantic match, a row with no embedding must not outrank an embedded
@@ -11,6 +11,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { formatToolResult } from '../../../formatting/markdown-formatter';
 import type { ToolContext } from '../../../tools/registry';
 import { search } from '../../../tools/search';
 import { searchContentByText } from '../../../utils/content-search';
@@ -261,6 +262,46 @@ describe('content search ranking scale', () => {
       expect(Number(unembedded!.combined_score)).toBe(0);
     }
   );
+
+  it('keeps captured typing out of answers and available for explicit history reads', async () => {
+    const query = 'gannet transfer process';
+    const common = {
+      organizationId: orgId, entityIds: [entityId], connectorKey: 'ranking-scale-connector',
+      connectionId, embeddingModel: MODEL, embedding: vec({ 7: 1 }),
+      semanticType: 'watch_observation', originType: 'watch_observation',
+      content: query, title: 'Field activity',
+    };
+    const typed = await insertEvent({
+      ...common, originId: 'typed', metadata: { source: 'chrome_watch', event_type: 'input' },
+    });
+    const submit = await insertEvent({
+      ...common, originId: 'submitted', content: 'Gannet confirmation',
+      metadata: { source: 'chrome_watch', event_type: 'submit' },
+    });
+    await seed('answer', 'Gannet', 'Transfers must be reviewed.', vec({ 7: 1 }), 'decision');
+    const result = await search({ query, query_embedding: common.embedding }, {} as Parameters<typeof search>[1], ctx);
+    const answers = result.content?.map(hit => hit.id);
+    expect(answers).toContain(ids.answer);
+    expect(answers).toContain(submit.id);
+    expect(answers).not.toContain(typed.id);
+    const markdown = formatToolResult('search_memory', result, { includeRawJson: false });
+    const answer = result.content!.find(hit => hit.id === ids.answer)!;
+    expect(markdown).toContain(answer.match_score.toFixed(3));
+    // General knowledge reads can still find the event, but copying the
+    // query into a field must not earn its exact-phrase bonus.
+    for (const [embedding, candidate] of [[common.embedding, true], [common.embedding, false], [null, false]] as const) {
+      const rows = await rank(query, embedding, candidate);
+      const capture = rows.find(row => Number(row.id) === typed.id);
+      expect(capture).toBeDefined();
+      expect(Number(capture!.text_rank)).toBeLessThan(0.5);
+    }
+    const history = await searchContentByText(query, {
+      organization_id: orgId, semantic_type: 'watch_observation', sort_by: 'score',
+      query_embedding: common.embedding, approximate_candidate_search: true,
+    });
+    expect(Number(history.content[0]?.id)).toBe(typed.id);
+    expect(Number(history.content[0]?.text_rank)).toBeGreaterThanOrEqual(0.5);
+  });
 
   it('recalls a saved decision linking two names through a full pool of single-name hits', async () => {
     const query = 'Corvella acquisition Nerith';
