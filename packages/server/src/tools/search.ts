@@ -11,6 +11,7 @@ import { type EntityReadRestrictions, eventReadPolicySql, entityReadPolicySql, e
 import { EntityIdentitySchema, type EntityIdentity } from '@lobu/core/contracts/tools/manage-entity';
 import { attachEntityIdentities, identityRootIdSql } from '../utils/entity-identity';
 import { buildConnectionVisibilityClause } from '../utils/content-search/visibility';
+import { FederatedPhrase } from '../utils/content-search/search-path';
 import { type Static, Type } from '@sinclair/typebox';
 import {
   hasRequiredMcpScope,
@@ -463,6 +464,7 @@ function withRecall<T extends UnifiedSearchResult>(
 
 interface WorkspaceSearchExecution {
   workspaceSlug: string;
+  federatedPhrase?: FederatedPhrase;
   recallQueryEmbedding?: number[];
   /** The federation layer already attempted embedding generation once. */
   preventShardEmbeddingGeneration?: boolean;
@@ -1517,13 +1519,15 @@ async function fetchContentSnippets(
   excludeWorkspaceAudit?: boolean,
   excludeOperationalTrail?: boolean,
   entityId?: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  federatedPhrase?: FederatedPhrase
 ): Promise<{ snippets: ContentSnippet[]; queryEmbeddingUnavailable: boolean; partialRecall: boolean }> {
   const result = await searchContentByText(
     query,
     {
       organization_id: gate.organizationId,
       signal,
+      federatedPhrase,
       ...(entityId != null && { entity_id: entityId }),
       ...(excludeWorkspaceAudit && { exclude_workspace_audit: true }),
       ...(excludeOperationalTrail && { exclude_operational_trail: true }),
@@ -1777,6 +1781,7 @@ async function fetchConversationSnippets(
 
 export interface RecallContext {
   query: string | null;
+  federatedPhrase?: FederatedPhrase;
   signal?: AbortSignal;
   /** Memory-scope filter for events content — the caller-supplied agent_id arg.
    * This is a CONTENT filter (which agent's memory), NOT a gate field; the
@@ -2136,7 +2141,8 @@ export async function gatherLocalRecall(
     ctx.excludeWorkspaceAudit,
     ctx.excludeOperationalTrail,
     ctx.entityId,
-    ctx.signal
+    ctx.signal,
+    ctx.federatedPhrase
   );
   const conversationPromise = shouldSearchConversation
     ? fetchConversationSnippets(gate, ctx.workspaceSlug, ctx.query as string, ctx.contentLimit)
@@ -2301,6 +2307,12 @@ async function searchImpl(
         )
       : null;
 
+  // Short, common literals are likely to fill the shared window. Keep those
+  // on the per-workspace path, with no speculative query ahead of it.
+  const phrase = args.query?.trim();
+  const federatedPhrase = targets.length > 1 && phrase && phrase.length >= 16
+    ? new FederatedPhrase(phrase, targets.map(target => target.id))
+    : undefined;
   const settled = await settleWithConcurrency(
     targets,
     FEDERATED_SEARCH_CONCURRENCY,
@@ -2326,6 +2338,7 @@ async function searchImpl(
         },
         {
           workspaceSlug: target.slug,
+          federatedPhrase,
           recallQueryEmbedding: sharedEmbedding.embedding,
           preventShardEmbeddingGeneration: sharedEmbedding.attempted,
           queryEmbeddingUnavailable: sharedEmbedding.attempted && !sharedEmbedding.embedding,
@@ -2514,6 +2527,7 @@ async function searchWorkspaceImpl(
       ? gatherLocalRecall(connectionScope, {
           query: args.query ?? null,
           signal: ctx.abortSignal,
+          federatedPhrase: execution.federatedPhrase,
           contentAgentId: agentIdScope,
           contentLimit,
           // Federation owns the single embedding attempt. When it already ran

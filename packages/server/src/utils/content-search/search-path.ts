@@ -143,13 +143,13 @@ export async function runBoundedRecallQuery(
   }
 }
 
-async function readSubstringCandidates(
+async function readSubstringCandidates<T extends { id: string } = { id: string }>(
   sql: DbClient,
   query: string,
   params: unknown[],
   signal: AbortSignal,
   remainingMs: number
-): Promise<string[] | null> {
+): Promise<T[] | null> {
   const statementTimeoutMs = Math.min(remainingMs, SUBSTRING_RECALL_TIMEOUT_MS);
   // Keep the same per-scan cap and overall deadline. At most two waves
   // (2.4s of the 6s budget) can precede keyword and vector ranking.
@@ -166,7 +166,7 @@ async function readSubstringCandidates(
         LIMIT 1
       `), substringSignal);
       if (admitted.length === 0) return null;
-      return cancellable(tx.unsafe<{ id: string }>(query, params), substringSignal);
+      return cancellable(tx.unsafe<T>(query, params), substringSignal);
     });
     let rows = await tryRead();
     for (const waitMs of SUBSTRING_ADMISSION_DELAYS_MS) {
@@ -175,7 +175,7 @@ async function readSubstringCandidates(
       await delay(waitMs, undefined, { signal: substringSignal });
       rows = await tryRead();
     }
-    if (rows !== null) return rows.map(({ id }) => id);
+    if (rows !== null) return rows;
     skipped = 'busy';
   } catch (error) {
     signal.throwIfAborted();
@@ -186,6 +186,54 @@ async function readSubstringCandidates(
   }
   incrementCounter('lobu_recall_substring_skipped_total', { reason: skipped });
   return null;
+}
+
+function literalMatch(alias: string, param: string): string {
+  return `${alias}.payload_text ILIKE '%' || replace(replace(replace(${param}, '!', '!!'), '%', '!%'), '_', '!_') || '%' ESCAPE '!'`;
+}
+
+// Keep the full check off GIN when using a narrower index condition. It
+// must still run before LIMIT, including on the shared index scan.
+function phraseMatch(probeParam?: string): string {
+  const literal = literalMatch('f', '$1');
+  return probeParam ? `${literalMatch('f', probeParam)} AND (${literal}) IS TRUE` : literal;
+}
+
+type PhraseHit = { id: string; organization_id: string };
+
+/**
+ * One request, one phrase. GIN indexes payload_text globally: on a measured
+ * question each workspace read the same 994 index hits, even for zero matches.
+ * Only share the index candidates. Each workspace still checks every filter
+ * (including connection and resource visibility) in matched_ids before ranking.
+ */
+export class FederatedPhrase {
+  private pending?: Promise<PhraseHit[] | null>;
+
+  constructor(private readonly query: string, private readonly organizationIds: string[]) {}
+
+  async candidates(
+    sql: DbClient, query: string, organizationId: string, probe: string | undefined,
+    signal: AbortSignal, remainingMs: number
+  ): Promise<string[] | null | undefined> {
+    if (query !== this.query || !this.organizationIds.includes(organizationId)) return undefined;
+    this.pending ??= readSubstringCandidates<PhraseHit>(
+      sql,
+      `SELECT f.id::text, f.organization_id FROM current_event_records f
+       WHERE ${phraseMatch(probe ? '$3' : undefined)}
+         AND f.organization_id = ANY($2::text[])
+       LIMIT ${CANDIDATE_VECTOR_LIMIT + 1}`,
+      [query, pgTextArray(this.organizationIds), ...(probe ? [probe] : [])],
+      signal, remainingMs
+    );
+    const rows = await this.pending;
+    signal.throwIfAborted();
+    if (rows === null) return null;
+    // Overflow cannot be used as a per-workspace cap: another workspace or
+    // hidden rows could have filled it. Run the original scoped lookup.
+    if (rows.length > CANDIDATE_VECTOR_LIMIT) return undefined;
+    return rows.filter(row => row.organization_id === organizationId).map(row => row.id);
+  }
 }
 
 /**
@@ -611,9 +659,9 @@ export async function searchContentBySingleQuery(
   // it verbatim, and the trigram scan reads every trigram's matches to say so.
   // Escape user text before adding the surrounding wildcards. Use ! as the
   // escape character so backslashes in the query are also literal.
-  const substringMatchFor = (alias: string, param = '$1') =>
+  const substringMatchFor = (alias: string) =>
     trimmedQuery.length <= SUBSTRING_QUERY_MAX_CHARS
-      ? `${alias}.payload_text ILIKE '%' || replace(replace(replace(${param}, '!', '!!'), '%', '!%'), '_', '!_') || '%' ESCAPE '!'`
+      ? literalMatch(alias, '$1')
       : 'false';
   // Guard ILIKE/tsquery on non-empty $1 so an embedding-only call (trimmedQuery='')
   // doesn't degenerate to ILIKE '%%' (matches everything) — we want the vector
@@ -674,7 +722,10 @@ export async function searchContentBySingleQuery(
   // Each query word adds its rank in the row, weighted by how few rows hold
   // the word next to the query's rarest word: a name or a number most rows
   // lack counts in full, a word most of them share for little. The sum is
-  // bounded with sum / (sum + KEYWORD_RANK_HALF).
+  // bounded with sum / (sum + KEYWORD_RANK_HALF). Give half the keyword
+  // credit for strength and half in proportion to distinct terms matched.
+  // A short title repeating one word cannot earn the full multi-term score.
+  // Single-term searches, complete matches and vector scores are unchanged.
   // The word weights are counted on at most KEYWORD_STATISTICS_ROWS rows spread
   // over the id space, which keeps that pass constant while every row is still
   // ranked. OFFSET 0 keeps each subquery from being flattened into its
@@ -705,14 +756,16 @@ export async function searchContentBySingleQuery(
       ),
       ${target} AS (
         SELECT ranked.*,
-          COALESCE(ranked.keyword_score / (ranked.keyword_score + ${KEYWORD_RANK_HALF}), 0) AS keyword_rank
+          COALESCE(ranked.keyword_score / (ranked.keyword_score + ${KEYWORD_RANK_HALF})
+            * (0.5 + 0.5 * ranked.term_coverage), 0) AS keyword_rank
         FROM (
-          SELECT src.*,
-            CASE WHEN src.search_tsv IS NOT NULL THEN (
-              SELECT SUM(qw.weight * ts_rank(src.search_tsv, qw.query, ${lengthNormalization}))
-              FROM query_words qw
-            ) END AS keyword_score
+          SELECT src.*, terms.keyword_score, terms.term_coverage
           FROM ${source} src
+          CROSS JOIN LATERAL (
+            SELECT SUM(qw.weight * ts_rank(src.search_tsv, qw.query, ${lengthNormalization})) AS keyword_score,
+              AVG((src.search_tsv @@ qw.query)::int)::float8 AS term_coverage
+            FROM query_words qw
+          ) terms
           OFFSET 0
         ) ranked
       )`;
@@ -925,12 +978,7 @@ export async function searchContentBySingleQuery(
       // filtered bitmap/index access before the same newest-id candidate cap.
       if (hasSubstringCandidates) {
         // Keep bigint identifiers exact as they round-trip through the JS client.
-        // IS TRUE keeps the second comparison a heap recheck instead of a
-        // second GIN probe. Recheck before sorting or capping the results.
-        const literal = substringMatchFor('f');
-        const match = queryTsqueries.substringProbe
-          ? `${substringMatchFor('f', `$${baseParamIdx}`)} AND (${literal}) IS TRUE`
-          : literal;
+        const match = phraseMatch(queryTsqueries.substringProbe ? `$${baseParamIdx}` : undefined);
         substringCandidateSql = textCandidates('f.id::text', match, 'f.id + 0 DESC');
         const substringParamIdx = tsqueryParamIdx + (fulltextTsquery === null ? 0 : 1);
         branches.push(`SELECT unnest($${substringParamIdx}::bigint[]) AS id`);
@@ -1236,12 +1284,18 @@ export async function searchContentBySingleQuery(
   if (fulltextTsquery !== null) queryParams.push(fulltextTsquery);
   let partialRecall = false;
   if (substringCandidateSql && recallSignal) {
-    const substringParams = queryParams.slice(0, baseParamIdx - 1);
-    if (queryTsqueries.substringProbe) substringParams.push(queryTsqueries.substringProbe);
-    const ids = await readSubstringCandidates(
-      sql, substringCandidateSql, substringParams,
-      recallSignal, remainingRecallMs()
+    const probe = queryTsqueries.substringProbe;
+    let ids = await options.federatedPhrase?.candidates(
+      sql, trimmedQuery, options.organization_id!, probe, recallSignal, remainingRecallMs()
     );
+    if (ids === undefined) {
+      const substringParams = queryParams.slice(0, baseParamIdx - 1);
+      if (probe) substringParams.push(probe);
+      const rows = await readSubstringCandidates(
+        sql, substringCandidateSql, substringParams, recallSignal, remainingRecallMs()
+      );
+      ids = rows?.map(row => row.id) ?? null;
+    }
     partialRecall = ids === null;
     queryParams.push(pgTextArray(ids ?? []));
   }

@@ -3,6 +3,7 @@
  */
 
 import type { ClassificationFilter } from '../content-query-filters';
+import type { FederatedPhrase } from './search-path';
 import type { McpActivityScope } from './sql-fragments';
 
 /**
@@ -139,6 +140,8 @@ export interface ContentSearchOptions {
   // recall timeout. Its size is not a match count: never combine it with a
   // user-visible total.
   approximate_candidate_search?: boolean;
+  /** Request-local index candidates for federated search_memory only. */
+  federatedPhrase?: FederatedPhrase;
   /** Internal search_memory projection, computed only for the final result rows.
    *  Does not change matching, ranking, or the bounded payload_text field. */
   include_recall_snippet?: boolean;

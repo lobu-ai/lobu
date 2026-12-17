@@ -20,7 +20,7 @@ import { getContent } from '../../../tools/get_content';
 import type { ToolContext } from '../../../tools/registry';
 import { SUBSTRING_RECALL_LOCK_NAMESPACE, SUBSTRING_RECALL_SLOTS } from '../../../utils/content-search/fts';
 import { listContentInternal } from '../../../utils/content-search/list-path';
-import { runBoundedRecallQuery, searchContentBySingleQuery, selectQueryTsqueries } from '../../../utils/content-search/search-path';
+import { FederatedPhrase, runBoundedRecallQuery, searchContentBySingleQuery, selectQueryTsqueries } from '../../../utils/content-search/search-path';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -444,6 +444,35 @@ describe('activity feed queries stay organization-bounded', () => {
       candidateArm: true, read: (text, params) => runBoundedRecallQuery(sql, text, params),
     });
     expect(selection.substringProbe).toBe(core);
+  });
+
+  it('scans the phrase index once across workspaces, including later waves', async () => {
+    const db = getTestDb();
+    const orgs = await Promise.all(['A', 'B', 'C'].map(name =>
+      createTestOrganization({ name: 'Shared phrase ' + name })));
+    const query = 'the and for %_ where';
+    for (const org of orgs) {
+      await db`INSERT INTO events (organization_id, semantic_type, payload_text, origin_id)
+        VALUES (${org.id}, 'content', ${query.toUpperCase()}, 'phrase-' || ${org.id}::text),
+               (${org.id}, 'content', 'the and for XX where', 'wildcard')`;
+    }
+    const captured: CapturedQuery[] = [];
+    const sql = capturingClient(db, captured);
+    const shared = new FederatedPhrase(query, orgs.map(org => org.id));
+    const run = async (org: typeof orgs[number]) => {
+      const result = await searchContentBySingleQuery(sql, query, {
+        organization_id: org.id, sort_by: 'score', approximate_candidate_search: true,
+        federatedPhrase: shared,
+        query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+      });
+      expect(result.partial_recall).not.toBe(true);
+      expect(result.content.map(row => row.origin_id)).toEqual(['phrase-' + org.id]);
+    };
+    await Promise.all(orgs.slice(0, 2).map(run));
+    await run(orgs[2]);
+    const scans = captured.filter(c => c.query.includes('WHERE f.payload_text ILIKE'));
+    expect(scans.length).toBe(1);
+    expect(await runBoundedRecallQuery(sql, scans[0].query, scans[0].params)).toHaveLength(3);
   });
 
   it('shares substring capacity across a burst without losing substring-only hits', async () => {
