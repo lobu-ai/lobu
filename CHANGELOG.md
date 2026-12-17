@@ -26,6 +26,86 @@ upgrading. Find them with `list_feeds` (`status: "paused"`) and resume each one
 you want with `update_feed` (`status: "active"`). Re-entering credentials
 through a connect link needs at least one enabled feed on the connection.
 
+## [28.1.0](https://github.com/lobu-ai/lobu/compare/lobu-v28.0.1...lobu-v28.1.0) (2026-12-17)
+
+
+### Features
+
+* **chrome:** STALE_REF and FIELD_NOT_EMPTY codes and an extension floor for gated ref inputs ([#5536](https://github.com/lobu-ai/lobu/issues/5536)) ([3670b3b](https://github.com/lobu-ai/lobu/commit/3670b3b748f07e352147aaf254c15586834b3bd8))
+* **connect:** add Gemini's one-click MCP connector install ([#5504](https://github.com/lobu-ai/lobu/issues/5504)) ([47da2b7](https://github.com/lobu-ai/lobu/commit/47da2b7c90227a6b99e3fefdd01d401515f5a84a))
+* **integrations:** add Zapier app with Save Memory, Find Memory and New Memory ([#5505](https://github.com/lobu-ai/lobu/issues/5505)) ([32a18dd](https://github.com/lobu-ai/lobu/commit/32a18ddda411143f2c8c2e9fac14d94c8c671b24))
+* **integrations:** ship the Zapier app without the New Memory trigger ([#5523](https://github.com/lobu-ai/lobu/issues/5523)) ([5264ce3](https://github.com/lobu-ai/lobu/commit/5264ce36579fe3eaae3e3afa30ede556651e7157))
+* **knowledge:** list by stored time with sort_by created ([#5516](https://github.com/lobu-ai/lobu/issues/5516)) ([be849f3](https://github.com/lobu-ai/lobu/commit/be849f31a5c7e570a23ddea21b0d3c67ff9608a4))
+* **mcp:** send approved feedback through the existing issue inbox ([#5482](https://github.com/lobu-ai/lobu/issues/5482)) ([759648f](https://github.com/lobu-ai/lobu/commit/759648fa9f13081dce0a2dd6dba19e8109fd01f9))
+* **policies:** expose workspace defaults for connector actions ([#5544](https://github.com/lobu-ai/lobu/issues/5544)) ([6105ff6](https://github.com/lobu-ai/lobu/commit/6105ff6bb2181e47502a489303b877d6c932a5ad))
+* **read_knowledge:** count matches only when include_total asks for it ([#5547](https://github.com/lobu-ai/lobu/issues/5547)) ([75a6a5e](https://github.com/lobu-ai/lobu/commit/75a6a5ef671114548553a49ff1e7404745437c78))
+* **review:** make Codex the default reviewer in every harness ([#5492](https://github.com/lobu-ai/lobu/issues/5492)) ([3a3db99](https://github.com/lobu-ai/lobu/commit/3a3db9971bb900f1608b82c2d7430f0e4a681954))
+* **search:** default the hybrid blend to 30% vector, 70% keyword ([#5526](https://github.com/lobu-ai/lobu/issues/5526)) ([c197991](https://github.com/lobu-ai/lobu/commit/c197991e140b43e7b88751401e14b2655a4c0884))
+* **search:** rank saved knowledge above a feed row with the same score ([#5550](https://github.com/lobu-ai/lobu/issues/5550)) ([75f4a36](https://github.com/lobu-ai/lobu/commit/75f4a3620094b7a7a327ac20287d69204a102251))
+* **server:** report per-workspace hit counts in federated search ([#5520](https://github.com/lobu-ai/lobu/issues/5520)) ([0a3477e](https://github.com/lobu-ai/lobu/commit/0a3477e02c8f920fe3926d8521883bec488ee9e4))
+
+
+### Bug Fixes
+
+* **automations:** attribute Automation-run MCP writes to their signed run ([#5478](https://github.com/lobu-ai/lobu/issues/5478)) ([1e1f162](https://github.com/lobu-ai/lobu/commit/1e1f162081506f5460566976bcdf7c5f6c92e671))
+* **automations:** reissue the exact device window after a provider quota failure ([#5537](https://github.com/lobu-ai/lobu/issues/5537)) ([9a65ad0](https://github.com/lobu-ai/lobu/commit/9a65ad0c61d4a17ac661d6d409142b4ac7d8cb59))
+* **chrome:** bump owletto so press_key into an iframe is pressed once ([#5486](https://github.com/lobu-ai/lobu/issues/5486)) ([8a0bc81](https://github.com/lobu-ai/lobu/commit/8a0bc81599254d8ebd70dc7f63728a518360eed1))
+* **chrome:** pin trusted background clicks for Calendar invitations ([#5540](https://github.com/lobu-ai/lobu/issues/5540)) ([c83c5f8](https://github.com/lobu-ai/lobu/commit/c83c5f81e6aa3ba089a263d33542b82c88efd451))
+* **cli:** keep the working session until forced login commits ([#5525](https://github.com/lobu-ai/lobu/issues/5525)) ([dbc7e28](https://github.com/lobu-ai/lobu/commit/dbc7e2885f875edfe7bc17ddd78af86e75eb8551))
+* **cli:** preserve the exact MCP resource for a saved context ([#5528](https://github.com/lobu-ai/lobu/issues/5528)) ([601b656](https://github.com/lobu-ai/lobu/commit/601b6561f486ffe9a57a27cba219ca5ca200ec03))
+* **cli:** prevent unpinned installs from selecting obsolete releases ([#5539](https://github.com/lobu-ai/lobu/issues/5539)) ([653cac8](https://github.com/lobu-ai/lobu/commit/653cac845194fcee008b80756768bb4859166944))
+* **cli:** use OS-assigned port in isPortFree test ([#5510](https://github.com/lobu-ai/lobu/issues/5510)) ([7960b16](https://github.com/lobu-ai/lobu/commit/7960b16bf9641d91ff99adf8aa9ec77766f1d95a))
+* **connectors:** bind X reply drafts to one composer on type_ref require_empty ([#5548](https://github.com/lobu-ai/lobu/issues/5548)) ([5dc5004](https://github.com/lobu-ai/lobu/commit/5dc500492116409ec9a5945465e752015d65ce3d))
+* **connectors:** refuse an existing X reply draft and key presses ([#5534](https://github.com/lobu-ai/lobu/issues/5534)) ([495aea7](https://github.com/lobu-ai/lobu/commit/495aea7438c89d9bafa58fb24b1259f30461a798))
+* **connectors:** target LinkedIn's current post composer ([#5533](https://github.com/lobu-ai/lobu/issues/5533)) ([aa771a5](https://github.com/lobu-ai/lobu/commit/aa771a526e4e9c7b5ad59bb7eb209b6c47624bce))
+* **device:** keep a Mac Automation run on its own Lobu session ([#5493](https://github.com/lobu-ai/lobu/issues/5493)) ([389218d](https://github.com/lobu-ai/lobu/commit/389218d86186659115c8df472fca3a47dd0cca78))
+* **events:** re-read an open event page only for writes that name its versions ([#5487](https://github.com/lobu-ai/lobu/issues/5487)) ([be6022a](https://github.com/lobu-ai/lobu/commit/be6022a7c324605d7bf096995c356b10533da3e2))
+* **examples:** bound production digest samples and long device reads ([#5500](https://github.com/lobu-ai/lobu/issues/5500)) ([b85d31f](https://github.com/lobu-ai/lobu/commit/b85d31ffad0590209458e03425c49db7369aaa4c))
+* **feeds:** scope feed reads to the caller workspace connection ([#5519](https://github.com/lobu-ai/lobu/issues/5519)) ([4717858](https://github.com/lobu-ai/lobu/commit/47178586ec9ab4c798bc4fe90a88cfb45743b4c5))
+* **gmail:** bind queued replies to one review by the mailbox owner ([#5535](https://github.com/lobu-ai/lobu/issues/5535)) ([91a382c](https://github.com/lobu-ai/lobu/commit/91a382cb84467d215a51ec4fc9e6062d0701946e))
+* **integrations:** run the Zapier app as a public OAuth client ([#5529](https://github.com/lobu-ai/lobu/issues/5529)) ([0a6a077](https://github.com/lobu-ai/lobu/commit/0a6a077d5ab2ca1090f91205c5922e006d4230e1))
+* **linkedin:** resolve Connect links pointing to the member profile ([#5497](https://github.com/lobu-ai/lobu/issues/5497)) ([7a19c8b](https://github.com/lobu-ai/lobu/commit/7a19c8b06c5cf0b583ac4c2fbed1628e256b7a64))
+* **lobu-team:** reuse tasks for identical reports in a triage window ([#5485](https://github.com/lobu-ai/lobu/issues/5485)) ([0dac0e8](https://github.com/lobu-ai/lobu/commit/0dac0e8d4c2aebab4cfc421021102a9e8483eb74))
+* **mac:** isolate ad-hoc app sign-in and worker permissions ([#5542](https://github.com/lobu-ai/lobu/issues/5542)) ([83ab8b4](https://github.com/lobu-ai/lobu/commit/83ab8b42fe6f96492bcb0424b6f398e51eb740f7))
+* **mcp:** allow operator-approved private MCP upstream hosts ([#5521](https://github.com/lobu-ai/lobu/issues/5521)) ([c1d70fe](https://github.com/lobu-ai/lobu/commit/c1d70fe0132f0b3587bf3da215600cfccaaf3a89))
+* **mcp:** challenge single OAuth tool scope denials over HTTP ([#5530](https://github.com/lobu-ai/lobu/issues/5530)) ([c55c220](https://github.com/lobu-ai/lobu/commit/c55c220308f8e4d52750d60fccc4b73c5d13aadb))
+* **mcp:** keep slow JSON POST responses alive through idle proxies ([#5499](https://github.com/lobu-ai/lobu/issues/5499)) ([efa74af](https://github.com/lobu-ai/lobu/commit/efa74af8e3bc2c62605cc9a8576876cc05240c7b))
+* **mcp:** keep the attention notice in the result's text block ([#5508](https://github.com/lobu-ai/lobu/issues/5508)) ([643fb2b](https://github.com/lobu-ai/lobu/commit/643fb2ba29898a63540b6d90bc69ae2cf2daf0e5))
+* **memory:** keep multi-term saved evidence in bounded recall ([#5498](https://github.com/lobu-ai/lobu/issues/5498)) ([3822ed2](https://github.com/lobu-ai/lobu/commit/3822ed23d72b2c61ae6bb64c7a95bb4328226e15))
+* **memory:** stop writing passage vectors for long sources ([#5495](https://github.com/lobu-ai/lobu/issues/5495)) ([97cb8cb](https://github.com/lobu-ai/lobu/commit/97cb8cb72b28d8314f79e9d14bb69a5cd24ca4e1))
+* **oauth:** accept a token response that omits scope as the requested grant ([#5501](https://github.com/lobu-ai/lobu/issues/5501)) ([f4b6e0c](https://github.com/lobu-ai/lobu/commit/f4b6e0c6260a0dffb665fc692de89f2219ab75a5))
+* **oauth:** report a sign-in that does not end active as failed ([#5502](https://github.com/lobu-ai/lobu/issues/5502)) ([eb9d9d9](https://github.com/lobu-ai/lobu/commit/eb9d9d90b888a25d85ea56bca4a15a95f7048c06))
+* **public-pages:** keep the change log from readers outside the workspace ([#5507](https://github.com/lobu-ai/lobu/issues/5507)) ([d40c464](https://github.com/lobu-ai/lobu/commit/d40c464c225e6b8c3b669182e50fadafdfaf9eda))
+* **read_knowledge:** rank a bounded pool when a relevance search declines the total ([#5531](https://github.com/lobu-ai/lobu/issues/5531)) ([3bc882f](https://github.com/lobu-ai/lobu/commit/3bc882f30952eb1bc92a39c8d93cfd3a920af5cc))
+* **read_knowledge:** return keyword and vector hits when substring retrieval is skipped ([#5549](https://github.com/lobu-ai/lobu/issues/5549)) ([836a59a](https://github.com/lobu-ai/lobu/commit/836a59a373f1966d1d25331d209bde7f36140af1))
+* **recall:** search an Automation run's memory by its event and instructions ([#5532](https://github.com/lobu-ai/lobu/issues/5532)) ([6ab33bf](https://github.com/lobu-ai/lobu/commit/6ab33bf1dba77d6b496d9311e0b5c6261bb31a91))
+* replace Owletto with Lobu in user-facing app text ([#5515](https://github.com/lobu-ai/lobu/issues/5515)) ([19f42f9](https://github.com/lobu-ai/lobu/commit/19f42f9c71faf632454de44fa52d6dbb6ebe13f3))
+* **schedules:** run scheduled wakes on the agent default model and report ones that cannot run ([#5522](https://github.com/lobu-ai/lobu/issues/5522)) ([0a14bbd](https://github.com/lobu-ai/lobu/commit/0a14bbdc7b0f675588746292089dfa74fd6be299))
+* **search:** apply length normalization to text-only ranking ([#5480](https://github.com/lobu-ai/lobu/issues/5480)) ([6540a90](https://github.com/lobu-ai/lobu/commit/6540a904f1e2e69615fbd127de8fc6c45edd5d5e))
+* **search:** avoid scanning unrelated payloads for exact hybrid totals ([#5552](https://github.com/lobu-ai/lobu/issues/5552)) ([6404694](https://github.com/lobu-ai/lobu/commit/6404694f481883196b0b417647c66d7b1e819079))
+* **search:** bound workspace searches by the indexed occurrence window ([#5554](https://github.com/lobu-ai/lobu/issues/5554)) ([f941067](https://github.com/lobu-ai/lobu/commit/f941067fac83594aa3490c91d7ea1716b6c75174))
+* **search:** collapse text-less recall rows that share a title and a link ([#5559](https://github.com/lobu-ai/lobu/issues/5559)) ([3b0cd5c](https://github.com/lobu-ai/lobu/commit/3b0cd5c7d8a847165debd17391f9ff5b2f67d67a))
+* **search:** isolate phrase lookup failures and filter weak entity suggestions ([#5563](https://github.com/lobu-ai/lobu/issues/5563)) ([ce48565](https://github.com/lobu-ai/lobu/commit/ce4856593c5fd8f6118ba4d2db459acecc24b8f4))
+* **search:** preserve recall under contention and rank evidence ahead of typed queries ([#5560](https://github.com/lobu-ai/lobu/issues/5560)) ([61ed4af](https://github.com/lobu-ai/lobu/commit/61ed4af23f6217b7cc8b969c4e2f30bcf65f84e7))
+* **search:** require a matching word in inferred multiword names ([#5564](https://github.com/lobu-ai/lobu/issues/5564)) ([67da14b](https://github.com/lobu-ai/lobu/commit/67da14be4c3f48a4929cdd5e3f37393a03854117))
+* **search:** score current vectors directly in counted searches ([#5553](https://github.com/lobu-ai/lobu/issues/5553)) ([b5ac554](https://github.com/lobu-ai/lobu/commit/b5ac554b5af339415b2c1604f01b998ffa7d6723))
+* **search:** separate live type limits from incomplete recall and narrow long phrase scans ([#5561](https://github.com/lobu-ai/lobu/issues/5561)) ([acc8fc1](https://github.com/lobu-ai/lobu/commit/acc8fc1b4e5254ee30b3a6674b6cacd35aff4a87))
+* **search:** share concurrent identical knowledge reads within query_sdk ([#5565](https://github.com/lobu-ai/lobu/issues/5565)) ([1de4d33](https://github.com/lobu-ai/lobu/commit/1de4d3300afdebc2d24cfb0b40de677a4112f09b))
+* **search:** share federated phrase candidates and reward matched query terms ([#5562](https://github.com/lobu-ai/lobu/issues/5562)) ([58e4765](https://github.com/lobu-ai/lobu/commit/58e4765c85d0055353beddab0629d082959a6b4c))
+* **server:** fold attached text notes into the result text block ([#5511](https://github.com/lobu-ai/lobu/issues/5511)) ([3647a0b](https://github.com/lobu-ai/lobu/commit/3647a0bdbbedd42996f0c495c42c1ea561043426))
+* **server:** rank cross-workspace connector hits by relevance ([#5512](https://github.com/lobu-ai/lobu/issues/5512)) ([48eb9cd](https://github.com/lobu-ai/lobu/commit/48eb9cd240b99c26b94b50c8b2556d2b075ad063))
+* **server:** store a split emoji instead of failing the jsonb write ([#5503](https://github.com/lobu-ai/lobu/issues/5503)) ([4f25809](https://github.com/lobu-ai/lobu/commit/4f25809789dce9bff586a1011ed2b7c13fc3352a))
+* **smoke:** distinguish MCP challenges from edge blocks across gateway hosts ([#5483](https://github.com/lobu-ai/lobu/issues/5483)) ([3906579](https://github.com/lobu-ai/lobu/commit/3906579c8a3c49d17ff18cc8206589322453ff5b))
+* **telemetry:** exclude disposable CI and smoke databases from install reports ([#5481](https://github.com/lobu-ai/lobu/issues/5481)) ([296c073](https://github.com/lobu-ai/lobu/commit/296c073ff7b57da6440b3f2093eb37998f17a23b))
+
+
+### Performance Improvements
+
+* **search:** account for vector scoring cost in counted workspace queries ([#5557](https://github.com/lobu-ai/lobu/issues/5557)) ([e27322a](https://github.com/lobu-ai/lobu/commit/e27322a8a54863c792502e9b24d82f959d567c1e))
+* **search:** cover event visibility checks for exact hybrid totals ([#5555](https://github.com/lobu-ai/lobu/issues/5555)) ([07becbb](https://github.com/lobu-ai/lobu/commit/07becbb03223a7002cdf5cab520a8aacee9033d0))
+* **search:** let PostgreSQL workers score exact vector matches ([#5556](https://github.com/lobu-ai/lobu/issues/5556)) ([ff5979c](https://github.com/lobu-ai/lobu/commit/ff5979c080dc2c43d01a37d6bb29972f731c8ddc))
+* **server:** batch ordered fuzzy entity lookups in search_memory ([#5489](https://github.com/lobu-ai/lobu/issues/5489)) ([eb429a5](https://github.com/lobu-ai/lobu/commit/eb429a52d1984bdb2d4e7c8e677fd1051d5ddc42))
+
 ## [28.0.1](https://github.com/lobu-ai/lobu/compare/lobu-v28.0.0...lobu-v28.0.1) (2026-12-13)
 
 
