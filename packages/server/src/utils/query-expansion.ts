@@ -53,7 +53,7 @@ export function expandSearchQueries(
   const queries: string[] = [prompt.trim()];
   const namePhrases = new Set<string>();
 
-  const properNounMatches = prompt.matchAll(/\b(?:[A-Z][a-z0-9]+(?:\s+[A-Z][a-z0-9]+){0,3})\b/g);
+  const properNounMatches = prompt.matchAll(/\b[A-Z][a-z0-9]+(?:\s+[A-Z][a-z0-9]+|-[A-Za-z0-9]+){0,3}\b/g);
   for (const { 0: match, index } of properNounMatches) {
     if (QUESTION_WORDS.has(match.toLowerCase())) continue;
     queries.push(match);

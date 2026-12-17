@@ -845,10 +845,10 @@ describe('search_memory direct OAuth workspace federation', () => {
       ) VALUES (${orgA.id}, ${phoneOwner.id}, 'phone', '9876543210', 'test:fixture')
     `;
 
-    const matchNames = async (query: string) =>
+    const matchNames = async (query: string, minSimilarity?: number) =>
       (
         await search(
-          { query, workspace: orgA.slug, include_content: false, limit: 10 },
+          { query, min_similarity: minSimilarity, workspace: orgA.slug, include_content: false, limit: 10 },
           {} as Env,
           context()
         )
@@ -864,17 +864,26 @@ describe('search_memory direct OAuth workspace federation', () => {
     expect(await matchNames('Halvorsen')).toEqual([named.name]);
     expect(await matchNames('Halvorsen Frieght')).toEqual([named.name]);
     expect(await matchNames('what did we promise Halvorsen Freight')).toEqual([named.name]);
+    for (const query of [
+      'what did we promise Halvorsen Frieght about delivery next quarter',
+      'what did we promise halvorsen frieght about delivery next quarter',
+    ]) {
+      expect(await matchNames(query)).toEqual([named.name]);
+      expect(await matchNames(query, 0.7)).toEqual([]);
+    }
     expect(await matchNames('what did we promise Halvorsen')).toEqual([named.name]);
     expect(await matchNames('who is 9876543210')).toEqual([phoneOwner.name]);
 
     // A loose word from a longer question is not a name. Exercise substring,
     // full-text and fuzzy matches, including records from a public catalog.
     await createTestEntity({ name: 'AutoIndex', organization_id: catalog.id });
+    await createTestEntity({ name: 'AutoBot', organization_id: orgA.id });
     await createTestEntity({ name: 'Decide next steps on repairs', organization_id: orgA.id });
     await createTestEntity({ name: 'Coastal Mail', organization_id: orgA.id });
     const incidental = await createTestEntity({ name: 'Cobalt', organization_id: orgA.id });
     await getTestDb()`UPDATE entities SET content = 'dispatcher' WHERE id = ${incidental.id}`;
     expect(await matchNames('how does the auto-fix dispatcher work')).toEqual([]);
+    expect(await matchNames('How does the Auto-Fix dispatcher work')).toEqual([]);
     expect(await matchNames('what did we decide about search ranking')).toEqual([]);
     expect(await matchNames('mail triage spam handling')).toEqual([]);
     expect(await matchNames('Mail triage spam handling')).toEqual([]);

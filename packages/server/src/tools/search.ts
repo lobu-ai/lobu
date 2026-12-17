@@ -2865,19 +2865,21 @@ async function queryEntities(
       // identifier arms are explicit evidence and stay ungated.
       const wordsCoveredSql = (words: string, text: string) =>
         `NOT EXISTS (SELECT 1 FROM unnest(tsvector_to_array(to_tsvector('simple', ${words}))) AS term(word) WHERE word_similarity(term.word, LOWER(${text})) < $${minSimParamIdx}::numeric)`;
-      const namedByQuerySql = `(${wordsCoveredSql('e.name', querySql)} OR ${wordsCoveredSql(querySql, 'e.name')})`;
+      const coversQuery = wordsCoveredSql(querySql, 'e.name');
+      const namedByQuerySql = `(${wordsCoveredSql('e.name', querySql)} OR ${coversQuery})`;
       const tsQuery = variantsIdx ? 'parsed.tsquery' : `websearch_to_tsquery('english', ${querySql})`;
       const substring = `strpos(LOWER(e.name), ${lowerQuery}) > 0`;
+      const similar = `similarity(LOWER(e.name), ${lowerQuery}) > $${minSimParamIdx}::numeric`;
       const fullMatch = `(${substring} OR e.content_tsv @@ ${tsQuery}
-        OR (similarity(LOWER(e.name), ${lowerQuery}) > $${minSimParamIdx}::numeric AND ${namedByQuerySql}))`;
+        OR (${similar} AND ${namedByQuerySql}))`;
       // Only the original query can match free text or a name fragment.
-      // A shortened phrase must occur as whole words in the name. A loose
-      // token such as "auto" in a question about auto-fix cannot match
-      // "AutoIndex" or an incidental mention in a description.
+      // An extracted phrase can contain typos, but the name must account
+      // for every word. Matching "auto" alone cannot explain "auto fix".
       const match = variantsIdx
         ? `CASE WHEN variant.position = 1 THEN ${fullMatch}
              WHEN variant.term = ANY($${addParam(pgTextArray(namePhrases))}::text[]) THEN
-               ${substring} AND strict_word_similarity(${lowerQuery}, LOWER(e.name)) = 1
+               (${substring} AND strict_word_similarity(${lowerQuery}, LOWER(e.name)) = 1)
+               OR (${similar} AND ${coversQuery})
              ELSE FALSE END`
         : fullMatch;
       const textCondition = `(LOWER(e.name) = ${lowerQuery} OR ${match} OR ${identifierExactSql})`;
