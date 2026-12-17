@@ -105,6 +105,7 @@ function harness(options: {
 	buttons?: ReturnType<typeof button>[];
 	tree?: Array<{ name: string; ref_id: number }>;
 	bodies?: string[];
+	response?: () => string | undefined;
 	remainder?: (url: string) => string;
 	tabId?: number | null;
 	account?: string | null;
@@ -119,7 +120,7 @@ function harness(options: {
 			if (action === "navigate") return options.tabId === null ? {} : { tab_id: options.tabId ?? 7 };
 			if (action === "network_intercept_start") return { session_id: "synthetic-session" };
 			if (action === "network_intercept_drain") {
-				const body = bodies.shift();
+				const body = options.response?.() ?? bodies.shift();
 				return body
 					? { responses: [{ url: GETLIST, status: 200, body, truncated: false }] }
 					: { responses: [] };
@@ -246,23 +247,24 @@ describe("Maps saved list parsing", () => {
 		expect(listNeedsRemainder(list)).toBe(false);
 	});
 
-	test("splits a shared feature id when the coordinates differ", () => {
-		const list = parseMapsList(
-			listBody({
-				places: [
-					place({ name: "North", lat: 41.01, lng: 28.97 }),
-					place({ name: "South", lat: 41.02, lng: 29.01 }),
-				],
-				declared: 2,
-			}),
-			"Private",
-		);
+	test.each([
+		["feature id", CID],
+		["knowledge-graph id", null],
+	] as const)("keeps a %s when coordinates change or a sibling pin appears", (_label, cid) => {
+		const feature = `${LIST_ID}:${cid ?? "/g/exampleplace"}`;
+		const north = place({ cid, name: "North", lat: 41.01, lng: 28.97, updated: 1_700_000_100 });
+		const south = place({ cid, name: "South", lat: 41.02, lng: 29.01, updated: 1_700_000_200 });
+		const moved = place({ cid, name: "North", lat: 41.0101, lng: 28.97, updated: 1_700_000_100 });
+		const missing = place({ cid, name: "North", lat: null, lng: null, updated: 1_700_000_100 });
+		const list = parseMapsList(listBody({ places: [north, south], declared: 2 }), "Private");
 		expect(list.rows).toBe(2);
-		expect(list.places.map((item) => item.originId).sort()).toEqual([
-			`${LIST_ID}:${CID}@41.01000,28.97000`,
-			`${LIST_ID}:${CID}@41.02000,29.01000`,
-		]);
+		expect(list.places).toHaveLength(1);
+		expect(list.places[0]).toMatchObject({ originId: feature, name: "South" });
 		expect(listNeedsRemainder(list)).toBe(false);
+		for (const row of [north, south, moved, missing]) {
+			const alone = parseMapsList(listBody({ places: [row], declared: 1 }), "Private");
+			expect(alone.places[0]?.originId).toBe(feature);
+		}
 	});
 
 	test("uses the knowledge-graph id when the feature id is absent", () => {
@@ -285,15 +287,16 @@ describe("Maps saved list parsing", () => {
 	test("rejects a place row that cannot be identified", () => {
 		expect(() => parseMapsList(listBody({ places: [place({ cid: null, kg: null, lat: null, lng: null })], declared: 1 }), "Private")).toThrow(/without an id/);
 		expect(() => parseMapsList(listBody({ places: [place({ name: "" })], declared: 1 }), "Private")).toThrow(/without a name/);
-		expect(() =>
-			parseMapsList(
-				listBody({
-					places: [place({ lat: null, lng: null }), place({ lat: 41.2, lng: 29.1 })],
-					declared: 2,
-				}),
-				"Private",
-			),
-		).toThrow(/repeated a place/);
+		const repeated = parseMapsList(
+			listBody({
+				places: [place({ name: "First", lat: null, lng: null }), place({ name: "Second", lat: 41.2, lng: 29.1 })],
+				declared: 2,
+			}),
+			"Private",
+		);
+		expect(repeated.rows).toBe(2);
+		expect(repeated.places).toHaveLength(1);
+		expect(repeated.places[0]).toMatchObject({ originId: `${LIST_ID}:${CID}`, name: "Second" });
 	});
 
 	test("drops a list link that does not belong to the list", () => {
@@ -332,7 +335,13 @@ describe("Maps saved list parsing", () => {
 		expect(listRowFromText("Starred places\nPrivate")).toBeNull();
 		expect(listRowFromText("Example list Private")).toBeNull();
 		expect(listRowFromText("E&L Wedding\nShared·3 places")).toEqual({ name: "E&L Wedding", visibility: "Shared", count: 3 });
-		expect(listRowFromText("★ Saved\nPrivate·1 place")).toEqual({ name: "Saved", visibility: "Private", count: 1 });
+		expect(listRowFromText("★\nSaved\nPrivate·1 place")).toEqual({ name: "Saved", visibility: "Private", count: 1 });
+		expect(listRowFromText("★ Saved\nPrivate·1 place")).toEqual({ name: "★ Saved", visibility: "Private", count: 1 });
+		for (const name of ["🍜 Food", "!Food", "★ Saved", "🍜"]) {
+			for (const value of [`★\n${name}\nPrivate·1 place`, `${name} Private·1 place`]) {
+				expect(listRowFromText(value)).toEqual({ name, visibility: "Private", count: 1 });
+			}
+		}
 		expect(listRowFromText("Private·2 places")).toBeNull();
 		expect(listRowFromText("")).toBeNull();
 	});
@@ -378,7 +387,7 @@ describe("Maps saved page reader", () => {
 			parentElement: scroller,
 			getBoundingClientRect: () => ({ left: 80, top: 500 - top, width: 300, height: 48 }),
 		};
-		const brought = runPage(`(${mapsSavedPage.toString()})("reveal", ${JSON.stringify({ text: row.innerText })})`, [row]) as {
+		const brought = runPage(`(${mapsSavedPage.toString()})("reveal", ${JSON.stringify({ text: row.innerText, occurrence: 1 })})`, [button(row.innerText), row]) as {
 			found: boolean;
 			inView: boolean;
 		};
@@ -390,6 +399,35 @@ describe("Maps saved page reader", () => {
 });
 
 describe("Google Maps saved places sync", () => {
+	test.each([["★", "♥"], ["★", "★"]])("reads distinct identically named lists with icons %s and %s", async (firstIcon, secondIcon) => {
+		let response: string | undefined;
+		const listButtons = [firstIcon, secondIcon].map((icon, index) => ({
+			...button(`${icon}\nFood\nPrivate·1 place`),
+			click() {
+				response = listBody({ places: [place()], declared: 1, name: "Food", listId: index === 0 ? LIST_ID : OTHER_ID });
+			},
+		}));
+		const { result, commits } = await syncWith({
+			buttons: [button("Saved", "Saved"), button("New list", "New list"), ...listButtons],
+			response: () => {
+				const body = response;
+				response = undefined;
+				return body;
+			},
+		});
+		expect(result).toEqual({ status: "complete", metadata: { items_found: 2, lists: 2 } });
+		expect(commits.map((commit) => commit.events[0]?.metadata?.list_id)).toEqual([LIST_ID, OTHER_ID]);
+	});
+
+	test.each(["★\n🍜 Food\nPrivate·1 place", "🍜 Food Private·1 place"])("preserves a list name in %s", async (drawerText) => {
+		const { result, commits } = await syncWith({
+			buttons: [button("Saved", "Saved"), button("New list", "New list"), button(drawerText)],
+			bodies: [listBody({ places: [place()], declared: 1, name: "🍜 Food" })],
+		});
+		expect(result).toEqual({ status: "complete", metadata: { items_found: 1, lists: 1 } });
+		expect(commits[0]?.events[0]?.metadata?.list_name).toBe("🍜 Food");
+	});
+
 	test("commits one place and closes the scratch tab", async () => {
 		const { result, commits, calls } = await syncWith({
 			bodies: [listBody({ places: [place({ note: "Window seat" })], declared: 1 })],
@@ -434,7 +472,10 @@ describe("Google Maps saved places sync", () => {
 			bodies: [listBody({ places: [place()], declared: 2 })],
 			remainder: () => full,
 		});
-		expect(commits[0]?.events.map((event) => event.origin_id)).toEqual([`${LIST_ID}:${CID}`, `${LIST_ID}:1000000000002`]);
+		expect(commits[0]?.events.map((event) => event.origin_id)).toEqual([
+			`${LIST_ID}:${CID}`,
+			`${LIST_ID}:1000000000002`,
+		]);
 		const refetch = calls.find((call) => call.action === "evaluate" && String(call.input.expression).startsWith("fetch("));
 		const url = JSON.parse(String(refetch?.input.expression).slice("fetch(".length, String(refetch?.input.expression).lastIndexOf(", { credentials"))) as string;
 		expect(new URL(url).searchParams.get("pb")).toContain("!4i2!");
@@ -647,7 +688,10 @@ describe("Google Maps saved places sync", () => {
 			return { result: value, commits: recorded };
 		})();
 		expect(result).toEqual({ status: "complete", metadata: { items_found: 2, lists: 2 } });
-		expect(commits.map((commit) => commit.events[0]?.origin_id)).toEqual([`${LIST_ID}:${CID}`, `${OTHER_ID}:${CID}`]);
+		expect(commits.map((commit) => commit.events[0]?.origin_id)).toEqual([
+			`${LIST_ID}:${CID}`,
+			`${OTHER_ID}:${CID}`,
+		]);
 		expect(top).toBe(400);
 	});
 

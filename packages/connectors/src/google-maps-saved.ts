@@ -85,10 +85,6 @@ function stamp(value: unknown): number | null {
 	return seconds * 1000 + extra;
 }
 
-function cleanName(value: string): string {
-	return value.replace(/^[^\p{L}\p{N}]+/u, "").trim();
-}
-
 export function listRowFromText(value: string): MapsListRow | null {
 	const lines = value
 		.split("\n")
@@ -98,11 +94,9 @@ export function listRowFromText(value: string): MapsListRow | null {
 	if (metaIndex >= 0) {
 		const meta = lines[metaIndex]?.match(/^(Private|Shared)·(\d+) places?$/);
 		if (!meta) return null;
-		const name = lines
-			.slice(0, metaIndex)
-			.map(cleanName)
-			.filter(Boolean)
-			.pop();
+		// The drawer icon is on an earlier line. The name itself may start with
+		// punctuation or emoji, including a name made entirely of symbols.
+		const name = lines.slice(0, metaIndex).pop();
 		if (!name || name.length > 200) return null;
 		return {
 			name,
@@ -113,7 +107,7 @@ export function listRowFromText(value: string): MapsListRow | null {
 	const flat = value.replace(/\s+/g, " ").trim();
 	const meta = flat.match(/^(.*)\s+(Private|Shared)·(\d+) places?$/);
 	if (!meta) return null;
-	const name = cleanName(meta[1] ?? "");
+	const name = (meta[1] ?? "").trim();
 	if (!name || name.length > 200) return null;
 	return {
 		name,
@@ -126,7 +120,7 @@ export function listRowFromText(value: string): MapsListRow | null {
  * Read the Saved drawer. Serialized into the page with Function#toString, so
  * every helper it needs lives inside this function.
  */
-export function mapsSavedPage(command: string, args: { text?: string } = {}): unknown {
+export function mapsSavedPage(command: string, args: { text?: string; occurrence?: number } = {}): unknown {
 	const root = globalThis as {
 		document?: { querySelectorAll(selector: string): ArrayLike<PageButton> };
 		innerWidth?: number;
@@ -158,14 +152,9 @@ export function mapsSavedPage(command: string, args: { text?: string } = {}): un
 		};
 	}
 	if (command === "lists") {
-		const texts: string[] = [];
-		const seen = new Set<string>();
-		for (const button of buttons) {
-			const value = button.innerText;
-			if (!value || seen.has(value)) continue;
-			seen.add(value);
-			texts.push(value);
-		}
+		// Equal labels can belong to different lists. Keep every occurrence so
+		// the caller can open each corresponding button rather than the first.
+		const texts = buttons.map((button) => button.innerText).filter(Boolean);
 		return { texts };
 	}
 	if (command === "scrollLists") {
@@ -189,14 +178,14 @@ export function mapsSavedPage(command: string, args: { text?: string } = {}): un
 	}
 	if (command === "open") {
 		const text = args.text ?? "";
-		const row = buttons.find((button) => button.innerText === text);
+		const row = buttons.filter((button) => button.innerText === text)[args.occurrence ?? 0];
 		if (!row || typeof row.click !== "function") return { found: false };
 		row.click();
 		return { found: true };
 	}
 	if (command === "reveal") {
 		const text = args.text ?? "";
-		const row = buttons.find((button) => button.innerText === text);
+		const row = buttons.filter((button) => button.innerText === text)[args.occurrence ?? 0];
 		if (!row) return { found: false };
 		if (typeof row.getBoundingClientRect !== "function") {
 			row.scrollIntoView({ block: "center", behavior: "instant" });
@@ -268,44 +257,20 @@ function placeUrl(cid: string | null, lat: number | null, lng: number | null, na
 	return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(name)}`;
 }
 
-interface ParsedRow {
-	place: MapsSavedPlace;
-	coord: string | null;
-}
-
 function laterPlace(current: MapsSavedPlace, next: MapsSavedPlace): MapsSavedPlace {
 	return next.occurredAt.getTime() >= current.occurredAt.getTime() ? next : current;
 }
 
-function collapseRows(rows: ParsedRow[], listName: string): MapsSavedPlace[] {
-	const groups = new Map<string, ParsedRow[]>();
-	for (const row of rows) {
-		const group = groups.get(row.place.originId) ?? [];
-		group.push(row);
-		groups.set(row.place.originId, group);
-	}
+function collapseRows(rows: MapsSavedPlace[]): MapsSavedPlace[] {
 	const places = new Map<string, MapsSavedPlace>();
-	for (const group of groups.values()) {
-		const coords = new Set(group.map((row) => row.coord));
-		if (coords.size <= 1) {
-			let winner = group[0]?.place;
-			if (!winner) continue;
-			for (const row of group.slice(1)) winner = laterPlace(winner, row.place);
-			places.set(winner.originId, winner);
-			continue;
-		}
-		for (const row of group) {
-			if (!row.coord) throw new Error(`Maps list "${listName}" repeated a place`);
-			const originId = `${row.place.originId}@${row.coord}`;
-			const place = { ...row.place, originId };
-			const previous = places.get(originId);
-			places.set(originId, previous ? laterPlace(previous, place) : place);
-		}
+	for (const place of rows) {
+		const previous = places.get(place.originId);
+		places.set(place.originId, previous ? laterPlace(previous, place) : place);
 	}
 	return [...places.values()];
 }
 
-function parsePlace(row: unknown, listId: string, listName: string, visibility: string): ParsedRow {
+function parsePlace(row: unknown, listId: string, listName: string, visibility: string): MapsSavedPlace {
 	const entry = asRecord(row);
 	const info = asRecord(entry?.[1]);
 	if (!entry || !info) throw new Error(`Maps list "${listName}" included a place without an id`);
@@ -321,32 +286,34 @@ function parsePlace(row: unknown, listId: string, listName: string, visibility: 
 	const cid = CID.test(text(feature?.[0])) ? text(feature?.[0]) : null;
 	const kg = text(info[7]);
 	const coord = roundedCoord(keptLat, lng);
-	// A saved pin with no feature id is still one place. Its rounded coordinates
-	// stayed unique across two reads; the list entry's other digits do not.
-	const placeKey = cid ?? (kg.startsWith("/g/") ? kg : null) ?? (coord ? `@${coord}` : null);
+	// Coordinates move when Maps corrects a pin, and the list entry's other
+	// digits are not a place id. A feature id is the place: a coordinate
+	// change, a missing coordinate, or another pin with the same id stays this
+	// item, and the later save wins. Coordinates identify a pin only when it
+	// has no feature id.
+	const featureKey = cid ?? (kg.startsWith("/g/") ? kg : null);
+	const placeKey = featureKey ?? (coord ? `@${coord}` : null);
 	if (!placeKey) throw new Error(`Maps list "${listName}" included a place without an id`);
+	const originId = `${listId}:${placeKey}`;
 	const times = [stamp(entry[9]), stamp(entry[10])].filter((value): value is number => value != null);
 	return {
-		coord,
-		place: {
-			originId: `${listId}:${placeKey}`,
-			name,
-			note,
-			address,
-			lat: keptLat,
-			lng: keptLat == null ? null : lng,
-			sourceUrl: placeUrl(cid, keptLat, lng, name),
-			occurredAt: new Date(times.length > 0 ? Math.max(...times) : 0),
-			metadata: {
-				list_id: listId,
-				list_name: listName,
-				visibility,
-				...(address ? { address } : {}),
-				...(keptLat != null && lng != null ? { lat: keptLat, lng } : {}),
-				...(note ? { note } : {}),
-				...(cid ? { cid } : {}),
-				...(kg.startsWith("/g/") ? { place_key: kg } : {}),
-			},
+		originId,
+		name,
+		note,
+		address,
+		lat: keptLat,
+		lng: keptLat == null ? null : lng,
+		sourceUrl: placeUrl(cid, keptLat, lng, name),
+		occurredAt: new Date(times.length > 0 ? Math.max(...times) : 0),
+		metadata: {
+			list_id: listId,
+			list_name: listName,
+			visibility,
+			...(address ? { address } : {}),
+			...(keptLat != null && lng != null ? { lat: keptLat, lng } : {}),
+			...(note ? { note } : {}),
+			...(cid ? { cid } : {}),
+			...(kg.startsWith("/g/") ? { place_key: kg } : {}),
 		},
 	};
 }
@@ -368,9 +335,9 @@ export function parseMapsList(body: string, visibility: string): MapsSavedList {
 		throw new Error(`Maps list "${name}" is larger than the saved-list read can take`);
 	}
 	const raw = asRecord(head[8]) ?? [];
-	const parsed: ParsedRow[] = [];
+	const parsed: MapsSavedPlace[] = [];
 	for (const row of raw) parsed.push(parsePlace(row, listId, name, visibility));
-	return { listId, name, listUrl, declared, rows: raw.length, places: collapseRows(parsed, name) };
+	return { listId, name, listUrl, declared, rows: raw.length, places: collapseRows(parsed) };
 }
 
 /** A 500-place page is the Maps UI cap, not proof the list ended. */

@@ -52,7 +52,7 @@ function savedAccount(checkpoint: unknown): string | null {
 }
 
 type PageValue = Record<string, unknown>;
-type OpenList = MapsListRow & { text: string };
+type OpenList = MapsListRow & { text: string; occurrence: number };
 
 function pageExpression(command: string, args: Record<string, unknown> = {}): string {
 	return `(${mapsSavedPage.toString()})(${JSON.stringify(command)}, ${JSON.stringify(args)})`;
@@ -187,7 +187,7 @@ async function waitForSaved(browser: ChromeActionDispatcher, tabId: number): Pro
 async function clickList(browser: ChromeActionDispatcher, tabId: number, row: OpenList): Promise<void> {
 	// The saved drawer stays shifted off the left edge, so the row's centre is outside the viewport
 	// and click_ref refuses it. The row's own click still asks Maps for the list.
-	const opened = await page(browser, tabId, "open", { text: row.text });
+	const opened = await page(browser, tabId, "open", { text: row.text, occurrence: row.occurrence });
 	if (opened.found !== true) throw new Error(`Google Maps did not show the list "${row.name}"`);
 }
 
@@ -292,12 +292,15 @@ function accountPin(saved: string | null, account: string): MapsCheckpoint {
 
 function absorbLists(listed: PageValue, seen: Map<string, OpenList>): void {
 	const texts = Array.isArray(listed.texts) ? listed.texts : [];
+	const occurrences = new Map<string, number>();
 	for (const value of texts) {
 		if (typeof value !== "string") continue;
 		const parsed = listRowFromText(value);
 		if (!parsed) continue;
-		const key = `${parsed.name}\n${parsed.visibility}\n${parsed.count ?? ""}`;
-		if (!seen.has(key)) seen.set(key, { ...parsed, text: value });
+		const occurrence = occurrences.get(value) ?? 0;
+		occurrences.set(value, occurrence + 1);
+		const key = JSON.stringify([value, occurrence]);
+		if (!seen.has(key)) seen.set(key, { ...parsed, text: value, occurrence });
 	}
 }
 
