@@ -1,5 +1,8 @@
+import { createLogger } from "@lobu/core";
 import { RUN_SKILLS_MAX, SKILL_CONTENT_MAX_CHARS } from "@lobu/core/agent-tooling";
 import { parseAutomationSkillSnapshots } from "../automations/skill-snapshots";
+
+const logger = createLogger("run-skills");
 
 /** One skill a run receives: its directory name and its `SKILL.md` body. */
 export interface RunSkill {
@@ -47,7 +50,14 @@ function boundLibrarySkills(skills: readonly RunSkill[]): RunSkill[] {
 	// corrupted rule that reads as complete — worse than not seeding it,
 	// and invisible at the point where the agent acts on it.
 	return skills
-		.filter((skill) => skill.content.length > 0 && skill.content.length <= SKILL_CONTENT_MAX_CHARS)
+		.filter((skill) => {
+			if (skill.content.length <= SKILL_CONTENT_MAX_CHARS) return skill.content.length > 0;
+			logger.warn(
+				{ skill: skill.name, chars: skill.content.length, max_chars: SKILL_CONTENT_MAX_CHARS },
+				"Library skill body is over the delivery cap; skipping it for this run",
+			);
+			return false;
+		})
 		.slice(0, RUN_SKILLS_MAX)
 		.map((skill) => ({ name: skill.name, content: skill.content }));
 }

@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { SKILL_CONTENT_MAX_CHARS } from "@lobu/core/agent-tooling";
 import {
 	generateCatalogManifest,
 	getDefaultConnectorCatalogDir,
@@ -124,6 +125,27 @@ export async function generateSkillsManifest(): Promise<CatalogManifest> {
 
 	entries.sort((a, b) => a.name.localeCompare(b.name));
 	return { version: CATALOG_MANIFEST_VERSION, kind: "skills", entries };
+}
+
+/**
+ * Refuse a skills manifest the workspace library cannot hold. Installing a
+ * bundled skill stores its entry's `detail.content` as the library body, which
+ * is capped at {@link SKILL_CONTENT_MAX_CHARS}: an install over the cap is
+ * refused by the table's CHECK, and run delivery skips such a body. Every
+ * build of a bundled skill artifact calls this so it fails instead of shipping.
+ */
+export function assertSkillsFitLibraryCap(manifest: CatalogManifest): void {
+	const oversized = manifest.entries.flatMap((entry) => {
+		const chars = typeof entry.detail.content === "string" ? entry.detail.content.length : 0;
+		return chars > SKILL_CONTENT_MAX_CHARS
+			? [`  ${entry.id}: body is ${chars} characters, ${chars - SKILL_CONTENT_MAX_CHARS} over the cap`]
+			: [];
+	});
+	if (oversized.length > 0) {
+		throw new Error(
+			`Bundled skill body exceeds SKILL_CONTENT_MAX_CHARS (${SKILL_CONTENT_MAX_CHARS}); trim its skills/<name>/SKILL.md:\n${oversized.join("\n")}`,
+		);
+	}
 }
 
 export function generateAutomationsManifest(): CatalogManifest {

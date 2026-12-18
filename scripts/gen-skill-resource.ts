@@ -8,11 +8,16 @@
  * the `skill://lobu/SKILL.md` MCP resource identical across dev and prod.
  *
  * Run: `bun run scripts/gen-skill-resource.ts`
- * A sync test guards the generated file against drift.
+ * A sync test guards the generated file against drift. This generator refuses
+ * to write while any bundled skill's body is over the workspace library's cap.
  */
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { YAML } from "bun";
+import {
+  assertSkillsFitLibraryCap,
+  generateSkillsManifest,
+} from "../packages/server/src/catalog/generate-defaults";
 
 const REPO_ROOT = resolve(new URL("..", import.meta.url).pathname);
 const SKILL_MD = resolve(REPO_ROOT, "skills/lobu/SKILL.md");
@@ -55,6 +60,7 @@ function readFrontmatter(md: string): { name: string; description: string } {
 }
 
 async function main(): Promise<void> {
+  assertSkillsFitLibraryCap(await generateSkillsManifest());
   const md = await readFile(SKILL_MD, "utf8");
   const body = `export const LOBU_SKILL_MARKDOWN = ${JSON.stringify(md)};\n\nexport const LOBU_SKILL_FRONTMATTER = ${JSON.stringify(readFrontmatter(md))};\n`;
   await writeFile(OUT, `${BANNER}\n${body}`);
