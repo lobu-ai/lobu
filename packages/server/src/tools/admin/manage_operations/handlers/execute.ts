@@ -104,6 +104,7 @@ import {
 	type ChatTransportRunMetadata,
 	deliverChatTransportSend,
 } from "../../../../operations/chat-transport-send";
+import { queueStandardWebhookDelivery } from "../../../../operations/standard-webhook-delivery";
 import { resolveRunInitiator } from "../../../initiator";
 import { isAutomationScriptCall } from "../../../access-control";
 import type { ToolContext } from "../../../registry";
@@ -703,6 +704,22 @@ async function executeOperationInlineBackend(
 		} catch (error) {
 			return failRunInline(runId, organizationId, getErrorMessage(error), deferTerminalWrite, options.claimedBy, undefined, executionFailureCode(error));
 		}
+	}
+	if (operation.backend === "standard_webhook") {
+		// The gateway sender owns the delivery from here: the run is parked with
+		// its frozen request and stays non-terminal until the delivery ends.
+		const queued = await queueStandardWebhookDelivery({
+			runId,
+			organizationId,
+			connectionId: connection.id,
+			input: actionInput,
+			claimedBy: options.claimedBy,
+		});
+		if (queued.status === "queued") return { status: "deferred" };
+		if (queued.status === "lost") return { status: "failed", error_message: LOST_LEASE_MESSAGE };
+		const { failure } = queued;
+		return failRunInline(runId, organizationId, failure.message, deferTerminalWrite, options.claimedBy, failure.output,
+			failure.errorCode, undefined, { notStarted: true, ...(failure.recordIssue ? {} : { recordIssue: false as const }) });
 	}
 	if (operation.backend === "mcp_tool") {
 		return executeMcpToolInline(
@@ -1426,6 +1443,11 @@ export async function handleExecute(
 
 	if (args.background && !executesOnDevice) {
 		throw new ToolUserError("Background execution requires a device operation.", 422);
+	}
+	// Only the gateway's sender resolves a Standard Webhooks destination, so a
+	// device pin must never route its URL and signing secret to a worker.
+	if (operation.backend === "standard_webhook" && executesOnDevice) {
+		throw new ToolUserError("The gateway sends this delivery. Clear the connection's device pin to deliver.", 422);
 	}
 	// Persist only validated device intent, including while waiting for approval.
 	// The idempotency conflict path retains the original run's metadata and expiry.

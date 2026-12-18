@@ -5228,7 +5228,8 @@ export type ManageOperationsData = {
           | "local_action"
           | "mcp_tool"
           | "http_operation"
-          | "chat_transport";
+          | "chat_transport"
+          | "standard_webhook";
         /**
          * Data-driven search over connector name/key, operation name/key, description, and input-schema property names/terms. A query like 'github create issue' returns matching capabilities across every installed connector (including ones with no connection yet).
          */
