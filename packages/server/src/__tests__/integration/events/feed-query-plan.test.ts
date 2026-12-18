@@ -260,7 +260,10 @@ describe('activity feed queries stay organization-bounded', () => {
       'plan-marker',
       { organization_id: feedOrgId, sort_by: 'score', limit: 30 }
     );
-    expect(result.total).toBe(FEED_EVENTS);
+    // A score search ranks every match without counting them.
+    expect(result.total).toBeNull();
+    expect(result.content).toHaveLength(30);
+    expect(result.page.has_more).toBe(true);
     const search = captured.find((c) => /filtered_ids AS/.test(c.query));
     if (!search) throw new Error('search did not issue a filtered_ids query');
     const plan = await planOf(search);
@@ -271,7 +274,8 @@ describe('activity feed queries stay organization-bounded', () => {
   it('estimates a search window from the rows it holds', async () => {
     // The planner ignores the expression statistics of a partial index, so
     // without whole-table statistics on the window expression it estimates
-    // every window at the same default fraction of the organization.
+    // every window at the same default fraction of the organization. A
+    // date-sorted search counts the rows its window holds.
     const searchWindow = async (minutes: number) => {
       const captured: CapturedQuery[] = [];
       const result = await searchContentBySingleQuery(
@@ -279,7 +283,7 @@ describe('activity feed queries stay organization-bounded', () => {
         'plan-marker',
         {
           organization_id: feedOrgId,
-          sort_by: 'score',
+          sort_by: 'date',
           limit: 30,
           since: new Date(Date.now() - minutes * 60_000).toISOString(),
         }
@@ -336,125 +340,6 @@ describe('activity feed queries stay organization-bounded', () => {
       );
       expect(windowScans.length).toBeGreaterThan(0);
       for (const node of windowScans) expect(node['Plan Rows']).toBeGreaterThan(total / 20);
-    }
-  });
-
-  it('exact hybrid totals skip unrelated events and count each matching event once', async () => {
-    const sql = getTestDb();
-    const user = await createTestUser({ email: 'count-plan@example.com' });
-    const embedding = Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0);
-    // Cover text + legacy chunks, a legacy hit with no leading chunk, a
-    // current vector-only hit and a wrong-model hit. Only own-1 overlaps.
-    await sql`
-      INSERT INTO event_embeddings (event_id, embedding_model, chunk_index, embedding)
-      SELECT id, CASE WHEN origin_id = 'own-6' THEN 'other-model' ELSE 'Xenova/bge-base-en-v1.5' END,
-        chunk, (CASE WHEN chunk = 0 THEN '[1,1' ELSE '[1,0' END || repeat(',0', 766) || ']')::vector
-      FROM events CROSS JOIN generate_series(0, 1) AS chunk
-      WHERE organization_id = ${feedOrgId} AND (
-        origin_id IN ('own-1', 'own-6') OR (origin_id = 'own-5' AND chunk = 1)
-        OR (origin_id = 'own-7' AND chunk = 0)
-      )
-    `;
-    // Most indexed events have just one current-model vector. Include
-    // enough non-matches to expose a per-event best-chunk lookup.
-    await sql`
-      INSERT INTO event_embeddings (event_id, embedding_model, embedding)
-      SELECT id, 'Xenova/bge-base-en-v1.5', ('[0,1' || repeat(',0', 766) || ']')::vector
-      FROM events WHERE organization_id = ${feedOrgId} AND origin_id LIKE 'own-4___'
-    `;
-    try {
-      // A vector-only hit above the covering index's link bound must still
-      // participate in the same visibility checks, score and total.
-      await sql`UPDATE events SET entity_ids = ARRAY(SELECT generate_series(1, 400)::bigint)
-        WHERE organization_id = ${feedOrgId} AND origin_id = 'own-7'`;
-      await sql`VACUUM (ANALYZE) events`;
-      await sql`ANALYZE event_embeddings`;
-      const captured: CapturedQuery[] = [];
-      const options = {
-        organization_id: feedOrgId, sort_by: 'score' as const, query_embedding: embedding,
-        visibility_scope: { organizationId: feedOrgId, userId: user.id },
-      };
-      const result = await searchContentBySingleQuery(capturingClient(sql, captured), 'corp', {
-        ...options, include_total: true,
-      });
-      expect(result.total).toBe(6);
-      expect(result.content.map((row) => row.origin_id).sort()).toEqual([
-        'own-1', 'own-2', 'own-3', 'own-4', 'own-5', 'own-7',
-      ]);
-      expect(result.content.find((row) => row.origin_id === 'own-1')?.similarity).toBeCloseTo(1);
-      expect(result.content.find((row) => row.origin_id === 'own-5')?.similarity).toBeCloseTo(1);
-      expect(result.content.find((row) => row.origin_id === 'own-7')?.similarity).toBeCloseTo(Math.SQRT1_2);
-      const search = captured.find((c) => /filtered_ids AS/.test(c.query));
-      if (!search) throw new Error('hybrid search did not issue a search query');
-      const plan = await planOf(search, true);
-      const probes = plan.filter((node) => node['Relation Name'] === 'event_embeddings')
-        .reduce((sum, node) => sum + (node['Actual Loops'] ?? 0), 0);
-      expect(probes).toBeLessThan(100);
-      expect(plan.some((node) => node['Node Type'] === 'Index Only Scan' &&
-        node['Index Name'] === 'events_live_search_cover' && (node['Actual Rows'] ?? 0) > 0)).toBe(true);
-      expect(plan.some((node) => node['Index Name'] === 'events_live_search_wide' &&
-        (node['Actual Rows'] ?? 0) > 0)).toBe(true);
-
-      // Let the small fixture qualify for parallel plans, then replay the
-      // search transaction's own planner settings before explaining its SQL.
-      const scoredInWorkers = await sql.begin(async (tx) => {
-        await tx`SET LOCAL max_parallel_workers_per_gather = 2`;
-        await tx`SET LOCAL min_parallel_table_scan_size = 0`;
-        await tx`SET LOCAL min_parallel_index_scan_size = 0`;
-        await tx`SET LOCAL parallel_setup_cost = 0`;
-        for (const stmt of captured) {
-          if (stmt.query.startsWith('SET LOCAL ')) await tx.unsafe(stmt.query, stmt.params as never[]);
-        }
-        const rows = await tx.unsafe<{ 'QUERY PLAN': { Plan: PlanNode }[] }[]>(
-          `EXPLAIN (VERBOSE, FORMAT JSON) ${search.query}`, search.params as never[]
-        );
-        const parallelScore = (node: PlanNode, inWorker = false): boolean =>
-          (inWorker && !!node.Output?.some((expr) => expr.includes('<=>'))) ||
-          !!node.Plans?.some((child) => parallelScore(child, inWorker || node['Node Type'].startsWith('Gather')));
-        return parallelScore(rows[0]['QUERY PLAN'][0].Plan);
-      });
-      expect(scoredInWorkers).toBe(true);
-
-      // Compare with the exhaustive uncounted path, including score ties,
-      // overlapping text arms, vector-only hits and the last partial page.
-      for (const [query, total] of [['corp', 6], ['plan-marker', FEED_EVENTS], ['xrarecorpz extra', 6], ['', 3]] as const) {
-        const reference = await searchContentBySingleQuery(sql, query, {
-          ...options, include_total: false, limit: 5,
-        });
-        const page = await searchContentBySingleQuery(sql, query, {
-          ...options, include_total: true, limit: 3, offset: 2,
-        });
-        const scores = (rows: typeof page.content) =>
-          rows.map(({ id, similarity, combined_score }) => ({ id, similarity, combined_score }));
-        expect(scores(page.content)).toEqual(scores(reference.content.slice(2)));
-        expect(page.total).toBe(total);
-      }
-
-      const statements: CapturedQuery[] = [];
-      const pastEnd = await searchContentBySingleQuery(capturingClient(sql, statements), 'corp', {
-        ...options, include_total: true, include_classifications: true, offset: 6,
-      });
-      expect(pastEnd).toMatchObject({ total: 6, content: [], page: { has_more: false } });
-      expect(statements.filter((s) => s.query.includes('event_embeddings'))).toHaveLength(1);
-
-      // An occurrence window of 20 minutes contains the six hits. The
-      // stored dates are 60 days old, so created_at alone cannot bound it.
-      const windowed: CapturedQuery[] = [];
-      const recent = await searchContentBySingleQuery(capturingClient(sql, windowed), 'corp', {
-        ...options, include_total: true, since: new Date(Date.now() - 20 * 60_000).toISOString(),
-      });
-      expect(recent.total).toBe(result.total);
-      expect(recent.content.map((row) => row.id)).toEqual(result.content.map((row) => row.id));
-      const recentQuery = windowed.find((s) => s.query.includes('event_embeddings'));
-      if (!recentQuery) throw new Error('windowed search query missing');
-      expect(rowsRead(await planOf(recentQuery, true))).toBeLessThan(300);
-    } finally {
-      await sql`UPDATE events SET entity_ids = NULL
-        WHERE organization_id = ${feedOrgId} AND origin_id = 'own-7'`;
-      await sql`DELETE FROM event_embeddings WHERE event_id IN (
-        SELECT id FROM events WHERE organization_id = ${feedOrgId}
-          AND (origin_id IN ('own-1', 'own-5', 'own-6', 'own-7') OR origin_id LIKE 'own-4___')
-      )`;
     }
   });
 
@@ -698,7 +583,7 @@ describe('activity feed queries stay organization-bounded', () => {
     expect(result).toMatchObject({ partial_recall: true });
   });
 
-  it('read_knowledge ranks a bounded pool when a relevance search declines the total', async () => {
+  it('read_knowledge ranks a relevance search from a bounded pool', async () => {
     const reader = await createTestUser({ email: 'ranked-read-plan@example.com' });
     await addUserToOrganization(reader.id, feedOrgId, 'owner');
     const ctx: ToolContext = {
@@ -811,8 +696,9 @@ describe('activity feed queries stay organization-bounded', () => {
       // each row inside the caller's organization and time filter, seen once.
       const seen = new Set<number>();
       let offset = 0;
-      // The plain call: no total is counted unless the caller asks for it.
+      // The plain call: a relevance search never counts its matches.
       let page = await read({});
+      const firstPage = page.content.map((row) => row.id);
       for (;;) {
         expect(page.total).toBeNull();
         for (const row of page.content) {
@@ -830,11 +716,16 @@ describe('activity feed queries stay organization-bounded', () => {
       expect(page.page.has_more).toBe(false);
       expect(seen.size).toBeLessThan(1_000);
 
-      // Asking for the count keeps the exact read: every match in the window.
-      const counted = await read({ limit: 10, include_total: true });
+      // It reads the same pool as an explicit opt-out, and asking it for the
+      // count is an invalid argument.
+      const declined = await read({ include_total: false });
+      expect(declined.content.map((row) => row.id)).toEqual(firstPage);
+      await expect(read({ limit: 10, include_total: true })).rejects.toMatchObject({ httpStatus: 400 });
+      // A date-sorted search still counts every match in the window.
+      const counted = await read({ limit: 10, sort_by: 'date', include_total: true });
       expect(counted.total).toBeGreaterThan(2_900);
       expect(counted.total).toBeLessThanOrEqual(3_000);
-      // So does a chronological read, which still reaches the deep pages.
+      // A chronological read still reaches the deep pages.
       const chronological = await read({ include_total: false, sort_by: 'date', sort_order: 'asc', offset: 2_500 });
       expect(chronological.content).toHaveLength(100);
     } finally {
@@ -929,18 +820,16 @@ describe('activity feed queries stay organization-bounded', () => {
     await sql`ANALYZE events`;
 
     // Both ordinary and oversized private rows are exact vector matches.
-    // Neither may contribute to the page or to the count.
-    const counted = await searchContentBySingleQuery(sql, '', {
+    // Neither may reach the exact ranking.
+    const exactMatch = await searchContentBySingleQuery(sql, '', {
       organization_id: feedOrgId,
       visibility_scope: { organizationId: feedOrgId, userId: user.id },
       semantic_type: 'content',
       sort_by: 'score',
-      include_total: true,
       query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
       min_similarity: 1,
     });
-    expect(counted.total).toBe(1);
-    expect(counted.content.map((row) => row.origin_id)).toEqual(['own-3']);
+    expect(exactMatch.content.map((row) => row.origin_id)).toEqual(['own-3']);
 
     const captured: CapturedQuery[] = [];
     const result = await searchContentBySingleQuery(

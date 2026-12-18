@@ -7317,7 +7317,7 @@ export type ReadKnowledgeData = {
      */
     sort_order?: "asc" | "desc";
     /**
-     * Count every match of a workspace listing or search (default: false). Without it `total` is null and page.has_more, computed from one extra fetched row, says whether another page exists. The exact count reads every match and can be slow on a large workspace; a relevance search that asks for it ranks every match instead of a bounded pool. Account activity reports its page size, pending reads count up to 10,000, and content_ids, include_superseded, and automation_id reads always count.
+     * Count every match of a listing or a date-sorted search (default: false). Without it `total` is null and page.has_more, computed from one extra fetched row, says whether another page exists. The exact count reads every match and can be slow on a large workspace. A relevance search (a query sorted by score, the default) does not count matches and rejects include_total: true; use page.has_more. Account activity reports its page size, pending reads count up to 10,000, and content_ids, include_superseded, and automation_id reads always count.
      */
     include_total?: boolean;
     /**

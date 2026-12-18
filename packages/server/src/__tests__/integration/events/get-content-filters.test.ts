@@ -1238,14 +1238,21 @@ describe("getContent > entity query with sort_by=score searches instead of score
     await getTestDb()`UPDATE events SET score = 99 WHERE id = ${decoy.id}`;
   });
 
-  it("filters by the query and counts only matches", async () => {
+  it("filters by the query and ranks only matches, without counting them", async () => {
     const result = await getContent(
-      { entity_id: entityId, query: "physician", sort_by: "score", limit: 50, include_total: true } as never,
+      { entity_id: entityId, query: "physician", sort_by: "score", limit: 50 } as never,
       {} as never,
       ctx
     );
     expect(result.content.map((item) => item.id)).toEqual([matchId]);
-    expect(result.total).toBe(1);
+    expect(result.total).toBeNull();
+    expect(result.page.has_more).toBe(false);
+    // An entity's relevance search refuses the count like a workspace one.
+    await expect(getContent(
+      { entity_id: entityId, query: "physician", sort_by: "score", limit: 50, include_total: true } as never,
+      {} as never,
+      ctx
+    )).rejects.toMatchObject({ httpStatus: 400 });
 
     // Vacuity guard: without the query the score listing still returns both.
     const listing = await getContent(

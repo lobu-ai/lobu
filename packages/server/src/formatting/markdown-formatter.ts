@@ -1279,7 +1279,8 @@ function formatGetContentResult(result: any, _options: FormatterOptions): string
     past_feedback,
   } = result;
 
-  // total is null unless the caller asked for the count (include_total: true).
+  // total is null unless the caller asked for the count (include_total: true);
+  // a relevance search never counts.
   const totalLabel = total == null ? 'total not counted' : `${total} total`;
   let md = `# \uD83D\uDCDD Content (${totalLabel})\n\n`;
 

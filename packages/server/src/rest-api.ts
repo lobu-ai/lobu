@@ -741,7 +741,9 @@ export async function restListTools(c: Context<{ Bindings: Env }>) {
  * - engagement_min, engagement_max, run_id, content_ids, interaction_status
  * - semantic_type, agent_id, client_ids, mcp_activity_id,
  *   produced_by_automation_id, analyzed_by_automation_id
- * - include_total (optional): "true"/"1" adds the exact count; total is null without it
+ * - include_total (optional): "true"/"1" adds the exact count to a listing or a
+ *   date-sorted search; total is null without it. A relevance search (a query
+ *   sorted by score, the default) never counts and answers include_total with a 400
  * - list params accept CSV (`a,b`), repeated keys (`k=a&k=b`), or both
  * - classification_filters (JSON object, e.g. {"topic":["security"]}) and
  *   classification_source; malformed filters are a 400, never ignored

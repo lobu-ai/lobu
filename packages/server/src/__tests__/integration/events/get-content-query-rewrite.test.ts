@@ -242,12 +242,14 @@ describe('getContent > auto on-miss recall rescue', () => {
   it('(d) rescue fusion never exceeds the caller-supplied limit (and flags has_more)', async () => {
     cannedVariants = ['dermatologist', 'ENT', 'specialist'];
     const result = await getContent(
-      { entity_id: entity.id, query: 'physician', limit: 2, include_total: true } as never,
+      { entity_id: entity.id, query: 'physician', limit: 2 } as never,
       ENV as never,
       ctx()
     );
     expect(result.content.length).toBe(2);
-    expect(result.total).toBeGreaterThan(2); // pool had more distinct matches
+    // A relevance search reports no total, rewritten or not; the pool had
+    // more distinct matches, so has_more says so.
+    expect(result.total).toBeNull();
     expect(result.page.has_more).toBe(true);
 
     // A larger limit pulls all three synonym sessions in, proving the cap above

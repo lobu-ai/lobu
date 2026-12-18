@@ -73,6 +73,22 @@ export function getListingOnlyErrors(args: Partial<GetContentArgs>): string[] {
     : [];
 }
 
+/**
+ * A relevance search (a query ranked by score, the default order for a query)
+ * ranks what it matches and never counts it, so `include_total` is refused
+ * rather than silently answered with `total: null`. Reads that take another
+ * path (requested ids, an Automation window, supersede history, the indexing
+ * queue, change cursors, a live record) keep their own totals.
+ */
+export function getRelevanceSearchErrors(args: Partial<GetContentArgs>): string[] {
+  if (args.include_total !== true || !args.query || (args.sort_by ?? 'score') !== 'score') return [];
+  if (nonListingArgs(args).some((key) => key !== 'query')) return [];
+  return [
+    'include_total cannot be combined with a relevance search (a query sorted by score, the default): ' +
+      'relevance searches do not count matches. Use page.has_more to tell whether another page exists.',
+  ];
+}
+
 export function getIncludeSupersededValidationErrors(args: Partial<GetContentArgs>): string[] {
   const errors: string[] = [];
 
