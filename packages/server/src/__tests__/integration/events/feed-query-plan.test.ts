@@ -492,9 +492,10 @@ describe('activity feed queries stay organization-bounded', () => {
       expect(examined).toBeLessThanOrEqual(FEED_EVENTS);
     }
 
-    // An occurrence window that holds the whole organization must not cost
-    // more than no window: recall looks its candidates up, it never reads
-    // the window to find them.
+    // An occurrence window that holds the whole organization costs at most
+    // one read of its own rows, which vector recall checks distance-index
+    // candidates against. Text recall looks its candidates up; it never reads
+    // the window, or the organization's history, to find them.
     const windowed: CapturedQuery[] = [];
     const inWindow = await searchContentBySingleQuery(capturingClient(getTestDb(), windowed), 'corp', {
       ...options,
@@ -506,7 +507,7 @@ describe('activity feed queries stay organization-bounded', () => {
       if (!recall) throw new Error('search did not issue a candidate query');
       return rowsRead(await planOf(recall, true, true));
     };
-    expect(await recallRowsRead(windowed)).toBeLessThanOrEqual(await recallRowsRead(captured));
+    expect(await recallRowsRead(windowed)).toBeLessThanOrEqual(await recallRowsRead(captured) + FEED_EVENTS);
 
     // A window that fits the exact-scoring scope finds its text candidates
     // among the rows it already read, not among the organization's matches,
@@ -1043,5 +1044,76 @@ describe('activity feed queries stay organization-bounded', () => {
     // No global vector scan should execute for a small eligible scope.
     expect(smallPlan.filter((node) => node['Index Name'] === 'idx_events_embedding')
       .every((node) => node['Actual Loops'] === 0)).toBe(true);
+  }, 120_000);
+
+  it('windowed vector recall checks distance-index candidates against the window, not by key', async () => {
+    const sql = getTestDb();
+    const user = await createTestUser({ email: 'window-vector-plan@example.com' });
+    const windowOrg = await createTestOrganization({ name: 'Window Vector Plan Org' });
+    // 4,500 rows from the last two days, past the exact scope limit, and
+    // 3,000 older rows that sit nearer the query. Walking the distance index
+    // meets every older row before the window's nearest ones.
+    await sql`
+      WITH inserted AS (
+        INSERT INTO events (organization_id, semantic_type, payload_text, occurred_at, origin_id)
+        SELECT ${windowOrg.id}, 'content', 'window plan row ' || g,
+          CASE WHEN g <= 4500 THEN now() - g * interval '30 seconds'
+            ELSE now() - interval '30 days' - g * interval '1 minute' END,
+          'window-' || g
+        FROM generate_series(1, 7500) AS g
+        RETURNING id, origin_id
+      )
+      INSERT INTO event_embeddings (event_id, embedding_model, embedding)
+      SELECT id, 'Xenova/bge-base-en-v1.5',
+        ('[1,' || (CASE WHEN n <= 4500 THEN 0.2 + n * 0.00005 ELSE 0.01 + n * 0.000001 END)::text
+          || ',0' || repeat(',0', 765) || ']')::vector
+      FROM (SELECT id, substring(origin_id FROM 8)::int AS n FROM inserted) rows
+    `;
+    await sql.begin(async (tx) => {
+      await tx`SET LOCAL maintenance_work_mem = '512MB'`;
+      await tx`REINDEX INDEX idx_events_embedding`;
+    });
+    await sql`ANALYZE event_embeddings`;
+    await sql`ANALYZE events`;
+
+    const options = {
+      organization_id: windowOrg.id,
+      visibility_scope: { organizationId: windowOrg.id, userId: user.id },
+      sort_by: 'score' as const,
+      limit: 10,
+      include_total: false,
+      query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+    };
+    const recall = async (window: { since?: string }) => {
+      const exact = await searchContentBySingleQuery(sql, '', { ...options, ...window });
+      const captured: CapturedQuery[] = [];
+      const approximate = await searchContentBySingleQuery(capturingClient(sql, captured), '', {
+        ...options,
+        ...window,
+        approximate_candidate_search: true,
+      });
+      expect(approximate.content).toHaveLength(10);
+      expect(approximate.content.map((row) => row.id)).toEqual(exact.content.map((row) => row.id));
+      const statement = captured.find((c) => /search_candidates AS/.test(c.query));
+      if (!statement) throw new Error('recall did not issue a candidate query');
+      const plan = await planOf(statement, true, true);
+      return {
+        ids: approximate.content.map((row) => row.origin_id),
+        keyLookups: plan.filter((node) => node['Index Name'] === 'event_pkey')
+          .reduce((sum, node) => sum + (node['Actual Loops'] ?? 0), 0),
+        largestScopeRead: Math.max(...plan.filter((node) => node['Node Type'] === 'CTE Scan')
+          .map((node) => node['Actual Rows'] ?? 0)),
+      };
+    };
+
+    const windowed = await recall({ since: new Date(Date.now() - 3 * 86_400_000).toISOString() });
+    expect(windowed.ids).toEqual(Array.from({ length: 10 }, (_, i) => `window-${i + 1}`));
+    // Looking candidates up by key would cost one lookup per older row passed.
+    expect(windowed.keyLookups).toBeLessThan(3_000);
+
+    // Without a window, recall still probes at most 4,097 scope rows.
+    const unwindowed = await recall({});
+    expect(unwindowed.ids).toEqual(Array.from({ length: 10 }, (_, i) => `window-${4501 + i}`));
+    expect(unwindowed.largestScopeRead).toBeLessThanOrEqual(4_097);
   }, 120_000);
 });
