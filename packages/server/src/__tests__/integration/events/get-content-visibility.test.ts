@@ -895,6 +895,8 @@ describe('getContent > visibility on the search / query path', () => {
       {
         entity_id: entity.id,
         query: SHARED_TOKEN,
+        // A relevance search never counts; a date-sorted search does.
+        sort_by: 'date',
         limit: 100,
         include_total: true,
       } as never,
@@ -917,6 +919,8 @@ describe('getContent > visibility on the search / query path', () => {
       {
         entity_id: entity.id,
         query: SHARED_TOKEN,
+        // A relevance search never counts; a date-sorted search does.
+        sort_by: 'date',
         limit: 100,
         include_total: true,
       } as never,
@@ -937,6 +941,8 @@ describe('getContent > visibility on the search / query path', () => {
       {
         entity_id: entity.id,
         query: SHARED_TOKEN,
+        // A relevance search never counts; a date-sorted search does.
+        sort_by: 'date',
         limit: 100,
         include_total: true,
       } as never,
@@ -954,8 +960,9 @@ describe('getContent > visibility on the search / query path', () => {
 
   it('total + result count both match across pagination on the search path', async () => {
     // Page through with offset to confirm total stays accurate when results
-    // are paginated. (This is the score-sorted, offset-driven shape — distinct
-    // from the chronological cursor-driven path tested elsewhere.)
+    // are paginated. (An oldest-first search is offset-driven and counts
+    // outside the date feed, unlike the newest-first cursor path tested
+    // elsewhere. A relevance search never counts.)
     const ctx = authedCtx(aliceUser.id);
     const page1 = await getContent(
       {
@@ -963,7 +970,8 @@ describe('getContent > visibility on the search / query path', () => {
         query: SHARED_TOKEN,
         limit: 2,
         offset: 0,
-        sort_by: 'score',
+        sort_by: 'date',
+        sort_order: 'asc',
         include_total: true,
       } as never,
       {} as never,
@@ -978,7 +986,8 @@ describe('getContent > visibility on the search / query path', () => {
         query: SHARED_TOKEN,
         limit: 2,
         offset: 2,
-        sort_by: 'score',
+        sort_by: 'date',
+        sort_order: 'asc',
         include_total: true,
       } as never,
       {} as never,

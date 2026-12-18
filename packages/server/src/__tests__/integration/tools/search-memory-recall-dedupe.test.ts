@@ -149,21 +149,19 @@ describe('search_memory recall collapses identical content', () => {
   });
 
   it.each([
-    { withEmbedding: true, includeTotal: true },
-    { withEmbedding: true, includeTotal: false },
-    { withEmbedding: false, includeTotal: true },
-    { withEmbedding: false, includeTotal: false },
-  ])('collapses identical content with %j', async ({ withEmbedding, includeTotal }) => {
+    { withEmbedding: true },
+    { withEmbedding: false },
+  ])('collapses identical content with %j', async ({ withEmbedding }) => {
     const result = await searchContentByText('corvidane', {
       organization_id: orgId,
       sort_by: 'score',
       limit: 5,
       approximate_candidate_search: true,
       collapse_identical_content: true,
-      include_total: includeTotal,
       ...(withEmbedding && { query_embedding: vec({ 0: 1 }) }),
     });
-    expect(result.total).toBe(includeTotal ? 12 : null);
+    // A score search never counts, so recall never pays for a total.
+    expect(result.total).toBeNull();
     const resultIds = result.content.map((row) => Number(row.id));
     if (withEmbedding) {
       expectDistinctTop(resultIds);

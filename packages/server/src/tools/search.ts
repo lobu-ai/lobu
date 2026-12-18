@@ -1568,9 +1568,6 @@ async function fetchContentSnippets(
       sort_by: 'score',
       approximate_candidate_search: true,
       include_recall_snippet: true,
-      // Recall discards `total` and only needs the top snippets: skip the
-      // unbounded `full_count` over all workspace events.
-      include_total: false,
       // Copies of one notice or page visit (distinct source items, identical
       // title + text) would otherwise fill every recall slot.
       collapse_identical_content: true,

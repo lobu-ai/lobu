@@ -129,16 +129,17 @@ export interface ContentSearchOptions {
   query_embedding?: number[];
 
   /**
-   * Run the exact match COUNT. Default true; only an explicit `false` skips it,
-   * and the response then carries `total: null` with `has_more` computed from a
-   * one-row overfetch instead. History grows, so an infinite feed opts out.
+   * Run the exact match COUNT of a listing or chronological search. Default
+   * true; only an explicit `false` skips it, and the response then carries
+   * `total: null` with `has_more` computed from a one-row overfetch instead.
+   * History grows, so an infinite feed opts out. A search ranked by score
+   * never counts, whatever this says.
    */
   include_total?: boolean;
 
   // Internal performance hint. When true, org-wide score searches may use a
   // bounded hybrid candidate set instead of the exact full match set, under the
-  // recall timeout. Its size is not a match count: never combine it with a
-  // user-visible total.
+  // recall timeout.
   approximate_candidate_search?: boolean;
   /** Request-local index candidates for federated search_memory only. */
   federatedPhrase?: FederatedPhrase;
@@ -150,8 +151,8 @@ export interface ContentSearchOptions {
    * Recall-only: keep the best-ranked row per identical (title, payload_text)
    * or, for empty bodies, a shared nonempty title and source URL. Collapses
    * inside a bounded over-fetch of the score-ordered matches (see
-   * COLLAPSE_POOL_* in fts.ts); `total` still counts uncollapsed matches.
-   * Ignored for date-ordered, cursor, and offset reads.
+   * COLLAPSE_POOL_* in fts.ts). Ignored for date-ordered, cursor, and offset
+   * reads.
    */
   collapse_identical_content?: boolean;
 
@@ -240,7 +241,8 @@ export interface ContentSearchPageInfo {
 
 export interface ContentSearchResponse {
   content: ContentSearchResult[];
-  /** Exact match count, or null when the caller passed `include_total: false`. */
+  /** Exact match count, or null for a search ranked by score or a caller that
+   *  passed `include_total: false`. */
   total: number | null;
   page: ContentSearchPageInfo;
   /** The query embedding could not be generated, so ranking was text-only. */

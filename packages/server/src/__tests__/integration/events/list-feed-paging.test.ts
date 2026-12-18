@@ -217,12 +217,14 @@ describe('org-wide feed paging (owner-only scope + include_total)', () => {
     expect(last.content).toHaveLength(5);
     expect(last.page.has_more).toBe(false);
 
-    const counted = await searchContentByText('searchable-marker', {
+    // A score search never counts, even when the caller leaves the default.
+    const unset = await searchContentByText('searchable-marker', {
       organization_id: feedOrg.id,
       limit: 10,
       sort_by: 'score',
     });
-    expect(counted.total).toBe(expectedDesc.length);
+    expect(unset.total).toBeNull();
+    expect(unset.page.has_more).toBe(true);
   });
 
   it.each([true, false])('paginates oldest-first text search with include_total=%s', async (includeTotal) => {
@@ -282,10 +284,11 @@ describe('org-wide feed paging (owner-only scope + include_total)', () => {
     expect(newer.page.has_newer).toBe(true);
   });
 
-  it('keeps the exact search total on an empty offset page', async () => {
+  it('keeps the exact chronological search total on an empty offset page', async () => {
     const page = await searchContentByText('searchable-marker', {
       organization_id: feedOrg.id,
-      sort_by: 'score',
+      sort_by: 'date',
+      sort_order: 'asc',
       limit: 4,
       offset: expectedDesc.length + 1,
     });
@@ -321,5 +324,34 @@ describe('org-wide feed paging (owner-only scope + include_total)', () => {
     );
     expect(counted.total).toBe(expectedDesc.length);
     expect(counted.hints).toContain(`${expectedDesc.length - 4} more results available.`);
+
+    // A relevance search (a query ranked by score, the default) never counts.
+    // Asking it to is an invalid argument, scoped to a workspace or an agent.
+    const search = (args: Record<string, unknown>) =>
+      getContent({ query: 'searchable-marker', limit: 4, ...args } as never, {} as never, ctx);
+    for (const args of [
+      { include_total: true },
+      { sort_by: 'score', include_total: true },
+      { agent_id: 'feed-paging-agent', include_total: true },
+    ]) {
+      await expect(search(args)).rejects.toMatchObject({
+        httpStatus: 400,
+        message: expect.stringMatching(/relevance searches do not count matches.*page\.has_more/),
+      });
+    }
+    // Without the flag it answers exactly as an explicit opt-out does.
+    const ranked = await search({});
+    const declined = await search({ include_total: false });
+    expect(ranked.total).toBeNull();
+    expect(ranked.page.has_more).toBe(true);
+    expect(ranked.content.map((row) => row.id)).toEqual(declined.content.map((row) => row.id));
+    expect(ranked.page).toEqual(declined.page);
+
+    // A date-sorted query still counts every match, in either direction.
+    for (const sort_order of ['desc', 'asc'] as const) {
+      const dated = await search({ sort_by: 'date', sort_order, include_total: true });
+      expect(dated.total).toBe(expectedDesc.length);
+      expect(dated.content).toHaveLength(4);
+    }
   });
 });

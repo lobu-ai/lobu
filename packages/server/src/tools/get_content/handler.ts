@@ -69,6 +69,7 @@ import {
   type GetContentArgs,
   getIncludeSupersededValidationErrors,
   getListingOnlyErrors,
+  getRelevanceSearchErrors,
 } from './schema';
 import type { ContentRow, GetContentResult, IdRow, ReadKnowledgeItem } from './types';
 import { handleAutomationMode } from './automation-mode';
@@ -288,9 +289,9 @@ async function getContentImpl(
   const sql = getDb();
   const baseUrl = getPublicWebUrl(ctx.requestUrl, ctx.baseUrl);
 
-  const listingOnlyErrors = getListingOnlyErrors(args);
-  if (listingOnlyErrors.length > 0) {
-    throw new ToolUserError(listingOnlyErrors.join(' '), 400);
+  const argumentErrors = [...getListingOnlyErrors(args), ...getRelevanceSearchErrors(args)];
+  if (argumentErrors.length > 0) {
+    throw new ToolUserError(argumentErrors.join(' '), 400);
   }
 
   const pendingOnly = args.indexing_status === 'pending';
@@ -620,8 +621,9 @@ async function getContentImpl(
     // Exact-id and include_superseded reads always count; automation mode
     // handles its totals separately.
     let total: number | null;
-    // Listings and searches count only on request: the exact count reads
-    // every match, and `page.has_more` already answers "is there more".
+    // Listings and date-sorted searches count only on request: the exact
+    // count reads every match, and `page.has_more` already answers "is there
+    // more". A relevance search never counts; validation refused the flag.
     const includeTotal = args.include_total === true;
     // Distinct-lineage count from the content_ids branch (one requested id can
     // resolve to a whole supersede chain). Surfaced as `chain_total` so callers
@@ -778,10 +780,14 @@ async function getContentImpl(
     } else {
       logger.info(`[get_content] ${args.query ? 'Search query provided' : 'Listing content'}`);
 
-      const rankedWithoutTotal =
+      // A workspace relevance search ranks a bounded candidate pool (the one
+      // search_memory reads) instead of every match in the workspace, so its
+      // cost does not grow with history. Every page of the read takes the same
+      // pool, and every filter below applies inside it. Entity and agent
+      // searches keep their exact ranking; none of them counts.
+      const rankedFromPool =
         !!args.query &&
         (args.sort_by ?? 'score') === 'score' &&
-        !includeTotal &&
         entityId == null &&
         !args.agent_id;
       const searchOptions = {
@@ -841,12 +847,7 @@ async function getContentImpl(
         after_occurred_at: args.after_occurred_at,
         after_id: args.after_id,
         ...(!includeTotal && { include_total: false }),
-        // A relevance search that declined the exact count ranks a bounded
-        // candidate pool (the one search_memory reads) instead of every match
-        // in the workspace, so its cost does not grow with history. Every page
-        // of the read takes the same pool, and every filter above applies
-        // inside it. Counted, chronological, entity and agent reads stay exact.
-        ...(rankedWithoutTotal && { approximate_candidate_search: true }),
+        ...(rankedFromPool && { approximate_candidate_search: true }),
         signal: ctx.abortSignal,
       };
 
@@ -867,7 +868,7 @@ async function getContentImpl(
       const acceptsPartial = ctx.tokenType === 'oauth' || ctx.tokenType === 'pat';
       const read = async (query: string | null, options: typeof searchOptions) => {
         const pending = ctx.pendingKnowledgeSearches;
-        if (!pending || !rankedWithoutTotal) return searchContentByText(query, options, env);
+        if (!pending || !rankedFromPool) return searchContentByText(query, options, env);
         // All calls in a query_sdk script share one lifetime. Key the actual
         // search after authorization, including workspace, visibility, filters
         // and pagination. Never reuse a completed read, even on failure.
@@ -955,10 +956,8 @@ async function getContentImpl(
 
         // The caller's limit pages out of the FUSED ranking (offset is 0 here).
         rawContent = ranked.slice(0, limit);
-        // The fused pool is a bounded set the request already holds, so its
-        // size costs nothing; still honor the opt-out so `total` keeps one
-        // meaning per request shape.
-        total = includeTotal ? ranked.length : null;
+        // A relevance search reports no total, rewritten or not.
+        total = null;
         if (partialRecall && ranked.length === 0) throw incompleteSearch();
         pageInfo = { limit, offset: 0, has_more: poolTruncated || ranked.length > limit };
       }
