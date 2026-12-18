@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { AgentTurnInput } from "@lobu/connector-worker/agent-turn";
 import { CREDENTIAL_PLACEHOLDER_PREFIX } from "@lobu/connector-worker/egress";
 import {
+  AgentErrorCode,
   createLogger,
   isSdkCompat,
+  PROVIDER_BALANCE_EXHAUSTED,
   SDK_COMPAT_PROTOCOLS,
   type SecretRef,
   verifyWorkerToken,
@@ -1337,7 +1339,18 @@ export class SecretProxy {
         if (deploymentName) await clearTurnProviderFailed(deploymentName);
         return;
       }
-      const code = classifyProviderHealthStatus(response.status);
+      let code = classifyProviderHealthStatus(response.status);
+      if (
+        !code &&
+        response.status >= 400 &&
+        response.status < 500 &&
+        !response.headers.get("content-type")?.includes("text/event-stream")
+      ) {
+        const bodyText = await response.clone().text();
+        if (PROVIDER_BALANCE_EXHAUSTED.test(bodyText)) {
+          code = AgentErrorCode.PROVIDER_QUOTA_EXHAUSTED;
+        }
+      }
       if (!code) {
         const availabilityCode = isPost
           ? classifyProviderAvailabilityStatus(response.status)

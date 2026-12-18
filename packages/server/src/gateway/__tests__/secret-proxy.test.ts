@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createBuiltinSecretRef, generateWorkerToken } from "@lobu/core";
 import * as providerSecrets from "../../lobu/stores/provider-secrets.js";
+import * as turnLiveness from "../orchestration/turn-liveness.js";
 import {
   __resetPlaceholderCacheForTests,
   generatePlaceholder,
@@ -471,5 +472,175 @@ describe("resolveProviderCredential (egress resolution chain)", () => {
       systemKeyResolver: undefined,
     });
     expect(credential).toBeNull();
+  });
+});
+
+describe("SecretProxy 400 credit/balance exhaustion health writeback (#5004)", () => {
+  test("marks provider unhealthy and flags turn marker on 400 balance exhaustion while preserving body", async () => {
+    const markUnhealthySpy = spyOn(
+      providerSecrets,
+      "markInferenceProviderUnhealthy"
+    ).mockImplementation(async () => undefined);
+    const markTurnSpy = spyOn(
+      turnLiveness,
+      "markTurnProviderFailed"
+    ).mockImplementation(async () => undefined);
+    const clearErrSpy = spyOn(
+      providerSecrets,
+      "clearInferenceProviderError"
+    ).mockImplementation(async () => undefined);
+    const resolveConfigSpy = spyOn(
+      providerSecrets,
+      "resolveInferenceProviderConfig"
+    ).mockImplementation(async () => ({
+      baseUrl: "https://api.anthropic.example.com",
+      apiKey: "sk-ant-test",
+      custom: true,
+    }));
+    const originalFetch = globalThis.fetch;
+
+    const proxy = new SecretProxy(
+      { defaultUpstreamUrl: "https://default.example.com" },
+      { get: async () => null } satisfies SecretStore
+    );
+    proxy.registerUpstream(
+      {
+        slug: "anthropic",
+        upstreamBaseUrl: "https://api.anthropic.example.com",
+        apiKeyHeader: "x-api-key",
+      },
+      "anthropic"
+    );
+    proxy.setAgentOrgResolver(async () => "org-1");
+    proxy.setAuthProfilesManager({
+      getBestProfile: async (_agentId: string, provider: string) => ({
+        id: "runtime",
+        provider,
+        credential: "sk-ant-test",
+        authType: "api-key",
+        label: "runtime",
+        createdAt: Date.now(),
+      }),
+      ensureFreshCredential: async (p: { credential?: string }) => p.credential,
+    } as never);
+
+    const balanceBody = {
+      type: "error",
+      error: {
+        type: "invalid_request_error",
+        message: "Your credit balance is too low to access the Anthropic API.",
+      },
+    };
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify(balanceBody), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    try {
+      const res = await proxy
+        .getApp()
+        .request("/api/proxy/anthropic/a/agent-1/v1/messages", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${generateWorkerToken(
+              "user-1",
+              "conv-1",
+              "agent-turn:m-1",
+              {
+                channelId: "chan-1",
+                agentId: "agent-1",
+                organizationId: "org-1",
+                platform: "api",
+                responseThreadId: "api:chan-1:t-1",
+                runId: 1,
+                messageId: "m-1",
+              }
+            )}`,
+          },
+          body: JSON.stringify({ model: "claude-sonnet-4-6" }),
+        });
+
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual(balanceBody);
+      expect(markUnhealthySpy).toHaveBeenCalledWith(
+        "org-1",
+        "anthropic",
+        "HTTP 400 — PROVIDER_QUOTA_EXHAUSTED"
+      );
+      expect(markTurnSpy).toHaveBeenCalledWith(
+        expect.any(String),
+        "PROVIDER_QUOTA_EXHAUSTED",
+        "anthropic: HTTP 400 — PROVIDER_QUOTA_EXHAUSTED",
+        400
+      );
+      expect(clearErrSpy).not.toHaveBeenCalled();
+
+      // OpenAI 400 balance message also triggers provider unhealthy writeback.
+      markUnhealthySpy.mockClear();
+      markTurnSpy.mockClear();
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            error: { message: "OpenAI API returned an error: You have no credits remaining." },
+          }),
+          { status: 400, headers: { "Content-Type": "application/json" } }
+        );
+      const resOpenAi = await proxy
+        .getApp()
+        .request("/api/proxy/anthropic/a/agent-1/v1/messages", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${generateWorkerToken(
+              "user-1",
+              "conv-1",
+              "agent-turn:m-2",
+              { channelId: "chan-1", agentId: "agent-1" }
+            )}`,
+          },
+          body: JSON.stringify({ model: "gpt-5" }),
+        });
+      expect(resOpenAi.status).toBe(400);
+      expect(markUnhealthySpy).toHaveBeenCalledWith(
+        "org-1",
+        "anthropic",
+        "HTTP 400 — PROVIDER_QUOTA_EXHAUSTED"
+      );
+
+      // Ordinary caller-fault 400 leaves provider healthy.
+      markUnhealthySpy.mockClear();
+      markTurnSpy.mockClear();
+      globalThis.fetch = async () =>
+        new Response(JSON.stringify({ error: { message: "unknown model id" } }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      const resOrdinary = await proxy
+        .getApp()
+        .request("/api/proxy/anthropic/a/agent-1/v1/messages", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${generateWorkerToken(
+              "user-1",
+              "conv-1",
+              "agent-turn:m-3",
+              { channelId: "chan-1", agentId: "agent-1" }
+            )}`,
+          },
+          body: JSON.stringify({ model: "bad-model" }),
+        });
+      expect(resOrdinary.status).toBe(400);
+      expect(markUnhealthySpy).not.toHaveBeenCalled();
+      expect(markTurnSpy).not.toHaveBeenCalled();
+    } finally {
+      globalThis.fetch = originalFetch;
+      markUnhealthySpy.mockRestore();
+      markTurnSpy.mockRestore();
+      clearErrSpy.mockRestore();
+      resolveConfigSpy.mockRestore();
+    }
   });
 });
