@@ -90,6 +90,14 @@ import {
 // scope took 0.84s exact versus 7.4s through the global index. A 4K window also
 // keeps the eligibility probe bounded for larger scopes that retain ANN.
 const EXACT_RECALL_SCOPE_LIMIT = 4096;
+// A time-windowed scope above the exact limit but within this one checks
+// distance-index candidates against its own ids instead of looking each
+// candidate's event up. Measured on the read-only production source, a 1-day
+// window (20K eligible events) walked 195K index candidates to find 600
+// visible ones: 1.40s with lookups, 0.67s against the ids. Deciding costs a
+// scope read of up to this many rows, so windows that exceed it pay 40-80ms
+// more, and searches without a window keep the lookups.
+const WINDOW_RECALL_SCOPE_LIMIT = 32768;
 // One full search_memory page of saved knowledge can compete alongside
 // the ordinary lexical candidates. Apply the same visibility filters once.
 const SAVED_CANDIDATE_LIMIT = 50;
@@ -923,6 +931,7 @@ export async function searchContentBySingleQuery(
     // Optional keyword and substring inputs follow the offset parameter.
     // (useDateFeed is false here, so there is no cursor block before it).
     const tsqueryParamIdx = offsetParamIdx + 1;
+    const windowed = sinceDate != null || untilDate != null;
     const branches: string[] = [];
     branches.push(`SELECT scoped.id FROM vector_scope scoped
           CROSS JOIN LATERAL (
@@ -948,25 +957,47 @@ export async function searchContentBySingleQuery(
     // Flattening them into the ANN join can make the planner scan and sort all
     // scoped embeddings instead of walking the distance index. OFFSET 0 keeps
     // this lookup keyed by each index candidate without moving filters past LIMIT.
-    branches.push(`SELECT id FROM (
+    const annBranch = (gate: string, visibleJoin: string, visibleFilter = '') => `SELECT id FROM (
             SELECT emb.event_id AS id, (emb.embedding <=> ${vecParam}) AS dist
-            FROM event_embeddings emb
-            JOIN LATERAL (
-              SELECT f.id
-              FROM current_event_records f
-              ${filterJoins}
-              WHERE f.id = emb.event_id AND ${candidateFiltersSQL}
-              OFFSET 0
-            ) visible_event ON true
-            WHERE (SELECT size FROM vector_scope_size) > ${EXACT_RECALL_SCOPE_LIMIT}
-              AND ${modelScopeFor('emb')}
+            FROM event_embeddings emb${visibleJoin}
+            WHERE ${gate}
+              AND ${modelScopeFor('emb')}${visibleFilter}
             ORDER BY emb.embedding <=> ${vecParam}
             LIMIT ${CANDIDATE_VECTOR_LIMIT * 3}
           ) ann
           WHERE (1 - dist) >= ${minSimilarityParam}
           GROUP BY id
           ORDER BY MIN(dist)
-          LIMIT ${CANDIDATE_VECTOR_LIMIT}`);
+          LIMIT ${CANDIDATE_VECTOR_LIMIT}`;
+    const visibleEventJoin = `
+            JOIN LATERAL (
+              SELECT f.id
+              FROM current_event_records f
+              ${filterJoins}
+              WHERE f.id = emb.event_id AND ${candidateFiltersSQL}
+              OFFSET 0
+            ) visible_event ON true`;
+    const aboveExactLimit = `(SELECT size FROM vector_scope_size) > ${EXACT_RECALL_SCOPE_LIMIT}`;
+    if (windowed) {
+      // window_scope applies the event lookup's filters, with the window
+      // spelled for its index; both spellings select the same rows. So
+      // checking candidates against its ids keeps the index order and the
+      // same first visible candidates. IS TRUE keeps the check a filter on
+      // the index scan rather than a join the planner may reorder.
+      branches.push(annBranch(
+        `${aboveExactLimit}
+              AND (SELECT size FROM window_scope_size) <= ${WINDOW_RECALL_SCOPE_LIMIT}`,
+        '',
+        `
+              AND (emb.event_id IN (SELECT id FROM window_scope)) IS TRUE`
+      ));
+      branches.push(annBranch(
+        `(SELECT size FROM window_scope_size) > ${WINDOW_RECALL_SCOPE_LIMIT}`,
+        visibleEventJoin
+      ));
+    } else {
+      branches.push(annBranch(aboveExactLimit, visibleEventJoin));
+    }
     if (hasTextCandidates) {
       // A text arm reads its matches from one of two sources, chosen by the
       // scope's size like the vector branches above. A scope within the limit
@@ -1039,7 +1070,7 @@ export async function searchContentBySingleQuery(
         // keeps a large workspace's scope within the limit. Without one, a
         // scope that fits means a small workspace, where the index source
         // reads little and measuring would cost more than it saves.
-        substringCandidateSql = sinceDate || untilDate
+        substringCandidateSql = windowed
           ? `WITH ${vectorScopeCtes('f.id')}
           ${textCandidates('f.id::text', match, 'f.id + 0 DESC')}`
           : indexSource('f.id::text AS id', match, candidateTail('f.id + 0 DESC'));
@@ -1050,7 +1081,27 @@ export async function searchContentBySingleQuery(
     // Each branch has its own ORDER BY/LIMIT and must therefore be
     // parenthesized for the UNION to parse. `UNION` (not UNION ALL) dedupes
     // ids that several sources surface — cheap over ≤200 rows per branch.
-    searchCandidatesCteSql = `${vectorScopeCtes('f.id')},
+    // vector_scope is the first rows of window_scope. A scope the exact branch
+    // takes ends within them, so its size check reads nothing further.
+    const scopeCtes = windowed
+      ? `window_scope AS MATERIALIZED (
+        SELECT f.id
+        FROM current_event_records f
+        ${filterJoins}
+        WHERE ${standardFiltersSQL}
+        LIMIT ${WINDOW_RECALL_SCOPE_LIMIT + 1}
+      ),
+      window_scope_size AS MATERIALIZED (
+        SELECT COUNT(*) AS size FROM window_scope
+      ),
+      vector_scope AS MATERIALIZED (
+        SELECT id FROM window_scope LIMIT ${EXACT_RECALL_SCOPE_LIMIT + 1}
+      ),
+      vector_scope_size AS MATERIALIZED (
+        SELECT COUNT(*) AS size FROM vector_scope
+      )`
+      : vectorScopeCtes('f.id');
+    searchCandidatesCteSql = `${scopeCtes},
       search_candidates AS (
         ${branches.map((b) => `(${b})`).join('\n        UNION\n        ')}
       ),
