@@ -300,7 +300,7 @@ title. Keep owners, priorities and workflow values in the workspace's schema.
 For “what's on my plate?” or “what next?”, select the authorized workspace with
 `client.org(target)` and compose these existing reads:
 
-1. `entities.list({ entity_type: 'task', filters: [{ field: 'metadata.status',
+1. `entities.list({ entity_type: 'task', filters: [{ field: 'status',
    op: 'neq', value: 'done' }], limit: 20 })` for current work. Use the actual
    discovered type and status field; inspect `metadata.has_more` and paginate.
 2. `automations.list()` for recurring responsibilities and
