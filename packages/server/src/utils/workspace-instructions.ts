@@ -19,7 +19,7 @@ function singleLine(value: unknown): string {
 
 /** External MCP clients and Lobu's own agents release a Check the same way. */
 const PENDING_CHECK_INSTRUCTION =
-  'A run held by a workspace check returns `status: "pending_check"` with a rule note and `expires_at`. Only you can release it: if the action meets the rule, call `operations.confirm` with one sentence saying why; otherwise call `operations.cancel` and correct it. A person never sees a check, so do not ask them to approve it.';
+  'A run held by an automated workspace check returns `status: "pending_check"` with a rule note and `expires_at` (distinct from human `pending_approval`). If the action satisfies the rule, confirm it with `operations.confirm` and a one-sentence reason; otherwise call `operations.cancel` and adjust the request.';
 
 const INTERNAL_AUTOMATION_SCHEMA_FIELDS = new Set([
   'acting_automation_id',
