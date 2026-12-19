@@ -323,6 +323,12 @@ function normalizeQueryTerm(term: string): string {
 export function isSdkOnlyDiscoveryQuery(query: string): boolean {
 	const q = query.trim();
 	if (attentionLookup(q)) return true;
+	// Shared-work intent names the SDK catalog. Connector token matching would
+	// otherwise interpret "what" in "what-next" as a substring of WhatsApp and
+	// can fill the combined result limit before any method is returned.
+	if (["tasks", "plate", "what-next", "what next"].includes(q.toLowerCase())) {
+		return true;
+	}
 	const normalized = normalizeQueryTerm(q);
 	const firstSegment = normalized.split(".")[0];
 	const isSdkNamespace = NAMESPACES.some(
@@ -357,7 +363,7 @@ async function searchSdkCatalog(
 	// names a CONNECTOR, not an SDK method, so pure method search returns nothing
 	// useful. Search live connectors and surface them (+ lifecycle) ABOVE method
 	// docs. Skip the connector lookup ONLY for genuine SDK intent — a bare
-	// namespace, an attention lookup, a known view package, a `client.`-prefixed term, or a dotted path
+	// namespace, an attention/shared-work lookup, a known view package, a `client.`-prefixed term, or a dotted path
 	// whose FIRST segment is a real SDK namespace (`feeds.create`). A dotted CONNECTOR id
 	// (`google.calendar`) must still be searched: its first segment (`google`) is
 	// not an SDK namespace.
