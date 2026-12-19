@@ -11,20 +11,21 @@
  * a method or a connector (the "one catalog" idea). Read-only; never emits
  * credentials or raw connector config.
  *
- * Reuses the existing admin handlers (same functions the sandbox namespaces
- * wrap) — no new data path, no cross-replica state. Handlers are injectable so
+ * Reuses catalog handlers and the shared connection visibility predicate. Handlers are injectable so
  * tests supply fakes without `mock.module` (process-global in Bun, it corrupts
  * sibling suites).
  */
 
 import { manageCatalog } from './admin/manage_catalog';
-import { manageConnections } from './admin/manage_connections';
+import { getDb, pgTextArray } from '../db/client';
+import { compileConnectionRowVisibility } from '../authz/connection-visibility';
+import { authzScopeFromToolContext } from '../authz/scope';
 import { resolveCloudOrigin } from '../connect/cloud-credential';
 import { publicSetupOptions, type SetupOptionsDeps } from '../connect/setup-options';
 import { handleSetupOptions } from './admin/manage_connections/handlers/setup-options';
 import type { ConnectionSetupOptions } from '@lobu/core/contracts/tools/manage-connections';
 import type { Env } from '../index';
-import type { AccountToolContext } from './registry';
+import type { AccountToolContext, ToolContext } from './registry';
 import { requireWorkspaceContext } from './access-control';
 import { enforceInboundPreToolGuardrails } from './inbound-guardrails';
 import { getWorkspaceProvider } from '../workspace';
@@ -35,9 +36,28 @@ import { listLiveGrantedMemberWorkspaces } from '../auth/oauth/workspace-grants'
 import { DEVICE_APPS } from '@lobu/core';
 import { resolveDeviceAppReadiness, type DeviceAppReadiness } from '../connectors/device-app-readiness';
 
+// Resolve all matches before pagination without one connection lookup per
+// candidate. Management access to another user's private rows is not readiness.
+async function visibleStatuses(ctx: ToolContext, keys: string[]): Promise<Map<string, string>> {
+  const statuses = new Map<string, string>();
+  if (!keys.length) return statuses;
+  const sql = getDb();
+  const rows = await sql<{ connector_key: string; status: string }>`
+    SELECT c.connector_key, c.status FROM connections c
+    WHERE c.organization_id = ${ctx.organizationId} AND c.deleted_at IS NULL
+      AND c.connector_key = ANY(${pgTextArray(keys)}::text[])
+      ${sql.unsafe(compileConnectionRowVisibility(authzScopeFromToolContext(ctx), 'c'))}
+    ORDER BY c.created_at DESC, c.id DESC
+  `;
+  for (const row of rows) {
+    if (row.status === 'active' || !statuses.has(row.connector_key)) statuses.set(row.connector_key, row.status);
+  }
+  return statuses;
+}
+
 export interface ConnectorDiscoveryDeps {
   manageCatalog: typeof manageCatalog;
-  manageConnections: typeof manageConnections;
+  visibleStatuses: typeof visibleStatuses;
   setupOptions: typeof handleSetupOptions;
   listPublicOrganizations: () => Promise<OrgInfo[]>;
   listOrganizations: (userId: string) => Promise<OrgInfo[]>;
@@ -49,7 +69,7 @@ export interface ConnectorDiscoveryDeps {
 
 const DEFAULT_DEPS: ConnectorDiscoveryDeps = {
   manageCatalog,
-  manageConnections,
+  visibleStatuses,
   setupOptions: handleSetupOptions,
   listPublicOrganizations: () => getWorkspaceProvider().listOrganizations(),
   listOrganizations: async (userId) =>
@@ -109,6 +129,16 @@ function matchesQueryTokens(query: string, ...fields: Array<string | null | unde
   if (tokens.length === 0) return false;
   const hay = fields.filter((f): f is string => typeof f === 'string').map((f) => f.toLowerCase());
   return tokens.some((t) => hay.some((f) => f.includes(t)));
+}
+
+// Only public action labels participate. Examples, input schemas, defaults
+// and credential fields must never become part of the search index.
+function matchesAction(query: string, actions: unknown): boolean {
+  if (!actions || typeof actions !== 'object') return false;
+  return Object.entries(actions).some(([key, value]) => {
+    const action = value as { name?: string; description?: string } | null;
+    return matchesQueryTokens(query, key, action?.name, action?.description);
+  });
 }
 
 /** Render a lifecycle only when every method in it is callable by this caller. */
@@ -201,15 +231,14 @@ async function searchLiveConnectorHits(
   ctx: AccountToolContext,
   deps: ConnectorDiscoveryDeps
 ): Promise<ConnectorDiscoveryHit[]> {
-  const { manageCatalog, manageConnections } = deps;
+  const { manageCatalog } = deps;
   const q = query.trim();
   if (!q) return [];
   // Connector inventory is workspace-member context, not anonymous public data.
   // `search_sdk` is publicly readable (method docs are org-independent), so an
   // anonymous session on a public workspace can reach here — it must NOT be
   // handed the org's connectors. Gate on an authenticated user only: the
-  // downstream connections-list handler applies the real per-user visibility
-  // (anon → org-visible only; member → own; admin → all), and `memberRole` is
+  // shared connection visibility predicate scopes status to the user. The role is
   // NOT reliably populated on scoped `/mcp/{slug}` sessions, so gating on it
   // would wrongly suppress discovery for a legitimate member.
   if (!ctx.userId) return [];
@@ -276,7 +305,7 @@ async function searchLiveConnectorHits(
     const installed = asArray<{
       id: string;
       name?: string;
-      detail?: { description?: string; feeds_schema?: unknown };
+      detail?: { description?: string; feeds_schema?: unknown; actions_schema?: unknown };
     }>(inst.installed?.connectors?.items);
     const catalog = asArray<{
       id: string;
@@ -353,7 +382,8 @@ async function searchLiveConnectorHits(
         deviceAppKeys.add(connectorKey);
         const definition = installed.find((item) => item.id === connectorKey);
         const matchedIdentity = matchesQueryTokens(q, connectorKey, app.name, definition?.name);
-        if (!matchedIdentity && !matchesQueryTokens(q, app.description, definition?.detail?.description)) continue;
+        if (!matchedIdentity && !matchesQueryTokens(q, app.description, definition?.detail?.description)
+          && !matchesAction(q, definition?.detail?.actions_schema)) continue;
         const readiness = await resolveDeviceAppReadiness({
           app,
           connectorKey,
@@ -369,39 +399,19 @@ async function searchLiveConnectorHits(
         });
       }
     }
-    // Only the installed connectors that MATCH the query need a status — resolve
-    // their connections. Two targeted probes per connector rather than a single
-    // page: first ask "is there an ACTIVE connection?" (status filter, limit 1);
-    // only if none, fetch one connection to report its non-active state. This is
-    // fully size-independent — an older active connection can't be hidden behind
-    // a page of newer revoked ones.
-    const matchedInstalled = installed.filter((i) =>
-      !deviceAppKeys.has(i.id) &&
-      matchesQueryTokens(q, i.id, i.name, i.detail?.description)
-    ).slice(0, MAX_LINES - hits.length);
+    const candidates = installed.filter((i) =>
+      !deviceAppKeys.has(i.id) && (matchesQueryTokens(q, i.id, i.name, i.detail?.description)
+        || matchesAction(q, i.detail?.actions_schema))
+    );
+    const bestStatusByKey = await deps.visibleStatuses(workspaceCtx, candidates.map(i => i.id));
+    const matchedInstalled = candidates.sort((a, b) =>
+      Number(bestStatusByKey.get(b.id) === 'active') - Number(bestStatusByKey.get(a.id) === 'active') ||
+      Number(matchesQueryTokens(q, b.id, b.name)) - Number(matchesQueryTokens(q, a.id, a.name))
+    ).slice(0, MAX_LINES);
     const matchedCatalog = catalog.filter((c) =>
       !installedIds.has(c.id) && !deviceAppKeys.has(c.id) &&
       matchesQueryTokens(q, c.id, c.name, c.description)
-    ).slice(0, MAX_LINES - hits.length - matchedInstalled.length);
-    const listConnections = async (connectorKey: string, status?: string) => {
-      const res = (await manageConnections(
-        { action: 'list', connector_key: connectorKey, ...(status ? { status } : {}), limit: 1 } as never,
-        env,
-        workspaceCtx
-      )) as { connections?: unknown };
-      return asArray<{ status: string }>(res.connections);
-    };
-    const bestStatusByKey = new Map<string, string>();
-    await Promise.all(
-      matchedInstalled.map(async (i) => {
-        if ((await listConnections(i.id, 'active')).length > 0) {
-          bestStatusByKey.set(i.id, 'active');
-          return;
-        }
-        const any = await listConnections(i.id);
-        if (any.length > 0) bestStatusByKey.set(i.id, any[0].status);
-      })
-    );
+    ).slice(0, Math.max(0, MAX_LINES - matchedInstalled.length - hits.length));
     // Use the same bounded rows for rendering and setup discovery. Unavailable
     // catalog entries consume a display slot but need no setup request.
     const setupKeys = new Set([
@@ -526,5 +536,5 @@ async function searchLiveConnectorHits(
   } catch {
     return [];
   }
-  return hits.slice(0, MAX_LINES);
+  return hits.sort((a, b) => Number(b.connected) - Number(a.connected)).slice(0, MAX_LINES);
 }

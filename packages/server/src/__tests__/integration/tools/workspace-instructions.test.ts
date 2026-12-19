@@ -8,7 +8,7 @@
  *   2. per-field metadata_schema.properties[field].description (and the
  *      top-level-keys bug: a real JSON Schema used to render "type, properties")
  *   3. entity_relationship_types.description
- *   4. connector_definitions.description
+ *   4. Exclusion of connector inventory and descriptions
  *   5. ACL-managed relationship types render a `read-only: access control` hint,
  *      on the same purpose-OR-slug test that link/unlink already 403 on
  *   6. an inverse pair only collapses to one line when both halves share that
@@ -284,18 +284,9 @@ describe('buildWorkspaceInstructions render fixes', () => {
     );
   });
 
-  it('renders connector definition descriptions', async () => {
+  it('excludes connector inventory and authored descriptions regardless of connection state', async () => {
     const out = await buildWorkspaceInstructions(org.id);
-    expect(out).toContain(
-      '- shop.sync (Order + inventory sync for the shop): list_orders, refund_order'
-    );
-  });
-
-  it('renders disconnected connector capabilities so agents can discover setup', async () => {
-    const out = await buildWorkspaceInstructions(org.id);
-    expect(out).toContain(
-      '- shop.disconnected (Available before setup): create_order'
-    );
+    expect(out).not.toMatch(/shop\.sync|shop\.disconnected|Order \+ inventory sync|Available before setup|refund_order/);
   });
 });
 

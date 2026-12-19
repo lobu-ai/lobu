@@ -728,6 +728,41 @@ describe("operations.listAvailable — capability discovery DTO", () => {
 		);
 	});
 
+	it("ranks executable name matches ahead of disconnected and incidental schema matches before pagination", async () => {
+		const { org, user } = await setupOwner("Operation relevance");
+		await seedConnector(org.id, KEY_DISCONNECTED, "Tabs manager");
+		await seedConnector(org.id, KEY_READY, "Workspace");
+		await createTestConnection({ organization_id: org.id, connector_key: KEY_READY, status: "active" });
+		const sql = getTestDb();
+		const actions = {
+			export_rows: { ...ACTIONS_SCHEMA.create_issue, input_schema: { type: "object", properties: { table: { type: "string" } } } },
+			list_tabs: { ...ACTIONS_SCHEMA.list_issues, name: "List tabs" },
+		};
+		await sql`UPDATE connector_definitions SET actions_schema = ${sql.json(actions)}
+			WHERE key = ${KEY_READY} AND organization_id = ${org.id}`;
+		const first = await listAll(org.id, user.id, { query: "tab", limit: 1 });
+		expect(first.operations[0]?.operation_key).toBe("list_tabs");
+		const second = await listAll(org.id, user.id, { query: "tab", limit: 1, offset: 1 });
+		expect(second.operations[0]?.connector_key).toBe(KEY_DISCONNECTED);
+		expect(first.total).toBe(4);
+		const all = await listAll(org.id, user.id, { query: "tab" });
+		expect(all.operations.at(-1)?.operation_key).toBe("export_rows");
+	});
+
+	it("shows more than one connected service before a large catalog fills the first page", async () => {
+		const { org, user } = await setupOwner("Connected catalog");
+		for (const key of [KEY_READY, KEY_INACTIVE]) {
+			await seedConnector(org.id, key, key);
+			await createTestConnection({ organization_id: org.id, connector_key: key, status: "active" });
+		}
+		const args = { include_disconnected: false, limit: 2 };
+		const first = await listAll(org.id, user.id, args);
+		const next = await listAll(org.id, user.id, { ...args, offset: 2 });
+		expect(new Set(first.operations.map(op => op.connector_key)).size).toBe(2);
+		const ids = [...first.operations, ...next.operations].map(op => [op.connector_key, op.operation_key]);
+		expect(new Set(ids.map(id => id.join("/"))).size).toBe(4);
+	});
+
 	it("include_disconnected=false hides capabilities with no ready connection", async () => {
 		const { org, user } = await setupOwner("Ops Hide Disc Org");
 		await seedConnector(org.id, KEY_DISCONNECTED, "Hidden Disconnected");
