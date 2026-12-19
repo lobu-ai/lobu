@@ -15,6 +15,8 @@
  * or not at all, a replay returns the original result, a human-owned field
  * defers to an approval, and the write never claims field ownership.
  */
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Env } from "../../../index";
 import { upsertEntityApprovalPolicy } from "../../../authz/entity-policy";
@@ -740,6 +742,42 @@ describe("view actions", () => {
 			expect(await result.json()).toMatchObject({ applied: { entity_id: b, fields: { parent_id: null } } });
 			const rows = await getTestDb()`SELECT id, parent_id FROM entities WHERE id IN (${a}, ${b}, ${c}) ORDER BY id`;
 			expect(rows.map(row => row.parent_id == null ? null : Number(row.parent_id))).toEqual([null, null, b]);
+		});
+
+		it("creates and replays an agent-bound link with a one-connection pool", async () => {
+			const [a, b] = await graph();
+			const { agentId } = await createTestAgent({ organizationId: orgId, ownerUserId: memberCtx.userId! });
+			// Isolate the bounded pool so a regression can be killed without
+			// leaving the shared Vitest worker's transaction or pool wedged.
+			const script = `
+import { executeTool } from './src/tools/execute.ts';
+import { initWorkspaceProvider } from './src/workspace/index.ts';
+import { closeDbSingleton } from './src/db/client.ts';
+const input = JSON.parse(process.env.VIEW_LINK_TEST_INPUT);
+await initWorkspaceProvider();
+const first = await executeTool('invoke_view_action', input.args, input.env, input.ctx);
+const replay = await executeTool('invoke_view_action', input.args, input.env, input.ctx);
+console.log('LINK_RESULT=' + JSON.stringify({ first, replay }));
+await closeDbSingleton();
+process.exit(0);`;
+			const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", script], {
+				cwd: process.cwd(),
+				env: { ...process.env, DB_POOL_MAX: "1", VIEW_LINK_TEST_INPUT: JSON.stringify({
+					args: { view, action: "require", value: edge(a, b), interaction_id: "agent-link" },
+					env: TEST_ENV, ctx: { ...memberCtx, agentId },
+				}) },
+				timeout: 15_000, killSignal: "SIGKILL",
+			});
+			const line = stdout.split("\n").find(entry => entry.startsWith("LINK_RESULT="));
+			expect(line).toBeDefined();
+			const { first, replay } = JSON.parse(line!.slice("LINK_RESULT=".length));
+			expect(first).toMatchObject({ created: true, applied: { relationship_id: expect.any(Number), fields: { exists: true } } });
+			expect(replay).toMatchObject({ created: false, event_id: first.event_id, applied: first.applied });
+			const rows = await getTestDb()`SELECT from_entity_id, to_entity_id FROM entity_relationships
+				WHERE id = ${first.applied.relationship_id} AND organization_id = ${orgId} AND deleted_at IS NULL`;
+			expect(rows.map(row => [Number(row.from_entity_id), Number(row.to_entity_id)])).toEqual([[a, b]]);
+			const receipts = await getTestDb()`SELECT id FROM events WHERE organization_id = ${orgId} AND origin_type = 'view_interaction'`;
+			expect(receipts.map(row => Number(row.id))).toEqual([first.event_id]);
 		});
 
 		it("links and unlinks through the native relationship store with scope, type and direction checks", async () => {

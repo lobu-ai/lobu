@@ -162,13 +162,14 @@ function capitalize(value: string): string {
 async function actingPrincipalFor(
 	args: Attributed | undefined,
 	ctx: ToolContext,
+	sql: DbClient = getDb(),
 ): Promise<ActingPrincipal> {
 	// Caller-supplied attribution is a hint, not authority. Ignore an invalid
 	// Automation/run pair before resolving policy; trusted session identity is
 	// retained by both resolvers and still fails closed if its owner is missing.
 	// Without a session stamp, omitting the hint already uses the caller's own policy.
 	const attribution = await resolveAutomationAttribution(ctx, args?.automation_source);
-	return resolveActingPrincipal(getDb(), {
+	return resolveActingPrincipal(sql, {
 		organizationId: ctx.organizationId,
 		userId: ctx.userId,
 		agentId: ctx.agentId,
@@ -1594,7 +1595,7 @@ export async function linkRelationship(
       dry_run: args.dry_run, automation_id: attribution.automationId, source: args.source, confidence: args.confidence }, ctx, attribution.runId);
   }
   if (args.dry_run) throw new ToolUserError('Relationship dry_run requires purpose identity', 400);
-  const restrictions = await entityReadRestrictions(sql, ctx, await actingPrincipalFor(args, ctx));
+  const restrictions = await entityReadRestrictions(sql, ctx, await actingPrincipalFor(args, ctx, sql));
   let [from, to] = await Promise.all([
     resolveEntityReference(args.from_entity_id, args.from_entity_type, ctx, { restrictions, sql }),
     resolveEntityReference(args.to_entity_id, args.to_entity_type, ctx, { restrictions, sql }),
