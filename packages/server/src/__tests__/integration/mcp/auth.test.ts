@@ -2081,6 +2081,9 @@ describe('MCP Authentication', () => {
           })
         ).json();
       const initBody = await initialize();
+      // A first-run client with a single grant also receives the workspace
+      // and access guidance after the static text. Keep it within Claude Code's budget.
+      expect(initBody.result?.instructions.length).toBeLessThanOrEqual(4096);
       expect(initBody.result?.instructions).toContain(singletonOrg.slug);
       // The granted workspace has no connection yet, so the session leads
       // with first-source guidance; a visible connection removes it.
