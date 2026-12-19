@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DbClient } from '../../db/client';
 import logger from '../../utils/logger';
 import { CredentialService } from '../credentials';
+import { parseTokenRefreshResponse } from '../oauth/token-refresh';
 
 const endpointSecret = 'synthetic-endpoint-secret';
 const responseSecret = 'synthetic-response-secret';
@@ -31,6 +32,14 @@ function expectNoCredentials(logs: ReturnType<typeof captureLogs>) {
 }
 
 describe('OAuth refresh failure telemetry', () => {
+  it('rejects empty access tokens and invalid expiry without destroying a refresh token', () => {
+    expect(parseTokenRefreshResponse({ access_token: '' })).toBeNull();
+    for (const expires_in of [Infinity, NaN, -1, 1e300]) {
+      expect(parseTokenRefreshResponse({ access_token: 'synthetic-access', expires_in })).toBeNull();
+    }
+    expect(parseTokenRefreshResponse({ access_token: 'synthetic-access', refresh_token: '' },
+      { previousRefreshToken: 'synthetic-previous' })?.refreshToken).toBe('synthetic-previous');
+  });
   it.each([400, 401, 403, 429])('keeps HTTP %i refresh rejections out of error telemetry', async (status) => {
     const logs = captureLogs();
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
@@ -39,9 +48,19 @@ describe('OAuth refresh failure telemetry', () => {
     expect(await service.refreshTokenGeneric(params)).toBeNull();
     expect(logs.error).not.toHaveBeenCalled();
     expect(logs.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ status, token_origin: 'https://provider.example' }),
+      expect.objectContaining({ status, token_origin: 'https://provider.example',
+        oauth_error: status === 400 || status === 401 ? 'invalid_grant' : null }),
       '[Credentials] Generic token refresh failed',
     );
+    expectNoCredentials(logs);
+  });
+
+  it('never logs an arbitrary provider error code', async () => {
+    const logs = captureLogs();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ error: responseSecret }, { status: 400 }));
+    expect(await service.refreshTokenGeneric(params)).toBeNull();
+    expect(logs.warn).toHaveBeenCalledWith(expect.objectContaining({ oauth_error: null }),
+      '[Credentials] Generic token refresh failed');
     expectNoCredentials(logs);
   });
 

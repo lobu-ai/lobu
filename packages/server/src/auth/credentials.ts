@@ -11,7 +11,7 @@ import { scrubDiagnosticValue } from '@lobu/core';
 import { fetchCredentialedPublicUrl } from '@lobu/connector-worker/egress';
 import { operatorMcpEgressDispatcher } from '../mcp-proxy/operator-egress';
 import {
-  isOAuthGrantRejection,
+  readOAuthErrorCode,
   readConnectorOAuthResponse,
   withConnectorOAuthDeadline,
 } from '../utils/connector-oauth-http';
@@ -208,11 +208,13 @@ export class CredentialService {
       const newTokens = await this.refreshAccountUnderLock(accountId, oauthConfig, {
         rejectedAccessToken: currentTokenWasRejected ? rejectedAccessToken : undefined,
       });
+      if (newTokens === GRANT_REJECTED) return null;
       if (newTokens) {
         return {
           ...tokens,
           accessToken: newTokens.accessToken,
           expiresAt: newTokens.expiresAt,
+          refreshToken: newTokens.refreshToken ?? tokens.refreshToken,
         };
       }
       if (currentTokenWasRejected) return null;
@@ -238,13 +240,14 @@ export class CredentialService {
     resource?: string;
     accountId: string;
   }): Promise<{ accessToken: string; expiresAt: Date; refreshToken?: string } | null> {
-    return this.refreshAccountUnderLock(config.accountId, {
+    const result = await this.refreshAccountUnderLock(config.accountId, {
       tokenUrl: config.tokenUrl,
       clientId: config.clientId,
       clientSecret: config.clientSecret,
       authMethod: config.authMethod,
       resource: config.resource,
     });
+    return result === GRANT_REJECTED ? null : result;
   }
 
   /**
@@ -279,7 +282,7 @@ export class CredentialService {
     accountId: string,
     oauthConfig: OAuthRefreshConfig,
     opts?: { rejectedAccessToken?: string }
-  ): Promise<RefreshedTokens | null> {
+  ): Promise<RefreshedTokens | typeof GRANT_REJECTED | null> {
     let grantRejected = false;
     const refreshed = await this.sql.begin(async (tx) => {
       await tx.unsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, [
@@ -331,7 +334,7 @@ export class CredentialService {
       const result = await this.requestTokenRefresh({
         ...oauthConfig,
         refreshToken: current.refreshToken,
-      });
+      }, { account_id: accountId, trigger: opts?.rejectedAccessToken === undefined ? 'expiry' : 'upstream_401' });
       if (result === GRANT_REJECTED) {
         await clearRejectedGrant(tx, accountId);
         grantRejected = true;
@@ -343,7 +346,7 @@ export class CredentialService {
       return result;
     });
     if (grantRejected) await notifyGrantRejected(accountId, await markGrantRejected(this.sql, accountId));
-    return refreshed;
+    return grantRejected ? GRANT_REJECTED : refreshed;
   }
 
   private async persistAccountTokens(
@@ -376,7 +379,7 @@ export class CredentialService {
    * is dead and needs new consent; other rejections (a bad client, a rate
    * limit, an outage) leave it usable.
    */
-  private async requestTokenRefresh(params: RefreshParams): Promise<RefreshedTokens | typeof GRANT_REJECTED | null> {
+  private async requestTokenRefresh(params: RefreshParams, context?: { account_id: string; trigger: string }): Promise<RefreshedTokens | typeof GRANT_REJECTED | null> {
     const { headers, body } = buildRefreshRequest({
       profile: 'account-credential',
       clientId: params.clientId,
@@ -404,17 +407,19 @@ export class CredentialService {
         // A read error must not hide the HTTP status or turn an expected
         // rejection into error telemetry.
         if (!response.ok) {
-          return { response, text: '', grantRejected: await isOAuthGrantRejection(response) };
+          return { response, text: '', oauthError: await readOAuthErrorCode(response) };
         }
         const text = await readConnectorOAuthResponse(response);
-        return { response, text, grantRejected: false };
+        return { response, text, oauthError: null };
       });
 
       if (!result.response.ok) {
         const details = {
+          ...context,
           token_origin: tokenOrigin,
           status: result.response.status,
-          grant_rejected: result.grantRejected,
+          oauth_error: result.oauthError,
+          grant_rejected: result.oauthError === 'invalid_grant',
         };
         // Rejected/expired grants and rate limits are expected client outcomes.
         if (result.response.status >= 400 && result.response.status < 500) {
@@ -422,7 +427,7 @@ export class CredentialService {
         } else {
           logger.error(details, '[Credentials] Generic token refresh failed');
         }
-        return result.grantRejected ? GRANT_REJECTED : null;
+        return result.oauthError === 'invalid_grant' ? GRANT_REJECTED : null;
       }
 
       let data: Record<string, unknown>;
@@ -432,20 +437,24 @@ export class CredentialService {
         // JSON parser messages can quote provider response bodies containing
         // credentials. Record the failure without the body or parser error.
         logger.error(
-          { token_origin: tokenOrigin, status: result.response.status },
+          { ...context, token_origin: tokenOrigin, status: result.response.status },
           '[Credentials] Generic token refresh returned invalid JSON'
         );
         return null;
       }
-      const parsed = parseTokenRefreshResponse(data);
+      const parsed = parseTokenRefreshResponse(data, { previousRefreshToken: params.refreshToken });
       if (!parsed) {
         logger.error(
-          { token_origin: tokenOrigin },
+          { ...context, token_origin: tokenOrigin },
           '[Credentials] Generic token refresh returned no access_token'
         );
         return null;
       }
 
+      logger.info({ ...context, token_origin: tokenOrigin,
+        refresh_token_rotated: parsed.refreshToken !== params.refreshToken,
+        expires_at: new Date(parsed.expiresAtMs).toISOString(),
+      }, '[Credentials] Generic token refresh succeeded');
       return {
         accessToken: parsed.accessToken,
         expiresAt: new Date(parsed.expiresAtMs),
@@ -453,7 +462,7 @@ export class CredentialService {
       };
     } catch (error) {
       logger.error(
-        { err: scrubDiagnosticValue(error), token_origin: tokenOrigin },
+        { ...context, err: scrubDiagnosticValue(error), token_origin: tokenOrigin },
         '[Credentials] Generic token refresh error'
       );
       return null;

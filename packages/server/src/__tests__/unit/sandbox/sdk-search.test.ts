@@ -32,6 +32,12 @@ const adminCtx: ToolContext = {
 };
 
 describe("sdkSearch", () => {
+	it.each(["tasks", "plate", "what-next", "what next"])("discovers shared work by intent: %s", async (query) => {
+		const result = await sdkSearch({ query, mode: "read" }, stubEnv, readCtx);
+		for (const path of ["entities.list", "automations.list", "operations.listActivity"]) {
+			expect(result.results.some((entry) => entry.startsWith(`${path} —`))).toBe(true);
+		}
+	});
 	it("discovers due Automation work for a read-only MCP client", async () => {
 		const result = await sdkSearch({ query: "due automations" }, stubEnv, readCtx);
 		expect(result.results[0]).toContain("automations.listDue");
