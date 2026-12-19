@@ -17,7 +17,11 @@ function singleLine(value: unknown): string {
   return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
 }
 
-/** External MCP clients and Lobu's own agents release a Check the same way. */
+/** Direct MCP clients must confirm a workspace check with the user before calling operations.confirm. */
+const DIRECT_MCP_PENDING_CHECK_INSTRUCTION =
+  'A run held by a workspace check returns `status: "pending_check"` with a rule note and `expires_at`. Show the user what will happen along with the rule note and wait for their explicit answer before calling `operations.confirm`; otherwise call `operations.cancel`.';
+
+/** Managed agents evaluate workspace checks against the rule note. */
 const PENDING_CHECK_INSTRUCTION =
   'A run held by an automated workspace check returns `status: "pending_check"` with a rule note and `expires_at` (distinct from human `pending_approval`). If the action satisfies the rule, confirm it with `operations.confirm` and a one-sentence reason; otherwise call `operations.cancel` and adjust the request.';
 
@@ -97,8 +101,8 @@ export function directMcpInstructions(
     '',
     "Use Lobu's tools only when they are relevant to the user's request.",
     '',
-    '### Browser, computer, apps',
-    '- For requested actions on signed-in sites in a paired browser, on a computer or in apps like WhatsApp, `operations.listAvailable` lists capabilities. `operations.execute` in `run_sdk` takes the exact `operation_key`.',
+    '### Connected services',
+    '- For requested actions in authorized connected services, `operations.listAvailable` lists available capabilities. `operations.execute` in `run_sdk` takes the exact `operation_key`.',
     '',
     '### Empty workspace',
     '- If a read shows no saved memories and no connections, offer once to save a stated preference or connect a source; act only after the user agrees.',
@@ -114,7 +118,7 @@ export function directMcpInstructions(
     '- `save_memory` stores a requested fact or note. Use it only when the user asks or confirms a proposed save; a mention is not permission to store personal details or files.',
     '- `run_sdk` creates, updates or deletes workspace data and invokes connector operations, only for a user-requested action; `dry_run=true` previews supported writes.',
     '- A policy-gated operation returns `status: "pending_approval"` and a `run_id`: show its review card with `get_approval`; it is waiting, not failed.',
-    `- ${PENDING_CHECK_INSTRUCTION}`,
+    `- ${DIRECT_MCP_PENDING_CHECK_INSTRUCTION}`,
     '- Never request, expose or return authentication secrets.',
     '',
     '### Waiting items',

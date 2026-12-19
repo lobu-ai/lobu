@@ -40,9 +40,9 @@ An `attention` entry or `Lobu (<slug>):` line reports counts. Details require a 
 
 Neither read marks messages read or claims work. Both actions require separate authorization. Connecting an assistant does not start polling.
 
-## Recovering a broken browser connector
+## Connector failures
 
-A browser connector that did not recognize a page fails with `output.code: "page_unrecognized"` before it acts, so nothing changed and a retry will not help. When the failed result's `next_action` allows it and you can use the workspace's `chrome` connection, finish the same action once in the browser: check the signed-in account and the target, act, reload and confirm. Chrome keeps its own approval policy. Never do this after a business refusal, a login or challenge page, an offline browser, or a cancelled, rejected or pending run. Then report it with the run ID, `failure_fingerprint` and the controls you used by label. A workspace owner or admin may patch a connector the workspace installed from its own source with `connections.getConnectorSource`, `validateConnectorSource`, `updateConnectorSource` and, if it got worse, `rollbackConnectorVersion`; Lobu-bundled connectors always run the shipped code on Cloud, so report those.
+When an operation fails, inspect `error.details.output`, `next_action`, and `failure_fingerprint` instead of retrying blindly. Never work around a business refusal, a login or challenge page, an offline device, or a cancelled, rejected, or pending run. Report connector bugs with the run ID and `failure_fingerprint`. A workspace owner or admin may patch a connector the workspace installed from its own source with `connections.getConnectorSource`, `validateConnectorSource`, `updateConnectorSource` and, if it got worse, `rollbackConnectorVersion`; Lobu-bundled connectors always run the shipped code on Cloud, so report those.
 
 ## Reporting Lobu issues
 
