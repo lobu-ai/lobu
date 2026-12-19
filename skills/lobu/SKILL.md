@@ -81,7 +81,7 @@ After the local proof, ask the user whether to keep running locally or deploy to
 - Keep agent identity and instructions in `IDENTITY.md`, `SOUL.md`, and `USER.md`.
 - Reusable capability bundles are skills in the workspace skill library. Read them with `lobu skills list` / `lobu skills show <name>`; `lobu apply` writes an agent's declared skills (`defineSkill` / `skillFromFile`) into it, applied to that agent, and never archives one. `lobu init --from-org` exports local copies to `skills/<name>/SKILL.md` for reference.
 - Owners and admins manage policies in Settings → Policies, or declare them under `policies` in `lobu.config.ts` (`lobu apply` with a `policies:write` token; shown read-only). Agents cannot write policy rules; to propose one, give the person a link that opens it in the rule editor for review: `<web-url>/<workspace>/settings/policies?add=1&operation=<connector::operation>&effect=<log|check|approval|deny>&note=<rule>`. Use `category=<write|destructive|non_destructive|unknown|read>` instead of `operation` for a class of actions, and add `connection=<id>`, `connector=<key>` or `agent=<id>` to narrow where and who. Unusable values are dropped; nothing saves until they click Save.
-- Policy modes: Auto, Log only (`log`), Check (`check`), Ask first (`approval`), Block (`deny`). On `status: "pending_check"`, call `operations.confirm({ run_id, statement })` with one sentence on why the action meets the rule's note, or `operations.cancel` it; never ask a person to approve a Check. An allowed-actions list ("Only these") limits a caller's writes, not reads. Record write rules (`rulesFromFile` in `lobu.config.ts`, shipped by `lobu apply`) can only deny or escalate a write.
+- Policy modes: Auto, Log only (`log`), Check (`check`), Ask first (`approval`), Block (`deny`). On `status: "pending_check"`, show the user what will happen along with the rule's note and wait for their explicit confirmation before calling `operations.confirm({ run_id, statement })` with one sentence on why the action meets the rule, or call `operations.cancel` if they decline. An allowed-actions list ("Only these") limits a caller's writes, not reads. Record write rules (`rulesFromFile` in `lobu.config.ts`, shipped by `lobu apply`) can only deny or escalate a write.
 - Usage limits: `operations.listAvailable` targets carry `limits` (`{ on_exceed: "log" }`, `{ on_exceed: "deny", exhausted, reset_at }`, or `{ on_exceed, conditional: true }` for a custom policy file that decides per call). A Block limit cancels the call with `error_code: "RATE_LIMITED"` and `retry_at`; the same `idempotency_key` returns that cancelled run, so retry after `retry_at` with a new key.
 - A connected MCP client reads the enabled library skills that apply to it through the MCP Skills extension: `skills/list`, `skills/get`, and `resources/read` of `skill://<workspace>/<name>/SKILL.md`. A skill can apply to everyone, to all agents or all connected apps, or to one agent or one connected app.
 - Use `lobu login` for CLI authentication. Do not use a separate memory login command.
@@ -235,43 +235,16 @@ Run `lobu connect --url <mcp-url>` without a client id to choose interactively. 
 
 Gemini’s web app installs Lobu from a prefilled link: `https://gemini.google.com/customize/connectors?mcp_url=<encoded-mcp-url>`, where the value is percent-encoded with the scheme colon left raw (`https:%2F%2F…`). The equivalent manual path is Customize → Connectors → + Custom. It needs a public HTTPS endpoint and a personal Google account, so localhost or a self-hosted HTTP endpoint must go through a tunnel first.
 
-## Browser-Authenticated Connectors
+## Connector Failure Recovery
 
-For connectors that need a signed-in browser, pair the Lobu Chrome extension
-and sign in on the source site in that browser. Browser operations run through
-that paired device; external remote-debugging endpoints and CLI browser-auth
-capture are no longer supported.
-
-Nothing answers a JS dialog (alert, confirm, prompt, beforeunload) on the
-agent's behalf. A browser action it blocks fails, and the failed result's
-`output` carries `tab_id` and `dialog` (`dialog_id`, `type`, `message`). In
-`run_sdk`, catch the `operations.execute` error and read `error.details.output`
-rather than parsing the error text (an uncaught failure returns the same value
-as the `run_sdk` result's `error.details`, and a background run's
-`operations.getRun` returns the same `output`), then answer with the
-connection's `handle_dialog` operation. An unanswered dialog is handed to the user after two minutes.
-
-### Recovering a broken browser connector
-
-A browser connector that finds a page laid out differently from what it knows,
-before it has clicked anything, fails with `output.code: "page_unrecognized"`.
-Nothing changed on the site, so do not retry it. When that run is recorded,
-the failed result's `next_action` says you may finish the same action once
-yourself through the workspace's `chrome` connection, if you can use it: open
-the same target, check the signed-in account and that it is the right person or
-item, act, then reload and confirm the result. Chrome operations keep their own
-approval policy. Any other failure keeps you off raw browser steps unless the
-user agrees: a business refusal (`not_connectable`, a limit), a login or
-challenge page, an offline browser, and a cancelled, rejected or pending run are
-not layout problems.
-
-Then report it so the connector gets fixed, with the run ID, the
-`failure_fingerprint`, and the controls you used by their visible labels in
-`data.diagnosis.checked` (never the names of the people involved).
+When an `operations.execute` call fails, catch the error in `run_sdk` and inspect
+`error.details.output` and `error.details.next_action` rather than parsing error
+text (a background run's `operations.getRun` returns the same `output`). Cite the
+run ID and `failure_fingerprint` when reporting a connector issue.
 
 If the connector is one your workspace installed from its own source and you
-are a workspace owner or admin, you may also fix it: read it with
-`client.connections.getConnectorSource`, patch the page logic and bump the
+are a workspace owner or admin, you may patch it: read it with
+`client.connections.getConnectorSource`, update the code and bump the
 version, check it with `validateConnectorSource`, install it with
 `updateConnectorSource` (pass `expected_version`), test it once on the same
 target, and `rollbackConnectorVersion` if it got worse. Ask the user before
