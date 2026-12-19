@@ -12,7 +12,10 @@
  * projection kept in one place and both call sites agree on the verdict.
  */
 
-import type { AutomationTrigger } from '../types/automations';
+import type {
+  AutomationEventTrigger,
+  AutomationTrigger,
+} from '@lobu/core/contracts/tools/manage-automations';
 import { AGENT_ERRORS } from '@lobu/core';
 import { intervals } from '../config/intervals';
 import { runErrorCode } from '../runs/run-outcome';
@@ -116,7 +119,8 @@ function toMs(value: string | Date | null | undefined): number | null {
  *
  * `degraded` when the automation is `active` AND any of:
  *   - it dispatches on an event but has neither a run nor an activation stamp
- *     (external reference capture deliberately does not dispatch);
+ *     (external reference capture deliberately does not dispatch, and a
+ *     mention-only trigger waits for its first mention);
  *   - its latest run ended in a terminal failure (`failed`/`timeout`) — the
  *     automation ran and broke, regardless of the scheduler cursor; or
  *   - at least half of a meaningful window of recent terminal runs failed — a
@@ -163,11 +167,17 @@ export function computeAutomationHealth(
   // subscribers can both capture and dispatch, so only external capture is exempt.
   const captureOnlyTriggers = new Set<AutomationTrigger>(input.externalExecutor
     ? referenceCaptureTriggers(input.triggers ?? []) : []);
-  const hasEventTrigger = (input.triggers ?? []).some(
-    (trigger) => trigger.kind === 'event' && !captureOnlyTriggers.has(trigger)
+  const dispatchTriggers = (input.triggers ?? []).filter(
+    (trigger): trigger is AutomationEventTrigger =>
+      trigger.kind === 'event' && !captureOnlyTriggers.has(trigger)
   );
+  // A mention-only trigger waits for its first mention; silence is expected.
+  const waitsForFirstMention =
+    dispatchTriggers.length > 0 &&
+    dispatchTriggers.every((trigger) => trigger.match?.mention_only === true);
   if (
-    hasEventTrigger &&
+    dispatchTriggers.length > 0 &&
+    !waitsForFirstMention &&
     input.latestRunStatus == null &&
     input.lastEventActivationAt == null
   ) {

@@ -349,7 +349,9 @@ const issueInbox = defineEntityType({
   },
 });
 
-const issueTriage = defineAutomation({
+// Product issue triage (#420) is edited in the workspace, so it is not part of
+// the applied automation set below. Exported for the inbox integration tests.
+export const issueTriage = defineAutomation({
   // No managed agent or device: authorized external MCP clients claim each
   // due window from automations.listDue() and complete it.
   slug: "product-issue-triage",
@@ -475,7 +477,8 @@ export default defineConfig({
   entities: [task, issue, productUsers, issueInbox],
   relationships: [trackedBy],
   connections: [analytics, productActivityDb, lobuTeamSlack, companyCloudflare],
-  // The external digest is maintained by scripts/configure-product-activity.ts.
-  // Apply without prune: preserve its existing delivery agent and manual Automation.
-  automations: [issueTracker, issueTriage],
+  // The external digest is maintained by scripts/configure-product-activity.ts
+  // and Product issue triage (#420) is edited in the workspace. Apply without
+  // prune to preserve both.
+  automations: [issueTracker],
 });

@@ -290,6 +290,42 @@ describe("automation health surfacing (#2033)", () => {
     );
   });
 
+  it("3.1 (integration): a mention-only event automation waiting for its first mention is healthy", async () => {
+    const { automationId, ctx } = await createScheduledAutomation();
+    await getTestDb()`
+      UPDATE automations
+      SET triggers = ${getTestDb().json([
+        {
+          kind: "event",
+          connector_key: "slack",
+          event_types: ["message.created"],
+          match: { channel_id: "C0SYNTHETIC", mention_only: true },
+          execution: "turn",
+          active_run: "steer",
+        },
+      ])}, next_run_at = NULL, last_event_activation_at = NULL
+      WHERE id = ${automationId}
+    `;
+
+    const result = await manageAutomations({ action: "list" }, {} as Env, ctx);
+    if (result.action !== "list") throw new Error("expected list result");
+    const row = result.automations.find(
+      (automation) =>
+        String((automation as { automation_id?: unknown }).automation_id) ===
+        String(automationId),
+    ) as Record<string, unknown> | undefined;
+    expect(row?.health).toBe("healthy");
+    expect(row).not.toHaveProperty("health_reasons");
+
+    const detail = await getAutomation(
+      { automation_id: String(automationId) },
+      {} as Env,
+      ctx,
+    );
+    expect(detail.automation?.health).toBe("healthy");
+    expect(detail.automation?.health_reasons).toBeUndefined();
+  });
+
   it("3.1 (integration): an activation stamp proves an event automation dispatched", async () => {
     const { automationId, ctx } = await createScheduledAutomation();
     await getTestDb()`

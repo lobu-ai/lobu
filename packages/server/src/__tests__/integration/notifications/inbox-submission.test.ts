@@ -17,7 +17,7 @@ import { initWorkspaceProvider } from '../../../workspace';
 import { AUTOMATION_RUN_SOURCE } from '../../../gateway/automation-run-session';
 import { buildAutomationRunConversationId } from '../../../gateway/permissions/automation-run-intent';
 import triageIssueReport, { input as triageInput } from '../../../../../../examples/lobu-team/issue-triage.reaction';
-import teamConfig from '../../../../../../examples/lobu-team/lobu.config';
+import teamConfig, { issueTriage } from '../../../../../../examples/lobu-team/lobu.config';
 import type { ReactionClient, ReactionContext } from '@lobu/connector-sdk';
 import type { AutomationClaimNextWindowResult } from '@lobu/core/contracts/tools/manage-automations';
 
@@ -79,7 +79,7 @@ async function fixture() {
     prompt: 'Read the delivered report.', triggers: [{ kind: 'event', source: 'workspace', event_types: ['product.issue'],
       execution: 'window', active_run: 'queue' }] });
   const automationId = Number(subscriber.automation_id);
-  const triage = teamConfig.automations!.find((automation) => automation.slug === 'product-issue-triage')!;
+  const triage = issueTriage;
   expect(triage.agent).toBeUndefined();
   const created = await receiverSdk.automations.create({ slug: 'synthetic-issue-triage',
     prompt: triage.prompt, triggers: triage.triggers,
@@ -574,7 +574,7 @@ describe('published notification inbox end to end', () => {
 
   it('drains a burst larger than one window across consecutive windows', async () => {
     const f = await fixture();
-    const triage = teamConfig.automations!.find((automation) => automation.slug === 'product-issue-triage')!;
+    const triage = issueTriage;
     const ceiling = triage.triggers!.find((trigger) => trigger.kind === 'schedule')!.max_window_events!;
     // A window the reaction would reject can never complete.
     expect(ceiling).toBeLessThanOrEqual(triageInput.properties.reports.maxItems);
