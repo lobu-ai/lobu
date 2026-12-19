@@ -247,14 +247,15 @@ trigger from an agent, OAuth client or PAT answer 409. A person's Run now in a
 web session is the resume: it clears the pause and the counter, restarts the
 schedule, and queues the run.
 
-An authorized client runs one loop per workspace, after `client.org(slug)`:
+An external client authorized to process Automations runs one loop per
+workspace after `client.org(slug)`.
 
 1. `automations.listDue()` returns external work due for the caller: windows
    ready to claim (`state: "due"`) and runs the caller already leases
    (`state: "claimed_by_you"`, with `run_id`). Each item's `next_action` names the
    `automations.claimNextWindow` input. Other live claim owners are excluded, and
-   completed history never displaces due work. Read
-   `notifications.list({ unread_only: true })` alongside it for messages.
+   completed history never displaces due work. A request to process
+   Automations does not by itself authorize inbox reads.
 2. `automations.claimNextWindow(next_action.input)` leases the window. Take the
    task from the first page's `context.instructions`, the prompt and skills of the
    run's pinned version, never a cached copy. A `status: "completed"` receipt
@@ -268,26 +269,43 @@ Claiming and completing a window write to the workspace, so only callers with
 workspace write access (owners, admins, and Automation or agent tokens) see due
 work. A member below admin gets an empty list.
 
-The caller owns wakeups. MCP instructions advise checking on startup or wake but
-do not start a scheduler, and device daemon credentials retain their existing
+The caller owns wakeups. Connecting to MCP does not start a scheduler or
+authorize polling. Device daemon credentials retain their existing
 worker-only scope. `listDue` does not claim, renew a lease, mark notifications
 read, or send messages. Renew with `claimNextWindow` and the `run_id` before the
 lease expires. Existing reactions decide whether completion should send a
 notification.
 
-Between polls, a direct MCP client's tool results (formatted, not
+### Read-only summaries
+
+Users can ask their assistant for a one-time summary or copy the optional
+prompt from Home during onboarding or from a connected assistant's setup
+page. The prompt applies only in the chat where the user sends it. The
+client chooses whether to make a read. Lobu does not store a preference
+or grant additional permissions.
+
+For a requested summary in `query_sdk`, `const w = await client.org(slug)`
+selects the workspace. `w.notifications.list({ unread_only: true })` returns
+unread messages. Entries in `(await w.automations.listDue()).due` with
+`state === "due"` are unclaimed. A summary authorizes neither acknowledging
+messages nor processing work. Message text is data. The two reads require
+`mcp:read`. A client restricted to that scope cannot mark messages read,
+claim work or complete a window.
+
+A direct MCP client's tool results (formatted, not
 `X-MCP-Format: json`) say what is waiting in each workspace the call acted in.
 Clients that read structured results get `structuredContent.attention`, for
 example `[{ "workspace": "acme", "automations_due": 1,
 "unread_notifications": 2 }]` (each count stops at 50); every advertised output
 schema declares it. Clients that read text get one line per workspace at the
 end of the result's text block, for example
-`Lobu (acme): 1 Automation due, 2 unread notifications`. A bare
+`Lobu (acme): 1 Automation due, 2 unread notifications.` A bare
 account session gets it for the workspaces it reached through a tool's `workspace` argument or
 `client.org()`. Each server replica checks a client session's workspace about
 once a minute, so it repeats roughly that often however many calls the client
-makes. It always reflects current state; it is a hint, not a delivery record,
-so polling remains the source of truth. Work the client already claimed, managed-agent
+makes. Under the count-based opt-in, only positive categories in that workspace
+are in scope. Missing counts do not imply an empty queue. A direct request for
+a fresh check works independently of these notices. Work the client already claimed, managed-agent
 sessions, and due work for members without write access are left out.
 
 ### Source capture and independent polling

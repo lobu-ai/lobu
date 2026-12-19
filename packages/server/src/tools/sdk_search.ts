@@ -13,6 +13,7 @@ import type { WriteAction } from "../authz/write-action-manifest";
 import { resolveSdkMaxAccessLevel } from "../auth/tool-access";
 import { getDb } from "../db/client";
 import type { Env } from "../index";
+import type { AttentionEntry } from "../mcp-attention-notice";
 import {
 	METHOD_METADATA,
 	RUNTIME_HELPER_METADATA,
@@ -63,6 +64,40 @@ const METADATA_BY_LOWER_PATH = new Map(
 		[path, meta] as const,
 	])
 );
+
+const ATTENTION_READS = {
+	unread_notifications: "notifications.list",
+	automations_due: "automations.listDue",
+} satisfies Record<Exclude<keyof AttentionEntry, "workspace">, string>;
+
+/** Static tool documentation. The result itself carries counts only. */
+export const ATTENTION_READ_GUIDE =
+	`For a requested attention summary in query_sdk, \`const w = await client.org(workspace)\` selects the workspace. ` +
+	`unread_notifications maps to \`w.${ATTENTION_READS.unread_notifications}({ unread_only: true })\`. ` +
+	`automations_due maps to \`w.${ATTENTION_READS.automations_due}()\` entries with state "due". Neither read acknowledges messages or claims work.`;
+
+// Exact field names and their text equivalents have SDK intent. Resolve them
+// before connector ranking, then use the usual method visibility checks.
+function attentionLookup(query: string): string | undefined {
+	switch (query.toLowerCase()) {
+		case "attention":
+			return Object.values(ATTENTION_READS).join(" ");
+		case "attention.unread_notifications":
+		case "unread_notifications":
+		case "unread notification":
+		case "unread notifications":
+			return ATTENTION_READS.unread_notifications;
+		case "attention.automations_due":
+		case "automations_due":
+		case "automation due":
+		case "automations due":
+		case "due automation":
+		case "due automations":
+			return ATTENTION_READS.automations_due;
+		default:
+			return undefined;
+	}
+}
 
 export const SdkSearchSchema = Type.Object({
 	title: Type.Optional(
@@ -287,6 +322,7 @@ function normalizeQueryTerm(term: string): string {
 /** Whether a discovery query names only the ClientSDK surface, not a connector. */
 export function isSdkOnlyDiscoveryQuery(query: string): boolean {
 	const q = query.trim();
+	if (attentionLookup(q)) return true;
 	const normalized = normalizeQueryTerm(q);
 	const firstSegment = normalized.split(".")[0];
 	const isSdkNamespace = NAMESPACES.some(
@@ -321,7 +357,7 @@ async function searchSdkCatalog(
 	// names a CONNECTOR, not an SDK method, so pure method search returns nothing
 	// useful. Search live connectors and surface them (+ lifecycle) ABOVE method
 	// docs. Skip the connector lookup ONLY for genuine SDK intent — a bare
-	// namespace, a known view package, a `client.`-prefixed term, or a dotted path
+	// namespace, an attention lookup, a known view package, a `client.`-prefixed term, or a dotted path
 	// whose FIRST segment is a real SDK namespace (`feeds.create`). A dotted CONNECTOR id
 	// (`google.calendar`) must still be searched: its first segment (`google`) is
 	// not an SDK namespace.
@@ -380,11 +416,12 @@ async function sdkMethodSearch(
 ): Promise<SdkSearchResult> {
 	const limit = Math.min(args.limit ?? 20, 100);
 	const query = args.query.trim();
-	const terms = query
+	const lookup = attentionLookup(query) ?? query;
+	const terms = lookup
 		.split(/[\s,]+/)
 		.map(normalizeQueryTerm)
 		.filter(Boolean);
-	const lower = normalizeQueryTerm(query);
+	const lower = normalizeQueryTerm(lookup);
 	const mode: SdkDiscoveryMode = args.mode ?? "full";
 	const catalog = await catalogForCaller(ctx, mode);
 	const policyDenied = await deniedAgentsSdkPaths(ctx);

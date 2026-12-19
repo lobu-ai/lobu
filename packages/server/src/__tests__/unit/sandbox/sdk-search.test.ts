@@ -38,9 +38,20 @@ describe("sdkSearch", () => {
 			expect(result.results.some((entry) => entry.startsWith(`${path} —`))).toBe(true);
 		}
 	});
-	it("discovers due Automation work for a read-only MCP client", async () => {
-		const result = await sdkSearch({ query: "due automations" }, stubEnv, readCtx);
-		expect(result.results[0]).toContain("automations.listDue");
+	it.each([
+		["due automations", "automations.listDue"],
+		["unread notifications", "notifications.list"],
+		["automations_due", "automations.listDue"],
+		["unread_notifications", "notifications.list"],
+		["attention.automations_due", "automations.listDue"],
+		["attention.unread_notifications", "notifications.list"],
+		["attention", "notifications.list automations.listDue"],
+	])("resolves %s to the authorized read methods", async (query, methods) => {
+		const result = await sdkSearch({ query, mode: "read" }, stubEnv, readCtx);
+		const direct = await sdkSearch({ query: methods, mode: "read" }, stubEnv, readCtx);
+		expect(result.query).toBe(query);
+		expect(result.results).toHaveLength(methods.split(" ").length);
+		expect(result.results).toEqual(direct.results);
 	});
 	it.each(["@lobu/views", "@lobu/views/components", "  @LOBU/VIEWS/COMPONENTS  "])(
 		"discovers the view authoring contract from %s",

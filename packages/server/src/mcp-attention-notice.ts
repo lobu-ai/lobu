@@ -8,24 +8,21 @@ import { getOrganizationSlug } from './utils/url-builder';
 /** Items counted per kind; a count at the cap renders as "50+". */
 const ATTENTION_COUNT_CAP = 50;
 
-/**
- * How often one client session checks a workspace. Matches the polling
- * interval clients are told to use, so new work is mentioned within a poll.
- */
+/** Minimum interval between passive checks for one client session on this replica. */
 const ATTENTION_INTERVAL_MS = 60_000;
 const MAX_THROTTLED_SCOPES = 10_000;
 
 const AttentionEntrySchema = Type.Object({
-  workspace: Type.String({ description: 'Workspace slug; select it with client.org(workspace).' }),
+  workspace: Type.String({ description: 'Workspace slug for both counts.' }),
   automations_due: Type.Integer({
     minimum: 0,
     maximum: ATTENTION_COUNT_CAP,
-    description: `External Automations due for you to claim, counted up to ${ATTENTION_COUNT_CAP}. Read client.automations.listDue().`,
+    description: `Unclaimed external Automations due for the caller, counted up to ${ATTENTION_COUNT_CAP}.`,
   }),
   unread_notifications: Type.Integer({
     minimum: 0,
     maximum: ATTENTION_COUNT_CAP,
-    description: `Your unread notifications, counted up to ${ATTENTION_COUNT_CAP}. Read client.notifications.list({ unread_only: true }).`,
+    description: `The caller's unread notifications, counted up to ${ATTENTION_COUNT_CAP}.`,
   }),
 });
 
@@ -37,7 +34,7 @@ export type AttentionEntry = Static<typeof AttentionEntrySchema>;
  */
 export const AttentionSchema = Type.Array(AttentionEntrySchema, {
   description:
-    'What is waiting for you in each workspace this call acted in, present only when something is. A hint to run the reads, not a delivery record.',
+    'Optional counts for workspaces reached by this call. Checks are rate-limited, so absence does not imply an empty inbox or queue.',
 });
 
 /**
@@ -120,11 +117,7 @@ export function describeAttention(entry: AttentionEntry): string {
     due > 0 ? counted(due, 'Automation due', 'Automations due') : null,
     unread > 0 ? counted(unread, 'unread notification', 'unread notifications') : null,
   ].filter(Boolean);
-  const reads = [
-    due > 0 ? 'client.automations.listDue()' : null,
-    unread > 0 ? 'client.notifications.list({ unread_only: true })' : null,
-  ].filter(Boolean);
-  return `Lobu (${workspace}): ${waiting.join(', ')}. Read ${reads.join(' and ')} after client.org("${workspace}").`;
+  return `Lobu (${workspace}): ${waiting.join(', ')}.`;
 }
 
 /**
