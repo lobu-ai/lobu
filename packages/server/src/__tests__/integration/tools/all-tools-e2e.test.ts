@@ -104,6 +104,11 @@ describe("all agent MCP tools — registry-driven e2e (model-free)", () => {
 				coverage: "round-trip",
 				note: "returns the orgs the seeded owner belongs to (must include ours)",
 			},
+			list_connected_apps: {
+				args: {},
+				coverage: "reachable",
+				note: "lists active registrations visible in the selected workspace",
+			},
 			search_sdk: {
 				args: { query: "automations" },
 				coverage: "reachable",

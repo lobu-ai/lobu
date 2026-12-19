@@ -1,7 +1,6 @@
 import { Hono } from "hono";
-import { deriveAppPrincipalId } from "../auth/app-principal";
 import { mcpAuth } from "../auth/middleware";
-import { OAuthClientsStore } from "../auth/oauth/clients";
+import { connectedAppIdentity, OAuthClientsStore } from "../auth/oauth/clients";
 import { getDb, pgTextArray } from "../db/client";
 import type { Env } from "../index";
 import { revokeInMemoryMcpSessionsForClient } from "../mcp-handler";
@@ -243,15 +242,7 @@ routes.get("/", mcpAuth, async (c) => {
 				const lastSeenAt =
 					asTimestamp(metadata?.last_seen_at) ??
 					client.client_id_issued_at * 1000;
-				// Identity is what the client REGISTERED as. `clientInfo.name` is
-				// rewritten on every MCP `initialize` and names the process
-				// driving the connection, not the app — an Owletto Mac build
-				// driven by the Claude Code SDK reports `claude-code`. Letting it
-				// win renamed every row on prod (19/19 mismatched, 2026-07-30).
-				// It stays available as `drivenBy`, which is a real question.
-				const registeredName = asNonEmptyString(client.client_name);
-				const drivenBy = asNonEmptyString(clientInfo?.name);
-				const title = registeredName || drivenBy;
+				const { title, drivenBy, appKey, connected } = connectedAppIdentity(client);
 				const softwareId = asNonEmptyString(client.software_id);
 				const linkedMemberSlug = client.owner_user_id
 					? memberEntitySlugs.get(client.owner_user_id)
@@ -262,14 +253,7 @@ routes.get("/", mcpAuth, async (c) => {
 					kind: "mcp" as const,
 					title,
 					drivenBy,
-					// The key this app's own policy rules are stored under.
-					appKey: deriveAppPrincipalId({
-						kind: "oauth",
-						clientId: client.client_id,
-						clientName: client.client_name,
-						authorizationGrantType: client.authorization_grant_type,
-						redirectUris: client.redirect_uris,
-					}),
+					appKey,
 					registrationGroupKey:
 						client.client_name && client.owner_user_id
 							? JSON.stringify([
@@ -280,8 +264,8 @@ routes.get("/", mcpAuth, async (c) => {
 							: client.client_id,
 					identifier: client.client_id,
 					platform: softwareId,
-					status: client.active_token_count > 0 ? "connected" : "disconnected",
-					authState: client.active_token_count > 0 ? "authorized" : "revoked",
+					status: connected ? "connected" : "disconnected",
+					authState: connected ? "authorized" : "revoked",
 					lastSeenAt,
 					userAgent:
 						typeof metadata?.last_user_agent === "string"
