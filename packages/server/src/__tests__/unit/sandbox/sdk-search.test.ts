@@ -106,6 +106,11 @@ describe("sdkSearch", () => {
 	});
 
 	it.each([
+		"tasks",
+		"plate",
+		"what-next",
+		"what next",
+		"  WHAT-NEXT  ",
 		"agents",
 		"entitySchema",
 		"AUTHprofiles",

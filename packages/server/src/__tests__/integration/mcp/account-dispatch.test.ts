@@ -17,7 +17,7 @@ import type { ToolContext } from '../../../tools/registry';
 import * as workspaceGrants from '../../../auth/oauth/workspace-grants';
 import { ensureMcpSession, get, post, mcpRequest, mcpToolsCall } from '../../setup/test-helpers';
 import { cleanupTestDatabase } from '../../setup/test-db';
-import { addUserToOrganization, createTestAccessToken, createTestSession, createTestOAuthClient, createTestOrganization, createTestUser, seedSystemEntityTypes } from '../../setup/test-fixtures';
+import { addUserToOrganization, createTestAccessToken, createTestConnectorDefinition, createTestSession, createTestOAuthClient, createTestOrganization, createTestUser, seedSystemEntityTypes } from '../../setup/test-fixtures';
 
 describe('account MCP dispatch', () => {
   let auth: AuthContext;
@@ -673,4 +673,32 @@ describe('account MCP dispatch', () => {
     const replay = await post('/api/me/read_knowledge', { token: scoped.token, body: { content_ids: [Number(event.id)] } });
     expect(replay.status).toBe(401);
   });
+  it('keeps shared-work method discovery visible when federated connectors fill the result limit', async () => {
+    for (const workspace of [first, second]) {
+      for (let index = 0; index < 4; index++) {
+        await createTestConnectorDefinition({
+          key: `synthetic.whats-next-${workspace.slug}-${index}`,
+          name: 'WhatsNext Tasks Plate',
+          organization_id: workspace.id,
+        });
+      }
+    }
+    const token = await createTestAccessToken(auth.userId!, null, auth.clientId!, {
+      grantedOrganizationIds: [first.id, second.id], scope: 'mcp:read',
+    });
+    const discover = (query: string) => mcpToolsCall<any>('search_sdk', {
+      query, mode: 'read', limit: 6,
+    }, { token: token.token });
+    const connectors = await discover('synthetic.whats-next');
+    expect(connectors.results).toHaveLength(6);
+    expect(connectors.results.every((entry: string) => entry.includes('synthetic.whats-next'))).toBe(true);
+    for (const query of ['tasks', 'plate', 'what-next', 'what next']) {
+      const result = await discover(query);
+      expect(result.results.length).toBeLessThanOrEqual(6);
+      for (const path of ['entities.list', 'automations.list', 'operations.listActivity']) {
+        expect(result.results.some((entry: string) => entry.startsWith(`${path} —`)), query).toBe(true);
+      }
+    }
+  });
+
 });
