@@ -73,6 +73,109 @@ describe("read-only Prometheus connector", () => {
     expect(result.total).toBe(1);
   });
 
+  for (const resultType of ["vector", "matrix"] as const) {
+    it(`preserves reserved labels and sorts by their final columns in ${resultType} results`, async () => {
+      for (const occupied of [false, true]) {
+        const existingLabels = occupied
+          ? {
+              label_timestamp: "original timestamp prefix",
+              label_label_timestamp: "original double timestamp prefix",
+              label_value: "original value prefix",
+              label_label_value: "original double value prefix",
+            }
+          : {};
+        const timestampColumn = occupied
+          ? "label_label_label_timestamp"
+          : "label_timestamp";
+        const valueColumn = occupied
+          ? "label_label_label_value"
+          : "label_value";
+        const samples = [
+          {
+            metric: {
+              value: "20",
+              timestamp: "200",
+              job: "node-exporter",
+              ...existingLabels,
+            },
+            value: [1797666000, "1"],
+          },
+          {
+            metric: {
+              ...existingLabels,
+              job: "node-exporter",
+              timestamp: "100",
+              value: "10",
+            },
+            value: [1797666060, "9"],
+          },
+        ];
+        const fetchImpl = async () =>
+          jsonResponse({
+            status: "success",
+            data: {
+              resultType,
+              result: samples.map(({ metric, value }) =>
+                resultType === "vector"
+                  ? { metric, value }
+                  : { metric, values: [value] }
+              ),
+            },
+          });
+        const result = await queryPrometheus(context(), fetchImpl);
+        expect(result.rows).toEqual([
+          {
+            ...existingLabels,
+            job: "node-exporter",
+            [timestampColumn]: "200",
+            [valueColumn]: "20",
+            timestamp: "2026-12-19T07:40:00.000Z",
+            value: 1,
+          },
+          {
+            ...existingLabels,
+            job: "node-exporter",
+            [timestampColumn]: "100",
+            [valueColumn]: "10",
+            timestamp: "2026-12-19T07:41:00.000Z",
+            value: 9,
+          },
+        ]);
+        expect(
+          Object.fromEntries(
+            result.columns.map(({ name, type }) => [name, type])
+          )
+        ).toEqual({
+          ...Object.fromEntries(
+            Object.keys(existingLabels).map((key) => [key, "string"])
+          ),
+          job: "string",
+          [timestampColumn]: "string",
+          [valueColumn]: "string",
+          timestamp: "string",
+          value: "number",
+        });
+        for (const column of [timestampColumn, valueColumn]) {
+          for (const order of ["asc", "desc"] as const) {
+            const sorted = await queryPrometheus(
+              context({ sort: { column, order } }),
+              fetchImpl
+            );
+            expect(sorted.rows).toEqual(
+              order === "asc" ? [...result.rows].reverse() : result.rows
+            );
+          }
+        }
+        await expect(
+          queryPrometheus(
+            context({ sort: { column: "unknown", order: "asc" } }),
+            fetchImpl
+          )
+        ).rejects.toMatchObject({ status: 400 });
+      }
+    });
+  }
+
   it("runs a bounded range query from the JSON envelope and applies pagination", async () => {
     let seenUrl = "";
     let seenBody = "";
@@ -118,6 +221,31 @@ describe("read-only Prometheus connector", () => {
     expect(result.total).toBe(3);
   });
 
+  it("accepts the client query ceiling and caps pages while preserving the total", async () => {
+    for (const count of [0, 1, 502]) {
+      const result = await queryPrometheus(
+        context({ limit: 5000, offset: count > 500 ? 1 : 0 }),
+        async () =>
+          jsonResponse({
+            status: "success",
+            data: {
+              resultType: "vector",
+              result: Array.from({ length: count }, (_, index) => ({
+                metric: { instance: `node-${index}` },
+                value: [1797666000, String(index)],
+              })),
+            },
+          })
+      );
+      expect(result.rows).toHaveLength(Math.min(count, 500));
+      expect(result.total).toBe(count);
+      if (count > 500) {
+        expect(result.rows[0].value).toBe(1);
+        expect(result.rows[499].value).toBe(500);
+      }
+    }
+  });
+
   it("keeps metric-selector PromQL that begins with a brace as an instant query", async () => {
     let seenUrl = "";
     let seenBody = "";
@@ -161,6 +289,22 @@ describe("read-only Prometheus connector", () => {
     expect(text.rows).toEqual([
       { timestamp: "2026-12-19T07:40:00.000Z", value: "hello" },
     ]);
+    for (const value of ["42", "", "  ", "0", "NaN", "+Inf"]) {
+      const text = await queryPrometheus(
+        context({ query: JSON.stringify(value) }),
+        async () =>
+          jsonResponse({
+            status: "success",
+            data: { resultType: "string", result: [1797666000, value] },
+          })
+      );
+      expect(text.rows).toEqual([
+        { timestamp: "2026-12-19T07:40:00.000Z", value },
+      ]);
+      expect(text.columns.find((column) => column.name === "value")?.type).toBe(
+        "string"
+      );
+    }
   });
 
   it("rejects invalid origins, query envelopes and bounds before any fetch", async () => {
@@ -207,12 +351,11 @@ describe("read-only Prometheus connector", () => {
     await expect(
       reject(JSON.stringify({ query: "up", admin: true }))
     ).rejects.toThrow("Unsupported query field");
-    await expect(reject("up", undefined, { limit: 501 })).rejects.toThrow(
-      "limit must be"
-    );
-    await expect(reject("up", undefined, { limit: 0 })).rejects.toThrow(
-      "limit must be"
-    );
+    for (const limit of [0, -1, 1.5, 5000.5, Infinity, NaN]) {
+      await expect(reject("up", undefined, { limit })).rejects.toThrow(
+        "limit must be"
+      );
+    }
     await expect(reject("up", undefined, { offset: -1 })).rejects.toThrow(
       "offset must be"
     );
@@ -312,5 +455,31 @@ describe("read-only Prometheus connector", () => {
     expect(result.rows).toHaveLength(1);
     expect(result.rows[0]).toMatchObject({ resource: "b", value: 3 });
     expect(result.total).toBe(3);
+  });
+
+  it("sorts empty results by sample columns and still rejects unknown columns", async () => {
+    for (const resultType of ["vector", "matrix"]) {
+      const fetchImpl = async () =>
+        jsonResponse({
+          status: "success",
+          data: { resultType, result: [] },
+        });
+      for (const column of ["timestamp", "value"]) {
+        for (const order of ["asc", "desc"] as const) {
+          const result = await queryPrometheus(
+            context({ sort: { column, order } }),
+            fetchImpl
+          );
+          expect(result.rows).toEqual([]);
+          expect(result.total).toBe(0);
+        }
+      }
+      await expect(
+        queryPrometheus(
+          context({ sort: { column: "unknown", order: "desc" } }),
+          fetchImpl
+        )
+      ).rejects.toMatchObject({ status: 400 });
+    }
   });
 });

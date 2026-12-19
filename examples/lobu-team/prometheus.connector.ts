@@ -70,10 +70,19 @@ function scalarValue(raw: unknown): unknown {
 
 function metricLabel(metric: unknown): JsonObject {
   if (!metric || typeof metric !== "object" || Array.isArray(metric)) return {};
-  const labels: JsonObject = {};
-  for (const key of Object.keys(metric as JsonObject).sort()) {
-    const value = (metric as JsonObject)[key];
+  const source = metric as JsonObject;
+  const labels: JsonObject = Object.create(null);
+  for (const key of Object.keys(source).sort()) {
+    if (key === "timestamp" || key === "value") continue;
+    const value = source[key];
     if (typeof value === "string") labels[key] = value;
+  }
+  for (const key of ["timestamp", "value"]) {
+    const value = source[key];
+    if (!Object.hasOwn(source, key) || typeof value !== "string") continue;
+    let column = `label_${key}`;
+    while (Object.hasOwn(labels, column)) column = `label_${column}`;
+    labels[column] = value;
   }
   return labels;
 }
@@ -81,12 +90,13 @@ function metricLabel(metric: unknown): JsonObject {
 function sampleRow(
   metric: unknown,
   timestamp: unknown,
-  rawValue: unknown
+  rawValue: unknown,
+  numeric = true
 ): JsonObject {
   return {
     ...metricLabel(metric),
     timestamp: isoTime(timestamp),
-    value: scalarValue(rawValue),
+    value: numeric ? scalarValue(rawValue) : rawValue,
   };
 }
 
@@ -189,9 +199,9 @@ function parseQuery(raw: string): ParsedQuery {
 
 function parseLimit(raw: unknown, fallback: number): number {
   const value = raw === undefined ? fallback : Number(raw);
-  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_ROWS)
-    invalid(`limit must be an integer between 1 and ${MAX_ROWS}`);
-  return value;
+  if (!Number.isSafeInteger(value) || value < 1)
+    invalid("limit must be a positive integer");
+  return Math.min(value, MAX_ROWS);
 }
 
 function parseOffset(raw: unknown): number {
@@ -374,7 +384,7 @@ export async function queryPrometheus(
   } else if (resultType === "scalar" || resultType === "string") {
     if (!Array.isArray(result) || result.length < 2)
       throw new Error("Prometheus returned an invalid scalar result");
-    rows.push(sampleRow({}, result[0], result[1]));
+    rows.push(sampleRow({}, result[0], result[1], resultType === "scalar"));
   } else {
     throw new Error(
       `Unsupported Prometheus result type '${String(resultType)}'`
@@ -383,7 +393,7 @@ export async function queryPrometheus(
 
   if (ctx.sort) {
     const column = ctx.sort.column;
-    if (column && !rows.some((row) => column in row))
+    if (column && !buildColumns(rows).some(({ name }) => name === column))
       invalid(`Unknown sort column '${column}'`);
     if (column) {
       const direction = ctx.sort.order === "desc" ? -1 : 1;
@@ -412,7 +422,7 @@ export default class PrometheusConnector extends ConnectorRuntime<
     name: "Prometheus",
     version: "1.0.1",
     description:
-      "Run read-only PromQL against an organization-owned Prometheus HTTP API. Plain PromQL runs an instant query; a JSON object {query,start,end,step} runs a bounded range query. Only /api/v1/query and /api/v1/query_range are reachable; admin, target, config and lifecycle APIs are never called. Results are flattened series rows with label columns plus timestamp and value.",
+      "Run read-only PromQL against an organization-owned Prometheus HTTP API. Plain PromQL runs an instant query; a JSON object {query,start,end,step} runs a bounded range query. Only /api/v1/query and /api/v1/query_range are reachable; admin, target, config and lifecycle APIs are never called. Results are flattened series rows with label columns plus sample timestamp and value. Labels named timestamp or value gain label_ prefixes until unused; other label names stay unchanged. Sort by returned column names.",
     authSchema: {
       methods: [
         {
