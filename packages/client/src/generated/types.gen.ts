@@ -8198,6 +8198,26 @@ export type ManageViewsResponses = {
               | unknown
               | {
                   /**
+                   * Move one attached record with { entity_id, parent_id } and expected { parent_id }. Use null to move it to the top level. Both current and proposed parents must match the declaration.
+                   */
+                  reparents?: {
+                    entityType: string;
+                    parentEntityType: string;
+                  };
+                  /**
+                   * Link two attached workspace records with { from_entity_id, to_entity_id } or remove a manual link with { relationship_id }. Identity and authorization relationships are excluded.
+                   */
+                  changesLink?: {
+                    operation: "link" | "unlink";
+                    relationshipType: string;
+                    fromEntityType: string;
+                    toEntityType: string;
+                    /**
+                     * For a directed link, reject a path back to the source. Defaults to false.
+                     */
+                    acyclic?: boolean;
+                  };
+                  /**
                    * Patch allowed fields on one existing relationship; both endpoint types must appear in attach. Requires value { relationship_id, set } and matching expected keys.
                    */
                   updatesLink?: {
@@ -8324,6 +8344,26 @@ export type ManageViewsResponses = {
             [key: string]:
               | unknown
               | {
+                  /**
+                   * Move one attached record with { entity_id, parent_id } and expected { parent_id }. Use null to move it to the top level. Both current and proposed parents must match the declaration.
+                   */
+                  reparents?: {
+                    entityType: string;
+                    parentEntityType: string;
+                  };
+                  /**
+                   * Link two attached workspace records with { from_entity_id, to_entity_id } or remove a manual link with { relationship_id }. Identity and authorization relationships are excluded.
+                   */
+                  changesLink?: {
+                    operation: "link" | "unlink";
+                    relationshipType: string;
+                    fromEntityType: string;
+                    toEntityType: string;
+                    /**
+                     * For a directed link, reject a path back to the source. Defaults to false.
+                     */
+                    acyclic?: boolean;
+                  };
                   /**
                    * Patch allowed fields on one existing relationship; both endpoint types must appear in attach. Requires value { relationship_id, set } and matching expected keys.
                    */
@@ -8458,6 +8498,26 @@ export type ManageViewsResponses = {
             [key: string]:
               | unknown
               | {
+                  /**
+                   * Move one attached record with { entity_id, parent_id } and expected { parent_id }. Use null to move it to the top level. Both current and proposed parents must match the declaration.
+                   */
+                  reparents?: {
+                    entityType: string;
+                    parentEntityType: string;
+                  };
+                  /**
+                   * Link two attached workspace records with { from_entity_id, to_entity_id } or remove a manual link with { relationship_id }. Identity and authorization relationships are excluded.
+                   */
+                  changesLink?: {
+                    operation: "link" | "unlink";
+                    relationshipType: string;
+                    fromEntityType: string;
+                    toEntityType: string;
+                    /**
+                     * For a directed link, reject a path back to the source. Defaults to false.
+                     */
+                    acyclic?: boolean;
+                  };
                   /**
                    * Patch allowed fields on one existing relationship; both endpoint types must appear in attach. Requires value { relationship_id, set } and matching expected keys.
                    */

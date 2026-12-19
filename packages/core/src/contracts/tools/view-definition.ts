@@ -2,6 +2,7 @@ import { Value } from "@sinclair/typebox/value";
 import { type Node, parse } from "acorn";
 import {
   type ViewActionDecl,
+  viewActionProblem,
   type ViewAttachment,
   type ViewDefinitionDecl,
   ViewDefinitionSchema,
@@ -68,20 +69,8 @@ export function readViewDefinition(js: string): ViewDefinitionRecord {
   }
   const def = raw as ViewDefinitionDecl;
   for (const [name, action] of Object.entries(def.actions ?? {})) {
-    if (action.updates && action.updatesLink) {
-      throw new Error(
-        `defineView.actions.${name}: updates and updatesLink are mutually exclusive`
-      );
-    }
-    if (
-      action.emits === undefined &&
-      action.updates === undefined &&
-      action.updatesLink === undefined
-    ) {
-      throw new Error(
-        `defineView.actions.${name}: declare emits, updates, or updatesLink`
-      );
-    }
+    const problem = viewActionProblem(action);
+    if (problem) throw new Error(`defineView.actions.${name}: ${problem}`);
   }
   const resources = [...new Set(def.resources ?? [])];
   for (const entry of resources) {

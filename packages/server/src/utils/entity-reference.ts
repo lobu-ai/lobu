@@ -44,9 +44,9 @@ export async function resolveEntityReference(
   id: number | string,
   entityType: string | number | undefined,
   ctx: ToolContext,
-  options: { readSource?: boolean; restrictions?: EntityReadRestrictions } = {},
+  options: { readSource?: boolean; restrictions?: EntityReadRestrictions; sql?: DbClient } = {},
 ): Promise<ResolvedEntityReference> {
-  const sql = getDb();
+  const sql = options.sql ?? getDb();
   const restrictions = options.restrictions ?? await entityReadRestrictions(sql, ctx);
   if (typeof id === 'number') {
     if (!Number.isSafeInteger(id) || id < 1) throw new ToolUserError('entity_id must be a positive integer or a typed source key', 400);

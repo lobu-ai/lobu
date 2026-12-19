@@ -134,11 +134,45 @@ export type ViewParamDecl = Static<typeof ViewParamDeclSchema>;
 const VIEW_ACTION_MAX_UPDATE_FIELDS = 50;
 
 // Actions a view declares as metadata. An action emits an event kind through
-// the template-action chokepoint, writes an allowlist of entity fields through
-// the shared entity update path, or both in one transaction. At least one is
+// the template-action chokepoint, performs one declared entity or relationship
+// mutation, or does both in the same transaction. At least one is
 // required (checked by `readViewDefinition`). A removed action stops working on
 // the next read because the check runs against the CURRENT view row.
 export const ViewActionDeclSchema = Type.Object({
+  reparents: Type.Optional(
+    Type.Object(
+      {
+        entityType: Type.String({ minLength: 1, maxLength: 128 }),
+        parentEntityType: Type.String({ minLength: 1, maxLength: 128 }),
+      },
+      {
+        additionalProperties: false,
+        description:
+          "Move one attached record with { entity_id, parent_id } and expected { parent_id }. Use null to move it to the top level. Both current and proposed parents must match the declaration.",
+      }
+    )
+  ),
+  changesLink: Type.Optional(
+    Type.Object(
+      {
+        operation: Type.Union([Type.Literal("link"), Type.Literal("unlink")]),
+        relationshipType: Type.String({ minLength: 1, maxLength: 128 }),
+        fromEntityType: Type.String({ minLength: 1, maxLength: 128 }),
+        toEntityType: Type.String({ minLength: 1, maxLength: 128 }),
+        acyclic: Type.Optional(
+          Type.Boolean({
+            description:
+              "For a directed link, reject a path back to the source. Defaults to false.",
+          })
+        ),
+      },
+      {
+        additionalProperties: false,
+        description:
+          "Link two attached workspace records with { from_entity_id, to_entity_id } or remove a manual link with { relationship_id }. Identity and authorization relationships are excluded.",
+      }
+    )
+  ),
   updatesLink: Type.Optional(
     Type.Object(
       {
@@ -192,6 +226,22 @@ export const ViewActionDeclSchema = Type.Object({
   ),
 });
 export type ViewActionDecl = Static<typeof ViewActionDeclSchema>;
+
+/** Used at authoring and invocation. Stored declarations can outlive a build. */
+export function viewActionProblem(action: ViewActionDecl): string | undefined {
+  const writes = [
+    action.updates,
+    action.updatesLink,
+    action.reparents,
+    action.changesLink,
+  ].filter((write) => write !== undefined);
+  if (writes.length > 1)
+    return "updates, updatesLink, reparents and changesLink are mutually exclusive";
+  if (writes.length === 0 && action.emits === undefined)
+    return "declare emits, updates, updatesLink, reparents or changesLink";
+  if (action.changesLink?.acyclic && action.changesLink.operation !== "link")
+    return "acyclic applies only when creating a link";
+}
 
 /** Most external origins one view may load images from. */
 const VIEW_MAX_RESOURCES = 8;

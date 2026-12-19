@@ -297,7 +297,7 @@ interface EntityUpdateOptions {
 	 * and claims no field ownership, so a human-owned field or an escalating rule
 	 * defers it to an approval.
 	 */
-	viewAction?: { key: string };
+	viewAction?: { key: string; expectedParentId?: number | null };
 	/** Attribution for a deferred approval of blocked fields. Defaults to 'agent'. */
 	attribution?: MutationAttribution;
 	/** Causal parent for a deferred approval run. */
@@ -710,7 +710,12 @@ export async function patchEntityRows(params: {
     WHERE id = ANY(${idsLiteral}::bigint[])
       AND deleted_at IS NULL
     RETURNING id
-  `;
+  `.catch((error: unknown) => {
+		if (hasParent && isUniqueViolation(error, "entities_slug_parent_unique")) {
+			throw new ToolUserError("A record with this slug already exists under that parent. Rename it before moving.", 409);
+		}
+		throw error;
+	});
 	const changed = rows.map((row) => Number(row.id)).sort((a, b) => a - b);
 	if (patch.softDelete === true && changed.length > 0) {
 		// Release the live identity keys in the same transaction as the entity
@@ -798,6 +803,10 @@ export async function mergeEntityFields(params: {
 	beforePersist?: (merge: FieldMergeResult) => void;
 }): Promise<FieldMergeResult> {
 	const { tx, entityId, fields, source, actorId } = params;
+	// An approval may arrive long after the original hierarchy was checked.
+	if (params.attributes?.$parent_id != null) {
+		await lockHierarchy(tx, entityId);
+	}
 	const rows = await tx<{
 		metadata: unknown; field_controls: unknown;
 		name: string | null; parent_id: number | null; content: string | null;
@@ -854,6 +863,9 @@ export async function mergeEntityFields(params: {
 	params.beforePersist?.(merge);
 
 	if (merge.changed) {
+		if (attributePatch.parentId != null) {
+			await preventEntityCycles(entityId, attributePatch.parentId, tx);
+		}
 		await patchEntityRows({
 			tx,
 			ids: [entityId],
@@ -937,6 +949,7 @@ async function preventEntityCycles(
 	entityId: number | null,
 	parentId: number | null,
 	db: DbClient = getDb(),
+	conflict = false,
 ): Promise<void> {
   if (parentId === null) return;
 
@@ -947,14 +960,23 @@ async function preventEntityCycles(
 
   while (currentId !== null) {
     if ((entityId !== null && currentId === entityId) || ++depth >= MAX_DEPTH) {
-      throw new ToolUserError('Circular reference detected or hierarchy too deep (max 10 levels)', 400, 'VALIDATION');
+      throw new ToolUserError('Circular reference detected or hierarchy too deep (max 10 levels)', conflict ? 409 : 400, 'VALIDATION');
     }
 
     const rows: Array<Record<string, unknown>> = await sql`
       SELECT parent_id FROM entities WHERE id = ${currentId}
     `;
-    currentId = rows.length > 0 ? (rows[0].parent_id as number | null) : null;
+    currentId = rows[0]?.parent_id == null ? null : Number(rows[0].parent_id);
   }
+}
+
+// Serialize ancestor checks across replicas before locking individual records.
+// A key-share lock for a foreign key alone would allow two opposite moves.
+async function lockHierarchy(tx: DbClient, entityId: number): Promise<void> {
+	await tx`
+		SELECT 1 FROM organization WHERE id = (SELECT organization_id FROM entities WHERE id = ${entityId})
+		FOR NO KEY UPDATE
+	`;
 }
 
 /** Collect the entity and its parent hierarchy descendants for a force delete. */
@@ -1172,11 +1194,6 @@ export async function updateEntity(
 	// its declaration, which the caller already checked against this entity.
 	if (!opts?.viewAction) await requireWriteAccess(sql, entityId, ctx);
 
-	// Validate parent hierarchy (replaces prevent_entity_cycles trigger)
-	if (data.parent_id !== undefined && data.parent_id !== null) {
-		await preventEntityCycles(entityId, data.parent_id, sql);
-	}
-
 	assertSlugIsNotViewMarker(data.slug);
 
 	// Generate new slug if provided or name is being updated
@@ -1242,6 +1259,7 @@ export async function updateEntity(
 	// approval path's postCommitEffects drain.
 	const postCommitEffects: Array<() => Promise<void>> = [];
 	const result = await withEntityWriteTransaction(sql, async (tx) => {
+		if (data.parent_id != null) await lockHierarchy(tx, entityId);
 		// Resolve the type before any lock: `beforeUpdate` exists so a hook can
 		// claim a coarser lock (e.g. the organization row) ahead of the entity
 		// row, which the `current` SELECT below takes.
@@ -1327,6 +1345,13 @@ export async function updateEntity(
 			const mismatched = mismatchedExpectedFields(existing, expected);
 			if (mismatched.length > 0) throw preconditionFailed(mismatched);
 		}
+		const currentParentId = current[0].parent_id == null ? null : Number(current[0].parent_id);
+		if (opts?.viewAction?.expectedParentId !== undefined && currentParentId !== opts.viewAction.expectedParentId) {
+			throw preconditionFailed(["parent_id"]);
+		}
+		if (data.parent_id != null) {
+			await preventEntityCycles(entityId, data.parent_id, tx, !!opts?.viewAction);
+		}
 		// There is no ownership marker for top-level names. Only keep deriving a
 		// label that still matches its prior projection; a custom or already
 		// divergent label is preserved. This comparison stays under the row lock.
@@ -1367,8 +1392,6 @@ export async function updateEntity(
 				proposed: proposedName ?? null,
 			};
 		}
-		const currentParentId =
-			current[0].parent_id == null ? null : Number(current[0].parent_id);
 		if (applyParent && (data.parent_id ?? null) !== currentParentId) {
 			attributeProposals.$parent_id = {
 				current: currentParentId,

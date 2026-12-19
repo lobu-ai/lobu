@@ -26,14 +26,14 @@ export const InvokeViewActionSchema = Type.Object(
 		value: Type.Optional(
 			Type.Record(Type.String(), Type.Unknown(), {
 				description:
-					"Action payload. Entity updates take { entity_id, set: { field: value } }; relationship updates take { relationship_id, set: { field: value } }.",
+					"Submit { entity_id, set } or { relationship_id, set } for field updates, { entity_id, parent_id } for a move, { from_entity_id, to_entity_id } for a link, or { relationship_id } to unlink.",
 			})
 		),
 		expected: Type.Optional(
 			Type.Record(Type.String(), Type.Unknown(), {
 				maxProperties: 50,
 				description:
-					"For entity or relationship updates: metadata field -> the value the view read. Relationship patches require the same keys as set, with null for an absent field. Checked under the row lock; a mismatch writes nothing and fails 409 PRECONDITION_FAILED.",
+					"For entity or relationship updates: metadata field -> the value the view read. Relationship patches require the same keys as set, with null for an absent field. Moves require { parent_id } with the old parent or null. Checked under the row lock; a mismatch writes nothing and fails 409 PRECONDITION_FAILED.",
 			})
 		),
 		interaction_id: Type.String({ minLength: 1, maxLength: 256 }),
