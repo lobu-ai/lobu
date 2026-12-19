@@ -35,7 +35,7 @@ import { ToolUserError } from "../utils/errors";
 const SCRIPT_FIELDS = {
   script: Type.String({
     description:
-      "TypeScript source exporting a default async function (ctx, client). The SDK client is permission-scoped. On multi-workspace grants, client.org(workspace) selects a target. The context includes sleep(ms) and fail(message). Large return values are truncated.",
+      "TypeScript source exporting a default async function (ctx, client). The SDK client is permission-scoped. On multi-workspace grants, client.org(workspace) selects a target. Context includes organization_id, user_id, mode, ctx.sleep(ms) (0–30000 ms) and ctx.fail(message). Results use return_value or return_value_preview for truncated output.",
     minLength: 1,
     maxLength: 100_000,
   }),

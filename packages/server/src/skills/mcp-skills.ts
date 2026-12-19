@@ -39,7 +39,7 @@ const LOBU_SKILL_MARKDOWN = renderLibrarySkillMarkdown({
 		"Access depends on the connection grant, workspace membership and operation policies. An unbound search can span multiple granted workspaces. Record identifiers are workspace-specific.",
 		"Memory search covers stored records. Live connector reads contact the selected source. Saves persist in the target workspace. Feedback sends the supplied report to the named support inbox.",
 		"SDK programs run in an isolated runtime. Read mode limits SDK methods to reads. Full mode can modify records and invoke external operations. Preview mode still executes reads. External SQL uses the selected database connection’s permissions.",
-		"Pending checks require explicit user confirmation. Pending approvals await a separate decision. A timeout does not undo completed operations.",
+		"For direct MCP clients, pending checks require explicit user confirmation. Pending approvals await a separate decision. A timeout does not undo completed operations.",
 	].join("\n\n"),
 });
 
