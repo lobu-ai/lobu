@@ -551,7 +551,7 @@ export default async (_ctx, client) => {
   },
 	"notifications.list": {
 		summary:
-			"List the caller's in-app inbox notifications (same store as REST GET /notifications). Keyset-paginated by event id; optional unread_only filter. Returns `{ notifications, nextCursor }`.",
+			"List the caller's inbox notifications (same store as REST GET /notifications). The unread_only filter selects unread notifications without marking them read. Returns { notifications, nextCursor } with keyset pagination by event id.",
 		access: "read",
 		signature:
 			"notifications.list(input?: { cursor?: number | null; limit?: number; unread_only?: boolean }): Promise<{ notifications: object[]; nextCursor: number | null }>",
@@ -619,12 +619,12 @@ export default async (_ctx, client) => {
 	},
 	"automations.listDue": {
 		summary:
-			"List external Automation work due for you: windows ready to claim (state 'due') and runs you already lease (state 'claimed_by_you', with run_id). Check it on startup or wake, after client.org(slug). Follow each item's next_action with automations.claimNextWindow, take the task from the claim's context.instructions, and finish with automations.completeWindow. Read-only: it never creates a run or renews a lease. Claiming writes to the workspace, so a member below admin gets an empty list.",
+			"List external Automation work visible to the caller. State 'due' identifies unclaimed work counted in attention. State 'claimed_by_you' identifies an existing lease with a run_id. Reading never claims work, creates a run or renews a lease. Claiming requires separate authorization and workspace write access.",
 		access: "read",
 		signature:
 			"automations.listDue(input?: { limit?: number }): Promise<{ due: Array<{ automation_id: number; name: string; state: 'due' | 'claimed_by_you'; run_id?: number; due_at: string; next_action: { method: 'automations.claimNextWindow'; input: { automation_id: string; run_id?: number } } }> }>",
 		example:
-			"const { due } = await client.automations.listDue();\nfor (const item of due) {\n  const claim = await client.automations.claimNextWindow(item.next_action.input);\n  // ...\n}",
+			"const { due } = await client.automations.listDue();\nreturn due.filter(item => item.state === 'due');",
 	},
 	"automations.get": {
 		summary:
@@ -724,7 +724,7 @@ export default async (_ctx, client) => {
 	},
 	"automations.claimNextWindow": {
 		summary:
-			"Atomically claim an external Automation's unclaimed arrival window and return bounded source context plus a fenced window_token. The first page of a window carries context.instructions: the prompt and pinned skills of the run's Automation version. Follow them instead of a cached copy; continuation pages omit them. A new claim requires no native agent/device assignment or an installed legacy external override; assigned native runs use trigger. Existing caller-owned external leases can still renew. The window is [arrival mark, now - settle) over events.created_at, not a calendar period. The result's status is 'claimed' (a lease with context) or 'completed' (skipped_unchanged: the due window had nothing new and was already booked as a no-op; no completeWindow needed). The caller MUST finish a claimed window with completeWindow, even for an empty or non-actionable window. Continue event pages with run_id and context.page.next_cursor. Continue each live source with run_id, source_name and sources_page[name].next_cursor as source_cursor. Keep every window_token for completeWindow; code may aggregate rows before returning results to the model. Each live source reports its own window_axis.",
+			"Atomically claim an external Automation's unclaimed arrival window and return bounded source context plus a fenced window_token. This write requires authorization to process the Automation. Only the first page includes context.instructions with the prompt and skills pinned to the run's version. A new claim requires no native agent/device assignment or an installed legacy external override; assigned native runs use trigger. Existing caller-owned external leases can still renew. The window is [arrival mark, now - settle) over events.created_at, not a calendar period. The result's status is 'claimed' (a lease with context) or 'completed' (skipped_unchanged: the due window had nothing new and was already booked as a no-op; no completeWindow needed). The caller MUST finish a claimed window with completeWindow, even for an empty or non-actionable window. Continue event pages with run_id and context.page.next_cursor. Continue each live source with run_id, source_name and sources_page[name].next_cursor as source_cursor. Keep every window_token for completeWindow; code may aggregate rows before returning results to the model. Each live source reports its own window_axis.",
 		access: "write",
 		signature:
 			"automations.claimNextWindow(input: { automation_id: string; lease_seconds?: number; limit?: number; run_id?: number; before_occurred_at?: string; before_id?: number; source_name?: string; source_cursor?: string }): Promise<AutomationClaimNextWindowResult>",
