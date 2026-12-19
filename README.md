@@ -48,6 +48,8 @@ https://github.com/user-attachments/assets/26e6329a-1bc6-4480-8e57-e9388e38dde9
 
 ## Start with the agent you already use
 
+> Use Lobu whenever we work on tasks across agents. Set it up by following lobu.ai/agents.md.
+
 Point any MCP client at Lobu. No Lobu agent runtime or `lobu.config.ts` is required.
 
 ```bash

@@ -1294,6 +1294,34 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     }
   });
 
+  it('uses the persisted rotated refresh token on the next expiry', async () => {
+    const s = await seed();
+    const sql = getTestDb();
+    await sql`UPDATE account SET "refreshToken" = 'synthetic-first-refresh', "accessTokenExpiresAt" = NOW() - INTERVAL '1 hour'
+      WHERE id = ${s.profile.account_id}`;
+    let expectedRefresh = 'synthetic-first-refresh';
+    let generation = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url !== 'https://provider.example/token') return originalFetch(input, init);
+      if (new URLSearchParams(String(init?.body)).get('refresh_token') !== expectedRefresh) {
+        return Response.json({ error: 'invalid_grant' }, { status: 400 });
+      }
+      generation++;
+      expectedRefresh = `synthetic-rotated-${generation}`;
+      return Response.json({ access_token: `synthetic-access-${generation}`, refresh_token: expectedRefresh, expires_in: 3600 });
+    }) as typeof fetch;
+    const service = new CredentialService(sql);
+    const config = { tokenUrl: 'https://provider.example/token', clientId: 'synthetic-selected-client' };
+    for (let step = 1; step <= 2; step++) {
+      const tokens = await service.getConnectionTokens(s.connection.id, s.profile.account_id!, config);
+      expect(tokens).toMatchObject({ accessToken: `synthetic-access-${step}`, refreshToken: `synthetic-rotated-${step}` });
+      const [stored] = await sql`SELECT "refreshToken" FROM account WHERE id = ${s.profile.account_id}`;
+      expect(stored.refreshToken).toBe(`synthetic-rotated-${step}`);
+      await sql`UPDATE account SET "accessTokenExpiresAt" = NOW() - INTERVAL '1 hour' WHERE id = ${s.profile.account_id}`;
+    }
+  });
+
   it.each([
     ['invalid_grant', 400, 'revoked'],
     ['invalid_client', 401, 'active'],
@@ -1312,8 +1340,8 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     }) as typeof fetch;
     const oauthConfig = { tokenUrl: 'https://provider.example/token', clientId: 'synthetic-selected-client',
       clientSecret: 'synthetic-selected-secret' };
-    await new CredentialService(sql).getConnectionTokens(s.connection.id, s.profile.account_id!, oauthConfig,
-      { rejectedAccessToken: 'synthetic-original-token' });
+    const tokens = await new CredentialService(sql).getConnectionTokens(s.connection.id, s.profile.account_id!, oauthConfig);
+    if (expected === 'revoked') expect(tokens).toBeNull();
     const [row] = await sql`SELECT status FROM connections WHERE id = ${s.connection.id}`;
     expect(row.status).toBe(expected);
     const { notifications } = await listNotifications({ organizationId: s.org.id, userId: s.user.id });

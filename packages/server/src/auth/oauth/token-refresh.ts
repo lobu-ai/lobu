@@ -136,15 +136,19 @@ export function parseTokenRefreshResponse(
   data: Record<string, unknown>,
   options: { previousRefreshToken?: string; defaultExpiresInSeconds?: number } = {}
 ): ParsedRefreshedTokens | null {
-  if (typeof data.access_token !== 'string') return null;
+  if (typeof data.access_token !== 'string' || !data.access_token.trim()) return null;
 
   const expiresInSeconds =
     typeof data.expires_in === 'number' ? data.expires_in : (options.defaultExpiresInSeconds ?? 3600);
+  const expiresAtMs = Date.now() + expiresInSeconds * 1000;
+  if (!Number.isFinite(expiresInSeconds) || expiresInSeconds <= 0 ||
+      !Number.isFinite(new Date(expiresAtMs).getTime())) return null;
 
   return {
     accessToken: data.access_token,
     refreshToken:
-      typeof data.refresh_token === 'string' ? data.refresh_token : options.previousRefreshToken,
-    expiresAtMs: Date.now() + expiresInSeconds * 1000,
+      typeof data.refresh_token === 'string' && data.refresh_token.trim()
+        ? data.refresh_token : options.previousRefreshToken,
+    expiresAtMs,
   };
 }

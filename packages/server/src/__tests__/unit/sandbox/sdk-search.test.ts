@@ -32,6 +32,12 @@ const adminCtx: ToolContext = {
 };
 
 describe("sdkSearch", () => {
+	it.each(["tasks", "plate", "what-next", "what next"])("discovers shared work by intent: %s", async (query) => {
+		const result = await sdkSearch({ query, mode: "read" }, stubEnv, readCtx);
+		for (const path of ["entities.list", "automations.list", "operations.listActivity"]) {
+			expect(result.results.some((entry) => entry.startsWith(`${path} —`))).toBe(true);
+		}
+	});
 	it.each([
 		["due automations", "automations.listDue"],
 		["unread notifications", "notifications.list"],

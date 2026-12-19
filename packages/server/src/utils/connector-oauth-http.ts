@@ -36,15 +36,22 @@ export function readConnectorOAuthResponse(response: Response): Promise<string> 
  * it usable. Only a 400/401 body carries the code; any other failure body is
  * cancelled unread. The body is never logged.
  */
-export async function isOAuthGrantRejection(response: Response): Promise<boolean> {
+export async function readOAuthErrorCode(response: Response): Promise<string | null> {
   if (response.status !== 400 && response.status !== 401) {
     await cancelResponseBody(response);
-    return false;
+    return null;
   }
   try {
     const parsed = JSON.parse(await readConnectorOAuthResponse(response)) as { error?: unknown };
-    return parsed?.error === 'invalid_grant';
+    // Only protocol enums may reach diagnostics; provider prose can contain secrets.
+    const codes = ['invalid_request', 'invalid_client', 'invalid_grant', 'unauthorized_client',
+      'unsupported_grant_type', 'invalid_scope', 'invalid_target', 'temporarily_unavailable', 'server_error'];
+    return typeof parsed?.error === 'string' && codes.includes(parsed.error) ? parsed.error : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export async function isOAuthGrantRejection(response: Response): Promise<boolean> {
+  return (await readOAuthErrorCode(response)) === 'invalid_grant';
 }

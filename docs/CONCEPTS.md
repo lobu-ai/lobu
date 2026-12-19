@@ -271,6 +271,52 @@ the same durable rows through bounded SQL sources.
 
 ## Reading and writing data (agent-facing)
 
+### An opt-in task plate across agents
+
+Tasks are workspace-owned entities, not a built-in schema. Start by calling
+`entitySchema.listTypes` and reusing the workspace's existing work tracker.
+If none fits, the workspace owner can opt into this template in their own
+`lobu.config.ts` and add `task` to that config's `entities` array:
+
+```ts
+import { defineEntityType, field } from '@lobu/cli/config';
+
+const task = defineEntityType({
+  key: 'task',
+  name: 'Task',
+  properties: {
+    status: field('Status', { enum: ['open', 'in_progress', 'blocked', 'done'] }),
+    next_action: field('Next action', { optional: true }),
+    evidence_url: field('Evidence URL', { optional: true }),
+  },
+});
+```
+
+Preview with `lobu apply --dry-run`, review the target workspace and schema,
+then apply deliberately. Do not install this type in core, default migrations,
+or somebody else's workspace. Task records use their normal entity name as the
+title. Keep owners, priorities and workflow values in the workspace's schema.
+
+For “what's on my plate?” or “what next?”, select the authorized workspace with
+`client.org(target)` and compose these existing reads:
+
+1. `entities.list({ entity_type: 'task', filters: [{ field: 'status',
+   op: 'neq', value: 'done' }], limit: 20 })` for current work. Use the actual
+   discovered type and status field; inspect `metadata.has_more` and paginate.
+2. `automations.list()` for recurring responsibilities and
+   `automations.listDue({ limit: 20 })` for external work ready to claim.
+   A due read does not claim work; follow its returned `next_action` only when
+   authorized to execute it.
+3. `operations.listActivity({ limit: 20 })` for recent runs and evidence;
+   activity is history, not the task backlog. Report blocked work separately
+   and recommend a concrete next action based on the records, not recency alone.
+
+Hand work back by updating the existing task with the next action and an
+evidence link, then saving the decision or result as durable knowledge. Mark a
+task done only after verifying its output. These reads never seed a schema or
+schedule an Automation. Search `tasks`, `plate`, or `what-next` in `search_sdk`
+to discover the methods under the caller's existing permissions.
+
 - `search_memory` / `save_memory` — recall and persist semantic knowledge;
   pass `supersedes_event_id` to replace a stale fact.
 - `query_sdk` / `query_sql` — governed read-only access.
