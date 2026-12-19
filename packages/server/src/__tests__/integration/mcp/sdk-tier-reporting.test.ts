@@ -8,10 +8,12 @@
  * resolver in isolation, so it pins the tier the caller is actually shown.
  */
 import { beforeAll, describe, expect, it } from 'vitest';
-import { cleanupTestDatabase } from '../../setup/test-db';
+import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
   createTestAccessToken,
+  createTestConnectorDefinition,
+  createTestConnection,
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
@@ -67,6 +69,30 @@ describe('MCP SDK tier reporting', () => {
     const body = await res.json();
     return (body.result?.content ?? []).map((c: any) => c.text ?? '').join('\n');
   }
+
+  it('finds action descriptions without treating another member’s private account as connected', async () => {
+    const other = await createTestUser({ email: 'private-owner@test.example.com' });
+    await addUserToOrganization(other.id, org.id, 'member');
+    const key = 'example.dispatch';
+    await createTestConnectorDefinition({ organization_id: org.id, key, name: 'Example Dispatch' });
+    const sql = getTestDb();
+    await sql`UPDATE connector_definitions SET actions_schema = ${sql.json({
+      deliver: { name: 'Deliver', description: 'Send a postcard', kind: 'write' },
+    })} WHERE key = ${key} AND organization_id = ${org.id}`;
+    const connection = { organization_id: org.id, connector_key: key, visibility: 'private' as const, status: 'active' };
+    await createTestConnection({ ...connection, created_by: other.id });
+    const { token } = await createTestAccessToken(owner.id, org.id, client.client_id, {
+      scope: 'mcp:write profile:read',
+    });
+    const sessionId = await session(token);
+    const search = () => callTool(token, sessionId, 'search_sdk', { query: 'postcard' });
+    const before = await search();
+    expect(before).toContain(key);
+    expect(before).not.toContain('CONNECTED');
+    await createTestConnection({ ...connection, created_by: owner.id });
+    await createTestConnection({ ...connection, created_by: owner.id, status: 'revoked', createDefaultFeed: false });
+    expect(await search()).toContain('CONNECTED');
+  });
 
   it('tells an mcp:write owner that admin-enforced external methods need administer', async () => {
     const { token } = await createTestAccessToken(owner.id, org.id, client.client_id, {

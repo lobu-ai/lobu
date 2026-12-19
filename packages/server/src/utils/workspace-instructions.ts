@@ -273,63 +273,26 @@ export async function buildWorkspaceInstructions(
       sections.push('', '### Schema: Relationship Types', ...relTypeLines);
     }
 
-    const operationConnections = await sql`
-      SELECT DISTINCT ON (cd.key)
-        cd.key,
-        cd.name,
-        cd.description,
-        cd.actions_schema,
-        cd.mcp_config,
-        cd.openapi_config
-      FROM connector_definitions cd
-      WHERE cd.status = 'active'
-        AND cd.organization_id = ${organizationId}
-        AND (
-          cd.actions_schema IS NOT NULL
-          OR cd.mcp_config IS NOT NULL
-          OR cd.openapi_config IS NOT NULL
-        )
-      ORDER BY cd.key
-    `;
-
-    if (operationConnections.length > 0) {
-      sections.push(
-        '',
-        '### Connector Operations',
-        // One path only: `run_sdk` → `client.operations.execute(...)` with the
-        // REAL SDK signature (connection_id + operation_key — see
-        // sandbox/namespaces/operations.ts). Deliberately NOT surfacing the
-        // local/mcp/openapi backend split — that is internal plumbing
-        // `execute` dispatches on, and showing it invites the agent to look
-        // for a separate MCP/HTTP tool that does not exist.
-        'Run any connector operation the same way: `run_sdk` → `client.operations.execute({ connection_id, operation_key, input })`. There is no separate per-connector tool.',
-        'Discover capabilities with `query_sdk` → `client.operations.listAvailable({ query: "..." })`. It includes disconnected connectors, readiness, and every visible `execution_targets` entry; use the returned target directly instead of guessing a connection id.',
-        'Treat `operation_key` as an opaque manifest identifier: copy it exactly from `operations.listAvailable` and reuse it unchanged in `operations.execute`. Never derive it from an operation display name (for example, a display name like "Check permissions" may have the manifest key `permissions`, not `check_permissions`). If no returned operation matches the requested display name, stop and refresh discovery instead of inventing a key.',
-        'When readiness is disconnected, call the returned `next_action`. `connections.connect` / `connections.create` may return `status: "setup_required"`: show its resolved setup/install URL, follow `next_action`, then invoke `resume_call` or poll `completion_check` exactly as returned. When the result carries `self_install_url` (e.g. a Slack app when no hosted app is configured), offer that deep link to the user to create and install their own app and paste back the bot token / signing secret.',
-        'When an existing operation or feed reports `setup_required`, show its `reason` / `attention_reason`, ask the user to finish setup on the paired device, then retry the original call. Do not repeatedly retry while setup is still required.',
-        'Execution may be policy-gated: a gated op returns `status: "pending_approval"` and a `run_id` queued for a human. Call `get_approval` with that run id to show the canonical review card; treat it as waiting, not failed.',
-        'Usage limits: each `execution_targets` entry from `operations.listAvailable` lists its `limits`. A call a limit refuses returns `error_code: "RATE_LIMITED"` with `retry_at` (also on `operations.getRun`); retry after `retry_at` with a new `idempotency_key`, because the same key replays the refusal.',
-        PENDING_CHECK_INSTRUCTION
-      );
-      for (const conn of operationConnections) {
-        const localOps =
-          conn.actions_schema && typeof conn.actions_schema === 'object'
-            ? Object.keys(conn.actions_schema as Record<string, unknown>)
-            : [];
-        const hasMcp = !!conn.mcp_config;
-        const hasOpenApi = !!conn.openapi_config;
-        if (localOps.length === 0 && !hasMcp && !hasOpenApi) continue;
-        // Prefer showing concrete operation names; fall back to a discovery
-        // pointer when the ops live behind mcp/openapi backends (whose names
-        // aren't in actions_schema — list_available resolves them).
-        const detail =
-          localOps.length > 0
-            ? localOps.join(', ')
-            : 'operations via `client.operations.listAvailable()`';
-        const desc = singleLine(conn.description);
-        sections.push(`- ${conn.key}${desc ? ` (${desc})` : ''}: ${detail}`);
-      }
-    }
+    // An organization-wide prompt has no caller to authorize connector inventory.
+    // Keep discovery at the policy-aware, per-request operation boundary.
+    sections.push(
+      '',
+      '### Connector Operations',
+      // One path only: `run_sdk` → `client.operations.execute(...)` with the
+      // REAL SDK signature (connection_id + operation_key — see
+      // sandbox/namespaces/operations.ts). Deliberately NOT surfacing the
+      // local/mcp/openapi backend split — that is internal plumbing
+      // `execute` dispatches on, and showing it invites the agent to look
+      // for a separate MCP/HTTP tool that does not exist.
+      'Run any connector operation the same way: `run_sdk` → `client.operations.execute({ connection_id, operation_key, input })`. There is no separate per-connector tool.',
+      'Discover capabilities with `query_sdk` → `client.operations.listAvailable({ query: "..." })`. It includes disconnected connectors, readiness, and every visible `execution_targets` entry; use the returned target directly instead of guessing a connection id.',
+      'Treat `operation_key` as an opaque manifest identifier: copy it exactly from `operations.listAvailable` and reuse it unchanged in `operations.execute`. Never derive it from an operation display name (for example, a display name like "Check permissions" may have the manifest key `permissions`, not `check_permissions`). If no returned operation matches the requested display name, stop and refresh discovery instead of inventing a key.',
+      'When readiness is disconnected, call the returned `next_action`. `connections.connect` / `connections.create` may return `status: "setup_required"`: show its resolved setup/install URL, follow `next_action`, then invoke `resume_call` or poll `completion_check` exactly as returned. When the result carries `self_install_url` (e.g. a Slack app when no hosted app is configured), offer that deep link to the user to create and install their own app and paste back the bot token / signing secret.',
+      'When an existing operation or feed reports `setup_required`, show its `reason` / `attention_reason`, ask the user to finish setup on the paired device, then retry the original call. Do not repeatedly retry while setup is still required.',
+      'Execution may be policy-gated: a gated op returns `status: "pending_approval"` and a `run_id` queued for a human. Call `get_approval` with that run id to show the canonical review card; treat it as waiting, not failed.',
+      'Usage limits: each `execution_targets` entry from `operations.listAvailable` lists its `limits`. A call a limit refuses returns `error_code: "RATE_LIMITED"` with `retry_at` (also on `operations.getRun`); retry after `retry_at` with a new `idempotency_key`, because the same key replays the refusal.',
+      PENDING_CHECK_INSTRUCTION
+    );
 
     sections.push(issueReportingInstructions());
     sections.push(
