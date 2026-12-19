@@ -14,6 +14,7 @@ import {
 } from "@lobu/cli/config";
 import type ClickHouseAnalyticsConnector from "./clickhouse-analytics.connector.ts";
 import type DataForSeoConnector from "./dataforseo.connector.ts";
+import type PrometheusConnector from "./prometheus.connector.ts";
 import {
   FEEDBACK_KIND_ENUM,
   FEEDBACK_REQUIRED,
@@ -414,6 +415,22 @@ const analytics = defineConnection({
   ],
 });
 
+// Provisioned with an immutable HTTP binding through authProfiles.create.
+// Apply preserves the live secret because credentials are intentionally omitted.
+const prometheusAuth = defineAuthProfile({
+  slug: "lobu-prometheus-http",
+  connector: "prometheus",
+  authKind: "env",
+  name: "Lobu Prometheus read-only HTTP",
+});
+const prometheus = defineConnection({
+  slug: "lobu-prometheus",
+  connector: "prometheus",
+  name: "Lobu Prometheus",
+  authProfile: prometheusAuth,
+  config: { PROMETHEUS_URL: "https://prometheus.lobu.ai" },
+});
+
 const lobuTeamSlack = defineConnection({
   slug: "lobu-team-slack",
   connector: "slack",
@@ -461,6 +478,7 @@ export default defineConfig({
       "./clickhouse-analytics.connector.ts"
     ),
     connectorFromFile<typeof DataForSeoConnector>("./dataforseo.connector.ts"),
+    connectorFromFile<typeof PrometheusConnector>("./prometheus.connector.ts"),
   ],
   org: "lobu-team",
   orgName: "Lobu Team",
@@ -469,6 +487,7 @@ export default defineConfig({
   agents: [developer, productOps],
   authProfiles: [
     analyticsAuth,
+    prometheusAuth,
     productActivityDbAuth,
     cloudflareOAuthApp,
     companyCloudflareAccount,
@@ -476,7 +495,13 @@ export default defineConfig({
   ],
   entities: [task, issue, productUsers, issueInbox],
   relationships: [trackedBy],
-  connections: [analytics, productActivityDb, lobuTeamSlack, companyCloudflare],
+  connections: [
+    analytics,
+    prometheus,
+    productActivityDb,
+    lobuTeamSlack,
+    companyCloudflare,
+  ],
   // The external digest is maintained by scripts/configure-product-activity.ts
   // and Product issue triage (#420) is edited in the workspace. Apply without
   // prune to preserve both.
