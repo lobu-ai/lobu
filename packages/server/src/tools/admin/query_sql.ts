@@ -37,18 +37,18 @@ export const QuerySqlSchema = Type.Object({
   title: Type.Optional(
     Type.String({
       description:
-        'Human-friendly heading for this result (e.g. "Recent support tickets"). The UI shows it on the result summary and on this call in the activity feed. Set it whenever a person will read the result.',
+        'Short activity heading displayed with the result.',
       maxLength: 200,
     })
   ),
   sql: Type.String({
     minLength: 1,
     description:
-      'Base SELECT query. With no connection, table references are scoped to your organization. Discover queryable tables and column types with information_schema.tables and information_schema.columns. Connections, feeds and entities (including entity-type slug views) include soft-deleted rows; add deleted_at IS NULL to read live rows only. ORDER BY, LIMIT and window functions are supported inside the query; pagination and sort are added outside it via sort_by, limit and offset.',
+      'Read-only SELECT statement without positional parameters. Internal connections, feeds and entities include soft-deleted rows. Pagination and sorting apply outside the query.',
   }),
   window_token: Type.Optional(Type.String({
     minLength: 1,
-    description: 'Run-bound Automation window_token. Select stored event versions as of its window end, applying its arrival bounds, entity scope and self-output exclusion. Use the latest page token after lease renewal. Current access checks still apply; not supported with connection pushdown.',
+    description: 'Current Automation window token for historical event versions within the authorized window. Incompatible with external connections.',
   })),
   connection: Type.Optional(
     Type.String({
@@ -59,12 +59,12 @@ export const QuerySqlSchema = Type.Object({
   workspace: Type.Optional(
     Type.String({
       description:
-        'Optional. Only honored on the unscoped `/mcp` endpoint with OAuth auth. Rejected for PAT auth, browser-session auth, and scoped `/mcp/{slug}` connections — re-connect to the target workspace instead.',
+        'Granted target workspace for an unbound OAuth connection.',
     })
   ),
   sort_by: Type.Optional(
     Type.String({
-      description: 'Column name to sort by. Omit to return rows unordered (e.g. a view whose columns you don\'t know upfront).',
+      description: 'Optional result column for sorting.',
     })
   ),
   sort_order: SortOrderField('Sort direction. Default: asc.'),

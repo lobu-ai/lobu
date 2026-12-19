@@ -174,7 +174,10 @@ describe('MCP Skills extension', () => {
     // `skill://lobu` stays readable as an alias of the canonical SKILL.md.
     for (const uri of [LOBU_URI, 'skill://lobu']) {
       const read = await mcpRequest('resources/read', { uri }, connection);
-      expect(read.result.contents[0].text).toBe(LOBU_SKILL_MARKDOWN);
+      const reference = read.result.contents[0].text;
+      expect(reference).not.toBe(LOBU_SKILL_MARKDOWN);
+      expect(reference).not.toMatch(/npx |lobu login|operations\.confirm|auth\.md/);
+      expect(Buffer.byteLength(reference)).toBe(bundled.result.skill.resources[0].size);
     }
   });
 

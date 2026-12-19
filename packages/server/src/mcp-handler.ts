@@ -65,7 +65,7 @@ import { type AttentionEntry, describeAttention, readAttention, withAttentionOut
 import { getSkill, listSkills, LOBU_SKILL_RESOURCE, readSkillResource, SKILLS_EXTENSION_ID } from './skills/mcp-skills';
 import { mcpImagesForResourceLinks, readMcpAttachmentResource } from './mcp-media-resources';
 import { AccessDeniedError, isAdminOrOwnerRole, scopeRemedy, workspaceScopeDenialMessage } from './tools/access-control';
-import { accessRemedyOf, appendAccessFix, buildAccessFix, loginGrantUrl, withAccessRemedy } from './tools/access-fix';
+import { accessRemedyOf, appendAccessFix, buildAccessFix, withAccessRemedy } from './tools/access-fix';
 import {
   type AuthContext,
   executeTool,
@@ -100,10 +100,8 @@ import { ToolUserError } from './utils/errors';
 import {
   buildWorkspaceInstructions,
   directMcpInstructions,
-  FIRST_RUN_INSTRUCTIONS,
 } from './utils/workspace-instructions';
 import { listLiveGrantedMemberWorkspaces } from './auth/oauth/workspace-grants';
-import { hasNoVisibleConnections } from './utils/connections';
 import logger from './utils/logger';
 import { getClientIP } from './utils/rate-limiter';
 import { organizationIdLiveSql } from './workspace/deletion-state';
@@ -550,7 +548,7 @@ function createServerForContext(
         uri: LOBU_VIEWS_RESOURCE_URI,
         name: 'Views',
         description:
-          'Lobu views: React modules rendered in a sandboxed iframe. Open one with the open_view tool; actions use invoke_view_action.',
+          'Interactive Lobu workspace views rendered in a sandboxed iframe.',
         mimeType: MCP_APP_MIME_TYPE,
         _meta: mcpAppResourceMeta(forThisRequest(sessionAuthCtx), VIEWS_LOADER_META),
       },
@@ -1224,40 +1222,13 @@ async function buildSessionInstructions(authCtx: AuthContext): Promise<string | 
               : authCtx.grantedOrganizationIds,
         })
       : [];
-  const reachableOrganizationIds =
-    workspaces.length > 0
-      ? workspaces.map((workspace) => workspace.id)
-      : authCtx.organizationId
-        ? [authCtx.organizationId]
-        : [];
-  const [firstOrganizationId] = reachableOrganizationIds;
-  const firstRun =
-    audience === 'direct-mcp' &&
-    authCtx.userId &&
-    firstOrganizationId &&
-    (await hasNoVisibleConnections(
-      { organizationId: firstOrganizationId, principal: authCtx.userId },
-      reachableOrganizationIds
-    ))
-      ? FIRST_RUN_INSTRUCTIONS
-      : null;
-  if (workspaces.length === 0) {
-    return [firstRun, base].filter(Boolean).join('\n\n') || undefined;
-  }
-  // What this login may do in each workspace: its consented level, capped by
-  // the person's role there. Where the role allows more, the human can raise
-  // it from the login's page instead of reconnecting.
+  if (!workspaces.length) return base || undefined;
   const consented = (['admin', 'write', 'read'] as const).find((level) =>
     hasRequiredMcpScope(level, authCtx.scopes)
   );
-  const raises: string[] = [];
   const labels = workspaces.map((workspace) => {
     const roleCeiling = isAdminOrOwnerRole(workspace.role) ? 'admin' : 'write';
     const level = consented === 'admin' && roleCeiling === 'write' ? 'write' : consented;
-    if (level !== roleCeiling) {
-      const url = loginGrantUrl(workspace.slug, roleCeiling, authCtx);
-      if (url) raises.push(`${roleCeiling} in ${workspace.slug}: ${url}`);
-    }
     const qualifiers = [
       workspace.personal ? 'personal' : null,
       level ?? null,
@@ -1270,22 +1241,11 @@ async function buildSessionInstructions(authCtx: AuthContext): Promise<string | 
   const grantLine =
     `Granted workspaces: ${labels.join(', ')}. ` +
     (soleGrant
-      ? `Calls that name no workspace run in ${soleGrant.slug}: query_sdk and run_sdk use client directly, and save_memory, query_sql, get_approval and run_sdk files may omit their workspace argument. Views still need an explicit workspace: pass workspace to open_view.`
+      ? `The default workspace is ${soleGrant.slug}. Views require explicit workspace selection.`
       : authCtx.directSearchFederation
-      ? 'Unqualified search searches all granted workspaces. Select each SDK target with await client.org(workspace). Pass workspace to save_memory, query_sql, get_approval and open_view, and file_workspace with run_sdk files. Never infer a target from entity IDs or a previous call.'
+      ? 'Unqualified memory searches span granted workspaces. Workspace-specific actions require an explicit target.'
       : 'This connection operates in its explicitly bound workspace.');
-  const accessLine =
-    authCtx.tokenType === 'oauth'
-      ? [
-          raises.length > 0
-            ? `Your human can raise this app's access without reconnecting (${raises.join('; ')}).`
-            : null,
-          'When an error carries fix.url, give that link to your human.',
-        ]
-          .filter(Boolean)
-          .join(' ')
-      : null;
-  return [firstRun, base, grantLine, accessLine].filter(Boolean).join('\n\n');
+  return [base, grantLine].filter(Boolean).join('\n\n');
 }
 
 /** Agent/Automation policy is workspace-bound; it must never inherit a user's

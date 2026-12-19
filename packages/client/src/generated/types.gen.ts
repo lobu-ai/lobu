@@ -521,11 +521,11 @@ export type SearchSdkData = {
      */
     title?: string;
     /**
-     * SDK method or runtime-helper discovery query. Use a namespace (e.g. 'automations'), one or more dotted paths separated by whitespace (e.g. 'automations.create ctx.sleep'), an optional client. prefix, or free text. Pass mode='read' for query_sdk-safe methods only; omit mode for your full run_sdk tier. Namespaces: agents, authProfiles, automations, catalog, classifiers, connections, conversations, ctx, devices, entities, entitySchema, feeds, inferenceProviders, knowledge, metrics, notifications, operations, organizations, schedules, skills, views.
+     * Method name, namespace, space-separated method paths or free text.
      */
     query: string;
     /**
-     * Filter results to match query_sdk ('read') or run_sdk ('full', default).
+     * Access filter. Defaults to full.
      */
     mode?: "read" | "full";
     /**
@@ -599,7 +599,7 @@ export type SearchSdkResponse = SearchSdkResponses[keyof SearchSdkResponses];
 export type QuerySdkData = {
   body: {
     /**
-     * TypeScript source. Must `export default async (ctx, client) => { ... }` — `ctx` is `{ organization_id, user_id, mode, files, sleep(ms), fail(message) }`, where `await ctx.sleep(ms)` provides a bounded, abort-aware 0–30000ms retry delay; Node/browser globals such as process, setTimeout, structuredClone, and TextEncoder are unavailable. `ctx.fail(message)` ends the script with a non-retryable VALIDATION error even if caught; use it for permanent configuration errors. `client` is the ClientSDK. Bare OAuth has organization_id=null: first select const workspace = await client.org(target) for workspace methods, unless the session has a single granted workspace, where they run in it on the root client; account discovery and conversation titles work on the root client. The script's return value comes back as `return_value`; return it only for computed results and bounded samples. For bulk data prefer `client.query` / `query_sql` or paginated SDK reads — a return over the output cap is replaced by a `return_value_preview` head and a `return_truncated` report instead of shipping the full set to the model. Use `search_sdk` to discover SDK methods. Keep batches small, measure elapsed time, and adjust batch size to reserve time for saving progress and cleanup before the deadline. Return partial results with a continuation cursor deliberately before expiry. Await every SDK call; parallelize only independent work and limit contention on the same device. For long device operations, use `run_sdk` with `operations.execute({ ..., background: true, idempotency_key })`, return the durable run_id, and read `operations.getRun(run_id)` in a later invocation instead of sleeping in a polling loop. Prefer browser readiness checks to fixed waits. Timeout or cancellation ends the script as a failure even if caught; it does not roll back completed writes or prove external work stopped.
+     * TypeScript source exporting a default async function (ctx, client). The SDK client is permission-scoped. On multi-workspace grants, client.org(workspace) selects a target. Context includes organization_id, user_id, mode, ctx.sleep(ms) (0–30000 ms) and ctx.fail(message). Results use return_value or return_value_preview for truncated output.
      */
     script: string;
     /**
@@ -607,7 +607,7 @@ export type QuerySdkData = {
      */
     timeout_ms?: number;
     /**
-     * Human-friendly heading for this result (e.g. "Companies missing a domain"). In run_sdk, it also labels browser tab groups opened by the script. The UI shows it above the execution status and on this call in the activity feed; without it the result card has no subject line and the feed reads only the tool name. Set it whenever a person will read the result.
+     * Short activity heading displayed with the result.
      */
     title?: string;
   };
@@ -759,15 +759,15 @@ export type QuerySdkResponse = QuerySdkResponses[keyof QuerySdkResponses];
 export type QuerySqlData = {
   body: {
     /**
-     * Human-friendly heading for this result (e.g. "Recent support tickets"). The UI shows it on the result summary and on this call in the activity feed. Set it whenever a person will read the result.
+     * Short activity heading displayed with the result.
      */
     title?: string;
     /**
-     * Base SELECT query. With no connection, table references are scoped to your organization. Discover queryable tables and column types with information_schema.tables and information_schema.columns. Connections, feeds and entities (including entity-type slug views) include soft-deleted rows; add deleted_at IS NULL to read live rows only. ORDER BY, LIMIT and window functions are supported inside the query; pagination and sort are added outside it via sort_by, limit and offset.
+     * Read-only SELECT statement without positional parameters. Internal connections, feeds and entities include soft-deleted rows. Pagination and sorting apply outside the query.
      */
     sql: string;
     /**
-     * Run-bound Automation window_token. Select stored event versions as of its window end, applying its arrival bounds, entity scope and self-output exclusion. Use the latest page token after lease renewal. Current access checks still apply; not supported with connection pushdown.
+     * Current Automation window token for historical event versions within the authorized window. Incompatible with external connections.
      */
     window_token?: string;
     /**
@@ -775,11 +775,11 @@ export type QuerySqlData = {
      */
     connection?: string;
     /**
-     * Optional. Only honored on the unscoped `/mcp` endpoint with OAuth auth. Rejected for PAT auth, browser-session auth, and scoped `/mcp/{slug}` connections — re-connect to the target workspace instead.
+     * Granted target workspace for an unbound OAuth connection.
      */
     workspace?: string;
     /**
-     * Column name to sort by. Omit to return rows unordered (e.g. a view whose columns you don't know upfront).
+     * Optional result column for sorting.
      */
     sort_by?: string;
     /**
@@ -884,7 +884,7 @@ export type QuerySqlResponse = QuerySqlResponses[keyof QuerySqlResponses];
 export type RunSdkData = {
   body: {
     /**
-     * TypeScript source. Must `export default async (ctx, client) => { ... }` — `ctx` is `{ organization_id, user_id, mode, files, sleep(ms), fail(message) }`, where `await ctx.sleep(ms)` provides a bounded, abort-aware 0–30000ms retry delay; Node/browser globals such as process, setTimeout, structuredClone, and TextEncoder are unavailable. `ctx.fail(message)` ends the script with a non-retryable VALIDATION error even if caught; use it for permanent configuration errors. `client` is the ClientSDK. Bare OAuth has organization_id=null: first select const workspace = await client.org(target) for workspace methods, unless the session has a single granted workspace, where they run in it on the root client; account discovery and conversation titles work on the root client. The script's return value comes back as `return_value`; return it only for computed results and bounded samples. For bulk data prefer `client.query` / `query_sql` or paginated SDK reads — a return over the output cap is replaced by a `return_value_preview` head and a `return_truncated` report instead of shipping the full set to the model. Use `search_sdk` to discover SDK methods. Keep batches small, measure elapsed time, and adjust batch size to reserve time for saving progress and cleanup before the deadline. Return partial results with a continuation cursor deliberately before expiry. Await every SDK call; parallelize only independent work and limit contention on the same device. For long device operations, use `run_sdk` with `operations.execute({ ..., background: true, idempotency_key })`, return the durable run_id, and read `operations.getRun(run_id)` in a later invocation instead of sleeping in a polling loop. Prefer browser readiness checks to fixed waits. Timeout or cancellation ends the script as a failure even if caught; it does not roll back completed writes or prove external work stopped.
+     * TypeScript source exporting a default async function (ctx, client). The SDK client is permission-scoped. On multi-workspace grants, client.org(workspace) selects a target. Context includes organization_id, user_id, mode, ctx.sleep(ms) (0–30000 ms) and ctx.fail(message). Results use return_value or return_value_preview for truncated output.
      */
     script: string;
     /**
@@ -892,11 +892,11 @@ export type RunSdkData = {
      */
     timeout_ms?: number;
     /**
-     * Human-friendly heading for this result (e.g. "Companies missing a domain"). In run_sdk, it also labels browser tab groups opened by the script. The UI shows it above the execution status and on this call in the activity feed; without it the result card has no subject line and the feed reads only the tool name. Set it whenever a person will read the result.
+     * Short activity heading displayed with the result.
      */
     title?: string;
     /**
-     * Files supplied by the chat host. The server imports bytes before running the script; ctx.files contains reusable Lobu file references. Do not invent download URLs, file IDs, or local paths.
+     * Chat host files imported into workspace storage before execution. The script receives reusable file references in ctx.files.
      */
     files?: Array<{
       download_url: string;
@@ -905,7 +905,7 @@ export type RunSdkData = {
       file_name?: string;
     }>;
     /**
-     * Workspace slug or ID that will own attached files. Required with files on an account-scoped MCP connection, unless it has a single granted workspace. Files become ctx.files; pass a file directly to a connector field declaring x-lobu-file. Existing references need no re-upload.
+     * Workspace slug or ID for imported files. Required for uploads on an unbound account connection without a sole grant. Imported references are available in ctx.files.
      */
     file_workspace?: string;
     /**

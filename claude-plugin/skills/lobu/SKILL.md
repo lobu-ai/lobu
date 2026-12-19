@@ -56,4 +56,4 @@ A received receipt confirms storage of the original report event only. The recei
 
 Before building UI, inspect available native entity/event pages, existing views with `views.list` / `views.get`, and project components and overrides. Honor explicit user designs and reuse what fits. Discover `views.set` or `@lobu/views/components` with `search_sdk`: the kit supplies defaults such as `Card`, `DataTable`, filters, charts and query states; custom React components remain supported.
 
-Read **Custom Views** in the connected runtime's full Lobu skill before authoring: the `skill://lobu` MCP resource or `<runtime-origin>/api/skill/lobu` ([Lobu Cloud](https://app.lobu.ai/api/skill/lobu)). It covers attachments, bounded reads, actions, bundling, and browser verification. Use the selected runtime's guide so the contract matches its deployment.
+Read **Custom Views** in the connected runtime's full Lobu skill before authoring: `<runtime-origin>/api/skill/lobu` ([Lobu Cloud](https://app.lobu.ai/api/skill/lobu)). It covers attachments, bounded reads, actions, bundling, and browser verification. Use the selected runtime's guide so the contract matches its deployment.

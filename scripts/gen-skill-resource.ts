@@ -5,7 +5,7 @@
  * single esbuild bundle (see build-server-bundle.mjs) and `skills/` is a
  * repo-root dir that is NOT copied into the deployed server image. A runtime
  * path scan would work in local dev and 404 in prod. Bundling the string keeps
- * the `skill://lobu/SKILL.md` MCP resource identical across dev and prod.
+ * the public HTTP onboarding guide identical across dev and prod.
  *
  * Run: `bun run scripts/gen-skill-resource.ts`
  * A sync test guards the generated file against drift. This generator refuses

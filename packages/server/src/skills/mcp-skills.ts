@@ -23,10 +23,25 @@ import { requireWorkspaceContext } from "../tools/access-control";
 import type { AccountToolContext, ToolContext } from "../tools/registry";
 import { ToolUserError } from "../utils/errors";
 import { getOrganizationSlug } from "../utils/url-builder";
-import { LOBU_SKILL_FRONTMATTER, LOBU_SKILL_MARKDOWN } from "./lobu-skill.generated";
 import { librarySkillsApplyingTo } from "./workspace-skills";
 
 export const SKILLS_EXTENSION_ID = "io.modelcontextprotocol/skills";
+
+// The CLI installation guide remains a separate generated public artifact.
+const LOBU_SKILL_FRONTMATTER = {
+	name: "lobu",
+	description: "Lobu MCP workspace scope, data access and operation status.",
+};
+const LOBU_SKILL_MARKDOWN = renderLibrarySkillMarkdown({
+	...LOBU_SKILL_FRONTMATTER,
+	content: [
+		"# Lobu MCP",
+		"Access depends on the connection grant, workspace membership and operation policies. An unbound search can span multiple granted workspaces. Record identifiers are workspace-specific.",
+		"Memory search covers stored records. Live connector reads contact the selected source. Saves persist in the target workspace. Feedback sends the supplied report to the named support inbox.",
+		"SDK programs run in an isolated runtime. Read mode limits SDK methods to reads. Full mode can modify records and invoke external operations. Preview mode still executes reads. External SQL uses the selected database connection’s permissions.",
+		"For direct MCP clients, pending checks require explicit user confirmation. Pending approvals await a separate decision. A timeout does not undo completed operations.",
+	].join("\n\n"),
+});
 
 const SKILL_SCHEME = "skill://";
 const SKILL_FILE = "SKILL.md";

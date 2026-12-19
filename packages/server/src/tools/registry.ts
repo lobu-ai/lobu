@@ -68,7 +68,7 @@ import {
   runSdkScript,
   SdkScriptResultSchema,
 } from './sdk_run';
-import { ATTENTION_READ_GUIDE, SdkSearchResultSchema, SdkSearchSchema, sdkSearch } from './sdk_search';
+import { SdkSearchResultSchema, SdkSearchSchema, sdkSearch } from './sdk_search';
 import { PublicSearchSchema, SearchSchema, search, UnifiedSearchResultSchema } from './search';
 import { sendFeedbackTool } from './send-feedback';
 import { withValidatedArgs } from './validate-args';
@@ -417,7 +417,7 @@ const AGENT_TOOLS: ToolDefinition[] = [
     name: 'search_memory',
     scope: 'account',
     description:
-      'Search the user\'s long-term memory in Lobu, shared across their AI apps. Call it whenever the user asks what you remember or know about them, refers to something from an earlier conversation (a plan, preference, person, project, or decision), or when past context would improve your answer. It searches saved workspace memory: entities, facts, decisions, preferences, observations, notes, and authorized channel transcripts. When a detail is missing, search again with the subject and the specific detail you need. If a preview lacks a date, condition, or exception you need, open the source by ID. To open a known memory, event, or content ID, pass query: "memory 1234" and include_content: true; entity_id is only for entity records, never memory IDs. Source-backed feeds are never queried implicitly; `coverage` reports local stores searched and visible source feeds with status `not_queried`, readable through query_sdk client.feeds.readMany. Live source-backed records are not searched either; `coverage.source_entity_types` lists those entity types, and a named record is looked up with client.entities.list({ entity_type, search: <the record name, not the whole question>, limit: 5 }) in that workspace. Local matches or an empty result do not show what the live source contains. Pair writes with `save_memory`. The search does not change workspace content or external systems. OAuth and PAT calls append a private audit/activity record.',
+      'Search authorized Lobu workspace records, saved knowledge and indexed transcripts. Results include source references and coverage. Live external records are excluded. OAuth and PAT requests generate an activity record.',
     inputSchema: SearchSchema,
     // Advertise the narrower public schema: query_embedding (server pre-compute
     // optimization) and agent_id (auth-bound) are server-internal, not client
@@ -433,7 +433,7 @@ const AGENT_TOOLS: ToolDefinition[] = [
     name: 'save_memory',
     workspaceTarget: 'workspace',
     description:
-      'Save to the user\'s long-term memory in Lobu, so it persists for future conversations and their other AI apps. Use it when the user asks you to remember something, or confirms your offer to save a fact, preference, plan, or decision they shared; a mention alone is not permission to store personal details. Always search first to avoid duplicates. Storage is append-only — pass `supersedes_event_id` to replace an existing fact (the old event is hidden from future searches without losing history). Use a stable `idempotency_key` when a write may be retried. Optionally attach to records via `entity_ids`, by id or by exact full name; names that do not match exactly one record come back in `unlinked`. The returned id is immediately readable with `client.knowledge.read`; the result also echoes the bounded saved payload for inline display. Semantic search indexing is asynchronous and reported as `indexing_status`: \'pending\' until embedded, \'completed\' once searchable, \'not_applicable\' when there is no text to index. `client.knowledge.read` reports the status on every row it returns, including \'superseded\' for a replaced one.',
+      'Create a persistent workspace record from supplied content. Supports attachments, links, retry deduplication and superseding a prior record without deleting its history. Returns the saved record and indexing status.',
     inputSchema: SaveMemorySchema,
     outputSchema: SaveContentResultSchema,
     annotations: { ...WRITE_WITHOUT_CONFIRM, title: 'Save memory' },
@@ -450,9 +450,7 @@ const AGENT_TOOLS: ToolDefinition[] = [
     name: 'search_sdk',
     scope: 'account',
     description:
-      'Discover SDK methods and runtime helpers by method name, namespace, keyword or attention field. Returns documentation, signatures and access requirements. Pass mode="read" for query_sdk-safe methods. ' +
-      ATTENTION_READ_GUIDE +
-      ' Search does not change workspace content or external systems. OAuth and PAT calls append a private audit/activity record.',
+      'Search accessible SDK methods, runtime helpers and connector capabilities by name or keyword. Results include documentation, signatures and access requirements. OAuth and PAT requests generate an activity record.',
     inputSchema: SdkSearchSchema,
     outputSchema: SdkSearchResultSchema,
     annotations: { ...AUDITED_READ, title: 'Search SDK docs' },
@@ -466,9 +464,7 @@ const AGENT_TOOLS: ToolDefinition[] = [
     scope: 'account',
     requestTitle: true,
     description:
-      'Run read-only TypeScript through the Lobu SDK. On bare OAuth /mcp, select a workspace before workspace methods unless only one is granted. Query entities, relationships, feeds, operations, metrics and authorized connected sources. ' +
-      ATTENTION_READ_GUIDE +
-      ' The sandbox rejects write, administrative and external actions. Use `search_sdk` for discovery and `run_sdk` for authorized mutations. Return a partial result with a cursor before timeout. Reserve `ctx.sleep(ms)` for short retries. Long device work uses `run_sdk` with operations.execute({ ..., background: true }) and operations.getRun. Lobu appends a private audit/activity record.',
+      'Execute TypeScript in an isolated runtime with read-only Lobu SDK access to authorized workspace data and connected sources. Time and output limits apply. OAuth and PAT requests generate an activity record.',
     inputSchema: QuerySchema,
     outputSchema: SdkScriptResultSchema,
     // Private connector reads do not mutate an external/public system.
@@ -482,7 +478,7 @@ const AGENT_TOOLS: ToolDefinition[] = [
     workspaceTarget: 'workspace',
     requestTitle: true,
     description:
-      'Run a paginated, sortable, searchable read-only SQL query (member-safe). Table references auto-scope to the bound org, or pass `connection` to push read-only SQL fully into an external database connector. Source-backed feeds are queried explicitly with query_sdk client.feeds.readMany. Prefer client.metrics.query for declared measures; use client.query in query_sdk for simple one-shot SQL. Do NOT use positional parameters ($1, $2, …). `workspace` selects a granted workspace on bare OAuth /mcp and is required when the connection has no workspace binding, unless it has a single granted workspace. The query does not change workspace content or external systems, but Lobu appends a private audit/activity record for the invocation.',
+      'Execute a paginated read-only SQL query. Internal queries are workspace-scoped. External queries run under the selected database connection’s permissions. OAuth and PAT requests generate an activity record.',
     inputSchema: QuerySqlSchema,
     outputSchema: QuerySqlResultSchema,
     annotations: { ...AUDITED_READ, title: 'Query SQL' },
@@ -495,7 +491,7 @@ const AGENT_TOOLS: ToolDefinition[] = [
     scope: 'account',
     requestTitle: true,
     description:
-      'Execute a capability-scoped Lobu SDK script. On bare OAuth /mcp, select workspace operations with await client.org(target), unless the session has a single granted workspace; account discovery and conversation titles require no target. The script can create, update, or delete Lobu data and invoke connector, agent, or device operations only through documented `client` methods; workspace permissions, operation policies, human approvals, and audit remain enforced. For requested actions in authorized connected services, use `operations.listAvailable` to check available capabilities. Use `query_sdk` for reads, `search_sdk` to discover methods, and `dry_run=true` to preview write, administrative, or external calls without executing them. For connector setup, do the authorized SDK work first using connections.connect or connections.reauthenticate. When human input is required, use only exact URLs returned by tools, explain which account/app and permissions the user is authorizing, and follow the returned resume_call/completion_check. Never invent setup URLs or ask for OAuth client secrets in chat; use the returned browser setup form. Resume the requested work after verifying authorization completed.',
+      'Execute TypeScript in an isolated Lobu SDK runtime. Authorized scripts can create, update or delete records and invoke connector, agent and device operations. Workspace permissions and operation policies apply. Completed actions survive script failure.',
     inputSchema: RunSchema,
     mcpMeta: { 'openai/fileParams': ['files'] },
     outputSchema: RunSdkScriptResultSchema,
@@ -513,7 +509,7 @@ const AGENT_TOOLS: ToolDefinition[] = [
     name: 'open_view',
     scope: 'account',
     description:
-      'Browse authorized workspaces and their workspace views, or open a specific Lobu view by key. Omit key to show the picker; pass workspace to select an authorized workspace. Views for a record, collection, or event still require their scope. Frame-capable hosts render the UI; a keyed result also includes the matching web URL.',
+      'List authorized workspaces and views or open a view by key. Scoped views require the corresponding record, collection or event. Keyed results include a web URL and support interactive rendering.',
     inputSchema: OpenViewSchema,
     outputSchema: OpenViewResultSchema,
     annotations: { ...READ_ONLY, title: 'Lobu' },
@@ -544,7 +540,7 @@ const MCP_ONLY_TOOLS: ToolDefinition[] = [
     workspaceTarget: 'workspace',
     scope: 'account',
     description:
-      'Get the server-authored review card for one approval run returned by a pending action. On an unscoped OAuth session, pass workspace with the target workspace slug or id, unless the session has a single granted workspace. The card reads the canonical durable approval, exposes in-card controls only when this OAuth app context can resolve it, and always includes a review link while pending. Reading does not change workspace content or external systems. OAuth and PAT calls append a private audit/activity record.',
+      'Retrieve the status and review card for one approval request. Pending requests include a review link. Eligible interactive clients can display decision controls. Retrieval does not resolve the request. OAuth and PAT requests generate an activity record.',
     inputSchema: GetApprovalSchema,
     outputSchema: LobuViewSchema,
     annotations: { ...AUDITED_READ, title: 'Get approval' },
@@ -557,7 +553,7 @@ const MCP_ONLY_TOOLS: ToolDefinition[] = [
     name: 'resolve_approval',
     scope: 'account',
     description:
-      'Resolve the exact pending approval represented by this Lobu MCP App. This tool is app-only and requires the hidden, host-bound capability delivered with the review card.',
+      'Approve or reject a pending request from an interactive review card. Requires a valid server-issued capability bound to the request and host.',
     inputSchema: ResolveApprovalSchema,
     outputSchema: LobuViewSchema,
     annotations: {

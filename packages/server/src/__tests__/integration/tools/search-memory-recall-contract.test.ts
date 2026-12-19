@@ -671,11 +671,11 @@ describe('search_memory > recall contract', () => {
     expect(suggestion).toContain('client.feeds.readMany({ reads: [{ feed_id }] })');
   });
 
-  // An empty workspace answers with one first step (save or connect) instead
+  // An empty workspace reports the absence of visible sources instead
   // of the generic miss guidance. It keys on connections the CALLER can see:
   // another member's private connection must neither suppress it nor reveal
   // itself, and a recalled memory means the workspace is not empty.
-  it('turns an empty workspace result into a first step only while the caller sees no connection', async () => {
+  it('reports absent sources only while the caller sees no connection', async () => {
     const emptyOrg = await createTestOrganization({ name: 'Recall First Source Org' });
     const emptyUser = await createTestUser({ email: 'recall-first-source@example.com' });
     const otherUser = await createTestUser({ email: 'recall-first-source-other@example.com' });
@@ -691,12 +691,8 @@ describe('search_memory > recall contract', () => {
     } as ToolContext;
     const suggestionFor = async (query: string) =>
       (await search({ query, include_content: true }, env, emptyCtx)).suggestion ?? '';
-    const offersFirstStep = async () =>
-      (await suggestionFor('zzzz-first-source-probe')).includes('connections.connect');
-
     const empty = await suggestionFor('zzzz-first-source-probe');
-    expect(empty).toContain('save_memory');
-    expect(empty).toContain('connections.connect');
+    expect(empty).not.toMatch(/save_memory|connections\.connect/);
     // The generic miss steps (audit SQL, feed reads) have nothing to read yet.
     expect(empty).not.toContain('query_sql');
     expect(empty).not.toContain('client.feeds.readMany');
@@ -723,7 +719,7 @@ describe('search_memory > recall contract', () => {
       visibility: 'private',
       createDefaultFeed: false,
     });
-    expect(await offersFirstStep()).toBe(true);
+    expect(await suggestionFor('zzzz-first-source-probe')).toBe(empty);
 
     await createTestConnection({
       organization_id: emptyOrg.id,

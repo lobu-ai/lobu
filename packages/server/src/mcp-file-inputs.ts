@@ -19,7 +19,7 @@ export const McpHostFilesSchema = Type.Array(Type.Object({
 }, { additionalProperties: false }), {
   minItems: 1,
   maxItems: MAX_INPUT_FILES,
-  description: 'Files supplied by the chat host. The server imports bytes before running the script; ctx.files contains reusable Lobu file references. Do not invent download URLs, file IDs, or local paths.',
+  description: 'Chat host files imported into workspace storage before execution. The script receives reusable file references in ctx.files.',
 });
 
 export const StoredInputFileSchema = Type.Object({
