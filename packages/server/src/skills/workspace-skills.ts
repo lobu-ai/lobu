@@ -82,6 +82,24 @@ export async function librarySkillsApplyingTo(
 	return rows.map((row) => ({ ...row, revision: Number(row.revision) }));
 }
 
+/** Inverse of librarySkillsApplyingTo for apps. Read subjects once, never skill
+ * bodies. A null subject covers everyone or all apps. Prefixes are literal. */
+export async function appSubjectsForSkillPrefix(
+	sql: DbClient,
+	organizationId: string,
+	prefix: string,
+): Promise<Set<string | null>> {
+	const rows = await sql<{ principal_id: string | null }>`
+		SELECT ss.principal_id
+		FROM workspace_skills s
+		JOIN workspace_skill_subjects ss ON ss.skill_id = s.id AND ss.organization_id = s.organization_id
+		WHERE s.organization_id = ${organizationId}
+		  AND s.enabled AND s.archived_at IS NULL AND starts_with(s.name, ${prefix})
+		  AND (ss.principal_kind IS NULL OR ss.principal_kind = 'app')
+	`;
+	return new Set(rows.map((row) => row.principal_id));
+}
+
 /** The enabled skills a run for `principal` receives, as `{ name, content }`. */
 export async function resolveLibrarySkillsFor(
 	sql: DbClient,

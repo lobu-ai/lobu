@@ -33,6 +33,7 @@ import { LOBU_INTERACTION_RESOURCE_URI } from '../mcp-app-resource-uris';
 import type { ContentSearchResponse } from '../utils/content-search/types';
 import { LOBU_VIEWS_RESOURCE_URI } from '../views/views';
 import { ADMIN_TOOLS } from './admin';
+import { ListConnectedAppsSchema, listConnectedApps } from './admin/list_connected_apps';
 import { ListMetricsSchema, listMetrics } from './admin/list_metrics';
 import { MetricSeriesSchema, metricSeries } from './admin/metric_series';
 import { QueryMetricSchema, queryMetric } from './admin/query_metric';
@@ -638,6 +639,14 @@ const INTERNAL_DISPATCH_TOOLS: ToolDefinition[] = [
         grantedOrganizationIds: ctx.grantedOrganizationIds,
       });
     },
+  },
+  {
+    name: 'list_connected_apps',
+    description:
+      'List active Connected App registrations in this workspace, 100 per page. Group by app_key, retaining each client_id for attribution. An optional literal skill_prefix filters to apps covered by matching enabled skills.',
+    inputSchema: ListConnectedAppsSchema,
+    annotations: { ...READ_ONLY, title: 'List connected apps' },
+    handler: listConnectedApps,
   },
   {
     name: 'list_metrics',

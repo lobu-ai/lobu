@@ -9,11 +9,43 @@ import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { DbClient } from '../../db/client';
 import { pgTextArray, parsePgTextArray } from '../../db/client';
 import { recordLifecycleEvent } from '../../utils/insert-event';
+import { deriveAppPrincipalId } from '../app-principal';
 import { canonicalizeOAuthScopeGrant, DEFAULT_SCOPES } from './scopes';
 import type { OAuthClient, OAuthClientMetadata, StoredOAuthClient } from './types';
 import { generateClientId, generateClientSecret, parseScopes } from './utils';
 
 export type OAuthMcpLevel = 'read' | 'write' | 'admin';
+
+type OrganizationClient = OAuthClient & {
+  metadata: Record<string, unknown>;
+  user_name?: string;
+  user_email?: string;
+  owner_user_id: string | null;
+  active_token_count: number;
+  /** How the newest grant to this workspace was issued; keys the app's policy principal. */
+  authorization_grant_type: 'authorization_code' | 'device_code' | null;
+};
+
+/** Keep the native inventory and the read tool on the same name and policy identity. */
+export function connectedAppIdentity(client: OrganizationClient) {
+  // initialize describes the driving process. It can change on every connection,
+  // so it must never override the registered name or determine the policy key.
+  const info = client.metadata.last_client_info;
+  const name = info && typeof info === 'object' && 'name' in info ? info.name : null;
+  const drivenBy = typeof name === 'string' ? name.trim() || null : null;
+  return {
+    title: client.client_name?.trim() || drivenBy,
+    drivenBy,
+    connected: client.active_token_count > 0,
+    appKey: deriveAppPrincipalId({
+      kind: 'oauth',
+      clientId: client.client_id,
+      clientName: client.client_name,
+      authorizationGrantType: client.authorization_grant_type,
+      redirectUris: client.redirect_uris,
+    }),
+  };
+}
 
 const MCP_LEVELS: readonly OAuthMcpLevel[] = ['read', 'write', 'admin'];
 
@@ -797,17 +829,7 @@ export class OAuthClientsStore {
    * client registration (RFC 7591) happens before user auth, so clients may
    * not have organization_id set.
    */
-  async listClientsByOrganization(organizationId: string): Promise<
-    (OAuthClient & {
-      metadata: Record<string, unknown>;
-      user_name?: string;
-      user_email?: string;
-      owner_user_id: string | null;
-      active_token_count: number;
-      /** How the newest grant to this workspace was issued; keys the app's policy principal. */
-      authorization_grant_type: 'authorization_code' | 'device_code' | null;
-    })[]
-  > {
+  async listClientsByOrganization(organizationId: string): Promise<OrganizationClient[]> {
     const result = await this.sql`
       SELECT
         oc.*,
