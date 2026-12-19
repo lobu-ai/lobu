@@ -1,8 +1,7 @@
 /**
  * Public onboarding skill routes.
  *
- * Serves the same `skill://lobu` markdown that the MCP resource exposes
- * (see mcp-handler.ts), over plain HTTP so the web app or a connected
+ * Serves the full onboarding manual over plain HTTP so the web app or a connected
  * agent's CLI can fetch it without an MCP session. The content is a
  * committed generated constant (scripts/gen-skill-resource.ts), so it
  * ships identically in prod and local dev.

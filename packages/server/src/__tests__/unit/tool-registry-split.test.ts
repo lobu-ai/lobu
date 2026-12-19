@@ -95,6 +95,15 @@ describe("tool registry split", () => {
 		expect(isRestDispatchTool("manage_connections")).toBe(true);
 	});
 
+	it("keeps cross-tool instructions out of published descriptions and nested inputs", () => {
+		const tools = getMcpTools();
+		for (const tool of tools) {
+			const others = tools.filter((other) => other.name !== tool.name).map((other) => other.name);
+			const text = JSON.stringify([tool.description, tool.inputSchema]);
+			expect(text, tool.name).not.toMatch(new RegExp(`\\b(${others.join("|")})\\b|skill://|[\\p{Cf}]`, "u"));
+		}
+	});
+
 	it("discloses audit writes without requiring write access for data reads", () => {
 		const listed = getMcpTools({ maxAccessLevel: "read" });
 		for (const name of ["search_memory", "search_sdk", "query_sdk", "query_sql", "get_approval"]) {

@@ -16,13 +16,13 @@ const inputSchema = Type.Object({
   actual: feedbackText('What happened, including any workaround.'),
   evidence: Type.Optional(FeedbackEvidence),
   idempotency_key: Type.Optional(Type.String({ minLength: 1, maxLength: 300,
-    description: 'Defaults to a stable digest of the report. Reuse the same key and content on retry.' })),
+    description: 'Retry identifier. Defaults to a stable digest of the report.' })),
 }, { additionalProperties: false });
 
 export const sendFeedbackTool: ToolDefinition = {
   name: 'send_feedback',
   workspaceTarget: 'workspace',
-  description: 'Send Lobu product feedback about a bug, inconsistent result, missing capability or documentation gap to the configured issue inbox. For richer reports, or if the inbox rejects this shape, read its data schema with notifications.listInboxes and send with notifications.submit. Show the exact report first and send only with user approval or explicit unattended authorization. Omit secrets, private content and personal details. A receipt confirms intake only.',
+  description: 'Submit product feedback to the configured support inbox outside the sending workspace. Includes the supplied report and optional diagnostic identifiers. A receipt confirms intake only.',
   inputSchema,
   outputSchema: Type.Object({ status: Type.Literal('received'), receipt: Type.String() }),
   annotations: { title: 'Send feedback', readOnlyHint: false, destructiveHint: false, openWorldHint: true, idempotentHint: true },

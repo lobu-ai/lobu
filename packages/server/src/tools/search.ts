@@ -763,31 +763,10 @@ function entityIdNotFoundSuggestion(entityId: number): string {
   );
 }
 
-/**
- * The whole suggestion for a search that found nothing where the caller can
- * see no connection at all (hasNoVisibleConnections): a fresh workspace
- * answers every search empty, so the useful move is one first step with the
- * user, not a broader query. The generic miss guidance (source feeds, audit
- * rows, relaxations) would only bury it. Saving and connecting are
- * write-tier, so a read-only caller is told who can act instead of being
- * handed calls that would deny.
- */
 function emptyWorkspaceNextStep(isFederated: boolean, callerMax?: ToolAccessLevel): string {
   const where = isFederated ? 'in any workspace granted to this connection' : 'in this workspace';
-  const lead = `Nothing saved matched and no source is connected ${where} yet, so there is nothing to recall.`;
-  if (callerMax === 'read') {
-    return `${lead} This caller has read-only access, so saving memory or connecting a source would be denied; tell the user a workspace member can connect a source.`;
-  }
-  const target = isFederated ? ' in the workspace you select with `client.org(workspace)`' : '';
-  return [
-    lead,
-    'Next step: offer the user, once, a single way to start, and act only after they agree:',
-    'save something they shared in this conversation with `save_memory`,',
-    'or connect a source (for example Gmail) or their browser in Lobu.',
-    `To connect, find the connector with \`search_sdk\`, then call \`run_sdk\` → \`client.connections.connect({ connector_key })\`${target};`,
-    'when it returns `status: "setup_required"` or `"pending_auth"`, show the user the returned setup or connect URL and follow `next_action`; never invent a URL.',
-    'Do not ask the user to choose a record the search did not find. If they expected a saved match, retry once with other keywords.',
-  ].join(' ');
+  const access = callerMax === 'read' ? ' This connection has read-only access.' : '';
+  return `No saved records matched and no connected source is visible ${where}.${access}`;
 }
 
 function buildEmptySearchSuggestion(

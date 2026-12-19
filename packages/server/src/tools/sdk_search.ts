@@ -70,12 +70,6 @@ const ATTENTION_READS = {
 	automations_due: "automations.listDue",
 } satisfies Record<Exclude<keyof AttentionEntry, "workspace">, string>;
 
-/** Static tool documentation. The result itself carries counts only. */
-export const ATTENTION_READ_GUIDE =
-	`For a requested attention summary in query_sdk, \`const w = await client.org(workspace)\` selects the workspace. ` +
-	`unread_notifications maps to \`w.${ATTENTION_READS.unread_notifications}({ unread_only: true })\`. ` +
-	`automations_due maps to \`w.${ATTENTION_READS.automations_due}()\` entries with state "due". Neither read acknowledges messages or claims work.`;
-
 // Exact field names and their text equivalents have SDK intent. Resolve them
 // before connector ranking, then use the usual method visibility checks.
 function attentionLookup(query: string): string | undefined {
@@ -108,23 +102,21 @@ export const SdkSearchSchema = Type.Object({
 		})
 	),
 	query: Type.String({
-		description: `SDK method or runtime-helper discovery query. Use a namespace (e.g. 'automations'), one or more dotted paths separated by whitespace (e.g. 'automations.create ctx.sleep'), an optional client. prefix, or free text. Pass mode='read' for query_sdk-safe methods only; omit mode for your full run_sdk tier. Namespaces: ${NAMESPACES.join(", ")}.`,
+		description: "Method name, namespace, space-separated method paths or free text.",
 		minLength: 1,
 	}),
 	mode: Type.Optional(
 		Type.Union(
 			[
 				Type.Literal("read", {
-					description: "Only methods callable via query_sdk (read access).",
+					description: "Read-only methods.",
 				}),
 				Type.Literal("full", {
-					description:
-						"Methods callable via run_sdk at your access tier (default).",
+					description: "All methods available at the current access level.",
 				}),
 			],
 			{
-				description:
-					"Filter results to match query_sdk ('read') or run_sdk ('full', default).",
+				description: "Access filter. Defaults to full.",
 			}
 		)
 	),

@@ -3,8 +3,7 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { LOBU_SKILL_MARKDOWN } from "../lobu-skill.generated";
 
-// The `skill://lobu` MCP resource serves the bundled Lobu SKILL.md so Slackbot
-// (and any MCP client) can read it as reference material. The content is
+// The public HTTP route serves the full coding-agent guide. The content is
 // embedded at build time (see scripts/gen-skill-resource.ts) so it ships
 // identically in prod and local dev. Guard against the generated constant
 // drifting from the source file.
