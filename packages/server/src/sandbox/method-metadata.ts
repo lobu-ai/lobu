@@ -1293,19 +1293,19 @@ export default async (_ctx, client) => {
 
 	"views.getNavigation": {
 		summary:
-			"Read the workspace sidebar navigation: { revision, config, sections, publicHomeHref? }. The optional publicHomeHref resolves a public workspace landing view. config is the stored document (null = automatic: every workspace view), returned only to owner/admin callers with admin access; sections is what the sidebar renders for the caller, with unresolvable or unreadable targets dropped. Pass revision to setNavigation.",
+			"Read workspace navigation and default landing pages. Returns { revision, config?, sections, memberHomeHref?, publicHomeHref? }. Members get memberHomeHref when their workspace entry view resolves. publicHomeHref is the signed-out destination for a public workspace. Sections contain only links this caller can open. Owners and admins with admin access also get the stored config (null for automatic navigation). Preserve that config when editing and pass revision to setNavigation.",
 		access: "read",
 		signature: "views.getNavigation(): Promise<unknown>",
-		example: "const nav = await client.views.getNavigation({});",
+		example: "const nav = await client.views.getNavigation();",
 	},
 	"views.setNavigation": {
 		summary:
-			"Replace the workspace sidebar navigation document atomically. Params: { expected_revision, config }. config is { schemaVersion: 1, sections: [{ id, label?, items: [{ id, label?, icon?, target?, children? }] }] } or null for the automatic default; target is { kind: 'view', key, scope?, params? } | { kind: 'collection', entityType } | { kind: 'record', entityId } | { kind: 'link', href } (workspace-relative path or https URL). An item without target is a labeled group; with both, the label opens the target and children expand separately. Ids are unique across the document; nesting depth <= 32, <= 100 sections, <= 5000 items in total, <= 1 MiB serialized. Every target must resolve when saved. 409 when expected_revision is stale: read again and reapply. Sections only present; they never grant or deny access, and the product shell (Home, Memory, Search, Settings) is always shown.",
+			"Replace workspace navigation atomically with { expected_revision, config }. Set config.memberHomeViewKey to a workspace view key to open it by default for members. Omit it for standard Home. publicHomeViewKey independently selects a public workspace's signed-out landing page. Both require a view attached to the workspace. Neither changes access. Preserve existing settings and sections. A null config resets to automatic navigation (all workspace views). An empty sections array hides custom entries. The document is { schemaVersion: 1, memberHomeViewKey?, publicHomeViewKey?, sections: [{ id, label?, placement?, items: [{ id, label?, icon?, target?, children? }] }] }. A target is { kind: 'view', key, scope?, params? } | { kind: 'collection', entityType } | { kind: 'record', entityId } | { kind: 'link', href } (workspace-relative path or https URL). An item without a target is a labeled group. With both, the label opens the target and children expand separately. Use unique ids, up to 32 levels, 100 sections, 5000 items and 1 MiB. Every target must resolve on save (400). On a stale revision (409), read again and reapply.",
 		access: "admin",
 		signature:
 			"views.setNavigation(input: { expected_revision: number; config: NavigationConfig | null }): Promise<unknown>",
 		example:
-			"const { revision } = await client.views.getNavigation({});\nawait client.views.setNavigation({ expected_revision: revision, config: { schemaVersion: 1, sections: [{ id: 'work', label: 'Work', items: [{ id: 'pipeline', target: { kind: 'view', key: 'pipeline' }, children: [{ id: 'deals', target: { kind: 'collection', entityType: 'deal' } }] }] }] } });",
+			"const { revision, config } = await client.views.getNavigation();\nconst nav = config ?? { schemaVersion: 1, sections: [{ id: 'work', items: [{ id: 'pipeline', target: { kind: 'view', key: 'pipeline' } }] }] };\nawait client.views.setNavigation({ expected_revision: revision, config: { ...nav, memberHomeViewKey: 'pipeline' } });",
 	},
 
 	// metrics — governed measures (prefer over client.query / query_sql)

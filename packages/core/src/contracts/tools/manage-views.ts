@@ -385,14 +385,14 @@ export const RemoveViewAction = Type.Object({
 export const GetNavigationAction = Type.Object({
   action: Type.Literal("get_navigation", {
     description:
-      "Read the workspace navigation: { revision, config, sections }. config is the stored document (null = automatic defaults), returned only to owner/admin callers with admin access; sections is what the sidebar renders for the caller.",
+      "Read workspace navigation and landing pages. Returns { revision, config?, sections, publicHomeHref?, memberHomeHref? }. Only admins and owners with admin access receive config (null for automatic defaults). Sections are resolved for this caller. Only members receive a readable memberHomeHref.",
   }),
 });
 
 export const SetNavigationAction = Type.Object({
   action: Type.Literal("set_navigation", {
     description:
-      "Replace the workspace navigation document. Fails with 409 when expected_revision is stale.",
+      "Replace workspace navigation, including optional memberHomeViewKey and publicHomeViewKey. Use workspace views that open without a scope. Fails with 400 for invalid targets or 409 for a stale expected_revision.",
   }),
   expected_revision: Type.Integer({
     minimum: 0,
@@ -461,6 +461,7 @@ export const ManageViewsResultSchema = Type.Union([
   Type.Object({
     action: Type.Literal("get_navigation"),
     publicHomeHref: Type.Optional(Type.String()),
+    memberHomeHref: Type.Optional(Type.String()),
     revision: Type.Integer(),
     config: Type.Optional(Type.Union([NavigationConfigSchema, Type.Null()])),
     sections: Type.Array(ResolvedNavigationSectionSchema),

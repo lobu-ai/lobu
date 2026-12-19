@@ -7965,13 +7965,13 @@ export type ManageViewsData = {
       }
     | {
         /**
-         * Read the workspace navigation: { revision, config, sections }. config is the stored document (null = automatic defaults), returned only to owner/admin callers with admin access; sections is what the sidebar renders for the caller.
+         * Read workspace navigation and landing pages. Returns { revision, config?, sections, publicHomeHref?, memberHomeHref? }. Only admins and owners with admin access receive config (null for automatic defaults). Sections are resolved for this caller. Only members receive a readable memberHomeHref.
          */
         action: "get_navigation";
       }
     | {
         /**
-         * Replace the workspace navigation document. Fails with 409 when expected_revision is stale.
+         * Replace workspace navigation, including optional memberHomeViewKey and publicHomeViewKey. Use workspace views that open without a scope. Fails with 400 for invalid targets or 409 for a stale expected_revision.
          */
         action: "set_navigation";
         /**
@@ -7987,6 +7987,10 @@ export type ManageViewsData = {
            * View key, e.g. 'pipeline'.
            */
           publicHomeViewKey?: string;
+          /**
+           * View key, e.g. 'pipeline'.
+           */
+          memberHomeViewKey?: string;
           sections: Array<{
             /**
              * Stable id, unique across the whole document (sections and items). It names the menu entry, not its destination: two entries may open the same page.
@@ -8567,6 +8571,7 @@ export type ManageViewsResponses = {
     | {
         action: "get_navigation";
         publicHomeHref?: string;
+        memberHomeHref?: string;
         revision: number;
         config?: {
           schemaVersion: 1;
@@ -8574,6 +8579,10 @@ export type ManageViewsResponses = {
            * View key, e.g. 'pipeline'.
            */
           publicHomeViewKey?: string;
+          /**
+           * View key, e.g. 'pipeline'.
+           */
+          memberHomeViewKey?: string;
           sections: Array<{
             /**
              * Stable id, unique across the whole document (sections and items). It names the menu entry, not its destination: two entries may open the same page.
@@ -8692,6 +8701,10 @@ export type ManageViewsResponses = {
            * View key, e.g. 'pipeline'.
            */
           publicHomeViewKey?: string;
+          /**
+           * View key, e.g. 'pipeline'.
+           */
+          memberHomeViewKey?: string;
           sections: Array<{
             /**
              * Stable id, unique across the whole document (sections and items). It names the menu entry, not its destination: two entries may open the same page.

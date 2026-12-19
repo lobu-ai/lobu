@@ -157,6 +157,49 @@ describe("workspace navigation", () => {
 		expect((await get("/nav-org")).headers.get("location")).toBeNull();
 	});
 
+	it("opens a private workspace at a member view until the target or setting goes away", async () => {
+		await getTestDb()`UPDATE organization SET visibility = 'private' WHERE id = ${org.id}`;
+		const config = { schemaVersion: 1, sections: [], memberHomeViewKey: "pipeline" };
+		for (const memberHomeViewKey of ["missing", "deal-card", "../queue", "https://example.org"]) {
+			expect((await write(0, { ...config, memberHomeViewKey })).status, memberHomeViewKey).toBe(400);
+		}
+		expect((await write(0, config, memberCookie)).status).toBe(403);
+		const saved = await write(0, config, adminCookie);
+		expect(saved.status, saved.json.error).toBe(200);
+		expect(saved.json).toMatchObject({ revision: 1, config });
+		expect((await write(0, config)).status).toBe(409);
+		const member = await read(memberCookie);
+		expect(member.json).toMatchObject({ memberHomeHref: "/nav-org/pipeline", sections: [] });
+		expect(member.json).not.toHaveProperty("config");
+		expect(member.json).not.toHaveProperty("publicHomeHref");
+		expect(await publicWorkspaceHomeRedirect("/nav-org")).toBeUndefined();
+
+		await setView("pipeline", { name: "Pipeline", attach: [{ collection: "deal" }] });
+		expect((await read(memberCookie)).json).not.toHaveProperty("memberHomeHref");
+		expect((await write(1, { ...config, memberHomeViewKey: "queue" })).status).toBe(200);
+		expect((await read(ownerCookie)).json).toMatchObject({ memberHomeHref: "/nav-org/queue" });
+		expect((await write(2, { schemaVersion: 1, sections: [] })).status).toBe(200);
+		expect((await read(memberCookie)).json).not.toHaveProperty("memberHomeHref");
+	});
+
+	it("keeps member entry separate from the public landing page, including for signed-in visitors", async () => {
+		const config = { schemaVersion: 1, sections: [], publicHomeViewKey: "pipeline", memberHomeViewKey: "queue" };
+		const saved = await write(0, config);
+		expect(saved.status, saved.json.error).toBe(200);
+		const visitor = await createTestUser({ email: "visitor@test.com" });
+		for (const cookie of [undefined, (await createTestSession(visitor.id)).cookieHeader]) {
+			const { json } = await read(cookie);
+			expect(json).toMatchObject({ publicHomeHref: "/nav-org/pipeline" });
+			expect(json).not.toHaveProperty("memberHomeHref");
+			expect(json).not.toHaveProperty("config");
+		}
+		expect((await read(ownerCookie)).json).toMatchObject({ config, memberHomeHref: "/nav-org/queue" });
+		expect(await publicWorkspaceHomeRedirect("/nav-org")).toBe("/nav-org/pipeline");
+		await call({ action: "remove", key: "queue" }, ownerCookie);
+		expect((await read(memberCookie)).json).not.toHaveProperty("memberHomeHref");
+		expect(await publicWorkspaceHomeRedirect("/nav-org")).toBe("/nav-org/pipeline");
+	});
+
 	const curated = {
 		schemaVersion: 1,
 		sections: [
@@ -529,7 +572,7 @@ describe("workspace navigation", () => {
 	it("applies a scoped agent's entity read restrictions to every target", async () => {
 		const owner = (await getTestDb()`SELECT "userId" FROM member WHERE "organizationId" = ${org.id} AND role = 'owner' LIMIT 1`)[0];
 		const principal = await createTestAgent({ organizationId: org.id, ownerUserId: owner.userId as string });
-		await write(0, curatedFor(dealId));
+		await write(0, { ...curatedFor(dealId), memberHomeViewKey: "pipeline" });
 		await upsertEntityApprovalPolicy(org.id, {
 			principalKind: "agent",
 			principalId: principal.agentId,
@@ -553,7 +596,8 @@ describe("workspace navigation", () => {
 			} as Parameters<typeof buildViewsNamespace>[0],
 			TEST_ENV
 		);
-		const result = (await agent.getNavigation({ action: "get_navigation" })) as NavResult;
+		const result = (await agent.getNavigation()) as NavResult;
+		expect(result).toMatchObject({ memberHomeHref: "/nav-org/pipeline" });
 		const body = JSON.stringify(result);
 		// Neither the record link nor the view scoped to it, nor the custom label,
 		// nor the slug that names the record.
