@@ -183,9 +183,12 @@ function validateViewDefinition(def: ViewDefinitionRecord): void {
       );
     }
     const target = decl.updates?.entityType;
-    for (const endpoint of decl.updatesLink ? [decl.updatesLink.fromEntityType, decl.updatesLink.toEntityType] : []) {
+    const edge = decl.updatesLink ?? decl.changesLink;
+    const endpoints = edge ? [edge.fromEntityType, edge.toEntityType]
+      : decl.reparents ? [decl.reparents.entityType, decl.reparents.parentEntityType] : [];
+    for (const endpoint of endpoints) {
       if (!attachesToEntityType(def.attach, endpoint)) {
-        throw new ToolUserError(`Action '${name}' updates a relationship, but the view does not attach to '${endpoint}'`, 400);
+        throw new ToolUserError(`Action '${name}' requires a record, but the view does not attach to '${endpoint}'`, 400);
       }
     }
     if (target !== undefined && !attachesToEntityType(def.attach, target)) {

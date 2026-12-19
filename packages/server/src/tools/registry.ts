@@ -597,7 +597,7 @@ const MCP_ONLY_TOOLS: ToolDefinition[] = [
     name: 'invoke_view_action',
     scope: 'account',
     description:
-      'Run a declared view action as the signed-in MCP App user: append its declared event, apply its declared entity field updates, or both in one transaction. The server revalidates the CURRENT view row: an action the view no longer declares is rejected.',
+      'Run a declared view action as the signed-in MCP App user: append its declared event, apply one declared field update, parent move or relationship change, or do both in one transaction. The server revalidates the CURRENT view row: an action the view no longer declares is rejected.',
     inputSchema: InvokeViewActionSchema,
     outputSchema: InvokeViewActionResultSchema,
     annotations: {

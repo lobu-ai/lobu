@@ -162,13 +162,14 @@ function capitalize(value: string): string {
 async function actingPrincipalFor(
 	args: Attributed | undefined,
 	ctx: ToolContext,
+	sql: DbClient = getDb(),
 ): Promise<ActingPrincipal> {
 	// Caller-supplied attribution is a hint, not authority. Ignore an invalid
 	// Automation/run pair before resolving policy; trusted session identity is
 	// retained by both resolvers and still fails closed if its owner is missing.
 	// Without a session stamp, omitting the hint already uses the caller's own policy.
 	const attribution = await resolveAutomationAttribution(ctx, args?.automation_source);
-	return resolveActingPrincipal(getDb(), {
+	return resolveActingPrincipal(sql, {
 		organizationId: ctx.organizationId,
 		userId: ctx.userId,
 		agentId: ctx.agentId,
@@ -308,7 +309,7 @@ const manageEntityTool = defineActionTool("manage_entity", {
 	),
 	link: action(
 		LinkEntitiesAction,
-		trackedMutation((args, ctx, env) => handleLink(args, env, ctx)),
+		trackedMutation((args, ctx) => linkRelationship(args, ctx)),
 	),
 	unlink: action(UnlinkEntitiesAction, handleUnlink),
 	update_link: action(UpdateLinkAction, handleUpdateLink),
@@ -1529,8 +1530,8 @@ interface RelationshipTypeRow {
 async function resolveRelationshipType(
 	slug: string,
 	organizationId: string,
+	sql: DbClient = getDb(),
 ): Promise<RelationshipTypeRow> {
-	const sql = getDb();
 	const rows = await sql<RelationshipTypeRow>`
     SELECT rt.id, rt.is_symmetric, rt.slug, rt.purpose
     FROM entity_relationship_types rt
@@ -1570,13 +1571,16 @@ async function handleIdentityAssociation(input: IdentityAssociationInput, ctx: T
   return { action: 'link', relationship: rows[0] };
 }
 
-async function handleLink(
-  args: Static<typeof LinkEntitiesAction>, _env: Env, ctx: ToolContext,
+/** Views may own the receipt transaction, but never the identity-association flow. */
+export async function linkRelationship(
+  args: Static<typeof LinkEntitiesAction>, ctx: ToolContext,
+  view?: { sql: DbClient; acyclic: boolean },
 ): Promise<ManageEntityResult> {
-  const sql = getDb();
-  const relType = await resolveRelationshipType(args.relationship_type_slug, ctx.organizationId);
+  const sql = view?.sql ?? getDb();
+  const relType = await resolveRelationshipType(args.relationship_type_slug, ctx.organizationId, sql);
   assertNotAclManagedEdge(relType, 'link');
   if (relType.purpose === 'identity') {
+    if (view) throw new ToolUserError('View actions cannot change identity associations', 403);
     if (typeof args.from_entity_id !== 'number' || typeof args.to_entity_id !== 'number') {
       throw new ToolUserError('Identity associations require stored endpoints', 400);
     }
@@ -1591,10 +1595,10 @@ async function handleLink(
       dry_run: args.dry_run, automation_id: attribution.automationId, source: args.source, confidence: args.confidence }, ctx, attribution.runId);
   }
   if (args.dry_run) throw new ToolUserError('Relationship dry_run requires purpose identity', 400);
-  const restrictions = await entityReadRestrictions(sql, ctx, await actingPrincipalFor(args, ctx));
+  const restrictions = await entityReadRestrictions(sql, ctx, await actingPrincipalFor(args, ctx, sql));
   let [from, to] = await Promise.all([
-    resolveEntityReference(args.from_entity_id, args.from_entity_type, ctx, { restrictions }),
-    resolveEntityReference(args.to_entity_id, args.to_entity_type, ctx, { restrictions }),
+    resolveEntityReference(args.from_entity_id, args.from_entity_type, ctx, { restrictions, sql }),
+    resolveEntityReference(args.to_entity_id, args.to_entity_type, ctx, { restrictions, sql }),
   ]);
   // Retain the existing authorship scope: the source record/type belongs to the
   // workspace; a stored target may additionally belong to a public catalog.
@@ -1610,9 +1614,28 @@ async function handleLink(
   assertNoReservedRelationshipMetadata(args.metadata);
   const source = args.source ?? 'api';
   const confidence = args.confidence ?? (source === 'ui' || source === 'api' ? 1 : null);
-  const relationship = await sql.begin(async tx => {
+  const mutate = async (tx: DbClient) => {
     await lockOrganizationForSemanticEvent(tx, ctx.organizationId);
     await lockEndpointTypes(tx, [from, to]);
+    if (view?.acyclic) {
+      if (relType.is_symmetric || from.entityId == null || to.entityId == null) {
+        throw new ToolUserError('Cycle checks require a directed relationship between stored records', 400);
+      }
+      // The view holds the workspace lock across the check and insert. UNION
+      // visits every reachable ID once even if an imported graph has cycles.
+      const [cycle] = await tx`
+        WITH RECURSIVE reachable(id) AS (
+          SELECT ${to.entityId}::bigint
+          UNION
+          SELECT r.to_entity_id FROM reachable
+          JOIN entity_relationships r ON r.from_entity_id = reachable.id
+          WHERE r.organization_id = ${ctx.organizationId} AND r.relationship_type_id = ${relType.id}
+            AND r.to_entity_id IS NOT NULL AND r.deleted_at IS NULL
+        )
+        SELECT 1 FROM reachable WHERE id = ${from.entityId} LIMIT 1
+      `;
+      if (cycle) throw new ToolUserError('This link would create a cycle', 409);
+    }
     const asserted = await assertManualRelationshipClaim(tx, {
       organizationId: ctx.organizationId, fromEntityId: from.entityId, toEntityId: to.entityId,
       fromEntityTypeId: from.sourceTypeId, fromSourceKey: from.sourceKey,
@@ -1632,7 +1655,8 @@ async function handleLink(
       createdBy: ctx.userId, clientId: eventClientId(ctx),
     }, tx);
     return { ...rows[0], from_entity_name: from.name, to_entity_name: to.name };
-  });
+  };
+  const relationship = view ? await mutate(view.sql) : await sql.begin(mutate);
   return { action: 'link', relationship };
 }
 
@@ -1698,39 +1722,7 @@ async function handleUnlink(
   if (args.dry_run) throw new ToolUserError('Relationship dry_run requires purpose identity', 400);
 
 
-	const result = await sql.begin(async (tx) => {
-		const retracted = await retractManualRelationshipClaim(tx, {
-			organizationId: ctx.organizationId,
-			relationshipId,
-			updatedBy: ctx.userId,
-		});
-		if (retracted.relationshipRemoved) {
-			const edge = retracted.relationship;
-			await insertEdgeChangeEventInTransaction(
-				{
-					organizationId: ctx.organizationId,
-					relationshipId: edge.id,
-					fromEntityId: edge.fromEntityId,
-					toEntityId: edge.toEntityId,
-					fromEntityTypeId: edge.fromEntityTypeId,
-					toEntityTypeId: edge.toEntityTypeId,
-					relationshipTypeId: edge.relationshipTypeId,
-					relationshipTypeSlug: edge.relationshipTypeSlug,
-					op: "unlink",
-					changes: [
-						{ field: "exists", old: true, new: false },
-						{ field: "metadata", old: edge.metadata, new: null },
-						{ field: "confidence", old: edge.confidence, new: null },
-						{ field: "source", old: edge.source, new: null },
-					],
-					createdBy: ctx.userId,
-					clientId: eventClientId(ctx),
-				},
-				tx,
-			);
-		}
-		return retracted;
-	});
+	const result = await sql.begin(tx => removeManualRelationship(tx, ctx, relationshipId));
 
 	return {
 		action: "unlink",
@@ -1739,6 +1731,41 @@ async function handleUnlink(
 			? `Relationship ${relationshipId} deleted`
 			: `Manual claim removed from relationship ${relationshipId}; source claims still retain it`,
 	};
+}
+
+/** Remove the manual claim only. Source claims can keep the edge live. */
+export async function removeManualRelationship(tx: DbClient, ctx: ToolContext, relationshipId: number) {
+	const retracted = await retractManualRelationshipClaim(tx, {
+		organizationId: ctx.organizationId,
+		relationshipId,
+		updatedBy: ctx.userId,
+	});
+	if (retracted.relationshipRemoved) {
+		const edge = retracted.relationship;
+		await insertEdgeChangeEventInTransaction(
+			{
+				organizationId: ctx.organizationId,
+				relationshipId: edge.id,
+				fromEntityId: edge.fromEntityId,
+				toEntityId: edge.toEntityId,
+				fromEntityTypeId: edge.fromEntityTypeId,
+				toEntityTypeId: edge.toEntityTypeId,
+				relationshipTypeId: edge.relationshipTypeId,
+				relationshipTypeSlug: edge.relationshipTypeSlug,
+				op: "unlink",
+				changes: [
+					{ field: "exists", old: true, new: false },
+					{ field: "metadata", old: edge.metadata, new: null },
+					{ field: "confidence", old: edge.confidence, new: null },
+					{ field: "source", old: edge.source, new: null },
+				],
+				createdBy: ctx.userId,
+				clientId: eventClientId(ctx),
+			},
+			tx,
+		);
+	}
+	return retracted;
 }
 
 async function handleUpdateLink(

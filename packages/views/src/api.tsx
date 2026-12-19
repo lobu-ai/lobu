@@ -191,14 +191,27 @@ export interface ViewDefinition {
   resources?: string[];
 }
 
-/** A declared action: the event kind it emits, the entity fields it may
- *  update, or both (committed in one transaction). */
+/** A declared action may emit an event, perform one record or relationship
+ *  mutation, or do both in a single transaction. */
 export interface ActionDef {
   emits?: string;
   /** Submit `{ entity_id, set: { field: value } }` as the action value. The
    *  view must attach to `entityType`. Stamped (x-lobu-stamps) fields are
    *  server-owned and refused. */
   updates?: { entityType: string; fields: string[] };
+  /** Move a record with `{ entity_id, parent_id }` and the previous
+   *  `{ parent_id }` in expected. A null parent moves it to the top level. */
+  reparents?: { entityType: string; parentEntityType: string };
+  /** Create a manual relationship using `{ from_entity_id, to_entity_id }`
+   *  or remove it with `{ relationship_id }`. Both stored endpoints must
+   *  match this view. Set acyclic to prevent a directed dependency cycle. */
+  changesLink?: {
+    operation: "link" | "unlink";
+    relationshipType: string;
+    fromEntityType: string;
+    toEntityType: string;
+    acyclic?: boolean;
+  };
   /** Patch one existing relationship with `{ relationship_id, set }` and
    * matching expected keys. Both endpoint types must appear in attach. */
   updatesLink?: {
@@ -211,6 +224,7 @@ export interface ActionDef {
 
 export interface ActionOptions {
   /** For an `updates` action: metadata field -> the value this view read.
+   *  For a `reparents` action, pass `{ parent_id: previousIdOrNull }`.
    *  The server checks it under the row lock and refuses a stale write (409). */
   expected?: Record<string, unknown>;
 }

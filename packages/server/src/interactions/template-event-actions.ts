@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
-import type { ViewActionDecl } from "@lobu/core/contracts/tools/manage-views";
+import { Value } from "@sinclair/typebox/value";
+import { type ViewActionDecl, ViewActionDeclSchema, viewActionProblem } from "@lobu/core/contracts/tools/manage-views";
+import { resolveViewStructure } from "./view-structure";
 import {
 	attachesToEntityType,
 	isEventAttachment,
@@ -16,6 +18,7 @@ import { getPlatformDescriptor } from "../gateway/connections/platforms/index.js
 import { resolveEntityRender } from "../utils/default-entity-template";
 import { ToolUserError } from "../utils/errors";
 import {
+	readEventKindRegistry,
 	resolveEventKindData,
 	resolveEventKindDefinition,
 	validateSaveContentSemanticType,
@@ -120,12 +123,12 @@ export interface InvokeViewActionParams {
 	action: string;
 	value: Record<string, unknown> | null;
 	/**
-	 * Metadata values the caller read, for an action that `updates` an entity.
+	 * Previously read metadata values, or the previous parent for a move.
 	 * Checked under the target's row lock; a mismatch writes nothing (409).
 	 */
 	expected?: Record<string, unknown>;
 	/**
-	 * The authenticated caller an `updates` action writes as. Required for it;
+	 * The authenticated caller a declared mutation writes as. Required for writes,
 	 * identity always comes from the host's session, never the request body.
 	 */
 	caller?: { env: Env; ctx: ToolContext };
@@ -290,27 +293,22 @@ async function appendViewAction(
 			409,
 		);
 	}
-	// Stored JSON, so read each half defensively: a hand-edited row must not
-	// turn a malformed declaration into a write.
 	const declared = Object.hasOwn(view.actions ?? {}, params.action)
-		? view.actions[params.action]
-		: undefined;
-	const emits =
-		typeof declared?.emits === "string" && declared.emits ? declared.emits : null;
-	const updates = declaredUpdates(declared);
-	const updatesLink = declared?.updatesLink;
-	if (updates && updatesLink) throw new ToolUserError("updates and updatesLink are mutually exclusive", 400);
-	if (!emits && !updates && !updatesLink) {
+		? view.actions[params.action] : undefined;
+	if (!declared) {
 		throw new ToolUserError(
 			`View "${params.viewKey}" does not declare action "${params.action}"`,
 			403,
 		);
 	}
-	if (!updates && !updatesLink && params.expected !== undefined) {
-		throw new ToolUserError(
-			"expected applies only to a view action that updates an entity or relationship.",
-			400,
-		);
+	// Recheck stored JSON as well as the authored source. A malformed grant
+	// must never fall through into a different write.
+	if (!Value.Check(ViewActionDeclSchema, declared) || viewActionProblem(declared)) {
+		throw new ToolUserError("Invalid action declaration", 400);
+	}
+	const { emits, updates, updatesLink, reparents } = declared;
+	if (!updates && !updatesLink && !reparents && params.expected !== undefined) {
+		throw new ToolUserError("This action does not take an expected value", 400);
 	}
 
 	if (!params.event && view.attach.length > 0 && view.attach.every(isEventAttachment)) {
@@ -324,10 +322,6 @@ async function appendViewAction(
 	}
 	const target = updates ? await resolveViewWriteTarget(params, view, updates) : null;
 	const linkTarget = updatesLink ? await resolveViewLinkWriteTarget(params, view, updatesLink) : null;
-	const entityIds = [
-		...new Set([...(subject?.entity_ids ?? []), ...(target ? [target.entityId] : []), ...(linkTarget?.entityIds ?? [])]),
-	];
-
 	const interactionEnvelope = {
 		action: params.action,
 		value: params.value,
@@ -353,25 +347,33 @@ async function appendViewAction(
 		value: params.value,
 		interaction: interactionEnvelope,
 	};
-	// Event actions inherit the authorized source entities; payload fields
-	// cannot invent this context.
-	if (emits) {
-		const kindValidation = await validateSaveContentSemanticType(
-			emits,
-			eventData,
-			params.organizationId,
-			entityIds,
-		);
-		if (!kindValidation.valid) {
-			throw new ToolUserError(kindValidation.errors.join("\n"), 422);
-		}
-	}
-
-	// The entity write, its change event and the receipt commit together: a
-	// failed precondition, a denial or a lost receipt race leaves none of them.
+	// Authorize record IDs from the current declaration and database, never
+	// from unverified payload fields. The change, event and receipt are atomic.
 	const committed = await getDb().begin(async (tx) => {
-		const write = target ? await applyViewWrite(tx, params, view, target)
-			: linkTarget ? await applyViewLinkWrite(tx, params, view, linkTarget) : null;
+		const structure = await resolveViewStructure(tx, params, view, declared);
+		const entityIds = [...new Set([
+			...(subject?.entity_ids ?? []), ...(target ? [target.entityId] : []),
+			...(linkTarget?.entityIds ?? []), ...(structure?.entityIds ?? []),
+		])];
+		if (emits) {
+			const kindValidation = await validateSaveContentSemanticType(
+				emits, eventData, params.organizationId, entityIds,
+				readEventKindRegistry(params.organizationId, tx),
+			);
+			if (!kindValidation.valid) {
+				throw new ToolUserError(kindValidation.errors.join("\n"), 422);
+			}
+		}
+
+		let write: ViewWrite | null = null;
+		if (target) write = await applyViewWrite(tx, params, view, target);
+		else if (linkTarget) write = await applyViewLinkWrite(tx, params, view, linkTarget);
+		else if (structure?.kind === "move") write = await applyViewWrite(tx, params, view, structure);
+		else if (structure?.kind === "link") {
+			write = { result: { applied: {
+				relationship_id: structure.relationshipId, fields: { exists: structure.exists },
+			} } };
+		}
 		const inserted = await insertConnectionlessWorkspaceEvent(
 			{
 				entityIds,
@@ -462,21 +464,6 @@ async function applyViewLinkWrite(tx: DbClient, params: InvokeViewActionParams, 
 		sql: tx, check: row => checkViewLinkTarget(view, target.declaration, row),
 	});
 	return { result: { applied: { relationship_id: target.relationshipId, fields: Object.fromEntries(Object.keys(target.set).map(field => [field, updated.relationship.metadata?.[field] ?? null])) } } };
-}
-
-function declaredUpdates(declared: ViewActionDecl | undefined): ViewActionUpdates | null {
-	const updates = declared?.updates;
-	if (
-		!updates ||
-		typeof updates.entityType !== "string" ||
-		!updates.entityType ||
-		!Array.isArray(updates.fields) ||
-		updates.fields.length === 0 ||
-		!updates.fields.every((field) => typeof field === "string" && field.length > 0)
-	) {
-		return null;
-	}
-	return updates;
 }
 
 interface ViewWriteTarget {
@@ -603,12 +590,12 @@ async function applyViewWrite(
 	tx: DbClient,
 	params: InvokeViewActionParams,
 	view: StoredView,
-	target: ViewWriteTarget,
+	target: ViewWriteTarget | { entityId: number; parentId: number | null; previous: number | null },
 ): Promise<ViewWrite> {
 	const { env, ctx } = params.caller!;
 	const updated = await updateEntity(
 		target.entityId,
-		{
+		"parentId" in target ? { parent_id: target.parentId } : {
 			metadata: target.set,
 			...(params.expected !== undefined ? { expected: params.expected } : {}),
 		},
@@ -616,7 +603,10 @@ async function applyViewWrite(
 		ctx,
 		{
 			sql: tx,
-			viewAction: { key: view.key },
+			viewAction: {
+				key: view.key,
+				...("parentId" in target ? { expectedParentId: target.previous } : {}),
+			},
 			policyPrincipalKind: "user",
 			afterPersist: async (before, after, handle) => {
 				await insertEntityUpdatedEventInTransaction(
@@ -635,6 +625,14 @@ async function applyViewWrite(
 			},
 		},
 	);
+	if ("parentId" in target) {
+		const fields = { entity_id: target.entityId, fields: { parent_id: target.parentId } };
+		if (updated.deferred) return { result: { pending_approval: fields }, deferred: updated.deferred };
+		if ((updated.parent_id == null ? null : Number(updated.parent_id)) !== target.parentId) {
+			throw new ToolUserError("The record could not be moved", 409);
+		}
+		return { result: { applied: fields } };
+	}
 	const blocked = updated.fieldMerge?.blocked ?? {};
 	const committed = (updated.metadata ?? {}) as Record<string, unknown>;
 	const written = Object.keys(target.set).filter((field) => !Object.hasOwn(blocked, field));
