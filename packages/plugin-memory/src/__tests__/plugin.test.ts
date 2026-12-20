@@ -74,6 +74,7 @@ function memoryTools(
           matches: [{ id: 9, name: "Atlas", type: "project", metadata: {} }],
           content: ranked.map((record) => ({
             id: record.id,
+            workspace_slug: "synthetic-workspace",
             text_content: `${record.text.slice(0, 40)}\u2026`,
             occurred_at: record.occurred_at,
             match_score: 1,
@@ -268,14 +269,41 @@ describe("memory recall", () => {
   });
   test("never shows a ranked record the read withheld", async () => {
     const h = harness();
-    const withheld = stored(3, `WITHHELD_START ${filler(1500)} WITHHELD_END`);
-    const kept = stored(1, `KEPT_START ${filler(1500)} KEPT_END`);
+    const withheld = stored(
+      372554,
+      `WITHHELD_START ${filler(1500)} WITHHELD_END`
+    );
+    const kept = stored(165269, `KEPT_START ${filler(1500)} KEPT_END`);
     h.invoke.mockImplementation(
-      memoryTools([withheld, kept], { withhold: [3] })
+      memoryTools([withheld, kept], { withhold: [withheld.id] })
     );
     const block = String((await h.recall("Explain Atlas"))?.prependContext);
     expect(block).not.toContain("WITHHELD");
     expect(block).toContain("KEPT_END");
+    expect(block).toContain(String(kept.id));
+    expect(block).toContain("synthetic-workspace");
+    expect(block).not.toContain(String(withheld.id));
+  });
+  test("distinguishes a local miss from unavailable recall without echoing the prompt", async () => {
+    const h = harness(
+      textResult(
+        JSON.stringify({
+          discovery_status: "not_found",
+          matches: [],
+          content: [],
+          coverage: {
+            status: "complete",
+            source_queried: false,
+            semantic_pending: 137,
+          },
+          suggestion: "NO_MATCH_FOR_SENSITIVE_QUERY",
+        })
+      )
+    );
+    const block = (await h.recall("SENSITIVE_QUERY"))?.prependContext;
+    expect(block).toBeDefined();
+    expect(block).toContain("137");
+    expect(block).not.toContain("SENSITIVE_QUERY");
   });
   test("a recalled record cannot close the memory block early", async () => {
     const h = harness();
