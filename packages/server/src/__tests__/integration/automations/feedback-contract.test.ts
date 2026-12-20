@@ -12,9 +12,12 @@
  */
 
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { Env } from '../../../index';
+import { checkStalledExecutions } from '../../../scheduled/check-stalled-executions';
 import { manageAutomations } from '../../../tools/admin/manage_automations';
 import type { ToolContext } from '../../../tools/registry';
 import { getRecentFeedbackSummary } from '../../../utils/automation-feedback';
+import { insertEvent } from '../../../utils/insert-event';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import { createAutomationResultRun, createTestAgent, createTestEntity } from '../../setup/test-fixtures';
 import { TestWorkspace } from '../../setup/test-mcp-client';
@@ -127,6 +130,76 @@ describe('automation feedback contract', () => {
       { action: 'get_feedback', automation_id: automationId } as never, {} as never, ownerCtx(workspace)
     ) as { feedback: unknown[] };
     expect(listed.feedback).toEqual([]);
+  });
+
+  it('recalls corrections whose run links were cleared before the provenance migration', async () => {
+    const sql = getTestDb();
+    const submitted = await manageAutomations(
+      { action: 'submit_feedback', automation_id: automationId, run_id: runId,
+        corrections: [{ field_path: 'summary', value: 'retained correction' }] } as never,
+      {} as never, ownerCtx(workspace)
+    ) as { feedback_ids: number[] };
+    // Match handleRejectBatch's writer and payload, including its distinct origin.
+    const rejection = await insertEvent({
+      organizationId: workspace.org.id,
+      entityIds: [],
+      originId: `run_${runId}_batch_reject`,
+      semanticType: 'correction',
+      runId,
+      createdBy: workspace.users.owner.id,
+      content: 'The user rejected this run\'s proposals: keep severity high',
+      metadata: {
+        kind: 'automation_batch_reject', automation_id: Number(automationId),
+        field_path: '$batch_reject', mutation: 'set', note: 'keep severity high',
+        rejected_count: 1, reason: 'keep severity high',
+      },
+    });
+    const before = await manageAutomations(
+      { action: 'get_feedback', automation_id: automationId } as never, {} as never, ownerCtx(workspace)
+    ) as { feedback: Array<{ id: number }> };
+    expect(before.feedback.map((row) => row.id)).toEqual([Number(rejection.id), ...submitted.feedback_ids]);
+    expect(await getRecentFeedbackSummary(workspace.org.id, automationId)).toContain('keep severity high');
+
+    // Before December 8, retention cleared event provenance through this FK.
+    // Dropping it in the migration could not restore those already-lost ids.
+    await sql`
+      ALTER TABLE events ADD CONSTRAINT events_run_id_fkey
+      FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE SET NULL NOT VALID
+    `;
+    try {
+      await sql`UPDATE runs SET completed_at = NOW() - INTERVAL '31 days' WHERE id = ${runId}`;
+      await checkStalledExecutions({} as Env);
+    } finally {
+      await sql`ALTER TABLE events DROP CONSTRAINT events_run_id_fkey`;
+    }
+
+    expect(await sql`SELECT id FROM runs WHERE id = ${runId}`).toHaveLength(0);
+    const [event] = await sql`
+      SELECT run_id, origin_id FROM events WHERE id = ${submitted.feedback_ids[0]}
+    `;
+    expect(event).toMatchObject({ run_id: null, origin_id: null });
+    const [rejectionEvent] = await sql`
+      SELECT run_id, origin_id FROM events WHERE id = ${rejection.id}
+    `;
+    expect(rejectionEvent).toMatchObject({ run_id: null, origin_id: `run_${runId}_batch_reject` });
+    const after = await manageAutomations(
+      { action: 'get_feedback', automation_id: automationId } as never, {} as never, ownerCtx(workspace)
+    ) as { feedback: Array<{ id: number; field_path: string; corrected_value: string }> };
+    expect(after.feedback).toHaveLength(2);
+    expect(after.feedback.find((row) => row.field_path === 'summary')).toMatchObject({
+      id: submitted.feedback_ids[0], field_path: 'summary', corrected_value: 'retained correction',
+    });
+    expect(after.feedback.find((row) => row.field_path === '$batch_reject')).toMatchObject({
+      id: Number(rejection.id), note: 'keep severity high',
+    });
+    const summary = await getRecentFeedbackSummary(workspace.org.id, automationId);
+    expect(summary).toContain('retained correction');
+    expect(summary).toContain('keep severity high');
+    const nextWindow = await workspace.owner.knowledge.read({
+      automation_id: automationId, since: 'today', until: 'today',
+    }) as { past_feedback?: string };
+    expect(nextWindow.past_feedback).toContain('retained correction');
+    expect(nextWindow.past_feedback).toContain('keep severity high');
   });
 
   it('an oversized edit cannot crowd out the next window or change the stored correction', async () => {

@@ -33,9 +33,12 @@ export async function readAutomationFeedback(
       AND e.semantic_type = 'correction'
       AND e.superseded_by IS NULL
       AND e.metadata->>'automation_id' = ${String(automationId)}
-      -- A saved note with matching metadata is not run feedback. Keep
-      -- historical corrections after run retention removes the source row.
-      AND (e.run_id IS NOT NULL OR left(e.origin_id, 5) = 'wwff_')
+      -- Saved notes use uc_ origins. Keep direct, legacy, and batch-rejection
+      -- corrections when retention cleared their run links before the provenance migration.
+      AND (
+        e.run_id IS NOT NULL OR e.origin_id IS NULL OR left(e.origin_id, 5) = 'wwff_'
+        OR (left(e.origin_id, 4) = 'run_' AND right(e.origin_id, 13) = '_batch_reject')
+      )
       AND (w.id IS NULL OR (w.organization_id = e.organization_id AND w.automation_id = ${automationId}))
       ${runId == null ? sql`` : sql`AND e.run_id = ${runId}`}
     ORDER BY e.created_at DESC, e.id DESC
