@@ -19,12 +19,15 @@ import { manageConnections } from "../../tools/admin/manage_connections";
 import { manageOperations } from "../../tools/admin/manage_operations";
 import type { ToolContext } from "../../tools/registry";
 import { createAuthProfile } from "../../utils/auth-profiles";
+import { getAutomation } from "../../tools/get_automation";
+import { getContent } from "../../tools/get_content/handler";
 import { initWorkspaceProvider } from "../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../setup/test-db";
 import { post } from "../setup/test-helpers";
 import { serveWorkerJobs } from "../setup/worker-poll";
 import {
 	addUserToOrganization,
+	createAutomationResultRun,
 	createTestAgent,
 	createTestConnection,
 	createTestConnectorDefinition,
@@ -917,6 +920,11 @@ describe("operations.execute backend lifecycle", () => {
 	});
 
 	it("binds an action and its feedback record to the trusted Automation window", async () => {
+		const feedbackRunId = await createAutomationResultRun({
+			organizationId: orgId, automationId,
+			windowStart: new Date(Date.now() - 60_000), windowEnd: new Date(),
+			createdBy: userId, extractedData: { summary: "Ready" },
+		});
 		const execute = () =>
 			manageOperations(
 				{
@@ -927,7 +935,7 @@ describe("operations.execute backend lifecycle", () => {
 				idempotency_key: "operation-backend-test:automation-provenance",
 				},
 				{} as Env,
-				{ ...ctx, actingAutomationId: automationId, actingRunId: sourceRunId },
+				{ ...ctx, actingAutomationId: automationId, actingRunId: feedbackRunId },
 			);
 		const result = (await execute()) as { run_id: number; status: string };
 		const replay = (await execute()) as { run_id: number; status: string };
@@ -940,15 +948,15 @@ describe("operations.execute backend lifecycle", () => {
 			FROM runs WHERE id = ${result.run_id}
 		`;
 		expect(Number(run.automation_id)).toBe(automationId);
-		expect(Number(run.parent_run_id)).toBe(sourceRunId);
+		expect(Number(run.parent_run_id)).toBe(feedbackRunId);
 		expect(run.run_metadata).toMatchObject({
 			approval_notification: {
 				requesterUserId: userId,
 				actionOrigin: { kind: "automation", label: "Operation provenance automation" },
 			},
 			browser_context: {
-				title: `${BROWSER_GROUP_TITLE_PREFIX} · Automation ${automationId} · Run ${sourceRunId}`,
-				flow_id: String(sourceRunId),
+				title: `${BROWSER_GROUP_TITLE_PREFIX} · Automation ${automationId} · Run ${feedbackRunId}`,
+				flow_id: String(feedbackRunId),
 				kind: "automation",
 			},
 		});
@@ -956,7 +964,7 @@ describe("operations.execute backend lifecycle", () => {
 		const reactions = await sql`
 			SELECT run_id FROM automation_reactions
 			WHERE automation_id = ${automationId}
-			  AND source_run_id = ${sourceRunId}
+			  AND source_run_id = ${feedbackRunId}
 			  AND run_id = ${result.run_id}
 		`;
 		expect(reactions).toHaveLength(1);
@@ -984,12 +992,42 @@ describe("operations.execute backend lifecycle", () => {
 				input: {},
 			},
 			{} as Env,
-			{ ...ctx, actingAutomationId: automationId, actingRunId: sourceRunId },
+			{ ...ctx, actingAutomationId: automationId, actingRunId: feedbackRunId },
 		)) as { run_id: number; status: string };
 		expect(queued.status).toBe("pending_approval");
 		expect(await cardAutomations(queued.run_id)).toEqual([
 			["Needs approval — pending approval", automationId],
 		]);
+
+		const readHistory = async (principal: string) => (await getContent(
+			{ automation_id: automationId, since: "today", until: "today" },
+			{ JWT_SECRET: "synthetic-operation-feedback-test" } as Env,
+			{ ...ctx, userId: principal },
+		)).past_reactions;
+		const pending = await readHistory(userId);
+		expect(pending).toContain("pending");
+		expect(pending).toContain("completed");
+		const reason = "Only include changes since the last review";
+		const rejected = await manageOperations(
+			{ action: "reject", run_id: queued.run_id, reason },
+			{} as Env,
+			{ ...ctx, tokenType: "session" },
+		);
+		expect(rejected).toMatchObject({ rejected: true });
+		const next = await readHistory(userId);
+		expect(next).toContain(reason);
+		expect(next).toContain("rejected");
+		expect(next).not.toContain("action_executed");
+
+		const other = await createTestUser();
+		await addUserToOrganization(other.id, orgId, "owner");
+		expect(await readHistory(other.id)).toBeUndefined();
+
+		const detail = async (principal: string) => (await getAutomation(
+			{ automation_id: String(automationId) }, {} as Env, { ...ctx, userId: principal },
+		)).windows.flatMap(window => window.reactions ?? []);
+		expect(await detail(userId)).toHaveLength(2);
+		expect(await detail(other.id)).toEqual([]);
 	});
 
 	it("lets a headless Automation execute through its author's private connection", async () => {

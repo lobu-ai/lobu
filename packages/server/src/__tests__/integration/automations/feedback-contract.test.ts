@@ -78,23 +78,72 @@ describe('automation feedback contract', () => {
   beforeAll(async () => {
     await cleanupTestDatabase();
     workspace = await TestWorkspace.create({ name: 'Feedback Contract Org' });
-    const seeded = await seedAutomation(workspace, 'primary');
+  });
+
+  let sequence = 0;
+  beforeEach(async () => {
+    const seeded = await seedAutomation(workspace, `primary-${++sequence}`);
     automationId = seeded.automationId;
     runId = seeded.runId;
   });
 
-  beforeEach(async () => {
-    // Corrections are now append-only 'correction' events; use the documented
-    // escape hatch to isolate each test (the dedicated feedback table was
-    // retired in the P1 consolidation).
-    await getTestDb().begin(async (tx) => {
-      await tx`SET LOCAL lobu.allow_event_delete = 'on'`;
-      await tx`
-        DELETE FROM events
-        WHERE semantic_type = 'correction'
-          AND (metadata->>'automation_id')::bigint = ${Number(automationId)}
-      `;
+  it('recalls the last edit per field and prioritizes recent corrections in the next window', async () => {
+    const corrections = [
+      ...Array.from({ length: 11 }, (_, index) => ({ field_path: `a${index}`, value: `earlier-${index}` })),
+      { field_path: 'zone', value: 'obsolete' },
+      { field_path: 'zone', value: 'corrected' },
+    ];
+    await manageAutomations(
+      { action: 'submit_feedback', automation_id: automationId, run_id: runId, corrections } as never,
+      {} as never,
+      ownerCtx(workspace)
+    );
+
+    const result = await workspace.owner.knowledge.read({
+      automation_id: automationId, since: 'today', until: 'today',
+    }) as { past_feedback?: string };
+    expect(result.past_feedback).toContain('corrected');
+    expect(result.past_feedback).not.toContain('obsolete');
+    expect(result.past_feedback).toContain('earlier-2');
+    expect(result.past_feedback).not.toContain('earlier-0');
+  });
+
+  it('does not accept a matching metadata id as proof of a correction', async () => {
+    const other = await seedAutomation(workspace, 'unrelated');
+    const sql = getTestDb();
+    const metadata = sql.json({
+      automation_id: Number(automationId), field_path: 'summary', mutation: 'set', corrected_value: 'unrelated',
     });
+    await sql`
+      INSERT INTO events (organization_id, semantic_type, entity_ids, run_id, origin_id, metadata)
+      VALUES (${workspace.org.id}, 'correction', '{}', ${other.runId}, NULL, ${metadata}),
+             (${workspace.org.id}, 'correction', '{}', NULL, 'uc_unrelated', ${metadata})
+    `;
+    const result = await workspace.owner.knowledge.read({
+      automation_id: automationId, since: 'today', until: 'today',
+    }) as { past_feedback?: string };
+    expect(result.past_feedback).toBeUndefined();
+    const listed = await manageAutomations(
+      { action: 'get_feedback', automation_id: automationId } as never, {} as never, ownerCtx(workspace)
+    ) as { feedback: unknown[] };
+    expect(listed.feedback).toEqual([]);
+  });
+
+  it('an oversized edit cannot crowd out the next window or change the stored correction', async () => {
+    const value = 'large'.repeat(220_000);
+    await manageAutomations(
+      { action: 'submit_feedback', automation_id: automationId, run_id: runId,
+        corrections: [{ field_path: 'status', value: 'validated' }, { field_path: 'summary', value }] } as never,
+      {} as never, ownerCtx(workspace)
+    );
+    const result = await workspace.owner.knowledge.read({
+      automation_id: automationId, since: 'today', until: 'today',
+    }) as { past_feedback?: string };
+    expect(result.past_feedback).toContain('validated');
+    expect(result.past_feedback).toContain('summary');
+    expect(result.past_feedback?.length).toBeLessThan(5000);
+    const [run] = await getTestDb()`SELECT action_output FROM runs WHERE id = ${runId}`;
+    expect(run.action_output.summary.length).toBe(value.length);
   });
 
   it('stores set/remove/add field corrections from one batch as separate correction events', async () => {
@@ -240,8 +289,8 @@ describe('automation feedback contract', () => {
     expect(got.feedback.map((f) => f.field_path).sort()).toEqual(['a', 'b']);
 
     // The prompt summary renders the latest-per-field corrections from events.
-    const summary = await getRecentFeedbackSummary(Number(seeded.automationId));
-    expect(summary).toContain('"a" → v');
+    const summary = await getRecentFeedbackSummary(workspace.org.id, seeded.automationId);
+    expect(summary).toContain('"a" → "v"');
     expect(summary).toContain('drop "b"');
   });
 

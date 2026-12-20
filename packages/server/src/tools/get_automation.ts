@@ -1,3 +1,5 @@
+import { authzScopeFromToolContext } from '../authz/scope';
+import { visibleAutomationReactions } from '../utils/automation-reactions';
 import { identityMemberIdsSql } from '../utils/entity-identity';
 import { resolveAutomationExecutor } from './admin/manage_automations/executors';
 /**
@@ -464,14 +466,13 @@ async function getAutomationImpl(
     // `malformed array literal` (same trap as the reconciler regression
     // documented in automation-contract.test.ts).
     const runIdsLiteral = `{${runIds.join(',')}}`;
-    const reactionRows = (await sql.unsafe(
-      `SELECT id, source_run_id, reaction_type, tool_name, tool_args, tool_result, created_at
-       FROM automation_reactions
-       WHERE source_run_id = ANY($1::bigint[])
-       ORDER BY created_at DESC
-       LIMIT 500`,
-      [runIdsLiteral]
-    )) as unknown as Array<{
+    const reactionRows = (await sql`
+      SELECT wr.id, wr.source_run_id, wr.reaction_type, wr.tool_name, wr.tool_args, wr.tool_result, wr.created_at
+      ${visibleAutomationReactions(authzScopeFromToolContext(ctx), args.automation_id)}
+        AND wr.source_run_id = ANY(${runIdsLiteral}::bigint[])
+      ORDER BY wr.created_at DESC, wr.id DESC
+      LIMIT 500
+    `) as unknown as Array<{
       id: number;
       source_run_id: number;
       reaction_type: string;
