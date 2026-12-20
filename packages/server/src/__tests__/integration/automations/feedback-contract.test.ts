@@ -11,6 +11,7 @@
  * runs read is rendered from those events.
  */
 
+import { randomBytes } from 'node:crypto';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Env } from '../../../index';
 import { checkStalledExecutions } from '../../../scheduled/check-stalled-executions';
@@ -111,16 +112,19 @@ describe('automation feedback contract', () => {
     expect(result.past_feedback).not.toContain('earlier-0');
   });
 
-  it('does not accept a matching metadata id as proof of a correction', async () => {
+  it('keeps unrelated and malformed corrections writable but out of feedback', async () => {
     const other = await seedAutomation(workspace, 'unrelated');
     const sql = getTestDb();
     const metadata = sql.json({
       automation_id: Number(automationId), field_path: 'summary', mutation: 'set', corrected_value: 'unrelated',
     });
+    // Unlike repeated characters, this value stays large after compression.
+    const malformed = sql.json({ automation_id: randomBytes(4096).toString('base64') });
     await sql`
       INSERT INTO events (organization_id, semantic_type, entity_ids, run_id, origin_id, metadata)
       VALUES (${workspace.org.id}, 'correction', '{}', ${other.runId}, NULL, ${metadata}),
-             (${workspace.org.id}, 'correction', '{}', NULL, 'uc_unrelated', ${metadata})
+             (${workspace.org.id}, 'correction', '{}', NULL, 'uc_unrelated', ${metadata}),
+             (${workspace.org.id}, 'correction', '{}', NULL, NULL, ${malformed})
     `;
     const result = await workspace.owner.knowledge.read({
       automation_id: automationId, since: 'today', until: 'today',
@@ -249,7 +253,7 @@ describe('automation feedback contract', () => {
       SELECT metadata->>'field_path' AS field_path, metadata->>'mutation' AS mutation,
              metadata->'corrected_value' AS corrected_value, metadata->>'note' AS note
       FROM events
-      WHERE semantic_type = 'correction' AND (metadata->>'automation_id')::bigint = ${Number(automationId)}
+      WHERE semantic_type = 'correction' AND metadata->>'automation_id' = ${String(automationId)}
       ORDER BY metadata->>'field_path' ASC
     `;
     expect(rows).toHaveLength(3);
@@ -286,7 +290,7 @@ describe('automation feedback contract', () => {
     const [ev] = await sql`
       SELECT id, origin_id FROM events
       WHERE semantic_type = 'correction'
-        AND (metadata->>'automation_id')::bigint = ${Number(automationId)}
+        AND metadata->>'automation_id' = ${String(automationId)}
         AND metadata->>'field_path' = 'summary'
     `;
     expect(Number(ev.id)).toBe(result.feedback_ids[0]);

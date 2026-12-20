@@ -32,6 +32,8 @@ export async function readAutomationFeedback(
     WHERE e.organization_id = ${organizationId}
       AND e.semantic_type = 'correction'
       AND e.superseded_by IS NULL
+      -- Match the partial index's key bound. All numeric Automation IDs fit.
+      AND length(e.metadata->>'automation_id') <= 20
       AND e.metadata->>'automation_id' = ${String(automationId)}
       -- Saved notes use uc_ origins. Keep direct, legacy, and batch-rejection
       -- corrections when retention cleared their run links before the provenance migration.
