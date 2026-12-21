@@ -1,6 +1,8 @@
 -- squawk-ignore-file prefer-robust-stmts
 -- migrate:up
--- lobu:quiesce old readers must stop before the first private relationship is written
+-- lobu:no-quiesce  The existing app can still write local/public links. No private
+-- link creation ships in this rollout. Deploy these readers on every replica
+-- before enabling private writes, and keep this release as the rollback floor.
 SET LOCAL lock_timeout = '5s';
 
 -- The member role cannot read another workspace's entities, even for a public

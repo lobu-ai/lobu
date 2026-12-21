@@ -1216,7 +1216,7 @@ export type ManageEntityData = {
          */
         entity_id: number | string;
         /**
-         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.
+         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Account OAuth also permits list_links on a private record with both workspace grants.
          */
         entity_type?: string | number;
         /**
@@ -1452,11 +1452,11 @@ export type ManageEntityData = {
          */
         to_entity_id: number | string;
         /**
-         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.
+         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Account OAuth also permits list_links on a private record with both workspace grants.
          */
         from_entity_type?: string | number;
         /**
-         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.
+         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Account OAuth also permits list_links on a private record with both workspace grants.
          */
         to_entity_type?: string | number;
         /**
@@ -1526,11 +1526,11 @@ export type ManageEntityData = {
          */
         to_entity_id?: number | string;
         /**
-         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.
+         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Account OAuth also permits list_links on a private record with both workspace grants.
          */
         from_entity_type?: string | number;
         /**
-         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.
+         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Account OAuth also permits list_links on a private record with both workspace grants.
          */
         to_entity_type?: string | number;
         /**
@@ -1556,11 +1556,11 @@ export type ManageEntityData = {
          */
         to_entity_id?: number | string;
         /**
-         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.
+         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Account OAuth also permits list_links on a private record with both workspace grants.
          */
         from_entity_type?: string | number;
         /**
-         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.
+         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Account OAuth also permits list_links on a private record with both workspace grants.
          */
         to_entity_type?: string | number;
         /**
@@ -1604,7 +1604,7 @@ export type ManageEntityData = {
          */
         entity_id?: number | string;
         /**
-         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.
+         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Account OAuth also permits list_links on a private record with both workspace grants.
          */
         entity_type?: string | number;
         /**

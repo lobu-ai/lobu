@@ -1619,11 +1619,9 @@ export async function linkRelationship(
     : await entityReadRestrictions(sql, ctx, await actingPrincipalFor(args, ctx, sql));
   let [from, to] = await Promise.all([
     resolveEntityReference(args.from_entity_id, args.from_entity_type, ctx, { restrictions, sql }),
-    resolveRelationshipTarget(args.to_entity_id, args.to_entity_type, ctx, {
-      restrictions, sql, peers: allowPrivate ? undefined : new Map(),
-    }),
+    // Keep creation local/public until every replica can filter private claims.
+    resolveEntityReference(args.to_entity_id, args.to_entity_type, ctx, { restrictions, sql }),
   ]);
-  if (to.privateTarget && from.entityType.startsWith('$')) throw new ToolUserError('Entity not found or not readable', 404);
   if (from.organizationId !== ctx.organizationId) throw new ToolUserError('Source entity must belong to your workspace', 403);
   if (compareEntityEndpoints(from, to) === 0) throw new ToolUserError('Self-referencing relationships are not allowed', 400);
   await validateTypeRule(Number(relType.id), from.entityId ?? 0, to.entityId ?? 0, sql,
@@ -1638,7 +1636,6 @@ export async function linkRelationship(
   const confidence = args.confidence ?? (source === 'ui' || source === 'api' ? 1 : null);
   const mutate = async (tx: DbClient) => {
     await lockOrganizationForSemanticEvent(tx, ctx.organizationId);
-    if (to.privateTarget) await lockPrivateRelationshipAccess(tx, ctx, to.privateTarget);
     await lockEndpointTypes(tx, [from, to]);
     if (view?.acyclic) {
       if (relType.is_symmetric || from.entityId == null || to.entityId == null) {
@@ -1665,18 +1662,18 @@ export async function linkRelationship(
       fromEntityTypeId: from.sourceTypeId, fromSourceKey: from.sourceKey,
       toEntityTypeId: to.sourceTypeId, toSourceKey: to.sourceKey,
       relationshipTypeId: Number(relType.id), metadata: args.metadata ?? null,
-      confidence, source, createdBy: ctx.userId, privateTarget: to.privateTarget,
+      confidence, source, createdBy: ctx.userId,
     });
     if (!asserted.claimAdded) {
       // A previously private target may now be published. Never disclose a
       // hidden manual claim through the duplicate response.
-      if (!to.privateTarget && to.organizationId !== ctx.organizationId) {
+      if (to.organizationId !== ctx.organizationId) {
         await loadReadableRelationshipById(tx, asserted.id, ctx, allowPrivate);
       }
       throw new ToolUserError('An active relationship of this type already exists between these entities', 409);
     }
     const rows = await tx.unsafe<RelationshipRow>(`SELECT ${RELATIONSHIP_SELECT} ${RELATIONSHIP_JOINS} WHERE r.id = $1`, [asserted.id]);
-    if (!to.privateTarget) await insertEdgeChangeEventInTransaction({
+    await insertEdgeChangeEventInTransaction({
       organizationId: ctx.organizationId, relationshipId: asserted.id,
       fromEntityId: from.entityId, toEntityId: to.entityId,
       fromEntityTypeId: from.sourceTypeId, toEntityTypeId: to.sourceTypeId,
