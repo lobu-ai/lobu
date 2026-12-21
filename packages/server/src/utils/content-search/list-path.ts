@@ -45,6 +45,7 @@ import { buildEntityTypesFilterClause } from './entity-types-filter';
 import {
   buildAnalyzedByAutomationClause,
   buildConnectionVisibilityClause,
+  buildEventReadPolicyClause,
   buildExcludeAutomationClause,
   buildOrgScopeWhere,
   buildProducedByAutomationClause,
@@ -89,7 +90,9 @@ async function executeListQuery(args: {
   orderByForResultSet: string;
   orderByForProbe: string;
   latestClassificationsCteSql: string;
-  mkFinalSelect: (withClassifications: boolean) => string;
+  mkFinalSelect: (withClassifications: boolean, readPolicy: (alias: string) => string) => string;
+  /** The caller's event read policy for the thread walk and parent/root joins. */
+  readPolicy: (alias: string) => string;
   limit: number;
   effectiveOffset: number;
   fetchLimit: number;
@@ -137,7 +140,7 @@ async function executeListQuery(args: {
   const offsetIdx = queryBaseParams.length + 2;
   const validatedLimit = validateNumericId(args.limit, 'limit');
   const threadMetaCteSql = buildThreadMetaCteSql(
-    '$1', 'result_set', args.threadEntityLinkSqlForP, args.excludeOperationalTrail
+    '$1', args.readPolicy, args.threadEntityLinkSqlForP, args.excludeOperationalTrail
   );
   const ctes = args.needClassifications
     ? `${threadMetaCteSql},\n      ${args.latestClassificationsCteSql}`
@@ -181,7 +184,7 @@ async function executeListQuery(args: {
         LIMIT ${validatedLimit}
       ),
       ${ctes}
-      ${args.mkFinalSelect(args.needClassifications)}`;
+      ${args.mkFinalSelect(args.needClassifications, args.readPolicy)}`;
   } else if (includeTotal) {
     querySQL = `
       WITH RECURSIVE result_set AS (
@@ -196,7 +199,7 @@ async function executeListQuery(args: {
         LIMIT $${limitIdx} OFFSET $${offsetIdx}
       ),
       ${ctes}
-      ${args.mkFinalSelect(args.needClassifications)}`;
+      ${args.mkFinalSelect(args.needClassifications, args.readPolicy)}`;
   } else {
     // No total to compare the offset against: overfetch one id (limitIdx binds
     // limit + 1 below) and trim it before enrichment. page_probe carries the
@@ -225,7 +228,7 @@ async function executeListQuery(args: {
         LIMIT ${validatedLimit}
       ),
       ${ctes}
-      ${args.mkFinalSelect(args.needClassifications)}`;
+      ${args.mkFinalSelect(args.needClassifications, args.readPolicy)}`;
   }
 
   const queryParams = args.useDateFeed
@@ -399,11 +402,12 @@ export async function listContentInternal(
 
   const listExtraColumns =
     'NULL as similarity, NULL as text_rank, 0 as combined_score, rs.cursor_fetched_count';
-  const mkFinalSelect = (withClassifications: boolean) =>
+  const mkFinalSelect = (withClassifications: boolean, readPolicy: (alias: string) => string) =>
     buildFinalSelect({
       withClassifications,
       extraColumns: listExtraColumns,
       orderBy: orderByForFinalSelect,
+      readPolicy,
       excludeOperationalTrail: options.exclude_operational_trail,
     });
 
@@ -540,12 +544,17 @@ export async function listContentInternal(
       organization_id: organizationId,
       baseParamIndex: filterParamsBeforeEntityTypes.length + 1,
     });
-    const allFilterParams = [...filterParamsBeforeEntityTypes, ...entityTypesClause.params];
+    const paramsBeforeReadPolicy = [...filterParamsBeforeEntityTypes, ...entityTypesClause.params];
+    const readPolicyClause = buildEventReadPolicyClause(
+      options.read_restrictions,
+      paramsBeforeReadPolicy.length + 1
+    );
+    const allFilterParams = [...paramsBeforeReadPolicy, ...readPolicyClause.params];
 
     return executeListQuery({
       sql,
       joinSql: '',
-      whereExpr: `${whereSql} ${excludeClause.sql}${producedClause.sql}${analyzedClause.sql} ${visibilityClause.sql}${entityTypesClause.sql} ${futureClause.sql}`,
+      whereExpr: `${whereSql} ${excludeClause.sql}${producedClause.sql}${analyzedClause.sql} ${visibilityClause.sql}${entityTypesClause.sql}${readPolicyClause.sql} ${futureClause.sql}`,
       orgScope,
       orgWide,
       countParams: allFilterParams,
@@ -559,6 +568,7 @@ export async function listContentInternal(
       orderByForProbe,
       latestClassificationsCteSql,
       mkFinalSelect,
+      readPolicy: readPolicyClause.predicate,
       limit,
       effectiveOffset,
       fetchLimit,
@@ -650,6 +660,8 @@ export async function listContentInternal(
   const countParams = [...paramsBeforeEntityTypes, ...entityTypesClause.params];
   const resourceClause = buildEventResourceFilterClause(options, countParams.length + 1);
   countParams.push(...resourceClause.params);
+  const readPolicyClause = buildEventReadPolicyClause(options.read_restrictions, countParams.length + 1);
+  countParams.push(...readPolicyClause.params);
 
   return executeListQuery({
     sql,
@@ -682,7 +694,7 @@ export async function listContentInternal(
           ${producedFilterClause.sql}
           ${analyzedFilterClause.sql}
           ${visibilityClause.sql}
-          ${entityTypesClause.sql} ${resourceClause.sql} ${futureClause.sql}`,
+          ${entityTypesClause.sql} ${resourceClause.sql}${readPolicyClause.sql} ${futureClause.sql}`,
     orgScope,
     orgWide,
     countParams,
@@ -695,6 +707,7 @@ export async function listContentInternal(
     orderByForProbe,
     latestClassificationsCteSql,
     mkFinalSelect,
+    readPolicy: readPolicyClause.predicate,
     limit,
     effectiveOffset,
     fetchLimit,

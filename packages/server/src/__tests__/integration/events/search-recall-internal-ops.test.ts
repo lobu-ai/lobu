@@ -128,6 +128,7 @@ describe('searchContentByText > exclude_internal_ops', () => {
 
   it('default search still returns the ops rows (pre-fix result pinned)', async () => {
     const result = await searchContentByText(QUERY, {
+      read_restrictions: [],
       organization_id: orgId,
     });
     const ids = result.content.map((r) => String(r.id));
@@ -139,6 +140,7 @@ describe('searchContentByText > exclude_internal_ops', () => {
 
   it('exclude_internal_ops hides lifecycle, config and audit rows', async () => {
     const result = await searchContentByText(QUERY, {
+      read_restrictions: [],
       organization_id: orgId,
       exclude_internal_ops: true,
     });
@@ -151,6 +153,7 @@ describe('searchContentByText > exclude_internal_ops', () => {
 
   it("keeps a member's own note that uses a colliding category label", async () => {
     const result = await searchContentByText(QUERY, {
+      read_restrictions: [],
       organization_id: orgId,
       exclude_internal_ops: true,
     });
@@ -160,6 +163,7 @@ describe('searchContentByText > exclude_internal_ops', () => {
 
   it('explicit semantic_type filter overrides the exclusion', async () => {
     const auditOnly = await searchContentByText(QUERY, {
+      read_restrictions: [],
       organization_id: orgId,
       exclude_internal_ops: true,
       semantic_type: ['audit'],
@@ -169,6 +173,7 @@ describe('searchContentByText > exclude_internal_ops', () => {
     expect(auditIds).not.toContain(normalContentId);
 
     const changes = await searchContentByText(QUERY, {
+      read_restrictions: [],
       organization_id: orgId,
       exclude_internal_ops: true,
       semantic_type: ['change'],
@@ -195,6 +200,7 @@ describe('searchContentByText > exclude_internal_ops', () => {
       ).id
     );
     const result = await searchContentByText(QUERY, {
+      read_restrictions: [],
       organization_id: orgId,
       exclude_internal_ops: true,
     });
@@ -209,6 +215,7 @@ describe('searchContentByText > exclude_internal_ops', () => {
   // or every row the search path hides comes back through the other door.
   it('hides the same rows on the list path', async () => {
     const result = await searchContentByText(null, {
+      read_restrictions: [],
       organization_id: orgId,
       exclude_internal_ops: true,
     });
@@ -222,6 +229,7 @@ describe('searchContentByText > exclude_internal_ops', () => {
 
   it('the list path still returns the ops rows without the flag', async () => {
     const result = await searchContentByText(null, {
+      read_restrictions: [],
       organization_id: orgId,
     });
     const ids = result.content.map((r) => String(r.id));
@@ -232,6 +240,7 @@ describe('searchContentByText > exclude_internal_ops', () => {
 
   it('an explicit semantic_type still overrides the exclusion on the list path', async () => {
     const auditOnly = await searchContentByText(null, {
+      read_restrictions: [],
       organization_id: orgId,
       exclude_internal_ops: true,
       semantic_type: ['audit'],
@@ -361,6 +370,7 @@ describe('search_memory > run bookkeeping', () => {
 
   it('hides it on the list path too', async () => {
     const result = await searchContentByText(null, {
+      read_restrictions: [],
       organization_id: orgId,
       exclude_recall_bookkeeping: true,
     });
@@ -372,6 +382,7 @@ describe('search_memory > run bookkeeping', () => {
   it('an explicit semantic_type filter still returns it on both paths', async () => {
     for (const query of [QUERY, null]) {
       const result = await searchContentByText(query, {
+        read_restrictions: [],
         organization_id: orgId,
         exclude_recall_bookkeeping: true,
         semantic_type: ['change', 'entity_change_approval', 'change_set'],

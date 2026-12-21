@@ -92,6 +92,7 @@ describe('searchContentByText > fuzz: no query input may throw', () => {
           const query = p + c + s;
           try {
             const result = await searchContentByText(query, {
+              read_restrictions: [],
               organization_id: org.id,
               limit: 10,
               sort_by: 'score',
@@ -115,7 +116,7 @@ describe('searchContentByText > fuzz: no query input may throw', () => {
 
   it('still finds content when the query is wrapped in whitespace/operators (recall preserved)', async () => {
     for (const q of ['\n  quarterly revenue\t', '| quarterly revenue |', '\n\nquarterly\trevenue\n']) {
-      const result = await searchContentByText(q, { organization_id: org.id, limit: 10, sort_by: 'score' });
+      const result = await searchContentByText(q, { read_restrictions: [], organization_id: org.id, limit: 10, sort_by: 'score' });
       expect(result.content.map((c) => c.id)).toContain(eventId);
     }
   });

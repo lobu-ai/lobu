@@ -141,6 +141,7 @@ describe('PAT calls name their token in the feed', () => {
     // A non-member read (public workspace) gets no private attribution.
     const [raw] = await getDb()<ContentRow[]>`SELECT * FROM events WHERE id = ${row.id}`;
     const [publicItem] = await buildContentItems({
+      readRestrictions: [],
       sql: getDb(),
       rawContent: [raw],
       organizationId: org.id,

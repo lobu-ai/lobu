@@ -6,6 +6,7 @@
 
 import type { ContentItem } from '@lobu/connector-sdk';
 import { parseJsonObject } from '@lobu/core';
+import { type EntityReadRestrictions, eventReadPolicySql } from '../../authz/entity-read-policy';
 import { type DbClient, parsePgNumberArray, pgBigintArray, pgTextArray } from '../../db/client';
 import {
   type ArtifactStore,
@@ -243,6 +244,12 @@ export async function buildContentItems(opts: {
   ownerSlug: string | null;
   baseUrl: string | undefined;
   includePrivateAttribution: boolean;
+  /**
+   * The caller's record read blocks. A row's thread parent is hydrated here
+   * when it is not on the page, so a parent linked to a blocked record must be
+   * withheld by the same rule as the rows themselves.
+   */
+  readRestrictions: EntityReadRestrictions;
   /** Apply the caller's access boundary to parent-context reads too. */
   excludeOperationalTrail?: boolean;
   /** Status already checked by the same snapshot that selected every row. */
@@ -255,6 +262,7 @@ export async function buildContentItems(opts: {
     ownerSlug,
     baseUrl,
     includePrivateAttribution,
+    readRestrictions,
     excludeOperationalTrail = false,
     indexingStatus,
   } = opts;
@@ -282,6 +290,8 @@ export async function buildContentItems(opts: {
     )
     .map((f) => f.origin_parent_id as string);
   const uniqueParentIds = [...new Set(parentExternalIds)];
+  const parentParams: unknown[] = [pgTextArray(uniqueParentIds), organizationId];
+  const parentReadPolicy = eventReadPolicySql(readRestrictions, 'p', parentParams);
 
   const [attributionRows, parentRows, indexingStatuses] = await Promise.all([
     organizationId !== null && idsNeedingAttribution.length > 0
@@ -340,14 +350,15 @@ export async function buildContentItems(opts: {
       `
       : Promise.resolve([] as Array<Record<string, unknown>>),
     organizationId !== null && uniqueParentIds.length > 0
-      ? sql`
-        SELECT origin_id, author_name, title, payload_text, occurred_at, source_url, score
+      ? sql.unsafe<Record<string, unknown>>(`
+        SELECT p.origin_id, p.author_name, p.title, p.payload_text, p.occurred_at, p.source_url, p.score
         FROM current_event_records p
-        WHERE origin_id = ANY(${pgTextArray(uniqueParentIds)}::text[])
-          AND organization_id = ${organizationId}
-          ${sql.unsafe(excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('p')}` : '')}
+        WHERE p.origin_id = ANY($1::text[])
+          AND p.organization_id = $2
+          AND ${parentReadPolicy}
+          ${excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('p')}` : ''}
         LIMIT ${uniqueParentIds.length}
-      `
+      `, parentParams)
       : Promise.resolve([] as Array<Record<string, unknown>>),
     indexingStatus
       ? new Map(rawContent.map((f) => [Number(f.id), indexingStatus]))

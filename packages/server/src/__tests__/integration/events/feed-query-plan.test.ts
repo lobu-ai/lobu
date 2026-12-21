@@ -193,7 +193,7 @@ describe('activity feed queries stay organization-bounded', () => {
     const captured: CapturedQuery[] = [];
     const page = await listContentInternal(
       capturingClient(getTestDb(), captured),
-      { organization_id: feedOrgId, sort_by: 'date', sort_order: 'desc' },
+      { read_restrictions: [], organization_id: feedOrgId, sort_by: 'date', sort_order: 'desc' },
       30,
       0
     );
@@ -234,7 +234,7 @@ describe('activity feed queries stay organization-bounded', () => {
       const captured: CapturedQuery[] = [];
       const page = await listContentInternal(
         capturingClient(getTestDb(), captured),
-        { organization_id: feedOrgId, sort_by: 'created', sort_order: 'desc', ...extra },
+        { read_restrictions: [], organization_id: feedOrgId, sort_by: 'created', sort_order: 'desc', ...extra },
         30,
         0
       );
@@ -258,7 +258,7 @@ describe('activity feed queries stay organization-bounded', () => {
     const result = await searchContentBySingleQuery(
       capturingClient(getTestDb(), captured),
       'plan-marker',
-      { organization_id: feedOrgId, sort_by: 'score', limit: 30 }
+      { read_restrictions: [], organization_id: feedOrgId, sort_by: 'score', limit: 30 }
     );
     // A score search ranks every match without counting them.
     expect(result.total).toBeNull();
@@ -282,6 +282,7 @@ describe('activity feed queries stay organization-bounded', () => {
         capturingClient(getTestDb(), captured),
         'plan-marker',
         {
+          read_restrictions: [],
           organization_id: feedOrgId,
           sort_by: 'date',
           limit: 30,
@@ -317,6 +318,7 @@ describe('activity feed queries stay organization-bounded', () => {
     const page = await listContentInternal(
       capturingClient(getTestDb(), captured),
       {
+        read_restrictions: [],
         organization_id: feedOrgId,
         sort_by: 'date',
         sort_order: 'desc',
@@ -346,6 +348,7 @@ describe('activity feed queries stay organization-bounded', () => {
   it('substring recall bounds scanned history when a globally common term is rare in scope', async () => {
     const captured: CapturedQuery[] = [];
     const options = {
+      read_restrictions: [],
       organization_id: feedOrgId,
       sort_by: 'score' as const,
       limit: 30,
@@ -444,6 +447,7 @@ describe('activity feed queries stay organization-bounded', () => {
       SELECT ${org.id}, 'content', ${core}, 'overlap-' || g FROM generate_series(1, 240) g`;
     const captured: CapturedQuery[] = [];
     const result = await searchContentBySingleQuery(capturingClient(sql, captured), query, {
+      read_restrictions: [],
       organization_id: org.id,
       sort_by: 'score',
       limit: 5,
@@ -475,6 +479,7 @@ describe('activity feed queries stay organization-bounded', () => {
     const shared = new FederatedPhrase(query, orgs.map(org => org.id));
     const run = async (org: typeof orgs[number]) => {
       const result = await searchContentBySingleQuery(sql, query, {
+        read_restrictions: [],
         organization_id: org.id, sort_by: 'score', approximate_candidate_search: true,
         federatedPhrase: shared,
         query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
@@ -506,6 +511,7 @@ describe('activity feed queries stay organization-bounded', () => {
     }
     for (const org of orgs) {
       const result = await searchContentBySingleQuery(sql, query, {
+        read_restrictions: [],
         organization_id: org.id, sort_by: 'score', approximate_candidate_search: true,
         federatedPhrase: shared, query_embedding: embedding,
       });
@@ -531,6 +537,7 @@ describe('activity feed queries stay organization-bounded', () => {
       const shared = new FederatedPhrase(query, [feedOrgId, other.id], request.signal);
       const run = (organization_id: string, signal?: AbortSignal) =>
         searchContentBySingleQuery(sql, query, {
+          read_restrictions: [],
           organization_id, sort_by: 'score', approximate_candidate_search: true, signal,
           federatedPhrase: shared, query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
         });
@@ -554,6 +561,7 @@ describe('activity feed queries stay organization-bounded', () => {
     );
     const results = await Promise.all(Array.from({ length: SUBSTRING_RECALL_SLOTS * 2 }, () =>
       searchContentBySingleQuery(sql, 'corp', {
+        read_restrictions: [],
         organization_id: feedOrgId,
         sort_by: 'score',
         limit: 10,
@@ -572,6 +580,7 @@ describe('activity feed queries stay organization-bounded', () => {
     // PostgreSQL fails only substring candidate generation. The keyword arm
     // can still find the scoped results for this query.
     const result = await searchContentBySingleQuery(sql, 'plan-marker', {
+      read_restrictions: [],
       organization_id: feedOrgId,
       sort_by: 'score',
       limit: 5,
@@ -747,6 +756,7 @@ describe('activity feed queries stay organization-bounded', () => {
       capturingClient(sql, captured),
       'plan-marker',
       {
+        read_restrictions: [],
         organization_id: feedOrgId,
         agent_id: 'plan-agent',
         sort_by: 'score',
@@ -822,6 +832,7 @@ describe('activity feed queries stay organization-bounded', () => {
     // Both ordinary and oversized private rows are exact vector matches.
     // Neither may reach the exact ranking.
     const exactMatch = await searchContentBySingleQuery(sql, '', {
+      read_restrictions: [],
       organization_id: feedOrgId,
       visibility_scope: { organizationId: feedOrgId, userId: user.id },
       semantic_type: 'content',
@@ -836,6 +847,7 @@ describe('activity feed queries stay organization-bounded', () => {
       capturingClient(sql, captured),
       'zz', // no text arms: every returned result must come from vector recall
       {
+        read_restrictions: [],
         organization_id: feedOrgId,
         visibility_scope: { organizationId: feedOrgId, userId: user.id },
         exclude_internal_ops: true,
@@ -859,6 +871,7 @@ describe('activity feed queries stay organization-bounded', () => {
 
     const strictCapture: CapturedQuery[] = [];
     const strict = await searchContentBySingleQuery(capturingClient(sql, strictCapture), '', {
+      read_restrictions: [],
       organization_id: feedOrgId,
       visibility_scope: { organizationId: feedOrgId, userId: user.id },
       exclude_internal_ops: true,
@@ -910,6 +923,7 @@ describe('activity feed queries stay organization-bounded', () => {
       FROM inserted
     `;
     const smallOptions = {
+      read_restrictions: [],
       organization_id: tinyOrg.id,
       visibility_scope: { organizationId: tinyOrg.id, userId: user.id },
       exclude_internal_ops: true,
@@ -922,6 +936,7 @@ describe('activity feed queries stay organization-bounded', () => {
     const exact = await searchContentBySingleQuery(sql, '', smallOptions);
     const smallCapture: CapturedQuery[] = [];
     const approximate = await searchContentBySingleQuery(capturingClient(sql, smallCapture), '', {
+      read_restrictions: [],
       ...smallOptions,
       approximate_candidate_search: true,
     });
@@ -966,6 +981,7 @@ describe('activity feed queries stay organization-bounded', () => {
     await sql`ANALYZE events`;
 
     const options = {
+      read_restrictions: [],
       organization_id: windowOrg.id,
       visibility_scope: { organizationId: windowOrg.id, userId: user.id },
       sort_by: 'score' as const,

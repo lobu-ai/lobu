@@ -51,6 +51,7 @@ describe('explicit feed source reads', () => {
     contentLimit: 10,
     env: {} as Env,
     workspaceSlug: orgSlug,
+    readRestrictions: [],
   });
   const ownerScope = (): AuthzScope => ({ organizationId: orgId, principal: ownerId });
   const memberScope = (): AuthzScope => ({ organizationId: orgId, principal: 'member-x' });

@@ -450,11 +450,12 @@ describe('operational trail > public-read exclusion', () => {
   });
 
   it('search path honours exclude_operational_trail', async () => {
-    const all = await searchContentByText(QUERY, { organization_id: org.id });
+    const all = await searchContentByText(QUERY, { read_restrictions: [], organization_id: org.id });
     const allIds = all.content.map((r) => Number(r.id));
     expect(allIds).toContain(operationCardId);
 
     const filtered = await searchContentByText(QUERY, {
+      read_restrictions: [],
       organization_id: org.id,
       exclude_operational_trail: true,
     });
@@ -526,6 +527,7 @@ describe('operational trail > public-read exclusion', () => {
 
     for (const query of [null, 'threadcontext']) {
       const options = {
+        read_restrictions: [],
         organization_id: org.id,
         connection_ids: [connection.id],
         semantic_type: 'note',

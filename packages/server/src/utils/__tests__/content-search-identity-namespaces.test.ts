@@ -92,6 +92,7 @@ describe.each(['list', 'text search', 'vector search'] as const)('%s entity filt
         begin: async (...args: unknown[]) => (args.at(-1) as (tx: DbClient) => Promise<unknown>)(sql),
       } as unknown as DbClient;
       const options = {
+        read_restrictions: [],
         entity_id: entityId,
         organization_id: 'test-org',
         visibility_scope: { organizationId: 'test-org', userId: 'test-user' },
@@ -104,6 +105,7 @@ describe.each(['list', 'text search', 'vector search'] as const)('%s entity filt
         await listContentInternal(sql, options, 5, 0);
       } else {
         await searchContentBySingleQuery(sql, 'test-query', {
+          read_restrictions: [],
           ...options,
           ...(path === 'vector search' ? { query_embedding: [1, 0, 0] } : {}),
         });

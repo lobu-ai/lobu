@@ -5,9 +5,45 @@
  */
 
 import { compileConnectionFkVisibility } from '../../authz/connection-visibility';
+import { type EntityReadRestrictions, eventReadPolicySql } from '../../authz/entity-read-policy';
 import { compileResourceVisibility } from '../../authz/resource-visibility';
 import type { AuthzScope } from '../../authz/scope';
 import { validateNumericId } from '../sql-validation';
+
+/**
+ * The caller's agent/Automation record read blocks as an `AND ...` fragment on
+ * `tableAlias` (see {@link eventReadPolicySql}): an event linked to a record the
+ * caller may not read is withheld. Humans resolve to no restrictions, which
+ * compiles to nothing. `predicate(alias)` compiles the same check for another
+ * events alias against the same bound parameter, for joins that read other
+ * events (a result row's thread parent and root).
+ *
+ * Every content read takes the restrictions as a required input, so a new read
+ * path cannot skip them by omission; a missing value throws.
+ */
+export function buildEventReadPolicyClause(
+  restrictions: EntityReadRestrictions,
+  baseParamIndex: number,
+  tableAlias = 'f'
+): { sql: string; params: string[]; predicate: (alias: string) => string } {
+  if (!Array.isArray(restrictions)) {
+    throw new Error('Content reads require the caller\'s entity read restrictions.');
+  }
+  // eventReadPolicySql binds the restrictions as one JSON text at the next slot
+  // of the array it is handed, so a prefix of baseParamIndex - 1 slots puts
+  // every alias on the same parameter.
+  const compile = (alias: string) => {
+    const slots: unknown[] = new Array(baseParamIndex - 1);
+    const sql = eventReadPolicySql(restrictions, alias, slots);
+    return { sql, params: slots.slice(baseParamIndex - 1) as string[] };
+  };
+  const own = compile(tableAlias);
+  return {
+    sql: own.sql === 'TRUE' ? '' : ` AND ${own.sql}`,
+    params: own.params,
+    predicate: (alias) => compile(alias).sql,
+  };
+}
 
 /**
  * Exclude content already analyzed by any run of an automation. The id is bound as

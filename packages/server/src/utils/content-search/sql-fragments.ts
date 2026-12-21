@@ -163,7 +163,12 @@ const FINAL_JOINS_WITH_CLASSIFICATIONS_SQL = `${FINAL_JOINS_SQL}
       LEFT JOIN latest_classifications lc_all ON lc_all.event_id = f.id
       LEFT JOIN classify_facet fcl_all ON lc_all.classifier_id = fcl_all.id`;
 
-function parentRootJoinsSql(excludeOperationalTrail: boolean): string {
+// A result row's parent and root are other events: the caller's read policy
+// applies to them exactly as to the row, so a withheld one contributes nothing.
+function parentRootJoinsSql(
+  readPolicy: (alias: string) => string,
+  excludeOperationalTrail: boolean
+): string {
   return `
       LEFT JOIN LATERAL (
         SELECT p.id, p.author_name, p.title, p.payload_text, p.occurred_at, p.source_url, p.score
@@ -172,6 +177,7 @@ function parentRootJoinsSql(excludeOperationalTrail: boolean): string {
           AND f.origin_parent_id IS NOT NULL
           AND p.connection_id = f.connection_id
           AND p.origin_id = f.origin_parent_id
+          AND ${readPolicy('p')}
           ${excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('p')}` : ''}
         ORDER BY p.occurred_at DESC NULLS LAST, p.id DESC
         LIMIT 1
@@ -183,6 +189,7 @@ function parentRootJoinsSql(excludeOperationalTrail: boolean): string {
           AND tm.depth > 0
           AND root.connection_id = f.connection_id
           AND root.origin_id = tm.root_origin_id
+          AND ${readPolicy('root')}
           ${excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('root')}` : ''}
         ORDER BY root.occurred_at DESC NULLS LAST, root.id DESC
         LIMIT 1
@@ -203,6 +210,8 @@ export function buildFinalSelect(opts: {
   withClassifications: boolean;
   extraColumns?: string;
   orderBy: string;
+  /** The caller's event read policy for an alias (`buildEventReadPolicyClause().predicate`). */
+  readPolicy: (alias: string) => string;
   excludeOperationalTrail?: boolean;
   keepEmptyPageTotal?: boolean;
 }): string {
@@ -221,7 +230,7 @@ export function buildFinalSelect(opts: {
 ${CONTEXT_CASE_SQL}
       FROM result_set rs
       ${opts.keepEmptyPageTotal ? 'LEFT JOIN' : 'JOIN'} current_event_records f ON f.id = rs.id${joins}
-${parentRootJoinsSql(opts.excludeOperationalTrail ?? false)}
+${parentRootJoinsSql(opts.readPolicy, opts.excludeOperationalTrail ?? false)}
       ORDER BY ${opts.orderBy}`;
 }
 

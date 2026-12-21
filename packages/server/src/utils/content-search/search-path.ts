@@ -78,6 +78,7 @@ import { buildEntityTypesFilterClause } from './entity-types-filter';
 import {
   buildAnalyzedByAutomationClause,
   buildConnectionVisibilityClause,
+  buildEventReadPolicyClause,
   buildExcludeAutomationClause,
   buildOrgScopeWhere,
   buildProducedByAutomationClause,
@@ -612,7 +613,11 @@ export async function searchContentBySingleQuery(
     );
     classificationClause = { sql: `AND ${sourceOnly.clause}`, params: sourceOnly.params };
   }
-  const baseParamIdx = classificationParamIdx + classificationClause.params.length;
+  // The caller's read policy binds before the ranked tsquery so the substring
+  // candidate read, which takes the params below baseParamIdx, carries it too.
+  const readPolicyParamIdx = classificationParamIdx + classificationClause.params.length;
+  const readPolicyClause = buildEventReadPolicyClause(options.read_restrictions, readPolicyParamIdx);
+  const baseParamIdx = readPolicyParamIdx + readPolicyClause.params.length;
   // The query's ranked words, always bound (NULL when it has none).
   const queryTsquery = `to_tsquery('english', $${baseParamIdx}::text)`;
   const vectorParamIdx = hasEmbedding ? baseParamIdx + 1 : null;
@@ -676,7 +681,7 @@ export async function searchContentBySingleQuery(
           }
           ${classificationClause.sql}
           ${resourceClause.sql}
-          ${orgScope.sql}${entityTypesClause.sql}`;
+          ${orgScope.sql}${entityTypesClause.sql}${readPolicyClause.sql}`;
   const standardFiltersSQL = filtersSql(windowSql);
   // Recall reads its candidates through their own indexes and keys. There the
   // window only filters rows. PostgreSQL ignores a partial index's expression
@@ -872,12 +877,13 @@ export async function searchContentBySingleQuery(
       ? `, ${RECALL_SNIPPET_SQL} AS recall_snippet`
       : ''),
     orderBy: orderByExpr,
+    readPolicy: readPolicyClause.predicate,
     excludeOperationalTrail: options.exclude_operational_trail,
   });
 
   const searchThreadCteSql = buildThreadMetaCteSql(
     '$2',
-    'result_set',
+    readPolicyClause.predicate,
     searchEntityLinkSqlForP,
     options.exclude_operational_trail
   );
@@ -1310,6 +1316,7 @@ export async function searchContentBySingleQuery(
     ...searchEntityLinkParams,
     ...resourceClause.params,
     ...classificationClause.params,
+    ...readPolicyClause.params,
     queryTsqueries.ranked,
     ...(hasEmbedding ? [toVectorLiteral(queryEmbedding!), minSimilarity] : []),
     ...cursorClause.params,

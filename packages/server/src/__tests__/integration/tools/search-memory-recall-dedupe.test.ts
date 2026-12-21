@@ -153,6 +153,7 @@ describe('search_memory recall collapses identical content', () => {
     { withEmbedding: false },
   ])('collapses identical content with %j', async ({ withEmbedding }) => {
     const result = await searchContentByText('corvidane', {
+      read_restrictions: [],
       organization_id: orgId,
       sort_by: 'score',
       limit: 5,
@@ -174,6 +175,7 @@ describe('search_memory recall collapses identical content', () => {
 
   it('leaves non-recall search uncollapsed', async () => {
     const result = await searchContentByText('corvidane', {
+      read_restrictions: [],
       organization_id: orgId,
       query_embedding: vec({ 0: 1 }),
       sort_by: 'score',
@@ -187,6 +189,7 @@ describe('search_memory recall collapses identical content', () => {
     const first = await seed('separator-a', 'Quetzal\u001falpha', 'beta', vec({ 4: 1 }));
     const second = await seed('separator-b', 'Quetzal', 'alpha\u001fbeta', vec({ 4: 1 }));
     const result = await searchContentByText('quetzal', {
+      read_restrictions: [],
       organization_id: orgId,
       sort_by: 'score',
       collapse_identical_content: true,
@@ -199,6 +202,7 @@ describe('search_memory recall collapses identical content', () => {
     await seed('weaker-copy', 'Osprey', 'Osprey release notes.', vec({ 6: 0.5, 7: Math.sqrt(0.75) }));
     const best = await seed('stronger-copy', 'Osprey', 'Osprey release notes.', vec({ 6: 1 }));
     const result = await searchContentByText('osprey', {
+      read_restrictions: [],
       organization_id: orgId,
       query_embedding: vec({ 6: 1 }),
       sort_by: 'score',
@@ -219,6 +223,7 @@ describe('search_memory recall collapses identical content', () => {
       seed('empty-text-b', 'Kestrel', '', vec({ 5: 1 })),
     ]);
     const result = await searchContentByText('kestrel', {
+      read_restrictions: [],
       organization_id: orgId,
       sort_by: 'score',
       collapse_identical_content: true,
@@ -242,6 +247,7 @@ describe('search_memory recall collapses identical content', () => {
       seed('link-untitled-c', '', null, vec({ 8: 1 }), page),
     ]);
     const result = await searchContentByText('heron', {
+      read_restrictions: [],
       organization_id: orgId,
       query_embedding: vec({ 8: 1 }),
       sort_by: 'score',
@@ -260,6 +266,7 @@ describe('search_memory recall collapses identical content', () => {
     { sort_by: 'score' as const, offset: 1 },
   ])('preserves pagination for %j', async (options) => {
     const common = {
+      read_restrictions: [],
       organization_id: orgId,
       limit: 5,
       include_total: false,
@@ -267,6 +274,7 @@ describe('search_memory recall collapses identical content', () => {
     };
     const original = await searchContentByText('corvidane', common);
     const collapsed = await searchContentByText('corvidane', {
+      read_restrictions: [],
       ...common,
       collapse_identical_content: true,
     });

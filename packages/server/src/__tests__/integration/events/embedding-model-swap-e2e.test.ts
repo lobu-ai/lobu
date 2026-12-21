@@ -129,6 +129,7 @@ describe('embedding model swap E2E (Finding #3)', () => {
   it('control: under model A the row is returned by vector search', async () => {
     process.env.EMBEDDINGS_MODEL = MODEL_A;
     const res = await searchContentByText('', {
+      read_restrictions: [],
       organization_id: orgId,
       query_embedding: unitVec(),
       min_similarity: 0.5,
@@ -141,6 +142,7 @@ describe('embedding model swap E2E (Finding #3)', () => {
   it('under model B the model-A row is NOT returned (no cross-model comparison)', async () => {
     process.env.EMBEDDINGS_MODEL = MODEL_B;
     const res = await searchContentByText('', {
+      read_restrictions: [],
       organization_id: orgId,
       query_embedding: unitVec(),
       min_similarity: 0.5,
@@ -153,6 +155,7 @@ describe('embedding model swap E2E (Finding #3)', () => {
   it('under model B the candidate (recall) path also excludes the model-A row', async () => {
     process.env.EMBEDDINGS_MODEL = MODEL_B;
     const res = await searchContentByText('', {
+      read_restrictions: [],
       organization_id: orgId,
       query_embedding: unitVec(),
       min_similarity: 0.5,
@@ -212,6 +215,7 @@ describe('embedding model swap E2E (Finding #3)', () => {
     // Under model B the event is now searchable; under model A it still is.
     process.env.EMBEDDINGS_MODEL = MODEL_B;
     const underB = await searchContentByText('', {
+      read_restrictions: [],
       organization_id: orgId,
       query_embedding: newVec,
       min_similarity: 0.5,
@@ -221,6 +225,7 @@ describe('embedding model swap E2E (Finding #3)', () => {
 
     process.env.EMBEDDINGS_MODEL = MODEL_A;
     const underA = await searchContentByText('', {
+      read_restrictions: [],
       organization_id: orgId,
       query_embedding: unitVec(),
       min_similarity: 0.5,
@@ -260,6 +265,7 @@ describe('embedding model swap E2E (Finding #3)', () => {
 
     // No vector at all → excluded from vector search.
     const res = await searchContentByText('', {
+      read_restrictions: [],
       organization_id: orgId,
       query_embedding: unitVec(),
       min_similarity: 0.5,
