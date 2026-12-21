@@ -382,7 +382,8 @@ function renderPublicShell(
   description: string,
   sections: Array<{ title: string; html: string }>,
   breadcrumbs: Array<{ label: string; href?: string }>,
-  localPath: LocalPath
+  localPath: LocalPath,
+  includeAttribution = true
 ): string {
   const breadcrumbHtml =
     breadcrumbs.length > 0
@@ -416,7 +417,15 @@ function renderPublicShell(
             </section>
           `
         )
-        .join('')}
+        .join('')}${
+          includeAttribution
+            ? `
+      <footer class="mt-12 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-5 text-xs text-muted-foreground" data-lobu-attribution="public-page">
+        <span>Shared context built on <a class="text-foreground underline hover:opacity-80" href="https://lobu.ai/?utm_source=via_lobu&amp;utm_medium=public_page">Lobu</a></span>
+        <a class="text-foreground underline hover:opacity-80" href="https://lobu.ai/mcp/?utm_source=via_lobu&amp;utm_medium=public_page">Connect your agent →</a>
+      </footer>`
+            : ''
+        }
     </div>
   `;
 }
@@ -1051,7 +1060,8 @@ function buildNotFoundModel(
         },
       ],
       [],
-      localPath
+      localPath,
+      false
     ),
     bootstrap: {
       path,

@@ -349,4 +349,41 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
     expect(entityPage.status).toBe(404);
     expect(entityBody).not.toContain('Roster Person');
   });
+
+  it('renders a via-Lobu attribution footer on public pages and omits it on private/404 pages', async () => {
+    const env = { PUBLIC_GATEWAY_URL: publicGatewayUrl };
+
+    const workspaceRes = await get('/public-contract-org', {
+      headers: { Accept: 'text/html' },
+      env,
+    });
+    const workspaceBody = await workspaceRes.text();
+    expect(workspaceRes.status).toBe(200);
+    expect(workspaceBody).toContain('data-lobu-attribution="public-page"');
+    expect(workspaceBody).toContain('https://lobu.ai/?utm_source=via_lobu&amp;utm_medium=public_page');
+    expect(workspaceBody).toContain('https://lobu.ai/mcp/?utm_source=via_lobu&amp;utm_medium=public_page');
+
+    const entityRes = await get('/public-contract-org/brand/acme-brand', {
+      headers: { Accept: 'text/html' },
+      env,
+    });
+    const entityBody = await entityRes.text();
+    expect(entityRes.status).toBe(200);
+    expect(entityBody).toContain('data-lobu-attribution="public-page"');
+
+    const missingRes = await get('/public-contract-org/brand/missing-brand', {
+      headers: { Accept: 'text/html' },
+      env,
+    });
+    const missingBody = await missingRes.text();
+    expect(missingRes.status).toBe(404);
+    expect(missingBody).not.toContain('data-lobu-attribution="public-page"');
+
+    const privateRes = await get('/private-contract-org', {
+      headers: { Accept: 'text/html' },
+      env,
+    });
+    const privateBody = await privateRes.text();
+    expect(privateBody).not.toContain('data-lobu-attribution="public-page"');
+  });
 });
