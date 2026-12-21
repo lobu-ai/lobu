@@ -330,6 +330,20 @@ describe("issue creation gate", () => {
     expect(
       plan([{ ...blocked, kind: "user", seen_24h: 25 }], [])[0]
     ).toMatchObject({ metadata: { priority: "low" } });
+    // One principal sweeping a dozen workspaces is not systemic reach.
+    const sweep = occ({
+      kind: "user",
+      max_orgs: RULES.criticalMinOrgs + 2,
+      max_users: 1,
+      seen_24h: 12,
+    });
+    expect(plan([sweep], [])[0]).toMatchObject({
+      metadata: { priority: "low" },
+    });
+    expect(plan([sweep], [])[0]).not.toHaveProperty("alert");
+    expect(plan([sweep], [issue({ priority: "critical" })])[0]).toMatchObject({
+      metadata: { priority: "low" },
+    });
   });
 
   test("still-qualified deferrals keep FIFO order ahead of a new burst", () => {
