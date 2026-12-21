@@ -41,6 +41,20 @@ describe('source retention', () => {
     expect((await capture(root)).sourceFiles.files['lib/value.ts']).toStartWith('// Changed comment');
   });
 
+  it('captures a dependency’s internal relative modules without retaining package implementation', async () => {
+    const files = {
+      'src/index.ts': `import value from 'fixture-package'; console.log(value);`,
+      'node_modules/fixture-package/package.json': '{"name":"fixture-package","version":"1.2.3","main":"index.js"}',
+      'node_modules/fixture-package/index.js': 'const inner = require("./inner.js"); module.exports = inner.value;',
+      'node_modules/fixture-package/inner.js': 'exports.value = 42;',
+    };
+    const root = project(files);
+    const result = await capture(root);
+    expect(result.sourceFiles.files).toEqual({ 'src/index.ts': files['src/index.ts'] });
+    expect(result.dependencies).toEqual({ 'fixture-package': '1.2.3' });
+    expect(result.code).toContain('42');
+  });
+
   it('rejects out-of-project imports, including symlinks, and sensitive project files', async () => {
     const outside = project({ 'private.ts': 'export default "secret";' });
     const root = project({ 'src/index.ts': `import value from './linked'; console.log(value);` });
