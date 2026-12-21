@@ -121,7 +121,10 @@ export async function handleCompleteWindow(
   captured?: true;
 }> {
   const sql = getDb();
-  const provenanceClientId = args.client_id ?? ctx.clientId ?? null;
+  // Provenance comes from the authenticated caller when there is one; a
+  // caller-supplied label is only a fallback for callers with no clientId and
+  // run_metadata.client_id must never smuggle an unverified client identity.
+  const provenanceClientId = ctx.clientId ?? args.client_id ?? null;
   const explicitProvenanceModel =
     typeof args.model === 'string' && args.model.trim() ? args.model : null;
   const provenanceMetadata: Record<string, unknown> =
@@ -135,6 +138,7 @@ export async function handleCompleteWindow(
   delete provenanceMetadata.preparation_sources;
   delete provenanceMetadata.preparation_task_run_id;
   delete provenanceMetadata.preparation_started_at;
+  delete provenanceMetadata.client_id;
   if (provenanceClientId) provenanceMetadata.client_id = provenanceClientId;
   // The run row is the identity; never duplicate its id inside run_metadata.
   delete provenanceMetadata.automation_run_id;
