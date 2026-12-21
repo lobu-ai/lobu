@@ -1,0 +1,4 @@
+# Untracked files copied from the source checkout into native BB worktrees
+# before .bb-env-setup.sh runs. Keep .env.local out: each worktree allocates its
+# own port pair in .bb-env-setup.sh instead of inheriting the source checkout's.
+.env
