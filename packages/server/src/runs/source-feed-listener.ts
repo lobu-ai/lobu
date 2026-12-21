@@ -1,11 +1,12 @@
-import { httpEgressAllowHostsEnv } from '@lobu/connector-worker/env';
+import { connectorRunEnv } from '@lobu/connector-worker/env';
 import { executeCompiledConnector } from '@lobu/connector-worker/executor/runtime';
 import { getDb, pgTextArray, pgBigintArray, type DbClient } from '../db/client';
 import { createSourceReadBridge } from '../lib/source-read-bridge';
 import { sourceRecoveryHash } from '../lib/browser-recovery';
 import { enqueueTasksInTransaction } from '../scheduled/task-scheduler';
 import { SOURCE_FEED_LISTENER_TASK } from '../scheduled/task-definitions';
-import { dbEgressConfig } from '../utils/cloud-mode';
+import { dbEgressConfig, isCloudMode } from '../utils/cloud-mode';
+import { findBundledConnectorFile } from '../utils/connector-catalog';
 import { resolveConnectorCodeForKey } from '../utils/ensure-connector-installed';
 import { computeCodeHash } from '../utils/compiler-core';
 import { mergeExecutionConfig, resolveExecutionAuth } from '../utils/execution-context';
@@ -190,7 +191,13 @@ export async function runSourceFeedListener(task: SourceFeedListenerTask): Promi
         credentials: auth.credentials,
         sessionState: auth.sessionState,
         httpAuth: auth.httpAuth,
-        env: { ...dbEgressConfig(), ...httpEgressAllowHostsEnv() },
+        env: {
+          ...connectorRunEnv({
+            organizationSupplied: findBundledConnectorFile(feed.connector_key) === null,
+            cloud: isCloudMode(),
+          }),
+          ...dbEgressConfig(),
+        },
       },
       hooks: {
         onHttpFetch: auth.onHttpFetch,
