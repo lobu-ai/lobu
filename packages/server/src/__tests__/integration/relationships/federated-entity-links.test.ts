@@ -406,8 +406,13 @@ describe('public source type identity across workspaces', () => {
     const hidden = async (caller: typeof account) => {
       const page = await caller.listLinks(anchor);
       expect(page).toMatchObject({ relationships: [], counts_by_type: [], relationship_failures: [], metadata: { has_more: false } });
-      await expect(caller.updateLink({ relationship_id, confidence: 0.1 })).rejects.toMatchObject(missing);
-      await expect(caller.unlink({ relationship_id })).rejects.toMatchObject(missing);
+      const absent = await caller.unlink({ relationship_id: 2147483647 }).then(
+        () => { throw new Error('Unlinked a nonexistent relationship'); }, (error: ToolUserError) => error,
+      );
+      expect(absent).toMatchObject(missing);
+      const indistinguishable = { ...missing, message: absent.message };
+      await expect(caller.updateLink({ relationship_id, confidence: 0.1 })).rejects.toMatchObject(indistinguishable);
+      await expect(caller.unlink({ relationship_id })).rejects.toMatchObject(indistinguishable);
     };
     const agent = await createTestAgent({ organizationId: reader.org.id, ownerUserId: user });
     for (const overrides of [{ scopedToOrg: true }, { agentId: agent.agentId }, { tokenType: 'pat' as const }, { grantedOrganizationIds: [reader.org.id] }]) {
@@ -423,6 +428,7 @@ describe('public source type identity across workspaces', () => {
     // Publishing a target must never publish the original author's private annotations.
     await db`UPDATE organization SET visibility = 'public' WHERE id = ${peer.org.id}`;
     await hidden(reader.owner.entities);
+    await expect(reader.owner.entities.unlink({ ...triple, relationship_id: edges[1] })).rejects.toMatchObject(missing);
     await expect(reader.owner.entities.link(triple)).rejects.toMatchObject(missing);
     expect(JSON.stringify(await reader.owner.entities.list({ entity_type: 'note' }))).not.toContain('Private item');
     const raw = await querySqlImpl({ sql: `SELECT id FROM entity_relationships WHERE id = ${relationship_id}` }, {}, ctx);

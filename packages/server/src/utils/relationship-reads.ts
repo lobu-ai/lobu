@@ -14,12 +14,12 @@ import { type DbClient, getDb, pgBigintArray, pgTextArray } from '../db/client';
 import { memberReadRole } from '../tools/access-control';
 import { MEMBER_ENTITY_TYPE_SLUG } from '../tools/constants';
 import type { ToolContext } from '../tools/registry';
-import { type EntityEndpoint, type ResolvedEntityReference, resolveEntityReference, SourceRecordReadError } from './entity-reference';
+import { type EntityEndpoint, type MutationSourceReads, type ResolvedEntityReference, resolveEntityReference, SourceRecordReadError } from './entity-reference';
 import { isCallerAbort } from './race-abort';
 import { ToolUserError } from './errors';
 import { buildEntityViewUrl } from '../tools/view-urls';
 import { canSeeMemberList } from './member-entity-type';
-import { PRIVATE_TARGET_SQL, RELATIONSHIP_CLAIMS_METADATA_KEY } from './relationship-claims';
+import { PRIVATE_TARGET_SQL, RELATIONSHIP_CLAIMS_METADATA_KEY, relationshipNotFound } from './relationship-claims';
 import { ACL_MANAGED_TYPE_SQL } from './relationship-validation';
 import { readSourceRecordLinks } from './source-record-reads';
 
@@ -164,13 +164,14 @@ type Candidate = RelationshipRow & { private_target: string | null };
 const CANDIDATE_SELECT = `${RELATIONSHIP_SELECT}, ${PRIVATE_TARGET_SQL} AS private_target`;
 
 async function readableRelationships(
+  sql: DbClient,
   rows: Candidate[],
   ctx: ToolContext,
   restrictions: EntityReadRestrictions,
   peers: RelationshipPeers,
-  failures?: RelationshipReadFailure[],
+  options: { failures: RelationshipReadFailure[] } | { mutation: MutationSourceReads },
 ): Promise<RelationshipRow[]> {
-  const sql = getDb();
+  const mutation = 'mutation' in options ? options.mutation : undefined;
   const deadline = AbortSignal.timeout(20_000);
   const signal = ctx.abortSignal ? AbortSignal.any([ctx.abortSignal, deadline]) : deadline;
   const sourceContext = { ...ctx, abortSignal: signal };
@@ -222,6 +223,8 @@ async function readableRelationships(
     return url;
   }
   function endpointUrl(id: RelationshipRow['from_entity_id'], resolved: ResolvedEntityReference | null) {
+    // Mutations consume names and IDs only. URL enrichment needs a separate slug lookup.
+    if (mutation) return undefined;
     if (resolved) return foreignUrl({ organizationId: resolved.organizationId, entity_type: resolved.entityType, slug: resolved.slug });
     const row = typeof id === 'number' ? allowed.get(id) : undefined;
     return row?.path_readable ? foreignUrl({ ...row, organizationId: String(row.organization_id) }) : undefined;
@@ -234,7 +237,7 @@ async function readableRelationships(
     if (!result) {
       const peer = target ? peers.get(target) : undefined;
       result = resolveEntityReference(id, type, peer ? { ...peer.ctx, abortSignal: signal } : sourceContext,
-        { restrictions: peer?.restrictions ?? restrictions });
+        { sql, mutation, restrictions: peer?.restrictions ?? restrictions });
       pending.set(key, result);
     }
     return result;
@@ -264,8 +267,8 @@ async function readableRelationships(
       const fatal = rejected.find(({ reason }) => !(reason instanceof ToolUserError) || (reason.httpStatus < 500 && !(reason instanceof SourceRecordReadError)));
       if (fatal) throw fatal.reason;
       const error: unknown = rejected[0].reason;
-      if (failures && error instanceof ToolUserError && (error.httpStatus >= 500 || error instanceof SourceRecordReadError)) {
-        failures.push({ relationship_id: row.id, code: error.code ?? 'UPSTREAM_UNAVAILABLE' });
+      if ('failures' in options && error instanceof ToolUserError && (error.httpStatus >= 500 || error instanceof SourceRecordReadError)) {
+        options.failures.push({ relationship_id: row.id, code: error.code ?? 'UPSTREAM_UNAVAILABLE' });
         return null;
       }
       throw error;
@@ -294,15 +297,17 @@ async function readableRelationships(
 
 export async function loadReadableRelationshipById(
   sql: DbClient, id: number, ctx: ToolContext, allowPrivate = false,
+  verified?: ReadonlyMap<string, string>,
 ) {
   const params: unknown[] = [ctx.organizationId, id];
   const peers = allowPrivate ? await relationshipPeers(ctx, sql) : new Map();
   const restrictions = peers.size ? await relationshipReadRestrictions(sql, ctx) : await entityReadRestrictions(sql, ctx);
   const readable = readableRelationshipSql(ctx, restrictions, params, { resolveSources: true, peers });
   const candidates = await sql.unsafe<Candidate>(`SELECT ${CANDIDATE_SELECT} ${readable} AND r.id = $2`, params);
-  const [row] = await readableRelationships(candidates, ctx, restrictions, peers);
-  if (!row) throw new ToolUserError('Relationship not found or not readable', 404);
-  return { row, privateTarget: candidates[0].private_target };
+  const mutation: MutationSourceReads = verified ? { verify: verified } : { capture: new Map() };
+  const [row] = await readableRelationships(sql, candidates, ctx, restrictions, peers, { mutation });
+  if (!row) throw relationshipNotFound();
+  return { row, privateTarget: candidates[0].private_target, sources: 'verify' in mutation ? mutation.verify : mutation.capture };
 }
 
 export async function readAuthoredRelationshipPage(
@@ -346,7 +351,8 @@ export async function readAuthoredRelationshipPage(
     params.push(cursor.after);
     conditions.push(`r.id > $${params.length}`);
   }
-  const raw = cursor.localDone ? [] : await getDb().unsafe<Candidate>(`
+  const sql = getDb();
+  const raw = cursor.localDone ? [] : await sql.unsafe<Candidate>(`
     SELECT ${CANDIDATE_SELECT} ${readable}
     AND ${conditions.join(' AND ')}
     ORDER BY ${isSource ? 'r.id ASC' : 'r.created_at DESC'}
@@ -354,7 +360,7 @@ export async function readAuthoredRelationshipPage(
   `, params);
   const candidates = raw.slice(0, limit);
   const failures: RelationshipReadFailure[] = [];
-  const relationships = await readableRelationships(candidates, ctx, restrictions, peers, failures);
+  const relationships = await readableRelationships(sql, candidates, ctx, restrictions, peers, { failures });
   const counts = new Map<string, RelationshipCountByType>();
   for (const row of relationships) {
     const count = counts.get(row.relationship_type_slug) ?? {

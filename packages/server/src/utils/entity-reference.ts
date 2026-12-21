@@ -42,11 +42,15 @@ export interface ResolvedEntityReference extends EntityEndpoint {
   privateTarget?: string;
 }
 
+/** Only for the two reads of one mutation. Never hold a write connection
+ * while a live source needs its own read-only transaction. */
+export type MutationSourceReads = { capture: Map<string, string> } | { verify: ReadonlyMap<string, string> };
+
 export async function resolveEntityReference(
   id: number | string,
   entityType: string | number | undefined,
   ctx: ToolContext,
-  options: { readSource?: boolean; restrictions?: EntityReadRestrictions; sql?: DbClient } = {},
+  options: { readSource?: boolean; restrictions?: EntityReadRestrictions; sql?: DbClient; mutation?: MutationSourceReads } = {},
 ): Promise<ResolvedEntityReference> {
   const sql = options.sql ?? getDb();
   const restrictions = options.restrictions ?? await entityReadRestrictions(sql, ctx);
@@ -103,10 +107,11 @@ export async function resolveEntityReference(
   // Check connection visibility before cancellation or source errors can be
   // disclosed as a failed relationship. Row-level visibility still belongs to
   // the live exact read below; no source key is disclosed without that read.
+  let connectionVersion: string | undefined;
   if (row.backing_source) {
     const visibility = isAdminOrOwnerRole(readContext.memberRole) ? sql``
       : sql`${sql.unsafe(compileConnectionRowVisibility(authzScopeFromToolContext(readContext), 'connections'))}`;
-    const visible = await sql`SELECT device_worker_id FROM connections WHERE organization_id = ${readContext.organizationId}
+    const visible = await sql`SELECT device_worker_id, id, updated_at::text AS version FROM connections WHERE organization_id = ${readContext.organizationId}
       AND slug = ${row.backing_source} AND deleted_at IS NULL AND status = 'active' ${visibility}`;
     // A member's paired device is never read for a caller without workspace
     // access (a public visitor or reply-only chat), the same rule as device feeds.
@@ -114,6 +119,18 @@ export async function resolveEntityReference(
       && decideDeviceAccess(chatAccessOfToolContext(readContext)) !== 'run')) {
       throw new ToolUserError('Source connection not found or not readable', 404);
     }
+    connectionVersion = `${visible[0].id}:${visible[0].version}`;
+  }
+  // Reapply type and connection permissions above on the locked read. Reuse
+  // only a name verified under this same contract, address and read scope.
+  const mutation = options.mutation;
+  const binding = mutation ? JSON.stringify([ref.organizationId, ref.typeId, id, ref.sourceContract,
+    connectionVersion, readContext.userId, readContext.memberRole, readContext.appPrincipalId,
+    readContext.agentId, readContext.actingAutomationId]) : '';
+  if (mutation && 'verify' in mutation) {
+    const name = mutation.verify.get(binding);
+    if (name === undefined) throw new ToolUserError('Source record not found or not readable', 404);
+    return { ...ref, name };
   }
   let result: Awaited<ReturnType<typeof queryDerivedEntityView>>;
   try {
@@ -136,7 +153,9 @@ export async function resolveEntityReference(
   const matches = result.rows.filter(candidate => recordKey(candidate, keyColumn) === id);
   if (matches.length === 0) throw new ToolUserError('Source record not found or not readable', 404);
   if (matches.length !== 1) throw new ToolUserError('The declared record key is not unique', 409);
-  return { ...ref, name: derivedRowName(matches[0], id), metadata: matches[0] };
+  const name = derivedRowName(matches[0], id);
+  mutation?.capture.set(binding, name);
+  return { ...ref, name, metadata: matches[0] };
 }
 
 /** A foreign published record is read as a public visitor, never with the
