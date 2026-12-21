@@ -17,6 +17,8 @@
 # Automation (idempotent — re-running on an existing worktree refreshes .env
 # and .env.local only):
 #   1. Creates a lobu worktree at .claude/worktrees/<name> on branch feat/<name>.
+#      Inside a BB-managed worktree, keeps the current worktree instead of
+#      nesting another hidden worktree under the main checkout.
 #   2. Initializes packages/owletto submodule on a real named branch feat/<name>
 #      (never detached HEAD — fixes the "we keep losing changes" bug).
 #   3. Runs `bun install` after submodule init (avoids the bun.lock prune bug),
@@ -27,6 +29,9 @@
 #      with other worktrees and the main repo (which defaults to 8787 / 8118).
 #   6. Drops a .task marker file at the worktree root so `git worktree list`
 #      can distinguish human task-worktrees from agent-* isolation worktrees.
+#
+# Native BB Worktree environments run .bb-env-setup.sh, which shares these
+# package, submodule, .env, and port steps through scripts/lib/worktree-setup.sh.
 #
 # Optional shell-function sugar — `make task-setup` does the setup, then you
 # still have to `cd <path> && claude` by hand. If you want one command that
@@ -116,11 +121,23 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # be in — landing the worktree under the caller's cwd instead of the repo
 # root. The absolute form makes the resolution invariant.
 repo="$(dirname "$(git -C "$script_dir" rev-parse --path-format=absolute --git-common-dir)")"
+# shellcheck source=scripts/lib/worktree-setup.sh
+. "$script_dir/lib/worktree-setup.sh"
+
+current_top="$(git -C "$script_dir" rev-parse --show-toplevel)"
 worktree_dir="$repo/.claude/worktrees/$name"
 branch="feat/$name"
+task_name="$name"
 
 refresh_only=0
-if [[ -d "$worktree_dir" ]]; then
+if lobu_is_bb_managed_worktree "$current_top" "$repo"; then
+  worktree_dir="$current_top"
+  branch="$(git -C "$worktree_dir" symbolic-ref --quiet --short HEAD || true)"
+  task_name="${branch##*/}"
+  [[ -n "$task_name" ]] || task_name="$name"
+  echo "→ already inside a BB-managed worktree: $worktree_dir (keeping it; not creating a nested worktree)"
+  refresh_only=1
+elif [[ -d "$worktree_dir" ]]; then
   echo "→ worktree exists; refreshing .env + .env.local only"
   refresh_only=1
 fi
@@ -142,86 +159,16 @@ if [[ $refresh_only -eq 0 ]]; then
     (cd "$repo" && git worktree add "$worktree_dir" -b "$branch" origin/main)
   fi
 
-  echo "→ preparing packages/owletto submodule on $branch (real branch, not detached)"
-  (cd "$worktree_dir" && git submodule update --init packages/owletto)
-  # Branch from the submodule HEAD (the SHA the parent pins), NOT origin/main —
-  # the pin and origin/main can differ, and using origin/main here would
-  # silently bump the submodule pointer in the new worktree.
-  (
-    cd "$worktree_dir/packages/owletto"
-    git fetch origin --quiet
-    if git rev-parse --verify "origin/$branch" >/dev/null 2>&1; then
-      git switch -c "$branch" --track "origin/$branch"
-    elif git show-ref --verify --quiet "refs/heads/$branch"; then
-      git switch "$branch"
-    else
-      git switch -c "$branch" HEAD
-    fi
-  )
-
-  echo "→ bun install"
-  (cd "$worktree_dir" && bun install)
-
-  # Server unit modules import `@lobu/connector-worker/compile`, whose workspace
-  # export points at generated `dist/compile/index.js`. A fresh worktree has no
-  # dist, so `bun install` alone leaves the suite unrunnable — and it fails as
-  # "Cannot find module '@lobu/connector-worker/compile'", which reads like a
-  # missing DEPENDENCY rather than a missing BUILD. That misdirection is the
-  # whole cost: CI runs this same command before its own `bun test` ("Build
-  # package graph for unit-test runtime resolution"), so CI stayed green while
-  # every new worktree did not. ~10s, so it rides along rather than hiding
-  # behind a flag.
-  echo "→ building package graph (needed by the server unit suite)"
-  (cd "$worktree_dir" && node scripts/build-packages.mjs --skip-applications)
+  lobu_prepare_owletto_submodule "$worktree_dir" "$branch"
+  lobu_install_and_build_packages "$worktree_dir"
 fi
 
-if [[ -f "$repo/.env" ]]; then
-  cp "$repo/.env" "$worktree_dir/.env"
-  echo "→ copied .env from main repo"
-else
-  echo "warning: no .env in $repo — worktree will lack secrets" >&2
-fi
+lobu_copy_env "$repo" "$worktree_dir"
+lobu_write_env_local "$repo" "$worktree_dir" "$task_name"
+port="$(awk -F= '/^PORT=/{print $2; exit}' "$worktree_dir/.env.local" | tr -d '[:space:]')"
+proxy="$(awk -F= '/^WORKER_PROXY_PORT=/{print $2; exit}' "$worktree_dir/.env.local" | tr -d '[:space:]')"
 
-highest_port=8787
-highest_proxy=8118
-shopt -s nullglob
-for env_local in "$repo"/.claude/worktrees/*/.env.local; do
-  [[ "$env_local" == "$worktree_dir/.env.local" ]] && continue
-  p="$(awk -F= '/^PORT=/{print $2; exit}' "$env_local" | tr -d '[:space:]')"
-  q="$(awk -F= '/^WORKER_PROXY_PORT=/{print $2; exit}' "$env_local" | tr -d '[:space:]')"
-  [[ -n "$p" && "$p" =~ ^[0-9]+$ && "$p" -gt "$highest_port" ]] && highest_port="$p"
-  [[ -n "$q" && "$q" =~ ^[0-9]+$ && "$q" -gt "$highest_proxy" ]] && highest_proxy="$q"
-done
-shopt -u nullglob
-
-if [[ -f "$worktree_dir/.env.local" ]] \
-   && existing_port="$(awk -F= '/^PORT=/{print $2; exit}' "$worktree_dir/.env.local" | tr -d '[:space:]')" \
-   && [[ "$existing_port" =~ ^[0-9]+$ ]]; then
-  port="$existing_port"
-  proxy="$(awk -F= '/^WORKER_PROXY_PORT=/{print $2; exit}' "$worktree_dir/.env.local" | tr -d '[:space:]')"
-  [[ "$proxy" =~ ^[0-9]+$ ]] || proxy=$((highest_proxy + 1))
-else
-  port=$((highest_port + 1))
-  proxy=$((highest_proxy + 1))
-fi
-
-# PUBLIC_GATEWAY_URL must match this worktree's PORT. The
-# copied .env pins them to the default port (8787); without overriding them the
-# server hands the SPA absolute sse/messages URLs on the wrong port, so the chat
-# silently fails ("Failed to fetch") in every non-default-port worktree. .env.local
-# is sourced after .env, so these win.
-#
-# …/lobu is the Agent API mount (wrapper.route("/lobu", lobuApp)), not the SPA.
-# The browser app is pathless at http://127.0.0.1:$port .
-cat > "$worktree_dir/.env.local" <<EOF
-PORT=$port
-WORKER_PROXY_PORT=$proxy
-PUBLIC_GATEWAY_URL=http://127.0.0.1:$port/lobu
-LOBU_TASK_NAME=$name
-EOF
-echo "→ .env.local: PORT=$port WORKER_PROXY_PORT=$proxy PUBLIC_GATEWAY_URL=http://127.0.0.1:$port/lobu (API; SPA is pathless at :$port)"
-
-echo "$name" > "$worktree_dir/.task"
+printf '%s\n' "$task_name" > "$worktree_dir/.task"
 
 # Optionally register the worktree as a Lobu CLI context so the Mac menubar can
 # spawn `lobu run` for it (lifecycle: managed) against the worktree's source.
