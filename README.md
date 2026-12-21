@@ -9,6 +9,8 @@
 
 The work stays; your agents can change.
 
+Jira says Tuesday. Slack says Thursday. [Watch how Lobu helps two agents agree on a launch date](https://youtu.be/0L3WC-KIVnY) (90 seconds).
+
 ## Quickstart
 
 Connect Lobu to the agent you already use:
@@ -23,13 +25,13 @@ Codex, OpenCode, and any MCP client work the same way; the hosted endpoint is `h
 
 No Lobu agent runtime or `lobu.config.ts` is required for this path. Setup guides: [Claude Code](https://lobu.ai/connect-from/claude-code/) · [ChatGPT](https://lobu.ai/connect-from/chatgpt/) · [Codex](https://lobu.ai/connect-from/codex/) · [Grok](https://lobu.ai/connect-from/grok/) · [all clients](https://lobu.ai/mcp/).
 
-Building a Lobu project? Install the starter skill into your coding agent:
+Building a Lobu project? Install the starter [skill](https://lobu.ai/getting-started/skills/) into your coding agent:
 
 ```bash
 npx skills add lobu-ai/lobu --skill lobu
 ```
 
-It teaches Claude Code, Cursor, Codex, OpenCode, or OpenClaw the project layout, config API, agent files, connectors, memory, Automations, and evals.
+It teaches Claude Code, Cursor, Codex, OpenCode, or OpenClaw the project layout, config API, connectors, memory, Automations, and evals.
 
 To self-host locally with embedded Postgres (web UI on `:8787`):
 
@@ -53,13 +55,13 @@ https://github.com/user-attachments/assets/26e6329a-1bc6-4480-8e57-e9388e38dde9
 
 ## What Lobu does
 
-- **Connectors — connect anything.** OAuth apps, SQL or REST APIs, webhooks, devices, and agent-written TypeScript connectors feed one append-only event log. Every record keeps its source and time.
-- **Governance — choose what runs, waits, or stops.** Give each action a mode — Auto, Log only, Check, Ask first, or Block — for the whole workspace, one app, or one agent. Identity, permissions, credential brokering, and audit stay server-side.
-- **Ontology — define how your records fit together.** Declare entity types, relationships, event kinds, segments, metrics, and dimensions once in `lobu.config.ts`. Corrections supersede old facts without erasing history or provenance.
-- **Automations — run work that survives a crash.** Schedules, webhooks, or connector events start a run. Checkpoints and leases resume a stopped run from its last saved result instead of repeating work.
-- **Apps — build React apps on shared records.** Authorized agents create React views for workspaces, records, or events and organize them in the sidebar. Every view uses the viewer's own permissions.
+- **[Connectors](https://lobu.ai/connectors/) — connect anything.** OAuth apps, SQL/REST APIs, webhooks, devices, and agent-written connectors feed one append-only log with source and time.
+- **[Governance](https://lobu.ai/guides/policies/) — choose what runs, waits, or stops.** Set each action to Auto, Log only, Check, Ask first, or Block per workspace, app, or agent; permissions and audit stay server-side.
+- **[Ontology](https://lobu.ai/ontology-for-ai-agents/) — define how records fit together.** Declare entities, relationships, event kinds, segments, metrics, and dimensions once in `lobu.config.ts`; corrections keep history and provenance.
+- **[Automations](https://lobu.ai/getting-started/automations/) — run work that survives a crash.** Schedules, webhooks, or connector events start a run; checkpoints and leases resume without repeating work.
+- **[Apps](https://lobu.ai/developers/#architecture-node-apps-views) — build React views on shared records.** Agents create workspace, record, and event views in the sidebar, each using the viewer's permissions.
 
-Every authorized MCP client — ChatGPT, Claude, Codex, or your own runtime — reads and writes the same state according to its grants.
+Authorized MCP clients — ChatGPT, Claude, Codex, or your own runtime — read and write the same state according to their grants.
 
 ```mermaid
 flowchart TD
@@ -127,7 +129,7 @@ export default defineConfig({
 });
 ```
 
-Apply the schema with `npx @lobu/cli@latest apply`. A correction to `Company:Acme` supersedes the old value while keeping the earlier event, source, and time available as evidence. Authorized agents can query the same entity and `paidRevenue` definition over MCP, or through `client.entities.list()` in the SDK. The [config reference](https://lobu.ai/reference/lobu-config/) documents every field, and the [ontology conformance suite](https://github.com/lobu-ai/agent-memory-benchmark#native-ontology-conformance) checks typed records, relationship endpoints, corrections, and Automations against a running install.
+Apply it with `npx @lobu/cli@latest apply`. A correction to `Company:Acme` supersedes the old value but keeps the earlier event, source, and time as evidence. See the [config reference](https://lobu.ai/reference/lobu-config/) and [ontology conformance suite](https://github.com/lobu-ai/agent-memory-benchmark#native-ontology-conformance); authorized agents query the same definitions over MCP or the SDK.
 
 ## Benchmarks and evals
 
@@ -174,9 +176,9 @@ MCP tools and typed SDK operations share the server-side tool registry and acces
 
 ## More of what ships
 
-- **Channels:** Slack, Telegram, WhatsApp, Discord, Teams, Google Chat, the Lobu web app, and a REST API. Conversations stay separate while reading the same authorized context.
-- **Optional execution:** Lobu can run agents with a lightweight shell (`just-bash`) or connect remote sandbox providers such as Vercel Sandbox for stronger isolation. Shared context and delegation over MCP do not require Lobu to execute code for the calling agent.
-- **Optional device connections:** The [Lobu for Mac](https://github.com/lobu-ai/lobu/releases/latest/download/Lobu.dmg) and Chrome apps connect device and browser sources to Lobu. They are free to use but not open source; the Lobu engine is Apache-2.0 open source.
+- **[Channels](https://lobu.ai/connectors/chat/):** Slack, Telegram, WhatsApp, Discord, Teams, Google Chat, the Lobu web app, and a REST API. Conversations stay separate while reading the same authorized context.
+- **[Optional execution](https://lobu.ai/getting-started/architecture/):** Run agents with a lightweight shell (`just-bash`) or connect remote sandbox providers such as Vercel Sandbox. MCP context and delegation do not require Lobu to execute code for the calling agent.
+- **Optional device connections:** [Lobu for Mac](https://github.com/lobu-ai/lobu/releases/latest/download/Lobu.dmg) and Chrome connect device and browser sources. They are free to use but not open source; the Lobu engine is Apache-2.0.
 
 ## Self-host or use Lobu Cloud
 
@@ -186,9 +188,9 @@ Start with [Getting started](https://lobu.ai/getting-started/), [Architecture an
 
 ## Security and privacy
 
-Permissions and audit stay on Lobu's gateway. Lobu handles provider and connector credentials, OAuth and token refresh, and third-party API proxying. Workers receive scoped placeholders or short-lived provider-derived access, never durable stored credentials. Connector actions follow organization approval policies, and connected data remains organization-scoped.
+Permissions, credentials, approvals, and audit stay on Lobu's gateway. Workers receive scoped placeholders or short-lived, provider-derived access, never durable stored credentials, and connector actions follow organization approval policies.
 
-The embedded `just-bash` execution mode is a policy and convenience boundary, not a VM for hostile code. Use a remote sandbox provider when the workload needs stronger isolation. Read the [security guide](https://lobu.ai/guides/security/) and [threat model](docs/SECURITY.md).
+The embedded `just-bash` mode is a convenience boundary, not a VM for hostile code — use a remote sandbox for that. Read the [security guide](https://lobu.ai/guides/security/) and [threat model](docs/SECURITY.md).
 
 ## Contributing
 
