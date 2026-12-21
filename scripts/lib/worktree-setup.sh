@@ -24,8 +24,7 @@ lobu_is_bb_managed_worktree() {
 }
 
 lobu_prepare_owletto_submodule() {
-  local worktree_dir="$1" branch="$2" pinned
-  pinned="$(git -C "$worktree_dir" rev-parse HEAD:packages/owletto)"
+  local worktree_dir="$1" branch="$2" pinned_commit
   echo "→ preparing packages/owletto submodule on $branch (real branch, not detached)"
   (cd "$worktree_dir" && git submodule update --init packages/owletto)
   # Branch from the submodule HEAD (the SHA the parent pins), NOT origin/main —
@@ -33,20 +32,18 @@ lobu_prepare_owletto_submodule() {
   # silently bump the submodule pointer in the new worktree.
   (
     cd "$worktree_dir/packages/owletto" || exit 1
+    pinned_commit="$(git rev-parse HEAD)"
     git fetch origin --quiet
     if git show-ref --verify --quiet "refs/heads/$branch"; then
       git switch "$branch"
-      # A warm BB worktree reuses the submodule branch created at the previous
-      # pin. Fast-forward it to the parent's updated gitlink when it has no
-      # commits beyond that pin; otherwise keep the branch's commits.
-      if [[ "$(git rev-parse HEAD)" != "$pinned" ]] && git merge-base --is-ancestor HEAD "$pinned"; then
-        git merge --ff-only "$pinned"
-      fi
     elif git rev-parse --verify "origin/$branch" >/dev/null 2>&1; then
       git switch -c "$branch" --track "origin/$branch"
     else
       git switch -c "$branch" HEAD
     fi
+    # A warm environment's branch can still point at the previous parent pin.
+    # Advance it without discarding task commits; fail if the histories diverge.
+    git merge --ff-only "$pinned_commit"
   )
 }
 
@@ -84,7 +81,7 @@ lobu_write_env_local() {
   local repo="$1" worktree_dir="$2"
   local task_name="${3:-$(basename "$worktree_dir")}"
   local highest_port=8787 highest_proxy=8118
-  local env_local dir worktree_real line candidate p q port proxy existing_port escaped_task_name
+  local env_local dir worktree_real line candidate p q port proxy existing_port
   local -a env_locals=("$repo/.env.local")
 
   while IFS= read -r line; do
@@ -131,12 +128,11 @@ lobu_write_env_local() {
   # The browser app is pathless at http://127.0.0.1:$port .
   # .env.local is sourced by scripts/dev-native.sh, so serialize branch-derived
   # names as shell data rather than interpolating them as code.
-  printf -v escaped_task_name '%q' "$task_name"
   cat > "$worktree_dir/.env.local" <<EOF
 PORT=$port
 WORKER_PROXY_PORT=$proxy
 PUBLIC_GATEWAY_URL=http://127.0.0.1:$port/lobu
-LOBU_TASK_NAME=$escaped_task_name
 EOF
+  printf 'LOBU_TASK_NAME=%q\n' "$task_name" >> "$worktree_dir/.env.local"
   echo "→ .env.local: PORT=$port WORKER_PROXY_PORT=$proxy PUBLIC_GATEWAY_URL=http://127.0.0.1:$port/lobu (API; SPA is pathless at :$port)"
 }
