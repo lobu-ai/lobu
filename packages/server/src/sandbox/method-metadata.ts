@@ -176,7 +176,7 @@ export default async (_ctx, client) => {
 	},
 	"entities.link": {
 		summary:
-			"Create a relationship between two entities. Identity-purpose relationships associate retained records; applied, queued approval, suppressed, and preview results are distinct. Needs the two entity IDs AND a relationship TYPE that already exists — if the relationship type is new, call `entitySchema.createRelType` first; list existing ones with `entitySchema.listRelTypes()`. (`entitySchema.addRule` does NOT create a type; it restricts the allowed source/target entity-type pairs on a type that already exists.)",
+			"Create a relationship between two entities. Account OAuth can target a granted private workspace with a stored ID or a numeric type ID plus a stable source key. Only the authoring workspace lists the link, and both records must remain readable. Identity-purpose relationships associate retained records; applied, queued approval, suppressed, and preview results are distinct. Needs the two entity IDs AND a relationship TYPE that already exists — if the relationship type is new, call `entitySchema.createRelType` first; list existing ones with `entitySchema.listRelTypes()`. (`entitySchema.addRule` does NOT create a type; it restricts the allowed source/target entity-type pairs on a type that already exists.)",
 		access: "write",
 		signature:
 			"entities.link(input: { from_entity_id: number | string; from_entity_type?: string | number; to_entity_id: number | string; to_entity_type?: string | number; relationship_type_slug: string; source?: 'ui' | 'llm' | 'feed' | 'api'; confidence?: number; metadata?: object; dry_run?: boolean }): Promise<unknown>",

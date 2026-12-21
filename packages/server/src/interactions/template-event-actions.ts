@@ -422,6 +422,7 @@ type ViewActionLinkUpdates = NonNullable<ViewActionDecl["updatesLink"]>;
 
 interface ViewLinkWriteTarget {
 	relationshipId: number;
+	sources: ReadonlyMap<string, string>;
 	set: Record<string, unknown>;
 	entityIds: number[];
 	declaration: ViewActionLinkUpdates;
@@ -452,14 +453,14 @@ async function resolveViewLinkWriteTarget(params: InvokeViewActionParams, view: 
 	const set = { ...value.set as Record<string, unknown> };
 	if (Object.keys(set).some(field => !declaration.fields.includes(field))) throw new ToolUserError("Action does not declare these relationship fields", 403);
 	const db = getDb();
-	const { row } = await loadReadableRelationshipById(db, id, params.caller.ctx);
+	const { row, sources } = await loadReadableRelationshipById(db, id, params.caller.ctx);
 	checkViewLinkTarget(view, declaration, row);
-	return { relationshipId: id, set, declaration, entityIds: [row.from_entity_id, row.to_entity_id].filter((id): id is number => typeof id === "number") };
+	return { relationshipId: id, sources, set, declaration, entityIds: [row.from_entity_id, row.to_entity_id].filter((id): id is number => typeof id === "number") };
 }
 
 async function applyViewLinkWrite(tx: DbClient, params: InvokeViewActionParams, view: StoredView, target: ViewLinkWriteTarget): Promise<ViewWrite> {
 	const updated = await updateRelationship({ action: "update_link", relationship_id: target.relationshipId, set: target.set, expected: params.expected }, params.caller!.ctx, {
-		sql: tx, check: row => checkViewLinkTarget(view, target.declaration, row),
+		sql: tx, sources: target.sources, check: row => checkViewLinkTarget(view, target.declaration, row),
 	});
 	return { result: { applied: { relationship_id: target.relationshipId, fields: Object.fromEntries(Object.keys(target.set).map(field => [field, updated.relationship.metadata?.[field] ?? null])) } } };
 }

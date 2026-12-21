@@ -23,6 +23,11 @@ export const MANUAL_RELATIONSHIP_CLAIM_KEY = 'manual';
 export const PRIVATE_TARGET_SQL = `r.metadata #>> '{${RELATIONSHIP_CLAIMS_METADATA_KEY},${MANUAL_RELATIONSHIP_CLAIM_KEY},private_target}'`;
 export const IDENTITY_DECISION_METADATA_KEY = '_lobu_identity_decision';
 
+/** Missing and withheld rows must be indistinguishable, including by error text. */
+export function relationshipNotFound() {
+  return new ToolUserError('No relationship found', 404);
+}
+
 export interface ConnectorRelationshipDeclaration {
   type: string;
   from: string;
@@ -398,14 +403,14 @@ export async function retractManualRelationshipClaim(
     FOR UPDATE OF r
   `;
   const row = rows[0];
-  if (!row) throw new ToolUserError(`Relationship ${params.relationshipId} not found`, 404);
+  if (!row) throw relationshipNotFound();
   assertNotAclManagedEdge(
     { slug: row.relationship_type_slug, purpose: row.relationship_type_purpose },
     'unlink'
   );
   const isPrivate = !!record(claimsFromMetadata(row.metadata)?.[MANUAL_RELATIONSHIP_CLAIM_KEY])?.private_target;
   if (isPrivate) {
-    if (!params.authorizePrivate) throw new ToolUserError('Relationship not found or not readable', 404);
+    if (!params.authorizePrivate) throw relationshipNotFound();
     await params.authorizePrivate();
   }
   assertManualRelationshipMutationAllowed(row, 'unlinked');

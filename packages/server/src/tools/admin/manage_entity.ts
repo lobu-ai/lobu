@@ -125,6 +125,7 @@ import {
 	PRIVATE_TARGET_SQL,
 	RELATIONSHIP_CLAIMS_METADATA_KEY,
 	relationshipMetadataWithoutClaims,
+	relationshipNotFound,
 	retractManualRelationshipClaim,
 } from "../../utils/relationship-claims";
 import {
@@ -1489,7 +1490,7 @@ async function lockEdgeForMutation(
     FOR UPDATE OF r
   `;
 	if (rows.length === 0) {
-		throw new ToolUserError(`Relationship ${relationshipId} not found`, 404);
+		throw relationshipNotFound();
 	}
 	if (String(rows[0].organization_id) !== organizationId) {
 		throw new ToolUserError(
@@ -1586,7 +1587,7 @@ async function lockPrivateRelationshipAccess(tx: DbClient, ctx: ToolContext, pee
       AND to_regprocedure('public.lobu_member_sql_relationship_visible(integer)') IS NOT NULL
     ORDER BY o.id FOR SHARE OF m, o
   `;
-  if (rows.length !== 2) throw new ToolUserError('Relationship not found or not readable', 404);
+  if (rows.length !== 2) throw relationshipNotFound();
   await tx`SELECT set_config('lobu.private_relationship_target', ${peer}, true)`;
 }
 
@@ -1619,9 +1620,11 @@ export async function linkRelationship(
     : await entityReadRestrictions(sql, ctx, await actingPrincipalFor(args, ctx, sql));
   let [from, to] = await Promise.all([
     resolveEntityReference(args.from_entity_id, args.from_entity_type, ctx, { restrictions, sql }),
-    // Keep creation local/public until every replica can filter private claims.
-    resolveEntityReference(args.to_entity_id, args.to_entity_type, ctx, { restrictions, sql }),
+    resolveRelationshipTarget(args.to_entity_id, args.to_entity_type, ctx, {
+      restrictions, sql, peers: allowPrivate ? undefined : new Map(),
+    }),
   ]);
+  if (to.privateTarget && from.entityType.startsWith('$')) throw new ToolUserError('Entity not found or not readable', 404);
   if (from.organizationId !== ctx.organizationId) throw new ToolUserError('Source entity must belong to your workspace', 403);
   if (compareEntityEndpoints(from, to) === 0) throw new ToolUserError('Self-referencing relationships are not allowed', 400);
   await validateTypeRule(Number(relType.id), from.entityId ?? 0, to.entityId ?? 0, sql,
@@ -1636,6 +1639,7 @@ export async function linkRelationship(
   const confidence = args.confidence ?? (source === 'ui' || source === 'api' ? 1 : null);
   const mutate = async (tx: DbClient) => {
     await lockOrganizationForSemanticEvent(tx, ctx.organizationId);
+    if (to.privateTarget) await lockPrivateRelationshipAccess(tx, ctx, to.privateTarget);
     await lockEndpointTypes(tx, [from, to]);
     if (view?.acyclic) {
       if (relType.is_symmetric || from.entityId == null || to.entityId == null) {
@@ -1662,18 +1666,11 @@ export async function linkRelationship(
       fromEntityTypeId: from.sourceTypeId, fromSourceKey: from.sourceKey,
       toEntityTypeId: to.sourceTypeId, toSourceKey: to.sourceKey,
       relationshipTypeId: Number(relType.id), metadata: args.metadata ?? null,
-      confidence, source, createdBy: ctx.userId,
+      confidence, source, createdBy: ctx.userId, privateTarget: to.privateTarget,
     });
-    if (!asserted.claimAdded) {
-      // A previously private target may now be published. Never disclose a
-      // hidden manual claim through the duplicate response.
-      if (to.organizationId !== ctx.organizationId) {
-        await loadReadableRelationshipById(tx, asserted.id, ctx, allowPrivate);
-      }
-      throw new ToolUserError('An active relationship of this type already exists between these entities', 409);
-    }
+    if (!asserted.claimAdded) return asserted.id;
     const rows = await tx.unsafe<RelationshipRow>(`SELECT ${RELATIONSHIP_SELECT} ${RELATIONSHIP_JOINS} WHERE r.id = $1`, [asserted.id]);
-    await insertEdgeChangeEventInTransaction({
+    if (!to.privateTarget) await insertEdgeChangeEventInTransaction({
       organizationId: ctx.organizationId, relationshipId: asserted.id,
       fromEntityId: from.entityId, toEntityId: to.entityId,
       fromEntityTypeId: from.sourceTypeId, toEntityTypeId: to.sourceTypeId,
@@ -1685,6 +1682,14 @@ export async function linkRelationship(
     return { ...rows[0], from_entity_name: from.name, to_entity_name: to.name };
   };
   const relationship = view ? await mutate(view.sql) : await sql.begin(mutate);
+  if (typeof relationship === 'number') {
+    // ON CONFLICT did nothing. Release the write connection before checking
+    // whether a published target still has a private claim.
+    if (!to.privateTarget && to.organizationId !== ctx.organizationId) {
+      await loadReadableRelationshipById(sql, relationship, ctx, allowPrivate);
+    }
+    throw new ToolUserError('An active relationship of this type already exists between these entities', 409);
+  }
   return { action: 'link', relationship };
 }
 
@@ -1718,13 +1723,16 @@ async function resolveRelationshipId(args: EdgeAddress, ctx: ToolContext, action
   const params: unknown[] = [ctx.organizationId, Number(relType.id)];
   const forward = `${endpointPredicate('from', from, params)} AND ${endpointPredicate('to', to, params)}`;
   const reverse = relType.is_symmetric ? ` OR (${endpointPredicate('from', to, params)} AND ${endpointPredicate('to', from, params)})` : '';
-  const rows = await getDb().unsafe<{ id: number }>(`
-    SELECT r.id FROM entity_relationships r
+  const rows = await getDb().unsafe<{ id: number; private_target: string | null }>(`
+    SELECT r.id, ${PRIVATE_TARGET_SQL} AS private_target FROM entity_relationships r
     WHERE r.organization_id = $1 AND r.relationship_type_id = $2 AND r.deleted_at IS NULL
       AND ((${forward})${reverse}) ORDER BY r.id LIMIT 1`, params);
-  if (!rows[0]) throw new ToolUserError(`No relationship of type "${args.relationship_type_slug}" between the specified entities`, 404);
+  if (!rows[0]) throw relationshipNotFound();
   const resolved = Number(rows[0].id);
-  if (namedId && namedId !== resolved) throw new ToolUserError('relationship_id and endpoints disagree; pass one or the other', 400);
+  if (namedId && namedId !== resolved) {
+    if (rows[0].private_target) await loadReadableRelationshipById(getDb(), resolved, ctx, true);
+    throw new ToolUserError('relationship_id and endpoints disagree; pass one or the other', 400);
+  }
   return resolved;
 }
 
@@ -1735,22 +1743,26 @@ async function handleUnlink(
 	const relationshipId = await resolveRelationshipId(args, ctx, "unlink");
 
   const sql = getDb();
-  const [identity] = await sql`
-    SELECT r.from_entity_id, r.to_entity_id, r.relationship_type_id, t.slug FROM entity_relationships r
+  const [edge] = await sql`
+    SELECT r.from_entity_id, r.to_entity_id, r.relationship_type_id, t.slug, t.purpose,
+      ${sql.unsafe(PRIVATE_TARGET_SQL)} AS private_target FROM entity_relationships r
     JOIN entity_relationship_types t ON t.id = r.relationship_type_id
-    WHERE r.id = ${relationshipId} AND r.organization_id = ${ctx.organizationId} AND t.purpose = 'identity'
+    WHERE r.id = ${relationshipId} AND r.organization_id = ${ctx.organizationId}
   `;
-  if (identity) {
+  if (edge?.purpose === 'identity') {
     const attribution = await resolveAutomationAttribution(ctx, args.automation_source);
     return handleIdentityAssociation({ operation: 'unlink', relationship_id: relationshipId,
-    entity_id: Number(identity.from_entity_id), to_entity_id: Number(identity.to_entity_id),
-    relationship_type_id: Number(identity.relationship_type_id), relationship_type_slug: String(identity.slug),
+    entity_id: Number(edge.from_entity_id), to_entity_id: Number(edge.to_entity_id),
+    relationship_type_id: Number(edge.relationship_type_id), relationship_type_slug: String(edge.slug),
     dry_run: args.dry_run, automation_id: attribution.automationId }, ctx, attribution.runId);
   }
   if (args.dry_run) throw new ToolUserError('Relationship dry_run requires purpose identity', 400);
 
 
-	const result = await sql.begin(tx => removeManualRelationship(tx, ctx, relationshipId, !args.automation_source));
+  // Ordinary unlink by ID must still work when its local source is offline.
+  const sources = edge?.private_target && !args.automation_source
+    ? (await loadReadableRelationshipById(sql, relationshipId, ctx, true)).sources : undefined;
+	const result = await sql.begin(tx => removeManualRelationship(tx, ctx, relationshipId, sources));
 
 	return {
 		action: "unlink",
@@ -1762,14 +1774,14 @@ async function handleUnlink(
 }
 
 /** Remove the manual claim only. Source claims can keep the edge live. */
-export async function removeManualRelationship(tx: DbClient, ctx: ToolContext, relationshipId: number, allowPrivate = false) {
+export async function removeManualRelationship(tx: DbClient, ctx: ToolContext, relationshipId: number, sources?: ReadonlyMap<string, string>) {
 	const retracted = await retractManualRelationshipClaim(tx, {
 		organizationId: ctx.organizationId,
 		relationshipId,
 		updatedBy: ctx.userId,
-		authorizePrivate: allowPrivate ? async () => {
-			const { privateTarget } = await loadReadableRelationshipById(tx, relationshipId, ctx, true);
-			if (!privateTarget) throw new ToolUserError('Relationship not found or not readable', 404);
+		authorizePrivate: sources ? async () => {
+			const { privateTarget } = await loadReadableRelationshipById(tx, relationshipId, ctx, true, sources);
+			if (!privateTarget) throw relationshipNotFound();
 			await lockPrivateRelationshipAccess(tx, ctx, privateTarget);
 		} : undefined,
 	});
@@ -1815,7 +1827,7 @@ const relationshipPatchAjv = createAjv({ allErrors: false, strict: false, coerce
 export async function updateRelationship(
 	args: Static<typeof UpdateLinkAction>,
 	ctx: ToolContext,
-	options: { sql?: DbClient; check?: (edge: RelationshipRow) => void } = {},
+	options?: { sql: DbClient; sources: ReadonlyMap<string, string>; check: (edge: RelationshipRow) => void },
 ): Promise<Extract<ManageEntityResult, { action: "update_link" }>> {
 	const patch = args.set;
 	if (patch !== undefined) {
@@ -1833,8 +1845,8 @@ export async function updateRelationship(
 	const relationshipId = await resolveRelationshipId(args, ctx, "update_link");
 	// Authorize the exact response before mutating. Unlink by id deliberately
 	// remains available without reading a disconnected source.
-	const sql = options.sql ?? getDb();
-	await loadReadableRelationshipById(sql, relationshipId, ctx, !options.sql);
+	const sql = options?.sql ?? getDb();
+	const sources = options?.sources ?? (await loadReadableRelationshipById(sql, relationshipId, ctx, true)).sources;
 
 	const mutate = async (tx: DbClient) => {
 		await lockOrganizationForSemanticEvent(tx, ctx.organizationId);
@@ -1845,9 +1857,9 @@ export async function updateRelationship(
 			"update_link",
 		);
 		if (edge.purpose === "identity") throw new ToolUserError("updateLink does not support identity associations; use unlink", 409);
-		const { row: lockedReadable, privateTarget } = await loadReadableRelationshipById(tx, relationshipId, ctx, !options.sql);
+		const { row: lockedReadable, privateTarget } = await loadReadableRelationshipById(tx, relationshipId, ctx, !options, sources);
 		if (privateTarget) await lockPrivateRelationshipAccess(tx, ctx, privateTarget);
-		options.check?.(lockedReadable);
+		options?.check(lockedReadable);
 		assertManualRelationshipMutationAllowed(edge, "updated");
 		validateConfidence(args.confidence);
 		validateSource(args.source);
@@ -1947,7 +1959,7 @@ export async function updateRelationship(
 			to_entity_name: lockedReadable.to_entity_name,
 		};
 	};
-	const updated = options.sql ? await mutate(options.sql) : await sql.begin(mutate);
+	const updated = options ? await mutate(options.sql) : await sql.begin(mutate);
 
 	return { action: "update_link", relationship: updated };
 }

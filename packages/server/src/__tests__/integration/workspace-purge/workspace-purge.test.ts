@@ -19,6 +19,7 @@ import { app, type Env } from "../../../index";
 import { resolveDefaultOrgId } from "../../../lobu/gateway";
 import { createPostgresAgentConnectionStore } from "../../../lobu/stores/postgres-stores";
 import { buildPublicPageModel, buildSitemapEntries } from "../../../public-pages";
+import { buildEntitiesNamespace } from "../../../sandbox/namespaces/entities";
 import { registerScheduledJobsTicker } from "../../../scheduled/scheduled-jobs-service";
 import type { TaskScheduler } from "../../../scheduled/task-scheduler";
 import { WORKSPACE_PURGE_TASK } from "../../../scheduled/task-definitions";
@@ -45,6 +46,7 @@ import {
 	createTestOAuthClient,
 	createTestOrganization,
 	insertChatConnectionRow,
+	ownerToolContext,
 } from "../../setup/test-fixtures";
 import { TestApiClient, TestWorkspace } from "../../setup/test-mcp-client";
 import { post } from "../../setup/test-helpers";
@@ -588,6 +590,88 @@ describe("workspace purge", () => {
 		expect(byId.get(ownLink.relationship.id)).toBeNull();
 
 		expect(counts).toMatchObject({ borrowed_entity_types: 1, borrowed_relationship_types: 1 });
+	});
+
+	it.each(["from", "to", "virtual"] as const)("rehomes private relationships with a retired %s endpoint", async (deletedSide) => {
+		const sql = getTestDb();
+		const lender = await seedPublicTypeLender(`private-type-lender-${deletedSide}`);
+		const borrower = await TestWorkspace.create({ name: "Private type borrower" });
+		const peer = await TestWorkspace.create({ name: "Private peer", visibility: "private" });
+		const [from] = await createBorrowedPair(borrower);
+		let to: number | string;
+		let sourceTypeId: number | undefined;
+		if (deletedSide === "virtual") {
+			await peer.owner.entity_schema.createType({
+				slug: "listed-company", name: "Live companies",
+				backing: { sql: "SELECT 'k1' AS id, 'Live company' AS name" },
+				metadata_schema: { type: "object", "x-lobu-record-key": "id" },
+			});
+			const [type] = await sql`SELECT id FROM entity_types WHERE organization_id = ${peer.org.id} AND slug = 'listed-company'`;
+			sourceTypeId = Number(type.id);
+			to = "k1";
+		} else {
+			[to] = await createBorrowedPair(peer);
+		}
+		const userId = borrower.users.owner.id;
+		await addUserToOrganization(userId, peer.org.id, "member");
+		const account = buildEntitiesNamespace({
+			...ownerToolContext(borrower.org.id, userId),
+			allowCrossOrg: true,
+			scopedToOrg: false,
+			grantedOrganizationIds: [borrower.org.id, peer.org.id],
+		}, {} as Env);
+		const { relationship } = await account.link({
+			from_entity_id: from,
+			to_entity_id: to,
+			to_entity_type: sourceTypeId,
+			relationship_type_slug: "competes-with",
+			metadata: { memo: "Private annotation" },
+		});
+		const relationshipId = Number(relationship.id);
+		if (typeof to === "string") {
+			await peer.owner.entity_schema.manage({ schema_type: "entity_type", action: "delete", slug: "listed-company" });
+		} else {
+			const endpoint = deletedSide === "from" ? borrower : peer;
+			await endpoint.owner.entities.delete({ entity_id: deletedSide === "from" ? from : to });
+		}
+		const [retained] = await sql`
+			SELECT r.metadata, r.deleted_at, t.organization_id AS type_owner
+			FROM entity_relationships r JOIN entity_relationship_types t ON t.id = r.relationship_type_id
+			WHERE r.id = ${relationshipId}
+		`;
+		expect(retained).toMatchObject({
+			deleted_at: null,
+			type_owner: lender.organizationId,
+			metadata: { _lobu_claims: { manual: { private_target: peer.org.id } } },
+		});
+
+		const counts = await deleteAndPurge(lender);
+
+		expect(await sql`SELECT 1 FROM organization WHERE id = ${lender.organizationId}`).toHaveLength(0);
+		const [rehomed] = await sql`
+			SELECT r.organization_id, r.from_entity_id, r.to_entity_id, r.to_entity_type_id, r.to_source_key, r.metadata, r.deleted_at,
+			       t.organization_id AS type_owner, t.slug, t.purpose
+			FROM entity_relationships r JOIN entity_relationship_types t ON t.id = r.relationship_type_id
+			WHERE r.id = ${relationshipId}
+		`;
+		expect(rehomed).toMatchObject({
+			organization_id: borrower.org.id,
+			from_entity_id: from,
+			to_entity_id: typeof to === "number" ? to : null,
+			to_entity_type_id: sourceTypeId ?? null,
+			to_source_key: typeof to === "string" ? to : null,
+			metadata: retained.metadata,
+			deleted_at: null,
+			type_owner: borrower.org.id,
+			slug: "competes-with",
+			purpose: null,
+		});
+		expect(counts).toMatchObject({ borrowed_relationship_types: 1, borrowed_type_relationships: 1 });
+		expect((await account.listLinks({ entity_id: deletedSide === "from" ? to : from })).relationships).toEqual([]);
+		// Rehoming retained history must not permit restoring an edge to a dead endpoint.
+		await sql`UPDATE entity_relationships SET deleted_at = now() WHERE id = ${relationshipId}`;
+		await expect(sql`UPDATE entity_relationships SET deleted_at = NULL WHERE id = ${relationshipId}`)
+			.rejects.toThrow(/ordinary endpoints and type/);
 	});
 
 	it("finishes copying borrowed types on a fresh request after the task gave up", async () => {
