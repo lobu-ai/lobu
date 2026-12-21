@@ -23,6 +23,14 @@ Codex, OpenCode, and any MCP client work the same way; the hosted endpoint is `h
 
 No Lobu agent runtime or `lobu.config.ts` is required for this path. Setup guides: [Claude Code](https://lobu.ai/connect-from/claude-code/) · [ChatGPT](https://lobu.ai/connect-from/chatgpt/) · [Codex](https://lobu.ai/connect-from/codex/) · [Grok](https://lobu.ai/connect-from/grok/) · [all clients](https://lobu.ai/mcp/).
 
+Building a Lobu project? Install the starter skill into your coding agent:
+
+```bash
+npx skills add lobu-ai/lobu --skill lobu
+```
+
+It teaches Claude Code, Cursor, Codex, OpenCode, or OpenClaw the project layout, config API, agent files, connectors, memory, Automations, and evals.
+
 To self-host locally with embedded Postgres (web UI on `:8787`):
 
 ```bash
@@ -166,7 +174,7 @@ MCP tools and typed SDK operations share the server-side tool registry and acces
 
 - **Channels:** Slack, Telegram, WhatsApp, Discord, Teams, Google Chat, the Lobu web app, and a REST API. Conversations stay separate while reading the same authorized context.
 - **Optional execution:** Lobu can run agents with a lightweight shell (`just-bash`) or connect remote sandbox providers such as Vercel Sandbox for stronger isolation. Shared context and delegation over MCP do not require Lobu to execute code for the calling agent.
-- **Optional device connections:** Mac and Chrome apps connect device and browser sources to Lobu. They are free to use but not open source; the Lobu engine is Apache-2.0 open source.
+- **Optional device connections:** The [Lobu for Mac](https://github.com/lobu-ai/lobu/releases/latest/download/Lobu.dmg) and Chrome apps connect device and browser sources to Lobu. They are free to use but not open source; the Lobu engine is Apache-2.0 open source.
 
 ## Self-host or use Lobu Cloud
 
