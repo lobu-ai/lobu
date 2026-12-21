@@ -142,7 +142,7 @@ export const AUTOMATION_CATALOG_TEMPLATES: CatalogEntry[] = [
 			// entity selection would otherwise read the entire workspace.
 			sources: [{
 				name: "content",
-				query: "SELECT id, origin_id, connection_id, entity_ids, title, payload_text, source_url, occurred_at, metadata FROM events WHERE {{entityId}} = ANY(entity_ids) AND automation_id IS NULL AND semantic_type IN ('content', 'note') AND payload_type IN ('text', 'markdown') AND payload_text IS NOT NULL ORDER BY occurred_at DESC, id DESC",
+				query: "SELECT id, origin_id, COALESCE(metadata->>'_lobu_document_origin', origin_id) AS document_key, connection_id, entity_ids, title, payload_text, source_url, occurred_at, metadata FROM events WHERE {{entityId}} = ANY(entity_ids) AND automation_id IS NULL AND (semantic_type IN ('content', 'note') OR metadata->>'content_included' = 'true') AND metadata->>'content_truncated' IS DISTINCT FROM 'true' AND payload_type IN ('text', 'markdown') AND payload_text <> '' ORDER BY occurred_at DESC, id DESC",
 			}],
 			outputs: {
 				facts: documentOutput("fact"),
@@ -158,7 +158,7 @@ For every row use parent_event_id = the numeric source event id, content = the c
 - automation_id = this Automation's numeric id.
 - source_event_id = the same numeric source version as parent_event_id.
 - source_scope = "connection-" plus connection_id, or "workspace" when absent.
-- document_key = the stable connector origin_id. For a workspace note use metadata.document_key if present, otherwise origin_id. Never merge versions based on a similar title. Skip missing keys or keys longer than 256 UTF-8 bytes.
+- document_key = the document_key column supplied by sources.content. It remains stable across edits. Never merge versions based on a similar title. Skip missing keys or keys longer than 256 UTF-8 bytes.
 - claim_key = a short stable label for the subject and attribute or commitment, independent of the value, position and wording.
 - evidence = a short exact supporting quote of at most 500 characters. Include section or page in metadata.location only when stated.
 Use idempotency_key = the source event id, a hyphen and claim_key. Leave entity_ids unset to keep the selected record. Do not copy a whole document.

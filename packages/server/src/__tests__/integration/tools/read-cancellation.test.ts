@@ -398,7 +398,7 @@ describe('read cancellation', () => {
 
       const toolSpan = exporter.getFinishedSpans().find((span) => span.name === 'tool save_memory');
       expect(toolSpan?.attributes['exception.stacktrace']).toContain('at requireReadableEvent (');
-      expect(toolSpan?.attributes['error.grouping']).toContain('|frames:requireReadableEvent>inheritResourceRequirements');
+      expect(toolSpan?.attributes['error.grouping']).toContain('|frames:requireReadableEvent>saveContentImpl');
       // The tool's log record is the same issue as its span.
       expect(issues()).toEqual([
         expect.objectContaining({

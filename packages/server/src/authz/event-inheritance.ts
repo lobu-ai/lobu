@@ -6,6 +6,8 @@ import type { AuthzScope } from './scope';
 
 interface EventSource {
   origin_id: string | null;
+  origin_parent_id: string | null;
+  document_origin: string | null;
   source_url: string | null;
   connection_id: number | null;
   resources: number[];
@@ -17,7 +19,8 @@ export async function requireReadableEvent(sql: DbClient, scope: AuthzScope, id:
   const conn = compileConnectionFkVisibility(scope, 3, 'e');
   const resource = compileResourceVisibility(scope, 3 + conn.params.length, 'e');
   const [row] = await sql.unsafe<EventSource>(`
-    SELECT e.origin_id, e.source_url, e.connection_id,
+    SELECT e.origin_id, e.source_url, e.connection_id, e.origin_parent_id,
+      e.metadata->>'_lobu_document_origin' AS document_origin,
       ARRAY(SELECT r.id FROM entities r JOIN entity_types et ON et.id = r.entity_type_id
         AND et.organization_id = r.organization_id AND et.slug = '$resource'
         WHERE r.organization_id = e.organization_id AND r.id = ANY(e.entity_ids)) AS resources
@@ -28,10 +31,18 @@ export async function requireReadableEvent(sql: DbClient, scope: AuthzScope, id:
   return { ...row, resources: parsePgNumberArray(row.resources) };
 }
 
-/** A successor keeps its predecessor's connection by construction. Reject
- * a new parent if that chain would silently discard the parent's scope. */
+/** Older saves retained the parent's origin without its connection. Only
+ * fill that gap on a new version explicitly linked to the same origin. */
+export function canRestoreParentConnection(
+  prior: { connection_id: number | string | null; origin_parent_id: number | string | null },
+  parentOrigin: number | string | null,
+): boolean {
+  return prior.connection_id == null && !!parentOrigin && prior.origin_parent_id === parentOrigin;
+}
+
 export function inheritEventAccess(entityIds: number[], parent?: EventSource, predecessor?: EventSource) {
-  if (parent?.connection_id != null && predecessor && parent.connection_id !== predecessor.connection_id) {
+  if (parent?.connection_id != null && predecessor && parent.connection_id !== predecessor.connection_id
+    && !canRestoreParentConnection(predecessor, parent.origin_id)) {
     throw new ToolUserError('A replacement cannot inherit a different source connection.', 409);
   }
   return {

@@ -562,6 +562,11 @@ async function saveContentImpl(
   // connector ingest out of any agent's private scope.
   const eventMetadata: Record<string, unknown> = {
     ...callerMetadata,
+    // Workspace edits mint a fresh origin_id. Carry the original forward
+    // so document readers need no recursive lookup on each revision.
+    ...(predecessor?.origin_id && (semanticType === 'content' || semanticType === 'note')
+      ? { _lobu_document_origin: predecessor.document_origin ?? predecessor.origin_id }
+      : {}),
     ...(args.idempotency_key ? { _lobu_idempotency_key: args.idempotency_key } : {}),
     // The resolution receipt: an idempotent replay reports these, not a fresh
     // lookup against records that may have changed since. Never linked later.
