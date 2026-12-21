@@ -350,6 +350,25 @@ it("persists deferrals across sweeps and admits critical issues during a full ho
     { slug: `issue-${fp(7)}`, priority: "critical" },
     { slug: `issue-${fp(11)}`, priority: "critical" },
   ]);
+
+  // A user error stays low regardless of reach and never consults the
+  // split-reach rollup, so an unavailable lookup cannot block its update.
+  rows = [
+    {
+      ...row(11),
+      kind: "user",
+      max_orgs: "12",
+      possible_orgs: "12",
+      max_users: "1",
+    },
+  ];
+  reachUnavailable = true;
+  expect(await run()).toMatchObject({ reach_lookup_failures: [] });
+  expect(await tracked()).toEqual([
+    { slug: `issue-${fp(7)}`, priority: "critical" },
+    { slug: `issue-${fp(11)}`, priority: "low" },
+  ]);
+  reachUnavailable = false;
 });
 
 it("files silent overdue work in owned scope and requires successful recovery", async () => {

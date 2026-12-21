@@ -828,7 +828,7 @@ async function resolveSplitReach(
   now: Date,
   client: ReactionClient
 ): Promise<void> {
-  if (priority(o) === "critical") return;
+  if (o.kind === "user" || priority(o) === "critical") return;
   if (
     num(row.possible_orgs) < RULES.criticalMinOrgs &&
     !(
