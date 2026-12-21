@@ -492,16 +492,34 @@ describe('explicit feed source reads', () => {
       expect(result.suggestion ?? '').not.toContain('Live source-backed records');
     });
 
-    it('caps targets and marks overflow partial', async () => {
+    it('reports a shortened source list separately from a complete local search', async () => {
       const result = await search({ query: 'apple' }, {} as Env, ownerToolContext(overflowOrg.id, ownerId));
       expect(result.coverage?.source_entity_types?.map((type) => type.entity_type)).toEqual(OVERFLOW_TYPES.slice(0, 10));
       expect(result.coverage).toMatchObject({
-        status: 'partial',
+        status: 'complete',
         source_entity_discovery: 'partial',
         more_source_entity_types: true,
       });
       expect(result.suggestion).toContain('Live source-backed records were not searched');
       expect(result.suggestion).toContain('client.entitySchema.listTypes()');
+      expect(result.suggestion).not.toMatch(/retry the search/i);
+      expect(result.discovery_status).toBe('discovering');
+      expect(result.suggestion).not.toContain('entities.create');
+
+      const outage = mergeFederatedSearchResults({ query: 'apple' }, [
+        { ...overflowOrg, role: 'owner', personal: false },
+        { ...emptyOrg, role: 'owner', personal: false },
+      ], [
+        { status: 'fulfilled', value: result },
+        { status: 'rejected', reason: new Error('synthetic workspace outage') },
+      ]);
+      expect(outage.coverage).toMatchObject({
+        status: 'partial', source_entity_discovery: 'unavailable', more_source_entity_types: true,
+        workspaces: [
+          { status: 'complete', source_entity_discovery: 'partial' },
+          { status: 'unavailable' },
+        ],
+      });
     });
 
     it('puts federated targets per workspace under one response-wide cap', async () => {
@@ -522,7 +540,7 @@ describe('explicit feed source reads', () => {
       ]);
       expect(overflow).toMatchObject({
         workspace_slug: overflowOrg.slug,
-        status: 'partial',
+        status: 'complete',
         source_entity_discovery: 'partial',
         more_source_entity_types: true,
       });
@@ -530,7 +548,7 @@ describe('explicit feed source reads', () => {
       expect(overflow.source_entity_types?.every((type) => type.workspace_slug === overflowOrg.slug)).toBe(true);
       expect(result.coverage).toMatchObject({
         scope: 'all_granted',
-        status: 'partial',
+        status: 'complete',
         source_entity_discovery: 'partial',
         more_source_entity_types: true,
       });
@@ -540,6 +558,8 @@ describe('explicit feed source reads', () => {
       // Local recall still matched; the handoff appears once regardless.
       expect(result.content?.map((item) => item.id)).toContain(localNoteId);
       expect(result.suggestion?.split('Live source-backed records were not searched')).toHaveLength(2);
+      expect(result.suggestion).not.toMatch(/retry the search/i);
+      expect(formatToolResult('search_memory', result, { includeRawJson: false })).toContain('client.entitySchema.listTypes()');
     }, 60_000);
   });
 

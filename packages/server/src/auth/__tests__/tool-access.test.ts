@@ -833,6 +833,7 @@ manage_classifiers: create=admin list=read+public delete=admin classify=admin ?=
 manage_skills: list=read get=read put=admin archive=admin install_from_catalog=admin ?=read
 manage_views: set=admin get=read list=read+public remove=admin get_navigation=read+public set_navigation=admin ?=read
 list_organizations: read ?=read
+list_connected_apps: read ?=read
 list_metrics: read ?=read
 query_metric: read ?=read
 metric_series: read ?=read

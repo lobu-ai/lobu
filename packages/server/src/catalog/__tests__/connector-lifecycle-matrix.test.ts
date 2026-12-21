@@ -8,6 +8,7 @@ const EXPECTED_BUNDLED_CONNECTORS = [
 	"google.calendar",
 	"google.drive",
 	"google.gmail",
+	"google.maps",
 	"google.search_console",
 	"gchat",
 	"hackernews",
@@ -102,6 +103,8 @@ describe("bundled connector lifecycle matrix", () => {
 			"google.drive": 63,
 			// 67 compiled + 6 hand-written (get_thread, send_email, …).
 			"google.gmail": 73,
+			// Saved places is a feed. The only action is browser verification.
+			"google.maps": 1,
 			// sites_list + searchanalytics_query.
 			"google.search_console": 2,
 			herdr: 12,

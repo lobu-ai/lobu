@@ -132,7 +132,7 @@ describe('#2214 classification_filters', () => {
 
   it('applies classification filters to unattached, entity-linked and connection-sourced rows', async () => {
     const result = await getContent(
-      { classification_filters: { 'repro-kind': ['alpha'] }, limit: 100 } as never,
+      { classification_filters: { 'repro-kind': ['alpha'] }, limit: 100, include_total: true } as never,
       {} as never,
       ctx
     );
@@ -143,7 +143,7 @@ describe('#2214 classification_filters', () => {
 
   it('a value with no matching classification returns nothing', async () => {
     const result = await getContent(
-      { classification_filters: { 'repro-kind': ['beta'] }, limit: 100 } as never,
+      { classification_filters: { 'repro-kind': ['beta'] }, limit: 100, include_total: true } as never,
       {} as never,
       ctx
     );
@@ -152,15 +152,18 @@ describe('#2214 classification_filters', () => {
   });
 
   describe.each(['date', 'score'] as const)('%s-sorted text search', (sort_by) => {
+    // A date-sorted search counts on request; a relevance search never counts.
+    const include_total = sort_by === 'date';
+    const totalOf = (count: number) => (include_total ? count : null);
     it('applies classification filters to unattached, entity-linked and connection-sourced rows', async () => {
       const result = await getContent(
-        { query: 'row', sort_by, classification_filters: { 'repro-kind': ['alpha'] }, limit: 100 },
+        { query: 'row', sort_by, classification_filters: { 'repro-kind': ['alpha'] }, limit: 100, include_total },
         {} as never,
         ctx
       );
       const ids = result.content.map((item) => Number(item.id)).sort((a, b) => a - b);
       expect(ids).toEqual([...expectedEventIds].sort((a, b) => a - b));
-      expect(result.total).toBe(expectedEventIds.length);
+      expect(result.total).toBe(totalOf(expectedEventIds.length));
     });
 
     it.each([
@@ -168,45 +171,47 @@ describe('#2214 classification_filters', () => {
       { slug: 'missing-kind', value: 'alpha' },
     ])('returns nothing for $slug=$value', async ({ slug, value }) => {
       const result = await getContent(
-        { query: 'row', sort_by, classification_filters: { [slug]: [value] }, limit: 100 },
+        { query: 'row', sort_by, classification_filters: { [slug]: [value] }, limit: 100, include_total },
         {} as never,
         ctx
       );
       expect(result.content).toEqual([]);
-      expect(result.total).toBe(0);
+      expect(result.total).toBe(totalOf(0));
     });
 
     it.each([undefined, { 'repro-kind': ['alpha'] }])(
       'applies classification_source with label filters %j',
       async (classification_filters) => {
         const manual = await getContent(
-          { query: 'row', sort_by, classification_filters, classification_source: 'user', limit: 100 },
+          { query: 'row', sort_by, classification_filters, classification_source: 'user', limit: 100, include_total },
           {} as never,
           ctx
         );
         const ids = manual.content.map((item) => Number(item.id)).sort((a, b) => a - b);
         expect(ids).toEqual([...expectedEventIds].sort((a, b) => a - b));
-        expect(manual.total).toBe(expectedEventIds.length);
+        expect(manual.total).toBe(totalOf(expectedEventIds.length));
 
         const model = await getContent(
-          { query: 'row', sort_by, classification_filters, classification_source: 'llm', limit: 100 },
+          { query: 'row', sort_by, classification_filters, classification_source: 'llm', limit: 100, include_total },
           {} as never,
           ctx
         );
         expect(model.content).toEqual([]);
-        expect(model.total).toBe(0);
+        expect(model.total).toBe(totalOf(0));
       }
     );
   });
 
-  it('preserves the filtered total past the last score-sorted search page', async () => {
+  it('preserves the filtered total past the last oldest-first search page', async () => {
     const result = await getContent(
       {
         query: 'row',
-        sort_by: 'score',
+        sort_by: 'date',
+        sort_order: 'asc',
         classification_filters: { 'repro-kind': ['alpha'] },
         offset: 100,
         limit: 1,
+        include_total: true,
       },
       {} as never,
       ctx

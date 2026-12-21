@@ -153,6 +153,7 @@ async function failUntilPaused(feedId: number): Promise<void> {
     await applyFeedSyncFailure(sql as unknown as DbClient, {
       feedId,
       errorMessage: 'Request failed with status 422',
+      errorCode: null,
       runId: 910_001 + i,
     });
   }

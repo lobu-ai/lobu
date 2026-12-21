@@ -3,17 +3,132 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { OAuthClientsStore } from "../../../auth/oauth/clients";
 import { OAuthProvider } from "../../../auth/oauth/provider";
 import { hashToken } from "../../../auth/oauth/utils";
+import { upsertEntityApprovalPolicy } from "../../../authz/entity-policy";
 import { parsePgTextArray, pgTextArray } from "../../../db/client";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	addUserToOrganization,
+	createTestAccessToken,
+	createTestOAuthClient,
 	createTestOrganization,
+	createTestSession,
 	createTestUser,
+	createTestWorkspaceSkill,
 } from "../../setup/test-fixtures";
+import { get, mcpToolsCall, post } from "../../setup/test-helpers";
 
 describe("connected-app workspace grant revocation", () => {
 	beforeEach(async () => {
 		await cleanupTestDatabase();
+	});
+
+	it("lists only live registrations, sharing app identity and workspace grants with Connected Apps", async () => {
+		const primary = await createTestOrganization();
+		const workspace = await createTestOrganization();
+		const user = await createTestUser();
+		await addUserToOrganization(user.id, primary.id, "owner");
+		await addUserToOrganization(user.id, workspace.id, "member");
+		const { cookieHeader: cookie } = await createTestSession(user.id);
+		const route = `/api/${workspace.slug}/list_connected_apps`;
+		const read = (body = {}) => post(route, { body, cookie });
+		const register = async (host: string, granted: string[], expiresIn = 3600) => {
+			const { client_id } = await createTestOAuthClient({
+				client_name: "Sample App",
+				redirect_uris: [`https://${host}/return`],
+				metadata: { last_client_info: { name: "Unrelated process" } },
+			});
+			const { token } = await createTestAccessToken(user.id, primary.id, client_id, {
+				authorizationGrantType: "authorization_code", scope: "mcp:read",
+				grantedOrganizationIds: [primary.id, ...granted], expiresIn,
+			});
+			return { client_id, token };
+		};
+		const first = await register("one.shared.example", [workspace.id]);
+		const second = await register("two.shared.example", [workspace.id]);
+		const other = await register("unrelated.example", [workspace.id]);
+		await register("expired.example", [workspace.id], -3600);
+		await register("elsewhere.example", []);
+
+		const native = await get(`/api/${workspace.slug}/clients`, { cookie });
+		expect(native.status).toBe(200);
+		const { clients } = await native.json() as {
+			clients: Array<{ id: string; kind: string; status: string; title: string; appKey: string }>;
+		};
+		const registrations = clients.filter((row) => row.kind === "mcp" && row.status === "connected");
+		const expected = registrations.map((row) => ({
+			client_id: row.id, title: row.title, app_key: row.appKey,
+		}));
+		const all = await read();
+		expect(all.status).toBe(200);
+		const page = await all.json();
+		expect(page.items).toHaveLength(3);
+		expect(page.items).toEqual(expect.arrayContaining(expected));
+		const key = registrations.find((row) => row.id === first.client_id)!.appKey;
+		await createTestWorkspaceSkill({
+			organizationId: workspace.id, name: "dispatch-selected", appliesTo: [{ kind: "app", id: key }],
+		});
+		await createTestWorkspaceSkill({ organizationId: workspace.id, name: "dispatch-disabled", enabled: false });
+		await createTestWorkspaceSkill({ organizationId: primary.id, name: "dispatch-private" });
+		const filter = { skill_prefix: "dispatch-" };
+		const filtered = await (await read(filter)).json();
+		expect(filtered.items.map((row: { client_id: string }) => row.client_id).sort()).toEqual(
+			[first.client_id, second.client_id].sort(),
+		);
+		expect((await (await read({ skill_prefix: "dispatch%" })).json()).items).toEqual([]);
+		const store = new OAuthClientsStore(getTestDb());
+		await store.revokeClientForOrganization(first.client_id, workspace.id, user.id);
+		expect((await (await read(filter)).json()).items).toEqual([
+			{ client_id: second.client_id, app_key: key, title: "Sample App" },
+		]);
+		expect((await post(route, { body: {} })).status).toBe(401);
+		for (const body of [{ cursor: "invalid" }, { skill_prefix: "" }, { skill_prefix: "x".repeat(65) }]) {
+			expect((await read(body)).status).toBe(400);
+		}
+		const caller = registrations.find((row) => row.id === other.client_id)!;
+		await upsertEntityApprovalPolicy(workspace.id, {
+			resourceClass: "skill_config", principalKind: "app", principalId: caller.appKey,
+			effects: { read: "deny" },
+		});
+		expect((await post(route, { body: filter, token: other.token })).status).toBe(403);
+		const result = await mcpToolsCall("list_connected_apps", {}, { token: other.token, orgSlug: workspace.slug });
+		expect(result).toEqual(await (await read()).json());
+	});
+
+	it("pages eligible registrations without skipping past a revoked cursor row", async () => {
+		const sql = getTestDb();
+		const workspace = await createTestOrganization();
+		const user = await createTestUser();
+		await addUserToOrganization(user.id, workspace.id, "owner");
+		const { cookieHeader: cookie } = await createTestSession(user.id);
+		const route = `/api/${workspace.slug}/list_connected_apps`;
+		const filter = { skill_prefix: "batch-" };
+		const skill = await createTestWorkspaceSkill({
+			organizationId: workspace.id, name: "batch-reader", appliesTo: [{ kind: "app", id: null }],
+		});
+		await sql`
+			WITH apps AS (
+				INSERT INTO oauth_clients (id, client_name, redirect_uris)
+				SELECT 'sample-' || i, 'Example', ARRAY['http://localhost/callback']
+				FROM generate_series(100, 200) AS i RETURNING id
+			)
+			INSERT INTO oauth_tokens (id, token_type, token_hash, client_id, user_id, organization_id, scope, expires_at)
+			SELECT id, 'access', 'hash-' || id, id, ${user.id}, ${workspace.id}, 'mcp:read', NOW() + INTERVAL '1 hour'
+			FROM apps
+		`;
+		const first = await (await post(route, { cookie, body: filter })).json();
+		expect(first.items).toHaveLength(100);
+		expect(first.next_cursor).toBeTruthy();
+		await new OAuthClientsStore(sql).revokeClientForOrganization(
+			first.items[99].client_id, workspace.id, user.id,
+		);
+		const next = { ...filter, cursor: first.next_cursor };
+		expect((await post(route, { cookie, body: { cursor: first.next_cursor } })).status).toBe(400);
+		const last = await (await post(route, { cookie, body: next })).json();
+		expect(last.next_cursor).toBeNull();
+		expect(last.items).toHaveLength(1);
+		expect(new Set([...first.items, ...last.items].map((item) => item.client_id)).size).toBe(101);
+		await sql`UPDATE workspace_skills SET archived_at = NOW() WHERE id = ${skill.id}`;
+		expect((await (await post(route, { cookie, body: next })).json()).items).toEqual([]);
 	});
 
 	it("removes a secondary workspace but revokes the token when its primary is disconnected", async () => {

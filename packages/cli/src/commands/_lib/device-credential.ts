@@ -63,7 +63,9 @@ async function refreshInstallationLogin(contextName: string): Promise<string> {
   // The stored credential is absent, expired, revoked, or predates the daemon's
   // device_worker:run scope. Without --force `lobu login` can short-circuit on
   // that same credential with "Already logged in" and authorize nothing.
-  await loginCommand({ context: contextName, force: true });
+  // A failed repair preserves the previous bearer. Do not retry with it.
+  const loggedIn = await loginCommand({ context: contextName, force: true });
+  if (!loggedIn) throw new Error(LOGIN_SETUP_MESSAGE(contextName));
   const authenticated = await getContextToken(contextName);
   if (!authenticated) throw new Error(LOGIN_SETUP_MESSAGE(contextName));
   return authenticated;
@@ -128,7 +130,7 @@ export async function mintDeviceCredentialWithReauth({
  * (`insufficient_scope` — a missing `device_worker:run`, an MCP resource-bound
  * token, or a child reaching past its own worker id). Every other 403 is a
  * standing account condition (`personal_org_missing`); retrying it would
- * force-revoke a working login through `lobu login --force` and still fail.
+ * replace a working login and still fail.
  */
 function isDeviceMintAuthError(error: unknown): error is DeviceMintError {
   if (!(error instanceof DeviceMintError)) return false;

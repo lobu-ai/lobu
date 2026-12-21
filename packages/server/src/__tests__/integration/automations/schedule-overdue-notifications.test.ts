@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	automationScheduleOverdueNotificationKey,
 	runAutomationScheduleOverdueNotificationSweep,
@@ -34,8 +34,13 @@ async function bindSlackChannel(organizationId: string, agentId: string) {
 	});
 }
 
-async function createScheduledAutomation(name: string, cron: string) {
-	const workspace = await TestWorkspace.create({ name: `${name} workspace` });
+async function createScheduledAutomation(
+	name: string,
+	cron: string,
+	existing?: TestWorkspace,
+) {
+	const workspace =
+		existing ?? (await TestWorkspace.create({ name: `${name} workspace` }));
 	const entity = await createTestEntity({
 		name: `${name} entity`,
 		organization_id: workspace.org.id,
@@ -59,11 +64,17 @@ async function createScheduledAutomation(name: string, cron: string) {
 	return { workspace, automationId: Number(created.automation_id) };
 }
 
-async function setDue(automationId: number, nextRunAt: Date, external = false) {
+async function setDue(
+	automationId: number,
+	nextRunAt: Date,
+	external = false,
+	lastRunCompletedAt: Date | null = null,
+) {
 	const sql = getTestDb();
 	await sql`
 		UPDATE automations
 		SET next_run_at = ${nextRunAt}::timestamptz,
+			last_run_completed_at = ${lastRunCompletedAt}::timestamptz,
 			timezone = 'UTC',
 			execution_config = CASE
 				WHEN ${external} THEN '{"executor":{"kind":"external"}}'::jsonb
@@ -93,9 +104,162 @@ async function overdueNotifications(orgId: string, automationId: number) {
 	}>;
 }
 
+/** The error-level server log records `fn` writes: what the issue rollup reads. */
+async function captureErrorRecords(
+	fn: () => Promise<unknown>,
+): Promise<Array<Record<string, unknown>>> {
+	const lines: string[] = [];
+	const write = process.stdout.write;
+	process.stdout.write = ((chunk: string | Uint8Array) => {
+		lines.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString());
+		return true;
+	}) as typeof process.stdout.write;
+	try {
+		await fn();
+	} finally {
+		process.stdout.write = write;
+	}
+	return lines
+		.flatMap((chunk) => chunk.split("\n"))
+		.flatMap((line) => {
+			try {
+				const record = JSON.parse(line) as Record<string, unknown>;
+				return record.level === "error" || record.level === "fatal" ? [record] : [];
+			} catch {
+				return [];
+			}
+		});
+}
+
+const EMAIL_ENV = {
+	CLOUDFLARE_EMAIL_ACCOUNT_ID: "synthetic-account",
+	CLOUDFLARE_EMAIL_API_TOKEN: "synthetic-token",
+	EMAIL_FROM_AUTH: "Lobu <notices@test.example.com>",
+};
+
+/** Emails leaving through the provider API while `fn` runs. */
+async function captureEmails(
+	fn: () => Promise<unknown>,
+): Promise<Array<{ to: string; subject: string; text: string }>> {
+	const sent: Array<{ to: string; subject: string; text: string }> = [];
+	const original = globalThis.fetch;
+	globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url = String(input instanceof Request ? input.url : input);
+		if (!url.startsWith("https://api.cloudflare.com/")) return original(input, init);
+		sent.push(JSON.parse(String(init?.body)));
+		return Response.json({
+			success: true,
+			errors: [],
+			messages: [],
+			result: {
+				delivered: [],
+				message_id: `synthetic-${sent.length}`,
+				permanent_bounces: [],
+				queued: [],
+				suppressed_recipients: [],
+			},
+		});
+	}) as typeof fetch;
+	try {
+		await fn();
+	} finally {
+		globalThis.fetch = original;
+	}
+	return sent;
+}
+
+async function userEmail(userId: string): Promise<string> {
+	const [row] = await getTestDb()`SELECT email FROM "user" WHERE id = ${userId}`;
+	return row.email as string;
+}
+
 describe("Automation schedule overdue notifications", () => {
+	const savedEnv = { ...process.env };
 	beforeEach(async () => {
 		await cleanupTestDatabase();
+	});
+	afterEach(() => {
+		for (const key of Object.keys(EMAIL_ENV)) {
+			if (savedEnv[key] === undefined) delete process.env[key];
+			else process.env[key] = savedEnv[key];
+		}
+	});
+
+	// A lane outage: clients in several workspaces stop claiming at once. Each
+	// sweep reports every stalled schedule under one fingerprint, attributed to
+	// its workspace and owner, so the issue rollup counts how many are stuck in
+	// the same hour.
+	it("reports each stalled external schedule on every sweep under one fingerprint", async () => {
+		const due = new Date(Date.now() - 3 * HOUR);
+		const ranBefore = new Date(due.getTime() - 20 * MINUTE);
+		const digest = await createScheduledAutomation("Morning digest", "*/20 * * * *");
+		const sync = await createScheduledAutomation("Lead sync", "0 * * * *");
+		const native = await createScheduledAutomation("Native report", "*/20 * * * *");
+		await setDue(digest.automationId, due, true, ranBefore);
+		await setDue(sync.automationId, due, true, ranBefore);
+		await setDue(native.automationId, due, false, ranBefore);
+
+		const expected = [digest, sync].map(({ workspace, automationId }) =>
+			expect.objectContaining({
+				organization_id: workspace.org.id,
+				user_id: workspace.users.owner.id,
+				automation_id: automationId,
+				error_kind: "dependency",
+				error_fingerprint: expect.stringMatching(/^[0-9a-f]{32}$/),
+			}),
+		);
+		const first = await captureErrorRecords(() =>
+			runAutomationScheduleOverdueNotificationSweep(),
+		);
+		expect(first).toEqual(expected);
+		expect(first[1].error_fingerprint).toBe(first[0].error_fingerprint);
+
+		// Still stuck on the next tick: reported again, though admins were told once.
+		let result: unknown;
+		const second = await captureErrorRecords(async () => {
+			result = await runAutomationScheduleOverdueNotificationSweep();
+		});
+		expect(result).toMatchObject({ notified: 0, errors: 0 });
+		expect(second).toEqual(expected);
+	});
+
+	// Neither is a lane outage: a schedule no client ever claimed was never
+	// connected, and one stuck for over a day is abandoned. Admins are still told.
+	it("leaves never-claimed and long-stalled schedules to the admin notice", async () => {
+		const never = await createScheduledAutomation("Never claimed", "*/20 * * * *");
+		const abandoned = await createScheduledAutomation("Abandoned", "*/20 * * * *");
+		await setDue(never.automationId, new Date(Date.now() - 3 * HOUR), true);
+		const longAgo = new Date(Date.now() - 30 * HOUR);
+		await setDue(abandoned.automationId, longAgo, true, new Date(longAgo.getTime() - 20 * MINUTE));
+
+		let result: unknown;
+		const records = await captureErrorRecords(async () => {
+			result = await runAutomationScheduleOverdueNotificationSweep();
+		});
+		expect(result).toMatchObject({ notified: 2, errors: 0 });
+		expect(records).toEqual([]);
+	});
+
+	// The owner's client is what stopped, so the in-app inbox it reads through
+	// may never be opened. One email per sweep names everything that just stalled.
+	it("emails the owner once when their external schedules stop being claimed", async () => {
+		Object.assign(process.env, EMAIL_ENV);
+		const due = new Date(Date.now() - 3 * HOUR);
+		const digest = await createScheduledAutomation("Morning digest", "*/20 * * * *");
+		const sync = await createScheduledAutomation("Lead sync", "0 * * * *", digest.workspace);
+		const native = await createScheduledAutomation("Native report", "*/20 * * * *", digest.workspace);
+		await setDue(digest.automationId, due, true);
+		await setDue(sync.automationId, due, true);
+		await setDue(native.automationId, due);
+
+		const first = await captureEmails(() => runAutomationScheduleOverdueNotificationSweep());
+		expect(first).toHaveLength(1);
+		expect(first[0].to).toBe(await userEmail(digest.workspace.users.owner.id));
+		expect(first[0].text).toContain("Morning digest");
+		expect(first[0].text).toContain("Lead sync");
+		expect(first[0].text).not.toContain("Native report");
+
+		expect(await captureEmails(() => runAutomationScheduleOverdueNotificationSweep())).toEqual([]);
 	});
 
 	// The production digest shape: an external-executor schedule that no client

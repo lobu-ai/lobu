@@ -70,7 +70,9 @@ note "boot"
 # hatch would boot too, but it takes a different startup branch than prod does,
 # and the point of this gate is to exercise the path operators actually run.
 # Throwaway: the container and its database are destroyed at the end of the job.
+# Docker does not inherit the runner's CI flag. This database is never an install.
 CID=$(docker run -d --network host \
+  -e "LOBU_TELEMETRY=0" \
   -e "DATABASE_URL=${DATABASE_URL}" \
   -e "JWT_SECRET=app-image-smoke-not-a-real-secret" \
   -e "BETTER_AUTH_SECRET=$(openssl rand -base64 32)" \
@@ -167,21 +169,15 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 4. MCP is mounted. Unauthenticated we expect an auth challenge, NOT a 404 —
-#    401 proves the handler is wired; 404 means the route vanished.
+# 4. Verify the gateway challenge and OAuth responses, including their origin.
+# An intermediary can return 403 before Lobu sees the request.
 # ---------------------------------------------------------------------------
-note "MCP mount"
-mcp_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
-  -X POST -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
-  "${BASE}/mcp")
-case "$mcp_code" in
-  401|403) ok "/mcp challenged an unauthenticated call (HTTP ${mcp_code})" ;;
-  404)     bad "/mcp returned 404 — the MCP handler is not mounted" ;;
-  000)     bad "/mcp did not respond (connection failed)" ;;
-  5*)      bad "/mcp returned HTTP ${mcp_code}" ;;
-  *)       bad "/mcp unexpected HTTP ${mcp_code} — expected an auth challenge" ;;
-esac
+note "MCP and OAuth"
+if node "$(dirname "$0")/mcp-edge-smoke.mjs" "$BASE"; then
+  ok "MCP challenge and OAuth discovery"
+else
+  bad "MCP or OAuth wire checks failed"
+fi
 
 # ---------------------------------------------------------------------------
 # 5. Connector runtime, inside the APP image.

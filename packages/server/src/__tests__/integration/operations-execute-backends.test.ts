@@ -19,12 +19,15 @@ import { manageConnections } from "../../tools/admin/manage_connections";
 import { manageOperations } from "../../tools/admin/manage_operations";
 import type { ToolContext } from "../../tools/registry";
 import { createAuthProfile } from "../../utils/auth-profiles";
+import { getAutomation } from "../../tools/get_automation";
+import { getContent } from "../../tools/get_content/handler";
 import { initWorkspaceProvider } from "../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../setup/test-db";
 import { post } from "../setup/test-helpers";
 import { serveWorkerJobs } from "../setup/worker-poll";
 import {
 	addUserToOrganization,
+	createAutomationResultRun,
 	createTestAgent,
 	createTestConnection,
 	createTestConnectorDefinition,
@@ -161,7 +164,7 @@ describe("operations.execute backend lifecycle", () => {
 					kind: "write",
 					input_schema: {
 						type: "object",
-						properties: { browser_connection_id: { type: "integer" } },
+						properties: { browser_connection_id: { type: "integer" }, step: { type: "object" } },
 						required: ["browser_connection_id"],
 					},
 				},
@@ -204,8 +207,9 @@ describe("operations.execute backend lifecycle", () => {
 							} };
 						}
 						if (ctx.actionKey === 'stage_browser') {
-							await ctx.browser.dispatch('navigate', {
-								url: 'https://example.test/',
+							const step = ctx.input.step ?? { action: 'navigate', input: { url: 'https://example.test/' } };
+							await ctx.browser.dispatch(step.action, {
+								...step.input,
 								target_browser_connection_id: ctx.input.browser_connection_id,
 							});
 						}
@@ -916,6 +920,11 @@ describe("operations.execute backend lifecycle", () => {
 	});
 
 	it("binds an action and its feedback record to the trusted Automation window", async () => {
+		const feedbackRunId = await createAutomationResultRun({
+			organizationId: orgId, automationId,
+			windowStart: new Date(Date.now() - 60_000), windowEnd: new Date(),
+			createdBy: userId, extractedData: { summary: "Ready" },
+		});
 		const execute = () =>
 			manageOperations(
 				{
@@ -926,7 +935,7 @@ describe("operations.execute backend lifecycle", () => {
 				idempotency_key: "operation-backend-test:automation-provenance",
 				},
 				{} as Env,
-				{ ...ctx, actingAutomationId: automationId, actingRunId: sourceRunId },
+				{ ...ctx, actingAutomationId: automationId, actingRunId: feedbackRunId },
 			);
 		const result = (await execute()) as { run_id: number; status: string };
 		const replay = (await execute()) as { run_id: number; status: string };
@@ -939,15 +948,15 @@ describe("operations.execute backend lifecycle", () => {
 			FROM runs WHERE id = ${result.run_id}
 		`;
 		expect(Number(run.automation_id)).toBe(automationId);
-		expect(Number(run.parent_run_id)).toBe(sourceRunId);
+		expect(Number(run.parent_run_id)).toBe(feedbackRunId);
 		expect(run.run_metadata).toMatchObject({
 			approval_notification: {
 				requesterUserId: userId,
 				actionOrigin: { kind: "automation", label: "Operation provenance automation" },
 			},
 			browser_context: {
-				title: `${BROWSER_GROUP_TITLE_PREFIX} · Automation ${automationId} · Run ${sourceRunId}`,
-				flow_id: String(sourceRunId),
+				title: `${BROWSER_GROUP_TITLE_PREFIX} · Automation ${automationId} · Run ${feedbackRunId}`,
+				flow_id: String(feedbackRunId),
 				kind: "automation",
 			},
 		});
@@ -955,7 +964,7 @@ describe("operations.execute backend lifecycle", () => {
 		const reactions = await sql`
 			SELECT run_id FROM automation_reactions
 			WHERE automation_id = ${automationId}
-			  AND source_run_id = ${sourceRunId}
+			  AND source_run_id = ${feedbackRunId}
 			  AND run_id = ${result.run_id}
 		`;
 		expect(reactions).toHaveLength(1);
@@ -983,12 +992,42 @@ describe("operations.execute backend lifecycle", () => {
 				input: {},
 			},
 			{} as Env,
-			{ ...ctx, actingAutomationId: automationId, actingRunId: sourceRunId },
+			{ ...ctx, actingAutomationId: automationId, actingRunId: feedbackRunId },
 		)) as { run_id: number; status: string };
 		expect(queued.status).toBe("pending_approval");
 		expect(await cardAutomations(queued.run_id)).toEqual([
 			["Needs approval — pending approval", automationId],
 		]);
+
+		const readHistory = async (principal: string) => (await getContent(
+			{ automation_id: automationId, since: "today", until: "today" },
+			{ JWT_SECRET: "synthetic-operation-feedback-test" } as Env,
+			{ ...ctx, userId: principal },
+		)).past_reactions;
+		const pending = await readHistory(userId);
+		expect(pending).toContain("pending");
+		expect(pending).toContain("completed");
+		const reason = "Only include changes since the last review";
+		const rejected = await manageOperations(
+			{ action: "reject", run_id: queued.run_id, reason },
+			{} as Env,
+			{ ...ctx, tokenType: "session" },
+		);
+		expect(rejected).toMatchObject({ rejected: true });
+		const next = await readHistory(userId);
+		expect(next).toContain(reason);
+		expect(next).toContain("rejected");
+		expect(next).not.toContain("action_executed");
+
+		const other = await createTestUser();
+		await addUserToOrganization(other.id, orgId, "owner");
+		expect(await readHistory(other.id)).toBeUndefined();
+
+		const detail = async (principal: string) => (await getAutomation(
+			{ automation_id: String(automationId) }, {} as Env, { ...ctx, userId: principal },
+		)).windows.flatMap(window => window.reactions ?? []);
+		expect(await detail(userId)).toHaveLength(2);
+		expect(await detail(other.id)).toEqual([]);
 	});
 
 	it("lets a headless Automation execute through its author's private connection", async () => {
@@ -1397,6 +1436,138 @@ describe("operations.execute backend lifecycle", () => {
 		expect(recorded).toEqual([
 			expect.objectContaining({ run_id: result.run_id, error_code: "ACTION_FAILED", error_kind: "user" }),
 		]);
+	});
+
+	// An extension older than a Chrome input's floor would ignore the input and
+	// act without it: type into a draft require_empty was sent to protect, or
+	// snapshot only the viewport. The step is refused before any device sees it.
+	it("refuses a version-gated Chrome input for an older extension instead of sending it", async () => {
+		const sql = getTestDb();
+		const workerId = "ref-contract-browser";
+		await sql`UPDATE connector_definitions SET actions_schema = ${sql.json({
+			navigate: { name: "Navigate", kind: "write" },
+			type_ref: { name: "Type into element by ref", kind: "write" },
+			get_accessibility_tree: { name: "Get accessibility tree", kind: "read" },
+		})} WHERE organization_id = ${orgId} AND key = 'chrome'`;
+		const [worker] = await sql`
+			INSERT INTO device_workers (
+				user_id, worker_id, platform, app_version, capabilities, label,
+				organization_id, last_seen_at
+			) VALUES (
+				${userId}, ${workerId}, 'chrome-extension', '0.9.20',
+				${sql.json(["browser.tabs", "browser.debugger"])}, 'Ref Contract Browser',
+				${orgId}, NOW()
+			)
+			RETURNING id
+		`;
+		const [browserConnection] = await sql`
+			INSERT INTO connections (
+				organization_id, connector_key, slug, display_name, status,
+				created_by, visibility, device_worker_id, created_at, updated_at
+			) VALUES (
+				${orgId}, 'chrome', 'ref-contract-browser', 'Ref Contract Browser', 'active',
+				${userId}, 'private', ${worker.id}::uuid, NOW(), NOW()
+			)
+			RETURNING id
+		`;
+		await sql`UPDATE connector_definitions SET browser = ${sql.json({ origins: ["https://example.test"] })} WHERE organization_id = ${orgId} AND key = ${LOCAL}`;
+		await sql`UPDATE connections SET device_worker_id = ${worker.id}::uuid WHERE id = ${localConnectionId}`;
+
+		const typeRef = (input: Record<string, unknown>) =>
+			({ action: "type_ref", input: { ref: { document_epoch: 1, ref_id: 2 }, text: "hello", ...input } });
+		// One stage_browser run whose Chrome step the extension, reporting
+		// appVersion, answers as done. Returns the run's result and the steps
+		// the extension was handed.
+		const stage = async (key: string, step: Record<string, unknown>, appVersion: string) => {
+			const handed: string[] = [];
+			const executing = manageOperations(
+				{
+					action: "execute",
+					connection_id: localConnectionId,
+					operation_key: "stage_browser",
+					input: {
+						browser_connection_id: Number(browserConnection.id),
+						step,
+					},
+					idempotency_key: `operation-backend-test:ref-contract:${key}`,
+				},
+				{} as Env,
+				ctx,
+			) as Promise<Record<string, unknown>>;
+			await serveWorkerJobs<boolean>({
+				until: executing,
+				deadlineMs: 15_000,
+				poll: async () => (await post("/api/workers/poll", { body: {
+					worker_id: workerId, platform: "chrome-extension", app_version: appVersion,
+					capabilities: { "browser.debugger": true, "browser.tabs": true },
+				} })).json(),
+				handle: async (job) => {
+					handed.push(job.operation_key);
+					const completion = await post("/api/workers/complete-action", { body: {
+						run_id: job.run_id, worker_id: workerId, status: "success",
+						action_output: { tab_id: 1, outcome: "confirmed" },
+					} });
+					expect(completion.status).toBe(200);
+					return undefined;
+				},
+			});
+			return { result: await executing, handed };
+		};
+
+		const refused = await stage("old-gated", typeRef({ require_empty: true, clear_first: false }), "0.9.20");
+		expect(refused.handed).toEqual([]);
+		expect(refused.result).toMatchObject({
+			status: "failed",
+			error_code: "PRECONDITION_FAILED",
+			error_message: expect.stringContaining("Update the Lobu Chrome extension to version 0.9.24"),
+		});
+		// The step was recorded, terminal and typed, and never claimable.
+		const [step] = await sql`
+			SELECT status, claimed_by, error_message, run_metadata->>'error_code' AS error_code
+			FROM runs WHERE parent_run_id = ${refused.result.run_id as number} AND action_key = 'type_ref'
+		`;
+		expect(step).toMatchObject({ status: "failed", claimed_by: null, error_code: "PRECONDITION_FAILED" });
+		expect(step.error_message).toContain("require_empty");
+
+		const offscreen = await stage("old-offscreen", { action: "get_accessibility_tree", input: { include_offscreen: true } }, "0.9.20");
+		expect(offscreen).toMatchObject({ result: { status: "failed", error_code: "PRECONDITION_FAILED" }, handed: [] });
+
+		// Each input has its own floor: 0.9.23 serves include_offscreen, but not
+		// a require_empty that is only kept from 0.9.24 on.
+		const offscreenServed = await stage("mid-offscreen", { action: "get_accessibility_tree", input: { include_offscreen: true } }, "0.9.23");
+		expect(offscreenServed).toMatchObject({ result: { status: "completed" }, handed: ["get_accessibility_tree"] });
+		const requireEmptyRefused = await stage("mid-gated", typeRef({ require_empty: true, clear_first: false }), "0.9.23");
+		expect(requireEmptyRefused).toMatchObject({ result: { status: "failed", error_code: "PRECONDITION_FAILED" }, handed: [] });
+
+		// The same extension still serves type_ref without the gated input, and
+		// an updated one serves it with it.
+		const ungated = await stage("old-ungated", typeRef({ require_empty: false, clear_first: false }), "0.9.20");
+		expect(ungated).toMatchObject({ result: { status: "completed" }, handed: ["type_ref"] });
+		const updated = await stage("new-gated", typeRef({ require_empty: true, clear_first: false }), "0.9.24");
+		expect(updated).toMatchObject({ result: { status: "completed" }, handed: ["type_ref"] });
+
+		// A held type_ref is released under the input its reviewer approves, not
+		// the one it was saved with: an edit adding require_empty is refused for
+		// an older extension, and the run stays held, unchanged.
+		await sql`UPDATE device_workers SET app_version = '0.9.20' WHERE id = ${worker.id}::uuid`;
+		await upsertEntityApprovalPolicy(orgId, { resourceClass: "connector_action", operationKey: "chrome::type_ref", effects: { execute: "approval" } });
+		try {
+			const held = await manageOperations({
+				action: "execute", connection_id: Number(browserConnection.id), operation_key: "type_ref",
+				input: typeRef({ clear_first: false }).input, idempotency_key: "operation-backend-test:ref-contract:held",
+			}, {} as Env, ctx) as { status: string; run_id: number };
+			expect(held.status).toBe("pending_approval");
+			const approved = await manageOperations({
+				action: "approve", run_id: held.run_id, input: typeRef({ require_empty: true, clear_first: false }).input,
+			}, {} as Env, ctx) as Record<string, unknown>;
+			expect(approved.error).toContain("Update the Lobu Chrome extension to version 0.9.24");
+			expect(approved.error_code).toBe("PRECONDITION_FAILED");
+			const [heldRun] = await sql`SELECT status, approval_status, claimed_by, action_input FROM runs WHERE id = ${held.run_id}`;
+			expect(heldRun).toMatchObject({ status: "pending", approval_status: "pending", claimed_by: null });
+			expect(heldRun.action_input).not.toHaveProperty("require_empty");
+		} finally {
+			await upsertEntityApprovalPolicy(orgId, { resourceClass: "connector_action", operationKey: "chrome::type_ref", effects: { execute: "auto" } });
+		}
 	});
 
 	it("does not let an Automation use another member's private connection", async () => {

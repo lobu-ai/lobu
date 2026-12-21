@@ -15,8 +15,13 @@
  * or not at all, a replay returns the original result, a human-owned field
  * defers to an approval, and the write never claims field ownership.
  */
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Env } from "../../../index";
+import { upsertEntityApprovalPolicy } from "../../../authz/entity-policy";
+import { compileEntityRule } from "../../../authz/entity-rule-executor";
+import { reconcileConnectorRelationshipClaims } from "../../../utils/relationship-claims";
 import { subscribe } from "../../../events/emitter";
 import {
 	invokeViewAction,
@@ -34,6 +39,7 @@ import {
 	createTestAgent,
 	createTestOrganization,
 	createTestEntity,
+	createTestConnection,
 	createTestSession,
 	createTestUser,
 } from "../../setup/test-fixtures";
@@ -666,6 +672,243 @@ describe("view actions", () => {
 		const [undone] = await getTestDb()`SELECT metadata FROM entity_relationships WHERE id = ${relationshipId}`;
 		expect(undone.metadata).not.toHaveProperty("label");
 		expect(undone.metadata).toMatchObject({ review: "open", note: "Feedback", rank: 7 });
+	});
+
+	describe("structural actions", () => {
+		const view = "initiative-board";
+		const reparent = { reparents: { entityType: "initiative", parentEntityType: "initiative" } };
+		const shape = { fromEntityType: "initiative", toEntityType: "initiative" };
+		const requires = { ...shape, relationshipType: "requires" };
+		const peer = { ...shape, relationshipType: "peer" };
+		const actions = {
+			move: reparent,
+			require: { changesLink: { ...requires, operation: "link", acyclic: true } },
+			free: { changesLink: { ...requires, operation: "unlink" } },
+			pair: { changesLink: { ...peer, operation: "link" } },
+			unpair: { changesLink: { ...peer, operation: "unlink" } },
+		};
+		const save = (attach: unknown[], declarations: object = actions) =>
+			executeTool("manage_views", {
+				action: "set", source_code: viewModule({ key: view, attach, actions: declarations }),
+			}, TEST_ENV, ownerCtx);
+		const invoke = (action: string, value: object, interaction_id: string, expected?: object, ctx = memberCtx) =>
+			executeTool("invoke_view_action", {
+				view, action, value, interaction_id, ...(expected ? { expected } : {}),
+			}, TEST_ENV, ctx) as Promise<{
+				created: boolean; event_id: number;
+				applied?: { relationship_id?: number; fields: Record<string, unknown> };
+			}>;
+		const move = (entity_id: number, parent_id: number | null, key: string, before: number | null = null) =>
+			invoke("move", { entity_id, parent_id }, key, { parent_id: before });
+		const edge = (from_entity_id: number, to_entity_id: number) => ({ from_entity_id, to_entity_id });
+		async function record(name: string, entity_type = "initiative", organization_id = orgId) {
+			return Number((await createTestEntity({ name, entity_type, organization_id })).id);
+		}
+		async function graph() {
+			for (const [slug, is_symmetric] of [["requires", false], ["peer", true]] as const) {
+				await executeTool("manage_entity_schema", {
+					schema_type: "relationship_type", action: "create", slug, name: slug, is_symmetric,
+				}, TEST_ENV, ownerCtx);
+			}
+			await save([{ collection: "initiative" }]);
+			return [await record("Brief"), await record("Prototype"), await record("Demo")];
+		}
+
+		it("moves and detaches one record with a required parent precondition and replays the receipt", async () => {
+			await save([{ collection: "initiative" }]);
+			const a = await record("Exhibition"), b = await record("Preview"), c = await record("Layout");
+			const payload = { entity_id: b, parent_id: a };
+			await expect(invoke("move", payload, "no-before")).rejects.toMatchObject({ httpStatus: 400 });
+			await expect(invoke("move", payload, "bad-before", { parent_id: null, name: null })).rejects.toMatchObject({ httpStatus: 400 });
+			await expect(invoke("move", { ...payload, set: { title: "override" } }, "extra", { parent_id: null }))
+				.rejects.toMatchObject({ httpStatus: 400 });
+			await expect(invoke("move", payload, "read-only", { parent_id: null }, readOnlyMemberCtx)).rejects.toThrow(/read-only/i);
+			const first = await move(b, a, "nest");
+			expect(first).toMatchObject({ created: true, applied: { entity_id: b, fields: { parent_id: a } } });
+			expect(await move(b, a, "nest")).toMatchObject({ created: false, event_id: first.event_id, applied: first.applied });
+			await move(c, b, "nest-again");
+			await expect(move(a, c, "cycle")).rejects.toMatchObject({ httpStatus: 409 });
+			const cookie = (await createTestSession(ownerId)).cookieHeader;
+			const detach = (parent_id: number | null) => post(`/api/${orgSlug}/views/${view}/actions/move`, {
+				body: { value: { entity_id: b, parent_id: null }, expected: { parent_id }, interaction_id: "detach" }, cookie,
+			});
+			const stale = await detach(null);
+			expect(stale.status).toBe(409);
+			expect(await stale.json()).toMatchObject({ code: "PRECONDITION_FAILED", mismatched_fields: ["parent_id"] });
+			const [row] = await getTestDb()`SELECT parent_id FROM entities WHERE id = ${b}`;
+			expect(Number(row.parent_id)).toBe(a);
+			const result = await detach(a);
+			expect(result.status).toBe(200);
+			expect(await result.json()).toMatchObject({ applied: { entity_id: b, fields: { parent_id: null } } });
+			const rows = await getTestDb()`SELECT id, parent_id FROM entities WHERE id IN (${a}, ${b}, ${c}) ORDER BY id`;
+			expect(rows.map(row => row.parent_id == null ? null : Number(row.parent_id))).toEqual([null, null, b]);
+		});
+
+		it("creates and replays an agent-bound link with a one-connection pool", async () => {
+			const [a, b] = await graph();
+			const { agentId } = await createTestAgent({ organizationId: orgId, ownerUserId: memberCtx.userId! });
+			// Isolate the bounded pool so a regression can be killed without
+			// leaving the shared Vitest worker's transaction or pool wedged.
+			const script = `
+import { executeTool } from './src/tools/execute.ts';
+import { initWorkspaceProvider } from './src/workspace/index.ts';
+import { closeDbSingleton } from './src/db/client.ts';
+const input = JSON.parse(process.env.VIEW_LINK_TEST_INPUT);
+await initWorkspaceProvider();
+const first = await executeTool('invoke_view_action', input.args, input.env, input.ctx);
+const replay = await executeTool('invoke_view_action', input.args, input.env, input.ctx);
+console.log('LINK_RESULT=' + JSON.stringify({ first, replay }));
+await closeDbSingleton();
+process.exit(0);`;
+			const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", script], {
+				cwd: process.cwd(),
+				env: { ...process.env, DB_POOL_MAX: "1", VIEW_LINK_TEST_INPUT: JSON.stringify({
+					args: { view, action: "require", value: edge(a, b), interaction_id: "agent-link" },
+					env: TEST_ENV, ctx: { ...memberCtx, agentId },
+				}) },
+				timeout: 15_000, killSignal: "SIGKILL",
+			});
+			const line = stdout.split("\n").find(entry => entry.startsWith("LINK_RESULT="));
+			expect(line).toBeDefined();
+			const { first, replay } = JSON.parse(line!.slice("LINK_RESULT=".length));
+			expect(first).toMatchObject({ created: true, applied: { relationship_id: expect.any(Number), fields: { exists: true } } });
+			expect(replay).toMatchObject({ created: false, event_id: first.event_id, applied: first.applied });
+			const rows = await getTestDb()`SELECT from_entity_id, to_entity_id FROM entity_relationships
+				WHERE id = ${first.applied.relationship_id} AND organization_id = ${orgId} AND deleted_at IS NULL`;
+			expect(rows.map(row => [Number(row.from_entity_id), Number(row.to_entity_id)])).toEqual([[a, b]]);
+			const receipts = await getTestDb()`SELECT id FROM events WHERE organization_id = ${orgId} AND origin_type = 'view_interaction'`;
+			expect(receipts.map(row => Number(row.id))).toEqual([first.event_id]);
+		});
+
+		it("links and unlinks through the native relationship store with scope, type and direction checks", async () => {
+			const [a, b, c] = await graph();
+			const ab = edge(a, b);
+			const first = await invoke("require", ab, "first");
+			const relationship_id = first.applied?.relationship_id;
+			expect(first).toMatchObject({ created: true, applied: { relationship_id: expect.any(Number), fields: { exists: true } } });
+			expect(await invoke("require", ab, "first")).toMatchObject({ created: false, applied: first.applied });
+			await expect(invoke("require", ab, "again")).rejects.toMatchObject({ httpStatus: 409 });
+			await invoke("require", edge(b, c), "second");
+			await expect(invoke("require", edge(c, a), "cycle")).rejects.toMatchObject({ httpStatus: 409 });
+			await expect(invoke("unpair", { relationship_id }, "wrong")).rejects.toMatchObject({ httpStatus: 403 });
+			await expect(invoke("free", { relationship_id }, "readonly", undefined, readOnlyMemberCtx)).rejects.toThrow(/read-only/i);
+			await expect(invoke("free", { relationship_id, ...ab }, "two")).rejects.toMatchObject({ httpStatus: 400 });
+			const pair = await invoke("pair", edge(c, a), "reverse");
+			await expect(invoke("pair", edge(a, c), "duplicate")).rejects.toMatchObject({ httpStatus: 409 });
+			const unlinked = await invoke("free", { relationship_id }, "unlink");
+			expect(unlinked.applied).toMatchObject({ relationship_id, fields: { exists: false } });
+			expect(await invoke("free", { relationship_id }, "unlink")).toMatchObject({ created: false, applied: unlinked.applied });
+			await expect(invoke("free", { relationship_id }, "gone")).rejects.toMatchObject({ httpStatus: 404 });
+			await invoke("require", edge(c, a), "new-path");
+			await invoke("unpair", { relationship_id: pair.applied?.relationship_id }, "remove-pair");
+			const rows = await getTestDb()`SELECT from_entity_id, to_entity_id FROM entity_relationships WHERE organization_id = ${orgId} AND deleted_at IS NULL AND relationship_type_id IN (SELECT id FROM entity_relationship_types WHERE organization_id = ${orgId} AND slug IN ('requires', 'peer')) ORDER BY id`;
+			expect(rows.map(r => [Number(r.from_entity_id), Number(r.to_entity_id)])).toEqual([[b, c], [c, a]]);
+		});
+
+		it("rejects foreign records, malformed actions, type mismatches and endpoints outside a pinned attachment", async () => {
+			const [a, b, c] = await graph();
+			const foreign = await createTestOrganization({ name: "Another workspace" });
+			const out = await record("Foreign", "initiative", foreign.id), other = await record("Contact", "contact");
+			for (const [id, code] of [[out, 404], [other, 403], [a, 400]]) {
+				await expect(move(a, id, "parent-" + id)).rejects.toMatchObject({ httpStatus: code });
+				await expect(invoke("require", edge(a, id), "edge-" + id)).rejects.toMatchObject({ httpStatus: code });
+			}
+			await expect(invoke("require", edge(a, b), "expected", { label: null })).rejects.toMatchObject({ httpStatus: 400 });
+			await expect(invoke("require", { ...edge(a, b), relationship_type_slug: "peer" }, "extra")).rejects.toMatchObject({ httpStatus: 400 });
+			await expect(save([{ collection: "contact" }])).rejects.toMatchObject({ httpStatus: 400 });
+			await expect(save([{ collection: "initiative" }], { bad: { ...reparent, ...actions.require } })).rejects.toMatchObject({ httpStatus: 400 });
+			await move(b, a, "initial");
+			const link = await invoke("require", edge(a, b), "initial-link");
+			await save([{ record: "initiative", id: b }, { record: "initiative", id: c }]);
+			await expect(move(b, null, "detach", a)).rejects.toMatchObject({ httpStatus: 403 });
+			await expect(move(c, a, "outside")).rejects.toMatchObject({ httpStatus: 403 });
+			await expect(invoke("pair", edge(a, c), "pair")).rejects.toMatchObject({ httpStatus: 403 });
+			await expect(invoke("free", { relationship_id: link.applied?.relationship_id }, "free")).rejects.toMatchObject({ httpStatus: 403 });
+		});
+
+		it("withholds a hidden endpoint for moves, creates and removals, even with a known link ID", async () => {
+			const [a, b, c] = await graph();
+			const agent = await createTestAgent({ organizationId: orgId, ownerUserId: ownerId });
+			const restricted = { ...ownerCtx, agentId: agent.agentId };
+			const link = await invoke("require", edge(a, b), "visible");
+			await upsertEntityApprovalPolicy(orgId, {
+				principalKind: "agent", principalId: agent.agentId, entityId: b, effects: { read: "deny" },
+			});
+			await expect(invoke("move", { entity_id: c, parent_id: b }, "hidden-parent", { parent_id: null }, restricted))
+				.rejects.toMatchObject({ httpStatus: 404 });
+			await expect(invoke("require", edge(b, c), "hidden-source", undefined, restricted))
+				.rejects.toMatchObject({ httpStatus: 404 });
+			await expect(invoke("free", { relationship_id: link.applied?.relationship_id }, "hidden-edge", undefined, restricted))
+				.rejects.toMatchObject({ httpStatus: 404 });
+			await invoke("free", { relationship_id: link.applied?.relationship_id }, "visible-remove");
+		});
+
+		it("defers a protected move once and applies the approved parent through the normal approval route", async () => {
+			await save([{ collection: "initiative" }]);
+			const a = await record("Collection"), b = await record("Exhibit");
+			const rule = await compileEntityRule(`export default row => {
+				if (row.changed("$parent_id")) row.escalate(["$parent_id"], "Review reassignment");
+			};`);
+			const db = getTestDb();
+			await db`UPDATE entity_types SET rules_compiled = ${rule} WHERE organization_id = ${orgId} AND slug = 'initiative'`;
+			const first = await move(b, a, "protected");
+			expect(first).toMatchObject({ pending_approval: { entity_id: b, fields: { parent_id: a } } });
+			expect(first.applied).toBeUndefined();
+			expect(await move(b, a, "protected")).toMatchObject({ created: false, event_id: first.event_id });
+			const [before] = await db`SELECT parent_id FROM entities WHERE id = ${b}`;
+			expect(before.parent_id).toBeNull();
+			const pending = await db`SELECT id FROM runs WHERE organization_id = ${orgId}
+				AND action_key = 'entity_field_change' AND approval_status = 'pending'`;
+			expect(pending).toHaveLength(1);
+			const approval = await post(`/api/${orgSlug}/manage_operations`, {
+				body: { action: "approve", run_id: Number(pending[0].id) },
+				cookie: (await createTestSession(ownerId)).cookieHeader,
+			});
+			expect(await approval.json()).toMatchObject({ approved: true });
+			const [after] = await db`SELECT parent_id FROM entities WHERE id = ${b}`;
+			expect(Number(after.parent_id)).toBe(a);
+		}, 60_000);
+
+		it("removes only the manual claim when a connector independently supplies the relationship", async () => {
+			const [a, b] = await graph();
+			const link = await invoke("require", edge(a, b), "manual");
+			const relationship_id = link.applied?.relationship_id;
+			const connection = await createTestConnection({ organization_id: orgId, connector_key: "github" });
+			const db = getTestDb();
+			await db.begin(tx => reconcileConnectorRelationshipClaims(tx, {
+				organizationId: orgId, connectionId: Number(connection.id), originId: "synthetic-evidence",
+				desired: [{ declaration: { type: "requires", from: "item", to: "prerequisite" }, fromEntityId: a, toEntityId: b }],
+			}));
+			expect(await invoke("free", { relationship_id }, "manual-remove")).toMatchObject({
+				applied: { relationship_id, fields: { exists: true } },
+			});
+			await expect(invoke("free", { relationship_id }, "source-only")).rejects.toMatchObject({ httpStatus: 409 });
+			const [row] = await db`SELECT deleted_at FROM entity_relationships WHERE id = ${relationship_id}`;
+			expect(row.deleted_at).toBeNull();
+		});
+
+		it("leaves a conflicting sibling slug in place and never issues a receipt for a failed move", async () => {
+			await save([{ collection: "initiative" }]);
+			const parent = await record("Pilot"), other = await record("Report");
+			await createTestEntity({ name: "Report", entity_type: "initiative", parent_id: parent, organization_id: orgId });
+			await expect(move(other, parent, "duplicate-sibling")).rejects.toMatchObject({ httpStatus: 409 });
+			const [existing] = await getTestDb()`SELECT parent_id FROM entities WHERE id = ${other}`;
+			expect(existing.parent_id).toBeNull();
+			const receipts = await getTestDb()`SELECT id FROM events WHERE organization_id = ${orgId} AND origin_type = 'view_interaction'`;
+			expect(receipts).toHaveLength(0);
+		});
+
+		it("serializes competing hierarchy and dependency moves so only one direction wins", async () => {
+			const [a, b, c] = await graph();
+			const results = await Promise.allSettled([move(a, b, "a-to-b"), move(b, a, "b-to-a")]);
+			const paths = await Promise.allSettled([
+				invoke("require", edge(c, b), "c-to-b"), invoke("require", edge(b, c), "b-to-c"),
+			]);
+			for (const group of [results, paths]) {
+				expect(group.filter(r => r.status === "fulfilled")).toHaveLength(1);
+				expect(group.find(r => r.status === "rejected")).toMatchObject({ reason: { httpStatus: 409 } });
+			}
+		});
 	});
 
 	describe("entity updates", () => {

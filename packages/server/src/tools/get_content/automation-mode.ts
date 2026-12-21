@@ -23,6 +23,7 @@ import { AUTOMATION_READ_MAX_BYTES, finalizeDynamicQueryRows } from '../../utils
 import logger from '../../utils/logger';
 import { runMetric } from '../../metrics/run-metric';
 import { getRecentFeedbackSummary } from '../../utils/automation-feedback';
+import { parseDateAlias, parseUntilDate } from '../../utils/date-aliases';
 import { getAvailableOperations, getPastReactionsSummary } from '../../utils/automation-reactions';
 import { deriveAutomationExtractionSchema } from '../../utils/automation-extraction-schema';
 import {
@@ -30,7 +31,6 @@ import {
   computePendingWindow,
   describeUnclaimedArrivals,
   foldUnprocessedRanges,
-  parseAutomationWindowDate,
   readArrivalHorizon,
   readLastCompletedWindowStart,
   readPendingWindow,
@@ -936,8 +936,8 @@ export async function handleAutomationMode(
     arrivalMark = pending.windowStart;
     lastCompletedWindowStart = pending.lastCompletedWindowStart;
     ({ windowStart, windowEnd } = requestedArrivalWindow(
-      parseAutomationWindowDate(args.since),
-      parseAutomationWindowDate(args.until),
+      parseDateAlias(args.since).date,
+      parseUntilDate(args.until),
       horizon
     ));
     if (windowEnd <= windowStart) {
@@ -1172,30 +1172,21 @@ export async function handleAutomationMode(
   }
 
   // Build past reactions history for self-learning
-  let pastReactions: string | undefined;
   const reactionsGuidance = (automation.reactions_guidance as string) || undefined;
-  let availableOperations:
-    | Array<{
-        connection_id: number;
-        operation_key: string;
-        name: string;
-        kind: 'read' | 'write';
-      }>
-    | undefined;
-
-  let pastFeedback: string | undefined;
-  try {
-    const [pastReactionsResult, operations, feedbackSummary] = await Promise.all([
-      getPastReactionsSummary(automationId, 30),
-      getAvailableOperations(automationEntityIds, context.organizationId, Number(automationId)),
-      getRecentFeedbackSummary(automationId, 10),
-    ]);
-    pastReactions = pastReactionsResult;
-    availableOperations = operations.length > 0 ? operations : undefined;
-    pastFeedback = feedbackSummary;
-  } catch (err) {
-    logger.warn({ err }, '[get_content] Failed to fetch reaction data for automation mode');
-  }
+  // Each context source is optional. An unavailable operations catalog must
+  // not discard a successful read of the user's corrections, or vice versa.
+  const unavailable = (source: string) => (err: unknown) => {
+    logger.warn({ err, source }, '[get_content] Failed to fetch Automation context');
+    return undefined;
+  };
+  const [pastReactions, operations, pastFeedback] = await Promise.all([
+    getPastReactionsSummary(
+      { organizationId: context.organizationId, principal: visibilityUserId }, automationId, 30
+    ).catch(unavailable('past_reactions')),
+    getAvailableOperations(automationEntityIds, context.organizationId, Number(automationId))
+      .catch(unavailable('available_operations')),
+    getRecentFeedbackSummary(context.organizationId, automationId, 10).catch(unavailable('past_feedback')),
+  ]);
 
   const response = (): GetContentResult => ({
     content: allContent,
@@ -1231,7 +1222,7 @@ export async function handleAutomationMode(
     reactions_guidance: reactionsGuidance,
     past_reactions: pastReactions,
     past_feedback: pastFeedback,
-    available_operations: availableOperations,
+    available_operations: operations?.length ? operations : undefined,
     // Total stats for the full date range (helps agents estimate tokens)
     total_count: totalCount,
     total_count_chars: totalCountChars,

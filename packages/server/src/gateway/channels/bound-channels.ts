@@ -32,9 +32,10 @@
  *
  * `agentId` (optional) scopes BOTH branches to one agent — set for the
  * conversation tools (an agent may only address ITS OWN bindings), omitted for
- * org-wide notification delivery. `connectionId` (optional) narrows by runtime
- * id (used by targeted notify); `connectionDbId` narrows by the exact stored row
- * id for contracts that persist that identity.
+ * notification delivery (a named or configured target, or the owner-DM
+ * candidate scan). `connectionId` (optional) narrows by runtime id (used by
+ * targeted notify); `connectionDbId` narrows by the exact stored row id for
+ * contracts that persist that identity.
  *
  * The preview connection's first-class tenant id is useful routing scope, not a
  * reason to disable hosted delivery. A legacy tenantless preview connection may

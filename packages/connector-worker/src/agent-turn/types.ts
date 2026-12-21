@@ -242,9 +242,9 @@ export interface AgentTurnInput {
    * after it answers. Absent → the turn runs with no memory, which is what a
    * turn whose agent has no `lobu` MCP server gets.
    *
-   * Both hooks are `@lobu/plugin-memory`'s own and reach `search_memory` /
-   * `save_memory` over the MCP route this turn already calls, so no extra
-   * credential and no extra host is involved.
+   * Both hooks are `@lobu/plugin-memory`'s own and reach `search_memory`,
+   * `read_knowledge` and `save_memory` over the MCP route this turn already
+   * calls, so no extra credential and no extra host is involved.
    */
   memory?: AgentTurnMemory;
   /**
@@ -285,6 +285,12 @@ export interface AgentTurnMemory {
   mcpId: string;
   /** The agent the capture is attributed to. */
   agentId: string;
+  /**
+   * What recall searches for instead of `userMessage`, stated by the producer
+   * for a turn whose message is not itself a question (an Automation dispatch).
+   * Absent → `userMessage`. Empty → no recall for this turn.
+   */
+  recallQuery?: string;
 }
 
 /** One command sent to the remote runtime sandbox, and what came back. */

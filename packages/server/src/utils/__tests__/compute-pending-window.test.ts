@@ -20,6 +20,7 @@ import {
   readPendingWindow,
   requestedArrivalWindow,
 } from '../window-utils';
+import { parseUntilDate } from '../date-aliases';
 import type { DbClient } from '../../db/client';
 import { cleanupTestDatabase, getTestDb } from '../../__tests__/setup/test-db';
 import {
@@ -198,14 +199,14 @@ describe('the arrival horizon', () => {
 describe('an agent-chosen arrival range', () => {
   it("treats `until` as inclusive and clamps the end to the horizon", () => {
     const horizon = new Date('2026-09-03T12:00:00.000Z');
-    const { windowStart, windowEnd } = requestedArrivalWindow(
-      new Date('2026-09-01T00:00:00.000Z'),
-      new Date('2026-09-02T00:00:00.000Z'),
-      horizon
-    );
-    expect(windowStart.toISOString()).toBe('2026-09-01T00:00:00.000Z');
+    const since = new Date('2026-09-01T00:00:00.000Z');
+    const day = requestedArrivalWindow(since, parseUntilDate('2026-09-02'), horizon);
+    expect(day.windowStart.toISOString()).toBe('2026-09-01T00:00:00.000Z');
     // "through Sep 2" ends at the start of Sep 3, which is behind the horizon.
-    expect(windowEnd.toISOString()).toBe('2026-09-03T00:00:00.000Z');
+    expect(day.windowEnd.toISOString()).toBe('2026-09-03T00:00:00.000Z');
+    // A datetime is the last instant included, so the end is one millisecond on.
+    const instant = requestedArrivalWindow(since, parseUntilDate('2026-09-02T08:00:00Z'), horizon);
+    expect(instant.windowEnd.toISOString()).toBe('2026-09-02T08:00:00.001Z');
   });
 
   it('never reaches past the horizon, however far `until` asks', () => {

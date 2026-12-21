@@ -11,7 +11,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "bun:test";
 // @ts-expect-error — plain .mjs script, no type declarations by design.
-import { buildImageTag, deriveImageTags } from "../derive-image-tags.mjs";
+import {
+  buildImageTag,
+  deriveImageTags,
+  derivePlatformLegs,
+} from "../derive-image-tags.mjs";
 
 const SCRIPT = fileURLToPath(
   new URL("../derive-image-tags.mjs", import.meta.url)
@@ -162,6 +166,52 @@ describe("buildImageTag", () => {
 });
 
 /**
+ * Each leg is one matrix job of every image build. arm64 under QEMU on the
+ * amd64 runner killed lobu-v28.0.0's owletto build with SIGILL, so every
+ * platform must map to the runner of its own architecture.
+ */
+describe("derivePlatformLegs", () => {
+  it("builds a main push as one amd64 leg on the cache scopes it always used", () => {
+    expect(derivePlatformLegs("linux/amd64")).toEqual([
+      {
+        platform: "linux/amd64",
+        arch: "amd64",
+        runner: "ubuntu-24.04",
+        cache_suffix: "",
+      },
+    ]);
+  });
+
+  it("builds a release's arm64 leg on the native arm64 runner", () => {
+    expect(derivePlatformLegs(" linux/amd64 , linux/arm64 ")).toEqual([
+      {
+        platform: "linux/amd64",
+        arch: "amd64",
+        runner: "ubuntu-24.04",
+        cache_suffix: "",
+      },
+      {
+        platform: "linux/arm64",
+        arch: "arm64",
+        runner: "ubuntu-24.04-arm",
+        cache_suffix: "-arm64",
+      },
+    ]);
+  });
+
+  it.each([
+    ["", "must include linux/amd64"],
+    [undefined, "must include linux/amd64"],
+    // amd64 prod, the amd64 image smokes and the source-map upload all need it.
+    ["linux/arm64", "must include linux/amd64"],
+    ["linux/amd64,linux/arm/v7", "unsupported build platform 'linux/arm/v7'"],
+    ["linux/amd64,linux/amd64", "listed twice"],
+  ])("rejects BUILD_PLATFORMS %j", (platforms, error) => {
+    expect(() => derivePlatformLegs(platforms)).toThrow(error);
+  });
+});
+
+/**
  * The workflow consumes this script as a subprocess, so the CLI half needs its
  * own coverage: the exported function can be perfect while the main block never
  * runs. That is not hypothetical — a `process.argv[1].endsWith(name)` guard, and
@@ -181,7 +231,12 @@ describe("derive-image-tags CLI", () => {
     writeFileSync(outFile, "");
     try {
       const proc = spawnSync("node", [scriptPath], {
-        env: { ...process.env, ...env, GITHUB_OUTPUT: outFile },
+        env: {
+          ...process.env,
+          BUILD_PLATFORMS: "linux/amd64",
+          ...env,
+          GITHUB_OUTPUT: outFile,
+        },
         encoding: "utf8",
       });
       return { status: proc.status, output: readFileSync(outFile, "utf8") };
@@ -204,6 +259,24 @@ describe("derive-image-tags CLI", () => {
     expect(output).toContain("semver=14.4.0");
     expect(output).toContain("is_stable=true");
     expect(output).toContain("should_publish=true");
+    // The build matrices expand this line; it must be one line of JSON.
+    const platforms = output
+      .split("\n")
+      .find((line) => line.startsWith("platforms="))
+      ?.slice("platforms=".length);
+    expect(JSON.parse(platforms ?? "null")).toEqual(
+      derivePlatformLegs("linux/amd64")
+    );
+  });
+
+  it("fails the job on a platform no native runner builds", () => {
+    const { status, output } = run({
+      EVENT_NAME: "workflow_dispatch",
+      RUN_NUMBER: "7",
+      BUILD_PLATFORMS: "linux/amd64,linux/s390x",
+    });
+    expect(status).toBe(1);
+    expect(output).toBe("");
   });
 
   it("fails the job when RUN_NUMBER is missing", () => {

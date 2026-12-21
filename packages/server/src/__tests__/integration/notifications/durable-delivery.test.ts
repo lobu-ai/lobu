@@ -88,11 +88,13 @@ describe("durable notification delivery", () => {
       }),
     );
     __setChatInstanceManagerForTests({ postMessageToChannel: post });
+    // A chat post needs a named destination: this connection's two channels.
     const params = {
       organizationId: org.id,
       type: "agent_message" as const,
       title: "Useful task",
       idempotencyKey: "synthetic-notification",
+      connectionId: "delivery-test",
     };
     return { org, user, post, params };
   }
@@ -237,7 +239,7 @@ describe("durable notification delivery", () => {
       VALUES (${h.org.id}, 'internal', 'synthetic-notification-source', 'completed') RETURNING id
     `;
     const event = await createNotificationForUsers([h.user.id], {
-      ...h.params, runId: Number(sourceRun.id), channelId: "slack:C_FIRST", deliveryScope: "targeted",
+      ...h.params, runId: Number(sourceRun.id), channelId: "slack:C_FIRST",
     });
     const read = async () => (await listNotifications({ organizationId: h.org.id, userId: h.user.id })).notifications[0];
     const queued = await read();
@@ -271,7 +273,7 @@ describe("durable notification delivery", () => {
 
   it("distinguishes intentional zero-target from an unavailable configured Automation target", async () => {
     const h = await setup();
-    const empty = await createNotificationForUsers([h.user.id], { ...h.params, deliveryScope: "targeted" });
+    const empty = await createNotificationForUsers([h.user.id], { ...h.params, connectionId: null });
     await deliverNotificationTask({ organizationId: h.org.id, eventId: Number(empty.eventId) });
     let inbox = await listNotifications({ organizationId: h.org.id, userId: h.user.id });
     expect(inbox.notifications[0].delivery).toMatchObject({ outcome: "no_target", targets: [] });
@@ -292,7 +294,7 @@ describe("durable notification delivery", () => {
   it("retains retry attempts and stable destination keys without storing provider messages or credentials", async () => {
     const h = await setup();
     const event = await createNotificationForUsers([h.user.id], {
-      ...h.params, channelId: "slack:C_FIRST", deliveryScope: "targeted",
+      ...h.params, channelId: "slack:C_FIRST",
     });
     const input = { organizationId: h.org.id, eventId: Number(event.eventId) };
     const providerError = Object.assign(new Error("SYNTHETIC_SECRET and extra provider body"), { status: 503 });
@@ -319,7 +321,7 @@ describe("durable notification delivery", () => {
     async (providerError) => {
       const h = await setup();
       const event = await createNotificationForUsers([h.user.id], {
-        ...h.params, channelId: "slack:C_FIRST", deliveryScope: "targeted",
+        ...h.params, channelId: "slack:C_FIRST",
       });
       h.post.mockRejectedValueOnce(providerError);
       await expect(deliverNotificationTask({ organizationId: h.org.id, eventId: Number(event.eventId) }))
@@ -343,7 +345,7 @@ describe("durable notification delivery", () => {
   it("keeps dispatch evidence if provider acceptance cannot commit, and records the queue retry separately", async () => {
     const h = await setup();
     const event = await createNotificationForUsers([h.user.id], {
-      ...h.params, channelId: "slack:C_FIRST", deliveryScope: "targeted",
+      ...h.params, channelId: "slack:C_FIRST",
     });
     const input = { organizationId: h.org.id, eventId: Number(event.eventId) };
     const sql = getTestDb();
@@ -501,7 +503,7 @@ describe("durable notification delivery", () => {
     const event = await createNotificationForUsers([h.user.id], {
       ...h.params,
       type: "action_approval_needed",
-      deliveryScope: "targeted",
+      connectionId: null,
       ownerUserId: h.user.id,
     });
     const input = {
@@ -595,7 +597,6 @@ describe("durable notification delivery", () => {
     const event = await createNotificationForUsers([h.user.id], {
       ...h.params,
       channelId: "slack:C_FIRST",
-      deliveryScope: "targeted",
     });
     const sql = getTestDb();
     await sql`
@@ -773,14 +774,12 @@ describe("durable notification delivery", () => {
       ...h.params,
       browserRunId: Number(run.id),
       browserUrl: "https://example.test/draft",
-      // This fixture deliberately exercises an explicitly requested broadcast;
-      // ordinary browser handoffs now default to their owner's inbox.
-      deliveryScope: "org",
       decisionRunId,
     });
     if (state === "legacy-broadcast") {
-      // Simulate a pre-fix queue snapshot that defaulted to every org channel.
-      await sql`UPDATE events SET metadata = metadata #- '{delivery_request,context,deliveryScope}' WHERE id = ${Number(event.eventId)}`;
+      // Simulate a pre-fix queue snapshot that froze every org channel without
+      // a named target: revalidation must refuse it rather than post.
+      await sql`UPDATE events SET metadata = metadata #- '{delivery_request,context,connectionId}' WHERE id = ${Number(event.eventId)}`;
     }
     const delivery = deliverNotificationTask({ organizationId: h.org.id, eventId: Number(event.eventId) });
     if (state === "legacy-broadcast") await expect(delivery).rejects.toThrow("binding_unavailable");

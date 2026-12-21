@@ -21,7 +21,49 @@ import {
   removeContext,
   setActiveOrg,
   toolApiOriginForMcpUrl,
+  validateMcpResource,
 } from "../context";
+
+describe("exact MCP resource boundary", () => {
+  const gateway = "https://gateway.example.test/api/v1";
+  test.each([
+    "https://gateway.example.test/mcp",
+    "https://gateway.example.test/mcp/a-b_2",
+    "http://127.0.0.1:8123/mcp",
+    "http://[::1]:9000/mcp/demo",
+    "http://localhost:9000/mcp",
+  ])("preserves %s", (resource) => {
+    expect(
+      validateMcpResource(resource, `${new URL(resource).origin}/api/v1`)
+    ).toBe(resource);
+  });
+
+  test.each([
+    "",
+    "/mcp",
+    "https://gateway.example.test:8888/mcp",
+    "https://gateway.example.test.other.test/mcp",
+    "https://user:secret@gateway.example.test/mcp",
+    ...[
+      "/other",
+      "/mcp/",
+      "/mcp?",
+      "/mcp#fragment",
+      "/mcp/a/b",
+      "/mcp/a%2Fb",
+      "/mcp/b/../a",
+      "/mcp/%2e",
+      "/mcp/_org",
+      "/mcp/UPPER",
+    ].map((path) => `https://gateway.example.test${path}`),
+  ])("rejects %s", (resource) => {
+    expect(() => validateMcpResource(resource, gateway)).toThrow();
+  });
+  test("refuses plaintext on an otherwise matching network origin", () => {
+    const host = "http://localhost.example.test";
+    expect(() => validateMcpResource(`${host}/mcp`, host)).toThrow();
+  });
+});
 
 describe("context management", () => {
   let readFileSpy: ReturnType<typeof spyOn<typeof fs, "readFile">>;

@@ -397,14 +397,22 @@ export function parseCredentialedHttpsUrl(input: string | URL): URL {
 }
 
 /** Apply the HTTPS credential policy before entering the public URL transport. */
-export async function fetchCredentialedPublicUrl(input: string | URL, init: RequestInit = {}): Promise<Response> {
+export async function fetchCredentialedPublicUrl(
+  input: string | URL,
+  init: RequestInit = {},
+  dispatcher?: EgressDispatcher,
+): Promise<Response> {
   if (init.redirect === 'follow') {
     throw new Error('Credential-bearing requests cannot automatically follow redirects');
   }
-  return fetchPublicUrl(parseCredentialedHttpsUrl(input), {
-    ...init,
-    redirect: init.redirect ?? 'error',
-  });
+  return fetchPublicUrl(
+    parseCredentialedHttpsUrl(input),
+    {
+      ...init,
+      redirect: init.redirect ?? 'error',
+    },
+    dispatcher,
+  );
 }
 
 /**

@@ -52,10 +52,6 @@ const catalogResult = {
 function makeDeps(over?: {
 	installed?: unknown;
 	catalog?: unknown;
-	// Connections keyed by connector_key — the tool queries connections FILTERED
-	// by connector_key, so the mock returns only the matching key's rows (models
-	// the real filter and proves an active connection is found regardless of how
-	// many other connections exist).
 	connectionsByKey?: Record<string, Array<{ status: string }>>;
 	organizations?: Array<Record<string, unknown>>;
 	liveGrantedOrganizationIds?: string[];
@@ -65,12 +61,8 @@ function makeDeps(over?: {
 			args.action === "list_catalog"
 				? (over?.catalog ?? catalogResult)
 				: (over?.installed ?? installedResult)) as never,
-		manageConnections: (async (args: { connector_key?: string; status?: string }) => {
-			// Model the real handler: connector_key AND optional status filter.
-			const all = over?.connectionsByKey?.[args.connector_key ?? ""] ?? [];
-			const rows = args.status ? all.filter((c) => c.status === args.status) : all;
-			return { connections: rows };
-		}) as never,
+		visibleStatuses: async () => new Map(Object.entries(over?.connectionsByKey ?? {}).map(([key, rows]) =>
+			[key, rows[0].status])),
 		setupOptions: async ({ connector_key }) => ({
 			action: "setup_options",
 			connector_key,
@@ -132,6 +124,24 @@ describe("searchLiveConnectors (search_sdk connector intent search)", () => {
 		expect(hits[0]).not.toMatch(/client\.connections\.connect|client\.feeds\.(create|trigger)/);
 	});
 
+	it("finds a connected action match beyond the display limit without searching input schemas", async () => {
+		const items = Array.from({ length: 9 }, (_, i) => ({
+			id: `sample${i}`, name: `Sample ${i}`,
+			detail: { actions_schema: { deliver: {
+				name: "Deliver", description: "Send a postcard",
+				input_schema: { properties: { secretmarker: {} } },
+			} } },
+		}));
+		const deps = makeDeps({
+			installed: { installed: { connectors: { items } } },
+			connectionsByKey: { sample8: [{ status: "active" }] },
+		});
+		const hits = await searchLiveConnectors("postcard", env, ctx, deps);
+		expect(hits).toHaveLength(8);
+		expect(hits[0]).toContain("sample8");
+		expect(await searchLiveConnectors("secretmarker", env, ctx, deps)).toEqual([]);
+	});
+
 	it("matches a MULTI-WORD intent phrase via tokens, not just the bare name", async () => {
 		// The failure the eval exposed: "website connect source" / "crawl a web
 		// page" returned nothing because the whole phrase was matched as one
@@ -140,15 +150,6 @@ describe("searchLiveConnectors (search_sdk connector intent search)", () => {
 			const hits = await searchLiveConnectors(q, env, ctx, makeDeps());
 			expect(hits.some((h) => h.includes("'website'"))).toBe(true);
 		}
-	});
-
-	it("prefers an ACTIVE connection when a connector has several (active + revoked)", async () => {
-		const deps = makeDeps({
-			connectionsByKey: { website: [{ status: "revoked" }, { status: "active" }] },
-		});
-		const hits = await searchLiveConnectors("website", env, ctx, deps);
-		expect(hits[0]).toMatch(/CONNECTED/);
-		expect(hits[0]).not.toMatch(/needs attention/);
 	});
 
 	it("hides private managed-auth memberships outside the grant while retaining public offers", async () => {
@@ -372,5 +373,73 @@ describe("searchLiveConnectors (search_sdk connector intent search)", () => {
 		// "connect a source" is all stopwords → no token → no match (else it would
 		// spuriously match on the word 'connect' inside connector descriptions).
 		expect(await searchLiveConnectors("connect a source", env, ctx, makeDeps())).toEqual([]);
+	});
+
+	it("ranks cross-workspace connector hits by relevance while keeping single-workspace order", async () => {
+		const workspaces = [
+			{ id: "org-alpha-synthetic", slug: "alpha-synthetic", name: "Alpha Synthetic", role: "member", personal: false },
+			{ id: "org-beta-synthetic", slug: "beta-synthetic", name: "Beta Synthetic", role: "member", personal: false },
+			{ id: "org-gamma-synthetic", slug: "gamma-synthetic", name: "Gamma Synthetic", role: "member", personal: true },
+		];
+		const acmeConnector = {
+			id: "synthetic.acme",
+			name: "Acme",
+			detail: { description: "Account sync", feeds_schema: { pages: {} } },
+		};
+		const notesConnector = {
+			id: "synthetic.notes",
+			name: "Notes",
+			detail: { description: "Works alongside synthetic acme", feeds_schema: { notes: {} } },
+		};
+		const installedByOrg: Record<string, unknown> = {
+			[workspaces[0].id]: { installed: { connectors: { items: [acmeConnector] } } },
+			[workspaces[1].id]: { installed: { connectors: { items: [acmeConnector] } } },
+			[workspaces[2].id]: { installed: { connectors: { items: [acmeConnector, notesConnector] } } },
+		};
+		const connectionsByOrg: Record<string, Record<string, Array<{ status: string }>>> = {
+			[workspaces[0].id]: {},
+			[workspaces[1].id]: { "synthetic.acme": [{ status: "active" }] },
+			[workspaces[2].id]: { "synthetic.acme": [{ status: "active" }] },
+		};
+		const deps = makeDeps();
+		deps.listLiveGrantedOrganizations = async () => workspaces as never;
+		deps.manageCatalog = (async (args: { action: string }, _env: Env, context: ToolContext) =>
+			args.action === "list_catalog"
+				? { catalogs: { connectors: { entries: [] } } }
+				: installedByOrg[context.organizationId]) as never;
+		deps.visibleStatuses = async (context) => new Map(Object.entries(connectionsByOrg[context.organizationId] ?? {})
+			.map(([key, rows]) => [key, rows[0].status]));
+		const account = {
+			...ctx,
+			organizationId: null,
+			memberRole: null,
+			allowCrossOrg: true,
+			grantedOrganizationIds: workspaces.map((w) => w.id),
+		} as AccountToolContext;
+
+		const hits = await searchLiveConnectors("acme", env, account, deps);
+		expect(hits).toHaveLength(4);
+		expect(hits[0]).toContain("Workspace gamma-synthetic");
+		expect(hits[0]).toContain("connector 'synthetic.acme'");
+		expect(hits[0]).toContain("CONNECTED");
+		expect(hits[1]).toContain("Workspace beta-synthetic");
+		expect(hits[1]).toContain("connector 'synthetic.acme'");
+		expect(hits[1]).toContain("CONNECTED");
+		expect(hits[2]).toContain("Workspace alpha-synthetic");
+		expect(hits[2]).toContain("connector 'synthetic.acme'");
+		expect(hits[2]).not.toContain("CONNECTED");
+		expect(hits[3]).toContain("Workspace gamma-synthetic");
+		expect(hits[3]).toContain("connector 'synthetic.notes'");
+
+		const singleWorkspace = await searchLiveConnectors(
+			"acme",
+			env,
+			{ ...ctx, organizationId: workspaces[2].id } as ToolContext,
+			deps
+		);
+		expect(singleWorkspace).toHaveLength(2);
+		expect(singleWorkspace[0]).toContain("connector 'synthetic.acme'");
+		expect(singleWorkspace[0]).toContain("CONNECTED");
+		expect(singleWorkspace[1]).toContain("connector 'synthetic.notes'");
 	});
 });

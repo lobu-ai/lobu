@@ -177,6 +177,26 @@ describe("computeAutomationHealth", () => {
 		);
 	});
 
+	it("does not require a dispatch while a mention-only event trigger waits for its first mention", () => {
+		const input = {
+			status: "active",
+			nextRunAt: null,
+			triggers: [
+				{ kind: "event" as const, connector_key: "slack", event_types: ["message.created"],
+					match: { channel_id: "C0SYNTHETIC", mention_only: true } },
+			],
+		};
+		expect(computeAutomationHealth(input, NOW)).toMatchObject({ health: "healthy", reasons: [] });
+		// Another dispatch trigger still expects a first dispatch, and failures still degrade.
+		expect(
+			computeAutomationHealth(
+				{ ...input, triggers: [...input.triggers, { kind: "event" as const, connector_key: "slack", event_types: ["message.created"] }] },
+				NOW,
+			).reasons,
+		).toContain("event trigger configured, but no dispatch observed yet");
+		expect(computeAutomationHealth({ ...input, latestRunStatus: "failed" }, NOW).health).toBe("degraded");
+	});
+
 	it("keeps a stamped event automation healthy without Automation run history", () => {
 		const result = computeAutomationHealth(
 			{

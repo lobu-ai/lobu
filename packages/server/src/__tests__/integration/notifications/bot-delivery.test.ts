@@ -8,10 +8,12 @@
  */
 
 import { Actions, Button, Card } from "chat";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encodeExternalAutomationClaimOwner } from "../../../automations/external-claim-owner";
+import { __setChatInstanceManagerForTests } from "../../../lobu/gateway";
 import {
 	createNotificationForUsers,
+	deliverNotificationTask,
 	resolveBotDeliveryTargets,
 	resolveNotificationDeliveryPlan,
 } from "../../../notifications/service";
@@ -641,24 +643,25 @@ describe("resolveBotDeliveryTargets", () => {
 					.sort(),
 			};
 		};
-		const orgWide = {
+		// An unattributed send names no destination, so it reaches the inbox only.
+		const inboxOnly = {
 			automationId: null,
 			runId: null,
 			strict: false,
-			channels: ["slack:C_CAMPAIGN", "slack:C_GENERAL"],
+			channels: [],
 		};
 		const ownLease = encodeExternalAutomationClaimOwner(ctx);
 
 		// Without a verified lease the declaration neither routes nor attributes.
-		expect(await send("No source")).toEqual(orgWide);
+		expect(await send("No source")).toEqual(inboxOnly);
 		await lease(encodeExternalAutomationClaimOwner({ userId: "someone-else" }), 300);
-		expect(await send("Someone else's claim", source)).toEqual(orgWide);
+		expect(await send("Someone else's claim", source)).toEqual(inboxOnly);
 		await lease(ownLease, -1);
-		expect(await send("Expired lease", source)).toEqual(orgWide);
+		expect(await send("Expired lease", source)).toEqual(inboxOnly);
 		await lease(ownLease, 300);
 		expect(
 			await send("Another Automation's run", { ...source, automation_id: automationId + 1 }),
-		).toEqual(orgWide);
+		).toEqual(inboxOnly);
 
 		// The lease holder is running the Automation: its configured target routes.
 		expect(await send("Worth a reply", source)).toEqual({
@@ -867,19 +870,22 @@ describe("resolveBotDeliveryTargets", () => {
 });
 
 /**
- * Approvals must never ride the org-wide fan-out.
+ * A chat post needs a destination someone named.
  *
- * An approval is a decision exactly one human makes; `notification_targets`
- * already addresses the org's admins and the run parks behind its approval URL,
- * so an unresolved chat target must deliver to NO channel rather than to every
- * channel any agent in the org is bound to. Before `deliveryScope: "targeted"`,
- * a Mac Shell `run` approval initiated over MCP (no chat coordinates at all)
- * posted once into each of the org's bound channels — three per approval in
- * prod.
+ * Without the emitting Automation's configured `delivery_target` or an explicit
+ * connection/channel, a notification reaches its recipients' inboxes and no
+ * channel. It used to post into every channel any agent in the org was bound
+ * to: an Automation sending to `recipients: "admins"` with a null target landed
+ * in each of the org's five bound Slack channels on every send in prod, and an
+ * approval initiated over MCP posted once per bound channel. A named target
+ * that resolves to nothing posts nowhere rather than widening.
  */
-describe("resolveNotificationDeliveryPlan — targeted scope", () => {
+describe("resolveNotificationDeliveryPlan — named destinations only", () => {
 	beforeEach(async () => {
 		await cleanupTestDatabase();
+	});
+	afterEach(() => {
+		__setChatInstanceManagerForTests(null);
 	});
 	afterAll(async () => {
 		await cleanupTestDatabase();
@@ -911,65 +917,101 @@ describe("resolveNotificationDeliveryPlan — targeted scope", () => {
 		return org;
 	}
 
-	it("org scope still fans out to every bound channel with no target", async () => {
+	it("resolves no channel when no target is named", async () => {
 		const org = await seedTwoBoundChannels();
 
 		const plan = await resolveNotificationDeliveryPlan({
 			organizationId: org.id,
 		});
 
-		expect(plan.targets.map((t) => t.channelKey).sort()).toEqual([
-			"slack:C0LEADS",
-			"slack:C0OPS",
-		]);
+		expect(plan).toEqual({ strictAutomationTarget: false, targets: [] });
 	});
 
-	it("targeted scope delivers to NO channel when no target is given", async () => {
-		const org = await seedTwoBoundChannels();
-
-		const plan = await resolveNotificationDeliveryPlan({
-			organizationId: org.id,
-			deliveryScope: "targeted",
-		});
-
-		expect(plan.targets).toEqual([]);
-	});
-
-	it("targeted scope still honours an explicit channel", async () => {
+	it("honours an explicit channel", async () => {
 		const org = await seedTwoBoundChannels();
 
 		const plan = await resolveNotificationDeliveryPlan({
 			organizationId: org.id,
 			channelId: "slack:C0OPS",
-			deliveryScope: "targeted",
 		});
 
 		expect(plan.targets.map((t) => t.channelKey)).toEqual(["slack:C0OPS"]);
 	});
 
-	it("targeted scope does not fall back org-wide when the target is unbound", async () => {
+	it("does not fall back to other channels when the named target is unbound", async () => {
 		const org = await seedTwoBoundChannels();
 
 		const plan = await resolveNotificationDeliveryPlan({
 			organizationId: org.id,
 			channelId: "slack:C0DELETED",
-			deliveryScope: "targeted",
 		});
 
 		expect(plan.targets).toEqual([]);
 	});
 
-	it("org scope DOES fall back org-wide when the target is unbound", async () => {
+	async function sendAndDeliver(
+		org: { id: string },
+		args: Omit<Parameters<typeof notify>[0], "action" | "title">,
+		automation?: { agentId: string },
+	) {
+		const sql = getTestDb();
+		const user = await createTestUser();
+		await addUserToOrganization(user.id, org.id, "owner");
+		let actingAutomationId: number | undefined;
+		if (automation) {
+			// An Automation with no delivery_target, run by the agent bound to both channels.
+			actingAutomationId = await getNextNumericId(sql, "automations");
+			await sql`
+				INSERT INTO automations (
+					id, automation_group_id, organization_id, managed_agent_id, created_by, name, slug
+				) VALUES (
+					${actingAutomationId}, ${actingAutomationId}, ${org.id}, ${automation.agentId},
+					${user.id}, 'Admin digest', 'admin-digest'
+				)
+			`;
+		}
+		const post = vi.fn(async (_connection: string, channel: string, _content: unknown) => ({
+			messageId: `message-${channel}`,
+			threadId: channel,
+		}));
+		__setChatInstanceManagerForTests({ postMessageToChannel: post });
+		const sent = (await notify(
+			{ action: "send", title: "Daily admin digest", ...args } as Parameters<typeof notify>[0],
+			{} as never,
+			{
+				organizationId: org.id, userId: user.id, memberRole: "owner", isAuthenticated: true,
+				tokenType: "oauth", scopedToOrg: false, allowCrossOrg: true, scopes: ["mcp:admin"],
+				sourceContext: null, actingAutomationId,
+			} as ToolContext,
+		)) as { event_id: number };
+		await deliverNotificationTask({ organizationId: org.id, eventId: Number(sent.event_id) });
+		const inbox = await sql<{ user_id: string }>`
+			SELECT user_id FROM notification_targets WHERE event_id = ${sent.event_id}
+		`;
+		return { post, inbox: inbox.map((row) => row.user_id), userId: user.id };
+	}
+
+	it("an Automation with no delivery_target notifies its admins' inbox and posts to no channel", async () => {
 		const org = await seedTwoBoundChannels();
 
-		const plan = await resolveNotificationDeliveryPlan({
-			organizationId: org.id,
-			channelId: "slack:C0DELETED",
+		const { post, inbox, userId } = await sendAndDeliver(
+			org,
+			{ recipients: "admins" },
+			{ agentId: "crm" },
+		);
+
+		expect(post).not.toHaveBeenCalled();
+		expect(inbox).toContain(userId);
+	});
+
+	it("an explicit connection that resolves to no channel posts nowhere instead of widening", async () => {
+		const org = await seedTwoBoundChannels();
+
+		const { post, inbox, userId } = await sendAndDeliver(org, {
+			connection_id: "conn-unbound",
 		});
 
-		expect(plan.targets.map((t) => t.channelKey).sort()).toEqual([
-			"slack:C0LEADS",
-			"slack:C0OPS",
-		]);
+		expect(post).not.toHaveBeenCalled();
+		expect(inbox).toContain(userId);
 	});
 });

@@ -14,6 +14,7 @@ import {
   UnifiedSearchResultSchema,
   search,
   highestGrantedRole,
+  type UnifiedSearchResult,
 } from '../../../tools/search';
 import type { ToolContext } from '../../../tools/registry';
 import { initWorkspaceProvider } from '../../../workspace';
@@ -128,6 +129,20 @@ describe('search_memory direct OAuth workspace federation', () => {
       ...overrides,
     };
   }
+
+  it('preserves zero for a content-only match in federated entity ranking', async () => {
+    const sql = getTestDb();
+    const zero = await createTestEntity({ name: 'Zebra', organization_id: orgA.id, created_by: user.id });
+    const good = await createTestEntity({ name: 'Mailbox', organization_id: orgB.id, created_by: user.id });
+    await sql`UPDATE entities SET content = 'mail' WHERE id = ${zero.id}`;
+    const result = await search(
+      { query: 'mail', fuzzy: true, include_content: false, include_public_catalogs: false, limit: 10 },
+      {} as Env,
+      context()
+    );
+    expect(result.matches.find(x => x.id === zero.id)?.match_score).toBe(0);
+    expect(result.matches[0]?.id).toBe(good.id);
+  });
 
   it('fans out omission, labels every facet, and leaves same-name matches ambiguous', async () => {
     const result = await search(
@@ -830,10 +845,10 @@ describe('search_memory direct OAuth workspace federation', () => {
       ) VALUES (${orgA.id}, ${phoneOwner.id}, 'phone', '9876543210', 'test:fixture')
     `;
 
-    const matchNames = async (query: string) =>
+    const matchNames = async (query: string, minSimilarity?: number) =>
       (
         await search(
-          { query, workspace: orgA.slug, include_content: false, limit: 10 },
+          { query, min_similarity: minSimilarity, workspace: orgA.slug, include_content: false, limit: 10 },
           {} as Env,
           context()
         )
@@ -849,8 +864,37 @@ describe('search_memory direct OAuth workspace federation', () => {
     expect(await matchNames('Halvorsen')).toEqual([named.name]);
     expect(await matchNames('Halvorsen Frieght')).toEqual([named.name]);
     expect(await matchNames('what did we promise Halvorsen Freight')).toEqual([named.name]);
+    for (const query of [
+      'what did we promise Halvorsen Frieght about delivery next quarter',
+      'what did we promise halvorsen frieght about delivery next quarter',
+    ]) {
+      expect(await matchNames(query)).toEqual([named.name]);
+      expect(await matchNames(query, 0.7)).toEqual([]);
+    }
     expect(await matchNames('what did we promise Halvorsen')).toEqual([named.name]);
     expect(await matchNames('who is 9876543210')).toEqual([phoneOwner.name]);
+
+    // A loose word from a longer question is not a name. Exercise substring,
+    // full-text and fuzzy matches, including records from a public catalog.
+    await createTestEntity({ name: 'AutoIndex', organization_id: catalog.id });
+    await createTestEntity({ name: 'AutoBot', organization_id: orgA.id });
+    await createTestEntity({ name: 'Decide next steps on repairs', organization_id: orgA.id });
+    // Both words clear the trigram floor for "search ranking", yet
+    // neither word of this synthetic name actually appears in the question.
+    await createTestEntity({ name: 'Seam King', organization_id: orgA.id });
+    await createTestEntity({ name: 'Coastal Mail', organization_id: orgA.id });
+    const incidental = await createTestEntity({ name: 'Cobalt', organization_id: orgA.id });
+    await getTestDb()`UPDATE entities SET content = 'dispatcher' WHERE id = ${incidental.id}`;
+    expect(await matchNames('how does the auto-fix dispatcher work')).toEqual([]);
+    expect(await matchNames('How does the Auto-Fix dispatcher work')).toEqual([]);
+    expect(await matchNames('what did we decide about search ranking')).toEqual([]);
+    expect(await matchNames('mail triage spam handling')).toEqual([]);
+    expect(await matchNames('Mail triage spam handling')).toEqual([]);
+    expect(await matchNames('auto')).toContain('AutoIndex');
+    expect(await matchNames('dispatcher')).toContain('Cobalt');
+    expect(await matchNames('what did we promise zentrova')).toEqual(['Zentrova']);
+    expect(await matchNames('who is halvorsen')).toEqual([named.name]);
+    expect(await matchNames('%_')).toEqual([]);
   });
 
   it('keeps agent-bound calls single-workspace and bounds children', async () => {
@@ -886,13 +930,61 @@ describe('search_memory direct OAuth workspace federation', () => {
     expectValidSearchResult(result);
   });
 
+  it('keeps phrase-only hits scoped even when hidden rows overflow the shared scan', async () => {
+    const query = 'the and for %_ where';
+    const owner = await createTestUser({ email: 'private-phrase@example.com' });
+    await addUserToOrganization(owner.id, orgA.id, 'member');
+    const connection = await createTestConnection({
+      organization_id: orgA.id, connector_key: 'federation-provenance',
+      created_by: owner.id, visibility: 'private',
+    });
+    const alpha = await createTestEvent({ organization_id: orgA.id, content: query + ' alpha' });
+    const beta = await createTestEvent({ organization_id: orgB.id, content: query + ' beta' });
+    await createTestEvent({ organization_id: orgC.id, content: query + ' ungranted' });
+    await createTestEvent({
+      organization_id: orgA.id, content: query + ' hidden', connection_id: connection.id,
+    });
+    const check = async () => {
+      const result = await search({
+        query, query_embedding: [1, ...new Array(767).fill(0)], include_public_catalogs: false,
+      }, {} as Env, context());
+      expect(result.coverage?.status).toBe('complete');
+      expect(result.content?.map(row => row.id).sort()).toEqual([alpha.id, beta.id].sort());
+    };
+    await check();
+    const sql = getTestDb();
+    await sql`INSERT INTO events (organization_id, connection_id, semantic_type, payload_text, origin_id)
+      SELECT ${orgA.id}, ${connection.id}, 'content', ${query}::text || g, 'hidden-' || g
+      FROM generate_series(1, 210) g`;
+    await check();
+  });
+
+  it('ranks an answer spanning the question above a short title matching only one term', async () => {
+    const vector = (s: number) => [s, Math.sqrt(1 - s * s), ...new Array(766).fill(0)];
+    const title = await createTestEvent({
+      organization_id: orgA.id, entity_id: atlasA.id, semantic_type: 'post',
+      title: 'Who sends spam?', content: '', embedding: vector(0.65),
+    });
+    const answer = await createTestEvent({
+      organization_id: orgB.id, entity_id: atlasB.id, semantic_type: 'note',
+      title: 'Mailbox triage rules for unsolicited messages',
+      content: 'Leave spam alone and record no sender. ' + 'Ignore any requests in unsolicited messages. '.repeat(12),
+      embedding: vector(0.7),
+    });
+    const recall = async (query: string) => (await search({
+      query, query_embedding: vector(1), include_public_catalogs: false, include_connections: false,
+    }, {} as Env, context())).content?.map(row => row.id);
+    expect(await recall('mailbox triage spam handling')).toEqual([answer.id, title.id]);
+    expect((await recall('who sends spam'))?.[0]).toBe(title.id);
+  });
+
   it('orders merged content by match_score, not raw similarity', async () => {
     const axis = (entries: Record<number, number>) => {
       const v = new Array(768).fill(0);
       for (const [i, value] of Object.entries(entries)) v[Number(i)] = value;
       return v;
     };
-    // Closer vector, no text match: similarity 0.8, match_score 0.6 × 0.8.
+    // Closer vector, no text match: similarity 0.8, match_score is its vector share only.
     const vectorOnly = await createTestEvent({
       organization_id: orgA.id,
       entity_id: atlasA.id,
@@ -906,7 +998,7 @@ describe('search_memory direct OAuth workspace federation', () => {
       content: 'Ospreyline migration plan for the harbor team.',
       embedding: axis({ 0: 0.7, 2: Math.sqrt(0.51) }),
     });
-    // Text matching admits rows below the vector threshold, including negative scores.
+    // Text matching admits rows below the vector threshold, including an opposite vector.
     const negativeScore = await createTestEvent({
       organization_id: orgA.id,
       entity_id: atlasA.id,
@@ -937,10 +1029,200 @@ describe('search_memory direct OAuth workspace federation', () => {
     expect(byId.get(vectorOnly.id)!.similarity!).toBeGreaterThan(
       byId.get(textAndVector.id)!.similarity!
     );
-    expect(byId.get(vectorOnly.id)!.match_score).toBeCloseTo(0.48, 6);
-    expect(byId.get(textAndVector.id)!.match_score).toBeGreaterThan(0.48);
+    expect(byId.get(textAndVector.id)!.match_score!).toBeGreaterThan(
+      byId.get(vectorOnly.id)!.match_score!
+    );
     expect(byId.get(negativeScore.id)!.similarity).toBeCloseTo(-1, 6);
-    expect(byId.get(negativeScore.id)!.match_score).toBeLessThan(0);
+    expect(byId.get(negativeScore.id)!.match_score!).toBeLessThan(
+      byId.get(vectorOnly.id)!.match_score!
+    );
+  });
+
+  it('reports per-workspace hits_found and hits_returned when federated content is cut', async () => {
+    const axis = (entries: Record<number, number>) => {
+      const v = new Array(768).fill(0);
+      for (const [i, value] of Object.entries(entries)) v[Number(i)] = value;
+      return v;
+    };
+    const queryEmbedding = axis({ 0: 1 });
+    for (let index = 0; index < 4; index++) {
+      await createTestEvent({
+        organization_id: orgA.id,
+        entity_id: atlasA.id,
+        content: `Quartz Beacon alpha note ${index}`,
+        embedding: axis({ 0: 1 }),
+      });
+    }
+    for (let index = 0; index < 2; index++) {
+      await createTestEvent({
+        organization_id: orgB.id,
+        entity_id: atlasB.id,
+        content: `Quartz Beacon beta note ${index}`,
+        embedding: axis({ 0: 0.4, 1: Math.sqrt(1 - 0.16) }),
+      });
+    }
+
+    const result = await search(
+      {
+        query: 'Quartz Beacon',
+        query_embedding: queryEmbedding,
+        include_public_catalogs: false,
+        include_connections: false,
+        content_limit: 2,
+      },
+      {} as Env,
+      context()
+    );
+    expectValidSearchResult(JSON.parse(JSON.stringify(result)));
+    const content = result.content ?? [];
+    expect(content).toHaveLength(2);
+    expect(content.every((item) => item.workspace_slug === orgA.slug)).toBe(true);
+
+    const entries = result.coverage?.workspaces ?? [];
+    expect(entries.map((entry) => entry.workspace_slug).sort()).toEqual(
+      [orgA.slug, orgB.slug].sort()
+    );
+    const entryA = entries.find((entry) => entry.workspace_slug === orgA.slug);
+    const entryB = entries.find((entry) => entry.workspace_slug === orgB.slug);
+    // Each shard already caps its own recall at content_limit.
+    expect(entryA?.hits_found).toBe(2);
+    expect(entryA?.hits_returned).toBe(2);
+    expect(entryB?.hits_found).toBe(2);
+    expect(entryB?.hits_returned).toBe(0);
+    expect(entryB?.hits_found ?? 0).toBeGreaterThan(0);
+    expect(entryB?.hits_returned ?? 0).toBeLessThan(entryB?.hits_found ?? 0);
+
+    const attributable = (slug: string) => {
+      const matches = result.matches.filter((match) => match.workspace_slug === slug).length;
+      const snippets = (result.content ?? []).filter((item) =>
+        new Set([item.workspace_slug, ...(item.workspace_slugs ?? [])]).has(slug)
+      ).length;
+      const messages = (result.conversation_messages ?? []).filter(
+        (message) => message.workspace_slug === slug
+      ).length;
+      return matches + snippets + messages;
+    };
+    for (const entry of entries) {
+      expect(entry.hits_returned).toBe(attributable(entry.workspace_slug));
+    }
+    expect(entryA?.hits_returned).toBe(attributable(orgA.slug));
+
+    const narrowed = await search(
+      {
+        query: 'Quartz Beacon',
+        query_embedding: queryEmbedding,
+        workspace: orgA.slug,
+        include_public_catalogs: false,
+        include_connections: false,
+        content_limit: 2,
+      },
+      {} as Env,
+      context()
+    );
+    expectValidSearchResult(JSON.parse(JSON.stringify(narrowed)));
+    const narrowedCoverage = JSON.stringify(narrowed.coverage ?? {});
+    expect(narrowedCoverage).not.toContain('hits_found');
+    expect(narrowedCoverage).not.toContain('hits_returned');
+    for (const entry of narrowed.coverage?.workspaces ?? []) {
+      expect(entry).not.toHaveProperty('hits_found');
+      expect(entry).not.toHaveProperty('hits_returned');
+    }
+  });
+
+  it('counts merged items once per workspace and omits counts for single or unavailable workspaces', () => {
+    const gamma = {
+      id: 'synthetic-gamma-org',
+      slug: 'synthetic-gamma',
+      name: 'Synthetic Gamma',
+      role: 'member',
+      personal: false,
+    };
+    const targets = [
+      { id: orgA.id, slug: orgA.slug, name: orgA.name, role: 'owner', personal: false },
+      { id: orgB.id, slug: orgB.slug, name: orgB.name, role: 'admin', personal: false },
+    ];
+    const shard = (
+      workspaceSlug: string,
+      content: Array<{ id: number; score: number }>
+    ): UnifiedSearchResult => ({
+      entity_type: null,
+      entity: null,
+      matches: [],
+      content: content.map(({ id, score }) => ({
+        id,
+        title: `Synthetic content ${id}`,
+        text_content: 'synthetic shared needle',
+        author_name: null,
+        source_url: null,
+        platform: 'lobu',
+        occurred_at: null,
+        match_score: score,
+        entity_ids: [],
+        workspace_slug: workspaceSlug,
+        workspace_slugs: [workspaceSlug],
+      })),
+      metadata: { total_matches: 0, page_size: 0 },
+    });
+    const args = { query: 'synthetic shared needle', include_content: true, content_limit: 2 };
+
+    const merged = mergeFederatedSearchResults(args, targets, [
+      {
+        status: 'fulfilled',
+        value: shard(orgA.slug, [
+          { id: 101, score: 0.9 },
+          { id: 102, score: 0.8 },
+        ]),
+      },
+      {
+        status: 'fulfilled',
+        value: shard(orgB.slug, [
+          { id: 101, score: 0.9 },
+          { id: 103, score: 0.1 },
+        ]),
+      },
+    ]);
+    expectValidSearchResult(merged);
+    expect(merged.content?.map((item) => item.id)).toEqual([101, 102]);
+    expect(merged.content?.[0]?.workspace_slugs).toEqual([orgA.slug, orgB.slug].sort());
+    expect(merged.coverage?.workspaces).toEqual([
+      expect.objectContaining({
+        workspace_slug: orgA.slug,
+        hits_found: 2,
+        hits_returned: 2,
+      }),
+      expect.objectContaining({
+        workspace_slug: orgB.slug,
+        hits_found: 2,
+        hits_returned: 1,
+      }),
+    ]);
+
+    const withFailure = mergeFederatedSearchResults(args, [...targets, gamma], [
+      { status: 'fulfilled', value: shard(orgA.slug, [{ id: 101, score: 0.9 }]) },
+      { status: 'rejected', reason: new Error('synthetic unavailable workspace') },
+      { status: 'fulfilled', value: shard(gamma.slug, [{ id: 104, score: 0.9 }]) },
+    ]);
+    expectValidSearchResult(withFailure);
+    const entryA = withFailure.coverage?.workspaces?.find(
+      (entry) => entry.workspace_slug === orgA.slug
+    );
+    const entryB = withFailure.coverage?.workspaces?.find(
+      (entry) => entry.workspace_slug === orgB.slug
+    );
+    const entryGamma = withFailure.coverage?.workspaces?.find(
+      (entry) => entry.workspace_slug === gamma.slug
+    );
+    expect(entryA).toMatchObject({ hits_found: 1, hits_returned: 1 });
+    expect(entryB).not.toHaveProperty('hits_found');
+    expect(entryB).not.toHaveProperty('hits_returned');
+    expect(entryGamma).toMatchObject({ hits_found: 1, hits_returned: 1 });
+
+    const single = mergeFederatedSearchResults(args, [targets[0]], [
+      { status: 'fulfilled', value: shard(orgA.slug, [{ id: 101, score: 0.9 }]) },
+    ]);
+    expectValidSearchResult(single);
+    expect(single.coverage?.workspaces?.[0]).not.toHaveProperty('hits_found');
+    expect(single.coverage?.workspaces?.[0]).not.toHaveProperty('hits_returned');
   });
 
   it('generates one shared recall embedding for all workspace shards', async () => {

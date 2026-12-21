@@ -52,7 +52,7 @@ describe('searchContentByText > exact org-wide score semantics', () => {
     await seedSystemEntityTypes();
   });
 
-  it('scores each event embedding once while preserving exact semantic totals', async () => {
+  it('scores each event embedding once', async () => {
     const { org, entity, connection } = await createOrgFixture('Single Semantic Score Org');
     const sql = getTestDb();
     for (let i = 0; i < 24; i++) {
@@ -106,8 +106,10 @@ describe('searchContentByText > exact org-wide score semantics', () => {
     expect(result.content.map((row) => row.payload_text)).toEqual(
       withoutPreviews.content.map((row) => row.payload_text)
     );
-    expect(result.total).toBe(24);
+    // A score search ranks all 24 matches without counting them.
+    expect(result.total).toBeNull();
     expect(result.content).toHaveLength(5);
+    expect(result.page.has_more).toBe(true);
     if (!captured) throw new Error('search statement was not captured');
 
     type PlanNode = { 'Relation Name'?: string; 'Actual Loops': number; 'Actual Rows': number; Output?: string[]; Plans?: PlanNode[] };
@@ -153,7 +155,7 @@ describe('searchContentByText > exact org-wide score semantics', () => {
     expect(result.content.map((c) => c.id)).toContain(titleOnly.id);
   });
 
-  it('keeps exact totals and offsets beyond the recall candidate cap', async () => {
+  it('keeps exact offsets beyond the recall candidate cap', async () => {
     const { org, entity, connection } = await createOrgFixture('Exact Pagination Org');
 
     for (let i = 0; i < 205; i++) {
@@ -174,7 +176,7 @@ describe('searchContentByText > exact org-wide score semantics', () => {
       sort_by: 'score',
     });
 
-    expect(result.total).toBe(205);
+    expect(result.total).toBeNull();
     expect(result.content).toHaveLength(5);
     expect(result.page.has_more).toBe(false);
 
@@ -185,7 +187,7 @@ describe('searchContentByText > exact org-wide score semantics', () => {
       offset: 300,
       sort_by: 'score',
     });
-    expect(emptyLaterPage.total).toBe(205);
+    expect(emptyLaterPage.total).toBeNull();
     expect(emptyLaterPage.content).toHaveLength(0);
     expect(emptyLaterPage.page.has_more).toBe(false);
   });

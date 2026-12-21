@@ -1,11 +1,12 @@
-import { httpEgressAllowHostsEnv } from '@lobu/connector-worker/env';
+import { connectorRunEnv } from '@lobu/connector-worker/env';
 import { executeCompiledConnector } from '@lobu/connector-worker/executor/runtime';
 import { getDb, pgTextArray, pgBigintArray, type DbClient } from '../db/client';
 import { createSourceReadBridge } from '../lib/source-read-bridge';
 import { sourceRecoveryHash } from '../lib/browser-recovery';
 import { enqueueTasksInTransaction } from '../scheduled/task-scheduler';
 import { SOURCE_FEED_LISTENER_TASK } from '../scheduled/task-definitions';
-import { dbEgressConfig } from '../utils/cloud-mode';
+import { dbEgressConfig, isCloudMode } from '../utils/cloud-mode';
+import { findBundledConnectorFile } from '../utils/connector-catalog';
 import { resolveConnectorCodeForKey } from '../utils/ensure-connector-installed';
 import { computeCodeHash } from '../utils/compiler-core';
 import { mergeExecutionConfig, resolveExecutionAuth } from '../utils/execution-context';
@@ -31,6 +32,7 @@ export async function recordSourceFeedFailure(
 ): Promise<void> {
   await sql`UPDATE feeds SET consecutive_failures = consecutive_failures + 1,
     last_error = ${message},
+    last_error_code = NULL,
     next_run_at = ${feedRetryAtSql(sql, sql`consecutive_failures`)}
     WHERE id = ${task.feedId} AND organization_id = ${task.organizationId}
       AND status = 'active' AND deleted_at IS NULL
@@ -189,7 +191,13 @@ export async function runSourceFeedListener(task: SourceFeedListenerTask): Promi
         credentials: auth.credentials,
         sessionState: auth.sessionState,
         httpAuth: auth.httpAuth,
-        env: { ...dbEgressConfig(), ...httpEgressAllowHostsEnv() },
+        env: {
+          ...connectorRunEnv({
+            organizationSupplied: findBundledConnectorFile(feed.connector_key) === null,
+            cloud: isCloudMode(),
+          }),
+          ...dbEgressConfig(),
+        },
       },
       hooks: {
         onHttpFetch: auth.onHttpFetch,
@@ -201,7 +209,7 @@ export async function runSourceFeedListener(task: SourceFeedListenerTask): Promi
 
     // Only a valid browser delivery confirms recovery. Keep the failure count
     // through setup, and do not erase a rejected page received during setup.
-    await sql`UPDATE feeds SET last_error = NULL,
+    await sql`UPDATE feeds SET last_error = NULL, last_error_code = NULL,
       next_run_at = now() + (${feedBackoff.baseMs}::bigint || ' milliseconds')::interval
       WHERE id = ${task.feedId} AND organization_id = ${task.organizationId}
         AND COALESCE(config, '{}'::jsonb) = ${sql.json(config)}::jsonb

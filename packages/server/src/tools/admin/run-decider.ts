@@ -15,7 +15,10 @@ export const ENTITY_CHANGE_ACTION_KEYS = [
 
 /**
  * SQL for the one non-admin member allowed to decide the `runs` row in scope,
- * or NULL. Admins and owners decide every run; beyond them:
+ * or NULL. Admins normally decide runs too. An owner-bound review
+ * restricts the final transition to the verified connection creator.
+ *
+ * - an owner-bound operation requires the same live connection owner;
  *
  * - an entity-change proposal is decided by the field owner it records in
  *   `action_input.owner_user_id` (resolved from field_controls at propose time);
@@ -36,6 +39,11 @@ export function runDeciderUserIdSql(sql: DbClient) {
 	return sql`CASE
 		WHEN runs.run_type = 'internal' AND runs.action_key = ANY(${actionKeys}::text[])
 			THEN runs.action_input->>'owner_user_id'
+		WHEN runs.run_type = 'action' AND runs.run_metadata ? 'owner_review' THEN (
+			SELECT c.created_by FROM connections c
+			WHERE c.id = runs.connection_id AND c.organization_id = runs.organization_id
+			  AND c.deleted_at IS NULL AND c.created_by = runs.run_metadata->'owner_review'->>'owner'
+		)
 		WHEN runs.run_type = 'action' THEN (
 			SELECT dw.user_id
 			FROM connections c

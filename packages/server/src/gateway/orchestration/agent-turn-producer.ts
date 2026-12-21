@@ -1262,7 +1262,15 @@ export async function enqueueAgentTurn(
       // `@lobu/plugin-memory`'s own two hooks over the MCP route the turn
       // already uses.
       ...(hasMemoryServer
-        ? { memory: { mcp_id: LOBU_MEMORY_MCP_ID, agent_id: data.agentId } }
+        ? {
+            memory: {
+              mcp_id: LOBU_MEMORY_MCP_ID,
+              agent_id: data.agentId,
+              // An Automation run's message is its dispatch prompt, which says
+              // nothing searchable up front; recall uses the run's own query.
+              ...(automationContext ? { recall_query: automationContext.recallQuery } : {}),
+            },
+          }
         : {}),
       // DENY-ALL. A connector's allowlist defaults open; an agent turn's does
       // not. The gateway is the only host this turn has any business

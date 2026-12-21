@@ -65,6 +65,11 @@ import {
 	type SyncResult,
 	truncateHandoffReason as truncateSharedHandoffReason,
 } from "@lobu/connector-sdk";
+import {
+	draftPageKitExpression,
+	prepareActivatedDraft,
+} from "./page-activated-draft.js";
+import { inertScriptArgument } from "./inert-script-argument.js";
 import { xDirectMessagesProgram } from "./x-dm-adapter.js";
 import { parseXHandleInput, setXFollow, setXLike } from "./x-like-follow.js";
 
@@ -544,13 +549,30 @@ interface HomeFeedRow {
 	published_at?: string;
 }
 
+/** Where X holds a still-signed-in account it locked until a person completes its check. */
+const X_ACCOUNT_CHECK_PATH = "/account/access";
+
+// Relayed to the user as is. A locked account is still signed in, so this names
+// X's check and its throw carries no sign-in code, which connector health would
+// report as "needs sign-in".
+const X_ACCOUNT_CHECK_MESSAGE =
+	"X locked this account until a person completes its check at x.com/account/access. Open X in the Chrome profile paired with Lobu, finish the check, then retry.";
+
+/** Pages X shows instead of the requested one, matched on a path segment boundary. */
+const X_AUTH_WALL_PATHS = [
+	"/login",
+	"/i/flow/login",
+	"/i/flow/signup",
+	X_ACCOUNT_CHECK_PATH,
+] as const;
+
 /**
  * Selectors for the virtualized x.com/home DOM. These live here, not in the
  * extension — the scrape engine is site-agnostic.
  */
 const HOME_FEED_SCRAPE_CONFIG = {
 	scroll: { max: 8, stall: 3, waitMs: 1500 },
-	loggedOutWhen: { pathRegex: "/(login|i/flow/login)\\b" },
+	loggedOutWhen: { pathRegex: `^(?:${X_AUTH_WALL_PATHS.join("|")})(?:/|$)` },
 	rowSelector: 'article[data-testid="tweet"]',
 	id: {
 		source: "field",
@@ -2340,7 +2362,7 @@ async function syncViaExtension(args: {
 		},
 		url,
 		parseResponse,
-		checkAuth: (currentUrl) => !isXAuthWall(currentUrl),
+		checkAuth: assertXPageOpen,
 	});
 
 	return finalizeSyncResult(
@@ -2556,7 +2578,7 @@ async function syncLikedTweetsViaExtension(
 		},
 		url: likesUrl,
 		parseResponse,
-		checkAuth: (currentUrl) => !isXAuthWall(currentUrl),
+		checkAuth: assertXPageOpen,
 		triggerNextPage: cursorReplayTrigger(pages, "likes", parserErrors),
 	});
 
@@ -2653,7 +2675,7 @@ async function syncFollowingViaExtension(
 		},
 		url: followingUrl,
 		parseResponse,
-		checkAuth: (currentUrl) => !isXAuthWall(currentUrl),
+		checkAuth: assertXPageOpen,
 		triggerNextPage: cursorReplayTrigger(pages, "following", parserErrors),
 	});
 
@@ -2940,7 +2962,7 @@ async function syncDirectMessagesViaExtension(
 			}
 			return parseBrowserDmResponse(_url, json, authUserId);
 		},
-		checkAuth: (currentUrl) => !isXAuthWall(currentUrl),
+		checkAuth: assertXPageOpen,
 	});
 
 	return finalizeDmSyncResult(result.items, checkpoint, {
@@ -2960,7 +2982,11 @@ async function syncHomeFeedViaDomScrape(
 	checkpoint: XCheckpoint,
 ): Promise<XSyncPage> {
 	const maxScrolls = readScrollBudget(config, { defaultMax: 10, cap: 30 });
-	const { items: rows, loggedIn } = await extensionDomScrape<HomeFeedRow>({
+	const {
+		items: rows,
+		loggedIn,
+		landedUrl,
+	} = await extensionDomScrape<HomeFeedRow>({
 		dispatcher: requireXBrowser(ctx),
 		url: "https://x.com/home",
 		config: {
@@ -2971,9 +2997,13 @@ async function syncHomeFeedViaDomScrape(
 		allowedOrigins: X_ALLOWED_ORIGINS,
 	});
 
+	assertXPageOpen(landedUrl);
 	if (!loggedIn) {
-		throw new Error(
-			"Not logged into X. Sign in to x.com in the paired Chrome profile, then re-run the sync.",
+		throw Object.assign(
+			new Error(
+				"Not logged into X. Sign in to x.com in the paired Chrome profile, then re-run the sync.",
+			),
+			{ code: "AUTH_MISSING" as const },
 		);
 	}
 
@@ -3218,7 +3248,8 @@ const dmMetadataSchema = {
 
 // ── prepare_reply handoff (browser stage, human submits) ───────
 //
-// Mirrors `linkedin.prepare_comment`. There is deliberately no URL-based path:
+// Runs on the shared page-activated draft runner (`page-activated-draft.ts`), like
+// `linkedin.prepare_comment`. There is deliberately no URL-based path:
 // X ignores the `?text=` prefill parameter on /intent/post, /intent/tweet and
 // /compose/post alike, with and without `in_reply_to` (verified 2026-08-02
 // against the signed-in app). The only way to put text in X's composer is to
@@ -3312,43 +3343,87 @@ export function normalizeXPostUrl(raw: string): string | null {
 }
 
 /**
- * URLs X bounces signed-out sessions to: /login, /i/flow/login, /i/flow/signup
- * and /account/access.
+ * Throws when X showed one of its walls instead of the requested page: its
+ * account check, or a sign-in page. Returns true so it also serves as
+ * extensionNetworkSync's checkAuth, whose own failure reads as a sign-out.
  *
  * Matched on the path with a segment boundary, not as a substring: an X handle
  * may start with "login" (e.g. @LoginRadius), and a bare `includes("/login")`
  * reads https://x.com/loginradius/status/123 as an auth wall and kills the run
  * on a perfectly signed-in page.
  */
-export function isXAuthWall(url: string | undefined): boolean {
-	if (!url) return false;
+export function assertXPageOpen(url: string | undefined): true {
+	if (!url) return true;
 	let path: string;
 	try {
 		path = new URL(url).pathname.toLowerCase();
 	} catch {
-		return false;
+		return true;
 	}
-	return ["/login", "/i/flow/login", "/i/flow/signup", "/account/access"].some(
+	const wall = X_AUTH_WALL_PATHS.find(
 		(wall) => path === wall || path.startsWith(`${wall}/`),
 	);
-}
-
-/** Labels that would *submit* a reply. prepare_reply must never click these. */
-export function isReplySubmitLabel(name: string | undefined | null): boolean {
-	if (!name) return false;
-	const n = name.replace(/\s+/g, " ").trim();
-	return /^(reply|post|post all|tweet|send)$/i.test(n);
+	if (wall === X_ACCOUNT_CHECK_PATH) throw new Error(X_ACCOUNT_CHECK_MESSAGE);
+	if (wall) {
+		throw Object.assign(
+			new Error(
+				`Not logged into X (landed on ${url}). Sign in to x.com in the paired Chrome profile, then retry.`,
+			),
+			{ code: "AUTH_MISSING" as const },
+		);
+	}
+	return true;
 }
 
 interface XA11yNode {
 	ref_id: number;
 	role?: string;
 	name?: string;
+	/** Something covers the element's centre (extension 0.9.24+); a user could not reach it. */
+	obscured?: boolean;
+	disabled?: boolean;
+}
+
+/** The accessible name X gives its composer text box. */
+const X_COMPOSER_NAME = "post text";
+
+/**
+ * Page code shared by both composer reads. `box` is X's composer text box when
+ * the tab holds exactly one, else null: with two (the compose dialog open over
+ * a reply box) no read can say which one a ref will type into. `composer` is
+ * the box's ancestor holding the toolbar; X keeps attached photos, videos and
+ * GIFs and the Reply button there, beside the box rather than in it.
+ */
+const X_REPLY_COMPOSER_JS = `
+  const boxes = document.querySelectorAll('[data-testid="tweetTextarea_0"]');
+  const box = boxes.length === 1 ? boxes[0] : null;
+  let composer = box;
+  while (composer && !composer.querySelector('[data-testid="toolBar"]'))
+    composer = composer.parentElement;`;
+
+/**
+ * The reply composer before anything is typed: how many composers the tab
+ * holds, and whether the reply one already holds a draft (the shared draft
+ * rule, text or embedded content, plus attachments beside the box). With no
+ * toolbar ancestor the attachments cannot be read, so `holds_draft` is null and
+ * the action refuses. Never the draft's text: browser action results are kept
+ * with the run, and a draft the user left in X is theirs.
+ */
+function buildReadComposerStateExpression(): string {
+	return `(async () => {${X_REPLY_COMPOSER_JS}
+  return {
+    composers: boxes.length,
+    holds_draft: composer
+      ? ${draftPageKitExpression("prepare_reply")}.holdsDraft(box) ||
+        Boolean(composer.querySelector('[data-testid="attachments"]'))
+      : null,
+  };
+})()`;
 }
 
 /**
- * Read back what actually landed in the composer, so the caller can fail loudly
- * instead of reporting a staged draft that is not there.
+ * Read back what landed in the composer after typing, so the caller can fail
+ * loudly instead of reporting a staged draft that is not there.
  *
  * `submit_enabled` is X's own verdict on the draft. We never click the button —
  * we read its `aria-disabled` because X disables it when the draft breaks a rule
@@ -3356,16 +3431,31 @@ interface XA11yNode {
  * count (URLs = 23 each, CJK/emoji = 2). With non-empty text in the box, a
  * disabled button means X will not accept this draft as written.
  */
-function buildReadComposerExpression(): string {
-	return `(async () => {
-  const box = document.querySelector('[data-testid="tweetTextarea_0"]');
-  const btn = document.querySelector('[data-testid="tweetButtonInline"]')
-    || document.querySelector('[data-testid="tweetButton"]');
+function buildReadStagedReplyExpression(): string {
+	return `(async () => {${X_REPLY_COMPOSER_JS}
+  const btn = composer?.querySelector(
+    '[data-testid="tweetButtonInline"], [data-testid="tweetButton"]',
+  );
   return {
+    composers: boxes.length,
     staged_text: box ? box.innerText.replace(/\\n+$/, "") : null,
     submit_enabled: btn ? btn.getAttribute("aria-disabled") !== "true" : null,
   };
 })()`;
+}
+
+async function readXReplyComposer<T>(
+	dispatcher: ChromeActionDispatcher,
+	tabId: number,
+	expression: string,
+): Promise<Partial<T>> {
+	const read = await dispatcher.dispatch<{ value?: Partial<T> }>("evaluate", {
+		tab_id: tabId,
+		expression,
+		await_promise: true,
+		allowed_origins: X_ALLOWED_ORIGINS,
+	});
+	return read.value ?? {};
 }
 
 /**
@@ -3407,10 +3497,66 @@ export async function prepareXReply(
 		);
 	}
 
-	// Single chokepoint for every dispatch this action makes: it refuses submit
-	// clicks and strips the private guard token before dispatch.
-	const safeDispatch: ChromeActionDispatcher = {
+	const safeDispatch = guardXReplyDispatch(dispatcher);
+	const reasonPreview = truncateHandoffReason(opts.reason);
+	const { tabId, stage, bannerShown } = await prepareActivatedDraft(
+		safeDispatch,
+		{
+			url: tweetUrl,
+			body,
+			allowedOrigins: X_ALLOWED_ORIGINS,
+			tabUnavailable: "prepare_reply: navigate did not return tab_id",
+			assertPageOpen: assertXPageOpen,
+			stage: (tabId) => stageXReply(safeDispatch, tabId, body),
+			// X normalizes the composer content, so a draft handed to us in NFD
+			// comes back re-composed; the shared comparison accepts that.
+			mismatch: (staged) =>
+				`prepare_reply: composer content does not match the draft (staged ${staged.length} chars, expected ${body.length}). Nothing was submitted.`,
+			banner:
+				opts.banner !== false
+					? buildInjectHandoffBannerExpression({ reason: reasonPreview })
+					: undefined,
+		},
+	);
+
+	// X's own verdict, not ours. Still `prepared: true` — the draft IS in the
+	// composer and the human is about to look at it, so trimming it there beats
+	// throwing away work over a limit we cannot compute correctly.
+	const submitBlocked = stage.submit_enabled === false;
+
+	return {
+		prepared: true,
+		tab_id: tabId,
+		tweet_url: tweetUrl,
+		body,
+		method: "type_ref",
+		staged_text: stage.staged_text,
+		banner_shown: bannerShown,
+		...(reasonPreview ? { reason_preview: reasonPreview } : {}),
+		submitted: false,
+		submit_blocked: submitBlocked,
+		message: submitBlocked
+			? `Reply draft staged on ${tweetUrl}, but X has Reply disabled — most likely over its weighted character limit (URLs count 23, CJK/emoji count 2). Trim it in the tab, then click Reply yourself.`
+			: `Reply draft staged on ${tweetUrl}. Review and click Reply yourself — Lobu never submits.`,
+	};
+}
+
+/**
+ * The single chokepoint for every dispatch prepare_reply makes, the shared
+ * runner's included: it refuses key presses (Enter / Cmd+Enter submits a
+ * reply) and submit clicks, and strips the private guard token before
+ * dispatch.
+ */
+export function guardXReplyDispatch(
+	dispatcher: ChromeActionDispatcher,
+): ChromeActionDispatcher {
+	return {
 		dispatch: async (action_key, action_input) => {
+			if (action_key === "press_key") {
+				throw new Error(
+					"prepare_reply: blocked press_key — a key press can submit the reply (Enter / Cmd+Enter)",
+				);
+			}
 			if (action_key === "click_ref") {
 				if (action_input.allowed_click !== "reply_open") {
 					throw new Error(
@@ -3423,25 +3569,44 @@ export async function prepareXReply(
 			return dispatcher.dispatch(action_key, input);
 		},
 	};
+}
 
-	const nav = await safeDispatch.dispatch<{
-		tab_id?: number;
-		current_url?: string;
-	}>("navigate", {
-		url: tweetUrl,
-		require_page_activation: true,
-		allowed_origins: X_ALLOWED_ORIGINS,
-	});
-	const tabId = nav.tab_id;
-	if (typeof tabId !== "number") {
-		throw new Error("prepare_reply: navigate did not return tab_id");
-	}
-	if (isXAuthWall(nav.current_url)) {
+const EXISTING_X_REPLY_DRAFT =
+	"prepare_reply: The reply composer already contains a draft; finish or clear it in X, then retry. Nothing was typed.";
+
+/** Refuse unless the tab holds exactly one composer and it holds no draft. */
+async function assertEmptyXReplyComposer(
+	safeDispatch: ChromeActionDispatcher,
+	tabId: number,
+) {
+	const { composers, holds_draft } = await readXReplyComposer<{
+		composers: number;
+		holds_draft: boolean | null;
+	}>(safeDispatch, tabId, buildReadComposerStateExpression());
+	if (typeof composers === "number" && composers > 1) {
 		throw new Error(
-			`Not logged into X (landed on ${nav.current_url}). Sign in in the paired Chrome profile, then retry.`,
+			`prepare_reply: the tab holds ${composers} composers (another one is open over the reply), so it cannot tell which one to type into. Close the other composer, then retry. Nothing was typed.`,
 		);
 	}
+	if (holds_draft !== false) {
+		throw new Error(
+			holds_draft
+				? EXISTING_X_REPLY_DRAFT
+				: "prepare_reply: could not read the reply composer. Nothing was typed.",
+		);
+	}
+}
 
+/**
+ * Type the reply through the accessibility tree and read the composer back.
+ * Not a DOM page program: type_ref is Chrome's own text input, which X's
+ * composer accepts, and every click stays a dispatch safeDispatch can refuse.
+ */
+async function stageXReply(
+	safeDispatch: ChromeActionDispatcher,
+	tabId: number,
+	body: string,
+) {
 	// `wait_for_load` fires long before the SPA paints — the document reports
 	// readyState "complete" with an empty body. Wait on the composer itself.
 	await safeDispatch.dispatch("wait_for_selector", {
@@ -3451,60 +3616,48 @@ export async function prepareXReply(
 		allowed_origins: X_ALLOWED_ORIGINS,
 	});
 
-	// The a11y walker keeps only what is inside the viewport
-	// (accessibility-tree.js `keepElement` → `inViewport`), and X pushes the
-	// reply composer below the fold whenever the post is tall — one image is
-	// enough (measured 2026-08-03 on a photo post: innerHeight 779, composer
-	// top 830). Without this scroll the extraction below finds no textbox at
-	// all and the run dies with "could not locate the reply composer" on a page
-	// that plainly has one.
-	//
-	// `behavior: "instant"` rather than the default: a smooth scroll (X sets
-	// scroll-behavior in places, and the default resolves to the page's CSS)
-	// returns before the scroll finishes, so the a11y snapshot below could still
-	// be taken with the composer off-screen — the exact failure this scroll is
-	// here to prevent.
-	await safeDispatch.dispatch("evaluate", {
-		tab_id: tabId,
-		expression:
-			'document.querySelector(\'[data-testid="tweetTextarea_0"]\')?.scrollIntoView({ block: "center", behavior: "instant" })',
-		allowed_origins: X_ALLOWED_ORIGINS,
-	});
-
 	// Both click_ref and type_ref reject an accessibility ref after X re-renders
-	// the document. Re-extract and retry the whole focus-and-type sequence once;
-	// a second stale ref still fails loudly.
+	// the document (STALE_REF). Re-extract and retry the whole focus-and-type
+	// sequence once; a second stale ref still fails loudly.
 	const stageDraftOnce = async () => {
+		// Never write over what the user (or an earlier run) left in the reply.
+		// Checked before the composer is even focused. This read covers what
+		// type_ref's require_empty cannot see: X keeps attached media beside the
+		// text box, not in it.
+		await assertEmptyXReplyComposer(safeDispatch, tabId);
+		// X pushes the reply composer below the fold whenever the post is tall,
+		// one image is enough (measured 2026-08-03 on a photo post: innerHeight
+		// 779, composer top 830), and the default snapshot keeps only what is in
+		// the viewport. click_ref and type_ref scroll their target into view.
 		const tree = await safeDispatch.dispatch<{
 			tree?: XA11yNode[];
 			document_epoch?: number;
 		}>("get_accessibility_tree", {
 			tab_id: tabId,
 			filter: "interactive",
+			include_offscreen: true,
 			allowed_origins: X_ALLOWED_ORIGINS,
 		});
 		const nodes = Array.isArray(tree.tree) ? tree.tree : [];
-		// X labels the reply box "Post text" today. Prefer that, but fall back to
-		// the first textbox so a relabel degrades instead of breaking — the
-		// submit-label check below is what keeps the fallback safe.
-		const textboxes = nodes.filter((n) => n.role === "textbox");
-		const composer =
-			textboxes.find((n) => /post text/i.test(n.name ?? "")) ?? textboxes[0];
-		if (!composer || typeof tree.document_epoch !== "number") {
+		// The page read saw exactly one composer box; the ref must name exactly
+		// one reachable box too, or the text could land in a box the read never
+		// checked. A relabel or another language matches nothing and refuses.
+		const candidates = nodes.filter(
+			(n) =>
+				n.role === "textbox" &&
+				n.name?.trim().toLowerCase() === X_COMPOSER_NAME &&
+				!n.obscured &&
+				!n.disabled,
+		);
+		if (candidates.length !== 1 || typeof tree.document_epoch !== "number") {
 			throw new Error(
-				"prepare_reply: could not locate the reply composer in the accessibility tree",
-			);
-		}
-		// Belt and braces: the a11y name is X's, not ours. If a relabelled node
-		// ever matches the textbox lookup, refuse rather than click a submit
-		// control.
-		if (isReplySubmitLabel(composer.name)) {
-			throw new Error(
-				`prepare_reply: refusing to click "${composer.name}" — that is a submit control, not the composer`,
+				candidates.length > 1
+					? `prepare_reply: found ${candidates.length} reply text boxes, so it cannot tell which one to type into. Close any other composer in the tab, then retry. Nothing was typed.`
+					: "prepare_reply: could not locate the reply composer in the accessibility tree. Nothing was typed.",
 			);
 		}
 		const ref = {
-			ref_id: composer.ref_id,
+			ref_id: candidates[0].ref_id,
 			document_epoch: tree.document_epoch,
 		};
 		await safeDispatch.dispatch("click_ref", {
@@ -3513,88 +3666,55 @@ export async function prepareXReply(
 			allowed_click: "reply_open",
 			allowed_origins: X_ALLOWED_ORIGINS,
 		});
-		await safeDispatch.dispatch("type_ref", {
-			tab_id: tabId,
-			ref,
-			text: body,
-			clear_first: true,
-			allowed_origins: X_ALLOWED_ORIGINS,
-		});
+		// Focusing the box is when X restores a saved draft, media included, and
+		// media lands beside the box where require_empty cannot see it.
+		await assertEmptyXReplyComposer(safeDispatch, tabId);
+		// require_empty closes the remaining gap: text that reached the box since
+		// (the user typing) is refused in the page and nothing is typed.
+		let typed: { outcome?: string };
+		try {
+			typed = await safeDispatch.dispatch<{ outcome?: string }>("type_ref", {
+				tab_id: tabId,
+				ref,
+				text: body,
+				require_empty: true,
+				clear_first: false,
+				allowed_origins: X_ALLOWED_ORIGINS,
+			});
+		} catch (error) {
+			if ((error as { code?: unknown } | null)?.code === "FIELD_NOT_EMPTY") {
+				throw new Error(EXISTING_X_REPLY_DRAFT);
+			}
+			throw error;
+		}
+		if (typed.outcome === "no_change") {
+			throw new Error(
+				"prepare_reply: the reply composer did not take the text. Nothing was typed.",
+			);
+		}
 	};
 	try {
 		await stageDraftOnce();
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		if (!/^(?:click_ref|type_ref): stale ref \(epoch \d+\)$/.test(message)) {
-			throw error;
-		}
+		if ((error as { code?: unknown } | null)?.code !== "STALE_REF") throw error;
 		await stageDraftOnce();
 	}
 
-	const read = await safeDispatch.dispatch<{
-		value?: {
-			staged_text?: string | null;
-			submit_enabled?: boolean | null;
-		};
-	}>("evaluate", {
-		tab_id: tabId,
-		expression: buildReadComposerExpression(),
-		await_promise: true,
-		allowed_origins: X_ALLOWED_ORIGINS,
-	});
-	const staged = read.value?.staged_text?.trim() ?? "";
-	// Compare in NFC: X normalizes the composer content, so a draft handed to us
-	// in NFD comes back re-composed and would fail a raw `!==` even though it is
-	// staged exactly as asked.
-	if (staged.normalize("NFC") !== body.normalize("NFC")) {
+	const read = await readXReplyComposer<{
+		composers: number;
+		staged_text: string | null;
+		submit_enabled: boolean | null;
+	}>(safeDispatch, tabId, buildReadStagedReplyExpression());
+	if (read.composers !== 1) {
 		throw new Error(
-			`prepare_reply: composer content does not match the draft (staged ${staged.length} chars, expected ${body.length}). Nothing was submitted.`,
+			`prepare_reply: the tab now holds ${read.composers ?? "no"} composers, so the typed reply could not be checked. Review the tab before posting. Nothing was submitted.`,
 		);
 	}
-
-	// Banner AFTER the match check: if the draft did not land we throw above, and
-	// a banner claiming "Lobu staged this reply" would be a lie on a page that
-	// has no draft on it.
-	const reasonPreview = truncateHandoffReason(opts.reason);
-	let bannerShown = false;
-	if (opts.banner !== false) {
-		try {
-			const bannerOut = await safeDispatch.dispatch<{
-				value?: { ok?: boolean; anchored?: boolean };
-				exception?: string;
-			}>("evaluate", {
-				tab_id: tabId,
-				expression: buildInjectHandoffBannerExpression({
-					reason: reasonPreview,
-				}),
-				await_promise: true,
-				allowed_origins: X_ALLOWED_ORIGINS,
-			});
-			bannerShown = bannerOut.value?.ok === true && !bannerOut.exception;
-		} catch {
-			// Banner is best-effort; the draft is already staged.
-		}
-	}
-
-	// X's own verdict, not ours. Still `prepared: true` — the draft IS in the
-	// composer and the human is about to look at it, so trimming it there beats
-	// throwing away work over a limit we cannot compute correctly.
-	const submitBlocked = read.value?.submit_enabled === false;
-
 	return {
 		prepared: true,
-		tab_id: tabId,
-		tweet_url: tweetUrl,
-		body,
-		method: "type_ref",
-		staged_text: staged,
-		banner_shown: bannerShown,
-		...(reasonPreview ? { reason_preview: reasonPreview } : {}),
 		submitted: false,
-		submit_blocked: submitBlocked,
-		message: submitBlocked
-			? `Reply draft staged on ${tweetUrl}, but X has Reply disabled — most likely over its weighted character limit (URLs count 23, CJK/emoji count 2). Trim it in the tab, then click Reply yourself.`
-			: `Reply draft staged on ${tweetUrl}. Review and click Reply yourself — Lobu never submits.`,
+		staged_text: read.staged_text?.trim() ?? "",
+		submit_enabled: read.submit_enabled,
 	};
 }
 
@@ -3622,15 +3742,6 @@ const X_LIVE_MESSAGE_COLUMNS = [
 	{ name: "occurred_at", type: "string" },
 ];
 
-/** Keep data inert in generated page code, including an HTML script context. */
-function xScriptArgument(value: unknown): string {
-	const literal = JSON.stringify(JSON.stringify(value)).replace(
-		/[<>\u2028\u2029]/g,
-		(char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
-	);
-	return `JSON.parse(${literal})`;
-}
-
 async function readyXLiveTab(
 	dispatcher: ChromeActionDispatcher,
 ): Promise<number> {
@@ -3642,11 +3753,7 @@ async function readyXLiveTab(
 		persistent: true,
 		wait_for_load: true,
 	});
-	if (isXAuthWall(nav.current_url)) {
-		throw new Error(
-			"X is not signed in on the paired Chrome. Sign in at https://x.com, then retry.",
-		);
-	}
+	assertXPageOpen(nav.current_url);
 	if (typeof nav.tab_id !== "number") {
 		throw new Error("Chrome did not return an X tab id");
 	}
@@ -3673,24 +3780,14 @@ async function invokeXDirectMessages<T>(
 	input: Record<string, unknown>,
 	accountId: string,
 ): Promise<T> {
-	const result = await dispatcher.dispatch<{
-		value?: T;
-		exception?: { description?: string } | unknown;
-	}>("evaluate", {
+	// A page throw fails the evaluate step, so dispatch rejects with its message.
+	const result = await dispatcher.dispatch<{ value?: T }>("evaluate", {
 		tab_id: tabId,
-		expression: `(() => { (${xDirectMessagesProgram.toString()})(); return globalThis.__lobuXDirectMessagesV1.${op}(${xScriptArgument({ ...input, account_id: accountId })}); })()`,
+		expression: `(() => { (${xDirectMessagesProgram.toString()})(); return globalThis.__lobuXDirectMessagesV1.${op}(${inertScriptArgument({ ...input, account_id: accountId })}); })()`,
 		await_promise: true,
 	});
-	if (result.exception || !result.value) {
-		const description = (
-			result.exception as { description?: unknown } | undefined
-		)?.description;
-		throw new Error(
-			typeof description === "string"
-				? description.split("\n")[0]
-				: `X direct messages ${op} failed: ${JSON.stringify(result.exception ?? "empty response")}`,
-		);
-	}
+	if (!result.value)
+		throw new Error(`X direct messages ${op} failed: empty response`);
 	return result.value;
 }
 
@@ -3904,7 +4001,7 @@ export default class XConnector extends ConnectorRuntime {
 		name: "X (Twitter)",
 		description:
 			"Fetches tweets, browser-visible like history, bookmarks, and DMs through the X API v2 or the paired Lobu Chrome extension, reads the chronological Following timeline live through the X API, captures notification references and the accounts you follow, reads and answers DMs live in the paired browser, and likes posts or follows accounts there. Links social actors into the person and company graph.",
-		version: "3.19.0",
+		version: "3.21.1",
 		faviconDomain: "x.com",
 		browser: {
 			origins: ["https://x.com", "https://twitter.com"],
@@ -3912,13 +4009,19 @@ export default class XConnector extends ConnectorRuntime {
 			accountProbe: {
 				url: "https://x.com/home",
 				// twid is the signed-in user id, not a bearer credential or mutable handle.
+				// X's account check keeps twid, so it is reported as a challenge
+				// before the identity is read; a null would mark the login expired.
 				expression: `(async () => {
           for (let i = 0; i < 40; i++) {
+            const path = location.pathname.toLowerCase();
+            if (path === ${JSON.stringify(X_ACCOUNT_CHECK_PATH)} || path.startsWith(${JSON.stringify(`${X_ACCOUNT_CHECK_PATH}/`)})) {
+              return { __lobu_browser_interruption: { reason: 'challenge_required', message: ${JSON.stringify(X_ACCOUNT_CHECK_MESSAGE)} } };
+            }
             const profile = document.querySelector('[data-testid=AppTabBar_Profile_Link]');
             const raw = document.cookie.split('; ').find(cookie => cookie.startsWith('twid='));
             const identity = raw ? decodeURIComponent(raw.slice(5)) : '';
             if (profile && /^u=[0-9]+$/.test(identity)) return { accountId: identity.slice(2) };
-            if (/login|signup|account\\/access/.test(location.pathname)) return null;
+            if (/login|signup/.test(location.pathname)) return null;
             await new Promise(resolve => setTimeout(resolve, 250));
           }
           return null;
@@ -4451,9 +4554,14 @@ export default class XConnector extends ConnectorRuntime {
 			});
 			return { success: true, output: { ...output } };
 		} catch (error) {
+			// Keep a sign-in code: operation recovery reads it, never the text.
+			const code = (error as { code?: unknown } | null)?.code;
 			return {
 				success: false,
 				error: error instanceof Error ? error.message : String(error),
+				...(code === "AUTH_MISSING" || code === "AUTH_INVALID"
+					? { error_code: code }
+					: {}),
 			};
 		}
 	}

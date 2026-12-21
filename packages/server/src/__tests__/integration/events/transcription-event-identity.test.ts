@@ -469,10 +469,15 @@ describe('inline attachment transcription event identity (issue #3067)', () => {
     expect(vectorRow).toEqual({ embedding_model: embeddingModel });
   });
 
-  it('leaves a long transcript queued for multi-vector embedding', async () => {
+  it('embeds a long transcript inline with one vector', async () => {
+    const embeddingModel = 'test/transcription-768d';
+    const embedding = new Array<number>(768).fill(0);
+    embedding[17] = 1;
     process.env.EMBEDDINGS_SERVICE_URL = 'http://embeddings.test';
-    process.env.EMBEDDINGS_MODEL = 'test/transcription-768d';
-    const fetchMock = vi.fn();
+    process.env.EMBEDDINGS_MODEL = embeddingModel;
+    const fetchMock = vi.fn(async () =>
+      Response.json({ embeddings: [embedding], dimensions: 768, model: embeddingModel })
+    );
     vi.stubGlobal('fetch', fetchMock);
     vi.mocked(lobuGateway.getLobuCoreServices).mockReturnValue({
       getArtifactStore: () => ({
@@ -509,17 +514,16 @@ describe('inline attachment transcription event identity (issue #3067)', () => {
       'test-agent'
     );
 
-    expect(fetchMock).not.toHaveBeenCalled();
-    const [row] = await getTestDb()`
-      SELECT
-        EXISTS (SELECT 1 FROM event_embeddings ee WHERE ee.event_id = e.id) AS embedded,
-        EXISTS (SELECT 1 FROM event_embedding_outbox o WHERE o.event_id = e.id) AS queued
-      FROM events e
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const vectors = await getTestDb()`
+      SELECT ee.chunk_index, ee.embedding_model
+      FROM event_embeddings ee
+      JOIN events e ON e.id = ee.event_id
       WHERE e.organization_id = ${org.id}
         AND e.connection_id = ${connectionId}
         AND e.origin_id = ${ORIGIN_ID}
         AND e.superseded_by IS NULL
     `;
-    expect(row).toEqual({ embedded: false, queued: true });
+    expect(vectors).toEqual([{ chunk_index: 0, embedding_model: embeddingModel }]);
   });
 });

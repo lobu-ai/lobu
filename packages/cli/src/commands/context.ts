@@ -9,7 +9,23 @@ import {
   resolveContext,
   setCurrentContext,
 } from "../internal/index.js";
-import type { LobuServerConfig } from "../internal/context.js";
+import {
+  contextMcpResource,
+  type LobuServerConfig,
+} from "../internal/context.js";
+import { assertCredentialResource } from "../internal/credentials.js";
+import { printJson } from "../internal/output.js";
+
+export async function contextMcpResourceCommand(
+  update: string | null | undefined,
+  options: { context?: string; json?: boolean }
+): Promise<void> {
+  const name = options.context?.trim() || (await getCurrentContextName());
+  if (typeof update === "string") await assertCredentialResource(name, update);
+  const result = await contextMcpResource(name, update);
+  if (options.json) printJson(result);
+  else console.log(`${result.context}: ${result.mcpResource ?? "(unset)"}`);
+}
 
 /** Per-context bound so one hung or stopped server never stalls the list. */
 const CONTEXT_USERINFO_TIMEOUT_MS = 3_000;

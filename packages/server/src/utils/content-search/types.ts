@@ -4,6 +4,7 @@
 
 import type { EntityReadRestrictions } from '../../authz/entity-read-policy';
 import type { ClassificationFilter } from '../content-query-filters';
+import type { FederatedPhrase } from './search-path';
 import type { McpActivityScope } from './sql-fragments';
 
 /**
@@ -56,7 +57,7 @@ export interface ContentSearchOptions {
   exclude_internal_ops?: boolean;
   /**
    * Hide run bookkeeping — interactive cards, notifications, Automation
-   * receipts and the platform change log (see RECALL_BOOKKEEPING_EXCLUSION_SQL).
+   * receipts, the platform change log and captured typing (see RECALL_BOOKKEEPING_EXCLUSION_SQL).
    * Recall only. A discovery filter like exclude_internal_ops: an explicit
    * semantic_type filter lifts it.
    */
@@ -115,7 +116,7 @@ export interface ContentSearchOptions {
   classification_source?: 'user' | 'embedding' | 'llm'; // Filter by classification source
 
   // Sorting options
-  sort_by?: 'date' | 'score'; // Sort by date or engagement score (default: date)
+  sort_by?: 'date' | 'score' | 'created'; // Sort by date, engagement score, or stored time (default: date)
   sort_order?: 'asc' | 'desc'; // Sort order (default: desc)
   before_occurred_at?: string; // Chronological cursor anchor for older results
   before_id?: number; // Stable tie-breaker for before_occurred_at
@@ -124,9 +125,10 @@ export interface ContentSearchOptions {
 
   // Ranking tuning. combined_score = vector_weight*cosine + (1-vector_weight)*text_rank
   // whenever the query has an embedding; text_rank is in [0, 1] and a row with no
-  // comparable vector contributes cosine 0. Defaults to 0.6 (60% vector, 40% text) which
-  // matches the prior hard-coded weighting. Raise toward 1.0 for noisy/long-form content
-  // where text rank is dominated by stopword-like matches (e.g. conversational logs).
+  // comparable vector contributes cosine 0. Defaults to 0.3 (30% vector, 70% text): with the
+  // rarity-weighted keyword rank, 0.3 retrieved complete evidence for more DolphinBench
+  // requests than 0.6 (held-out 399: 194 -> 212) and was level on replayed production
+  // queries. Raise toward 1.0 for content where keyword overlap is uninformative.
   vector_weight?: number;
 
   // Pre-computed embedding for the query. When provided, skips the text→embedding
@@ -135,26 +137,30 @@ export interface ContentSearchOptions {
   query_embedding?: number[];
 
   /**
-   * Run the exact match COUNT. Default true; only an explicit `false` skips it,
-   * and the response then carries `total: null` with `has_more` computed from a
-   * one-row overfetch instead. History grows, so an infinite feed opts out.
+   * Run the exact match COUNT of a listing or chronological search. Default
+   * true; only an explicit `false` skips it, and the response then carries
+   * `total: null` with `has_more` computed from a one-row overfetch instead.
+   * History grows, so an infinite feed opts out. A search ranked by score
+   * never counts, whatever this says.
    */
   include_total?: boolean;
 
-  // Internal recall-only performance hint. When true, org-wide score searches may
-  // use a bounded hybrid candidate set instead of the exact full match set. Do
-  // not use for user-visible get_content pagination/totals.
+  // Internal performance hint. When true, org-wide score searches may use a
+  // bounded hybrid candidate set instead of the exact full match set, under the
+  // recall timeout.
   approximate_candidate_search?: boolean;
+  /** Request-local index candidates for federated search_memory only. */
+  federatedPhrase?: FederatedPhrase;
   /** Internal search_memory projection, computed only for the final result rows.
    *  Does not change matching, ranking, or the bounded payload_text field. */
   include_recall_snippet?: boolean;
 
   /**
    * Recall-only: keep the best-ranked row per identical (title, payload_text)
-   * so returned snippets do not repeat the same title and text. Collapses
+   * or, for empty bodies, a shared nonempty title and source URL. Collapses
    * inside a bounded over-fetch of the score-ordered matches (see
-   * COLLAPSE_POOL_* in fts.ts); `total` still counts uncollapsed matches.
-   * Ignored for date-ordered, cursor, and offset reads.
+   * COLLAPSE_POOL_* in fts.ts). Ignored for date-ordered, cursor, and offset
+   * reads.
    */
   collapse_identical_content?: boolean;
 
@@ -243,7 +249,8 @@ export interface ContentSearchPageInfo {
 
 export interface ContentSearchResponse {
   content: ContentSearchResult[];
-  /** Exact match count, or null when the caller passed `include_total: false`. */
+  /** Exact match count, or null for a search ranked by score or a caller that
+   *  passed `include_total: false`. */
   total: number | null;
   page: ContentSearchPageInfo;
   /** The query embedding could not be generated, so ranking was text-only. */

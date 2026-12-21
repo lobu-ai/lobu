@@ -13,7 +13,9 @@
  * matches at score 1.0 in the fuzzy, blended and non-fuzzy branches.
  */
 
+import type postgres from 'postgres';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { getDb } from '../../../db/client';
 import type { ToolContext } from '../../../tools/registry';
 import { search } from '../../../tools/search';
 import { initWorkspaceProvider } from '../../../workspace';
@@ -121,5 +123,47 @@ describe('search_memory > exact-identifier entity match', () => {
       ctxFor(orgId, userId)
     );
     expect(fuzzy.matches.map((m) => m.name)).toContain('Instinct Agent');
+  });
+
+  it('keeps the first matching page even when a later variant scores higher', async () => {
+    const first = await createTestEntity({ name: 'Juniper Vale North', organization_id: orgId });
+    const second = await createTestEntity({ name: 'Juniper Vale East', organization_id: orgId });
+    await createTestEntity({ name: 'Riverton', organization_id: orgId });
+    const lookup = (query: string) => search(
+      { query, min_similarity: 1, include_content: false, limit: 2 },
+      {} as Parameters<typeof search>[1],
+      ctxFor(orgId, userId)
+    );
+
+    const direct = await lookup('Juniper Vale');
+    expect(new Set(direct.matches.map(m => m.id))).toEqual(new Set([first.id, second.id]));
+    // Marigold and Bellflower miss. Juniper Vale wins before the exact Riverton match.
+    const recovered = await lookup('Who introduced Marigold and Bellflower to Juniper Vale near Riverton?');
+    expect(recovered.matches).toEqual(direct.matches);
+  });
+
+  it('bounds database round trips on a miss regardless of the number of fuzzy variants', async () => {
+    const sql = getDb() as unknown as postgres.Sql;
+    const countStatements = async (query: string) => {
+      const debug = sql.options.debug;
+      let count = 0;
+      sql.options.debug = () => { count++; };
+      try {
+        const result = await search(
+          { query, include_content: false, include_public_catalogs: false },
+          {} as Parameters<typeof search>[1],
+          ctxFor(orgId, userId)
+        );
+        expect(result.matches).toEqual([]);
+        return count;
+      } finally {
+        sql.options.debug = debug;
+      }
+    };
+
+    const single = await countStatements('quasar');
+    const expanded = await countStatements('when did quasar nebula pulsar eclipse comet meteor align?');
+    expect(single).toBeGreaterThan(0);
+    expect(expanded).toBeLessThanOrEqual(single);
   });
 });

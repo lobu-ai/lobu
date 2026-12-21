@@ -11,6 +11,7 @@ import { type EntityReadRestrictions, eventReadPolicySql, entityReadPolicySql, e
 import { EntityIdentitySchema, type EntityIdentity } from '@lobu/core/contracts/tools/manage-entity';
 import { attachEntityIdentities, identityRootIdSql } from '../utils/entity-identity';
 import { buildConnectionVisibilityClause } from '../utils/content-search/visibility';
+import { FederatedPhrase } from '../utils/content-search/search-path';
 import { type Static, Type } from '@sinclair/typebox';
 import {
   hasRequiredMcpScope,
@@ -41,7 +42,11 @@ import {
   connectionLinkedToBusinessEntitySql,
 } from '../authz/channel-about';
 import { entityLinkMatchSql, searchContentByText } from '../utils/content-search';
-import { INTERNAL_OPS_EXCLUSION_SQL, RECALL_BOOKKEEPING_EXCLUSION_SQL } from '../utils/content-search/sql-fragments';
+import {
+  INTERNAL_OPS_EXCLUSION_SQL,
+  operationalTrailExclusionSql,
+  RECALL_BOOKKEEPING_EXCLUSION_SQL,
+} from '../utils/content-search/sql-fragments';
 import { boundedQuery } from '../utils/bounded-read';
 import { toNumberOrUndefined } from '../utils/content-search/types';
 import { CONTENT_RECALL_SNIPPET_CHARS } from '../utils/content-read-bounds';
@@ -190,7 +195,7 @@ const ContentSnippetSchema = Type.Object({
   similarity: Type.Optional(Type.Number()),
   match_score: Type.Number({
     description:
-      'Content ranking score, highest first: 0.4 x text relevance + 0.6 x vector similarity (text relevance alone when the query has no embedding). May be negative. Exact ID matches score 1; unranked listings score 0.',
+      'Content ranking score, highest first: 0.7 x text relevance + 0.3 x vector similarity (text relevance alone when the query has no embedding). May be negative. Exact ID matches score 1; unranked listings score 0.',
   }),
   entity_ids: Type.Array(Type.Integer()),
   workspace_slug: Type.String(),
@@ -290,6 +295,14 @@ const WorkspaceCoverageSchema = Type.Object({
   more_source_feeds: Type.Boolean(),
   ...sourceEntityCoverageFields,
   ...semanticPendingFields,
+  hits_found: Type.Optional(Type.Integer({
+    minimum: 0,
+    description: 'Number of result items this workspace search produced across entity matches, content and conversation messages.',
+  })),
+  hits_returned: Type.Optional(Type.Integer({
+    minimum: 0,
+    description: 'Number of items in the merged response that came from this workspace; an item merged from several workspaces counts for each.',
+  })),
 });
 type WorkspaceCoverage = Static<typeof WorkspaceCoverageSchema>;
 
@@ -414,13 +427,15 @@ const SOURCE_ENTITY_HANDOFF =
 const MORE_SOURCE_ENTITY_TYPES_HANDOFF =
   'More live entity types exist than are listed (`coverage.more_source_entity_types`); list them with `client.entitySchema.listTypes()`.';
 
-/** Append the live-record handoff whenever coverage names a target, even when
- * local results matched: local side data must not hide the live source.
- * Idempotent, so a federated merge can reuse a shard's suggestion. */
+/** The type list describes live sources left unqueried. Its display cap
+ * never changes whether the local search completed. */
 function withSourceEntityHandoff<T extends UnifiedSearchResult>(result: T): T {
   const coverage = result.coverage;
-  if (!coverage?.source_entity_types?.length || result.suggestion?.includes(SOURCE_ENTITY_HANDOFF)) {
-    return result;
+  if (!coverage?.source_entity_types?.length) return result;
+  if (coverage.more_source_entity_types && coverage.status === 'complete' && !hasSearchHits(result)) {
+    // Don't suggest creating a record that may exist in an unlisted live source.
+    result.discovery_status = 'discovering';
+    result.suggestion = undefined;
   }
   result.suggestion = [
     result.suggestion,
@@ -444,11 +459,12 @@ function withRecall<T extends UnifiedSearchResult>(
         : PARTIAL_RECALL_SUGGESTION;
     if (!hasSearchHits(result)) result.discovery_status = 'discovering';
   }
-  return withSourceEntityHandoff(result);
+  return result;
 }
 
 interface WorkspaceSearchExecution {
   workspaceSlug: string;
+  federatedPhrase?: FederatedPhrase;
   recallQueryEmbedding?: number[];
   /** The federation layer already attempted embedding generation once. */
   preventShardEmbeddingGeneration?: boolean;
@@ -468,7 +484,8 @@ function applyCoverageScope(
   if (result.coverage) {
     result.coverage.scope = execution.coverageScope ?? 'current_workspace';
   }
-  return result;
+  // Federated searches apply the list cap once across all workspaces.
+  return execution.coverageScope === 'all_granted' ? result : withSourceEntityHandoff(result);
 }
 
 const FEDERATED_SEARCH_CONCURRENCY = 4;
@@ -686,7 +703,6 @@ function capSourceEntityTypesAcrossWorkspaces(entries: WorkspaceCoverage[]): voi
     entry.source_entity_types = kept;
     entry.more_source_entity_types = true;
     if (entry.source_entity_discovery === 'complete') entry.source_entity_discovery = 'partial';
-    if (entry.status === 'complete') entry.status = 'partial';
   }
 }
 
@@ -747,31 +763,10 @@ function entityIdNotFoundSuggestion(entityId: number): string {
   );
 }
 
-/**
- * The whole suggestion for a search that found nothing where the caller can
- * see no connection at all (hasNoVisibleConnections): a fresh workspace
- * answers every search empty, so the useful move is one first step with the
- * user, not a broader query. The generic miss guidance (source feeds, audit
- * rows, relaxations) would only bury it. Saving and connecting are
- * write-tier, so a read-only caller is told who can act instead of being
- * handed calls that would deny.
- */
 function emptyWorkspaceNextStep(isFederated: boolean, callerMax?: ToolAccessLevel): string {
   const where = isFederated ? 'in any workspace granted to this connection' : 'in this workspace';
-  const lead = `Nothing saved matched and no source is connected ${where} yet, so there is nothing to recall.`;
-  if (callerMax === 'read') {
-    return `${lead} This caller has read-only access, so saving memory or connecting a source would be denied; tell the user a workspace member can connect a source.`;
-  }
-  const target = isFederated ? ' in the workspace you select with `client.org(workspace)`' : '';
-  return [
-    lead,
-    'Next step: offer the user, once, a single way to start, and act only after they agree:',
-    'save something they shared in this conversation with `save_memory`,',
-    'or connect a source (for example Gmail) or their browser in Lobu.',
-    `To connect, find the connector with \`search_sdk\`, then call \`run_sdk\` → \`client.connections.connect({ connector_key })\`${target};`,
-    'when it returns `status: "setup_required"` or `"pending_auth"`, show the user the returned setup or connect URL and follow `next_action`; never invent a URL.',
-    'Do not ask the user to choose a record the search did not find. If they expected a saved match, retry once with other keywords.',
-  ].join(' ');
+  const access = callerMax === 'read' ? ' This connection has read-only access.' : '';
+  return `No saved records matched and no connected source is visible ${where}.${access}`;
 }
 
 function buildEmptySearchSuggestion(
@@ -1304,6 +1299,37 @@ export function mergeFederatedSearchResults(
       : unavailableWorkspaceCoverage(targets[index], sourceEntityDiscoveryRan)
   );
   capSourceEntityTypesAcrossWorkspaces(workspaceCoverage);
+  if (workspaceCoverage.length > 1) {
+    const fulfilledCoverageBySlug = new Map<string, WorkspaceCoverage>();
+    settled.forEach((item, index) => {
+      if (item.status !== 'fulfilled') return;
+      const entry = workspaceCoverage[index];
+      if (!entry || entry.status === 'unavailable') return;
+      entry.hits_found =
+        item.value.matches.length +
+        (item.value.content?.length ?? 0) +
+        (item.value.conversation_messages?.length ?? 0);
+      entry.hits_returned = 0;
+      fulfilledCoverageBySlug.set(entry.workspace_slug, entry);
+    });
+    const addReturned = (workspaceSlug: string | null | undefined) => {
+      if (!workspaceSlug) return;
+      const entry = fulfilledCoverageBySlug.get(workspaceSlug);
+      if (entry) entry.hits_returned = (entry.hits_returned ?? 0) + 1;
+    };
+    for (const match of matches) addReturned(match.workspace_slug);
+    if (args.include_content ?? true) {
+      for (const snippet of content) {
+        for (const workspaceSlug of new Set([
+          snippet.workspace_slug,
+          ...(snippet.workspace_slugs ?? []),
+        ])) {
+          addReturned(workspaceSlug);
+        }
+      }
+    }
+    for (const message of conversationMessages) addReturned(message.workspace_slug);
+  }
   const status = workspaceCoverage.some((entry) => entry.status !== 'complete')
     ? 'partial'
     : 'complete';
@@ -1473,13 +1499,15 @@ async function fetchContentSnippets(
   excludeWorkspaceAudit?: boolean,
   excludeOperationalTrail?: boolean,
   entityId?: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  federatedPhrase?: FederatedPhrase
 ): Promise<{ snippets: ContentSnippet[]; queryEmbeddingUnavailable: boolean; partialRecall: boolean }> {
   const result = await searchContentByText(
     query,
     {
       organization_id: gate.organizationId,
       signal,
+      federatedPhrase,
       ...(entityId != null && { entity_id: entityId }),
       ...(excludeWorkspaceAudit && { exclude_workspace_audit: true }),
       ...(excludeOperationalTrail && { exclude_operational_trail: true }),
@@ -1523,9 +1551,6 @@ async function fetchContentSnippets(
       sort_by: 'score',
       approximate_candidate_search: true,
       include_recall_snippet: true,
-      // Recall discards `total` and only needs the top snippets: skip the
-      // unbounded `full_count` over all workspace events.
-      include_total: false,
       // Copies of one notice or page visit (distinct source items, identical
       // title + text) would otherwise fill every recall slot.
       collapse_identical_content: true,
@@ -1736,6 +1761,7 @@ async function fetchConversationSnippets(
 
 export interface RecallContext {
   query: string | null;
+  federatedPhrase?: FederatedPhrase;
   signal?: AbortSignal;
   /** Memory-scope filter for events content — the caller-supplied agent_id arg.
    * This is a CONTENT filter (which agent's memory), NOT a gate field; the
@@ -1960,8 +1986,7 @@ function buildCoverage(
     localRecallPartial ||
     queryEmbeddingUnavailable ||
     discovered.status === 'rejected' ||
-    (sourceEntityFields.source_entity_discovery !== undefined &&
-      sourceEntityFields.source_entity_discovery !== 'complete');
+    sourceEntityFields.source_entity_discovery === 'unavailable';
   return {
     scope: 'current_workspace',
     status: partial ? 'partial' : 'complete',
@@ -2035,6 +2060,7 @@ async function countSemanticPending(gate: AuthzScope, ctx: RecallContext): Promi
           AND ${needsEmbeddingSql('f', model)}
           AND ${INTERNAL_OPS_EXCLUSION_SQL}
           AND ${RECALL_BOOKKEEPING_EXCLUSION_SQL}
+          ${ctx.excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('f')}` : ''}
           AND ${readPredicate}
           ${ctx.excludeWorkspaceAudit ? `AND NOT (f.metadata ? '_lobu_workspace_audit')` : ''}
           ${visibility.sql}
@@ -2101,7 +2127,8 @@ export async function gatherLocalRecall(
     ctx.excludeWorkspaceAudit,
     ctx.excludeOperationalTrail,
     ctx.entityId,
-    ctx.signal
+    ctx.signal,
+    ctx.federatedPhrase
   );
   const conversationPromise = shouldSearchConversation
     ? fetchConversationSnippets(gate, ctx.workspaceSlug, ctx.query as string, ctx.contentLimit)
@@ -2266,6 +2293,12 @@ async function searchImpl(
         )
       : null;
 
+  // Short, common literals are likely to fill the shared window. Keep those
+  // on the per-workspace path, with no speculative query ahead of it.
+  const phrase = args.query?.trim();
+  const federatedPhrase = targets.length > 1 && phrase && phrase.length >= 16
+    ? new FederatedPhrase(phrase, targets.map(target => target.id), ctx.abortSignal)
+    : undefined;
   const settled = await settleWithConcurrency(
     targets,
     FEDERATED_SEARCH_CONCURRENCY,
@@ -2291,6 +2324,7 @@ async function searchImpl(
         },
         {
           workspaceSlug: target.slug,
+          federatedPhrase,
           recallQueryEmbedding: sharedEmbedding.embedding,
           preventShardEmbeddingGeneration: sharedEmbedding.attempted,
           queryEmbeddingUnavailable: sharedEmbedding.attempted && !sharedEmbedding.embedding,
@@ -2479,6 +2513,7 @@ async function searchWorkspaceImpl(
       ? gatherLocalRecall(connectionScope, {
           query: args.query ?? null,
           signal: ctx.abortSignal,
+          federatedPhrase: execution.federatedPhrase,
           contentAgentId: agentIdScope,
           contentLimit,
           // Federation owns the single embedding attempt. When it already ran
@@ -2592,33 +2627,10 @@ async function searchWorkspaceImpl(
         args.metadata_filter ? await loadMemberMetadataSchema(ctx.organizationId) : null
       ).emailField;
 
-  let [results, recall] = await Promise.all([
+  const [results, recall] = await Promise.all([
     queryEntities(query, args, env, connectionScope, readRestrictions, hiddenMemberEmailField),
     recallFor(),
   ]);
-
-  // Partial-query variants are fuzzy recovery; `fuzzy: false` means exact name or identifier only.
-  if (results.length === 0 && query && (args.fuzzy ?? true) && !args.query_embedding?.length) {
-    const fallbackQueries = expandSearchQueries(query, {
-      maxVariants: 8,
-    }).slice(1);
-    for (const fallbackQuery of fallbackQueries) {
-      results = await queryEntities(
-        fallbackQuery.slice(0, 200).trim() || null,
-        args,
-        env,
-        connectionScope,
-        readRestrictions,
-        hiddenMemberEmailField
-      );
-      if (results.length > 0) {
-        logger.info(
-          `[search] Recovered entity matches for "${query}" via fallback variant "${fallbackQuery}"`
-        );
-        break;
-      }
-    }
-  }
 
   if (results.length > 0) {
     const readable = await filterEntitiesByReadPolicy(ctx, [...results], readRestrictions);
@@ -2767,8 +2779,13 @@ async function queryEntities(
     return paramIdx++;
   };
 
-  // Query text param — only push when we have a text query
-  const queryParamIdx = query ? addParam(query) : null;
+  // The full query is first. Exact and vector searches never try partial names.
+  const { terms, namePhrases } = query && fuzzyEnabled && !hasEmbedding
+    ? expandSearchQueries(query, { maxVariants: 8 })
+    : { terms: [], namePhrases: [] };
+  const variantsIdx = terms.length > 1 ? addParam(pgTextArray(terms)) : null;
+  const querySql = variantsIdx ? 'variant.term' : query ? `$${addParam(query)}` : null;
+  const lowerQuery = variantsIdx ? 'parsed.folded' : `LOWER(${querySql})`;
 
   // Embedding param — only push when we have an embedding (avoids null::vector type error)
   const embeddingParamIdx = embedding?.length ? addParam(toVectorLiteral(embedding)) : null;
@@ -2789,12 +2806,12 @@ async function queryEntities(
   const hiddenMemberEmailIdentitySql =
     memberSlugIdx === null ? '' : ` AND NOT (ei.namespace = 'email' AND et.slug = $${memberSlugIdx})`;
   const identifierExactSql =
-    queryParamIdx !== null
-      ? `EXISTS (SELECT 1 FROM entity_identities ei WHERE ei.entity_id = e.id AND ei.organization_id = $${orgParamIdx} AND lower(ei.identifier) = lower($${queryParamIdx}) AND ei.deleted_at IS NULL${hiddenMemberEmailIdentitySql})`
+    querySql !== null
+      ? `EXISTS (SELECT 1 FROM entity_identities ei WHERE ei.entity_id = e.id AND ei.organization_id = $${orgParamIdx} AND lower(ei.identifier) = ${lowerQuery} AND ei.deleted_at IS NULL${hiddenMemberEmailIdentitySql})`
       : 'FALSE';
 
   // Query match condition: text match OR vector match
-  if (query) {
+  if (querySql) {
     if (fuzzyEnabled) {
       // `min_similarity` is the caller-facing knob whose schema declares it
       // applies to BOTH fuzzy entity-name matching and recalled content. This
@@ -2832,14 +2849,32 @@ async function queryEntities(
       // identifier arms are explicit evidence and stay ungated.
       const wordsCoveredSql = (words: string, text: string) =>
         `NOT EXISTS (SELECT 1 FROM unnest(tsvector_to_array(to_tsvector('simple', ${words}))) AS term(word) WHERE word_similarity(term.word, LOWER(${text})) < $${minSimParamIdx}::numeric)`;
-      const namedByQuerySql = `(${wordsCoveredSql('e.name', `$${queryParamIdx}`)} OR ${wordsCoveredSql(`$${queryParamIdx}`, 'e.name')})`;
-      const textCondition = `(LOWER(e.name) LIKE '%' || LOWER($${queryParamIdx}) || '%' OR LOWER(e.name) = LOWER($${queryParamIdx}) OR (similarity(LOWER(e.name), LOWER($${queryParamIdx})) > $${minSimParamIdx}::numeric AND ${namedByQuerySql}) OR e.content_tsv @@ websearch_to_tsquery('english', $${queryParamIdx}) OR ${identifierExactSql})`;
+      const coversQuery = wordsCoveredSql(querySql, 'e.name');
+      const namedByQuerySql = `(${wordsCoveredSql('e.name', querySql)} OR ${coversQuery})`;
+      const tsQuery = variantsIdx ? 'parsed.tsquery' : `websearch_to_tsquery('english', ${querySql})`;
+      const substring = `strpos(LOWER(e.name), ${lowerQuery}) > 0`;
+      const similar = `similarity(LOWER(e.name), ${lowerQuery}) > $${minSimParamIdx}::numeric`;
+      const fullMatch = `(${substring} OR e.content_tsv @@ ${tsQuery}
+        OR (${similar} AND ${namedByQuerySql}))`;
+      // Only the original query can match free text or a name fragment.
+      // An extracted phrase can contain typos, but every word must match
+      // and at least one word of a multiword phrase must be exact. Otherwise
+      // two unrelated fragments can clear both trigram floors together.
+      const match = variantsIdx
+        ? `CASE WHEN variant.position = 1 THEN ${fullMatch}
+             WHEN variant.term = ANY($${addParam(pgTextArray(namePhrases))}::text[]) THEN
+               (${substring} AND strict_word_similarity(${lowerQuery}, LOWER(e.name)) = 1)
+               OR (${similar} AND ${coversQuery} AND (cardinality(parsed.words) = 1
+                 OR parsed.words && tsvector_to_array(to_tsvector('simple', e.name))))
+             ELSE FALSE END`
+        : fullMatch;
+      const textCondition = `(LOWER(e.name) = ${lowerQuery} OR ${match} OR ${identifierExactSql})`;
       conditions.push(
         hasEmbedding ? `(${textCondition} OR e.embedding IS NOT NULL)` : textCondition
       );
     } else {
       conditions.push(
-        `(LOWER(e.name) = LOWER($${queryParamIdx}) OR ${identifierExactSql})`
+        `(LOWER(e.name) = ${lowerQuery} OR ${identifierExactSql})`
       );
     }
   } else if (hasEmbedding) {
@@ -2905,16 +2940,16 @@ async function queryEntities(
     // cannot overwhelm cosine similarity (which ranges from -1 to 1).
     vectorSimExpr = `CASE WHEN e.embedding IS NOT NULL THEN 1 - (e.embedding <=> $${embeddingParamIdx}::vector) ELSE 0 END`;
     const textRankExpr =
-      queryParamIdx !== null
-        ? `COALESCE(ts_rank_cd(e.content_tsv, websearch_to_tsquery('english', $${queryParamIdx}), 32), 0)`
+      querySql !== null
+        ? `COALESCE(ts_rank_cd(e.content_tsv, websearch_to_tsquery('english', ${querySql}), 32), 0)`
         : '0';
     const nameSimExpr =
-      queryParamIdx !== null ? `similarity(LOWER(e.name), LOWER($${queryParamIdx}))` : '0';
+      querySql !== null ? `similarity(LOWER(e.name), ${lowerQuery})` : '0';
     scoreExpr = `CASE WHEN ${identifierExactSql} THEN 1.0 ELSE (${vectorSimExpr}) * 0.6 + (${textRankExpr}) * 0.3 + (${nameSimExpr}) * 0.1 END`;
     matchReason = 'vector_blend';
-  } else if (fuzzyEnabled && queryParamIdx !== null) {
+  } else if (fuzzyEnabled && querySql !== null) {
     vectorSimExpr = 'NULL';
-    scoreExpr = `CASE WHEN LOWER(e.name) = LOWER($${queryParamIdx}) OR ${identifierExactSql} THEN 1.0 ELSE similarity(LOWER(e.name), LOWER($${queryParamIdx})) END`;
+    scoreExpr = `CASE WHEN LOWER(e.name) = ${lowerQuery} OR ${identifierExactSql} THEN 1.0 ELSE similarity(LOWER(e.name), ${lowerQuery}) END`;
     matchReason = 'fuzzy_match';
   } else {
     vectorSimExpr = 'NULL';
@@ -2930,18 +2965,43 @@ async function queryEntities(
   const childReadPredicate = entityReadPolicySql(readRestrictions, 'c', params);
   // Rank actual matching records within their group before paging. The selected
   // record keeps its own name and metadata; the descriptor identifies its root.
-  const rows = await sql.unsafe<EntityQueryRow>(
-    `WITH candidates AS MATERIALIZED (
+  const rankedPage = `WITH candidates AS MATERIALIZED (
       SELECT e.id, e.organization_id, ${identityRootIdSql('e.id')} AS identity_root_id,
         ${scoreExpr} AS match_score, ${vectorSimExpr} AS vector_similarity
       ${entityJoinsSql(parentReadPredicate)} WHERE ${whereClause}
     ), ranked AS (
       SELECT *, row_number() OVER (PARTITION BY identity_root_id ORDER BY match_score DESC, id ASC) AS group_rank
       FROM candidates
-    ), page AS (
-      SELECT * FROM ranked WHERE group_rank = 1
-      ORDER BY (organization_id = $${orgParamIdx}) DESC, match_score DESC, id ASC LIMIT ${limit}
     )
+    SELECT * FROM ranked WHERE group_rank = 1
+    ORDER BY (organization_id = $${orgParamIdx}) DESC, match_score DESC, id ASC LIMIT ${limit}`;
+
+  // Plan the identity and visibility joins once. Each nonempty variant yields
+  // one bounded page so LIMIT 1 can stop at the first hit without mixing scores
+  // across variants. OFFSET 0 keeps Postgres from inlining the parse into the
+  // entity scan and rebuilding the tsquery for every row.
+  const page = variantsIdx
+    ? `SELECT hit.id, hit.match_score, NULL AS vector_similarity
+       FROM (
+         SELECT hits.*
+         FROM unnest($${variantsIdx}::text[]) WITH ORDINALITY AS variant(term, position)
+         CROSS JOIN LATERAL (
+           SELECT lower(variant.term) AS folded,
+             tsvector_to_array(to_tsvector('simple', variant.term)) AS words,
+             CASE WHEN variant.position = 1 THEN websearch_to_tsquery('english', variant.term) END AS tsquery
+           OFFSET 0
+         ) parsed
+         CROSS JOIN LATERAL (
+           SELECT array_agg(id ORDER BY id) AS ids, array_agg(match_score ORDER BY id) AS scores
+           FROM (${rankedPage}) matches
+           HAVING count(*) > 0
+         ) hits
+         ORDER BY variant.position LIMIT 1
+       ) winner
+       CROSS JOIN LATERAL unnest(winner.ids, winner.scores) AS hit(id, match_score)`
+    : rankedPage;
+  const rows = await sql.unsafe<EntityQueryRow>(
+    `WITH page AS (${page})
     SELECT ${entitySelectColumns(orgParamIdx, scope, visibility.sql, childReadPredicate)}, page.match_score,
       '${matchReason}' AS match_reason, page.vector_similarity
     ${entityJoinsSql(parentReadPredicate)} JOIN page ON page.id = e.id
@@ -3086,7 +3146,8 @@ async function formatEntityResult(
       children_count: Number(row.children_count) || 0,
       automation_count: Number(row.automation_count) || 0,
     },
-    match_score: Number(row.match_score) || 1.0,
+    // An id lookup has no score. A content-only match can have zero name similarity.
+    match_score: Number(row.match_score ?? 1),
     match_reason: row.match_reason || 'exact_name',
   }));
 

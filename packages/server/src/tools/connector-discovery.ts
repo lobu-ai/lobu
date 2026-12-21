@@ -11,20 +11,21 @@
  * a method or a connector (the "one catalog" idea). Read-only; never emits
  * credentials or raw connector config.
  *
- * Reuses the existing admin handlers (same functions the sandbox namespaces
- * wrap) — no new data path, no cross-replica state. Handlers are injectable so
+ * Reuses catalog handlers and the shared connection visibility predicate. Handlers are injectable so
  * tests supply fakes without `mock.module` (process-global in Bun, it corrupts
  * sibling suites).
  */
 
 import { manageCatalog } from './admin/manage_catalog';
-import { manageConnections } from './admin/manage_connections';
+import { getDb, pgTextArray } from '../db/client';
+import { compileConnectionRowVisibility } from '../authz/connection-visibility';
+import { authzScopeFromToolContext } from '../authz/scope';
 import { resolveCloudOrigin } from '../connect/cloud-credential';
 import { publicSetupOptions, type SetupOptionsDeps } from '../connect/setup-options';
 import { handleSetupOptions } from './admin/manage_connections/handlers/setup-options';
 import type { ConnectionSetupOptions } from '@lobu/core/contracts/tools/manage-connections';
 import type { Env } from '../index';
-import type { AccountToolContext } from './registry';
+import type { AccountToolContext, ToolContext } from './registry';
 import { requireWorkspaceContext } from './access-control';
 import { enforceInboundPreToolGuardrails } from './inbound-guardrails';
 import { getWorkspaceProvider } from '../workspace';
@@ -35,9 +36,28 @@ import { listLiveGrantedMemberWorkspaces } from '../auth/oauth/workspace-grants'
 import { DEVICE_APPS } from '@lobu/core';
 import { resolveDeviceAppReadiness, type DeviceAppReadiness } from '../connectors/device-app-readiness';
 
+// Resolve all matches before pagination without one connection lookup per
+// candidate. Management access to another user's private rows is not readiness.
+async function visibleStatuses(ctx: ToolContext, keys: string[]): Promise<Map<string, string>> {
+  const statuses = new Map<string, string>();
+  if (!keys.length) return statuses;
+  const sql = getDb();
+  const rows = await sql<{ connector_key: string; status: string }>`
+    SELECT c.connector_key, c.status FROM connections c
+    WHERE c.organization_id = ${ctx.organizationId} AND c.deleted_at IS NULL
+      AND c.connector_key = ANY(${pgTextArray(keys)}::text[])
+      ${sql.unsafe(compileConnectionRowVisibility(authzScopeFromToolContext(ctx), 'c'))}
+    ORDER BY c.created_at DESC, c.id DESC
+  `;
+  for (const row of rows) {
+    if (row.status === 'active' || !statuses.has(row.connector_key)) statuses.set(row.connector_key, row.status);
+  }
+  return statuses;
+}
+
 export interface ConnectorDiscoveryDeps {
   manageCatalog: typeof manageCatalog;
-  manageConnections: typeof manageConnections;
+  visibleStatuses: typeof visibleStatuses;
   setupOptions: typeof handleSetupOptions;
   listPublicOrganizations: () => Promise<OrgInfo[]>;
   listOrganizations: (userId: string) => Promise<OrgInfo[]>;
@@ -49,7 +69,7 @@ export interface ConnectorDiscoveryDeps {
 
 const DEFAULT_DEPS: ConnectorDiscoveryDeps = {
   manageCatalog,
-  manageConnections,
+  visibleStatuses,
   setupOptions: handleSetupOptions,
   listPublicOrganizations: () => getWorkspaceProvider().listOrganizations(),
   listOrganizations: async (userId) =>
@@ -73,6 +93,22 @@ function feedKeysOf(detail: unknown): string[] | undefined {
 /** Connector lines this search returns, and the ceiling on per-line enrichment. */
 const MAX_LINES = 8;
 
+interface ConnectorDiscoveryHit {
+  line: string;
+  matchedIdentity: boolean;
+  connected: boolean;
+}
+
+function compareCrossWorkspaceHits(
+  a: ConnectorDiscoveryHit & { personal: boolean; order: number },
+  b: ConnectorDiscoveryHit & { personal: boolean; order: number }
+): number {
+  if (a.matchedIdentity !== b.matchedIdentity) return a.matchedIdentity ? -1 : 1;
+  if (a.connected !== b.connected) return a.connected ? -1 : 1;
+  if (a.personal !== b.personal) return a.personal ? -1 : 1;
+  return a.order - b.order;
+}
+
 /**
  * Token-aware match: an agent rarely searches the bare connector name — it
  * searches a phrase like "website connect source" or "crawl a web page". Match
@@ -93,6 +129,16 @@ function matchesQueryTokens(query: string, ...fields: Array<string | null | unde
   if (tokens.length === 0) return false;
   const hay = fields.filter((f): f is string => typeof f === 'string').map((f) => f.toLowerCase());
   return tokens.some((t) => hay.some((f) => f.includes(t)));
+}
+
+// Only public action labels participate. Examples, input schemas, defaults
+// and credential fields must never become part of the search index.
+function matchesAction(query: string, actions: unknown): boolean {
+  if (!actions || typeof actions !== 'object') return false;
+  return Object.entries(actions).some(([key, value]) => {
+    const action = value as { name?: string; description?: string } | null;
+    return matchesQueryTokens(query, key, action?.name, action?.description);
+  });
 }
 
 /** Render a lifecycle only when every method in it is callable by this caller. */
@@ -175,15 +221,24 @@ export async function searchLiveConnectors(
   ctx: AccountToolContext,
   deps: ConnectorDiscoveryDeps = DEFAULT_DEPS
 ): Promise<string[]> {
-  const { manageCatalog, manageConnections } = deps;
+  const hits = await searchLiveConnectorHits(query, env, ctx, deps);
+  return hits.map((hit) => hit.line);
+}
+
+async function searchLiveConnectorHits(
+  query: string,
+  env: Env,
+  ctx: AccountToolContext,
+  deps: ConnectorDiscoveryDeps
+): Promise<ConnectorDiscoveryHit[]> {
+  const { manageCatalog } = deps;
   const q = query.trim();
   if (!q) return [];
   // Connector inventory is workspace-member context, not anonymous public data.
   // `search_sdk` is publicly readable (method docs are org-independent), so an
   // anonymous session on a public workspace can reach here — it must NOT be
   // handed the org's connectors. Gate on an authenticated user only: the
-  // downstream connections-list handler applies the real per-user visibility
-  // (anon → org-visible only; member → own; admin → all), and `memberRole` is
+  // shared connection visibility predicate scopes status to the user. The role is
   // NOT reliably populated on scoped `/mcp/{slug}` sessions, so gating on it
   // would wrongly suppress discovery for a legitimate member.
   if (!ctx.userId) return [];
@@ -199,13 +254,21 @@ export async function searchLiveConnectors(
     // search_memory follows), outside the per-workspace catch below.
     await Promise.all(workspaces.map(({ workspaceCtx }) => enforceInboundPreToolGuardrails(workspaceCtx)));
     const matches = await Promise.all(workspaces.map(async ({ workspace, workspaceCtx }) => {
-      const hits = await searchLiveConnectors(query, env, workspaceCtx, deps);
-      return hits.map((hit) => `Workspace ${workspace.slug}: use await client.org(${JSON.stringify(workspace.slug)}); the lifecycle below assumes that selected client. ${hit}`);
+      const hits = await searchLiveConnectorHits(query, env, workspaceCtx, deps);
+      return hits.map((hit) => ({
+        line: `Workspace ${workspace.slug}: use await client.org(${JSON.stringify(workspace.slug)}); the lifecycle below assumes that selected client. ${hit.line}`,
+        matchedIdentity: hit.matchedIdentity,
+        connected: hit.connected,
+        personal: workspace.personal,
+      }));
     }));
-    return matches.flat();
+    return matches
+      .flat()
+      .map((hit, order) => ({ ...hit, order }))
+      .sort(compareCrossWorkspaceHits);
   }
   const workspaceCtx = requireWorkspaceContext(ctx);
-  const lines: string[] = [];
+  const hits: ConnectorDiscoveryHit[] = [];
   try {
     const [inst, cat, organizations] = await Promise.all([
       manageCatalog({ action: 'list_installed', kinds: ['connectors'] } as never, env, workspaceCtx) as Promise<{
@@ -242,7 +305,7 @@ export async function searchLiveConnectors(
     const installed = asArray<{
       id: string;
       name?: string;
-      detail?: { description?: string; feeds_schema?: unknown };
+      detail?: { description?: string; feeds_schema?: unknown; actions_schema?: unknown };
     }>(inst.installed?.connectors?.items);
     const catalog = asArray<{
       id: string;
@@ -318,7 +381,9 @@ export async function searchLiveConnectors(
       for (const connectorKey of app.pairingConnectorKeys) {
         deviceAppKeys.add(connectorKey);
         const definition = installed.find((item) => item.id === connectorKey);
-        if (!matchesQueryTokens(q, connectorKey, app.name, app.description, definition?.name, definition?.detail?.description)) continue;
+        const matchedIdentity = matchesQueryTokens(q, connectorKey, app.name, definition?.name);
+        if (!matchedIdentity && !matchesQueryTokens(q, app.description, definition?.detail?.description)
+          && !matchesAction(q, definition?.detail?.actions_schema)) continue;
         const readiness = await resolveDeviceAppReadiness({
           app,
           connectorKey,
@@ -327,42 +392,26 @@ export async function searchLiveConnectors(
         });
         const line = deviceAppLine(connectorKey, app.name, app.description, readiness, ctx);
         const feeds = feedKeysOf(definition?.detail);
-        lines.push(feeds ? `${line} Feed keys: ${feeds.join(', ')}.` : line);
+        hits.push({
+          line: feeds ? `${line} Feed keys: ${feeds.join(', ')}.` : line,
+          matchedIdentity,
+          connected: readiness.state === 'ready',
+        });
       }
     }
-    // Only the installed connectors that MATCH the query need a status — resolve
-    // their connections. Two targeted probes per connector rather than a single
-    // page: first ask "is there an ACTIVE connection?" (status filter, limit 1);
-    // only if none, fetch one connection to report its non-active state. This is
-    // fully size-independent — an older active connection can't be hidden behind
-    // a page of newer revoked ones.
-    const matchedInstalled = installed.filter((i) =>
-      !deviceAppKeys.has(i.id) &&
-      matchesQueryTokens(q, i.id, i.name, i.detail?.description)
-    ).slice(0, MAX_LINES - lines.length);
+    const candidates = installed.filter((i) =>
+      !deviceAppKeys.has(i.id) && (matchesQueryTokens(q, i.id, i.name, i.detail?.description)
+        || matchesAction(q, i.detail?.actions_schema))
+    );
+    const bestStatusByKey = await deps.visibleStatuses(workspaceCtx, candidates.map(i => i.id));
+    const matchedInstalled = candidates.sort((a, b) =>
+      Number(bestStatusByKey.get(b.id) === 'active') - Number(bestStatusByKey.get(a.id) === 'active') ||
+      Number(matchesQueryTokens(q, b.id, b.name)) - Number(matchesQueryTokens(q, a.id, a.name))
+    ).slice(0, MAX_LINES);
     const matchedCatalog = catalog.filter((c) =>
       !installedIds.has(c.id) && !deviceAppKeys.has(c.id) &&
       matchesQueryTokens(q, c.id, c.name, c.description)
-    ).slice(0, MAX_LINES - lines.length - matchedInstalled.length);
-    const listConnections = async (connectorKey: string, status?: string) => {
-      const res = (await manageConnections(
-        { action: 'list', connector_key: connectorKey, ...(status ? { status } : {}), limit: 1 } as never,
-        env,
-        workspaceCtx
-      )) as { connections?: unknown };
-      return asArray<{ status: string }>(res.connections);
-    };
-    const bestStatusByKey = new Map<string, string>();
-    await Promise.all(
-      matchedInstalled.map(async (i) => {
-        if ((await listConnections(i.id, 'active')).length > 0) {
-          bestStatusByKey.set(i.id, 'active');
-          return;
-        }
-        const any = await listConnections(i.id);
-        if (any.length > 0) bestStatusByKey.set(i.id, any[0].status);
-      })
-    );
+    ).slice(0, Math.max(0, MAX_LINES - matchedInstalled.length - hits.length));
     // Use the same bounded rows for rendering and setup discovery. Unavailable
     // catalog entries consume a display slot but need no setup request.
     const setupKeys = new Set([
@@ -405,62 +454,87 @@ export async function searchLiveConnectors(
             ctx
           );
       const status = bestStatus(i.id);
+      const matchedIdentity = matchesQueryTokens(q, i.id, i.name);
       if (status && USABLE.has(status)) {
-        lines.push(withManagedAuth(i.id,
-          `connector '${i.id}' (${i.name ?? i.id}) — INSTALLED and CONNECTED (active connection).${feedKeysNote} ${useHint} Get the connection_id via query_sdk → client.connections.list({ connector_key: '${i.id}' }).`
-        ));
+        hits.push({
+          line: withManagedAuth(i.id,
+            `connector '${i.id}' (${i.name ?? i.id}) — INSTALLED and CONNECTED (active connection).${feedKeysNote} ${useHint} Get the connection_id via query_sdk → client.connections.list({ connector_key: '${i.id}' }).`
+          ),
+          matchedIdentity,
+          connected: true,
+        });
       } else if (status) {
         // Connection exists but is NOT usable (revoked/error/paused/pending) —
         // repair it before use.
-        lines.push(withManagedAuth(i.id,
-          `connector '${i.id}' (${i.name ?? i.id}) — INSTALLED with a connection that needs attention (status: ${status}).${feedKeysNote} ${lifecycleForCaller(
-            ['connections.reauthenticate'],
-            `Reauthenticate/repair before use: run_sdk → client.connections.reauthenticate(<connection_id>) (or reconnect). Find the connection via query_sdk → client.connections.list({ connector_key: '${i.id}' }).`,
-            ctx
-          )}`
-        ));
+        hits.push({
+          line: withManagedAuth(i.id,
+            `connector '${i.id}' (${i.name ?? i.id}) — INSTALLED with a connection that needs attention (status: ${status}).${feedKeysNote} ${lifecycleForCaller(
+              ['connections.reauthenticate'],
+              `Reauthenticate/repair before use: run_sdk → client.connections.reauthenticate(<connection_id>) (or reconnect). Find the connection via query_sdk → client.connections.list({ connector_key: '${i.id}' }).`,
+              ctx
+            )}`
+          ),
+          matchedIdentity,
+          connected: false,
+        });
       } else if (hasFeeds) {
-        lines.push(withManagedAuth(i.id,
-          `connector '${i.id}' (${i.name ?? i.id}) — INSTALLED, not yet configured.${feedKeysNote} ${lifecycleForCaller(
-            ['connections.connect', 'feeds.create', 'feeds.trigger'],
-            `Lifecycle: run_sdk → client.connections.connect({ connector_key: '${i.id}' }) → client.feeds.create({ connection_id, feed_key: ${feedKeyHint}, config }) → client.feeds.trigger({ feed_id }); then query_sql on events or search_memory to read. Use search_sdk 'feeds.create feeds.trigger' for signatures.`,
-            ctx
-          )}`
-        ));
+        hits.push({
+          line: withManagedAuth(i.id,
+            `connector '${i.id}' (${i.name ?? i.id}) — INSTALLED, not yet configured.${feedKeysNote} ${lifecycleForCaller(
+              ['connections.connect', 'feeds.create', 'feeds.trigger'],
+              `Lifecycle: run_sdk → client.connections.connect({ connector_key: '${i.id}' }) → client.feeds.create({ connection_id, feed_key: ${feedKeyHint}, config }) → client.feeds.trigger({ feed_id }); then query_sql on events or search_memory to read. Use search_sdk 'feeds.create feeds.trigger' for signatures.`,
+              ctx
+            )}`
+          ),
+          matchedIdentity,
+          connected: false,
+        });
       } else {
         // Feedless connector, not yet connected — connect, then use operations.
-        lines.push(withManagedAuth(i.id,
-          `connector '${i.id}' (${i.name ?? i.id}) — INSTALLED, not yet connected. It has no data feeds — it exposes operations/actions. ${lifecycleForCaller(
-            ['connections.connect', 'operations.listAvailable', 'operations.execute'],
-            `Lifecycle: run_sdk → client.connections.connect({ connector_key: '${i.id}' }); then query_sdk → client.operations.listAvailable({ connector_key: '${i.id}' }) and run with client.operations.execute.`,
-            ctx
-          )}`
-        ));
+        hits.push({
+          line: withManagedAuth(i.id,
+            `connector '${i.id}' (${i.name ?? i.id}) — INSTALLED, not yet connected. It has no data feeds — it exposes operations/actions. ${lifecycleForCaller(
+              ['connections.connect', 'operations.listAvailable', 'operations.execute'],
+              `Lifecycle: run_sdk → client.connections.connect({ connector_key: '${i.id}' }); then query_sdk → client.operations.listAvailable({ connector_key: '${i.id}' }) and run with client.operations.execute.`,
+              ctx
+            )}`
+          ),
+          matchedIdentity,
+          connected: false,
+        });
       }
     }
     for (const c of matchedCatalog) {
+      const matchedIdentity = matchesQueryTokens(q, c.id, c.name);
       // A catalog entry can be non-installable (e.g. a stale/unavailable
       // connector). installConnector on it is guaranteed to fail, so surface the
       // reason instead of the install lifecycle.
       if (c.detail?.installable === false) {
         const why = c.detail.installability_message ?? c.detail.installability_reason;
-        lines.push(
-          `connector '${c.id}' (${c.name ?? c.id}) — in the global CATALOG but NOT currently installable${
-            why ? `: ${why}` : ' here'
-          }. It cannot be configured right now.`
-        );
+        hits.push({
+          line:
+            `connector '${c.id}' (${c.name ?? c.id}) — in the global CATALOG but NOT currently installable${
+              why ? `: ${why}` : ' here'
+            }. It cannot be configured right now.`,
+          matchedIdentity,
+          connected: false,
+        });
         continue;
       }
-      lines.push(withManagedAuth(c.id,
-        `connector '${c.id}' (${c.name ?? c.id}) — in the global CATALOG, not yet installed here. ${lifecycleForCaller(
-          ['connections.installConnector'],
-          `Install with run_sdk → client.connections.installConnector({ connector_id: '${c.id}' }), then repeat search_sdk for the live connect/use lifecycle.`,
-          ctx
-        )}`
-      ));
+      hits.push({
+        line: withManagedAuth(c.id,
+          `connector '${c.id}' (${c.name ?? c.id}) — in the global CATALOG, not yet installed here. ${lifecycleForCaller(
+            ['connections.installConnector'],
+            `Install with run_sdk → client.connections.installConnector({ connector_id: '${c.id}' }), then repeat search_sdk for the live connect/use lifecycle.`,
+            ctx
+          )}`
+        ),
+        matchedIdentity,
+        connected: false,
+      });
     }
   } catch {
     return [];
   }
-  return lines.slice(0, MAX_LINES);
+  return hits.sort((a, b) => Number(b.connected) - Number(a.connected)).slice(0, MAX_LINES);
 }

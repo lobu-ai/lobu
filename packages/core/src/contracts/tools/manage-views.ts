@@ -134,11 +134,45 @@ export type ViewParamDecl = Static<typeof ViewParamDeclSchema>;
 const VIEW_ACTION_MAX_UPDATE_FIELDS = 50;
 
 // Actions a view declares as metadata. An action emits an event kind through
-// the template-action chokepoint, writes an allowlist of entity fields through
-// the shared entity update path, or both in one transaction. At least one is
+// the template-action chokepoint, performs one declared entity or relationship
+// mutation, or does both in the same transaction. At least one is
 // required (checked by `readViewDefinition`). A removed action stops working on
 // the next read because the check runs against the CURRENT view row.
 export const ViewActionDeclSchema = Type.Object({
+  reparents: Type.Optional(
+    Type.Object(
+      {
+        entityType: Type.String({ minLength: 1, maxLength: 128 }),
+        parentEntityType: Type.String({ minLength: 1, maxLength: 128 }),
+      },
+      {
+        additionalProperties: false,
+        description:
+          "Move one attached record with { entity_id, parent_id } and expected { parent_id }. Use null to move it to the top level. Both current and proposed parents must match the declaration.",
+      }
+    )
+  ),
+  changesLink: Type.Optional(
+    Type.Object(
+      {
+        operation: Type.Union([Type.Literal("link"), Type.Literal("unlink")]),
+        relationshipType: Type.String({ minLength: 1, maxLength: 128 }),
+        fromEntityType: Type.String({ minLength: 1, maxLength: 128 }),
+        toEntityType: Type.String({ minLength: 1, maxLength: 128 }),
+        acyclic: Type.Optional(
+          Type.Boolean({
+            description:
+              "For a directed link, reject a path back to the source. Defaults to false.",
+          })
+        ),
+      },
+      {
+        additionalProperties: false,
+        description:
+          "Link two attached workspace records with { from_entity_id, to_entity_id } or remove a manual link with { relationship_id }. Identity and authorization relationships are excluded.",
+      }
+    )
+  ),
   updatesLink: Type.Optional(
     Type.Object(
       {
@@ -192,6 +226,22 @@ export const ViewActionDeclSchema = Type.Object({
   ),
 });
 export type ViewActionDecl = Static<typeof ViewActionDeclSchema>;
+
+/** Used at authoring and invocation. Stored declarations can outlive a build. */
+export function viewActionProblem(action: ViewActionDecl): string | undefined {
+  const writes = [
+    action.updates,
+    action.updatesLink,
+    action.reparents,
+    action.changesLink,
+  ].filter((write) => write !== undefined);
+  if (writes.length > 1)
+    return "updates, updatesLink, reparents and changesLink are mutually exclusive";
+  if (writes.length === 0 && action.emits === undefined)
+    return "declare emits, updates, updatesLink, reparents or changesLink";
+  if (action.changesLink?.acyclic && action.changesLink.operation !== "link")
+    return "acyclic applies only when creating a link";
+}
 
 /** Most external origins one view may load images from. */
 const VIEW_MAX_RESOURCES = 8;
@@ -335,14 +385,14 @@ export const RemoveViewAction = Type.Object({
 export const GetNavigationAction = Type.Object({
   action: Type.Literal("get_navigation", {
     description:
-      "Read the workspace navigation: { revision, config, sections }. config is the stored document (null = automatic defaults), returned only to owner/admin callers with admin access; sections is what the sidebar renders for the caller.",
+      "Read workspace navigation and landing pages. Returns { revision, config?, sections, publicHomeHref?, memberHomeHref? }. Only admins and owners with admin access receive config (null for automatic defaults). Sections are resolved for this caller. Only members receive a readable memberHomeHref.",
   }),
 });
 
 export const SetNavigationAction = Type.Object({
   action: Type.Literal("set_navigation", {
     description:
-      "Replace the workspace navigation document. Fails with 409 when expected_revision is stale.",
+      "Replace workspace navigation, including optional memberHomeViewKey and publicHomeViewKey. Use workspace views that open without a scope. Fails with 400 for invalid targets or 409 for a stale expected_revision.",
   }),
   expected_revision: Type.Integer({
     minimum: 0,
@@ -411,6 +461,7 @@ export const ManageViewsResultSchema = Type.Union([
   Type.Object({
     action: Type.Literal("get_navigation"),
     publicHomeHref: Type.Optional(Type.String()),
+    memberHomeHref: Type.Optional(Type.String()),
     revision: Type.Integer(),
     config: Type.Optional(Type.Union([NavigationConfigSchema, Type.Null()])),
     sections: Type.Array(ResolvedNavigationSectionSchema),

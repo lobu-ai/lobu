@@ -46,6 +46,7 @@ import {
 	type IsolatedVm,
 	loadIsolatedVm,
 } from "@lobu/connector-worker/isolate";
+import { browserStepFailure } from "@lobu/core";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { dbEgressConfig } from "../../../utils/cloud-mode";
 import { classifyPushdownFailure } from "../../../lib/connector-pushdown";
@@ -75,6 +76,7 @@ interface LaneError extends Error {
 	httpStatus?: number;
 	outputTail?: string;
 	pgCode?: string;
+	code?: string;
 }
 
 interface Captured {
@@ -730,6 +732,45 @@ describe("isolate lane: fixture connector", () => {
 		});
 	});
 
+	// The daemon client rejects a failed browser step with browserStepFailure;
+	// its typed code must reach the connector's own catch, so a connector can
+	// re-snapshot on STALE_REF or leave a FIELD_NOT_EMPTY draft alone.
+	it.each(["STALE_REF", "FIELD_NOT_EMPTY"])("hands a browser step's %s to the connector that dispatched it", async (code) => {
+		const compiledCode = `module.exports = { default: class {
+  async sync() {}
+  async execute(ctx) {
+    try {
+      await ctx.browser.dispatch('type_ref', { ref: { document_epoch: 4, ref_id: 9 }, text: 'x' });
+    } catch (e) {
+      return { success: true, output: { code: e.code, message: e.message } };
+    }
+    return { success: true, output: {} };
+  }
+}};`;
+		const executor = new IsolateExecutor({ timeoutMs: 60_000, logSink: () => {} });
+		const result = await executor.execute(
+			compiledCode,
+			{
+				mode: "action",
+				actionKey: "stage",
+				runId: "41",
+				actionInput: {},
+				config: {},
+				browser: { origins: ["https://example.com"] },
+				credentials: null,
+				sessionState: null,
+				env: {},
+			},
+			{
+				...captureHooks(emptyCapture()),
+				onChromeDispatch: async () => {
+					throw browserStepFailure({ error_code: code, error_message: "type_ref: refused" }, "fallback");
+				},
+			},
+		);
+		expect(result).toEqual({ mode: "action", output: { code, message: "type_ref: refused" } });
+	});
+
 	it("returns action output and reports a refused action in the result", async () => {
 		const ok = await runIsolate(fixtureIsolateCode, {
 			mode: "action",
@@ -1331,6 +1372,23 @@ describe("isolate lane: fixture connector", () => {
 		expect(failure.message).toBe("fixture database failure");
 		expect(failure.exitReason).toBe("error_message");
 		expect(classifyPushdownFailure(failure)).toBe(classification);
+	});
+
+	it.each([
+		["AUTH_MISSING", "AUTH_MISSING"],
+		["AUTH_INVALID", "AUTH_INVALID"],
+		// Only the sign-in codes cross; any other code a connector claims is dropped.
+		["RATE_LIMITED", undefined],
+	])("carries a connector-declared %s across the native executor", async (code, expected) => {
+		const compiledCode = `module.exports = { default: class {
+  async execute() {}
+  async sync(ctx) {
+    throw Object.assign(new Error('fixture sign-in failure'), { code: ctx.config.code });
+  }
+}};`;
+		const failure = await failViaRuntime(compiledCode, syncJob({ code }));
+		expect(failure.message).toBe("fixture sign-in failure");
+		expect(failure.code).toBe(expected);
 	});
 
 	it("forwards console output through the redactor", async () => {

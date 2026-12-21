@@ -56,10 +56,10 @@ export const GetContentResultSchema = Type.Object({
   resume_cursor: Type.Optional(Type.String()),
   content: Type.Array(ContentRowSchema),
   /**
-   * Reported match count (account activity reports page size; query rewrites
-   * report the fetched candidate pool). null when `include_total: false`
-   * on a read that honors it (date/score listings and search); `page.has_more`
-   * is then computed without counting.
+   * Reported match count (account activity reports page size). null unless
+   * `include_total: true` on a read that honors it (listings and date-sorted
+   * searches); a relevance search never counts. `page.has_more` is then
+   * computed without counting.
    */
   total: Type.Union([Type.Integer(), Type.Null()]),
   /**

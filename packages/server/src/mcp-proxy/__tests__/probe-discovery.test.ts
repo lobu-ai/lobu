@@ -1,6 +1,8 @@
-import { MCP_PROTOCOL_VERSION } from '@lobu/core';
+import { generateWorkerToken, MCP_PROTOCOL_VERSION } from '@lobu/core';
 import dns from 'node:dns/promises';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createTestConnection,
   createTestConnectorDefinition,
@@ -11,6 +13,8 @@ import {
 } from '../../__tests__/setup/test-fixtures';
 import { cleanupTestDatabase, getTestDb } from '../../__tests__/setup/test-db';
 import { installConnectorFromMcpUrl } from '../../catalog/connector-definitions';
+import { McpProxy } from '../../gateway/auth/mcp/proxy';
+import { ssrfBlockResponse } from '../../gateway/auth/mcp/proxy-upstream';
 import { createAuthProfile } from '../../utils/auth-profiles';
 import { resolveCredentialsByConnectionId } from '../credential-resolver';
 
@@ -20,7 +24,7 @@ import {
   probeMcpServer,
   registerMcpOAuthClient,
 } from '../client';
-import { MCP_REQUEST_BODY_LIMIT } from '../http-response';
+import { MCP_REQUEST_BODY_LIMIT, MCP_TOOLS_LIST_MAX_PAGES } from '../http-response';
 
 const jsonResponse = (body: unknown, sessionId?: string) =>
   new Response(JSON.stringify(body), {
@@ -755,6 +759,139 @@ describe('discoverTools capability discovery', () => {
   });
 });
 
+describe('tools/list pagination', () => {
+  const PAGED_MCP_URL = 'https://mcp.example.com/paged';
+
+  /**
+   * An MCP server that pages its `tools/list` catalog: `page` answers each
+   * request's cursor (undefined for the first page). Returns the cursors the
+   * server received, in order.
+   */
+  function mockPagedToolsServer(
+    page: (cursor: string | undefined) => { tools: string[]; nextCursor?: string; status?: number }
+  ): Array<string | undefined> {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as Awaited<ReturnType<typeof dns.lookup>>);
+    const cursors: Array<string | undefined> = [];
+    globalThis.fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as {
+        id?: unknown;
+        method?: string;
+        params?: { cursor?: string };
+      };
+      if (body.method === 'initialize') {
+        return jsonResponse(
+          {
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              protocolVersion: MCP_PROTOCOL_VERSION,
+              capabilities: { tools: {} },
+              serverInfo: { name: 'paged-tools', version: '1.0.0' },
+            },
+          },
+          'paged-session'
+        );
+      }
+      if (body.method === 'tools/list') {
+        cursors.push(body.params?.cursor);
+        const { tools, nextCursor, status } = page(body.params?.cursor);
+        if (status) return new Response('rejected', { status });
+        return jsonResponse({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            tools: tools.map((name) => ({ name, inputSchema: { type: 'object' } })),
+            ...(nextCursor ? { nextCursor } : {}),
+          },
+        });
+      }
+      return new Response(null, { status: 202 });
+    }) as typeof fetch;
+    return cursors;
+  }
+
+  /** List the paged server's tools through the gateway proxy's REST route. */
+  async function listThroughProxy(): Promise<Response> {
+    const token = generateWorkerToken('user-paged', 'conv-paged', 'deploy-paged', {
+      channelId: 'ch-paged',
+      agentId: 'agent-paged',
+      organizationId: 'org-paged',
+    });
+    const proxy = new McpProxy(
+      {
+        getHttpServer: async () => ({ id: 'paged', upstreamUrl: PAGED_MCP_URL }),
+        getAllHttpServers: async () => new Map(),
+      } as never,
+      {}
+    );
+    return proxy.getApp().request('/paged/tools', { headers: { Authorization: `Bearer ${token}` } });
+  }
+
+  it('follows nextCursor through every page for install, discovery, and the proxy listing', async () => {
+    const cursors = mockPagedToolsServer((cursor) => {
+      if (cursor === undefined) return { tools: ['agents_list', 'agents_get'], nextCursor: 'page-2' };
+      if (cursor === 'page-2') return { tools: ['creative_text_to_speech'] };
+      throw new Error(`unexpected cursor ${cursor}`);
+    });
+    const allTools = ['agents_list', 'agents_get', 'creative_text_to_speech'];
+
+    const probed = await probeMcpServer(PAGED_MCP_URL);
+    expect(probed.tools.map((tool) => tool.name)).toEqual(allTools);
+
+    const discovered = await discoverTools(
+      'paged-tools',
+      { upstream_url: PAGED_MCP_URL, tool_prefix: 'paged' },
+      'test-org-paged-tools'
+    );
+    expect(discovered.map((tool) => tool.originalName)).toEqual(allTools);
+
+    const listed = await listThroughProxy();
+    expect(listed.status, await listed.clone().text()).toBe(200);
+    expect(((await listed.json()).tools as Array<{ name: string }>).map((tool) => tool.name)).toEqual(
+      allTools
+    );
+
+    expect(cursors).toEqual([undefined, 'page-2', undefined, 'page-2', undefined, 'page-2']);
+  });
+
+  it('serves no tools through the proxy when a later page is rejected', async () => {
+    const cursors = mockPagedToolsServer((cursor) =>
+      cursor === undefined
+        ? { tools: ['agents_list'], nextCursor: 'page-2' }
+        : { tools: [], status: 401 }
+    );
+
+    const listed = await listThroughProxy();
+    expect(listed.status, await listed.clone().text()).toBe(200);
+    expect((await listed.json()).tools).toEqual([]);
+    expect(cursors).toEqual([undefined, 'page-2']);
+  });
+
+  it('fails closed instead of looping when a server repeats a cursor', async () => {
+    const cursors = mockPagedToolsServer(() => ({ tools: ['agents_list'], nextCursor: 'same' }));
+
+    await expect(probeMcpServer(PAGED_MCP_URL)).rejects.toThrow(
+      /MCP tools\/list repeated cursor/
+    );
+    expect(cursors).toEqual([undefined, 'same']);
+  });
+
+  it('fails closed after the page cap when a server never stops paging', async () => {
+    let issued = 0;
+    const cursors = mockPagedToolsServer(() => ({
+      tools: [`tool_${issued}`],
+      nextCursor: `page-${++issued}`,
+    }));
+
+    await expect(probeMcpServer(PAGED_MCP_URL)).rejects.toThrow(
+      /MCP tools\/list exceeded \d+ pages/
+    );
+    expect(cursors).toHaveLength(MCP_TOOLS_LIST_MAX_PAGES);
+  });
+});
+
 describe('optional MCP OAuth connections', () => {
   it('lists tools anonymously and with the signed-in bearer per connection', async () => {
     const sql = getTestDb();
@@ -1437,3 +1574,214 @@ describe('MCP refresh-on-401 (dead access token)', () => {
     expect(toolCalls).toBe(1);
   });
 });
+
+
+describe('operator LOBU_HTTP_EGRESS_ALLOW_HOSTS for MCP upstreams', () => {
+  const ENV_KEYS = ['LOBU_HTTP_EGRESS_ALLOW_HOSTS', 'LOBU_CLOUD_MODE'] as const;
+  let savedEnv: Record<string, string | undefined>;
+  const servers: Server[] = [];
+
+  beforeEach(() => {
+    savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+    delete process.env.LOBU_HTTP_EGRESS_ALLOW_HOSTS;
+    delete process.env.LOBU_CLOUD_MODE;
+  });
+
+  afterEach(async () => {
+    for (const key of ENV_KEYS) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
+    await Promise.all(servers.splice(0).map(closeServer));
+  });
+
+  async function startLoopbackMcpServer(
+    options: { redirectTo?: string } = {}
+  ): Promise<{ url: string; requests: () => number }> {
+    let requests = 0;
+    const server = createServer(async (req, res) => {
+      if (req.method !== 'POST' || req.url !== '/mcp') {
+        res.writeHead(404).end();
+        return;
+      }
+      if (options.redirectTo) {
+        requests += 1;
+        res.writeHead(307, { Location: options.redirectTo }).end();
+        return;
+      }
+      let raw = '';
+      for await (const chunk of req) raw += String(chunk);
+      const body = JSON.parse(raw) as {
+        id?: unknown;
+        method?: string;
+        params?: { arguments?: Record<string, unknown> };
+      };
+      requests += 1;
+      if (body.method === 'notifications/initialized') {
+        res.writeHead(202).end();
+        return;
+      }
+      let result: unknown;
+      if (body.method === 'initialize') {
+        result = {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          capabilities: { tools: {} },
+          serverInfo: { name: 'loopback-mcp', version: '1.0.0' },
+        };
+      } else if (body.method === 'tools/list') {
+        result = {
+          tools: [
+            {
+              name: 'echo',
+              description: 'Echo the text back',
+              inputSchema: { type: 'object', properties: { text: { type: 'string' } } },
+            },
+          ],
+        };
+      } else if (body.method === 'tools/call') {
+        result = {
+          content: [{ type: 'text', text: `echo:${String(body.params?.arguments?.text ?? '')}` }],
+          isError: false,
+        };
+      } else if (body.method === 'ping') {
+        result = {};
+      } else {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id ?? null,
+          error: { code: -32601, message: 'Method not found' },
+        }));
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        ...(body.method === 'initialize' ? { 'Mcp-Session-Id': 'loopback-session' } : {}),
+      });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id ?? null, result }));
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    return { url: `http://127.0.0.1:${port}/mcp`, requests: () => requests };
+  }
+
+  function loopbackProxy(upstreamUrl: string, token: string) {
+    const proxy = new McpProxy(
+      {
+        getHttpServer: async () => ({ id: 'loopback', upstreamUrl }),
+        getAllHttpServers: async () => new Map(),
+      } as never,
+      {}
+    );
+    const app = proxy.getApp();
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+    return {
+      listTools: () => app.request('/loopback/tools', { headers: { Authorization: `Bearer ${token}` } }),
+      callEcho: (text: string) =>
+        app.request('/loopback/tools/echo', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ text }),
+        }),
+    };
+  }
+
+  it('refuses a loopback upstream when the variable is unset', async () => {
+    const upstream = await startLoopbackMcpServer();
+    await expect(probeMcpServer(upstream.url)).rejects.toThrow(/private\/internal address/i);
+    const blocked = await ssrfBlockResponse(
+      { id: 'loopback', upstreamUrl: upstream.url },
+      'loopback',
+      'agent-loopback'
+    );
+    expect(blocked?.status).toBe(403);
+    expect(upstream.requests()).toBe(0);
+  });
+
+  it('reaches an exactly allowed loopback upstream end to end for install, list, and call', async () => {
+    process.env.LOBU_HTTP_EGRESS_ALLOW_HOSTS = '127.0.0.1';
+    const upstream = await startLoopbackMcpServer();
+    const probed = await probeMcpServer(upstream.url);
+    expect(probed.tools.map((tool) => tool.name)).toEqual(['echo']);
+
+    const token = generateWorkerToken('user-loopback', 'conv-loopback', 'deploy-loopback', {
+      channelId: 'ch-loopback',
+      agentId: 'agent-loopback',
+      organizationId: 'org-loopback',
+    });
+    const proxy = loopbackProxy(upstream.url, token);
+    const listed = await proxy.listTools();
+    expect(listed.status, await listed.clone().text()).toBe(200);
+    expect((await listed.json()).tools[0]?.name).toBe('echo');
+    const called = await proxy.callEcho('hello');
+    expect(called.status, await called.clone().text()).toBe(200);
+    expect((await called.json()).content[0]?.text).toBe('echo:hello');
+    expect(upstream.requests()).toBeGreaterThan(0);
+  });
+
+  it('still refuses a redirect from an allowed host to another private host', async () => {
+    process.env.LOBU_HTTP_EGRESS_ALLOW_HOSTS = '127.0.0.1';
+    const upstream = await startLoopbackMcpServer({ redirectTo: 'http://10.0.0.1:9000/mcp' });
+    await expect(probeMcpServer(upstream.url)).rejects.toThrow(/private\/internal address/i);
+    expect(upstream.requests()).toBe(1);
+  });
+
+  it('refuses the loopback upstream when the variable names a different host', async () => {
+    process.env.LOBU_HTTP_EGRESS_ALLOW_HOSTS = 'other.example';
+    const upstream = await startLoopbackMcpServer();
+    await expect(probeMcpServer(upstream.url)).rejects.toThrow(/private\/internal address/i);
+    const blocked = await ssrfBlockResponse(
+      { id: 'loopback', upstreamUrl: upstream.url },
+      'loopback',
+      'agent-loopback'
+    );
+    expect(blocked?.status).toBe(403);
+    expect(upstream.requests()).toBe(0);
+  });
+
+  it('ignores the variable under cloud mode', async () => {
+    process.env.LOBU_HTTP_EGRESS_ALLOW_HOSTS = '127.0.0.1';
+    process.env.LOBU_CLOUD_MODE = 'true';
+    const upstream = await startLoopbackMcpServer();
+    await expect(probeMcpServer(upstream.url)).rejects.toThrow(/private\/internal address/i);
+    const blocked = await ssrfBlockResponse(
+      { id: 'loopback', upstreamUrl: upstream.url },
+      'loopback',
+      'agent-loopback'
+    );
+    expect(blocked?.status).toBe(403);
+    expect(upstream.requests()).toBe(0);
+  });
+
+  it('keeps a cloud metadata address refused even when the variable names it', async () => {
+    process.env.LOBU_HTTP_EGRESS_ALLOW_HOSTS = '169.254.169.254';
+    const metadata = 'http://169.254.169.254/mcp';
+    await expect(probeMcpServer(metadata)).rejects.toThrow(/private\/internal address/i);
+    const blocked = await ssrfBlockResponse(
+      { id: 'metadata', upstreamUrl: metadata },
+      'metadata',
+      'agent-loopback'
+    );
+    expect(blocked?.status).toBe(403);
+  });
+
+  it('still refuses another private host while 127.0.0.1 is allowed', async () => {
+    process.env.LOBU_HTTP_EGRESS_ALLOW_HOSTS = '127.0.0.1';
+    const other = 'http://10.0.0.1:9000/mcp';
+    const blocked = await ssrfBlockResponse(
+      { id: 'other', upstreamUrl: other },
+      'other',
+      'agent-loopback'
+    );
+    expect(blocked?.status).toBe(403);
+    await expect(probeMcpServer(other)).rejects.toThrow(/private\/internal address/i);
+  });
+});
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve) => {
+    server.closeAllConnections();
+    server.close(() => resolve());
+  });
+}

@@ -37,6 +37,12 @@ const sql = (query) =>
     timeout: 10000,
     env: { ...process.env, PGOPTIONS: "-c statement_timeout=5000" },
   }).trim();
+// The startup ping claims an identity even if the collector is unreachable.
+assert.equal(
+  sql("SELECT EXISTS (SELECT 1 FROM instance_identity)"),
+  "f",
+  "app-image smoke registered a disposable database as a self-hosted install"
+);
 // Every value interpolated into a query in this file is either generated hex
 // with a fixed prefix or a literal from the loops below — never caller input.
 sql(`BEGIN;

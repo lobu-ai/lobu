@@ -108,8 +108,11 @@ function readCredentials(config: Record<string, unknown>): {
 async function assertHttpOk(response: Response, label: string): Promise<void> {
   if (response.ok) return;
   if (response.status === 401) {
-    throw new Error(
-      "DataForSEO authentication failed (HTTP 401) — check DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD."
+    throw Object.assign(
+      new Error(
+        "DataForSEO authentication failed (HTTP 401) — check DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD."
+      ),
+      { code: "AUTH_INVALID" as const }
     );
   }
   const text = await response.text().catch(() => "");
@@ -619,7 +622,7 @@ export default class DataForSeoConnector extends ConnectorRuntime {
     name: "DataForSEO",
     description:
       "On-demand SEO reads via DataForSEO Live endpoints plus scheduled rank tracking via the Standard method. Read-only; every paid call reports its cost.",
-    version: "1.2.0",
+    version: "1.2.1",
     faviconDomain: "dataforseo.com",
     authSchema: {
       methods: [
@@ -741,9 +744,12 @@ export default class DataForSeoConnector extends ConnectorRuntime {
         return await this.accountBalance(ctx);
       return { success: false, error: `Unknown action '${ctx.actionKey}'` };
     } catch (err) {
+      // Keep the credential code: operation recovery reads it, never the text.
+      const code = (err as { code?: unknown } | null)?.code;
       return {
         success: false,
         error: err instanceof Error ? err.message : String(err),
+        ...(code === "AUTH_INVALID" ? { error_code: code } : {}),
       };
     }
   }

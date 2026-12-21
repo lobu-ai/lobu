@@ -6,12 +6,14 @@
  * lifecycle gates apply before connector code runs.
  */
 
+import { COMPILE_CONFIG_HASH } from '@lobu/connector-worker/compile';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { AuthzScope } from '../../../authz/scope';
 import type { Env } from '../../../index';
 import { readSourceFeed } from '../../../lib/connector-pushdown';
 import { materializeDueFeeds } from '../../../scheduled/check-due-feeds';
 import { createAuthProfile } from '../../../utils/auth-profiles';
+import { compileConnectorSource } from '../../../utils/connector-compiler';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import { addUserToOrganization, createTestOrganization, createTestUser } from '../../setup/test-fixtures';
 
@@ -165,5 +167,98 @@ describe('hybrid feed capability contract', () => {
     await expect(
       readSourceFeed({ deadlineAt: Date.now() + 30_000, scope: ownerScope(), feedId: privateFeedId }),
     ).rejects.toThrow(/not found or not accessible/i);
+  }, 60_000);
+
+  it('hands deployment provider env to bundled reads and withholds it from cloud org-supplied reads', async () => {
+    const sql = getTestDb();
+    const savedEnv = {
+      LOBU_CLOUD_MODE: process.env.LOBU_CLOUD_MODE,
+      REDDIT_CLIENT_ID: process.env.REDDIT_CLIENT_ID,
+      REDDIT_CLIENT_SECRET: process.env.REDDIT_CLIENT_SECRET,
+    };
+    const restoreEnv = () => {
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    };
+    const sourceFor = (key: string, version: string) => `
+      import { defineConnector } from '@lobu/connector-sdk';
+      export default defineConnector({
+        key: '${key}', name: 'Env read fixture', version: '${version}',
+        authSchema: { methods: [{ type: 'none' }] },
+        feeds: { posts: {
+          key: 'posts', name: 'Posts', operations: ['read'],
+          read: async (ctx) => ({
+            rows: [{
+              reddit_client_id: ctx.config.REDDIT_CLIENT_ID ?? null,
+              reddit_secret_present: Boolean(ctx.config.REDDIT_CLIENT_SECRET),
+            }],
+            hasMore: false,
+          }),
+        } },
+      });
+    `;
+    const createEnvFeed = async (key: string, version: string) => {
+      const source = sourceFor(key, version);
+      const compiled = await compileConnectorSource(source);
+      await sql`
+        INSERT INTO connector_definitions
+          (key, name, version, feeds_schema, auth_schema, organization_id, status, created_at, updated_at)
+        VALUES (${key}, 'Env read fixture', ${version},
+          ${sql.json({ posts: { key: 'posts', operations: ['read'] } })},
+          ${sql.json({})}, ${orgId}, 'active', NOW(), NOW())
+      `;
+      await sql`
+        INSERT INTO connector_versions
+          (organization_id, connector_key, version, compiled_code, compiled_code_hash,
+           compile_config_hash, source_code, created_at)
+        VALUES (${orgId}, ${key}, ${version}, ${compiled.compiledCode}, ${compiled.compiledCodeHash},
+          ${COMPILE_CONFIG_HASH}, ${source}, NOW())
+      `;
+      const [connection] = await sql`
+        INSERT INTO connections
+          (organization_id, connector_key, slug, display_name, status, visibility, created_by, created_at, updated_at)
+        VALUES (${orgId}, ${key}, ${`env-read-${key}`}, 'Env read fixture', 'active', 'org',
+          ${ownerId}, NOW(), NOW())
+        RETURNING id
+      `;
+      const [feed] = await sql`
+        INSERT INTO feeds
+          (organization_id, connection_id, feed_key, status, config, created_at, updated_at)
+        VALUES (${orgId}, ${Number((connection as { id: number }).id)}, 'posts', 'active', '{}'::jsonb, NOW(), NOW())
+        RETURNING id
+      `;
+      return Number((feed as { id: number }).id);
+    };
+
+    try {
+      process.env.REDDIT_CLIENT_ID = 'synthetic-platform-reddit-client';
+      process.env.REDDIT_CLIENT_SECRET = 'synthetic-platform-reddit-secret';
+      delete process.env.LOBU_CLOUD_MODE;
+
+      const bundledFeedId = await createEnvFeed('reddit', '9.9.9-test');
+      const bundled = await readSourceFeed({
+        deadlineAt: Date.now() + 30_000,
+        scope: ownerScope(),
+        feedId: bundledFeedId,
+      });
+      expect(bundled.rows).toEqual([
+        { reddit_client_id: 'synthetic-platform-reddit-client', reddit_secret_present: true },
+      ]);
+
+      process.env.LOBU_CLOUD_MODE = '1';
+      const orgFeedId = await createEnvFeed('org-env-read-fixture', '1.0.0');
+      const orgOwned = await readSourceFeed({
+        deadlineAt: Date.now() + 30_000,
+        scope: ownerScope(),
+        feedId: orgFeedId,
+      });
+      expect(orgOwned.rows).toEqual([
+        { reddit_client_id: null, reddit_secret_present: false },
+      ]);
+    } finally {
+      restoreEnv();
+    }
   }, 60_000);
 });

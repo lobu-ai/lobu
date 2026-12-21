@@ -53,7 +53,7 @@ const SendAction = Type.Object({
       {
         default: 'admins',
         description:
-          "Who to notify. 'admins' (default): org admins/owners. 'all': all org members. Or an array of specific user IDs.",
+          "Whose in-app inbox receives the notification. 'admins' (default): org admins/owners. 'all': all org members. Or an array of specific user IDs. Does not choose a chat destination.",
       }
     )
   ),
@@ -84,7 +84,7 @@ const SendAction = Type.Object({
   connection_id: Type.Optional(
     Type.String({
       description:
-        'Connection ID for targeted delivery (e.g. Telegram bot connection). When set, notification is delivered through this specific bot connection.',
+        'Chat connection to post through (e.g. a Slack or Telegram bot connection): the notification goes to the channels bound on it, and a connection with no bound channel posts nowhere. The sending Automation\'s `delivery_target`, when set, takes precedence. With neither, there is no chat post and recipients get the in-app inbox only.',
     })
   ),
   data: Type.Optional(
@@ -488,11 +488,9 @@ async function handleSend(
     browserUrl: args.browser_url ?? null,
     browserRunId: args.browser_handoff_run_id ?? null,
     idempotencyKey: args.idempotency_key ?? null,
+    // `recipients` only selects inboxes. Chat posts go to this explicit
+    // connection or the acting Automation's configured delivery_target.
     connectionId: args.connection_id ?? null,
-    // Explicit inbox recipients are not consent to the default org-wide chat
-    // broadcast. An explicit connection or configured Automation destination
-    // still routes normally; an unavailable target must not widen the audience.
-    deliveryScope: Array.isArray(recipients) ? 'targeted' : undefined,
     // An ask builds its chat card from the SAME schema the web row reads, via
     // the shared approval-card builder — so a yes/no question gets working
     // Slack buttons and a question needing input gets a link instead of

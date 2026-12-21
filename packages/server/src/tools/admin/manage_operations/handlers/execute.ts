@@ -59,6 +59,7 @@ import {
 	connectorApprovalMetadata,
 	terminalizeInlineOperationRun,
 } from "../../../../operations/operation-run-card";
+import { ownerReviewAdapter, prepareOwnerReview, staleReview } from "../../../../operations/owner-review";
 import { executeHttpOperation } from "../../../../operations/execute-http-operation";
 import { prepareOperationFiles, resolveOperationFiles } from "../../../../operations/file-inputs";
 import { validateOperationInput } from "../../../../operations/input-validation";
@@ -87,7 +88,7 @@ import {
 	materializeActionOutputAttachments,
 } from "../../../../utils/inline-attachments";
 import { insertEvent } from "../../../../utils/insert-event";
-import { stripNul, stripNulDeep } from "../../../../utils/strip-nul";
+import { toPgText, toPgTextDeep } from "../../../../utils/pg-text";
 import { buildResourcePermalink } from "../../../../utils/url-builder";
 import { appendAccessFix, buildPolicyFix } from "../../../access-fix";
 import { trackAutomationReaction } from "../../../../utils/automation-reactions";
@@ -154,10 +155,10 @@ async function failRunInline(
 	// raw text, so the message can carry NUL (0x00) that Postgres rejects (see
 	// streamContent). Strip it at the terminal write the local_action and
 	// mcp_tool backends share; executeHttpOperation sanitizes its own response.
-	const message = stripNul(errorMsg);
+	const message = toPgText(errorMsg);
 	const reported =
 		output && Object.keys(output).length > 0
-			? (stripNulDeep(output) as Record<string, unknown>)
+			? (toPgTextDeep(output) as Record<string, unknown>)
 			: undefined;
 	if (!deferTerminalWrite) {
 		const held = await terminalizeInlineOperationRun(
@@ -198,7 +199,7 @@ async function completeRunInline(
 	// Same NUL strip as failRunInline — `output` is connector- or upstream-MCP-
 	// produced and lands in the jsonb `action_output` column. Sanitize before
 	// returning too: approve's deferred phase 2 persists this value itself.
-	const sanitized = stripNulDeep(output) as Record<string, unknown>;
+	const sanitized = toPgTextDeep(output) as Record<string, unknown>;
 	// Inline runs publish their attachments for the same reason the worker lane
 	// does it in /complete-action: `action_output` is jsonb that goes straight
 	// back to the caller, so inline base64 would put a connector's file bytes in
@@ -404,7 +405,7 @@ async function executeLocalActionInline(
 			claimedBy,
 			undefined,
 			executionFailureCode(error),
-			error instanceof ConnectorExecutionError ? { outputTail: stripNul(error.outputTail), exitReason: error.exitReason } : undefined,
+			error instanceof ConnectorExecutionError ? { outputTail: toPgText(error.outputTail), exitReason: error.exitReason } : undefined,
 		);
 	}
 }
@@ -1447,6 +1448,25 @@ export async function handleExecute(
 		args.connection_id,
 	);
 	if (shouldQueue) {
+		const adapter = ownerReviewAdapter(connection.connector_key, operation.operation_key);
+		// A replay must still return its receipt if the provider is down. The
+		// queue transaction checks the key's principal and original input.
+		const replay = adapter && args.idempotency_key && (await sql`
+			SELECT 1 FROM runs WHERE organization_id = ${ctx.organizationId}
+			  AND run_type = 'action' AND action_idempotency_key = ${args.idempotency_key}
+		`).length > 0;
+		const review = adapter && !replay
+			? await prepareOwnerReview(adapter, ctx.organizationId, connection.id, input)
+			: null;
+		if (review) runMetadata = { ...runMetadata, owner_review: review };
+		const reviewInput = review?.fields ?? input;
+		// The web form renders only declared properties. Keep every resolved
+		// field visible and locked, including a multiline body.
+		const reviewSchema = review ? {
+			type: "object",
+			properties: Object.fromEntries(Object.entries(review.fields).map(([key, value]) =>
+				[key, { type: "string", readOnly: true, "x-multiline": value.includes("\n") || value.length > 80 }])),
+		} : operation.input_schema ?? null;
 		const { ownerSlug: orgSlug, baseUrl } = await getOrgUrlContext(ctx);
 		// The run, approval card, inbox and delivery task commit together. All writes
 		// run on `tx`; insertEvent threads it via options.sql, and
@@ -1482,6 +1502,7 @@ export async function handleExecute(
 			if (!createdRun.created) {
 				return { claim: createdRun, eventId: null, approvalUrl: null };
 			}
+			if (adapter && !review) throw new ToolUserError(staleReview, 409, "VALIDATION");
 			const createdRunId = createdRun.runId;
 			const initiator = resolveRunInitiator(ctx);
 			const event = await insertEvent(
@@ -1498,22 +1519,20 @@ export async function handleExecute(
 				automationId: ctx.actingAutomationId ?? null,
 				interactionType: "approval",
 				interactionStatus: "pending",
-				interactionInputSchema:
-					(operation.input_schema as Record<string, unknown> | undefined) ??
-					null,
-				interactionInput: input,
+				interactionInputSchema: reviewSchema,
+				interactionInput: reviewInput,
 				metadata: {
 					operation_key: operation.operation_key,
 					operation_name: operation.name,
 					action_key: operation.operation_key,
 					action_name: operation.name,
-					operation_input: input,
-					action_input: input,
-					input_schema: operation.input_schema ?? null,
+					operation_input: reviewInput,
+					action_input: reviewInput,
+					input_schema: reviewSchema,
 					...connectorApprovalMetadata(
 						connection.display_name ?? connection.connector_key,
 						operation,
-						input,
+						reviewInput,
 					),
 					status: "pending_approval",
 					connection_name:
@@ -1546,7 +1565,8 @@ export async function handleExecute(
 				runId: createdRunId,
 				actionKey: operation.operation_key,
 				connectionName: connection.display_name ?? connection.connector_key,
-				operation: { name: operation.name, input },
+				operation: { name: operation.name, input: reviewInput },
+				exclusiveOwner: review?.owner,
 				eventId: Number(event.id),
 				approvalUrl,
 			}, tx);

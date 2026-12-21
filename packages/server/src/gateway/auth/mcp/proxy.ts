@@ -7,7 +7,10 @@ import type { Context } from "hono";
 import { Hono } from "hono";
 import { agentLoopPrincipal } from "../../guardrails/loop-policy.js";
 import { evaluatePreToolGuardrails } from "../../guardrails/pre-tool.js";
-import { parseJsonRpcResponse } from "../../../mcp-proxy/http-response.js";
+import {
+	listAllMcpTools,
+	parseJsonRpcResponse,
+} from "../../../mcp-proxy/http-response.js";
 import type { AgentSettingsStore } from "../settings/agent-settings-store.js";
 import { handleProxyRequest } from "./proxy-forward.js";
 import {
@@ -186,33 +189,31 @@ export class McpProxy {
 				return { tools: [], instructions };
 			}
 
-			const response = await this.upstream.sendUpstreamRequest(
-				httpServer,
-				agentId,
-				mcpId,
-				"POST",
-				upstreamJsonRpcRequest("tools/list", {}),
-				scopeKey,
-				workerToken,
-				undefined,
-				options?.callerSignal,
-				false,
-			);
-			if (response.status === 401) {
-				await response.body?.cancel().catch(() => {
-					/* noop */
-				});
-				return { tools: [], instructions };
-			}
-
-			const data = (await parseJsonRpcResponse(response)) as JsonRpcResponse;
-			if (data.error) {
-				throw new Error(`MCP tools/list failed: ${data.error.message}`);
-			}
-			if (!Array.isArray(data.result?.tools)) {
-				throw new Error("MCP tools/list response omitted tools");
-			}
-			return { tools: data.result.tools, instructions };
+			// A 401 on any page ends the listing with no tools, never a partial one.
+			let rejected = false;
+			const tools = await listAllMcpTools(async (params) => {
+				const response = await this.upstream.sendUpstreamRequest(
+					httpServer,
+					agentId,
+					mcpId,
+					"POST",
+					upstreamJsonRpcRequest("tools/list", params),
+					scopeKey,
+					workerToken,
+					undefined,
+					options?.callerSignal,
+					false,
+				);
+				if (response.status === 401) {
+					await response.body?.cancel().catch(() => {
+						/* noop */
+					});
+					rejected = true;
+					return { result: { tools: [] } };
+				}
+				return (await parseJsonRpcResponse(response)) as JsonRpcResponse;
+			});
+			return { tools: rejected ? [] : tools, instructions };
 		};
 		const cacheServerInfo = (serverInfo: CachedMcpServer) => {
 			if (this.toolCache && serverInfo.tools.length > 0) {

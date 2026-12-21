@@ -319,14 +319,21 @@ function defaultSections(lookup: Lookup): ResolvedNavigationSection[] {
   return items.length > 0 ? [{ id: 'views', items }] : [];
 }
 
+/** Resolve the same unscoped workspace view on save and on each member read. */
+function memberHomeHref(config: NavigationConfig, lookup: Lookup): string | undefined {
+  const key = config.memberHomeViewKey;
+  return key ? resolveTarget({ kind: 'view', key }, lookup)?.href : undefined;
+}
+
 export async function resolveNavigation(
   config: NavigationConfig | null,
   ctx: ToolContext,
   env: Env
-): Promise<{ sections: ResolvedNavigationSection[]; publicHomeHref?: string }> {
+): Promise<{ sections: ResolvedNavigationSection[]; publicHomeHref?: string; memberHomeHref?: string }> {
   const lookup = await buildLookup(config, ctx, env);
   if (config === null) return { sections: defaultSections(lookup) };
   const href = config.publicHomeViewKey && await publicHomeHref(lookup.orgSlug, config.publicHomeViewKey);
+  const memberHref = memberReadRole(ctx) && memberHomeHref(config, lookup);
   const sections = config.sections.flatMap((section) => {
     const items = resolveItems(section.items, lookup);
     return items.length > 0
@@ -340,7 +347,11 @@ export async function resolveNavigation(
         ]
       : [];
   });
-  return { sections, ...(href ? { publicHomeHref: href } : {}) };
+  return {
+    sections,
+    ...(href ? { publicHomeHref: href } : {}),
+    ...(memberHref ? { memberHomeHref: memberHref } : {}),
+  };
 }
 
 /**
@@ -353,6 +364,9 @@ export async function unresolvedTargets(config: NavigationConfig, ctx: ToolConte
   const missing: string[] = [];
   if (config.publicHomeViewKey && !await publicHomeHref(lookup.orgSlug, config.publicHomeViewKey)) {
     missing.push('publicHomeViewKey');
+  }
+  if (config.memberHomeViewKey && !memberHomeHref(config, lookup)) {
+    missing.push('memberHomeViewKey');
   }
   for (const section of config.sections) {
     walk(section.items, (item) => {

@@ -3,6 +3,8 @@
 **Lobu is open source. Your tools, memory and Automations live in Lobu, so ChatGPT, Claude, Slack
 or any model you pick can use them. Self-host it or use Lobu Cloud.**
 
+**[Download Lobu for Mac](https://github.com/lobu-ai/lobu/releases/latest/download/Lobu.dmg)** · **[Add Lobu to Chrome](https://chromewebstore.google.com/detail/jhgcecbdpnoehfnhpdfihlchjddapepi)**
+
 Switch models, use a cheaper one for routine work, or bring your own agent, and nothing has to be
 set up again. Under the hood, every tool call, data change, device signal, API event and
 conversation is recorded and linked to the person, project, customer or company it belongs to.
@@ -46,6 +48,8 @@ https://github.com/user-attachments/assets/26e6329a-1bc6-4480-8e57-e9388e38dde9
 
 ## Start with the agent you already use
 
+> Use Lobu whenever we work on tasks across agents. Set it up by following lobu.ai/agents.md.
+
 Point any MCP client at Lobu. No Lobu agent runtime or `lobu.config.ts` is required.
 
 ```bash
@@ -62,21 +66,11 @@ npx @lobu/cli@latest connect opencode
 Complete OAuth when prompted, connect the sources you want to share, and ask your agent to use
 Lobu when it needs shared context.
 
-The same MCP endpoint works with **Claude Code, Codex, OpenCode, Antigravity, ChatGPT, Claude Desktop, Cursor**, and custom MCP clients. Run `lobu connect` to detect a client, install the supported MCP and skill bundle, or get the exact native handoff when the host requires UI setup. Authentication happens in that agent on first use.
+The same MCP endpoint works with **Claude Code, Codex, OpenCode, Antigravity, ChatGPT, Claude Desktop, Gemini, Cursor**, and custom MCP clients. Run `lobu connect` to detect a client, install the supported MCP and skill bundle, or get the exact native handoff when the host requires UI setup. Authentication happens in that agent on first use.
+
+Gemini’s web app installs Lobu from a prefilled link: [add Lobu to Gemini](https://gemini.google.com/customize/connectors?mcp_url=https:%2F%2Flobu.ai%2Fmcp) (a public HTTPS endpoint and a personal Google account are required).
 
 Setup guides: [Claude](https://lobu.ai/connect-from/claude-code/) · [ChatGPT](https://lobu.ai/connect-from/chatgpt/) · [Codex](https://lobu.ai/connect-from/codex/) · [Grok](https://lobu.ai/connect-from/grok/)
-
-Download Lobu: [Mac app](https://github.com/lobu-ai/lobu/releases/latest/download/Lobu.dmg) · [Chrome extension](https://chromewebstore.google.com/detail/jhgcecbdpnoehfnhpdfihlchjddapepi)
-
-> Upgrading a Mac install made before the `ai.lobu.mac` app identity? Install the
-> DMG by hand — the in-app updater does not carry an install across the bundle
-> identifier change. It replaces `/Applications/Lobu.app` in place; also delete
-> `/Applications/Owletto.app` if a pre-rename build is still there, since that one
-> sits at its own path. From 20.0.1 your settings and the app's device identity
-> carry across the rename, so device-pinned Automations keep running against the
-> same worker. Login Items and privacy grants cannot come with them — macOS keys
-> both to the bundle identifier — so the new app asks about Open at Login once and
-> re-prompts for each permission on first use.
 
 To test changes merged to `main`, run `bunx @lobu/cli@canary --help`. The
 `canary` tag moves only when a maintainer runs **Publish Packages** from `main`
@@ -87,6 +81,9 @@ depending on it. Use `@latest` for stable releases. Canary versions include the
 full commit SHA so you can pin a preview when reproducing a bug. Package managers
 can cache the moving tag: copy the exact version from the successful workflow run,
 use it in place of `canary`, and confirm the installed version with `lobu --version`.
+
+If an older Mac install can’t update, [install Lobu manually](https://github.com/lobu-ai/lobu/releases/latest/download/Lobu.dmg).
+Remove any leftover `/Applications/Owletto.app` and review Open at Login and permissions when prompted.
 
 ### Recall what the company knows
 

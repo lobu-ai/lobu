@@ -459,6 +459,7 @@ describe('device reconcile feed re-arm', () => {
       await applyFeedSyncFailure(sql as unknown as DbClient, {
         feedId: created.id,
         errorMessage: 'Request failed with status 422',
+        errorCode: null,
         runId: 999001 + i,
       });
     }

@@ -455,7 +455,7 @@ export const AutomationDeliveryTargetSchema = Type.Object(
   {
     additionalProperties: false,
     description:
-      "Strict destination for notifications emitted by this Automation. The channel must be an active binding in this workspace; when the Automation has a managed agent it must be bound to that agent. Null clears the destination.",
+      "Strict destination for notifications emitted by this Automation. The channel must be an active binding in this workspace; when the Automation has a managed agent it must be bound to that agent. Null clears the destination; the Automation's notifications then reach the in-app inbox only, unless a send names its own `connection_id`.",
   }
 );
 export type AutomationDeliveryTarget = Static<
@@ -766,7 +766,7 @@ export const ManageAutomationsSchema = Type.Object(
     delivery_target: Type.Optional(
       Type.Union([Type.Null(), AutomationDeliveryTargetSchema], {
         description:
-          "[create/update] Strict bound chat channel for this Automation's notifications. Null clears it; omitted keeps the current destination on update.",
+          "[create/update] Strict bound chat channel for this Automation's notifications. With null (the default) they reach the in-app inbox only, unless a send names its own `connection_id`. Null clears it; omitted keeps the current destination on update.",
       })
     ),
     min_cooldown_seconds: Type.Optional(

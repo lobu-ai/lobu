@@ -32,6 +32,7 @@ import { clearInMemoryMcpSessionsForTests } from '../../../mcp-handler';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
+  createAccountAccessToken,
   createExpiredAccessToken,
   createTestAccessToken,
   createTestAgent,
@@ -78,20 +79,6 @@ async function requestSpanAttributes<T>(request: () => Promise<T>) {
   } finally {
     await shutdownTracing();
   }
-}
-
-async function createAccountAccessToken(
-  userId: string,
-  grantedOrganizationId: string,
-  clientId: string,
-  options?: Parameters<typeof createTestAccessToken>[3]
-) {
-  const credentials = await createTestAccessToken(userId, grantedOrganizationId, clientId, options);
-  await getTestDb()`
-    UPDATE oauth_tokens SET organization_id = NULL
-    WHERE token_hash = ${hashToken(credentials.token)}
-  `;
-  return { token: credentials.token };
 }
 
 describe('MCP Authentication', () => {
@@ -374,17 +361,7 @@ describe('MCP Authentication', () => {
       const sessionId = initResponse.headers.get('mcp-session-id');
       expect(sessionId).toBeTruthy();
       const initBody = await initResponse.json();
-      expect(initBody.result?.instructions).toContain(
-        "Use Lobu's tools only when they are relevant to the user's request"
-      );
-      expect(initBody.result?.instructions).toContain('### Writes and approvals');
-      expect(initBody.result?.instructions).toContain('Use it only when the user asks');
-      expect(initBody.result?.instructions).not.toContain(
-        "Use it proactively — don't wait to be asked"
-      );
-      expect(initBody.result?.instructions).not.toContain(
-        '### Saving (do this automatically)'
-      );
+      expect(initBody.result?.instructions).not.toMatch(/skill:\/\/|client\.|notifications\.|https?:\/\//);
 
       await post(`/mcp/${publicOrg.slug}`, {
         body: {
@@ -1556,7 +1533,7 @@ describe('MCP Authentication', () => {
 
       expect(response.status).toBe(200);
       const body = await response.json();
-      expect(body.result?.instructions).toContain('### Writes and approvals');
+      expect(body.result?.instructions).not.toMatch(/skill:\/\/|client\.|notifications\./);
       expect(body.result?.instructions).not.toContain(
         "You have persistent memory. Use it proactively — don't wait to be asked."
       );
@@ -2094,14 +2071,11 @@ describe('MCP Authentication', () => {
           })
         ).json();
       const initBody = await initialize();
+      // A first-run client with a single grant also receives the workspace
+      // and access guidance after the static text. Keep it within Claude Code's budget.
+      expect(initBody.result?.instructions.length).toBeLessThanOrEqual(4096);
       expect(initBody.result?.instructions).toContain(singletonOrg.slug);
-      // The granted workspace has no connection yet, so the session leads
-      // with first-source guidance; a visible connection removes it.
-      expect(initBody.result?.instructions).toContain('connections.connect');
-      expect(initBody.result?.instructions).not.toContain('primary workspace');
-      expect(initBody.result?.instructions).toContain('client.org(');
-      expect(initBody.result?.instructions).toContain('automations.listDue');
-      expect(initBody.result?.instructions).toContain('no saved memories and no connections');
+      expect(initBody.result?.instructions).not.toMatch(/connections\.|client\.|automations\.|skill:\/\/|https?:\/\//);
       const attention = await mcpToolsCall<any>('query_sdk', {
         script: `export default async (_ctx, client) => {
           const target = await client.org(${JSON.stringify(singletonOrg.slug)});
@@ -2124,7 +2098,7 @@ describe('MCP Authentication', () => {
         createDefaultFeed: false,
       });
       const connectedBody = await initialize();
-      expect(connectedBody.result?.instructions).toContain('automations.listDue');
+      expect(connectedBody.result?.instructions).toBe(initBody.result?.instructions);
       expect(connectedBody.result?.instructions).not.toContain('connections.connect');
     });
 

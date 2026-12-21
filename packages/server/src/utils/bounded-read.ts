@@ -135,12 +135,14 @@ function postgresErrorCode(error: unknown): string | undefined {
 /**
  * Classify a failed member SQL read (`query_sql`, `client.query`) by SQLSTATE.
  * Both readers run under `boundedRead`, so they share this one mapping and
- * report the same code and message for the same statement.
+ * report the same code and message for the same statement. A timeout reads
+ * as every other boundary reports it (`asReadTimeout`).
  */
 export function classifyReadQueryFailure(error: unknown): { code: ToolErrorCode; message: string } {
   const pgCode = postgresErrorCode(error);
   if (pgCode === '57014') {
-    return { code: 'UPSTREAM_TIMEOUT', message: 'Query exceeded the 5 second timeout.' };
+    const timeout = asReadTimeout(error) as ToolUserError;
+    return { code: timeout.code!, message: timeout.message };
   }
   // read_only_sql_transaction: the statement tried to write.
   if (pgCode === '25006') {
@@ -164,15 +166,20 @@ export function classifyReadQueryFailure(error: unknown): { code: ToolErrorCode;
   };
 }
 
+const READ_TIMEOUT_REMEDY = 'Narrow the request, for example with a smaller limit or a shorter time window, and retry.';
+
 /**
  * A statement Postgres stopped at its time cap, as the retryable timeout every
  * response boundary answers with. Anything else comes back unchanged.
+ *
+ * `remedy` replaces the advice when the caller's own arguments cannot make
+ * the read fit, such as an Automation's declared source query.
  */
-export function asReadTimeout(error: unknown): unknown {
+export function asReadTimeout(error: unknown, remedy = READ_TIMEOUT_REMEDY): unknown {
   if (!isQueryCanceled(error)) return error;
   const code = classifyToolError({ pgCode: '57014' });
   return new ToolUserError(
-    'The database stopped this call at its time limit. Narrow the request, for example with a smaller limit or a shorter time window, and retry.',
+    `The database stopped this call at its time limit. ${remedy}`,
     toolErrorHttpStatus(code),
     code
   );

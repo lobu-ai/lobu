@@ -4,7 +4,7 @@
 
 import { buildEventResourceFilterClause } from './resource-filter';
 import { type DbClient } from '../../db/client';
-import { boundedQuery } from '../bounded-read';
+import { boundedQuery, boundedRead, cancellable } from '../bounded-read';
 import { CONTENT_READ_STATEMENT_TIMEOUT_MS } from '../content-read-bounds';
 import {
   buildConnectionFilter,
@@ -13,7 +13,7 @@ import {
   buildRunFilter,
   groupClassificationFilters,
 } from '../content-query-filters';
-import { parseDateAlias, toEndOfDay } from '../date-aliases';
+import { parseDateAlias, parseUntilDate } from '../date-aliases';
 import { validateNumericId } from '../sql-validation';
 import {
   buildClassificationExistsClauses,
@@ -54,7 +54,6 @@ import {
 import {
   appendStandardEventFilters,
   buildStandardParams,
-  buildEffectiveAtRangeSql,
   buildStandardWhereSql,
   RUN_JOIN_SQL,
 } from './params';
@@ -70,19 +69,21 @@ import {
  * and the response shape — is identical, so it lives here.
  *
  * `orgScope` stays separate from `whereExpr` so an org-wide read can restate
- * its date bounds on the indexed recency key next to the organization
- * predicate (`orgWideRangeSql`).
+ * its cursor bound on the indexed recency key next to the organization
+ * predicate. Its since/until window is already in `whereExpr`, stated once on
+ * that key (buildOccurrenceWindowSql).
  */
 async function executeListQuery(args: {
   sql: DbClient;
   joinSql: string;
   whereExpr: string;
   orgScope: OrgScopeWhere;
-  /** Redundant since/until bound on the indexed recency key; org-wide reads only. */
-  orgWideRangeSql: string;
+  /** Bounded by `f.organization_id = $org` alone, with no entity. */
+  orgWide: boolean;
   countParams: any[];
   entityId: number | null;
   threadEntityLinkSqlForP: string | undefined;
+  excludeOperationalTrail?: boolean;
   needClassifications: boolean;
   useDateFeed: boolean;
   cursor: ReturnType<typeof resolveDateCursor>;
@@ -106,16 +107,27 @@ async function executeListQuery(args: {
       statementTimeoutMs: CONTENT_READ_STATEMENT_TIMEOUT_MS,
     });
   const whereExpr = `${args.whereExpr} ${args.orgScope.sql}`;
-
-  // An org-wide read carries `f.organization_id = $org`; the range bound then
-  // becomes an index condition after it on idx_events_live_org_effective_date.
-  // Entity-scoped reads are narrowed by the entity link instead.
-  const orgWide = args.entityId == null && args.orgScope.sql !== '';
-  const orgWideRangeSql = orgWide ? args.orgWideRangeSql : '';
   const countSql = `SELECT COUNT(*) as total FROM current_event_records f
       LEFT JOIN connections c ON c.id = f.connection_id
       ${joinSql}
-      WHERE ${whereExpr} ${orgWideRangeSql}`;
+      WHERE ${whereExpr}`;
+  // An org-wide count reads the organization's live rows through an
+  // org-leading index, and on prod those pages are cached. For an organization
+  // holding most of the table, prod's random_page_cost (1.1) priced a parallel
+  // scan of every organization's history, superseded versions included,
+  // within 1% of a parallel scan of that index, and the planner took the
+  // table scan. Pricing a random page like a sequential one (1.0) describes
+  // cached reads. It moves that count to the index (365-day and unwindowed
+  // counts: 4.1–4.3s to 3.0–3.3s on prod) and leaves the plans of smaller
+  // organizations and filtered counts alone. The setting ends with this
+  // statement's transaction.
+  const count = (signal = args.signal) =>
+    args.orgWide
+      ? boundedRead(sql, { signal, statementTimeoutMs: CONTENT_READ_STATEMENT_TIMEOUT_MS }, async (tx) => {
+          await tx.unsafe('SET LOCAL random_page_cost = 1.0');
+          return cancellable(tx.unsafe(countSql, countParams), signal);
+        })
+      : read(countSql, countParams, signal);
 
   const cursorClause = buildDateCursorClause(
     args.cursor,
@@ -127,7 +139,9 @@ async function executeListQuery(args: {
   const limitIdx = queryBaseParams.length + 1;
   const offsetIdx = queryBaseParams.length + 2;
   const validatedLimit = validateNumericId(args.limit, 'limit');
-  const threadMetaCteSql = buildThreadMetaCteSql('$1', args.readPolicy, args.threadEntityLinkSqlForP);
+  const threadMetaCteSql = buildThreadMetaCteSql(
+    '$1', args.readPolicy, args.threadEntityLinkSqlForP, args.excludeOperationalTrail
+  );
   const ctes = args.needClassifications
     ? `${threadMetaCteSql},\n      ${args.latestClassificationsCteSql}`
     : threadMetaCteSql;
@@ -147,7 +161,11 @@ async function executeListQuery(args: {
       joinSql,
       whereExpr,
       cursorSql: cursorClause.sql,
-      rangeSql: orgWide ? `${cursorClause.rangeSql} ${orgWideRangeSql}` : '',
+      // An org-wide read carries `f.organization_id = $org`; the cursor bound
+      // then becomes an index condition after it on
+      // idx_events_live_org_effective_date. Entity-scoped reads are narrowed
+      // by the entity link instead.
+      rangeSql: args.orgWide ? cursorClause.rangeSql : '',
       cursor: args.cursor,
       limitParam: `$${limitIdx}`,
     });
@@ -241,7 +259,7 @@ async function executeListQuery(args: {
         throw error;
       });
     const [countResult, rows] = await Promise.all([
-      failFast(read(countSql, countParams, signal)),
+      failFast(count(signal)),
       failFast(read(querySQL, queryParams, signal)),
     ]);
     total = parseInt(String(countResult[0]?.total ?? '0'), 10);
@@ -254,7 +272,7 @@ async function executeListQuery(args: {
     // large events table even when result_set is empty server-side. Entities
     // can legitimately have zero content, and callers rely on exact totals
     // across cursor pages, so keep both semantics here.
-    const countResult = await read(countSql, countParams);
+    const countResult = await count();
     total = parseInt(String(countResult[0]?.total ?? '0'), 10);
     if (total === 0) return emptyResponse();
     rawRows = await read(querySQL, queryParams);
@@ -293,9 +311,9 @@ export function buildDateCandidateSetSql(args: {
   whereExpr: string;
   cursorSql: string;
   /**
-   * Bounds implied by the filters/cursor, restated on the indexed recency key
-   * so they become an index condition after `organization_id`. Empty unless
-   * the read is org-wide.
+   * The cursor bound restated on the indexed recency key so it becomes an
+   * index condition after `organization_id`. Empty unless the read is
+   * org-wide.
    */
   rangeSql: string;
   cursor: ReturnType<typeof resolveDateCursor>;
@@ -329,8 +347,13 @@ export async function listContentInternal(
   const includeTotal = options.include_total !== false;
 
   const sinceDate = options.since ? parseDateAlias(options.since).date : null;
-  const untilDate = options.until ? toEndOfDay(parseDateAlias(options.until).date) : null;
+  const untilDate = options.until ? parseUntilDate(options.until) : null;
   const futureClause = buildFutureOccurredAtClause(untilDate, cursor);
+  // buildOrgScopeWhere bounds the read by `f.organization_id = $org`, the
+  // leading key of idx_events_live_org_effective_date, unless it names no
+  // organization. Such a read states its window on the index's recency key.
+  const orgWide = entityId == null && !!organizationId;
+  const windowOnRecencyKey = orgWide && (sinceDate != null || untilDate != null);
   const connectionIdsArray =
     options.connection_ids && options.connection_ids.length > 0 ? options.connection_ids : null;
   const feedIdsArray =
@@ -385,6 +408,7 @@ export async function listContentInternal(
       extraColumns: listExtraColumns,
       orderBy: orderByForFinalSelect,
       readPolicy,
+      excludeOperationalTrail: options.exclude_operational_trail,
     });
 
   if (hasClassificationFilters && filtersBySlug) {
@@ -450,13 +474,14 @@ export async function listContentInternal(
     baseConditions.push(feedFilterClause);
     baseConditions.push(runFilterClause);
 
-    const { sinceParam, untilParam } = appendStandardEventFilters(
+    appendStandardEventFilters(
       baseConditions,
       baseParams,
       {
         platform: options.platform,
         sinceDate,
         untilDate,
+        windowOnRecencyKey,
         run_id: options.run_id,
         engagement_min: options.engagement_min,
         engagement_max: options.engagement_max,
@@ -531,10 +556,11 @@ export async function listContentInternal(
       joinSql: '',
       whereExpr: `${whereSql} ${excludeClause.sql}${producedClause.sql}${analyzedClause.sql} ${visibilityClause.sql}${entityTypesClause.sql}${readPolicyClause.sql} ${futureClause.sql}`,
       orgScope,
-      orgWideRangeSql: buildEffectiveAtRangeSql(sinceParam, untilParam),
+      orgWide,
       countParams: allFilterParams,
       entityId: entityId ?? null,
       threadEntityLinkSqlForP: threadEntityLinkSql,
+      excludeOperationalTrail: options.exclude_operational_trail,
       needClassifications,
       useDateFeed,
       cursor,
@@ -591,6 +617,7 @@ export async function listContentInternal(
   }
   const standardWhereSql = buildStandardWhereSql(standardEntityLinkSql, {
     entityScoped: entityId != null,
+    windowOnRecencyKey,
   });
 
   const paramsAfterEntityLink = [...standardParams, ...standardEntityLinkParams];
@@ -669,10 +696,10 @@ export async function listContentInternal(
           ${visibilityClause.sql}
           ${entityTypesClause.sql} ${resourceClause.sql}${readPolicyClause.sql} ${futureClause.sql}`,
     orgScope,
-    // $3/$4 are buildStandardParams' since/until slots.
-    orgWideRangeSql: buildEffectiveAtRangeSql('$3::timestamptz', '$4::timestamptz'),
+    orgWide,
     countParams,
     threadEntityLinkSqlForP: standardEntityLinkSqlForP,
+    excludeOperationalTrail: options.exclude_operational_trail,
     needClassifications,
     useDateFeed,
     cursor,

@@ -1,3 +1,6 @@
+import { compileRunConnectionVisibility } from '../authz/connection-visibility';
+import { authzScopeFromToolContext } from '../authz/scope';
+import { visibleAutomationReactions } from '../utils/automation-reactions';
 import { identityMemberIdsSql } from '../utils/entity-identity';
 import { resolveAutomationExecutor } from './admin/manage_automations/executors';
 /**
@@ -32,7 +35,7 @@ import {
   STANDARD_IDENTITY_NAMESPACES,
   type EntityIdentityScope,
 } from '../utils/content-search';
-import { toEndOfDay } from '../utils/date-aliases';
+import { parseDateAlias, parseUntilDate } from '../utils/date-aliases';
 import { parseJsonObject } from '@lobu/core';
 import logger from '../utils/logger';
 import { parsePositiveIntegerId, ToolUserError } from '../utils/errors';
@@ -52,7 +55,6 @@ import {
   ensureIsoString,
   ensureNumber,
   foldUnprocessedRanges,
-  parseAutomationWindowDate,
   parseBigintArray,
   readPendingWindow,
 } from '../utils/window-utils';
@@ -82,7 +84,7 @@ export const GetAutomationSchema = Type.Object({
   content_until: Type.Optional(
     Type.String({
       description:
-        'Filter windows until this date. Supports: ISO 8601 ("2025-01-31"), named aliases ("today", "yesterday"), or relative ("7d", "30d", "1m", "1y")',
+        'Filter windows until this date. Supports: ISO 8601 ("2025-01-31"), named aliases ("today", "yesterday"), or relative ("7d", "30d", "1m", "1y"). A date or alias includes that whole UTC day; a full datetime ("2025-01-31T12:00:00Z") bounds at that exact instant.',
     })
   ),
   template_version: Type.Optional(
@@ -347,17 +349,17 @@ async function getAutomationImpl(
   let parsedUntil: string | undefined;
 
   if (args.content_since) {
-    parsedSince = parseAutomationWindowDate(args.content_since).toISOString();
+    parsedSince = parseDateAlias(args.content_since).date.toISOString();
   }
 
   if (args.content_until) {
-    parsedUntil = toEndOfDay(parseAutomationWindowDate(args.content_until)).toISOString();
+    parsedUntil = parseUntilDate(args.content_until).toISOString();
   }
 
   const whereClauses: string[] = [
     `iw.run_type = 'automation'`,
     `iw.status = 'completed'`,
-    `iw.action_output IS NOT NULL`,
+    `iw.action_output IS NOT NULL ${compileRunConnectionVisibility(authzScopeFromToolContext(ctx), 'iw')}`,
   ];
   const params: any[] = [];
 
@@ -465,14 +467,13 @@ async function getAutomationImpl(
     // `malformed array literal` (same trap as the reconciler regression
     // documented in automation-contract.test.ts).
     const runIdsLiteral = `{${runIds.join(',')}}`;
-    const reactionRows = (await sql.unsafe(
-      `SELECT id, source_run_id, reaction_type, tool_name, tool_args, tool_result, created_at
-       FROM automation_reactions
-       WHERE source_run_id = ANY($1::bigint[])
-       ORDER BY created_at DESC
-       LIMIT 500`,
-      [runIdsLiteral]
-    )) as unknown as Array<{
+    const reactionRows = (await sql`
+      SELECT wr.id, wr.source_run_id, wr.reaction_type, wr.tool_name, wr.tool_args, wr.tool_result, wr.created_at
+      ${visibleAutomationReactions(authzScopeFromToolContext(ctx), args.automation_id)}
+        AND wr.source_run_id = ANY(${runIdsLiteral}::bigint[])
+      ORDER BY wr.created_at DESC, wr.id DESC
+      LIMIT 500
+    `) as unknown as Array<{
       id: number;
       source_run_id: number;
       reaction_type: string;

@@ -7,7 +7,7 @@ import { materializeDueAutomationRuns, dispatchPendingAutomationRuns, sweepStale
 import { handleListDue } from '../../../tools/admin/manage_automations/list-due';
 import { handleClaimNextWindow } from '../../../tools/admin/manage_automations/claim-next-window';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { addUserToOrganization, createTestAccessToken, createTestAgent, createTestEvent, createTestOAuthClient, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
+import { addUserToOrganization, createAccountAccessToken, createTestAccessToken, createTestAgent, createTestEvent, createTestOAuthClient, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
 import { mcpRequest, mcpToolsCall } from '../../setup/test-helpers';
 import { createNotificationForUsers, markAsRead } from '../../../notifications/service';
 import * as workspaceGrants from '../../../auth/oauth/workspace-grants';
@@ -452,21 +452,31 @@ describe('external Automation activity', () => {
   });
 
   type McpSession = { token: string; orgSlug?: string; agentId?: string };
-  async function mcpSession(userId: string, options: { orgSlug?: string | null; agentId?: string } = {}) {
+  async function mcpSession(userId: string, options: { orgSlug?: string | null; agentId?: string; readOnly?: boolean } = {}) {
     const oauth = await createTestOAuthClient();
     // An account session has no default workspace, only grants.
-    const token = (await createTestAccessToken(userId, options.orgSlug === null ? null : ctx.organizationId!,
-      oauth.client_id, { scope: 'mcp:read mcp:write mcp:admin', grantedOrganizationIds: [ctx.organizationId!] })).token;
+    const issueToken = options.orgSlug === null ? createAccountAccessToken : createTestAccessToken;
+    const { token } = await issueToken(userId, ctx.organizationId!, oauth.client_id,
+      { scope: options.readOnly ? 'mcp:read' : 'mcp:read mcp:write mcp:admin' });
     return {
       token,
       ...(options.orgSlug !== null && { orgSlug: options.orgSlug ?? orgSlug }),
       ...(options.agentId && { agentId: options.agentId }),
     } satisfies McpSession;
   }
+  /** The text of a tool result, which is a single block: some hosts hand their model only one. */
+  function resultText(response: { result: { content: Array<{ type: string; text?: string }> } }): string {
+    const texts = response.result.content.filter((block) => block.type === 'text').map((block) => block.text);
+    expect(texts).toHaveLength(1);
+    return texts[0]!;
+  }
+  // Neither passive surface should embed executable method calls.
+  const methodCall = /\b\w+(?:\.\w+)+\s*\(/;
   /**
    * What a tool call says is waiting in the test workspace. Clients read either
    * structured results or text content, so both must say it, and the
    * structured result must still match the output schema the tool advertises.
+   * In text it is a line after the result, inside the result's own block.
    */
   async function attention(session: McpSession, call: { name: string; arguments: Record<string, unknown> } =
     { name: 'query_sql', arguments: { sql: 'SELECT 1 AS one' } }): Promise<AttentionEntry | null> {
@@ -478,9 +488,13 @@ describe('external Automation activity', () => {
     const validate = addFormats(new Ajv({ strict: false })).compile(advertised);
     expect(validate(structured), JSON.stringify(validate.errors)).toBe(true);
     const entry = structured.attention?.find((item) => item.workspace === orgSlug) ?? null;
-    const blocks = response.result.content as Array<{ type: string; text: string }>;
-    const line = blocks.slice(1).find((block) => block.text.startsWith(`Lobu (${orgSlug}):`))?.text ?? null;
-    expect(line).toBe(entry && describeAttention(entry));
+    const lines = resultText(response).split('\n');
+    const at = lines.findIndex((line) => line.startsWith(`Lobu (${orgSlug}):`));
+    expect(at < 0 ? null : lines[at]).toBe(entry && describeAttention(entry));
+    if (entry) {
+      expect(at).toBeGreaterThan(0);
+      expect(lines[at]).not.toMatch(methodCall);
+    }
     return entry;
   }
   const waiting = (automations_due: number, unread_notifications: number) =>
@@ -498,12 +512,21 @@ describe('external Automation activity', () => {
     const objectVariants = tools.flatMap((tool: { outputSchema?: unknown }) =>
       tool.outputSchema ? variants(tool.outputSchema) : []).filter((schema: any) => schema.properties);
     expect(objectVariants.length).toBeGreaterThan(0);
-    for (const schema of objectVariants) expect(schema.properties.attention?.type).toBe('array');
+    for (const schema of objectVariants) {
+      expect(schema.properties.attention?.type).toBe('array');
+      expect(JSON.stringify(schema.properties.attention)).not.toMatch(methodCall);
+    }
     expect(await attention(owner)).toBeNull();
 
     const first = await createExternal();
     expect(await attention(owner)).toBeNull();
     expect(await attention(await fresh())).toEqual(waiting(1, 0));
+    // The rows and the notice reach a host that keeps one text block.
+    const rows = await mcpRequest('tools/call',
+      { name: 'query_sql', arguments: { sql: `SELECT 'synthetic-row' AS marker` } }, await fresh());
+    expect(resultText(rows)).toContain('synthetic-row');
+    expect(resultText(rows)).toContain(describeAttention(waiting(1, 0)));
+    expect(rows.result.structuredContent.attention).toEqual([waiting(1, 0)]);
 
     const { eventId } = await createNotificationForUsers([ctx.userId!], {
       organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic attention notice' });
@@ -532,17 +555,34 @@ describe('external Automation activity', () => {
   });
 
   it('tells a bare account session about the workspaces its call reached', async () => {
-    await createExternal();
+    const id = await createExternal();
     const account = await mcpSession(ctx.userId!, { orgSlug: null });
     // Nothing named a workspace, so there is nothing to say yet.
     expect(await attention(account, { name: 'search_sdk', arguments: { query: 'automations' } })).toBeNull();
     expect(await attention(account, { name: 'query_sql', arguments: { sql: 'SELECT 1 AS one', workspace: orgSlug } }))
       .toEqual(waiting(1, 0));
-    await createNotificationForUsers([ctx.userId!], {
+    const { eventId } = await createNotificationForUsers([ctx.userId!], {
       organizationId: ctx.organizationId!, type: 'generic', title: 'Synthetic account notice' });
     expect(await attention(await mcpSession(ctx.userId!, { orgSlug: null }), { name: 'query_sdk', arguments: {
       script: `export default async (_ctx, client) => (await client.org(${JSON.stringify(orgSlug)})).query('SELECT 1 AS one')` } }))
       .toEqual(waiting(1, 1));
+
+    // A requested summary can resolve both counts without a write grant.
+    const reader = await mcpSession(ctx.userId!, { orgSlug: null, readOnly: true });
+    const read = await mcpRequest('tools/call', { name: 'query_sdk', arguments: {
+      title: 'Waiting items',
+      script: `export default async (_ctx, client) => {
+        const w = await client.org(${JSON.stringify(orgSlug)});
+        const inbox = await w.notifications.list({ unread_only: true });
+        const work = await w.automations.listDue();
+        return {
+          unread: inbox.notifications.map(n => Number(n.id)),
+          pending: work.due.filter(a => a.state === 'due').map(a => a.automation_id)
+        };
+      }`,
+    } }, reader);
+    expect(read.result.structuredContent.return_value).toEqual({ unread: [Number(eventId)], pending: [Number(id)] });
+    expect(await attention(await mcpSession(ctx.userId!))).toEqual(waiting(1, 1));
   });
 
   it('says nothing about a workspace the caller left during the call', async () => {

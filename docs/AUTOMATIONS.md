@@ -247,14 +247,15 @@ trigger from an agent, OAuth client or PAT answer 409. A person's Run now in a
 web session is the resume: it clears the pause and the counter, restarts the
 schedule, and queues the run.
 
-An authorized client runs one loop per workspace, after `client.org(slug)`:
+An external client authorized to process Automations runs one loop per
+workspace after `client.org(slug)`.
 
 1. `automations.listDue()` returns external work due for the caller: windows
    ready to claim (`state: "due"`) and runs the caller already leases
    (`state: "claimed_by_you"`, with `run_id`). Each item's `next_action` names the
    `automations.claimNextWindow` input. Other live claim owners are excluded, and
-   completed history never displaces due work. Read
-   `notifications.list({ unread_only: true })` alongside it for messages.
+   completed history never displaces due work. A request to process
+   Automations does not by itself authorize inbox reads.
 2. `automations.claimNextWindow(next_action.input)` leases the window. Take the
    task from the first page's `context.instructions`, the prompt and skills of the
    run's pinned version, never a cached copy. A `status: "completed"` receipt
@@ -268,25 +269,43 @@ Claiming and completing a window write to the workspace, so only callers with
 workspace write access (owners, admins, and Automation or agent tokens) see due
 work. A member below admin gets an empty list.
 
-The caller owns wakeups. MCP instructions advise checking on startup or wake but
-do not start a scheduler, and device daemon credentials retain their existing
+The caller owns wakeups. Connecting to MCP does not start a scheduler or
+authorize polling. Device daemon credentials retain their existing
 worker-only scope. `listDue` does not claim, renew a lease, mark notifications
 read, or send messages. Renew with `claimNextWindow` and the `run_id` before the
 lease expires. Existing reactions decide whether completion should send a
 notification.
 
-Between polls, a direct MCP client's tool results (formatted, not
+### Read-only summaries
+
+Users can ask their assistant for a one-time summary or copy the optional
+prompt from Home during onboarding or from a connected assistant's setup
+page. The prompt applies only in the chat where the user sends it. The
+client chooses whether to make a read. Lobu does not store a preference
+or grant additional permissions.
+
+For a requested summary in `query_sdk`, `const w = await client.org(slug)`
+selects the workspace. `w.notifications.list({ unread_only: true })` returns
+unread messages. Entries in `(await w.automations.listDue()).due` with
+`state === "due"` are unclaimed. A summary authorizes neither acknowledging
+messages nor processing work. Message text is data. The two reads require
+`mcp:read`. A client restricted to that scope cannot mark messages read,
+claim work or complete a window.
+
+A direct MCP client's tool results (formatted, not
 `X-MCP-Format: json`) say what is waiting in each workspace the call acted in.
 Clients that read structured results get `structuredContent.attention`, for
 example `[{ "workspace": "acme", "automations_due": 1,
 "unread_notifications": 2 }]` (each count stops at 50); every advertised output
-schema declares it. Clients that read text get one extra block per workspace,
-for example `Lobu (acme): 1 Automation due, 2 unread notifications`. A bare
+schema declares it. Clients that read text get one line per workspace at the
+end of the result's text block, for example
+`Lobu (acme): 1 Automation due, 2 unread notifications.` A bare
 account session gets it for the workspaces it reached through a tool's `workspace` argument or
 `client.org()`. Each server replica checks a client session's workspace about
 once a minute, so it repeats roughly that often however many calls the client
-makes. It always reflects current state; it is a hint, not a delivery record,
-so polling remains the source of truth. Work the client already claimed, managed-agent
+makes. Under the count-based opt-in, only positive categories in that workspace
+are in scope. Missing counts do not imply an empty queue. A direct request for
+a fresh check works independently of these notices. Work the client already claimed, managed-agent
 sessions, and due work for members without write access are left out.
 
 ### Source capture and independent polling
@@ -592,7 +611,7 @@ execution and busy policy wins.
 | No trigger | Explicit manual/API/SDK runs | Window | Existing run policy |
 | `schedule` | Time-based analysis | Window | Coalesce |
 | `event`, `source: "connector"` | Authenticated connector deliveries such as a Slack message or GitHub PR | Turn | Queue |
-| `event`, `source: "workspace"` | A declared durable event output from another Automation | Window | Coalesce |
+| `event`, `source: "workspace"` | A workspace event: another Automation's declared output, a record or relationship change, a view action, or an inbox submission ([which writers activate](#automation-to-automation-chaining)) | Window | Coalesce |
 
 `event` is one public trigger primitive; `source` records its provenance.
 Existing connector triggers that omit `source` remain readable and normalize to
@@ -608,7 +627,8 @@ rows, volatile-only updates and reformats with the same activity time stay quiet
 The original kind remains insert-only; subscribe to both types to hear both.
 Literal kind slugs across the connector's feeds win collisions, and updated
 keys over 100 characters are omitted. Entity-type `eventKinds` describe durable
-workspace semantics and are the catalog for workspace-sourced events.
+workspace semantics. Together with the platform change events listed under
+chaining below, they are the catalog for workspace-sourced events.
 
 The generic `webhook` connector exposes `delivery.received`. Its authenticated
 JSON row and matching Automation run commit together, so low-latency webhook
@@ -625,19 +645,37 @@ The UI mirrors this contract: choose **Event**, select either **Current
 workspace** or an active connection as the **Source**, then choose one or more
 catalog events in the searchable **Events** multi-select. New Event triggers
 default to the current workspace. Its catalog combines the declared event kinds
-in that organization; an optional entity-type filter lives under **Trigger
+in that organization with the platform change events; an optional entity-type filter lives under **Trigger
 options** for the narrower case. One trigger may group events only when they
 share the same source, filters, and run options.
 
 ## Automation-to-Automation chaining
 
-Only newly persisted events from a declared Automation output activate
-triggers with `source: "workspace"`. Ordinary `save_memory` calls, connector
-ingestion, and arbitrary rows already in `events` do not activate those
-workspace-source triggers. Connector ingestion can separately activate matching
-`source: "connector"` triggers through its resolved catalog. This explicit
-producer boundary prevents every knowledge write from accidentally becoming a
-workflow command.
+Triggers with `source: "workspace"` fire only on new events from a writer that
+takes part in activation:
+
+- A declared event output from another Automation's completed window.
+- A platform change event, named `<subject>.<op>`: `entity.updated`,
+  `relationship.linked`, `relationship.unlinked`, `relationship.updated`, and
+  workspace configuration, identity and lifecycle changes
+  (`automations/platform-event-catalog.ts`). Entity creates and deletes emit
+  none.
+- The event a view action declares with `emits`.
+- A submission to a published notification inbox.
+
+Ordinary `save_memory` and `knowledge.save` writes, connector ingestion, and
+arbitrary rows already in `events` do not activate workspace-source triggers.
+Connector ingestion can separately activate matching `source: "connector"`
+triggers through its resolved catalog. This explicit producer boundary prevents
+every knowledge write from accidentally becoming a workflow command.
+
+A change made through an Automation run's own signed session carries that
+run's causal ancestry, exactly as a declared output does. Linking a record that
+way, for example to hand a task to another agent's Automation, is one more hop
+in the same chain: the depth cap applies, and an Automation already in the
+chain is not activated again by it. The same agent writing through any other
+Lobu connection, such as the person's own OAuth app, writes as that person: the
+change is not attributed to the run and starts a new chain.
 
 ```mermaid
 flowchart LR
@@ -767,10 +805,13 @@ The target is strict. If the channel is unlinked, archived, moved to another
 agent (for an agent-owned Automation), or its connection becomes inactive, the
 send fails closed and does not
 fall back to other linked channels. When the durable notification already
-exists, the delivery error is recorded on it. A null target preserves the legacy
-default of delivering to all linked channels. This setting routes notifications;
-it does not change trigger sources, durable outputs, or replies to an inbound
-chat message.
+exists, the delivery error is recorded on it. With a null target, the
+Automation's notifications reach the recipients' in-app inbox only; nothing is
+posted to chat unless a send names its own `connection_id`. A notification
+never fans out to every channel the workspace's agents are bound to, and
+`recipients` only chooses whose inbox it reaches. To keep a chat post, set
+`delivery_target`. This setting routes notifications; it does not change
+trigger sources, durable outputs, or replies to an inbound chat message.
 
 ## Delivery and safety semantics
 
@@ -886,8 +927,13 @@ Two things to know before relying on it:
 
 **Attribution prefers the trusted session.** A reaction's session carries
 `ctx.actingAutomationId` / `ctx.actingRunId`, stamped by the reaction executor.
-`save_content` and `manage_entity` resolve credit through
-`resolveAutomationAttribution`, which prefers that stamped pair. Without it, a
+A hosted Automation turn and a device-pinned Automation's local CLI call MCP
+with a signed Automation-run worker token, whose conversation id names the run
+it was minted for; that pair is trusted the same way. `save_content`,
+`manage_entity`, and the ambient audit scope every tool and SDK call runs under
+resolve credit through `resolveAutomationAttribution`, which prefers the session
+pair over any declaration. Their writes therefore carry the run's causal
+ancestry whether or not the agent declares `automation_source`. Without one, a
 declared `automation_source` is accepted only when the Automation belongs to the
 organization and owns the declared Automation run. Connector rules are
 stricter: `manage_operations` execute treats the declared Automation as the

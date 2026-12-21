@@ -3,11 +3,14 @@
  */
 
 import { getDb } from '../db/client';
+import { compileRunConnectionVisibility } from '../authz/connection-visibility';
+import type { AuthzScope } from '../authz/scope';
+import { CONTENT_TEXT_HEAD_CHARS } from './content-read-bounds';
 import { resolveActingPrincipal, listEntityApprovalPolicies } from '../authz/entity-policy';
 import { evaluateConnectorPolicy } from '../authz/connector-policy';
 import { listOperations } from '../operations/connector-operations';
 import logger from './logger';
-import { stripNulDeep } from './strip-nul';
+import { toPgTextDeep } from './pg-text';
 
 /**
  * Fetch available connection operations for a set of entity IDs.
@@ -78,23 +81,13 @@ export async function getAvailableOperations(
   return result;
 }
 
-/**
- * Build a human-readable summary of past automation reactions.
+/** The window detail and next-run prompt share the same visibility boundary.
+ * A proposal can include private inputs even if its run never executed.
+ * Without the linked action we cannot establish the connection's visibility.
  */
-export async function getPastReactionsSummary(
-  automationId: number | string,
-  limit = 20
-): Promise<string | undefined> {
+export function visibleAutomationReactions(scope: AuthzScope, automationId: number | string) {
   const sql = getDb();
-  const reactions = await sql`
-    SELECT wr.reaction_type, wr.tool_name, wr.tool_args, wr.created_at,
-           (source.approved_input->>'window_start')::timestamptz AS window_start,
-           decision.action_key AS decision_action_key,
-           decision.status AS decision_status,
-           decision.approval_status AS decision_approval_status,
-           decision.action_input AS decision_input,
-           decision.action_output AS decision_output,
-           decision.error_message AS decision_error
+  return sql`
     FROM automation_reactions wr
     JOIN automations owning_automation
       ON owning_automation.id = wr.automation_id
@@ -112,9 +105,43 @@ export async function getPastReactionsSummary(
       ON decision.id = linked_run.id
      AND decision.run_type = 'internal'
      AND decision.action_key = 'agent_ask'
-    WHERE wr.automation_id = ${automationId}
+    WHERE wr.organization_id = ${scope.organizationId}
+      AND wr.automation_id = ${automationId}
+      ${sql.unsafe(compileRunConnectionVisibility(scope, 'source'))}
+      ${sql.unsafe(compileRunConnectionVisibility(scope, 'linked_run'))}
+      AND (wr.reaction_type <> 'action_executed' OR linked_run.run_type = 'action')
       AND (wr.run_id IS NULL OR linked_run.id IS NOT NULL)
-    ORDER BY wr.created_at DESC
+  `;
+}
+
+/**
+ * Build a human-readable summary of past automation reactions.
+ */
+export async function getPastReactionsSummary(
+  scope: AuthzScope,
+  automationId: number | string,
+  limit = 20
+): Promise<string | undefined> {
+  const sql = getDb();
+  const reactions = await sql`
+    SELECT wr.reaction_type, wr.tool_name, wr.tool_args, wr.created_at,
+           (source.approved_input->>'window_start')::timestamptz AS window_start,
+           linked_run.id AS linked_id,
+           linked_run.status, linked_run.approval_status,
+           CASE WHEN linked_run.run_type = 'action'
+                  AND linked_run.approval_status = 'rejected'
+                  AND linked_run.status = 'cancelled'
+                  AND NOT COALESCE(linked_run.run_metadata ? 'owner_review', false)
+                THEN CASE WHEN length(linked_run.error_message) > 600
+                          THEN '[oversized reason omitted]'
+                          ELSE linked_run.error_message END
+           END AS rejection_reason,
+           decision.action_key AS decision_action_key,
+           decision.action_input AS decision_input,
+           decision.action_output AS decision_output,
+           decision.error_message AS decision_error
+    ${visibleAutomationReactions(scope, automationId)}
+    ORDER BY wr.created_at DESC, wr.id DESC
     LIMIT ${limit}
   `;
   if (reactions.length === 0) return undefined;
@@ -125,6 +152,18 @@ export async function getPastReactionsSummary(
       : '?';
     const toolArgs = r.tool_args as Record<string, unknown> | null;
     const detail = toolArgs ? JSON.stringify(toolArgs) : '';
+    // action_executed is the historical reaction name even for a proposal
+    // still awaiting review. The linked run owns both independent outcomes.
+    // Policy can also reject an action, so never infer a human preference.
+    if (r.reaction_type === 'action_executed') {
+      const outcome = `run ${r.linked_id}, approval=${r.approval_status}, status=${r.status}`;
+      const request = detail.length <= CONTENT_TEXT_HEAD_CHARS
+        ? detail
+        : '[oversized request omitted]';
+      const reason = r.rejection_reason ? ` — rejection reason: ${JSON.stringify(r.rejection_reason)}` : '';
+      lines.push(`- Run ${date}: operation (${outcome})${reason} — requested: ${request}`);
+      continue;
+    }
     let decision = '';
     if (r.decision_action_key === 'agent_ask') {
       const proposal = r.decision_input as
@@ -136,8 +175,8 @@ export async function getPastReactionsSummary(
       if (context) {
         decision += ` | Context: ${context.slice(0, 600)}${context.length > 600 ? '…' : ''}`;
       }
-      const approval = String(r.decision_approval_status ?? '');
-      const status = String(r.decision_status ?? '');
+      const approval = String(r.approval_status ?? '');
+      const status = String(r.status ?? '');
       if (approval === 'approved' && status === 'completed') {
         const output = r.decision_output as
           | { answer?: Record<string, unknown> }
@@ -193,7 +232,7 @@ export function reactionScriptResultFields(
   const bytes = Buffer.byteLength(json, 'utf8');
   if (bytes > REACTION_RESULT_MAX_BYTES) return { result_omitted: { bytes } };
   // jsonb rejects NUL, and a failed insert would drop the whole log row.
-  return { result: stripNulDeep(JSON.parse(json)) };
+  return { result: toPgTextDeep(JSON.parse(json)) };
 }
 
 /**

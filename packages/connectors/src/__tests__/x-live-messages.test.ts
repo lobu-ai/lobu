@@ -249,7 +249,8 @@ function page(
 				try {
 					return { value: await evaluate(input.expression) };
 				} catch (error) {
-					return { exception: { description: String(error) } };
+					// Like the host: a page throw fails the evaluate step.
+					throw new Error(String(error));
 				}
 			}
 			throw new Error(`unexpected dispatch ${action}`);

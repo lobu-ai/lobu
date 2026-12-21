@@ -1,7 +1,6 @@
 import { Hono } from "hono";
-import { deriveAppPrincipalId } from "../auth/app-principal";
 import { mcpAuth } from "../auth/middleware";
-import { OAuthClientsStore } from "../auth/oauth/clients";
+import { connectedAppIdentity, OAuthClientsStore } from "../auth/oauth/clients";
 import { getDb, pgTextArray } from "../db/client";
 import type { Env } from "../index";
 import { revokeInMemoryMcpSessionsForClient } from "../mcp-handler";
@@ -243,15 +242,7 @@ routes.get("/", mcpAuth, async (c) => {
 				const lastSeenAt =
 					asTimestamp(metadata?.last_seen_at) ??
 					client.client_id_issued_at * 1000;
-				// Identity is what the client REGISTERED as. `clientInfo.name` is
-				// rewritten on every MCP `initialize` and names the process
-				// driving the connection, not the app — an Owletto Mac build
-				// driven by the Claude Code SDK reports `claude-code`. Letting it
-				// win renamed every row on prod (19/19 mismatched, 2026-07-30).
-				// It stays available as `drivenBy`, which is a real question.
-				const registeredName = asNonEmptyString(client.client_name);
-				const drivenBy = asNonEmptyString(clientInfo?.name);
-				const title = registeredName || drivenBy;
+				const { title, drivenBy, appKey, connected } = connectedAppIdentity(client);
 				const softwareId = asNonEmptyString(client.software_id);
 				const linkedMemberSlug = client.owner_user_id
 					? memberEntitySlugs.get(client.owner_user_id)
@@ -262,14 +253,7 @@ routes.get("/", mcpAuth, async (c) => {
 					kind: "mcp" as const,
 					title,
 					drivenBy,
-					// The key this app's own policy rules are stored under.
-					appKey: deriveAppPrincipalId({
-						kind: "oauth",
-						clientId: client.client_id,
-						clientName: client.client_name,
-						authorizationGrantType: client.authorization_grant_type,
-						redirectUris: client.redirect_uris,
-					}),
+					appKey,
 					registrationGroupKey:
 						client.client_name && client.owner_user_id
 							? JSON.stringify([
@@ -280,8 +264,8 @@ routes.get("/", mcpAuth, async (c) => {
 							: client.client_id,
 					identifier: client.client_id,
 					platform: softwareId,
-					status: client.active_token_count > 0 ? "connected" : "disconnected",
-					authState: client.active_token_count > 0 ? "authorized" : "revoked",
+					status: connected ? "connected" : "disconnected",
+					authState: connected ? "authorized" : "revoked",
 					lastSeenAt,
 					userAgent:
 						typeof metadata?.last_user_agent === "string"
@@ -298,6 +282,10 @@ routes.get("/", mcpAuth, async (c) => {
 					linkedUserEntitySlug: linkedMemberSlug ?? null,
 					details: {
 						softwareVersion: client.software_version ?? null,
+						// How the app's newest grant here was issued. A device-login
+						// app reconnects by redoing its device login, a
+						// browser-redirect app from its own settings.
+						authorizationGrantType: client.authorization_grant_type,
 						redirectUris: client.redirect_uris,
 						activeTokenCount: client.active_token_count,
 						clientInfo,
@@ -491,20 +479,33 @@ routes.delete("/mcp/:clientId", mcpAuth, async (c) => {
 		}
 
 		// A registration can carry grants for several people, so scope the
-		// operation to the owner represented by this inventory row.
+		// operation to the owner represented by this inventory row. A
+		// registration with no live grant is left alone and not reported.
+		const revokedClientIds: string[] = [];
 		for (const id of targetIds) {
-			await clientsStore.revokeClientForOrganization(
-				id,
+			const outcome = await clientsStore.revokeConnectedClientForOrganization({
+				clientId: id,
 				organizationId,
-				target.owner_user_id,
-			);
+				userId: target.owner_user_id,
+			});
+			if (outcome !== "revoked") continue;
+			revokedClientIds.push(id);
 			await revokeInMemoryMcpSessionsForClient(
 				id,
 				organizationId,
 				target.owner_user_id,
 			);
 		}
-		return c.json({ success: true, revokedClientIds: targetIds });
+		if (revokedClientIds.length === 0) {
+			return c.json(
+				{
+					error: "This app is already disconnected. Remove it instead.",
+					code: "client_disconnected",
+				},
+				409,
+			);
+		}
+		return c.json({ success: true, revokedClientIds });
 	});
 });
 

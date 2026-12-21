@@ -16,8 +16,8 @@ import {
 } from "@lobu/connector-sdk";
 import {
   LINKEDIN_ALLOWED_ORIGINS,
-  LINKEDIN_LOGGED_OUT_ERROR,
   LINKEDIN_LOGGED_OUT_WHEN,
+  linkedInLoggedOutResult,
 } from "./linkedin-browser-script.js";
 
 type Row = Record<string, unknown>;
@@ -324,7 +324,7 @@ async function runAction(
     throw error;
   }
   const output = await run(requireBrowser(ctx));
-  if (!output) return { success: false, error: LINKEDIN_LOGGED_OUT_ERROR };
+  if (!output) return linkedInLoggedOutResult();
   return { success: true, output };
 }
 

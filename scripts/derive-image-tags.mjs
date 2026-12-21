@@ -10,6 +10,7 @@
  *   semver         version tag to publish ("" = none)
  *   is_stable      whether `latest` moves to this build
  *   should_publish whether the build jobs run at all
+ *   platforms      the per-platform build legs, as a matrix include list
  *
  * Lives here rather than inline in the workflow so the decision table has a
  * narrow unit-test path.
@@ -95,6 +96,57 @@ export function deriveImageTags({
   return { semver, is_stable, should_publish: true };
 }
 
+/**
+ * Each platform an image can be built for, with the GitHub-hosted runner that
+ * builds it natively. arm64 used to build under QEMU on the amd64 runner, and
+ * lobu-v28.0.0's emulated owletto build died there with SIGILL. amd64 keeps
+ * the unsuffixed cache scopes main pushes have always written, so the legs of
+ * a multi-platform run never evict each other's cache.
+ */
+const PLATFORM_LEGS = new Map([
+  ["linux/amd64", { arch: "amd64", runner: "ubuntu-24.04", cache_suffix: "" }],
+  [
+    "linux/arm64",
+    { arch: "arm64", runner: "ubuntu-24.04-arm", cache_suffix: "-arm64" },
+  ],
+]);
+
+/**
+ * Turn the workflow's comma-separated BUILD_PLATFORMS into one build leg per
+ * platform. amd64 is mandatory: every run publishes a deployment tag that
+ * Flux may roll onto amd64 prod, the image smokes run on amd64 runners, and
+ * the web source maps are exported from the amd64 leg.
+ *
+ * @param {string|undefined} platforms
+ * @returns {{platform: string, arch: string, runner: string, cache_suffix: string}[]}
+ * @throws on an empty list, an unsupported or repeated platform, or no amd64.
+ */
+export function derivePlatformLegs(platforms) {
+  const requested = String(platforms ?? "")
+    .split(",")
+    .map((platform) => platform.trim())
+    .filter(Boolean);
+  const legs = [];
+  for (const platform of requested) {
+    const leg = PLATFORM_LEGS.get(platform);
+    if (!leg) {
+      throw new Error(
+        `unsupported build platform '${platform}'; supported: ${[...PLATFORM_LEGS.keys()].join(", ")}.`
+      );
+    }
+    if (legs.some((existing) => existing.platform === platform)) {
+      throw new Error(`build platform '${platform}' is listed twice.`);
+    }
+    legs.push({ platform, ...leg });
+  }
+  if (!legs.some((leg) => leg.platform === "linux/amd64")) {
+    throw new Error(
+      `build platforms '${platforms ?? ""}' must include linux/amd64.`
+    );
+  }
+  return legs;
+}
+
 /** True when this file was run directly rather than imported. */
 function isMainModule() {
   try {
@@ -118,6 +170,7 @@ function isMainModule() {
 if (process.argv[1] && isMainModule()) {
   let result;
   let tag;
+  let legs;
   try {
     result = deriveImageTags({
       eventName: process.env.EVENT_NAME,
@@ -130,6 +183,7 @@ if (process.argv[1] && isMainModule()) {
       now: new Date(),
       runNumber: process.env.RUN_NUMBER,
     });
+    legs = derivePlatformLegs(process.env.BUILD_PLATFORMS);
   } catch (error) {
     console.error(`::error::${error.message}`);
     process.exit(1);
@@ -139,6 +193,7 @@ if (process.argv[1] && isMainModule()) {
     `semver=${result.semver}`,
     `is_stable=${result.is_stable}`,
     `should_publish=${result.should_publish}`,
+    `platforms=${JSON.stringify(legs)}`,
   ];
   console.log(lines.join("\n"));
   if (process.env.GITHUB_OUTPUT) {

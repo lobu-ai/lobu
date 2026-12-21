@@ -39,11 +39,14 @@ export function dependencyUnavailableFailure(
 
 export function parseDependencyUnavailableError(
   value: string | null | undefined
-): { reason: string; message: string } | null {
+): { reason: string; message: string; code: ToolErrorCode | null } | null {
   if (!value?.startsWith(PREFIX)) return null;
   const end = value.indexOf("] ", PREFIX.length);
   if (end < 0) return null;
   const reason = value.slice(PREFIX.length, end).trim();
   if (!reason) return null;
-  return { reason, message: value.slice(end + 2) };
+  const code = Object.hasOwn(REASON_CODES, reason)
+    ? REASON_CODES[reason as keyof typeof REASON_CODES]
+    : null;
+  return { reason, message: value.slice(end + 2), code };
 }

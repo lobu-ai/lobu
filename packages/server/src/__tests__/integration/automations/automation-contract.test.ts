@@ -8,7 +8,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { generateSecureToken, hashToken } from "../../../auth/oauth/utils";
 import type { DbClient } from "../../../db/client";
 import { getDb } from "../../../db/client";
@@ -33,6 +33,7 @@ import {
 	sweepStaleAutomationRuns,
 } from "../../../automations/automation";
 import { advanceAutomationSchedule } from "../../../automations/schedule-cursor";
+import { automationReactionIdempotencyKey } from "../../../automations/reaction-enqueue";
 import { runAutomationReactionTask } from "../../../automations/reaction-task";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
@@ -434,6 +435,95 @@ describe("automation contract", () => {
 				(a, b) => a - b
 			)
 		);
+	});
+
+	it("bounds an agent-chosen arrival range at a datetime's instant and keeps a date's whole day", async () => {
+		const { workspace, api, entityId, automationId } =
+			await createAutomatedAutomation();
+
+		// All stored on one UTC day: the requested range selects `created_at`.
+		const stored: Record<string, number> = {};
+		for (const [key, at] of [
+			["early", "2026-01-02T09:00:00.000Z"],
+			["inside", "2026-01-02T11:00:00.000Z"],
+			["atUntil", "2026-01-02T12:00:00.000Z"],
+			["late", "2026-01-02T15:00:00.000Z"],
+		] as const) {
+			stored[key] = (
+				await createTestEvent({
+					entity_id: entityId,
+					organization_id: workspace.org.id,
+					content: `Arrival ${key}`,
+					occurred_at: new Date(at),
+					created_at: new Date(at),
+				})
+			).id;
+		}
+
+		type Preview = {
+			window_start: string;
+			window_end: string;
+			content: Array<{ id: number }>;
+		};
+		const instants = (await api.knowledge.read({
+			automation_id: automationId,
+			since: "2026-01-02T10:00:00.000Z",
+			until: "2026-01-02T12:00:00.000Z",
+			limit: 50,
+		})) as Preview;
+		expect(instants.window_start).toBe("2026-01-02T10:00:00.000Z");
+		// `until` is inclusive, so the exclusive end is the millisecond after it.
+		expect(instants.window_end).toBe("2026-01-02T12:00:00.001Z");
+		expect(new Set(instants.content.map((item) => Number(item.id)))).toEqual(
+			new Set([stored.inside, stored.atUntil])
+		);
+
+		const day = (await api.knowledge.read({
+			automation_id: automationId,
+			since: "2026-01-02",
+			until: "2026-01-02",
+			limit: 50,
+		})) as Preview;
+		expect(day.window_start).toBe("2026-01-02T00:00:00.000Z");
+		expect(day.window_end).toBe("2026-01-03T00:00:00.000Z");
+		expect(new Set(day.content.map((item) => Number(item.id)))).toEqual(
+			new Set(Object.values(stored))
+		);
+	});
+
+	it("filters Automation windows by a datetime at its instant", async () => {
+		const { sql, workspace, api, automationId } =
+			await createAutomatedAutomation();
+		await sql`
+      INSERT INTO runs (
+        organization_id, run_type, automation_id, status, outcome,
+        approved_input, action_output, run_metadata, created_at, completed_at
+      ) VALUES (
+        ${workspace.org.id}, 'automation', ${automationId}, 'completed', 'scoreable',
+        ${sql.json({
+					window_start: "2026-01-02T10:00:00.000Z",
+					window_end: "2026-01-02T12:00:00.000Z",
+				})},
+        ${sql.json({ summary: "Late-morning window" })},
+        ${sql.json({ content_analyzed: 0 })}, NOW(), NOW()
+      )
+    `;
+		const windowCount = async (range: Record<string, string>) =>
+			(
+				(await api.automations.get({
+					automation_id: String(automationId),
+					...range,
+				})) as { windows: unknown[] }
+			).windows.length;
+
+		// Datetimes before the window opens or after it closes exclude it, even
+		// on the same UTC day.
+		expect(await windowCount({ content_until: "2026-01-02T09:00:00.000Z" })).toBe(0);
+		expect(await windowCount({ content_since: "2026-01-02T13:00:00.000Z" })).toBe(0);
+		// That day as a date overlaps it.
+		expect(
+			await windowCount({ content_since: "2026-01-02", content_until: "2026-01-02" })
+		).toBe(1);
 	});
 
 	it("links exact signed content IDs and a successful manual window resumes an auto-pause", async () => {
@@ -1195,7 +1285,113 @@ describe("automation contract", () => {
 			expect(dupeJson.idempotent).toBe(true);
 		});
 
-		it.each(["HTTP 429", "Claude weekly limit"])("complete-automation endpoint attributes %s to the provider and moves to the next tick", async (providerFailure) => {
+		it.each([
+			{ code: "PROVIDER_QUOTA_EXHAUSTED", error: "Provider declined the request", retry: true },
+			{ code: undefined, error: "You've hit your session limit · resets 7pm (Europe/London)", retry: true },
+			{ code: "PROVIDER_AUTH", error: "429 Limit Exhausted", retry: false },
+			{ code: "PROVIDER_QUOTA_EXHAUSTED", error: "Quota exhausted", retry: false, repin: true },
+		])("reissues only the quota-rejected device window ($error)", async ({ code, error, retry, repin }) => {
+			const { sql, dbClient, workspace, automationId, api, entityId } = await createAutomatedAutomation();
+			await api.automations.setReactionScript({
+				automation_id: String(automationId),
+				reaction_script: "export default async function reaction() { return { ok: true }; }",
+			});
+			const workerId = "device-quota";
+			const { token } = await createWorkerPat(workspace.users.owner.id, workspace.org.id, workerId);
+			const [device] = await sql`
+        INSERT INTO device_workers (user_id, worker_id, organization_id, platform, capabilities)
+        VALUES (${workspace.users.owner.id}, ${workerId}, ${workspace.org.id}, 'macos', '{}'::jsonb)
+        RETURNING id
+      `;
+			await sql`
+        UPDATE automations SET device_worker_id = ${device.id}, agent_kind = 'claude-code',
+          next_window_start = date_trunc('milliseconds', now() - interval '3 hours')
+        WHERE id = ${automationId}
+      `;
+			const tick = () => materializeDueAutomationRuns({} as Env, dbClient, automationId);
+			const claim = async () => {
+				const response = await post("/api/workers/poll", {
+					token, body: { worker_id: workerId, agent_kinds: ["claude-code", "pi"], capabilities: {} },
+				});
+				expect(response.status).toBe(200);
+				const job = await response.json();
+				expect(job.run_type).toBe("automation");
+				return job.run_id as number;
+			};
+			// Move the settled horizon without racing the wall clock.
+			vi.stubEnv("AUTOMATION_ARRIVAL_SETTLE_MS", "3600000");
+			try {
+				expect((await tick()).runsCreated).toBe(1);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+			const first = await claim();
+			const [original] = await sql`SELECT approved_input FROM runs WHERE id = ${first}`;
+			const { window_start, window_end } = original.approved_input;
+			const report = () => post(`/api/workers/me/runs/${first}/complete-automation`, {
+				token, body: { worker_id: workerId, error, error_code: code, exit_reason: "error_message" },
+			});
+			expect(await (await report()).json()).toMatchObject({ status: "failed" });
+			expect((await tick()).runsCreated).toBe(0);
+			await createTestEvent({
+				entity_id: entityId, organization_id: workspace.org.id, content: "Arrived during the wait",
+				created_at: new Date(new Date(window_end).getTime() + 1000),
+			});
+			await sql`UPDATE automations SET next_run_at = now() - interval '1 minute' WHERE id = ${automationId}`;
+			if (repin) await sql`UPDATE automations SET agent_kind = 'pi' WHERE id = ${automationId}`;
+			if (retry) {
+				// When a widened freshness budget temporarily excludes the old end,
+				// a smaller claim would strand the rest of the original work.
+				vi.stubEnv("AUTOMATION_ARRIVAL_SETTLE_MS", "7200000");
+				try {
+					expect((await tick()).runsCreated).toBe(0);
+				} finally {
+					vi.unstubAllEnvs();
+				}
+			}
+			const ticks = await Promise.all([tick(), tick()]);
+			expect(ticks[0].runsCreated + ticks[1].runsCreated).toBe(1);
+			const second = await claim();
+			expect(second).not.toBe(first);
+			const read = async (run_id: number) => await api.knowledge.read({ automation_id: automationId, run_id }) as {
+				window_start: string; window_end: string; window_token: string;
+			};
+			const window = await read(second);
+			expect(window.window_start).toBe(window_start);
+			if (!retry) {
+				expect(Date.parse(window.window_end)).toBeGreaterThan(Date.parse(window_end));
+				return;
+			}
+			expect(window.window_end).toBe(window_end);
+			expect(await (await report()).json()).toMatchObject({ status: "failed", idempotent: true });
+			const complete = (run_id: number, window_token = window.window_token) => api.automations.completeWindow({
+				automation_id: String(automationId), run_id, window_token,
+				extracted_data: { summary: "Recovered" },
+			});
+			const stale = await generateWindowToken({
+				automation_id: automationId, run_id: first, window_start, window_end, content_count: 0, content_ids: [],
+			}, { JWT_SECRET: "test-jwt-secret-for-testing-only" } as Env);
+			await expect(complete(first, stale)).rejects.toThrow();
+			await expect(complete(second, stale)).rejects.toThrow();
+			expect(await complete(second)).toMatchObject({ run_id: second });
+			expect(await complete(second)).toMatchObject({ run_id: second });
+			const effects = await sql`
+        SELECT id FROM runs WHERE organization_id = ${workspace.org.id}
+          AND run_type = 'task' AND idempotency_key = ${automationReactionIdempotencyKey(second)}
+      `;
+			expect(effects).toHaveLength(1);
+			const [progress] = await sql`
+        SELECT next_window_start, consecutive_scheduled_failures FROM automations WHERE id = ${automationId}
+      `;
+			expect(new Date(progress.next_window_start).toISOString()).toBe(window_end);
+			expect(Number(progress.consecutive_scheduled_failures)).toBe(0);
+			expect((await tick()).runsCreated).toBe(1);
+			const remainder = await read(await claim());
+			expect(remainder.window_start).toBe(window_end);
+			expect(Date.parse(remainder.window_end)).toBeGreaterThan(Date.parse(window_end));
+		});
+
+		it.each(["HTTP 429", "Claude weekly limit", "typed adapter failure"])("complete-automation endpoint attributes %s to the provider and moves to the next tick", async (providerFailure) => {
 			const { sql, dbClient, workspace, automationId, agent } =
 				await createAutomatedAutomation();
 			const { windowStart, windowEnd } = await computePendingWindow(dbClient, automationId);
@@ -1225,10 +1421,16 @@ describe("automation contract", () => {
 				.toISOString()
 				.replace("T", " ")
 				.replace(/\.\d{3}Z$/, "");
+			// The typed case's wording matches no provider pattern on purpose: the
+			// code the device's adapter reported must decide the outcome alone.
+			const typed = providerFailure === "typed adapter failure";
 			const error = providerFailure === "HTTP 429"
 				? `429 Limit Exhausted. Your limit will reset at ${providerReset}`
-				: "Internal error: You've hit your weekly limit · resets Nov 8 at 5pm (Europe/London)\nError: Query closed before response received";
+				: typed
+					? "You've hit your Sonnet limit · resets 6:30am (Europe/London)"
+					: "Internal error: You've hit your weekly limit · resets Nov 8 at 5pm (Europe/London)\nError: Query closed before response received";
 			const exitCode = providerFailure === "HTTP 429" ? 127 : null;
+			const exitReason = typed ? "error_message" : "crash";
 			const tickBefore = new Date(nextRunAt("0 9 * * *", new Date())).getTime();
 			const response = await post(
 				`/api/workers/me/runs/${queued.runId}/complete-automation`,
@@ -1236,8 +1438,9 @@ describe("automation contract", () => {
 					body: {
 						worker_id: workerId,
 						error,
+						...(typed ? { error_code: "PROVIDER_QUOTA_EXHAUSTED" } : {}),
 						duration_ms: 12,
-						exit_reason: "crash",
+						exit_reason: exitReason,
 						exit_code: exitCode,
 					},
 				}
@@ -1257,7 +1460,7 @@ describe("automation contract", () => {
 			expect(run.action_output).toBeNull();
 			expect(run.exit_code).toBe(exitCode);
 			expect(run.exit_signal).toBeNull();
-			expect(String(run.exit_reason)).toBe("crash");
+			expect(String(run.exit_reason)).toBe(exitReason);
 
 
 			// Lobu does not infer the provider's reset: the cursor moves to the

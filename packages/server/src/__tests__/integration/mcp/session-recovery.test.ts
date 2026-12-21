@@ -50,7 +50,7 @@ describe('MCP session recovery', () => {
   });
 
   /** Initialize a session and return its id (does the notifications/initialized handshake). */
-  async function initSession(opts: { token?: string; orgSlug?: string }): Promise<string> {
+  async function initSession(opts: { token?: string; orgSlug?: string; clientName?: string }): Promise<string> {
     const path = opts.orgSlug ? `/mcp/${opts.orgSlug}` : '/mcp';
     const res = await post(path, {
       body: {
@@ -60,7 +60,7 @@ describe('MCP session recovery', () => {
         params: {
           protocolVersion: '2025-03-26',
           capabilities: {},
-          clientInfo: { name: 'lobu-test', version: '1.0' },
+          clientInfo: { name: opts.clientName ?? 'lobu-test', version: '1.0' },
         },
       },
       token: opts.token,
@@ -122,6 +122,52 @@ describe('MCP session recovery', () => {
     const body = await res.json();
     expect(body.error).toBeUndefined();
     expect(body.result?.tools?.length).toBeGreaterThan(0);
+  });
+
+  it('answers a scope denial the way the initializing client was answered, on every replica', async () => {
+    // One OAuth client and token: only the name each session initialized with differs.
+    const { token } = await createTestAccessToken(user.id, org.id, client.client_id, { scope: 'mcp:read' });
+    const opts = { token, orgSlug: org.slug };
+    const chatgpt = await initSession({ ...opts, clientName: 'ChatGPT' });
+    const unnamed = await initSession({ ...opts, clientName: '' });
+    const ordinary = await initSession(opts);
+
+    async function expectDenial(sessionId: string, status: 200 | 403) {
+      const res = await post(`/mcp/${org.slug}`, {
+        token,
+        headers: { 'mcp-session-id': sessionId },
+        body: {
+          jsonrpc: '2.0', id: 'save', method: 'tools/call',
+          params: { name: 'save_memory', arguments: { content: 'scope probe' } },
+        },
+      });
+      expect(res.status).toBe(status);
+      expect(res.headers.get('mcp-session-id')).toBe(sessionId);
+      const challenge = res.headers.get('www-authenticate');
+      if (status === 403) {
+        expect(challenge).toContain('error="insufficient_scope"');
+        expect(challenge).toContain('scope="mcp:read mcp:write profile:read"');
+      } else {
+        expect(challenge).toBeNull();
+      }
+      const body = await res.json();
+      expect(body.id).toBe('save');
+      expect(body.result.isError).toBe(true);
+      expect(body.result._meta['mcp/www_authenticate'][0]).toContain('mcp:write');
+    }
+
+    // Live, after a replica hop, and after a second hop.
+    for (const hop of [0, 1, 2]) {
+      if (hop > 0) clearInMemoryMcpSessionsForTests();
+      await expectDenial(chatgpt, 200);
+      await expectDenial(unnamed, 200);
+      await expectDenial(ordinary, 403);
+    }
+
+    // A row written by a replica on the previous release holds the column default.
+    await getTestDb()`UPDATE mcp_sessions SET tool_level_auth = DEFAULT WHERE session_id = ${ordinary}`;
+    clearInMemoryMcpSessionsForTests();
+    await expectDenial(ordinary, 200);
   });
 
   it('does not resurrect a row revoked while another replica is recovering it', async () => {

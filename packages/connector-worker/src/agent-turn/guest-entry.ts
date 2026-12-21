@@ -89,7 +89,9 @@ async function callMcpTool(
   timeoutMs = TOOL_CALL_TIMEOUT_MS,
   supportsImages = true,
   imageBudget?: ToolImageBudget,
-  inputRunId?: number
+  inputRunId?: number,
+  /** Ask for the raw JSON result whatever the tool. */
+  rawJson = false
 ): Promise<ToolResult> {
   const url = `${gatewayUrl}/mcp/${encodeURIComponent(tool.mcpId)}/tools/${encodeURIComponent(tool.name)}`;
   let response: Response;
@@ -102,7 +104,7 @@ async function callMcpTool(
         // A retrieval result is summarised into the tool trace from its
         // structured body; capture validates the save receipt. The gateway
         // renders markdown unless asked.
-        ...(isRetrievalTool(tool.name) || tool.name === 'save_memory' ? { 'x-mcp-format': 'json' } : {}),
+        ...(rawJson || isRetrievalTool(tool.name) || tool.name === 'save_memory' ? { 'x-mcp-format': 'json' } : {}),
         // The steered input this call answers. The gateway verifies it against
         // the turn's stored inputs before a write keys on its message; absent
         // means the turn's own (owner) input.
@@ -409,7 +411,14 @@ export async function runAgentTurn(
               credential,
               { mcpId, name: toolName, description: '', inputSchema: {} },
               args,
-              options?.timeoutMs
+              options?.timeoutMs,
+              undefined,
+              undefined,
+              undefined,
+              // The hooks parse every result. The gateway's REST route returns
+              // only `content`, so a tool that renders markdown by default
+              // (read_knowledge) must be asked for JSON.
+              true
             ).then((result) => ({ ...result, content: [{ type: 'text' as const, text: joinText(result.content) }] })),
           logger: guestLogger,
         })
@@ -559,7 +568,11 @@ export async function runAgentTurn(
     // attachment. Awaited rather than fired: a turn that starts before its
     // files exist would report them missing.
     if (built.workspace && built.canReadFiles) await seedWorkspace(built.workspace, input);
-    const recalled = memory ? await memory.recall(input.userMessage, agent.state.messages) : '';
+    // The producer's query when it stated one (an empty one skips recall),
+    // else what the person said.
+    const recalled = memory
+      ? await memory.recall(input.memory?.recallQuery ?? input.userMessage, agent.state.messages)
+      : '';
     transientContext = [
       recalled,
       input.ephemeralContext?.trim()
@@ -803,7 +816,9 @@ export async function runAgentTurn(
     // and memory would silently stop accumulating for every agent on this lane.
     // A failed turn still fires the hook — with its error, which is how the
     // plugin knows not to save a broken exchange.
-    if (memory) {
+    // A producer-supplied recall query identifies an Automation dispatch.
+    // Its user-role message contains generated instructions and source data.
+    if (memory && input.memory?.recallQuery === undefined) {
       // Compaction may remove the current user from model context. The native
       // branch still owns the completed exchange the memory hook must capture.
       const messages = session.sessionManager.getBranch().flatMap((entry) => entry.type === 'message' ? [entry.message] : []);

@@ -234,7 +234,7 @@ export type SearchMemoryResponses = {
       occurred_at: string | null;
       similarity?: number;
       /**
-       * Content ranking score, highest first: 0.4 x text relevance + 0.6 x vector similarity (text relevance alone when the query has no embedding). May be negative. Exact ID matches score 1; unranked listings score 0.
+       * Content ranking score, highest first: 0.7 x text relevance + 0.3 x vector similarity (text relevance alone when the query has no embedding). May be negative. Exact ID matches score 1; unranked listings score 0.
        */
       match_score: number;
       entity_ids: Array<number>;
@@ -323,6 +323,14 @@ export type SearchMemoryResponses = {
          * The pending count is a lower bound when true.
          */
         semantic_pending_capped?: boolean;
+        /**
+         * Number of result items this workspace search produced across entity matches, content and conversation messages.
+         */
+        hits_found?: number;
+        /**
+         * Number of items in the merged response that came from this workspace; an item merged from several workspaces counts for each.
+         */
+        hits_returned?: number;
       }>;
     };
     discovery_status?: "not_found" | "complete" | "discovering";
@@ -341,7 +349,7 @@ export type SearchMemoryResponse =
 export type SaveMemoryData = {
   body: {
     /**
-     * Records this content is about. Each entry is a record id, or { name } with the record's exact full name. A name links only when exactly one record in this workspace has that name; otherwise it is returned in `unlinked` and the content is still saved. Reference only records the content is substantially about, at most 20 names. Omit for org-scoped content.
+     * Records this content is about. Each entry is a record id, or { name } with the record's exact full name. A name links only when exactly one record in this workspace has that name; otherwise it is returned in `unlinked` and the content is still saved. Reference only records the content is substantially about, at most 20 names. Omit for org-scoped content. Lobu also links each save to your own member record when you have one in this workspace, so the result's `entity_ids` can include a record you did not pass.
      */
     entity_ids?: Array<
       | number
@@ -365,7 +373,7 @@ export type SaveMemoryData = {
      */
     author?: string;
     /**
-     * Semantic type (e.g. note, summary, decision, identity, observation). Preferred.
+     * Must be a kind this workspace accepts: the built-in memory kinds are note, fact, decision, preference, identity, observation, summary, todo and event, and by default other values are rejected unless the workspace or a linked record's type registers them. Omit to save a note.
      */
     semantic_type?: string;
     /**
@@ -513,11 +521,11 @@ export type SearchSdkData = {
      */
     title?: string;
     /**
-     * SDK method or runtime-helper discovery query. Use a namespace (e.g. 'automations'), one or more dotted paths separated by whitespace (e.g. 'automations.create ctx.sleep'), an optional client. prefix, or free text. Pass mode='read' for query_sdk-safe methods only; omit mode for your full run_sdk tier. Namespaces: agents, authProfiles, automations, catalog, classifiers, connections, conversations, ctx, devices, entities, entitySchema, feeds, inferenceProviders, knowledge, metrics, notifications, operations, organizations, schedules, skills, views.
+     * Method name, namespace, space-separated method paths or free text.
      */
     query: string;
     /**
-     * Filter results to match query_sdk ('read') or run_sdk ('full', default).
+     * Access filter. Defaults to full.
      */
     mode?: "read" | "full";
     /**
@@ -591,7 +599,7 @@ export type SearchSdkResponse = SearchSdkResponses[keyof SearchSdkResponses];
 export type QuerySdkData = {
   body: {
     /**
-     * TypeScript source. Must `export default async (ctx, client) => { ... }` — `ctx` is `{ organization_id, user_id, mode, files, sleep(ms), fail(message) }`, where `await ctx.sleep(ms)` provides a bounded, abort-aware 0–30000ms retry delay; Node/browser globals such as process, setTimeout, structuredClone, and TextEncoder are unavailable. `ctx.fail(message)` ends the script with a non-retryable VALIDATION error even if caught; use it for permanent configuration errors. `client` is the ClientSDK. Bare OAuth has organization_id=null: first select const workspace = await client.org(target) for workspace methods, unless the session has a single granted workspace, where they run in it on the root client; account discovery and conversation titles work on the root client. The script's return value comes back as `return_value`; return it only for computed results and bounded samples. For bulk data prefer `client.query` / `query_sql` or paginated SDK reads — a return over the output cap is replaced by a `return_value_preview` head and a `return_truncated` report instead of shipping the full set to the model. Use `search_sdk` to discover SDK methods. Keep batches small, measure elapsed time, and adjust batch size to reserve time for saving progress and cleanup before the deadline. Return partial results with a continuation cursor deliberately before expiry. Await every SDK call; parallelize only independent work and limit contention on the same device. For long device operations, use `run_sdk` with `operations.execute({ ..., background: true, idempotency_key })`, return the durable run_id, and read `operations.getRun(run_id)` in a later invocation instead of sleeping in a polling loop. Prefer browser readiness checks to fixed waits. Timeout or cancellation ends the script as a failure even if caught; it does not roll back completed writes or prove external work stopped.
+     * TypeScript source exporting a default async function (ctx, client). The SDK client is permission-scoped. On multi-workspace grants, client.org(workspace) selects a target. Context includes organization_id, user_id, mode, ctx.sleep(ms) (0–30000 ms) and ctx.fail(message). Results use return_value or return_value_preview for truncated output.
      */
     script: string;
     /**
@@ -599,7 +607,7 @@ export type QuerySdkData = {
      */
     timeout_ms?: number;
     /**
-     * Human-friendly heading for this result (e.g. "Companies missing a domain"). In run_sdk, it also labels browser tab groups opened by the script. The UI shows it above the execution status and on this call in the activity feed; without it the result card has no subject line and the feed reads only the tool name. Set it whenever a person will read the result.
+     * Short activity heading displayed with the result.
      */
     title?: string;
   };
@@ -751,15 +759,15 @@ export type QuerySdkResponse = QuerySdkResponses[keyof QuerySdkResponses];
 export type QuerySqlData = {
   body: {
     /**
-     * Human-friendly heading for this result (e.g. "Recent support tickets"). The UI shows it on the result summary and on this call in the activity feed. Set it whenever a person will read the result.
+     * Short activity heading displayed with the result.
      */
     title?: string;
     /**
-     * Base SELECT query. With no connection, table references are scoped to your organization. Discover queryable tables and column types with information_schema.tables and information_schema.columns. ORDER BY, LIMIT and window functions are supported inside the query; pagination and sort are added outside it via sort_by, limit and offset.
+     * Read-only SELECT statement without positional parameters. Internal connections, feeds and entities include soft-deleted rows. Pagination and sorting apply outside the query.
      */
     sql: string;
     /**
-     * Run-bound Automation window_token. Select stored event versions as of its window end, applying its arrival bounds, entity scope and self-output exclusion. Use the latest page token after lease renewal. Current access checks still apply; not supported with connection pushdown.
+     * Current Automation window token for historical event versions within the authorized window. Incompatible with external connections.
      */
     window_token?: string;
     /**
@@ -767,11 +775,11 @@ export type QuerySqlData = {
      */
     connection?: string;
     /**
-     * Optional. Only honored on the unscoped `/mcp` endpoint with OAuth auth. Rejected for PAT auth, browser-session auth, and scoped `/mcp/{slug}` connections — re-connect to the target workspace instead.
+     * Granted target workspace for an unbound OAuth connection.
      */
     workspace?: string;
     /**
-     * Column name to sort by. Omit to return rows unordered (e.g. a view whose columns you don't know upfront).
+     * Optional result column for sorting.
      */
     sort_by?: string;
     /**
@@ -876,7 +884,7 @@ export type QuerySqlResponse = QuerySqlResponses[keyof QuerySqlResponses];
 export type RunSdkData = {
   body: {
     /**
-     * TypeScript source. Must `export default async (ctx, client) => { ... }` — `ctx` is `{ organization_id, user_id, mode, files, sleep(ms), fail(message) }`, where `await ctx.sleep(ms)` provides a bounded, abort-aware 0–30000ms retry delay; Node/browser globals such as process, setTimeout, structuredClone, and TextEncoder are unavailable. `ctx.fail(message)` ends the script with a non-retryable VALIDATION error even if caught; use it for permanent configuration errors. `client` is the ClientSDK. Bare OAuth has organization_id=null: first select const workspace = await client.org(target) for workspace methods, unless the session has a single granted workspace, where they run in it on the root client; account discovery and conversation titles work on the root client. The script's return value comes back as `return_value`; return it only for computed results and bounded samples. For bulk data prefer `client.query` / `query_sql` or paginated SDK reads — a return over the output cap is replaced by a `return_value_preview` head and a `return_truncated` report instead of shipping the full set to the model. Use `search_sdk` to discover SDK methods. Keep batches small, measure elapsed time, and adjust batch size to reserve time for saving progress and cleanup before the deadline. Return partial results with a continuation cursor deliberately before expiry. Await every SDK call; parallelize only independent work and limit contention on the same device. For long device operations, use `run_sdk` with `operations.execute({ ..., background: true, idempotency_key })`, return the durable run_id, and read `operations.getRun(run_id)` in a later invocation instead of sleeping in a polling loop. Prefer browser readiness checks to fixed waits. Timeout or cancellation ends the script as a failure even if caught; it does not roll back completed writes or prove external work stopped.
+     * TypeScript source exporting a default async function (ctx, client). The SDK client is permission-scoped. On multi-workspace grants, client.org(workspace) selects a target. Context includes organization_id, user_id, mode, ctx.sleep(ms) (0–30000 ms) and ctx.fail(message). Results use return_value or return_value_preview for truncated output.
      */
     script: string;
     /**
@@ -884,11 +892,11 @@ export type RunSdkData = {
      */
     timeout_ms?: number;
     /**
-     * Human-friendly heading for this result (e.g. "Companies missing a domain"). In run_sdk, it also labels browser tab groups opened by the script. The UI shows it above the execution status and on this call in the activity feed; without it the result card has no subject line and the feed reads only the tool name. Set it whenever a person will read the result.
+     * Short activity heading displayed with the result.
      */
     title?: string;
     /**
-     * Files supplied by the chat host. The server imports bytes before running the script; ctx.files contains reusable Lobu file references. Do not invent download URLs, file IDs, or local paths.
+     * Chat host files imported into workspace storage before execution. The script receives reusable file references in ctx.files.
      */
     files?: Array<{
       download_url: string;
@@ -897,7 +905,7 @@ export type RunSdkData = {
       file_name?: string;
     }>;
     /**
-     * Workspace slug or ID that will own attached files. Required with files on an account-scoped MCP connection, unless it has a single granted workspace. Files become ctx.files; pass a file directly to a connector field declaring x-lobu-file. Existing references need no re-upload.
+     * Workspace slug or ID for imported files. Required for uploads on an unbound account connection without a sole grant. Imported references are available in ctx.files.
      */
     file_workspace?: string;
     /**
@@ -5820,7 +5828,7 @@ export type NotifyData = {
          */
         body?: string;
         /**
-         * Who to notify. 'admins' (default): org admins/owners. 'all': all org members. Or an array of specific user IDs.
+         * Whose in-app inbox receives the notification. 'admins' (default): org admins/owners. 'all': all org members. Or an array of specific user IDs. Does not choose a chat destination.
          */
         recipients?: "admins" | "all" | Array<string>;
         /**
@@ -5840,7 +5848,7 @@ export type NotifyData = {
          */
         idempotency_key?: string;
         /**
-         * Connection ID for targeted delivery (e.g. Telegram bot connection). When set, notification is delivered through this specific bot connection.
+         * Chat connection to post through (e.g. a Slack or Telegram bot connection): the notification goes to the channels bound on it, and a connection with no bound channel posts nowhere. The sending Automation's `delivery_target`, when set, takes precedence. With neither, there is no chat post and recipients get the in-app inbox only.
          */
         connection_id?: string;
         /**
@@ -6313,7 +6321,7 @@ export type ManageAutomationsData = {
      */
     agent_kind?: "claude-code" | "codex" | "opencode" | "pi" | "agy" | null;
     /**
-     * [create/update] Strict bound chat channel for this Automation's notifications. Null clears it; omitted keeps the current destination on update.
+     * [create/update] Strict bound chat channel for this Automation's notifications. With null (the default) they reach the in-app inbox only, unless a send names its own `connection_id`. Null clears it; omitted keeps the current destination on update.
      */
     delivery_target?: null | {
       /**
@@ -6778,7 +6786,7 @@ export type GetAutomationData = {
      */
     content_since?: string;
     /**
-     * Filter windows until this date. Supports: ISO 8601 ("2025-01-31"), named aliases ("today", "yesterday"), or relative ("7d", "30d", "1m", "1y")
+     * Filter windows until this date. Supports: ISO 8601 ("2025-01-31"), named aliases ("today", "yesterday"), or relative ("7d", "30d", "1m", "1y"). A date or alias includes that whole UTC day; a full datetime ("2025-01-31T12:00:00Z") bounds at that exact instant.
      */
     content_until?: string;
     /**
@@ -7239,7 +7247,7 @@ export type ReadKnowledgeData = {
      */
     since?: string;
     /**
-     * Filter events published until this date. Supports: ISO 8601 ("2025-01-31"), named aliases ("today", "yesterday"), or relative ("7d", "30d", "1m", "1y"). When used with automation_id, also sets window_end in the generated token.
+     * Filter events published until this date. Supports: ISO 8601 ("2025-01-31"), named aliases ("today", "yesterday"), or relative ("7d", "30d", "1m", "1y"). A date or alias includes that whole UTC day; a full datetime ("2025-01-31T12:00:00Z") bounds at that exact instant. When used with automation_id, also sets window_end in the generated token.
      */
     until?: string;
     /**
@@ -7247,7 +7255,7 @@ export type ReadKnowledgeData = {
      */
     min_similarity?: number;
     /**
-     * Weight of vector similarity vs text rank in combined_score (0.0-1.0, default: 0.6). Higher values favor semantic match over keyword overlap. Only applies when a query and embeddings are both present.
+     * Weight of vector similarity vs text rank in combined_score (0.0-1.0, default: 0.3). Higher values favor semantic match over keyword overlap. Only applies when a query and embeddings are both present.
      */
     vector_weight?: number;
     /**
@@ -7301,15 +7309,15 @@ export type ReadKnowledgeData = {
      */
     engagement_max?: number;
     /**
-     * Sort content by: date (newest first) or score (cross-platform smart ranking). Search queries respect date sorting for chronological feed browsing; score sorting remains relevance-weighted. Default: score
+     * Sort content by: date (newest first), score (cross-platform smart ranking), or created (when Lobu stored the row; an edit stores a new version, so an edited item lists as new). Search queries respect date sorting for chronological feed browsing; score sorting remains relevance-weighted. created is for plain listings: it cannot be combined with query, content_ids, date cursors, include_superseded, automation_id, indexing_status, view, or record. Default: score
      */
-    sort_by?: "date" | "score";
+    sort_by?: "date" | "score" | "created";
     /**
      * Sort order: asc (ascending) or desc (descending). Default: desc
      */
     sort_order?: "asc" | "desc";
     /**
-     * Count every match for workspace listings/search (default: true; account activity reports page size). Pass false on an infinite feed to skip the exact count: `total` is then null and page.has_more is computed from one extra fetched row. Ignored by content_ids, include_superseded, and automation_id reads, which always count.
+     * Count every match of a listing or a date-sorted search (default: false). Without it `total` is null and page.has_more, computed from one extra fetched row, says whether another page exists. The exact count reads every match and can be slow on a large workspace. A relevance search (a query sorted by score, the default) does not count matches and rejects include_total: true; use page.has_more. Account activity reports its page size, pending reads count up to 10,000, and content_ids, include_superseded, and automation_id reads always count.
      */
     include_total?: boolean;
     /**
@@ -7957,13 +7965,13 @@ export type ManageViewsData = {
       }
     | {
         /**
-         * Read the workspace navigation: { revision, config, sections }. config is the stored document (null = automatic defaults), returned only to owner/admin callers with admin access; sections is what the sidebar renders for the caller.
+         * Read workspace navigation and landing pages. Returns { revision, config?, sections, publicHomeHref?, memberHomeHref? }. Only admins and owners with admin access receive config (null for automatic defaults). Sections are resolved for this caller. Only members receive a readable memberHomeHref.
          */
         action: "get_navigation";
       }
     | {
         /**
-         * Replace the workspace navigation document. Fails with 409 when expected_revision is stale.
+         * Replace workspace navigation, including optional memberHomeViewKey and publicHomeViewKey. Use workspace views that open without a scope. Fails with 400 for invalid targets or 409 for a stale expected_revision.
          */
         action: "set_navigation";
         /**
@@ -7979,6 +7987,10 @@ export type ManageViewsData = {
            * View key, e.g. 'pipeline'.
            */
           publicHomeViewKey?: string;
+          /**
+           * View key, e.g. 'pipeline'.
+           */
+          memberHomeViewKey?: string;
           sections: Array<{
             /**
              * Stable id, unique across the whole document (sections and items). It names the menu entry, not its destination: two entries may open the same page.
@@ -8190,6 +8202,26 @@ export type ManageViewsResponses = {
               | unknown
               | {
                   /**
+                   * Move one attached record with { entity_id, parent_id } and expected { parent_id }. Use null to move it to the top level. Both current and proposed parents must match the declaration.
+                   */
+                  reparents?: {
+                    entityType: string;
+                    parentEntityType: string;
+                  };
+                  /**
+                   * Link two attached workspace records with { from_entity_id, to_entity_id } or remove a manual link with { relationship_id }. Identity and authorization relationships are excluded.
+                   */
+                  changesLink?: {
+                    operation: "link" | "unlink";
+                    relationshipType: string;
+                    fromEntityType: string;
+                    toEntityType: string;
+                    /**
+                     * For a directed link, reject a path back to the source. Defaults to false.
+                     */
+                    acyclic?: boolean;
+                  };
+                  /**
                    * Patch allowed fields on one existing relationship; both endpoint types must appear in attach. Requires value { relationship_id, set } and matching expected keys.
                    */
                   updatesLink?: {
@@ -8316,6 +8348,26 @@ export type ManageViewsResponses = {
             [key: string]:
               | unknown
               | {
+                  /**
+                   * Move one attached record with { entity_id, parent_id } and expected { parent_id }. Use null to move it to the top level. Both current and proposed parents must match the declaration.
+                   */
+                  reparents?: {
+                    entityType: string;
+                    parentEntityType: string;
+                  };
+                  /**
+                   * Link two attached workspace records with { from_entity_id, to_entity_id } or remove a manual link with { relationship_id }. Identity and authorization relationships are excluded.
+                   */
+                  changesLink?: {
+                    operation: "link" | "unlink";
+                    relationshipType: string;
+                    fromEntityType: string;
+                    toEntityType: string;
+                    /**
+                     * For a directed link, reject a path back to the source. Defaults to false.
+                     */
+                    acyclic?: boolean;
+                  };
                   /**
                    * Patch allowed fields on one existing relationship; both endpoint types must appear in attach. Requires value { relationship_id, set } and matching expected keys.
                    */
@@ -8451,6 +8503,26 @@ export type ManageViewsResponses = {
               | unknown
               | {
                   /**
+                   * Move one attached record with { entity_id, parent_id } and expected { parent_id }. Use null to move it to the top level. Both current and proposed parents must match the declaration.
+                   */
+                  reparents?: {
+                    entityType: string;
+                    parentEntityType: string;
+                  };
+                  /**
+                   * Link two attached workspace records with { from_entity_id, to_entity_id } or remove a manual link with { relationship_id }. Identity and authorization relationships are excluded.
+                   */
+                  changesLink?: {
+                    operation: "link" | "unlink";
+                    relationshipType: string;
+                    fromEntityType: string;
+                    toEntityType: string;
+                    /**
+                     * For a directed link, reject a path back to the source. Defaults to false.
+                     */
+                    acyclic?: boolean;
+                  };
+                  /**
                    * Patch allowed fields on one existing relationship; both endpoint types must appear in attach. Requires value { relationship_id, set } and matching expected keys.
                    */
                   updatesLink?: {
@@ -8499,6 +8571,7 @@ export type ManageViewsResponses = {
     | {
         action: "get_navigation";
         publicHomeHref?: string;
+        memberHomeHref?: string;
         revision: number;
         config?: {
           schemaVersion: 1;
@@ -8506,6 +8579,10 @@ export type ManageViewsResponses = {
            * View key, e.g. 'pipeline'.
            */
           publicHomeViewKey?: string;
+          /**
+           * View key, e.g. 'pipeline'.
+           */
+          memberHomeViewKey?: string;
           sections: Array<{
             /**
              * Stable id, unique across the whole document (sections and items). It names the menu entry, not its destination: two entries may open the same page.
@@ -8624,6 +8701,10 @@ export type ManageViewsResponses = {
            * View key, e.g. 'pipeline'.
            */
           publicHomeViewKey?: string;
+          /**
+           * View key, e.g. 'pipeline'.
+           */
+          memberHomeViewKey?: string;
           sections: Array<{
             /**
              * Stable id, unique across the whole document (sections and items). It names the menu entry, not its destination: two entries may open the same page.

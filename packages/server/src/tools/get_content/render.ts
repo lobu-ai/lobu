@@ -13,6 +13,7 @@ import {
   eventArtifactBinding,
 } from '../../gateway/files/artifact-store';
 import { toNumberOrUndefined } from '../../utils/content-search/types';
+import { operationalTrailExclusionSql } from '../../utils/content-search/sql-fragments';
 import { resolveEntityRender } from '../../utils/default-entity-template';
 import { getConfiguredEmbeddingModel, indexingStatusSql } from '../../utils/embeddings';
 import { resolveEventKindData, resolveEventKindDefinition } from '../../utils/event-kind-validation';
@@ -249,6 +250,8 @@ export async function buildContentItems(opts: {
    * withheld by the same rule as the rows themselves.
    */
   readRestrictions: EntityReadRestrictions;
+  /** Apply the caller's access boundary to parent-context reads too. */
+  excludeOperationalTrail?: boolean;
   /** Status already checked by the same snapshot that selected every row. */
   indexingStatus?: IndexingStatus;
 }): Promise<ReadKnowledgeItem[]> {
@@ -260,6 +263,7 @@ export async function buildContentItems(opts: {
     baseUrl,
     includePrivateAttribution,
     readRestrictions,
+    excludeOperationalTrail = false,
     indexingStatus,
   } = opts;
 
@@ -352,6 +356,7 @@ export async function buildContentItems(opts: {
         WHERE p.origin_id = ANY($1::text[])
           AND p.organization_id = $2
           AND ${parentReadPolicy}
+          ${excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('p')}` : ''}
         LIMIT ${uniqueParentIds.length}
       `, parentParams)
       : Promise.resolve([] as Array<Record<string, unknown>>),

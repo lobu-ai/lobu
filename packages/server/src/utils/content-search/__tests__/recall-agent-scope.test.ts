@@ -58,12 +58,17 @@ describe('recall candidate routing', () => {
         approximate_candidate_search: true,
         agent_id: agentId,
       });
-      // Workspace-wide recall reads word statistics, tries substring admission
-      // twice (the fixture has no free slots), then runs keyword/vector recall.
-      const transactions = agentId ? [queries] : [
-        queries.slice(0, 4), queries.slice(4, 6), queries.slice(6, 8), queries.slice(8),
-      ];
-      expect(transactions.map((statements) => statements.length)).toEqual(agentId ? [4] : [4, 2, 2, 4]);
+      // Every transaction, including admission while saturated, must be
+      // bounded. The number of busy attempts depends on the time left.
+      const transactions: string[][] = [];
+      for (const query of queries) {
+        if (query.startsWith('SET LOCAL statement_timeout')) transactions.push([]);
+        transactions.at(-1)!.push(query);
+      }
+      if (!agentId) {
+        expect(transactions.length).toBeGreaterThan(2);
+        expect(transactions.slice(1, -1).every(statements => statements.length === 2)).toBe(true);
+      }
       const timeouts = transactions.map((statements) => {
         const timeoutMs = Number(/^SET LOCAL statement_timeout = (\d+)$/.exec(statements[0])?.[1]);
         expect(timeoutMs).toBeGreaterThan(0);

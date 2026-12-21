@@ -1,7 +1,7 @@
-# review-skip.sh — safe-class diff classifier for the cross-harness review.
+# review-skip.sh — safe-class diff classifier for the independent review.
 # shellcheck shell=bash
 #
-# REVIEWER_MODE=light (default) skips the cross-harness reviewer when the diff
+# REVIEWER_MODE=light (default) skips the independent reviewer when the diff
 # contains only inert docs or small changes where an independent LLM review
 # adds near-zero signal: snapshots, exact renames between safe-class paths, additive-only
 # test changes, exact model-literal swaps in lobu.config.ts, or a pure
@@ -11,8 +11,8 @@
 #
 # The classifier is deterministic and path-gated. The driving agent may only
 # escalate (REVIEWER_MODE=full), never skip on self-assessed confidence: the
-# whole point of the cross-harness review is independence from the authoring
-# model's blind spots, and confidence is anti-correlated with exactly those.
+# whole point of the independent review is a fresh session that did not write
+# the change, and the author's confidence is anti-correlated with its blind spots.
 
 # Output contract read by review.sh and the tests.
 # shellcheck disable=SC2034
@@ -104,7 +104,7 @@ review_skip_is_test_path() {
 }
 
 # review_classify_diff <base> [head|worktree]
-# Returns 0 when the cross-harness review may be skipped, setting
+# Returns 0 when the independent review may be skipped, setting
 # REVIEW_SKIP_REASON; returns 1 when the full review is required.
 review_classify_diff() {
   local base="$1" scope="${2:-head}" merge_base diff_spec total changed_paths status p1 p2 path

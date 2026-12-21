@@ -43,7 +43,13 @@ describe('search_memory recall collapses identical content', () => {
   const ids: Record<string, number> = {};
   const repeatedIds: number[] = [];
 
-  async function seed(key: string, title: string | null, content: string | null, embedding: number[]) {
+  async function seed(
+    key: string,
+    title: string | null,
+    content: string | null,
+    embedding: number[],
+    sourceUrl?: string
+  ) {
     const inserted = await insertEvent(
       {
         entityIds: [entityId],
@@ -51,6 +57,7 @@ describe('search_memory recall collapses identical content', () => {
         originId: `recall-dedupe-${key}`,
         title,
         content,
+        sourceUrl,
         occurredAt: new Date('2026-01-01T00:00:00Z'),
         semanticType: 'content',
         originType: 'content',
@@ -96,10 +103,11 @@ describe('search_memory recall collapses identical content', () => {
     });
     connectionId = connection.id;
 
-    // Eight copies of one notice, each its own source item, all the best match.
+    // Eight copies of one notice, each its own source item, all the best match
+    // on both the vector and the keyword side, so the order holds at any blend.
     for (let i = 0; i < 8; i++) {
       repeatedIds.push(
-        await seed(`repeated-${i}`, 'Repeated notice', 'Corvidane sync paused after failures.', vec({ 0: 1 }))
+        await seed(`repeated-${i}`, 'Corvidane notice', 'Corvidane sync paused: corvidane failures.', vec({ 0: 1 }))
       );
     }
     // Same title, different text: distinct content that must both survive.
@@ -141,11 +149,9 @@ describe('search_memory recall collapses identical content', () => {
   });
 
   it.each([
-    { withEmbedding: true, includeTotal: true },
-    { withEmbedding: true, includeTotal: false },
-    { withEmbedding: false, includeTotal: true },
-    { withEmbedding: false, includeTotal: false },
-  ])('collapses identical content with %j', async ({ withEmbedding, includeTotal }) => {
+    { withEmbedding: true },
+    { withEmbedding: false },
+  ])('collapses identical content with %j', async ({ withEmbedding }) => {
     const result = await searchContentByText('corvidane', {
       read_restrictions: [],
       organization_id: orgId,
@@ -153,10 +159,10 @@ describe('search_memory recall collapses identical content', () => {
       limit: 5,
       approximate_candidate_search: true,
       collapse_identical_content: true,
-      include_total: includeTotal,
       ...(withEmbedding && { query_embedding: vec({ 0: 1 }) }),
     });
-    expect(result.total).toBe(includeTotal ? 12 : null);
+    // A score search never counts, so recall never pays for a total.
+    expect(result.total).toBeNull();
     const resultIds = result.content.map((row) => Number(row.id));
     if (withEmbedding) {
       expectDistinctTop(resultIds);
@@ -224,6 +230,34 @@ describe('search_memory recall collapses identical content', () => {
       limit: 10,
     });
     expect(result.content.map((row) => Number(row.id)).sort()).toEqual(expectedIds.sort());
+  });
+
+  it('collapses text-less rows that share a title and a link', async () => {
+    const page = 'https://example.com/heron';
+    const copies = await Promise.all([
+      seed('link-copy-a', 'Heron', null, vec({ 8: 1 }), page),
+      seed('link-copy-b', 'Heron', '', vec({ 8: 1 }), page),
+      seed('link-copy-c', 'Heron', null, vec({ 8: 1 }), page),
+    ]);
+    // Same title on another page, or no title at all, is not the same item.
+    const distinct = await Promise.all([
+      seed('link-other-page', 'Heron', null, vec({ 8: 1 }), 'https://example.com/heron-2'),
+      seed('link-untitled-a', null, 'Heron', vec({ 8: 1 }), page),
+      seed('link-untitled-b', '', null, vec({ 8: 1 }), page),
+      seed('link-untitled-c', '', null, vec({ 8: 1 }), page),
+    ]);
+    const result = await searchContentByText('heron', {
+      read_restrictions: [],
+      organization_id: orgId,
+      query_embedding: vec({ 8: 1 }),
+      sort_by: 'score',
+      approximate_candidate_search: true,
+      collapse_identical_content: true,
+      limit: 10,
+    });
+    const resultIds = result.content.map((row) => Number(row.id));
+    expect(resultIds.filter((id) => copies.includes(id))).toHaveLength(1);
+    expect(resultIds.filter((id) => distinct.includes(id)).sort()).toEqual(distinct.sort());
   });
 
   it.each([

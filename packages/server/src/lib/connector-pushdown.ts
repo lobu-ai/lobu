@@ -14,7 +14,7 @@ import type { Env } from '../index';
 
 import { BrowserInterruptionError } from '@lobu/core';
 import { connectionBrowserGrant } from '../connectors/browser-resource';
-import { httpEgressAllowHostsEnv } from '@lobu/connector-worker/env';
+import { connectorRunEnv, httpEgressAllowHostsEnv } from '@lobu/connector-worker/env';
 import { executeCompiledConnector } from '@lobu/connector-worker/executor/runtime';
 import { assertFeedReadWindow, validateFeedReadWindow, type FeedReadMatch, type FeedReadWindow, type FeedReadWindowCoverage, type QueryContext } from '@lobu/connector-sdk';
 import { createHash } from 'node:crypto';
@@ -34,7 +34,7 @@ import { resolveActingPrincipal, resolveConnectorPolicy } from '../authz/entity-
 import { DEVICE_FEED_READ_ACTION_KEY } from './device-feed-read-protocol';
 import type { AuthzScope, SourceReadScope } from '../authz/scope';
 import { getDb } from '../db/client';
-import { dbEgressConfig } from '../utils/cloud-mode';
+import { dbEgressConfig, isCloudMode } from '../utils/cloud-mode';
 import { ToolUserError, toolErrorHttpStatus } from '../utils/errors';
 import { findBundledConnectorFile } from '../utils/connector-catalog';
 import { resolveConnectorCodeForKey } from '../utils/ensure-connector-installed';
@@ -853,7 +853,15 @@ async function readLiveSourceFeed(
         cursor: p.cursor,
         window: p.window,
         config,
-        env: { ...dbEgressConfig(), ...httpEgressAllowHostsEnv() },
+        // Same whitelist as feed-sync: bundled connectors receive deployment
+        // provider keys (Reddit/GitHub/Maps), org-supplied code does not in cloud.
+        env: {
+          ...connectorRunEnv({
+            organizationSupplied: findBundledConnectorFile(feed.connector_key) === null,
+            cloud: isCloudMode(),
+          }),
+          ...dbEgressConfig(),
+        },
         sessionState,
         browser: await raceAbort(connectionBrowserGrant(p.scope.organizationId, feed.connection_id, feed.pinned_version ?? feed.definition_version), p.signal),
         credentials,

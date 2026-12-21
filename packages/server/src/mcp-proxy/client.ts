@@ -32,6 +32,7 @@ import {
   MCP_REQUEST_BODY_LIMIT,
   MCP_RESPONSE_BODY_LIMIT,
   isMcpSessionError,
+  listAllMcpTools,
   logMcpTerminalOutcome,
   newMcpCallId,
   McpTransportError,
@@ -39,6 +40,7 @@ import {
   parseJsonRpcResponse,
   readResponseBody,
 } from './http-response';
+import { operatorMcpEgressDispatcher } from './operator-egress';
 import type {
   DiscoveredTool,
   JsonRpcResponse,
@@ -78,7 +80,11 @@ async function fetchMcpResponse(
     const fetchUrl = credentialed || new Headers(init.headers).has('Authorization')
       ? fetchCredentialedPublicUrl
       : fetchPublicUrl;
-    const response = await fetchUrl(url, { ...init, signal: scope.signal });
+    const response = await fetchUrl(
+      url,
+      { ...init, signal: scope.signal },
+      operatorMcpEgressDispatcher()
+    );
     responseStatus = response.status;
     const responseHadBody = response.body !== null;
     const bounded = await readResponseBody(response, {
@@ -451,30 +457,22 @@ async function runDiscovery(
         return [];
       }
 
-      // Fetch tools/list
-      const response = await sendRequest(
-        config.upstream_url,
-        credentials,
-        orgId,
-        connectorKey,
-        JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'tools/list',
-          params: {},
-          id: 1,
-        }),
-        FETCH_TIMEOUT_TOOL_MS,
-        connectionId
+      const rawTools = await listAllMcpTools((params, page) =>
+        sendRequest(
+          config.upstream_url,
+          credentials,
+          orgId,
+          connectorKey,
+          JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'tools/list',
+            params,
+            id: page,
+          }),
+          FETCH_TIMEOUT_TOOL_MS,
+          connectionId
+        )
       );
-
-      if (response.error) {
-        throw new Error(`MCP tools/list failed: ${response.error.message}`);
-      }
-
-      const rawTools = response.result?.tools;
-      if (!Array.isArray(rawTools)) {
-        throw new Error('MCP tools/list response omitted tools');
-      }
       const prefix = config.tool_prefix;
 
       const tools: DiscoveredTool[] = rawTools.map((t) => ({
@@ -674,20 +672,28 @@ export function assertSafeUrl(url: string): void {
   // previous hand-rolled regex variant left open: NAT64 (`64:ff9b::7f00:1`) and
   // hex-form IPv4-mapped IPv6 (`::ffff:7f00:1`) were not matched here. A value
   // that looks like an IP literal but won't parse fails closed (blocked).
-  if (isReservedIp(hostname)) {
-    throw new Error(`URL points to a private/internal address: ${hostname}`);
-  }
-
-  // Hostname forms the IP guard can't see (these never reach `net.isIP`):
-  // bare `localhost` and the `.local` / `.internal` private DNS suffixes.
-  if (
+  const blocked =
+    isReservedIp(hostname) ||
+    // Hostname forms the IP guard can't see (these never reach `net.isIP`):
+    // bare `localhost` and the `.local` / `.internal` private DNS suffixes.
     hostname === 'localhost' ||
     hostname.endsWith('.localhost') ||
     hostname.endsWith('.local') ||
-    hostname.endsWith('.internal')
-  ) {
-    throw new Error(`URL points to a private/internal address: ${hostname}`);
+    hostname.endsWith('.internal');
+  if (!blocked) return;
+
+  // An exact `LOBU_HTTP_EGRESS_ALLOW_HOSTS` entry lowers this host to the
+  // transport's allow-private floor; metadata and malformed values stay refused.
+  const dispatcher = operatorMcpEgressDispatcher();
+  if (dispatcher) {
+    try {
+      dispatcher.assertReachable(hostname);
+      return;
+    } catch {
+      // The host is not exempt (or is still refused at the floor).
+    }
   }
+  throw new Error(`URL points to a private/internal address: ${hostname}`);
 }
 
 function normalizeUrlForComparison(value: string): string {
@@ -1086,29 +1092,14 @@ export async function probeMcpServer(upstreamUrl: string): Promise<{
   }
 
   // An advertised tools capability makes tools/list mandatory.
-  const toolsResponse = await send({
-    jsonrpc: '2.0',
-    method: 'tools/list',
-    params: {},
-    id: 1,
-  });
-  if (toolsResponse.error) {
-    throw new Error(`MCP tools/list failed: ${toolsResponse.error.message}`);
-  }
-  const tools = toolsResponse.result?.tools;
-  if (!Array.isArray(tools)) {
-    throw new Error('MCP tools/list response omitted tools');
-  }
-  const typedTools = tools as Array<{
-    name: string;
-    description?: string;
-    inputSchema?: Record<string, unknown>;
-  }>;
+  const tools = await listAllMcpTools((params, page) =>
+    send({ jsonrpc: '2.0', method: 'tools/list', params, id: page })
+  );
 
   return {
     serverInfo,
     instructions,
-    tools: typedTools,
+    tools,
     ...(await discoverAdvertisedOAuth(upstreamUrl)),
   };
 }

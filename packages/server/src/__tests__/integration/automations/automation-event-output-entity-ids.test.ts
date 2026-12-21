@@ -10,13 +10,15 @@
  */
 import { beforeEach, describe, expect, it } from 'vitest';
 import { type DbClient, parsePgNumberArray } from '../../../db/client';
+import { AUTOMATION_CATALOG_TEMPLATES } from '../../../catalog/automation-templates';
 import { createAutomationRun } from '../../../runs/queue-service';
 import type { ToolContext } from '../../../tools/registry';
 import { ensureMemberEntityType } from '../../../utils/member-entity-type';
 import { persistAutomationEventOutput } from '../../../utils/persist-automation-event-output';
 import { computePendingWindow } from '../../../utils/window-utils';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createTestAgent, createTestEntity } from '../../setup/test-fixtures';
+import { createTestAgent, createTestConnection, createTestEntity, createTestEvent } from '../../setup/test-fixtures';
+import { initWorkspaceProvider } from '../../../workspace';
 import { TestApiClient, TestWorkspace } from '../../setup/test-mcp-client';
 
 interface Harness {
@@ -32,7 +34,8 @@ interface Harness {
 
 async function setup(
   outputs: Record<string, unknown>,
-  boundEventKinds?: Record<string, unknown>
+  boundEventKinds?: Record<string, unknown>,
+  template?: Record<string, unknown>
 ): Promise<Harness> {
   const sql = getTestDb();
   const workspace = await TestWorkspace.create({ name: 'Output Entity Ids Org' });
@@ -70,6 +73,7 @@ async function setup(
     prompt: 'Write one renewal-risk event per company.',
     triggers: [{ kind: 'schedule', cron: '0 9 * * 1' }],
     outputs,
+    ...template,
     managed_agent_id: agent.agentId,
   })) as { automation_id: string };
   return {
@@ -139,6 +143,218 @@ async function outputRows(h: Harness) {
 describe('Automation event output entity_ids', () => {
   beforeEach(async () => {
     await cleanupTestDatabase();
+  });
+
+  it('keeps parent visibility on linked outputs, direct saves and their successors', async () => {
+    await initWorkspaceProvider();
+    const h = await setup({ risks: { event: 'observation', key: ['topic'] } });
+    const { sql, workspace, api } = h;
+    const connection = await createTestConnection({
+      organization_id: workspace.org.id, connector_key: 'fixture.documents',
+      visibility: 'org', created_by: workspace.users.owner.id, createDefaultFeed: false,
+    });
+    const source = await createTestEvent({
+      organization_id: workspace.org.id, entity_id: h.bound.id, connection_id: connection.id,
+      content: 'Zefircom renews Thursday with annual billing.',
+    });
+    const firstRun = await completeRun(h, { risks: ['Thursday', 'annual'].map(topic => ({
+      parent_event_id: source.id, content: 'Zefircom ' + topic, metadata: { topic },
+    })) });
+    const saved = await api.knowledge.save({
+      parent_event_id: source.id, content: 'Zefircom renewal', semantic_type: 'note',
+    }) as { id: number };
+    await api.knowledge.save({
+      supersedes_event_id: saved.id, content: 'Zefircom renewal confirmed', semantic_type: 'note',
+    });
+    const revisionRun = await completeRun(h, { risks: [{ content: 'Zefircom annual billing', metadata: { topic: 'annual' } }] });
+    const ids = (await sql`SELECT id FROM events WHERE organization_id = ${workspace.org.id}
+      AND superseded_by IS NULL AND payload_text LIKE 'Zefircom%'`).map(row => Number(row.id)).sort();
+    expect(ids).toHaveLength(4);
+
+    const visible = async (client: TestApiClient) => {
+      const collect = (result: unknown) => (result as { content?: { id: number }[] }).content
+        ?.map(row => Number(row.id)).filter(id => ids.includes(id)).sort() ?? [];
+      const detail = await client.automations.get({ automation_id: String(h.automationId) }) as {
+        windows: Array<{ run_id: number; extracted_data: unknown }>;
+      };
+      const runs = await Promise.all([firstRun, revisionRun].map(async id => {
+        try {
+          return await client.operations.getRun(Number(id));
+        } catch (error) {
+          expect(error).toMatchObject({ result: { error_code: 'NOT_FOUND' } });
+          return null;
+        }
+      }));
+      return {
+        windows: detail.windows.length,
+        runs: runs.filter(Boolean).length,
+        read: collect(await client.knowledge.read({ content_ids: ids })),
+        search: collect(await client.knowledge.search({ query: 'Zefircom', include_content: true })),
+      };
+    };
+    expect(await visible(workspace.member)).toEqual({ read: ids, search: ids, windows: 2, runs: 2 });
+    await sql`UPDATE connections SET visibility = 'private' WHERE id = ${connection.id}`;
+    expect(await visible(workspace.member)).toEqual({ read: [], search: [], windows: 0, runs: 0 });
+    expect(await visible(workspace.owner)).toEqual({ read: ids, search: ids, windows: 2, runs: 2 });
+    await sql`UPDATE connections SET visibility = 'org' WHERE id = ${connection.id}`;
+    expect(await visible(workspace.member)).toEqual({ read: ids, search: ids, windows: 2, runs: 2 });
+  });
+
+  it('revises pre-inheritance saves and keyed outputs under their original connected parent', async () => {
+    const h = await setup({ risks: { event: 'observation', key: ['topic'] } });
+    const { sql, workspace, api } = h;
+    const connection = await createTestConnection({
+      organization_id: workspace.org.id, connector_key: 'fixture.documents',
+      visibility: 'org', created_by: workspace.users.owner.id, createDefaultFeed: false,
+    });
+    const source = await createTestEvent({
+      organization_id: workspace.org.id, entity_id: h.bound.id, connection_id: connection.id, content: 'Terms',
+    });
+    const draft = { content: 'Original', parent_event_id: source.id, metadata: { topic: 'billing' } };
+    await completeRun(h, { risks: [draft] });
+    const [initial] = await outputRows(h);
+    const saved = await api.knowledge.save({
+      parent_event_id: source.id, content: 'Note', semantic_type: 'note',
+    }) as { id: number };
+    // Old writers kept the parent origin only.
+    await sql`UPDATE events SET connection_id = NULL WHERE id IN (${initial.id}, ${saved.id})`;
+    await sql`UPDATE automations SET next_window_start = NOW() - INTERVAL '1 hour' WHERE id = ${h.automationId}`;
+    await completeRun(h, { risks: [{ ...draft, content: 'Revised' }] });
+    await api.knowledge.save({
+      parent_event_id: source.id, supersedes_event_id: saved.id, content: 'Edited', semantic_type: 'note',
+    });
+    const revisions = await sql`SELECT connection_id FROM events WHERE supersedes_event_id IN (${initial.id}, ${saved.id})`;
+    expect(revisions.map(row => Number(row.connection_id))).toEqual([Number(connection.id), Number(connection.id)]);
+  });
+
+  it('rejects attaching a connected source to a revision that would discard its scope', async () => {
+    const h = await setup({ risks: { event: 'observation', key: ['topic'] } });
+    const { workspace, api } = h;
+    const connection = await createTestConnection({
+      organization_id: workspace.org.id, connector_key: 'fixture.documents',
+      visibility: 'org', created_by: workspace.users.owner.id, createDefaultFeed: false,
+    });
+    const draft = { content: 'Original', metadata: { topic: 'billing' } };
+    await completeRun(h, { risks: [draft] });
+    const [initial] = await outputRows(h);
+    const source = await createTestEvent({
+      organization_id: workspace.org.id, entity_id: h.bound.id, connection_id: connection.id, content: 'Restricted',
+    });
+    await expect(api.knowledge.save({
+      semantic_type: 'note', content: 'Revision', parent_event_id: source.id, supersedes_event_id: initial.id,
+    })).rejects.toMatchObject({ httpStatus: 409 });
+    await expect(completeRun(h, {
+      risks: [{ ...draft, parent_event_id: source.id, content: 'Revision' }],
+    })).rejects.toMatchObject({ httpStatus: 409 });
+    expect(await outputRows(h)).toEqual([initial]);
+  });
+
+  it('reads synced Drive document text and workspace notes through the catalog source', async () => {
+    const entry = AUTOMATION_CATALOG_TEMPLATES.find(item => item.id === 'learn-from-documents');
+    if (!entry) throw new Error('Missing document template');
+    const h = await setup({}, undefined, entry.detail);
+    const connection = await createTestConnection({
+      organization_id: h.workspace.org.id, connector_key: 'google.drive',
+      visibility: 'org', created_by: h.workspace.users.owner.id, createDefaultFeed: false,
+    });
+    // Drive emits origin_type=drive_file without a semantic_type override;
+    // ingestion therefore persists drive_file as the semantic kind too.
+    const driveDocument = {
+      organization_id: h.workspace.org.id, connection_id: connection.id, connector_key: 'google.drive',
+      origin_type: 'drive_file', semantic_type: 'drive_file',
+      content: 'The agreement renews Friday.', metadata: { content_included: true },
+    };
+    const drive = await createTestEvent({ ...driveDocument, entity_id: h.bound.id });
+    const content = await createTestEvent({
+      organization_id: h.workspace.org.id, entity_id: h.bound.id, content: 'Stored document text.',
+    });
+    const note = await h.api.knowledge.save({
+      entity_ids: [h.bound.id], semantic_type: 'note', content: 'Workspace note text.',
+    }) as { id: number };
+    await createTestEvent({ ...driveDocument, entity_id: h.companyA.id });
+    await createTestEvent({ ...driveDocument, entity_id: h.bound.id, metadata: { content_included: false } });
+    await createTestEvent({
+      ...driveDocument, entity_id: h.bound.id, metadata: { content_included: true, content_truncated: true },
+    });
+    await createTestEvent({ ...driveDocument, entity_id: h.bound.id, automation_id: h.automationId });
+    await createTestEvent({
+      organization_id: h.workspace.org.id, entity_id: h.bound.id,
+      semantic_type: 'change', content: 'Unrelated lifecycle event.',
+    });
+
+    const result = await h.api.knowledge.read({
+      automation_id: h.automationId, since: 'today', until: 'today',
+    }) as { sources: { content: Array<{ id: number; payload_text: string }> } };
+    expect(result.sources.content.map(row => Number(row.id)).sort()).toEqual([drive.id, content.id, note.id].sort());
+    expect(result.sources.content.find(row => Number(row.id) === drive.id)?.payload_text).toBe(driveDocument.content);
+  });
+
+  it('distills a document into independently revisable events through the catalog template', async () => {
+    const entry = AUTOMATION_CATALOG_TEMPLATES.find(item => item.id === 'learn-from-documents');
+    if (!entry) throw new Error('Missing document template');
+    const h = await setup({}, undefined, entry.detail);
+    const { sql, automationId } = h;
+    const note = await h.api.knowledge.save({
+      entity_ids: [h.bound.id], semantic_type: 'note',
+      content: 'Renew Thursday. Prefer email. Approved annual billing. Send invoice.',
+    }) as { id: number };
+    const [source] = await sql<{ id: number; origin_id: string }>`SELECT id, origin_id FROM events WHERE id = ${note.id}`;
+    const draft = (id: number, claim: string, content: string) => ({
+      parent_event_id: id, content, idempotency_key: id + '-' + claim,
+      metadata: { automation_id: automationId, source_event_id: id, source_scope: 'workspace', document_key: source.origin_id,
+        claim_key: claim, evidence: content },
+    });
+    const first = {
+      facts: [draft(source.id, 'renewal', 'Renew Thursday.')],
+      observations: [draft(source.id, 'contact', 'Prefer email.')],
+      decisions: [draft(source.id, 'billing', 'Approved annual billing.')],
+      tasks: [draft(source.id, 'invoice', 'Send invoice.')],
+    };
+    await completeRun(h, first);
+    // Replay the same document version in another run.
+    await sql`UPDATE automations SET next_window_start = NOW() - INTERVAL '1 hour' WHERE id = ${automationId}`;
+    await completeRun(h, first);
+    const next = await h.api.knowledge.save({
+      supersedes_event_id: source.id, content: 'Renew Friday. Prefer email.', semantic_type: 'note',
+      entity_ids: [h.bound.id],
+    }) as { id: number };
+    const result = await h.api.knowledge.read({
+      automation_id: h.automationId, since: 'today', until: 'today',
+    }) as { sources: { content: Array<{ id: number; document_key: string }> } };
+    const edited = result.sources.content.find(row => Number(row.id) === next.id);
+    expect(edited?.document_key).toBe(source.origin_id);
+    const revision = draft(next.id, 'renewal', 'Renew Friday.');
+    revision.metadata.document_key = edited!.document_key;
+    // The server supplies the Automation scope even if the model copies an example id.
+    revision.metadata.automation_id = automationId + 1;
+    await completeRun(h, { facts: [revision], observations: [], decisions: [], tasks: [] });
+    const rows = await sql`SELECT semantic_type, payload_text, superseded_by, origin_parent_id, metadata
+      FROM events WHERE automation_id = ${automationId} ORDER BY id`;
+    expect(rows).toHaveLength(5);
+    expect(rows.find(r => r.payload_text === 'Renew Thursday.')?.superseded_by).toBeTruthy();
+    expect(rows.filter(r => !r.superseded_by).map(r => r.payload_text).sort()).toEqual([
+      'Approved annual billing.', 'Prefer email.', 'Renew Friday.', 'Send invoice.',
+    ]);
+    expect(rows.find(r => r.semantic_type === 'observation')?.origin_parent_id).toBe(source.origin_id);
+    expect(rows.find(r => r.payload_text === 'Renew Friday.')?.metadata).toMatchObject({
+      automation_id: automationId, source_event_id: next.id, evidence: 'Renew Friday.',
+    });
+  });
+
+  it('rejects incomplete evidence before writing any document events', async () => {
+    const entry = AUTOMATION_CATALOG_TEMPLATES.find(item => item.id === 'learn-from-documents');
+    if (!entry) throw new Error('Missing document template');
+    const h = await setup({}, undefined, entry.detail);
+    const source = await createTestEvent({
+      organization_id: h.workspace.org.id, entity_id: h.bound.id, content: 'Renew Thursday.',
+    });
+    await expect(completeRun(h, {
+      facts: [{ content: 'Renew Monday.', parent_event_id: source.id, idempotency_key: 'unsupported',
+        metadata: { automation_id: h.automationId, source_event_id: source.id, source_scope: 'workspace', document_key: source.origin_id,
+          claim_key: 'renewal', evidence: '   ' } }],
+      observations: [], decisions: [], tasks: [],
+    })).rejects.toThrow(/evidence/);
+    expect(await h.sql`SELECT id FROM events WHERE automation_id = ${h.automationId}`).toHaveLength(0);
   });
 
   it('links each output row to the entities it names, replacing the bound entity', async () => {

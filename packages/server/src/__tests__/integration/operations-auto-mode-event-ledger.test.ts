@@ -19,7 +19,11 @@
 import { qualifiedOperationKey } from "../../tools/admin/manage_operations/handlers/shared";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
 import { encodeExternalAutomationClaimOwner } from "../../automations/external-claim-owner";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import {
+	ensureInvalidationListener,
+	subscribe as subscribeInvalidations,
+} from "../../events/emitter";
 import type { Env } from "../../index";
 import { manageOperations } from "../../tools/admin/manage_operations";
 import type { ToolContext } from "../../tools/registry";
@@ -630,24 +634,41 @@ describe("operation ledger under Auto policy", () => {
 			})
 		).json()) as { run_id?: number };
 		expect(claim.run_id).toBe(runId);
-		const completed = await post("/api/workers/complete-action", {
-			body: {
-				run_id: runId,
-				worker_id: workerId,
-				status: "success",
-				action_output: { value: "device-ok" },
-			},
+		// What open pages hear: an event page re-reads only for its own events.
+		await ensureInvalidationListener();
+		const heard: string[][] = [];
+		const unsubscribe = subscribeInvalidations(orgId, (event) => {
+			heard.push(event.keys);
 		});
-		expect(completed.status).toBe(200);
-		expect(await execution).toMatchObject({ status: "completed" });
+		try {
+			const completed = await post("/api/workers/complete-action", {
+				body: {
+					run_id: runId,
+					worker_id: workerId,
+					status: "success",
+					action_output: { value: "device-ok" },
+				},
+			});
+			expect(completed.status).toBe(200);
+			expect(await execution).toMatchObject({ status: "completed" });
 
-		const rows = await operationLedger(orgId, runId);
-		expect(rows).toHaveLength(2);
-		expect(rows[1]).toMatchObject({
-			interaction_status: "completed",
-			superseded_by: null,
-		});
-		expect(Number(rows[1].supersedes_event_id)).toBe(Number(rows[0].id));
+			const rows = await operationLedger(orgId, runId);
+			expect(rows).toHaveLength(2);
+			expect(rows[1]).toMatchObject({
+				interaction_status: "completed",
+				superseded_by: null,
+			});
+			expect(Number(rows[1].supersedes_event_id)).toBe(Number(rows[0].id));
+
+			const card = [`event:${rows[1].id}`, `event:${rows[0].id}`];
+			await vi.waitFor(() =>
+				expect(heard).toContainEqual(expect.arrayContaining(card)),
+			);
+			const contentChanges = heard.filter((keys) => keys.includes("contents-filtered"));
+			expect(contentChanges.every((keys) => keys.some((key) => key.startsWith("event:")))).toBe(true);
+		} finally {
+			unsubscribe();
+		}
 	});
 
 	it("still writes exactly one pending card on the approval path", async () => {

@@ -20,7 +20,6 @@
 import { intervals } from '../config/intervals';
 import type { DbClient } from '../db/client';
 import type { UnprocessedRange } from '../types/automations';
-import { parseDateAlias } from './date-aliases';
 import { ToolUserError } from './errors';
 
 /**
@@ -279,22 +278,22 @@ export async function readLastCompletedWindowStart(
 /**
  * An agent-chosen `since`/`until` as an arrival range.
  *
- * `until` is inclusive as the caller means it ("through Sep 3"), so the exclusive
- * end is the start of the following UTC day — clamped to the arrival horizon,
- * because a completion may never move the mark past rows that are still
- * settling. The caller rejects a range the clamp has emptied.
+ * `until` is inclusive as the caller means it, so `lastIncluded` is the last
+ * instant it covers (`parseUntilDate`: 23:59:59.999Z for "through Sep 3", the
+ * instant itself for a datetime) and the exclusive end is the millisecond after
+ * it — clamped to the arrival horizon, because a completion may never move the
+ * mark past rows that are still settling. The caller rejects a range the clamp
+ * has emptied.
  */
 export function requestedArrivalWindow(
   since: Date,
-  until: Date,
+  lastIncluded: Date,
   horizon: Date
 ): { windowStart: Date; windowEnd: Date } {
-  const dayAfterUntil = new Date(
-    Date.UTC(until.getUTCFullYear(), until.getUTCMonth(), until.getUTCDate() + 1)
-  );
+  const end = new Date(lastIncluded.getTime() + 1);
   return {
     windowStart: since,
-    windowEnd: dayAfterUntil < horizon ? dayAfterUntil : horizon,
+    windowEnd: end < horizon ? end : horizon,
   };
 }
 
@@ -385,23 +384,6 @@ export function foldUnprocessedRanges(
     });
   }
   return ranges;
-}
-
-/**
- * Resolve an agent-supplied `since`/`until` to a UTC instant.
- *
- * Window boundaries are UTC everywhere in this file (`requestedArrivalWindow`
- * builds its day edge with `Date.UTC`), and so is `parseDateAlias`: a calendar
- * date or alias names a UTC day on every deployment. The shared parser used to
- * resolve in the SERVER's LOCAL zone, so content filters could read an explicit
- * `2026-08-06` as the 5th west of UTC, while this function could resolve
- * `today` to a window starting tomorrow east of UTC. A datetime is truncated to
- * its UTC day.
- */
-export function parseAutomationWindowDate(value: string): Date {
-  const date = new Date(parseDateAlias(value).date);
-  date.setUTCHours(0, 0, 0, 0);
-  return date;
 }
 
 /**

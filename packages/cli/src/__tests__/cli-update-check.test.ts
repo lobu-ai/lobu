@@ -32,10 +32,13 @@ describe("lobu daemon update check", () => {
     expect(isNewerCliRelease("24.3.0", "garbage")).toBe(false);
   });
 
-  test("prints one line naming both versions and the update steps", async () => {
+  test.each([
+    { engines: { node: ">=26 <27" } },
+    { lobuRuntimeNode: ">=26 <27" },
+  ])("reports the runtime required by release %j", async (requirements) => {
     const line = await checkForCliUpdate(
       "19.2.0",
-      manifest({ version: "24.3.0", engines: { node: ">=26 <27" } }),
+      manifest({ version: "24.3.0", ...requirements }),
       undefined,
       "22.20.0"
     );

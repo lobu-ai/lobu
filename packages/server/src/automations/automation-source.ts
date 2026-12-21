@@ -20,11 +20,14 @@
  * added; `execute.ts` started doing so in #2952. This module is that same rule
  * in one place, so a new write surface inherits it instead of re-deriving it.
  *
- * Kept free of tool and gateway imports so any write surface can reach it.
+ * Kept free of tool imports so any write surface can reach it. Its only gateway
+ * imports are the two leaf modules that name and parse a signed Automation run.
  */
 
 import { automationIdFromPrincipalId } from '../authz/entity-policy';
 import { type DbClient, getDb } from '../db/client';
+import { AUTOMATION_RUN_SOURCE } from '../gateway/automation-run-session';
+import { parseAutomationRunConversationId } from '../gateway/permissions/automation-run-intent';
 import { encodeExternalAutomationClaimOwner } from './external-claim-owner';
 
 /** The Automation a durable write is attributed to, after verification. */
@@ -50,6 +53,30 @@ interface ActingAutomationSession {
   organizationId: string;
   actingAutomationId?: number | null;
   actingRunId?: number | null;
+  sourceContext?: { source?: string; conversationId?: string } | null;
+}
+
+/**
+ * The Automation and run a session is trusted to be executing, or null.
+ *
+ * A reaction session carries them as `actingAutomationId`/`actingRunId`. A
+ * signed Automation-run worker token carries them in its conversation id
+ * instead: that is the credential a hosted Automation turn and a device-pinned
+ * Automation's local CLI call MCP with, minted server-side for one verified
+ * run (`buildAutomationRunWorkerAccess`, `verifyAutomationRunIntent`). Reading
+ * it here is what lets those writes carry their run's causal ancestry without
+ * the agent remembering to declare `automation_source`.
+ */
+function trustedSessionAutomation(
+  ctx: Omit<ActingAutomationSession, 'organizationId'>
+): AutomationAttribution | null {
+  if (ctx.actingAutomationId != null) {
+    return { automationId: ctx.actingAutomationId, runId: ctx.actingRunId ?? null };
+  }
+  const run = ctx.sourceContext?.source === AUTOMATION_RUN_SOURCE && ctx.sourceContext.conversationId
+    ? parseAutomationRunConversationId(ctx.sourceContext.conversationId)
+    : null;
+  return run ? { automationId: run.automationId, runId: run.runId } : null;
 }
 
 /**
@@ -177,12 +204,8 @@ export async function resolveAutomationAttribution(
   ctx: ActingAutomationSession,
   declared: DeclaredAutomationSource | null | undefined
 ): Promise<AutomationAttribution> {
-  if (ctx.actingAutomationId != null) {
-    return {
-      automationId: ctx.actingAutomationId,
-      runId: ctx.actingRunId ?? null,
-    };
-  }
+  const session = trustedSessionAutomation(ctx);
+  if (session) return session;
   if (!declared) return { automationId: null, runId: null };
   const verified = await verifiedAutomationSource(
     { automationId: declared.automation_id, runId: declared.run_id },
@@ -224,18 +247,11 @@ function declaredAutomationSource(args: unknown): DeclaredAutomationSource | nul
  * only the trusted session half applies.
  */
 export async function resolveActingAutomationScope(
-  ctx: {
-    organizationId: string | null;
-    actingAutomationId?: number | null;
-    actingRunId?: number | null;
-  },
+  ctx: Omit<ActingAutomationSession, 'organizationId'> & { organizationId: string | null },
   args: unknown
 ): Promise<AutomationAttribution> {
   if (!ctx.organizationId) {
-    return {
-      automationId: ctx.actingAutomationId ?? null,
-      runId: ctx.actingRunId ?? null,
-    };
+    return trustedSessionAutomation(ctx) ?? { automationId: null, runId: null };
   }
   return resolveAutomationAttribution(
     { ...ctx, organizationId: ctx.organizationId },

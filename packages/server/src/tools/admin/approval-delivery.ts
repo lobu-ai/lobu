@@ -1,9 +1,8 @@
 /**
  * Where an approval card should be posted in chat.
  *
- * An approval is a decision exactly ONE human makes, so it must never ride the
- * org-wide notification fan-out (every channel any agent is bound to). This
- * module resolves the one legitimate chat destination, in precedence order:
+ * An approval is a decision exactly ONE human makes, so it goes to one chat
+ * destination at most. This module resolves it, in precedence order:
  *
  *   1. The conversation that ASKED — the turn's `sourceContext`, when the caller
  *      came in through a chat trigger and the acting agent is bound to that
@@ -15,8 +14,7 @@
  *      parks behind its approval URL, so skipping chat costs no reachability.
  *
  * MCP callers (Claude Code, claude.ai) carry no chat coordinates at all, which
- * is why tier 2 exists: those approvals used to fall through to the org-wide
- * broadcast.
+ * is why tier 2 exists: without it those approvals would reach the inbox only.
  */
 import { getDb } from "../../db/client";
 import {

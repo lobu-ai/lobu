@@ -13,6 +13,7 @@ import type { Env } from "../../../index";
 import { executeTool, type AuthContext } from "../../../tools/execute";
 import { insertEvent } from "../../../utils/insert-event";
 import { initWorkspaceProvider } from "../../../workspace";
+import { MAX_NAMED_EVENTS } from "../../../events/emitter";
 import { streamInvalidationEvents } from "../../../events/sse";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
@@ -91,6 +92,21 @@ async function openStream(organizationId: string): Promise<OpenStream> {
 const isContentInvalidation = (frame: string) =>
 	frame.startsWith("event: invalidate") && frame.includes('"contents-filtered"');
 
+const frameKeys = (frame: string | null): string[] =>
+	frame ? (JSON.parse(frame.slice(frame.indexOf("data: ") + 6)) as { keys: string[] }).keys : [];
+
+const namedEvents = (frame: string | null) => frameKeys(frame).filter((key) => key.startsWith("event:"));
+
+const note = (organizationId: string, originId: string, supersedesEventId?: number) => ({
+	entityIds: [],
+	organizationId,
+	originId,
+	semanticType: "note",
+	title: originId,
+	content: originId,
+	supersedesEventId,
+});
+
 /** Write one event from a separate Node process through the canonical insert path. */
 async function insertEventInOtherProcess(organizationId: string, originId: string) {
 	const script = `
@@ -164,6 +180,52 @@ describe("cross-replica content invalidation", () => {
 			stream.close();
 		}
 	}, 30_000);
+
+	it("names the stored event and the version it supersedes", async () => {
+		const org = await createTestOrganization({ name: "Invalidation Named Org" });
+		const stream = await openStream(org.id);
+		try {
+			const first = await insertEvent(note(org.id, "named-first"));
+			expect(namedEvents(await stream.waitFor(isContentInvalidation))).toEqual([`event:${first.id}`]);
+
+			const from = stream.frames.length;
+			const next = await insertEvent(note(org.id, "named-next", Number(first.id)));
+			const frame = await stream.waitFor(isContentInvalidation, 5_000, from);
+			expect(new Set(frameKeys(frame))).toEqual(
+				new Set(["contents-filtered", `event:${next.id}`, `event:${first.id}`]),
+			);
+		} finally {
+			stream.close();
+		}
+	}, 30_000);
+
+	it("never narrows a batch to named events when it cannot name every change", async () => {
+		const org = await createTestOrganization({ name: "Invalidation Unnamed Org" });
+		const stream = await openStream(org.id);
+		try {
+			// A peer's content change that names no event commits with a named write.
+			await getTestDb().begin(async (tx) => {
+				await insertEvent(note(org.id, "named-with-peer"), { sql: tx as never });
+				await tx`SELECT pg_notify('workspace_invalidation', ${JSON.stringify({ org: org.id, keys: ["contents-filtered"] })})`;
+			});
+			const peer = await stream.waitFor(isContentInvalidation);
+			expect(peer).not.toBeNull();
+			expect(namedEvents(peer)).toEqual([]);
+
+			// More writes in one batch than a frame names.
+			const from = stream.frames.length;
+			await getTestDb().begin(async (tx) => {
+				for (let i = 0; i <= MAX_NAMED_EVENTS; i++) {
+					await insertEvent(note(org.id, `named-bulk-${i}`), { sql: tx as never });
+				}
+			});
+			const bulk = await stream.waitFor(isContentInvalidation, 5_000, from);
+			expect(bulk).not.toBeNull();
+			expect(namedEvents(bulk)).toEqual([]);
+		} finally {
+			stream.close();
+		}
+	}, 60_000);
 
 	it("tells connected clients to refetch after the listener connection drops", async () => {
 		const org = await createTestOrganization({ name: "Invalidation Gap Org" });

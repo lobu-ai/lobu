@@ -247,7 +247,9 @@ describe('getContent > auto on-miss recall rescue', () => {
       ctx()
     );
     expect(result.content.length).toBe(2);
-    expect(result.total).toBeGreaterThan(2); // pool had more distinct matches
+    // A relevance search reports no total, rewritten or not; the pool had
+    // more distinct matches, so has_more says so.
+    expect(result.total).toBeNull();
     expect(result.page.has_more).toBe(true);
 
     // A larger limit pulls all three synonym sessions in, proving the cap above

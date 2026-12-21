@@ -35,8 +35,9 @@ export interface SyncFailure {
 
 /**
  * The kind and code follow only from structure the server holds: a dependency
- * marker, or how the worker ended the run. Connector failure text carries no
- * typed status over the completion contract, so the rest is ours (system).
+ * marker, or how the worker ended the run; the rest is ours (system). The
+ * completion's `error_code` is stored on the feed for connector-health and is
+ * not used for grouping here, so existing issues keep their fingerprints.
  */
 function syncFailureError(failure: SyncFailure) {
 	const scope = `sync ${failure.connectorKey}.${failure.feedKey}`;

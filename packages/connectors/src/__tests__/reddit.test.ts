@@ -791,3 +791,297 @@ describe('RedditConnector runtime', () => {
     ).rejects.toThrow('Subreddit or resource not found');
   });
 });
+
+describe('RedditConnector live source reads', () => {
+  const readOptions = {
+    feedKey: 'posts',
+    config: { subreddit: 'lobu', search_terms: 'configured query' },
+    credentials: { accessToken: 'token' },
+  } as const;
+
+  test('reads a search page live, newest first, and resumes with the provider cursor', async () => {
+    const now = Date.now() / 1000;
+    const first = redditPost('first', now);
+    const second = redditPost('second', now - 3600);
+    second.data.selftext = '';
+    const urls: URL[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = new URL(input.toString());
+      urls.push(url);
+      const after = url.searchParams.get('after');
+      return after === 't3_first'
+        ? listing([second], null)
+        : listing([first], 't3_first');
+    }) as typeof fetch;
+
+    const connector = new RedditConnector();
+    connector.RATE_LIMIT_MS = 0;
+    const page = await connector.read({
+      ...readOptions,
+      query: 'grok bot',
+      limit: 1,
+    });
+
+    expect(urls).toHaveLength(1);
+    expect(urls[0].origin).toBe('https://oauth.reddit.com');
+    expect(urls[0].pathname).toBe('/r/lobu/search');
+    expect(urls[0].searchParams.get('q')).toBe('grok bot');
+    expect(urls[0].searchParams.get('restrict_sr')).toBe('on');
+    expect(urls[0].searchParams.get('sort')).toBe('new');
+    expect(urls[0].searchParams.getAll('limit')).toEqual(['1']);
+    expect(urls[0].searchParams.get('after')).toBeNull();
+    expect(page.window).toBeUndefined();
+    expect(page.hasMore).toBe(true);
+    expect(page.nextCursor).toBe('t3_first');
+    expect(page.rows).toEqual([
+      {
+        id: 't3_first',
+        title: 'Post first',
+        text: 'Body first',
+        author: 'author',
+        subreddit: 'lobu',
+        url: 'https://reddit.com/r/lobu/comments/first/post/',
+        created_at: new Date(now * 1000).toISOString(),
+        score: 5,
+        num_comments: 2,
+        upvote_ratio: 0.9,
+        is_self: true,
+        domain: 'self.lobu',
+        link_url: null,
+      },
+    ]);
+    expect(page.columns?.map((column: { name: string }) => column.name)).toContain(
+      'created_at'
+    );
+
+    const next = await connector.read({
+      ...readOptions,
+      query: 'grok bot',
+      limit: 1,
+      cursor: page.nextCursor,
+    });
+    expect(urls).toHaveLength(2);
+    expect(urls[1].searchParams.get('after')).toBe('t3_first');
+    expect(next.hasMore).toBe(false);
+    expect(next.nextCursor).toBeUndefined();
+    expect(next.rows.map((row: { id: string }) => row.id)).toEqual(['t3_second']);
+    expect(next.rows[0].text).toBe('');
+  });
+
+  test('enforces the requested source-time window and stops at the start bound', async () => {
+    const window = {
+      start: '2026-01-01T00:00:00.000Z',
+      end: '2026-01-02T00:00:00.000Z',
+    };
+    const at = (iso: string) => Date.parse(iso) / 1000;
+    const tooNew = redditPost('too-new', at('2026-01-03T00:00:00Z'));
+    const included = redditPost('included', at('2026-01-01T12:00:00Z'));
+    const older = redditPost('older', at('2026-01-01T06:00:00Z'));
+    const beforeStart = redditPost('before-start', at('2025-12-31T00:00:00Z'));
+    const afterCutoff = redditPost('after-cutoff', at('2025-12-30T00:00:00Z'));
+
+    const urls: URL[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      urls.push(new URL(input.toString()));
+      return listing([tooNew, included, older, beforeStart, afterCutoff], 't3_stale');
+    }) as typeof fetch;
+
+    const connector = new RedditConnector();
+    connector.RATE_LIMIT_MS = 0;
+    const result = await connector.read({
+      ...readOptions,
+      limit: 10,
+      window,
+    });
+
+    expect(urls).toHaveLength(1);
+    expect(result.window).toEqual({ ...window, axis: 'created_at' });
+    expect(result.rows.map((row: { id: string }) => row.id)).toEqual([
+      't3_included',
+      't3_older',
+    ]);
+    // The listing crossed the window start, so no cursor is offered even
+    // though Reddit returned an `after` fullname.
+    expect(result.hasMore).toBe(false);
+    expect(result.nextCursor).toBeUndefined();
+  });
+
+  test('returns a cursor when the page cap is hit before the window start', async () => {
+    const window = {
+      start: '2026-01-01T00:00:00.000Z',
+      end: '2026-01-02T00:00:00.000Z',
+    };
+    const at = (iso: string) => Date.parse(iso) / 1000;
+    const first = redditPost('first', at('2026-01-01T12:00:00Z'));
+    const second = redditPost('second', at('2026-01-01T11:00:00Z'));
+    const urls: URL[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = new URL(input.toString());
+      urls.push(url);
+      const after = url.searchParams.get('after');
+      return after === 't3_first'
+        ? listing([second], null)
+        : listing([first], 't3_first');
+    }) as typeof fetch;
+
+    const connector = new RedditConnector();
+    connector.RATE_LIMIT_MS = 0;
+    const firstPage = await connector.read({ ...readOptions, limit: 1, window });
+    expect(firstPage.hasMore).toBe(true);
+    expect(firstPage.nextCursor).toBe('t3_first');
+
+    const secondPage = await connector.read({
+      ...readOptions,
+      limit: 1,
+      window,
+      cursor: firstPage.nextCursor,
+    });
+    expect(urls[1].searchParams.get('after')).toBe('t3_first');
+    expect(secondPage.hasMore).toBe(false);
+    expect(secondPage.nextCursor).toBeUndefined();
+    expect(secondPage.rows[0].id).toBe('t3_second');
+  });
+
+  test('live-reads subreddit comments with their thread identifiers', async () => {
+    const comment = redditComment('comment', 't3_post');
+    const urls: URL[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = new URL(input.toString());
+      urls.push(url);
+      return listing([comment], null);
+    }) as typeof fetch;
+
+    const connector = new RedditConnector();
+    connector.RATE_LIMIT_MS = 0;
+    const result = await connector.read({
+      feedKey: 'comments',
+      config: { subreddit: 'lobu' },
+      credentials: { accessToken: 'token' },
+      limit: 10,
+    });
+
+    expect(urls[0].pathname).toBe('/r/lobu/comments');
+    expect(urls[0].searchParams.getAll('limit')).toEqual(['10']);
+    expect(result.hasMore).toBe(false);
+    expect(result.rows[0]).toEqual({
+      id: 't1_comment',
+      text: 'Comment comment',
+      author: 'commenter',
+      subreddit: 'lobu',
+      url: 'https://reddit.com/r/lobu/comments/post/comment/comment/',
+      created_at: new Date(comment.data.created_utc * 1000).toISOString(),
+      score: 3,
+      parent_id: 't3_post',
+      link_id: 't3_post',
+    });
+    expect(result.columns?.map((column: { name: string }) => column.name)).toContain(
+      'parent_id'
+    );
+  });
+
+  test('uses app-only OAuth credentials when no user token is present', async () => {
+    const calls: Array<{ url: string; method: string; auth: string | null }> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = input.toString();
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url,
+        method: (init?.method ?? 'GET').toUpperCase(),
+        auth: headers.get('authorization'),
+      });
+      if (url.includes('/api/v1/access_token')) {
+        return Response.json({ access_token: 'app-only-token' });
+      }
+      return listing([redditPost('app-post')], null);
+    }) as typeof fetch;
+
+    const connector = new RedditConnector();
+    connector.RATE_LIMIT_MS = 0;
+    const result = await connector.read({
+      feedKey: 'posts',
+      config: {
+        subreddit: 'lobu',
+        REDDIT_CLIENT_ID: 'client-id',
+        REDDIT_CLIENT_SECRET: 'client-secret',
+      },
+      credentials: null,
+      limit: 1,
+    });
+
+    expect(calls[0]).toMatchObject({
+      url: 'https://www.reddit.com/api/v1/access_token',
+      method: 'POST',
+    });
+    expect(calls[0].auth).toBe(`Basic ${btoa('client-id:client-secret')}`);
+    expect(calls[1].url).toContain('https://oauth.reddit.com/r/lobu/new');
+    expect(calls[1].auth).toBe('Bearer app-only-token');
+    expect(result.rows.map((row: { id: string }) => row.id)).toEqual(['t3_app-post']);
+  });
+
+  test('rejects unsupported controls and a stagnant provider cursor', async () => {
+    const connector = new RedditConnector();
+    await expect(
+      connector.read({
+        feedKey: 'comments',
+        config: { subreddit: 'lobu' },
+        credentials: { accessToken: 'token' },
+        query: 'grok',
+      })
+    ).rejects.toThrow('do not support a query');
+    await expect(
+      connector.read({
+        ...readOptions,
+        sort: { column: 'score', order: 'desc' },
+      })
+    ).rejects.toThrow("only support sort {column:'created_at', order:'desc'}");
+    await expect(
+      connector.read({ ...readOptions, offset: 10 })
+    ).rejects.toThrow('paginate with the returned cursor');
+    await expect(
+      connector.read({
+        ...readOptions,
+        match: { path: 'subreddit', values: ['lobu'] },
+      })
+    ).rejects.toThrow('do not support match filters');
+
+    globalThis.fetch = (async () => listing([redditPost('loop')], 't3_loop')) as typeof fetch;
+    await expect(
+      connector.read({ ...readOptions, limit: 1, cursor: 't3_loop' })
+    ).rejects.toThrow('Reddit listing cursor did not advance.');
+  });
+
+  test.each(['posts', 'comments'])(
+    'rejects malformed created_utc values instead of certifying exhaustion (%s)',
+    async (feedKey) => {
+      const window = {
+        start: '2026-01-01T00:00:00.000Z',
+        end: '2026-01-02T00:00:00.000Z',
+      };
+      const items: Array<Record<string, unknown>> = [];
+      const bad = (feedKey === 'posts' ? redditPost('bad') : redditComment('bad', 't3_post')) as unknown as {
+        data: Record<string, unknown>;
+      };
+      bad.data.created_utc = null;
+      const valid = (feedKey === 'posts'
+        ? redditPost('valid')
+        : redditComment('valid', 't3_post')) as unknown as {
+        data: Record<string, unknown>;
+      };
+      valid.data.created_utc = Date.parse('2026-01-01T12:00:00Z') / 1000;
+      items.push(bad, valid);
+      globalThis.fetch = (async () => listing(items, 't3_after')) as typeof fetch;
+
+      const connector = new RedditConnector();
+      connector.RATE_LIMIT_MS = 0;
+      await expect(
+        connector.read({
+          feedKey,
+          config: { subreddit: 'lobu' },
+          credentials: { accessToken: 'token' },
+          limit: 10,
+          window,
+        })
+      ).rejects.toThrow('valid created_utc');
+    }
+  );
+});

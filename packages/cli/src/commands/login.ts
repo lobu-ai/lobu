@@ -4,16 +4,17 @@ import ora from "ora";
 import {
   type Credentials,
   type OAuthClientInfo,
-  clearCredentials,
   loadCredentials,
   resolveContext,
   saveCredentials,
 } from "../internal/index.js";
 import {
   bumpInterval,
+  type DeviceAuthorization,
   DEVICE_CODE_GRANT_TYPE,
   discoverOAuth,
   fetchUserInfo,
+  isClientRejection,
   LOBU_CLI_CLIENT_NAME,
   type OAuthDiscovery,
   OAuthError,
@@ -23,16 +24,21 @@ import {
   revokeToken,
   startDeviceAuthorization,
 } from "../internal/oauth.js";
+import { savedOrNewOAuthClient } from "../internal/oauth-clients.js";
 
 interface LoginOptions {
   token?: string;
   context?: string;
   force?: boolean;
-  /** Forwarded to RFC 7591 dynamic client registration as `software_version`. */
+  /**
+   * Sent as RFC 7591 `software_version` when this login registers a client. A
+   * reused registration keeps the version that registered it.
+   */
   cliVersion?: string;
   /**
    * RFC 7591 `client_name` the approval page shows the user. Defaults to the
-   * terminal CLI; the helper bundled in Lobu.app passes its own name.
+   * terminal CLI; the helper bundled in Lobu.app passes its own name. Each name
+   * keeps its own registration per issuer.
    */
   clientName?: string;
   /**
@@ -95,7 +101,7 @@ export function codeExpiryLine(deadline: number, now = Date.now()): string {
  * advertised at `<apiUrl-origin>/.well-known/oauth-authorization-server`.
  * `--token <pat>` skips OAuth entirely for CI/CD.
  */
-export async function loginCommand(options: LoginOptions): Promise<void> {
+export async function loginCommand(options: LoginOptions): Promise<boolean> {
   const target = await resolveContext(options.context);
 
   const existing = await loadCredentials(target.name);
@@ -110,17 +116,33 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
         "  Run `lobu logout` first, or use `--force` to re-authenticate.\n"
       )
     );
-    return;
+    return true;
   }
 
-  if (existing && options.force) {
-    await revokeExisting(existing);
-    await clearCredentials(target.name);
+  // The credential store replaces one context with an atomic rename. Until
+  // that succeeds, the previous grant must remain usable locally and remotely.
+  async function commitLogin(replacement: Credentials) {
+    try {
+      await saveCredentials(replacement, target.name);
+    } catch (err) {
+      await revokeGrant(replacement, existing);
+      throw err;
+    }
+    if (existing) await revokeGrant(existing, replacement);
   }
 
-  if (options.token) {
-    await loginWithToken(target, options.token);
-    return;
+  if (options.token !== undefined) {
+    const token = options.token.trim();
+    if (!token) {
+      console.log(chalk.red("\n  Token cannot be empty.\n"));
+      process.exitCode = 1;
+      return false;
+    }
+    await commitLogin({ accessToken: token });
+    console.log(
+      chalk.green(`\n  Logged in to ${target.name} with API token.\n`)
+    );
+    return true;
   }
 
   let discovery: OAuthDiscovery;
@@ -136,7 +158,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
       )
     );
     process.exitCode = 1;
-    return;
+    return false;
   }
 
   const { deviceAuthorizationEndpoint, registrationEndpoint } = discovery;
@@ -154,7 +176,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
       chalk.dim("  Use `--token <pat>` with a personal access token instead.\n")
     );
     process.exitCode = 1;
-    return;
+    return false;
   }
 
   // For --email, fail before creating an OAuth client / device code on a server
@@ -167,25 +189,23 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
     );
     console.log(chalk.dim("  Use plain `lobu login` or `--token <pat>`.\n"));
     process.exitCode = 1;
-    return;
+    return false;
   }
 
   console.log(chalk.dim(`\n  Context: ${target.name}`));
   console.log(chalk.dim(`  Issuer:  ${discovery.issuer}`));
 
-  const client = await tryOAuthStep(() =>
-    registerClient(
+  const started = await tryOAuthStep(() =>
+    authorizeDevice({
+      server: new URL(target.url).origin,
       registrationEndpoint,
-      options.cliVersion ?? "unknown",
-      options.clientName ?? LOBU_CLI_CLIENT_NAME
-    )
+      deviceAuthorizationEndpoint,
+      clientName: options.clientName ?? LOBU_CLI_CLIENT_NAME,
+      cliVersion: options.cliVersion ?? "unknown",
+    })
   );
-  if (!client) return;
-
-  const authorization = await tryOAuthStep(() =>
-    startDeviceAuthorization(deviceAuthorizationEndpoint, client)
-  );
-  if (!authorization) return;
+  if (!started) return false;
+  const { client, authorization } = started;
 
   // Headless email "user_claimed" login (auth.md): instead of showing a code
   // for a human at this terminal, ask the server to email an approval link to
@@ -213,7 +233,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
       );
       return true;
     });
-    if (!sent) return;
+    if (!sent) return false;
     console.log(
       chalk.dim(
         `\n  Sent a confirmation link to ${chalk.white(options.email as string)}.`
@@ -321,15 +341,21 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
       if (abortBox.signal) {
         spinner?.fail(`Login cancelled (${abortBox.signal}).`);
         process.exitCode = 1;
-        return;
+        return false;
       }
       if (Date.now() >= deadline) break;
 
-      const result = await pollDeviceToken(
-        discovery.tokenEndpoint,
-        client,
-        authorization.deviceCode
+      const result = await tryOAuthStep(() =>
+        pollDeviceToken(
+          discovery.tokenEndpoint,
+          client,
+          authorization.deviceCode
+        )
       );
+      if (!result) {
+        spinner?.stop();
+        return false;
+      }
 
       if (result.status === "pending") {
         // Ordinary non-interactive callers (CI, backgrounded shells) can't
@@ -346,7 +372,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
             )
           );
           process.exitCode = 1;
-          return;
+          return false;
         }
         intervalSeconds = bumpInterval(intervalSeconds, result.bumpInterval);
         continue;
@@ -357,12 +383,16 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
         if (!spinner) console.log(chalk.red(`  ${result.message}`));
         console.log();
         process.exitCode = 1;
-        return;
+        return false;
       }
 
       const tokens = result.tokens;
+      const expiresAt =
+        tokens.expiresIn === undefined
+          ? undefined
+          : Date.now() + tokens.expiresIn * 1000;
       let identity: { email?: string; name?: string; userId?: string } = {};
-      if (discovery.userinfoEndpoint) {
+      if (!abortBox.signal && discovery.userinfoEndpoint) {
         const info = await fetchUserInfo(
           discovery.userinfoEndpoint,
           tokens.accessToken
@@ -383,24 +413,33 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
         ...(tokens.resource ? { resource: tokens.resource } : {}),
       };
 
-      await saveCredentials(
-        {
-          accessToken: tokens.accessToken,
-          refreshToken: tokens.refreshToken,
-          expiresAt:
-            typeof tokens.expiresIn === "number"
-              ? Date.now() + tokens.expiresIn * 1000
-              : undefined,
-          ...identity,
-          oauth,
-        },
-        target.name
-      );
+      const replacement: Credentials = {
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        expiresAt,
+        ...identity,
+        oauth,
+      };
+      // A cancellation or expiry can race the token or userinfo request.
+      if (
+        abortBox.signal ||
+        (expiresAt !== undefined && expiresAt <= Date.now())
+      ) {
+        await revokeGrant(replacement, existing);
+        const reason = abortBox.signal
+          ? `Login cancelled (${abortBox.signal}).`
+          : "The new access token expired during login. Run `lobu login` again.";
+        if (spinner) spinner.fail(reason);
+        else console.log(chalk.red(reason));
+        process.exitCode = 1;
+        return false;
+      }
+      await commitLogin(replacement);
 
       spinner?.succeed(`Logged in to ${target.name}.`);
       if (!spinner) console.log(chalk.green(`  Logged in to ${target.name}.`));
       console.log();
-      return;
+      return true;
     }
 
     spinner?.fail("Login request expired. Run `lobu login` again.");
@@ -411,9 +450,54 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
     }
     console.log();
     process.exitCode = 1;
+    return false;
   } finally {
     detach();
   }
+}
+
+/**
+ * Start the device authorization with the client this machine already
+ * registered at the issuer under `clientName`, and register one only when there
+ * is none. Logging out keeps the registration, so logging in again does not add
+ * another app to the workspace. A registration the issuer refuses (deleted,
+ * say) is replaced once, unless another login already replaced it.
+ */
+async function authorizeDevice(params: {
+  server: string;
+  registrationEndpoint: string;
+  deviceAuthorizationEndpoint: string;
+  clientName: string;
+  cliVersion: string;
+}): Promise<{ client: RegisteredClient; authorization: DeviceAuthorization }> {
+  const { registrationEndpoint, deviceAuthorizationEndpoint, clientName } =
+    params;
+  const clientFor = (rejected?: RegisteredClient) =>
+    savedOrNewOAuthClient({
+      server: params.server,
+      registrationEndpoint,
+      clientName,
+      register: () =>
+        registerClient(registrationEndpoint, params.cliVersion, clientName),
+      rejected,
+    });
+
+  const client = await clientFor();
+  try {
+    const authorization = await startDeviceAuthorization(
+      deviceAuthorizationEndpoint,
+      client
+    );
+    return { client, authorization };
+  } catch (error) {
+    if (!isClientRejection(error)) throw error;
+  }
+  const replacement = await clientFor(client);
+  const authorization = await startDeviceAuthorization(
+    deviceAuthorizationEndpoint,
+    replacement
+  );
+  return { client: replacement, authorization };
 }
 
 /**
@@ -450,22 +534,19 @@ async function sendEmailClaim(
   }
 }
 
-async function loginWithToken(
-  target: { url: string; name: string },
-  rawToken: string
+async function revokeGrant(
+  existing: Credentials,
+  retained: Credentials | null
 ): Promise<void> {
-  const token = rawToken.trim();
-  if (!token) {
-    console.log(chalk.red("\n  Token cannot be empty.\n"));
-    process.exitCode = 1;
+  // A repeated grant may share tokens. Revoking a refresh token can also
+  // invalidate the access token associated with it.
+  if (
+    retained &&
+    (existing.accessToken === retained.accessToken ||
+      (existing.refreshToken &&
+        existing.refreshToken === retained.refreshToken))
+  )
     return;
-  }
-
-  await saveCredentials({ accessToken: token }, target.name);
-  console.log(chalk.green(`\n  Logged in to ${target.name} with API token.\n`));
-}
-
-async function revokeExisting(existing: Credentials): Promise<void> {
   const oauth = existing.oauth;
   if (!oauth?.revocationEndpoint || !oauth.clientId) return;
 

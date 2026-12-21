@@ -7,6 +7,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  assertSkillsFitLibraryCap,
   generateConnectorsManifest,
   generateSkillsManifest,
   generateAutomationsManifest,
@@ -27,6 +28,13 @@ const [connectors, skills] = await Promise.all([
   generateSkillsManifest(),
 ]);
 const automations = generateAutomationsManifest();
+
+try {
+  assertSkillsFitLibraryCap(skills);
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(1);
+}
 
 await Promise.all([
   writeFile(join(outDir, 'connectors.json'), `${JSON.stringify(connectors, null, 2)}\n`, 'utf-8'),

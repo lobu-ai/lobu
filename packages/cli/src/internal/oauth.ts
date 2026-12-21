@@ -46,7 +46,7 @@ export interface RegisteredClient {
   clientSecret?: string;
 }
 
-interface DeviceAuthorization {
+export interface DeviceAuthorization {
   deviceCode: string;
   userCode: string;
   verificationUri: string;
@@ -76,7 +76,9 @@ interface UserInfo {
 export class OAuthError extends Error {
   constructor(
     public readonly code: string,
-    message: string
+    message: string,
+    /** RFC 6749 §5.2 `error` code the issuer answered with, when it sent one. */
+    public readonly oauthError?: string
   ) {
     super(message);
     this.name = "OAuthError";
@@ -145,7 +147,11 @@ export async function registerClient(
   });
 
   if (!body.ok) {
-    throw new OAuthError("registration_failed", body.errorMessage);
+    throw new OAuthError(
+      "registration_failed",
+      body.errorMessage,
+      pickString(body.data, "error")
+    );
   }
   const clientId = pickString(body.data, "client_id");
   if (!clientId) {
@@ -163,7 +169,11 @@ export async function startDeviceAuthorization(
 ): Promise<DeviceAuthorization> {
   const body = await postJson(endpoint, withClient(client, { scope: SCOPE }));
   if (!body.ok) {
-    throw new OAuthError("device_authorization_failed", body.errorMessage);
+    throw new OAuthError(
+      "device_authorization_failed",
+      body.errorMessage,
+      pickString(body.data, "error")
+    );
   }
 
   const deviceCode = pickString(body.data, "device_code");
@@ -240,7 +250,7 @@ export async function refreshTokens(
   tokenEndpoint: string,
   client: RegisteredClient,
   refreshToken: string,
-  options: { resource?: string } = {}
+  options: { resource?: string; exact?: boolean } = {}
 ): Promise<TokenResponse | null> {
   const body = await postJson(
     tokenEndpoint,
@@ -248,7 +258,8 @@ export async function refreshTokens(
       grant_type: GRANT_REFRESH_TOKEN,
       refresh_token: refreshToken,
       ...(options.resource ? { resource: options.resource } : {}),
-    })
+    }),
+    options.exact ? "error" : undefined
   );
   if (!body.ok) {
     const code = pickString(body.data, "error");
@@ -280,6 +291,21 @@ export function isTransientRefreshFailure(error: unknown): boolean {
   return (
     error instanceof OAuthError &&
     (error.code === "refresh_failed" || error.code === "invalid_token_response")
+  );
+}
+
+/**
+ * The issuer refused the client itself rather than the request: it no longer
+ * knows the client_id (`invalid_client`, e.g. the registration was deleted with
+ * the workspace it was homed in) or the registration may not run this grant
+ * (`unauthorized_client`). A fresh registration fixes either; a network, scope
+ * or server failure says nothing about the registration.
+ */
+export function isClientRejection(error: unknown): boolean {
+  return (
+    error instanceof OAuthError &&
+    (error.oauthError === "invalid_client" ||
+      error.oauthError === "unauthorized_client")
   );
 }
 
@@ -332,16 +358,28 @@ export function bumpInterval(interval: number, slowDown: boolean): number {
 
 function parseTokenResponse(data: Record<string, unknown>): TokenResponse {
   const accessToken = pickString(data, "access_token");
-  if (!accessToken) {
+  if (!accessToken || /[^!-~]/.test(accessToken)) {
     throw new OAuthError(
       "invalid_token_response",
-      "Token endpoint response was missing access_token."
+      "Token endpoint did not return a usable access token."
+    );
+  }
+  const expiresIn = pickNumber(data, "expires_in");
+  if (
+    data.expires_in !== undefined &&
+    (expiresIn === undefined ||
+      expiresIn <= 0 ||
+      !Number.isFinite(expiresIn * 1000))
+  ) {
+    throw new OAuthError(
+      "invalid_token_response",
+      "Token endpoint returned an invalid access token lifetime."
     );
   }
   return {
     accessToken,
     refreshToken: pickString(data, "refresh_token"),
-    expiresIn: pickNumber(data, "expires_in"),
+    expiresIn,
     resource: pickString(data, "resource"),
   };
 }
@@ -357,12 +395,14 @@ type JsonResult =
 
 async function postJson(
   url: string,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  redirect?: RequestInit["redirect"]
 ): Promise<JsonResult> {
   let response: Response;
   try {
     response = await fetch(url, {
       method: "POST",
+      ...(redirect ? { redirect } : {}),
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json",

@@ -4,6 +4,7 @@
 
 import { setTimeout as delay } from 'node:timers/promises';
 import postgres from 'postgres';
+import { capturedInputSql } from '../../connectors/chrome-recall';
 import { buildEventResourceFilterClause } from './resource-filter';
 import type { Env } from '../../index';
 import { type DbClient, pgTextArray } from '../../db/client';
@@ -17,7 +18,7 @@ import {
   buildRunFilter,
   groupClassificationFilters,
 } from '../content-query-filters';
-import { parseDateAlias, toEndOfDay } from '../date-aliases';
+import { parseDateAlias, parseUntilDate } from '../date-aliases';
 import {
   embeddingModelSqlLiteral,
   generateQueryEmbedding,
@@ -26,6 +27,7 @@ import {
 import { toVectorLiteral } from '../entity-management';
 import logger from '../logger';
 import { isQueryCanceled } from '../pg-errors';
+import { raceAbort } from '../race-abort';
 import { validateNumericId } from '../sql-validation';
 import {
   buildClassificationExistsClauses,
@@ -60,7 +62,7 @@ import {
   mcpActivityScopeParam,
   operationalTrailExclusionSql,
 } from './sql-fragments';
-import { buildSemanticTypeFilterSql } from './params';
+import { buildSemanticTypeFilterSql, EFFECTIVE_AT_SQL } from './params';
 import {
   buildDateCandidateOrderBy,
   buildDateCursorClause,
@@ -89,13 +91,39 @@ import {
 // scope took 0.84s exact versus 7.4s through the global index. A 4K window also
 // keeps the eligibility probe bounded for larger scopes that retain ANN.
 const EXACT_RECALL_SCOPE_LIMIT = 4096;
+// A time-windowed scope above the exact limit but within this one checks
+// distance-index candidates against its own ids instead of looking each
+// candidate's event up. Measured on the read-only production source, a 1-day
+// window (20K eligible events) walked 195K index candidates to find 600
+// visible ones: 1.40s with lookups, 0.67s against the ids. Deciding costs a
+// scope read of up to this many rows, so windows that exceed it pay 40-80ms
+// more, and searches without a window keep the lookups.
+const WINDOW_RECALL_SCOPE_LIMIT = 32768;
+// One full search_memory page of saved knowledge can compete alongside
+// the ordinary lexical candidates. Apply the same visibility filters once.
+const SAVED_CANDIDATE_LIMIT = 50;
+const SAVED_KNOWLEDGE_SQL = `f.semantic_type IN ('decision', 'preference', 'fact', 'note', 'observation')`;
+// Saved knowledge outranks a synced feed row at the same blended score. On
+// 156 answerable production queries with graded results, saved rows answered
+// the query about twice as often as feed rows that scored the same, and this
+// lift moved nDCG@8 from 0.58 to 0.62 (better on 61 queries, worse on 12).
+// The score stays within [0, 1].
+const SAVED_KNOWLEDGE_LIFT = 1.1;
+const savedLiftSql = (score: string) =>
+  `LEAST(1, (${score}) * (CASE WHEN fi.saved THEN ${SAVED_KNOWLEDGE_LIFT} ELSE 1 END))`;
 
 // Leave most of the recall deadline for keyword/vector retrieval and ranking.
 const SUBSTRING_RECALL_TIMEOUT_MS = 1200;
-// Let a burst of cheap searches reuse slots without queuing behind slow scans.
-const SUBSTRING_RECALL_RETRY_MS = 25;
+// Allow one wave ahead of us. Wait outside the pool with bounded backoff.
+const SUBSTRING_ADMISSION_DELAYS_MS = [25, 50, 100, 200, 250, 250, 250, 100];
 // Allow PostgreSQL's cancellation to arrive before the outer pool-wait deadline.
 const RECALL_CANCEL_GRACE_MS = 100;
+
+function recordRecallFailure(error: unknown): void {
+  incrementCounter('lobu_recall_query_failures_total', {
+    sqlstate: error instanceof postgres.PostgresError ? error.code : 'unknown',
+  });
+}
 
 /**
  * Run a recall query inside its own transaction with the recall budget applied
@@ -124,23 +152,23 @@ export async function runBoundedRecallQuery(
   } catch (error) {
     // A caller that left is not a recall failure.
     if (signal?.aborted) throw error;
-    incrementCounter('lobu_recall_query_failures_total', {
-      sqlstate: error instanceof postgres.PostgresError ? error.code : 'unknown',
-    });
+    recordRecallFailure(error);
     throw error;
   }
 }
 
-async function readSubstringCandidates(
+async function readSubstringCandidates<T extends { id: string } = { id: string }>(
   sql: DbClient,
   query: string,
   params: unknown[],
-  signal: AbortSignal,
-  remainingMs: number
-): Promise<string[] | null> {
+  signal?: AbortSignal,
+  remainingMs = 2 * SUBSTRING_RECALL_TIMEOUT_MS
+): Promise<T[] | null> {
   const statementTimeoutMs = Math.min(remainingMs, SUBSTRING_RECALL_TIMEOUT_MS);
-  const timeout = AbortSignal.timeout(statementTimeoutMs);
-  const substringSignal = AbortSignal.any([signal, timeout]);
+  // Keep the same per-scan cap and overall deadline. At most two waves
+  // (2.4s of the 6s budget) can precede keyword and vector ranking.
+  const timeout = AbortSignal.timeout(Math.min(remainingMs, 2 * SUBSTRING_RECALL_TIMEOUT_MS));
+  const substringSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let skipped: 'busy' | 'timeout';
   try {
     const tryRead = () => boundedRead(sql, { signal: substringSignal, statementTimeoutMs }, async (tx) => {
@@ -152,25 +180,86 @@ async function readSubstringCandidates(
         LIMIT 1
       `), substringSignal);
       if (admitted.length === 0) return null;
-      return cancellable(tx.unsafe<{ id: string }>(query, params), substringSignal);
+      return cancellable(tx.unsafe<T>(query, params), substringSignal);
     });
     let rows = await tryRead();
-    if (rows === null) {
-      // The first transaction has ended, so the wait ties up no pooled connection.
-      await delay(SUBSTRING_RECALL_RETRY_MS, undefined, { signal: substringSignal });
+    for (const waitMs of SUBSTRING_ADMISSION_DELAYS_MS) {
+      if (rows !== null) break;
+      // Only retry a refused slot, never a query that actually ran.
+      await delay(waitMs, undefined, { signal: substringSignal });
       rows = await tryRead();
     }
-    if (rows !== null) return rows.map(({ id }) => id);
+    if (rows !== null) return rows;
     skipped = 'busy';
   } catch (error) {
-    signal.throwIfAborted();
+    signal?.throwIfAborted();
     const timedOut = timeout.aborted &&
       (error === timeout.reason || (error instanceof Error && error.cause === timeout.reason));
-    if (!timedOut && !isQueryCanceled(error)) throw error;
+    if (!timedOut && !isQueryCanceled(error)) {
+      // A failed optional scan still leaves keyword and vector retrieval.
+      // Count the failure once and report partial recall to every consumer.
+      recordRecallFailure(error);
+      return null;
+    }
     skipped = 'timeout';
   }
   incrementCounter('lobu_recall_substring_skipped_total', { reason: skipped });
   return null;
+}
+
+function literalMatch(alias: string, param: string): string {
+  return `${alias}.payload_text ILIKE '%' || replace(replace(replace(${param}, '!', '!!'), '%', '!%'), '_', '!_') || '%' ESCAPE '!'`;
+}
+
+// Keep the full check off GIN when using a narrower index condition. It
+// must still run before LIMIT, including on the shared index scan.
+function phraseMatch(probeParam?: string): string {
+  const literal = literalMatch('f', '$1');
+  return probeParam ? `${literalMatch('f', probeParam)} AND (${literal}) IS TRUE` : literal;
+}
+
+type PhraseHit = { id: string; organization_id: string };
+
+/**
+ * One request, one phrase. GIN indexes payload_text globally: on a measured
+ * question each workspace read the same 994 index hits, even for zero matches.
+ * Only share the index candidates. Each workspace still checks every filter
+ * (including connection and resource visibility) in matched_ids before ranking.
+ */
+export class FederatedPhrase {
+  private pending?: Promise<PhraseHit[] | null>;
+
+  constructor(
+    private readonly query: string,
+    private readonly organizationIds: string[],
+    private readonly requestSignal?: AbortSignal
+  ) {}
+
+  async candidates(
+    sql: DbClient, query: string, organizationId: string, probe: string | undefined,
+    signal: AbortSignal
+  ): Promise<string[] | null | undefined> {
+    if (query !== this.query || !this.organizationIds.includes(organizationId)) return undefined;
+    signal.throwIfAborted();
+    // The request owns the scan and its fixed cap. A workspace's remaining
+    // budget limits only its own wait, even if it started the scan.
+    this.pending ??= readSubstringCandidates<PhraseHit>(
+      sql,
+      `SELECT f.id::text, f.organization_id FROM current_event_records f
+       WHERE ${phraseMatch(probe ? '$3' : undefined)}
+         AND f.organization_id = ANY($2::text[])
+       LIMIT ${CANDIDATE_VECTOR_LIMIT + 1}`,
+      [query, pgTextArray(this.organizationIds), ...(probe ? [probe] : [])],
+      this.requestSignal
+    );
+    const rows = await raceAbort(this.pending, signal);
+    signal.throwIfAborted();
+    if (rows === null) return null;
+    // Overflow cannot be used as a per-workspace cap: another workspace or
+    // hidden rows could have filled it. Run the original scoped lookup.
+    if (rows.length > CANDIDATE_VECTOR_LIMIT) return undefined;
+    return rows.filter(row => row.organization_id === organizationId).map(row => row.id);
+  }
 }
 
 /**
@@ -205,6 +294,27 @@ export interface QueryTsqueries {
   ranked: string | null;
   /** Recall's fulltext candidate arm: the ranked words cut to `CANDIDATE_TEXT_MATCH_BUDGET`. */
   candidates: string | null;
+  /** A literal part of the query for the trigram index, always rechecked in full. */
+  substringProbe?: string;
+}
+
+// Trigram GIN reads a posting list per trigram, including common question
+// words. A production question read 87k buffers vs 27k for the span of
+// its three rare terms. Keep the original punctuation, spacing and case.
+// Statistics select a necessary condition only, never decide membership.
+function substringProbe(query: string, words: QueryWordFrequency[]): string | undefined {
+  if (query.length > SUBSTRING_QUERY_MAX_CHARS || query.length < 32) return;
+  const rare = new Set(words.filter(w =>
+    w.floor_frequency != null && w.frequency == null && w.lexemes.length > 0
+  ).map(w => w.token));
+  if (rare.size < 3) return;
+  const matches = [...query.matchAll(/[a-z0-9]+/gi)].filter(m => rare.has(m[0].toLowerCase()));
+  if (new Set(matches.map(m => m[0].toLowerCase())).size < 3) return;
+  const first = matches[0];
+  const last = matches.at(-1);
+  if (!first || !last) return;
+  const span = query.slice(first.index, last.index + last[0].length);
+  return span.length >= 16 && span.length <= query.length - 10 ? span : undefined;
 }
 
 /** Runs one read under the calling search's own bound. */
@@ -240,7 +350,11 @@ export async function selectQueryTsqueries(
     frequencies.filter((word) => rankedSet.has(word.token)),
     options.budget
   );
-  return { ranked: tsquery(ranked), candidates: tsquery(candidates) };
+  return {
+    ranked: tsquery(ranked),
+    candidates: tsquery(candidates),
+    substringProbe: substringProbe(queryText, frequencies),
+  };
 }
 
 // This projection runs after result_set's limit, never while finding/ranking
@@ -297,13 +411,12 @@ export async function searchContentBySingleQuery(
   const cursor = resolveDateCursor(options);
   const effectiveOffset = useDateFeed ? 0 : offset;
   const fetchLimit = useDateFeed ? limit + 1 : limit;
-  // Recall (`approximate_candidate_search`) discards `total` and only needs
-  // the top snippets, so default it out of the unbounded `full_count` over
-  // all workspace events. An explicit `include_total: true` still opts in.
-  const includeTotal =
-    options.approximate_candidate_search === true
-      ? options.include_total === true
-      : options.include_total !== false;
+  const preferChronologicalOrdering = options.sort_by === 'date';
+  // A search ordered by its score ranks the matches and never counts them:
+  // `total` is null and has_more comes from a one-row overfetch. Only a
+  // chronological search counts, unless the caller opts out.
+  const rankedByScore = !useDateFeed && !preferChronologicalOrdering;
+  const includeTotal = !rankedByScore && options.include_total !== false;
   const trimmedQuery = queryText.trim();
 
   // One resolution for both the query vector and the stored vectors it is ranked
@@ -321,20 +434,18 @@ export async function searchContentBySingleQuery(
   }
   const hasEmbedding = queryEmbedding !== null;
 
-  // Exact org-wide search keeps using `exactFilteredIdsBody` so title-only matches,
-  // filtered result sets, totals, and offsets retain their historical semantics.
-  // The bounded candidate path is opt-in for recall/search_memory snippets: the
-  // caller ignores exact totals/pagination and only needs a small set of highly
-  // relevant rows under the agent recall timeout.
+  // The bounded candidate path is opt-in: search_memory snippets, and a
+  // read_knowledge workspace relevance search. Both need the most relevant
+  // rows under the recall timeout, not every match, and may page through the
+  // pool by offset. Without the opt-in a score search ranks every match.
   // A selective agent filter can make the global ANN candidate scan expensive.
   // Keep agent recall on the exact org-scoped path, under the same timeout.
   const useCandidatePath =
     options.approximate_candidate_search === true &&
+    rankedByScore &&
     options.agent_id == null &&
     entityId == null &&
     options.organization_id != null &&
-    !useDateFeed &&
-    effectiveOffset === 0 &&
     hasEmbedding;
   const hasTextCandidates = useCandidatePath && trimmedQuery.length >= 3;
   const hasSubstringCandidates = hasTextCandidates && trimmedQuery.length <= SUBSTRING_QUERY_MAX_CHARS;
@@ -360,6 +471,13 @@ export async function searchContentBySingleQuery(
     read,
   });
   const fulltextTsquery = queryTsqueries.candidates;
+  const collapseIdentical =
+    options.collapse_identical_content === true &&
+    !useDateFeed &&
+    options.sort_by !== 'date' &&
+    effectiveOffset === 0;
+  const mixSaved = useCandidatePath && collapseIdentical && options.vector_weight !== 1 &&
+    fulltextTsquery?.includes(' | ');
   // Clamp to [0, 1] so a caller can't produce an always-true / always-false
   // predicate with an out-of-range value. Non-numeric input falls back to the
   // default. The parameter is still bound (not interpolated) below for defense
@@ -370,7 +488,7 @@ export async function searchContentBySingleQuery(
     : 0.3;
 
   const sinceDate = options.since ? parseDateAlias(options.since).date : null;
-  const untilDate = options.until ? toEndOfDay(parseDateAlias(options.until).date) : null;
+  const untilDate = options.until ? parseUntilDate(options.until) : null;
   const connectionIdsArray =
     options.connection_ids && options.connection_ids.length > 0 ? options.connection_ids : null;
   const feedIdsArray =
@@ -512,13 +630,26 @@ export async function searchContentBySingleQuery(
   const entityFilterSQL = entityId != null
     ? `${searchEntityLinkSql} AND ($2::bigint IS NOT NULL)`
     : `($2::bigint IS NULL OR ${searchEntityLinkSql})`;
-  const standardFiltersSQL = `${entityFilterSQL}
+  // Search filters occurrence time, never storage time. A bound excludes
+  // undated rows, so on a dated row the indexed expression equals occurred_at
+  // and both forms below select the same rows.
+  const rowWindowSql = `AND ($4::timestamptz IS NULL OR f.occurred_at >= $4::timestamptz)
+          AND ($5::timestamptz IS NULL OR f.occurred_at <= $5::timestamptz)`;
+  // A statement that must read the window uses the date index's expression.
+  // Keep both range bounds even on one-sided windows: PostgreSQL estimates a
+  // lone inequality on this partial index expression at 1/3 of the rows and
+  // scans the workspace.
+  const windowSql = entityId == null && orgScope.sql && (sinceDate || untilDate)
+    ? `AND f.occurred_at IS NOT NULL AND ${EFFECTIVE_AT_SQL}
+             BETWEEN COALESCE($4::timestamptz, '-infinity'::timestamptz)
+                 AND COALESCE($5::timestamptz, 'infinity'::timestamptz)`
+    : rowWindowSql;
+  const filtersSql = (window: string) => `${entityFilterSQL}
           AND ${connectionCondition}
           AND ${feedCondition}
           AND ${runCondition}
           AND ($3::text IS NULL OR f.connector_key = $3::text)
-          AND ($4::timestamptz IS NULL OR f.occurred_at >= $4::timestamptz)
-          AND ($5::timestamptz IS NULL OR f.occurred_at <= $5::timestamptz)
+          ${window}
           AND ($6::int IS NULL OR iwf.run_id = $6::int)
           AND ($7::numeric IS NULL OR f.score >= $7::numeric)
           AND ($8::numeric IS NULL OR f.score <= $8::numeric)
@@ -551,6 +682,13 @@ export async function searchContentBySingleQuery(
           ${classificationClause.sql}
           ${resourceClause.sql}
           ${orgScope.sql}${entityTypesClause.sql}${readPolicyClause.sql}`;
+  const standardFiltersSQL = filtersSql(windowSql);
+  // Recall reads its candidates through their own indexes and keys. There the
+  // window only filters rows. PostgreSQL ignores a partial index's expression
+  // statistics, so it estimates any window on that expression at 0.5% of the
+  // rows. Given the indexed form, it read a 90-day window of 2.25M rows to
+  // check a few hundred candidates.
+  const candidateFiltersSQL = filtersSql(rowWindowSql);
 
   const textDocumentExpr = buildSearchDocumentExpr('f');
   // A query past SUBSTRING_QUERY_MAX_CHARS has no substring arm: no row holds
@@ -559,7 +697,7 @@ export async function searchContentBySingleQuery(
   // escape character so backslashes in the query are also literal.
   const substringMatchFor = (alias: string) =>
     trimmedQuery.length <= SUBSTRING_QUERY_MAX_CHARS
-      ? `${alias}.payload_text ILIKE '%' || replace(replace(replace($1, '!', '!!'), '%', '!%'), '_', '!_') || '%' ESCAPE '!'`
+      ? literalMatch(alias, '$1')
       : 'false';
   // Guard ILIKE/tsquery on non-empty $1 so an embedding-only call (trimmedQuery='')
   // doesn't degenerate to ILIKE '%%' (matches everything) — we want the vector
@@ -583,18 +721,23 @@ export async function searchContentBySingleQuery(
   // and scans the same payload once for matching and again for ranking.
   // OFFSET 0 keeps that cheap lateral projection from being flattened back
   // into its consumers. Text-only searches keep their indexable predicate.
-  const scoringJoins = hasEmbedding ? `
+  const chunkScoreJoin = `
         CROSS JOIN LATERAL (
           SELECT MAX(1 - (emb.embedding <=> ${vecParam})) AS best_sim
           FROM event_embeddings emb
           WHERE emb.event_id = f.id AND ${modelScopeFor('emb')}
-        ) chunk_score
+        ) chunk_score`;
+  const scoringJoins = hasEmbedding ? `${chunkScoreJoin}
         CROSS JOIN LATERAL (
           SELECT (LENGTH($1) > 0 AND ${substringMatchFor('f')}) AS substring_match
           OFFSET 0
         ) text_match` : '';
   const bestSimSelect = hasEmbedding ? 'chunk_score.best_sim' : 'NULL';
-  const substringMatchSelect = hasEmbedding ? 'text_match.substring_match' : 'NULL';
+  // A captured query is searchable history. Reserve the phrase bonus for
+  // explicit source reads of that history. Keep the lookup predicate intact.
+  const phraseCredit = options.semantic_type || options.platform || connectionIdsArray || feedIdsArray ||
+    options.exclude_recall_bookkeeping ? 'true' : `${capturedInputSql} IS NOT TRUE`;
+  const substringMatchSelect = `(${substringMatchExpr} AND ${phraseCredit})`;
   const matchCondition = hasEmbedding
     ? `(${textMatchExpr} OR ${bestSimSelect} >= ${minSimilarityParam})`
     : textMatchExpr;
@@ -604,20 +747,21 @@ export async function searchContentBySingleQuery(
 
   // Text relevance in [0, 1]: the row's keyword rank (`keywordRankCtes`), and
   // at least half for a row that holds the whole query verbatim.
-  // For hybrid search, discount repeated matches in long documents. Use the
-  // same length adjustment before the full-text candidate cap so focused
-  // matches reach this blend.
+  // Discount repeated matches in long documents, with or without a query
+  // embedding. Use the same length adjustment before the full-text candidate
+  // cap so focused matches reach this ranking.
   const lengthNormalization = 1; // Divide by 1 + log(document length).
-  const rankNormalization = hasEmbedding ? lengthNormalization : 0;
-  const rankedSubstringMatch = hasEmbedding ? 'fi.substring_match' : substringMatchFor('fi');
   const textRankExpr = `
-    (CASE WHEN LENGTH($1) > 0 AND ${rankedSubstringMatch} THEN 0.5 + 0.5 * fi.keyword_rank ELSE fi.keyword_rank END)
+    (CASE WHEN LENGTH($1) > 0 AND fi.substring_match THEN 0.5 + 0.5 * fi.keyword_rank ELSE fi.keyword_rank END)
   `;
   // Keyword rank of every row in `source`, in [0, 1), as `target.keyword_rank`.
   // Each query word adds its rank in the row, weighted by how few rows hold
   // the word next to the query's rarest word: a name or a number most rows
   // lack counts in full, a word most of them share for little. The sum is
-  // bounded with sum / (sum + KEYWORD_RANK_HALF).
+  // bounded with sum / (sum + KEYWORD_RANK_HALF). Scale the title advantage
+  // by distinct terms matched, down to half credit. Never fall below the
+  // score with title (A) weighted like body (B): separate messages can each
+  // supply one part of an answer. PostgreSQL orders the weights D,C,B,A.
   // The word weights are counted on at most KEYWORD_STATISTICS_ROWS rows spread
   // over the id space, which keeps that pass constant while every row is still
   // ranked. OFFSET 0 keeps each subquery from being flattened into its
@@ -648,12 +792,21 @@ export async function searchContentBySingleQuery(
       ),
       ${target} AS (
         SELECT ranked.*,
-          COALESCE(ranked.keyword_score / (ranked.keyword_score + ${KEYWORD_RANK_HALF}), 0) AS keyword_rank
+          COALESCE(GREATEST(
+            ranked.body_weight_score / (ranked.body_weight_score + ${KEYWORD_RANK_HALF}),
+            ranked.keyword_score / (ranked.keyword_score + ${KEYWORD_RANK_HALF})
+              * (0.5 + 0.5 * ranked.term_coverage)
+          ), 0) AS keyword_rank
         FROM (
-          SELECT src.*,
-            (SELECT SUM(qw.weight * ts_rank(src.search_tsv, qw.query, ${rankNormalization}))
-              FROM query_words qw) AS keyword_score
+          SELECT src.*, terms.keyword_score, terms.body_weight_score, terms.term_coverage
           FROM ${source} src
+          CROSS JOIN LATERAL (
+            SELECT SUM(qw.weight * ts_rank(src.search_tsv, qw.query, ${lengthNormalization})) AS keyword_score,
+              SUM(qw.weight * ts_rank('{0.1,0.2,0.4,0.4}', src.search_tsv, qw.query, ${lengthNormalization})) AS body_weight_score,
+              COUNT(*)::float8 / (SELECT NULLIF(COUNT(*), 0) FROM query_words) AS term_coverage
+            FROM query_words qw
+            WHERE src.search_tsv @@ qw.query
+          ) terms
           OFFSET 0
         ) ranked
       )`;
@@ -662,7 +815,6 @@ export async function searchContentBySingleQuery(
   let searchExtraColumns: string;
   let orderByExpr: string;
   let resultSetOrderBy: string;
-  const preferChronologicalOrdering = options.sort_by === 'date';
 
   // Tiebreaker for score-sorted branches: (id % 997) spreads near-tied rows pseudo-uniformly
   // across the ID space so that near-duplicate content (e.g. LoCoMo conversation sessions) does
@@ -676,7 +828,7 @@ export async function searchContentBySingleQuery(
 
   if (hasEmbedding) {
     // Clamp to [0, 1] so callers can't accidentally invert the weighting.
-    const vectorWeight = Math.max(0, Math.min(1, options.vector_weight ?? 0.6));
+    const vectorWeight = Math.max(0, Math.min(1, options.vector_weight ?? 0.3));
     const textWeight = 1 - vectorWeight;
     if (process.env.LOBU_DEBUG_SEARCH === '1') {
       logger.info(
@@ -693,7 +845,9 @@ export async function searchContentBySingleQuery(
     // A row without a comparable chunk scores similarity 0 inside the same
     // weighted sum, avoiding an unweighted text bonus for missing embeddings.
     similarityExpr = `fi.best_sim`;
-    combinedScoreExpr = `(${textRankExpr}) * ${textWeight} + COALESCE(fi.best_sim, 0) * ${vectorWeight}`;
+    combinedScoreExpr = savedLiftSql(
+      `(${textRankExpr}) * ${textWeight} + COALESCE(fi.best_sim, 0) * ${vectorWeight}`
+    );
     searchExtraColumns =
       'rs.text_rank, rs.similarity, rs.combined_score, rs.total_count, rs.cursor_fetched_count';
     orderByExpr = preferChronologicalOrdering
@@ -704,30 +858,34 @@ export async function searchContentBySingleQuery(
       : `${combinedScoreExpr} DESC, ${innerScoreTiebreaker}`;
   } else {
     similarityExpr = 'NULL';
-    combinedScoreExpr = textRankExpr;
+    combinedScoreExpr = savedLiftSql(textRankExpr);
     searchExtraColumns =
-      'rs.text_rank, NULL as similarity, rs.text_rank as combined_score, rs.total_count, rs.cursor_fetched_count';
+      'rs.text_rank, NULL as similarity, rs.combined_score, rs.total_count, rs.cursor_fetched_count';
     orderByExpr = preferChronologicalOrdering
       ? buildOrderByClause('date', options.sort_order, 'rs', 'final_select')
       : `rs.combined_score DESC, ${outerScoreTiebreaker}`;
     resultSetOrderBy = preferChronologicalOrdering
       ? buildOrderByClause('date', options.sort_order, 'fi', 'result_set')
-      : `${textRankExpr} DESC, ${innerScoreTiebreaker}`;
+      : `${combinedScoreExpr} DESC, ${innerScoreTiebreaker}`;
   }
 
+  const keepEmptyPageTotal = includeTotal && !useDateFeed;
   const searchFinalSelect = buildFinalSelect({
+    keepEmptyPageTotal,
     withClassifications: !!needClassifications,
     extraColumns: searchExtraColumns + (options.include_recall_snippet
       ? `, ${RECALL_SNIPPET_SQL} AS recall_snippet`
       : ''),
     orderBy: orderByExpr,
     readPolicy: readPolicyClause.predicate,
+    excludeOperationalTrail: options.exclude_operational_trail,
   });
 
   const searchThreadCteSql = buildThreadMetaCteSql(
     '$2',
     readPolicyClause.predicate,
-    searchEntityLinkSqlForP
+    searchEntityLinkSqlForP,
+    options.exclude_operational_trail
   );
   const latestClassificationsCteSql = buildLatestClassificationsCteSql();
   const ctes = needClassifications
@@ -751,31 +909,30 @@ export async function searchContentBySingleQuery(
   // (`useCandidatePath`, decided above.)
   let searchCandidatesCteSql = '';
   let substringCandidateSql: string | undefined;
-  if (useCandidatePath) {
-    // Optional keyword and substring inputs follow the offset parameter.
-    // (useDateFeed is false here, so there is no cursor block before it).
-    const tsqueryParamIdx = offsetParamIdx + 1;
-    const candidateFilterJoins = `LEFT JOIN connections c ON c.id = f.connection_id
+  const filterJoins = `LEFT JOIN connections c ON c.id = f.connection_id
           LEFT JOIN automation_run_events iwf
             ON iwf.event_id = f.id
             AND ($6::int IS NOT NULL)
             AND iwf.run_id = $6::int`;
-    const branches: string[] = [];
-    // Count a bounded eligibility window, not workspace history or a planner
-    // estimate. Visibility and every recall filter apply before the probe cap,
-    // so a large workspace with a small permitted subset also gets exact recall.
-    // Both strategies run in the same statement and share its six-second cap.
-    const vectorScopeCtes = `vector_scope AS MATERIALIZED (
-        SELECT f.id
+  // Count a bounded eligibility window, not workspace history or a planner
+  // estimate. Use primary keys for small scopes.
+  // This decides how to read candidates, never how many exact matches to keep.
+  const vectorScopeCtes = (columns: string) => `vector_scope AS MATERIALIZED (
+        SELECT ${columns}
         FROM current_event_records f
-        ${candidateFilterJoins}
+        ${filterJoins}
         WHERE ${standardFiltersSQL}
         LIMIT ${EXACT_RECALL_SCOPE_LIMIT + 1}
       ),
       vector_scope_size AS MATERIALIZED (
         SELECT COUNT(*) AS size FROM vector_scope
-      ),
-      `;
+      )`;
+  if (useCandidatePath) {
+    // Optional keyword and substring inputs follow the offset parameter.
+    // (useDateFeed is false here, so there is no cursor block before it).
+    const tsqueryParamIdx = offsetParamIdx + 1;
+    const windowed = sinceDate != null || untilDate != null;
+    const branches: string[] = [];
     branches.push(`SELECT scoped.id FROM vector_scope scoped
           CROSS JOIN LATERAL (
             SELECT MIN(emb.embedding <=> ${vecParam}) AS dist
@@ -800,42 +957,102 @@ export async function searchContentBySingleQuery(
     // Flattening them into the ANN join can make the planner scan and sort all
     // scoped embeddings instead of walking the distance index. OFFSET 0 keeps
     // this lookup keyed by each index candidate without moving filters past LIMIT.
-    branches.push(`SELECT id FROM (
+    const annBranch = (gate: string, visibleJoin: string, visibleFilter = '') => `SELECT id FROM (
             SELECT emb.event_id AS id, (emb.embedding <=> ${vecParam}) AS dist
-            FROM event_embeddings emb
-            JOIN LATERAL (
-              SELECT f.id
-              FROM current_event_records f
-              ${candidateFilterJoins}
-              WHERE f.id = emb.event_id AND ${standardFiltersSQL}
-              OFFSET 0
-            ) visible_event ON true
-            WHERE (SELECT size FROM vector_scope_size) > ${EXACT_RECALL_SCOPE_LIMIT}
-              AND ${modelScopeFor('emb')}
+            FROM event_embeddings emb${visibleJoin}
+            WHERE ${gate}
+              AND ${modelScopeFor('emb')}${visibleFilter}
             ORDER BY emb.embedding <=> ${vecParam}
             LIMIT ${CANDIDATE_VECTOR_LIMIT * 3}
           ) ann
           WHERE (1 - dist) >= ${minSimilarityParam}
           GROUP BY id
           ORDER BY MIN(dist)
-          LIMIT ${CANDIDATE_VECTOR_LIMIT}`);
+          LIMIT ${CANDIDATE_VECTOR_LIMIT}`;
+    const visibleEventJoin = `
+            JOIN LATERAL (
+              SELECT f.id
+              FROM current_event_records f
+              ${filterJoins}
+              WHERE f.id = emb.event_id AND ${candidateFiltersSQL}
+              OFFSET 0
+            ) visible_event ON true`;
+    const aboveExactLimit = `(SELECT size FROM vector_scope_size) > ${EXACT_RECALL_SCOPE_LIMIT}`;
+    if (windowed) {
+      // window_scope applies the event lookup's filters, with the window
+      // spelled for its index; both spellings select the same rows. So
+      // checking candidates against its ids keeps the index order and the
+      // same first visible candidates. IS TRUE keeps the check a filter on
+      // the index scan rather than a join the planner may reorder.
+      branches.push(annBranch(
+        `${aboveExactLimit}
+              AND (SELECT size FROM window_scope_size) <= ${WINDOW_RECALL_SCOPE_LIMIT}`,
+        '',
+        `
+              AND (emb.event_id IN (SELECT id FROM window_scope)) IS TRUE`
+      ));
+      branches.push(annBranch(
+        `(SELECT size FROM window_scope_size) > ${WINDOW_RECALL_SCOPE_LIMIT}`,
+        visibleEventJoin
+      ));
+    } else {
+      branches.push(annBranch(aboveExactLimit, visibleEventJoin));
+    }
     if (hasTextCandidates) {
-      // Both indexed columns are projected directly by the live view. Read
-      // it once so the planner can combine text, workspace and live predicates
-      // on the same events scan instead of joining events to itself.
-      const textCandidates = (idSql: string, matchSql: string, orderSql: string) => `SELECT ${idSql} AS id
+      // A text arm reads its matches from one of two sources, chosen by the
+      // scope's size like the vector branches above. A scope within the limit
+      // holds every eligible row, so its rows, fetched by key, are the rows
+      // the arm's index would find, and no organization-wide matches are read.
+      // A larger scope uses the index: both indexed columns are projected
+      // directly by the live view. Read it once so the planner can combine
+      // text, workspace and live predicates on the same events scan instead
+      // of joining events to itself.
+      // The size test sits above each source, so the source it rejects never
+      // starts, and each source keeps the plan it would have on its own.
+      const indexSource = (columns: string, matchSql: string, tail: string) => `SELECT ${columns}
             FROM current_event_records f
-            ${candidateFilterJoins}
+            ${filterJoins}
             WHERE ${matchSql}
-              AND ${standardFiltersSQL}
+              AND ${candidateFiltersSQL}${tail}`;
+      const textSources = (columns: string, matchSql: string, tail = '') => `(SELECT * FROM (
+            SELECT ${columns}
+            FROM vector_scope scoped
+            CROSS JOIN LATERAL (
+              SELECT f.* FROM current_event_records f WHERE f.id = scoped.id OFFSET 0
+            ) f
+            WHERE ${matchSql}${tail}
+            OFFSET 0
+          ) hits WHERE (SELECT size FROM vector_scope_size) <= ${EXACT_RECALL_SCOPE_LIMIT})
+          UNION ALL
+          (SELECT * FROM (
+            ${indexSource(columns, matchSql, tail)}
+            OFFSET 0
+          ) hits WHERE (SELECT size FROM vector_scope_size) > ${EXACT_RECALL_SCOPE_LIMIT})`;
+      const candidateTail = (orderSql: string) => `
             ORDER BY ${orderSql}
             LIMIT ${CANDIDATE_VECTOR_LIMIT}`;
+      const textCandidates = (idSql: string, matchSql: string, orderSql: string) =>
+        textSources(`${idSql} AS id`, matchSql, candidateTail(orderSql));
       // fulltext GIN — `@@` is index-served. Rank the STORED search_tsv before
       // the cap so the strongest matches survive CANDIDATE_VECTOR_LIMIT; this
       // costs a top-N sort over every FTS-matching row, which is why the
       // searched words are first cut to the match budget. Words too common for
       // that budget leave no fulltext arm at all.
-      if (fulltextTsquery !== null) {
+      if (mixSaved) {
+        // Share the GIN scan and the expensive rank calculation. Keep this
+        // spool narrow: neither bodies nor vectors belong in the match set.
+        const tsq = `to_tsquery('english', $${tsqueryParamIdx})`;
+        branches.push(`WITH lexical_hits AS MATERIALIZED (
+            ${textSources(
+              `f.id, ${SAVED_KNOWLEDGE_SQL} AS saved,
+              ts_rank_cd(f.search_tsv, ${tsq}, ${lengthNormalization}) AS relevance`,
+              `f.search_tsv @@ ${tsq}`
+            )}
+          )
+          (SELECT id FROM lexical_hits ORDER BY relevance DESC, id DESC LIMIT ${CANDIDATE_VECTOR_LIMIT})
+          UNION ALL
+          (SELECT id FROM lexical_hits WHERE saved ORDER BY relevance DESC, id DESC LIMIT ${SAVED_CANDIDATE_LIMIT})`);
+      } else if (fulltextTsquery !== null) {
         branches.push(textCandidates(
           'f.id',
           `f.search_tsv @@ to_tsquery('english', $${tsqueryParamIdx})`,
@@ -848,7 +1065,15 @@ export async function searchContentBySingleQuery(
       // filtered bitmap/index access before the same newest-id candidate cap.
       if (hasSubstringCandidates) {
         // Keep bigint identifiers exact as they round-trip through the JS client.
-        substringCandidateSql = textCandidates('f.id::text', substringMatchFor('f'), 'f.id + 0 DESC');
+        const match = phraseMatch(queryTsqueries.substringProbe ? `$${baseParamIdx}` : undefined);
+        // This statement has to measure the scope itself. Only a time window
+        // keeps a large workspace's scope within the limit. Without one, a
+        // scope that fits means a small workspace, where the index source
+        // reads little and measuring would cost more than it saves.
+        substringCandidateSql = windowed
+          ? `WITH ${vectorScopeCtes('f.id')}
+          ${textCandidates('f.id::text', match, 'f.id + 0 DESC')}`
+          : indexSource('f.id::text AS id', match, candidateTail('f.id + 0 DESC'));
         const substringParamIdx = tsqueryParamIdx + (fulltextTsquery === null ? 0 : 1);
         branches.push(`SELECT unnest($${substringParamIdx}::bigint[]) AS id`);
       }
@@ -856,36 +1081,52 @@ export async function searchContentBySingleQuery(
     // Each branch has its own ORDER BY/LIMIT and must therefore be
     // parenthesized for the UNION to parse. `UNION` (not UNION ALL) dedupes
     // ids that several sources surface — cheap over ≤200 rows per branch.
-    searchCandidatesCteSql = `${vectorScopeCtes}search_candidates AS (
+    // vector_scope is the first rows of window_scope. A scope the exact branch
+    // takes ends within them, so its size check reads nothing further.
+    const scopeCtes = windowed
+      ? `window_scope AS MATERIALIZED (
+        SELECT f.id
+        FROM current_event_records f
+        ${filterJoins}
+        WHERE ${standardFiltersSQL}
+        LIMIT ${WINDOW_RECALL_SCOPE_LIMIT + 1}
+      ),
+      window_scope_size AS MATERIALIZED (
+        SELECT COUNT(*) AS size FROM window_scope
+      ),
+      vector_scope AS MATERIALIZED (
+        SELECT id FROM window_scope LIMIT ${EXACT_RECALL_SCOPE_LIMIT + 1}
+      ),
+      vector_scope_size AS MATERIALIZED (
+        SELECT COUNT(*) AS size FROM vector_scope
+      )`
+      : vectorScopeCtes('f.id');
+    searchCandidatesCteSql = `${scopeCtes},
+      search_candidates AS (
         ${branches.map((b) => `(${b})`).join('\n        UNION\n        ')}
       ),
       `;
   }
 
-  const filteredIdsSelect = (whereSql: string, candidateJoin = '') => `SELECT f.id, f.score, f.occurred_at, f.created_at, f.title, f.payload_text, ${bestSimSelect} AS best_sim, ${substringMatchSelect} AS substring_match, f.search_tsv
+  const filteredIdsSelect = (whereSql: string, candidateJoin = '') => `SELECT f.id, f.score, f.occurred_at, f.created_at, f.title, f.payload_text, ${bestSimSelect} AS best_sim, ${substringMatchSelect} AS substring_match, f.search_tsv, ${SAVED_KNOWLEDGE_SQL} AS saved${collapseIdentical ? ', f.source_url' : ''}
         FROM current_event_records f
         ${candidateJoin}
         ${scoringJoins}
-        LEFT JOIN connections c ON c.id = f.connection_id
-        LEFT JOIN automation_run_events iwf
-          ON iwf.event_id = f.id
-          AND ($6::int IS NOT NULL)
-          AND iwf.run_id = $6::int
+        ${filterJoins}
         WHERE ${whereSql}`;
-  const exactFilteredIdsBody = filteredIdsSelect(searchWhereSQL);
   // A score search ranks every matched row, so each one gets a keyword rank.
   const matchedIdsCteSql = `matched_ids AS (
         ${
           useCandidatePath
-            ? filteredIdsSelect(standardFiltersSQL, 'JOIN search_candidates sc ON sc.id = f.id')
-            : exactFilteredIdsBody
+            ? filteredIdsSelect(candidateFiltersSQL, 'JOIN search_candidates sc ON sc.id = f.id')
+            : filteredIdsSelect(searchWhereSQL)
         }
       )`;
   const nonDateFilteredIdsCteSql = `${matchedIdsCteSql},
       ${keywordRankCtes('matched_ids', 'filtered_ids')}`;
 
-  // An opted-out caller skips the exact count; the column stays (NULL) so the
-  // final select's shape does not depend on the option.
+  // A score search or an opted-out caller skips the exact count; the column
+  // stays (NULL) so the final select's shape does not depend on the option.
   const fullCountCteSql = includeTotal
     ? `full_count AS (
         SELECT COUNT(*) as total_count FROM ${useDateFeed ? 'filtered_ids' : 'matched_ids'}
@@ -899,21 +1140,28 @@ export async function searchContentBySingleQuery(
   const probeOrderBy = preferChronologicalOrdering
     ? buildOrderByClause('date', options.sort_order, 'rp', 'result_set')
     : `rp.combined_score DESC, (rp.id % 997) ASC, COALESCE(rp.occurred_at, rp.created_at) DESC, rp.id DESC`;
-  // Bound the window before comparing content. Rows without text stay separate:
-  // their title alone does not prove the content is the same.
-  const collapseIdentical =
-    options.collapse_identical_content === true &&
-    !useDateFeed &&
-    !preferChronologicalOrdering &&
-    effectiveOffset === 0;
-  const collapsePoolLimit = Math.min(validatedLimit * COLLAPSE_POOL_FACTOR, COLLAPSE_POOL_MAX);
+  // Bound the window before comparing content. A title alone does not prove
+  // the content is the same, so a row without text collapses only onto rows
+  // that also share its link; without a title or a link it stays separate.
+  // The candidate union is already bounded below COLLAPSE_POOL_MAX. A
+  // score-only cut here would discard the extra branch before diversification.
+  const collapsePoolLimit = mixSaved
+    ? COLLAPSE_POOL_MAX
+    : Math.min(validatedLimit * COLLAPSE_POOL_FACTOR, COLLAPSE_POOL_MAX);
   const collapsedIdsCteSql = collapseIdentical
     ? `collapsed_ids AS (
-        SELECT pool.id, pool.score, pool.occurred_at, pool.created_at, pool.title, pool.payload_text, pool.best_sim, pool.substring_match, pool.search_tsv, pool.keyword_rank
+        SELECT pool.id, pool.score, pool.occurred_at, pool.created_at, pool.title, pool.payload_text, pool.best_sim, pool.substring_match, pool.search_tsv, pool.keyword_rank, pool.saved
+          ${mixSaved ? `, pool.pool_score, COALESCE(pool.saved, false) AND EXISTS (
+            SELECT 1 FROM query_words qw WHERE pool.search_tsv @@ qw.query OFFSET 1
+          ) AS multi_word_memory` : ''}
         FROM (
           SELECT ranked.*, ROW_NUMBER() OVER (
-            PARTITION BY ranked.title, ranked.payload_text,
-              CASE WHEN LENGTH(ranked.payload_text) > 0 THEN NULL ELSE ranked.id END
+            PARTITION BY ranked.title, NULLIF(ranked.payload_text, ''),
+              CASE
+                WHEN LENGTH(ranked.payload_text) > 0 THEN NULL
+                WHEN LENGTH(ranked.title) > 0 AND LENGTH(ranked.source_url) > 0 THEN ranked.source_url
+                ELSE ranked.id::text
+              END
             ORDER BY ranked.pool_score DESC, (ranked.id % 997) ASC, COALESCE(ranked.occurred_at, ranked.created_at) DESC, ranked.id DESC
           ) AS copy_rank
           FROM (
@@ -927,20 +1175,35 @@ export async function searchContentBySingleQuery(
       ),
       `
     : '';
-  const rankedSource = collapseIdentical ? 'collapsed_ids' : 'filtered_ids';
+  // Give the nth saved match that spans two distinct query lexemes a chance
+  // just before general hit 2n. Never demote it below its own score position.
+  // Odd priorities break ties without changing the score exposed to callers.
+  const rankedSource = mixSaved ? `(
+        SELECT fi.*, LEAST(
+          2 * ROW_NUMBER() OVER relevance,
+          CASE WHEN fi.multi_word_memory
+            THEN 4 * COUNT(*) FILTER (WHERE fi.multi_word_memory) OVER relevance - 1 END
+        ) AS priority
+        FROM collapsed_ids fi
+        WINDOW relevance AS (ORDER BY fi.pool_score DESC, ${innerScoreTiebreaker})
+      )` : collapseIdentical ? 'collapsed_ids' : 'filtered_ids';
+  const selectionOrder = mixSaved ? 'fi.priority' : resultSetOrderBy;
+  // Outside the date feed, only an oldest-first chronological search counts.
   const nonDateResultSetSql = includeTotal
     ? `result_set AS (
-        SELECT
-          fi.id,
-          ${textRankExpr} as text_rank,
-          ${similarityExpr} as similarity,
-          ${combinedScoreExpr} as combined_score,
-          (SELECT total_count FROM full_count) as total_count,
-          NULL::bigint as cursor_fetched_count
-        FROM ${rankedSource} fi
-        ORDER BY ${resultSetOrderBy}
-        LIMIT $${limitParamIdx}
-        OFFSET $${offsetParamIdx}
+        SELECT page.*, fc.total_count, NULL::bigint AS cursor_fetched_count
+        FROM full_count fc
+        LEFT JOIN (
+          SELECT
+            fi.id,
+            ${textRankExpr} AS text_rank,
+            ${similarityExpr} AS similarity,
+            ${combinedScoreExpr} AS combined_score
+          FROM ${rankedSource} fi
+          ORDER BY ${selectionOrder}
+          LIMIT $${limitParamIdx}
+          OFFSET $${offsetParamIdx}
+        ) page ON true
       )`
     : `result_probe AS (
         SELECT
@@ -950,8 +1213,9 @@ export async function searchContentBySingleQuery(
           ${textRankExpr} as text_rank,
           ${similarityExpr} as similarity,
           ${combinedScoreExpr} as combined_score
+          ${mixSaved ? ', fi.priority' : ''}
         FROM ${rankedSource} fi
-        ORDER BY ${resultSetOrderBy}
+        ORDER BY ${selectionOrder}
         LIMIT $${limitParamIdx}
         OFFSET $${offsetParamIdx}
       ),
@@ -964,7 +1228,7 @@ export async function searchContentBySingleQuery(
           NULL::bigint as total_count,
           (SELECT COUNT(*) FROM result_probe) as cursor_fetched_count
         FROM result_probe rp
-        ORDER BY ${probeOrderBy}
+        ORDER BY ${mixSaved ? 'rp.priority' : probeOrderBy}
         LIMIT ${validatedLimit}
       )`;
 
@@ -973,7 +1237,7 @@ export async function searchContentBySingleQuery(
   const querySQL = useDateFeed
     ? `
       WITH RECURSIVE filtered_ids AS (
-        ${exactFilteredIdsBody}
+        ${filteredIdsSelect(searchWhereSQL)}
       ),
       ${fullCountCteSql},
       page_ids AS (
@@ -1061,34 +1325,27 @@ export async function searchContentBySingleQuery(
   if (fulltextTsquery !== null) queryParams.push(fulltextTsquery);
   let partialRecall = false;
   if (substringCandidateSql && recallSignal) {
-    const ids = await readSubstringCandidates(
-      sql, substringCandidateSql, queryParams.slice(0, baseParamIdx - 1),
-      recallSignal, remainingRecallMs()
+    const probe = queryTsqueries.substringProbe;
+    let ids = await options.federatedPhrase?.candidates(
+      sql, trimmedQuery, options.organization_id!, probe, recallSignal
     );
+    if (ids === undefined) {
+      const substringParams = queryParams.slice(0, baseParamIdx - 1);
+      if (probe) substringParams.push(probe);
+      const rows = await readSubstringCandidates(
+        sql, substringCandidateSql, substringParams, recallSignal, remainingRecallMs()
+      );
+      ids = rows?.map(row => row.id) ?? null;
+    }
     partialRecall = ids === null;
     queryParams.push(pgTextArray(ids ?? []));
   }
 
-  const rawRows: any[] = await read(querySQL, queryParams);
-
-  let emptyPageTotal: number | null = null;
-  if (includeTotal && !useDateFeed && rawRows.length === 0 && effectiveOffset > 0) {
-    // The candidate path requires effectiveOffset === 0, so this block only
-    // ever runs on the exact path: no search_candidates CTE, and params end
-    // before the cursor/limit/offset tail.
-    const countSQL = `
-      WITH RECURSIVE ${matchedIdsCteSql}
-      SELECT COUNT(*) as total_count FROM matched_ids`;
-    const countParams = queryParams.slice(0, cursorBaseParamIdx - 1);
-    const countRows = await boundedQuery(sql, countSQL, countParams, exactRead);
-    emptyPageTotal = parseInt(String(countRows[0]?.total_count ?? '0'), 10);
-  }
-
-  const total = !includeTotal
-    ? null
-    : rawRows.length > 0
-      ? parseInt(String(rawRows[0].total_count ?? '0'), 10)
-      : (emptyPageTotal ?? 0);
+  const rows: any[] = await read(querySQL, queryParams);
+  const total = includeTotal ? parseInt(String(rows[0]?.total_count ?? '0'), 10) : null;
+  // An offset beyond the last hit still returns the count from that same
+  // snapshot. The null side of the left join is never a content record.
+  const rawRows = keepEmptyPageTotal && rows[0]?.id == null ? [] : rows;
   const content = needClassifications
     ? deduplicateWithClassifications(rawRows)
     : (rawRows as any as ContentSearchResult[]);

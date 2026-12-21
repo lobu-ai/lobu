@@ -180,9 +180,9 @@ export type Options<
 };
 
 /**
- * Search the user's long-term memory in Lobu, shared across their AI apps
+ * Search authorized Lobu workspace records, saved knowledge and indexed transcripts
  *
- * Search the user's long-term memory in Lobu, shared across their AI apps. Call it whenever the user asks what you remember or know about them, refers to something from an earlier conversation (a plan, preference, person, project, or decision), or when past context would improve your answer.
+ * Search authorized Lobu workspace records, saved knowledge and indexed transcripts. Results include source references and coverage. Live external records are excluded. OAuth and PAT requests generate an activity record.
  */
 export const searchMemory = <ThrowOnError extends boolean = false>(
   options: Options<SearchMemoryData, ThrowOnError>,
@@ -201,9 +201,9 @@ export const searchMemory = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Save to the user's long-term memory in Lobu, so it persists for future conversations and their other AI apps
+ * Create a persistent workspace record from supplied content
  *
- * Save to the user's long-term memory in Lobu, so it persists for future conversations and their other AI apps.
+ * Create a persistent workspace record from supplied content. Supports attachments, links, retry deduplication and superseding a prior record without deleting its history. Returns the saved record and indexing status.
  */
 export const saveMemory = <ThrowOnError extends boolean = false>(
   options: Options<SaveMemoryData, ThrowOnError>,
@@ -222,9 +222,9 @@ export const saveMemory = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Discover available SDK methods and runtime helpers
+ * Search accessible SDK methods, runtime helpers and connector capabilities by name or keyword
  *
- * Discover available SDK methods and runtime helpers. Search by method name, namespace (e.g. "entities", "connections", "automations"), or keyword. Returns documentation, signatures, and access requirements for each method. (Then call methods via query_sdk for reads or run_sdk for writes.
+ * Search accessible SDK methods, runtime helpers and connector capabilities by name or keyword. Results include documentation, signatures and access requirements. OAuth and PAT requests generate an activity record.
  */
 export const searchSdk = <ThrowOnError extends boolean = false>(
   options: Options<SearchSdkData, ThrowOnError>,
@@ -243,9 +243,9 @@ export const searchSdk = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Run capability-scoped, read-only TypeScript through the Lobu SDK
+ * Execute TypeScript in an isolated runtime with read-only Lobu SDK access to authorized workspace data and connected sources
  *
- * Run capability-scoped, read-only TypeScript through the Lobu SDK. On bare OAuth /mcp, select a workspace with await client.org(target) before workspace methods, unless the session has a single granted workspace.
+ * Execute TypeScript in an isolated runtime with read-only Lobu SDK access to authorized workspace data and connected sources. Time and output limits apply. OAuth and PAT requests generate an activity record.
  */
 export const querySdk = <ThrowOnError extends boolean = false>(
   options: Options<QuerySdkData, ThrowOnError>,
@@ -264,9 +264,9 @@ export const querySdk = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Run a paginated, sortable, searchable read-only SQL query (member-safe)
+ * Execute a paginated read-only SQL query
  *
- * Run a paginated, sortable, searchable read-only SQL query (member-safe). Table references auto-scope to the bound org, or pass `connection` to push read-only SQL fully into an external database connector. Source-backed feeds are queried explicitly with query_sdk client.feeds.readMany. Prefer client.
+ * Execute a paginated read-only SQL query. Internal queries are workspace-scoped. External queries run under the selected database connection’s permissions. OAuth and PAT requests generate an activity record.
  */
 export const querySql = <ThrowOnError extends boolean = false>(
   options: Options<QuerySqlData, ThrowOnError>,
@@ -285,9 +285,9 @@ export const querySql = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Execute a capability-scoped Lobu SDK script
+ * Execute TypeScript in an isolated Lobu SDK runtime
  *
- * Execute a capability-scoped Lobu SDK script. On bare OAuth /mcp, select workspace operations with await client.org(target), unless the session has a single granted workspace; account discovery and conversation titles require no target.
+ * Execute TypeScript in an isolated Lobu SDK runtime. Authorized scripts can create, update or delete records and invoke connector, agent and device operations. Workspace permissions and operation policies apply. Completed actions survive script failure.
  */
 export const runSdk = <ThrowOnError extends boolean = false>(
   options: Options<RunSdkData, ThrowOnError>,
@@ -302,9 +302,9 @@ export const runSdk = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Browse authorized workspaces and their workspace views, or open a specific Lobu view by key
+ * List authorized workspaces and views or open a view by key
  *
- * Browse authorized workspaces and their workspace views, or open a specific Lobu view by key. Omit key to show the picker; pass workspace to select an authorized workspace. Views for a record, collection, or event still require their scope.
+ * List authorized workspaces and views or open a view by key. Scoped views require the corresponding record, collection or event. Keyed results include a web URL and support interactive rendering.
  */
 export const openView = <ThrowOnError extends boolean = false>(
   options: Options<OpenViewData, ThrowOnError>,

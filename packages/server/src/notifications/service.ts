@@ -86,30 +86,15 @@ interface CreateNotificationParams {
 	/** Optional workspace/team guard for channel-scoped delivery. */
 	teamId?: string | null;
 	/**
-	 * Who the chat fan-out may reach when no explicit target resolves.
-	 *
-	 * `"org"` posts into every channel any of the org's agents is bound to when
-	 * no target resolves. `"targeted"` fails CLOSED — an unresolved target
-	 * delivers to NO channel rather than everywhere. Browser handoffs default
-	 * to `"targeted"`; other callers default to `"org"`.
-	 *
-	 * Approvals are `"targeted"`. An approval is a decision exactly one human
-	 * makes, and `notification_targets` already addresses precisely the org's
-	 * admins, so the durable inbox loses nothing when chat delivery is skipped —
-	 * the run stays pending behind its approval URL either way. Broadcasting the
-	 * operation name and a review link into every bound channel is pure noise
-	 * plus needless disclosure.
-	 */
-	deliveryScope?: "targeted" | "org";
-	/**
 	 * Lobu user whose chat DM is the first chat destination — the owner of the
 	 * change under review (field-change approvals), or the requester of an
 	 * approval that has no chat origin. When set, bot delivery tries their DM
 	 * FIRST, resolved via the owner's identity on that platform. When no
-	 * identity resolves at creation, delivery falls back to the configured-target
-	 * or org-wide channel snapshot. Once a DM resolves, durable retries stay on
-	 * that private destination rather than widening to a channel after a transient
-	 * post failure. In-app inbox targeting is unaffected.
+	 * identity resolves at creation, delivery falls back to the configured or
+	 * explicit channel target, or to no chat post at all. Once a DM resolves,
+	 * durable retries stay on that private destination rather than widening to a
+	 * channel after a transient post failure. In-app inbox targeting is
+	 * unaffected.
 	 */
 	ownerUserId?: string | null;
 	/**
@@ -251,14 +236,20 @@ export async function resolveBotDeliveryTargets(
 		}));
 }
 
+/**
+ * Which chat channels a notification posts into. A post needs a destination
+ * someone named: the emitting Automation's configured `delivery_target`
+ * (strict), or an explicit connection/channel/team target. Neither means the
+ * notification reaches its recipients' inboxes only. An explicit target that
+ * resolves to no bound channel posts nowhere; it never widens to the org's
+ * other channels. Owner DMs are resolved separately (`resolveOwnerDmTarget`).
+ */
 export async function resolveNotificationDeliveryPlan(params: {
 	organizationId: string;
 	automationId?: number | null;
 	connectionId?: string | null;
 	channelId?: string | null;
 	teamId?: string | null;
-	/** See `CreateNotificationParams.deliveryScope`. Defaults to `"org"`. */
-	deliveryScope?: "targeted" | "org";
 }, sql: DbClient = getDb()): Promise<{ strictAutomationTarget: boolean; targets: BotDeliveryTarget[] }> {
 	const configuredAutomationTarget =
 		params.automationId == null
@@ -282,38 +273,18 @@ export async function resolveNotificationDeliveryPlan(params: {
 		};
 	}
 
-	const targeted = params.deliveryScope === "targeted";
-	const hasExplicitTarget = Boolean(
-		params.connectionId || params.channelId || params.teamId,
-	);
-	// Targeted with nothing to target: skip the resolve entirely. Calling the
-	// org-wide resolver here and discarding the rows would read as an oversight
-	// the next time someone edits this branch.
-	if (targeted && !hasExplicitTarget) {
+	// Nothing named: inbox only. Without this guard the resolver below would
+	// return every channel bound to any of the org's agents.
+	if (!params.connectionId && !params.channelId && !params.teamId) {
 		return { strictAutomationTarget: false, targets: [] };
 	}
 
-	let targets = await resolveBotDeliveryTargets(params.organizationId, {
+	const targets = await resolveBotDeliveryTargets(params.organizationId, {
 		connectionId: params.connectionId,
 		channelId: params.channelId,
 		teamId: params.teamId,
 	}, sql);
-	if (targets.length === 0 && hasExplicitTarget) {
-		if (targeted) {
-			// A stale/unbound target on a targeted notification means "nobody",
-			// never "everybody" — the org-wide fallback below would turn a
-			// deleted channel into an org-wide broadcast of an approval.
-			logger.warn(
-				{
-					organizationId: params.organizationId,
-					connectionId: params.connectionId,
-					channelId: params.channelId,
-					teamId: params.teamId,
-				},
-				"[Notifications] Targeted delivery resolved to no bound channels — skipping chat delivery",
-			);
-			return { strictAutomationTarget: false, targets: [] };
-		}
+	if (targets.length === 0) {
 		logger.warn(
 			{
 				organizationId: params.organizationId,
@@ -321,9 +292,8 @@ export async function resolveNotificationDeliveryPlan(params: {
 				channelId: params.channelId,
 				teamId: params.teamId,
 			},
-			"[Notifications] Configured delivery target resolved to no bound channels — falling back to org-wide delivery",
+			"[Notifications] Explicit delivery target resolved to no bound channels — skipping chat delivery",
 		);
-		targets = await resolveBotDeliveryTargets(params.organizationId, null, sql);
 	}
 	return { strictAutomationTarget: false, targets };
 }
@@ -982,7 +952,6 @@ type NotificationDeliveryContext = Pick<
 	| "connectionId"
 	| "channelId"
 	| "teamId"
-	| "deliveryScope"
 	| "ownerUserId"
 	| "decisionRunId"
 	| "actionOrigin"
@@ -1026,13 +995,12 @@ async function snapshotNotificationDelivery(
 		connectionId: params.connectionId,
 		channelId: params.channelId,
 		teamId: params.teamId,
-		deliveryScope: params.deliveryScope ?? (params.browserRunId != null ? "targeted" : undefined),
 		ownerUserId: params.ownerUserId,
 		decisionRunId: params.decisionRunId,
 		actionOrigin: params.actionOrigin,
 		automationId: params.automationId,
 	};
-	const plan = await resolveNotificationDeliveryPlan({ ...params, deliveryScope: context.deliveryScope }, sql);
+	const plan = await resolveNotificationDeliveryPlan(params, sql);
 	const ownerDm =
 		params.ownerUserId &&
 		!plan.strictAutomationTarget &&
@@ -1273,11 +1241,10 @@ export async function deliverNotificationTask(
 						}
 					}
 
+					// A queued snapshot frozen without a named target revalidates to
+					// no channel, so it is refused rather than posted.
 					const current = await resolveNotificationDeliveryPlan({
 						...context,
-						// Older queue snapshots lacked the browser handoff default.
-						// Revalidate them without reviving implicit org-wide delivery.
-						deliveryScope: context.deliveryScope ?? (browserRunId != null ? "targeted" : undefined),
 						organizationId: input.organizationId,
 					}, tx);
 					if (request.strictAutomationTarget && !current.strictAutomationTarget) {

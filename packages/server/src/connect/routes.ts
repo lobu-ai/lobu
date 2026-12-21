@@ -14,6 +14,7 @@
  * - GET  /connect/oauth/client-metadata.json → public OAuth client metadata document
  */
 
+import { randomUUID } from 'node:crypto';
 import { getCurrentSpan } from '@lobu/core';
 import { type Context, Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
@@ -40,7 +41,7 @@ import {
 import { type ConnectTokenRow, resolveConnectToken } from '../utils/connect-tokens';
 import { isManagedAuthLenderSlug } from '../workspace/managed-auth-discovery';
 import logger from '../utils/logger';
-import { connectionAccountStamp, lockOAuthAccountBinding, syncOAuthConnectionsForAuthProfile } from '../utils/oauth-connection-state';
+import { connectionAccountStamp, lockOAuthAccountBinding, OAUTH_MISSING_PERMISSIONS_ERROR_PREFIX, syncOAuthConnectionsForAuthProfile } from '../utils/oauth-connection-state';
 import {
   isPersonalCredentialKind,
   resolveOAuthAppClientCredentials,
@@ -54,9 +55,9 @@ import { buildConnectionAuthUrl, buildConnectionsUrl, getOrganizationSlug, getPu
 import { renderLobuPage } from '../gateway/auth/oauth-templates';
 import {
   ATLASSIAN_JIRA_ISSUES_FEED_KEY,
-  isAtlassianMcpConfig,
-  normalizeMcpProxyConfig,
+  isAtlassianMcpUrl,
 } from '../operations/atlassian-mcp-feed';
+import { normalizeMcpProxyConfig } from '../mcp-proxy/config';
 import { reconcileAtlassianMcpJiraSite } from './atlassian-mcp-site';
 import {
   jiraSiteConfigPatch,
@@ -88,6 +89,8 @@ interface OAuthAuthConfig {
   pkceCodeVerifier?: string;
   redirectUri?: string;
   requestedScopes?: string[];
+  /** Immutable scope snapshots keyed by the attempt carried in OAuth state. */
+  authorizationAttempts?: Record<string, string[]>;
   /** Historical scopes omitted from this request (undeclared, not revoked). */
   droppedHistoricalScopes?: string[];
   scopeSelection?: string;
@@ -752,12 +755,13 @@ connectRoutes.get('/:token/oauth/start', requireConnectToken, async (c) => {
     if (pkceCodeVerifier) pkceCodeVerifier = stored.auth_config.pkceCodeVerifier;
   }
 
+  const authorizationAttempt = randomUUID();
   const authUrl = buildAuthorizationUrl({
     provider: authConfig.provider,
     clientId,
     redirectUri,
     scopes: authConfig.scopes ?? [],
-    state: token,
+    state: `${token}.${authorizationAttempt}`,
     authorizationUrl: authConfig.authorizationUrl,
     authParams: authConfig.authParams,
     codeChallenge: pkceCodeVerifier ? buildPkceChallenge(pkceCodeVerifier) : undefined,
@@ -767,6 +771,22 @@ connectRoutes.get('/:token/oauth/start', requireConnectToken, async (c) => {
   if (!authUrl) {
     return c.json({ error: `Unsupported OAuth provider: ${authConfig.provider}` }, 400);
   }
+
+  // A pending link can be retried with more scopes while an earlier consent
+  // page is still open. Keep each redirect's actual request, including any
+  // provider scope override, so its callback never infers a later request.
+  const authorizationScopes = normalizeScopeList(new URL(authUrl).searchParams.get('scope'));
+  const sql = getDb();
+  const savedAttempt = await sql`
+    UPDATE connect_tokens
+    SET auth_config = COALESCE(auth_config, '{}'::jsonb)
+      || jsonb_build_object('authorizationAttempts',
+        COALESCE(auth_config->'authorizationAttempts', '{}'::jsonb)
+        || ${sql.json({ [authorizationAttempt]: authorizationScopes })}::jsonb)
+    WHERE token = ${token} AND status = 'pending' AND expires_at > NOW()
+    RETURNING id
+  `;
+  if (savedAttempt.length !== 1) return c.json({ error: 'Invalid or expired connect token' }, 404);
 
   // Audit what actually leaves the server: with no callback, a provider-side
   // refusal is otherwise invisible. Correlate by token row, never by bearer,
@@ -808,14 +828,15 @@ connectRoutes.get('/oauth/callback', async (c) => {
   if (new URL(c.req.url).searchParams.getAll('state').length > 1) {
     return c.json({ error: 'Invalid OAuth state' }, 400);
   }
-  const token = c.req.query('state');
+  const state = c.req.query('state');
   const code = c.req.query('code');
   const error = c.req.query('error');
 
-  if (!token) {
+  if (!state) {
     return c.json({ error: 'Missing state parameter' }, 400);
   }
 
+  const [token, authorizationAttempt, ...extraState] = state.split('.');
   const tokenRow = await resolveConnectToken(token);
   if (!tokenRow) {
     // The provider and workspace come from Better Auth's stored state. Its
@@ -826,6 +847,14 @@ connectRoutes.get('/oauth/callback', async (c) => {
       return serveAuthRequest(auth, loginRequest);
     }
     return unusableConnectLink(c, token);
+  }
+  const authConfig = tokenRow.auth_config as OAuthAuthConfig | null;
+  const authorizationScopes = authorizationAttempt
+    ? authConfig?.authorizationAttempts?.[authorizationAttempt]
+    : undefined;
+  if (extraState.length > 0 ||
+      (authorizationAttempt !== undefined && !Array.isArray(authorizationScopes))) {
+    return c.json({ error: 'Invalid OAuth state' }, 400);
   }
   // The callback is unauthenticated, so the request span has no session to
   // name the workspace or user. The connect token does; without them a
@@ -850,12 +879,12 @@ connectRoutes.get('/oauth/callback', async (c) => {
   if (!code) {
     return c.json({ error: 'Missing authorization code' }, 400);
   }
-  const authConfig = tokenRow.auth_config as OAuthAuthConfig | null;
   return handleOAuthCallback(
     c,
     tokenRow,
     code,
-    authConfig?.redirectUri || getSharedOAuthCallbackUrl(baseUrl)
+    authConfig?.redirectUri || getSharedOAuthCallbackUrl(baseUrl),
+    authorizationScopes
   );
 });
 
@@ -873,7 +902,8 @@ async function handleOAuthCallback(
   c: Context<ConnectTokenEnv, string>,
   tokenRow: ConnectTokenRow,
   code: string,
-  redirectUri: string
+  redirectUri: string,
+  authorizationScopes?: string[]
 ) {
   const token = tokenRow.token;
   const authConfig = tokenRow.auth_config as OAuthAuthConfig | null;
@@ -891,6 +921,18 @@ async function handleOAuthCallback(
 
   const baseUrl = getBaseUrl(c);
 
+  const [mcpDefinition] = (await sql`
+    SELECT mcp_config
+    FROM connector_definitions
+    WHERE key = ${tokenRow.connector_key}
+      AND organization_id = ${tokenRow.organization_id}
+      AND status = 'active'
+    ORDER BY updated_at DESC
+    LIMIT 1
+  `) as Array<{ mcp_config: Record<string, unknown> | null }>;
+
+  // Select the transport from the active definition, never a caller-supplied resource.
+  const mcpConfig = normalizeMcpProxyConfig(mcpDefinition?.mcp_config);
   const tokens = await exchangeCodeForTokens({
     provider: authConfig.provider,
     code,
@@ -900,6 +942,7 @@ async function handleOAuthCallback(
     tokenUrl: authConfig.tokenUrl,
     tokenEndpointAuthMethod: authConfig.tokenEndpointAuthMethod,
     codeVerifier: authConfig.pkceCodeVerifier,
+    mcpUpstream: mcpConfig !== null,
     resource: authConfig.resource,
   });
 
@@ -913,18 +956,7 @@ async function handleOAuthCallback(
   // discovery failure or a multi-site grant does not fail OAuth; an ambiguous
   // connection must set config.cloud_id before its first Jira read.
   let jiraSite: JiraCloudSite | null = null;
-  const [mcpDefinition] = (await sql`
-    SELECT mcp_config
-    FROM connector_definitions
-    WHERE key = ${tokenRow.connector_key}
-      AND organization_id = ${tokenRow.organization_id}
-      AND status = 'active'
-    ORDER BY updated_at DESC
-    LIMIT 1
-  `) as Array<{ mcp_config: Record<string, unknown> | null }>;
-  const atlassianMcpConfig = isAtlassianMcpConfig(mcpDefinition?.mcp_config)
-    ? normalizeMcpProxyConfig(mcpDefinition.mcp_config)
-    : null;
+  const atlassianMcpConfig = isAtlassianMcpUrl(mcpConfig?.upstream_url) ? mcpConfig : null;
   if (tokenRow.connector_key === 'jira') {
     jiraSite = await resolveJiraCloudSite(tokens.accessToken);
     if (jiraSite) {
@@ -953,9 +985,11 @@ async function handleOAuthCallback(
   // Incremental grants can include sibling scopes. Store only this flow's
   // scopes on both the profile and its isolated account, which sync reads back.
   const requestedScopes = normalizeScopeList(authConfig.requestedScopes ?? authConfig.scopes);
-  const grantedScopes = normalizeScopeList(tokens.scope).filter((scope) =>
-    hasAllScopes(requestedScopes, [scope])
-  );
+  // RFC 6749 section 5.1 lets the token response omit an unchanged scope.
+  // Infer only the scopes sent by this authorization attempt; pending setup
+  // may now request more. Older states without a snapshot cannot infer scopes.
+  const grantedScopes = normalizeScopeList(tokens.scope ?? authorizationScopes)
+    .filter((scope) => hasAllScopes(requestedScopes, [scope]));
 
   const actorUserId = (await resolveConnectActorUserId(c, tokenRow.created_by)) ?? 'connect-flow';
 
@@ -1044,7 +1078,7 @@ async function handleOAuthCallback(
         ${tokens.accessToken},
         ${tokens.refreshToken},
         ${expiresAt},
-        ${tokens.scope === null ? null : grantedScopes.join(' ')},
+        ${tokens.scope === null && grantedScopes.length === 0 ? null : grantedScopes.join(' ')},
         NOW(), NOW()
       )
       ON CONFLICT ("providerId", "accountId") DO UPDATE SET
@@ -1225,8 +1259,49 @@ async function handleOAuthCallback(
 
   if (!committed) return c.redirect(await oauthResultUrl(tokenRow, baseUrl, 'failed'));
 
-  if (resolvedAuthProfileId) {
-    await syncOAuthConnectionsForAuthProfile(tokenRow.organization_id, resolvedAuthProfileId);
+  const reconciled = resolvedAuthProfileId
+    ? await syncOAuthConnectionsForAuthProfile(tokenRow.organization_id, resolvedAuthProfileId)
+    : null;
+
+  // Reconciliation moves a grant that lacks a required scope back to
+  // pending_auth. Report the stored outcome, not the exchange: a sign-in that
+  // did not end active must not say it connected. Paused is a lifecycle state.
+  const [outcome] = tokenRow.connection_id
+    ? ((await sql`
+        SELECT status FROM connections
+        WHERE id = ${tokenRow.connection_id} AND organization_id = ${tokenRow.organization_id}
+      `) as Array<{ status: string }>)
+    : resolvedAuthProfileId
+      ? ((await sql`
+          SELECT status FROM auth_profiles
+          WHERE id = ${resolvedAuthProfileId} AND organization_id = ${tokenRow.organization_id}
+        `) as Array<{ status: string }>)
+      : [];
+  if (outcome && outcome.status !== 'active' && outcome.status !== 'paused') {
+    const missingScopes = reconciled?.missingScopes ?? [];
+    logger.warn(
+      {
+        connection_id: tokenRow.connection_id,
+        auth_profile_id: resolvedAuthProfileId,
+        connector_key: tokenRow.connector_key,
+        status: outcome.status,
+        requested_scopes: requestedScopes,
+        granted_scopes: reconciled?.grantedScopes ?? grantedScopes,
+        missing_scopes: missingScopes,
+      },
+      'OAuth sign-in completed without activating the grant'
+    );
+    if (tokenRow.connection_id && missingScopes.length > 0) {
+      await sql`
+        UPDATE connections
+        SET error_message = ${`${OAUTH_MISSING_PERMISSIONS_ERROR_PREFIX}${missingScopes.join(', ')}. Reconnect and approve all requested access.`},
+            updated_at = NOW()
+        WHERE id = ${tokenRow.connection_id}
+          AND organization_id = ${tokenRow.organization_id}
+          AND status NOT IN ('active', 'paused')
+      `;
+    }
+    return c.redirect(await oauthResultUrl(tokenRow, baseUrl, 'failed'));
   }
 
   // Rovo tokens target the MCP resource, not api.atlassian.com. Once the token

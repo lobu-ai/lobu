@@ -14,15 +14,10 @@ export async function memoryRunCommand(
   params: string | undefined,
   options: RunOptions = {}
 ): Promise<void> {
-  const { url: mcpUrl } = await resolveToolMcpUrl(options);
+  const endpoint = await resolveToolMcpUrl(options);
 
   if (!tool) {
-    const result = await mcpRpc(
-      mcpUrl,
-      "tools/list",
-      undefined,
-      options.context
-    );
+    const result = await mcpRpc(endpoint, "tools/list");
     const resultObj = result as {
       tools?: Array<{ name: string; description?: string }>;
     };
@@ -40,15 +35,10 @@ export async function memoryRunCommand(
   }
 
   const parsedParams = params ? JSON.parse(params) : {};
-  const result = await mcpRpc(
-    mcpUrl,
-    "tools/call",
-    {
-      name: tool,
-      arguments: parsedParams,
-    },
-    options.context
-  );
+  const result = await mcpRpc(endpoint, "tools/call", {
+    name: tool,
+    arguments: parsedParams,
+  });
 
   printText(JSON.stringify(result, null, 2));
   // The JSON above is the report — leave it parseable — but a reported

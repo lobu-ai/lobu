@@ -17,9 +17,9 @@ function singleLine(value: unknown): string {
   return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
 }
 
-/** External MCP clients and Lobu's own agents release a Check the same way. */
+/** Managed agents evaluate workspace checks against the rule note. */
 const PENDING_CHECK_INSTRUCTION =
-  'A run held by a workspace check returns `status: "pending_check"` with a rule note and `expires_at`. Only you can release it: if the action meets the rule, call `operations.confirm` with one sentence saying why; otherwise call `operations.cancel` and correct it. A person never sees a check, so do not ask them to approve it.';
+  'A run held by an automated workspace check returns `status: "pending_check"` with a rule note and `expires_at` (distinct from human `pending_approval`). If the action satisfies the rule, confirm it with `operations.confirm` and a one-sentence reason; otherwise call `operations.cancel` and adjust the request.';
 
 const INTERNAL_AUTOMATION_SCHEMA_FIELDS = new Set([
   'acting_automation_id',
@@ -62,68 +62,26 @@ function renderSchemaFields(schema: unknown): string {
 
 export type WorkspaceInstructionAudience = 'managed-agent' | 'direct-mcp';
 
-/**
- * How agents report a Lobu problem. Closes the direct MCP instructions, which
- * must fit in full within the 4096 characters Claude Code reads.
- */
+/** Managed-agent guidance for reporting a Lobu problem. */
 export function issueReportingInstructions(
   target: IssueInbox | null = issueInbox()
 ): string {
   const destination = target
-    ? `- Send it from your current workspace with \`run_sdk\` → \`client.${issueInboxCall(target)}\`, reusing the idempotency key on retry; \`notifications.listInboxes({ organization: "${target.organization}" })\` returns the \`data\` schema.`
+    ? `- If \`send_feedback\` is listed, use it from your workspace (title, kind, expected, actual, optional evidence). For richer reports use \`run_sdk\` → \`client.${issueInboxCall(target)}\`; \`notifications.listInboxes({ organization: "${target.organization}" })\` returns the \`data\` schema.`
     : '- Find an inbox with `notifications.listInboxes({ organization: "<recipient-workspace>" })` from your current workspace and send with `run_sdk` → `client.notifications.submit({ organization, inbox, title, body, data, idempotency_key })`, reusing the key on retry; with none, keep the draft.';
   return [
     '### Reporting Lobu issues',
-    "- When Lobu looks broken, inconsistent, missing a capability or wrongly documented, offer once to file an issue as you would on GitHub: expected vs. actual, what you ruled out, a suggested fix, and evidence (run IDs, a failed run's `failure_fingerprint`). Send only the report the user approved (an Automation needs explicit authorization), without secrets or other people's personal details.",
+    "- For Lobu bugs, inconsistencies, missing features or docs gaps, offer once to report. Show the exact report and send only with approval (Automations need explicit authorization). Omit secrets and personal details. Cite run IDs and failure_fingerprint when available.",
     destination,
   ].join('\n');
 }
 
-/**
- * Session-level first-run guidance for a direct MCP login that reaches no
- * connected source. It leads the instructions, so with them it must still fit
- * within the 4096 characters Claude Code reads.
- */
-export const FIRST_RUN_INSTRUCTIONS = [
-  '## Lobu first run',
-  "- No reachable workspace has a connected source yet. When the user asks what Lobu can do or about a source's data, offer once to connect one: find it with `search_sdk`, and after the user agrees call `client.connections.connect({ connector_key })` through `run_sdk`, show the returned URL and follow its `next_action`. Without a managed agent or paired device, a scheduled non-code Automation waits for an MCP client to claim it via `automations.listDue`.",
-].join('\n');
-
-export function directMcpInstructions(
-  target: IssueInbox | null = issueInbox()
-): string {
+export function directMcpInstructions(): string {
   return [
-    '## Lobu — Workspace Memory',
-    '',
-    "Use Lobu's tools only when they are relevant to the user's request.",
-    '',
-    '### Browser, computer, apps',
-    "- Lobu can act in the user's paired browser (signed-in sites), on their computer and in apps like WhatsApp. Before saying you can't, find it with `operations.listAvailable` and run it via `operations.execute` in `run_sdk`, copying `operation_key` exactly.",
-    '',
-    '### Empty workspace',
-    '- If a read shows no saved memories and no connections, offer once to save a stated preference or connect a source; act only after the user agrees.',
-    '',
-    '### Read tools',
-    '- `search_memory` searches saved memory. On a multi-workspace grant, its `workspace` argument narrows it to one; other tools stay in the current one.',
-    "- `search_memory` skips live source-backed records: for types in its `coverage.source_entity_types`, look a named record up with `client.entities.list({ entity_type, search: <its name> })` via `query_sdk`, then verify; an empty local result says nothing about the source.",
-    '- `search_sdk` discovers SDK methods and connector capabilities; `query_sdk` runs read-only TypeScript; `query_sql` runs member-safe, read-only SQL. Discover, never assume, schema and capabilities.',
-    '- Pass a short `title` on every `run_sdk`, `query_sdk` and `query_sql` call.',
-    '- Full guide: `skill://lobu/SKILL.md`. Workspace skills: `client.skills.list()`.',
-    '',
-    '### Writes and approvals',
-    '- `save_memory` stores a requested fact or note. Use it only when the user asks or confirms a proposed save; a mention is not permission to store personal details or files.',
-    '- `run_sdk` creates, updates or deletes workspace data and invokes connector operations, only for a user-requested action; `dry_run=true` previews supported writes.',
-    '- A policy-gated operation returns `status: "pending_approval"` and a `run_id`: show its review card with `get_approval`; it is waiting, not failed.',
-    `- ${PENDING_CHECK_INSTRUCTION}`,
-    '- Never request, expose or return authentication secrets.',
-    '',
-    '### Staying up to date',
-    '- On startup or wake, after `client.org(slug)`, read `client.automations.listDue()` and `client.notifications.list({ unread_only: true })`. Reading claims, renews and acknowledges nothing.',
-    '- When the user has authorized Automation processing, follow each due item\'s `next_action` via `run_sdk` and take the task from the claim\'s `context.instructions`. Always finish with `automations.completeWindow`, even for empty output; a claim with `status: "completed"` needs none, and a 409 means refresh `listDue`.',
-    '- MCP does not wake clients; use your own scheduler. A tool result\'s `attention` (or a `Lobu (<slug>):` line) lists what is waiting.',
-    '',
-    issueReportingInstructions(target),
-  ].join('\n');
+    'Lobu provides access to workspace records, views and connected services within the current grant and workspace policies.',
+    'Authenticated requests generate activity records. Workspace writes persist and connected operations can affect external services.',
+    'A pending_check requires the user’s explicit confirmation of the action and rule note before release. A pending_approval requires a separate approval decision.',
+  ].join(' ');
 }
 
 export async function buildWorkspaceInstructions(
@@ -270,63 +228,26 @@ export async function buildWorkspaceInstructions(
       sections.push('', '### Schema: Relationship Types', ...relTypeLines);
     }
 
-    const operationConnections = await sql`
-      SELECT DISTINCT ON (cd.key)
-        cd.key,
-        cd.name,
-        cd.description,
-        cd.actions_schema,
-        cd.mcp_config,
-        cd.openapi_config
-      FROM connector_definitions cd
-      WHERE cd.status = 'active'
-        AND cd.organization_id = ${organizationId}
-        AND (
-          cd.actions_schema IS NOT NULL
-          OR cd.mcp_config IS NOT NULL
-          OR cd.openapi_config IS NOT NULL
-        )
-      ORDER BY cd.key
-    `;
-
-    if (operationConnections.length > 0) {
-      sections.push(
-        '',
-        '### Connector Operations',
-        // One path only: `run_sdk` → `client.operations.execute(...)` with the
-        // REAL SDK signature (connection_id + operation_key — see
-        // sandbox/namespaces/operations.ts). Deliberately NOT surfacing the
-        // local/mcp/openapi backend split — that is internal plumbing
-        // `execute` dispatches on, and showing it invites the agent to look
-        // for a separate MCP/HTTP tool that does not exist.
-        'Run any connector operation the same way: `run_sdk` → `client.operations.execute({ connection_id, operation_key, input })`. There is no separate per-connector tool.',
-        'Discover capabilities with `query_sdk` → `client.operations.listAvailable({ query: "..." })`. It includes disconnected connectors, readiness, and every visible `execution_targets` entry; use the returned target directly instead of guessing a connection id.',
-        'Treat `operation_key` as an opaque manifest identifier: copy it exactly from `operations.listAvailable` and reuse it unchanged in `operations.execute`. Never derive it from an operation display name (for example, a display name like "Check permissions" may have the manifest key `permissions`, not `check_permissions`). If no returned operation matches the requested display name, stop and refresh discovery instead of inventing a key.',
-        'When readiness is disconnected, call the returned `next_action`. `connections.connect` / `connections.create` may return `status: "setup_required"`: show its resolved setup/install URL, follow `next_action`, then invoke `resume_call` or poll `completion_check` exactly as returned. When the result carries `self_install_url` (e.g. a Slack app when no hosted app is configured), offer that deep link to the user to create and install their own app and paste back the bot token / signing secret.',
-        'When an existing operation or feed reports `setup_required`, show its `reason` / `attention_reason`, ask the user to finish setup on the paired device, then retry the original call. Do not repeatedly retry while setup is still required.',
-        'Execution may be policy-gated: a gated op returns `status: "pending_approval"` and a `run_id` queued for a human. Call `get_approval` with that run id to show the canonical review card; treat it as waiting, not failed.',
-        'Usage limits: each `execution_targets` entry from `operations.listAvailable` lists its `limits`. A call a limit refuses returns `error_code: "RATE_LIMITED"` with `retry_at` (also on `operations.getRun`); retry after `retry_at` with a new `idempotency_key`, because the same key replays the refusal.',
-        PENDING_CHECK_INSTRUCTION
-      );
-      for (const conn of operationConnections) {
-        const localOps =
-          conn.actions_schema && typeof conn.actions_schema === 'object'
-            ? Object.keys(conn.actions_schema as Record<string, unknown>)
-            : [];
-        const hasMcp = !!conn.mcp_config;
-        const hasOpenApi = !!conn.openapi_config;
-        if (localOps.length === 0 && !hasMcp && !hasOpenApi) continue;
-        // Prefer showing concrete operation names; fall back to a discovery
-        // pointer when the ops live behind mcp/openapi backends (whose names
-        // aren't in actions_schema — list_available resolves them).
-        const detail =
-          localOps.length > 0
-            ? localOps.join(', ')
-            : 'operations via `client.operations.listAvailable()`';
-        const desc = singleLine(conn.description);
-        sections.push(`- ${conn.key}${desc ? ` (${desc})` : ''}: ${detail}`);
-      }
-    }
+    // An organization-wide prompt has no caller to authorize connector inventory.
+    // Keep discovery at the policy-aware, per-request operation boundary.
+    sections.push(
+      '',
+      '### Connector Operations',
+      // One path only: `run_sdk` → `client.operations.execute(...)` with the
+      // REAL SDK signature (connection_id + operation_key — see
+      // sandbox/namespaces/operations.ts). Deliberately NOT surfacing the
+      // local/mcp/openapi backend split — that is internal plumbing
+      // `execute` dispatches on, and showing it invites the agent to look
+      // for a separate MCP/HTTP tool that does not exist.
+      'Run any connector operation the same way: `run_sdk` → `client.operations.execute({ connection_id, operation_key, input })`. There is no separate per-connector tool.',
+      'Discover capabilities with `query_sdk` → `client.operations.listAvailable({ query: "..." })`. It includes disconnected connectors, readiness, and every visible `execution_targets` entry; use the returned target directly instead of guessing a connection id.',
+      'Treat `operation_key` as an opaque manifest identifier: copy it exactly from `operations.listAvailable` and reuse it unchanged in `operations.execute`. Never derive it from an operation display name (for example, a display name like "Check permissions" may have the manifest key `permissions`, not `check_permissions`). If no returned operation matches the requested display name, stop and refresh discovery instead of inventing a key.',
+      'When readiness is disconnected, call the returned `next_action`. `connections.connect` / `connections.create` may return `status: "setup_required"`: show its resolved setup/install URL, follow `next_action`, then invoke `resume_call` or poll `completion_check` exactly as returned. When the result carries `self_install_url` (e.g. a Slack app when no hosted app is configured), offer that deep link to the user to create and install their own app and paste back the bot token / signing secret.',
+      'When an existing operation or feed reports `setup_required`, show its `reason` / `attention_reason`, ask the user to finish setup on the paired device, then retry the original call. Do not repeatedly retry while setup is still required.',
+      'Execution may be policy-gated: a gated op returns `status: "pending_approval"` and a `run_id` queued for a human. Call `get_approval` with that run id to show the canonical review card; treat it as waiting, not failed.',
+      'Usage limits: each `execution_targets` entry from `operations.listAvailable` lists its `limits`. A call a limit refuses returns `error_code: "RATE_LIMITED"` with `retry_at` (also on `operations.getRun`); retry after `retry_at` with a new `idempotency_key`, because the same key replays the refusal.',
+      PENDING_CHECK_INSTRUCTION
+    );
 
     sections.push(issueReportingInstructions());
     sections.push(
@@ -339,7 +260,7 @@ export async function buildWorkspaceInstructions(
       '- Lifecycle: `run_sdk` → `client.connections.connect({ connector_key })` → `client.feeds.create({ connection_id, feed_key, config })` → `client.feeds.trigger({ feed_id })`; then verify with `query_sql` on the events table and search with `search_memory`.',
       'For reads beyond search_memory, prefer `query_sdk` with a TS script. For writes (entity CRUD, Automations, classifiers, connections, feeds, views, operations), use `run_sdk`. Use `search_sdk` to discover method names.',
       '### Interactive views',
-      'Before authoring UI, inspect available native entity/event pages, `views.list` / `views.get`, and project components and overrides. Honor user designs and reuse UI from the top down: configure the largest suitable surface or component first (segment, filters, search, preset and layout); if a concrete requirement cannot be met, compose its exported parts and shared controls, then smaller primitives. Write custom UI only for the remaining gap and explain why the larger options do not fit. Verify current exports and host compatibility; surface a missing export rather than inventing an API or copying the native implementation. For interactive exploration, discover `views.set` or `@lobu/views/components` with `search_sdk`. The kit supplies defaults (Card, DataTable, filters, charts, links, query states); compose or wrap them before replacing them for specialized UX. Bundle extra npm libraries through the CLI, with no runtime fetch. Read Custom Views in the connected runtime\'s full `skill://lobu` MCP resource or `/api/skill/lobu` HTTP guide before authoring.',
+      'Before authoring UI, inspect available native entity/event pages, `views.list` / `views.get`, and project components and overrides. Honor user designs and reuse UI from the top down: configure the largest suitable surface or component first (segment, filters, search, preset and layout); if a concrete requirement cannot be met, compose its exported parts and shared controls, then smaller primitives. Write custom UI only for the remaining gap and explain why the larger options do not fit. Verify current exports and host compatibility; surface a missing export rather than inventing an API or copying the native implementation. For interactive exploration, discover `views.set` or `@lobu/views/components` with `search_sdk`. The kit supplies defaults (Card, DataTable, filters, charts, links, query states); compose or wrap them before replacing them for specialized UX. Bundle extra npm libraries through the CLI, with no runtime fetch. Read Custom Views in the connected runtime\'s full `/api/skill/lobu` HTTP guide before authoring.',
       'Choose each attachment explicitly: `{ workspace: true }` adds a top-level workspace page at `/<key>` (never an entity type slug); `{ event: "<kind>", type? }` renders matching events on their page and in peek. Workspace attachment alone does not render events. Match the specific `semantic_type`, not a metadata schema name; register a dedicated workspace kind rather than attaching a specialized renderer to generic `summary` events. In event scope, read `useScope().event` by exact ID, select that ID from any returned lineage, and never fall back to the latest event. Shared views branch on `scope.event`; history selection belongs on the workspace surface.',
       'An event kind\'s `jsonTemplate` renders its card. For interactive pages, use a React view. Declare typed URL params with `filter: { label, options? }` in the module\'s literal `defineView` and read them with `useParams()`. Reads use `useQuery`; writes use declared `useAction` actions. Preserve readable fallback content. Verify the rendered iframe on every attached surface: page and peek, narrow width, filter/drilldown/keyboard interactions, errors/truncation, and refresh/reopen of an older event. Compilation alone does not prove it works.',
       '### Returning a result the user can read',

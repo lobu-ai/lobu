@@ -14,10 +14,8 @@ import type {
   ChromeActionDispatcher,
 } from "@lobu/connector-sdk";
 import { requireBrowser } from "@lobu/connector-sdk";
-import {
-  LINKEDIN_ALLOWED_ORIGINS,
-  linkedInScriptArgument,
-} from "./linkedin-browser-script.js";
+import { inertScriptArgument } from "./inert-script-argument.js";
+import { LINKEDIN_ALLOWED_ORIGINS } from "./linkedin-browser-script.js";
 import { canonicalCompanyUrl, canonicalProfileUrl } from "./linkedin-search.js";
 
 /**
@@ -97,7 +95,7 @@ export function buildLinkedInNetworkExpression(
   request: LinkedInNetworkRequest
 ): string {
   return String.raw`(async () => {
-    const req = ${linkedInScriptArgument(request)};
+    const req = ${inertScriptArgument(request)};
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     const shown = el => !!el && el.getClientRects().length > 0;
     const text = el => (el && (el.innerText || el.textContent) || '').trim();
@@ -496,13 +494,26 @@ export function buildLinkedInNetworkExpression(
       await closeMenu(top.more);
       return limited;
     }
-    // Connect is a link to LinkedIn's invite route; clicking it reloads the tab,
-    // so the connector opens the route itself and sends from there.
+    // Some headers and More menus now render Connect as a link back to the
+    // member. Keep the same invitation dialog and its target check in both
+    // layouts without clicking a control that might send immediately.
     const link = controls.invite.closest('a[href]');
-    if (!link || !link.href.startsWith('https://www.linkedin.com/preload/custom-invite/'))
+    if (!enabled(link) || !enabled(controls.invite))
+      throw unrecognized('LinkedIn Connect option has no enabled invitation link');
+    const invite = new URL(link.href);
+    if (invite.origin !== 'https://www.linkedin.com' || invite.username || invite.password)
       throw unrecognized('LinkedIn Connect option has no invitation link');
+    if (invite.pathname !== '/preload/custom-invite/') {
+      const member = /^\/in\/([^/]+)\/?$/.exec(invite.pathname);
+      if (!member || invite.href !== invite.origin + invite.pathname ||
+          !link.getAttribute('href').trim() || pathOf(invite.pathname) !== req.path ||
+          pathOf(location.pathname) !== req.path || location.origin !== invite.origin)
+        throw unrecognized('LinkedIn Connect option does not match the requested profile');
+      invite.pathname = '/preload/custom-invite/';
+      invite.searchParams.set('vanityName', decoded(member[1]));
+    }
     await closeMenu(top.more);
-    return { ...state, changed: false, invite_url: link.href };
+    return { ...state, changed: false, invite_url: invite.href };
     } catch (error) {
       // The read after a write and the invitation list report the error as is.
       if (error && error.unrecognized && req.op !== 'read' && req.op !== 'list')
@@ -517,23 +528,14 @@ async function evaluate<T>(
   tabId: number,
   request: LinkedInNetworkRequest
 ): Promise<T> {
-  const result = await browser.dispatch<{ value?: T; exception?: unknown }>(
-    "evaluate",
-    {
-      tab_id: tabId,
-      expression: buildLinkedInNetworkExpression(request),
-      allowed_origins: LINKEDIN_ALLOWED_ORIGINS,
-    }
-  );
-  if (result.exception || !result.value) {
-    // The page's own message already quotes its variable parts; quoting it
-    // again would make error grouping treat every failure as the same value.
-    const detail =
-      typeof result.exception === "string"
-        ? result.exception.replace(/^Error: /, "")
-        : JSON.stringify(result.exception ?? "empty response");
-    throw new Error(`LinkedIn ${request.op} failed: ${detail}`);
-  }
+  // A page throw fails the evaluate step, so dispatch rejects with its message.
+  const result = await browser.dispatch<{ value?: T }>("evaluate", {
+    tab_id: tabId,
+    expression: buildLinkedInNetworkExpression(request),
+    allowed_origins: LINKEDIN_ALLOWED_ORIGINS,
+  });
+  if (!result.value)
+    throw new Error(`LinkedIn ${request.op} failed: "empty response"`);
   return result.value;
 }
 

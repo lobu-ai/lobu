@@ -1,7 +1,7 @@
 /**
  * Content ranking keeps text rank in [0, 1] before blending it with cosine similarity.
  *
- * combined_score weights text 0.4 and similarity 0.6. Text rank adds up the
+ * combined_score weights text 0.7 and similarity 0.3. Text rank adds up the
  * query words a row holds, each weighed by how few rows hold it, on a fixed
  * scale below 1. A term repeated through a long body must not outscore a
  * strong semantic match, a row with no embedding must not outrank an embedded
@@ -11,6 +11,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { formatToolResult } from '../../../formatting/markdown-formatter';
 import type { ToolContext } from '../../../tools/registry';
 import { search } from '../../../tools/search';
 import { searchContentByText } from '../../../utils/content-search';
@@ -45,7 +46,9 @@ describe('content search ranking scale', () => {
   let originalModel: string | undefined;
   const ids: Record<string, number> = {};
 
-  async function seed(key: string, title: string, content: string, embedding?: number[]) {
+  async function seed(
+    key: string, title: string, content: string, embedding?: number[], semanticType = 'content'
+  ) {
     const inserted = await insertEvent(
       {
         entityIds: [entityId],
@@ -54,7 +57,7 @@ describe('content search ranking scale', () => {
         title,
         content,
         occurredAt: new Date('2026-01-01T00:00:00Z'),
-        semanticType: 'content',
+        semanticType,
         originType: 'content',
         connectorKey: 'ranking-scale-connector',
         connectionId,
@@ -105,6 +108,10 @@ describe('content search ranking scale', () => {
       Array.from({ length: 30 }, () => 'zephyrine filler').join(' '),
       vec({ 1: 1 })
     );
+    // Same text and vector twice: once as a synced feed row, once as a saved fact.
+    const twin = 'Rollout plan for the marlowick migration.';
+    await seed('feedTwin', 'Marlowick plan', twin, vec({ 5: 1 }));
+    await seed('savedTwin', 'Marlowick plan', twin, vec({ 5: 1 }), 'fact');
     // Equal text match, one embedded (similarity 0.5) and one without a vector.
     const sameText = 'Status update about quillback.';
     await seed('embedded', 'Embedded update', sameText, vec({ 2: 0.5, 3: Math.sqrt(0.75) }));
@@ -136,11 +143,11 @@ describe('content search ranking scale', () => {
     else process.env.EMBEDDINGS_MODEL = originalModel;
   });
 
-  async function rank(query: string, queryEmbedding: number[], candidate: boolean) {
+  async function rank(query: string, queryEmbedding: number[] | null, candidate: boolean) {
     const res = await searchContentByText(query, {
       read_restrictions: [],
       organization_id: orgId,
-      query_embedding: queryEmbedding,
+      ...(queryEmbedding && { query_embedding: queryEmbedding }),
       sort_by: 'score',
       limit: 10,
       ...(candidate && { approximate_candidate_search: true }),
@@ -179,13 +186,16 @@ describe('content search ranking scale', () => {
     }
   );
 
-  it.each([false, true])(
-    'ranks concentrated matches above longer transcripts (candidate=%s)',
-    async (candidate) => {
-      const rows = await rank('copperwing tripod', vec({ 4: 1 }), candidate);
-      expect(Number(rows[0]?.id)).toBe(ids.focused);
-    }
-  );
+  // Without a query embedding, search ranks by text alone and must apply the
+  // same length adjustment as the hybrid blend.
+  it.each([
+    { search: 'exact', embedding: vec({ 4: 1 }), candidate: false },
+    { search: 'candidate', embedding: vec({ 4: 1 }), candidate: true },
+    { search: 'text-only', embedding: null, candidate: false },
+  ])('ranks concentrated matches above longer transcripts ($search)', async ({ embedding, candidate }) => {
+    const rows = await rank('copperwing tripod', embedding, candidate);
+    expect(Number(rows[0]?.id)).toBe(ids.focused);
+  });
 
   it.each([false, true])(
     'a word few rows hold outweighs words most rows share (candidate=%s)',
@@ -210,9 +220,10 @@ describe('content search ranking scale', () => {
       sort_by: 'score',
       limit: 10,
     });
+    // One mention in a short note outranks the term repeated through a long body.
     expect(result.content.map((row) => Number(row.id))).toEqual([
-      ids.repeated,
       ids.semantic,
+      ids.repeated,
     ]);
     for (const row of result.content) {
       expect(Number(row.text_rank)).toBeGreaterThan(0);
@@ -220,6 +231,32 @@ describe('content search ranking scale', () => {
       expect(Number(row.combined_score)).toBe(Number(row.text_rank));
     }
   });
+
+  it('keeps body evidence at full strength when a question spans two different messages', async () => {
+    await seed('site', 'Venue', 'Book the Prismfall auditorium.');
+    await seed('speaker', 'Speaker', 'Invite Solanwick to speak.');
+    const score = async (query: string, id: number) => {
+      const result = await rank(query, null, false);
+      return Number(result.find(row => Number(row.id) === id)!.text_rank);
+    };
+    // Keep the single-term controls out of the literal phrase bonus too.
+    const question = 'Prismfall and Solanwick';
+    expect(await score(question, ids.site)).toBeCloseTo(await score('where is Prismfall', ids.site), 6);
+    expect(await score(question, ids.speaker)).toBeCloseTo(await score('who is Solanwick', ids.speaker), 6);
+  });
+
+  it.each([false, true])(
+    'saved knowledge outranks a feed row with the same text and vector (candidate=%s)',
+    async (candidate) => {
+      const rows = await rank('marlowick migration', vec({ 5: 1 }), candidate);
+      const saved = rows.find((row) => Number(row.id) === ids.savedTwin);
+      const feed = rows.find((row) => Number(row.id) === ids.feedTwin);
+      expect(Number(rows[0]?.id)).toBe(ids.savedTwin);
+      expect(Number(saved!.text_rank)).toBe(Number(feed!.text_rank));
+      expect(Number(saved!.combined_score)).toBeGreaterThan(Number(feed!.combined_score));
+      expect(Number(saved!.combined_score)).toBeLessThanOrEqual(1);
+    }
+  );
 
   it.each([false, true])(
     'vector-only weighting gives unembedded text matches no bonus (candidate=%s)',
@@ -241,6 +278,115 @@ describe('content search ranking scale', () => {
       expect(Number(unembedded!.combined_score)).toBe(0);
     }
   );
+
+  it('keeps captured typing out of answers and available for explicit history reads', async () => {
+    const query = 'gannet transfer process';
+    const common = {
+      organizationId: orgId, entityIds: [entityId], connectorKey: 'ranking-scale-connector',
+      connectionId, embeddingModel: MODEL, embedding: vec({ 7: 1 }),
+      semanticType: 'watch_observation', originType: 'watch_observation',
+      content: query, title: 'Field activity',
+    };
+    const typed = await insertEvent({
+      ...common, originId: 'typed', metadata: { source: 'chrome_watch', event_type: 'input' },
+    });
+    const submit = await insertEvent({
+      ...common, originId: 'submitted', content: 'Gannet confirmation',
+      metadata: { source: 'chrome_watch', event_type: 'submit' },
+    });
+    await seed('answer', 'Gannet', 'Transfers must be reviewed.', vec({ 7: 1 }), 'decision');
+    const result = await search({ query, query_embedding: common.embedding }, {} as Parameters<typeof search>[1], ctx);
+    const answers = result.content?.map(hit => hit.id);
+    expect(answers).toContain(ids.answer);
+    expect(answers).toContain(submit.id);
+    expect(answers).not.toContain(typed.id);
+    const markdown = formatToolResult('search_memory', result, { includeRawJson: false });
+    const answer = result.content!.find(hit => hit.id === ids.answer)!;
+    expect(markdown).toContain(answer.match_score.toFixed(3));
+    // General knowledge reads can still find the event, but copying the
+    // query into a field must not earn its exact-phrase bonus.
+    for (const [embedding, candidate] of [[common.embedding, true], [common.embedding, false], [null, false]] as const) {
+      const rows = await rank(query, embedding, candidate);
+      const capture = rows.find(row => Number(row.id) === typed.id);
+      expect(capture).toBeDefined();
+      expect(Number(capture!.text_rank)).toBeLessThan(0.5);
+    }
+    const history = await searchContentByText(query, {
+      read_restrictions: [],
+      organization_id: orgId, semantic_type: 'watch_observation', sort_by: 'score',
+      query_embedding: common.embedding, approximate_candidate_search: true,
+    });
+    expect(Number(history.content[0]?.id)).toBe(typed.id);
+    expect(Number(history.content[0]?.text_rank)).toBeGreaterThanOrEqual(0.5);
+  });
+
+  it('recalls a saved decision linking two names through a full pool of single-name hits', async () => {
+    const query = 'Corvella acquisition Nerith';
+    const queryEmbedding = vec({ 5: 1 });
+    const memory = {
+      organizationId: orgId,
+      entityIds: [entityId],
+      semanticType: 'decision',
+      title: 'Nerith partnership',
+      content: `Corvella could buy the company. We chose to stay independent. ${'Supporting background. '.repeat(50)}`,
+      embedding: vec({ 5: 0.6, 6: 0.8 }),
+      embeddingModel: MODEL,
+    };
+    const decision = await insertEvent({ ...memory, originId: 'ranking-scale-decision' });
+    const weakerCopy = await insertEvent({
+      ...memory, originId: 'ranking-scale-copy', embedding: vec({ 6: 1 }),
+    });
+    const singleTerm = await insertEvent({
+      ...memory, originId: 'ranking-scale-single', content: 'Nerith quarterly update.',
+      embedding: vec({ 6: 1 }),
+    });
+    // Both top-200 branches can fill before reaching the decision. Vary
+    // the texts so identical-content collapse cannot solve this case.
+    for (let i = 0; i < CANDIDATE_VECTOR_LIMIT; i++) {
+      const term = ['Nerith', 'Corvella', 'Acquisition'][i % 3];
+      await seed(`visit-${i}`, `${term} profile ${i}`, `${term} visit ${i}`, vec({ 5: 0.8, 6: 0.6 }));
+    }
+    const recall = async (text: string, limit: number) => {
+      const result = await search(
+        {
+          query: text,
+          query_embedding: queryEmbedding,
+          content_limit: limit,
+          include_connections: false,
+          include_public_catalogs: false,
+        },
+        {} as Parameters<typeof search>[1],
+        ctx
+      );
+      return result.content ?? [];
+    };
+
+    const hits = await recall(query, 5);
+    expect(hits).toHaveLength(5);
+    const hitIds = hits.map((hit) => hit.id);
+    expect(hitIds).toContain(decision.id);
+    expect(hits.find((hit) => hit.id === decision.id)?.text_content).toContain('stay independent');
+    expect(hitIds).not.toContain(weakerCopy.id);
+    expect(hitIds).not.toContain(singleTerm.id);
+    expect(new Set(hitIds).size).toBe(5);
+    const scores = hits.map((hit) => hit.match_score);
+    expect(scores).toEqual([...scores].sort((a, b) => b - a));
+    expect((await recall(query, 1))[0]?.id).toBe(hitIds[0]);
+    expect((await recall('Corvella visit 199', 1))[0]?.id).toBe(ids['visit-199']);
+
+    const page = await searchContentByText(query, {
+      read_restrictions: [],
+      organization_id: orgId,
+      query_embedding: queryEmbedding,
+      approximate_candidate_search: true,
+      collapse_identical_content: true,
+      sort_by: 'score',
+      limit: 5,
+      include_total: true,
+    });
+    expect(page.content.map((row) => Number(row.id))).toEqual(hitIds);
+    expect(page.page?.has_more).toBe(true);
+  });
 
   it('entity search ranks a semantic match above repeated keywords', async () => {
     const semantic = await createTestEntity({ name: 'Semantic profile', organization_id: orgId });

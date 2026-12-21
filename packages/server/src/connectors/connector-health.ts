@@ -46,16 +46,21 @@
  * - **`needs_auth` feeds are excluded**: the user must sign in, which is not an
  *   infra incident, and the user-facing notification for that transition
  *   already fires from `worker-api/run-lifecycle` when the browser session goes
- *   unusable. The `isBrowserAuthExpiredError` fallback below still covers the
- *   other shape — a connector that fails with a session-expired error while its
- *   auth profile is still marked active.
+ *   unusable. The `needsSignIn` check below still covers the other shape — a
+ *   connector that fails with a sign-in code while its auth profile is still
+ *   marked active — when the connection has a sign-in to renew, which also
+ *   decides the advice the notice gives (see `signInToRenew`).
  * - **Device liveness** is a new failing signal: a connection pinned to a device
  *   worker that has not polled for `deviceOfflineHours` is collecting nothing,
  *   which this scan previously could not see until the 7-day `no_recent_sync`
- *   rule (and only if the feed had ever succeeded).
+ *   rule (and only if the feed had ever succeeded). It counts only while the
+ *   connection has a feed waiting on that device (see `feedAwaitsDevice`): a
+ *   connection whose every feed is idle misses nothing while its device sleeps.
  * - Rule C (`no_recent_sync`) measures the newest successful sync across
  *   EXPECTED feeds only, so a feed that cannot sync can no longer mask a dead
- *   capability.
+ *   capability, and only across feeds something dispatches again (a cron or a
+ *   dispatchable webhook). A feed with neither syncs once, when device
+ *   auto-wire stamps `next_run_at`, so its last success only ages.
  *
  * ## Why `execution_mode === 'scheduled'` is NOT the expected predicate
  *
@@ -94,21 +99,38 @@ import { emit } from '../events/emitter';
 import logger from '../utils/logger';
 import { nextRunAt as nextRunAtFromCron } from '../utils/cron';
 import { aclConnectionIdSql, isAclErrorMessage } from '../authz/acl-observability';
-import { deriveFeedHealthSemantics, feedWebhookDrivenSql } from './feed-health-semantics';
+import { deriveFeedHealthSemantics, feedWebhookDrivenSql, hasNoDispatchPath } from './feed-health-semantics';
 import { connectorHasAutoSyncableFeedsSql } from './connection-health-semantics';
 
 /**
- * Does this feed error look like an expired/invalid site session (the user must
- * re-login), rather than infra/transport (offline device, network, 5xx)? Used
- * to fire a user-facing "needs sign-in" notification on top of the operator
- * alert. Kept deliberately tight so device-offline ("No online paired Owletto
- * Chrome extension …") and generic failures are NOT misclassified as auth.
+ * Did the feed's last failure need a person to sign in, rather than an
+ * infra/transport fix (offline device, network, 5xx)? Read off the typed code
+ * stored beside `last_error` (`feeds.last_error_code`): signed out, or the
+ * source rejected the credential or account it was given. Used to fire a
+ * user-facing "needs sign-in" notification on top of the operator alert.
  */
-const AUTH_EXPIRED_RE =
-  /(sign[\s-]?in|\bsso\b|re-?auth|reauthenticat|session\s+(?:expired|needs|invalid|timed)|cookies?[\s\S]{0,30}expired|authentication\s+failed|unauthor|login\s+required|not\s+logged\s*in)/i;
+function needsSignIn(code: string | null): boolean {
+  return code === 'AUTH_MISSING' || code === 'AUTH_INVALID';
+}
 
-export function isBrowserAuthExpiredError(lastError: string | null | undefined): boolean {
-  return !!lastError && AUTH_EXPIRED_RE.test(lastError);
+/**
+ * What a person renews when the source rejects a connection's sign-in: the
+ * stored credential it runs with (an API key or account grant, named by its
+ * auth profile), or the site session in the paired browser for a connector
+ * that collects through one (a live `browser_session` profile is that same
+ * session). A connection with neither has nothing to sign in to — a public
+ * source answering 401/403 — so its stop is an ordinary one, reported with
+ * the source's own error. Null means there is no sign-in to renew.
+ */
+function signInToRenew(
+  rows: FeedHealthRow[]
+): { authProfile?: { slug: string; kind: string } } | null {
+  const { auth_profile_slug: slug, auth_profile_kind: kind } = rows[0];
+  if (slug && kind && kind !== 'browser_session') return { authProfile: { slug, kind } };
+  if (kind === 'browser_session' || rows.some((row) => row.connector_uses_browser === true)) {
+    return {};
+  }
+  return null;
 }
 
 /**
@@ -145,9 +167,10 @@ const ZERO_FEEDS_GRACE_HOURS = 48;
  * with zero runs and no feed; the same shape hides a run that is created but
  * never claimed, which is silent by construction.
  *
- * This is the exact complement of Rule C's own guard — `newestSyncAtMs === null`
- * versus its `!== null` — so between them every expected-feed connection is
- * covered and neither can claim a connection the other does.
+ * Rule C dates from a success and this rule from the absence of any finished
+ * sync, so neither can claim a connection the other does. A connection whose
+ * only successes are on feeds nothing dispatches again is neither's: it is not
+ * collecting, but nothing about it stopped.
  *
  * Deliberately NOT keyed on cumulative `feeds.items_collected`, which would also
  * catch "syncs fine, emits nothing". That reads as a defect but is routine — a
@@ -158,8 +181,8 @@ const NEVER_COLLECTED_GRACE_HOURS = 48;
 
 /**
  * A connection that was collecting (at least one feed has a past successful
- * sync) but whose newest successful sync across all feeds is older than this is
- * flagged as "stopped collecting".
+ * sync) but whose newest successful sync across its expected, dispatchable
+ * feeds is older than this is flagged as "stopped collecting".
  */
 const NO_SYNC_DAYS = 7;
 
@@ -287,6 +310,8 @@ export interface UnhealthyConnection {
   failingFeedCount: number;
   lastSyncAt: string | null;
   lastError: string | null;
+  /** Typed code stored with `lastError` (`feeds.last_error_code`). */
+  lastErrorCode: string | null;
 }
 
 export interface ConnectorHealthResult {
@@ -361,9 +386,17 @@ interface FeedHealthRow {
    *  found, preserving the fail-closed zero-feed alert. */
   connector_has_auto_syncable_feeds: boolean | null;
   auth_profile_status: string | null;
+  auth_profile_slug: string | null;
+  auth_profile_kind: string | null;
+  /** The selected definition declares a browser: it collects through the
+   *  site session in the paired browser. */
+  connector_uses_browser: boolean | null;
   /** Device pinned but silent for longer than `cfg.deviceOfflineHours`, or its
    *  worker row is gone entirely. */
   device_stale: boolean | null;
+  /** The feed has work waiting to run: a due time, or a sync run not yet
+   *  finished (a manual or Automation trigger inserts a pending run). */
+  has_queued_work: boolean;
   device_pinned: boolean;
   /** Pinned device worker's last poll; NULL when unpinned or never seen. */
   device_last_seen_at: Date | string | null;
@@ -381,6 +414,7 @@ interface FeedHealthRow {
   last_sync_succeeded: boolean;
   consecutive_failures: string;
   last_error: string | null;
+  last_error_code: string | null;
   acl_state_failed: boolean;
   connection_error_message: string | null;
 }
@@ -417,6 +451,9 @@ async function loadConnectionHealthRows(
       COALESCE(c.config ->> 'consent_only' = 'true', false) AS consent_only,
       cd.has_auto_syncable_feeds AS connector_has_auto_syncable_feeds,
       ap.status AS auth_profile_status,
+      ap.slug AS auth_profile_slug,
+      ap.profile_kind AS auth_profile_kind,
+      cd.uses_browser AS connector_uses_browser,
       -- Fails CLOSED on a missing/blank worker row: a connection pinned to a
       -- worker that is no longer there is collecting nothing either. (The FK is
       -- ON DELETE SET NULL and the reaper refuses to delete a worker a live
@@ -431,6 +468,16 @@ async function loadConnectionHealthRows(
       ) AS device_stale,
       c.device_worker_id IS NOT NULL AS device_pinned,
       dw.last_seen_at AS device_last_seen_at,
+      -- Point lookup per feed on idx_runs_active_sync_per_feed (at most one
+      -- active sync run per feed), never a scan of the feed's run history.
+      (
+        f.next_run_at IS NOT NULL
+        OR EXISTS (
+          SELECT 1 FROM public.runs r
+          WHERE r.feed_id = f.id AND r.run_type = 'sync'
+            AND r.status IN ('pending', 'claimed', 'running')
+        )
+      ) AS has_queued_work,
       f.id AS feed_id,
       cd.feed_operations AS operations,
       cd.feed_webhook_driven AS webhook_driven,
@@ -452,6 +499,7 @@ async function loadConnectionHealthRows(
       ) ELSE false END AS last_sync_succeeded,
       f.consecutive_failures,
       f.last_error,
+      f.last_error_code,
       -- Fails CLOSED: the connection's ACL graph is fail-closed. The ACL sync
       -- stamps freshness_state='failed' on authz_source_acl_state when it cannot
       -- refresh membership (dead token, OAuth consent never completed) — a
@@ -492,7 +540,8 @@ async function loadConnectionHealthRows(
         -- Shared with list_feeds; see feedWebhookDrivenSql for why a bare
         -- IS NOT NULL on the webhook key is not equivalent.
         ${sql.unsafe(feedWebhookDrivenSql('definition', 'f'))} AS feed_webhook_driven,
-        ${sql.unsafe(connectorHasAutoSyncableFeedsSql('definition'))} AS has_auto_syncable_feeds
+        ${sql.unsafe(connectorHasAutoSyncableFeedsSql('definition'))} AS has_auto_syncable_feeds,
+        definition.browser IS NOT NULL AS uses_browser
       FROM connector_definitions definition
       WHERE definition.key = c.connector_key
         AND definition.organization_id = c.organization_id
@@ -538,13 +587,18 @@ interface ClassifiedFeed {
   expected: boolean;
   /** Expected feed that is currently failing: an unpinned last attempt failed,
    *  failures reached the threshold, its pinned device has been silent past
-   *  `cfg.deviceOfflineHours`, OR its schedule kept running with nothing
-   *  finishing for `cfg.stallGraceHours`. */
+   *  `cfg.deviceOfflineHours` while the connection has work waiting on it, OR
+   *  its schedule kept running with nothing finishing for
+   *  `cfg.stallGraceHours`. */
   failing: boolean;
   /** Expected feed failing PERSISTENTLY (past the failure threshold, on a
    *  long-silent device, or stalled) — the only signal that feeds the degraded ratio, so one
    *  transiently failing feed on a small connection stays quiet. */
   persistent: boolean;
+  /** Something runs this feed again on its own: a cron or a dispatchable
+   *  webhook. Only these date Rule C, since a feed with neither syncs once at
+   *  auto-wire and nothing runs it again. */
+  redispatchable: boolean;
   /** Overdue expected feed whose outcome cannot be judged right now (a run
    *  in flight, or its device asleep); it holds an open alert episode instead
    *  of recovering it. */
@@ -600,13 +654,26 @@ function feedStallState(
   return row.last_sync_status === 'pending' ? 'held' : null;
 }
 
+/**
+ * Would this feed run now if its pinned device answered? It is active and has
+ * work queued, a cron, or a webhook route (a dispatchable sync feed or a live
+ * listener). A paused feed runs nothing until someone resumes it, and a feed
+ * with none of these synced once at auto-wire and nothing runs it again.
+ */
+function feedAwaitsDevice(row: FeedHealthRow): boolean {
+  if (row.feed_status !== 'active') return false;
+  if (row.has_queued_work || row.webhook_driven === true) return true;
+  return row.operations?.includes('sync') === true && Boolean(row.schedule);
+}
+
 function classifyFeed(
   row: FeedHealthRow,
   cfg: ConnectorHealthConfig,
-  nowMs: number
+  nowMs: number,
+  connectionAwaitsDevice: boolean
 ): ClassifiedFeed {
   const cf = Number(row.consecutive_failures ?? 0);
-  const semantics = deriveFeedHealthSemantics({
+  const input = {
     operations: row.operations,
     store: row.store,
     status: row.feed_status,
@@ -617,26 +684,29 @@ function classifyFeed(
     consecutive_failures: cf,
     connection_status: row.connection_status,
     auth_profile_status: row.auth_profile_status,
-  });
+  };
+  const semantics = deriveFeedHealthSemantics(input);
 
   const operatorPausedClean = row.feed_status === 'paused' && cf === 0;
   const syncable = row.operations?.includes('sync') === true;
-  // `no_trigger` is deliberately NOT excluded here, though the argument for
-  // excluding it is easy to make (the feed cannot sync, so counting it lets
-  // Rule C report a working connector as stale). Whether a dispatch-less feed
-  // is worth paging about is a paging decision, and this file's header records
-  // that such decisions are made here against prod measurements of what
-  // actually fires — which this change does not have. The feed-level
-  // `attention` is what surfaces the state to an operator; changing who gets
-  // paged is a separate, evidence-backed change.
+  // `no_trigger` is deliberately NOT excluded here: a dispatch-less feed still
+  // pages when it fails or its device goes silent. Only its freshness is
+  // ignored (`redispatchable` below). Measured on prod 2026-12-11: of 15
+  // flagged browser-extension connections with an online device, 14 had no
+  // failed feed and no cron. Their feeds synced once at auto-wire, nothing ran
+  // them again, and Rule C called them stopped seven days later.
   const expected =
     syncable && semantics.attention !== 'needs_auth' && !operatorPausedClean;
 
   // A connection pinned to a device worker that has been silent for days is
   // collecting nothing, however healthy its stored sync columns look. See
   // `DEVICE_OFFLINE_HOURS` for why this is not the semantics module's
-  // dispatch-grade 120s `attention='device_offline'`.
-  const deviceStale = row.device_stale === true;
+  // dispatch-grade 120s `attention='device_offline'`. The silence fails every
+  // expected feed only while some feed of the connection is waiting on the
+  // device. Measured on prod 2026-12-11: 35 browser-extension connections on
+  // a long-silent device had no cron, no due time, no unfinished run and no
+  // failed feed, and their admins were told every feed was failing.
+  const deviceStale = row.device_stale === true && connectionAwaitsDevice;
   const stallState = expected ? feedStallState(row, cfg, nowMs) : null;
   const stalled = stallState === 'stalled';
 
@@ -665,6 +735,7 @@ function classifyFeed(
     expected,
     failing,
     persistent,
+    redispatchable: !hasNoDispatchPath(input),
     holdsEpisode: stallState === 'held',
     listenerOnStaleDevice,
   };
@@ -703,6 +774,7 @@ function classify(
   failingFeedCount: number;
   newestSyncAt: string | null;
   lastError: string | null;
+  lastErrorCode: string | null;
 } | null {
   const feeds = rows.filter((r) => r.feed_id != null);
   const feedCount = feeds.length;
@@ -718,6 +790,7 @@ function classify(
       failingFeedCount: 0,
       newestSyncAt: null,
       lastError,
+      lastErrorCode: null,
     };
   }
 
@@ -755,6 +828,7 @@ function classify(
       failingFeedCount: 0,
       newestSyncAt: null,
       lastError: null,
+      lastErrorCode: null,
     };
   }
 
@@ -773,20 +847,25 @@ function classify(
   // signal — the same definition `feed-health-semantics.ts` uses for
   // `never_run`.
   let everFinishedASync = false;
-  let failingError: string | null = null;
-  let expectedError: string | null = null;
+  let failingError: { text: string; code: string | null } | null = null;
+  let expectedError: { text: string; code: string | null } | null = null;
   let listenerOnStaleDevice = false;
 
+  // Decided per connection, not per feed: once one feed is waiting on a silent
+  // device the whole connection is dark, and counting its idle siblings as
+  // healthy would hide that outage below Rules A and D.
+  const connectionAwaitsDevice = feeds.some(feedAwaitsDevice);
+
   for (const row of feeds) {
-    const feed = classifyFeed(row, cfg, nowMs);
+    const feed = classifyFeed(row, cfg, nowMs, connectionAwaitsDevice);
     if (feed.listenerOnStaleDevice) listenerOnStaleDevice = true;
     if (!feed.expected) continue;
 
     expectedCount += 1;
-    if (!expectedError && row.last_error) expectedError = row.last_error;
+    if (!expectedError && row.last_error) expectedError = { text: row.last_error, code: row.last_error_code };
     if (feed.failing) {
       failingExpectedCount += 1;
-      if (!failingError && row.last_error) failingError = row.last_error;
+      if (!failingError && row.last_error) failingError = { text: row.last_error, code: row.last_error_code };
     }
     if (feed.persistent) persistentCount += 1;
 
@@ -794,7 +873,7 @@ function classify(
     // A claim overwrites status, but the matching completed run still proves
     // the outcome at last_sync_at. Missing/pruned evidence stays unknown.
     const preservesLastSuccess = row.last_sync_status === 'pending' && row.last_sync_succeeded;
-    if ((row.last_sync_status === 'success' || preservesLastSuccess) && row.last_sync_at) {
+    if (feed.redispatchable && (row.last_sync_status === 'success' || preservesLastSuccess) && row.last_sync_at) {
       const syncMs = tsTimeOrNull(row.last_sync_at);
       if (syncMs !== undefined && (newestSyncAtMs === null || syncMs > newestSyncAtMs)) {
         newestSyncAtMs = syncMs;
@@ -819,6 +898,7 @@ function classify(
       failingFeedCount: 0,
       newestSyncAt: null,
       lastError: null,
+      lastErrorCode: null,
     };
   }
 
@@ -841,8 +921,10 @@ function classify(
     nowMs - newestSyncAtMs > cfg.noSyncDays * 24 * 60 * 60 * 1000
   ) {
     // Rule C: was collecting but stopped — newest successful sync across
-    // EXPECTED feeds is older than NO_SYNC_DAYS. Scoped to expected feeds so a
-    // feed that can never sync cannot keep the timestamp fresh forever.
+    // EXPECTED, redispatchable feeds is older than NO_SYNC_DAYS. Scoped to
+    // expected feeds so a feed that can never sync cannot keep the timestamp
+    // fresh forever, and to redispatchable ones so a feed that synced once at
+    // auto-wire cannot age into a false "stopped".
     reason = 'no_recent_sync';
   } else if (
     !everFinishedASync &&
@@ -866,7 +948,8 @@ function classify(
     feedCount,
     failingFeedCount: failingExpectedCount,
     newestSyncAt: newestSyncAtMs === null ? null : new Date(newestSyncAtMs).toISOString(),
-    lastError,
+    lastError: lastError?.text ?? null,
+    lastErrorCode: lastError?.code ?? null,
   };
 }
 
@@ -915,8 +998,10 @@ export async function runConnectorHealthCheck(
     if (!classified) {
       // An overdue feed mid-retry or on a sleeping device has no verdict yet.
       // Leave any open episode standing until a run actually finishes.
+      const awaitsDevice = connectionRows.some(feedAwaitsDevice);
       const holding = connectionRows.some(
-        (row) => row.feed_id != null && classifyFeed(row, cfg, nowMs).holdsEpisode
+        (row) =>
+          row.feed_id != null && classifyFeed(row, cfg, nowMs, awaitsDevice).holdsEpisode
       );
       if (holding) continue;
       // Healthy: re-arm the alert if it was previously flagged. The conditional
@@ -946,6 +1031,7 @@ export async function runConnectorHealthCheck(
       failingFeedCount: classified.failingFeedCount,
       lastSyncAt: classified.newestSyncAt,
       lastError: classified.lastError,
+      lastErrorCode: classified.lastErrorCode,
     };
     result.details.push(detail);
 
@@ -959,8 +1045,10 @@ export async function runConnectorHealthCheck(
     // the episode for good. On failure both roll back and the next tick
     // retries; the scan itself moves on to the next connection.
     const summary = stoppedCollectingSummary(detail);
-    const authExpired =
-      reason !== 'acl_failed' && isBrowserAuthExpiredError(detail.lastError);
+    const renewal = reason !== 'acl_failed' && needsSignIn(detail.lastErrorCode)
+      ? signInToRenew(connectionRows)
+      : null;
+    const authExpired = renewal !== null;
     let claimed: boolean;
     try {
       claimed = await sql.begin(async (tx) => {
@@ -981,6 +1069,7 @@ export async function runConnectorHealthCheck(
               orgId: first.organization_id,
               connectionId,
               connectorKey: first.connector_key,
+              authProfile: renewal.authProfile,
             },
             tx
           );

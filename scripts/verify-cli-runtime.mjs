@@ -8,6 +8,7 @@ import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import postgres from "postgres";
 
 const destination = resolve(process.argv[2]);
 const cli = join(destination, "node_modules/@lobu/cli");
@@ -33,6 +34,7 @@ const env = {
   HOME: home,
   TMPDIR: process.env.TMPDIR,
   NODE_ENV: "production",
+  LOBU_TELEMETRY: "0",
   ENCRYPTION_KEY: "a".repeat(64),
   LOBU_RUNTIME_CACHE_DIR: cache,
   DATABASE_URL: project,
@@ -48,6 +50,7 @@ const servicePorts = [];
 try {
   const embedded = start(port, env);
   await healthy(embedded, port);
+  const databaseUrl = `postgresql://postgres:postgres@127.0.0.1:${pgPort}/postgres?sslmode=disable`;
   const html = await (await fetch(`http://127.0.0.1:${port}/`)).text();
   assert.match(html, /<html/);
   const asset = html.match(/(?:src|href)="(\/assets\/[^"]+)"/)?.[1];
@@ -77,7 +80,7 @@ try {
     {
       ...env,
       LOBU_RUNTIME_CACHE_DIR: remoteCache,
-      DATABASE_URL: `postgresql://postgres:postgres@127.0.0.1:${pgPort}/postgres?sslmode=disable`,
+      DATABASE_URL: databaseUrl,
       EMBEDDINGS_SERVICE_URL: `http://127.0.0.1:${embeddingsPort}`,
       WORKER_PROXY_PORT: String(externalProxyPort),
     },
@@ -101,7 +104,7 @@ try {
       {
         ...env,
         LOBU_RUNTIME_CACHE_DIR: remoteCache,
-        DATABASE_URL: `postgresql://postgres:postgres@127.0.0.1:${pgPort}/postgres?sslmode=disable`,
+        DATABASE_URL: databaseUrl,
         EMBEDDINGS_BACKEND: backend,
         EMBEDDINGS_PORT: String(servicePort),
         WORKER_PROXY_PORT: String(externalProxyPort),
@@ -112,6 +115,17 @@ try {
     const health = await fetch(`http://127.0.0.1:${servicePort}/health`);
     assert.equal((await health.json()).backend, backend);
     await stop(owned);
+  }
+  // Every boot above uses this database, including the external restarts.
+  const sql = postgres(databaseUrl, { max: 1 });
+  try {
+    assert.equal(
+      (await sql`SELECT 1 FROM instance_identity`).length,
+      0,
+      "packed CLI smoke registered a disposable database as a self-hosted install"
+    );
+  } finally {
+    await sql.end();
   }
   console.log(
     "Packed runtime: embedded PG/pgvector, migrations, web UI, local embedding service, and external DB/remote embeddings boot passed."

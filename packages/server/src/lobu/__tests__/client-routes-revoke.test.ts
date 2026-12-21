@@ -177,6 +177,54 @@ describe('DELETE /clients/mcp/:clientId', () => {
     ]);
   });
 
+  test('revoking an app with no live login is refused and changes nothing', async () => {
+    // Before, this answered 200 with the id in revokedClientIds while nothing
+    // was revoked, so `lobu clients revoke` printed "Revoked" for an app that
+    // had already signed out, and the row stayed listed as disconnected.
+    const { getDb } = await import('../../db/client.js');
+    const sql = getDb();
+    await sql`
+      UPDATE oauth_tokens SET expires_at = now() - interval '1 minute'
+      WHERE client_id = 'mcp_chatgpt_a'
+    `;
+
+    const routes = await importClientRoutes();
+    const res = await routes.request('/mcp/mcp_chatgpt_a', { method: 'DELETE' });
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      error: 'This app is already disconnected. Remove it instead.',
+      code: 'client_disconnected',
+    });
+    const [expired] = await sql`
+      SELECT revoked_at FROM oauth_tokens WHERE client_id = 'mcp_chatgpt_a'
+    `;
+    expect(expired.revoked_at).toBeNull();
+  });
+
+  test('scope=all reports only the registrations it actually revoked', async () => {
+    const { getDb } = await import('../../db/client.js');
+    await getDb()`
+      UPDATE oauth_tokens SET revoked_at = now() WHERE client_id = 'mcp_chatgpt_b'
+    `;
+
+    const routes = await importClientRoutes();
+    const res = await routes.request('/mcp/mcp_chatgpt_a?scope=all', {
+      method: 'DELETE',
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      success: true,
+      revokedClientIds: ['mcp_chatgpt_a'],
+    });
+
+    const again = await routes.request('/mcp/mcp_chatgpt_a?scope=all', {
+      method: 'DELETE',
+    });
+    expect(again.status).toBe(409);
+    expect(await liveTokenIds()).toEqual(['mcp_other']);
+  });
+
   test('scope=all does not reach a different client that shares nothing', async () => {
     const routes = await importClientRoutes();
     const res = await routes.request('/mcp/mcp_other?scope=all', {
@@ -410,7 +458,8 @@ describe('shared OAuth registration', () => {
 /**
  * `?forget=true` removes a registration this workspace no longer uses from its
  * connected-apps inventory. A revoked or expired login otherwise stays listed
- * as "disconnected" forever, because dead token rows still name the workspace.
+ * as "disconnected" until the daily sweep deletes its token rows 30 days after
+ * they end, because until then dead token rows still name the workspace.
  */
 describe('DELETE /clients/mcp/:clientId?forget=true', () => {
   const OTHER_ORG = 'org-clients-other';
@@ -483,9 +532,12 @@ describe('DELETE /clients/mcp/:clientId?forget=true', () => {
   test('a logged-out registration is removed, audited, and returns when it signs in again', async () => {
     expect(await listed()).toContainEqual({ id: DEAD, status: 'disconnected' });
 
-    // Revoking it again changes nothing, so it can never leave the list that way.
+    // Revoking it again is refused: there is nothing left to revoke, and a
+    // revoke can never take it off the list.
     const routes = await importClientRoutes();
-    await routes.request(`/mcp/${DEAD}`, { method: 'DELETE' });
+    const revoke = await routes.request(`/mcp/${DEAD}`, { method: 'DELETE' });
+    expect(revoke.status).toBe(409);
+    expect(await revoke.json()).toMatchObject({ code: 'client_disconnected' });
     expect(await listed()).toContainEqual({ id: DEAD, status: 'disconnected' });
 
     const res = await routes.request(`/mcp/${DEAD}?forget=true`, {

@@ -1,10 +1,30 @@
 import type { ReactionClient, ReactionContext } from "@lobu/connector-sdk";
-/** Explicit installation inputs, stored on the Automation, never shared IDs. */
+/** The owner is the tracker's creator (the default export looks it up each
+ * run), never a shared ID. */
 export interface HealthScope {
   ownerUserId: string;
   workspaces: string[];
   connection: string;
 }
+
+/** The runtime passes no reaction params, so the swept scope ships with the module. */
+export const HEALTH_SCOPE: Omit<HealthScope, "ownerUserId"> = {
+  connection: "lobu-product-activity-db",
+  workspaces: [
+    "buremba",
+    "business-ontology-lab",
+    "emre-lorena-home",
+    "family-office",
+    "funeral-business",
+    "improvado-pilot",
+    "legal",
+    "lobu-cloud",
+    "lobu-team",
+    "market",
+    "peaka-demo",
+    "ycombinator",
+  ],
+};
 
 export const HEALTH_PREFIX = "workspace-health:";
 const CAP = 5000;
@@ -13,7 +33,11 @@ const quote = (s: string) => `'${s.replaceAll("'", "''")}'`;
 
 /** Bounded configuration snapshots only; no run/event history scans. Ownership
  * is rechecked on every sweep. The allowlist comes from the installing caller's
- * authorized workspaces, not every org visible through the production source. */
+ * authorized workspaces, not every org visible through the production source.
+ * Reads only columns the source role is granted, never `execution_config`, so
+ * it cannot tell which Automations run on the external lane. A lane outage
+ * reaches this tracker as an issue occurrence from the server's
+ * schedule-overdue sweep instead, which classifies the lane exactly. */
 export function healthSnapshotSql(scope: HealthScope): string {
   if (
     !scope.ownerUserId ||
@@ -37,7 +61,10 @@ WITH owned AS (
     jsonb_build_object('status', a.status, 'triggers', a.triggers, 'tags', a.tags,
       'paused_at', a.schedule_auto_paused_at, 'failures', a.consecutive_scheduled_failures,
       'next_run_at', a.next_run_at, 'success_at', a.last_run_completed_at,
-      'executor', a.execution_config->'executor'->>'kind')
+      'active_run', EXISTS (SELECT 1 FROM runs r
+        WHERE r.automation_id = a.id AND r.organization_id = a.organization_id
+          AND r.run_type = 'automation' AND r.status IN ('claimed', 'running')
+          AND r.expires_at > CURRENT_TIMESTAMP))
   FROM automations a JOIN owned o ON o.id = a.organization_id WHERE a.status = 'active'
   UNION ALL
   SELECT o.slug, o.id, 'feed', f.id::text, COALESCE(f.display_name, f.feed_key),
@@ -85,7 +112,8 @@ export interface HealthResource {
     connection_status?: string;
     auth_status?: string;
     last_sync_status?: string;
-    executor?: string;
+    /** A claimed or running Automation with an unexpired execution lease. */
+    active_run?: boolean;
   };
 }
 
@@ -96,7 +124,8 @@ export function healthProblem(r: HealthResource, now: Date): string | null {
     if (s.paused_at) return "schedule_auto_paused";
     // Triggerless Automations are valid manual jobs. Absence of a schedule is
     // not enough to infer an outage or invent a schedule for its owner.
-    if (overdue) return "overdue";
+    // Completion advances next_run_at; a valid lease can hold it in the past.
+    if (overdue && !s.active_run) return "overdue";
     if ((s.failures ?? 0) >= 3) return "repeated_failures";
   } else if (r.kind === "feed") {
     if ((s.failures ?? 0) >= 3)
@@ -115,8 +144,55 @@ export function healthProblem(r: HealthResource, now: Date): string | null {
   return null;
 }
 
+/** The status change a fresh sighting makes to an existing health issue. */
+function sightedStatus(issue: IssueRecord, now: Date): Record<string, unknown> {
+  if (issue.status === "resolved")
+    return { status: "regressed", regressed_at: now.toISOString() };
+  if (
+    issue.status === "ignored" &&
+    issue.ignore_until &&
+    Date.parse(issue.ignore_until) <= now.getTime()
+  )
+    return { status: "ongoing" };
+  if (
+    issue.status === "new" &&
+    now.getTime() - Date.parse(issue.first_seen ?? "") >= 7 * 86_400_000
+  )
+    return { status: "ongoing" };
+  return {};
+}
+
+/** Recovery needs a success after the problem was last seen, never quiet. */
+const recoveredSince = (issue: IssueRecord, successAt: string | undefined) =>
+  !["resolved", "ignored"].includes(issue.status) &&
+  Date.parse(successAt ?? "") >
+    Date.parse(issue.last_seen ?? issue.first_seen ?? "");
+
+function autoResolve(
+  issue: IssueRecord,
+  message: string,
+  now: Date
+): IssueChange {
+  return {
+    action: "update",
+    id: issue.id,
+    fingerprint: issue.fingerprint,
+    expected: { status: issue.status },
+    metadata: {
+      status: "resolved",
+      resolution: "auto",
+      resolved_at: now.toISOString(),
+      observed_at: now.toISOString(),
+      message,
+    },
+  };
+}
+
 /** A quiet log or changed schedule is not recovery. Connection readiness alone
- * likewise cannot prove a feed read; its issues stay open for human/agent proof. */
+ * likewise cannot prove a feed read; its issues stay open for human/agent proof.
+ * A health issue closes only on an observed recovery or by hand. One whose
+ * resource left the snapshot, or whose rule was retired, stays open for a
+ * person to resolve: a missing row never proves recovery. */
 export function planHealthChanges(
   resources: HealthResource[],
   issues: IssueRecord[],
@@ -160,56 +236,27 @@ export function planHealthChanges(
           },
         });
       } else {
-        if (issue.status === "resolved") {
-          metadata.status = "regressed";
-          metadata.regressed_at = now.toISOString();
-        } else if (
-          issue.status === "ignored" &&
-          issue.ignore_until &&
-          Date.parse(issue.ignore_until) <= now.getTime()
-        )
-          metadata.status = "ongoing";
-        else if (
-          issue.status === "new" &&
-          now.getTime() - Date.parse(issue.first_seen ?? "") >= 7 * 86_400_000
-        )
-          metadata.status = "ongoing";
         changes.push({
           action: "update",
           id: issue.id,
           fingerprint: r.fingerprint,
-          metadata,
+          metadata: { ...metadata, ...sightedStatus(issue, now) },
           expected: { status: issue.status },
         });
       }
-    } else if (
-      issue &&
-      !["resolved", "ignored"].includes(issue.status) &&
-      Date.parse(r.state.success_at ?? "") >
-        Date.parse(issue.last_seen ?? issue.first_seen ?? "")
-    ) {
-      changes.push({
-        action: "update",
-        id: issue.id,
-        fingerprint: r.fingerprint,
-        expected: { status: issue.status },
-        metadata: {
-          status: "resolved",
-          resolution: "auto",
-          resolved_at: now.toISOString(),
-          observed_at: now.toISOString(),
-          message,
-        },
-      });
+    } else if (issue && recoveredSince(issue, r.state.success_at)) {
+      changes.push(autoResolve(issue, message, now));
     }
   }
   return changes;
 }
 
+/** A truncated snapshot fails whole. A listed workspace that is gone or no
+ * longer owned only drops its own rows, and is reported instead. */
 export async function readHealthSnapshot(
   client: ReactionClient,
   scope: HealthScope
-): Promise<HealthResource[]> {
+): Promise<{ resources: HealthResource[]; error: string | null }> {
   const rows = (await client.query(healthSnapshotSql(scope), {
     connection: scope.connection,
   })) as HealthResource[];
@@ -221,11 +268,12 @@ export async function readHealthSnapshot(
     rows.filter((r) => r.kind === "scope").map((r) => r.workspace)
   );
   const missing = scope.workspaces.filter((s) => !owned.has(s));
-  if (missing.length > 0)
-    throw new Error(
-      `Health scope workspaces are no longer owned: ${missing.join(", ")}`
-    );
-  return rows;
+  return {
+    resources: rows,
+    error: missing.length
+      ? `Health scope workspaces are no longer owned: ${missing.join(", ")}`
+      : null,
+  };
 }
 
 /**
@@ -959,14 +1007,17 @@ export async function runIssueTracker(
   )) as Array<{ n: number }>;
 
   // Finish all reads before writing: source/ownership failures cannot close issues.
-  // The health sweep is supplementary. A failed or partial snapshot contributes
-  // zero health findings — it must never abort occurrence ingestion, and missing
-  // rows must never auto-resolve a health issue. Surface it once per day instead.
+  // The health sweep is supplementary. A failed snapshot contributes zero health
+  // findings and a partial one only its owned workspaces' — it must never abort
+  // occurrence ingestion, and missing rows must never auto-resolve a health
+  // issue. Surface the gap once per day instead.
   let health: HealthResource[] = [];
   let healthError: string | null = initialHealthError ?? null;
   if (healthScope) {
     try {
-      health = await readHealthSnapshot(client, healthScope);
+      const snapshot = await readHealthSnapshot(client, healthScope);
+      health = snapshot.resources;
+      healthError = snapshot.error ?? healthError;
     } catch (error) {
       healthError = error instanceof Error ? error.message : String(error);
     }
@@ -1096,11 +1147,14 @@ async function applyChange(
 export default async function trackIssues(
   ctx: ReactionContext,
   client: ReactionClient,
-  params?: { health?: Omit<HealthScope, "ownerUserId"> }
+  // Production calls (ctx, client); explicit params are for tests and evals.
+  params: { health?: Omit<HealthScope, "ownerUserId"> } = {
+    health: HEALTH_SCOPE,
+  }
 ): Promise<Record<string, unknown>> {
   let health: HealthScope | undefined;
   let healthError: string | null = null;
-  if (params?.health) {
+  if (params.health) {
     // The owner lookup uses the same health source as the snapshot. It is
     // part of the supplementary path: a revoked/unavailable source must not
     // prevent occurrence ingestion, so both are guarded together.

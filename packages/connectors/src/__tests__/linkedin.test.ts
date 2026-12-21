@@ -26,7 +26,6 @@ let resolveHomeFeedPostUrls: any;
 let isGenericLinkedInFeedUrl: any;
 let isLinkedInAuthWall: any;
 let prepareLinkedInComment: any;
-let buildFillCommentExpression: any;
 let buildInjectHandoffBannerExpression: any;
 let truncateHandoffReason: any;
 let normalizeCommentMatchText: any;
@@ -94,7 +93,6 @@ beforeAll(async () => {
   isGenericLinkedInFeedUrl = mod.isGenericLinkedInFeedUrl;
   isLinkedInAuthWall = mod.isLinkedInAuthWall;
   prepareLinkedInComment = mod.prepareLinkedInComment;
-  buildFillCommentExpression = mod.buildFillCommentExpression;
   buildInjectHandoffBannerExpression = mod.buildInjectHandoffBannerExpression;
   truncateHandoffReason = mod.truncateHandoffReason;
   normalizeCommentMatchText = mod.normalizeCommentMatchText;
@@ -3586,18 +3584,6 @@ describe("prepare_comment helpers", () => {
     ).toBe(false);
   });
 
-  test("buildFillCommentExpression embeds body safely and never auto-submits", () => {
-    const expr = buildFillCommentExpression('hello "world"\nline2');
-    expect(expr).toContain('hello \\"world\\"');
-    expect(expr).toContain("insertText");
-    expect(expr).toContain("isSubmitLabel");
-    expect(expr).toContain("submitted: false");
-    expect(expr).not.toMatch(
-      /dispatchKeyEvent|key:\s*['"]Enter['"]|Meta\+Enter/i
-    );
-    expect(expr).toContain("composer_not_found");
-  });
-
   test("truncateHandoffReason caps length for the banner", () => {
     expect(truncateHandoffReason("  short  ")).toBe("short");
     expect(truncateHandoffReason("")).toBeUndefined();
@@ -3634,7 +3620,7 @@ describe("prepare_comment helpers", () => {
     expect(action?.inputSchema?.properties).not.toHaveProperty(
       "browser_connection_id"
     );
-    expect(c.definition.version).toBe("3.28.0");
+    expect(c.definition.version).toBe("3.29.1");
     expect(String(action?.description ?? "")).toMatch(
       /NEVER opens a tab or submits/i
     );
@@ -3772,6 +3758,33 @@ describe("prepare_comment helpers", () => {
     expect(result.comments_scanned).toBe(1);
   });
 
+  test("verifyLinkedInStagedComment reports a page throw while scraping as the reason", async () => {
+    const dispatcher = {
+      dispatch: async (key: string, input: Record<string, unknown>) => {
+        if (key === "navigate") {
+          return {
+            tab_id: 3,
+            current_url:
+              "https://www.linkedin.com/feed/update/urn:li:activity:7312345678901234567",
+          };
+        }
+        if (key === "evaluate" && !String(input.expression).includes("load more comments")) {
+          // Like the host: a page throw fails the evaluate step.
+          throw new Error("TypeError: synthetic scrape failure");
+        }
+        return {};
+      },
+    };
+    const result = await verifyLinkedInStagedComment(dispatcher, {
+      postUrl: "7312345678901234567",
+      body: "the staged draft",
+      focus: false,
+    });
+    expect(result.verified).toBe(false);
+    expect(result.reason).toBe("TypeError: synthetic scrape failure");
+    expect(result.comments_scanned).toBe(0);
+  });
+
   test("prepareLinkedInComment stages via evaluate (primary) and never clicks Post", async () => {
     const log: Array<{ key: string; input: Record<string, unknown> }> = [];
     let evaluateCalls = 0;
@@ -3793,11 +3806,7 @@ describe("prepare_comment helpers", () => {
           if (evaluateCalls === 1) {
             expect(expr).toContain("Great insight — thanks for sharing.");
             return {
-              value: {
-                ok: true,
-                reason: "typed",
-                preview: "Great insight — thanks for sharing.",
-              },
+              value: { prepared: true, submitted: false, reason: "typed" },
             };
           }
           // Banner inject
@@ -3868,7 +3877,7 @@ describe("prepare_comment helpers", () => {
     expect(log).not.toContain("focus_tab");
   });
 
-  test("prepareLinkedInComment fails closed on auth wall", async () => {
+  test("prepare_comment fails closed on auth wall with a sign-in code", async () => {
     const dispatcher = {
       dispatch: async (key: string) => {
         if (key === "navigate") {
@@ -3880,12 +3889,18 @@ describe("prepare_comment helpers", () => {
         throw new Error(`unexpected ${key}`);
       },
     };
-    await expect(
-      prepareLinkedInComment(dispatcher, {
-        postUrl: "1234567890123",
-        body: "x",
-      })
-    ).rejects.toThrow(/Not logged into LinkedIn/);
+    const result = await new LinkedInConnector().execute({
+      actionKey: "prepare_comment",
+      input: { activity_id: "7312345678901234567", body: "x" },
+      credentials: null,
+      config: {},
+      browser: dispatcher,
+    });
+    expect(result).toMatchObject({
+      success: false,
+      error: expect.stringMatching(/Not logged into LinkedIn/),
+      error_code: "AUTH_MISSING",
+    });
   });
 
   test("prepareLinkedInComment requires the exact activated page without selecting a browser", async () => {
@@ -3901,7 +3916,9 @@ describe("prepare_comment helpers", () => {
           };
         }
         if (key === "evaluate") {
-          return { value: { ok: true, reason: "typed", preview: "Nice post" } };
+          return {
+            value: { prepared: true, submitted: false, reason: "typed" },
+          };
         }
         return {};
       },
@@ -3948,7 +3965,7 @@ describe("prepare_comment helpers", () => {
           if (key === "wait_for_selector") return {};
           if (key === "evaluate") {
             return {
-              value: { ok: true, reason: "typed", preview: "Nice post" },
+              value: { prepared: true, submitted: false, reason: "typed" },
             };
           }
           return {};
@@ -4207,6 +4224,7 @@ describe("prepare_comment helpers", () => {
     });
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/Not logged into LinkedIn/);
+    expect(result.error_code).toBe("AUTH_MISSING");
     expect(result.output).toBeUndefined();
     expect(scrapes).toBe(authWallAt);
   });
@@ -4235,6 +4253,7 @@ describe("prepare_comment helpers", () => {
     });
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/Not logged into LinkedIn/);
+    expect(result.error_code).toBe("AUTH_MISSING");
   });
 
   test("read_home_feed paginates the inner feed without expanding comment threads", async () => {
@@ -4459,7 +4478,9 @@ describe("prepare_comment helpers", () => {
             };
           }
           if (key === "evaluate") {
-            return { value: { ok: true, preview: "Nice post" } };
+            return {
+              value: { prepared: true, submitted: false, reason: "typed" },
+            };
           }
           return {};
         },
@@ -4495,7 +4516,9 @@ describe("prepare_comment helpers", () => {
             };
           }
           if (key === "evaluate") {
-            return { value: { ok: true, preview: "Nice post" } };
+            return {
+              value: { prepared: true, submitted: false, reason: "typed" },
+            };
           }
           return {};
         },

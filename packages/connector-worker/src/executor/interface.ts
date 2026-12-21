@@ -295,8 +295,19 @@ export type ConnectorExitReason = 'ok' | 'error_message' | 'timeout' | 'oom' | '
 /**
  * A structured outcome the connector itself declared on the error it threw.
  * `withheld`: the source deliberately withholds the record (SourceWithheldError).
+ * `AUTH_MISSING`: the source is signed out. `AUTH_INVALID`: the source rejects
+ * the credential or account it was given (a revoked token, the wrong account).
+ * Both stop collection until a person signs in.
  */
-export type ConnectorErrorCode = 'withheld';
+const CONNECTOR_ERROR_CODES = ['withheld', 'AUTH_MISSING', 'AUTH_INVALID'] as const;
+export type ConnectorErrorCode = (typeof CONNECTOR_ERROR_CODES)[number];
+
+/** Guest-reported, so validated on the host side of the boundary. */
+export function toConnectorErrorCode(value: unknown): ConnectorErrorCode | undefined {
+  return (CONNECTOR_ERROR_CODES as readonly unknown[]).includes(value)
+    ? (value as ConnectorErrorCode)
+    : undefined;
+}
 
 export interface ConnectorExecutionDiagnostics {
   exitCode: number | null;

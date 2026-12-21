@@ -8,7 +8,7 @@ import {
 import { resolveSdkMaxAccessLevel } from "../auth/tool-access";
 import { captureEffect } from "../gateway/routes/internal/capture-mode";
 import { buildMcpBearerChallenge } from "../auth/oauth/resource-indicator";
-import { DISCOVERY_SCOPES } from "../auth/oauth/scopes";
+import { mcpUpgradeScope } from "../auth/oauth/scopes";
 import { bindGrantedWorkspace, isAdminOrOwnerRole } from "./access-control";
 import { AccessFixSchema, accessFixOf, appendAccessFix, buildAccessFix } from "./access-fix";
 import type { Env } from "../index";
@@ -28,14 +28,14 @@ import { describeInFlightDeviceWaits } from "../sandbox/device-wait-activity";
 import { withValidatedArgs } from "./validate-args";
 import { mcpResourceLinksForSdkReturnValue } from "../mcp-media-resources";
 import { attachMcpResultContent } from "./mcp-result-content";
-import { attachMcpResultMeta } from "./mcp-result-meta";
+import { attachMcpResultMeta, markMcpScopeDenial } from "./mcp-result-meta";
 import { ingestMcpFiles, McpHostFilesSchema, StoredInputFileSchema } from "../mcp-file-inputs";
 import { ToolUserError } from "../utils/errors";
 
 const SCRIPT_FIELDS = {
   script: Type.String({
     description:
-      "TypeScript source. Must `export default async (ctx, client) => { ... }` — `ctx` is `{ organization_id, user_id, mode, files, sleep(ms), fail(message) }`, where `await ctx.sleep(ms)` provides a bounded, abort-aware 0–30000ms retry delay; Node/browser globals such as process, setTimeout, structuredClone, and TextEncoder are unavailable. `ctx.fail(message)` ends the script with a non-retryable VALIDATION error even if caught; use it for permanent configuration errors. `client` is the ClientSDK. Bare OAuth has organization_id=null: first select const workspace = await client.org(target) for workspace methods, unless the session has a single granted workspace, where they run in it on the root client; account discovery and conversation titles work on the root client. The script's return value comes back as `return_value`; return it only for computed results and bounded samples. For bulk data prefer `client.query` / `query_sql` or paginated SDK reads — a return over the output cap is replaced by a `return_value_preview` head and a `return_truncated` report instead of shipping the full set to the model. Use `search_sdk` to discover SDK methods. Keep batches small, measure elapsed time, and adjust batch size to reserve time for saving progress and cleanup before the deadline. Return partial results with a continuation cursor deliberately before expiry. Await every SDK call; parallelize only independent work and limit contention on the same device. For long device operations, use `run_sdk` with `operations.execute({ ..., background: true, idempotency_key })`, return the durable run_id, and read `operations.getRun(run_id)` in a later invocation instead of sleeping in a polling loop. Prefer browser readiness checks to fixed waits. Timeout or cancellation ends the script as a failure even if caught; it does not roll back completed writes or prove external work stopped.",
+      "TypeScript source exporting a default async function (ctx, client). The SDK client is permission-scoped. On multi-workspace grants, client.org(workspace) selects a target. Context includes organization_id, user_id, mode, ctx.sleep(ms) (0–30000 ms) and ctx.fail(message). Results use return_value or return_value_preview for truncated output.",
     minLength: 1,
     maxLength: 100_000,
   }),
@@ -50,7 +50,7 @@ const SCRIPT_FIELDS = {
   title: Type.Optional(
     Type.String({
       description:
-        'Human-friendly heading for this result (e.g. "Companies missing a domain"). In run_sdk, it also labels browser tab groups opened by the script. The UI shows it above the execution status and on this call in the activity feed; without it the result card has no subject line and the feed reads only the tool name. Set it whenever a person will read the result.',
+        'Short activity heading displayed with the result.',
       maxLength: 200,
     }),
   ),
@@ -62,7 +62,7 @@ export const RunSchema = Type.Object({
   file_workspace: Type.Optional(Type.String({
     minLength: 1,
     maxLength: 255,
-    description: "Workspace slug or ID that will own attached files. Required with files on an account-scoped MCP connection, unless it has a single granted workspace. Files become ctx.files; pass a file directly to a connector field declaring x-lobu-file. Existing references need no re-upload.",
+    description: "Workspace slug or ID for imported files. Required for uploads on an unbound account connection without a sole grant. Imported references are available in ctx.files.",
   })),
   dry_run: Type.Optional(
     Type.Boolean({
@@ -482,6 +482,7 @@ async function runSandbox(
   const sdkContext = {
     ...ctx,
     deviceWaits,
+    pendingKnowledgeSearches: mode === "read" ? new Map() : undefined,
     sdkBrowserInvocation: { nonce: randomUUID(), title: args.title ?? "" },
   };
   const result = await runScript({
@@ -570,25 +571,18 @@ async function runSandbox(
     (ctx.tokenType === "oauth" || ctx.tokenType === "pat") &&
     challengeRequestUrl
   ) {
-    // Scope on a progressive OAuth challenge is the complete replacement
-    // grant the client should request, not merely the missing delta. Sending
-    // only `mcp:admin` can discard read/write on clients that replace rather
-    // than merge grants. Restrict the carried-forward set to public auth-code
-    // scopes so first-party device/PAT grants never leak into a third-party
-    // authorization request.
-    const upgradeScopes = Array.from(
-      new Set([
-        ...(ctx.scopes ?? []).filter((scope) => DISCOVERY_SCOPES.includes(scope)),
-        "mcp:admin",
-      ]),
-    );
+    // Host files are persisted before the script starts. A host retry could
+    // ingest them twice even when the script itself did no work.
+    if (result.onlyScopeDenial && !hostFiles?.length && !dryRun) {
+      markMcpScopeDenial(mcpOutput, "admin");
+    }
     return attachMcpResultMeta(mcpOutput, {
       "mcp/www_authenticate": [
         buildMcpBearerChallenge(challengeRequestUrl, {
           error: "insufficient_scope",
           errorDescription:
             result.error?.message ?? "The token lacks the required MCP admin scope.",
-          scope: upgradeScopes.join(" "),
+          scope: mcpUpgradeScope(ctx.scopes, "mcp:admin"),
         }),
       ],
     });

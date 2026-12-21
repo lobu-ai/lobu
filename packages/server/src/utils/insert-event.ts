@@ -6,6 +6,7 @@
  */
 
 import { retryWithBackoff } from '@lobu/core';
+import { canRestoreParentConnection } from '../authz/event-inheritance';
 import { type DbClient, getDb, parsePgNumberArray } from '../db/client';
 import { notifyEventContentChanged } from '../events/emitter';
 import { stripIdentityScopeProjectionMetadata } from '../identity/scope-projection';
@@ -39,7 +40,7 @@ import {
 import { dequeueEmbeddedEvent } from './embeddings';
 import logger from './logger';
 import { isUniqueViolation } from './pg-errors';
-import { stripNul, stripNulDeep } from './strip-nul';
+import { toPgText, toPgTextDeep } from './pg-text';
 import {
   isBrowserConnectorKey,
   sanitizeBrowserIngestionFields,
@@ -569,7 +570,8 @@ async function upsertEmbedding(
 /**
  * What a new stored version takes from the row it supersedes, for every
  * `events` column:
- * - `chain`: always the predecessor's. Source and identity belong to the
+ * - `chain`: the predecessor's, except for restoring an absent connection
+ *   on a legacy reply to the same source. Source and identity belong to the
  *   chain; identity cannot first appear on a successor because uniqueness is
  *   rooted at supersedes_event_id NULL.
  * - `lineage`: the caller's value, else the predecessor's. Omit or null cannot
@@ -670,6 +672,9 @@ async function loadPredecessorLineage(
 }
 
 function successorLineage(prior: EventLineage, requested: EventLineage): EventLineage {
+  if (requested.connection_id != null && canRestoreParentConnection(prior, requested.origin_parent_id)) {
+    prior = { ...prior, connection_id: requested.connection_id };
+  }
   return Object.fromEntries(
     INHERITED_COLUMNS.map((column) => [
       column,
@@ -730,16 +735,16 @@ export async function insertEvent(
     throw new Error('Workspace activation requires an organization');
   }
   // This is the physical write funnel for event content. Connector items,
-  // Automation output, and approval metadata all converge here. stripNulDeep
+  // Automation output, and approval metadata all converge here. toPgTextDeep
   // preserves Dates and other class instances.
-  params = stripNulDeep(params) as InsertEventParams;
+  params = toPgTextDeep(params) as InsertEventParams;
   if (!options?.trustedIdentityScopeProjections) {
     params = {
       ...params,
       metadata: stripIdentityScopeProjectionMetadata(params.metadata),
     };
   }
-  const sourceOriginId = stripNul(options?.sourceOriginId ?? params.originId);
+  const sourceOriginId = toPgText(options?.sourceOriginId ?? params.originId);
   const notifyContentChange = options?.notifyContentChange !== false;
   const sql = options?.sql ?? getDb();
   // Explicit successors inherit connector lineage from their predecessor even
@@ -1329,7 +1334,7 @@ export async function insertConnectionlessWorkspaceEvent(
   idempotencyKey: string,
   options?: { sql?: DbClient }
 ): Promise<InsertedEvent> {
-  const normalizedKey = stripNul(idempotencyKey);
+  const normalizedKey = toPgText(idempotencyKey);
   const actingScope = getActingAutomationScope();
   const producerAutomationId = params.automationId ?? actingScope?.automationId ?? null;
   const actingRunId =
@@ -1448,7 +1453,7 @@ export async function insertConnectionlessAuditEvent(
   // insertEvent strips NUL from originId, so derive the key from the stripped
   // value: the unique index and the reconciliation SELECT below both read the
   // persisted `_lobu_idempotency_key`, which is the stripped form.
-  const idempotencyKey = `${AUDIT_IDEMPOTENCY_KEY_PREFIX}${stripNul(params.originId)}`;
+  const idempotencyKey = `${AUDIT_IDEMPOTENCY_KEY_PREFIX}${toPgText(params.originId)}`;
   const formattedEventType = formatAuditEventType(eventType);
   // Who caused this change. An explicit id wins over ambient scope so a writer
   // that already resolved its producer keeps saying so; absent both, the row is

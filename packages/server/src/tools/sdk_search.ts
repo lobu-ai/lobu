@@ -13,6 +13,7 @@ import type { WriteAction } from "../authz/write-action-manifest";
 import { resolveSdkMaxAccessLevel } from "../auth/tool-access";
 import { getDb } from "../db/client";
 import type { Env } from "../index";
+import type { AttentionEntry } from "../mcp-attention-notice";
 import {
 	METHOD_METADATA,
 	RUNTIME_HELPER_METADATA,
@@ -64,6 +65,34 @@ const METADATA_BY_LOWER_PATH = new Map(
 	])
 );
 
+const ATTENTION_READS = {
+	unread_notifications: "notifications.list",
+	automations_due: "automations.listDue",
+} satisfies Record<Exclude<keyof AttentionEntry, "workspace">, string>;
+
+// Exact field names and their text equivalents have SDK intent. Resolve them
+// before connector ranking, then use the usual method visibility checks.
+function attentionLookup(query: string): string | undefined {
+	switch (query.toLowerCase()) {
+		case "attention":
+			return Object.values(ATTENTION_READS).join(" ");
+		case "attention.unread_notifications":
+		case "unread_notifications":
+		case "unread notification":
+		case "unread notifications":
+			return ATTENTION_READS.unread_notifications;
+		case "attention.automations_due":
+		case "automations_due":
+		case "automation due":
+		case "automations due":
+		case "due automation":
+		case "due automations":
+			return ATTENTION_READS.automations_due;
+		default:
+			return undefined;
+	}
+}
+
 export const SdkSearchSchema = Type.Object({
 	title: Type.Optional(
 		Type.String({
@@ -73,23 +102,21 @@ export const SdkSearchSchema = Type.Object({
 		})
 	),
 	query: Type.String({
-		description: `SDK method or runtime-helper discovery query. Use a namespace (e.g. 'automations'), one or more dotted paths separated by whitespace (e.g. 'automations.create ctx.sleep'), an optional client. prefix, or free text. Pass mode='read' for query_sdk-safe methods only; omit mode for your full run_sdk tier. Namespaces: ${NAMESPACES.join(", ")}.`,
+		description: "Method name, namespace, space-separated method paths or free text.",
 		minLength: 1,
 	}),
 	mode: Type.Optional(
 		Type.Union(
 			[
 				Type.Literal("read", {
-					description: "Only methods callable via query_sdk (read access).",
+					description: "Read-only methods.",
 				}),
 				Type.Literal("full", {
-					description:
-						"Methods callable via run_sdk at your access tier (default).",
+					description: "All methods available at the current access level.",
 				}),
 			],
 			{
-				description:
-					"Filter results to match query_sdk ('read') or run_sdk ('full', default).",
+				description: "Access filter. Defaults to full.",
 			}
 		)
 	),
@@ -287,6 +314,13 @@ function normalizeQueryTerm(term: string): string {
 /** Whether a discovery query names only the ClientSDK surface, not a connector. */
 export function isSdkOnlyDiscoveryQuery(query: string): boolean {
 	const q = query.trim();
+	if (attentionLookup(q)) return true;
+	// Shared-work intent names the SDK catalog. Connector token matching would
+	// otherwise interpret "what" in "what-next" as a substring of WhatsApp and
+	// can fill the combined result limit before any method is returned.
+	if (["tasks", "plate", "what-next", "what next"].includes(q.toLowerCase())) {
+		return true;
+	}
 	const normalized = normalizeQueryTerm(q);
 	const firstSegment = normalized.split(".")[0];
 	const isSdkNamespace = NAMESPACES.some(
@@ -321,7 +355,7 @@ async function searchSdkCatalog(
 	// names a CONNECTOR, not an SDK method, so pure method search returns nothing
 	// useful. Search live connectors and surface them (+ lifecycle) ABOVE method
 	// docs. Skip the connector lookup ONLY for genuine SDK intent — a bare
-	// namespace, a known view package, a `client.`-prefixed term, or a dotted path
+	// namespace, an attention/shared-work lookup, a known view package, a `client.`-prefixed term, or a dotted path
 	// whose FIRST segment is a real SDK namespace (`feeds.create`). A dotted CONNECTOR id
 	// (`google.calendar`) must still be searched: its first segment (`google`) is
 	// not an SDK namespace.
@@ -380,11 +414,12 @@ async function sdkMethodSearch(
 ): Promise<SdkSearchResult> {
 	const limit = Math.min(args.limit ?? 20, 100);
 	const query = args.query.trim();
-	const terms = query
+	const lookup = attentionLookup(query) ?? query;
+	const terms = lookup
 		.split(/[\s,]+/)
 		.map(normalizeQueryTerm)
 		.filter(Boolean);
-	const lower = normalizeQueryTerm(query);
+	const lower = normalizeQueryTerm(lookup);
 	const mode: SdkDiscoveryMode = args.mode ?? "full";
 	const catalog = await catalogForCaller(ctx, mode);
 	const policyDenied = await deniedAgentsSdkPaths(ctx);

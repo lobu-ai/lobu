@@ -65,7 +65,7 @@ function flag(value: string | undefined): 'on' | 'off' | undefined {
 /**
  * On by default for installed servers, including an installed `lobu run`.
  * `DO_NOT_TRACK` and the hosted cloud (`LOBU_CLOUD_MODE`) always switch it
- * off; an explicit `LOBU_TELEMETRY` decides next. Tests and CI never count.
+ * off, as do tests and CI, even if the environment requests telemetry.
  * The CLI states the fact it already knows instead of letting the server infer
  * it from `NODE_ENV`: `LOBU_INSTALL_ORIGIN=checkout` is a contributor
  * checkout (off unless opted in) and `install` is an installed package (on).
@@ -74,9 +74,9 @@ function flag(value: string | undefined): 'on' | 'off' | undefined {
  */
 export function installTelemetryEnabled(env: Env = process.env): boolean {
   if (flag(env.DO_NOT_TRACK) === 'on' || isCloudMode(env)) return false;
+  if (env.NODE_ENV === 'test' || flag(env.CI) === 'on') return false;
   const explicit = flag(env.LOBU_TELEMETRY);
   if (explicit) return explicit === 'on';
-  if (env.NODE_ENV === 'test' || flag(env.CI) === 'on') return false;
   const origin = env.LOBU_INSTALL_ORIGIN?.trim().toLowerCase();
   if (origin === 'checkout') return false;
   if (origin === 'install') return true;

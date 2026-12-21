@@ -30,6 +30,7 @@ import {
   AUTOMATION_REACTION_TASK_QUEUE,
   ENTITY_APPROVAL_TASK,
   INSTALL_PING_TASK,
+  SWEEP_ENDED_OAUTH_TOKENS_TASK,
   NOTIFICATION_DELIVERY_TASK,
   NOTIFICATION_DELIVERY_TASK_QUEUE,
 } from "../task-definitions";
@@ -155,19 +156,36 @@ describe("TaskScheduler.spawn", () => {
     expect(queue.workers.has(`task:${ENTITY_APPROVAL_TASK}`)).toBe(true);
   });
 
-  test("seeds the install ping's cron tick on a lane old replicas never work", async () => {
+  test.each([
+    [INSTALL_PING_TASK, "17 3 * * *"],
+    [SWEEP_ENDED_OAUTH_TOKENS_TASK, "47 3 * * *"],
+  ])("keeps %s cron ticks on a lane old replicas never work", async (taskName, cron) => {
     // An older replica without the handler would otherwise claim the tick,
     // burn its retries on "unknown task" and never seed the next one.
     const oldQueue = new FakeQueue();
     await new TaskScheduler(oldQueue).start();
-    expect(oldQueue.workers.has(`task:${INSTALL_PING_TASK}`)).toBe(false);
+    expect(oldQueue.workers.has(`task:${taskName}`)).toBe(false);
 
     const queue = new FakeQueue();
     const scheduler = new TaskScheduler(queue);
-    scheduler.register(INSTALL_PING_TASK, async () => {}, { cron: "17 3 * * *" });
+    let invocations = 0;
+    scheduler.register(taskName, async () => {
+      invocations += 1;
+    }, { cron });
     await scheduler.start();
-    expect(queue.sent[0]?.queueName).toBe(`task:${INSTALL_PING_TASK}`);
-    expect(queue.workers.has(`task:${INSTALL_PING_TASK}`)).toBe(true);
+    const seed = queue.sent[0];
+    expect(seed?.queueName).toBe(`task:${taskName}`);
+    expect(oldQueue.workers.has(seed.queueName)).toBe(false);
+    const handler = queue.workers.get(seed.queueName);
+    if (!handler) throw new Error("dispatcher not registered");
+    await handler({ id: "1", name: seed.queueName, data: seed.data });
+    expect(invocations).toBe(1);
+    expect(queue.sent).toHaveLength(2);
+    const successor = queue.sent[1];
+    expect(successor.queueName).toBe(seed.queueName);
+    const firstTick = (seed.data as { __scheduledTick: string }).__scheduledTick;
+    const nextTick = (successor.data as { __scheduledTick: string }).__scheduledTick;
+    expect(Date.parse(nextTick) - Date.parse(firstTick)).toBe(86_400_000);
   });
 });
 

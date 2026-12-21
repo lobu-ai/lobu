@@ -175,8 +175,11 @@ export async function prepareHnComment(
     throw new Error("prepare_comment: navigate did not return tab_id");
   }
   if (isHnAuthWall(nav.current_url)) {
-    throw new Error(
-      `Not logged into Hacker News (landed on ${nav.current_url}). Sign in to news.ycombinator.com in the paired Chrome profile, then retry.`
+    throw Object.assign(
+      new Error(
+        `Not logged into Hacker News (landed on ${nav.current_url}). Sign in to news.ycombinator.com in the paired Chrome profile, then retry.`
+      ),
+      { code: "AUTH_MISSING" as const }
     );
   }
 
@@ -231,7 +234,7 @@ export default class HackerNewsConnector extends ConnectorRuntime {
     name: "Hacker News",
     description:
       "Searches Hacker News stories and comments via Algolia API; prepare_comment stages a reply draft in the reply form for the human to submit.",
-    version: "1.1.1",
+    version: "1.1.2",
     faviconDomain: "news.ycombinator.com",
     browser: {
       origins: ["https://news.ycombinator.com"],
@@ -640,9 +643,12 @@ export default class HackerNewsConnector extends ConnectorRuntime {
       });
       return { success: true, output: { ...output } };
     } catch (error) {
+      // Keep the sign-in code: operation recovery reads it, never the text.
+      const code = (error as { code?: unknown } | null)?.code;
       return {
         success: false,
         error: error instanceof Error ? error.message : String(error),
+        ...(code === "AUTH_MISSING" ? { error_code: code } : {}),
       };
     }
   }

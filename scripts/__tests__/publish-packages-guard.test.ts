@@ -114,6 +114,27 @@ describe("rewriteWorkspaceRefs publishability guard", () => {
   });
 });
 
+describe("CLI launcher selection", () => {
+  it("keeps the latest launcher eligible before its Node runtime check", () => {
+    const cli = __testing.PACKAGES.find(
+      (entry: { dir: string }) => entry.dir === "packages/cli"
+    );
+    const source = JSON.parse(
+      readFileSync(join(REPO_ROOT, "packages/cli/package.json"), "utf8")
+    );
+    const published = cli.transform(structuredClone(source));
+    // An unpinned install prefers an older release if latest excludes the host.
+    for (const major of [18, 20, 22, 24, 25, 26, 27]) {
+      const host = `${major}.0.0`;
+      expect(
+        Bun.semver.satisfies(host, published.engines?.node ?? "*"),
+        `launcher excluded on Node ${host}`
+      ).toBe(true);
+    }
+    expect(published.lobuRuntimeNode).toBe(source.engines.node);
+  });
+});
+
 describe("blocked-dependency skip ordering", () => {
   it("lists PACKAGES so dependencies precede their dependents", () => {
     // The skip logic relies on seeing a blocked dependency before any package

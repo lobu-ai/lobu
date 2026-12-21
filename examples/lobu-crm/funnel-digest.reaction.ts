@@ -2,8 +2,9 @@
  * Notification-only reaction for the `funnel-digest` Automation.
  *
  * The Automation's declared `digests` output persists the summary event before
- * this runs. The reaction has one job that is intentionally imperative: fan
- * the already-authored digest out to the team's notification connections.
+ * this runs. The reaction has one job that is intentionally imperative: send
+ * the already-authored digest to the admins' inbox. It also posts to chat only
+ * when the Automation has a `delivery_target` channel set.
  */
 import type { ReactionClient, ReactionContext } from "@lobu/connector-sdk";
 

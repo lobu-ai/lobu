@@ -32,6 +32,63 @@ export {
   PublicGetContentSchema,
 } from '@lobu/core/contracts/tools/read-knowledge';
 
+/** Reads that never reach the plain listing (relevance search, requested
+ *  ids, supersede history, an Automation window, the indexing queue, change
+ *  cursors, a live source). */
+const NON_LISTING_ARGS = [
+  'query',
+  'automation_id',
+  'indexing_status',
+  'view',
+  'record',
+] as const satisfies ReadonlyArray<keyof GetContentArgs>;
+
+const DATE_CURSOR_ARGS = [
+  'before_occurred_at',
+  'before_id',
+  'after_occurred_at',
+  'after_id',
+] as const satisfies ReadonlyArray<keyof GetContentArgs>;
+
+function nonListingArgs(args: Partial<GetContentArgs>): string[] {
+  const present: string[] = NON_LISTING_ARGS.filter((key) => args[key] !== undefined);
+  if (args.content_ids && args.content_ids.length > 0) present.push('content_ids');
+  if (args.include_superseded) present.push('include_superseded');
+  return present;
+}
+
+/**
+ * `sort_by=created` only applies to the plain listing, so a read that takes
+ * another path is refused rather than silently answered in another order. The
+ * date cursor pages `date` order, so it is refused too.
+ */
+export function getListingOnlyErrors(args: Partial<GetContentArgs>): string[] {
+  if (args.sort_by !== 'created') return [];
+  const conflicts = [
+    ...nonListingArgs(args),
+    ...DATE_CURSOR_ARGS.filter((key) => args[key] !== undefined),
+  ];
+  return conflicts.length > 0
+    ? [`sort_by=created cannot be combined with ${conflicts.join(', ')}.`]
+    : [];
+}
+
+/**
+ * A relevance search (a query ranked by score, the default order for a query)
+ * ranks what it matches and never counts it, so `include_total` is refused
+ * rather than silently answered with `total: null`. Reads that take another
+ * path (requested ids, an Automation window, supersede history, the indexing
+ * queue, change cursors, a live record) keep their own totals.
+ */
+export function getRelevanceSearchErrors(args: Partial<GetContentArgs>): string[] {
+  if (args.include_total !== true || !args.query || (args.sort_by ?? 'score') !== 'score') return [];
+  if (nonListingArgs(args).some((key) => key !== 'query')) return [];
+  return [
+    'include_total cannot be combined with a relevance search (a query sorted by score, the default): ' +
+      'relevance searches do not count matches. Use page.has_more to tell whether another page exists.',
+  ];
+}
+
 export function getIncludeSupersededValidationErrors(args: Partial<GetContentArgs>): string[] {
   const errors: string[] = [];
 

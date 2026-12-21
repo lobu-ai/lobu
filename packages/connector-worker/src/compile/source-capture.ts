@@ -59,8 +59,16 @@ export function createSourceCapture(entry: string, projectRoot: string): {
   const plugin: Plugin = {
     name: 'retain-project-source',
     setup(build) {
+      const isDependencyImporter = (importer: string | undefined): boolean => {
+        if (!importer || importer.startsWith('<') || packageRoots.size === 0) return false;
+        try { return isDependency(realpathSync(importer)); } catch { return false; }
+      };
       build.onResolve({ filter: /.*/ }, async (args) => {
         if (args.pluginData?.[resolving]) return;
+        // Imports resolved inside an already-captured package stay dependency-
+        // internal: let esbuild resolve relative paths itself instead of paying
+        // a build.resolve round-trip for every module in the SDK tree.
+        if (args.namespace === 'file' && isDependencyImporter(args.importer) && (args.path.startsWith('.') || args.path.startsWith('/'))) return;
         const found = await build.resolve(args.path, {
           importer: args.importer,
           resolveDir: args.resolveDir,

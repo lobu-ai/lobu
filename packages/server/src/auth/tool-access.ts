@@ -15,6 +15,7 @@ export type ToolAccessLevel = "read" | "write" | "admin";
 export const MEMBER_WRITE_ACTIONS: Record<string, Set<string> | null> = {
 	notify: new Set(["submit"]),
 	save_memory: null,
+	send_feedback: null,
 	// App-only approval decisions are already restricted to one encrypted,
 	// short-lived capability bound to the OAuth user, client, MCP session, org,
 	// run, and current approval event. The resolver then reuses the canonical

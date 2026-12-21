@@ -150,7 +150,7 @@ export const GetContentSchema = Type.Object({
   until: Type.Optional(
     Type.String({
       description:
-        'Filter events published until this date. Supports: ISO 8601 ("2025-01-31"), named aliases ("today", "yesterday"), or relative ("7d", "30d", "1m", "1y"). When used with automation_id, also sets window_end in the generated token.',
+        'Filter events published until this date. Supports: ISO 8601 ("2025-01-31"), named aliases ("today", "yesterday"), or relative ("7d", "30d", "1m", "1y"). A date or alias includes that whole UTC day; a full datetime ("2025-01-31T12:00:00Z") bounds at that exact instant. When used with automation_id, also sets window_end in the generated token.',
     })
   ),
   min_similarity: Type.Optional(
@@ -165,7 +165,7 @@ export const GetContentSchema = Type.Object({
   vector_weight: Type.Optional(
     Type.Number({
       description:
-        "Weight of vector similarity vs text rank in combined_score (0.0-1.0, default: 0.6). Higher values favor semantic match over keyword overlap. Only applies when a query and embeddings are both present.",
+        "Weight of vector similarity vs text rank in combined_score (0.0-1.0, default: 0.3). Higher values favor semantic match over keyword overlap. Only applies when a query and embeddings are both present.",
       minimum: 0.0,
       maximum: 1.0,
     })
@@ -247,11 +247,14 @@ export const GetContentSchema = Type.Object({
     })
   ),
   sort_by: Type.Optional(
-    Type.Union([Type.Literal("date"), Type.Literal("score")], {
-      description:
-        "Sort content by: date (newest first) or score (cross-platform smart ranking). Search queries respect date sorting for chronological feed browsing; score sorting remains relevance-weighted. Default: score",
-      default: "score",
-    })
+    Type.Union(
+      [Type.Literal("date"), Type.Literal("score"), Type.Literal("created")],
+      {
+        description:
+          "Sort content by: date (newest first), score (cross-platform smart ranking), or created (when Lobu stored the row; an edit stores a new version, so an edited item lists as new). Search queries respect date sorting for chronological feed browsing; score sorting remains relevance-weighted. created is for plain listings: it cannot be combined with query, content_ids, date cursors, include_superseded, automation_id, indexing_status, view, or record. Default: score",
+        default: "score",
+      }
+    )
   ),
   sort_order: Type.Optional(
     Type.Union([Type.Literal("asc"), Type.Literal("desc")], {
@@ -263,8 +266,8 @@ export const GetContentSchema = Type.Object({
   include_total: Type.Optional(
     Type.Boolean({
       description:
-        "Count every match for workspace listings/search (default: true; account activity reports page size). Pass false on an infinite feed to skip the exact count: `total` is then null and page.has_more is computed from one extra fetched row. Ignored by content_ids, include_superseded, and automation_id reads, which always count.",
-      default: true,
+        "Count every match of a listing or a date-sorted search (default: false). Without it `total` is null and page.has_more, computed from one extra fetched row, says whether another page exists. The exact count reads every match and can be slow on a large workspace. A relevance search (a query sorted by score, the default) does not count matches and rejects include_total: true; use page.has_more. Account activity reports its page size, pending reads count up to 10,000, and content_ids, include_superseded, and automation_id reads always count.",
+      default: false,
     })
   ),
   include_superseded: Type.Optional(

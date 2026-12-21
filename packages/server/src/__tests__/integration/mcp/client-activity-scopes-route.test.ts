@@ -207,6 +207,7 @@ describe('client activity scopes route', () => {
         scopedToOrg: true,
         supportsMcpApps: false,
         supportsAppSandboxDomain: false,
+        toolLevelAuth: true,
         lastAccessedAt: Date.now() - 7_200_000,
         expiresAt: Date.now() - 60_000,
       });

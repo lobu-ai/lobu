@@ -139,7 +139,7 @@ export default class ProductHuntConnector extends ConnectorRuntime {
     key: 'producthunt',
     name: 'Product Hunt',
     description: 'Searches Product Hunt posts and comments for a given query.',
-    version: '1.0.0',
+    version: '1.1.0',
     faviconDomain: 'producthunt.com',
     authSchema: {
       methods: [
@@ -280,7 +280,9 @@ export default class ProductHuntConnector extends ConnectorRuntime {
                 'Product Hunt API requires a Developer Token. Configure PRODUCTHUNT_TOKEN for results.'
               );
             }
-            throw new Error('Product Hunt authentication failed. Check your Developer Token.');
+            throw Object.assign(new Error('Product Hunt authentication failed. Check your Developer Token.'), {
+              code: 'AUTH_INVALID' as const,
+            });
           }
           throw error;
         }

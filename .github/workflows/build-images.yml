@@ -34,7 +34,7 @@ on:
   workflow_dispatch:
     inputs:
       platforms:
-        description: "Target platforms for the docker builds. Defaults to amd64 only — bump to linux/amd64,linux/arm64 when you need the multi-arch image (rare)."
+        description: "Target platforms for the docker builds. Defaults to amd64 only — bump to linux/amd64,linux/arm64 when you need the multi-arch image (rare). linux/amd64 is required; linux/arm64 is the only other supported platform."
         type: string
         default: linux/amd64
         required: false
@@ -66,8 +66,10 @@ env:
   # Until this, `inputs.platforms` was only populated on workflow_dispatch,
   # so every published release fell through to amd64-only and ARM operators
   # silently ran the whole stack — Chromium included — under emulation.
-  # Releases are rare and not latency-sensitive, so they absorb the longer
-  # multi-arch build; main pushes stay fast.
+  # Each requested platform builds on its own native runner (the
+  # build-*-platform legs), never under QEMU: lobu-v28.0.0's emulated arm64
+  # owletto build died with SIGILL. A release's arm64 legs run beside its
+  # amd64 legs; main pushes request amd64 only and build one leg per image.
   BUILD_PLATFORMS: >-
     ${{ inputs.platforms
         || (github.event_name == 'release' && 'linux/amd64,linux/arm64')
@@ -107,6 +109,7 @@ jobs:
       semver: ${{ steps.tags.outputs.semver }}
       is_stable: ${{ steps.tags.outputs.is_stable }}
       should_publish: ${{ steps.tags.outputs.should_publish }}
+      platforms: ${{ steps.tags.outputs.platforms }}
     steps:
       # Only this job needs the repo; the build jobs check out separately.
       - name: Checkout repository
@@ -129,10 +132,11 @@ jobs:
       # Every tag decision lives in scripts/derive-image-tags.mjs so it is
       # covered by scripts/__tests__/derive-image-tags.test.ts. Computed once
       # here so app/worker/embeddings cannot disagree about the tag,
-      # eligibility, or version.
+      # eligibility, version, or platform legs.
       - name: Derive image tags
         id: tags
         env:
+          BUILD_PLATFORMS: ${{ env.BUILD_PLATFORMS }}
           RUN_NUMBER: ${{ github.run_number }}
           EVENT_NAME: ${{ github.event_name }}
           RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
@@ -178,12 +182,22 @@ jobs:
           docker run --rm --network=none "${REGISTRY}/${IMAGE_NAME_WORKER}@${{ needs.build-worker.outputs.digest }}" \
             node -e 'if (process.env.APP_GIT_SHA !== process.argv[1]) { console.error("APP_GIT_SHA mismatch", { expected: process.argv[1], actual: process.env.APP_GIT_SHA ?? "<missing>" }); process.exit(1); }' "$GITHUB_SHA"
 
-  build-app:
-    runs-on: ubuntu-24.04
+  # One leg per requested platform, each on that platform's native runner.
+  # A leg pushes its image by digest only; build-app below tags the candidate
+  # over every leg's digest. generate-tag derives the legs from BUILD_PLATFORMS.
+  build-app-platform:
+    name: build-app-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     if: needs.generate-tag.outputs.should_publish == 'true'
     needs: [generate-tag]
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.generate-tag.outputs.platforms) }}
+    # Matrix legs share one outputs map. Each leg sets only its own arch, and
+    # an empty output is never set, so no leg overwrites another's digest.
     outputs:
-      digest: ${{ steps.build.outputs.digest }}
+      amd64: ${{ matrix.arch == 'amd64' && steps.build.outputs.digest || '' }}
+      arm64: ${{ matrix.arch == 'arm64' && steps.build.outputs.digest || '' }}
     permissions:
       contents: read
       packages: write
@@ -197,9 +211,6 @@ jobs:
         with:
           deploy-key: ${{ secrets.OWLETTO_WEB_DEPLOY_KEY }}
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
@@ -210,26 +221,22 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Labels only. The leg pushes by digest; build-app tags the candidate.
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_APP }}
-          tags: |
-            type=raw,value=${{ env.CANDIDATE_TAG }}
 
-      - name: Build and push App candidate
+      - name: Build and push App platform by digest
         id: build
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: ${{ env.BUILD_PLATFORMS }}
+          platforms: ${{ matrix.platform }}
           file: ./docker/app/Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME_APP }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=app
-          cache-to: type=gha,mode=min,scope=app
+          cache-from: type=gha,scope=app${{ matrix.cache_suffix }}
+          cache-to: type=gha,mode=min,scope=app${{ matrix.cache_suffix }}
           build-args: |
             CACHEBUST=${{ github.sha }}
             APP_GIT_SHA=${{ github.sha }}
@@ -240,9 +247,10 @@ jobs:
 
       # The web source maps are private: the image serves none. Export the
       # Dockerfile's `sourcemaps` stage with the same build args, so this job's
-      # buildx builder answers it from the layers it just built.
+      # buildx builder answers it from the layers it just built. Only the amd64
+      # leg exports and uploads them, so every run uploads one set.
       - name: Export web source maps
-        if: steps.submodule.outputs.stubbed != 'true'
+        if: matrix.arch == 'amd64' && steps.submodule.outputs.stubbed != 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -269,7 +277,7 @@ jobs:
       # this release stays unsymbolicated; a configured upload that fails, fails.
       - name: Upload web source maps
         id: upload_maps
-        if: steps.submodule.outputs.stubbed != 'true'
+        if: matrix.arch == 'amd64' && steps.submodule.outputs.stubbed != 'true'
         env:
           R2_ENDPOINT: ${{ secrets.SOURCEMAPS_R2_ENDPOINT }}
           AWS_ACCESS_KEY_ID: ${{ secrets.SOURCEMAPS_R2_ACCESS_KEY_ID }}
@@ -312,6 +320,37 @@ jobs:
           aws s3api put-object --bucket lobu-sourcemaps --key "releases/${GITHUB_SHA}" \
             --endpoint-url "$R2_ENDPOINT" > /dev/null
           echo "marked source maps for release ${GITHUB_SHA} complete"
+
+  build-app:
+    runs-on: ubuntu-24.04
+    if: needs.generate-tag.outputs.should_publish == 'true'
+    needs: [generate-tag, build-app-platform]
+    outputs:
+      digest: ${{ steps.candidate.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag App candidate
+        id: candidate
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_APP }}
+          PLATFORMS: ${{ needs.generate-tag.outputs.platforms }}
+          DIGESTS: ${{ toJSON(needs.build-app-platform.outputs) }}
+        run: bash scripts/assemble-image-candidate.sh
 
       - name: Make image public
         run: |
@@ -439,35 +478,39 @@ jobs:
             -f release_tag="$RELEASE_TAG" \
             -f image_run_id="$GITHUB_RUN_ID"
 
-  build-view-validator:
-    runs-on: ubuntu-24.04
+  build-view-validator-platform:
+    name: build-view-validator-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     needs: [generate-tag]
     if: needs.generate-tag.outputs.should_publish == 'true'
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.generate-tag.outputs.platforms) }}
     outputs:
-      digest: ${{ steps.build.outputs.digest }}
+      amd64: ${{ matrix.arch == 'amd64' && steps.build.outputs.digest || '' }}
+      arm64: ${{ matrix.arch == 'arm64' && steps.build.outputs.digest || '' }}
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v7
-      - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build isolated validator candidate
+      - name: Build isolated validator platform by digest
         id: build
         uses: docker/build-push-action@v7
         with:
           context: .
           file: ./docker/view-validator/Dockerfile
-          platforms: ${{ env.BUILD_PLATFORMS }}
-          push: true
-          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_VIEW_VALIDATOR }}:${{ env.CANDIDATE_TAG }}
-          cache-from: type=gha,scope=view-validator
-          cache-to: type=gha,mode=min,scope=view-validator
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME_VIEW_VALIDATOR }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=view-validator${{ matrix.cache_suffix }}
+          cache-to: type=gha,mode=min,scope=view-validator${{ matrix.cache_suffix }}
+      # Every leg proves its own platform natively, before any candidate exists.
       - name: Prove isolated browser execution before promotion
         run: |
           docker run --rm --init --network=none --read-only --tmpfs /tmp:rw,size=512m \
@@ -477,13 +520,12 @@ jobs:
             "${REGISTRY}/${IMAGE_NAME_VIEW_VALIDATOR}@${{ steps.build.outputs.digest }}" \
             bun docker/view-validator/smoke.ts
 
-  build-worker:
+  build-view-validator:
     runs-on: ubuntu-24.04
-    # Publish a candidate only; the exact digest must pass before promotion.
-    needs: [generate-tag]
     if: needs.generate-tag.outputs.should_publish == 'true'
+    needs: [generate-tag, build-view-validator-platform]
     outputs:
-      digest: ${{ steps.build.outputs.digest }}
+      digest: ${{ steps.candidate.outputs.digest }}
     permissions:
       contents: read
       packages: write
@@ -491,9 +533,43 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+      - name: Log in to Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag isolated validator candidate
+        id: candidate
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_VIEW_VALIDATOR }}
+          PLATFORMS: ${{ needs.generate-tag.outputs.platforms }}
+          DIGESTS: ${{ toJSON(needs.build-view-validator-platform.outputs) }}
+        run: bash scripts/assemble-image-candidate.sh
+
+  build-worker-platform:
+    name: build-worker-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    # Publish a candidate only; the exact digest must pass before promotion.
+    needs: [generate-tag]
+    if: needs.generate-tag.outputs.should_publish == 'true'
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.generate-tag.outputs.platforms) }}
+    outputs:
+      amd64: ${{ matrix.arch == 'amd64' && steps.build.outputs.digest || '' }}
+      arm64: ${{ matrix.arch == 'arm64' && steps.build.outputs.digest || '' }}
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -505,30 +581,58 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Labels only. The leg pushes by digest; build-worker tags the candidate.
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_WORKER }}
-          tags: |
-            type=raw,value=${{ env.CANDIDATE_TAG }}
 
-      - name: Build and push Worker candidate
+      - name: Build and push Worker platform by digest
         id: build
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: ${{ env.BUILD_PLATFORMS }}
+          platforms: ${{ matrix.platform }}
           file: ./docker/worker/Dockerfile
-          push: true
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME_WORKER }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             APP_GIT_SHA=${{ github.sha }}
-          tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # Retain builder-stage layers for native compilation. This is the
-          # sole main-push cache writer; parity consumes the candidate digest.
-          cache-from: type=gha,scope=worker
-          cache-to: type=gha,mode=max,scope=worker
+          # Retain builder-stage layers for native compilation. The amd64 leg
+          # is the sole main-push cache writer; parity consumes the candidate
+          # digest.
+          cache-from: type=gha,scope=worker${{ matrix.cache_suffix }}
+          cache-to: type=gha,mode=max,scope=worker${{ matrix.cache_suffix }}
+
+  build-worker:
+    runs-on: ubuntu-24.04
+    if: needs.generate-tag.outputs.should_publish == 'true'
+    needs: [generate-tag, build-worker-platform]
+    outputs:
+      digest: ${{ steps.candidate.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag Worker candidate
+        id: candidate
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_WORKER }}
+          PLATFORMS: ${{ needs.generate-tag.outputs.platforms }}
+          DIGESTS: ${{ toJSON(needs.build-worker-platform.outputs) }}
+        run: bash scripts/assemble-image-candidate.sh
 
       - name: Make image public
         run: |
@@ -539,12 +643,17 @@ jobs:
             https://api.github.com/user/packages/container/lobu-worker/visibility \
             -d '{"visibility":"public"}' || true
 
-  build-embeddings-service:
-    runs-on: ubuntu-24.04
+  build-embeddings-service-platform:
+    name: build-embeddings-service-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     needs: [generate-tag]
     if: needs.generate-tag.outputs.should_publish == 'true'
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.generate-tag.outputs.platforms) }}
     outputs:
-      digest: ${{ steps.build.outputs.digest }}
+      amd64: ${{ matrix.arch == 'amd64' && steps.build.outputs.digest || '' }}
+      arm64: ${{ matrix.arch == 'arm64' && steps.build.outputs.digest || '' }}
     permissions:
       contents: read
       packages: write
@@ -552,9 +661,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -566,26 +672,54 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Labels only. The leg pushes by digest; build-embeddings-service tags
+      # the candidate.
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_EMBEDDINGS }}
-          tags: |
-            type=raw,value=${{ env.CANDIDATE_TAG }}
 
-      - name: Build and push Embeddings Service candidate
+      - name: Build and push Embeddings Service platform by digest
         id: build
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: ${{ env.BUILD_PLATFORMS }}
+          platforms: ${{ matrix.platform }}
           file: ./docker/embeddings-service/Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME_EMBEDDINGS }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=embeddings
-          cache-to: type=gha,mode=max,scope=embeddings
+          cache-from: type=gha,scope=embeddings${{ matrix.cache_suffix }}
+          cache-to: type=gha,mode=max,scope=embeddings${{ matrix.cache_suffix }}
+
+  build-embeddings-service:
+    runs-on: ubuntu-24.04
+    if: needs.generate-tag.outputs.should_publish == 'true'
+    needs: [generate-tag, build-embeddings-service-platform]
+    outputs:
+      digest: ${{ steps.candidate.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag Embeddings Service candidate
+        id: candidate
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_EMBEDDINGS }}
+          PLATFORMS: ${{ needs.generate-tag.outputs.platforms }}
+          DIGESTS: ${{ toJSON(needs.build-embeddings-service-platform.outputs) }}
+        run: bash scripts/assemble-image-candidate.sh
 
       - name: Make image public
         run: |
@@ -601,7 +735,7 @@ jobs:
   # from the event itself so missing outputs cannot suppress the alarm.
   notify-failure:
     runs-on: ubuntu-24.04
-    needs: [current-main-guard, generate-tag, connector-parity-smoke, build-worker, build-embeddings-service, build-app, build-view-validator, app-image-smoke, promote-images, trigger-package-publish]
+    needs: [current-main-guard, generate-tag, connector-parity-smoke, build-worker-platform, build-worker, build-embeddings-service-platform, build-embeddings-service, build-app-platform, build-app, build-view-validator-platform, build-view-validator, app-image-smoke, promote-images, trigger-package-publish]
     if: >-
       always()
       && (github.ref == 'refs/heads/main' || github.event_name == 'release')

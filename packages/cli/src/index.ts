@@ -414,7 +414,10 @@ Memory:
       .description("Authenticate with Lobu Cloud")
       .option("--token <token>", "Use API token directly (CI/CD)")
   )
-    .option("-f, --force", "Re-authenticate (revokes existing session)")
+    .option(
+      "-f, --force",
+      "Replace the current session only after login succeeds"
+    )
     .option(
       "-q, --quiet",
       "Suppress spinner; bail immediately if non-interactive (CI / backgrounded shells)"
@@ -459,7 +462,10 @@ Memory:
     program
       .command("whoami")
       .description("Show current user and linked agent")
-      .option("--json", "Emit machine-readable session JSON (for Owletto Mac)")
+      .option(
+        "--json",
+        "Emit machine-readable session JSON (for the Lobu Mac app)"
+      )
       .option(
         "--include-tokens",
         "Include raw auth tokens (trusted local clients only)"
@@ -536,6 +542,35 @@ Memory:
     .command("context")
     .description("Manage Lobu API contexts");
 
+  // Share the existing lazy context module. Help runs without loading the
+  // credential and API clients (see startup measurements above).
+  const loadContextCommands = () => import("./commands/context.js");
+  const resource = context
+    .command("mcp-resource")
+    .description("Bind a context to its exact authorized MCP URL");
+  withCommonOpts(
+    resource
+      .command("set <url>")
+      .description(
+        "Use the exact gateway URL ending in /mcp or /mcp/<workspace>"
+      ),
+    { json: true }
+  ).action(async (url, options) =>
+    (await loadContextCommands()).contextMcpResourceCommand(url, options)
+  );
+  withCommonOpts(
+    resource.command("show").description("Show the saved MCP resource"),
+    { json: true }
+  ).action(async (options) =>
+    (await loadContextCommands()).contextMcpResourceCommand(undefined, options)
+  );
+  withCommonOpts(
+    resource.command("clear").description("Restore default tool routing"),
+    { json: true }
+  ).action(async (options) =>
+    (await loadContextCommands()).contextMcpResourceCommand(null, options)
+  );
+
   context
     .command("list")
     .description(
@@ -546,7 +581,7 @@ Memory:
       "Print JSON: each context's name, URL, login state, and granted workspaces"
     )
     .action(async (options: { json?: boolean }) => {
-      const { contextListCommand } = await import("./commands/context.js");
+      const { contextListCommand } = await loadContextCommands();
       await contextListCommand(options);
     });
 
@@ -554,7 +589,7 @@ Memory:
     .command("current")
     .description("Show the active context")
     .action(async () => {
-      const { contextCurrentCommand } = await import("./commands/context.js");
+      const { contextCurrentCommand } = await loadContextCommands();
       await contextCurrentCommand();
     });
 
@@ -585,7 +620,7 @@ Memory:
           lifecycle?: "managed" | "external";
         }
       ) => {
-        const { contextAddCommand } = await import("./commands/context.js");
+        const { contextAddCommand } = await loadContextCommands();
         await contextAddCommand({
           name,
           url: options.url,
@@ -599,7 +634,7 @@ Memory:
     .command("use <name>")
     .description("Set the active context")
     .action(async (name: string) => {
-      const { contextUseCommand } = await import("./commands/context.js");
+      const { contextUseCommand } = await loadContextCommands();
       await contextUseCommand(name);
     });
 
@@ -607,7 +642,7 @@ Memory:
     .command("rm <name>")
     .description("Remove a named context (idempotent)")
     .action(async (name: string) => {
-      const { contextRmCommand } = await import("./commands/context.js");
+      const { contextRmCommand } = await loadContextCommands();
       await contextRmCommand(name);
     });
 
@@ -1123,7 +1158,7 @@ Memory:
     program
       .command("call [tool]")
       .description(
-        "Invoke a tool by name (POST /api/<org>/<tool>; MCP tools/call when LOBU_API_TOKEN + LOBU_MEMORY_URL are set). run_sdk, query_sdk and query_sql require --arg title=<heading>. Run with --list or no args to discover."
+        "Invoke a tool by name. Uses MCP for a context mcp-resource binding or LOBU_API_TOKEN + LOBU_MEMORY_URL, otherwise REST. run_sdk, query_sdk and query_sql require --arg title=<heading>. Run with --list or no args to discover."
       )
       .option(
         "--list",
@@ -1204,7 +1239,7 @@ Memory:
     )
     .option(
       "--platform <name>",
-      "Device platform (defaults to headless; native macOS uses Owletto)"
+      "Device platform (defaults to headless; native macOS uses the Lobu Mac app)"
     )
     .option(
       "--no-interactive-session",

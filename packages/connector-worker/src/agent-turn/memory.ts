@@ -6,8 +6,8 @@
  * import, no host module, no root `@lobu/core` import.
  *
  * Nothing here reimplements a hook. `createMemoryPlugin` owns the recall query,
- * the `<lobu-memory>` block the model reads, the capture shape and its
- * 2,000-character bound. Two isolate-specific pieces are supplied here:
+ * the `<lobu-memory>` block the model reads and its budget, the capture shape
+ * and its bound. Two isolate-specific pieces are supplied here:
  *
  *  1. The INVOKER. The guest's MCP caller avoids importing the Node-bound
  *     `@lobu/core` root and posts to `{gateway}/mcp/lobu/tools/{name}` under
@@ -33,9 +33,10 @@ export interface TurnMemoryContext {
   agentId: string;
   conversationId: string;
   /**
-   * The MCP server `search_memory` and `save_memory` are mounted on. The
-   * plugin names `lobu` internally; the producer states which server that is
-   * for this turn, and the invoker below routes to it.
+   * The MCP server the memory tools (`search_memory`, `read_knowledge`,
+   * `save_memory`) are mounted on. The plugin names `lobu` internally; the
+   * producer states which server that is for this turn, and the invoker below
+   * routes to it.
    */
   mcpId: string;
   /**

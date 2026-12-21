@@ -14,6 +14,13 @@ import {
 } from "@lobu/cli/config";
 import type ClickHouseAnalyticsConnector from "./clickhouse-analytics.connector.ts";
 import type DataForSeoConnector from "./dataforseo.connector.ts";
+import type PrometheusConnector from "./prometheus.connector.ts";
+import {
+  FEEDBACK_KIND_ENUM,
+  FEEDBACK_REQUIRED,
+  FeedbackEvidence,
+  feedbackText,
+} from "../../packages/server/src/notifications/feedback-data.ts";
 import type IssueTrackerReaction from "./issue-tracker.reaction.ts";
 import { productUsers } from "./product-users.ts";
 import type IssueTriageReaction from "./issue-triage.reaction.ts";
@@ -282,32 +289,14 @@ const issueTracker = defineAutomation({
   // Five minutes after each quarter-hour issue_occurrences_hourly refresh.
   triggers: [every("12,27,42,57 * * * *", { skip_if_unchanged: false })],
   tags: ["observability", "issues"],
-  // Explicitly consented scope; the reaction rechecks ownership at each run.
+  // The swept workspace-health scope is HEALTH_SCOPE in the module itself: the
+  // runtime passes no reaction params. The reaction rechecks ownership each run.
   // The external repair queue is installed by scripts/configure-issue-repair.ts.
   // The module reads ClickHouse and the issue records itself. A context-only
   // source keeps the default events source from pacing runs by arrivals.
   sources: { clock: context("SELECT CURRENT_TIMESTAMP AS observed_at") },
   reaction: reactionFromFile<typeof IssueTrackerReaction>(
-    "./issue-tracker.reaction.ts",
-    {
-      health: {
-        connection: "lobu-product-activity-db",
-        workspaces: [
-          "buremba",
-          "business-ontology-lab",
-          "funeral-business",
-          "improvado-pilot",
-          "legal",
-          "lobu-cloud",
-          "lobu-team",
-          "market",
-          "peaka-demo",
-          "prodma-erp",
-          "support",
-          "ycombinator",
-        ],
-      },
-    }
+    "./issue-tracker.reaction.ts"
   ),
 });
 
@@ -332,30 +321,11 @@ const issueInbox = defineEntityType({
       metadataSchema: {
         type: "object",
         properties: {
-          kind: {
-            enum: ["bug", "inconsistency", "feature", "docs"],
-            description:
-              "bug: Lobu failed. inconsistency: Lobu contradicts its docs or another surface. feature: a capability you needed is missing. docs: guidance is missing or wrong.",
-          },
-          expected: { type: "string", minLength: 1, maxLength: 1000 },
-          actual: { type: "string", minLength: 1, maxLength: 1000 },
-          evidence: {
-            type: "object",
-            properties: {
-              run_ids: {
-                type: "array",
-                maxItems: 20,
-                items: { type: "integer", minimum: 1 },
-              },
-              failure_fingerprint: {
-                type: "string",
-                pattern: "^[0-9a-f]{32}$",
-                description: "failure_fingerprint from a failed operation run.",
-              },
-              error_code: { type: "string", pattern: "^[A-Za-z0-9_]{1,64}$" },
-            },
-            additionalProperties: false,
-          },
+          // The MCP send_feedback data, which an inbox named in LOBU_ISSUE_INBOX must accept.
+          kind: FEEDBACK_KIND_ENUM,
+          expected: feedbackText(),
+          actual: feedbackText(),
+          evidence: FeedbackEvidence,
           diagnosis: {
             type: "object",
             properties: {
@@ -373,14 +343,16 @@ const issueInbox = defineEntityType({
             items: { type: "string", format: "uri", pattern: "^https?://" },
           },
         },
-        required: ["kind", "expected", "actual"],
+        required: FEEDBACK_REQUIRED,
         additionalProperties: false,
       },
     },
   },
 });
 
-const issueTriage = defineAutomation({
+// Product issue triage (#420) is edited in the workspace, so it is not part of
+// the applied automation set below. Exported for the inbox integration tests.
+export const issueTriage = defineAutomation({
   // No managed agent or device: authorized external MCP clients claim each
   // due window from automations.listDue() and complete it.
   slug: "product-issue-triage",
@@ -443,6 +415,22 @@ const analytics = defineConnection({
   ],
 });
 
+// Provisioned with an immutable HTTP binding through authProfiles.create.
+// Apply preserves the live secret because credentials are intentionally omitted.
+const prometheusAuth = defineAuthProfile({
+  slug: "lobu-prometheus-http",
+  connector: "prometheus",
+  authKind: "env",
+  name: "Lobu Prometheus read-only HTTP",
+});
+const prometheus = defineConnection({
+  slug: "lobu-prometheus",
+  connector: "prometheus",
+  name: "Lobu Prometheus",
+  authProfile: prometheusAuth,
+  config: { PROMETHEUS_URL: "https://prometheus.lobu.ai" },
+});
+
 const lobuTeamSlack = defineConnection({
   slug: "lobu-team-slack",
   connector: "slack",
@@ -490,6 +478,7 @@ export default defineConfig({
       "./clickhouse-analytics.connector.ts"
     ),
     connectorFromFile<typeof DataForSeoConnector>("./dataforseo.connector.ts"),
+    connectorFromFile<typeof PrometheusConnector>("./prometheus.connector.ts"),
   ],
   org: "lobu-team",
   orgName: "Lobu Team",
@@ -498,6 +487,7 @@ export default defineConfig({
   agents: [developer, productOps],
   authProfiles: [
     analyticsAuth,
+    prometheusAuth,
     productActivityDbAuth,
     cloudflareOAuthApp,
     companyCloudflareAccount,
@@ -505,8 +495,15 @@ export default defineConfig({
   ],
   entities: [task, issue, productUsers, issueInbox],
   relationships: [trackedBy],
-  connections: [analytics, productActivityDb, lobuTeamSlack, companyCloudflare],
-  // The external digest is maintained by scripts/configure-product-activity.ts.
-  // Apply without prune: preserve its existing delivery agent and manual Automation.
-  automations: [issueTracker, issueTriage],
+  connections: [
+    analytics,
+    prometheus,
+    productActivityDb,
+    lobuTeamSlack,
+    companyCloudflare,
+  ],
+  // The external digest is maintained by scripts/configure-product-activity.ts
+  // and Product issue triage (#420) is edited in the workspace. Apply without
+  // prune to preserve both.
+  automations: [issueTracker],
 });

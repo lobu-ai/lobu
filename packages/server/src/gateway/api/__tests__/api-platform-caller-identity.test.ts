@@ -25,6 +25,7 @@ function makePlatform(enqueued: MessagePayload[], session: unknown = null) {
         }),
       }),
       getPublicGatewayUrl: () => "http://localhost:8787",
+      getAgentSettingsStore: () => ({ getSettings: async () => null }),
     },
   });
   return platform;
@@ -79,6 +80,7 @@ test("the created session records the same caller identity it enqueues", async (
         }),
       }),
       getPublicGatewayUrl: () => "http://localhost:8787",
+      getAgentSettingsStore: () => ({ getSettings: async () => null }),
     },
   });
 

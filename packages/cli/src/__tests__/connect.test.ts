@@ -213,8 +213,32 @@ describe("lobu connect plans", () => {
     }
   });
 
+  test("Gemini gets the prefilled connector link for an HTTPS endpoint", () => {
+    const plan = buildConnectPlan("gemini", DEFAULT_LOBU_MCP_URL);
+
+    expect(plan.mode).toBe("manual");
+    expect(plan.instructions).toContain(
+      "https://gemini.google.com/customize/connectors?mcp_url=https:%2F%2Flobu.ai%2Fmcp"
+    );
+  });
+
+  test("Gemini falls back to manual steps for a local endpoint", () => {
+    const plan = buildConnectPlan(
+      "gemini",
+      "http://127.0.0.1:9677/mcp/local-install"
+    );
+
+    expect(plan.instructions).not.toContain("mcp_url=");
+    expect(plan.instructions).toContain(
+      "https://gemini.google.com/customize/connectors"
+    );
+    expect(plan.instructions).toContain("HTTPS");
+    expect(plan.instructions).not.toContain("127.0.0.1:9677");
+  });
+
   test("does not pretend an unknown client can be configured", () => {
     expect(isConnectTargetId("other")).toBe(false);
     expect(isConnectTargetId("gemini-cli")).toBe(false);
+    expect(isConnectTargetId("gemini")).toBe(true);
   });
 });

@@ -630,6 +630,21 @@ export async function createTestAccessToken(
   return { token, userId, organizationId };
 }
 
+/** Account grants select from the grant set and have no default workspace. */
+export async function createAccountAccessToken(
+  userId: string,
+  grantedOrganizationId: string,
+  clientId: string,
+  options?: Parameters<typeof createTestAccessToken>[3]
+) {
+  const credentials = await createTestAccessToken(userId, grantedOrganizationId, clientId, options);
+  await getTestDb()`
+    UPDATE oauth_tokens SET organization_id = NULL
+    WHERE token_hash = ${hashToken(credentials.token)}
+  `;
+  return { token: credentials.token };
+}
+
 export async function createExpiredAccessToken(
   userId: string,
   organizationId: string,

@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, mock, test } from 'bun:test';
 import { connectorSdkMock, fakeClient } from './connector-sdk.mock';
 import { runSync } from './sync-harness';
+import { gmailReplyReview } from '../google-gmail-reply';
 
 mock.module('@lobu/connector-sdk', () => connectorSdkMock());
 
@@ -762,12 +763,13 @@ describe('Gmail drafts and threaded replies', () => {
   });
 
   /** Serves thread reads from fixtures and records every compose POST Gmail receives. */
-  function compose(threads: FakeThread[]) {
+  function compose(threads: FakeThread[], mailbox = 'owner@example.com') {
     const posts: Array<{ url: string; body: { raw?: string; threadId?: string; message?: { raw: string; threadId?: string } } }> = [];
     const reads = fakeHttp(threads);
     const connector = new GmailConnector();
     connector.createClient = () => fakeClient({
       raw: async (url: string, init?: RequestInit) => {
+        if (url.endsWith('/profile')) return Response.json({ emailAddress: mailbox });
         if (init?.method !== 'POST') return reads.raw(url);
         const body = JSON.parse(String(init.body));
         posts.push({ url, body });
@@ -794,7 +796,11 @@ describe('Gmail drafts and threaded replies', () => {
       }
       return { headers, rawHeaders: mime.slice(0, split), body: mime.slice(split + 4), post: posts[0] };
     };
-    return { run, sent, posts };
+    const approve = async (input: Record<string, unknown>) => {
+      const review = await gmailReplyReview.resolve(connector.createClient(), input);
+      return gmailReplyReview.dispatch(input, review);
+    };
+    return { run, sent, posts, approve };
   }
 
   test('get_thread labels every message and marks an unsent draft as a draft, not a reply', async () => {
@@ -849,6 +855,38 @@ describe('Gmail drafts and threaded replies', () => {
     expect(headers.get('references')).toBe('<root@example.com> <m1@example.com> <m2@example.com>');
     expect(headers.get('mime-version')).toBe('1.0');
     expect(body).toBe('Thanks, signed copy attached.');
+  });
+
+  test('a reply approved before another sender joins the thread cannot go to the new sender', async () => {
+    const thread = conversation('Contract');
+    const { run, posts, approve } = compose([thread]);
+    const approved = await approve({ thread_id: thread.id, body: 'Confirmed.' });
+    thread.messages.push({ id: 'in-3', from: 'Other <other@example.com>', date: '2026-07-01T14:00:00Z' });
+    const result = await run('reply', approved);
+    expect(posts).toHaveLength(0);
+    expect(result.success).toBe(false);
+  });
+
+  test('the approved reply sends exactly the reviewed message and refuses mailbox or content drift', async () => {
+    const thread = conversation('Contract');
+    const source = compose([thread]);
+    const input = { thread_id: thread.id, body: 'Signed.', cc: 'copy@example.com' };
+    const approved = await source.approve(input);
+    const other = compose([thread], 'other@example.com');
+    expect((await other.run('reply', approved)).success).toBe(false);
+    expect(other.posts).toHaveLength(0);
+    for (const edit of [{ cc: 'other@example.com' }, { body: 'Changed.' }, { to: 'other@example.com' }]) {
+      const altered = { ...approved.approved_reply, input: { ...input, ...edit } };
+      expect((await source.run('reply', { approved_reply: altered })).success).toBe(false);
+    }
+    expect((await source.run('reply', approved)).success).toBe(true);
+    const { headers, body } = source.sent();
+    expect(headers.get('from')).toBe('owner@example.com');
+    expect(headers.get('to')).toBe('Ada Desk <desk@example.com>');
+    expect(headers.get('cc')).toBe(input.cc);
+    expect(headers.get('subject')).toBe('Re: Contract');
+    expect(headers.get('in-reply-to')).toBe('<m2@example.com>');
+    expect(body).toBe(input.body);
   });
 
   test('reply threads on the newest incoming message and preserves its References chain', async () => {

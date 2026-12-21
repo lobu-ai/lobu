@@ -129,20 +129,21 @@ async function seedFeed(opts: {
   deletedAt?: Date | null;
   pinnedVersion?: string | null;
   schedule?: string | null;
+  nextRunAt?: Date | null;
 }): Promise<void> {
   const sql = getTestDb();
   await sql`
     INSERT INTO feeds (
       organization_id, connection_id, feed_key, status, config,
       last_sync_status, last_sync_at, consecutive_failures, last_error,
-      deleted_at, pinned_version, schedule, created_at, updated_at
+      deleted_at, pinned_version, schedule, next_run_at, created_at, updated_at
     ) VALUES (
       ${opts.orgId}, ${opts.connectionId}, ${opts.feedKey},
       ${opts.status ?? 'active'}, ${sql.json({ store: opts.store ?? 'events' })},
       ${opts.lastSyncStatus ?? null}, ${opts.lastSyncAt ?? null},
       ${opts.consecutiveFailures ?? 0}, ${opts.lastError ?? null},
       ${opts.deletedAt ?? null}, ${opts.pinnedVersion ?? null},
-      ${opts.schedule ?? null}, NOW(), NOW()
+      ${opts.schedule ?? null}, ${opts.nextRunAt ?? null}, NOW(), NOW()
     )
   `;
 }
@@ -480,7 +481,7 @@ describe('connector-health alerter', () => {
       orgId, userId, connectorKey: 'github', slug, createdAt: OLD,
     });
     await seedFeed({
-      orgId, connectionId: connection.id, feedKey: 'a',
+      orgId, connectionId: connection.id, feedKey: 'a', schedule: '0 3 * * *',
       lastSyncStatus: 'success', lastSyncAt: new Date(Date.now() - 9 * day),
     });
     // Claiming a new run changes status to pending and clears last_error,
@@ -498,6 +499,21 @@ describe('connector-health alerter', () => {
     `;
     const result = await runConnectorHealthCheck();
     expect(reasonFor(result.details, connection.id) ?? null).toBe(reason);
+  });
+
+  // A feed with no cron and no dispatchable webhook syncs once, when its
+  // connection is wired, and nothing runs it again. Its old success is not a
+  // collector that stopped, so Rule C must not report the connection as stale.
+  it('does not call a connection stale on a feed nothing can dispatch again', async () => {
+    const connection = await seedConnection({
+      orgId, userId, connectorKey: 'spotify', slug: 'wired-once', createdAt: OLD,
+    });
+    await seedFeed({
+      orgId, connectionId: connection.id, feedKey: 'a',
+      lastSyncStatus: 'success', lastSyncAt: new Date(Date.now() - 9 * 24 * 60 * 60 * 1000),
+    });
+    const result = await runConnectorHealthCheck();
+    expect(reasonFor(result.details, connection.id)).toBeUndefined();
   });
 
   it('does not flag a connection whose feeds an operator paused cleanly', async () => {
@@ -1115,8 +1131,9 @@ describe('connector-health alerter', () => {
       createdAt: OLD,
       deviceWorkerId: deadDevice,
     });
-    // Clean sync state: succeeded 3 days ago, no failures. Only the device's
-    // silence says this connection is dark.
+    // Clean sync state: succeeded 3 days ago, no failures, and a cron that
+    // keeps asking for runs the silent device never picks up. Only the
+    // device's silence says this connection is dark.
     await seedFeed({
       orgId,
       connectionId: offline.id,
@@ -1124,12 +1141,87 @@ describe('connector-health alerter', () => {
       lastSyncStatus: 'success',
       lastSyncAt: new Date(Date.now() - 3 * day),
       consecutiveFailures: 0,
+      schedule: '0 * * * *',
     });
 
     const res = await runConnectorHealthCheck();
     // Rule C cannot be what fires: the last success is well inside noSyncDays.
     expect(3).toBeLessThan(cfg.noSyncDays);
     expect(reasonFor(res.details, offline.id)).toBe('all_feeds_failing');
+  });
+
+  describe('device silence on a connection with idle feeds', () => {
+    const day = 24 * 60 * 60 * 1000;
+    const synced = { lastSyncStatus: 'success', lastSyncAt: new Date(Date.now() - 3 * day) };
+
+    async function seedSilentConnection(slug: string) {
+      const device = await seedDeviceWorker({
+        orgId,
+        userId,
+        workerId: `worker-${slug}`,
+        lastSeenAt: new Date(Date.now() - 5 * day),
+      });
+      return seedConnection({
+        orgId,
+        userId,
+        connectorKey: 'apple.reminders',
+        slug,
+        createdAt: OLD,
+        deviceWorkerId: device,
+      });
+    }
+
+    // A feed with no cron, no webhook and no queued work synced once at
+    // auto-wire and nothing runs it again, so its device going silent loses
+    // nothing. Paging it told admins "every feed is failing" about laptops
+    // that were simply closed.
+    it('does not flag a silent device whose feeds nothing runs again', async () => {
+      const idle = await seedSilentConnection('device-silent-idle');
+      for (const feedKey of ['reminders', 'a']) {
+        await seedFeed({ orgId, connectionId: idle.id, feedKey, ...synced });
+      }
+
+      const res = await runConnectorHealthCheck();
+      expect(reasonFor(res.details, idle.id)).toBeUndefined();
+    });
+
+    // One feed waiting on the device makes the connection dark; its idle
+    // sibling must not count as a healthy survivor.
+    it('flags a silent device when one feed has a cron beside an idle one', async () => {
+      const mixed = await seedSilentConnection('device-silent-mixed');
+      await seedFeed({
+        orgId, connectionId: mixed.id, feedKey: 'reminders', ...synced, schedule: '0 * * * *',
+      });
+      await seedFeed({ orgId, connectionId: mixed.id, feedKey: 'a', ...synced });
+
+      const res = await runConnectorHealthCheck();
+      expect(reasonFor(res.details, mixed.id)).toBe('all_feeds_failing');
+    });
+
+    // A retry or a manual/Automation trigger queues work on a feed with no
+    // cron; the silent device is what keeps it from running.
+    it.each([
+      ['a due retry', 'due', 'device-silent-due'],
+      ['a pending triggered run', 'run', 'device-silent-run'],
+    ] as const)('flags a silent device holding %s on an unscheduled feed', async (_l, queued, slug) => {
+      const waiting = await seedSilentConnection(slug);
+      await seedFeed({
+        orgId, connectionId: waiting.id, feedKey: 'reminders', ...synced,
+        nextRunAt: queued === 'due' ? new Date(Date.now() - 60 * 60 * 1000) : null,
+      });
+      await seedFeed({ orgId, connectionId: waiting.id, feedKey: 'a', ...synced });
+      if (queued === 'run') {
+        const sql = getTestDb();
+        await sql`
+          INSERT INTO runs (organization_id, connection_id, feed_id, run_type, status)
+          SELECT organization_id, connection_id, id, 'sync', 'pending'
+          FROM feeds WHERE connection_id = ${waiting.id} AND feed_key = 'reminders'
+        `;
+      }
+
+      const res = await runConnectorHealthCheck();
+      expect(reasonFor(res.details, waiting.id)).toBe('all_feeds_failing');
+    });
   });
 
   // The guard on the above: this scan runs every 15 minutes, so a device that
@@ -1256,6 +1348,7 @@ describe('connector-health alerter', () => {
             operations: ['read'],
             webhook: { mode: 'trigger', events: ['message'] },
           },
+          archive: { key: 'archive', operations: ['sync'] },
         },
       });
     });
@@ -1290,6 +1383,22 @@ describe('connector-health alerter', () => {
       const res = await runConnectorHealthCheck();
       expect(5 * 24).toBeGreaterThan(cfg.deviceOfflineHours);
       expect(reasonFor(res.details, silent.id)).toBe('listener_device_offline');
+    });
+
+    // The listener keeps the connection waiting on its device, so an idle sync
+    // sibling fails with it instead of hiding the listener's outage.
+    it('flags a silent listener beside an idle sync feed', async () => {
+      const listener = await seedListener('listener-with-idle', new Date(Date.now() - 5 * day));
+      await seedFeed({
+        orgId,
+        connectionId: listener.id,
+        feedKey: 'archive',
+        lastSyncStatus: 'success',
+        lastSyncAt: new Date(Date.now() - 3 * day),
+      });
+
+      const res = await runConnectorHealthCheck();
+      expect(reasonFor(res.details, listener.id)).toBe('all_feeds_failing');
     });
 
     it('does not flag a listener whose device is only briefly offline', async () => {
@@ -1333,12 +1442,12 @@ describe('connector-health alerter', () => {
 
   // DEFECT B control: a connection that is genuinely stale (Rule C) must KEEP
   // its alert, while a healthy connection carrying a leftover marker gets it
-  // cleared. Mirrors prod 387 (true positive) vs 342/347 (stale markers).
+  // cleared.
   it('clears a stale marker on a healthy connection but keeps a true positive', async () => {
     const sql = getTestDb();
     const day = 24 * 60 * 60 * 1000;
 
-    // Healthy but carrying a leftover alert (prod 347 / 342 shape).
+    // Healthy but carrying a leftover alert.
     const staleMarker = await seedConnection({
       orgId,
       userId,
@@ -1355,7 +1464,8 @@ describe('connector-health alerter', () => {
       consecutiveFailures: 0,
     });
 
-    // Genuinely stale — newest success older than NO_SYNC_DAYS (prod 387).
+    // Genuinely stale — a scheduled feed whose newest success is older than
+    // NO_SYNC_DAYS.
     const trueStale = await seedConnection({
       orgId,
       userId,
@@ -1367,6 +1477,7 @@ describe('connector-health alerter', () => {
       orgId,
       connectionId: trueStale.id,
       feedKey: 'a',
+      schedule: '0 * * * *',
       lastSyncStatus: 'success',
       lastSyncAt: new Date(Date.now() - 10 * day),
       consecutiveFailures: 0,

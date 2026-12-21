@@ -1,8 +1,13 @@
 import { MCP_PROTOCOL_VERSION } from "@lobu/core";
+import { VIEW_WORKSPACE_META_KEY } from "@lobu/core/contracts/tools/view-runtime";
 import { toolApiOriginForMcpUrl } from "../../../internal/context.js";
 import { extractApiError } from "../../../internal/http.js";
-import { ApiError } from "./errors.js";
-import { getUsableToken, orgFromMcpUrl } from "./memory-auth.js";
+import { ApiError, ValidationError } from "./errors.js";
+import {
+  getUsableToken,
+  type McpEndpoint,
+  orgFromMcpUrl,
+} from "./memory-auth.js";
 
 const JSON_MCP_ACCEPT = "application/json";
 
@@ -50,9 +55,12 @@ function formatNetworkErrorMessage(
 
 async function fetchMcpWithFallback(
   mcpUrl: string,
-  init: RequestInit
+  init: RequestInit,
+  exact = false
 ): Promise<{ response: Response; usedUrl: string }> {
-  const candidates = getMcpUrlCandidates(mcpUrl);
+  // A bound identifier must not be redirected or retried on any alternate host.
+  const candidates = exact ? [mcpUrl] : getMcpUrlCandidates(mcpUrl);
+  if (exact) init = { ...init, redirect: "error" };
   let lastError: unknown = null;
 
   for (const candidate of candidates) {
@@ -73,17 +81,23 @@ type JsonRpcResponse<T = unknown> = {
   error?: JsonRpcError;
 };
 
+interface McpRequest {
+  endpoint: McpEndpoint;
+  auth: Awaited<ReturnType<typeof getUsableToken>>;
+  rawJson?: boolean;
+}
+
 async function mcpFetch(
-  mcpUrl: string,
+  request: McpRequest,
   body: Record<string, unknown>,
   sessionId?: string,
-  protocolVersion?: string,
-  contextName?: string
+  protocolVersion?: string
 ): Promise<{ data: JsonRpcResponse; usedUrl: string; response: Response }> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
-  const tokenResult = await getUsableToken(mcpUrl, contextName);
+  const { endpoint, auth: tokenResult } = request;
+  if (request.rawJson) headers["x-mcp-format"] = "json";
   if (tokenResult) {
     headers.Authorization = `Bearer ${tokenResult.token}`;
   }
@@ -93,11 +107,15 @@ async function mcpFetch(
     headers["MCP-Protocol-Version"] = protocolVersion ?? MCP_PROTOCOL_VERSION;
   }
 
-  const { response: res, usedUrl } = await fetchMcpWithFallback(mcpUrl, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body),
-  });
+  const { response: res, usedUrl } = await fetchMcpWithFallback(
+    endpoint.url,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+    },
+    endpoint.source === "binding"
+  );
 
   if (!res.ok) {
     const authContext = tokenResult
@@ -119,25 +137,18 @@ async function mcpFetch(
 }
 
 async function initializeMcpSession(
-  mcpUrl: string,
-  contextName?: string
+  request: McpRequest
 ): Promise<{ sessionId: string; protocolVersion: string; usedUrl: string }> {
-  const { data, usedUrl, response } = await mcpFetch(
-    mcpUrl,
-    {
-      jsonrpc: "2.0",
-      id: "__init__",
-      method: "initialize",
-      params: {
-        protocolVersion: MCP_PROTOCOL_VERSION,
-        capabilities: {},
-        clientInfo: { name: "lobu-memory", version: "1.0.0" },
-      },
+  const { data, usedUrl, response } = await mcpFetch(request, {
+    jsonrpc: "2.0",
+    id: "__init__",
+    method: "initialize",
+    params: {
+      protocolVersion: MCP_PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: { name: "lobu-memory", version: "1.0.0" },
     },
-    undefined,
-    undefined,
-    contextName
-  );
+  });
 
   if (data.error) {
     throw new ApiError(
@@ -162,40 +173,48 @@ async function initializeMcpSession(
   }
 
   await mcpFetch(
-    mcpUrl,
+    request,
     {
       jsonrpc: "2.0",
       method: "notifications/initialized",
     },
     sessionId,
-    protocolVersion,
-    contextName
+    protocolVersion
   );
 
   return { sessionId, protocolVersion, usedUrl };
 }
 
 export async function mcpRpc(
-  mcpUrl: string,
+  endpoint: McpEndpoint,
   method: string,
-  params?: Record<string, unknown>,
-  contextName?: string
+  params: Record<string, unknown> = {},
+  options: { rawJson?: boolean; requireAuth?: boolean } = {}
 ) {
-  const { sessionId, protocolVersion } = await initializeMcpSession(
-    mcpUrl,
-    contextName
+  const auth = await getUsableToken(
+    endpoint.url,
+    endpoint.context,
+    endpoint.source === "binding"
   );
+  if (!auth && options.requireAuth)
+    throw new ValidationError("Not logged in. Run: lobu login");
+  const request = { endpoint, auth, rawJson: options.rawJson };
+  const { sessionId, protocolVersion } = await initializeMcpSession(request);
+  // A bare resource can have several grants. The gateway resolves this hint
+  // against live membership for one call, without rewriting the audience.
+  if (
+    endpoint.source === "binding" &&
+    endpoint.org &&
+    !orgFromMcpUrl(endpoint.url) &&
+    method === "tools/call"
+  ) {
+    params = { ...params, _meta: { [VIEW_WORKSPACE_META_KEY]: endpoint.org } };
+  }
   const { data } = await mcpFetch(
-    mcpUrl,
-    {
-      jsonrpc: "2.0",
-      id: 1,
-      method,
-      params: params || {},
-    },
+    request,
+    { jsonrpc: "2.0", id: 1, method, params },
     sessionId,
-    protocolVersion,
-    contextName
+    protocolVersion
   );
 
   if (data.error) {

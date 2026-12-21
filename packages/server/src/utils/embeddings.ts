@@ -82,9 +82,9 @@ export function embeddingModelSqlLiteral(model: string): string {
  * let those two sites silently diverge the moment one of them is given an
  * override and the other is not.
  *
- * A representative vector is sufficient for readiness. The worker publishes
- * a source's complete chunk set together, while inline and older workers can
- * publish a single vector. Those sets stay usable after a worker upgrade.
+ * Every writer stores one vector per event, as chunk 0. Search still reads
+ * every chunk an event has, so vectors an earlier worker stored above chunk 0
+ * stay searchable.
  */
 export function needsEmbeddingSql(eventAlias: string, model: string): string {
   const literal = embeddingModelSqlLiteral(model);

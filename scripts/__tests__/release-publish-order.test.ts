@@ -179,7 +179,8 @@ describe("release-please only acts on a green main push", () => {
       string,
       unknown
     >;
-    expect(trigger.workflows).toEqual(["Build and Push Images"]);
+    // Either completion can be the one that makes the pair green.
+    expect(trigger.workflows).toEqual(["Build and Push Images", "CI"]);
     expect(trigger.branches).toEqual(["main"]);
     // `branches: [main]` admits a manual Build Images dispatch just as
     // readily as a push, and `types: [completed]` includes failures. Both
@@ -211,9 +212,6 @@ describe("release-please only acts on a green main push", () => {
     for (const name of REQUIRED_IMAGE_JOBS) {
       expect(read("release-please.yml")).toContain(name);
     }
-    // The bounded wait must re-check, every iteration, that the commit it is
-    // waiting on is still on main.
-    expect(body).toContain("attested SHA left main while waiting for exact CI");
   });
 
   // A release commit's own image build routinely finishes after later commits
@@ -336,7 +334,9 @@ esac
     }
   };
 
-  for (const file of ["release-please.yml", "publish-canary.yml"]) {
+  // release-please.yml no longer waits: CI's own completion wakes it. The
+  // manually dispatched canary path still does.
+  for (const file of ["publish-canary.yml"]) {
     it(`${file} accepts the exact green CI run after the former wait limit`, () => {
       const result = waitForCi(file, 21);
       expect(result.status, result.stderr).toBe(0);
@@ -363,6 +363,274 @@ esac
   }
 });
 
+// Release needs a green image build and a green CI run for one commit, and
+// they finish in either order. Run the workflow's real attest steps with only
+// the GitHub API replaced, once per wakeup, and check which one releases.
+describe("release attestation is woken by whichever of the pair finishes last", () => {
+  const sha = "a".repeat(40);
+  const other = "b".repeat(40);
+  const repo = "example/ci-fixture";
+  const buildWorkflowId = 111;
+  const ciWorkflowId = 222;
+  const imageRunId = 900;
+
+  const run = (workflowId: number, id: number, headSha: string) => ({
+    id,
+    workflow_id: workflowId,
+    head_sha: headSha,
+    head_branch: "main",
+    event: "push",
+    status: "completed",
+    conclusion: "success",
+    run_attempt: 1,
+    repository: { full_name: repo },
+    head_repository: { full_name: repo },
+  });
+
+  type World = {
+    imageRuns: ReturnType<typeof run>[];
+    ciRuns: ReturnType<typeof run>[];
+  };
+
+  /** Run the attest job's producer step, then (if it chose a commit) its
+   * checkout-free CI step, the way the runner sequences them. */
+  const attest = (
+    event: string,
+    world: World,
+    extra: Record<string, string>
+  ) => {
+    const temp = mkdtempSync(join(tmpdir(), "release-wakeup-"));
+    try {
+      const respond = (name: string, value: unknown) =>
+        writeFileSync(join(temp, name), JSON.stringify(value));
+      const byId = (runs: ReturnType<typeof run>[]) => ({
+        workflow_runs: runs,
+      });
+      respond("image-runs.json", byId(world.imageRuns));
+      respond("ci-runs.json", byId(world.ciRuns));
+      for (const image of world.imageRuns) {
+        respond(`run-${image.id}.json`, image);
+      }
+      respond("jobs.json", [
+        {
+          jobs: REQUIRED_IMAGE_JOBS.map((name) => ({
+            name,
+            status: "completed",
+            conclusion: "success",
+            run_attempt: 1,
+          })),
+        },
+      ]);
+      // Filters the API would apply server-side are applied here too, so a
+      // step that forgets to pass head_sha would see the other commit's run.
+      writeFileSync(
+        join(temp, "gh"),
+        `#!/bin/bash
+set -euo pipefail
+echo "$*" >> "$FIXTURE/calls"
+path=""; filter=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    api|--paginate|--slurp) shift ;;
+    --jq) filter="$2"; shift 2 ;;
+    *) path="$1"; shift ;;
+  esac
+done
+sha_param=$(sed -n 's/.*head_sha=\\([0-9a-f]*\\).*/\\1/p' <<<"$path")
+narrow() { if [ -n "$sha_param" ]; then jq --arg s "$sha_param" '.workflow_runs |= map(select(.head_sha == $s))'; else cat; fi; }
+case "$path" in
+  *'/actions/workflows/build-images.yml/runs?'*) body=$(narrow < "$FIXTURE/image-runs.json") ;;
+  *'/actions/workflows/ci.yml/runs?'*) body=$(narrow < "$FIXTURE/ci-runs.json") ;;
+  *'/actions/workflows/build-images.yml') body='{"id":${buildWorkflowId}}' ;;
+  *'/actions/workflows/ci.yml') body='{"id":${ciWorkflowId}}' ;;
+  *'/jobs?'*) body=$(cat "$FIXTURE/jobs.json") ;;
+  *'/actions/runs/'*) body=$(cat "$FIXTURE/run-\${path##*/}.json") ;;
+  *'/git/ref/heads/main') body='{"object":{"sha":"${sha}"}}' ;;
+  *'/compare/'*) body='{"status":"ahead"}' ;;
+  *) echo "Unexpected API request: $path" >&2; exit 1 ;;
+esac
+if [ -n "$filter" ]; then jq -r "$filter" <<<"$body"; else echo "$body"; fi
+`,
+        { mode: 0o755 }
+      );
+      writeFileSync(
+        join(temp, "sleep"),
+        '#!/bin/bash\necho "sleep $1" >> "$FIXTURE/calls"\n',
+        { mode: 0o755 }
+      );
+      const output = join(temp, "output");
+      writeFileSync(output, "");
+      const env = {
+        ...process.env,
+        PATH: `${temp}:${process.env.PATH}`,
+        FIXTURE: temp,
+        GITHUB_OUTPUT: output,
+        GITHUB_EVENT_NAME: event,
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_SHA: sha,
+        REPOSITORY: repo,
+        // The workflow-level env the runner would merge into every step.
+        ...((parse("release-please.yml") as { env?: Record<string, string> })
+          .env ?? {}),
+        ...extra,
+      };
+      const stepRun = (needle: string) =>
+        steps("release-please.yml", "attest")[
+          stepAt("release-please.yml", "attest", needle)
+        ]?.run ?? "";
+      const exec = (body: string, more: Record<string, string> = {}) =>
+        spawnSync("bash", ["-euo", "pipefail", "-c", body], {
+          cwd: root,
+          encoding: "utf8",
+          env: { ...env, ...more },
+          timeout: 20_000,
+        });
+      const outputs = () =>
+        Object.fromEntries(
+          readFileSync(output, "utf8")
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => line.split("=", 2) as [string, string])
+        );
+      const producer = exec(stepRun("Build Images run"));
+      let ci: ReturnType<typeof exec> | undefined;
+      const chosen = outputs();
+      if (producer.status === 0 && chosen.sha) {
+        ci = exec(stepRun("exact CI run"), {
+          ATTESTED_SHA: chosen.sha,
+          IMAGE_RUN_ID: chosen.image_run_id ?? "",
+        });
+      }
+      return {
+        producer,
+        ci,
+        outputs: outputs(),
+        calls: readFileSync(join(temp, "calls"), "utf8"),
+      };
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  };
+
+  const imageDone = (event: Record<string, string> = {}) => ({
+    EVENT_RUN_ID: String(imageRunId),
+    EVENT_WORKFLOW_ID: String(buildWorkflowId),
+    EVENT_HEAD_SHA: sha,
+    ...event,
+  });
+  const ciDone = {
+    EVENT_RUN_ID: "700",
+    EVENT_WORKFLOW_ID: String(ciWorkflowId),
+    EVENT_HEAD_SHA: sha,
+  };
+  const images = [run(buildWorkflowId, imageRunId, sha)];
+  const greenCi = [run(ciWorkflowId, 700, sha)];
+
+  it("images first: exits without waiting, then CI's completion releases", () => {
+    const early = attest(
+      "workflow_run",
+      { imageRuns: images, ciRuns: [] },
+      imageDone()
+    );
+    expect(early.producer.status, early.producer.stderr).toBe(0);
+    expect(early.ci?.status, early.ci?.stderr).toBe(0);
+    expect(early.outputs.ready).toBeUndefined();
+    expect(early.calls).not.toContain("sleep");
+
+    const late = attest(
+      "workflow_run",
+      { imageRuns: images, ciRuns: greenCi },
+      ciDone
+    );
+    expect(late.ci?.status, late.ci?.stderr).toBe(0);
+    expect(late.outputs).toMatchObject({
+      sha,
+      image_run_id: String(imageRunId),
+      ready: "true",
+    });
+  });
+
+  it("CI first: exits without an image run, then the image completion releases", () => {
+    const early = attest(
+      "workflow_run",
+      { imageRuns: [], ciRuns: greenCi },
+      ciDone
+    );
+    expect(early.producer.status, early.producer.stderr).toBe(0);
+    expect(early.ci).toBeUndefined();
+    expect(early.outputs.ready).toBeUndefined();
+
+    const late = attest(
+      "workflow_run",
+      { imageRuns: images, ciRuns: greenCi },
+      imageDone()
+    );
+    expect(late.outputs.ready).toBe("true");
+  });
+
+  it("never pairs a commit's images with another commit's green CI", () => {
+    const result = attest(
+      "workflow_run",
+      { imageRuns: images, ciRuns: [run(ciWorkflowId, 701, other)] },
+      imageDone()
+    );
+    expect(result.ci?.status, result.ci?.stderr).toBe(0);
+    expect(result.outputs.ready).toBeUndefined();
+  });
+
+  it("a CI completion for a commit whose image build was coalesced away is a no-op", () => {
+    const result = attest(
+      "workflow_run",
+      { imageRuns: [run(buildWorkflowId, imageRunId, other)], ciRuns: greenCi },
+      ciDone
+    );
+    expect(result.producer.status, result.producer.stderr).toBe(0);
+    expect(result.outputs.sha).toBeUndefined();
+  });
+
+  it("the hourly backstop picks the newest commit with both runs green", () => {
+    const result = attest(
+      "schedule",
+      {
+        // Newest first, as the API returns them: the newest image build's CI
+        // is still running, so the backstop falls back to the one before it.
+        imageRuns: [
+          run(buildWorkflowId, imageRunId + 1, other),
+          run(buildWorkflowId, imageRunId, sha),
+        ],
+        ciRuns: greenCi,
+      },
+      {}
+    );
+    expect(result.ci?.status, result.ci?.stderr).toBe(0);
+    expect(result.outputs).toMatchObject({
+      sha,
+      image_run_id: String(imageRunId),
+      ready: "true",
+    });
+  });
+
+  it("a manual dispatch fails loudly when the commit's CI is not green", () => {
+    const result = attest(
+      "workflow_dispatch",
+      { imageRuns: images, ciRuns: [] },
+      { INPUT_IMAGE_RUN_ID: String(imageRunId) }
+    );
+    expect(result.ci?.status).not.toBe(0);
+    expect(result.ci?.stdout).toContain("no exact successful CI push/main run");
+  });
+
+  it("the backstop never refreshes the release PR", () => {
+    const action = steps("release-please.yml", "release-please-write").find(
+      (step) => step.uses?.includes("release-please-action")
+    ) as Step & { if?: string };
+    expect(action.if).toBe("github.event_name != 'schedule'");
+    expect(job("release-please.yml", "release-please-write").if).toBe(
+      "needs.attest.outputs.ready == 'true'"
+    );
+  });
+});
+
 describe("the release is created bound to the attested commit", () => {
   const id = "release-please-write";
   const body = () => shell("release-please.yml", id);
@@ -372,7 +640,24 @@ describe("the release is created bound to the attested commit", () => {
       contents: "write",
       "pull-requests": "write",
     });
-    expect(read("release-please.yml")).not.toContain("concurrency:");
+    // Two completions for one commit can both reach the write job, so it is
+    // serialized -- but never through the default single pending slot, which
+    // cancels an earlier commit's waiting run in favour of a later one.
+    const workflow = parse("release-please.yml") as Workflow & {
+      concurrency?: unknown;
+    };
+    expect(workflow.concurrency).toBeUndefined();
+    expect(
+      (job("release-please.yml", "attest") as { concurrency?: unknown })
+        .concurrency
+    ).toBeUndefined();
+    const concurrency = (
+      job("release-please.yml", id) as {
+        concurrency?: Record<string, unknown>;
+      }
+    ).concurrency;
+    expect(concurrency?.queue).toBe("max");
+    expect(concurrency?.["cancel-in-progress"]).toBeUndefined();
     // main advancing after attestation is expected, not a fault: the release
     // is bound to ATTESTED_SHA. Only losing reachability is a fault.
     expect(body()).toContain("attested SHA is no longer reachable from main");
@@ -515,21 +800,26 @@ describe("deployment images are published only after the candidate passes", () =
       "build-app",
       "build-worker",
       "build-embeddings-service",
+      "build-view-validator",
     ]) {
-      const build = steps(file, id).find((step) =>
+      // A platform leg pushes by digest only, so no build can publish a tag.
+      const build = steps(file, `${id}-platform`).find((step) =>
         step.uses?.startsWith("docker/build-push-action@")
       );
-      const metadata = steps(file, id).find((step) =>
-        step.uses?.startsWith("docker/metadata-action@")
+      expect(build?.with?.tags).toBeUndefined();
+      expect(build?.with?.push).toBeUndefined();
+      expect(String(build?.with?.outputs)).toContain("push-by-digest=true");
+      // The candidate job tags CANDIDATE_TAG over its own legs' digests.
+      const candidate = steps(file, id).find(
+        (step) => step.run === "bash scripts/assemble-image-candidate.sh"
       );
-      expect(metadata?.with?.tags).toBe(
-        "type=raw,value=${{ env.CANDIDATE_TAG }}\n"
+      expect(candidate?.env?.DIGESTS).toBe(
+        `\${{ toJSON(needs.${id}-platform.outputs) }}`
       );
-      expect(build?.with?.tags).toBe("${{ steps.meta.outputs.tags }}");
       expect(
         (job(file, id) as Job & { outputs: Record<string, string> }).outputs
           .digest
-      ).toBe("${{ steps.build.outputs.digest }}");
+      ).toBe("${{ steps.candidate.outputs.digest }}");
     }
   });
 
@@ -678,6 +968,154 @@ if (args.includes(process.env.FAIL_IMAGE)) process.exit(23);
     const result = promote(env);
     expect(result.code).not.toBe(0);
     expect(result.calls).toEqual([]);
+  });
+});
+
+describe("candidate assembly command", () => {
+  const image = "registry.example.test/app";
+  const candidate = `${image}:candidate-9-1`;
+  const digest = (fill: string) => `sha256:${fill.repeat(64)}`;
+  const amd64 = { platform: "linux/amd64", arch: "amd64" };
+  const arm64 = { platform: "linux/arm64", arch: "arm64" };
+  /** What the registry answers for the candidate: an index with attestations. */
+  const served = (...platforms: string[]) => ({
+    mediaType: "application/vnd.oci.image.index.v1+json",
+    digest: digest("e"),
+    manifests: [...platforms, "unknown/unknown"].map((platform) => {
+      const [os, architecture] = platform.split("/");
+      return { platform: { os, architecture } };
+    }),
+  });
+
+  function assemble(
+    platforms: object[],
+    digests: Record<string, string>,
+    manifest: object
+  ) {
+    const temp = mkdtempSync(join(tmpdir(), "image-candidate-"));
+    const log = join(temp, "docker.jsonl");
+    const output = join(temp, "github-output");
+    writeFileSync(log, "");
+    writeFileSync(output, "");
+    writeFileSync(
+      join(temp, "docker"),
+      `#!/usr/bin/env node
+const { appendFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+appendFileSync(process.env.DOCKER_LOG, JSON.stringify(args) + "\\n");
+if (args[2] === "inspect") process.stdout.write(process.env.SERVED_MANIFEST);
+`,
+      { mode: 0o755 }
+    );
+    try {
+      const result = spawnSync(
+        "bash",
+        ["scripts/assemble-image-candidate.sh"],
+        {
+          cwd: root,
+          env: {
+            ...process.env,
+            IMAGE: image,
+            CANDIDATE_TAG: "candidate-9-1",
+            PLATFORMS: JSON.stringify(platforms),
+            DIGESTS: JSON.stringify(digests),
+            SERVED_MANIFEST: JSON.stringify(manifest),
+            GITHUB_OUTPUT: output,
+            PATH: `${temp}:${process.env.PATH}`,
+            DOCKER_LOG: log,
+          },
+          encoding: "utf8",
+        }
+      );
+      return {
+        code: result.status,
+        stderr: result.stderr,
+        output: readFileSync(output, "utf8"),
+        calls: readFileSync(log, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as string[]),
+      };
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  }
+
+  it.each([
+    {
+      name: "a main push's lone amd64 leg",
+      platforms: [amd64],
+      digests: { amd64: digest("a") },
+    },
+    {
+      name: "a release's amd64 and arm64 legs",
+      platforms: [amd64, arm64],
+      digests: { arm64: digest("b"), amd64: digest("a") },
+    },
+  ])("tags $name as the candidate and reports the served digest", ({
+    platforms,
+    digests,
+  }) => {
+    const result = assemble(
+      platforms,
+      digests,
+      served(...platforms.map((leg) => leg.platform))
+    );
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.calls).toEqual([
+      [
+        "buildx",
+        "imagetools",
+        "create",
+        "--prefer-index=false",
+        "--tag",
+        candidate,
+        ...platforms.map(
+          (leg) => `${image}@${digests[leg.arch as keyof typeof digests]}`
+        ),
+      ],
+      [
+        "buildx",
+        "imagetools",
+        "inspect",
+        "--format",
+        "{{json .Manifest}}",
+        candidate,
+      ],
+    ]);
+    expect(result.output).toBe(`digest=${digest("e")}\n`);
+  });
+
+  it.each([
+    { name: "a lost arm64 leg", digests: { amd64: digest("a") } },
+    { name: "no leg at all", digests: {} },
+    {
+      name: "an unrequested leg",
+      digests: {
+        amd64: digest("a"),
+        arm64: digest("b"),
+        riscv64: digest("c"),
+      },
+    },
+  ])("tags nothing for $name", ({ digests }) => {
+    const result = assemble(
+      [amd64, arm64],
+      digests,
+      served("linux/amd64", "linux/arm64")
+    );
+    expect(result.code).not.toBe(0);
+    expect(result.calls).toEqual([]);
+    expect(result.output).toBe("");
+  });
+
+  it("reports no digest when the registry does not serve a requested platform", () => {
+    const result = assemble(
+      [amd64, arm64],
+      { amd64: digest("a"), arm64: digest("b") },
+      served("linux/amd64")
+    );
+    expect(result.code).not.toBe(0);
+    expect(result.output).toBe("");
   });
 });
 

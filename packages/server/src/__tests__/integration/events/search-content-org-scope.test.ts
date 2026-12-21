@@ -198,9 +198,9 @@ describe('searchContentByText > org-scope visibility', () => {
     await createTestEvent({
       organization_id: callerOrg.id, connection_id: connection.id, content: 'Private backlog item',
     });
-    const recall = (principal: string | null) => gatherLocalRecall({ organizationId: callerOrg.id, principal }, {
+    const recall = (principal: string | null, excludeOperationalTrail = false) => gatherLocalRecall({ organizationId: callerOrg.id, principal }, {
       query: 'backlog', workspaceSlug: callerOrg.slug, contentLimit: 5,
-      contentAgentId: undefined, readRestrictions: [], sourceEntityTypes: {},
+      contentAgentId: undefined, readRestrictions: [], sourceEntityTypes: {}, excludeOperationalTrail,
     });
 
     const model = getConfiguredEmbeddingModel();
@@ -212,6 +212,11 @@ describe('searchContentByText > org-scope visibility', () => {
     await sql`UPDATE event_embedding_reconcile SET completed_at = now() WHERE embedding_model = ${model}`;
     expect((await recall(owner.id)).coverage).toMatchObject({ semantic_pending: 4, semantic_pending_capped: false });
     expect((await recall(null)).coverage).toMatchObject({ semantic_pending: 3, semantic_pending_capped: false });
+
+    // A queued `change` row is not counted for a reader outside a public workspace.
+    await createTestEvent({ organization_id: callerOrg.id, content: 'Pending backlog change', semantic_type: 'change' });
+    expect((await recall(null)).coverage).toMatchObject({ semantic_pending: 4, semantic_pending_capped: false });
+    expect((await recall(null, true)).coverage).toMatchObject({ semantic_pending: 3, semantic_pending_capped: false });
 
     await sql`
       INSERT INTO events (organization_id, origin_id, payload_text, semantic_type)

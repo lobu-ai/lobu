@@ -57,7 +57,7 @@ import type {
   SyncExecutor,
 } from './interface.js';
 import { redactOutput } from '@lobu/connector-sdk/redact';
-import { RingBuffer, ConnectorExecutionError, type ConnectorErrorCode } from './interface.js';
+import { RingBuffer, ConnectorExecutionError, toConnectorErrorCode, type ConnectorErrorCode } from './interface.js';
 
 export type IsolateLogLevel = 'log' | 'info' | 'debug' | 'warn' | 'error';
 
@@ -1373,7 +1373,7 @@ export class IsolateExecutor implements SyncExecutor {
         typeof description.httpStatus === 'number' && description.httpStatus >= 100 && description.httpStatus < 600
           ? description.httpStatus
           : undefined,
-      code: description.code === 'withheld' ? description.code : toToolErrorCode(description.hostCode),
+      code: toConnectorErrorCode(description.code) ?? toToolErrorCode(description.hostCode),
       pgCode:
         typeof description.pgCode === 'string' && /^[0-9A-Z]{5}$/.test(description.pgCode) && !description.pgCode.startsWith('E')
           ? description.pgCode

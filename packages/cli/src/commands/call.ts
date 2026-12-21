@@ -13,11 +13,8 @@
  * the heading the activity feed shows for the call. The check runs before any
  * request.
  *
- * Transport: REST by default. A runtime credential (LOBU_API_TOKEN +
- * LOBU_MEMORY_URL, e.g. a device Automation run's worker access) is valid only
- * on MCP routes, so that case sends the same call as MCP `tools/call` to
- * LOBU_MEMORY_URL, which already names the org; the printed result is then the
- * MCP tool result.
+ * Transport: REST by default. Exact bindings and runtime credentials
+ * (LOBU_API_TOKEN + LOBU_MEMORY_URL) use MCP and print the MCP tool result.
  *
  * Output is pretty JSON by default; `--raw` switches to compact JSON for piping.
  * Errors go to stderr with exit code 1 (ApiError) / 2 (validation). A tool
@@ -35,7 +32,7 @@ import {
 } from "./memory/_lib/errors.js";
 import { mcpRpc, restToolCall } from "./memory/_lib/mcp.js";
 import {
-  hasRuntimeMcpAccess,
+  resolveMcpOnlyEndpoint,
   resolveToolMcpUrl,
 } from "./memory/_lib/memory-auth.js";
 
@@ -204,17 +201,12 @@ export async function callCommand(
 ): Promise<void> {
   const json = options.json === true;
   const raw = options.raw === true;
-  const runtimeMcp = hasRuntimeMcpAccess();
+
   if (options.list || !tool) {
     let result: { tools?: ToolListEntry[] } | undefined;
-    if (runtimeMcp) {
-      const { url } = await resolveToolMcpUrl(options);
-      result = (await mcpRpc(
-        url,
-        "tools/list",
-        undefined,
-        options.context
-      )) as typeof result;
+    const endpoint = await resolveMcpOnlyEndpoint(options);
+    if (endpoint) {
+      result = (await mcpRpc(endpoint, "tools/list")) as typeof result;
     } else {
       const { client, orgSlug } = await resolveApiClient({
         context: options.context,
@@ -236,18 +228,14 @@ export async function callCommand(
   const args = await buildArgs(options);
   assertCallTitle(tool, args);
   const endpoint = await resolveToolMcpUrl(options);
-  if (!runtimeMcp && !endpoint.org) {
+  const useMcp = endpoint.source !== undefined;
+  if (!useMcp && !endpoint.org) {
     throw new ValidationError(
       "Cannot resolve org slug. Pass --org or run `lobu context use <name>` / `lobu org set <slug>`."
     );
   }
-  const result = runtimeMcp
-    ? await mcpRpc(
-        endpoint.url,
-        "tools/call",
-        { name: tool, arguments: args },
-        options.context
-      )
+  const result = useMcp
+    ? await mcpRpc(endpoint, "tools/call", { name: tool, arguments: args })
     : await restToolCall<unknown>(endpoint.url, tool, args, options.context);
   printJson(result, raw);
   // Same contract as `memory run`: the printed JSON stays parseable, but a

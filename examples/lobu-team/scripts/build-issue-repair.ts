@@ -3,8 +3,8 @@ import { fileURLToPath } from "node:url";
 import { issueRepairPrompt } from "../issue-repair.prompt";
 import type { HealthScope } from "../issue-tracker.reaction";
 
-/** Operator supplies live scope at installation. Bundled bytes contain no
- * build paths, secrets, or implicit tenant defaults. */
+/** Operator supplies live scope at installation; it overrides the module's
+ * HEALTH_SCOPE. Bundled bytes contain no build paths or secrets. */
 export async function buildIssueRepair(
   scope: HealthScope,
   entrypoint = fileURLToPath(

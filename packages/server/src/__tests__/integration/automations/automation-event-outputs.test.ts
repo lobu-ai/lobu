@@ -392,11 +392,14 @@ describe('Automation event outputs', () => {
       `
     ).toHaveLength(0);
 
+    // The observations were stored when the producer's run completed, after
+    // its window closed; a datetime `until` stops at its instant, so the
+    // consumer's range reaches through the rest of today.
     const triggerRead = (await api.knowledge.read({
       automation_id: consumerId,
       content_ids: [Number(observationTask.action_input.payload.eventId)],
       since: pending.windowStart.toISOString(),
-      until: pending.windowEnd.toISOString(),
+      until: 'today',
       limit: 25,
     })) as {
       content: Array<{ id: number }>;
@@ -410,7 +413,7 @@ describe('Automation event outputs', () => {
       automation_id: consumerId,
       content_ids: observations.map((item) => Number(item.id)),
       since: pending.windowStart.toISOString(),
-      until: pending.windowEnd.toISOString(),
+      until: 'today',
       limit: 1,
     })) as { content: Array<{ id: number }> };
     expect(

@@ -295,22 +295,28 @@ function resolveOperationReadiness(targets: ExecutionTarget[]): {
 const MEMBERSHIP_REASON =
 	"Executing operations requires workspace membership with write access. This caller is not a member of the organization.";
 
-function operationMatchesQuery(
-	operation: AvailableOperation & Record<string, unknown>,
-	queryTokens: string[],
-): boolean {
-	if (queryTokens.length === 0) return true;
-	const haystack = [
-		operation.connector_key,
-		operation.connector_name,
-		operation.operation_key,
-		operation.name,
-		operation.description ?? "",
-		JSON.stringify(operation.input_schema ?? {}),
-	]
-		.join(" ")
-		.toLocaleLowerCase();
-	return queryTokens.every((token) => haystack.includes(token));
+// Search only the public operation. A name match outranks descriptive prose,
+// which in turn outranks incidental JSON schema text. Keep substring recall.
+function operationRelevance(operation: AvailableOperation, tokens: string[]): number {
+	if (!tokens.length) return 0;
+	const names = [operation.connector_key, operation.connector_name, operation.operation_key, operation.name]
+		.join(" ").toLocaleLowerCase();
+	const words = names.split(/[^\p{L}\p{N}]+/u);
+	const description = operation.description?.toLocaleLowerCase() ?? "";
+	let schema: string | undefined;
+	let score = 0;
+	for (const token of tokens) {
+		if (words.includes(token)) score += 5;
+		else if (words.some((word) => word.startsWith(token))) score += 4;
+		else if (names.includes(token)) score += 3;
+		else if (description.includes(token)) score += 2;
+		else {
+			schema ??= JSON.stringify(operation.input_schema ?? {}).toLocaleLowerCase();
+			if (!schema.includes(token)) return -1;
+			score += 1;
+		}
+	}
+	return score;
 }
 
 function buildOperationNextAction(args: {
@@ -823,7 +829,7 @@ export async function handleListAvailable(
 		ownerSlug && baseUrl
 			? buildConnectionsUrl(ownerSlug, baseUrl, connectorKey)
 			: undefined;
-	const publicOperations = policyVisible
+	const matches = policyVisible
 		.map((operation) =>
 			buildAvailableOperation({
 				operation,
@@ -840,12 +846,24 @@ export async function handleListAvailable(
 				unreadableLimit,
 			}),
 		)
-		.filter((operation) => {
-			if (args.include_disconnected === false && !operation.executable) {
-				return false;
-			}
-			return operationMatchesQuery(operation, queryTokens);
-		});
+		.filter((op) => args.include_disconnected !== false || op.executable)
+		.map((op) => ({ op, score: operationRelevance(op, queryTokens) }))
+		.filter(({ score }) => score >= 0);
+
+	// Rank the full visible set once so offsets are stable across page sizes.
+	if (queryTokens.length) {
+		matches.sort((a, b) => b.score - a.score || Number(b.op.executable) - Number(a.op.executable));
+	} else if (args.include_disconnected === false && !catalogConnectorKey) {
+		// Interleave connected services while preserving each service's order.
+		const counts = new Map<string, number>();
+		for (const match of matches) {
+			const key = match.op.connector_key;
+			match.score = counts.get(key) ?? 0;
+			counts.set(key, match.score + 1);
+		}
+		matches.sort((a, b) => a.score - b.score);
+	}
+	const publicOperations = matches.map(({ op }) => op);
 
   const offset = args.offset ?? 0;
 	const limit = args.limit ?? 100;

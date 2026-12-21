@@ -6,6 +6,7 @@
 import { getDb } from '../../../db/client';
 import { notifyEventContentChanged } from '../../../events/emitter';
 import { parseJsonObject } from '@lobu/core';
+import { readAutomationFeedback } from '../../../utils/automation-feedback';
 import { ToolUserError } from '../../../utils/errors';
 import type { ToolContext } from '../../registry';
 import type { ManageAutomationsArgs, ManageAutomationsResult } from '../manage_automations';
@@ -213,56 +214,15 @@ export async function handleGetFeedback(
 ): Promise<ManageAutomationsResult> {
   if (!args.automation_id) throw new ToolUserError('automation_id is required', 400);
 
-  const sql = getDb();
-  const automationId = Number(args.automation_id);
-  const limit = args.limit ?? 50;
-
-  // Scope to the caller's current org so a member of org A can't enumerate feedback for an automation
-  // in org B by passing its automation_id. Correction-events (P1): read from the events spine
-  // (semantic_type='correction'); the feedback id is the event id for current rows,
-  // or recovered from origin_id 'wwff_<id>' for historical (pre-3b) rows.
-  // created_by is the author user id, or NULL once that user is deleted (events.created_by FK
-  // SET NULL) — the dangling-id automation the retired table had is intentionally not reproduced.
-  const feedback = args.run_id
-    ? await sql`
-        SELECT COALESCE((substring(e.origin_id from 6))::bigint, e.id) AS id,
-               e.run_id,
-               e.metadata->>'field_path' AS field_path, e.metadata->>'mutation' AS mutation,
-               e.metadata->'corrected_value' AS corrected_value, e.metadata->>'note' AS note,
-               e.created_by, e.created_at,
-               (w.approved_input->>'window_start')::timestamptz AS window_start,
-               (w.approved_input->>'window_end')::timestamptz AS window_end
-        FROM events e
-        LEFT JOIN runs w ON w.id = e.run_id
-        WHERE e.semantic_type = 'correction'
-          AND (e.metadata->>'automation_id')::bigint = ${automationId}
-          AND e.run_id = ${args.run_id}
-          AND e.organization_id = ${ctx.organizationId}
-        ORDER BY e.created_at DESC
-        LIMIT ${limit}
-      `
-    : await sql`
-        SELECT COALESCE((substring(e.origin_id from 6))::bigint, e.id) AS id,
-               e.run_id,
-               e.metadata->>'field_path' AS field_path, e.metadata->>'mutation' AS mutation,
-               e.metadata->'corrected_value' AS corrected_value, e.metadata->>'note' AS note,
-               e.created_by, e.created_at,
-               (w.approved_input->>'window_start')::timestamptz AS window_start,
-               (w.approved_input->>'window_end')::timestamptz AS window_end
-        FROM events e
-        LEFT JOIN runs w ON w.id = e.run_id
-        WHERE e.semantic_type = 'correction'
-          AND (e.metadata->>'automation_id')::bigint = ${automationId}
-          AND e.organization_id = ${ctx.organizationId}
-        ORDER BY e.created_at DESC
-        LIMIT ${limit}
-      `;
-
+  const feedback = await readAutomationFeedback(
+    ctx.organizationId, Number(args.automation_id), args.limit ?? 50, args.run_id
+  );
   return {
     action: 'get_feedback',
     automation_id: args.automation_id,
     feedback: feedback.map((row) => ({
-      id: Number(row.id),
+      // Only the historical mirror used wwff_<sequence> as the feedback id.
+      id: Number(/^wwff_([0-9]+)$/.exec(row.origin_id ?? '')?.[1] ?? row.id),
       run_id: Number(row.run_id),
       field_path: row.field_path as string,
       mutation: row.mutation as 'set' | 'remove' | 'add',

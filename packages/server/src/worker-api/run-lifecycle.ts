@@ -24,7 +24,7 @@ import type {
 	StreamBatch,
 } from "@lobu/core/contracts/worker/protocol";
 import { ContentItemSchema, FeedSourceAckSchema, HeartbeatRequestSchema } from "@lobu/core/contracts/worker/protocol";
-import { toToolErrorCode } from "@lobu/core";
+import { type AgentErrorCode, classifyErrorMessage, toAgentErrorCode, toToolErrorCode } from "@lobu/core";
 import { Value } from "@sinclair/typebox/value";
 import type { Context } from "hono";
 import {
@@ -87,7 +87,7 @@ import { operationFailureMessage, recordOperationFailure } from "../runs/operati
 import { recordSyncFailure, type SyncFailure } from "../runs/sync-failure";
 import { getLocalActionOutputFiles } from "../operations/connector-operations";
 import { reconcileConnectorRelationshipClaims } from "../utils/relationship-claims";
-import { stripNul, stripNulDeep } from "../utils/strip-nul";
+import { toPgText, toPgTextDeep } from "../utils/pg-text";
 import {
 	isBrowserConnectorKey,
 	sanitizeBrowserActionOutput,
@@ -357,7 +357,7 @@ async function persistSyncAuthUpdate(
 					orgId: connection.organization_id,
 					connectionId,
 					connectorKey: connection.connector_key,
-					authProfileSlug: authProfile.slug,
+					authProfile: { slug: authProfile.slug, kind: authProfile.profile_kind },
 				};
 			}
 		} else if (authProfile?.profile_kind === "interactive") {
@@ -1215,7 +1215,7 @@ export async function streamContent(c: Context<{ Bindings: Env }>) {
 		// Item payloads go through insertEvent which already sanitizes; the
 		// checkpoint writes below are raw sql.json, so strip it here.
 		if (batch.checkpoint) {
-			batch.checkpoint = stripNulDeep(batch.checkpoint) as Record<
+			batch.checkpoint = toPgTextDeep(batch.checkpoint) as Record<
 				string,
 				unknown
 			>;
@@ -1332,7 +1332,7 @@ export async function streamContent(c: Context<{ Bindings: Env }>) {
 			// rejected_items details. Keep the diagnosis where it is still complete;
 			// failed completion carries this same error into the feed's last_error.
 			const compact = (value: string, limit: number) =>
-				stripNul(browserRun ? sanitizeBrowserText(value) ?? "" : value)
+				toPgText(browserRun ? sanitizeBrowserText(value) ?? "" : value)
 					.replace(/\s+/g, " ")
 					.trim().slice(0, limit);
 			const details = rejectedItems.slice(0, 5).map(({ id, errors }) =>
@@ -1436,24 +1436,29 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 		// the raw subprocess stdout tail and error_message its failure text, so
 		// both carry whatever bytes the OS shell emitted.
 		if (req.checkpoint) {
-			req.checkpoint = stripNulDeep(req.checkpoint) as Record<string, unknown>;
+			req.checkpoint = toPgTextDeep(req.checkpoint) as Record<string, unknown>;
 		}
 		if (req.checkpoint?.source_ack != null && !Value.Check(FeedSourceAckSchema, req.checkpoint.source_ack)) {
 			return c.json({ error: "Invalid source acknowledgment checkpoint" }, 400);
 		}
 		if (req.auth_update) {
-			req.auth_update = stripNulDeep(req.auth_update) as Record<
+			req.auth_update = toPgTextDeep(req.auth_update) as Record<
 				string,
 				unknown
 			>;
 		}
-		if (req.error_message) req.error_message = stripNul(req.error_message);
+		if (req.error_message) req.error_message = toPgText(req.error_message);
 		const dependencyUnavailable =
 			req.status === "failed"
 				? parseDependencyUnavailableError(req.error_message)
 				: null;
 		if (dependencyUnavailable) req.error_message = dependencyUnavailable.message;
-		if (req.output_tail) req.output_tail = stripNul(req.output_tail);
+		// The failure's typed code: a dependency marker's, else the worker's.
+		const failureCode =
+			req.status === "failed"
+				? (dependencyUnavailable?.code ?? toToolErrorCode(req.error_code) ?? null)
+				: null;
+		if (req.output_tail) req.output_tail = toPgText(req.output_tail);
 
 		const denied = await authorizeRunForWorker(c, req.run_id, req.worker_id);
 		if (denied) return denied;
@@ -1518,7 +1523,15 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 	          output_tail = ${req.output_tail ?? null},
 	          exit_code = ${req.exit_code ?? null},
 	          exit_signal = ${req.exit_signal ?? null},
-	          exit_reason = ${req.exit_reason ?? null}`
+	          exit_reason = ${req.exit_reason ?? null}${
+							failureCode
+								? tx`,
+	          -- Typed only when the worker's failure is the error this run records.
+	          run_metadata = CASE WHEN error_message IS NULL
+	                         THEN COALESCE(run_metadata, '{}'::jsonb) || ${tx.json({ error_code: failureCode })}::jsonb
+	                         ELSE run_metadata END`
+								: tx``
+						}`
 						: tx`,
 	          items_collected = ${req.items_collected ?? 0},
 	          error_message = ${req.error_message ?? null},${dryGuardedCheckpoint}`,
@@ -1534,6 +1547,10 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 
 			if (updatedRuns.length === 0) return null;
 			const recordedError = updatedRuns[0].error_message;
+			// The code describes the worker's failure, so it is stored only when
+			// that failure is the recorded error (a batch rejection /stream
+			// recorded first outranks it, and carries no code).
+			const recordedCode = recordedError === (req.error_message ?? null) ? failureCode : null;
 
 			// Update the feed's sync state
 			const runRows = updatedRuns;
@@ -1604,6 +1621,7 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 					await tx`
 	          UPDATE feeds
 	          SET last_error = ${recordedError},
+	              last_error_code = ${recordedCode},
 	              next_run_at = ${
 									schedule
 										? tx`${nextRun}::timestamptz`
@@ -1618,6 +1636,7 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 					recordedFailure = await applyFeedSyncFailure(tx, {
 						feedId,
 						errorMessage: recordedError,
+						errorCode: recordedCode,
 						runId: req.run_id,
 					});
 				} else {
@@ -1628,6 +1647,7 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 	        SET last_sync_at = current_timestamp,
 	            last_sync_status = 'success',
 	            last_error = NULL,
+	            last_error_code = NULL,
 	            consecutive_failures = 0,
 	            first_failure_at = NULL,
 	            items_collected = items_collected + ${req.items_collected ?? 0},
@@ -1855,9 +1875,9 @@ export async function completeAutomationRun(c: Context<{ Bindings: Env }>) {
 	// (0x00) that Postgres rejects (see streamContent). Strip once here: these
 	// two feed every downstream write — output_tail, the resume nudge's tail,
 	// error_message, and the completion lifecycle event.
-	if (typeof body.error === "string") body.error = stripNul(body.error);
+	if (typeof body.error === "string") body.error = toPgText(body.error);
 	const hasError = typeof body.error === "string" && body.error.trim() !== "";
-	const output = typeof body.output === "string" ? stripNul(body.output) : "";
+	const output = typeof body.output === "string" ? toPgText(body.output) : "";
 	const durationMs =
 		typeof body.duration_ms === "number" && Number.isFinite(body.duration_ms)
 			? Math.max(0, Math.floor(body.duration_ms))
@@ -1868,14 +1888,18 @@ export async function completeAutomationRun(c: Context<{ Bindings: Env }>) {
 	// advancing `next_run_at` twice and skipping a window.
 	// The stdout tail is stashed for diagnosis (why didn't the agent call
 	// complete_window?); the worker redacts before sending.
-	const failRun = async (reason: string): Promise<boolean> => {
+	// A code the device's agent adapter reported by type decides the outcome
+	// over its wording, as a cloud run's does (markAutomationRunFailed).
+	const failRun = async (reason: string, errorCode?: AgentErrorCode): Promise<boolean> => {
 		const transitioned = await sql.begin(async (tx) => {
 			const failedRows = (await tx`
         UPDATE runs
         SET status = 'failed',
-            outcome = ${classifyRunOutcome({ status: "failed", errorMessage: reason })},
+            outcome = ${classifyRunOutcome({ status: "failed", errorCode, errorMessage: reason })},
             completed_at = current_timestamp,
             error_message = ${reason},
+            run_metadata = CASE WHEN ${errorCode ?? null}::text IS NULL THEN run_metadata
+              ELSE COALESCE(run_metadata, '{}'::jsonb) || jsonb_build_object('error_code', ${errorCode ?? null}::text) END,
             output_tail = ${output ? output.slice(-2000) : null},
             exit_code = ${body.exit_code ?? null},
             exit_signal = ${body.exit_signal ?? null},
@@ -1941,7 +1965,10 @@ export async function completeAutomationRun(c: Context<{ Bindings: Env }>) {
 	};
 
 	if (hasError) {
-		const transitioned = await failRun(body.error as string);
+		// Older device reports only carry the CLI error. Persist the decision
+		// here so the scheduler never has to reinterpret a provider message.
+		const reason = body.error as string;
+		const transitioned = await failRun(reason, toAgentErrorCode(body.error_code) ?? classifyErrorMessage(reason));
 		if (!transitioned) {
 			const finalRows = (await sql`
         SELECT status FROM runs WHERE id = ${runId} LIMIT 1
@@ -2376,7 +2403,7 @@ export async function completeEmbeddings(c: Context<{ Bindings: Env }>) {
 
 		const sql = getDb();
 		// Worker-reported text, so strip NUL first (see streamContent).
-		const workerError = req.error_message ? stripNul(req.error_message) : undefined;
+		const workerError = req.error_message ? toPgText(req.error_message) : undefined;
 
 		if (!req.embeddings || req.embeddings.length === 0) {
 			if (workerError) {
@@ -2555,8 +2582,8 @@ export async function completeAuthRun(c: Context<{ Bindings: Env }>) {
 		// Strip NUL (0x00) from the worker-reported exit diagnostics before they
 		// hit Postgres (see streamContent): output_tail is the raw subprocess
 		// stdout tail and error_message its failure text.
-		if (req.error_message) req.error_message = stripNul(req.error_message);
-		if (req.output_tail) req.output_tail = stripNul(req.output_tail);
+		if (req.error_message) req.error_message = toPgText(req.error_message);
+		if (req.output_tail) req.output_tail = toPgText(req.output_tail);
 
 		// Ownership gate — a worker can only finalize runs it claimed. Mirrors the
 		// other /complete handlers. Without it a leaked worker token could finalize
@@ -2696,12 +2723,12 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 		// subprocess bytes, so both the jsonb action_output and the text
 		// error_message can arrive with a NUL an OS shell emitted.
 		if (req.action_output) {
-			req.action_output = stripNulDeep(req.action_output) as Record<
+			req.action_output = toPgTextDeep(req.action_output) as Record<
 				string,
 				unknown
 			>;
 		}
-		if (req.error_message) req.error_message = stripNul(req.error_message);
+		if (req.error_message) req.error_message = toPgText(req.error_message);
 		// Only a failure carries a code, and only one the catalog knows: a worker
 		// on a newer catalog must not fail its own completion over it.
 		let errorCode = req.status === "failed" ? toToolErrorCode(req.error_code) : undefined;
@@ -2855,8 +2882,10 @@ export async function completeActionRun(c: Context<{ Bindings: Env }>) {
 		publishedActionArtifactIds = [];
 		const organizationId = (updatedRuns[0] as any)?.organization_id;
 
+		// Content was invalidated by the card supersede, which named the card on
+		// commit; an unnamed content key here would re-read every open event page.
 		if (organizationId) {
-			emit(organizationId, { keys: ["contents-filtered", "notifications"] });
+			emit(organizationId, { keys: ["notifications"] });
 		}
 
 		if (req.status === "success") logger.info(

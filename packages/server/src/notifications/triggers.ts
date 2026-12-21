@@ -18,13 +18,10 @@ import type { ActionOrigin } from "./action-card-state";
 import { createNotificationForUsers, getOrgSlug } from "./service";
 import { resolveRunDeciderUserId } from "../tools/admin/run-decider";
 
-/**
- * Notification content minus the org id and delivery scope (the dispatch
- * helpers stamp both).
- */
+/** Notification content minus the org id (the dispatch helpers stamp it). */
 type OrgNotification = Omit<
 	Parameters<typeof createNotificationForUsers>[1],
-	"organizationId" | "deliveryScope"
+	"organizationId"
 >;
 
 type FieldChangeApprovalDetails = {
@@ -415,9 +412,8 @@ async function getOrgAdminUserIds(organizationId: string, sql: DbClient = getDb(
  * what varies is recipient resolution — admins (with the org slug fetched for
  * URL building) vs an explicit user — kept explicit per trigger.
  *
- * Every trigger addresses specific people, so delivery is always targeted: it
- * reaches their inbox, an owner DM, or an explicit chat origin, never every
- * channel bound to the org's agents. See CreateNotificationParams.deliveryScope.
+ * Every trigger addresses specific people: it reaches their inbox, an owner
+ * DM, or an explicit chat origin. See resolveNotificationDeliveryPlan.
  */
 async function sendNotification(
 	orgId: string,
@@ -428,7 +424,6 @@ async function sendNotification(
 	await createNotificationForUsers(userIds, {
 		organizationId: orgId,
 		...notification,
-		deliveryScope: "targeted",
 	}, transaction);
 	if (!transaction) emit(orgId, { keys: ["notifications", "notifications-unread-count"] });
 }
@@ -481,6 +476,8 @@ export type ActionApprovalNotificationContext = Pick<Parameters<typeof notifyAct
 	"connectionId" | "channelId" | "teamId" | "requesterUserId" | "mcpActivity" | "actionOrigin">;
 
 export async function notifyActionApprovalNeeded(params: {
+	/** A private decision goes to the verified connection owner alone. */
+	exclusiveOwner?: string;
 	orgId: string;
 	runId: number;
 	actionKey: string;
@@ -528,7 +525,7 @@ export async function notifyActionApprovalNeeded(params: {
 		params.runId,
 		params.orgId,
 	);
-	await notifyOrgAdmins(params.orgId, (orgSlug) => {
+	const build = (orgSlug: string | null): OrgNotification => {
 		// Run-scoped, via the shared permalink resolver — same reasoning as the
 		// approval_url: the pending event is superseded on approve→complete, but the
 		// run link stays valid across the chain. (baseUrl omitted → relative link,
@@ -563,10 +560,11 @@ export async function notifyActionApprovalNeeded(params: {
 			resourceType: "event",
 			resourceId: String(params.eventId),
 			resourceUrl,
-			connectionId: params.connectionId,
-			channelId: params.channelId,
-			teamId: params.teamId,
-			ownerUserId: resolveApprovalDmTarget(params),
+			// With no linked owner DM, leave the decision in the owner's inbox.
+			connectionId: params.exclusiveOwner ? undefined : params.connectionId,
+			channelId: params.exclusiveOwner ? undefined : params.channelId,
+			teamId: params.exclusiveOwner ? undefined : params.teamId,
+			ownerUserId: params.exclusiveOwner ?? resolveApprovalDmTarget(params),
 			// A run persisted before the activity carried its owner reloads
 			// without one; the verified requester made that MCP call.
 			mcpActivity: params.mcpActivity
@@ -577,7 +575,13 @@ export async function notifyActionApprovalNeeded(params: {
 				: params.mcpActivity,
 			actionOrigin: params.actionOrigin,
 		};
-	}, transaction, deciderUserId);
+	};
+	if (params.exclusiveOwner) {
+		if (deciderUserId !== params.exclusiveOwner) throw new Error("Connection owner changed during review");
+		await sendNotification(params.orgId, [deciderUserId], build(await getOrgSlug(params.orgId, transaction)), transaction);
+	} else {
+		await notifyOrgAdmins(params.orgId, build, transaction, deciderUserId);
+	}
 }
 
 /** Deep-link into a single connection (settings / re-auth), not the connectors list. */
@@ -707,24 +711,30 @@ export async function notifyBrowserAuthExpired(params: {
 	connectionId: number;
 	connectorKey: string;
 	/**
-	 * Set for custom connectors that store a `browser_session` auth profile.
-	 * Omitted for extension-scrape connectors
-	 * (e.g. Revolut, LinkedIn) that reuse the live browser session and have no
-	 * stored auth profile — those just need the user to re-login on the site.
+	 * The stored credential the user renews: a cookie `browser_session`, an
+	 * API key (`env`), or an account grant (`oauth_account`). Omitted for
+	 * connectors that reuse the live session in the paired browser (e.g.
+	 * Revolut, LinkedIn) — those just need the user to re-login on the site.
 	 */
-	authProfileSlug?: string | null;
+	authProfile?: { slug: string; kind: string } | null;
 }, transaction?: DbClient): Promise<void> {
+	const profile = params.authProfile;
+	const fix = !profile
+		? `Open ${params.connectorKey} in the browser where your Lobu Chrome extension runs and sign in.`
+		: profile.kind === "oauth_account"
+			? `Reconnect the ${params.connectorKey} account from this connection.`
+			: `Refresh auth profile ${profile.slug} using the connector’s authorization instructions.`;
 	await notifyOrgAdmins(params.orgId, (orgSlug) => ({
 		type: "browser_auth_expired",
 		title: `${params.connectorKey} needs sign-in`,
-		body: "Syncing has stopped until the session is renewed.",
+		body: "Syncing has stopped until its sign-in is renewed.",
 		semanticType: BROWSER_SESSION_EXPIRED_KIND,
 		payloadData: {
 			connector: params.connectorKey,
-			status: "Session expired — syncing stopped",
-			fix: params.authProfileSlug
-				? `Refresh auth profile ${params.authProfileSlug} using the connector’s authorization instructions.`
-				: `Open ${params.connectorKey} in the browser where your Lobu Chrome extension runs and sign in.`,
+			status: !profile || profile.kind === "browser_session"
+				? "Session expired — syncing stopped"
+				: "Sign-in rejected — syncing stopped",
+			fix,
 		},
 		resourceType: "connection",
 		resourceId: String(params.connectionId),

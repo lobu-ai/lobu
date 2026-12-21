@@ -30,12 +30,13 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
-import { PROVIDER_BALANCE_EXHAUSTED } from '@lobu/core';
+import { type AgentErrorCode, PROVIDER_BALANCE_EXHAUSTED } from '@lobu/core';
 import {
   type AgentKind,
   type AgentSpec,
   buildDeviceAutomationPrompt,
   DEVICE_AGENT_SPECS_BY_KIND,
+  type DeviceRunLobuAccess,
 } from '@lobu/core/contracts/worker/device-automation';
 import type {
   AutomationPollPayload,
@@ -64,6 +65,7 @@ import {
 import {
   AcpTranscript,
   type AcpAgentKind,
+  acpLobuMcpServerName,
   type AutomationAcpAdapters,
   runAcpTurn,
 } from './automation-acp.js';
@@ -163,6 +165,8 @@ export interface ExecutorResult {
   exitCode: number | null;
   exitSignal: string | null;
   exitReason: WorkerExitReason;
+  /** The provider fault the agent's adapter reported by type, behind `error`. */
+  errorCode?: AgentErrorCode;
   durationMs: number;
   /** Present for an ACP turn; cumulative across finalize rounds. */
   transcriptJsonl?: string;
@@ -815,15 +819,20 @@ export async function executeAutomationRun(
           durationMs: 0,
         };
       }
-      let prompt = buildDeviceAutomationPrompt(payload, runId);
-      if (finalizeNudge && finalizeNudge !== '') {
-        prompt += `\n\n---\nFINALIZE NUDGE (prior attempt did not complete the window):\n${finalizeNudge}\n`;
-      }
+      // The contract names the Lobu path the chosen route really has: an ACP
+      // session gets the run's own MCP server, and its shell `lobu` would act
+      // as the person; the interactive helper rewrites the CLI wording.
+      const promptFor = (access: DeviceRunLobuAccess): string => {
+        const prompt = buildDeviceAutomationPrompt(payload, runId, access);
+        return finalizeNudge && finalizeNudge !== ''
+          ? `${prompt}\n\n---\nFINALIZE NUDGE (prior attempt did not complete the window):\n${finalizeNudge}\n`
+          : prompt;
+      };
       if (selectedSession && agentSession && executionRoute !== 'subprocess') {
         const handoff = await handoffToInteractiveSession({
           session: selectedSession,
           runId,
-          prompt,
+          prompt: promptFor({ kind: 'cli' }),
           token: agentSession.token,
           memoryUrl: agentSession.mcp_url,
           timeoutMs,
@@ -903,7 +912,7 @@ export async function executeAutomationRun(
           agentKind: spec.kind as AcpAgentKind,
           adapter: acpAdapter,
           cwd: process.cwd(),
-          prompt,
+          prompt: promptFor({ kind: 'run-mcp', server: acpLobuMcpServerName(acpAdapter) }),
           mcp: { url: agentSession.mcp_url, bearer: agentSession.token },
           ...(acpSessionId ? { resumeSessionId: acpSessionId } : {}),
           ...(spec.kind === 'claude-code' && executionConfig?.permission_mode
@@ -932,7 +941,7 @@ export async function executeAutomationRun(
       }
       return runCli(
         spec,
-        prompt,
+        promptFor({ kind: 'cli' }),
         payload.automation.execution_config,
         resolveDeviceAgentRunAccess(
           payload.context.agent_session,
@@ -1065,6 +1074,7 @@ export async function deliverExitReport(
         exit_code: result.exitCode,
         exit_signal: result.exitSignal,
         exit_reason: result.exitReason,
+        error_code: result.errorCode,
         finalize_attempt: finalizeAttempt,
       });
     } catch (err) {

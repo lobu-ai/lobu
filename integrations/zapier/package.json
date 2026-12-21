@@ -1,0 +1,20 @@
+{
+  "name": "lobu-zapier",
+  "version": "1.0.0",
+  "description": "Save and find Lobu memories from Zapier.",
+  "private": true,
+  "type": "module",
+  "exports": "./dist/index.js",
+  "scripts": {
+    "_zapier-build": "rm -rf dist && tsc",
+    "test": "tsc --noEmit -p tsconfig.test.json && vitest --run"
+  },
+  "dependencies": {
+    "zapier-platform-core": "19.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "^5.8.3",
+    "vitest": "4.1.11"
+  }
+}

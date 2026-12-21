@@ -40,7 +40,7 @@ import {
   getNormalizedScoreContentCount,
 } from '../../utils/content-scoring';
 import { searchContentByText } from '../../utils/content-search';
-import { parseDateAlias, toEndOfDay } from '../../utils/date-aliases';
+import { parseDateAlias, parseUntilDate } from '../../utils/date-aliases';
 import logger from '../../utils/logger';
 import { requireOrgReadAccess, requireReadAccess } from '../../utils/organization-access';
 import { resolvePublicGatewayUrl } from '../../utils/public-origin';
@@ -64,7 +64,13 @@ import {
   hydrateToolInvocationRequests,
   refreshEventArtifactDownloadUrls,
 } from './render';
-import { GetContentSchema, type GetContentArgs, getIncludeSupersededValidationErrors } from './schema';
+import {
+  GetContentSchema,
+  type GetContentArgs,
+  getIncludeSupersededValidationErrors,
+  getListingOnlyErrors,
+  getRelevanceSearchErrors,
+} from './schema';
 import type { ContentRow, GetContentResult, IdRow, ReadKnowledgeItem } from './types';
 import { handleAutomationMode } from './automation-mode';
 import { readAutomationChanges } from './changes';
@@ -283,6 +289,11 @@ async function getContentImpl(
   const sql = getDb();
   const baseUrl = getPublicWebUrl(ctx.requestUrl, ctx.baseUrl);
 
+  const argumentErrors = [...getListingOnlyErrors(args), ...getRelevanceSearchErrors(args)];
+  if (argumentErrors.length > 0) {
+    throw new ToolUserError(argumentErrors.join(' '), 400);
+  }
+
   const pendingOnly = args.indexing_status === 'pending';
   if (pendingOnly) {
     validatePendingRead(args);
@@ -491,7 +502,7 @@ async function getContentImpl(
 
     const entityId = args.entity_id;
     const sinceDate = args.since ? parseDateAlias(args.since).date : null;
-    const untilDate = args.until ? toEndOfDay(parseDateAlias(args.until).date) : null;
+    const untilDate = args.until ? parseUntilDate(args.until) : null;
 
     // Run org-slug lookup and entity-info lookup in parallel — they're
     // independent and on a high-RTT DB the serial form pays the round-trip
@@ -606,17 +617,22 @@ async function getContentImpl(
     // 0. If content_ids provided -> simple direct query by IDs (bypasses other filters except entity_id)
     // 1. If search query provided -> searchContentByText (chronological feed when sort_by=date+desc)
     // 2. If no query + sort_by=score -> use getNormalizedScoreContent
-    // 3. If no query + sort_by=date -> use searchContentByText with date sorting
+    // 3. If no query + sort_by=date|created -> use searchContentByText's listing
+    //    (date: occurrence time, created: stored time)
     let rawContent: ContentRow[];
     // Exact-id and include_superseded reads always count; automation mode
     // handles its totals separately.
     let total: number | null;
-    const includeTotal = args.include_total !== false;
+    // Listings and date-sorted searches count only on request: the exact
+    // count reads every match, and `page.has_more` already answers "is there
+    // more". A relevance search never counts; validation refused the flag.
+    const includeTotal = args.include_total === true;
     // Distinct-lineage count from the content_ids branch (one requested id can
     // resolve to a whole supersede chain). Surfaced as `chain_total` so callers
     // can distinguish "how many rows" (`total`) from "how many things I asked
     // resolved to" (`chain_total`).
     let chainTotal: number | undefined;
+    let partialRecall = false;
     let pageInfo: GetContentResult['page'] = {
       limit,
       offset,
@@ -769,6 +785,16 @@ async function getContentImpl(
     } else {
       logger.info(`[get_content] ${args.query ? 'Search query provided' : 'Listing content'}`);
 
+      // A workspace relevance search ranks a bounded candidate pool (the one
+      // search_memory reads) instead of every match in the workspace, so its
+      // cost does not grow with history. Every page of the read takes the same
+      // pool, and every filter below applies inside it. Entity and agent
+      // searches keep their exact ranking; none of them counts.
+      const rankedFromPool =
+        !!args.query &&
+        (args.sort_by ?? 'score') === 'score' &&
+        entityId == null &&
+        !args.agent_id;
       const searchOptions = {
         entity_id: args.entity_id,
         organization_id: ctx.organizationId,
@@ -827,12 +853,55 @@ async function getContentImpl(
         after_occurred_at: args.after_occurred_at,
         after_id: args.after_id,
         ...(!includeTotal && { include_total: false }),
+        ...(rankedFromPool && { approximate_candidate_search: true }),
         signal: ctx.abortSignal,
+      };
+
+      // The substring arm of a bounded search can be skipped under load. The
+      // keyword and vector arms still rank what they found, so their rows are
+      // returned with a hint. Only an empty answer is refused: it cannot tell
+      // "no match" from "the arm that would have matched did not run".
+      const incompleteSearch = () =>
+        new ToolUserError(
+          'Search retrieval was incomplete. Retry shortly.',
+          503,
+          'UPSTREAM_UNAVAILABLE'
+        );
+      // A token caller (an agent or the SDK) reads the hint and can retry the
+      // page. The web feed pages by offset and shows no partial state, so a
+      // session or anonymous read keeps the retryable failure: paging on from
+      // a partial page would skip the rows the skipped arm later returns.
+      const acceptsPartial = ctx.tokenType === 'oauth' || ctx.tokenType === 'pat';
+      const read = async (query: string | null, options: typeof searchOptions) => {
+        const pending = ctx.pendingKnowledgeSearches;
+        if (!pending || !rankedFromPool) return searchContentByText(query, options, env);
+        // All calls in a query_sdk script share one lifetime. Key the actual
+        // search after authorization, including workspace, visibility, filters
+        // and pagination. Never reuse a completed read, even on failure.
+        const key = JSON.stringify([query, options]);
+        const existing = pending.get(key);
+        if (existing) return structuredClone(await existing);
+        const request = searchContentByText(query, options, env);
+        pending.set(key, request);
+        try {
+          return await request;
+        } finally {
+          pending.delete(key);
+        }
+      };
+      const search = async (query: string | null, options = searchOptions) => {
+        const result = await read(query, options);
+        if (result.partial_recall) {
+          if (!acceptsPartial) throw incompleteSearch();
+          partialRecall = true;
+        }
+        return result;
       };
 
       // Primary single-query search. A capable agent already phrases its own
       // search query, so this is the path the vast majority of calls take.
-      const result = await searchContentByText(args.query ?? null, searchOptions, env);
+      const result = await search(args.query ?? null);
+      if (partialRecall && result.content.length === 0) throw incompleteSearch();
       rawContent = result.content;
       total = result.total;
       pageInfo = result.page;
@@ -884,7 +953,7 @@ async function getContentImpl(
         // and deep pages must not be reported as exhausted.
         let poolTruncated = false;
         for (const variant of variants) {
-          const variantResult = await searchContentByText(variant, fusionOptions, env);
+          const variantResult = await search(variant, fusionOptions);
           fuseInto(variantResult.content);
           poolTruncated ||= variantResult.content.length >= fetchLimit;
         }
@@ -893,10 +962,9 @@ async function getContentImpl(
 
         // The caller's limit pages out of the FUSED ranking (offset is 0 here).
         rawContent = ranked.slice(0, limit);
-        // The fused pool is a bounded set the request already holds, so its
-        // size costs nothing; still honor the opt-out so `total` keeps one
-        // meaning per request shape.
-        total = includeTotal ? ranked.length : null;
+        // A relevance search reports no total, rewritten or not.
+        total = null;
+        if (partialRecall && ranked.length === 0) throw incompleteSearch();
         pageInfo = { limit, offset: 0, has_more: poolTruncated || ranked.length > limit };
       }
     }
@@ -929,6 +997,7 @@ async function getContentImpl(
       baseUrl,
       includePrivateAttribution: ctx.memberRole != null,
       readRestrictions,
+      excludeOperationalTrail,
       ...(pendingOnly && { indexingStatus: 'pending' }),
     });
     refreshEventArtifactDownloadUrls({
@@ -959,6 +1028,10 @@ async function getContentImpl(
     // skill bodies gets the full proposal back from its run.
     await revealSkillApprovalProposals(sql, ctx, contentItems);
     await stampPendingProposalCounts(sql, ctx.organizationId, contentItems);
+
+    // A partial page never claims to be the last one: the skipped arm may hold
+    // further matches. The hint tells the caller to retry this page first.
+    if (partialRecall) pageInfo = { ...pageInfo, has_more: true };
 
     const result: GetContentResult = {
       content: contentItems,
@@ -1026,6 +1099,13 @@ async function getContentImpl(
       if (pageInfo.has_more) hints.push('More results available.');
     } else if (offset + contentItems.length < total) {
       hints.push(`${total - (offset + contentItems.length)} more results available.`);
+    }
+    if (partialRecall) {
+      // The skipped substring scan is capped per statement, so a shorter
+      // window is what lets it finish when a plain retry stays partial.
+      hints.push(
+        'Search was partial: some matches may be missing. Retry this page before reading the next one; if it stays partial, narrow the time window with since/until or read the range in smaller intervals.'
+      );
     }
     if (result.entity_summary) {
       hints.push(`Results span ${result.entity_summary.length} entities. Use entity_id to focus.`);

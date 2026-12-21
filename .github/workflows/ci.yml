@@ -91,6 +91,7 @@ jobs:
       packages: ${{ steps.filter.outputs.packages }}
       frontend: ${{ steps.filter.outputs.frontend }}
       chromeExt: ${{ steps.filter.outputs.chromeExt }}
+      tooling: ${{ steps.filter.outputs.tooling }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -143,7 +144,9 @@ jobs:
   # cherry-picked subset that used to live here).
   unit:
     needs: [check-author, paths]
-    if: needs.paths.outputs.packages == 'true'
+    # `tooling` alone (review, land, ui-review scripts) still runs this job:
+    # `bun test scripts` below is where those scripts' own tests live.
+    if: needs.paths.outputs.packages == 'true' || needs.paths.outputs.tooling == 'true'
     runs-on: ${{ needs.check-author.outputs.runner }}
     timeout-minutes: 15
     steps:

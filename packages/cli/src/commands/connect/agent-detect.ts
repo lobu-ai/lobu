@@ -89,6 +89,12 @@ const AGENT_PROBES: AgentProbe[] = [
     detect: () => null,
   },
   {
+    id: "gemini",
+    name: "Gemini",
+    kind: "manual",
+    detect: () => null,
+  },
+  {
     id: "claude-desktop",
     name: "Claude Desktop",
     kind: "manual",

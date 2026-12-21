@@ -31,6 +31,7 @@ import { startOtelWorker, startTestCollector, unusedLoopbackPort, type Transport
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as db from '../../db/client';
 import { ApiKeyProviderModule } from '../../gateway/auth/api-key-provider-module';
+import { ApiPlatform } from '../../gateway/api/platform';
 import type { AuthProfilesManager } from '../../gateway/auth/settings/auth-profiles-manager';
 import { ChatGPTOAuthModule } from '../../gateway/auth/chatgpt/chatgpt-oauth-module';
 import { ChatResponseBridge } from '../../gateway/connections/chat-response-bridge';
@@ -41,6 +42,7 @@ import { type AssembledChatBridge, startAssembledChatBridge, waitFor } from '../
 import { resetRateLimiterForTests } from '../../utils/rate-limiter';
 import { __resetPublicOriginCachesForTests } from '../../utils/public-origin';
 import { createTestAutomationSubscription } from '../setup/automation-subscriptions';
+import { buildDispatchMessage } from '../../automations/automation';
 import { createInteractionRoutes } from '../../gateway/routes/internal/interactions';
 import { enqueueAgentTurn,
   cancelAgentTurn,
@@ -50,12 +52,19 @@ import { generateDeploymentName } from '../../gateway/orchestration/deployment-i
 import { intervals } from '../../config/intervals';
 import { chatTurnAccessInstructions, chatTurnAccessOf, chatTurnSender, chatTurnSenderContext, chatTurnUnlinkedSenderContext } from '../../gateway/orchestration/chat-turn-actor';
 import { decideDeviceAccess } from '../../authz/device-access';
-import { runWakeAgentTask } from '../../scheduled/jobs';
+import { runWakeAgentTask, type WakeAgentTaskPayload } from '../../scheduled/jobs';
+import { registerScheduledJobsTicker } from '../../scheduled/scheduled-jobs-service';
+import { WAKE_AGENT_TASK } from '../../scheduled/task-definitions';
+import { TaskScheduler } from '../../scheduled/task-scheduler';
+import { ConversationStateStore } from '../../gateway/connections/conversation-state-store';
+import { QueueProducer } from '../../gateway/infrastructure/queue/queue-producer';
+import { SessionManager, StateAdapterSessionStore } from '../../gateway/services/session-manager';
 import { manageSchedules } from '../../tools/admin/manage_schedules';
 import { reapStaleRuns } from '../../scheduled/check-stalled-executions';
 import { sweepStaleAgentTurnRuns } from '../../worker-api/agent-turn';
 import { failClaimedWorkerRun } from '../../worker-api/poll';
 import { newGatewayInlineOwner } from '../../runs/run-lease';
+import { lockAgentTurnRun } from '../../runs/agent-turn-inputs';
 import { Hono } from 'hono';
 import { authenticateWorker } from '../../gateway/routes/internal/middleware';
 import { McpProxy } from '../../gateway/auth/mcp/proxy';
@@ -294,6 +303,26 @@ async function agentTurnRuns() {
     initiator_ref: Record<string, unknown> | null;
     created_by_user_id: string | null;
   }>;
+}
+
+/** A default the agent row carries, distinct from the model `messageFor` names. */
+const AGENT_DEFAULT_MODEL = 'claude/claude-sonnet-4-5-20250929';
+
+async function setAgentDefaultModel(organizationId: string, model: string) {
+  const sql = getTestDb();
+  await sql`
+    UPDATE agents SET models = ${sql.json([model])}
+    WHERE organization_id = ${organizationId} AND id = ${AGENT_ID}
+  `;
+}
+
+/** The settings store production reads an agent's default model from. */
+const storedAgentSettings = () => new AgentSettingsStore(createPostgresAgentConfigStore());
+
+const modelIdOf = (modelRef: string) => modelRef.slice(modelRef.indexOf('/') + 1);
+
+function turnModelOf(run: { action_input: Record<string, unknown> }): string {
+  return (run.action_input as { turn: { provider: { model_id: string } } }).turn.provider.model_id;
 }
 
 async function pollFleet(workerId: string, capabilities: Record<string, boolean>) {
@@ -617,6 +646,7 @@ describe('agent turn producer', () => {
     const previousDispatcher = process.env.DISPATCHER_URL;
     const requests: Array<Record<string, any>> = [];
     const steps: string[] = [];
+    const searches: string[] = [];
     const serverErrors: string[] = [];
     const configService = new McpConfigService({
       lobuMemory: { resolveOrgSlug: async (_agentId, organizationId) => {
@@ -630,7 +660,8 @@ describe('agent turn producer', () => {
     app.onError((error, c) => { serverErrors.push(String(error)); return c.json({ error: String(error) }, 500); });
     app.use('/lobu/mcp/*', async (c, next) => {
       const name = c.req.path.split('/').at(-1);
-      if (name === 'search_memory' || name === 'save_memory') steps.push(name);
+      if (name === 'search_memory' || name === 'read_knowledge' || name === 'save_memory') steps.push(name);
+      if (name === 'search_memory') searches.push(String((await c.req.raw.clone().json()).query));
       await next();
     });
     app.route('/lobu/mcp', proxy.getApp());
@@ -667,7 +698,9 @@ describe('agent turn producer', () => {
         apiUrl: origin, workerId: 'synthetic-memory-worker', authToken: 'synthetic-memory-fleet',
         capabilities: { agent_turn: true },
       });
-      const firstMessage = 'The Cerulean sentinel deadline is Tuesday.';
+      // Longer than a search snippet: its last sentence reaches the model only
+      // when recall reads the remembered record whole.
+      const firstMessage = `The Cerulean sentinel deadline is Tuesday. ${'Planning notes follow here. '.repeat(80)}Last step: bring the violet folder.`;
       const prompts = [firstMessage, 'Cerulean sentinel deadline'];
       for (const [index, prompt] of prompts.entries()) {
         const conversationId = `synthetic-memory-conversation-${index}`;
@@ -704,15 +737,44 @@ describe('agent turn producer', () => {
           const remembered = JSON.stringify(requests[1].messages);
           expect(requests[1].messages.filter((message: { role: string }) => message.role === 'user')).toHaveLength(1);
           expect(remembered).toContain('<lobu-memory>');
-          expect(remembered).toContain(firstMessage);
+          expect(remembered).toContain('bring the violet folder');
           expect(captures[0].payload_text).not.toContain('Tuesday');
+          expect(captures[0].payload_text).not.toContain('violet folder');
           const snapshot = (await runRow(Number(run.id))).action_input.result?.session_jsonl;
           expect(snapshot).toEqual(expect.any(String));
           expect(snapshot).not.toContain('Tuesday');
         }
       }
       expect(requests).toHaveLength(2);
-      expect(steps).toEqual(['search_memory', 'provider', 'save_memory', 'search_memory', 'provider', 'save_memory']);
+      // The first search finds nothing to read; the second reads its ranked hit.
+      expect(steps).toEqual([
+        'search_memory', 'provider', 'save_memory',
+        'search_memory', 'read_knowledge', 'provider', 'save_memory',
+      ]);
+
+      // An Automation run's message is its dispatch prompt, whose opening is
+      // the same for every run. Its recall searches for the event instead.
+      const event = { ...connectorSignal, label: 'Cerulean sentinel deadline', input_text: '' };
+      const dispatched = await automationMessage('turn', { organizationId: org.id, instructions: '', signals: [event] });
+      expect(await enqueueMessage({
+        ...dispatched, userId: owner.id, messageId: 'synthetic-memory-message-automation',
+        agentOptions: { model: 'compatible/compatible-model' },
+      }, {
+        agentSettings: settingsStore, gatewayUrl: `${origin}/lobu`,
+        catalog: catalogFor(provider), mcp: { configService, proxy },
+      })).toBeUndefined();
+      const result = await executeRun(client, await client.poll(), {}, {
+        executor: new IsolateExecutor({ allowedDomains: ['127.0.0.1'], timeoutMs: 20_000 }),
+        timeoutMs: 20_000,
+      });
+      expect(result.error).toBeUndefined();
+      expect(serverErrors).toEqual([]);
+      expect(searches.at(-1)).toBe(event.label);
+      // The model still receives the dispatch prompt, now with what the
+      // event is about recalled beside it.
+      const sent = JSON.stringify(requests.at(-1)!.messages);
+      expect(sent).toContain(JSON.stringify(dispatched.messageText).slice(1, -1));
+      expect(sent).toContain('bring the violet folder');
     } finally {
       if (previousDispatcher === undefined) delete process.env.DISPATCHER_URL;
       else process.env.DISPATCHER_URL = previousDispatcher;
@@ -1067,8 +1129,11 @@ describe('agent turn producer', () => {
         releaseCleanup();
       }
       const result = await running;
-      if (timing === 'cancel') expect(result.error).toBeTruthy();
-      else if (timing === 'mid') {
+      if (timing === 'cancel') {
+        expect(result.error).toBeTruthy();
+        expect(completions[0].response.status).toBe('cancelled');
+        expect((await runRow(ownerId)).status).toBe('cancelled');
+      } else if (timing === 'mid') {
         // The first completion landed (terminal stored, reply delivered) but
         // its response was destroyed, so the worker never heard the ack. It
         // re-sends the SAME completion, which the gateway acknowledges by its
@@ -1098,12 +1163,21 @@ describe('agent turn producer', () => {
         expect(completions[1].request).toEqual(completions[0].request);
         expect(completions[1].response).toMatchObject({ status: 'completed', idempotent: true });
       } else {
-        expect((await runRow(followerId)).status).toBe('pending');
+        const [follower] = await sql`SELECT status, run_at <= now() AS due FROM runs WHERE id = ${followerId}`;
+        expect(follower).toMatchObject({ status: 'pending', due: true });
         if (timing === 'late') {
           expect(lateOffer).toBe(true);
           expect(completions[0].request.consumed_inputs).toEqual([]);
+        } else {
+          // A heartbeat already in flight can take the conversation lock
+          // after cleanup commits. A one-shot claim must skip that lock.
+          await db.getDb().begin(async (tx) => {
+            await lockAgentTurnRun(tx, ownerId);
+            expect((await client.poll()).run_id).toBeUndefined();
+          });
         }
-        const successor = await client.poll();
+        // Use the fleet's held poll for the handoff in both cases.
+        const successor = await client.poll(undefined, { waitSeconds: 5 });
         expect(successor.run_id).toBe(followerId);
         const history = (successor.payload as { turn: { session_jsonl: string } }).turn.session_jsonl;
         if (timing === 'late') expect(history).toContain('Initial answer.');
@@ -1785,10 +1859,18 @@ describe('agent turn producer', () => {
     expect(run.action_input.turn.system_prompt).not.toContain('Use query_sdk before run_sdk.');
   });
 
-  async function automationMessage(execution: 'window' | 'turn' = 'window') {
+  /**
+   * One queued Automation run and the message its dispatcher posts for it,
+   * built by the dispatcher's own `buildDispatchMessage`.
+   */
+  async function automationMessage(
+    execution: 'window' | 'turn' = 'window',
+    run: { organizationId?: string; instructions?: string; signals?: Array<Record<string, unknown>> } = {},
+  ) {
     const sql = getTestDb();
-    const org = await createTestOrganization();
+    const org = run.organizationId ? { id: run.organizationId } : await createTestOrganization();
     const author = await createTestUser({ name: 'Tool Policy Author' });
+    const instructions = run.instructions ?? 'Complete the window.';
     const [automation] = await sql<{ id: number }>`
       INSERT INTO automations (organization_id, created_by, automation_group_id, name, slug, managed_agent_id)
       VALUES (${org.id}, ${author.id}, 0, 'Tool policy', 'tool-policy', ${AGENT_ID}) RETURNING id
@@ -1797,19 +1879,65 @@ describe('agent turn producer', () => {
     await sql`UPDATE automations SET automation_group_id = ${automationId} WHERE id = ${automationId}`;
     const [version] = await sql<{ id: number }>`
       INSERT INTO automation_versions (automation_id, version, name, created_by, prompt, skills)
-      VALUES (${automationId}, 1, 'Tool policy', ${author.id}, 'Complete the window.', ${sql.json([])}) RETURNING id
+      VALUES (${automationId}, 1, 'Tool policy', ${author.id}, ${instructions}, ${sql.json([])}) RETURNING id
     `;
-    const [run] = await sql<{ id: number }>`
+    const payload = {
+      automation_id: automationId, agent_id: AGENT_ID, version_id: Number(version!.id),
+      window_start: '2026-01-01T00:00:00.000Z', window_end: '2026-01-02T00:00:00.000Z',
+      dispatch_source: run.signals ? 'event' as const : 'scheduled' as const,
+      trigger_execution: execution,
+      ...(run.signals ? { trigger_signals: run.signals } : {}),
+    };
+    const [queued] = await sql<{ id: number }>`
       INSERT INTO runs (organization_id, run_type, queue_name, status, automation_id, approved_input)
-      VALUES (${org.id}, 'automation', 'automations', 'running', ${automationId},
-        ${sql.json({ version_id: Number(version!.id), trigger_execution: execution })}) RETURNING id
+      VALUES (${org.id}, 'automation', 'automations', 'running', ${automationId}, ${sql.json(payload)}) RETURNING id
     `;
     return {
       ...messageFor(org.id),
-      conversationId: `${AGENT_ID}_automation_${automationId}_run_${Number(run!.id)}`,
+      conversationId: `${AGENT_ID}_automation_${automationId}_run_${Number(queued!.id)}`,
       platformMetadata: { source: 'automation-run' },
+      messageText: buildDispatchMessage({
+        automationId, runId: Number(queued!.id), agentId: AGENT_ID,
+        payload: payload as Parameters<typeof buildDispatchMessage>[0]['payload'],
+        automationInstructions: instructions,
+      }),
     };
   }
+
+  const connectorSignal = {
+    connector_key: 'synthetic', event_type: 'message', delivery_id: 'synthetic-delivery',
+    label: 'Quarterly vendor report', input_text: 'The Cerulean contract renewal is due on 31 March.',
+  };
+  const workspaceSignal = {
+    kind: 'event', source: 'workspace', event_id: 7, event_type: 'note', delivery_id: 'synthetic-pointer',
+    occurred_at: '2026-01-01T00:00:00.000Z', root_event_ids: [7], causal_automation_ids: [], depth: 1,
+  };
+  const instructions = 'Flag reports that mention a renewal deadline.';
+
+  it.each([
+    { label: 'a connector event by what the event says, then its instructions', execution: 'turn' as const,
+      signals: [connectorSignal], instructions,
+      expected: [connectorSignal.label, connectorSignal.input_text, instructions] },
+    { label: 'a workspace event pointer by its instructions', execution: 'turn' as const,
+      signals: [workspaceSignal], instructions, expected: [instructions] },
+    { label: 'a window by its instructions', execution: 'window' as const, instructions, expected: [instructions] },
+    { label: 'nothing when it has neither event text nor instructions', execution: 'window' as const,
+      instructions: '', expected: [] },
+  ])('an Automation run recalls $label', async ({ execution, signals, instructions, expected }) => {
+    const message = await automationMessage(execution, { instructions, ...(signals ? { signals } : {}) });
+    expect(await enqueueMessage(message, {
+      agentSettings: settingsStore, catalog: catalogFor(tokenEchoingModule()),
+      mcp: mcpFixture().mcp, gatewayUrl: GATEWAY_URL,
+    })).toBeUndefined();
+    const [run] = await agentTurnRuns();
+    const { message_text: prompt, memory } = run.action_input.turn as {
+      message_text: string; memory: { recall_query?: string };
+    };
+    // The whole query, in order: every run of one Automation no longer
+    // searches with the same opening lines of its dispatch prompt.
+    expect(memory.recall_query).toBe(expected.join('\n'));
+    if (expected.length > 0) expect(prompt.startsWith(memory.recall_query!)).toBe(false);
+  });
 
   it.each(['toolsConfig', 'allowedTools', 'disallowedTools'])('rejects retired %s settings before inference', async (key) => {
     const message = await automationMessage();
@@ -5987,6 +6115,7 @@ describe('chat follow-up turns run as the sender who asked', () => {
       organizationId: org.id, userId: member.id, platform: 'slack', teamId: params.teamId, platformUserId: params.senderId,
     });
     await createTestAgent({ organizationId: org.id, agentId: AGENT_ID, ownerUserId: member.id });
+    await setAgentDefaultModel(org.id, AGENT_DEFAULT_MODEL);
     await insertChatConnectionRow({ id: CONNECTION, organizationId: org.id, agentId: AGENT_ID, platform: 'slack' });
 
     // The CLI routes a message as the Lobu user (`routePlatformMessage`); a
@@ -6052,6 +6181,7 @@ describe('chat follow-up turns run as the sender who asked', () => {
       getQueueProducer: () => ({ enqueueMessage: async (payload: MessagePayload) => { enqueued.push(payload); return 'queued'; } }),
       // Any touch of the API-thread path is a failure: a follow-up must reply in its chat.
       getSessionManager: () => new Proxy({}, { get() { throw new Error('API_PATH_REACHED'); } }),
+      getAgentSettingsStore: () => storedAgentSettings(),
     } as never, {
       __organization_id: org.id,
       __created_by_agent: job.created_by_agent,
@@ -6065,11 +6195,12 @@ describe('chat follow-up turns run as the sender who asked', () => {
 
     // The originating turn has answered by the time its follow-up fires.
     await getTestDb()`UPDATE runs SET status = 'completed', completed_at = now() WHERE id = ${origin.id}`;
-    // The harness has no org default model; the fixture message names one.
-    const produced = await enqueueMessage({ ...enqueued[0], agentOptions: messageFor(org.id).agentOptions }, deps());
+    // The follow-up names no model of its own: it runs on the agent's default.
+    const produced = await enqueueMessage(enqueued[0], deps());
     expect(produced).toBeUndefined();
     const turns = await agentTurnRuns();
     expect(turns).toHaveLength(2);
+    expect(turnModelOf(turns[1])).toBe(modelIdOf(AGENT_DEFAULT_MODEL));
     const claimsOf = (run: (typeof turns)[number]) =>
       verifyWorkerToken((run.action_input as { credential: string }).credential)!;
     return { member, original: claimsOf(turns[0]), followup: claimsOf(turns[1]), wake: enqueued[0] };
@@ -6122,6 +6253,208 @@ describe('chat follow-up turns run as the sender who asked', () => {
     expect(claims.source).toBe('scheduled-job');
     expect(claims.chatAccess).toBeUndefined();
     expect(chatTurnAccessOf(claims)).toBeNull();
+  });
+});
+
+describe('an entry point that names no model of its own', () => {
+  beforeEach(async () => {
+    await cleanupTestDatabase();
+    delete process.env.WORKER_API_TOKEN;
+  });
+
+  const realSessions = async () =>
+    new SessionManager(
+      new StateAdapterSessionStore(new ConversationStateStore(await createConnectedGatewayStateAdapter())),
+    );
+  const producerDeps = () => ({
+    agentSettings: settingsStore,
+    catalog: catalogFor(tokenEchoingModule()),
+    gatewayUrl: GATEWAY_URL,
+  });
+
+  /**
+   * An admin (or the agent itself, from a turn outside any chat) schedules a
+   * wake for the agent, due now, naming no model. Then fire it the way
+   * production does: the real ticker claims the row and spawns its task run,
+   * and the real scheduler runs the `wake_agent` handler off the runs queue
+   * with a real session store and message queue.
+   */
+  async function fireScheduledWake(
+    agentDefaultModel: string | null,
+    options: { cron?: string; agentDeletedBeforeFiring?: boolean; scheduledByAgent?: boolean } = {},
+  ) {
+    const sql = getTestDb();
+    const org = await createTestOrganization();
+    const creator = await createTestUser();
+    await addUserToOrganization(creator.id, org.id, 'admin');
+    // Another admin who did not create the schedule.
+    const otherAdmin = await createTestUser();
+    await addUserToOrganization(otherAdmin.id, org.id, 'owner');
+    await createTestAgent({ organizationId: org.id, agentId: AGENT_ID, ownerUserId: creator.id });
+    if (agentDefaultModel) await setAgentDefaultModel(org.id, agentDefaultModel);
+
+    const scheduled = await manageSchedules(
+      {
+        action: 'create',
+        description: 'Check the inbox',
+        run_at: new Date(Date.now() - 60_000).toISOString(),
+        ...(options.cron ? { cron: options.cron } : {}),
+        payload: { type: 'wake_agent', agent_id: AGENT_ID, prompt: 'check the inbox' },
+      } as never,
+      {} as never,
+      {
+        organizationId: org.id,
+        ...(options.scheduledByAgent
+          ? { userId: null, memberRole: null, agentId: AGENT_ID, clientId: 'lobu-worker', scopes: null, tokenType: 'session' }
+          : {
+              userId: creator.id, memberRole: 'admin', agentId: null, clientId: 'synthetic-client',
+              scopes: ['mcp:read', 'mcp:write', 'mcp:admin'], tokenType: 'pat',
+            }),
+        sourceContext: null,
+        isAuthenticated: true,
+        scopedToOrg: true,
+        allowCrossOrg: false,
+      } as never,
+    ) as { error?: string };
+    expect(scheduled.error).toBeUndefined();
+    if (options.agentDeletedBeforeFiring) {
+      await sql`DELETE FROM agents WHERE organization_id = ${org.id} AND id = ${AGENT_ID}`;
+    }
+
+    const queue = new RunsQueue();
+    const scheduler = new TaskScheduler(queue);
+    const producer = new QueueProducer(queue);
+    const sessions = await realSessions();
+    const services = {
+      getQueueProducer: () => producer,
+      getSessionManager: () => sessions,
+      getAgentSettingsStore: () => storedAgentSettings(),
+      getPublicGatewayUrl: () => GATEWAY_URL,
+    };
+    scheduler.register(WAKE_AGENT_TASK, (ctx) =>
+      runWakeAgentTask(services as never, ctx.payload as WakeAgentTaskPayload));
+    // The ticker registers one handler and spawns through the real scheduler.
+    const ticks = new Map<string, (ctx: { payload: unknown; taskRunId: number }) => Promise<void>>();
+    registerScheduledJobsTicker({
+      register: (name: string, handler: (ctx: { payload: unknown; taskRunId: number }) => Promise<void>) =>
+        ticks.set(name, handler),
+      spawn: scheduler.spawn.bind(scheduler),
+    } as never);
+
+    const scheduleRow = async () =>
+      (await sql<Array<{ paused: boolean; last_fired_run_id: number | string | null }>>`
+        SELECT paused, last_fired_run_id FROM scheduled_jobs WHERE organization_id = ${org.id}
+      `)[0]!;
+    // The run the schedule itself names as its last firing.
+    const wakeRun = async () =>
+      (await sql`
+        SELECT status, error_message, attempts FROM runs
+        WHERE id = ${Number((await scheduleRow()).last_fired_run_id)}
+      `)[0]!;
+    await queue.start();
+    try {
+      await producer.start();
+      await ticks.get('scheduled-jobs-tick')!({ payload: {}, taskRunId: 0 });
+      const fired = (await scheduleRow()).last_fired_run_id;
+      expect(fired).not.toBeNull();
+      // A failing task run is retried on the queue's backoff; retry at once here.
+      await sql`UPDATE runs SET retry_delay_seconds = 0 WHERE id = ${Number(fired)}`;
+      await scheduler.start();
+      await waitFor(async () => expect(['completed', 'failed']).toContain((await wakeRun()).status), 15_000);
+    } finally {
+      scheduler.stop();
+      await queue.stop();
+    }
+
+    const queued = (await sql`
+      SELECT action_input FROM runs WHERE queue_name = 'messages' AND run_type = 'chat_message' ORDER BY id
+    `).map((row) => row.action_input as MessagePayload);
+    const notices = await sql`
+      SELECT e.id, to_jsonb(array_agg(t.user_id ORDER BY t.user_id)) AS user_ids
+      FROM events e
+      JOIN notification_targets t ON t.event_id = e.id
+      WHERE e.organization_id = ${org.id}
+      GROUP BY e.id
+    `;
+    return { creator, otherAdmin, schedule: await scheduleRow(), wakeRun: await wakeRun(), queued, notices };
+  }
+
+  it("runs a scheduled wake on the agent's default model", async () => {
+    const { wakeRun, queued, notices } = await fireScheduledWake(AGENT_DEFAULT_MODEL);
+    expect(wakeRun.status).toBe('completed');
+    expect(queued).toHaveLength(1);
+    expect(queued[0].platformMetadata).toMatchObject({ source: 'scheduled-job' });
+
+    // The wake's own message reaches the producer exactly as it was queued.
+    const produced = await enqueueMessage(queued[0], producerDeps());
+    expect(produced).toBeUndefined();
+    const turns = await agentTurnRuns();
+    expect(turns).toHaveLength(1);
+    expect(turnModelOf(turns[0])).toBe(modelIdOf(AGENT_DEFAULT_MODEL));
+    expect(notices).toHaveLength(0);
+  });
+
+  it('fails a scheduled wake and tells its creator when no model is configured anywhere', async () => {
+    const { creator, wakeRun, queued, notices } = await fireScheduledWake(null);
+    // The schedule's last fired run says what went wrong.
+    expect(wakeRun.status).toBe('failed');
+    expect(wakeRun.error_message).toBeTruthy();
+    // No turn is queued for a refusal nobody would hear.
+    expect(queued).toHaveLength(0);
+    // The queue retried the run; the creator, not every admin, hears it once.
+    expect(Number(wakeRun.attempts)).toBeGreaterThan(0);
+    expect(notices).toHaveLength(1);
+    expect(notices[0].user_ids).toEqual([creator.id]);
+  });
+
+  it("tells the org's admins when the agent scheduled the wake itself", async () => {
+    const { creator, otherAdmin, wakeRun, notices } = await fireScheduledWake(null, { scheduledByAgent: true });
+    expect(wakeRun.status).toBe('failed');
+    expect(notices).toHaveLength(1);
+    expect([...notices[0].user_ids].sort()).toEqual([creator.id, otherAdmin.id].sort());
+  });
+
+  it('pauses a recurring schedule, fails the wake and tells its creator when the agent is gone', async () => {
+    const { creator, schedule, wakeRun, queued, notices } = await fireScheduledWake(AGENT_DEFAULT_MODEL, {
+      cron: '* * * * *',
+      agentDeletedBeforeFiring: true,
+    });
+    expect(schedule.paused).toBe(true);
+    expect(wakeRun.status).toBe('failed');
+    expect(wakeRun.error_message).toBeTruthy();
+    expect(queued).toHaveLength(0);
+    expect(notices).toHaveLength(1);
+    expect(notices[0].user_ids).toEqual([creator.id]);
+  });
+
+  it("runs a message sent through the API platform adapter on the agent's default model", async () => {
+    const org = await createTestOrganization();
+    await createTestAgent({ organizationId: org.id, agentId: AGENT_ID });
+    await setAgentDefaultModel(org.id, AGENT_DEFAULT_MODEL);
+    const sessions = await realSessions();
+    const enqueued: MessagePayload[] = [];
+    const platform = new ApiPlatform();
+    await platform.initialize({
+      getSseManager: () => ({}),
+      getInteractionService: () => ({ on: () => {} }),
+      getQueue: () => ({}),
+      getSessionManager: () => sessions,
+      getQueueProducer: () => ({ enqueueMessage: async (payload: MessagePayload) => { enqueued.push(payload); return 'queued'; } }),
+      getAgentSettingsStore: () => storedAgentSettings(),
+      getPublicGatewayUrl: () => GATEWAY_URL,
+    } as never);
+
+    await platform.sendMessage('synthetic-token', 'what is on today?', {
+      agentId: AGENT_ID, organizationId: org.id, channelId: AGENT_ID, conversationId: AGENT_ID,
+      teamId: 'api', callerUserId: 'user-turn',
+    });
+    expect(enqueued).toHaveLength(1);
+
+    const produced = await enqueueMessage(enqueued[0], producerDeps());
+    expect(produced).toBeUndefined();
+    const turns = await agentTurnRuns();
+    expect(turns).toHaveLength(1);
+    expect(turnModelOf(turns[0])).toBe(modelIdOf(AGENT_DEFAULT_MODEL));
   });
 });
 

@@ -25,8 +25,9 @@
 
 import { beforeAll, describe, expect, it } from 'vitest';
 import { pgBigintArray } from '../../../db/client';
-import { getContent } from '../../../tools/get_content';
+import { getAccountContent, getContent } from '../../../tools/get_content';
 import type { ToolContext } from '../../../tools/registry';
+import { saveContent } from '../../../tools/save_content';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -313,5 +314,243 @@ describe('getContent > chronological feed ordering (NULL + future occurred_at)',
 
     const alpha = result.classification_stats?.['order-kind']?.['alpha'];
     expect(alpha).toBe(1);
+  });
+});
+
+/**
+ * `until` names either a calendar day or an instant. A date-only value or a
+ * day alias includes the whole UTC day; a datetime bounds at exactly that
+ * instant. Widening a datetime to the end of its day let a read "as of noon"
+ * admit the afternoon's events. Every read shape that parses the bound is
+ * covered: the chronological list, text search, and the handler-parsed
+ * superseded and entity score reads.
+ */
+describe('getContent > a datetime `until` bounds at its instant', () => {
+  let org: Awaited<ReturnType<typeof createTestOrganization>>;
+  let user: Awaited<ReturnType<typeof createTestUser>>;
+  let entity: Awaited<ReturnType<typeof createTestEntity>>;
+  const ids: Record<'morning' | 'noon' | 'evening' | 'nextDay', number> = {
+    morning: 0,
+    noon: 0,
+    evening: 0,
+    nextDay: 0,
+  };
+
+  function ctx(): ToolContext {
+    return {
+      organizationId: org.id,
+      userId: user.id,
+      memberRole: 'owner',
+      isAuthenticated: true,
+      tokenType: 'oauth',
+      scopedToOrg: false,
+      allowCrossOrg: true,
+      scopes: ['mcp:read'],
+    } as ToolContext;
+  }
+
+  beforeAll(async () => {
+    org = await createTestOrganization({ name: 'Until Bound Org' });
+    user = await createTestUser({ email: 'until-bound@example.com' });
+    await addUserToOrganization(user.id, org.id, 'owner');
+    entity = await createTestEntity({ name: 'Until Bound Entity', organization_id: org.id });
+
+    // A fixed past day, so whether two events share a UTC day never depends
+    // on when the suite runs.
+    const at = {
+      morning: '2024-03-15T09:00:00.000Z',
+      noon: '2024-03-15T12:00:00.000Z',
+      evening: '2024-03-15T18:00:00.000Z',
+      nextDay: '2024-03-16T09:00:00.000Z',
+    } as const;
+    for (const key of Object.keys(at) as Array<keyof typeof at>) {
+      ids[key] = (
+        await createTestEvent({
+          organization_id: org.id,
+          entity_id: entity.id,
+          title: `ledger ${key}`,
+          content: `quarterly ledger reconciliation ${key}`,
+          occurred_at: new Date(at[key]),
+        })
+      ).id;
+    }
+    // Its storage time falls inside the window, but the event has no
+    // occurrence time. A workspace search must not silently substitute it.
+    await getTestDb()`
+      INSERT INTO events (organization_id, semantic_type, payload_text, occurred_at, created_at)
+      VALUES (${org.id}, 'content', 'quarterly ledger reconciliation undated', NULL, ${at.noon})
+    `;
+  });
+
+  const shapes = [
+    ['workspace text search', { entity_id: undefined, query: 'ledger reconciliation' }],
+    ['the chronological list', { sort_by: 'date', sort_order: 'desc' }],
+    ['text search', { query: 'ledger reconciliation' }],
+    ['the superseded read', { include_superseded: true }],
+    ['the entity score read', { sort_by: 'score' }],
+  ] as const;
+
+  async function read(shape: Record<string, unknown>, range: Record<string, string>) {
+    const result = await getContent(
+      { entity_id: entity.id, limit: 100, ...shape, ...range } as never,
+      {} as never,
+      ctx()
+    );
+    return new Set(result.content.map((item) => Number(item.id)));
+  }
+
+  it.each(shapes)('%s stops a datetime `until` at that instant', async (_name, shape) => {
+    for (const until of ['2024-03-15T12:00:00.000Z', '2024-03-15T14:00:00+02:00']) {
+      expect(await read(shape, { until })).toEqual(new Set([ids.morning, ids.noon]));
+    }
+  });
+
+  it.each(shapes)('%s keeps the whole day for a date-only `until`', async (_name, shape) => {
+    expect(await read(shape, { until: '2024-03-15' })).toEqual(
+      new Set([ids.morning, ids.noon, ids.evening])
+    );
+  });
+
+  it.each(shapes)('%s starts a datetime `since` at that instant', async (_name, shape) => {
+    expect(
+      await read(shape, { since: '2024-03-15T12:00:00.000Z', until: '2024-03-15' })
+    ).toEqual(new Set([ids.noon, ids.evening]));
+  });
+});
+
+/**
+ * `sort_by: "created"` lists by when Lobu stored each row. A poll for new
+ * memories reads the newest page: under date order a memory saved last about
+ * something that happened a month ago sorts below that page and is never seen.
+ * An edit stores a new version, so an edited memory lists as new.
+ */
+describe('getContent > sort_by=created lists by stored time', () => {
+  let org: Awaited<ReturnType<typeof createTestOrganization>>;
+  let user: Awaited<ReturnType<typeof createTestUser>>;
+  const ids = { first: 0, second: 0, backdated: 0 };
+  let firstOccurredAt: Date;
+
+  function ctx(): ToolContext {
+    return {
+      organizationId: org.id,
+      userId: user.id,
+      memberRole: 'owner',
+      isAuthenticated: true,
+      tokenType: 'oauth',
+      scopedToOrg: false,
+      allowCrossOrg: true,
+      scopes: ['mcp:read', 'mcp:write'],
+    } as ToolContext;
+  }
+
+  async function save(title: string, occurredAt: Date, supersedes?: number): Promise<number> {
+    const result = await saveContent(
+      {
+        semantic_type: 'note',
+        title,
+        content: `${title} stored-order fixture`,
+        occurred_at: occurredAt.toISOString(),
+        ...(supersedes ? { supersedes_event_id: supersedes } : {}),
+      } as never,
+      {} as never,
+      ctx()
+    );
+    return Number(result.id);
+  }
+
+  async function list(args: Record<string, unknown>): Promise<number[]> {
+    const result = await getContent(
+      { semantic_type: ['note'], limit: 50, ...args } as never,
+      {} as never,
+      ctx()
+    );
+    return result.content.map((item) => Number(item.id));
+  }
+
+  beforeAll(async () => {
+    await initWorkspaceProvider();
+    await seedSystemEntityTypes();
+    org = await createTestOrganization({ name: 'Stored Order Org' });
+    user = await createTestUser({ email: 'stored-order@example.com' });
+    await addUserToOrganization(user.id, org.id, 'owner');
+
+    const now = Date.now();
+    firstOccurredAt = new Date(now - 3 * HOUR);
+    ids.first = await save('first', firstOccurredAt);
+    ids.second = await save('second', new Date(now - 2 * HOUR));
+    // Saved last, about something that happened a month ago.
+    ids.backdated = await save('backdated', new Date(now - 30 * DAY));
+  });
+
+  it('puts a backdated memory saved last first, where date order puts it last', async () => {
+    expect(await list({ sort_by: 'created', sort_order: 'desc' })).toEqual([
+      ids.backdated,
+      ids.second,
+      ids.first,
+    ]);
+    expect(await list({ sort_by: 'date', sort_order: 'desc' })).toEqual([
+      ids.second,
+      ids.first,
+      ids.backdated,
+    ]);
+    // The poll's page is cut after ordering, with or without the exact total.
+    expect(await list({ sort_by: 'created', limit: 1 })).toEqual([ids.backdated]);
+    expect(await list({ sort_by: 'created', limit: 1, include_total: false })).toEqual([
+      ids.backdated,
+    ]);
+    expect(await list({ sort_by: 'created', limit: 1, offset: 1 })).toEqual([ids.second]);
+  });
+
+  it('reverses with sort_order asc', async () => {
+    expect(await list({ sort_by: 'created', sort_order: 'asc' })).toEqual([
+      ids.first,
+      ids.second,
+      ids.backdated,
+    ]);
+  });
+
+  it('lists an edited memory as new', async () => {
+    // The edit keeps the original occurred_at; only its stored version is new.
+    const edited = await save('first, edited', firstOccurredAt, ids.first);
+    expect(await list({ sort_by: 'created', sort_order: 'desc' })).toEqual([
+      edited,
+      ids.backdated,
+      ids.second,
+    ]);
+    expect(await list({ sort_by: 'date', sort_order: 'desc' })).toEqual([
+      ids.second,
+      edited,
+      ids.backdated,
+    ]);
+  });
+
+  // Each of these reads orders by something other than stored time, so it
+  // refuses the combination instead of silently answering in another order.
+  it.each([
+    ['query', { query: 'stored-order fixture' }],
+    ['content_ids', { content_ids: [1] }],
+    ['before_occurred_at', { before_occurred_at: '2024-01-01T00:00:00.000Z', before_id: 1 }],
+    ['after_occurred_at', { after_occurred_at: '2024-01-01T00:00:00.000Z', after_id: 1 }],
+    ['include_superseded', { include_superseded: true }],
+    ['automation_id', { automation_id: 1 }],
+    ['indexing_status', { indexing_status: 'pending', agent_id: 'stored-order-agent' }],
+    ['view', { view: 'changes', automation_id: 1 }],
+    ['record', { record: { type: 'stored-order-type', key: 'stored-order-key' } }],
+  ])('rejects sort_by=created with %s', async (field, args) => {
+    const read = getContent({ sort_by: 'created', ...args } as never, {} as never, ctx());
+    await expect(read).rejects.toMatchObject({ httpStatus: 400 });
+    await expect(read).rejects.toThrow(
+      new RegExp(`sort_by=created cannot be combined with .*\\b${field}\\b`)
+    );
+  });
+
+  it('rejects sort_by=created on personal MCP activity', async () => {
+    await expect(
+      getAccountContent(
+        { sort_by: 'created', client_ids: ['stored-order-client'], mcp_activity_id: 'stored-order' },
+        {} as never,
+        { ...ctx(), organizationId: null } as never
+      )
+    ).rejects.toMatchObject({ httpStatus: 400 });
   });
 });

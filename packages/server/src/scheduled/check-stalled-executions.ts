@@ -512,6 +512,7 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
           UPDATE public.feeds
           SET ${feedSyncFailureAssignments(reserved, {
             errorMessage: heartbeatErrorMessage,
+            errorCode: null,
             // Retain a notification wake hint; enqueue already advanced the
             // ordinary scheduled-feed slot.
             nextRun: reserved`next_run_at`,

@@ -1,9 +1,10 @@
 import { readFile } from 'node:fs/promises';
-import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../../index';
 import { buildClientSDK } from '../../../sandbox/client-sdk';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { addUserToOrganization, createTestAgent, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
+import { addUserToOrganization, createTestAgent, createTestPAT, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
+import { mcpListTools, mcpToolsCall } from '../../setup/test-helpers';
 import { ensureMemberEntityType } from '../../../utils/member-entity-type';
 import { activateWorkspaceEventTask } from '../../../automations/workspace-event';
 import { deleteNotification } from '../../../notifications/service';
@@ -16,7 +17,7 @@ import { initWorkspaceProvider } from '../../../workspace';
 import { AUTOMATION_RUN_SOURCE } from '../../../gateway/automation-run-session';
 import { buildAutomationRunConversationId } from '../../../gateway/permissions/automation-run-intent';
 import triageIssueReport, { input as triageInput } from '../../../../../../examples/lobu-team/issue-triage.reaction';
-import teamConfig from '../../../../../../examples/lobu-team/lobu.config';
+import teamConfig, { issueTriage } from '../../../../../../examples/lobu-team/lobu.config';
 import type { ReactionClient, ReactionContext } from '@lobu/connector-sdk';
 import type { AutomationClaimNextWindowResult } from '@lobu/core/contracts/tools/manage-automations';
 
@@ -78,7 +79,7 @@ async function fixture() {
     prompt: 'Read the delivered report.', triggers: [{ kind: 'event', source: 'workspace', event_types: ['product.issue'],
       execution: 'window', active_run: 'queue' }] });
   const automationId = Number(subscriber.automation_id);
-  const triage = teamConfig.automations!.find((automation) => automation.slug === 'product-issue-triage')!;
+  const triage = issueTriage;
   expect(triage.agent).toBeUndefined();
   const created = await receiverSdk.automations.create({ slug: 'synthetic-issue-triage',
     prompt: triage.prompt, triggers: triage.triggers,
@@ -420,23 +421,97 @@ describe('published notification inbox end to end', () => {
       input_schema: expect.objectContaining({ required: ['kind', 'expected', 'actual'] }) })]);
   });
 
+  it('routes MCP feedback through the same published inbox and retry boundary as the SDK', async ({ onTestFinished }) => {
+    const f = await fixture();
+    // Generated fixture slugs can include uppercase base64 characters, unlike deployment slugs.
+    const organization = 'synthetic-feedback-receiver';
+    await f.sql`UPDATE organization SET slug = ${organization} WHERE id = ${f.receiver.org.id}`;
+    const credentials = async (scope: string) => ({
+      token: (await createTestPAT(f.sender.user.id, f.sender.org.id, { scope })).token,
+      orgSlug: f.sender.org.slug,
+    });
+    const writer = await credentials('mcp:read mcp:write');
+    const reader = await credentials('mcp:read');
+    const listed = async (auth: typeof writer) =>
+      (await mcpListTools(auth)).tools.some((tool) => tool.name === 'send_feedback');
+    const { kind, expected, actual, evidence } = ISSUE_DATA;
+    const report = { title: f.message.title, kind, expected, actual, evidence };
+    const submit = (args: Record<string, unknown>, auth = writer) => mcpToolsCall('send_feedback', args, auth);
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    vi.stubEnv('LOBU_ISSUE_INBOX', '');
+    expect(await listed(writer)).toBe(false);
+    await expect(submit(report)).rejects.toThrow();
+    vi.stubEnv('LOBU_ISSUE_INBOX', `${organization}/${f.message.inbox}`);
+    expect(await listed(writer)).toBe(true);
+    expect(await listed(reader)).toBe(false);
+    await expect(submit(report, reader)).rejects.toThrow();
+    await expect(submit({ ...report, organization: f.sender.org.slug })).rejects.toThrow();
+    await expect(submit({ ...report, evidence: { run_ids: [0] } })).rejects.toThrow();
+    const accepted = await submit(report);
+    expect(accepted).toMatchObject({ status: 'received', receipt: expect.any(String) });
+    expect((await submit({ evidence, actual, expected, kind, title: report.title })).receipt).toBe(accepted.receipt);
+    const key = 'synthetic-shared-retry';
+    const keyed = await submit({ ...report, idempotency_key: key });
+    expect(await f.sdk.notifications.submit({ organization, inbox: f.message.inbox, title: report.title,
+      data: { kind, expected, actual, evidence }, idempotency_key: key })).toMatchObject({
+      status: 'received', receipt: keyed.receipt,
+    });
+    await expect(submit({ ...report, actual: 'Changed report', idempotency_key: key })).rejects.toThrow();
+    const claimed = await claimTriage(f);
+    expect(claimed.context.sources?.reports).toHaveLength(2);
+    expect(claimed.context.sources?.reports).toEqual(expect.arrayContaining([accepted, keyed].map(({ receipt }) =>
+      expect.objectContaining({ id: Number(receipt), payload_data: { kind, expected, actual, evidence },
+        inbox_submission: expect.objectContaining({ organization_id: f.sender.org.id }) }))));
+
+    // An inbox with its own schema still takes custom reports through the SDK;
+    // send_feedback's fixed data fails its validation and stores nothing.
+    const [member] = await f.sql`SELECT event_kinds FROM entity_types
+      WHERE organization_id = ${f.receiver.org.id} AND slug = '$member'`;
+    await f.receiverSdk.entitySchema.updateType({ slug: '$member', event_kinds: {
+      ...(member.event_kinds as Record<string, unknown>),
+      'support.ticket': { inbox: { accept_from: 'authenticated_workspaces', recipients: 'admins' }, metadataSchema: {
+        type: 'object', properties: { severity: { enum: ['low', 'high'] }, summary: { type: 'string' } },
+        required: ['severity'], additionalProperties: false } },
+    } });
+    vi.stubEnv('LOBU_ISSUE_INBOX', `${organization}/support.ticket`);
+    expect(await listed(writer)).toBe(true);
+    await expect(submit({ ...report, idempotency_key: 'synthetic-custom-schema' }))
+      .rejects.toThrow('does not match the published inbox schema');
+    const custom = await f.sdk.notifications.submit({ organization, inbox: 'support.ticket', title: report.title,
+      data: { severity: 'high', summary: 'Synthetic custom report' }, idempotency_key: 'synthetic-custom-schema' });
+    expect(custom).toMatchObject({ status: 'received', receipt: expect.any(String) });
+    expect(await f.sql`SELECT payload_data FROM events WHERE organization_id = ${f.receiver.org.id}
+      AND semantic_type = 'support.ticket'`).toEqual([{ payload_data: { severity: 'high', summary: 'Synthetic custom report' } }]);
+  });
+
   it('links a report that cites a failure fingerprint to that telemetry issue', async () => {
     const f = await fixture();
     const fingerprint = '0123456789abcdef0123456789abcdef';
     const issue = await f.receiverSdk.entities.create({ entity_type: 'issue', name: 'OperationFailed in linkedin.send_connection_request',
       slug: `issue-${fingerprint}`, metadata: { fingerprint, status: 'new', kind: 'system', seen_24h: 2 } });
     if (!issue.entity) throw new Error('Missing issue');
-    const receipt = Number((await f.sdk.notifications.submit({ ...f.message, idempotency_key: 'fingerprinted-report',
-      data: { ...ISSUE_DATA, evidence: { run_ids: [101, 108], failure_fingerprint: fingerprint } } })).receipt);
+    const task = await f.receiverSdk.entities.create({ entity_type: 'task', name: 'Existing investigation',
+      metadata: { status: 'open', kind: 'bug' } });
+    if (!task.entity) throw new Error('Missing task');
+    const receipts: number[] = [];
+    for (const key of ['original', 'repeat']) {
+      receipts.push(Number((await f.sdk.notifications.submit({ ...f.message, idempotency_key: key,
+        data: { ...ISSUE_DATA, evidence: { run_ids: [101, 108], failure_fingerprint: fingerprint } } })).receipt));
+    }
     const claimed = await claimTriage(f);
-    // The model found no issue; the cited fingerprint still names it.
-    const context = triageContext(f, claimed, [{ report_id: receipt, summary: 'Reported connect failure; not yet reproduced.', kind: 'bug' }]);
-    expect(await triageIssueReport(context, f.receiverSdk as unknown as ReactionClient))
-      .toMatchObject({ reports: [{ report_id: receipt, task_id: expect.any(Number) }] });
-    const [evidence] = await f.sql`SELECT ${issue.entity.id}::bigint = ANY(entity_ids) AS linked_issue, payload_data FROM events
+    // Only the later decision finds the existing task. Neither names the telemetry issue.
+    const context = triageContext(f, claimed, receipts.map((report_id, index) => ({ report_id,
+      summary: 'Reported connect failure; not yet reproduced.', kind: 'bug', task_id: index ? task.entity!.id : undefined })));
+    const client = f.receiverSdk as unknown as ReactionClient;
+    const result = await triageIssueReport(context, client);
+    expect(await triageIssueReport(context, client)).toEqual(result);
+    const evidence = await f.sql`SELECT ${issue.entity.id}::bigint = ANY(entity_ids) AS linked_issue, payload_data FROM events
       WHERE organization_id = ${f.receiver.org.id} AND metadata->>'_lobu_idempotency_key' LIKE 'issue-triage:%'`;
-    expect(evidence.linked_issue).toBe(true);
-    expect(evidence.payload_data).toMatchObject({ issue_id: issue.entity.id, verification: 'user_reported' });
+    expect(evidence).toHaveLength(2);
+    for (const row of evidence) {
+      expect(row.linked_issue).toBe(true);
+      expect(row.payload_data).toMatchObject({ task_id: task.entity.id, issue_id: issue.entity.id, verification: 'user_reported' });
+    }
     const [unchanged] = await f.sql`SELECT metadata FROM entities WHERE id = ${issue.entity.id}`;
     expect(unchanged.metadata).toMatchObject({ seen_24h: 2, status: 'new' });
   });
@@ -444,16 +519,23 @@ describe('published notification inbox end to end', () => {
   it('triages a burst of reports in one external window and books a quiet window as a no-op', async () => {
     const f = await fixture();
     const receiptIds: number[] = [];
-    for (let index = 0; index < 3; index++) {
-      const receipt = await f.sdk.notifications.submit({ ...f.message, title: `Synthetic burst report ${index}`,
-        data: { ...ISSUE_DATA, references: ['https://example.com/' + 'a'.repeat(8000)] }, idempotency_key: `burst-${index}` });
+    const other = await seedOwnerContext({ orgName: 'Another synthetic workspace' });
+    const large = { ...f.message, data: { ...ISSUE_DATA, references: ['https://example.com/' + 'a'.repeat(8000)] } };
+    // A missing decision, two identical submissions, changed evidence, and a different sender.
+    for (const [sdk, message] of [
+      [f.sdk, { ...large, title: 'Untriaged report' }],
+      [f.sdk, large], [f.sdk, large],
+      [f.sdk, { ...large, data: { ...large.data, evidence: { run_ids: [102] } } }],
+      [buildClientSDK(other.ctx, TEST_ENV), large],
+    ] as const) {
+      const receipt = await sdk.notifications.submit({ ...message, idempotency_key: `burst-${receiptIds.length}` });
       receiptIds.push(Number(receipt.receipt));
     }
     const claimed = await claimTriage(f);
     expect((claimed.context.sources?.reports as Array<{ id: number }>).map((report) => Number(report.id)).sort())
       .toEqual([...receiptIds].sort());
     // Arrives after the claimed window closed, so it belongs to the next one.
-    const late = Number((await f.sdk.notifications.submit({ ...f.message, title: 'Synthetic late report',
+    const late = Number((await f.sdk.notifications.submit({ ...large,
       idempotency_key: 'burst-late' })).receipt);
     const decide = (ids: number[]) => ids.map((report_id) => ({ report_id,
       summary: 'Synthetic user-reported failure; verification pending.', kind: 'bug' }));
@@ -467,9 +549,12 @@ describe('published notification inbox end to end', () => {
     // The client skips the first report and decides one outside its window:
     // the skipped report still gets a task and the late one waits its turn.
     await completeAndReact(claimed, [...receiptIds.slice(1), late]);
-    const triaged = await f.sql`SELECT (payload_data->>'report_id')::bigint AS report_id FROM events
+    const triaged = await f.sql`SELECT (payload_data->>'report_id')::bigint AS report_id, payload_data->>'task_id' AS task_id FROM events
       WHERE organization_id = ${f.receiver.org.id} AND metadata->>'_lobu_idempotency_key' LIKE 'issue-triage:%'`;
     expect(triaged.map((row) => Number(row.report_id)).sort((a, b) => a - b)).toEqual([...receiptIds].sort((a, b) => a - b));
+    const taskIds = receiptIds.map((id) => triaged.find((row) => Number(row.report_id) === id)!.task_id);
+    expect(taskIds[2]).toBe(taskIds[1]);
+    expect(new Set(taskIds).size).toBe(receiptIds.length - 1);
     // The late report is the next window's only arrival.
     await f.sql`UPDATE events SET created_at = ${claimed.context.window_end}::timestamptz + interval '1 millisecond' WHERE id = ${late}`;
     await f.sql`UPDATE automations SET next_run_at = now() - interval '1 minute' WHERE id = ${f.triageId}`;
@@ -479,7 +564,8 @@ describe('published notification inbox end to end', () => {
     await completeAndReact(next, [late]);
     const tasks = await f.sql`SELECT e.id FROM entities e JOIN entity_types t ON t.id = e.entity_type_id
       WHERE e.organization_id = ${f.receiver.org.id} AND t.slug = 'task'`;
-    expect(tasks).toHaveLength(receiptIds.length + 1);
+    // One shared task in the first window, one fresh task for the later occurrence.
+    expect(tasks).toHaveLength(receiptIds.length);
     // Reaction writes are not reports: a quiet window needs no client.
     await f.sql`UPDATE automations SET next_run_at = now() - interval '1 minute' WHERE id = ${f.triageId}`;
     expect(await f.receiverSdk.automations.claimNextWindow({ automation_id: String(f.triageId) }))
@@ -488,7 +574,7 @@ describe('published notification inbox end to end', () => {
 
   it('drains a burst larger than one window across consecutive windows', async () => {
     const f = await fixture();
-    const triage = teamConfig.automations!.find((automation) => automation.slug === 'product-issue-triage')!;
+    const triage = issueTriage;
     const ceiling = triage.triggers!.find((trigger) => trigger.kind === 'schedule')!.max_window_events!;
     // A window the reaction would reject can never complete.
     expect(ceiling).toBeLessThanOrEqual(triageInput.properties.reports.maxItems);

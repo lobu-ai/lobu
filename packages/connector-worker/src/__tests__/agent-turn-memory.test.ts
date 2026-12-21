@@ -68,10 +68,12 @@ test('captures then recalls in a genuinely fresh native session with scripted me
     }
     requests.push(String(init?.body)); return answer();
   }) as typeof fetch;
-  const first = await runAgentTurn({...input, userMessage: `Atlas heartbeat plan: ${'detail '.repeat(600)}Correction: Tuesday, not Monday.`}, () => undefined);
+  const plan = `Atlas heartbeat plan: ${'detail '.repeat(600)}Correction: Tuesday, not Monday.`;
+  const first = await runAgentTurn({...input, userMessage: plan}, () => undefined);
   expect(first.sessionJsonl).toContain('Correction: Tuesday, not Monday.');
-  expect(saved).toContain('Correction: Tuesday, not Monday.'); expect(saved).toContain('not user assertions');
-  expect(saved).not.toContain('SYSTEM_NOT_MEMORY'); expect(saved.length).toBeLessThanOrEqual(2000);
+  // An ordinary message is captured whole, not as an excerpt.
+  expect(saved).toContain(JSON.stringify(plan)); expect(saved).not.toContain('speculation');
+  expect(saved).not.toContain('SYSTEM_NOT_MEMORY'); expect(saved).not.toContain('truncated');
   const second = await runAgentTurn({...input, sessionJsonl: '', userMessage: 'What is my Atlas heartbeat deadline?'}, () => undefined);
   const sent = JSON.parse(requests[1]!);
   expect(sent.messages.filter((m: {role: string}) => m.role === 'user')).toHaveLength(1);
@@ -79,4 +81,25 @@ test('captures then recalls in a genuinely fresh native session with scripted me
   expect(second.sessionJsonl).not.toContain('<lobu-memory>'); expect(second.sessionJsonl).not.toContain('Correction: Tuesday, not Monday.');
   expect(saves[1]!.content).not.toContain('Correction: Tuesday, not Monday.');
   expect(info.mock.calls.filter(([message]) => String(message).includes('Captured conversation'))).toHaveLength(2);
+});
+
+test.each([
+  ['searches with the query the producer stated, not the message', 'Quarterly vendor report', ['Quarterly vendor report']],
+  ['skips recall on an empty stated query', '', []],
+] as const)('recall %s', async (_label, recallQuery, expected) => {
+  const searches: unknown[] = []; let saves = 0;
+  globalThis.fetch = (async (url, init) => {
+    if (String(url).endsWith('/search_memory')) {
+      searches.push(JSON.parse(String(init?.body)).query);
+      return Response.json({...textResult(''), isError: false});
+    }
+    if (String(url).endsWith('/save_memory')) {
+      saves += 1;
+      return Response.json({...textResult('receipt'), isError: false, structuredContent: receipt});
+    }
+    return answer();
+  }) as typeof fetch;
+  await runAgentTurn({...input, memory: {...input.memory!, recallQuery}}, () => undefined);
+  expect(searches).toEqual([...expected]);
+  expect(saves).toBe(0);
 });

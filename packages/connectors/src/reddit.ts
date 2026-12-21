@@ -138,6 +138,34 @@ function httpUrl(value: string | undefined): string | undefined {
   return protocol === 'http:' || protocol === 'https:' ? value : undefined;
 }
 
+const REDDIT_POST_READ_COLUMNS = [
+  { name: 'id', type: 'string' },
+  { name: 'title', type: 'string' },
+  { name: 'text', type: 'string' },
+  { name: 'author', type: 'string' },
+  { name: 'subreddit', type: 'string' },
+  { name: 'url', type: 'string' },
+  { name: 'created_at', type: 'timestamp' },
+  { name: 'score', type: 'number' },
+  { name: 'num_comments', type: 'number' },
+  { name: 'upvote_ratio', type: 'number' },
+  { name: 'is_self', type: 'boolean' },
+  { name: 'domain', type: 'string' },
+  { name: 'link_url', type: 'string' },
+];
+
+const REDDIT_COMMENT_READ_COLUMNS = [
+  { name: 'id', type: 'string' },
+  { name: 'text', type: 'string' },
+  { name: 'author', type: 'string' },
+  { name: 'subreddit', type: 'string' },
+  { name: 'url', type: 'string' },
+  { name: 'created_at', type: 'timestamp' },
+  { name: 'score', type: 'number' },
+  { name: 'parent_id', type: 'string' },
+  { name: 'link_id', type: 'string' },
+];
+
 // ---------------------------------------------------------------------------
 // Connector
 // ---------------------------------------------------------------------------
@@ -148,7 +176,7 @@ export default class RedditConnector extends ConnectorRuntime {
     name: 'Reddit',
     description:
       "Fetches posts and comments from Reddit subreddits or search queries, the connected user's home feed, and inbox notification references.",
-    version: '1.4.0',
+    version: '1.6.0',
     faviconDomain: 'reddit.com',
     authSchema: {
       methods: [
@@ -195,7 +223,10 @@ export default class RedditConnector extends ConnectorRuntime {
         key: 'posts',
         name: 'Posts',
         sync: (ctx) => this.syncFeed(ctx),
-        description: 'Fetch posts from subreddits or search queries.',
+        read: (ctx) => this.readFeed(ctx),
+        readWindowAxis: 'created_at',
+        description:
+          'Fetch posts from subreddits or search queries. Posts can sync into memory or be read live without persisting events.',
         displayNameTemplate: 'r/{subreddit} posts',
         configSchema: {
           type: 'object',
@@ -250,7 +281,10 @@ export default class RedditConnector extends ConnectorRuntime {
         key: 'comments',
         name: 'Comments',
         sync: (ctx) => this.syncFeed(ctx),
-        description: 'Fetch comments from subreddits.',
+        read: (ctx) => this.readFeed(ctx),
+        readWindowAxis: 'created_at',
+        description:
+          'Fetch comments from subreddits. Comments can sync into memory or be read live without persisting events.',
         displayNameTemplate: 'r/{subreddit} comments',
         configSchema: {
           type: 'object',
@@ -506,6 +540,264 @@ export default class RedditConnector extends ConnectorRuntime {
       items_found: events.length,
       ...(cursorReset ? { cursor_reset: true } : {}),
     } };
+  }
+
+  // -------------------------------------------------------------------------
+  // live source reads (never persisted)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Read posts or comments directly from Reddit without storing events.
+   * Listings are newest-first, so a time window is enforced by filtering
+   * created_utc against the requested [start, end) bounds and stopping once
+   * the listing crosses the start. Reddit's `after` fullname is the stable
+   * provider cursor; a repeated or stagnant cursor is rejected rather than
+   * looping. Caller queries refine the configured search terms for posts;
+   * comments listings do not support search.
+   */
+  private async readFeed(ctx: FeedReadContext): Promise<FeedReadResult> {
+    if (ctx.feedKey !== 'posts' && ctx.feedKey !== 'comments') {
+      throw new Error(
+        `Reddit feed '${ctx.feedKey}' does not support live source reads.`
+      );
+    }
+    if (ctx.match) {
+      throw new Error('Reddit source reads do not support match filters.');
+    }
+    if (
+      ctx.sort &&
+      !(ctx.sort.column === 'created_at' && ctx.sort.order === 'desc')
+    ) {
+      throw new Error(
+        "Reddit source reads only support sort {column:'created_at', order:'desc'} (newest first)."
+      );
+    }
+    const offset = Math.max(Math.trunc(ctx.offset ?? 0), 0);
+    if (offset > 0) {
+      throw new Error(
+        'Reddit source reads paginate with the returned cursor, not an offset.'
+      );
+    }
+
+    const config = (ctx.config ?? {}) as Record<string, unknown>;
+    const subreddit =
+      typeof config.subreddit === 'string' && config.subreddit.trim()
+        ? config.subreddit.trim()
+        : undefined;
+    const configuredSearch =
+      typeof config.search_terms === 'string' && config.search_terms.trim()
+        ? config.search_terms.trim()
+        : undefined;
+    const requestedQuery = ctx.query?.trim() || undefined;
+    if (ctx.feedKey === 'comments' && requestedQuery) {
+      throw new Error(
+        'Reddit comment source reads do not support a query; read a configured subreddit instead.'
+      );
+    }
+    // A caller query overrides configured search terms for posts; with a
+    // subreddit configured, the search stays restricted to that subreddit.
+    const searchTerms =
+      ctx.feedKey === 'posts'
+        ? requestedQuery ?? configuredSearch
+        : undefined;
+
+    const window = ctx.window;
+    const windowStartMs = window ? Date.parse(window.start) : Number.NaN;
+    const windowEndMs = window ? Date.parse(window.end) : Number.NaN;
+    if (
+      window &&
+      (!Number.isFinite(windowStartMs) || !Number.isFinite(windowEndMs))
+    ) {
+      throw new Error('Reddit source read window has invalid bounds.');
+    }
+    const lookbackDays =
+      typeof config.lookback_days === 'number' &&
+      Number.isFinite(config.lookback_days)
+        ? config.lookback_days
+        : 365;
+    const cutoffMs = window
+      ? windowStartMs
+      : Date.now() - lookbackDays * 24 * 60 * 60 * 1000;
+    const endMs = window ? windowEndMs : Number.POSITIVE_INFINITY;
+
+    // Same precedence as sync: user OAuth > app-only OAuth > unauthenticated.
+    const userAccessToken = ctx.credentials?.accessToken ?? null;
+    let accessToken: string | undefined = userAccessToken ?? undefined;
+    if (!accessToken) {
+      accessToken = await this.getAppOnlyToken(ctx);
+    }
+    const baseUrl = accessToken
+      ? 'https://oauth.reddit.com'
+      : 'https://www.reddit.com';
+    const http = createHttpClient({
+      token: accessToken,
+      headers: { 'User-Agent': this.USER_AGENT },
+      errorPrefix: 'Reddit API',
+    });
+
+    const limit = Math.min(Math.max(Math.trunc(ctx.limit ?? 100), 1), 500);
+    const contentType = ctx.feedKey === 'comments' ? 'comment' : 'post';
+    const rows: Record<string, unknown>[] = [];
+    const seenItems = new Set<string>();
+    const seenCursors = new Set<string>();
+    let after: string | null = ctx.cursor ?? null;
+    let reachedCutoff = false;
+    let pagesFetched = 0;
+    // Keep a page bounded by Reddit's maximum (100). If a listing mostly
+    // contains items outside the window or deleted entries, allow a few
+    // extra pages to fill the requested page before returning a cursor.
+    const maxPages = Math.min(10, Math.ceil(limit / 100) + 2);
+
+    while (rows.length < limit && pagesFetched < maxPages) {
+      if (pagesFetched > 0) await sleep(this.RATE_LIMIT_MS);
+      if (after) {
+        if (seenCursors.has(after)) {
+          throw new Error('Reddit listing cursor did not advance.');
+        }
+        seenCursors.add(after);
+      }
+      const pageSize = Math.min(100, Math.max(1, limit - rows.length));
+      const url = this.buildFetchUrl({
+        baseUrl,
+        subreddit,
+        searchTerms,
+        contentType,
+        after,
+        isOAuth: !!accessToken,
+        pageSize,
+      });
+
+      let listing: RedditListingResponse;
+      try {
+        listing = await http.get<RedditListingResponse>(url);
+      } catch (error) {
+        if (error instanceof HttpStatusError) {
+          if (error.status === 404) {
+            throw new Error(
+              'Subreddit or resource not found. Please check the subreddit name.'
+            );
+          }
+          if (error.status === 403) {
+            throw new Error(
+              'Access forbidden. The subreddit may be private or banned.'
+            );
+          }
+        }
+        throw error;
+      }
+      const children = listing?.data?.children;
+      if (
+        !Array.isArray(children) ||
+        !(
+          listing.data.after === null ||
+          typeof listing.data.after === 'string'
+        )
+      ) {
+        throw new Error('Reddit returned an invalid listing.');
+      }
+      const nextAfter =
+        typeof listing.data.after === 'string' && listing.data.after
+          ? listing.data.after
+          : null;
+      if (nextAfter && seenCursors.has(nextAfter)) {
+        throw new Error('Reddit listing cursor did not advance.');
+      }
+      pagesFetched++;
+
+      for (const child of children) {
+        const itemData = child?.data;
+        if (!itemData) continue;
+        // Reject missing or non-numeric timestamps before coercion: null, '',
+        // and booleans would otherwise turn into epoch zero, cross the cutoff,
+        // and falsely certify the window as exhausted.
+        if (
+          typeof itemData.created_utc !== 'number' ||
+          !Number.isFinite(itemData.created_utc)
+        ) {
+          throw new Error('Reddit returned an item without a valid created_utc.');
+        }
+        const createdAtMs = itemData.created_utc * 1000;
+        if (createdAtMs >= endMs) continue;
+        if (createdAtMs < cutoffMs) {
+          reachedCutoff = true;
+          break;
+        }
+        if (itemData.author === '[deleted]') continue;
+        if (itemData.name && seenItems.has(itemData.name)) continue;
+
+        if (child.kind === 't3') {
+          const post = itemData as unknown as RedditPost;
+          if (
+            post.crosspost_parent ||
+            post.selftext === '[removed]' ||
+            post.selftext === '[deleted]'
+          ) {
+            continue;
+          }
+          if (post.name) seenItems.add(post.name);
+          rows.push(this.readPostRow(post));
+        } else if (child.kind === 't1') {
+          const comment = itemData as unknown as RedditComment;
+          if (
+            !comment.body ||
+            comment.body === '[removed]' ||
+            comment.body === '[deleted]'
+          ) {
+            continue;
+          }
+          if (comment.name) seenItems.add(comment.name);
+          rows.push(this.readCommentRow(comment));
+        }
+        if (rows.length >= limit) break;
+      }
+
+      after = nextAfter;
+      if (reachedCutoff || rows.length >= limit || !after) break;
+    }
+
+    const hasMore = !reachedCutoff && Boolean(after);
+    return {
+      rows,
+      columns:
+        ctx.feedKey === 'comments'
+          ? REDDIT_COMMENT_READ_COLUMNS
+          : REDDIT_POST_READ_COLUMNS,
+      ...(window ? { window: { ...window, axis: 'created_at' } } : {}),
+      ...(hasMore && after ? { nextCursor: after } : {}),
+      hasMore,
+    };
+  }
+
+  private readPostRow(post: RedditPost): Record<string, unknown> {
+    return {
+      id: post.name,
+      title: post.title,
+      text: (post.selftext ?? '').trim(),
+      author: post.author,
+      subreddit: post.subreddit,
+      url: `https://reddit.com${post.permalink}`,
+      created_at: new Date(post.created_utc * 1000).toISOString(),
+      score: post.score,
+      num_comments: post.num_comments,
+      upvote_ratio: post.upvote_ratio,
+      is_self: post.is_self,
+      domain: post.domain,
+      link_url: !post.is_self ? (httpUrl(post.url) ?? null) : null,
+    };
+  }
+
+  private readCommentRow(comment: RedditComment): Record<string, unknown> {
+    return {
+      id: comment.name,
+      text: comment.body ?? '',
+      author: comment.author,
+      subreddit: comment.subreddit,
+      url: `https://reddit.com${comment.permalink}`,
+      created_at: new Date(comment.created_utc * 1000).toISOString(),
+      score: comment.score,
+      parent_id: comment.parent_id ?? null,
+      link_id: comment.link_id ?? null,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -810,17 +1102,16 @@ export default class RedditConnector extends ConnectorRuntime {
 
   private appOnlyToken: string | null = null;
 
-  private async getAppOnlyToken(ctx: SyncContext): Promise<string | undefined> {
+  private async getAppOnlyToken(ctx: { config?: unknown }): Promise<string | undefined> {
     if (this.appOnlyToken) return this.appOnlyToken;
 
-    const clientId = (ctx.config as Record<string, unknown>).REDDIT_CLIENT_ID as string | undefined;
-    const clientSecret = (ctx.config as Record<string, unknown>).REDDIT_CLIENT_SECRET as
-      | string
-      | undefined;
+    const config = (ctx.config ?? {}) as Record<string, unknown>;
+    const clientId = config.REDDIT_CLIENT_ID as string | undefined;
+    const clientSecret = config.REDDIT_CLIENT_SECRET as string | undefined;
     if (!clientId || !clientSecret) return undefined;
 
     const userAgent =
-      ((ctx.config as Record<string, unknown>).REDDIT_USER_AGENT as string) || this.USER_AGENT;
+      (config.REDDIT_USER_AGENT as string) || this.USER_AGENT;
     // A refused grant falls back to unauthenticated reads, so it is not retried.
     const http = createHttpClient({ errorPrefix: 'Reddit app-only auth', retry: false });
     let data: { access_token?: string };
@@ -867,7 +1158,10 @@ export default class RedditConnector extends ConnectorRuntime {
     });
     const data = await http.json<{ name?: string }>('https://oauth.reddit.com/api/v1/me');
     if (!data.name) {
-      throw new Error('Reddit /api/v1/me returned no username. Set "username" in feed config or re-authenticate.');
+      throw Object.assign(
+        new Error('Reddit /api/v1/me returned no username. Set "username" in feed config or re-authenticate.'),
+        { code: 'AUTH_INVALID' as const }
+      );
     }
     return data.name;
   }
@@ -884,30 +1178,32 @@ export default class RedditConnector extends ConnectorRuntime {
     contentType: string;
     after: string | null;
     isOAuth: boolean;
+    pageSize?: number;
   }): string {
     const { baseUrl, subreddit, searchTerms, username, contentType, after, isOAuth } = params;
     const jsonSuffix = isOAuth ? '' : '.json';
     const afterParam = after ? `&after=${encodeURIComponent(after)}` : '';
+    const limit = Math.min(Math.max(Math.trunc(params.pageSize ?? 100), 1), 100);
     const subredditPath = subreddit ? encodeURIComponent(subreddit) : undefined;
 
     if (contentType === 'overview') {
       if (!username) {
         throw new Error('user_activity feed requires a resolved username.');
       }
-      return `${baseUrl}/user/${encodeURIComponent(username)}/overview${jsonSuffix}?limit=100&sort=new${afterParam}`;
+      return `${baseUrl}/user/${encodeURIComponent(username)}/overview${jsonSuffix}?limit=${limit}&sort=new${afterParam}`;
     }
 
     if (contentType === 'home') {
-      return `${baseUrl}/best${jsonSuffix}?limit=100${afterParam}`;
+      return `${baseUrl}/best${jsonSuffix}?limit=${limit}${afterParam}`;
     }
 
     if (contentType === 'comment') {
       // Comments from a subreddit
       if (subredditPath) {
-        return `${baseUrl}/r/${subredditPath}/comments${jsonSuffix}?limit=100${afterParam}`;
+        return `${baseUrl}/r/${subredditPath}/comments${jsonSuffix}?limit=${limit}${afterParam}`;
       }
       // Comments aren't searchable via Reddit search API, fall back to r/all
-      return `${baseUrl}/r/all/comments${jsonSuffix}?limit=100${afterParam}`;
+      return `${baseUrl}/r/all/comments${jsonSuffix}?limit=${limit}${afterParam}`;
     }
 
     // Posts mode. The sync loop stops at the first item older than the lookback
@@ -917,19 +1213,19 @@ export default class RedditConnector extends ConnectorRuntime {
     if (searchTerms) {
       const query = encodeURIComponent(searchTerms);
       if (subredditPath) {
-        return `${baseUrl}/r/${subredditPath}/search${jsonSuffix}?q=${query}&restrict_sr=on&sort=new&t=all&limit=100${afterParam}`;
+        return `${baseUrl}/r/${subredditPath}/search${jsonSuffix}?q=${query}&restrict_sr=on&sort=new&t=all&limit=${limit}${afterParam}`;
       }
-      return `${baseUrl}/search${jsonSuffix}?q=${query}&sort=new&t=all&limit=100${afterParam}`;
+      return `${baseUrl}/search${jsonSuffix}?q=${query}&sort=new&t=all&limit=${limit}${afterParam}`;
     }
 
     // Subreddit listing. `/new` is already chronological and takes no time
     // window, so a `t=` here would either be ignored or cap the lookback.
     if (subredditPath) {
-      return `${baseUrl}/r/${subredditPath}/new${jsonSuffix}?limit=100${afterParam}`;
+      return `${baseUrl}/r/${subredditPath}/new${jsonSuffix}?limit=${limit}${afterParam}`;
     }
 
     // Fallback to r/all
-    return `${baseUrl}/r/all/new${jsonSuffix}?limit=100${afterParam}`;
+    return `${baseUrl}/r/all/new${jsonSuffix}?limit=${limit}${afterParam}`;
   }
 
   // -------------------------------------------------------------------------

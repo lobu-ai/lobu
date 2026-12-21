@@ -38,11 +38,17 @@ record({ environment: {
   XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME
 } });
 const input = readline.createInterface({ input: process.stdin });
+// Like Claude's and Codex's adapters: a failed turn is typed only for a
+// client that opted in to the AIR session-failure extension; otherwise it
+// is a JSON-RPC error carrying prose.
+let typedFailures = false;
 for await (const line of input) {
   if (!line.trim()) continue;
   const message = JSON.parse(line);
   record(message);
   if (message.method === 'initialize') {
+    const air = message.params.clientCapabilities?._meta?.jetbrains?.air;
+    typedFailures = air?.version >= 1 && air.capabilities?.includes('sessionFailure') === true;
     response(message.id, {
       protocolVersion: 1,
       agentCapabilities: {
@@ -51,6 +57,10 @@ for await (const line of input) {
       },
       agentInfo: { name: 'fake-codex-acp', version: '1' }
     });
+  } else if (message.method === 'session/new' && process.env.FAKE_ACP_AUTH_REQUIRED === '1') {
+    // ACP's spec'd auth_required error, as Codex's adapter answers a session
+    // it has no provider credentials for.
+    send({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Authentication required' } });
   } else if (message.method === 'session/new') {
     response(message.id, {
       sessionId: 'acp-new-session',
@@ -76,6 +86,17 @@ for await (const line of input) {
     const sessionId = message.params.sessionId;
     if (process.env.FAKE_ACP_WAIT_FOR_CANCEL === '1') {
       waiting.set(sessionId, message.id);
+      continue;
+    }
+    if (process.env.FAKE_ACP_PROMPT_FAILURE) {
+      const failure = JSON.parse(process.env.FAKE_ACP_PROMPT_FAILURE);
+      if (typedFailures) {
+        response(message.id, { stopReason: 'end_turn', _meta: { jetbrains: { air: { version: 1, sessionFailure: {
+          id: 'turn-1:error', revision: 1, severity: 'error', ...failure
+        } } } } });
+      } else {
+        send({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'Internal error: ' + failure.title } });
+      }
       continue;
     }
     update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'private chain of thought' }, messageId: 'thought-1' });
@@ -792,6 +813,127 @@ describe('Automation ACP turn', () => {
       expect(result.exitReason).toBe('timeout');
       expect(result.error).toContain('timed out');
       expect(traceLines(trace).some((line) => line.method === 'session/cancel')).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test.each([
+    ['a usage limit', { category: 'limit', actions: [] }, 'PROVIDER_QUOTA_EXHAUSTED'],
+    ['a rate limit', { category: 'limit', actions: ['retry'] }, 'PROVIDER_QUOTA_EXHAUSTED'],
+    ['a sign-in wall', { category: 'access', actions: ['login'] }, 'PROVIDER_AUTH'],
+    ['a full context window', { category: 'limit', actions: ['new_session'] }, undefined],
+    ['a provider error', { category: 'service', actions: ['retry'] }, undefined],
+  ])('reports %s from the adapter typed failure, not its prose', async (_name, failure, errorCode) => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'lobu-acp-typed-failure-'));
+    const { script, trace } = fakeAcpAgent(dir);
+    const title = "You've hit your session limit · resets 6:30am (Europe/London)";
+    const reports: Array<Record<string, unknown>> = [];
+    const client = {
+      id: 'macos:test',
+      async heartbeat() {},
+      async completeAutomation(_runId: number, body: Record<string, unknown>) {
+        reports.push(body);
+        return { ok: true, status: 'failed', run_id: 99 };
+      },
+      async writeAutomationTranscript() {},
+    } as unknown as ExecutorClient;
+    const job: PollResponse = {
+      run_id: 99,
+      run_type: 'automation',
+      payload: {
+        automation: { id: '42', name: 'ACP Automation', agent_kind: 'claude-code', prompt: 'Do the work.' },
+        event: { fired_at: new Date().toISOString(), payload: {} },
+        context: {
+          device: { worker_id: 'macos:test' },
+          user: {},
+          agent_session: {
+            conversation_id: 'agent_automation_42_run_99',
+            mcp_url: 'https://lobu.test/mcp/team',
+            token: 'run-scoped-token',
+            expires_at: Date.now() + 60_000,
+          },
+        },
+      },
+    };
+    try {
+      await executeAutomationRun(client, job, {
+        requireRunScopedSession: true,
+        timeoutMs: 5_000,
+        acpAdapters: {
+          'claude-code': {
+            command: process.execPath,
+            args: [script],
+            env: { FAKE_ACP_TRACE: trace, FAKE_ACP_PROMPT_FAILURE: JSON.stringify({ ...failure, title }) },
+          },
+        },
+      });
+
+      expect(reports).toHaveLength(1);
+      expect(reports[0]).toMatchObject({ error: title, exit_reason: 'error_message' });
+      expect(reports[0]?.error_code).toBe(errorCode);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test('a completed turn carrying a recovered-retry warning still completes', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'lobu-acp-recovered-warning-'));
+    const { script, trace } = fakeAcpAgent(dir);
+    try {
+      const result = await runAcpTurn({
+        agentKind: 'codex',
+        adapter: {
+          command: process.execPath,
+          args: [script],
+          env: {
+            FAKE_ACP_TRACE: trace,
+            // Codex keeps the warning of a retry it recovered from on the
+            // completed turn's response.
+            FAKE_ACP_PROMPT_FAILURE: JSON.stringify({
+              category: 'limit',
+              severity: 'warning',
+              title: 'Reconnecting... 1/5',
+              actions: [],
+            }),
+          },
+        },
+        cwd: dir,
+        prompt: 'Do the work.',
+        mcp: { url: 'https://lobu.test/mcp/team', bearer: 'run-token' },
+        timeoutMs: 5_000,
+        onSessionReady: async () => {},
+      });
+
+      expect(result.exitReason).toBe('ok');
+      expect(result.error).toBeNull();
+      expect(result.errorCode).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test('reports an adapter that cannot sign in to its provider as a provider auth failure', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'lobu-acp-auth-required-'));
+    const { script, trace } = fakeAcpAgent(dir);
+    try {
+      const result = await runAcpTurn({
+        agentKind: 'codex',
+        adapter: {
+          command: process.execPath,
+          args: [script],
+          env: { FAKE_ACP_TRACE: trace, FAKE_ACP_AUTH_REQUIRED: '1' },
+        },
+        cwd: dir,
+        prompt: 'Do the work.',
+        mcp: { url: 'https://lobu.test/mcp/team', bearer: 'run-token' },
+        timeoutMs: 5_000,
+        onSessionReady: async () => {},
+      });
+
+      expect(result.exitReason).toBe('crash');
+      expect(result.error).toContain('Authentication required');
+      expect(result.errorCode).toBe('PROVIDER_AUTH');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

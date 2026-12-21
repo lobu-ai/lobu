@@ -66,6 +66,7 @@ import { stableJson } from '../utils/insert-event';
 import logger from '../utils/logger';
 import { isUniqueViolation } from '../utils/pg-errors';
 import { ACTIVE_RUN_STATUSES, runStatusLiteral } from '../utils/run-statuses';
+import { chromeActionFloorRefusal } from './chrome-action-floor';
 import { normalizePageActivationUrls } from './page-activation';
 import { readOperationFailureMarkers } from './operation-failure';
 import { newGatewayInlineOwner } from './run-lease';
@@ -131,7 +132,7 @@ export interface AutomationRunPayload {
   trigger_output?: 'silent' | 'reply_to_source';
   trigger_key?: string;
   source_fingerprint?: string;
-  /** Arrivals remain beyond the script window; successful progress may resume before the next cron tick. */
+  /** Arrivals remain beyond the queued window; successful progress may resume before the next cron tick. */
   window_truncated?: boolean;
 }
 
@@ -361,6 +362,10 @@ async function resolveActiveConnectorVersion(
  * whose devices are all offline (or whose pinned device is offline) asks for
  * the device to be woken; an artifact no device holds, or a pin that is online
  * but serves another artifact, keeps the manifest text.
+ *
+ * An action whose input needs a newer Chrome extension than the pinned one is
+ * refused here rather than sent: an older extension would ignore the input
+ * and act without it.
  */
 export async function deviceManifestAdmissionError(
   sql: DbClient,
@@ -369,7 +374,8 @@ export async function deviceManifestAdmissionError(
   connectorKey: string,
   connectorVersion: string,
   deviceWorkerId: string | null,
-  artifact: { manifestBacked: boolean; manifestHash: string | null }
+  artifact: { manifestBacked: boolean; manifestHash: string | null },
+  action?: { key: string; input: Record<string, unknown> | null }
 ): Promise<DeviceAdmissionRefusal | null> {
   const pinError = describeMissingBrowserExecutionPin(connectorKey, deviceWorkerId);
   if (pinError) return { message: pinError, code: 'PRECONDITION_FAILED' };
@@ -381,6 +387,10 @@ export async function deviceManifestAdmissionError(
       code: 'PRECONDITION_FAILED',
     };
   }
+  const floorRefusal = action
+    ? await chromeActionFloorRefusal(sql, connectorKey, deviceWorkerId, action)
+    : null;
+  if (floorRefusal) return floorRefusal;
   if (!artifact.manifestBacked) return null;
   const [row] = await sql<{
     owner_user_id: string | null;
@@ -727,20 +737,7 @@ async function findActiveAutomationRun(
 
 async function createAutomationRunWithClient(
   sql: DbClient,
-  params: {
-    organizationId: string;
-    automationId: number;
-    agentId?: string | null;
-    windowStart: string;
-    windowEnd: string;
-    dispatchSource: AutomationDispatchSource;
-    deviceWorkerId?: string | null;
-    agentKind?: string | null;
-    sourceFingerprint?: string;
-    /** Scheduler-only fence against materializing an arrival window whose mark already advanced. */
-    expectedWindowStart?: string;
-    boundedWindow?: BoundedExternalWindow;
-  }
+  params: CreateAutomationRunParams
 ): Promise<{ runId: number; status: string; created: boolean }> {
   const existing = await findActiveAutomationRun(sql, params.automationId);
   if (existing) {
@@ -805,7 +802,7 @@ async function createAutomationRunWithClient(
       // not transfer already-queued work to that agent.
       ?? (!params.agentId && !params.deviceWorkerId ? { kind: 'external' as const } : undefined);
   let windowEnd = params.windowEnd;
-  let boundTruncated: boolean | undefined;
+  let boundTruncated = params.windowTruncated;
   if (admissionFailure === undefined && executor?.kind === 'script' && params.dispatchSource !== 'event') {
     // Match source reads: a nonempty version source list wins; otherwise use
     // the assignment's sources. Freeze the resulting bounds with this run.
@@ -955,6 +952,8 @@ interface CreateAutomationRunParams {
   sourceFingerprint?: string;
   /** Scheduler-only fence against materializing an arrival window whose mark already advanced. */
   expectedWindowStart?: string;
+  /** The scheduled range ends before the settled horizon. */
+  windowTruncated?: boolean;
   /** External bound from `planBoundedExternalWindow`. */
   boundedWindow?: BoundedExternalWindow;
 }
@@ -1723,7 +1722,8 @@ export async function createConnectorOperationRun(params: {
   const admissionError = params.approvalMode === 'device'
     ? await deviceManifestAdmissionError(
         sql, params.organizationId, params.connectionId, params.connectorKey,
-        connectorVersion, targetDeviceWorkerId, resolved
+        connectorVersion, targetDeviceWorkerId, resolved,
+        { key: params.operationKey, input: params.operationInput }
       )
     : null;
 

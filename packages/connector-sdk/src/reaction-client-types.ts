@@ -118,8 +118,9 @@ export interface NotificationsSendInput {
    */
   card?: CardElement;
   /**
-   * Who to notify. `"admins"` (default): org admins/owners. `"all"`: every
-   * member. Or an array of specific user IDs.
+   * Whose in-app inbox receives it. `"admins"` (default): org admins/owners.
+   * `"all"`: every member. Or an array of specific user IDs. Never chooses a
+   * chat destination.
    */
   recipients?: "admins" | "all" | string[];
   /** Relative URL the notification links to (e.g. `/acme/entities`). */
@@ -130,7 +131,11 @@ export interface NotificationsSendInput {
   browser_handoff_run_id?: number;
   /** Stable producer key used to collapse retried sends. */
   idempotency_key?: string;
-  /** Deliver only through this specific bot connection (its id). */
+  /**
+   * Post through this chat connection's bound channels (its id). A chat post
+   * needs this or the sending Automation's `delivery_target`, which takes
+   * precedence; with neither, the notification reaches the inbox only.
+   */
   connection_id?: string;
   /**
    * Structured payload. With `semantic_type`, this becomes the event's render

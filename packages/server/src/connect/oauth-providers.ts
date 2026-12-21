@@ -8,6 +8,7 @@
 import logger from '../utils/logger';
 import { twitterOAuthProvider } from './twitter-oauth';
 import { fetchCredentialedPublicUrl } from '@lobu/connector-worker/egress';
+import { operatorMcpEgressDispatcher } from '../mcp-proxy/operator-egress';
 import { cancelResponseBody } from '../utils/bounded-response';
 import {
   readConnectorOAuthResponse,
@@ -212,6 +213,7 @@ export async function exchangeCodeForTokens(params: {
   tokenEndpointAuthMethod?: OAuthTokenEndpointAuthMethod;
   codeVerifier?: string;
   resource?: string;
+  mcpUpstream?: boolean;
 }): Promise<OAuthTokens | null> {
   const config = resolveProviderConfig({
     provider: params.provider,
@@ -264,8 +266,8 @@ export async function exchangeCodeForTokens(params: {
 
   try {
     // Connector definitions can supply this endpoint. Do not use the generic
-    // first-party OAuth transport: pin public DNS and reject redirects so an
-    // authorization code or client_secret body cannot be replayed elsewhere.
+    // first-party OAuth transport: pin DNS, require HTTPS and
+    // reject redirects so a code or client_secret cannot be replayed elsewhere.
     const result = await withConnectorOAuthDeadline(async (signal) => {
       const response = await fetchCredentialedPublicUrl(config.tokenUrl!, {
         method: 'POST',
@@ -273,7 +275,7 @@ export async function exchangeCodeForTokens(params: {
         body,
         redirect: 'error',
         signal,
-      });
+      }, params.mcpUpstream ? operatorMcpEgressDispatcher() : undefined);
       const text = await readConnectorOAuthResponse(response);
       return { response, text };
     });

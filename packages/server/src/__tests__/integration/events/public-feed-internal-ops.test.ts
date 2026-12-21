@@ -126,7 +126,7 @@ describe('public knowledge feed > internal-ops exclusion', () => {
 
   it.each([undefined, 'Nightly sync'])('anonymous list/search excludes internal ops (query: %s)', async (query) => {
     const result = await getContent(
-      { limit: 50, sort_by: 'date', sort_order: 'desc', ...(query ? { query } : {}) },
+      { limit: 50, sort_by: 'date', sort_order: 'desc', ...(query ? { query } : {}), include_total: true },
       {} as never,
       anonCtx(),
     );
@@ -146,6 +146,7 @@ describe('public knowledge feed > internal-ops exclusion', () => {
         sort_by: 'date',
         sort_order: 'desc',
         semantic_type: ['audit'],
+        include_total: true,
       } as never,
       {} as never,
       anonCtx(),
@@ -156,7 +157,7 @@ describe('public knowledge feed > internal-ops exclusion', () => {
 
   it.each(['owner', 'admin'] as const)('%s keeps the full ops trail in the default feed', async (memberRole) => {
     const result = await getContent(
-      { limit: 50, sort_by: 'date', sort_order: 'desc' } as never,
+      { limit: 50, sort_by: 'date', sort_order: 'desc', include_total: true } as never,
       {} as never,
       { ...ownerCtx(), memberRole },
     );

@@ -27,6 +27,7 @@
 
 import { type Static, Type } from "@sinclair/typebox";
 import type { ToolErrorCode } from "../../connector-query-errors";
+import type { AgentErrorCode } from "../../errors";
 import { SUGGESTION_LIMITS } from "../../suggestions";
 import {
   RUN_SKILLS_MAX,
@@ -696,9 +697,10 @@ export const AgentTurnPollPayloadSchema = Type.Object({
     /**
      * Long-term memory for this turn: `@lobu/plugin-memory`'s recall hook
      * before the model runs and its capture hook after it answers. Both reach
-     * `search_memory` / `save_memory` on the named MCP server, over the SAME
-     * route and the SAME bearer every other tool call takes — so a turn with
-     * memory still carries exactly one credential and reaches one host.
+     * `search_memory`, `read_knowledge` and `save_memory` on the named MCP
+     * server, over the SAME route and the SAME bearer every other tool call
+     * takes — so a turn with memory still carries exactly one credential and
+     * reaches one host.
      *
      * Absent → the turn recalls nothing and captures nothing, which is what a
      * turn whose agent has no Lobu MCP server gets.
@@ -709,6 +711,16 @@ export const AgentTurnPollPayloadSchema = Type.Object({
         mcp_id: Type.String({ minLength: 1 }),
         /** The agent a captured observation is attributed to. */
         agent_id: Type.String({ minLength: 1 }),
+        /**
+         * What recall searches for, when `message_text` is not it. An
+         * Automation run's message is a dispatch prompt that opens with fixed
+         * text, so the producer, which still holds the run's event and
+         * instructions, states the query here.
+         *
+         * Absent → recall searches with `message_text`. Empty → the turn has
+         * nothing worth searching for and recall is skipped; capture still runs.
+         */
+        recall_query: Type.Optional(Type.String({ maxLength: 2_000 })),
       })
     ),
     /**
@@ -938,6 +950,13 @@ export const CompleteRequestSchema = Type.Composite([
     status: Type.Union([Type.Literal("success"), Type.Literal("failed")]),
     items_collected: Type.Optional(Type.Integer()),
     error_message: Type.Optional(Type.String()),
+    /**
+     * Why a `failed` sync failed, as a typed code, when the worker can tell
+     * from structure (an HTTP status, a host step's code, or a code the
+     * connector declared). Carried as a plain string on the wire like
+     * `/complete-action`'s: the gateway ignores a value it does not know.
+     */
+    error_code: Type.Optional(Type.Unsafe<ToolErrorCode>(Type.String())),
     checkpoint: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
     more: Type.Optional(Type.Boolean()),
     auth_update: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
@@ -1017,6 +1036,12 @@ export const CompleteAutomationRequestSchema = Type.Object({
   exit_signal: Type.Optional(Type.Union([Type.String(), Type.Null()])),
   exit_reason: Type.Optional(WorkerExitReasonSchema),
   finalize_attempt: Type.Optional(Type.Integer()),
+  /**
+   * The provider fault behind `error`, when the agent's adapter reported it by
+   * type rather than in prose. A plain string on the wire: the server ignores
+   * a value it does not know, and an older device simply omits it.
+   */
+  error_code: Type.Optional(Type.Unsafe<AgentErrorCode>(Type.String())),
 });
 
 /**

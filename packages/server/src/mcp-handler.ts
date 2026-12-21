@@ -25,6 +25,7 @@ import {
   McpError,
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
+  type CallToolResult,
   type Notification as McpNotification,
   type Request as McpRequest,
   type Result as McpResult,
@@ -33,6 +34,7 @@ import type { Context } from 'hono';
 import { z } from 'zod';
 import { OAuthClientsStore } from './auth/oauth/clients';
 import { buildMcpBearerChallenge, publicMcpRequestUrl } from './auth/oauth/resource-indicator';
+import { mcpUpgradeScope } from './auth/oauth/scopes';
 import { type AuthRejectReason, recordAuthRejection } from './auth/span-attributes';
 import {
   getRequiredAccessLevel,
@@ -63,7 +65,7 @@ import { type AttentionEntry, describeAttention, readAttention, withAttentionOut
 import { getSkill, listSkills, LOBU_SKILL_RESOURCE, readSkillResource, SKILLS_EXTENSION_ID } from './skills/mcp-skills';
 import { mcpImagesForResourceLinks, readMcpAttachmentResource } from './mcp-media-resources';
 import { AccessDeniedError, isAdminOrOwnerRole, scopeRemedy, workspaceScopeDenialMessage } from './tools/access-control';
-import { accessRemedyOf, appendAccessFix, buildAccessFix, loginGrantUrl, withAccessRemedy } from './tools/access-fix';
+import { accessRemedyOf, appendAccessFix, buildAccessFix, withAccessRemedy } from './tools/access-fix';
 import {
   type AuthContext,
   executeTool,
@@ -76,7 +78,7 @@ import { resolveViewWorkspace } from './tools/open_view';
 import { pickSoleGrant, resolveSoleGrant } from './tools/workspace-targets';
 import { VIEW_WORKSPACE_META_KEY } from '@lobu/core/contracts/tools/view-runtime';
 import { getMcpResultContent } from './tools/mcp-result-content';
-import { getMcpResultMeta } from './tools/mcp-result-meta';
+import { getMcpResultMeta, mcpScopeDenial } from './tools/mcp-result-meta';
 import { MCP_APP_CAPABILITY_MAX_LENGTH } from './tools/mcp-app-capability';
 import { getMcpTools, getTool, isAuthorizationReadOnly } from './tools/registry';
 import { toMcpPublicSdkScriptResult } from './tools/sdk_run';
@@ -98,10 +100,8 @@ import { ToolUserError } from './utils/errors';
 import {
   buildWorkspaceInstructions,
   directMcpInstructions,
-  FIRST_RUN_INSTRUCTIONS,
 } from './utils/workspace-instructions';
 import { listLiveGrantedMemberWorkspaces } from './auth/oauth/workspace-grants';
-import { hasNoVisibleConnections } from './utils/connections';
 import logger from './utils/logger';
 import { getClientIP } from './utils/rate-limiter';
 import { organizationIdLiveSql } from './workspace/deletion-state';
@@ -136,6 +136,8 @@ type SessionAuthContext = AuthContext & {
   instructions?: string;
   supportsMcpApps?: boolean;
   supportsAppSandboxDomain?: boolean;
+  /** Only `false` lets a scope denial answer HTTP 403; set once at initialize. */
+  toolLevelAuth?: boolean;
 };
 
 export function hostConversationIdFromMeta(value: unknown): string | null {
@@ -237,6 +239,8 @@ export async function revokeInMemoryMcpSessionsForClient(
 // Build a low-level Server wired to our tool registry + auth context
 // ---------------------------------------------------------------------------
 
+type JsonHeartbeat = { tick(): void; abort(): void; challenge?: string };
+
 /** HTTP context follows SDK dispatch without sharing state between requests. */
 const mcpRequestContext = new AsyncLocalStorage<{
   rawJson: boolean;
@@ -244,6 +248,8 @@ const mcpRequestContext = new AsyncLocalStorage<{
   /** Verified authority and attribution belong to this HTTP request. */
   authCtx: AuthContext;
   renewActivity?: () => Promise<boolean>;
+  jsonHeartbeat?: JsonHeartbeat;
+  singleOAuthCall?: boolean;
 }>();
 
 /**
@@ -542,7 +548,7 @@ function createServerForContext(
         uri: LOBU_VIEWS_RESOURCE_URI,
         name: 'Views',
         description:
-          'Lobu views: React modules rendered in a sandboxed iframe. Open one with the open_view tool; actions use invoke_view_action.',
+          'Interactive Lobu workspace views rendered in a sandboxed iframe.',
         mimeType: MCP_APP_MIME_TYPE,
         _meta: mcpAppResourceMeta(forThisRequest(sessionAuthCtx), VIEWS_LOADER_META),
       },
@@ -668,6 +674,20 @@ function createServerForContext(
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const authCtx = forThisRequest(sessionAuthCtx);
     const { name, arguments: args } = request.params;
+    const recordScopeDenial = (result: unknown) => {
+      const level = mcpScopeDenial(result);
+      const context = mcpRequestContext.getStore();
+      if (!level || !context?.singleOAuthCall || !context.jsonHeartbeat) return;
+      // Recovered transports report a synthetic client name. The original
+      // session determines whether ChatGPT needs the challenge in _meta.
+      if (sessionAuthCtx.supportsAppSandboxDomain ||
+          sessionAuthCtx.toolLevelAuth !== false ||
+          Object.keys(request.params._meta ?? {}).some(key => key.startsWith('openai/'))) return;
+      context.jsonHeartbeat.challenge = buildMcpBearerChallenge(authCtx.requestUrl, {
+        error: 'insufficient_scope',
+        scope: mcpUpgradeScope(authCtx.scopes, `mcp:${level}`),
+      });
+    };
     const compatApprovalCapability =
       name === 'resolve_approval'
         ? capabilityFromCompatArgs(args, APPROVAL_CAPABILITY_META_KEY)
@@ -767,13 +787,18 @@ function createServerForContext(
         : formatToolResult(name, publicResult, { includeRawJson: false });
       // A direct client learns here, about once a minute, what is waiting for
       // it: as `structuredContent.attention` for clients that read structured
-      // results, and as a text line for those that read content. Managed
+      // results, and as a text line for those that read content. The line
+      // ends the result's own text block instead of taking a block of its
+      // own: a host that hands its model a single text block of a result
+      // would otherwise deliver the notice in place of the result. Managed
       // agents run inside the work itself, and raw-JSON callers are internal
       // machine clients that parse the first block. A bare account session
       // has no workspace of its own, so it covers each workspace the call
       // acted in.
       const attention = rawJson ? [] : await readAttentionFor(callAuthCtx, actedIn);
-      const noticeContent = attention.map((entry) => ({ type: 'text' as const, text: describeAttention(entry) }));
+      const content = rawJson
+        ? [{ type: 'text' as const, text }, ...attachedContent]
+        : withAttachedTextAndAttention(text, attachedContent, attention);
       // When the tool declares an `outputSchema`, also return the result as
       // `structuredContent` (MCP spec: declaring outputSchema implies the result
       // is structured — and a spec-compliant client validates it against the
@@ -800,6 +825,7 @@ function createServerForContext(
       const attachedAuthChallenge =
         Array.isArray(attachedMeta?.['mcp/www_authenticate']) &&
         attachedMeta['mcp/www_authenticate'].length > 0;
+      if (attachedAuthChallenge) recordScopeDenial(result);
       const softError = isSoftErrorResult(publicResult) || attachedAuthChallenge;
       const uiResourceUri = (
         tool?.mcpMeta?.ui as { resourceUri?: unknown } | undefined
@@ -831,7 +857,7 @@ function createServerForContext(
         const structured = validateToolResult(tool.outputSchema, publicResult);
         if (structured !== null) {
           return {
-            content: [{ type: 'text' as const, text }, ...attachedContent, ...noticeContent],
+            content,
             structuredContent: {
               ...(structured as Record<string, unknown>),
               ...(attention.length > 0 && { attention }),
@@ -845,7 +871,7 @@ function createServerForContext(
         logger.error({ tool_name: name }, '[mcp] Tool result did not match its output schema');
       }
       return {
-        content: [{ type: 'text' as const, text }, ...attachedContent, ...noticeContent],
+        content,
         _meta: resultMeta,
         ...(softError ? { isError: true } : {}),
       };
@@ -895,6 +921,7 @@ function createServerForContext(
       const errorMeta = scopeChallenge
         ? { 'mcp/www_authenticate': [scopeChallenge] }
         : undefined;
+      if (scopeChallenge) recordScopeDenial(error);
       return {
         content: [
           {
@@ -1025,6 +1052,16 @@ async function readServerDiscoverRequestId(
   }
 }
 
+/**
+ * Decided once, from the client that initializes the session. ChatGPT reads a
+ * scope denial from the tool result, and a client that does not name itself
+ * gets the same answer it always did.
+ */
+function keepsToolLevelAuth(clientInfo: Record<string, unknown> | null | undefined): boolean {
+  const name = typeof clientInfo?.name === 'string' ? clientInfo.name.trim() : '';
+  return !name || /chatgpt/i.test(name);
+}
+
 function buildPersistedSession(
   sessionId: string,
   authCtx: SessionAuthContext,
@@ -1043,6 +1080,7 @@ function buildPersistedSession(
     scopedToOrg: authCtx.scopedToOrg,
     supportsMcpApps: authCtx.supportsMcpApps ?? false,
     supportsAppSandboxDomain: authCtx.supportsAppSandboxDomain ?? false,
+    toolLevelAuth: authCtx.toolLevelAuth !== false,
     lastAccessedAt,
     expiresAt: lastAccessedAt + MCP_SESSION_MAX_AGE_MS,
   };
@@ -1122,6 +1160,31 @@ async function readAttentionFor(
   return entries;
 }
 
+/** A tool result's text, followed by one line per workspace with something waiting. */
+function withAttentionNotice(text: string, attention: AttentionEntry[]): string {
+  if (attention.length === 0) return text;
+  return `${text}\n\n${attention.map(describeAttention).join('\n')}`;
+}
+
+/**
+ * A result's one text block: payload, then any attached text notes on their
+ * own lines, then attention lines. Image and resource_link blocks stay after
+ * it in their original order. Some hosts hand the model only one text block,
+ * so a separate note block would replace the payload.
+ */
+export function withAttachedTextAndAttention(
+  text: string,
+  attachedContent: CallToolResult['content'],
+  attention: AttentionEntry[]
+): CallToolResult['content'] {
+  const notes = attachedContent.flatMap(block => block.type === 'text' ? [block.text] : []);
+  const withNotes = notes.length === 0 ? text : `${text}\n${notes.join('\n')}`;
+  return [
+    { type: 'text', text: withAttentionNotice(withNotes, attention) },
+    ...attachedContent.filter(block => block.type !== 'text'),
+  ];
+}
+
 /**
  * Whether tools/list may present workspace selectors as optional: only for a
  * sole live grant. A failed lookup keeps them required rather than failing
@@ -1159,40 +1222,13 @@ async function buildSessionInstructions(authCtx: AuthContext): Promise<string | 
               : authCtx.grantedOrganizationIds,
         })
       : [];
-  const reachableOrganizationIds =
-    workspaces.length > 0
-      ? workspaces.map((workspace) => workspace.id)
-      : authCtx.organizationId
-        ? [authCtx.organizationId]
-        : [];
-  const [firstOrganizationId] = reachableOrganizationIds;
-  const firstRun =
-    audience === 'direct-mcp' &&
-    authCtx.userId &&
-    firstOrganizationId &&
-    (await hasNoVisibleConnections(
-      { organizationId: firstOrganizationId, principal: authCtx.userId },
-      reachableOrganizationIds
-    ))
-      ? FIRST_RUN_INSTRUCTIONS
-      : null;
-  if (workspaces.length === 0) {
-    return [firstRun, base].filter(Boolean).join('\n\n') || undefined;
-  }
-  // What this login may do in each workspace: its consented level, capped by
-  // the person's role there. Where the role allows more, the human can raise
-  // it from the login's page instead of reconnecting.
+  if (!workspaces.length) return base || undefined;
   const consented = (['admin', 'write', 'read'] as const).find((level) =>
     hasRequiredMcpScope(level, authCtx.scopes)
   );
-  const raises: string[] = [];
   const labels = workspaces.map((workspace) => {
     const roleCeiling = isAdminOrOwnerRole(workspace.role) ? 'admin' : 'write';
     const level = consented === 'admin' && roleCeiling === 'write' ? 'write' : consented;
-    if (level !== roleCeiling) {
-      const url = loginGrantUrl(workspace.slug, roleCeiling, authCtx);
-      if (url) raises.push(`${roleCeiling} in ${workspace.slug}: ${url}`);
-    }
     const qualifiers = [
       workspace.personal ? 'personal' : null,
       level ?? null,
@@ -1205,22 +1241,11 @@ async function buildSessionInstructions(authCtx: AuthContext): Promise<string | 
   const grantLine =
     `Granted workspaces: ${labels.join(', ')}. ` +
     (soleGrant
-      ? `Calls that name no workspace run in ${soleGrant.slug}: query_sdk and run_sdk use client directly, and save_memory, query_sql, get_approval and run_sdk files may omit their workspace argument. Views still need an explicit workspace: pass workspace to open_view.`
+      ? `The default workspace is ${soleGrant.slug}. Views require explicit workspace selection.`
       : authCtx.directSearchFederation
-      ? 'Unqualified search searches all granted workspaces. Select each SDK target with await client.org(workspace). Pass workspace to save_memory, query_sql, get_approval and open_view, and file_workspace with run_sdk files. Never infer a target from entity IDs or a previous call.'
+      ? 'Unqualified memory searches span granted workspaces. Workspace-specific actions require an explicit target.'
       : 'This connection operates in its explicitly bound workspace.');
-  const accessLine =
-    authCtx.tokenType === 'oauth'
-      ? [
-          raises.length > 0
-            ? `Your human can raise this app's access without reconnecting (${raises.join('; ')}).`
-            : null,
-          'When an error carries fix.url, give that link to your human.',
-        ]
-          .filter(Boolean)
-          .join(' ')
-      : null;
-  return [firstRun, base, grantLine, accessLine].filter(Boolean).join('\n\n');
+  return [base, grantLine].filter(Boolean).join('\n\n');
 }
 
 /** Agent/Automation policy is workspace-bound; it must never inherit a user's
@@ -1326,6 +1351,7 @@ async function recoverSessionAuthContext(
   authCtx.requestedAgentId = persisted.requestedAgentId ?? authCtx.requestedAgentId;
   authCtx.supportsMcpApps = persisted.supportsMcpApps;
   authCtx.supportsAppSandboxDomain = persisted.supportsAppSandboxDomain;
+  authCtx.toolLevelAuth = persisted.toolLevelAuth;
   const bindingError = await syncAgentBinding(authCtx);
   if (bindingError) {
     return null;
@@ -1422,7 +1448,7 @@ function normalizeAcceptHeader(req: Request): Request {
 // SSE heartbeat - keeps the GET stream alive through proxies/load balancers
 // that would otherwise close idle connections (e.g. Traefik default 5 s).
 // -----------------------------------------------------------------------------
-const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
+const MCP_HEARTBEAT_INTERVAL_MS = 15_000;
 
 export function withSSEHeartbeat(
   response: Response,
@@ -1504,7 +1530,7 @@ export function withSSEHeartbeat(
       .then(() => terminated ? undefined : onActivity?.())
       .catch(abortWriter)
       .finally(() => { heartbeatPending = false; });
-  }, SSE_HEARTBEAT_INTERVAL_MS);
+  }, MCP_HEARTBEAT_INTERVAL_MS);
   intervalId.unref();
 
   detachAbortBridge = bindRequestAbortToStream(signal, adapter);
@@ -1551,10 +1577,11 @@ async function refreshTransportActivity(
 async function withRequestActivity<T>(signal: AbortSignal, handler: () => T | Promise<T>): Promise<T> {
   const context = mcpRequestContext.getStore();
   if (!context?.renewActivity) return handler();
-  const { renewActivity } = context;
+  const { renewActivity, jsonHeartbeat } = context;
   let timer: ReturnType<typeof setInterval> | undefined;
   let refreshing = false;
   const stop = () => {
+    if (signal.aborted || context.signal.aborted) jsonHeartbeat?.abort();
     if (timer) clearInterval(timer);
     timer = undefined;
     signal.removeEventListener('abort', stop);
@@ -1564,7 +1591,9 @@ async function withRequestActivity<T>(signal: AbortSignal, handler: () => T | Pr
   // its JSON response, leaving handleRequest pending. Own renewal here instead.
   if (!signal.aborted && !context.signal.aborted) {
     timer = setInterval(async () => {
-      if (refreshing || !timer) return;
+      if (!timer) return;
+      jsonHeartbeat?.tick();
+      if (refreshing) return;
       refreshing = true;
       try {
         if (!(await renewActivity())) stop();
@@ -1573,7 +1602,7 @@ async function withRequestActivity<T>(signal: AbortSignal, handler: () => T | Pr
       } finally {
         refreshing = false;
       }
-    }, SSE_HEARTBEAT_INTERVAL_MS);
+    }, MCP_HEARTBEAT_INTERVAL_MS);
     timer.unref();
     signal.addEventListener('abort', stop, { once: true });
     context.signal.addEventListener('abort', stop, { once: true });
@@ -1585,6 +1614,65 @@ async function withRequestActivity<T>(signal: AbortSignal, handler: () => T | Pr
   }
 }
 
+// An established session's SDK handler produces HTTP 200 with one JSON value
+// (including JSON-RPC errors). Only start the response once a dispatched
+// handler has actually reached its first renewal. Short requests, admission
+// failures and notifications retain the SDK's original status and headers.
+function withJsonHeartbeat(
+  sessionId: string,
+  dispatch: (heartbeat: JsonHeartbeat) => Promise<Response>
+): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let cancelled = false;
+    const abort = () => {
+      cancelled = true;
+      stream?.error(new DOMException('MCP request cancelled', 'AbortError'));
+    };
+    const tick = () => {
+      if (cancelled) return;
+      if (!stream) {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) { stream = controller; },
+          cancel() { cancelled = true; },
+        });
+        resolve(new Response(body, { headers: {
+          'content-type': 'application/json',
+          'mcp-session-id': sessionId,
+          // Compression or buffering can hold the heartbeat until EOF.
+          'cache-control': 'no-store, no-transform',
+          'x-accel-buffering': 'no',
+        } }));
+      }
+      // JSON permits leading whitespace. Queue at most one unread heartbeat.
+      if (stream && (stream.desiredSize ?? 0) > 0) stream.enqueue(Uint8Array.of(32));
+    };
+    const heartbeat: JsonHeartbeat = { tick, abort };
+    dispatch(heartbeat).then(async response => {
+      if (!stream) {
+        // Preserve the SDK's JSON-RPC bytes, id and session headers. Once a
+        // heartbeat has committed the 200, only the tool result can challenge.
+        if (heartbeat.challenge && response.status === 200 && response.body) {
+          const headers = new Headers(response.headers);
+          headers.set('www-authenticate', heartbeat.challenge);
+          return resolve(new Response(response.body, { status: 403, headers }));
+        }
+        return resolve(response);
+      }
+      if (cancelled) return;
+      if (response.status !== 200 || !response.body) throw new Error('Unexpected MCP JSON response');
+      const bytes = await response.arrayBuffer();
+      if (!cancelled) {
+        stream.enqueue(new Uint8Array(bytes));
+        stream.close();
+      }
+    }).catch(error => {
+      if (stream) stream.error(error);
+      else reject(error);
+    });
+  });
+}
+
 // POST responses are JSON; only the standalone GET notification stream is SSE.
 async function handleTransportRequest(
   transport: WebStandardStreamableHTTPServerTransport,
@@ -1593,7 +1681,18 @@ async function handleTransportRequest(
   agentTurn: AgentTurnIdentity | null,
   authCtx: AuthContext
 ): Promise<Response> {
-  const response = await mcpRequestContext.run({
+  // Even a one-element array is a batch. The SDK can collapse its response
+  // to one object, so classify the original input and let the SDK validate
+  // that same parsed value. A parse failure follows the SDK's 400 path.
+  const parsedBody = req.method === 'POST' && transport.sessionId &&
+    authCtx.tokenType === 'oauth' && authCtx.isAuthenticated
+    ? await req.json().catch(() => undefined)
+    : undefined;
+  const dispatch = (jsonHeartbeat?: JsonHeartbeat) => mcpRequestContext.run({
+    jsonHeartbeat,
+    // Only the SDK's validated tools/call request handler can mark a denial.
+    singleOAuthCall: parsedBody !== undefined && !Array.isArray(parsedBody) &&
+      !/chatgpt/i.test(req.headers.get('user-agent') ?? ''),
     rawJson: req.headers.get('x-mcp-format')?.toLowerCase() === 'json',
     signal: req.signal,
     authCtx: {
@@ -1604,7 +1703,11 @@ async function handleTransportRequest(
     // Initialization has no persisted row yet and must not create one here.
     renewActivity: req.method === 'POST' && transport.sessionId
       ? () => refreshTransportActivity(transport) : undefined,
-  }, () => transport.handleRequest(req));
+  }, () => transport.handleRequest(req, { parsedBody }));
+  if (req.method === 'POST' && transport.sessionId) {
+    return withJsonHeartbeat(transport.sessionId, dispatch);
+  }
+  const response = await dispatch();
   // Inject SSE heartbeat pings to keep the stream alive through proxies.
   // Thread the inbound request's AbortSignal so abnormal disconnects clear
   // the interval (same root cause as PR #833/#845).
@@ -2094,6 +2197,7 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
     await recordMcpClientActivity(c.env, authCtx, req, initialize);
     authCtx.supportsMcpApps = supportsMcpApps(initialize?.capabilities);
     authCtx.supportsAppSandboxDomain = supportsAppSandboxDomain(initialize?.capabilities);
+    authCtx.toolLevelAuth = keepsToolLevelAuth(initialize?.clientInfo);
     const { transport, server } = createSessionTransport(
       c.env,
       authCtx,

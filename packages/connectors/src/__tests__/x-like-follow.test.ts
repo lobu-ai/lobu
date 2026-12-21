@@ -163,6 +163,42 @@ describe("X set_like", () => {
 		expect(calls.at(-1)?.input.tab_id).toBe(99);
 	});
 
+	test("fails the action with the page's refusal and closes its scratch tab", async () => {
+		const { page, clicks } = likePage("", "3000");
+		const calls: string[] = [];
+		const browser = {
+			dispatch: async (key: string, input: Record<string, unknown>) => {
+				calls.push(key);
+				if (key === "navigate") return { tab_id: 99 };
+				if (key === "evaluate") {
+					try {
+						return { value: await page.window.eval(String(input.expression)) };
+					} catch (error) {
+						// Like the host: a page throw fails the evaluate step.
+						throw new Error(String(error));
+					}
+				}
+				return {};
+			},
+		};
+		try {
+			const result = await new XConnector().execute({
+				actionKey: "set_like",
+				input: { tweet_url: postUrl, liked: true },
+				credentials: null,
+				config: {},
+				sessionState: { account_id: SELF },
+				browser,
+			});
+			expect(result.success).toBe(false);
+			expect(result.error).toContain("another account");
+			expect(clicks()).toBe(0);
+			expect(calls).toEqual(["navigate", "evaluate", "close_tab"]);
+		} finally {
+			page.window.close();
+		}
+	});
+
 	test("rejects bad input and a connection without a saved account before touching the browser", async () => {
 		const browser = {
 			dispatch: async () => {

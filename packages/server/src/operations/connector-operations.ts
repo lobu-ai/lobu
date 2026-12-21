@@ -4,7 +4,8 @@ import { type DbClient, getDb, pgTextArray } from "../db/client";
 import { compileConnectionRowVisibility } from "../authz/connection-visibility";
 import { fetchPublicUrl } from "@lobu/connector-worker/egress";
 import { discoverTools } from "../mcp-proxy/client";
-import type { DiscoveredTool, McpProxyConfig } from "../mcp-proxy/types";
+import { normalizeMcpProxyConfig } from "../mcp-proxy/config";
+import type { DiscoveredTool } from "../mcp-proxy/types";
 import { errorMessage } from "../utils/errors";
 import {
 	pinnedDeviceConnectorContractSql,
@@ -46,28 +47,6 @@ const openApiCache = new Map<
 	string,
 	{ expiresAt: number; spec: Record<string, unknown> }
 >();
-
-function normalizeMcpConfig(
-	raw: Record<string, unknown> | null,
-): McpProxyConfig | null {
-	if (!raw) return null;
-	const upstream =
-		typeof raw.upstream_url === "string"
-			? raw.upstream_url
-			: typeof raw.upstreamUrl === "string"
-				? raw.upstreamUrl
-				: null;
-	if (!upstream) return null;
-	return {
-		upstream_url: upstream,
-		tool_prefix:
-			typeof raw.tool_prefix === "string"
-				? raw.tool_prefix
-				: typeof raw.toolPrefix === "string"
-					? raw.toolPrefix
-					: "",
-	};
-}
 
 type OpenApiConfig = {
 	specUrl: string;
@@ -450,7 +429,7 @@ async function getMcpOperations(
 	organizationId: string,
 	connectionId?: number,
 ): Promise<OperationDescriptor[]> {
-	const config = normalizeMcpConfig(rawConfig);
+	const config = normalizeMcpProxyConfig(rawConfig);
 	if (!config) return [];
 	const tools = await discoverTools(
 		connectorKey,

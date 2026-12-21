@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildIssueRepair } from "../scripts/build-issue-repair";
 import trackIssues, {
+  HEALTH_SCOPE,
   type HealthResource,
   healthProblem,
   type IssueRecord,
@@ -834,19 +835,83 @@ describe("runIssueTracker", () => {
       expect.objectContaining({ title: "Issue tracker health sweep failed" })
     );
   });
+
+  test("the default entrypoint sweeps the shipped scope when the runtime passes no params", async () => {
+    const client = {
+      operations: { listRuns: async () => ({ runs: [] }) },
+      query: async (text: string, options?: { connection?: string }) => {
+        if (options?.connection === HEALTH_SCOPE.connection) {
+          if (text.includes("SELECT created_by FROM automations"))
+            return [{ created_by: "synthetic-owner" }];
+          if (text.includes("health_snapshot"))
+            return HEALTH_SCOPE.workspaces.map((workspace) => ({
+              workspace,
+              kind: "scope",
+              resource_id: workspace,
+              fingerprint: FP(0),
+              name: workspace,
+              state: {},
+            }));
+        }
+        if (text.includes("count(*)")) return [{ n: 0 }];
+        return [];
+      },
+    };
+    // The production executor calls the default export with (ctx, client).
+    const result = (await trackIssues(
+      {
+        window: { automation_id: 1, run_id: 1 },
+        organization_id: "synthetic-org",
+      } as never,
+      client as never
+    )) as { health_error: string | null; health_workspaces: string[] };
+    expect(result.health_error).toBeNull();
+    expect(result.health_workspaces).toEqual(HEALTH_SCOPE.workspaces);
+  });
 });
 
-test("a missing scope workspace is named in the snapshot error", async () => {
-  const client = {
-    query: async () => [{ workspace: "kept", kind: "scope" }],
+test("a workspace no longer owned is reported while owned ones stay swept", async () => {
+  const overdue: HealthResource = {
+    workspace: "kept",
+    kind: "automation",
+    resource_id: "1",
+    fingerprint: FP(51),
+    name: "Kept work",
+    state: { triggers: [{}], next_run_at: ago(2) },
   };
-  await expect(
-    readHealthSnapshot(client as never, {
-      ownerUserId: "synthetic-owner",
-      connection: "synthetic",
-      workspaces: ["kept", "removed"],
-    })
-  ).rejects.toThrow("Health scope workspaces are no longer owned: removed");
+  const client = {
+    operations: { listRuns: async () => ({ runs: [] }) },
+    query: async (text: string) => {
+      if (text.includes("health_snapshot"))
+        return [{ ...overdue, kind: "scope", resource_id: "kept" }, overdue];
+      if (text.includes("count(*)")) return [{ n: 0 }];
+      return [];
+    },
+  };
+  const scope = {
+    ownerUserId: "synthetic-owner",
+    connection: "synthetic",
+    workspaces: ["kept", "removed"],
+  };
+  const snapshot = await readHealthSnapshot(client as never, scope);
+  expect(snapshot.resources.map((r) => r.workspace)).toEqual(["kept", "kept"]);
+  expect(snapshot.error).toContain("removed");
+  expect(snapshot.error).not.toContain("kept");
+  const result = (await runIssueTracker(
+    { window: { automation_id: 1, run_id: 1 } } as never,
+    client as never,
+    true,
+    scope
+  )) as {
+    health_error: string | null;
+    health_workspaces: string[];
+    changes: Array<{ action: string; fingerprint: string }>;
+  };
+  expect(result.health_error).toContain("removed");
+  expect(result.health_workspaces).toEqual(["kept"]);
+  expect(result.changes).toContainEqual(
+    expect.objectContaining({ action: "create", fingerprint: FP(51) })
+  );
 });
 
 describe("workspace health conditions", () => {
@@ -860,6 +925,13 @@ describe("workspace health conditions", () => {
     fingerprint: FP(42),
     name: "Synthetic work",
     state,
+  });
+  test("a valid execution lease holds the schedule cursor without being overdue", () => {
+    const due = { triggers: [{}], next_run_at: ago(2) };
+    expect(
+      healthProblem(resource({ ...due, active_run: true }), NOW)
+    ).toBeNull();
+    expect(healthProblem(resource(due), NOW)).toBe("overdue");
   });
   test("detects silent, paused and repeated failures without charging transient retries", () => {
     expect(

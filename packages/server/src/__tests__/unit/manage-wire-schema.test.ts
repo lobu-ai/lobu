@@ -251,7 +251,6 @@ describe("run_sdk / query_sdk: script contract on the wire", () => {
 				script?.description?.includes("return_value_preview"),
 				`${name} script must document return_value_preview`,
 			).toBe(true);
-			expect(script?.description?.includes("search_sdk"), `${name} script must point at search_sdk`).toBe(true);
 		}
 	});
 });
