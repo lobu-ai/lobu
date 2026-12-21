@@ -2,10 +2,24 @@
 
 import { createLogger } from "@lobu/core";
 import { Hono } from "hono";
+import { createMiddleware } from "hono/factory";
 import { redactedFailure, routeFailure } from "../../../diagnostics.js";
 import type { ArtifactStore } from "../../files/artifact-store.js";
 
 const logger = createLogger("public-files");
+
+/**
+ * Sandboxed workspace views have an opaque origin. Permit them to display a
+ * JPEG only after the signed download route has authorized the file. Register
+ * before secureHeaders so this exception runs after its default on unwind.
+ */
+export const allowSignedJpegEmbedding = createMiddleware(async (c, next) => {
+  await next();
+  if (c.req.method === "GET" && c.res.status === 200 &&
+      c.res.headers.get("Content-Type") === "image/jpeg") {
+    c.header("Cross-Origin-Resource-Policy", "cross-origin");
+  }
+});
 
 export function createPublicFileRoutes(artifactStore: ArtifactStore): Hono {
   const router = new Hono();
