@@ -2040,7 +2040,7 @@ async function handleListLinks(
     },
   };
   if (!isSource) return args.include_matches
-    ? { ...result, matches: peers.size ? await findRelationshipMatches(endpoint, ctx, peers) : [] }
+    ? { ...result, matches: peers.size ? await findRelationshipMatches(endpoint, ctx, peers, restrictions) : [] }
     : result;
   const native = cursor.sourceDone || endpoint.privateTarget
     ? { links: [], failures: [], next_cursor: undefined }

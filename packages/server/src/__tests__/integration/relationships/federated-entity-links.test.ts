@@ -352,7 +352,8 @@ describe('public source type identity across workspaces', () => {
     await db`UPDATE organization SET visibility = 'private' WHERE id = ${peer.org.id}`;
     await addUserToOrganization(user, peer.org.id, 'member');
     await peer.owner.entity_schema.createType({ slug: 'item', name: 'Item' });
-    const item = Number((await peer.owner.entities.create({ entity_type: 'item', name: 'Private item' })).entity.id);
+    const parent = Number((await peer.owner.entities.create({ entity_type: 'item', name: 'Parent' })).entity.id);
+    const item = Number((await peer.owner.entities.create({ entity_type: 'item', name: 'Private item', parent_id: parent })).entity.id);
     const ctx = { ...ownerToolContext(reader.org.id, user), allowCrossOrg: true, scopedToOrg: false,
       grantedOrganizationIds: [reader.org.id, peer.org.id] };
     const account = buildEntitiesNamespace(ctx, {} as Env);
@@ -373,6 +374,16 @@ describe('public source type identity across workspaces', () => {
         expect(updated.relationship.metadata).toEqual({ memo: 'private annotation' });
       }
     }
+    const stored = (await account.listLinks(anchor)).relationships.find(row => row.id === edges[0]);
+    expect(stored?.to_entity_url).toContain(`/${peer.org.slug}/item/parent/item/private-item`);
+    const parentDenied = { ...ctx, appPrincipalId: 'oauth:parent-denied' };
+    await upsertEntityApprovalPolicy(peer.org.id, {
+      principalKind: 'app', principalId: parentDenied.appPrincipalId, entityId: parent, effects: { read: 'deny' },
+    });
+    const withoutParent = await buildEntitiesNamespace(parentDenied, {} as Env).listLinks(anchor);
+    const child = withoutParent.relationships.find(row => row.id === edges[0]);
+    expect(child?.to_entity_id).toBe(item);
+    expect(child?.to_entity_url).toBeUndefined();
     await expect(account.link(triple)).rejects.toMatchObject({ httpStatus: 409 });
     const readOnly = buildEntitiesNamespace({ ...ctx, scopes: ['mcp:read'] }, {} as Env);
     await expect(readOnly.link(triple)).rejects.toMatchObject({ code: 'PERMISSION' });

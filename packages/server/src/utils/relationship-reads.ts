@@ -7,7 +7,7 @@ import type {
 } from '@lobu/core/contracts/tools/manage-entity';
 import { Type, type Static } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
-import { type EntityReadRestrictions, entityReadRestrictions } from '../authz/entity-read-policy';
+import { type EntityReadRestrictions, entityReadPolicySql, entityReadRestrictions } from '../authz/entity-read-policy';
 import { PRIVATE_TARGET_SQL, readableRelationshipSql, readableStoredEndpointSql, type RelationshipPeers, relationshipPeers, relationshipReadRestrictions } from '../authz/relationship-read-policy';
 import { sourceReadScopeFromToolContext } from '../authz/scope';
 import { type DbClient, getDb, pgBigintArray, pgTextArray } from '../db/client';
@@ -29,6 +29,7 @@ interface StoredEndpointRow {
   organization_id: string;
   slug: string;
   entity_type: string;
+  path_readable: boolean;
   parent_slug: string | null;
   parent_entity_type: string | null;
 }
@@ -174,18 +175,37 @@ async function readableRelationships(
   const signal = ctx.abortSignal ? AbortSignal.any([ctx.abortSignal, deadline]) : deadline;
   const sourceContext = { ...ctx, abortSignal: signal };
   const storedIds = new Set<number>();
+  const privateIds = new Map<number, string>();
   for (const row of rows) {
     if (typeof row.from_entity_id === 'number') storedIds.add(row.from_entity_id);
-    if (!row.private_target && typeof row.to_entity_id === 'number') storedIds.add(row.to_entity_id);
+    if (typeof row.to_entity_id === 'number') {
+      storedIds.add(row.to_entity_id);
+      if (row.private_target && peers.has(row.private_target)) privateIds.set(row.to_entity_id, row.private_target);
+    }
   }
-  const params: unknown[] = [ctx.organizationId, pgBigintArray([...storedIds])];
+  // Only IDs already authorized by readableRelationshipSql can take the peer
+  // path here. Use the ordinary batch lookup so child URLs keep their parent.
+  const params: unknown[] = [ctx.organizationId, pgBigintArray([...storedIds]), pgBigintArray([...privateIds.keys()])];
+  // A path can disclose a parent slug even when only the child is readable.
+  const parentChecks = ["pe.id IS NOT NULL AND pet.deleted_at IS NULL AND left(pet.slug, 1) <> '$'"];
+  for (const id of new Set(privateIds.values())) {
+    const policy = peers.get(id)?.restrictions;
+    if (policy?.length) {
+      params.push(id);
+      parentChecks.push(`(e.organization_id <> $${params.length} OR ${entityReadPolicySql(policy, 'pe', params)})`);
+    }
+  }
   const stored = storedIds.size ? await sql.unsafe<StoredEndpointRow>(`
-    SELECT e.id, e.organization_id, e.slug, et.slug AS entity_type, pe.slug AS parent_slug, pet.slug AS parent_entity_type
+    SELECT e.id, e.organization_id, e.slug, et.slug AS entity_type, pe.slug AS parent_slug, pet.slug AS parent_entity_type,
+      (e.parent_id IS NULL OR (${parentChecks.join(' AND ')})) AS path_readable
     FROM entities e
     JOIN entity_types et ON et.id = e.entity_type_id
-    LEFT JOIN entities pe ON pe.id = e.parent_id AND pe.deleted_at IS NULL
+    LEFT JOIN entities pe ON pe.id = e.parent_id AND pe.organization_id = e.organization_id AND pe.deleted_at IS NULL
     LEFT JOIN entity_types pet ON pet.id = pe.entity_type_id
-    WHERE e.id = ANY($2::bigint[]) AND ${readableStoredEndpointSql('e', ctx, restrictions, params)}
+    WHERE e.id = ANY($2::bigint[]) AND (
+      (${readableStoredEndpointSql('e', ctx, restrictions, params)})
+      OR (e.id = ANY($3::bigint[]) AND e.deleted_at IS NULL AND et.deleted_at IS NULL)
+    )
   `, params) : [];
   const allowed = new Map(stored.map(row => [Number(row.id), row]));
   // Foreign endpoints link to their owner's page; same-workspace peeks are unchanged.
@@ -204,7 +224,7 @@ async function readableRelationships(
   function endpointUrl(id: RelationshipRow['from_entity_id'], resolved: ResolvedEntityReference | null) {
     if (resolved) return foreignUrl({ organizationId: resolved.organizationId, entity_type: resolved.entityType, slug: resolved.slug });
     const row = typeof id === 'number' ? allowed.get(id) : undefined;
-    return row ? foreignUrl({ ...row, organizationId: String(row.organization_id) }) : undefined;
+    return row?.path_readable ? foreignUrl({ ...row, organizationId: String(row.organization_id) }) : undefined;
   }
   const pending = new Map<string, Promise<ResolvedEntityReference>>();
 
@@ -223,8 +243,9 @@ async function readableRelationships(
   async function readRow({ private_target, ...row }: Candidate): Promise<RelationshipRow | null> {
     // The page query already applied the peer's stored-record policy. Never
     // re-resolve a private endpoint as a public visitor or expose the marker.
-    if (private_target && !peers.has(private_target)) return null;
-    const hiddenStoredEndpoint = [row.from_entity_id, private_target ? null : row.to_entity_id]
+    if (private_target && (!peers.has(private_target) || (typeof row.to_entity_id === 'number' &&
+        allowed.get(row.to_entity_id)?.organization_id !== private_target))) return null;
+    const hiddenStoredEndpoint = [row.from_entity_id, row.to_entity_id]
       .some(id => typeof id === 'number' && !allowed.has(id));
     const touchesMember = row.from_entity_type === MEMBER_ENTITY_TYPE_SLUG || row.to_entity_type === MEMBER_ENTITY_TYPE_SLUG;
     if (hiddenStoredEndpoint || (touchesMember && !canSeeMemberList(memberReadRole(ctx)))) return null;
@@ -252,8 +273,7 @@ async function readableRelationships(
     const [from, to] = outcomes.map(outcome => outcome.status === 'fulfilled' ? outcome.value : null);
     const [fromUrl, toUrl] = await Promise.all([
       endpointUrl(row.from_entity_id, from),
-      private_target && !to && row.to_entity_type && row.to_entity_slug ? foreignUrl({ organizationId: private_target, entity_type: row.to_entity_type, slug: row.to_entity_slug })
-        : endpointUrl(row.to_entity_id, to),
+      endpointUrl(row.to_entity_id, to),
     ]);
     return {
       ...row,

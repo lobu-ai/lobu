@@ -1181,15 +1181,20 @@ function sameRecordGroups(
 }
 
 /** An explicit anchor needs evidence per pair, not the combined evidence of a search group. */
-export async function findRelationshipMatches(anchor: ResolvedEntityReference, ctx: ToolContext, peers: RelationshipPeers) {
+export async function findRelationshipMatches(
+  anchor: ResolvedEntityReference, ctx: ToolContext, peers: RelationshipPeers, restrictions: EntityReadRestrictions,
+) {
   if (anchor.entityId === null || anchor.entityType.startsWith('$')) return [];
-  const targets = (await relationshipWorkspaces(ctx)).filter(w => w.id === ctx.organizationId || peers.has(w.id));
+  // A foreign anchor reverses the search: the author's records are now
+  // candidates too. Keep the verified app policy on both sides.
+  const scopes = new Map(peers).set(ctx.organizationId, { ctx, restrictions });
+  const targets = (await relationshipWorkspaces(ctx)).filter(w => scopes.has(w.id));
   const home = targets.find(target => target.id === anchor.organizationId);
   if (!home || targets.length < 2) return [];
   const top: ResolutionRecord = { id: anchor.entityId, type: anchor.entityType, metadata: anchor.metadata,
     workspace_slug: home.slug, organization_slug: home.slug };
   const inputs = await loadResolutionInputs([top.id]);
-  const candidates = await findSameKeyRecords(top, inputs.get(top.id), targets, ctx, peers);
+  const candidates = await findSameKeyRecords(top, inputs.get(top.id), targets, ctx, scopes);
   const others = await loadResolutionInputs(candidates.map(candidate => candidate.id));
   for (const [id, input] of others) inputs.set(id, input);
   return candidates.flatMap(candidate => {

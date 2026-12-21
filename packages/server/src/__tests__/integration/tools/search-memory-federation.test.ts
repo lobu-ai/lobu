@@ -8,6 +8,7 @@ import { createServer } from 'node:http';
 import { Value } from '@sinclair/typebox/value';
 import { describeError } from '@lobu/core';
 import type { Env } from '../../../index';
+import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
 import { buildEntitiesNamespace } from '../../../sandbox/namespaces/entities';
 import { getContent } from '../../../tools/get_content';
 import {
@@ -364,6 +365,13 @@ describe('search_memory direct OAuth workspace federation', () => {
     const list = (overrides: Partial<ToolContext> = {}) =>
       buildEntitiesNamespace(context({ directSearchFederation: false, ...overrides }), {} as Env);
     const input = { entity_id: alpha.id, include_matches: true };
+    const reverse = { entity_id: beta.id, include_matches: true };
+    expect((await list().listLinks(reverse)).matches).toContainEqual(expect.objectContaining({ entity_id: alpha.id }));
+    const appPrincipalId = 'oauth:test-reverse-match';
+    await upsertEntityApprovalPolicy(orgA.id, {
+      principalKind: 'app', principalId: appPrincipalId, entityId: alpha.id, effects: { read: 'deny' },
+    });
+    expect((await list({ appPrincipalId }).listLinks(reverse)).matches).toEqual([]);
     expect(await list().listLinks({ entity_id: alpha.id })).not.toHaveProperty('matches');
     const links = await list().listLinks(input);
     expect(links.relationships).toEqual([]);
