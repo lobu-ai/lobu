@@ -467,13 +467,15 @@ function passesGate(o: Occurrence): boolean {
  * attached. A named user or enough workspaces is someone actually blocked.
  */
 function priority(o: Occurrence): "critical" | "high" | "medium" | "low" {
+  // User errors are rejected client input, not production failures. One
+  // principal sweeping many workspaces is not systemic reach: they stay low.
+  if (o.kind === "user") return "low";
   if (
     o.max_orgs >= RULES.criticalMinOrgs ||
     (blocksSignIn(o) &&
       Math.max(o.max_users, o.max_orgs) >= RULES.signInMinReach)
   )
     return "critical";
-  if (o.kind === "user") return "low";
   if (o.source === "edge")
     return o.seen_2h >= RULES.edgeBurstMin2h ? "high" : "medium";
   return blocksSignIn(o) ||
@@ -826,7 +828,7 @@ async function resolveSplitReach(
   now: Date,
   client: ReactionClient
 ): Promise<void> {
-  if (priority(o) === "critical") return;
+  if (o.kind === "user" || priority(o) === "critical") return;
   if (
     num(row.possible_orgs) < RULES.criticalMinOrgs &&
     !(
