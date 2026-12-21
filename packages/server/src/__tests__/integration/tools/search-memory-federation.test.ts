@@ -927,6 +927,7 @@ describe('search_memory direct OAuth workspace federation', () => {
     expect(result.children).toHaveLength(20);
     expect(result.children?.every((child) => child.parent_entity_id === atlasA.id)).toBe(true);
     expect(result.children?.every((child) => child.workspace_slug === orgA.slug)).toBe(true);
+    expect(result.children?.every((child) => !('market' in child))).toBe(true);
     expectValidSearchResult(result);
   });
 

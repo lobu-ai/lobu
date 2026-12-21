@@ -560,6 +560,14 @@ describe('search_memory > recall contract', () => {
     expect(err).toContain('min_similarity');
   });
 
+  it.each(['market', 'category'])('rejects the removed top-level %s filter', async (field) => {
+    await expect(search(
+      { query: 'Cognitive Links', [field]: 'legacy' },
+      env,
+      ctx
+    )).rejects.toThrow(`unknown argument(s): ${field}`);
+  });
+
   // Source setup (`feeds.create`) is admin-tier in the entity's own workspace;
   // an entity hit must not hand those steps to anyone who would be denied.
   it.each([
