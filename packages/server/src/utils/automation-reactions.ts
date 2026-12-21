@@ -107,6 +107,7 @@ export function visibleAutomationReactions(scope: AuthzScope, automationId: numb
      AND decision.action_key = 'agent_ask'
     WHERE wr.organization_id = ${scope.organizationId}
       AND wr.automation_id = ${automationId}
+      ${sql.unsafe(compileRunConnectionVisibility(scope, 'source'))}
       ${sql.unsafe(compileRunConnectionVisibility(scope, 'linked_run'))}
       AND (wr.reaction_type <> 'action_executed' OR linked_run.run_type = 'action')
       AND (wr.run_id IS NULL OR linked_run.id IS NOT NULL)

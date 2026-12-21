@@ -1,3 +1,4 @@
+import { compileRunConnectionVisibility } from '../authz/connection-visibility';
 import { authzScopeFromToolContext } from '../authz/scope';
 import { visibleAutomationReactions } from '../utils/automation-reactions';
 import { identityMemberIdsSql } from '../utils/entity-identity';
@@ -358,7 +359,7 @@ async function getAutomationImpl(
   const whereClauses: string[] = [
     `iw.run_type = 'automation'`,
     `iw.status = 'completed'`,
-    `iw.action_output IS NOT NULL`,
+    `iw.action_output IS NOT NULL ${compileRunConnectionVisibility(authzScopeFromToolContext(ctx), 'iw')}`,
   ];
   const params: any[] = [];
 
