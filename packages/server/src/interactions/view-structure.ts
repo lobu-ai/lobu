@@ -2,7 +2,7 @@ import type { ViewActionDecl } from "@lobu/core/contracts/tools/manage-views";
 import { attachesToEntityType } from "@lobu/core/contracts/tools/view-attach";
 import { hasRequiredMcpScope, resolveMaxAccessLevel } from "../auth/tool-access";
 import { entityReadRestrictions, filterEntityReadRows } from "../authz/entity-read-policy";
-import { PRIVATE_TARGET_SQL } from "../authz/relationship-read-policy";
+import { PRIVATE_TARGET_SQL } from "../utils/relationship-claims";
 import { type DbClient, pgBigintArray } from "../db/client";
 import { linkRelationship, removeManualRelationship } from "../tools/admin/manage_entity";
 import { ToolUserError } from "../utils/errors";

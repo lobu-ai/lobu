@@ -8,7 +8,7 @@ import type {
 import { Type, type Static } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import { type EntityReadRestrictions, entityReadPolicySql, entityReadRestrictions } from '../authz/entity-read-policy';
-import { PRIVATE_TARGET_SQL, readableRelationshipSql, readableStoredEndpointSql, type RelationshipPeers, relationshipPeers, relationshipReadRestrictions } from '../authz/relationship-read-policy';
+import { readableRelationshipSql, readableStoredEndpointSql, type RelationshipPeers, relationshipPeers, relationshipReadRestrictions } from '../authz/relationship-read-policy';
 import { sourceReadScopeFromToolContext } from '../authz/scope';
 import { type DbClient, getDb, pgBigintArray, pgTextArray } from '../db/client';
 import { memberReadRole } from '../tools/access-control';
@@ -19,7 +19,7 @@ import { isCallerAbort } from './race-abort';
 import { ToolUserError } from './errors';
 import { buildEntityViewUrl } from '../tools/view-urls';
 import { canSeeMemberList } from './member-entity-type';
-import { RELATIONSHIP_CLAIMS_METADATA_KEY } from './relationship-claims';
+import { PRIVATE_TARGET_SQL, RELATIONSHIP_CLAIMS_METADATA_KEY } from './relationship-claims';
 import { ACL_MANAGED_TYPE_SQL } from './relationship-validation';
 import { readSourceRecordLinks } from './source-record-reads';
 

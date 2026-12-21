@@ -66,7 +66,7 @@ import {
 	pgTextArray,
 } from "../../db/client";
 import { discoverWorkspaceResolutionPage } from "../../entity-resolution/discovery";
-import { PRIVATE_TARGET_SQL, relationshipPeers, relationshipReadRestrictions } from "../../authz/relationship-read-policy";
+import { relationshipPeers, relationshipReadRestrictions } from "../../authz/relationship-read-policy";
 import { organizationLiveSql } from "../../workspace/deletion-state";
 import { findRelationshipMatches } from "../search";
 import type { Env } from "../../index";
@@ -122,6 +122,7 @@ import {
 	assertManualRelationshipClaim,
 	assertManualRelationshipMutationAllowed,
 	assertNoReservedRelationshipMetadata,
+	PRIVATE_TARGET_SQL,
 	RELATIONSHIP_CLAIMS_METADATA_KEY,
 	relationshipMetadataWithoutClaims,
 	retractManualRelationshipClaim,

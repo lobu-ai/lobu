@@ -4,6 +4,7 @@ import { enforceInboundPreToolGuardrails } from '../tools/inbound-guardrails';
 import { MEMBER_ENTITY_TYPE_SLUG } from '../tools/constants';
 import type { ToolContext } from '../tools/registry';
 import { canSeeMemberList } from '../utils/member-entity-type';
+import { PRIVATE_TARGET_SQL } from '../utils/relationship-claims';
 import { organizationLiveSql } from '../workspace/deletion-state';
 import { type DbClient, getDb } from '../db/client';
 import { resolveActingPrincipal } from './entity-policy';
@@ -20,9 +21,6 @@ export async function relationshipWorkspaces(ctx: ToolContext, sql = getDb()) {
   return targets;
 }
 
-// Never infer the audience from today's publishing state. A private note stays
-// private when its target is published. Only list_links and direct mutations opt in.
-export const PRIVATE_TARGET_SQL = "r.metadata #>> '{_lobu_claims,manual,private_target}'";
 export type RelationshipPeers = ReadonlyMap<string, { ctx: ToolContext; restrictions: EntityReadRestrictions }>;
 
 export async function relationshipReadRestrictions(sql: DbClient, ctx: ToolContext) {

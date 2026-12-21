@@ -19,6 +19,8 @@ import {
 
 export const RELATIONSHIP_CLAIMS_METADATA_KEY = '_lobu_claims';
 export const MANUAL_RELATIONSHIP_CLAIM_KEY = 'manual';
+// A private claim stays private even if its target is published. Expects the edge aliased r.
+export const PRIVATE_TARGET_SQL = `r.metadata #>> '{${RELATIONSHIP_CLAIMS_METADATA_KEY},${MANUAL_RELATIONSHIP_CLAIM_KEY},private_target}'`;
 export const IDENTITY_DECISION_METADATA_KEY = '_lobu_identity_decision';
 
 export interface ConnectorRelationshipDeclaration {

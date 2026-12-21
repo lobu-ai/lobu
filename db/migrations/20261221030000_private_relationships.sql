@@ -35,6 +35,7 @@ ALTER POLICY member_sql_scope ON public.entity_relationships USING (
 CREATE OR REPLACE FUNCTION lobu_guard_source_relationships() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE rt entity_relationship_types; source_type entity_types; type_id bigint;
   peer text := NEW.metadata #>> '{_lobu_claims,manual,private_target}';
+  retained_type_rehome boolean := false;
 BEGIN
   -- A private claim stays private, including after publication and on its tombstone.
   IF TG_OP = 'UPDATE' AND peer IS DISTINCT FROM OLD.metadata #>> '{_lobu_claims,manual,private_target}' THEN
@@ -53,7 +54,20 @@ BEGIN
     IF NOT FOUND OR rt.purpose IS NOT NULL OR rt.slug = 'member_of' THEN
       RAISE EXCEPTION 'Private relationships require an ordinary relationship type';
     END IF;
-    IF NEW.deleted_at IS NULL AND (rt.deleted_at IS NOT NULL OR NOT EXISTS (
+    -- Retiring an endpoint retains its edges. Moving an existing live
+    -- edge from borrowed vocabulary to the same local slug must still work;
+    -- privacy, owner and endpoint immutability are enforced independently.
+    IF TG_OP = 'UPDATE' AND OLD.deleted_at IS NULL
+       AND NEW.relationship_type_id IS DISTINCT FROM OLD.relationship_type_id
+       AND NEW.metadata IS NOT DISTINCT FROM OLD.metadata
+       AND rt.organization_id = NEW.organization_id THEN
+      SELECT EXISTS (
+        SELECT 1 FROM entity_relationship_types previous
+        WHERE previous.id = OLD.relationship_type_id
+          AND previous.organization_id <> NEW.organization_id AND previous.slug = rt.slug
+      ) INTO retained_type_rehome;
+    END IF;
+    IF NEW.deleted_at IS NULL AND (rt.deleted_at IS NOT NULL OR (NOT retained_type_rehome AND NOT EXISTS (
       SELECT 1 FROM entity_types ft, entity_types tt
       WHERE ft.id = COALESCE(NEW.from_entity_type_id, (
           SELECT entity_type_id FROM entities WHERE id = NEW.from_entity_id
@@ -66,7 +80,7 @@ BEGIN
         AND ft.deleted_at IS NULL AND tt.deleted_at IS NULL
         AND left(ft.slug, 1) <> '$' AND left(tt.slug, 1) <> '$'
       FOR SHARE OF ft, tt
-    )) THEN
+    ))) THEN
       RAISE EXCEPTION 'Private relationships require ordinary endpoints and type';
     END IF;
   ELSIF TG_OP = 'INSERT' AND NEW.to_entity_id IS NOT NULL AND EXISTS (
@@ -88,8 +102,8 @@ BEGIN
   IF rt.purpose IN ('authorization', 'identity') OR rt.slug = 'member_of' THEN
     RAISE EXCEPTION 'Authorization and identity associations require stored endpoints';
   END IF;
-  -- Withdrawals remain possible after a source disconnect or disappearance.
-  IF NEW.deleted_at IS NOT NULL THEN RETURN NEW; END IF;
+  -- Withdrawals and vocabulary moves do not need a live source.
+  IF NEW.deleted_at IS NOT NULL OR retained_type_rehome THEN RETURN NEW; END IF;
   FOR type_id IN SELECT DISTINCT id FROM unnest(ARRAY[NEW.from_entity_type_id, NEW.to_entity_type_id]) AS ids(id)
     WHERE id IS NOT NULL ORDER BY id LOOP
     SELECT * INTO source_type FROM entity_types WHERE id = type_id FOR SHARE;

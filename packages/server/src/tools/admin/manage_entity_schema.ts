@@ -32,7 +32,8 @@ import { validateEntityMetrics } from '@lobu/connector-sdk';
 import { isPlatformEventType, platformEventKinds } from '../../automations/platform-event-catalog';
 import { compileEntityRule } from '../../authz/entity-rule-executor';
 import { entityReadRestrictions } from '../../authz/entity-read-policy';
-import { PRIVATE_TARGET_SQL, readableRelationshipSql } from '../../authz/relationship-read-policy';
+import { PRIVATE_TARGET_SQL } from '../../utils/relationship-claims';
+import { readableRelationshipSql } from '../../authz/relationship-read-policy';
 import {
   type ActingPrincipal,
   automationIdFromPrincipalId,
