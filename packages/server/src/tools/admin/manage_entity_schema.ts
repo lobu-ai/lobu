@@ -31,6 +31,8 @@ import { collectionSortFieldError } from '@lobu/core/contracts/tools/entity-list
 import { validateEntityMetrics } from '@lobu/connector-sdk';
 import { isPlatformEventType, platformEventKinds } from '../../automations/platform-event-catalog';
 import { compileEntityRule } from '../../authz/entity-rule-executor';
+import { entityReadRestrictions } from '../../authz/entity-read-policy';
+import { PRIVATE_TARGET_SQL, readableRelationshipSql } from '../../authz/relationship-read-policy';
 import {
   type ActingPrincipal,
   automationIdFromPrincipalId,
@@ -1163,12 +1165,14 @@ async function getRelationshipCountForType(
 ): Promise<number> {
   const sql = db;
   const rows = await sql`
-    SELECT COUNT(*)::int as count
+    SELECT COUNT(*)::int AS count,
+           bool_or(${sql.unsafe(PRIVATE_TARGET_SQL)} IS NOT NULL) AS withheld
     FROM entity_relationships r
     WHERE r.relationship_type_id = ${typeId}
       AND r.organization_id = ${organizationId}
       AND r.deleted_at IS NULL
   `;
+  if (rows[0]?.withheld) throw new ToolUserError('Cannot delete a relationship type while relationships depend on it.', 409);
   return Number(rows[0]?.count || 0);
 }
 
@@ -1899,6 +1903,10 @@ async function rtHandleList(
   ctx: ToolContext
 ): Promise<ManageEntitySchemaResult> {
   const sql = getDb();
+  const params: unknown[] = [ctx.organizationId];
+  // This graph count can only cover stored endpoints. Source records require
+  // live authorization in list_links. Deletion checks still count every edge.
+  const readable = readableRelationshipSql(ctx, await entityReadRestrictions(sql, ctx), params);
   const includeDeleted = args.include_deleted ?? false;
   const deletedClause = includeDeleted ? '' : 'AND rt.deleted_at IS NULL';
 	const scopePredicate =
@@ -1918,16 +1926,14 @@ async function rtHandleList(
     LEFT JOIN entity_relationship_types inv ON rt.inverse_type_id = inv.id
     LEFT JOIN organization o ON o.id = rt.organization_id
     LEFT JOIN (
-      SELECT relationship_type_id, COUNT(*)::int as relationship_count
-      FROM entity_relationships
-      WHERE deleted_at IS NULL
-        AND organization_id = $1
-      GROUP BY relationship_type_id
+      SELECT r.relationship_type_id, COUNT(*)::int as relationship_count
+      ${readable}
+      GROUP BY r.relationship_type_id
     ) rc ON rc.relationship_type_id = rt.id
 		WHERE ${scopePredicate}
       ${deletedClause}
     ORDER BY (rt.organization_id = $1) DESC, rt.name ASC`,
-    [ctx.organizationId]
+    params
   );
 
   const resolvedRts = await resolveUsernames(

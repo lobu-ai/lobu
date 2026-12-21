@@ -523,7 +523,7 @@ async function getPublicEntityTypeList(
   const entityIds = result.entities.map((e) => e.id);
   const relMap =
     relSpecs.length > 0 && entityIds.length > 0
-      ? await batchLoadRelationships(entityIds, relSpecs, organizationId)
+      ? await batchLoadRelationships(entityIds, relSpecs, ctx)
       : new Map();
 
   return {

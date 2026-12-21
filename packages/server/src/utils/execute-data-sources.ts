@@ -1065,7 +1065,7 @@ export function buildScopedQuery(
       ctes.push(
         // Live source endpoint visibility is enforced by the entity API. Raw SQL cannot
         // bypass it, even to infer a hidden source key through counts or joins.
-        `"${safeName}" AS NOT MATERIALIZED (SELECT ${sel(table)} FROM public.entity_relationships WHERE organization_id = ${orgP} AND deleted_at IS NULL AND from_entity_id IS NOT NULL AND to_entity_id IS NOT NULL${relationshipReadPredicate})`
+        `"${safeName}" AS NOT MATERIALIZED (SELECT ${sel(table)} FROM public.entity_relationships WHERE organization_id = ${orgP} AND deleted_at IS NULL AND from_entity_id IS NOT NULL AND to_entity_id IS NOT NULL AND metadata #>> '{_lobu_claims,manual,private_target}' IS NULL${relationshipReadPredicate})`
       );
     } else if (table === 'entity_relationship_types') {
       // security-allowed: see block comment above the for-loop

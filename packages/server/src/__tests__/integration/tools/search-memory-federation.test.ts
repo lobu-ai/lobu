@@ -8,6 +8,7 @@ import { createServer } from 'node:http';
 import { Value } from '@sinclair/typebox/value';
 import { describeError } from '@lobu/core';
 import type { Env } from '../../../index';
+import { buildEntitiesNamespace } from '../../../sandbox/namespaces/entities';
 import { getContent } from '../../../tools/get_content';
 import {
   mergeFederatedSearchResults,
@@ -360,6 +361,39 @@ describe('search_memory direct OAuth workspace federation', () => {
     expect(result.suggestion).not.toContain(`id ${hidden.id}`);
     expectValidSearchResult(result);
 
+    const list = (overrides: Partial<ToolContext> = {}) =>
+      buildEntitiesNamespace(context({ directSearchFederation: false, ...overrides }), {} as Env);
+    const input = { entity_id: alpha.id, include_matches: true };
+    expect(await list().listLinks({ entity_id: alpha.id })).not.toHaveProperty('matches');
+    const links = await list().listLinks(input);
+    expect(links.relationships).toEqual([]);
+    expect(links.counts_by_type).toEqual([]);
+    // Evidence is pairwise. A match on one field must not credit another
+    // candidate's field, expose its value, or create an authored edge.
+    expect(links.matches).toHaveLength(6);
+    expect(links.matches).toContainEqual({
+      workspace: orgB.slug, entity_id: beta.id, fields: ['profile_url'], decision: 'review',
+    });
+    expect(links.matches).toContainEqual({
+      workspace: orgB.slug, entity_id: eta.id, fields: ['email'], decision: 'review',
+    });
+    expect(JSON.stringify(links)).not.toContain(orgC.slug);
+    expect((await list({ scopedToOrg: true }).listLinks(input)).matches).toEqual([]);
+    const agent = await createTestAgent({ organizationId: orgA.id, ownerUserId: user.id });
+    expect((await list({ agentId: agent.agentId }).listLinks(input)).matches).toEqual([]);
+    expect((await list({ tokenType: 'pat' }).listLinks(input)).matches).toEqual([]);
+    expect((await list({ grantedOrganizationIds: [orgA.id] }).listLinks(input)).matches).toEqual([]);
+    await expect(list().listLinks({ entity_id: 'virtual', entity_type: 'person', include_matches: true }))
+      .rejects.toMatchObject({ httpStatus: 400 });
+
+    for (let i = 0; i < 5; i++) {
+      const extra = await createTestEntity({
+        name: `Additional candidate ${i}`, entity_type: 'person', organization_id: orgB.id, created_by: user.id,
+      });
+      await sql`UPDATE entities SET metadata = ${sql.json({ email: 'ines.k@example.test' })} WHERE id = ${extra.id}`;
+    }
+    expect((await list().listLinks({ ...input, limit: 1 })).matches).toHaveLength(10);
+
     // The other workspace must declare the same rule for its value to count.
     await sql`UPDATE entity_types SET metadata_schema = '{}'::jsonb
       WHERE slug = 'person' AND organization_id = ${orgB.id}`;
@@ -367,6 +401,7 @@ describe('search_memory direct OAuth workspace federation', () => {
     expect(undeclared.entity?.id).toBe(alpha.id);
     expect(undeclared.suggestion ?? '').not.toContain('the same person');
     expect(undeclared.suggestion ?? '').not.toContain(`id ${beta.id}`);
+    expect((await list().listLinks(input)).matches).toEqual([]);
     expect(undeclared.suggestion ?? '').not.toContain(`id ${gamma.id}`);
     expect(undeclared.suggestion ?? '').not.toContain(`id ${delta.id}`);
   });
@@ -411,11 +446,15 @@ describe('search_memory direct OAuth workspace federation', () => {
     await setMetadata(beta.id, 'acct-2');
     const conflicting = await search(args, {} as Env, context());
     expect(conflicting.suggestion).toContain('likely the same person (matching email)');
+    const entities = buildEntitiesNamespace(context(), {} as Env);
+    const matches = async () => (await entities.listLinks({ entity_id: alpha.id, include_matches: true })).matches;
+    expect(await matches()).toEqual([expect.objectContaining({ decision: 'review', fields: ['email'] })]);
 
     await setMetadata(beta.id, 'acct-1');
     const agreeing = await search(args, {} as Env, context());
     expect(agreeing.suggestion).toContain('These are the same person (matching account_id, email)');
     expect(agreeing.suggestion).not.toContain('Pass workspace to narrow');
+    expect(await matches()).toEqual([expect.objectContaining({ decision: 'same', fields: ['account_id', 'email'] })]);
 
     // The same metadata value claimed under different identity scopes names
     // two accounts, not one: the scoped claim wins over its metadata mirror.
@@ -428,6 +467,9 @@ describe('search_memory direct OAuth workspace federation', () => {
     `;
     const scoped = await search(args, {} as Env, context());
     expect(scoped.suggestion).toContain('likely the same person (matching email)');
+    expect(await matches()).toEqual([expect.objectContaining({ decision: 'review', fields: ['email'] })]);
+    await sql`DELETE FROM member WHERE "userId" = ${user.id} AND "organizationId" = ${orgB.id}`;
+    expect(await matches()).toEqual([]);
   });
 
   it('never reports a false global miss when one workspace shard is unavailable', async () => {

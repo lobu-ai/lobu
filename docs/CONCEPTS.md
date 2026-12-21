@@ -83,10 +83,25 @@ for source endpoints; source fields stay at their source. System authorization
 and identity-group edges still require stored records. `entity_identities`
 continues to hold source identity claims, independently of these business edges.
 
+An unbound account OAuth client can also link to a private workspace. Call
+`entities.link` in the authoring workspace with its own source and an ordinary
+local or public relationship type. Use the target's stored ID, or its numeric
+type ID and exact source key. Either side can be live. Both workspaces must be
+granted and both memberships current. The caller needs write access at the
+author and read access to each record under its own workspace's policies.
+
+Only the authoring workspace lists the link. Losing either read hides the
+entire link and its contribution to page counts. Direct edits and unlinking
+then return 404, even by ID. A private link keeps this audience if the target
+is later published. Its ownership claim and tombstone retain attribution.
+Private links stay out of shared change events, Automations, Views, table
+columns, schema counts and member SQL. Identity and authorization rules are
+unchanged. Workspace tokens and agent sessions cannot access private links.
+
 Both endpoints must be readable to disclose an authored edge. Unavailable
 endpoints are withheld with key-free `relationship_failures`; readable links stay
-available. Updating an edge requires readable endpoints; unlink by ID remains available
-without contacting the source. Page counts describe visible results, not global
+available. Updating an edge requires readable endpoints; for local and public links, unlink by ID remains
+available without contacting the source. Page counts describe visible results, not global
 totals. A page may be empty while more candidates remain. A source page rejects
 `source`, `confidence_min`, and `include_deleted` filters, which cannot apply
 to live links. Source reads share a 20 second deadline per page. Source-owned links
@@ -165,6 +180,15 @@ apply it with `link` and rediscover after each join. Groups retain up to 26
 records. Preview, queued, suppressed, and applied receipts are distinct.
 Record-level read policies withhold an entire group when any member is denied;
 source permissions still govern history.
+
+For a stored record, `client.entities.listLinks({ entity_id, include_matches: true })`
+also returns up to ten `matches` from other workspaces granted to an account
+OAuth session. Both types must declare the same fields and normalizer. Each
+suggestion gives the workspace slug, entity ID, matching field names and a
+`same` or `review` decision. No field values are returned. Matches leave
+records, saved relationships and page counts unchanged. Omit `include_matches`
+for the usual link list. Virtual records require a live source read and cannot
+be used as match anchors.
 
 The physical-merge redirect column and its execution helpers are removed.
 Upgrading from 21.2.1 retires any remaining redirect inside the upgrade: event

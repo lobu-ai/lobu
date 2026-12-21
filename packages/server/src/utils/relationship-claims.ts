@@ -292,6 +292,7 @@ export async function assertManualRelationshipClaim(
     organizationId: string;
     fromEntityId: number | null;
     toEntityId: number | null;
+    privateTarget?: string;
     fromEntityTypeId?: number | null;
     toEntityTypeId?: number | null;
     fromSourceKey?: string | null;
@@ -307,7 +308,7 @@ export async function assertManualRelationshipClaim(
   return insertOnlyRelationshipClaim(tx, {
     ...params,
     claimKey: MANUAL_RELATIONSHIP_CLAIM_KEY,
-    claim: {},
+    claim: params.privateTarget ? { private_target: params.privateTarget } : {},
   });
 }
 
@@ -361,10 +362,12 @@ export async function retractManualRelationshipClaim(
   params: {
     organizationId: string;
     relationshipId: number;
+    authorizePrivate?: () => Promise<void>;
     updatedBy?: string | null;
   }
 ): Promise<{
   relationshipRemoved: boolean;
+  isPrivate: boolean;
   relationship: {
     id: number;
     fromEntityId: number | null;
@@ -398,6 +401,11 @@ export async function retractManualRelationshipClaim(
     { slug: row.relationship_type_slug, purpose: row.relationship_type_purpose },
     'unlink'
   );
+  const isPrivate = !!record(claimsFromMetadata(row.metadata)?.[MANUAL_RELATIONSHIP_CLAIM_KEY])?.private_target;
+  if (isPrivate) {
+    if (!params.authorizePrivate) throw new ToolUserError('Relationship not found or not readable', 404);
+    await params.authorizePrivate();
+  }
   assertManualRelationshipMutationAllowed(row, 'unlinked');
   const result = await retractLockedRelationshipClaims(tx, {
     claimKeys: [MANUAL_RELATIONSHIP_CLAIM_KEY],
@@ -406,6 +414,7 @@ export async function retractManualRelationshipClaim(
   });
   return {
     ...result,
+    isPrivate,
     relationship: {
       id: Number(row.id),
       fromEntityId: row.from_entity_id === null ? null : Number(row.from_entity_id),

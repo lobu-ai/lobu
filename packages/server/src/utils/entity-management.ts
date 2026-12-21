@@ -14,6 +14,7 @@ import { MEMBER_ENTITY_TYPE_SLUG } from '../tools/constants';
 import type { EntityIdentity } from '@lobu/core/contracts/tools/manage-entity';
 import { attachEntityIdentities, identityMemberExistsSql, identityMemberIdsSql, identityRootSql } from './entity-identity';
 import { type EntityReadRestrictions, entityReadPolicySql, entityReadRestrictions, filterEntityReadRows } from '../authz/entity-read-policy';
+import { PRIVATE_TARGET_SQL, readableRelationshipSql } from '../authz/relationship-read-policy';
 import { ACL_RESOURCE_TYPE_SLUG, type EntityMetrics } from "@lobu/connector-sdk";
 import { classifyToolError, getErrorMessage, slugify } from "@lobu/core";
 import { VIEW_PATH_MARKER } from "@lobu/core/contracts/tools/view-path";
@@ -2030,8 +2031,9 @@ export async function deleteEntity(
     const preflight = await sql<Record<string, number>>`
       SELECT
         (SELECT COUNT(*) FROM entity_relationships r
-          WHERE r.from_entity_id = ANY(${entityTreeIdsLiteral}::bigint[])
-             OR r.to_entity_id = ANY(${entityTreeIdsLiteral}::bigint[]))::int AS relationships,
+          WHERE (r.from_entity_id = ANY(${entityTreeIdsLiteral}::bigint[])
+             OR r.to_entity_id = ANY(${entityTreeIdsLiteral}::bigint[]))
+            AND ${sql.unsafe(PRIVATE_TARGET_SQL)} IS NULL)::int AS relationships,
         (SELECT COUNT(*) FROM automations w
           WHERE w.entity_ids && ${entityTreeIdsLiteral}::bigint[]
             AND w.entity_ids <@ ${entityTreeIdsLiteral}::bigint[])::int AS automations_deleted,
@@ -3212,8 +3214,8 @@ interface RelatedEntityInfo {
 export async function batchLoadRelationships(
 	entityIds: number[],
 	specs: RelationshipColumnSpec[],
-	organizationId: string,
-	readRestrictions: EntityReadRestrictions = [],
+	ctx: ToolContext,
+	readRestrictions?: EntityReadRestrictions,
 ): Promise<Map<number, Record<string, RelatedEntityInfo[]>>> {
   const result = new Map<number, Record<string, RelatedEntityInfo[]>>();
   if (entityIds.length === 0 || specs.length === 0) return result;
@@ -3221,33 +3223,19 @@ export async function batchLoadRelationships(
   const sql = getDb();
   const typeSlugs = pgTextArray([...new Set(specs.map((s) => s.relationship_type))]);
   const idArray = pgBigintArray(entityIds);
-
-  const rows = await sql`
+  const params: unknown[] = [ctx.organizationId, typeSlugs, idArray];
+  const restrictions = readRestrictions ?? await entityReadRestrictions(sql, ctx);
+  const rows = await sql.unsafe(`
     SELECT
       r.from_entity_id,
       r.to_entity_id,
       rt.slug AS relationship_type_slug,
       fe.id AS from_id, fe.name AS from_name, fe.slug AS from_slug, fet.slug AS from_entity_type,
       te.id AS to_id, te.name AS to_name, te.slug AS to_slug, tet.slug AS to_entity_type
-    FROM entity_relationships r
-    JOIN entity_relationship_types rt ON r.relationship_type_id = rt.id
-    LEFT JOIN entities fe ON r.from_entity_id = fe.id
-    LEFT JOIN entity_types fet ON fet.id = fe.entity_type_id
-    LEFT JOIN entities te ON r.to_entity_id = te.id
-    LEFT JOIN entity_types tet ON tet.id = te.entity_type_id
-    WHERE r.organization_id = ${organizationId}
-      AND r.deleted_at IS NULL
-      -- SQL-only table columns are stored endpoints; federated edges use list_links.
-      AND r.from_entity_id IS NOT NULL AND r.to_entity_id IS NOT NULL
-      AND rt.slug = ANY(${typeSlugs}::text[])
-      AND (r.from_entity_id = ANY(${idArray}::bigint[]) OR r.to_entity_id = ANY(${idArray}::bigint[]))
-  `;
-
-  const endpoints = rows.flatMap(row => [
-    { id: Number(row.from_id), entity_type: String(row.from_entity_type) },
-    { id: Number(row.to_id), entity_type: String(row.to_entity_type) },
-  ]);
-  const allowed = new Set((await filterEntityReadRows(sql, endpoints, readRestrictions)).map(row => row.id));
+    ${readableRelationshipSql(ctx, restrictions, params)}
+      AND rt.slug = ANY($2::text[])
+      AND (r.from_entity_id = ANY($3::bigint[]) OR r.to_entity_id = ANY($3::bigint[]))
+  `, params);
 
   // Build a direction lookup per spec
   const specByType = new Map<string, 'outbound' | 'inbound' | 'both'>();
@@ -3256,7 +3244,6 @@ export async function batchLoadRelationships(
   }
 
   for (const row of rows) {
-    if (!allowed.has(Number(row.from_id)) || !allowed.has(Number(row.to_id))) continue;
     const relType = row.relationship_type_slug as string;
     const direction = specByType.get(relType) ?? 'both';
     const fromId = Number(row.from_entity_id);

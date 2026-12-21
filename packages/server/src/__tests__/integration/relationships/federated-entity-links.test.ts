@@ -1,3 +1,5 @@
+import { join } from 'node:path';
+import { loadMigrationDownSection, loadMigrationUpSection } from '../../../db/migration-loader';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import { createAuthProfile } from '../../../utils/auth-profiles';
@@ -5,6 +7,9 @@ import { resolvePath } from '../../../tools/resolve_path';
 import { querySqlImpl } from '../../../tools/admin/query_sql';
 import { addUserToOrganization, createTestAgent, ownerToolContext } from '../../setup/test-fixtures';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
+import type { Env } from '../../../index';
+import { buildEntitiesNamespace } from '../../../sandbox/namespaces/entities';
+import { boundedRead } from '../../../utils/bounded-read';
 import { TestWorkspace } from '../../setup/test-mcp-client';
 import * as entityReferences from '../../../utils/entity-reference';
 import { ToolUserError } from '../../../utils/errors';
@@ -328,6 +333,127 @@ describe('public source type identity across workspaces', () => {
   }
 
   const ids = (result: { relationships?: Array<{ id: number | string }> }) => (result.relationships ?? []).map(row => Number(row.id));
+
+  const migration = '20261221030000_private_relationships.sql';
+  const migrations = join(__dirname, '../../../../../../db/migrations');
+  it('can restore the previous SQL policy and reinstall the guard before private writes', async () => {
+    await getTestDb().begin(async tx => {
+      await tx.unsafe(loadMigrationDownSection(migrations, migration));
+      const [removed] = await tx`SELECT to_regprocedure('public.lobu_member_sql_relationship_visible(integer)') IS NULL AS absent`;
+      expect(removed.absent).toBe(true);
+      await tx.unsafe(loadMigrationUpSection(migrations, migration));
+    });
+  });
+
+  it('keeps private links between stored and live endpoints behind both grants and out of shared surfaces', async () => {
+    const db = getTestDb();
+    const { owner: peer, typeId } = await catalog('Private peer');
+    const user = reader.users.owner.id;
+    await db`UPDATE organization SET visibility = 'private' WHERE id = ${peer.org.id}`;
+    await addUserToOrganization(user, peer.org.id, 'member');
+    await peer.owner.entity_schema.createType({ slug: 'item', name: 'Item' });
+    const item = Number((await peer.owner.entities.create({ entity_type: 'item', name: 'Private item' })).entity.id);
+    const ctx = { ...ownerToolContext(reader.org.id, user), allowCrossOrg: true, scopedToOrg: false,
+      grantedOrganizationIds: [reader.org.id, peer.org.id] };
+    const account = buildEntitiesNamespace(ctx, {} as Env);
+    const anchor = { entity_id: note };
+    const triple = { from_entity_id: note, to_entity_id: item, relationship_type_slug: 'cites' };
+    const missing = { httpStatus: 404 };
+    const edges: number[] = [];
+    for (const from of [{ from_entity_id: note }, { from_entity_id: 'k1', from_entity_type: 'catalog-item' }]) {
+      for (const to of [{ to_entity_id: item }, { to_entity_id: 'k1', to_entity_type: typeId }]) {
+        const input = { ...from, ...to, relationship_type_slug: 'cites' };
+        const linked = await account.link(input);
+        const edge = Number(linked.relationship.id);
+        edges.push(edge);
+        expect(linked.relationship.to_entity_name).toBe(to.to_entity_id === item ? 'Private item' : 'Private peer K1');
+        expect(ids(await account.listLinks({ entity_id: from.from_entity_id, entity_type: from.from_entity_type }))).toContain(edge);
+        expect(ids(await account.listLinks({ entity_id: to.to_entity_id, entity_type: to.to_entity_type }))).toContain(edge);
+        const updated = await account.updateLink({ ...input, metadata: { memo: 'private annotation' } });
+        expect(updated.relationship.metadata).toEqual({ memo: 'private annotation' });
+      }
+    }
+    await expect(account.link(triple)).rejects.toMatchObject({ httpStatus: 409 });
+    const readOnly = buildEntitiesNamespace({ ...ctx, scopes: ['mcp:read'] }, {} as Env);
+    await expect(readOnly.link(triple)).rejects.toMatchObject({ code: 'PERMISSION' });
+    expect(ids(await readOnly.listLinks(anchor))).toHaveLength(2);
+    await expect(db`UPDATE entity_relationships SET metadata = '{}'::jsonb WHERE id = ${edges[0]}`).rejects.toThrow(/immutable/);
+    await expect(db`UPDATE entity_relationship_types SET purpose = 'authorization'
+      WHERE organization_id = ${reader.org.id} AND slug = 'cites'`).rejects.toThrow();
+    const denied = { ...ctx, appPrincipalId: 'oauth:test-private-relationship-reader' };
+    await upsertEntityApprovalPolicy(peer.org.id, {
+      principalKind: 'app', principalId: denied.appPrincipalId, entityId: item, effects: { read: 'deny' },
+    });
+    const restricted = buildEntitiesNamespace(denied, {} as Env);
+    await expect(restricted.link(triple)).rejects.toMatchObject(missing);
+    const visiblePage = await restricted.listLinks({ ...anchor, limit: 1 });
+    expect(ids(visiblePage)).toEqual([edges[1]]);
+    expect(visiblePage.metadata.has_more).toBe(false);
+    const relationship_id = edges[0];
+    expect(ids(await peer.owner.entities.listLinks({ entity_id: item }))).toEqual([]);
+    expect(await db`SELECT 1 FROM entities WHERE entity_type_id = ${typeId}`).toHaveLength(0);
+    const hidden = async (caller: typeof account) => {
+      const page = await caller.listLinks(anchor);
+      expect(page).toMatchObject({ relationships: [], counts_by_type: [], relationship_failures: [], metadata: { has_more: false } });
+      await expect(caller.updateLink({ relationship_id, confidence: 0.1 })).rejects.toMatchObject(missing);
+      await expect(caller.unlink({ relationship_id })).rejects.toMatchObject(missing);
+    };
+    const agent = await createTestAgent({ organizationId: reader.org.id, ownerUserId: user });
+    for (const overrides of [{ scopedToOrg: true }, { agentId: agent.agentId }, { tokenType: 'pat' as const }, { grantedOrganizationIds: [reader.org.id] }]) {
+      const caller = buildEntitiesNamespace({ ...ctx, ...overrides }, {} as Env);
+      await expect(caller.link(triple)).rejects.toMatchObject(missing);
+      await hidden(caller);
+    }
+    await db`DELETE FROM member WHERE "organizationId" = ${peer.org.id} AND "userId" = ${user}`;
+    await hidden(account);
+    await expect(account.unlink(triple)).rejects.toMatchObject(missing);
+    await addUserToOrganization(user, peer.org.id, 'member');
+    expect(ids(await account.listLinks(anchor))).toHaveLength(2);
+    // Publishing a target must never publish the original author's private annotations.
+    await db`UPDATE organization SET visibility = 'public' WHERE id = ${peer.org.id}`;
+    await hidden(reader.owner.entities);
+    await expect(reader.owner.entities.link(triple)).rejects.toMatchObject(missing);
+    expect(JSON.stringify(await reader.owner.entities.list({ entity_type: 'note' }))).not.toContain('Private item');
+    const raw = await querySqlImpl({ sql: `SELECT id FROM entity_relationships WHERE id = ${relationship_id}` }, {}, ctx);
+    expect(raw.rows).toEqual([]);
+    expect(await boundedRead(db, { statementTimeoutMs: 3000, fence: { organizationId: reader.org.id, principal: user } },
+      tx => tx`SELECT id FROM public.entity_relationships WHERE id = ${relationship_id}`)).toHaveLength(0);
+    await account.unlink(triple);
+    for (const id of edges.slice(1)) await account.unlink({ relationship_id: id });
+    await expect(db.begin(tx => tx.unsafe(loadMigrationDownSection(migrations, migration))))
+      .rejects.toThrow(/private relationship history/);
+    for (const id of edges) {
+      expect(await db`SELECT 1 FROM events WHERE metadata->>'relationshipId' = ${String(id)}`).toHaveLength(0);
+      expect(await db`SELECT 1 FROM entity_relationships WHERE id = ${id} AND deleted_at IS NOT NULL
+        AND created_by = ${user} AND updated_by = ${user}`).toHaveLength(1);
+    }
+  });
+
+  it('rechecks the target connection as the target member before revealing a private source key', async () => {
+    const db = getTestDb();
+    const peer = await TestWorkspace.create({ name: 'Restricted source' });
+    const user = reader.users.owner.id;
+    await addUserToOrganization(user, peer.org.id, 'member');
+    const connection = await sourceConnection(peer, 'peer-source', 'org', peer.users.owner.id);
+    const { typeId } = await catalog('Live peer', { connection: 'peer-source',
+      sql: "SELECT '007/key' AS id, 'Peer secret' AS name" }, peer);
+    await db`UPDATE organization SET visibility = 'private' WHERE id = ${peer.org.id}`;
+    const account = buildEntitiesNamespace({ ...ownerToolContext(reader.org.id, user), allowCrossOrg: true,
+      scopedToOrg: false, grantedOrganizationIds: [reader.org.id, peer.org.id] }, {} as Env);
+    const input = { from_entity_id: note, to_entity_id: '007/key', to_entity_type: typeId, relationship_type_slug: 'cites' };
+    const { relationship } = await account.link(input);
+    expect(relationship).toMatchObject({ to_entity_id: '007/key', to_entity_name: 'Peer secret' });
+    const relationship_id = Number(relationship.id);
+    await db`UPDATE connections SET visibility = 'private' WHERE id = ${connection}`;
+    expect(await account.listLinks({ entity_id: note })).toMatchObject({
+      relationships: [], relationship_failures: [], counts_by_type: [],
+    });
+    await expect(account.link(input)).rejects.toMatchObject({ httpStatus: 404 });
+    await expect(account.updateLink({ relationship_id, confidence: 0.7 })).rejects.toMatchObject({ httpStatus: 404 });
+    await expect(account.unlink({ relationship_id })).rejects.toMatchObject({ httpStatus: 404 });
+    await db`UPDATE connections SET visibility = 'org' WHERE id = ${connection}`;
+    await account.unlink({ relationship_id });
+  });
 
   it('addresses a public type by ID across colliding slugs and keeps the edge owned by its author', async () => {
     const a = await catalog('Catalog A');
