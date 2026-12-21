@@ -816,7 +816,9 @@ export async function runAgentTurn(
     // and memory would silently stop accumulating for every agent on this lane.
     // A failed turn still fires the hook — with its error, which is how the
     // plugin knows not to save a broken exchange.
-    if (memory) {
+    // A producer-supplied recall query identifies an Automation dispatch.
+    // Its user-role message contains generated instructions and source data.
+    if (memory && input.memory?.recallQuery === undefined) {
       // Compaction may remove the current user from model context. The native
       // branch still owns the completed exchange the memory hook must capture.
       const messages = session.sessionManager.getBranch().flatMap((entry) => entry.type === 'message' ? [entry.message] : []);

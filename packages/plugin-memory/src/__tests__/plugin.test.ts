@@ -4,8 +4,8 @@ import { textResult, type TextResult } from "@lobu/plugin-toolkit";
 import { createMemoryPlugin, type MemoryToolInvoker } from "../index";
 
 const receipt = { id: 42, durable_at: "2026-01-01T00:00:00Z" };
-// Two roles at the per-role guard, plus the labels and the excerpt header.
-const CAPTURE_BOUND = 2 * 16_000 + 400;
+// One quoted user message plus its attribution and excerpt header.
+const CAPTURE_BOUND = 16_000 + 400;
 const user = (content: string) => ({ role: "user", content });
 const assistant = (content: string) => ({ role: "assistant", content });
 function harness(
@@ -258,6 +258,17 @@ describe("memory recall", () => {
     expect(block.startsWith("<lobu-memory>")).toBe(true);
     expect(block.endsWith("</lobu-memory>")).toBe(true);
   });
+  test("historical captures keep user evidence but never replay generated answers", async () => {
+    const h = harness();
+    const old = stored(
+      7,
+      'User (verbatim): "Where is the shipment?"\nAssistant (verbatim, generated response, not user assertions): "REVOKED_DESTINATION"'
+    );
+    h.invoke.mockImplementation(memoryTools([old]));
+    const block = (await h.recall("Shipment"))?.prependContext;
+    expect(block).toContain("Where is the shipment?");
+    expect(block).not.toContain("REVOKED_DESTINATION");
+  });
   test("falls back to the search's snippets when the read fails", async () => {
     const h = harness();
     const record = stored(3, `FIRST_START ${filler(1500)} FIRST_END`);
@@ -409,19 +420,18 @@ describe("memory recall", () => {
 });
 
 describe("memory capture", () => {
-  test("stores an ordinary long turn whole, without marking it partial", async () => {
+  test("keeps the whole user statement without copying a generated answer", async () => {
     const h = harness();
     const question = `USER_START ${filler(5000)} USER_END`;
     const reply = `ASSISTANT_START ${filler(12000)} ASSISTANT_END`;
     await h.capture([user(question), assistant(reply)]);
     const content = String(h.invoke.mock.calls[0]![3].content);
     expect(content).toContain(JSON.stringify(question));
-    expect(content).toContain(JSON.stringify(reply));
-    expect(content).toContain("not user assertions");
+    expect(content).not.toContain("ASSISTANT_START");
     expect(content).not.toContain("truncated");
     expect(content).not.toContain("excerpt");
   });
-  test("keeps both roles and corrections from runaway messages as explicitly partial verbatim excerpts", async () => {
+  test("keeps corrections at the end of oversized user messages", async () => {
     const h = harness();
     await h.capture([
       user(`USER_START ${"u".repeat(40000)} Correction: use Tuesday.`),
@@ -431,12 +441,9 @@ describe("memory capture", () => {
     const content = String(args.content);
     for (const text of [
       "USER_START",
-      "ASSISTANT_START",
       "Correction: use Tuesday.",
-      "I am only guessing.",
       "truncated",
       "excerpt",
-      "not user assertions",
     ])
       expect(content).toContain(text);
     expect(content.length).toBeLessThanOrEqual(CAPTURE_BOUND);
@@ -448,7 +455,7 @@ describe("memory capture", () => {
     });
     expect(h.logger.info).toHaveBeenCalledTimes(1);
   });
-  test("retains both endings even when excerpts need heavy JSON escaping", async () => {
+  test("retains user corrections even with heavy JSON escaping", async () => {
     const h = harness();
     await h.capture([
       user(`Start ${"\u0000".repeat(6000)} USER_END`),
@@ -456,7 +463,7 @@ describe("memory capture", () => {
     ]);
     const content = String(h.invoke.mock.calls[0]![3].content);
     expect(content).toContain("USER_END");
-    expect(content).toContain("ASSISTANT_END");
+    expect(content).not.toContain("ASSISTANT_END");
     expect(content).toContain("truncated");
     expect(content.length).toBeLessThanOrEqual(CAPTURE_BOUND);
   });
@@ -474,7 +481,7 @@ describe("memory capture", () => {
     const content = String(h.invoke.mock.calls[0]![3].content);
     expect(content).not.toContain("SECRET");
     expect(content).toContain("My preference is blue.");
-    expect(content).toContain("I might prefer red.");
+    expect(content).not.toContain("I might prefer red.");
   });
   test("quotes role-like text without changing attribution and bounds escaped content", async () => {
     const h = harness();

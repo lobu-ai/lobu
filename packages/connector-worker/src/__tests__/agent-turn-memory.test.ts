@@ -72,7 +72,7 @@ test('captures then recalls in a genuinely fresh native session with scripted me
   const first = await runAgentTurn({...input, userMessage: plan}, () => undefined);
   expect(first.sessionJsonl).toContain('Correction: Tuesday, not Monday.');
   // An ordinary message is captured whole, not as an excerpt.
-  expect(saved).toContain(JSON.stringify(plan)); expect(saved).toContain('not user assertions');
+  expect(saved).toContain(JSON.stringify(plan)); expect(saved).not.toContain('speculation');
   expect(saved).not.toContain('SYSTEM_NOT_MEMORY'); expect(saved).not.toContain('truncated');
   const second = await runAgentTurn({...input, sessionJsonl: '', userMessage: 'What is my Atlas heartbeat deadline?'}, () => undefined);
   const sent = JSON.parse(requests[1]!);
@@ -85,7 +85,7 @@ test('captures then recalls in a genuinely fresh native session with scripted me
 
 test.each([
   ['searches with the query the producer stated, not the message', 'Quarterly vendor report', ['Quarterly vendor report']],
-  ['skips recall on an empty stated query and still captures', '', []],
+  ['skips recall on an empty stated query', '', []],
 ] as const)('recall %s', async (_label, recallQuery, expected) => {
   const searches: unknown[] = []; let saves = 0;
   globalThis.fetch = (async (url, init) => {
@@ -101,5 +101,5 @@ test.each([
   }) as typeof fetch;
   await runAgentTurn({...input, memory: {...input.memory!, recallQuery}}, () => undefined);
   expect(searches).toEqual([...expected]);
-  expect(saves).toBe(1);
+  expect(saves).toBe(0);
 });

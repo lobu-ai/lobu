@@ -1923,10 +1923,8 @@ describe("agent turn on the isolate lane", () => {
 		expect(sessionEntries(run.output).some(entry => entry.type === "compaction")).toBe(true);
 		const captures = memoryCalls.filter((call) => call.tool === "save_memory");
 		expect(captures).toHaveLength(1);
-		expect(captures[0]?.body.content).toBe([
-			'User (verbatim): "Remember this original user request"',
-			'Assistant (verbatim, generated response, not user assertions): "Hello from the isolate"',
-		].join("\n"));
+		expect(captures[0]?.body.content).toContain("Remember this original user request");
+		expect(captures[0]?.body.content).not.toContain("Hello from the isolate");
 	}, 120_000);
 
 	it("skips the flush when this compaction cycle already flushed", async () => {
@@ -2011,7 +2009,7 @@ describe("agent turn on the isolate lane", () => {
 		expect((save?.body as { metadata?: unknown }).metadata).toBeUndefined();
 		const content = String(save?.body.content);
 		expect(content).toContain('User (verbatim): "what did we decide about pricing?"');
-		expect(content).toContain('Assistant (verbatim, generated response, not user assertions): "Hello from the isolate"');
+		expect(content).not.toContain("Hello from the isolate");
 		// The recall block the hook injected must NOT be saved back: the plugin
 		// strips its own envelope so memory does not eat its own output.
 		expect(content).not.toContain("<lobu-memory>");
