@@ -27,7 +27,7 @@ const EntityReferenceType = Type.Union(
   [EntityType, Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })],
   {
     description:
-      "[get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs allow only public-record reads, not workspace access.",
+      "[get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Account OAuth also permits list_links on a private record with both workspace grants.",
   }
 );
 
@@ -359,6 +359,12 @@ export const ListLinksAction = Type.Object({
   }),
   entity_id: Type.Optional(EntityId),
   entity_type: Type.Optional(EntityReferenceType),
+  include_matches: Type.Optional(
+    Type.Boolean({
+      description:
+        "[list_links] For a stored anchor, suggest up to 10 records in other granted workspaces using shared x-lobu-resolution rules. Disabled by default. Matches are separate from saved links and counts.",
+    })
+  ),
   record: Type.Optional(
     Type.Object(
       {
@@ -515,6 +521,18 @@ export const RelationshipCountByTypeSchema = Type.Object({
 export type RelationshipCountByType = Static<
   typeof RelationshipCountByTypeSchema
 >;
+
+const RelationshipMatches = Type.Optional(
+  Type.Array(
+    Type.Object({
+      workspace: Type.String(),
+      entity_id: Type.Integer(),
+      fields: Type.Array(Type.String()),
+      decision: Type.Union([Type.Literal("same"), Type.Literal("review")]),
+    }),
+    { maxItems: 10 }
+  )
+);
 
 /** Server-derived grouping. Persist record IDs; the representative can change. */
 export const EntityIdentitySchema = Type.Object({
@@ -713,6 +731,7 @@ export const ManageEntityResultSchema = Type.Union([
   Type.Object({
     action: Type.Literal("list_links"),
     relationships: Type.Optional(Type.Array(RelationshipRowSchema)),
+    matches: RelationshipMatches,
     relationship_failures: Type.Optional(
       Type.Array(RelationshipReadFailureSchema)
     ),
@@ -745,6 +764,7 @@ export const ManageEntityResultSchema = Type.Union([
   Type.Object({
     action: Type.Literal("list_links"),
     relationships: Type.Array(RelationshipRowSchema),
+    matches: RelationshipMatches,
     relationship_failures: Type.Optional(
       Type.Array(RelationshipReadFailureSchema)
     ),

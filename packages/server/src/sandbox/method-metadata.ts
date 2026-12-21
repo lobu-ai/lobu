@@ -214,10 +214,10 @@ export default async (_ctx, client) => {
 		access: "write",
 	},
 	"entities.listLinks": {
-		summary: "List relationships for a stored entity or source-backed record. entity_type accepts a local slug or discovered numeric type ID. Authored links stay scoped to this workspace; foreign source-native links use only the public visitor projection. Record reads accept cursor: null then next_cursor.",
+		summary: "List relationships for a stored entity or source-backed record. entity_type accepts a local slug or discovered numeric type ID. Authored links stay scoped to this workspace. For a stored anchor, include_matches adds up to 10 same-record suggestions from other granted workspaces, separate from links and counts. Record reads accept cursor: null then next_cursor.",
 		access: "read",
 		signature:
-			"entities.listLinks(input: { entity_id?: number | string; entity_type?: string | number; record?: { type: string; key: string }; cursor?: string | null; direction?: 'outbound' | 'inbound' | 'both'; relationship_type_slug?: string; source?: 'ui' | 'llm' | 'feed' | 'api'; confidence_min?: number; include_deleted?: boolean; limit?: number; offset?: number }): Promise<unknown>",
+			"entities.listLinks(input: { entity_id?: number | string; entity_type?: string | number; include_matches?: boolean; record?: { type: string; key: string }; cursor?: string | null; direction?: 'outbound' | 'inbound' | 'both'; relationship_type_slug?: string; source?: 'ui' | 'llm' | 'feed' | 'api'; confidence_min?: number; include_deleted?: boolean; limit?: number; offset?: number }): Promise<unknown>",
 	},
 
 	// entitySchema

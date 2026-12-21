@@ -35,6 +35,8 @@ import { getDb, pgBigintArray, pgTextArray } from '../db/client';
 import type { EntityResolutionRule } from '@lobu/core/contracts/tools/manage-entity-schema';
 import { assessIdentityGroups, normalizedResolutionRuleKeys, readEntityResolutionRules, type ResolutionIdentity } from '../entity-resolution/policy';
 import { loadLiveEntityIdentities } from '../entity-resolution/identities';
+import { relationshipWorkspaces, type RelationshipPeers } from '../authz/relationship-read-policy';
+import type { ResolvedEntityReference } from '../utils/entity-reference';
 import type { Env } from '../index';
 import type { ContentItem } from '@lobu/connector-sdk';
 import {
@@ -1001,10 +1003,11 @@ function normalizedNumberMatchSql(
  * normalized keys and scoped claims before anything is called the same.
  */
 async function findSameKeyRecords(
-  top: Entity | undefined,
+  top: ResolutionRecord | undefined,
   topInput: ResolutionInput | undefined,
-  targets: readonly GrantedMemberWorkspace[],
-  ctx: AccountToolContext
+  targets: readonly Pick<GrantedMemberWorkspace, 'id' | 'slug' | 'role'>[],
+  ctx: AccountToolContext,
+  peers?: RelationshipPeers,
 ): Promise<ResolutionRecord[]> {
   if (!top || !topInput || topInput.rules.length === 0) return [];
   const others = targets.filter((target) => target.slug !== top.workspace_slug);
@@ -1085,7 +1088,8 @@ async function findSameKeyRecords(
     // Each workspace's own read restrictions apply, exactly as on its shard.
     const readable = await filterEntitiesByReadPolicy(
       { ...ctx, organizationId: target.id, memberRole: target.role, allowCrossOrg: false },
-      own.map((row) => ({ ...row, id: Number(row.id), entity_type: row.type }))
+      own.map((row) => ({ ...row, id: Number(row.id), entity_type: row.type })),
+      peers?.get(target.id)?.restrictions,
     );
     for (const row of readable) {
       records.push({
@@ -1172,6 +1176,33 @@ function sameRecordGroups(
     });
   }
   return groups;
+}
+
+/** An explicit anchor needs evidence per pair, not the combined evidence of a search group. */
+export async function findRelationshipMatches(
+  anchor: ResolvedEntityReference, ctx: ToolContext, peers: RelationshipPeers, restrictions: EntityReadRestrictions,
+) {
+  if (anchor.entityId === null || anchor.entityType.startsWith('$')) return [];
+  // A foreign anchor reverses the search: the author's records are now
+  // candidates too. Keep the verified app policy on both sides.
+  const scopes = new Map(peers).set(ctx.organizationId, { ctx, restrictions });
+  const targets = (await relationshipWorkspaces(ctx)).filter(w => scopes.has(w.id));
+  const home = targets.find(target => target.id === anchor.organizationId);
+  if (!home || targets.length < 2) return [];
+  const top: ResolutionRecord = { id: anchor.entityId, type: anchor.entityType, metadata: anchor.metadata,
+    workspace_slug: home.slug, organization_slug: home.slug };
+  const inputs = await loadResolutionInputs([top.id]);
+  const candidates = await findSameKeyRecords(top, inputs.get(top.id), targets, ctx, scopes);
+  const others = await loadResolutionInputs(candidates.map(candidate => candidate.id));
+  for (const [id, input] of others) inputs.set(id, input);
+  return candidates.flatMap(candidate => {
+    if (!candidate.workspace_slug || candidate.type.startsWith('$')) return [];
+    const [group] = sameRecordGroups([top, candidate], inputs);
+    return group ? [{
+      workspace: candidate.workspace_slug, entity_id: candidate.id, fields: group.fields,
+      decision: group.decision === 'auto_link' ? 'same' as const : 'review' as const,
+    }] : [];
+  });
 }
 
 /** One sentence per same-record group, then how to use them. */

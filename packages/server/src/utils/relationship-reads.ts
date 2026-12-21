@@ -7,22 +7,19 @@ import type {
 } from '@lobu/core/contracts/tools/manage-entity';
 import { Type, type Static } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
-import {
-  type EntityReadRestrictions,
-  entityReadPolicySql,
-  entityReadRestrictions,
-  filterEntityReadRows,
-} from '../authz/entity-read-policy';
+import { type EntityReadRestrictions, entityReadPolicySql, entityReadRestrictions } from '../authz/entity-read-policy';
+import { readableRelationshipSql, readableStoredEndpointSql, type RelationshipPeers, relationshipPeers, relationshipReadRestrictions } from '../authz/relationship-read-policy';
 import { sourceReadScopeFromToolContext } from '../authz/scope';
-import { getDb, pgBigintArray } from '../db/client';
+import { type DbClient, getDb, pgBigintArray, pgTextArray } from '../db/client';
 import { memberReadRole } from '../tools/access-control';
 import { MEMBER_ENTITY_TYPE_SLUG } from '../tools/constants';
 import type { ToolContext } from '../tools/registry';
 import { type EntityEndpoint, type ResolvedEntityReference, resolveEntityReference, SourceRecordReadError } from './entity-reference';
+import { isCallerAbort } from './race-abort';
 import { ToolUserError } from './errors';
 import { buildEntityViewUrl } from '../tools/view-urls';
 import { canSeeMemberList } from './member-entity-type';
-import { RELATIONSHIP_CLAIMS_METADATA_KEY } from './relationship-claims';
+import { PRIVATE_TARGET_SQL, RELATIONSHIP_CLAIMS_METADATA_KEY } from './relationship-claims';
 import { ACL_MANAGED_TYPE_SQL } from './relationship-validation';
 import { readSourceRecordLinks } from './source-record-reads';
 
@@ -32,6 +29,7 @@ interface StoredEndpointRow {
   organization_id: string;
   slug: string;
   entity_type: string;
+  path_readable: boolean;
   parent_slug: string | null;
   parent_entity_type: string | null;
 }
@@ -65,14 +63,44 @@ export const RELATIONSHIP_SELECT = `
   r.deleted_at
 `;
 
-export const RELATIONSHIP_JOINS = `
-  FROM entity_relationships r
-  JOIN entity_relationship_types rt ON r.relationship_type_id = rt.id
-  LEFT JOIN entities fe ON r.from_entity_id = fe.id
-  LEFT JOIN entity_types fet ON fet.id = COALESCE(fe.entity_type_id, r.from_entity_type_id)
-  LEFT JOIN entities te ON r.to_entity_id = te.id
-  LEFT JOIN entity_types tet ON tet.id = COALESCE(te.entity_type_id, r.to_entity_type_id)
-`;
+export { RELATIONSHIP_JOINS } from '../authz/relationship-read-policy';
+
+/**
+ * Only relationship addresses can fall back to the caller's explicit grants.
+ * A slug still selects the local type. Re-enter the normal resolver as the
+ * target member so a key alone never acquires the author's connection rights.
+ */
+export async function resolveRelationshipTarget(
+  id: number | string, type: string | number | undefined, ctx: ToolContext,
+  options: { restrictions?: EntityReadRestrictions; readSource?: boolean; peers?: RelationshipPeers; sql?: DbClient } = {},
+): Promise<ResolvedEntityReference> {
+  try {
+    return await resolveEntityReference(id, type, ctx, options);
+  } catch (error) {
+    if (!(error instanceof ToolUserError) || error.httpStatus !== 404 ||
+        (typeof id === 'string' && typeof type !== 'number')) throw error;
+    const sql = options.sql ?? getDb();
+    const peers = options.peers ?? await relationshipPeers(ctx, sql);
+    if (!peers.size) throw error;
+    const granted = pgTextArray([...peers.keys()]);
+    const [row] = typeof id === 'number'
+      ? await sql`SELECT e.organization_id FROM entities e JOIN organization o ON o.id = e.organization_id
+            WHERE e.id = ${id} AND o.visibility = 'private' AND e.organization_id = ANY(${granted}::text[])`
+      : await sql`SELECT et.organization_id FROM entity_types et JOIN organization o ON o.id = et.organization_id
+            WHERE et.id = ${type} AND o.visibility = 'private' AND et.organization_id = ANY(${granted}::text[])`;
+    const peer = peers.get(row?.organization_id);
+    if (!peer) throw error;
+    try {
+      const target = await resolveEntityReference(id, type, peer.ctx, { ...options, restrictions: peer.restrictions });
+      if (target.entityType.startsWith('$') || target.organizationId !== peer.ctx.organizationId) throw error;
+      return { ...target, privateTarget: target.organizationId };
+    } catch (cause) {
+      if (isCallerAbort(ctx.abortSignal)) throw ctx.abortSignal?.reason;
+      if (cause instanceof ToolUserError) throw error;
+      throw cause;
+    }
+  }
+}
 
 export function endpointPredicate(side: 'from' | 'to', endpoint: EntityEndpoint, params: unknown[]): string {
   if (endpoint.entityId !== null) {
@@ -132,32 +160,54 @@ export function nextRelationshipCursor(
 }
 
 /** Resolve only within this request, so cached authorization cannot outlive a revocation. */
-export async function readableRelationships(
-  rows: RelationshipRow[],
+type Candidate = RelationshipRow & { private_target: string | null };
+const CANDIDATE_SELECT = `${RELATIONSHIP_SELECT}, ${PRIVATE_TARGET_SQL} AS private_target`;
+
+async function readableRelationships(
+  rows: Candidate[],
   ctx: ToolContext,
-  readRestrictions?: EntityReadRestrictions,
+  restrictions: EntityReadRestrictions,
+  peers: RelationshipPeers,
   failures?: RelationshipReadFailure[],
 ): Promise<RelationshipRow[]> {
   const sql = getDb();
-  const restrictions = readRestrictions ?? await entityReadRestrictions(sql, ctx);
   const deadline = AbortSignal.timeout(20_000);
   const signal = ctx.abortSignal ? AbortSignal.any([ctx.abortSignal, deadline]) : deadline;
   const sourceContext = { ...ctx, abortSignal: signal };
   const storedIds = new Set<number>();
+  const privateIds = new Map<number, string>();
   for (const row of rows) {
     if (typeof row.from_entity_id === 'number') storedIds.add(row.from_entity_id);
-    if (typeof row.to_entity_id === 'number') storedIds.add(row.to_entity_id);
+    if (typeof row.to_entity_id === 'number') {
+      storedIds.add(row.to_entity_id);
+      if (row.private_target && peers.has(row.private_target)) privateIds.set(row.to_entity_id, row.private_target);
+    }
   }
-  const stored = storedIds.size ? await sql<StoredEndpointRow>`
-    SELECT e.id, e.organization_id, e.slug, et.slug AS entity_type, pe.slug AS parent_slug, pet.slug AS parent_entity_type
-    FROM entities e JOIN organization o ON o.id = e.organization_id
+  // Only IDs already authorized by readableRelationshipSql can take the peer
+  // path here. Use the ordinary batch lookup so child URLs keep their parent.
+  const params: unknown[] = [ctx.organizationId, pgBigintArray([...storedIds]), pgBigintArray([...privateIds.keys()])];
+  // A path can disclose a parent slug even when only the child is readable.
+  const parentChecks = ["pe.id IS NOT NULL AND pet.deleted_at IS NULL AND left(pet.slug, 1) <> '$'"];
+  for (const id of new Set(privateIds.values())) {
+    const policy = peers.get(id)?.restrictions;
+    if (policy?.length) {
+      params.push(id);
+      parentChecks.push(`(e.organization_id <> $${params.length} OR ${entityReadPolicySql(policy, 'pe', params)})`);
+    }
+  }
+  const stored = storedIds.size ? await sql.unsafe<StoredEndpointRow>(`
+    SELECT e.id, e.organization_id, e.slug, et.slug AS entity_type, pe.slug AS parent_slug, pet.slug AS parent_entity_type,
+      (e.parent_id IS NULL OR (${parentChecks.join(' AND ')})) AS path_readable
+    FROM entities e
     JOIN entity_types et ON et.id = e.entity_type_id
-    LEFT JOIN entities pe ON pe.id = e.parent_id AND pe.deleted_at IS NULL
+    LEFT JOIN entities pe ON pe.id = e.parent_id AND pe.organization_id = e.organization_id AND pe.deleted_at IS NULL
     LEFT JOIN entity_types pet ON pet.id = pe.entity_type_id
-    WHERE e.id = ANY(${pgBigintArray([...storedIds])}::bigint[]) AND e.deleted_at IS NULL
-      AND (e.organization_id = ${ctx.organizationId} OR o.visibility = 'public')
-  ` : [];
-  const allowed = new Map((await filterEntityReadRows(sql, stored, restrictions)).map(row => [Number(row.id), row]));
+    WHERE e.id = ANY($2::bigint[]) AND (
+      (${readableStoredEndpointSql('e', ctx, restrictions, params)})
+      OR (e.id = ANY($3::bigint[]) AND e.deleted_at IS NULL AND et.deleted_at IS NULL)
+    )
+  `, params) : [];
+  const allowed = new Map(stored.map(row => [Number(row.id), row]));
   // Foreign endpoints link to their owner's page; same-workspace peeks are unchanged.
   const foreignUrls = new Map<string, Promise<string | undefined>>();
   function foreignUrl(endpoint: { organizationId: string; entity_type: string; slug: string;
@@ -174,32 +224,42 @@ export async function readableRelationships(
   function endpointUrl(id: RelationshipRow['from_entity_id'], resolved: ResolvedEntityReference | null) {
     if (resolved) return foreignUrl({ organizationId: resolved.organizationId, entity_type: resolved.entityType, slug: resolved.slug });
     const row = typeof id === 'number' ? allowed.get(id) : undefined;
-    return row ? foreignUrl({ ...row, organizationId: String(row.organization_id) }) : undefined;
+    return row?.path_readable ? foreignUrl({ ...row, organizationId: String(row.organization_id) }) : undefined;
   }
   const pending = new Map<string, Promise<ResolvedEntityReference>>();
 
-  function resolveSource(id: string, type: string | number | undefined) {
-    const key = JSON.stringify([type, id]);
+  function resolveSource(id: string, type: string | number | undefined, target?: string | null) {
+    const key = JSON.stringify([target, type, id]);
     let result = pending.get(key);
     if (!result) {
-      result = resolveEntityReference(id, type, sourceContext, { restrictions });
+      const peer = target ? peers.get(target) : undefined;
+      result = resolveEntityReference(id, type, peer ? { ...peer.ctx, abortSignal: signal } : sourceContext,
+        { restrictions: peer?.restrictions ?? restrictions });
       pending.set(key, result);
     }
     return result;
   }
 
-  async function readRow(row: RelationshipRow): Promise<RelationshipRow | null> {
+  async function readRow({ private_target, ...row }: Candidate): Promise<RelationshipRow | null> {
+    // The page query already applied the peer's stored-record policy. Never
+    // re-resolve a private endpoint as a public visitor or expose the marker.
+    if (private_target && (!peers.has(private_target) || (typeof row.to_entity_id === 'number' &&
+        allowed.get(row.to_entity_id)?.organization_id !== private_target))) return null;
     const hiddenStoredEndpoint = [row.from_entity_id, row.to_entity_id]
       .some(id => typeof id === 'number' && !allowed.has(id));
     const touchesMember = row.from_entity_type === MEMBER_ENTITY_TYPE_SLUG || row.to_entity_type === MEMBER_ENTITY_TYPE_SLUG;
     if (hiddenStoredEndpoint || (touchesMember && !canSeeMemberList(memberReadRole(ctx)))) return null;
     const outcomes = await Promise.allSettled([
       typeof row.from_entity_id === 'string' ? resolveSource(row.from_entity_id, row.from_entity_type_id ?? row.from_entity_type) : null,
-      typeof row.to_entity_id === 'string' ? resolveSource(row.to_entity_id, row.to_entity_type_id ?? row.to_entity_type) : null,
+      typeof row.to_entity_id === 'string' ? resolveSource(row.to_entity_id, row.to_entity_type_id ?? row.to_entity_type, private_target) : null,
     ]);
     const rejected = outcomes.filter((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected');
     // Hidden endpoints suppress failure IDs even when another read fails first.
     if (rejected.some(({ reason }) => reason instanceof ToolUserError && (reason.httpStatus === 403 || reason.httpStatus === 404))) return null;
+    if (private_target && rejected.length) {
+      ctx.abortSignal?.throwIfAborted();
+      return null;
+    }
     if (rejected.length) {
       const fatal = rejected.find(({ reason }) => !(reason instanceof ToolUserError) || (reason.httpStatus < 500 && !(reason instanceof SourceRecordReadError)));
       if (fatal) throw fatal.reason;
@@ -211,7 +271,10 @@ export async function readableRelationships(
       throw error;
     }
     const [from, to] = outcomes.map(outcome => outcome.status === 'fulfilled' ? outcome.value : null);
-    const [fromUrl, toUrl] = await Promise.all([endpointUrl(row.from_entity_id, from), endpointUrl(row.to_entity_id, to)]);
+    const [fromUrl, toUrl] = await Promise.all([
+      endpointUrl(row.from_entity_id, from),
+      endpointUrl(row.to_entity_id, to),
+    ]);
     return {
       ...row,
       ...(from ? { from_entity_name: from.name } : {}),
@@ -229,30 +292,35 @@ export async function readableRelationships(
   return visible;
 }
 
+export async function loadReadableRelationshipById(
+  sql: DbClient, id: number, ctx: ToolContext, allowPrivate = false,
+) {
+  const params: unknown[] = [ctx.organizationId, id];
+  const peers = allowPrivate ? await relationshipPeers(ctx, sql) : new Map();
+  const restrictions = peers.size ? await relationshipReadRestrictions(sql, ctx) : await entityReadRestrictions(sql, ctx);
+  const readable = readableRelationshipSql(ctx, restrictions, params, { resolveSources: true, peers });
+  const candidates = await sql.unsafe<Candidate>(`SELECT ${CANDIDATE_SELECT} ${readable} AND r.id = $2`, params);
+  const [row] = await readableRelationships(candidates, ctx, restrictions, peers);
+  if (!row) throw new ToolUserError('Relationship not found or not readable', 404);
+  return { row, privateTarget: candidates[0].private_target };
+}
+
 export async function readAuthoredRelationshipPage(
   args: ListLinksArgs,
   endpoint: EntityEndpoint,
   ctx: ToolContext,
   restrictions: EntityReadRestrictions,
   cursor: RelationshipCursor,
+  peers: RelationshipPeers,
 ) {
   const isSource = endpoint.entityId === null;
   const limit = Math.min(Math.max(args.limit ?? 100, 1), isSource ? 100 : 500);
   const offset = Math.max(args.offset ?? 0, 0);
   const params: unknown[] = [ctx.organizationId];
-  const conditions = ['r.organization_id = $1'];
-  // Unlinked history can outlive its source type or addressing contract. Use
-  // the persisted type IDs, so slug reuse cannot retarget a historical edge.
-  for (const [side, alias] of [['from', 'fet'], ['to', 'tet']]) {
-    conditions.push(`(r.${side}_entity_type_id IS NULL OR (${alias}.deleted_at IS NULL
-      AND ${alias}.backing_sql IS NOT NULL
-      AND jsonb_typeof(${alias}.metadata_schema -> 'x-lobu-record-key') = 'string'))`);
-  }
-  if (!args.include_deleted) conditions.push('r.deleted_at IS NULL');
-  // A soft-deleted record keeps its links, and readableRelationships withholds
-  // them. Exclude them before LIMIT, or they take up the page in place of links
-  // to live records.
-  conditions.push('fe.deleted_at IS NULL', 'te.deleted_at IS NULL');
+  const readable = readableRelationshipSql(ctx, restrictions, params, {
+    resolveSources: true, includeDeleted: args.include_deleted, peers,
+  });
+  const conditions: string[] = [];
   if (args.direction === 'outbound') {
     conditions.push(endpointPredicate('from', endpoint, params));
   } else if (args.direction === 'inbound') {
@@ -278,19 +346,15 @@ export async function readAuthoredRelationshipPage(
     params.push(cursor.after);
     conditions.push(`r.id > $${params.length}`);
   }
-  conditions.push(
-    `(r.from_entity_id IS NULL OR (${entityReadPolicySql(restrictions, 'fe', params)}))`,
-    `(r.to_entity_id IS NULL OR (${entityReadPolicySql(restrictions, 'te', params)}))`,
-  );
-  const raw = cursor.localDone ? [] : await getDb().unsafe<RelationshipRow>(`
-    SELECT ${RELATIONSHIP_SELECT} ${RELATIONSHIP_JOINS}
-    WHERE ${conditions.join(' AND ')}
+  const raw = cursor.localDone ? [] : await getDb().unsafe<Candidate>(`
+    SELECT ${CANDIDATE_SELECT} ${readable}
+    AND ${conditions.join(' AND ')}
     ORDER BY ${isSource ? 'r.id ASC' : 'r.created_at DESC'}
     LIMIT ${limit + 1} OFFSET ${isSource ? 0 : offset}
   `, params);
   const candidates = raw.slice(0, limit);
   const failures: RelationshipReadFailure[] = [];
-  const relationships = await readableRelationships(candidates, ctx, restrictions, failures);
+  const relationships = await readableRelationships(candidates, ctx, restrictions, peers, failures);
   const counts = new Map<string, RelationshipCountByType>();
   for (const row of relationships) {
     const count = counts.get(row.relationship_type_slug) ?? {

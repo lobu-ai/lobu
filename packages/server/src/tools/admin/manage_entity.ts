@@ -66,6 +66,9 @@ import {
 	pgTextArray,
 } from "../../db/client";
 import { discoverWorkspaceResolutionPage } from "../../entity-resolution/discovery";
+import { relationshipPeers, relationshipReadRestrictions } from "../../authz/relationship-read-policy";
+import { organizationLiveSql } from "../../workspace/deletion-state";
+import { findRelationshipMatches } from "../search";
 import type { Env } from "../../index";
 import {
 	batchLoadRelationships,
@@ -90,7 +93,8 @@ import {
   nextRelationshipCursor,
   parseRelationshipCursor,
   readAuthoredRelationshipPage,
-  readableRelationships,
+  loadReadableRelationshipById,
+  resolveRelationshipTarget,
   readNativeRelationshipPage,
   RELATIONSHIP_JOINS,
   RELATIONSHIP_SELECT,
@@ -118,6 +122,7 @@ import {
 	assertManualRelationshipClaim,
 	assertManualRelationshipMutationAllowed,
 	assertNoReservedRelationshipMetadata,
+	PRIVATE_TARGET_SQL,
 	RELATIONSHIP_CLAIMS_METADATA_KEY,
 	relationshipMetadataWithoutClaims,
 	retractManualRelationshipClaim,
@@ -938,7 +943,7 @@ async function handleList(
 	// Batch-load relationships and linked-column lookups in parallel.
 	const [relMap, linkedEntities] = await Promise.all([
 		relSpecs.length > 0 && entityIds.length > 0
-			? batchLoadRelationships(entityIds, relSpecs, ctx.organizationId, readRestrictions)
+			? batchLoadRelationships(entityIds, relSpecs, ctx, readRestrictions)
 			: Promise.resolve(new Map()),
 		resolveLinkedColumns(entities, schema, args, ctx, readRestrictions),
 	]);
@@ -1571,6 +1576,20 @@ async function handleIdentityAssociation(input: IdentityAssociationInput, ctx: T
   return { action: 'link', relationship: rows[0] };
 }
 
+// Hold both memberships across the write. The migration installs the guard
+// and the member SQL policy atomically. Old databases must fail closed.
+async function lockPrivateRelationshipAccess(tx: DbClient, ctx: ToolContext, peer: string) {
+  const rows = await tx`
+    SELECT o.id FROM organization o JOIN member m ON m."organizationId" = o.id
+    WHERE m."userId" = ${ctx.userId} AND o.id IN (${ctx.organizationId}, ${peer})
+      AND ${tx.unsafe(organizationLiveSql('o'))}
+      AND to_regprocedure('public.lobu_member_sql_relationship_visible(integer)') IS NOT NULL
+    ORDER BY o.id FOR SHARE OF m, o
+  `;
+  if (rows.length !== 2) throw new ToolUserError('Relationship not found or not readable', 404);
+  await tx`SELECT set_config('lobu.private_relationship_target', ${peer}, true)`;
+}
+
 /** Views may own the receipt transaction, but never the identity-association flow. */
 export async function linkRelationship(
   args: Static<typeof LinkEntitiesAction>, ctx: ToolContext,
@@ -1595,13 +1614,14 @@ export async function linkRelationship(
       dry_run: args.dry_run, automation_id: attribution.automationId, source: args.source, confidence: args.confidence }, ctx, attribution.runId);
   }
   if (args.dry_run) throw new ToolUserError('Relationship dry_run requires purpose identity', 400);
-  const restrictions = await entityReadRestrictions(sql, ctx, await actingPrincipalFor(args, ctx, sql));
+  const allowPrivate = !view && !args.automation_source;
+  const restrictions = allowPrivate && ctx.allowCrossOrg ? await relationshipReadRestrictions(sql, ctx)
+    : await entityReadRestrictions(sql, ctx, await actingPrincipalFor(args, ctx, sql));
   let [from, to] = await Promise.all([
     resolveEntityReference(args.from_entity_id, args.from_entity_type, ctx, { restrictions, sql }),
+    // Keep creation local/public until every replica can filter private claims.
     resolveEntityReference(args.to_entity_id, args.to_entity_type, ctx, { restrictions, sql }),
   ]);
-  // Retain the existing authorship scope: the source record/type belongs to the
-  // workspace; a stored target may additionally belong to a public catalog.
   if (from.organizationId !== ctx.organizationId) throw new ToolUserError('Source entity must belong to your workspace', 403);
   if (compareEntityEndpoints(from, to) === 0) throw new ToolUserError('Self-referencing relationships are not allowed', 400);
   await validateTypeRule(Number(relType.id), from.entityId ?? 0, to.entityId ?? 0, sql,
@@ -1631,6 +1651,7 @@ export async function linkRelationship(
           JOIN entity_relationships r ON r.from_entity_id = reachable.id
           WHERE r.organization_id = ${ctx.organizationId} AND r.relationship_type_id = ${relType.id}
             AND r.to_entity_id IS NOT NULL AND r.deleted_at IS NULL
+            AND ${tx.unsafe(PRIVATE_TARGET_SQL)} IS NULL
         )
         SELECT 1 FROM reachable WHERE id = ${from.entityId} LIMIT 1
       `;
@@ -1643,7 +1664,14 @@ export async function linkRelationship(
       relationshipTypeId: Number(relType.id), metadata: args.metadata ?? null,
       confidence, source, createdBy: ctx.userId,
     });
-    if (!asserted.claimAdded) throw new ToolUserError('An active relationship of this type already exists between these entities', 409);
+    if (!asserted.claimAdded) {
+      // A previously private target may now be published. Never disclose a
+      // hidden manual claim through the duplicate response.
+      if (to.organizationId !== ctx.organizationId) {
+        await loadReadableRelationshipById(tx, asserted.id, ctx, allowPrivate);
+      }
+      throw new ToolUserError('An active relationship of this type already exists between these entities', 409);
+    }
     const rows = await tx.unsafe<RelationshipRow>(`SELECT ${RELATIONSHIP_SELECT} ${RELATIONSHIP_JOINS} WHERE r.id = $1`, [asserted.id]);
     await insertEdgeChangeEventInTransaction({
       organizationId: ctx.organizationId, relationshipId: asserted.id,
@@ -1685,7 +1713,7 @@ async function resolveRelationshipId(args: EdgeAddress, ctx: ToolContext, action
   const relType = await resolveRelationshipType(args.relationship_type_slug, ctx.organizationId);
   const [from, to] = await Promise.all([
     resolveEntityReference(args.from_entity_id, args.from_entity_type, ctx, { readSource: false }),
-    resolveEntityReference(args.to_entity_id, args.to_entity_type, ctx, { readSource: false }),
+    resolveRelationshipTarget(args.to_entity_id, args.to_entity_type, ctx, { readSource: false }),
   ]);
   const params: unknown[] = [ctx.organizationId, Number(relType.id)];
   const forward = `${endpointPredicate('from', from, params)} AND ${endpointPredicate('to', to, params)}`;
@@ -1722,7 +1750,7 @@ async function handleUnlink(
   if (args.dry_run) throw new ToolUserError('Relationship dry_run requires purpose identity', 400);
 
 
-	const result = await sql.begin(tx => removeManualRelationship(tx, ctx, relationshipId));
+	const result = await sql.begin(tx => removeManualRelationship(tx, ctx, relationshipId, !args.automation_source));
 
 	return {
 		action: "unlink",
@@ -1734,13 +1762,18 @@ async function handleUnlink(
 }
 
 /** Remove the manual claim only. Source claims can keep the edge live. */
-export async function removeManualRelationship(tx: DbClient, ctx: ToolContext, relationshipId: number) {
+export async function removeManualRelationship(tx: DbClient, ctx: ToolContext, relationshipId: number, allowPrivate = false) {
 	const retracted = await retractManualRelationshipClaim(tx, {
 		organizationId: ctx.organizationId,
 		relationshipId,
 		updatedBy: ctx.userId,
+		authorizePrivate: allowPrivate ? async () => {
+			const { privateTarget } = await loadReadableRelationshipById(tx, relationshipId, ctx, true);
+			if (!privateTarget) throw new ToolUserError('Relationship not found or not readable', 404);
+			await lockPrivateRelationshipAccess(tx, ctx, privateTarget);
+		} : undefined,
 	});
-	if (retracted.relationshipRemoved) {
+	if (retracted.relationshipRemoved && !retracted.isPrivate) {
 		const edge = retracted.relationship;
 		await insertEdgeChangeEventInTransaction(
 			{
@@ -1800,11 +1833,8 @@ export async function updateRelationship(
 	const relationshipId = await resolveRelationshipId(args, ctx, "update_link");
 	// Authorize the exact response before mutating. Unlink by id deliberately
 	// remains available without reading a disconnected source.
-	const readable = await getDb().unsafe<RelationshipRow>(`SELECT ${RELATIONSHIP_SELECT} ${RELATIONSHIP_JOINS} WHERE r.id = $1 AND r.organization_id = $2 AND r.deleted_at IS NULL`, [relationshipId, ctx.organizationId]);
-	const [authorized] = await readableRelationships(readable, ctx, await entityReadRestrictions(getDb(), ctx));
-	if (!authorized) throw new ToolUserError('Relationship not found or not readable', 404);
-
-  const sql = options.sql ?? getDb();
+	const sql = options.sql ?? getDb();
+	await loadReadableRelationshipById(sql, relationshipId, ctx, !options.sql);
 
 	const mutate = async (tx: DbClient) => {
 		await lockOrganizationForSemanticEvent(tx, ctx.organizationId);
@@ -1815,9 +1845,8 @@ export async function updateRelationship(
 			"update_link",
 		);
 		if (edge.purpose === "identity") throw new ToolUserError("updateLink does not support identity associations; use unlink", 409);
-		const lockedRows = await tx.unsafe<RelationshipRow>(`SELECT ${RELATIONSHIP_SELECT} ${RELATIONSHIP_JOINS} WHERE r.id = $1`, [relationshipId]);
-		const [lockedReadable] = await readableRelationships(lockedRows, ctx, await entityReadRestrictions(tx, ctx));
-		if (!lockedReadable) throw new ToolUserError("Relationship not found or not readable", 404);
+		const { row: lockedReadable, privateTarget } = await loadReadableRelationshipById(tx, relationshipId, ctx, !options.sql);
+		if (privateTarget) await lockPrivateRelationshipAccess(tx, ctx, privateTarget);
 		options.check?.(lockedReadable);
 		assertManualRelationshipMutationAllowed(edge, "updated");
 		validateConfidence(args.confidence);
@@ -1893,7 +1922,7 @@ export async function updateRelationship(
 			(change) =>
 				stableJson(change.old ?? null) !== stableJson(change.new ?? null),
 		);
-		if (changes.length > 0) {
+		if (!privateTarget && changes.length > 0) {
 			await insertEdgeChangeEventInTransaction(
 				{
 					organizationId: ctx.organizationId,
@@ -1912,15 +1941,15 @@ export async function updateRelationship(
 				tx,
 			);
 		}
-		return relationship[0];
+		return {
+			...relationship[0],
+			from_entity_name: lockedReadable.from_entity_name,
+			to_entity_name: lockedReadable.to_entity_name,
+		};
 	};
 	const updated = options.sql ? await mutate(options.sql) : await sql.begin(mutate);
 
-	return { action: "update_link", relationship: {
-		...updated,
-		...(typeof updated.from_entity_id === 'string' ? { from_entity_name: authorized.from_entity_name } : {}),
-		...(typeof updated.to_entity_id === 'string' ? { to_entity_name: authorized.to_entity_name } : {}),
-	} };
+	return { action: "update_link", relationship: updated };
 }
 
 async function handleListLinks(
@@ -1936,6 +1965,9 @@ async function handleListLinks(
   const sql = getDb();
   let entityId = args.entity_id;
   let entityType = args.entity_type;
+  if (args.include_matches && (args.record || typeof entityId === 'string')) {
+    throw new ToolUserError('include_matches requires a stored entity', 400);
+  }
   if (args.record) {
     if (entityId !== undefined || entityType !== undefined) {
       throw new ToolUserError('Pass entity_id or record, not both', 400);
@@ -1973,10 +2005,10 @@ async function handleListLinks(
     throw new ToolUserError('Source records do not support source, confidence_min, or include_deleted filters across live and authored links', 400);
   }
   const principal = await actingPrincipalFor(args, ctx);
-  const restrictions = await entityReadRestrictions(sql, ctx, principal);
-  // A public record from another workspace lists only this workspace's own
-  // edges to it: listing is always scoped to ctx.organizationId below.
-  const endpoint = await resolveEntityReference(entityId, entityType, ctx, { restrictions });
+  const peers = args.automation_source ? new Map() : await relationshipPeers(ctx, sql);
+  const restrictions = peers.size ? await relationshipReadRestrictions(sql, ctx) : await entityReadRestrictions(sql, ctx, principal);
+  // A foreign anchor lists only the author's own edges to it.
+  const endpoint = await resolveRelationshipTarget(entityId, entityType, ctx, { restrictions, peers });
   const binding = JSON.stringify([
     ctx.organizationId,
     ctx.userId,
@@ -1992,7 +2024,7 @@ async function handleListLinks(
     args.include_deleted,
   ]);
   const cursor = parseRelationshipCursor(args.cursor, binding);
-  const authored = await readAuthoredRelationshipPage(args, endpoint, ctx, restrictions, cursor);
+  const authored = await readAuthoredRelationshipPage(args, endpoint, ctx, restrictions, cursor, peers);
   const result = {
     action: 'list_links' as const,
     relationships: authored.relationships,
@@ -2005,8 +2037,10 @@ async function handleListLinks(
       counts_scope: 'page' as const,
     },
   };
-  if (!isSource) return result;
-  const native = cursor.sourceDone
+  if (!isSource) return args.include_matches
+    ? { ...result, matches: peers.size ? await findRelationshipMatches(endpoint, ctx, peers, restrictions) : [] }
+    : result;
+  const native = cursor.sourceDone || endpoint.privateTarget
     ? { links: [], failures: [], next_cursor: undefined }
     : await readNativeRelationshipPage(
       args, { type: endpoint.entityType, key: String(entityId) }, sourceReferenceReadContext(endpoint, ctx), authored.limit, cursor.sourceCursor,

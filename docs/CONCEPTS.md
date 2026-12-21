@@ -83,10 +83,15 @@ for source endpoints; source fields stay at their source. System authorization
 and identity-group edges still require stored records. `entity_identities`
 continues to hold source identity claims, independently of these business edges.
 
+New relationships can target local and public records. When rolling out
+private links, upgrade every reader before enabling creation. Older readers
+can expose private targets in tables and shared activity. Once private links
+exist, keep the reader protections and member SQL policy on rollback.
+
 Both endpoints must be readable to disclose an authored edge. Unavailable
 endpoints are withheld with key-free `relationship_failures`; readable links stay
-available. Updating an edge requires readable endpoints; unlink by ID remains available
-without contacting the source. Page counts describe visible results, not global
+available. Updating an edge requires readable endpoints; for local and public links, unlink by ID remains
+available without contacting the source. Page counts describe visible results, not global
 totals. A page may be empty while more candidates remain. A source page rejects
 `source`, `confidence_min`, and `include_deleted` filters, which cannot apply
 to live links. Source reads share a 20 second deadline per page. Source-owned links
@@ -165,6 +170,15 @@ apply it with `link` and rediscover after each join. Groups retain up to 26
 records. Preview, queued, suppressed, and applied receipts are distinct.
 Record-level read policies withhold an entire group when any member is denied;
 source permissions still govern history.
+
+For a stored record, `client.entities.listLinks({ entity_id, include_matches: true })`
+also returns up to ten `matches` from other workspaces granted to an account
+OAuth session. Both types must declare the same fields and normalizer. Each
+suggestion gives the workspace slug, entity ID, matching field names and a
+`same` or `review` decision. No field values are returned. Matches leave
+records, saved relationships and page counts unchanged. Omit `include_matches`
+for the usual link list. Virtual records require a live source read and cannot
+be used as match anchors.
 
 The physical-merge redirect column and its execution helpers are removed.
 Upgrading from 21.2.1 retires any remaining redirect inside the upgrade: event

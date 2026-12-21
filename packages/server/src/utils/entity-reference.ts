@@ -6,7 +6,8 @@ import { authzScopeFromToolContext } from '../authz/scope';
 import { isAdminOrOwnerRole } from '../tools/access-control';
 import { isCallerAbort, raceAbort } from './race-abort';
 import { recordKey, recordKeyColumn } from '@lobu/core/contracts/entity-reference';
-import { type EntityReadRestrictions, entityReadRestrictions, filterEntityReadRows } from '../authz/entity-read-policy';
+import { type EntityReadRestrictions, entityReadRestrictions } from '../authz/entity-read-policy';
+import { readableStoredEndpointSql } from '../authz/relationship-read-policy';
 import { type DbClient, getDb } from '../db/client';
 import type { ToolContext } from '../tools/registry';
 import { derivedRowName, queryDerivedEntityView } from './entity-management';
@@ -38,6 +39,7 @@ export interface ResolvedEntityReference extends EntityEndpoint {
   slug: string;
   metadata: Record<string, unknown>;
   sourceContract?: string;
+  privateTarget?: string;
 }
 
 export async function resolveEntityReference(
@@ -50,15 +52,12 @@ export async function resolveEntityReference(
   const restrictions = options.restrictions ?? await entityReadRestrictions(sql, ctx);
   if (typeof id === 'number') {
     if (!Number.isSafeInteger(id) || id < 1) throw new ToolUserError('entity_id must be a positive integer or a typed source key', 400);
-    const rows = await sql`
+    const params: unknown[] = [ctx.organizationId, id];
+    const [row] = await sql.unsafe(`
       SELECT e.id, e.entity_type_id, e.organization_id, e.name, e.slug, e.metadata, et.slug AS entity_type
       FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
-      LEFT JOIN organization o ON o.id = e.organization_id
-      WHERE e.id = ${id} AND e.deleted_at IS NULL AND et.deleted_at IS NULL
-        AND (e.organization_id = ${ctx.organizationId} OR o.visibility = 'public')
-    `;
-    const allowed = await filterEntityReadRows(sql, rows as Array<typeof rows[number] & { id: number }>, restrictions);
-    const row = allowed[0];
+      WHERE e.id = $2 AND ${readableStoredEndpointSql('e', ctx, restrictions, params)}
+    `, params);
     if (!row) throw new ToolUserError('Entity not found or not readable', 404);
     if (entityType !== undefined && (typeof entityType === 'number'
       ? entityType !== Number(row.entity_type_id)

@@ -2,6 +2,7 @@ import type { ViewActionDecl } from "@lobu/core/contracts/tools/manage-views";
 import { attachesToEntityType } from "@lobu/core/contracts/tools/view-attach";
 import { hasRequiredMcpScope, resolveMaxAccessLevel } from "../auth/tool-access";
 import { entityReadRestrictions, filterEntityReadRows } from "../authz/entity-read-policy";
+import { PRIVATE_TARGET_SQL } from "../utils/relationship-claims";
 import { type DbClient, pgBigintArray } from "../db/client";
 import { linkRelationship, removeManualRelationship } from "../tools/admin/manage_entity";
 import { ToolUserError } from "../utils/errors";
@@ -126,6 +127,7 @@ export async function resolveViewStructure(
 		FROM entity_relationships r JOIN entity_relationship_types rt ON rt.id = r.relationship_type_id
 		WHERE r.id = ${relationshipId} AND r.organization_id = ${organizationId}
 			AND r.deleted_at IS NULL AND rt.deleted_at IS NULL
+			AND ${tx.unsafe(PRIVATE_TARGET_SQL)} IS NULL
 		FOR UPDATE OF r FOR SHARE OF rt
 	`;
 	if (!row || row.from_entity_id == null || row.to_entity_id == null) {

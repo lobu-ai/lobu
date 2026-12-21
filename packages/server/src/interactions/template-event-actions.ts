@@ -49,7 +49,7 @@ import type { Env } from "../index";
 import type { ToolContext } from "../tools/registry";
 import { updateRelationship } from "../tools/admin/manage_entity";
 import type { RelationshipRow } from "@lobu/core/contracts/tools/manage-entity";
-import { RELATIONSHIP_SELECT, RELATIONSHIP_JOINS, readableRelationships } from "../utils/relationship-reads";
+import { loadReadableRelationshipById } from "../utils/relationship-reads";
 
 const TEMPLATE_EVENT_ACTION_PREFIX = "event-action";
 const ACTION_NAME = /^[a-z][a-z0-9_-]{0,63}$/;
@@ -452,9 +452,7 @@ async function resolveViewLinkWriteTarget(params: InvokeViewActionParams, view: 
 	const set = { ...value.set as Record<string, unknown> };
 	if (Object.keys(set).some(field => !declaration.fields.includes(field))) throw new ToolUserError("Action does not declare these relationship fields", 403);
 	const db = getDb();
-	const rows = await db.unsafe<RelationshipRow>(`SELECT ${RELATIONSHIP_SELECT} ${RELATIONSHIP_JOINS} WHERE r.id = $1 AND r.organization_id = $2 AND r.deleted_at IS NULL`, [id, params.organizationId]);
-	const [row] = await readableRelationships(rows, params.caller.ctx, await entityReadRestrictions(db, params.caller.ctx));
-	if (!row) throw new ToolUserError("Relationship not found or not readable", 404);
+	const { row } = await loadReadableRelationshipById(db, id, params.caller.ctx);
 	checkViewLinkTarget(view, declaration, row);
 	return { relationshipId: id, set, declaration, entityIds: [row.from_entity_id, row.to_entity_id].filter((id): id is number => typeof id === "number") };
 }

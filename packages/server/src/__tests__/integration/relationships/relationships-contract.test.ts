@@ -8,6 +8,7 @@
 
 import { beforeAll, describe, expect, it } from 'vitest';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
+import { boundedRead } from '../../../utils/bounded-read';
 import { TestWorkspace } from '../../setup/test-mcp-client';
 
 type SeededGraph = {
@@ -121,7 +122,50 @@ describe('entity relationship contract', () => {
     ).rejects.toThrow(/self|same entity|itself/i);
   });
 
-  it('does not allow links to entities in another private workspace', async () => {
+  it('filters a newly private target before pagination, table enrichment and schema counts', async () => {
+    const sql = getTestDb();
+    const { owner } = graphA.workspace;
+    const slug = 'references-product';
+    await owner.entity_schema.createRelType({ slug, name: 'References product' });
+    await owner.entity_schema.createType({ slug: 'note', name: 'Note', metadata_schema: {
+      type: 'object', 'x-table-relationships': [{ relationship_type: slug, direction: 'outbound' }],
+    } });
+    const note = Number((await owner.entities.create({ entity_type: 'note', name: 'Comparison' })).entity.id);
+    const link = (target: number) => owner.entities.link({
+      from_entity_id: note, to_entity_id: target, relationship_type_slug: slug,
+    });
+    const firstPage = () => owner.entities.listLinks({ entity_id: note, limit: 1 });
+    const table = async () => (await owner.entities.list({ entity_type: 'note' })).entities[0].relationships?.[slug];
+    const count = async () => {
+      const result = await owner.entity_schema.listRelTypes() as {
+        relationship_types: Array<{ slug: string; relationship_count: number }>;
+      };
+      return result.relationship_types.find(type => type.slug === slug)?.relationship_count;
+    };
+    const sqlTargets = async () => (await boundedRead(sql, {
+      statementTimeoutMs: 3000, fence: { organizationId: graphA.workspace.org.id, principal: graphA.workspace.users.owner.id },
+    }, tx => tx`SELECT to_entity_id FROM public.entity_relationships WHERE from_entity_id = ${note}`))
+      .map(row => Number(row.to_entity_id));
+    await link(graphA.productId);
+    await sql`UPDATE organization SET visibility = 'public' WHERE id = ${graphB.workspace.org.id}`;
+    try {
+      await link(graphB.productId);
+      expect((await firstPage()).relationships[0].to_entity_id).toBe(graphB.productId);
+      expect(await table()).toHaveLength(2);
+      expect(await sqlTargets()).toHaveLength(2);
+      expect(await count()).toBe(2);
+    } finally {
+      await sql`UPDATE organization SET visibility = 'private' WHERE id = ${graphB.workspace.org.id}`;
+    }
+    const page = await firstPage();
+    expect.soft(page.relationships.map(row => row.to_entity_id)).toEqual([graphA.productId]);
+    expect.soft(page.metadata.has_more).toBe(false);
+    expect.soft(await table()).toEqual([expect.objectContaining({ id: graphA.productId })]);
+    expect.soft(await count()).toBe(1);
+    expect(await sqlTargets()).toEqual([graphA.productId]);
+  });
+
+  it('rejects a workspace-scoped link to another private workspace', async () => {
     await expect(
       graphA.workspace.owner.entities.link({
         from_entity_id: graphA.companyId,

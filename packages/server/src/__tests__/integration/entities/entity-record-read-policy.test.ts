@@ -165,6 +165,9 @@ describe('per-record entity read envelope', () => {
     expect(links.relationships).toEqual([]);
     expect(links.metadata.counts_scope).toBe('page');
     expect(links.counts_by_type).toEqual([]);
+    expect(await h.agent.entity_schema.listRelTypes()).toMatchObject({
+      relationship_types: expect.arrayContaining([expect.objectContaining({ slug: 'related_asset', relationship_count: 0 })]),
+    });
     const page = await h.agent.entities.list({ entity_type: 'asset' });
     expect(page.entities).toHaveLength(1);
     expect(page.entities[0].relationships ?? {}).toEqual({});
