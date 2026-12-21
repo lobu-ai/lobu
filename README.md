@@ -53,11 +53,13 @@ https://github.com/user-attachments/assets/26e6329a-1bc6-4480-8e57-e9388e38dde9
 
 ## What Lobu does
 
-- **Connect once.** Connectors, webhooks, APIs, devices, and agent-written connectors feed one append-only event log. Discussions, project changes, customer records, and agent knowledge keep their source and time.
-- **Define the ontology once.** Typed entities — `Company`, `Project`, `Customer`, `Incident`, or schemas you define — plus relationships, segments, and metrics give every agent the same objects and business definitions. Corrections supersede old facts without erasing their history or provenance.
-- **Use from any agent.** Authorized MCP clients read and write the same organizational state according to their grants. Agents can search memory, query entities, inspect connected sources, and call governed tools.
-- **Let work persist.** Persistent Lobu specialists keep an identity, instructions, tools, conversations, and access policy. Automations run on schedules, webhooks, or connector events and leave durable results.
-- **Keep control.** Identity, source permissions, policies, approvals, credential brokering, provenance, and audit stay server-side.
+- **Connectors — connect anything.** OAuth apps, SQL or REST APIs, webhooks, devices, and agent-written TypeScript connectors feed one append-only event log. Every record keeps its source and time.
+- **Governance — choose what runs, waits, or stops.** Give each action a mode — Auto, Log only, Check, Ask first, or Block — for the whole workspace, one app, or one agent. Identity, permissions, credential brokering, and audit stay server-side.
+- **Ontology — define how your records fit together.** Declare entity types, relationships, event kinds, segments, metrics, and dimensions once in `lobu.config.ts`. Corrections supersede old facts without erasing history or provenance.
+- **Automations — run work that survives a crash.** Schedules, webhooks, or connector events start a run. Checkpoints and leases resume a stopped run from its last saved result instead of repeating work.
+- **Apps — build React apps on shared records.** Authorized agents create React views for workspaces, records, or events and organize them in the sidebar. Every view uses the viewer's own permissions.
+
+Every authorized MCP client — ChatGPT, Claude, Codex, or your own runtime — reads and writes the same state according to its grants.
 
 ```mermaid
 flowchart TD
