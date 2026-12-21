@@ -5,6 +5,8 @@ or any model you pick can use them. Self-host it or use Lobu Cloud.**
 
 **[Download Lobu for Mac](https://github.com/lobu-ai/lobu/releases/latest/download/Lobu.dmg)** · **[Add Lobu to Chrome](https://chromewebstore.google.com/detail/jhgcecbdpnoehfnhpdfihlchjddapepi)**
 
+Jira says Tuesday. Slack says Thursday. [Watch how Lobu helps two agents agree on a launch date](https://youtu.be/0L3WC-KIVnY) (90 seconds).
+
 Switch models, use a cheaper one for routine work, or bring your own agent, and nothing has to be
 set up again. Under the hood, every tool call, data change, device signal, API event and
 conversation is recorded and linked to the person, project, customer or company it belongs to.
