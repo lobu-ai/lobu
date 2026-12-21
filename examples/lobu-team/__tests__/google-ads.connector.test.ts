@@ -5,7 +5,6 @@ import GoogleAdsConnector from "../google-ads.connector.ts";
 const config = {
   customer_id: "123-456-7890",
   login_customer_id: "999-888-7777",
-  developer_token: "synthetic-developer-token",
 };
 const credentials = {
   provider: "google",
@@ -72,8 +71,9 @@ describe("Google Ads Keyword Planner connector", () => {
             keywordIdeaMetrics: {
               avgMonthlySearches: "10000",
               monthlySearchVolumes: [
-                { year: "2026", month: "JANUARY", monthlySearches: "9000" },
+                { year: "2026", month: 2, monthlySearches: "9000" },
                 { year: "2026", month: "FEBRUARY", monthlySearches: null },
+                { year: "2026", month: 13, monthlySearches: "7000" },
               ],
               competition: "LOW",
               competitionIndex: "12",
@@ -98,7 +98,7 @@ describe("Google Ads Keyword Planner connector", () => {
         include_average_cpc: true,
         year_month_range: {
           start: { year: 2026, month: 1 },
-          end: { year: 2026, month: 2 },
+          end: { year: 2026, month: 12 },
         },
       })
     );
@@ -120,6 +120,7 @@ describe("Google Ads Keyword Planner connector", () => {
             monthly_search_volumes: [
               { year: 2026, month: 1, monthly_searches: 9000 },
               { year: 2026, month: 2, monthly_searches: null },
+              { year: 2026, month: 12, monthly_searches: 7000 },
             ],
             competition: "LOW",
             competition_index: 12,
@@ -138,9 +139,6 @@ describe("Google Ads Keyword Planner connector", () => {
     expect(api.calls[0]?.headers.get("authorization")).toBe(
       "Bearer synthetic-access-token"
     );
-    expect(api.calls[0]?.headers.get("developer-token")).toBe(
-      "synthetic-developer-token"
-    );
     expect(api.calls[0]?.headers.get("login-customer-id")).toBe("9998887777");
     expect(api.calls[0]?.body).toEqual({
       keywordSeed: { keywords: ["mcp server", "AI agent memory"] },
@@ -152,8 +150,8 @@ describe("Google Ads Keyword Planner connector", () => {
       historicalMetricsOptions: {
         includeAverageCpc: true,
         yearMonthRange: {
-          start: { year: 2026, month: 1 },
-          end: { year: 2026, month: 2 },
+          start: { year: 2026, month: 2 },
+          end: { year: 2026, month: 13 },
         },
       },
     });
@@ -212,7 +210,8 @@ describe("Google Ads Keyword Planner connector", () => {
             keywordMetrics: {
               avgMonthlySearches: "5000",
               monthlySearchVolumes: [
-                { year: 2025, month: 11, monthly_searches: "4500" },
+                { year: 2025, month: 12, monthly_searches: "4500" },
+                { year: 2025, month: "DECEMBER", monthly_searches: "6100" },
               ],
               competition: "HIGH",
               competitionIndex: 80,
@@ -246,6 +245,7 @@ describe("Google Ads Keyword Planner connector", () => {
             avg_monthly_searches: 5000,
             monthly_search_volumes: [
               { year: 2025, month: 11, monthly_searches: 4500 },
+              { year: 2025, month: 12, monthly_searches: 6100 },
             ],
             competition: "HIGH",
             competition_index: 80,

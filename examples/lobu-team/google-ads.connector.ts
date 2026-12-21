@@ -10,9 +10,10 @@
  *     10,000 keywords), including `monthly_search_volumes` for up to 4 years.
  *
  * Auth is Google OAuth (`https://www.googleapis.com/auth/adwords`) plus the
- * connection options `customer_id`, optional `login_customer_id` (manager
- * account) and optional `developer_token` when the Google Cloud project still
- * uses one. Nothing secret is logged or persisted by this connector.
+ * non-secret connection options `customer_id` and optional `login_customer_id`
+ * (manager account). Developer tokens were sunset by Google on 2026-09-09 and
+ * API access is managed by the Google Cloud project; this connector stores and
+ * accepts no durable secret in connection config.
  *
  * Read-only: no KeywordPlan, campaign, ad group, or mutating API is called.
  * Keyword Planning methods are limited to 1 request/second per customer ID;
@@ -56,7 +57,6 @@ type KeywordPlanNetwork = (typeof NETWORKS)[number];
 interface GoogleAdsConfig {
   customerId: string;
   loginCustomerId?: string;
-  developerToken?: string;
 }
 
 interface MonthlySearchVolume {
@@ -236,21 +236,9 @@ function readConfig(config: Record<string, unknown>): GoogleAdsConfig {
     loginRaw === undefined || loginRaw === null || loginRaw === ""
       ? undefined
       : normalizeCustomerId(loginRaw, "login_customer_id");
-  if (
-    config.developer_token !== undefined &&
-    config.developer_token !== null &&
-    typeof config.developer_token !== "string"
-  ) {
-    invalid("developer_token must be a string.");
-  }
-  const developerToken =
-    typeof config.developer_token === "string"
-      ? config.developer_token.trim()
-      : "";
   return {
     customerId,
-    loginCustomerId,
-    ...(developerToken ? { developerToken } : {}),
+    ...(loginCustomerId ? { loginCustomerId } : {}),
   };
 }
 
@@ -442,13 +430,20 @@ function buildHistoricalMetricsOptions(
     options.includeAverageCpc = true;
   }
   const range = parseYearMonthRange(input.year_month_range);
-  if (range) options.yearMonthRange = range;
+  if (range) {
+    // Google's MonthOfYear enum is not calendar-numbered: UNKNOWN=1,
+    // JANUARY=2, ..., DECEMBER=13. Convert the calendar months at the boundary.
+    options.yearMonthRange = {
+      start: { year: range.start.year, month: range.start.month + 1 },
+      end: { year: range.end.year, month: range.end.month + 1 },
+    };
+  }
   return Object.keys(options).length > 0 ? options : undefined;
 }
 
 // ── Response parsing helpers ─────────────────────────────────────────────
 
-const MONTHS: Record<string, number> = {
+const MONTH_NAMES: Record<string, number> = {
   JANUARY: 1,
   FEBRUARY: 2,
   MARCH: 3,
@@ -480,16 +475,19 @@ function integerOrNull(value: unknown): number | null {
 }
 
 function parseMonth(value: unknown): number | null {
+  // Google MonthOfYear numeric values: 1=UNKNOWN, 2=JANUARY, ..., 13=DECEMBER.
+  // Return a calendar month (1-12), or null for UNKNOWN/unrecognized values.
+  const fromEnum = (value: number): number | null =>
+    value >= 2 && value <= 13 ? value - 1 : null;
   if (typeof value === "number" && Number.isInteger(value)) {
-    return value >= 1 && value <= 12 ? value : null;
+    return fromEnum(value);
   }
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   if (/^\d+$/.test(trimmed)) {
-    const parsed = Number(trimmed);
-    return parsed >= 1 && parsed <= 12 ? parsed : null;
+    return fromEnum(Number(trimmed));
   }
-  return MONTHS[trimmed.toUpperCase()] ?? null;
+  return MONTH_NAMES[trimmed.toUpperCase()] ?? null;
 }
 
 function parseMetrics(metrics: Record<string, unknown>): KeywordMetricsFields {
@@ -659,7 +657,7 @@ export default class GoogleAdsConnector extends ConnectorRuntime {
           tokenUrl: "https://oauth2.googleapis.com/token",
           tokenEndpointAuthMethod: "client_secret_post",
           setupInstructions:
-            "Enable the Google Ads API in the Google Cloud project behind your OAuth client, apply for Explorer or Basic access on the Google Ads API Overview page, add {{redirect_uri}} as an authorized redirect URI for the https://www.googleapis.com/auth/adwords scope, then connect a Google account with access to the configured Google Ads customer ID. If your project still requires a developer token, add it under the connection options.",
+            "Enable the Google Ads API in the Google Cloud project behind your OAuth client, apply for Explorer or Basic access on the Google Ads API Overview page, add {{redirect_uri}} as an authorized redirect URI for the https://www.googleapis.com/auth/adwords scope, then connect a Google account with access to the configured Google Ads customer ID. Google manages API access per Cloud project; no developer token is stored in the connection options.",
         },
       ],
     },
@@ -681,13 +679,6 @@ export default class GoogleAdsConnector extends ConnectorRuntime {
           title: "Manager account ID (optional)",
           description:
             "Manager customer ID sent as login-customer-id when calling through a manager account.",
-        },
-        developer_token: {
-          type: "string",
-          format: "password",
-          title: "Developer token (optional)",
-          description:
-            "Google Ads API developer token for projects that still require the developer-token header.",
         },
       },
     },
@@ -752,9 +743,6 @@ export default class GoogleAdsConnector extends ConnectorRuntime {
       "Content-Type": "application/json",
       Authorization: `Bearer ${accessToken}`,
     };
-    if (config.developerToken) {
-      headers["developer-token"] = config.developerToken;
-    }
     if (config.loginCustomerId) {
       headers["login-customer-id"] = config.loginCustomerId;
     }
