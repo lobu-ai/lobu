@@ -1049,4 +1049,39 @@ describe('RedditConnector live source reads', () => {
       connector.read({ ...readOptions, limit: 1, cursor: 't3_loop' })
     ).rejects.toThrow('Reddit listing cursor did not advance.');
   });
+
+  test.each(['posts', 'comments'])(
+    'rejects malformed created_utc values instead of certifying exhaustion (%s)',
+    async (feedKey) => {
+      const window = {
+        start: '2026-01-01T00:00:00.000Z',
+        end: '2026-01-02T00:00:00.000Z',
+      };
+      const items: Array<Record<string, unknown>> = [];
+      const bad = (feedKey === 'posts' ? redditPost('bad') : redditComment('bad', 't3_post')) as unknown as {
+        data: Record<string, unknown>;
+      };
+      bad.data.created_utc = null;
+      const valid = (feedKey === 'posts'
+        ? redditPost('valid')
+        : redditComment('valid', 't3_post')) as unknown as {
+        data: Record<string, unknown>;
+      };
+      valid.data.created_utc = Date.parse('2026-01-01T12:00:00Z') / 1000;
+      items.push(bad, valid);
+      globalThis.fetch = (async () => listing(items, 't3_after')) as typeof fetch;
+
+      const connector = new RedditConnector();
+      connector.RATE_LIMIT_MS = 0;
+      await expect(
+        connector.read({
+          feedKey,
+          config: { subreddit: 'lobu' },
+          credentials: { accessToken: 'token' },
+          limit: 10,
+          window,
+        })
+      ).rejects.toThrow('valid created_utc');
+    }
+  );
 });

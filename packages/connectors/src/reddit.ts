@@ -707,10 +707,16 @@ export default class RedditConnector extends ConnectorRuntime {
       for (const child of children) {
         const itemData = child?.data;
         if (!itemData) continue;
-        const createdAtMs = Number(itemData.created_utc) * 1000;
-        if (!Number.isFinite(createdAtMs)) {
-          throw new Error('Reddit returned an item without created_utc.');
+        // Reject missing or non-numeric timestamps before coercion: null, '',
+        // and booleans would otherwise turn into epoch zero, cross the cutoff,
+        // and falsely certify the window as exhausted.
+        if (
+          typeof itemData.created_utc !== 'number' ||
+          !Number.isFinite(itemData.created_utc)
+        ) {
+          throw new Error('Reddit returned an item without a valid created_utc.');
         }
+        const createdAtMs = itemData.created_utc * 1000;
         if (createdAtMs >= endMs) continue;
         if (createdAtMs < cutoffMs) {
           reachedCutoff = true;
