@@ -1216,7 +1216,7 @@ export type ManageEntityData = {
          */
         entity_id: number | string;
         /**
-         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs allow only public-record reads, not workspace access.
+         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.
          */
         entity_type?: string | number;
         /**
@@ -1452,11 +1452,11 @@ export type ManageEntityData = {
          */
         to_entity_id: number | string;
         /**
-         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs allow only public-record reads, not workspace access.
+         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.
          */
         from_entity_type?: string | number;
         /**
-         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs allow only public-record reads, not workspace access.
+         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.
          */
         to_entity_type?: string | number;
         /**
@@ -1526,11 +1526,11 @@ export type ManageEntityData = {
          */
         to_entity_id?: number | string;
         /**
-         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs allow only public-record reads, not workspace access.
+         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.
          */
         from_entity_type?: string | number;
         /**
-         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs allow only public-record reads, not workspace access.
+         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.
          */
         to_entity_type?: string | number;
         /**
@@ -1556,11 +1556,11 @@ export type ManageEntityData = {
          */
         to_entity_id?: number | string;
         /**
-         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs allow only public-record reads, not workspace access.
+         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.
          */
         from_entity_type?: string | number;
         /**
-         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs allow only public-record reads, not workspace access.
+         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.
          */
         to_entity_type?: string | number;
         /**
@@ -1604,9 +1604,13 @@ export type ManageEntityData = {
          */
         entity_id?: number | string;
         /**
-         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs allow only public-record reads, not workspace access.
+         * [get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.
          */
         entity_type?: string | number;
+        /**
+         * [list_links] For a stored anchor, suggest up to 10 records in other granted workspaces using shared x-lobu-resolution rules. Disabled by default. Matches are separate from saved links and counts.
+         */
+        include_matches?: boolean;
         /**
          * [list_links] A record of a source-backed entity type, instead of entity_id. Its relationships are read live from the event kinds that declare them; stores nothing.
          */
@@ -2066,6 +2070,12 @@ export type ManageEntityResponses = {
           updated_at: string;
           deleted_at?: string | null;
         }>;
+        matches?: Array<{
+          workspace: string;
+          entity_id: number;
+          fields: Array<string>;
+          decision: "same" | "review";
+        }>;
         relationship_failures?: Array<{
           relationship_id: number;
           code: string;
@@ -2138,6 +2148,12 @@ export type ManageEntityResponses = {
           created_at: string;
           updated_at: string;
           deleted_at?: string | null;
+        }>;
+        matches?: Array<{
+          workspace: string;
+          entity_id: number;
+          fields: Array<string>;
+          decision: "same" | "review";
         }>;
         relationship_failures?: Array<{
           relationship_id: number;
