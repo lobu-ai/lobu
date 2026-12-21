@@ -6,6 +6,8 @@
 
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![npm](https://img.shields.io/npm/v/@lobu/cli?label=%40lobu%2Fcli)](https://www.npmjs.com/package/@lobu/cli)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-lobu-ai-lobu-d8217cd4/badge.svg)](https://www.tensorblock.co/mcp/servers/github-lobu-ai-lobu-d8217cd4)
+
 
 The work stays; your agents can change.
 
