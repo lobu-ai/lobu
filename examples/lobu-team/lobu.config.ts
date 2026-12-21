@@ -14,6 +14,7 @@ import {
 } from "@lobu/cli/config";
 import type ClickHouseAnalyticsConnector from "./clickhouse-analytics.connector.ts";
 import type DataForSeoConnector from "./dataforseo.connector.ts";
+import type GoogleAdsConnector from "./google-ads.connector.ts";
 import type PrometheusConnector from "./prometheus.connector.ts";
 import {
   FEEDBACK_KIND_ENUM,
@@ -478,6 +479,7 @@ export default defineConfig({
       "./clickhouse-analytics.connector.ts"
     ),
     connectorFromFile<typeof DataForSeoConnector>("./dataforseo.connector.ts"),
+    connectorFromFile<typeof GoogleAdsConnector>("./google-ads.connector.ts"),
     connectorFromFile<typeof PrometheusConnector>("./prometheus.connector.ts"),
   ],
   org: "lobu-team",
