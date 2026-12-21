@@ -27,7 +27,7 @@ const EntityReferenceType = Type.Union(
   [EntityType, Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })],
   {
     description:
-      "[get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Account OAuth also permits list_links on a private record with both workspace grants.",
+      "[get/list_links and relationship endpoints] A local type slug or discovered numeric type ID. Other actions require a slug. Foreign IDs address public records. Ordinary relationships also accept private targets with account OAuth and both workspace grants.",
   }
 );
 
