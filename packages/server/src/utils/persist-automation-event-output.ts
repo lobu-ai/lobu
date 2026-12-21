@@ -1,3 +1,5 @@
+import { inheritEventAccess, requireReadableEvent } from '../authz/event-inheritance';
+import { authzScopeFromToolContext } from '../authz/scope';
 import type { DbClient } from '../db/client';
 import type { ToolContext } from '../tools/registry';
 import type { EventOutput } from '../types/automations';
@@ -154,6 +156,14 @@ export async function persistAutomationEventOutput(
   params: PersistAutomationEventOutputParams
 ): Promise<InsertedEvent[]> {
   if (!Array.isArray(params.rows) || params.rows.length === 0) return [];
+  // The signed headless run reads as its durable author, just as when
+  // knowledge.read issued the window. Interactive callers keep their own scope.
+  const scope = authzScopeFromToolContext({
+    ...params.ctx,
+    organizationId: params.organizationId,
+    automationReadPrincipalId: params.ctx.actingAutomationId === params.automationId
+      ? params.createdBy : params.ctx.automationReadPrincipalId,
+  });
   const seenIdempotencyKeys = new Set<string>();
   const keyFields = params.output.key ?? null;
   const seenKeyValues = new Set<string>();
@@ -177,6 +187,10 @@ export async function persistAutomationEventOutput(
     const draft = params.rows[index] as EventDraft;
     const metadata = { ...(draft.metadata ?? {}) };
     delete metadata._lobu_idempotency_key;
+
+    // The key and the persisted row must use the same server-owned scope.
+    // A generated automation_id must never select another Automation's head.
+    if (keyFields?.includes('automation_id')) metadata.automation_id = params.automationId;
 
     // Keyed event output: derive the draft's stable identity, resolve the
     // current head for it, and supersede that head — so the type keeps exactly
@@ -248,8 +262,7 @@ export async function persistAutomationEventOutput(
       );
     }
 
-    let parentOriginId: string | null = null;
-    let parentSourceUrl: string | null = null;
+    let parent: Awaited<ReturnType<typeof requireReadableEvent>> | undefined;
     if (draft.parent_event_id != null) {
       if (!params.validContentIds.has(draft.parent_event_id)) {
         throw new ToolUserError(
@@ -257,21 +270,13 @@ export async function persistAutomationEventOutput(
           422
         );
       }
-      const parentRows = await params.tx<{ origin_id: string; source_url: string | null }>`
-        SELECT origin_id, source_url
-        FROM events
-        WHERE id = ${draft.parent_event_id}
-          AND organization_id = ${params.organizationId}
-        LIMIT 1
-      `;
-      if (parentRows.length === 0 || !parentRows[0].origin_id) {
+      parent = await requireReadableEvent(params.tx, scope, draft.parent_event_id);
+      if (!parent.origin_id) {
         throw new ToolUserError(
           `outputs.${params.outputName}[${index}].parent_event_id does not resolve to a source event.`,
           422
         );
       }
-      parentOriginId = parentRows[0].origin_id;
-      parentSourceUrl = parentRows[0].source_url;
     }
 
     // The row's identity, and the origin_id that must name it. A model-supplied
@@ -317,23 +322,25 @@ export async function persistAutomationEventOutput(
       automation_id: params.automationId,
       automation_output: params.outputName,
     };
-    const writeEvent = (headId: number | null) =>
-      params.tx.savepoint((sp) =>
+    const writeEvent = async (headId: number | null) => {
+      const predecessor = headId == null ? undefined : await requireReadableEvent(params.tx, scope, headId);
+      const access = inheritEventAccess(entityIds, parent, predecessor);
+      return params.tx.savepoint((sp) =>
         insertEvent(
           {
-            entityIds,
+            ...access,
             organizationId: params.organizationId,
             originId,
             title: draft.title ?? null,
             payloadType: draft.payload_type ?? 'text',
             content: draft.content,
             authorName: draft.author ?? null,
-            sourceUrl: draft.source_url ?? parentSourceUrl,
+            sourceUrl: draft.source_url ?? parent?.source_url,
             occurredAt: draft.occurred_at ?? params.occurredAt,
             semanticType: params.output.event,
             originType: params.output.event,
             metadata: eventMetadata,
-            parentOriginId,
+            parentOriginId: parent?.origin_id,
             supersedesEventId: headId,
             identity: identityKey
               ? { ns: AUTOMATION_EVENT_IDENTITY_NS, key: identityKey }
@@ -346,6 +353,7 @@ export async function persistAutomationEventOutput(
           { sql: sp }
         )
       );
+    };
 
     try {
       inserted.push(await writeEvent(supersedesEventId));

@@ -25,6 +25,7 @@
  * form also excludes soft-deleted connections, matching the recall/content
  * seams' two-step flow.
  */
+import { resourceVisibilitySql } from './resource-visibility';
 import type { AuthzScope } from './scope';
 import { aclConnectionIdSql } from './acl-observability';
 
@@ -117,8 +118,8 @@ export function compileConnectionRowVisibility(scope: AuthzScope, tableAlias: st
  * Predicate for a `runs` row. A run that targets a connection carries that
  * connection's operation input and output (attachments included), so it is
  * readable exactly when the connection row is: the
- * {@link compileConnectionRowVisibility} rule, with no role bypass. A run with
- * no `connection_id` stays visible.
+ * {@link compileConnectionRowVisibility} rule, with no role bypass. An Automation run also
+ * requires current read access to its source and produced events.
  *
  * Unlike the FK form, a soft-deleted connection does not hide its runs:
  * deleting a connection neither exposes a private connection's history nor
@@ -126,9 +127,31 @@ export function compileConnectionRowVisibility(scope: AuthzScope, tableAlias: st
  * usable in tagged templates via `sql.unsafe(fragment)`.
  */
 export function compileRunConnectionVisibility(scope: AuthzScope, runAlias: string): string {
+  const resources = resourceVisibilitySql(
+    'evidence',
+    sqlLiteral(scope.organizationId),
+    scope.principal == null ? 'NULL::text' : sqlLiteral(scope.principal),
+    scope.personalMemoryPrincipal == null ? 'NULL::text' : sqlLiteral(scope.personalMemoryPrincipal),
+  );
+  // Automation receipts duplicate extracted text. Check the run's indexed
+  // inputs (including replays) and outputs (including inherited revisions).
+  // Mixing permitted and denied documents must withhold the whole receipt.
   return `AND (${runAlias}.connection_id IS NULL OR ${runAlias}.connection_id IN (
       SELECT rc.id FROM public.connections rc
       WHERE rc.organization_id = ${sqlLiteral(scope.organizationId)}
         ${compileConnectionRowVisibility(scope, 'rc')}
+    ))
+    AND (${runAlias}.run_type IS DISTINCT FROM 'automation' OR NOT EXISTS (
+      SELECT 1 FROM (
+        SELECT src.connection_id, src.entity_ids, src.interaction_type
+        FROM public.automation_run_events link
+        JOIN public.events src ON src.id = link.event_id
+        WHERE link.run_id = ${runAlias}.id AND src.organization_id = ${runAlias}.organization_id
+        UNION ALL
+        SELECT dest.connection_id, dest.entity_ids, dest.interaction_type
+        FROM public.events dest
+        WHERE dest.run_id = ${runAlias}.id AND dest.organization_id = ${runAlias}.organization_id
+      ) evidence
+      WHERE (TRUE ${compileConnectionFkVisibilityLiteral(scope, 'evidence')} ${resources}) IS NOT TRUE
     ))`;
 }

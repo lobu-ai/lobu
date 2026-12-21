@@ -22,8 +22,7 @@ import { Type } from '@sinclair/typebox';
 import { resolveAutomationAttribution } from '../automations/automation-source';
 import { hasRequiredMcpScope } from '../auth/tool-access';
 import { resolvePersonalMemoryResource } from '../authz/personal-memory';
-import { compileConnectionFkVisibility } from '../authz/connection-visibility';
-import { compileResourceVisibility } from '../authz/resource-visibility';
+import { inheritEventAccess, requireReadableEvent } from '../authz/event-inheritance';
 import { authzScopeFromToolContext } from '../authz/scope';
 import { resolveChannelEntityId } from '../authz/channel-entity';
 import { type DbClient, getDb, parsePgNumberArray, pgBigintArray } from '../db/client';
@@ -333,12 +332,8 @@ async function saveContentImpl(
     args.idempotency_key && entityNames.length > 0
       ? await findIdempotentEvent(sql, ctx.organizationId, args.idempotency_key)
       : undefined;
-  if (storedSave) {
-    const gate = compileResourceVisibility(authzScopeFromToolContext(ctx), 3, 'e');
-    const allowed = await sql.unsafe(`SELECT e.id FROM events e WHERE e.organization_id = $1::text AND e.id = $2::bigint ${gate.sql}`,
-      [ctx.organizationId, storedSave.id, ...gate.params]);
-    if (!allowed.length) throw new ToolUserError('The saved memory is not readable by this caller.', 404, 'NOT_FOUND');
-  }
+  const scope = authzScopeFromToolContext(ctx);
+  if (storedSave) await requireReadableEvent(sql, scope, storedSave.id);
   const nameResolution = storedSave
     ? { entityIds: storedSave.entity_ids ?? [], unlinked: unlinkedFromMetadata(storedSave.metadata) }
     : await resolveEntityNameReferences(sql, entityNames, ctx);
@@ -474,33 +469,9 @@ async function saveContentImpl(
     throw new ToolUserError('This conversation has no verified memory audience.', 403, 'PERMISSION');
   }
 
-  // Existing restrictions must survive an explicit replacement, and an
-  // idempotent receipt must never disclose another caller's saved payload.
-  const scope = authzScopeFromToolContext(ctx);
-  const conn = compileConnectionFkVisibility(scope, 2, 'e');
-  const resource = compileResourceVisibility(scope, 2 + conn.params.length, 'e');
-  async function requireReadableEvent(id: number): Promise<number[]> {
-    const rows = await sql.unsafe<{ entity_ids: unknown }>(`SELECT e.entity_ids FROM events e
-      WHERE e.organization_id = $1::text AND e.id = $${2 + conn.params.length + resource.params.length}::bigint
-      ${conn.sql} ${resource.sql}`, [ctx.organizationId, ...conn.params, ...resource.params, id]);
-    if (!rows.length) throw new ToolUserError('The memory was not found or is not readable by this caller.', 404, 'NOT_FOUND');
-    return parsePgNumberArray(rows[0].entity_ids);
-  }
-
-  async function inheritResourceRequirements(id: number): Promise<void> {
-    const inheritedIds = await requireReadableEvent(id);
-    const [requirements] = await sql<{ ids: unknown }>`
-      SELECT ARRAY(SELECT e.id FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
-        AND et.organization_id = e.organization_id AND et.slug = '$resource'
-        WHERE e.organization_id = ${ctx.organizationId} AND e.id = ANY(${pgBigintArray(inheritedIds)}::bigint[])) AS ids
-    `;
-    for (const id of parsePgNumberArray(requirements.ids)) {
-      if (!finalEntityIds.includes(id)) finalEntityIds.push(id);
-    }
-  }
-
   // 5. Validate supersedes target exists and belongs to this org
   let supersedingEventId: number | undefined;
+  let predecessor;
   if (args.supersedes_event_id) {
     // Superseding a `guidance` target stamps its superseded_by, removing it
     // from every prompt — the same effect as delete_knowledge. Authorship is
@@ -511,20 +482,7 @@ async function saveContentImpl(
       [args.supersedes_event_id],
       ctx.memberRole
     );
-    await inheritResourceRequirements(args.supersedes_event_id);
-    const existing = await sql`
-      SELECT id FROM events
-      WHERE id = ${args.supersedes_event_id}
-        AND organization_id = ${ctx.organizationId}
-    `;
-    if (existing.length === 0) {
-      // Stale supersede target (already gone / wrong org) is a user fault, not
-      // an infra error — ToolUserError so it doesn't log as an operational error.
-      throw new ToolUserError(
-        `Cannot supersede event ${args.supersedes_event_id}: not found in this organization`,
-        404
-      );
-    }
+    predecessor = await requireReadableEvent(sql, scope, args.supersedes_event_id);
     const superseding = await sql`
       SELECT id FROM events
       WHERE supersedes_event_id = ${args.supersedes_event_id}
@@ -550,40 +508,23 @@ async function saveContentImpl(
   // stores the source's stable external origin, so the child continues to
   // thread under the current source row even when a connector re-sync
   // supersedes the exact event id the Automation originally read.
-  let parentOriginId: string | null = null;
-  let parentSourceUrl: string | null = null;
-  if (args.parent_event_id !== undefined) {
-    await inheritResourceRequirements(args.parent_event_id);
-    const parentRows = await sql`
-      SELECT origin_id, source_url
-      FROM events
-      WHERE id = ${args.parent_event_id}
-        AND organization_id = ${ctx.organizationId}
-      LIMIT 1
-    `;
-    if (parentRows.length === 0) {
-      throw new ToolUserError(
-        `Cannot reply to event ${args.parent_event_id}: not found in this organization`,
-        404
-      );
-    }
-    parentOriginId = String(parentRows[0].origin_id ?? '');
-    if (!parentOriginId) {
-      throw new ToolUserError(
-        `Cannot reply to event ${args.parent_event_id}: source has no origin id`,
-        422
-      );
-    }
-    parentSourceUrl = parentRows[0].source_url ? String(parentRows[0].source_url) : null;
+  const parent = args.parent_event_id === undefined
+    ? undefined : await requireReadableEvent(sql, scope, args.parent_event_id);
+  if (parent && !parent.origin_id) {
+    throw new ToolUserError(`Cannot reply to event ${args.parent_event_id}: source has no origin id`, 422);
   }
+  const access = inheritEventAccess(finalEntityIds, parent, predecessor);
 
   // Guidance is injected workspace-wide without a per-reader gate. A parent,
   // replacement, or explicit link must not turn restricted inputs into it.
-  if (isOrgGuidance && finalEntityIds.length > 0) {
+  if (isOrgGuidance && access.connectionId != null) {
+    throw new ToolUserError('Workspace guidance cannot depend on a source connection.', 422, 'VALIDATION');
+  }
+  if (isOrgGuidance && access.entityIds.length > 0) {
     const [restricted] = await sql`SELECT e.id FROM entities e
       JOIN entity_types et ON et.id = e.entity_type_id AND et.organization_id = e.organization_id
       WHERE e.organization_id = ${ctx.organizationId} AND et.slug = '$resource'
-        AND e.id = ANY(${pgBigintArray(finalEntityIds)}::bigint[]) LIMIT 1`;
+        AND e.id = ANY(${pgBigintArray(access.entityIds)}::bigint[]) LIMIT 1`;
     if (restricted) throw new ToolUserError('Workspace guidance cannot carry restricted resource requirements.', 422, 'VALIDATION');
   }
 
@@ -621,6 +562,11 @@ async function saveContentImpl(
   // connector ingest out of any agent's private scope.
   const eventMetadata: Record<string, unknown> = {
     ...callerMetadata,
+    // Workspace edits mint a fresh origin_id. Carry the original forward
+    // so document readers need no recursive lookup on each revision.
+    ...(predecessor?.origin_id && (semanticType === 'content' || semanticType === 'note')
+      ? { _lobu_document_origin: predecessor.document_origin ?? predecessor.origin_id }
+      : {}),
     ...(args.idempotency_key ? { _lobu_idempotency_key: args.idempotency_key } : {}),
     // The resolution receipt: an idempotent replay reports these, not a fresh
     // lookup against records that may have changed since. Never linked later.
@@ -634,7 +580,7 @@ async function saveContentImpl(
   let inserted = true;
   let persistedMetadata = eventMetadata;
   if (prior) {
-    await requireReadableEvent(prior.id);
+    await requireReadableEvent(sql, scope, prior.id);
     if (prior.semantic_type !== semanticType) {
       throw new ToolUserError(
         `Idempotency key '${args.idempotency_key}' already belongs to semantic type '${prior.semantic_type}'`,
@@ -668,6 +614,7 @@ async function saveContentImpl(
         () =>
           eventArtifactBinding({
             organizationId: ctx.organizationId,
+            connectionId: access.connectionId,
             originId: externalId,
           })
       );
@@ -723,7 +670,7 @@ async function saveContentImpl(
       : undefined;
     try {
       row = await insertEvent({
-        entityIds: finalEntityIds,
+        ...access,
         organizationId: ctx.organizationId,
         originId: externalId,
         title: args.title,
@@ -732,14 +679,14 @@ async function saveContentImpl(
         payloadData: args.payload_data,
         attachments,
         authorName: args.author,
-        sourceUrl: args.source_url ?? parentSourceUrl,
+        sourceUrl: args.source_url ?? parent?.source_url,
         // The schema promises "Defaults to now if omitted" — honor it. A NULL
         // occurred_at makes the event invisible to automation windows (window
         // content filters on occurred_at within [window_start, window_end)).
         occurredAt: args.occurred_at ?? new Date().toISOString(),
         semanticType,
         metadata: eventMetadata,
-        parentOriginId,
+        parentOriginId: parent?.origin_id,
         createdBy: ctx.userId,
         clientId: eventClientId(ctx),
         supersedesEventId: args.supersedes_event_id ?? null,
@@ -782,7 +729,7 @@ async function saveContentImpl(
             409
           );
         }
-        await requireReadableEvent(winner.id);
+        await requireReadableEvent(sql, scope, winner.id);
         row = winner;
         inserted = false;
         persistedMetadata = winner.metadata;
@@ -802,7 +749,7 @@ async function saveContentImpl(
   logger.info(
     {
       id: row.id,
-      entity_ids: finalEntityIds,
+      entity_ids: access.entityIds,
       semantic_type: semanticType,
       supersedes: args.supersedes_event_id,
       idempotent_replay: !inserted,
@@ -826,8 +773,8 @@ async function saveContentImpl(
       sourceRunId: reactionAttribution.runId,
       reactionType: 'content_saved',
       toolName: 'save_memory',
-      toolArgs: { entity_ids: finalEntityIds, semantic_type: semanticType, title: args.title },
-      entityId: finalEntityIds[0],
+      toolArgs: { entity_ids: access.entityIds, semantic_type: semanticType, title: args.title },
+      entityId: access.entityIds[0],
     }).catch((err) => {
       logger.warn({ err, automationSource: args.automation_source }, 'trackAutomationReaction failed');
     });
@@ -904,7 +851,7 @@ async function saveContentImpl(
 
   const result: SaveContentResult = {
     id: savedId,
-    entity_ids: Array.isArray(row.entity_ids) ? row.entity_ids.map(Number) : finalEntityIds,
+    entity_ids: Array.isArray(row.entity_ids) ? row.entity_ids.map(Number) : access.entityIds,
     title: row.title as string | null,
     semantic_type: semanticType,
     // When present, this is the exact durable payload, not the caller's

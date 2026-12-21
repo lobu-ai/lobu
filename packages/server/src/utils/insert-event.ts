@@ -6,6 +6,7 @@
  */
 
 import { retryWithBackoff } from '@lobu/core';
+import { canRestoreParentConnection } from '../authz/event-inheritance';
 import { type DbClient, getDb, parsePgNumberArray } from '../db/client';
 import { notifyEventContentChanged } from '../events/emitter';
 import { stripIdentityScopeProjectionMetadata } from '../identity/scope-projection';
@@ -569,7 +570,8 @@ async function upsertEmbedding(
 /**
  * What a new stored version takes from the row it supersedes, for every
  * `events` column:
- * - `chain`: always the predecessor's. Source and identity belong to the
+ * - `chain`: the predecessor's, except for restoring an absent connection
+ *   on a legacy reply to the same source. Source and identity belong to the
  *   chain; identity cannot first appear on a successor because uniqueness is
  *   rooted at supersedes_event_id NULL.
  * - `lineage`: the caller's value, else the predecessor's. Omit or null cannot
@@ -670,6 +672,9 @@ async function loadPredecessorLineage(
 }
 
 function successorLineage(prior: EventLineage, requested: EventLineage): EventLineage {
+  if (requested.connection_id != null && canRestoreParentConnection(prior, requested.origin_parent_id)) {
+    prior = { ...prior, connection_id: requested.connection_id };
+  }
   return Object.fromEntries(
     INHERITED_COLUMNS.map((column) => [
       column,

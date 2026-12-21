@@ -80,6 +80,16 @@ export function compileResourceVisibility(
   const userParam = `$${baseParamIndex + 1}::text`;
   const humanParam = `$${baseParamIndex + 2}::text`;
 
+  return {
+    sql: resourceVisibilitySql(tableAlias, orgParam, userParam, humanParam),
+    params: [scope.organizationId, scope.principal, scope.personalMemoryPrincipal ?? null],
+  };
+}
+
+/** Parameters are compiler-owned expressions, never values supplied by a caller. */
+export function resourceVisibilitySql(
+  tableAlias: string, orgParam: string, userParam: string, humanParam: string,
+): string {
   // The caller's verified `$member` entity — the `from` side of every
   // membership edge below.
   const memberSubquery = `(
@@ -231,7 +241,7 @@ export function compileResourceVisibility(
   //
   // `compileConnectionFkVisibility` is also composed at every read seam to
   // enforce connection visibility on stamped content and interaction events.
-  const sql = `AND (
+  return `AND (
       (${tableAlias}.interaction_type <> 'none'
       AND EXISTS (
         SELECT 1
@@ -246,5 +256,4 @@ export function compileResourceVisibility(
           OR ${tableAlias}.connection_id IN (${unstampedVisibleConnectionIds}))
       END)
     )`;
-  return { sql, params: [scope.organizationId, scope.principal, scope.personalMemoryPrincipal ?? null] };
 }
