@@ -165,7 +165,8 @@ describe("page-activated operation runs", () => {
 			await sql`UPDATE runs SET status = ${status} WHERE id = ${seeded.run.id}`;
 			const listed = await listNotifications({ ...inbox, attentionOnly: true });
 			expect(listed.notifications[0]?.browser_handoff).toMatchObject({ run_id: seeded.run.id, state: "preparing" });
-			expect(await activityCard()).toMatchObject({ unread: true, browser_handoff: { state: "preparing" } });
+			// The card names the app the draft is for, so its row can show that app's icon.
+			expect(await activityCard()).toMatchObject({ unread: true, platform: "x", browser_handoff: { state: "preparing" } });
 			expect(await getUnreadCount(seeded.org.id, seeded.user.id)).toBe(1);
 		}
 

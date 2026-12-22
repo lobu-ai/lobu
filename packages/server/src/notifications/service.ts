@@ -1799,7 +1799,8 @@ export async function listNotifications(opts: {
           )
         )
       END AS browser_handoff,
-      e.connector_key AS platform,
+      -- A draft notice is about the app its draft is for, whoever sent it.
+      COALESCE(e.connector_key, browser_run.connector_key) AS platform,
       e.connection_id,
       source_connection.display_name AS connection_name,
       e.feed_id,
