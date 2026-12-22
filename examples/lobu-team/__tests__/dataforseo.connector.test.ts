@@ -14,13 +14,16 @@ const credentials = {
 /**
  * Fake DataForSEO Standard API: every posted keyword becomes a task, and a
  * task is reported ready only once the test marks its keyword ready. A
- * keyword in `failing` comes back from task_get as a task error.
+ * keyword in `rejected` is refused by task_post, and one in `failing` comes
+ * back from task_get as a task error. `organic` adds results to every SERP.
  */
 function fakeStandardApi() {
   const posts: string[][] = [];
   const ready = new Set<string>();
   const outage = { tasksReady: false };
   const failing = new Set<string>();
+  const rejected = new Set<string>();
+  const organic: Array<Record<string, unknown>> = [];
   const fetchImpl = async (
     input: string | URL | Request,
     init?: RequestInit
@@ -33,10 +36,11 @@ function fakeStandardApi() {
       posts.push(tasks.map((task) => task.keyword));
       return Response.json({
         status_code: 20000,
-        tasks: tasks.map((task) => ({
-          id: `task-${task.keyword}`,
-          status_code: 20100,
-        })),
+        tasks: tasks.map((task) =>
+          rejected.has(task.keyword)
+            ? { status_code: 40200, status_message: "Payment Required." }
+            : { id: `task-${task.keyword}`, status_code: 20100 }
+        ),
       });
     }
     if (url.endsWith("/serp/google/organic/tasks_ready")) {
@@ -80,6 +84,7 @@ function fakeStandardApi() {
                     domain: "other.test",
                     url: "https://other.test/",
                   },
+                  ...organic,
                 ],
               },
             ],
@@ -89,7 +94,7 @@ function fakeStandardApi() {
     }
     throw new Error(`unexpected request ${url}`);
   };
-  return { posts, ready, outage, failing, fetchImpl };
+  return { posts, ready, outage, failing, rejected, organic, fetchImpl };
 }
 
 function rankConnector(fetchImpl: DataForSeoConnector["fetchImpl"]) {
@@ -327,8 +332,89 @@ describe("DataForSEO rank_tracking feed", () => {
     expect(run.events[0]).toMatchObject({
       origin_id: rankEventId("Alpha Beta", today),
       origin_type: "rank_check",
+      payload_text: expect.stringContaining(
+        "rank 3 at https://www.example.test/Alpha Beta."
+      ),
       metadata: { rank_absolute: 3, organic_total: 2 },
     });
+  });
+
+  it("ranks the target behind a Google redirect link by its breadcrumb site", async () => {
+    const api = fakeStandardApi();
+    api.ready.add("alpha");
+    api.organic.push(
+      {
+        type: "organic",
+        rank_group: 3,
+        rank_absolute: 4,
+        domain: "google.com",
+        url: "https://google.com/goto?url=synthetic-a",
+        breadcrumb: "https://notlobu.test › lobu.test",
+      },
+      {
+        type: "organic",
+        rank_group: 4,
+        rank_absolute: 5,
+        domain: "google.com",
+        url: "https://google.com/goto?url=synthetic-b",
+        breadcrumb: "https://docs.lobu.test › guide",
+      },
+      {
+        type: "organic",
+        rank_group: 5,
+        rank_absolute: 6,
+        domain: "google.com",
+        url: "https://google.com/goto?url=synthetic-c",
+      }
+    );
+    const track = (target_domain: string) =>
+      runSync(rankConnector(api.fetchImpl), {
+        feedKey: "rank_tracking",
+        config: { ...credentials, keywords: ["alpha"], target_domain },
+        checkpoint: null,
+      });
+
+    const found = await track("lobu.test");
+    expect(found.events[0]).toMatchObject({
+      title: "alpha — #5 (docs.lobu.test)",
+      payload_text: expect.stringContaining(
+        "rank 5 at https://docs.lobu.test › guide."
+      ),
+      metadata: {
+        rank_absolute: 5,
+        breadcrumb: "https://docs.lobu.test › guide",
+        unidentified_total: 1,
+      },
+    });
+    // The redirect host is never a result's site.
+    const google = await track("google.com");
+    expect(google.events[0]?.metadata?.rank_absolute).toBeUndefined();
+  });
+
+  it("fails with the provider's reason when searches are refused, keeping paid results", async () => {
+    const api = fakeStandardApi();
+    api.rejected.add("beta");
+    api.ready.add("alpha");
+    const commits: Array<{
+      keywords: unknown[];
+      checkpoint: RankTrackingCheckpoint;
+    }> = [];
+    await expect(
+      runSync(rankConnector(api.fetchImpl), {
+        feedKey: "rank_tracking",
+        config: { ...credentials, keywords: ["alpha", "beta"] },
+        checkpoint: null,
+        commit: async (events, checkpoint) => {
+          commits.push({
+            keywords: events.map((event) => event.metadata?.keyword),
+            checkpoint: checkpoint as RankTrackingCheckpoint,
+          });
+        },
+      })
+    ).rejects.toThrow(/refused 1 of 2 .*beta.*40200.*Payment Required/);
+    expect(commits.flatMap((commit) => commit.keywords)).toEqual(["alpha"]);
+    // The refused keyword stays open, so the next run posts it again.
+    expect(commits.at(-1)?.checkpoint.completed?.keywords).toEqual(["alpha"]);
   });
 });
 
