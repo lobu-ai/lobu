@@ -175,6 +175,8 @@ describe('validateSaveContentSemanticType > entity-type kinds', () => {
     const result = await validateSaveContentSemanticType('missing_kind', {}, org.id, [entity.id]);
     expect(result.valid).toBe(false);
     expect(result.errors[0]).toMatch(/Invalid kind 'missing_kind'/);
+    // The caller can save but usually cannot register a kind: name the call that can.
+    expect(result.errors.join('\n')).toContain('entitySchema.updateType');
   });
 });
 

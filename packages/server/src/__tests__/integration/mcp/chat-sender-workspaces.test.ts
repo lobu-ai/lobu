@@ -210,7 +210,7 @@ describe('chat turn: the sender\'s workspaces, reachable from a direct message o
     `;
     expect(searchAudits).toEqual([{ created_by: sender.id }]);
 
-    const workspaces = await call('query_sdk', sdk('return (await client.organizations.list()).map(org => org.id);'));
+    const workspaces = await call('query_sdk', sdk('return (await client.organizations.list()).filter(org => org.authorized).map(org => org.id);'));
     expect(workspaces.isError, workspaces.text).toBe(false);
     expect(workspaces.text).toContain(personal.id);
     expect(workspaces.text).not.toContain(foreign.id);

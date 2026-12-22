@@ -628,16 +628,12 @@ const INTERNAL_DISPATCH_TOOLS: ToolDefinition[] = [
     name: 'list_organizations',
     scope: 'account',
     description:
-      'List organizations the authenticated user belongs to, plus any public workspaces the session can read. Managed connector providers include structured managed_auth onboarding metadata. SDK alternative: client.organizations.list via `query_sdk` / `run_sdk`.',
+      'List organizations the authenticated user belongs to, plus any public workspaces the session can read. `authorized` is true where this connection can act; a member workspace with false needs a reconnect with consent for it. Managed connector providers include structured managed_auth onboarding metadata. SDK alternative: client.organizations.list via `query_sdk` / `run_sdk`.',
     inputSchema: ListOrganizationsSchema,
     annotations: { ...READ_ONLY, title: 'List organizations' },
     handler: (args, env, ctx) => {
       if (!ctx.userId) throw new Error('User context required.');
-      return listOrganizations(args, env, {
-        userId: ctx.userId,
-        currentOrganizationId: ctx.organizationId,
-        grantedOrganizationIds: ctx.grantedOrganizationIds,
-      });
+      return listOrganizations(args, env, ctx);
     },
   },
   {

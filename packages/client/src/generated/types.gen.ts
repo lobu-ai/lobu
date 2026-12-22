@@ -368,7 +368,7 @@ export type SaveMemoryData = {
      */
     semantic_type?: string;
     /**
-     * Content format. 'text' (default): plain text. 'markdown': rendered as rich text. 'media': media-focused display. 'empty': metadata only.
+     * Content format. 'text' (default): plain text. 'markdown': rendered as rich text. 'media': media-focused display. 'empty': no body; the event renders payload_data (or metadata) with its kind's jsonTemplate, which text and markdown bodies bypass.
      */
     payload_type?: "text" | "markdown" | "media" | "empty";
     /**
@@ -8859,6 +8859,57 @@ export type ListOrganizationsResponses = {
 
 export type ListOrganizationsResponse =
   ListOrganizationsResponses[keyof ListOrganizationsResponses];
+
+export type ListConnectedAppsData = {
+  body: {
+    cursor?: string;
+    skill_prefix?: string;
+  };
+  path: {
+    /**
+     * Organization slug (workspace identifier)
+     */
+    orgSlug: string;
+  };
+  query?: never;
+  url: "/api/{orgSlug}/list_connected_apps";
+};
+
+export type ListConnectedAppsErrors = {
+  /**
+   * Bad request - invalid parameters
+   */
+  400: {
+    error?: string;
+  };
+  /**
+   * Forbidden - your role or token scope does not allow this action
+   */
+  403: {
+    error?: string;
+  };
+  /**
+   * Tool not found
+   */
+  404: {
+    error?: string;
+  };
+};
+
+export type ListConnectedAppsError =
+  ListConnectedAppsErrors[keyof ListConnectedAppsErrors];
+
+export type ListConnectedAppsResponses = {
+  /**
+   * Successful response
+   */
+  200: {
+    [key: string]: unknown;
+  };
+};
+
+export type ListConnectedAppsResponse =
+  ListConnectedAppsResponses[keyof ListConnectedAppsResponses];
 
 export type ListMetricsData = {
   body: {
