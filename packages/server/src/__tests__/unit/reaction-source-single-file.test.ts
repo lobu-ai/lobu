@@ -9,7 +9,7 @@ import { compileReactionScript } from "../../automations/reaction-executor";
  * reaction ships.
  */
 describe("example reaction sources", () => {
-  test.each(["issue-tracker.reaction.ts", "issue-triage.reaction.ts"])(
+  test.each(["issue-tracker.reaction.ts", "issue-triage.reaction.ts", "work-reconciler.reaction.ts"])(
     "%s compiles as a single-file reaction",
     async (name) => {
       const source = await readFile(
