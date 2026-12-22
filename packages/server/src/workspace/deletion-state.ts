@@ -7,8 +7,10 @@
  * Better Auth organization endpoints (which read through Better Auth's own
  * adapter) are refused before they run, and their cross-workspace listings
  * filtered, in `auth/organization-delete.ts`.
- * No imports, so any layer can use it without a dependency cycle.
+ * No runtime imports, so any layer can use it without a dependency cycle.
  */
+
+import type { DbClient } from '../db/client';
 
 export const DELETION_REQUESTED_AT_KEY = 'deletion_requested_at';
 export const DELETION_REQUESTED_BY_KEY = 'deletion_requested_by';
@@ -28,6 +30,40 @@ export function organizationLiveSql(alias: string): string {
  */
 export function organizationIdLiveSql(organizationIdExpr: string): string {
   return `EXISTS (SELECT 1 FROM organization live_org WHERE live_org.id = ${organizationIdExpr} AND ${organizationLiveSql('live_org')})`;
+}
+
+/** A write that a deleted workspace refuses. */
+export class WorkspaceDeletedError extends Error {
+  constructor() {
+    super('This workspace has been deleted');
+    this.name = 'WorkspaceDeletedError';
+  }
+}
+
+/** Whether the organization exists and is not deleted, as of this statement. */
+export async function isOrganizationLive(sql: DbClient, organizationId: string): Promise<boolean> {
+  const rows = await sql.unsafe(
+    `SELECT 1 FROM organization o WHERE o.id = $1 AND ${organizationLiveSql('o')}`,
+    [organizationId],
+  );
+  return rows.length > 0;
+}
+
+/**
+ * Hold the workspace live until the caller's transaction ends; false when it
+ * is already deleted. `requestWorkspaceDeletion` takes the same row
+ * `FOR UPDATE`, so the deletion either waits for this transaction and sees its
+ * writes, or has committed and is seen here.
+ *
+ * Take it before any other row lock: the deletion locks the organization
+ * first, and the reverse order can deadlock.
+ */
+export async function lockLiveOrganization(tx: DbClient, organizationId: string): Promise<boolean> {
+  const rows = await tx.unsafe(
+    `SELECT 1 FROM organization o WHERE o.id = $1 AND ${organizationLiveSql('o')} FOR KEY SHARE`,
+    [organizationId],
+  );
+  return rows.length > 0;
 }
 
 function parseMetadata(metadata: unknown): Record<string, unknown> | null {

@@ -1,13 +1,15 @@
 # Workspace deletion: hidden at once, erased by hand
 
 Status: implemented (`auth/organization-delete.ts`, `workspace/deletion.ts`,
-`workspace/purge.ts`, `packages/server/scripts/purge-deleted-workspace.ts`). No
+`workspace/credentials.ts`, `workspace/purge.ts`,
+`packages/server/scripts/purge-deleted-workspace.ts`). No
 new table and no new public route. See "Implementation notes" at the end for
 where the build differs from the plan below.
 
 Changed on 2026-12-22: deleting a workspace no longer erases it. The delete
-hides and stops the workspace and keeps its data. An operator starts the erase
-by hand. Until then the delete also queued the erase.
+hides and stops the workspace, removes the credentials it saved, and keeps its
+other data. An operator starts the erase by hand. Until then the delete also
+queued the erase.
 
 Evidence checked on 2026-10-15 against `origin/main` at
 [`9ac7d26500227d09ec0c52fa5468ba7e2ca78472`](https://github.com/lobu-ai/lobu/tree/9ac7d26500227d09ec0c52fa5468ba7e2ca78472).
@@ -49,7 +51,7 @@ This design turns those steps into one task that an operator queues.
 **Who starts a delete, and where it runs, are separate.**
 
 - **Who deletes:** the workspace owner, from Settings → Delete. This hides and
-  stops the workspace. It erases nothing.
+  stops the workspace and removes its saved credentials. It erases nothing else.
 - **Who erases:** an operator, with
   `packages/server/scripts/purge-deleted-workspace.ts`. The script refuses a
   workspace its owner has not deleted. No API, SDK or CLI command starts an
@@ -60,7 +62,7 @@ This design turns those steps into one task that an operator queues.
 
 1. **Request.**
    - The delete endpoint, still owner-only and still refusing personal workspaces (`isPersonalOrgDeletionBlocked`), records the request on `organization.metadata` (`deletion_requested_at`, `deletion_requested_by`). That is an existing text column storing JSON, so there is no schema change.
-   - It writes the audit row, stops the workspace's work and gives other workspaces their own copies of any public type they borrowed. All of it commits together, or the workspace stays live.
+   - It writes the audit row, removes the saved credentials, stops the workspace's work and gives other workspaces their own copies of any public type they borrowed. All of it commits together, or the workspace stays live.
 2. **Hidden immediately.** A workspace with `deletion_requested_at` set is excluded from:
    - workspace listings;
    - membership and access checks;
@@ -74,6 +76,7 @@ This design turns those steps into one task that an operator queues.
    2. Delete the workspace's rows in every org-scoped table without a cascading foreign key (the list above).
    3. Settle the OAuth registrations homed in the workspace, so the organization delete cannot cascade into other workspaces. See "OAuth registrations" under "Implementation notes".
    4. `DELETE FROM organization`. Only the workspace's own remaining rows cascade, which is small by now and fits easily inside the statement timeout.
+   5. Delete the workspace's connector sign-ins from `account`, which has no organization column. The request already removes them; this covers a request that raced it and workspaces deleted before it did.
 4. **Completion.** The audit trail records start, progress (rows removed) and finish.
 
 ### Guard against future orphans
@@ -118,11 +121,33 @@ failure like the 2026-10-15 500 is no longer silent.
   workspace's pending runs.
 - **Stopped.** A deleted workspace can stay in the database indefinitely, so the
   request switches its work off instead of relying on every reader to filter.
-  Active connections and feeds become `paused`, and active Automations become
-  `archived`. Live listeners, webhooks, membership syncs, event triggers, and
+  Active feeds and every connection become `paused`, and active Automations
+  become `archived`. Connections waiting for a sign-in or in error are paused
+  too, because a sign-in that finishes later turns those active. Live listeners, webhooks, membership syncs, event triggers, and
   the health and overdue-schedule notices act on active rows only. The rows
   stopped this way have `updated_at` equal to `deletion_requested_at`, which
   tells them apart from rows the workspace had already switched off.
+- **Credentials.** The request removes them in its own transaction
+  (`removeWorkspaceCredentials`): open sign-in links, everything stored on auth
+  profiles, connector sign-ins in `account`, model provider sign-ins, and
+  `agent_secrets` (which also holds chat bot tokens and connection secrets).
+  Auth profiles stay as empty `revoked` rows, because deleting one would delete
+  its runs. App installations become `suspended`, so the same GitHub or Slack
+  account can be connected to another workspace. The bot token an unfinished
+  Slack install keeps on that row goes too. Kept: a person's own Lobu
+  sign-in (any `account` row not named `lobu-connector:<organization>:…`), and a
+  connector sign-in that another workspace uses.
+
+  A run already executing at the delete finishes, but fails if it still needs a
+  credential. Work that waits on another service can outlast the delete: a
+  sign-in, sync, app install, model token refresh, model provider or chat
+  connection save, or webhook registration. It then stores nothing, because each
+  checks that the workspace is live while it holds the organization row or the
+  auth profile the delete must lock (`lockLiveOrganization`,
+  `isOrganizationLive`).
+
+  Tokens are removed from Lobu, not revoked at the provider. The person can
+  still see and remove the grant in that provider's settings.
 - **Better Auth endpoints.** Its organization endpoints read through its own
   adapter, so one plugin before hook guards every `/organization/*` endpoint
   (delete checks its own target), before it runs. The target is every
@@ -174,7 +199,7 @@ failure like the 2026-10-15 500 is no longer silent.
   one blocks both entity and organization deletes), then entities leaf-first
   (`parent_id` is `ON DELETE RESTRICT`; authorization edges need the ACL
   switch), then the OAuth registrations homed in the workspace, then
-  `organization`, then the explicit no-FK tables.
+  `organization`, then the explicit no-FK tables, then connector sign-ins.
   `device_workers` must follow the organization delete because
   `automations.device_worker_id` references it.
 - **OAuth registrations.** `oauth_clients.organization_id` is only the first

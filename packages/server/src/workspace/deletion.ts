@@ -1,17 +1,19 @@
 /**
  * Workspace deletion request.
  *
- * Deleting a workspace hides and stops it, and keeps every row
- * (docs/design/workspace-deletion.md). One transaction stamps
- * `organization.metadata.deletion_requested_at`, writes the audit row and
- * stops the workspace's work; readers using `workspace/deletion-state.ts` then
- * hide it. Nothing is erased here: an operator starts the erase by hand
- * (`requestWorkspacePurge` in `workspace/purge.ts`).
+ * Deleting a workspace hides and stops it, removes the credentials it saved,
+ * and keeps the rest of its data (docs/design/workspace-deletion.md). One
+ * transaction stamps `organization.metadata.deletion_requested_at`, writes the
+ * audit row, removes the credentials and stops the workspace's work; readers
+ * using `workspace/deletion-state.ts` then hide it. No other data is erased
+ * here: an operator starts the erase by hand (`requestWorkspacePurge` in
+ * `workspace/purge.ts`).
  */
 
 import type { DbClient } from '../db/client';
 import type { ConfigActorSource } from '../utils/apply-context';
 import { insertWorkspaceChangeEventInTransaction } from '../utils/insert-event';
+import { removeWorkspaceCredentials } from './credentials';
 import {
   DELETION_REQUESTED_AT_KEY,
   DELETION_REQUESTED_BY_KEY,
@@ -19,7 +21,8 @@ import {
 import { rehomeBorrowedTypes } from './purge';
 
 /**
- * Record a deletion request: hide the workspace and stop its work.
+ * Record a deletion request: hide the workspace, remove its saved credentials
+ * and stop its work.
  *
  * Idempotent: a repeated request for a deleted workspace keeps the first
  * request's marker and stops anything that started since. Authorization is the
@@ -83,27 +86,19 @@ export async function requestWorkspaceDeletion(
     // Other workspaces may use this one's public types. Hiding it takes those
     // types away from them, so they get their own copies in the same commit.
     await rehomeBorrowedTypes(tx, org.id);
-    // A deleted workspace keeps its rows indefinitely, so its sources and
-    // Automations are switched off rather than left to every reader to filter:
-    // syncs, live listeners, webhooks, membership syncs, event triggers, and
-    // the health and overdue-schedule sweeps that notify people all act on
-    // active rows only. The rows stopped here carry the request's own
-    // timestamp in `updated_at`, which tells them apart from ones the
-    // workspace had already switched off.
-    await tx`
-      UPDATE feeds SET status = 'paused', next_run_at = NULL, updated_at = now()
-      WHERE organization_id = ${org.id} AND status = 'active'
-    `;
-    await tx`
-      UPDATE connections SET status = 'paused', updated_at = now()
-      WHERE organization_id = ${org.id} AND status = 'active'
-    `;
+    // Data is kept, credentials are not: a workspace nobody can open must not
+    // go on holding live access to someone's accounts. Its sources stop here
+    // too. Rows stopped by this request carry its own timestamp in
+    // `updated_at`, which tells them apart from ones the workspace had already
+    // switched off.
+    await removeWorkspaceCredentials(tx, org.id);
+    // Event triggers and the overdue-schedule sweep act on active rows only.
     await tx`
       UPDATE automations SET status = 'archived', updated_at = now()
       WHERE organization_id = ${org.id} AND status = 'active'
     `;
     // Work already queued for the workspace must not run either. Runs already
-    // executing finish.
+    // executing finish, though one that still needs a credential will fail.
     await tx`
       UPDATE runs
       SET status = 'cancelled',

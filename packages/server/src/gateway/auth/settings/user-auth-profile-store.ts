@@ -4,6 +4,7 @@ import {
 	getErrorMessage,
 } from "@lobu/core";
 import { type DbClient, getDb } from "../../../db/client.js";
+import { organizationIdLiveSql } from "../../../workspace/deletion-state.js";
 import {
   deleteSecretsByPrefix,
   type WritableSecretStore,
@@ -294,8 +295,8 @@ export class UserAuthProfileStore {
    * '__org_oauth__:<slug>'`, which have no `agents` row — are NOT dropped: their
    * org comes from the row's own `organization_id` column. `COALESCE(a.org,
    * uap.org)` derives per-agent rows from the join and org-bucket rows from the
-   * column. The WHERE guards against orphan rows carrying neither (an agent
-   * deleted out from under a plain row with a NULL column) — those are skipped.
+   * column. The WHERE skips orphan rows carrying neither (an agent deleted out
+   * from under a plain row with a NULL column) and rows of a deleted workspace.
    */
   async *scanAllOAuth(): AsyncIterable<UserAgentRef> {
     const sql = this.transaction ?? getDb();
@@ -305,7 +306,7 @@ export class UserAuthProfileStore {
              COALESCE(a.organization_id, uap.organization_id) AS organization_id
       FROM user_auth_profiles uap
       LEFT JOIN agents a ON a.id = uap.agent_id
-      WHERE COALESCE(a.organization_id, uap.organization_id) IS NOT NULL
+      WHERE ${sql.unsafe(organizationIdLiveSql("COALESCE(a.organization_id, uap.organization_id)"))}
     `;
     for (const row of rows as Array<Record<string, any>>) {
       yield {

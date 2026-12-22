@@ -35,6 +35,7 @@ import {
 	resolveNewConnectionSlug,
 } from "../../utils/connections.js";
 import { ensureConnectorInstalled } from "../../utils/ensure-connector-installed.js";
+import { lockLiveOrganization, WorkspaceDeletedError } from "../../workspace/deletion-state.js";
 import type { TenantInstallTokenGrant } from "../installation/refresh-token-installation-token-provider.js";
 import {
 	type ClaimForeignBinding,
@@ -139,6 +140,7 @@ export function tenantInstallClaimProvider(
 		userId: string,
 	): Promise<void> => {
 		await sql.begin(async (tx) => {
+			if (!(await lockLiveOrganization(tx, organizationId))) throw new WorkspaceDeletedError();
 			await tx.unsafe("SELECT pg_advisory_xact_lock(hashtext($1))", [
 				`tenant_app_install_connection:${organizationId}:${installId}`,
 			]);

@@ -18,6 +18,7 @@ import {
   upsertChatConnectionProjection,
 } from "./connections-projection.js";
 import { orgContext } from "./org-context.js";
+import { lockLiveOrganization, WorkspaceDeletedError } from "../../workspace/deletion-state.js";
 
 /**
  * Slack OAuth workspace installs ("Add to Slack"), projected onto the generic
@@ -262,20 +263,21 @@ export async function upsertSlackInstallByTeam(
         crossOrgFenceMetadataMatch: crossOrgFenceEnterpriseMatch,
       });
     } catch (err) {
-      // The cross-org fence tripped AFTER we token-first persisted the bot token
+      // The activation was refused (the cross-org fence tripped, or the workspace
+      // was deleted meanwhile) AFTER we token-first persisted the bot token
       // (above) but BEFORE any row was activated. The minted `plannedId` prefix is
       // known only here, so purge its now-orphaned secret from THIS (refused) org's
       // bucket rather than leaking a live token. Same-org scope as the put (we are
       // inside orgContext.run). Best-effort — a leftover would be harmless (no row
       // references it) but the whole point is to not leave a live token behind.
-      if (err instanceof CrossOrgTransferBlockedError) {
+      if (err instanceof CrossOrgTransferBlockedError || err instanceof WorkspaceDeletedError) {
         await deleteSecretsByPrefix(
           secretStore,
           `installations/${plannedId}/`
         ).catch((cleanupError) => {
           logger.warn(
             { plannedId, teamId, error: String(cleanupError) },
-            "Failed to purge Slack token secret after cross-org fence block"
+            "Failed to purge Slack token secret after a refused activation"
           );
         });
       }
@@ -364,6 +366,7 @@ export async function upsertSlackInstallByTeam(
     };
     const db = getDb();
     await db.begin(async (tx: typeof db) => {
+      if (!(await lockLiveOrganization(tx, organizationId))) throw new WorkspaceDeletedError();
       // preserveAgentId: an install/reinstall (re)persists tokens + config but
       // carries NO agent-routing intent — the fallback `agent_id` is set by an
       // admin via manage_connections update. Without the flag, this upsert
@@ -946,9 +949,9 @@ export async function claimSlackPendingInstall(
       }
     );
   } catch (err) {
-    if (err instanceof CrossOrgTransferBlockedError) {
-      // The fence tripped: this workspace is already active in another org and
-      // the move was not confirmed. Release the durable pending-row claim (back
+    if (err instanceof CrossOrgTransferBlockedError || err instanceof WorkspaceDeletedError) {
+      // Either this workspace is already active in another org and the move was
+      // not confirmed, or the org it was claimed for is deleted. Release the durable pending-row claim (back
       // to org-less, still pending) so a genuine first claim from the rightful
       // org — or a later confirmed move — can still proceed. Never leave the row
       // stranded under an org that failed to activate.

@@ -27,6 +27,7 @@ import { findBundledConnectorFile } from '../utils/connector-catalog';
 import { resolveConnectorCodeForKey } from '../utils/ensure-connector-installed';
 import { mergeExecutionConfig, resolveExecutionAuth } from '../utils/execution-context';
 import logger from '../utils/logger';
+import { lockLiveOrganization, WorkspaceDeletedError } from '../workspace/deletion-state';
 import { getErrorMessage } from "@lobu/core";
 
 interface ConnectorConnectionRow {
@@ -196,31 +197,37 @@ export async function registerConnectorWebhook(params: {
       const { registration, webhookScheme } = result;
       const scheme: ConnectorWebhookSchema = webhookScheme ?? {};
 
-      const secretStore = defaultSecretStore();
-      const secretRef = registration.secret
-        ? await persistSecretValue(
-            secretStore,
-            `webhook/${connectionId}/signature-secret`,
-            registration.secret
-          )
-        : undefined;
+      await getDb().begin(async (tx) => {
+        // The provider call can outlast a workspace delete, which removes every
+        // saved credential.
+        if (!(await lockLiveOrganization(tx, organizationId))) throw new WorkspaceDeletedError();
 
-      const webhookState: ConnectionWebhookState = {
-        webhook_external_id: registration.externalId,
-        ...(secretRef ? { webhook_signature_secret: secretRef } : {}),
-        ...(scheme.signatureHeader ? { webhook_signature_header: scheme.signatureHeader } : {}),
-        ...(scheme.algorithm ? { webhook_algorithm: scheme.algorithm } : {}),
-        ...(scheme.signaturePrefix ? { webhook_signature_prefix: scheme.signaturePrefix } : {}),
-        ...(scheme.dedupeHeader ? { webhook_dedupe_header: scheme.dedupeHeader } : {}),
-        ...(scheme.eventType ? { webhook_event_type: scheme.eventType } : {}),
-      };
+        const secretStore = new PostgresSecretStore(tx);
+        const secretRef = registration.secret
+          ? await persistSecretValue(
+              secretStore,
+              `webhook/${connectionId}/signature-secret`,
+              registration.secret
+            )
+          : undefined;
 
-      const mergedConfig = { ...(connection.config ?? {}), ...webhookState };
-      await getDb()`
-        UPDATE connections
-        SET config = ${getDb().json(mergedConfig)}, updated_at = NOW()
-        WHERE id = ${connectionId} AND organization_id = ${organizationId}
-      `;
+        const webhookState: ConnectionWebhookState = {
+          webhook_external_id: registration.externalId,
+          ...(secretRef ? { webhook_signature_secret: secretRef } : {}),
+          ...(scheme.signatureHeader ? { webhook_signature_header: scheme.signatureHeader } : {}),
+          ...(scheme.algorithm ? { webhook_algorithm: scheme.algorithm } : {}),
+          ...(scheme.signaturePrefix ? { webhook_signature_prefix: scheme.signaturePrefix } : {}),
+          ...(scheme.dedupeHeader ? { webhook_dedupe_header: scheme.dedupeHeader } : {}),
+          ...(scheme.eventType ? { webhook_event_type: scheme.eventType } : {}),
+        };
+
+        const mergedConfig = { ...(connection.config ?? {}), ...webhookState };
+        await tx`
+          UPDATE connections
+          SET config = ${tx.json(mergedConfig)}, updated_at = NOW()
+          WHERE id = ${connectionId} AND organization_id = ${organizationId}
+        `;
+      });
 
       logger.info(
         {

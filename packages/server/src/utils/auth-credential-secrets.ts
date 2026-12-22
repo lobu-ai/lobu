@@ -39,6 +39,7 @@ import {
 	type SecretStore,
 	type WritableSecretStore,
 } from "../gateway/secrets/index.js";
+import { isOrganizationLive, WorkspaceDeletedError } from "../workspace/deletion-state";
 import { getAuthProfileById, normalizeAuthValues, readHttpAuthBinding } from "./auth-profiles";
 
 const logger = createLogger("auth-credential-secrets");
@@ -169,6 +170,12 @@ async function storeAuthCredentialRefs(
 			throw new Error(
 				`auth profile ${params.authProfileId} not found for credential write`,
 			);
+		}
+		// A separate statement, so it sees a deletion that committed while the
+		// lock above waited. One still in progress waits for this lock and then
+		// removes what is written here.
+		if (!(await isOrganizationLive(sql, params.organizationId))) {
+			throw new WorkspaceDeletedError();
 		}
 	}
 

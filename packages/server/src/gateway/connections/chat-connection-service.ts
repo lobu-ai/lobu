@@ -15,6 +15,7 @@ import {
 import { orgContext } from "../../lobu/stores/org-context.js";
 import { restoreRedactedConfig } from "../../utils/connection-config-redaction.js";
 import { lockOrganizationForRelationshipClaims } from "../../utils/relationship-claims.js";
+import { isOrganizationLive, WorkspaceDeletedError } from "../../workspace/deletion-state.js";
 import { SLACK_INSTALLATION_ID_PREFIX } from "../../lobu/stores/slack-installations.js";
 import { PlatformAdapterConfigSchema } from "../routes/schemas/platform-config.js";
 import { deleteSecretsByPrefix } from "../secrets/index.js";
@@ -61,6 +62,8 @@ export function createChatMutationPersistence(input: { organizationId: string; d
     const next = { ...connection, status: input.status === 'paused' ? 'stopped' as const : input.status === 'active' ? 'active' as const : connection.status, ...(input.status === 'active' ? { errorMessage: undefined } : {}) };
     const transaction = () => orgContext.run({ organizationId: input.organizationId }, () => getDb().begin(async tx => {
       await lockOrganizationForRelationshipClaims(tx, input.organizationId);
+      // Checking the credentials with the platform can outlast a workspace delete.
+      if (!remove && !(await isOrganizationLive(tx, input.organizationId))) throw new WorkspaceDeletedError();
       for (const key of [chatTenantAdvisoryLockKey(next, input.organizationId), managedTenantAdvisoryLockKey(next)]) {
         if (key) await tx.unsafe('SELECT pg_advisory_xact_lock(hashtext($1))', [key]);
       }

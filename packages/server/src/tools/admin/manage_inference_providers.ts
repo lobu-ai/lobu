@@ -24,6 +24,7 @@ import {
   type InferenceProviderRow,
 } from '../../lobu/stores/provider-secrets';
 import { ToolUserError } from '../../utils/errors';
+import { isOrganizationLive, WorkspaceDeletedError } from '../../workspace/deletion-state';
 import logger from '../../utils/logger';
 import type { ToolContext } from '../registry';
 import { enforceRoleScopeAccess } from '../access-control';
@@ -81,6 +82,11 @@ export async function providerAuditTransaction<T>(
   const orgId = ctx.organizationId;
   return getDb().begin(async (tx) => {
     await lockInferenceProviderDefaults(tx, orgId);
+    // A sign-in or key save can outlast a delete, which removes these keys.
+    // The row locked above is the one the delete takes first.
+    if (!(await isOrganizationLive(tx, orgId))) {
+      throw new ToolUserError(new WorkspaceDeletedError().message, 404);
+    }
     const before = providerAuditState(await getInferenceProviderBySlug(orgId, slug, tx));
     const providersBefore = await listInferenceProviders(orgId, tx);
     const result = await mutate(tx, before);
