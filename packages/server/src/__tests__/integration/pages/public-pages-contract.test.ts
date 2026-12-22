@@ -102,6 +102,58 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
       connector_key: 'contract.public',
     });
 
+    // A type whose schema says how its fields read: hidden, titled, nested.
+    const supplierSchema = {
+      type: 'object',
+      properties: {
+        registry_code: { type: 'string', 'x-hidden': true },
+        summary: { type: 'string', 'x-hidden': true },
+        founded_year: { type: 'integer', title: 'Founded' },
+        homepage: { type: 'string', format: 'uri', title: 'Website' },
+        offices: {
+          type: 'array',
+          title: 'Offices',
+          items: {
+            type: 'object',
+            properties: {
+              city: { type: 'string', title: 'City' },
+              desk_ref: { type: 'string', 'x-hidden': true },
+            },
+          },
+        },
+      },
+    };
+    await sql`
+      INSERT INTO entity_types (organization_id, slug, name, metadata_schema, created_at, updated_at)
+      VALUES (${publicOrg.id}, 'supplier', 'Supplier', ${sql.json(supplierSchema)}, NOW(), NOW())
+    `;
+    const supplier = await createTestEntity({
+      name: 'Northwind Supply',
+      entity_type: 'supplier',
+      organization_id: publicOrg.id,
+      created_by: user.id,
+    });
+    await sql`
+      UPDATE entities
+      SET metadata = ${sql.json({
+        registry_code: 'REG-HIDDEN-1',
+        founded_year: 1998,
+        homepage: 'https://northwind.example/about',
+        offices: [{ city: 'Lisbon', desk_ref: 'DESK-HIDDEN-2' }, { city: 'Oslo' }],
+      })}
+      WHERE id = ${supplier.id}
+    `;
+    const bareSupplier = await createTestEntity({
+      name: 'Bare Supply',
+      entity_type: 'supplier',
+      organization_id: publicOrg.id,
+      created_by: user.id,
+    });
+    await sql`
+      UPDATE entities SET metadata = ${sql.json({ registry_code: 'REG-HIDDEN-3', summary: 'HIDDEN prose' })}
+      WHERE id = ${bareSupplier.id}
+    `;
+
     // System built-in types are per-tenant internals and must not be advertised in the sitemap.
     await sql`
       INSERT INTO entity_types (organization_id, slug, name, description, icon, created_at, updated_at)
@@ -222,6 +274,45 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
     expect(missing.status).toBe(404);
     expect(missingBody).toContain('Page Not Found');
     expect(missingBody).toContain('noindex,nofollow');
+  });
+
+  it('renders record facts the way the type schema describes them', async () => {
+    const renderedPage = async (path: string) => {
+      const response = await get(`/public-contract-org/${path}`, {
+        headers: { Accept: 'text/html' },
+        env: { PUBLIC_GATEWAY_URL: publicGatewayUrl },
+      });
+      expect(response.status).toBe(200);
+      // The bootstrap script carries the raw record for the app; readers and
+      // crawlers get the markup and meta tags around it.
+      const [beforeBootstrap = ''] = (await response.text()).split(
+        'window.__LOBU_PUBLIC_BOOTSTRAP__'
+      );
+      return beforeBootstrap;
+    };
+
+    const page = await renderedPage('supplier/northwind-supply');
+    expect(page).toContain('Founded');
+    expect(page).toContain('1998');
+    expect(page).toContain('href="https://northwind.example/about"');
+    expect(page).toContain('City: Lisbon');
+    expect(page).toContain('City: Oslo');
+    expect(page).not.toContain('HIDDEN');
+    expect(page).not.toContain('&quot;city&quot;');
+    expect(page).toMatch(/<meta name="description" content="[^"]*Founded: 1998/);
+
+    // A record with nothing to show says what it is, not how empty it is.
+    const barePage = await renderedPage('supplier/bare-supply');
+    expect(barePage).toContain('Bare Supply, Supplier in Public Contract Org.');
+    expect(barePage).not.toContain('HIDDEN');
+    expect(barePage).not.toContain('No public items yet.');
+    expect(barePage).not.toContain('0 connectors');
+    expect(barePage).not.toContain('0 active');
+
+    // The type's listing takes its blurbs from the same shown fields.
+    const listing = await renderedPage('supplier');
+    expect(listing).toContain('Bare Supply');
+    expect(listing).not.toContain('HIDDEN');
   });
 
   it('uses the derived list total on public entity-type pages', async () => {
