@@ -35,6 +35,7 @@ import {
 } from "../utils/url-builder";
 import logger from "../utils/logger";
 import { isUniqueViolation } from "../utils/pg-errors";
+import { withdrawUnopenedDraft } from "./browser-handoff";
 import { buildEventChatMessage } from "./event-card";
 import { CONNECTOR_OPERATION_APPROVAL_KIND } from "../utils/platform-notification-kinds";
 import {
@@ -1583,12 +1584,33 @@ function approvalDecisionSql(sql: DbClient, userId: string) {
 }
 
 /**
+ * A browser draft that asks nothing more of its reader, unless the same notice
+ * still asks for a decision. Either its box was filled, so the open tab holds
+ * it, or it expired or was withdrawn before its page was ever opened. A draft
+ * whose page was opened but could not be filled is not settled.
+ */
+function draftSettledSql(
+	sql: DbClient,
+	approval: ReturnType<typeof approvalDecisionSql>,
+) {
+	return sql`(${approval.pending} IS NOT TRUE AND EXISTS (
+		SELECT 1 FROM runs draft
+		WHERE draft.id = t.browser_run_id
+			AND draft.organization_id = e.organization_id
+			AND (draft.status = 'completed' OR (
+				draft.activation_kind = 'page_visit'
+				AND draft.activated_at IS NULL
+				AND (draft.status IN ('timeout', 'cancelled')
+					OR (draft.status = 'pending' AND draft.expires_at <= current_timestamp))
+			))
+	))`;
+}
+
+/**
  * Unread, and still something the reader can act on. A connection
  * authorization request or an approval stops counting once it is resolved
- * (authorized, decided, expired, or unreachable); it stays in history. So does
- * a browser draft once its box is filled, unless the same notice still asks for
- * a decision: the open tab holds the draft from there. A draft that failed to
- * fill keeps counting.
+ * (authorized, decided, expired, or unreachable), and a browser draft once it
+ * is settled ({@link draftSettledSql}); each stays in history.
  */
 function unreadSql(
 	sql: DbClient,
@@ -1598,12 +1620,7 @@ function unreadSql(
 	return sql`(t.read_at IS NULL
 		AND ((${authorization.isRequest}) IS NOT TRUE OR ${authorization.pending})
 		AND ((${approval.isApproval}) IS NOT TRUE OR ${approval.pending})
-		AND (${approval.pending} IS TRUE OR NOT EXISTS (
-			SELECT 1 FROM runs filled
-			WHERE filled.id = t.browser_run_id
-				AND filled.organization_id = e.organization_id
-				AND filled.status = 'completed'
-		)))`;
+		AND NOT ${draftSettledSql(sql, approval)})`;
 }
 
 /**
@@ -1628,8 +1645,9 @@ function reachableNotificationSql(sql: DbClient, userId: string) {
 
 /**
  * What every unread notification read shares: the joins, the reader's
- * visibility (including {@link reachableNotificationSql}), and "unread and
- * still actionable". Queries alias the target `t` and its event `e`.
+ * visibility (including {@link reachableNotificationSql}), "unread and still
+ * actionable", and the per-row read state. Queries alias the target `t` and its
+ * event `e`.
  */
 export function unreadNotificationFilter(sql: DbClient, userId: string) {
 	const authorization = connectionAuthorizationSql(sql, userId);
@@ -1638,6 +1656,7 @@ export function unreadNotificationFilter(sql: DbClient, userId: string) {
 		join: sql`${authorization.join} ${approval.join}`,
 		visible: sql`(${authorization.visible}) AND ${reachableNotificationSql(sql, userId)}`,
 		unread: unreadSql(sql, authorization, approval),
+		isRead: sql`(t.read_at IS NOT NULL OR ${draftSettledSql(sql, approval)})`,
 	};
 }
 
@@ -1838,7 +1857,7 @@ export async function listNotifications(opts: {
          AND ar.expires_at IS NOT NULL
         THEN pe.metadata->>'on_expire'
       END AS approval_on_expire,
-      (t.read_at IS NOT NULL) AS is_read,
+      (t.read_at IS NOT NULL OR ${draftSettledSql(sql, approval)}) AS is_read,
       t.delivered_at AS created_at
     FROM notification_targets t
     JOIN events e ON e.id = t.event_id
@@ -1985,22 +2004,28 @@ export async function markAllAsRead(
 /**
  * "Deleting" a notification is a per-user concern — the event stays in the
  * org-wide knowledge stream. We just drop the target row so it disappears
- * from this user's inbox.
+ * from this user's inbox. A browser draft the notice was still holding for them
+ * is withdrawn with it, so a later visit to its page fills nothing.
  */
 export async function deleteNotification(
 	organizationId: string,
 	userId: string,
 	notificationId: number,
 ): Promise<boolean> {
-	const sql = getDb();
-	const rows = (await sql`
+	return getDb().begin(async (tx) => {
+		const rows = (await tx`
     DELETE FROM notification_targets t
     USING events e
     WHERE t.event_id = e.id
       AND e.id = ${notificationId}
       AND e.organization_id = ${organizationId}
       AND t.user_id = ${userId}
-    RETURNING t.event_id
-  `) as unknown as Array<{ event_id: number }>;
-	return rows.length > 0;
+    RETURNING t.browser_run_id
+  `) as unknown as Array<{ browser_run_id: number | null }>;
+		const browserRunId = rows[0]?.browser_run_id;
+		if (browserRunId != null) {
+			await withdrawUnopenedDraft(tx, organizationId, userId, Number(browserRunId));
+		}
+		return rows.length > 0;
+	});
 }

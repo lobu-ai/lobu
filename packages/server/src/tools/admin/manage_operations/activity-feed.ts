@@ -237,10 +237,7 @@ function buildNotificationCard(
 		status: type,
 		count: 1,
 		href: resolveNotifHref(ownerSlug, n),
-		// A filled draft is settled without being read, as in `unreadSql`.
-		unread:
-			(n.is_read === false || n.is_read === "f") &&
-			(browserHandoff?.state !== "completed" || interactionStatus === "pending"),
+		unread: n.is_read === false || n.is_read === "f",
 		notification_id: id,
 		delivery: n.delivery as NotificationDelivery | undefined,
 		browser_url:

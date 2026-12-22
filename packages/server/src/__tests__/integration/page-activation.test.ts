@@ -4,13 +4,14 @@ import { Hono } from "hono";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import type { Env } from "../../index";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
-import { restRecreateBrowserHandoff } from "../../notifications/routes";
+import { restDeleteNotification, restRecreateBrowserHandoff } from "../../notifications/routes";
 import {
 	createNotificationForUsers,
 	getUnreadCount,
 	listNotifications,
 } from "../../notifications/service";
 import { createConnectorOperationRun } from "../../runs/queue-service";
+import { reapStaleRuns } from "../../scheduled/check-stalled-executions";
 import { listOrgActivity } from "../../tools/admin/manage_operations/activity-feed";
 import { notify } from "../../tools/admin/notify";
 import type { ToolContext } from "../../tools/registry";
@@ -96,6 +97,7 @@ function appFor(userId: string, orgId: string, boundWorkerId?: string) {
 		await next();
 	});
 	app.post("/activate", activatePageRun);
+	app.delete("/notifications/:id", restDeleteNotification);
 	app.post(
 		"/notifications/:id/browser-handoff/recreate",
 		restRecreateBrowserHandoff,
@@ -200,6 +202,69 @@ describe("page-activated operation runs", () => {
 		expect(await getUnreadCount(seeded.org.id, seeded.user.id)).toBe(1);
 		const failed = await listNotifications({ organizationId: seeded.org.id, userId: seeded.user.id });
 		expect(failed.notifications[0]?.browser_handoff).toMatchObject({ state: "expired", error_message: "Composer text did not match" });
+	});
+
+	it.each(["auto", "approved"] as const)("lets an unopened %s draft leave the inbox when it expires, and brings it back when recreated", async (approvalStatus) => {
+		const seeded = await seed();
+		const created = await createNotificationForUsers([seeded.user.id], {
+			organizationId: seeded.org.id, type: "agent_message", title: "Prepare a draft",
+			browserUrl: "https://x.com/ada/status/123", browserRunId: seeded.run.id,
+		});
+		const inbox = { organizationId: seeded.org.id, userId: seeded.user.id };
+		const activityCard = async () => (await listOrgActivity({ ...inbox, ownerSlug: seeded.org.slug, includeRuns: false }))
+			.items.find(item => item.notification_id === created.eventId);
+		expect(await getUnreadCount(seeded.org.id, seeded.user.id)).toBe(1);
+
+		const card = await createTestEvent({
+			organization_id: seeded.org.id, title: "Prepare reply", content: "Synthetic draft", semantic_type: "operation",
+		});
+		await sql`UPDATE events SET run_id = ${seeded.run.id}, interaction_type = 'approval', interaction_status = 'approved' WHERE id = ${card.id}`;
+		await sql`UPDATE runs SET approval_status = ${approvalStatus}, expires_at = NOW() - interval '1 minute' WHERE id = ${seeded.run.id}`;
+		// Settled from its deadline, before and after the sweep records it.
+		for (const status of ["pending", "timeout"]) {
+			if (status === "timeout") await reapStaleRuns();
+			const [run] = await sql`SELECT status FROM runs WHERE id = ${seeded.run.id}`;
+			expect(run.status).toBe(status);
+			expect(await getUnreadCount(seeded.org.id, seeded.user.id)).toBe(0);
+			expect((await listNotifications({ ...inbox, attentionOnly: true })).notifications).toEqual([]);
+			expect((await listNotifications(inbox)).notifications[0]).toMatchObject({ is_read: true, browser_handoff: { state: "expired" } });
+			expect(await activityCard()).toMatchObject({ unread: false, browser_handoff: { state: "expired" } });
+		}
+
+		await sql`UPDATE notification_targets SET read_at = now() WHERE event_id = ${created.eventId}`;
+		const app = appFor(seeded.user.id, seeded.org.id);
+		const recreated = await (await app.request(`/notifications/${created.eventId}/browser-handoff/recreate`, { method: "POST" })).json() as { browser_handoff: { run_id: number } };
+		expect(await activityCard()).toMatchObject({ unread: true, browser_handoff: { state: "ready" } });
+		// Opened this time, but the box could not be filled: its reader has to know.
+		expect((await request(app, "chrome-mini", recreated.browser_handoff.run_id, "https://x.com/ada/status/123")).status).toBe(200);
+		await sql`UPDATE runs SET status = 'timeout' WHERE id = ${recreated.browser_handoff.run_id}`;
+		expect(await getUnreadCount(seeded.org.id, seeded.user.id)).toBe(1);
+	});
+
+	it("withdraws a waiting draft when its owner dismisses the notice, but not one already opened", async () => {
+		const seeded = await seed();
+		const app = appFor(seeded.user.id, seeded.org.id);
+		const draftNotice = async (userId: string) => (await createNotificationForUsers([userId], {
+			organizationId: seeded.org.id, type: "agent_message", title: "Prepare a draft",
+			browserUrl: "https://x.com/ada/status/123", browserRunId: seeded.run.id,
+		})).eventId;
+		const dismiss = async (asUser: string, eventId: number | null) =>
+			expect((await appFor(asUser, seeded.org.id).request(`/notifications/${eventId}`, { method: "DELETE" })).status).toBe(200);
+		const draft = async () => (await sql`SELECT status, activated_at, completed_at FROM runs WHERE id = ${seeded.run.id}`)[0];
+
+		// Someone else clearing their copy leaves the owner's draft waiting.
+		const other = await createTestUser({ email: `page-activation-copy-${Date.now()}@test.com` });
+		await dismiss(other.id, await draftNotice(other.id));
+		expect(await draft()).toMatchObject({ status: "pending" });
+
+		await dismiss(seeded.user.id, await draftNotice(seeded.user.id));
+		expect(await draft()).toMatchObject({ status: "cancelled", activated_at: null, completed_at: expect.any(Date) });
+		expect(await (await request(app, "chrome-mini", seeded.run.id, "https://x.com/ada/status/123")).json()).toEqual({ status: "unavailable" });
+
+		await sql`UPDATE runs SET status = 'pending', completed_at = NULL, error_message = NULL WHERE id = ${seeded.run.id}`;
+		expect(await (await request(app, "chrome-mini", seeded.run.id, "https://x.com/ada/status/123")).json()).toEqual({ status: "activated" });
+		await dismiss(seeded.user.id, await draftNotice(seeded.user.id));
+		expect(await draft()).toMatchObject({ status: "pending", completed_at: null });
 	});
 
 	it("runs the real Chrome activation entry through the server handler with exact query identity", async () => {
