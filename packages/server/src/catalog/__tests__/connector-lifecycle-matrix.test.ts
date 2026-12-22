@@ -113,6 +113,8 @@ describe("bundled connector lifecycle matrix", () => {
 			"market.quotes": 2,
 			// outlook's first actions: list_attachments + download_attachment.
 			"microsoft.outlook": 2,
+			// prepare_comment + verification.
+			reddit: 2,
 			// Browser-backed connectors also expose the gateway's verification action.
 			"tiktok.web": 4,
 			"whatsapp.web": 7,

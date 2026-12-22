@@ -4,9 +4,12 @@
  * Fetches posts and comments from Reddit subreddits or search queries, the
  * connected user's home feed, and inbox notification references. Supports
  * both authenticated (OAuth) and unauthenticated (public JSON API) modes.
+ * Prepares comments in the paired browser for the user to submit.
  */
 
 import {
+  type ActionContext,
+  type ActionResult,
   type RuntimeConnectorDefinition,
   ConnectorRuntime,
   calculateEngagementScore,
@@ -21,6 +24,7 @@ import {
   type SyncResult,
 } from '@lobu/connector-sdk';
 import addFormats from 'ajv-formats';
+import { prepareRedditComment, REDDIT_ORIGIN } from './reddit-drafts.js';
 import {
   boundedReplyTree,
   maxRepliesPerPost,
@@ -175,9 +179,23 @@ export default class RedditConnector extends ConnectorRuntime {
     key: 'reddit',
     name: 'Reddit',
     description:
-      "Fetches posts and comments from Reddit subreddits or search queries, the connected user's home feed, and inbox notification references.",
-    version: '1.6.0',
+      "Fetches posts and comments from Reddit subreddits or search queries, the connected user's home feed, and inbox notification references. Prepares comments in the paired Lobu Chrome extension for the user to submit.",
+    version: '1.7.0',
     faviconDomain: 'reddit.com',
+    browser: {
+      authMethods: ['browser'],
+      origins: [REDDIT_ORIGIN],
+      accountProbe: {
+        url: `${REDDIT_ORIGIN}/`,
+        // The account id is permanent. Signed out, Reddit answers 200 without one.
+        expression: `(async () => {
+          const response = await fetch('/api/me.json', { credentials: 'include' });
+          if (!response.ok) throw new Error('Reddit account check failed (HTTP ' + response.status + ')');
+          const { data } = await response.json();
+          return data?.id ? { accountId: 't2_' + data.id, displayName: data.name } : null;
+        })()`,
+      },
+    },
     authSchema: {
       methods: [
         {
@@ -189,6 +207,10 @@ export default class RedditConnector extends ConnectorRuntime {
           loginScopes: ['identity'],
           setupInstructions:
             'Create a Reddit app at https://www.reddit.com/prefs/apps — choose "web app" as the type. Set the redirect URI to {{redirect_uri}}, then copy the client ID and secret below.',
+        },
+        {
+          type: 'browser',
+          mode: 'live',
         },
         {
           type: 'none',
@@ -420,6 +442,49 @@ export default class RedditConnector extends ConnectorRuntime {
                 subreddit: { type: 'string' },
                 score: { type: 'number', description: 'Reddit score (upvotes - downvotes)' },
               },
+            },
+          },
+        },
+      },
+    },
+    actions: {
+      prepare_comment: {
+        key: 'prepare_comment',
+        name: 'Prepare comment',
+        kind: 'write',
+        description:
+          "Prepare a comment on a Reddit thread, or a reply to one comment, for the user to submit. Execute with activation: { kind: 'page_visit', urls: [url] }. When the user opens that exact link, fill its empty comment box. The user clicks Comment. Never submits or overwrites text already in the box.",
+        annotations: {
+          openWorldHint: true,
+          destructiveHint: false,
+          idempotentHint: false,
+        },
+        inputSchema: {
+          type: 'object',
+          required: ['url', 'body'],
+          additionalProperties: false,
+          properties: {
+            url: {
+              type: 'string',
+              format: 'uri',
+              description:
+                'The link Reddit shows for the thread (https://www.reddit.com/r/<subreddit>/comments/<post>/<title>/) or for the comment to reply to (https://www.reddit.com/r/<subreddit>/comments/<post>/comment/<comment>/). Use the www host, the trailing slash and no query string, or the opened page will not match.',
+            },
+            body: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 10000,
+              'x-multiline': true,
+              description: 'Plain text. Line breaks are kept; Markdown is not formatted.',
+            },
+            reason: {
+              type: 'string',
+              description: 'Why this is worth answering, shown above the draft.',
+            },
+            banner: {
+              type: 'boolean',
+              default: true,
+              description: 'Show the note above the draft.',
             },
           },
         },
@@ -1096,6 +1161,11 @@ export default class RedditConnector extends ConnectorRuntime {
   // -------------------------------------------------------------------------
   // execute
   // -------------------------------------------------------------------------
+  async execute(ctx: ActionContext): Promise<ActionResult> {
+    if (ctx.actionKey === 'prepare_comment') return prepareRedditComment(ctx);
+    return { success: false, error: `Unknown action: ${ctx.actionKey}` };
+  }
+
   // -------------------------------------------------------------------------
   // App-only OAuth
   // -------------------------------------------------------------------------
