@@ -107,6 +107,7 @@ import {
 } from "../../utils/entity-write-denial-audit";
 import {
 	insertEdgeChangeEventInTransaction,
+	insertEntityCreatedEventInTransaction,
 	insertEntityUpdatedEventInTransaction,
 	stableJson,
 } from "../../utils/insert-event";
@@ -562,6 +563,18 @@ async function handleCreate(
 				principal: ctx,
 				actorSource: deriveToolActorSource(ctx),
 				env,
+			},
+			afterPersist: async (created, tx) => {
+				await insertEntityCreatedEventInTransaction(
+					{
+						entityId: Number(created.id),
+						organizationId: ctx.organizationId,
+						name: created.name,
+						createdBy: ctx.userId ?? null,
+						clientId: eventClientId(ctx),
+					},
+					tx,
+				);
 			},
 		});
 	} catch (err) {

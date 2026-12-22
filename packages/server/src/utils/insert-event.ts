@@ -1576,7 +1576,7 @@ export function recordChangeEvent(params: ChangeEventParams): void {
   });
 }
 
-/** Canonical entity.updated event joined to its semantic mutation transaction. */
+/** Canonical change event joined to its semantic mutation transaction. */
 export async function insertChangeEventInTransaction(
   params: ChangeEventParams,
   sql: DbClient
@@ -1604,6 +1604,39 @@ interface EntityRowState {
   slug: string | null;
   parent_id?: number | null;
   metadata?: Record<string, unknown> | null;
+}
+
+/**
+ * The canonical `entity.created` event, joined to the transaction that inserts
+ * the entity. `clientId` is the app that asked for the record, which the entity
+ * row itself does not store.
+ */
+export async function insertEntityCreatedEventInTransaction(
+  params: {
+    entityId: number;
+    organizationId: string;
+    name: string;
+    createdBy: string | null;
+    clientId: string | null;
+    /** A person approved this create; `clientId` is then the app that proposed it. */
+    approvalApplied?: boolean;
+  },
+  sql: DbClient
+): Promise<InsertedEvent | null> {
+  return insertChangeEventInTransaction(
+    {
+      entityIds: [params.entityId],
+      organizationId: params.organizationId,
+      subject: 'entity',
+      op: 'created',
+      title: `Entity created: ${params.name}`,
+      content: `Entity "${params.name}" (id: ${params.entityId}) created.`,
+      metadata: params.approvalApplied ? { approval_applied: true } : {},
+      createdBy: params.createdBy,
+      clientId: params.clientId,
+    },
+    sql
+  );
 }
 
 /**

@@ -1039,7 +1039,7 @@ process.exit(0);`;
         ORDER BY id
       `;
 			const receipt = events.find((event) => event.id === first.event_id);
-			const change = events.find((event) => event.semantic_type === "change");
+			const change = events.find((event) => event.metadata._lobu_event_type === "entity.updated");
 			expect(receipt).toMatchObject({ origin_type: "view_interaction", semantic_type: "test.poked", entity_ids: [deal] });
 			expect(receipt?.metadata.interaction).toMatchObject({ expected: { stage: "open" }, result: { applied: first.applied } });
 			expect(change).toMatchObject({ created_by: memberCtx.userId });

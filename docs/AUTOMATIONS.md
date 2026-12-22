@@ -655,11 +655,13 @@ Triggers with `source: "workspace"` fire only on new events from a writer that
 takes part in activation:
 
 - A declared event output from another Automation's completed window.
-- A platform change event, named `<subject>.<op>`: `entity.updated`,
-  `relationship.linked`, `relationship.unlinked`, `relationship.updated`, and
-  workspace configuration, identity and lifecycle changes
-  (`automations/platform-event-catalog.ts`). Entity creates and deletes emit
-  none.
+- A platform change event, named `<subject>.<op>`: `entity.created`,
+  `entity.updated`, `relationship.linked`, `relationship.unlinked`,
+  `relationship.updated`, and workspace configuration, identity and lifecycle
+  changes (`automations/platform-event-catalog.ts`). `entity.created` covers a record
+  created through `client.entities.create` or an approved create, and names the
+  person and the app. Records written by a connector, an Automation's declared
+  entity output or member provisioning emit none, and neither do deletes.
 - The event a view action declares with `emits`.
 - A submission to a published notification inbox.
 

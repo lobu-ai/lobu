@@ -35,10 +35,10 @@ describe('platform event catalog', () => {
     expect(isPlatformEventType('relationship.linked')).toBe(true);
     expect(isPlatformEventType('relationship.unlinked')).toBe(true);
     expect(isPlatformEventType('relationship.created')).toBe(false);
-    // Entity rows report one op: the writer stamps only updates, and entity
-    // creates and deletes carry no `<subject>.<op>` audit event at all.
+    // Entity deletes carry no `<subject>.<op>` audit event at all.
+    expect(isPlatformEventType('entity.created')).toBe(true);
     expect(isPlatformEventType('entity.updated')).toBe(true);
-    expect(isPlatformEventType('entity.created')).toBe(false);
+    expect(isPlatformEventType('entity.deleted')).toBe(false);
   });
 
   test('never offers `change`, the storage classification', () => {

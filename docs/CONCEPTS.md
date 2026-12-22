@@ -236,7 +236,7 @@ flowchart LR
    updates stay quiet.
    Workspace triggers fire only on new events from a writer that takes part in
    activation: another Automation's **declared event output**, a **platform
-   change event** such as `entity.updated` or `relationship.linked`, a **view
+   change event** such as `entity.created`, `entity.updated` or `relationship.linked`, a **view
    action's** declared event, or a **published inbox** submission. Ordinary
    knowledge saves and connector-ingested events do not activate
    workspace-source triggers; connector events activate only matching
