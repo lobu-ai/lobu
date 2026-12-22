@@ -249,7 +249,7 @@ export async function resolveSlackHomeUserInbox(
         SELECT
           e.title,
           e.metadata->>'resource_url' AS resource_url,
-          (t.read_at IS NOT NULL) AS is_read
+          ${unread.isRead} AS is_read
         FROM notification_targets t
         JOIN events e ON e.id = t.event_id
         ${unread.join}
