@@ -120,8 +120,8 @@ describe("personal org delete guard (e2e)", () => {
 		const result = await deleteOrganization(teamOrgId, cookieHeader);
 
 		expect(result.ok).toBe(true);
-		// The delete is a request: the workspace is hidden and a background
-		// purge removes the row (workspace/purge.ts).
+		// The delete hides the workspace and keeps its rows; only an operator
+		// queues the erase (workspace/purge.ts).
 		const sql = getTestDb();
 		const [org] = await sql`
 			SELECT (metadata)::jsonb ->> 'deletion_requested_at' AS requested_at
@@ -130,9 +130,9 @@ describe("personal org delete guard (e2e)", () => {
 		expect(org.requested_at).not.toBeNull();
 		const tasks = await sql`
 			SELECT id FROM runs
-			WHERE action_key = 'workspace-purge' AND status = 'pending'
+			WHERE action_key = 'workspace-purge'
 			  AND action_input->'payload'->>'organizationId' = ${teamOrgId}
 		`;
-		expect(tasks).toHaveLength(1);
+		expect(tasks).toHaveLength(0);
 	});
 });

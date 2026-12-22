@@ -370,9 +370,9 @@ export async function createAuth(
 			// bearer headers to managing a cookie jar. Cookie auth still works
 			// for browser SPAs unchanged.
 			bearer(),
-			// `POST /organization/delete` records a deletion request and hands the
-			// purge to a background task (`organization-delete.ts`). Better Auth's
-			// own synchronous cascade is disabled so it can never run.
+			// `POST /organization/delete` hides and stops the workspace and keeps its
+			// rows (`organization-delete.ts`). Better Auth's own synchronous cascade
+			// is disabled so it can never run.
 			workspaceDeletionPlugin((headers) =>
 				sessionApi ? resolveSession(sessionApi, headers) : Promise.resolve(null),
 			),
