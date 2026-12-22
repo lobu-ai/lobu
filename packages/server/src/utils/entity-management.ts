@@ -263,6 +263,12 @@ interface EntityCreateOptions {
 	 * See `validateEntityRowInsertGrantingApprovedFields`'s `approvedFields`.
 	 */
 	approvedFields?: readonly string[];
+	/**
+	 * Semantic caller hook executed after the row insert but before commit.
+	 * Provisioning writers omit it; manage_entity and approved creates use it for
+	 * canonical entity.created.
+	 */
+	afterPersist?: (created: InsertedEntityRow, tx: DbClient) => Promise<void>;
 }
 
 interface EntityUpdateOptions {
@@ -1134,6 +1140,7 @@ export async function createEntity(
 						},
 						validate,
 					});
+			await opts?.afterPersist?.(inserted, tx);
 			return { ...inserted, entity_type: createData.entity_type };
 		});
 	} catch (error: unknown) {

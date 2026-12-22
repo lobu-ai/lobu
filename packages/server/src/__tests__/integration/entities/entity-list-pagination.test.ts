@@ -72,8 +72,9 @@ describe('stored entity list pagination + sort (two-stage page fetch)', () => {
       ids[name] = created.entity.id;
     }
 
-    // alpha: 3 linked events, bravo: 1, the rest none — drives the
-    // total_content assertions and the computed-sort test.
+    // alpha: 3 linked events, bravo: 1, the rest none, on top of the
+    // entity.created event every record has — drives the total_content
+    // assertions and the computed-sort test.
     for (let i = 0; i < 3; i++) {
       await createTestEvent({
         organization_id: orgId,
@@ -166,9 +167,9 @@ describe('stored entity list pagination + sort (two-stage page fetch)', () => {
     })) as ListResult;
     expect(res.metadata?.total_count).toBe(7);
     expect(res.entities?.[0]?.name).toBe('alpha');
-    expect(res.entities?.[0]?.total_content).toBe(3);
+    expect(res.entities?.[0]?.total_content).toBe(4);
     expect(res.entities?.[1]?.name).toBe('bravo');
-    expect(res.entities?.[1]?.total_content).toBe(1);
+    expect(res.entities?.[1]?.total_content).toBe(2);
   });
 
   it('keeps per-row count enrichment correct after the page-id prefetch', async () => {
@@ -178,9 +179,9 @@ describe('stored entity list pagination + sort (two-stage page fetch)', () => {
       offset: 0,
     })) as ListResult;
     const byName = Object.fromEntries((res.entities ?? []).map((e) => [e.name, e]));
-    expect(byName.alpha.total_content).toBe(3);
-    expect(byName.bravo.total_content).toBe(1);
-    expect(byName.charlie.total_content).toBe(0);
+    expect(byName.alpha.total_content).toBe(4);
+    expect(byName.bravo.total_content).toBe(2);
+    expect(byName.charlie.total_content).toBe(1);
   });
 
   it('filters within the prefetched page (search applies to both stages)', async () => {

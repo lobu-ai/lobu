@@ -1005,6 +1005,26 @@ async function requireApprovalAuthority(
 	);
 }
 
+/**
+ * The app that proposed a held change. Only the card's first event carries it:
+ * `supersedeActionEvent` writes the later ones for the reviewer.
+ */
+async function proposingClientId(
+	runId: number,
+	organizationId: string,
+	db: DbClient,
+): Promise<string | null> {
+	const [proposed] = await db<{ client_id: string | null }>`
+		SELECT client_id FROM events
+		WHERE run_id = ${runId}
+		  AND organization_id = ${organizationId}
+		  AND interaction_type = 'approval'
+		ORDER BY id
+		LIMIT 1
+	`;
+	return proposed?.client_id ?? null;
+}
+
 async function tryApproveEntityChangeRun(
 	args: Static<typeof ApproveAction>,
 	ctx: ToolContext,
@@ -1059,6 +1079,9 @@ async function tryApproveEntityChangeRun(
 			env,
 			db,
 			postCommitEffects,
+			operation === "create"
+				? await proposingClientId(args.run_id, ctx.organizationId, db)
+				: null,
 		);
 		const staleFields =
 			operation === "update" &&
