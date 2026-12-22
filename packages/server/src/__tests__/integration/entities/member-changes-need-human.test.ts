@@ -6,13 +6,17 @@
  * workspace off. The Lobu web app (a signed-in session) keeps working.
  */
 import { beforeEach, describe, expect, it } from 'vitest';
+import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
+import type { Env } from '../../../index';
 import { proposeEntityCreate } from '../../../tools/admin/entity-field-approval';
+import { manageEntity } from '../../../tools/admin/manage_entity';
 import type { ToolContext } from '../../../tools/registry';
 import { ensureMemberEntity } from '../../../utils/member-entity';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
   createTestAccessToken,
+  createTestAgent,
   createTestOAuthClient,
   createTestOrganization,
   createTestPAT,
@@ -110,6 +114,50 @@ describe('member changes need a human', () => {
     expect(result.isError).toBe(true);
     expect(result.text).toMatch(HUMAN_ONLY);
     expect(await pendingInvitations()).toEqual([{ role: 'owner', status: 'pending' }]);
+  });
+
+  it('previews the refusal a real member delete would hit', async () => {
+    for (const force_delete_tree of [false, true]) {
+      const remove = { action: 'delete', entity_id: member.entityId, force_delete_tree };
+      const agentPreview = await mcpManageEntity({ ...remove, dry_run: true });
+      expect(agentPreview.isError).toBe(false);
+      expect(agentPreview.text).toContain('would NOT');
+      expect(agentPreview.text).toMatch(HUMAN_ONLY);
+      const refused = await mcpManageEntity(remove);
+      expect(refused.isError).toBe(true);
+      expect(refused.text).toMatch(HUMAN_ONLY);
+
+      // A person who may remove the member still gets an accepting preview.
+      const ownerPreview = await post(`/api/${org.slug}/manage_entity`, { cookie: owner.cookie, body: { ...remove, dry_run: true } });
+      expect(ownerPreview.status).toBe(200);
+      expect((await ownerPreview.json()).message).not.toContain('would NOT');
+    }
+    const [ownerEntity] = await getTestDb()`SELECT entity_id FROM entity_identities WHERE organization_id = ${org.id} AND namespace = 'auth_user_id' AND identifier = ${owner.userId}`;
+    const lastOwner = await post(`/api/${org.slug}/manage_entity`, {
+      cookie: owner.cookie,
+      body: { action: 'delete', entity_id: Number(ownerEntity.entity_id), dry_run: true },
+    });
+    expect((await lastOwner.json()).message).toContain('would NOT');
+    expect(await memberRole()).toBe('member');
+  });
+
+  it('previews an agent member delete that policy sends to a person as queued, not refused', async () => {
+    const agent = await createTestAgent({ organizationId: org.id, ownerUserId: owner.userId });
+    await upsertEntityApprovalPolicy(org.id, {
+      resourceClass: 'entity', principalKind: 'agent', principalId: agent.agentId, effects: { delete: 'approval' },
+    });
+    const agentCtx = {
+      organizationId: org.id, userId: owner.userId, memberRole: 'owner', agentId: agent.agentId,
+      isAuthenticated: true, clientId: null, scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
+      tokenType: 'oauth', scopedToOrg: true, allowCrossOrg: false,
+    } as unknown as ToolContext;
+    for (const force_delete_tree of [false, true]) {
+      const remove = { action: 'delete' as const, entity_id: member.entityId, force_delete_tree };
+      const preview = await manageEntity({ ...remove, dry_run: true }, {} as Env, agentCtx);
+      expect(preview).toMatchObject({ dry_run: true, message: expect.stringContaining('would be queued for approval') });
+      expect(await manageEntity(remove, {} as Env, agentCtx)).toMatchObject({ approval_queued: true });
+    }
+    expect(await memberRole()).toBe('member');
   });
 
   it('denies an mcp:admin OAuth token and a PAT over REST with a typed 403', async () => {
