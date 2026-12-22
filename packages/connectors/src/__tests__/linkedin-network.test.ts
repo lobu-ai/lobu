@@ -43,6 +43,8 @@ function linkedIn(
     sentPageCap?: number;
     /** Accounts without an overflow menu see the relationship control in the header itself. */
     header?: "menu" | "buttons" | "unrecognized" | "popup";
+    /** LinkedIn opens a confirmation with only its title, then loads the text and buttons. */
+    lateConfirmBody?: boolean;
   } = {}
 ) {
   const world = {
@@ -139,19 +141,22 @@ function linkedIn(
       el.onclick = () => world.foreignClicks.push(el.getAttribute("aria-label") ?? el.textContent ?? "");
   };
   const confirmDialog = (action: string, then: () => void) => {
-    const dialog = html(`<dialog open>
-<p>${action}?</p>
-<button aria-label="Dismiss">x</button>
-<button>Cancel</button>
-<button>${action}</button>
-</dialog>`);
+    const dialog = html(`<dialog open><p>${action}?</p></dialog>`);
     doc.body.append(dialog);
-    const [dismiss, cancel, ok] = dialog.querySelectorAll("button");
-    dismiss.onclick = cancel.onclick = () => dialog.remove();
-    ok.onclick = () => {
-      dialog.remove();
-      then();
+    const loadBody = () => {
+      dialog.insertAdjacentHTML(
+        "beforeend",
+        `<button aria-label="Dismiss">x</button><button>Cancel</button><button>${action}</button>`
+      );
+      const [dismiss, cancel, ok] = dialog.querySelectorAll("button");
+      dismiss.onclick = cancel.onclick = () => dialog.remove();
+      ok.onclick = () => {
+        dialog.remove();
+        then();
+      };
     };
+    if (options.lateConfirmBody) setTimeout(loadBody, 500);
+    else loadBody();
   };
 
   const connectLink = (menu: boolean) => {
@@ -410,9 +415,15 @@ ${options.emailRequired ? '<label>Email <input name="email" type="email"></label
   return { world, win, calls, ctx, run, tabsClosed, holdLock, lockWaiters: () => lockWaiters };
 }
 
-for (const header of ["menu", "buttons"] as const) {
-  test(`invites once when the ${header} Connect link points to the member profile`, async () => {
-    const li = linkedIn({}, { header, connectHref: PROFILE });
+const SITE_ROOT = "https://www.linkedin.com/";
+for (const [header, target, connectHref] of [
+  ["menu", "member profile", PROFILE],
+  ["buttons", "member profile", PROFILE],
+  ["menu", "site root", SITE_ROOT],
+  ["buttons", "site root", SITE_ROOT],
+] as const) {
+  test(`invites once when the ${header} Connect link points to the ${target}`, async () => {
+    const li = linkedIn({}, { header, connectHref });
     const input = { profile_url: PROFILE, note: "Hello Ada" };
     expect(await li.run("send_connection_request", input)).toMatchObject({
       success: true,
@@ -439,6 +450,10 @@ test("refuses disabled, foreign and ambiguous profile links", async () => {
     { connectHref: PROFILE.replace("www.linkedin.com", "other.example") },
     { connectHref: PROFILE + "details/" },
     { connectHref: PROFILE + "?other=member" },
+    { connectHref: SITE_ROOT + "?other=member" },
+    { connectHref: SITE_ROOT + "#unrelated" },
+    { connectHref: SITE_ROOT + "feed/" },
+    { connectHref: "https://other.example/" },
   ]) {
     const li = linkedIn({}, options);
     expect(await li.run("send_connection_request", { profile_url: PROFILE })).toMatchObject({
@@ -599,7 +614,7 @@ test(
 test(
   "withdraws a pending request and removes a connection after confirming",
   async () => {
-    const pending = linkedIn({ relation: "pending" });
+    const pending = linkedIn({ relation: "pending" }, { lateConfirmBody: true });
     const withdrawn = await pending.run("withdraw_connection_request", { profile_url: PROFILE });
     expect(withdrawn).toMatchObject({
       success: true,
