@@ -552,7 +552,8 @@ async function getAutomationImpl(
         i.status,
         i.schedule,
         i.triggers,
-        i.next_run_at,
+        -- Archiving leaves the schedule cursor behind; an archived row has no next run.
+        CASE WHEN i.status <> 'archived' THEN i.next_run_at END AS next_run_at,
         i.consecutive_scheduled_failures,
         i.schedule_auto_paused_at,
         i.last_event_activation_at,
