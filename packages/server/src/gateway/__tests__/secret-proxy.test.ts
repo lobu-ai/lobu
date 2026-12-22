@@ -635,6 +635,57 @@ describe("SecretProxy 400 credit/balance exhaustion health writeback (#5004)", (
       expect(resOrdinary.status).toBe(400);
       expect(markUnhealthySpy).not.toHaveBeenCalled();
       expect(markTurnSpy).not.toHaveBeenCalled();
+
+      const requestWithBody = async (messageId: string, body: BodyInit) => {
+        globalThis.fetch = async () =>
+          new Response(body, {
+            status: 400,
+            headers: {
+              "Content-Type": "application/json",
+              "Transfer-Encoding": "chunked",
+            },
+          });
+        return proxy
+          .getApp()
+          .request("/api/proxy/anthropic/a/agent-1/v1/messages", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${generateWorkerToken(
+                "user-1",
+                "conv-1",
+                `agent-turn:${messageId}`,
+                { channelId: "chan-1", agentId: "agent-1" }
+              )}`,
+            },
+            body: JSON.stringify({ model: "claude-sonnet-4-6" }),
+          });
+      };
+
+      // A chunked error body that stalls is relayed without waiting for its
+      // end, and the relayed copy still delivers every byte.
+      let finishBody = () => {};
+      const stalled = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const encoder = new TextEncoder();
+          controller.enqueue(encoder.encode("credit balance is "));
+          finishBody = () => {
+            controller.enqueue(encoder.encode("too low"));
+            controller.close();
+          };
+        },
+      });
+      const resStalled = await requestWithBody("m-4", stalled);
+      expect(resStalled.status).toBe(400);
+      expect(markUnhealthySpy).not.toHaveBeenCalled();
+      finishBody();
+      expect(await resStalled.text()).toBe("credit balance is too low");
+
+      // A body over the size bound is relayed whole and left unclassified.
+      const oversized = `${"x".repeat(64 * 1024)} credit balance is too low`;
+      const resOversized = await requestWithBody("m-5", oversized);
+      expect(await resOversized.text()).toBe(oversized);
+      expect(markUnhealthySpy).not.toHaveBeenCalled();
     } finally {
       globalThis.fetch = originalFetch;
       markUnhealthySpy.mockRestore();

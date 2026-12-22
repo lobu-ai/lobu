@@ -111,6 +111,49 @@ function defaultPlaceholderTtlSeconds(): number {
 const RESOLVE_FAILURE_THRESHOLD = 20;
 const RESOLVE_FAILURE_WINDOW_MS = 5 * 60 * 1000;
 
+/**
+ * Bounds on the diagnostic read of a provider error body. Balance errors are
+ * short JSON documents that arrive at once; anything larger or slower is
+ * relayed unclassified rather than holding up the caller.
+ */
+const ERROR_BODY_PROBE_MAX_BYTES = 16 * 1024;
+const ERROR_BODY_PROBE_TIMEOUT_MS = 1000;
+
+/**
+ * Read a copy of an error body for classification, leaving `response` itself
+ * unread. Returns null unless the complete body arrived within both bounds.
+ */
+async function readErrorBodyForClassification(
+  response: Response
+): Promise<string | null> {
+  const reader = response.clone().body?.getReader();
+  if (!reader) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), ERROR_BODY_PROBE_TIMEOUT_MS);
+  });
+  const readAll = async (): Promise<string | null> => {
+    const decoder = new TextDecoder();
+    let text = "";
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      size += value.byteLength;
+      if (size > ERROR_BODY_PROBE_MAX_BYTES) return null;
+      text += decoder.decode(value, { stream: true });
+    }
+  };
+  try {
+    return await Promise.race([readAll(), timedOut]);
+  } finally {
+    clearTimeout(timer);
+    // Not awaited: cancelling one branch of a cloned body only settles once
+    // the other branch, which the caller is still about to read, is done too.
+    reader.cancel().catch(() => undefined);
+  }
+}
+
 interface FailureBucket {
   count: number;
   windowStartMs: number;
@@ -1346,8 +1389,8 @@ export class SecretProxy {
         response.status < 500 &&
         !response.headers.get("content-type")?.includes("text/event-stream")
       ) {
-        const bodyText = await response.clone().text();
-        if (PROVIDER_BALANCE_EXHAUSTED.test(bodyText)) {
+        const bodyText = await readErrorBodyForClassification(response);
+        if (bodyText !== null && PROVIDER_BALANCE_EXHAUSTED.test(bodyText)) {
           code = AgentErrorCode.PROVIDER_QUOTA_EXHAUSTED;
         }
       }
