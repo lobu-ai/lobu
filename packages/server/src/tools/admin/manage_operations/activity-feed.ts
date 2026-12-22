@@ -237,7 +237,10 @@ function buildNotificationCard(
 		status: type,
 		count: 1,
 		href: resolveNotifHref(ownerSlug, n),
-		unread: n.is_read === false || n.is_read === "f",
+		// A filled draft is settled without being read, as in `unreadSql`.
+		unread:
+			(n.is_read === false || n.is_read === "f") &&
+			(browserHandoff?.state !== "completed" || interactionStatus === "pending"),
 		notification_id: id,
 		delivery: n.delivery as NotificationDelivery | undefined,
 		browser_url:
@@ -463,8 +466,9 @@ function collapseKeyForRun(row: {
  * `listNotifications`'s `attentionOnly` predicate is the same rule expressed in
  * SQL, so the LIMIT is spent on cards that survive this filter.
  *
- * Waiting, preparing, and prepared drafts need a human handoff until Done.
- * Expired drafts remain history unless unread; opening is not completion.
+ * Waiting and preparing drafts need their reader; a filled one does not, since
+ * the open tab holds it. Expired drafts remain history unless unread; opening
+ * is not completion.
  */
 function cardNeedsAttention(card: RawCard): boolean {
 	if (card.interaction_type === "authorization") return card.interaction_status === "pending";
@@ -475,8 +479,7 @@ function cardHasPendingDecision(card: RawCard): boolean {
 	return (
 		card.interaction_status === "pending" ||
 		card.browser_handoff?.state === "ready" ||
-		card.browser_handoff?.state === "preparing" ||
-		card.browser_handoff?.state === "completed"
+		card.browser_handoff?.state === "preparing"
 	);
 }
 

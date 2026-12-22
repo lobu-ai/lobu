@@ -1585,7 +1585,10 @@ function approvalDecisionSql(sql: DbClient, userId: string) {
 /**
  * Unread, and still something the reader can act on. A connection
  * authorization request or an approval stops counting once it is resolved
- * (authorized, decided, expired, or unreachable); it stays in history.
+ * (authorized, decided, expired, or unreachable); it stays in history. So does
+ * a browser draft once its box is filled, unless the same notice still asks for
+ * a decision: the open tab holds the draft from there. A draft that failed to
+ * fill keeps counting.
  */
 function unreadSql(
 	sql: DbClient,
@@ -1594,7 +1597,13 @@ function unreadSql(
 ) {
 	return sql`(t.read_at IS NULL
 		AND ((${authorization.isRequest}) IS NOT TRUE OR ${authorization.pending})
-		AND ((${approval.isApproval}) IS NOT TRUE OR ${approval.pending}))`;
+		AND ((${approval.isApproval}) IS NOT TRUE OR ${approval.pending})
+		AND (${approval.pending} IS TRUE OR NOT EXISTS (
+			SELECT 1 FROM runs filled
+			WHERE filled.id = t.browser_run_id
+				AND filled.organization_id = e.organization_id
+				AND filled.status = 'completed'
+		)))`;
 }
 
 /**
@@ -1670,8 +1679,7 @@ export async function listNotifications(opts: {
 		AND browser_run.approval_status IN ('auto', 'approved')
 		AND browser_run.activation_kind = 'page_visit'
 		AND (
-			browser_run.status = 'completed'
-			OR (browser_run.status IN ('pending', 'running') AND browser_run.activated_at IS NOT NULL)
+			(browser_run.status IN ('pending', 'running') AND browser_run.activated_at IS NOT NULL)
 			OR (browser_run.status = 'pending' AND browser_run.activated_at IS NULL
 				AND browser_run.run_metadata->>'page_activation_identity' = 'exact'
 				AND browser_run.expires_at > current_timestamp)
