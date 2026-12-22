@@ -112,6 +112,31 @@ describe('member changes need a human', () => {
     expect(await pendingInvitations()).toEqual([{ role: 'owner', status: 'pending' }]);
   });
 
+  it('previews the refusal a real member delete would hit', async () => {
+    for (const force_delete_tree of [false, true]) {
+      const remove = { action: 'delete', entity_id: member.entityId, force_delete_tree };
+      const agentPreview = await mcpManageEntity({ ...remove, dry_run: true });
+      expect(agentPreview.isError).toBe(false);
+      expect(agentPreview.text).toContain('would NOT');
+      expect(agentPreview.text).toMatch(HUMAN_ONLY);
+      const refused = await mcpManageEntity(remove);
+      expect(refused.isError).toBe(true);
+      expect(refused.text).toMatch(HUMAN_ONLY);
+
+      // A person who may remove the member still gets an accepting preview.
+      const ownerPreview = await post(`/api/${org.slug}/manage_entity`, { cookie: owner.cookie, body: { ...remove, dry_run: true } });
+      expect(ownerPreview.status).toBe(200);
+      expect((await ownerPreview.json()).message).not.toContain('would NOT');
+    }
+    const [ownerEntity] = await getTestDb()`SELECT entity_id FROM entity_identities WHERE organization_id = ${org.id} AND namespace = 'auth_user_id' AND identifier = ${owner.userId}`;
+    const lastOwner = await post(`/api/${org.slug}/manage_entity`, {
+      cookie: owner.cookie,
+      body: { action: 'delete', entity_id: Number(ownerEntity.entity_id), dry_run: true },
+    });
+    expect((await lastOwner.json()).message).toContain('would NOT');
+    expect(await memberRole()).toBe('member');
+  });
+
   it('denies an mcp:admin OAuth token and a PAT over REST with a typed 403', async () => {
     const { token: pat } = await createTestPAT(owner.userId, org.id, { scope: 'mcp:read mcp:write mcp:admin' });
     for (const token of [adminToken, pat]) {

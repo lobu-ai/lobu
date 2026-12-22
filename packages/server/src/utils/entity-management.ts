@@ -1970,7 +1970,7 @@ export async function deleteEntity(
   // reloading each row in the write transaction so cleanup matches the
   // metadata version that is actually deleted.
   const deleteHooks =
-    !opts?.skipHooks && !opts?.dryRun
+    !opts?.skipHooks
       ? (() => {
           const hookContext = (tx: DbClient): EntityTransactionHookContext => ({
             organizationId: ctx.organizationId,
@@ -1994,6 +1994,14 @@ export async function deleteEntity(
                 await getEntityHooks(type)?.lockBeforeDelete?.(hookContext(tx));
               }
             },
+            async check(ids: readonly number[]): Promise<void> {
+              for (const row of await liveRows(sql, ids)) {
+                await getEntityHooks(row.entity_type)?.checkDelete?.(
+                  { id: Number(row.id), entity_type: row.entity_type, metadata: row.metadata },
+                  hookContext(sql)
+                );
+              }
+            },
             async run(tx: DbClient, ids: readonly number[]): Promise<void> {
               for (const row of await liveRows(tx, ids)) {
                 const beforeDelete = getEntityHooks(row.entity_type)?.beforeDelete;
@@ -2007,6 +2015,20 @@ export async function deleteEntity(
           };
         })()
       : null;
+
+  // What the type's hooks would refuse, for the dry run. A preview of an
+  // approval replay (`approvedFields`) skips this: the person who approves is
+  // the principal those checks judge, not the agent asking now.
+  const previewHookRefusal = async (ids: readonly number[]): Promise<string | null> => {
+    if (!deleteHooks || opts?.approvedFields?.length) return null;
+    try {
+      await deleteHooks.check(ids);
+      return null;
+    } catch (error) {
+      if (!(error instanceof ToolUserError)) throw error;
+      return error.message;
+    }
+  };
 
   // Check if entity has children
   if (!force) {
@@ -2092,6 +2114,16 @@ export async function deleteEntity(
         if (!(err instanceof EntityRowValidationError)) throw err;
         return {
           message: `Dry run: force delete would NOT run — ${err.verdict.reason}`,
+          deleted: 0,
+          dry_run: true,
+          refused: true,
+          tree: report,
+        };
+      }
+      const hookRefusal = await previewHookRefusal(entityTreeIds);
+      if (hookRefusal) {
+        return {
+          message: `Dry run: force delete would NOT run — ${hookRefusal}`,
           deleted: 0,
           dry_run: true,
           refused: true,
@@ -2340,6 +2372,15 @@ export async function deleteEntity(
       if (!(err instanceof EntityRowValidationError)) throw err;
       return {
         message: `Dry run: entity would NOT be deleted — ${err.verdict.reason}`,
+        deleted: 0,
+        dry_run: true,
+        refused: true,
+      };
+    }
+    const hookRefusal = await previewHookRefusal([entityId]);
+    if (hookRefusal) {
+      return {
+        message: `Dry run: entity would NOT be deleted — ${hookRefusal}`,
         deleted: 0,
         dry_run: true,
         refused: true,
