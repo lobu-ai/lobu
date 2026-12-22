@@ -254,6 +254,7 @@ interface SerpOrganicItem {
   domain: string;
   title: string;
   url: string;
+  breadcrumb?: string;
   description?: string;
 }
 
@@ -271,6 +272,32 @@ function asNumber(value: unknown): number | undefined {
 
 function asString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
+}
+
+function parseUrl(value: string | undefined): URL | undefined {
+  try {
+    return value ? new URL(value) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The site a result belongs to. Google can hide a result behind a
+ * `google.com/goto` link, and DataForSEO then reports `google.com` as its
+ * domain. The breadcrumb ("https://lobu.ai › mcp") still starts with the real
+ * site. Empty when neither names it. Pure.
+ */
+function resultDomain(
+  url: string,
+  domain: string | undefined,
+  breadcrumb: string | undefined
+): string {
+  const link = parseUrl(url);
+  const labels = link?.hostname.split(".") ?? [];
+  const host = labels[0] === "www" ? labels[1] : labels[0];
+  if (host !== "google" || link?.pathname !== "/goto") return domain ?? "";
+  return parseUrl(breadcrumb?.split("›")[0]?.trim())?.hostname ?? "";
 }
 
 /** Curate one SERP live result into organic items + a type histogram. Pure. */
@@ -296,12 +323,14 @@ function parseSerpResult(result: unknown): {
     if (rank_group === undefined || rank_absolute === undefined || !url)
       continue;
     const description = asString(item.description);
+    const breadcrumb = asString(item.breadcrumb);
     items.push({
       rank_group,
       rank_absolute,
-      domain: asString(item.domain) ?? "",
+      domain: resultDomain(url, asString(item.domain), breadcrumb),
       title: asString(item.title) ?? "",
       url,
+      breadcrumb,
       description: description?.slice(0, MAX_SNIPPET_CHARS) || undefined,
     });
   }
@@ -528,13 +557,18 @@ interface ReadyTaskEntry {
   id?: string;
 }
 
+interface RejectedRankTask {
+  keyword: string;
+  reason: string;
+}
+
 /** Post Standard tasks; classify per-task by numeric code (20100 = created). */
 async function postRankTasks(
   tasks: Array<Record<string, unknown>>,
   login: string,
   password: string,
   fetchImpl: FetchLike = fetch
-): Promise<{ created: PendingRankTask[]; rejected: number }> {
+): Promise<{ created: PendingRankTask[]; rejected: RejectedRankTask[] }> {
   const response = await fetchImpl(`${API_BASE}${SERP_TASK_POST_PATH}`, {
     method: "POST",
     headers: {
@@ -552,7 +586,7 @@ async function postRankTasks(
   }
   const created: PendingRankTask[] = [];
   const postedAt = new Date().toISOString();
-  let rejected = 0;
+  const rejected: RejectedRankTask[] = [];
   envelope.tasks.forEach((task, index) => {
     const requested = tasks[index] ?? {};
     if (task.status_code === 20100 && task.id) {
@@ -562,7 +596,10 @@ async function postRankTasks(
         posted_at: postedAt,
       });
     } else {
-      rejected += 1;
+      rejected.push({
+        keyword: String(requested.keyword ?? ""),
+        reason: `${task.status_code}: ${task.status_message ?? "unknown"}`,
+      });
     }
   });
   return { created, rejected };
@@ -622,7 +659,7 @@ export default class DataForSeoConnector extends ConnectorRuntime {
     name: "DataForSEO",
     description:
       "On-demand SEO reads via DataForSEO Live endpoints plus scheduled rank tracking via the Standard method. Read-only; every paid call reports its cost.",
-    version: "1.2.1",
+    version: "1.2.2",
     faviconDomain: "dataforseo.com",
     authSchema: {
       methods: [
@@ -700,7 +737,7 @@ export default class DataForSeoConnector extends ConnectorRuntime {
         name: "Live SERP",
         kind: "read",
         description:
-          "Fetch the live Google Organic SERP for one keyword. Returns organic items as { rank_group, rank_absolute, domain, title, url, description } plus cost.",
+          "Fetch the live Google Organic SERP for one keyword. Returns organic items as { rank_group, rank_absolute, domain, title, url, breadcrumb, description } plus cost. Google may hide a result behind a google.com/goto url; domain and breadcrumb still name the real site.",
         annotations: { readOnlyHint: true, openWorldHint: true },
         inputSchema: serpLiveInputSchema,
       },
@@ -947,12 +984,22 @@ export default class DataForSeoConnector extends ConnectorRuntime {
     const hit = targetDomain
       ? findTargetHit(parsed.items, targetDomain)
       : undefined;
+    // A redirect link names no page, so show the breadcrumb instead.
+    const page =
+      hit && parseUrl(hit.url)?.hostname !== hit.domain
+        ? (hit.breadcrumb ?? hit.url)
+        : hit?.url;
+    // Without a site these could be the target, so a miss is not certain.
+    const unidentified = parsed.items.filter((item) => !item.domain).length;
     const title = hit
       ? `${keyword} — #${hit.rank_absolute} (${hit.domain})`
       : `${keyword} — target not in top ${parsed.items.length}`;
     const lines = [
-      `Keyword "${keyword}": ${hit ? `rank ${hit.rank_absolute} at ${hit.url}` : "target domain not found in organic results"}.`,
+      `Keyword "${keyword}": ${hit ? `rank ${hit.rank_absolute} at ${page}` : "target domain not found in organic results"}.`,
       `${parsed.items.length} organic results${parsed.check_url ? ` (${parsed.check_url})` : ""}.`,
+      ...(unidentified > 0
+        ? [`${unidentified} of them did not name their site.`]
+        : []),
       `Task cost $${cost}.`,
     ];
     return {
@@ -967,7 +1014,9 @@ export default class DataForSeoConnector extends ConnectorRuntime {
         rank_group: hit?.rank_group,
         rank_absolute: hit?.rank_absolute,
         url: hit?.url,
+        breadcrumb: hit?.breadcrumb,
         organic_total: parsed.items.length,
+        unidentified_total: unidentified,
         check_url: parsed.check_url,
         cost,
       },
@@ -1091,8 +1140,9 @@ export default class DataForSeoConnector extends ConnectorRuntime {
     const fresh = keywords.filter(
       (keyword) => !doneKeywords.has(keyword) && !pendingKeywords.has(keyword)
     );
+    let rejected: RejectedRankTask[] = [];
     if (fresh.length > 0) {
-      const { created, rejected } = await postRankTasks(
+      const posted = await postRankTasks(
         buildRankTasks(fresh, {
           location_code: config.location_code,
           location_name: config.location_name,
@@ -1106,8 +1156,8 @@ export default class DataForSeoConnector extends ConnectorRuntime {
         password,
         this.fetchImpl
       );
-      pending.push(...created);
-      skipped += rejected;
+      pending.push(...posted.created);
+      rejected = posted.rejected;
       // task_post is billed on creation: persist the ids before polling so a
       // failed poll cannot make the next run re-post (re-bill) them.
       await commit();
@@ -1119,11 +1169,22 @@ export default class DataForSeoConnector extends ConnectorRuntime {
     }
 
     await commit();
+    // Refused searches are unbilled and stay open, so a later run posts them
+    // again. Fail only once every paid result is collected.
+    if (rejected.length > 0 && pending.length === 0) {
+      const reasons = rejected
+        .slice(0, 3)
+        .map((task) => `"${task.keyword}" ${task.reason}`)
+        .join("; ");
+      throw new Error(
+        `DataForSEO refused ${rejected.length} of ${fresh.length} searches: ${reasons}`
+      );
+    }
     return {
       status: pending.length > 0 ? "more" : "complete",
       metadata: {
         items_found: found,
-        items_skipped: skipped,
+        items_skipped: skipped + rejected.length,
         pending: pending.length,
       },
     };
