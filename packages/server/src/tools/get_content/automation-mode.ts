@@ -646,13 +646,13 @@ export async function automationEventSourceCutoff(args: {
           return {
             // security-allowed: scopedQuery is the validated, scoped source SQL;
             // the organization and offset are bound parameters.
-            sql:
-              `WITH _cut_ids AS MATERIALIZED ` +
-              `(SELECT ${idExpr} AS id FROM (${scopedQuery}) AS _automation_cut) ` +
-              `SELECT _cut_event.created_at FROM _cut_ids ` +
-              `JOIN public.events _cut_event ON _cut_event.id = _cut_ids.id ` +
-              `AND _cut_event.organization_id = $${params.length - 1} ` +
-              `ORDER BY _cut_event.created_at OFFSET $${params.length} LIMIT 1`,
+            sql: `WITH _cut_ids AS MATERIALIZED (
+                SELECT ${idExpr} AS id FROM (${scopedQuery}) AS _automation_cut
+              )
+              SELECT _cut_event.created_at FROM _cut_ids
+              JOIN public.events _cut_event ON _cut_event.id = _cut_ids.id
+                AND _cut_event.organization_id = $${params.length - 1}
+              ORDER BY _cut_event.created_at OFFSET $${params.length} LIMIT 1`,
             params,
           };
         },
