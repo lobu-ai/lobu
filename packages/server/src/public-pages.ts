@@ -414,13 +414,17 @@ function recordProse(facts: RecordFact[]): string | null {
   return null;
 }
 
-/** SQL form of {@link recordProse}, given the placeholder bound to PROSE_KEYS. */
-function recordProseSql(entity: string, entityType: string, placeholder: string): string {
+/** What `String.prototype.trim` strips, spelled out because `btrim` takes a list. */
+const WHITESPACE =
+  ' \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff';
+
+/** SQL form of {@link recordProse}, given placeholders for PROSE_KEYS and WHITESPACE. */
+function recordProseSql(entity: string, entityType: string, keys: string, blanks: string): string {
   const properties = `COALESCE(${entityType}.metadata_schema->'properties', '{}'::jsonb)`;
   return `EXISTS (
-    SELECT 1 FROM unnest(${placeholder}::text[]) AS prose(key)
+    SELECT 1 FROM unnest(${keys}::text[]) AS prose(key)
     WHERE jsonb_typeof(${entity}.metadata->prose.key) = 'string'
-      AND btrim(${entity}.metadata->>prose.key, E' \\t\\r\\n') <> ''
+      AND btrim(${entity}.metadata->>prose.key, ${blanks}::text) <> ''
       AND (${properties} = '{}'::jsonb OR ${properties}->prose.key IS NOT NULL)
       AND ${properties}->prose.key->'x-hidden' IS DISTINCT FROM 'true'::jsonb
   )`;
@@ -1391,6 +1395,13 @@ export async function buildPublicPageModel(
       if (!resolvedPath.entity) {
         throw new Error('Entity page requires a resolved entity');
       }
+      // The resolver decodes segments the check above saw raw (`%24canvas`).
+      if (resolvedPath.path.some((item) => isSystemEntityTypeSlug(item.entity_type))) {
+        return applyBootstrapStrip(
+          buildNotFoundModel(organization, requestUrl, normalizedPath, localPath),
+          subdomainOrg
+        );
+      }
       const record = await getRecordType(organization.id, resolvedPath.entity);
       return applyBootstrapStrip(
         buildEntityModel(organization, resolvedPath, record, requestUrl, localPath),
@@ -1501,6 +1512,7 @@ export async function buildSitemapEntries(origin: string): Promise<SitemapEntry[
   const entityRows = await sql.unsafe<{
     organization_slug: string;
     path: string;
+    described: boolean;
     updated_at: string | null;
   }>(
     `
@@ -1511,7 +1523,7 @@ export async function buildSitemapEntries(origin: string): Promise<SitemapEntry[
           et.slug AS entity_type,
           e.slug,
           e.parent_id,
-          ${recordProseSql('e', 'et', '$2')} AS described,
+          ${recordProseSql('e', 'et', '$2', '$3')} AS described,
           ('/' || o.slug || '/' || et.slug || '/' || e.slug) AS path,
           e.updated_at
         FROM entities e
@@ -1531,7 +1543,7 @@ export async function buildSitemapEntries(origin: string): Promise<SitemapEntry[
           et_child.slug AS entity_type,
           child.slug,
           child.parent_id,
-          ${recordProseSql('child', 'et_child', '$2')} AS described,
+          ${recordProseSql('child', 'et_child', '$2', '$3')} AS described,
           (entity_paths.path || '/' || et_child.slug || '/' || child.slug) AS path,
           child.updated_at
         FROM entities child
@@ -1544,13 +1556,13 @@ export async function buildSitemapEntries(origin: string): Promise<SitemapEntry[
       SELECT
         o.slug AS organization_slug,
         entity_paths.path,
+        entity_paths.described,
         entity_paths.updated_at::text AS updated_at
       FROM entity_paths
       JOIN "organization" o ON o.id = entity_paths.organization_id
-      WHERE entity_paths.described
       ORDER BY entity_paths.path ASC
     `,
-    [...listedParams, pgTextArray(PROSE_KEYS)]
+    [...listedParams, pgTextArray(PROSE_KEYS), WHITESPACE]
   );
 
   const viewRows = await sql.unsafe<{
@@ -1593,7 +1605,7 @@ export async function buildSitemapEntries(origin: string): Promise<SitemapEntry[
       loc: absoluteUrl(workspaceViewPath(row.organization_slug, row.key), origin),
       lastmod: formatDate(row.updated_at),
     })),
-    ...entityRows.map((row) => ({
+    ...entityRows.filter((row) => row.described).map((row) => ({
       loc: absoluteUrl(row.path, origin),
       lastmod: formatDate(row.updated_at),
     })),

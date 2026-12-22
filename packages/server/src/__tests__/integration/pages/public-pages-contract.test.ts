@@ -163,6 +163,12 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
       UPDATE entities SET metadata = ${sql.json({ registry_code: 'REG-HIDDEN-3', summary: 'HIDDEN prose', domain: 'HIDDEN.example' })}
       WHERE id = ${bareSupplier.id}
     `;
+    await createTestEntity({
+      name: 'Blank Product',
+      entity_type: 'product',
+      organization_id: publicOrg.id,
+      created_by: user.id,
+    });
     const describedChild = await createTestEntity({
       name: 'Bare Supply Kit',
       entity_type: 'product',
@@ -393,6 +399,15 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
         offered ? 'index,follow,max-image-preview:large' : 'noindex,follow'
       );
     }
+    // Text that is only whitespace is no description to either side.
+    const sql = getTestDb();
+    await sql`
+      UPDATE entities SET metadata = ${sql.json({ description: ' \u00a0\u2028\f' })}
+      WHERE slug = 'blank-product'
+    `;
+    expect(await (await get('/sitemap.xml', { env })).text()).not.toContain('blank-product');
+    expect(await robots('/public-contract-org/product/blank-product')).toBe('noindex,follow');
+
     // The type's own page stays listed.
     expect(sitemapXml).toContain('<loc>http://localhost/public-contract-org/supplier</loc>');
   });
@@ -425,14 +440,17 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
   it('404s a deep entity route whose path contains a system type', async () => {
     // The two-segment type lookup does not cover deep paths — a $canvas child
     // hanging off a public parent must 404 on its own full route.
-    const response = await get(
-      `/public-contract-org/brand/acme-brand/${LEGACY_CANVAS_ENTITY_TYPE_SLUG}/automation-canvas`,
-      { headers: { Accept: 'text/html' }, env: { PUBLIC_GATEWAY_URL: publicGatewayUrl } }
-    );
-    const body = await response.text();
-    expect(response.status).toBe(404);
-    expect(body).toContain('noindex,nofollow');
-    expect(body).not.toContain('Automation Canvas');
+    // The resolver decodes segments, so an encoded `$` names the same type.
+    for (const type of [LEGACY_CANVAS_ENTITY_TYPE_SLUG, '%24canvas']) {
+      const response = await get(
+        `/public-contract-org/brand/acme-brand/${type}/automation-canvas`,
+        { headers: { Accept: 'text/html' }, env: { PUBLIC_GATEWAY_URL: publicGatewayUrl } }
+      );
+      const body = await response.text();
+      expect(response.status, type).toBe(404);
+      expect(body).toContain('noindex,nofollow');
+      expect(body).not.toContain('Automation Canvas');
+    }
   });
 
   it('omits system types and their entities from rendered HTML and bootstrap', async () => {
