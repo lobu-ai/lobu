@@ -52,6 +52,12 @@ export default async function reaction(ctx, client) {
 }
 ```
 
+The module may import other files in the project and installed packages, so
+several Automations can share code. `lobu apply` merges those imports into the
+one file it uploads, which must stay under 256 KB. An import cannot leave the
+project folder; share code between projects as a package. Code saved through MCP
+or the SDK is still a single file.
+
 The runtime detects the exports when saving the module. On activation it freezes
 the code and input schema with the run, executes preparation through the durable
 task queue, and saves the result before admitting a hosted or device agent. The

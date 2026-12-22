@@ -4,4 +4,6 @@ export {
   createIsolateConnectorCompiler,
   createSourceCapture,
   findBundledConnectorFile,
+  ISOLATE_LANE_BUILD_OPTIONS,
+  SDK_SPECIFIER_RE,
 } from "@lobu/connector-worker/compile";
