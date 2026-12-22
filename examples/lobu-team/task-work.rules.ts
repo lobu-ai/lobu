@@ -2,9 +2,8 @@ import type { EntityWriteRow } from "@lobu/cli/config";
 
 interface TaskWorkField {
   v?: unknown;
-  round?: unknown;
   phase?: unknown;
-  winner_event_id?: unknown;
+  ready_event_id?: unknown;
   accepted_event_id?: unknown;
 }
 
@@ -21,7 +20,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  *
  * Runs at the entity write seam across every caller (agents, API, views,
  * reconciler). Actor-based field locks live in `write_approval_policies`;
- * this module enforces only structural and monotonicity invariants.
+ * this module enforces only structural invariants.
  */
 export default function taskWorkRules(row: EntityWriteRow<TaskFields>): void {
   const nextWork = row.next.work;
@@ -39,30 +38,8 @@ export default function taskWorkRules(row: EntityWriteRow<TaskFields>): void {
     row.deny(`task.work.v must be 2 (got ${String(work.v)})`);
   }
 
-  if (
-    typeof work.round !== "number" ||
-    !Number.isInteger(work.round) ||
-    work.round < 1
-  ) {
-    row.deny(
-      `task.work.round must be an integer >= 1 (got ${String(work.round)})`
-    );
-  }
-
-  const committedWork = row.committed.work;
-  if (
-    isPlainObject(committedWork) &&
-    typeof committedWork.round === "number" &&
-    Number.isInteger(committedWork.round) &&
-    work.round < committedWork.round
-  ) {
-    row.deny(
-      `task.work.round cannot decrease (${committedWork.round} -> ${work.round})`
-    );
-  }
-
-  if (work.phase === "ready" && work.winner_event_id == null) {
-    row.deny("task.work.phase 'ready' requires winner_event_id");
+  if (work.phase === "ready" && work.ready_event_id == null) {
+    row.deny("task.work.phase 'ready' requires ready_event_id");
   }
 
   if (work.phase === "accepted" && work.accepted_event_id == null) {

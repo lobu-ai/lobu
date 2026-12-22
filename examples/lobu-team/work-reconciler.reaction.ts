@@ -1,22 +1,25 @@
 import type { ReactionClient, ReactionContext } from "@lobu/connector-sdk";
 
 export type WorkPhase =
-  | "collecting"
-  | "reviewing"
+  | "working"
   | "ready"
   | "needs_decision"
   | "accepted"
   | "paused"
   | "stopped";
 
-export type WorkCandidateKind = "analysis" | "research" | "draft";
+export type WorkKind = "analysis" | "research" | "draft";
 export type WorkReviewVerdict = "pass" | "revise" | "needs_decision";
 
-export interface WorkCandidateSummary {
+/** The current version of one line of work: what it says now and who built it. */
+export interface WorkVersionSummary {
   id: number;
-  actor: string;
-  actor_name: string;
-  kind: WorkCandidateKind;
+  /** Position in its line; 3 means it replaced two earlier versions. */
+  number: number;
+  author: string;
+  /** Everyone who wrote a version in this line, in order. */
+  contributors: string[];
+  kind: WorkKind;
   summary: string;
   pass: number;
   revise: number;
@@ -25,29 +28,33 @@ export interface WorkCandidateSummary {
 
 export interface TaskWorkState {
   v: 2;
-  round: number;
-  auto_revise_used: boolean;
   phase: WorkPhase;
   phase_at: string;
   deadline_at: string | null;
   task_fp: string;
-  steer?: string | null;
-  pinned_candidate_ids?: number[];
-  winner_event_id?: number | null;
-  accepted_event_id?: number | null;
-  accepted_summary?: string | null;
-  decision_prompt?: string | null;
-  acted_decision_id?: string | null;
-  last_decision_event_id?: number;
-  notified_round?: number;
-  candidates: WorkCandidateSummary[];
+  /** Normally one. More only when assistants took separate approaches. */
+  versions: WorkVersionSummary[];
+  /** What a person asked to change. */
+  steer: string | null;
+  ready_event_id: number | null;
+  accepted_event_id: number | null;
+  accepted_summary: string | null;
+  decision_prompt: string | null;
+  notified: boolean;
+  /** Ask a person once a line grows to this many versions. */
+  version_limit: number;
+  /** Only versions newer than a person's change request can become ready. */
+  versions_after_event_id: number;
+  /** Only reviews newer than the task's last edit count. */
+  reviews_after_event_id: number;
+  acted_decision_id: string | null;
+  last_decision_event_id: number;
 }
 
 export interface TaskWorkDecision {
   id: string;
-  action: "accept" | "retry" | "stop";
+  action: "accept" | "revise" | "stop";
   target_event_id?: number | null;
-  expected_round?: number | null;
   note?: string | null;
 }
 
@@ -56,7 +63,7 @@ export interface ReconcileTaskRecord {
   name: string;
   status: string;
   priority: string | null;
-  /** Hash of the fields whose edits obsolete in-flight work (`TASK_FP_SQL`). */
+  /** Hash of the fields whose edits need the work checked again (`TASK_FP_SQL`). */
   task_fp: string;
   work: TaskWorkState | null;
   work_decision: TaskWorkDecision | null;
@@ -64,38 +71,43 @@ export interface ReconcileTaskRecord {
 
 export interface ReconcileWorkEvent {
   id: number;
-  semantic_type: "work.candidate" | "work.review" | "work.decision";
+  semantic_type: "work.version" | "work.review" | "work.decision";
   origin_type: string | null;
   payload_text: string | null;
   metadata: Record<string, unknown> | null;
   client_id: string | null;
   client_name?: string | null;
   created_by: string | null;
+  /** Earlier versions this one replaced, oldest first. */
+  history?: ReconcileWorkEvent[];
+  /** Already replaced; loaded because a person accepted it. */
+  replaced?: boolean;
 }
 
 export interface TaskWorkPlan {
   changed: boolean;
   nextWork: TaskWorkState | null;
   needsNotify: boolean;
-  notifyTitle?: string;
-  notifyBody?: string;
-  notifyIdempotencyKey?: string;
   reason: string;
 }
 
-export const WORK_VERSION = 2 as const;
-export const MAX_CANDIDATES_CONVERGE = 3;
-export const MAX_CANDIDATES_STORED = 5;
+export const MAX_LINES = 5;
 /** Matches the task schema; one more would fail every later write. */
-const MAX_REVIEWERS_STORED = 20;
-export const COLLECTING_WINDOW_MS = 30 * 60_000;
-export const REVIEWING_WINDOW_MS = 30 * 60_000;
+const MAX_NAMES_STORED = 20;
+/** How long the latest version may wait for someone to check or improve it. */
+export const WORKING_WINDOW_MS = 60 * 60_000;
 export const NEEDS_DECISION_WINDOW_MS = 24 * 60 * 60_000;
+/** Assistants that keep replacing each other's work are not converging. */
+export const VERSIONS_BEFORE_ASKING = 8;
 /** Reads are batched, so plan more tasks than one run may write. */
 export const SELECT_LIMIT = 40;
 export const WRITE_LIMIT = 15;
-/** Per caller, task and round: enough for a corrected resubmission. */
+/** Per caller and task: enough for a corrected resubmission. */
 const EVENTS_PER_CALLER = 10;
+const READ_IDS = 25;
+const READ_PAGE = 100;
+/** Bounds one run's reads; no real line of work gets this long. */
+const READ_PAGES_PER_CHUNK = 5;
 export const MIN_CONTENT_LENGTH = 100;
 export const MAX_CONTENT_LENGTH = 6000;
 /**
@@ -107,18 +119,10 @@ export const MAX_CONTENT_LENGTH = 6000;
 const DECISION_CLIENTS = new Set(["lobu cli", "bb"]);
 
 const CLOSED_TASK_STATUSES = ["done", "deferred"];
-/** Assistants may open a round only on these; a person can retry on any task. */
+/** Assistants may start work only on these; a person can ask on any task. */
 const ELIGIBLE_PRIORITIES = ["critical", "high"];
-const VALID_CANDIDATE_KINDS = new Set<WorkCandidateKind>([
-  "analysis",
-  "research",
-  "draft",
-]);
-const VALID_VERDICTS = new Set<WorkReviewVerdict>([
-  "pass",
-  "revise",
-  "needs_decision",
-]);
+const VALID_KINDS = new Set<unknown>(["analysis", "research", "draft"]);
+const VALID_VERDICTS = new Set<unknown>(["pass", "revise", "needs_decision"]);
 
 // Block secret tokens, control characters (except \t, \n, \r), and Unicode bidi overrides/isolates.
 const SECRET_PATTERNS: readonly RegExp[] = [
@@ -135,7 +139,7 @@ const CONTROL_CHAR_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
 const BIDI_CHAR_RE = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/;
 
 // ---------------------------------------------------------------------------
-// Hygiene, Provenance, and Verification Helpers
+// Hygiene, provenance and verification
 // ---------------------------------------------------------------------------
 
 export function normalizeActorName(name: string | null | undefined): string {
@@ -201,78 +205,42 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-interface ResolvedActor {
-  actor: string;
-  actorName: string;
-  normalizedName: string;
-  /** False for PAT and worker callers, which events record without a client. */
-  verified: boolean;
-}
+/** Shown for callers that events record without an app: tokens and workers. */
+const UNIDENTIFIED = "Unidentified assistant";
 
-function resolveEventActor(
+/**
+ * Who wrote an event, by app name. A reaction reads a replaced version with
+ * the name but not the app id, and two logins of one app are one assistant
+ * anyway, so the name is the identity throughout.
+ */
+function authorOf(
   event: Pick<ReconcileWorkEvent, "client_id" | "client_name">
-): ResolvedActor {
-  if (!event.client_id) {
-    return {
-      actor: "unknown",
-      actorName: "Unknown",
-      normalizedName: "",
-      verified: false,
-    };
-  }
+): string | null {
   const name = event.client_name?.trim() || event.client_id;
-  return {
-    actor: `client:${event.client_id}`,
-    actorName: name.slice(0, 160),
-    normalizedName: normalizeActorName(name),
-    verified: true,
-  };
+  return name ? name.slice(0, 160) : null;
 }
 
-function isSelfReview(
-  reviewer: ResolvedActor,
-  candidate: { actor: string; actorName: string; normalizedName: string }
-): boolean {
-  if (reviewer.actor === candidate.actor) return true;
-  if (
-    reviewer.normalizedName.length > 0 &&
-    candidate.normalizedName.length > 0 &&
-    reviewer.normalizedName === candidate.normalizedName
-  ) {
-    return true;
-  }
-  return false;
-}
+const isSameAssistant = (a: string, b: string) =>
+  normalizeActorName(a) === normalizeActorName(b);
 
 function parseDecisionField(raw: unknown): TaskWorkDecision | null {
   if (!isPlainObject(raw)) return null;
   if (typeof raw.id !== "string" || raw.id.trim().length === 0) return null;
   if (
     raw.action !== "accept" &&
-    raw.action !== "retry" &&
+    raw.action !== "revise" &&
     raw.action !== "stop"
   ) {
     return null;
   }
-  const targetEventId =
-    typeof raw.target_event_id === "number" &&
-    Number.isInteger(raw.target_event_id) &&
-    raw.target_event_id >= 1
-      ? raw.target_event_id
-      : null;
-  const expectedRound =
-    typeof raw.expected_round === "number" &&
-    Number.isInteger(raw.expected_round) &&
-    raw.expected_round >= 1
-      ? raw.expected_round
-      : null;
-  const note = typeof raw.note === "string" ? raw.note : null;
   return {
     id: raw.id,
     action: raw.action,
-    target_event_id: targetEventId,
-    expected_round: expectedRound,
-    note,
+    target_event_id:
+      Number.isInteger(raw.target_event_id) && Number(raw.target_event_id) >= 1
+        ? Number(raw.target_event_id)
+        : null,
+    note: typeof raw.note === "string" ? raw.note : null,
   };
 }
 
@@ -333,212 +301,112 @@ function findVerifiedDecision(
 }
 
 // ---------------------------------------------------------------------------
-// Candidate & Review Extraction
+// Versions and reviews
 // ---------------------------------------------------------------------------
 
-interface ParsedCandidate {
-  id: number;
-  actor: string;
-  actorName: string;
-  normalizedName: string;
-  kind: WorkCandidateKind;
-  summary: string;
+function isUsableVersion(event: ReconcileWorkEvent): boolean {
+  return (
+    event.semantic_type === "work.version" &&
+    VALID_KINDS.has(event.metadata?.kind) &&
+    validateSummaryText(event.metadata?.summary) !== null &&
+    validateWorkPayload(event.payload_text).ok
+  );
 }
 
-interface ParsedReview {
-  id: number;
-  targetEventId: number;
-  verdict: WorkReviewVerdict;
-  score: number;
-  summary: string;
-  reviewer: ResolvedActor;
+/**
+ * A line of work, described by its newest usable version: a careless
+ * replacement (too short, a leaked key) must not take the good work with it.
+ */
+function describeLine(tip: ReconcileWorkEvent): WorkVersionSummary | null {
+  const chain = [...(tip.history ?? []), tip].filter(isUsableVersion);
+  const latest = chain.at(-1);
+  if (!latest) return null;
+  const contributors = new Set(
+    chain.map((event) => authorOf(event) ?? UNIDENTIFIED)
+  );
+  return {
+    id: latest.id,
+    number: chain.length,
+    author: authorOf(latest) ?? UNIDENTIFIED,
+    contributors: [...contributors].slice(0, MAX_NAMES_STORED),
+    kind: latest.metadata?.kind as WorkKind,
+    summary: validateSummaryText(latest.metadata?.summary) ?? "",
+    pass: 0,
+    revise: 0,
+    reviewers: [],
+  };
 }
 
-function collectRoundCandidates(
+/**
+ * The current version of every line. An assistant has at most one line, its
+ * newest, and callers without an identity share one between them.
+ */
+function currentLines(
   events: readonly ReconcileWorkEvent[],
-  round: number
-): ParsedCandidate[] {
-  const out: ParsedCandidate[] = [];
-  const seenActors = new Set<string>();
-  const seenNormalizedNames = new Set<string>();
-
-  for (const ev of events) {
-    if (ev.semantic_type !== "work.candidate") continue;
-    if (!isPlainObject(ev.metadata)) continue;
-    if (ev.metadata.round !== round) continue;
-    const kind = ev.metadata.kind;
-    if (
-      typeof kind !== "string" ||
-      !VALID_CANDIDATE_KINDS.has(kind as WorkCandidateKind)
-    ) {
+  known: readonly WorkVersionSummary[]
+): WorkVersionSummary[] {
+  const lines: WorkVersionSummary[] = [];
+  const tips = events
+    .filter((ev) => ev.semantic_type === "work.version" && !ev.replaced)
+    .sort((a, b) => b.id - a.id);
+  for (const tip of tips) {
+    const line = known.find((v) => v.id === tip.id) ?? describeLine(tip);
+    if (!line) continue;
+    if (lines.some((other) => isSameAssistant(other.author, line.author))) {
       continue;
     }
-    const summary = validateSummaryText(ev.metadata.summary, 240);
-    if (!summary) continue;
-    if (!validateWorkPayload(ev.payload_text).ok) continue;
-
-    // One candidate per caller; all unidentified callers share one slot.
-    const resolved = resolveEventActor(ev);
-    if (seenActors.has(resolved.actor)) continue;
-    if (
-      resolved.normalizedName.length > 0 &&
-      seenNormalizedNames.has(resolved.normalizedName)
-    ) {
-      continue;
-    }
-    seenActors.add(resolved.actor);
-    if (resolved.normalizedName.length > 0) {
-      seenNormalizedNames.add(resolved.normalizedName);
-    }
-
-    out.push({
-      id: ev.id,
-      actor: resolved.actor,
-      actorName: resolved.actorName,
-      normalizedName: resolved.normalizedName,
-      kind: kind as WorkCandidateKind,
-      summary,
-    });
-    if (out.length >= MAX_CANDIDATES_STORED) break;
+    lines.push(line);
+    if (lines.length === MAX_LINES) break;
   }
-
-  return out;
+  return lines.reverse();
 }
 
-function collectRoundReviews(
+interface ReviewedVersion {
+  version: WorkVersionSummary;
+  reviseSummary: string | null;
+  decisionSummary: string | null;
+}
+
+/**
+ * Counts each other assistant's newest verdict on exactly this version. A
+ * review of a version that has since been replaced says nothing about this one.
+ */
+function applyReviews(
+  version: WorkVersionSummary,
   events: readonly ReconcileWorkEvent[],
-  round: number,
-  targetCandidates: readonly ParsedCandidate[]
-): ParsedReview[] {
-  const byId = new Map<number, ParsedCandidate>();
-  for (const candidate of targetCandidates) {
-    byId.set(candidate.id, candidate);
-  }
-
-  const out: ParsedReview[] = [];
-  const seenPair = new Set<string>();
-
-  for (const ev of events) {
-    if (ev.semantic_type !== "work.review") continue;
-    if (!isPlainObject(ev.metadata)) continue;
-    // Quarantine wrong-round reviews.
-    if (ev.metadata.round !== round) continue;
-
-    const targetEventId = ev.metadata.target_event_id;
-    if (
-      typeof targetEventId !== "number" ||
-      !Number.isInteger(targetEventId) ||
-      targetEventId < 1
-    ) {
-      continue;
-    }
-    const candidate = byId.get(targetEventId);
-    if (!candidate) continue;
-
-    const verdict = ev.metadata.verdict;
-    if (
-      typeof verdict !== "string" ||
-      !VALID_VERDICTS.has(verdict as WorkReviewVerdict)
-    ) {
-      continue;
-    }
-    const summary = validateSummaryText(ev.metadata.summary, 240);
-    if (!summary) continue;
-    if (!validateWorkPayload(ev.payload_text).ok) continue;
-
-    const rawScore = ev.metadata.score;
-    const score =
-      typeof rawScore === "number" &&
-      Number.isFinite(rawScore) &&
-      rawScore >= 0 &&
-      rawScore <= 1
-        ? rawScore
-        : 0;
-
-    const reviewer = resolveEventActor(ev);
-    // Unknown/null actors (e.g. PATs) count as zero for independent review.
-    if (!reviewer.verified) continue;
-    if (isSelfReview(reviewer, candidate)) continue;
-
-    const dedupeKey = `${reviewer.actor}:${targetEventId}`;
-    if (seenPair.has(dedupeKey)) continue;
-    seenPair.add(dedupeKey);
-
-    out.push({
-      id: ev.id,
-      targetEventId,
-      verdict: verdict as WorkReviewVerdict,
-      score,
+  afterEventId: number
+): ReviewedVersion {
+  const verdicts = new Map<
+    string,
+    { verdict: WorkReviewVerdict; summary: string; name: string }
+  >();
+  for (const ev of [...events].sort((a, b) => a.id - b.id)) {
+    if (ev.semantic_type !== "work.review" || ev.id <= afterEventId) continue;
+    if (ev.metadata?.target_event_id !== version.id) continue;
+    if (!VALID_VERDICTS.has(ev.metadata.verdict)) continue;
+    const summary = validateSummaryText(ev.metadata.summary);
+    if (!summary || !validateWorkPayload(ev.payload_text).ok) continue;
+    const reviewer = authorOf(ev);
+    if (!reviewer || isSameAssistant(reviewer, version.author)) continue;
+    verdicts.set(normalizeActorName(reviewer), {
+      verdict: ev.metadata.verdict as WorkReviewVerdict,
       summary,
-      reviewer,
+      name: reviewer,
     });
   }
-
-  return out;
-}
-
-interface CandidateTally {
-  candidate: ParsedCandidate;
-  pass: number;
-  revise: number;
-  needsDecision: number;
-  bestScore: number;
-  reviewers: string[];
-  summary: WorkCandidateSummary;
-}
-
-function tallyCandidates(
-  candidates: readonly ParsedCandidate[],
-  reviews: readonly ParsedReview[]
-): CandidateTally[] {
-  const reviewsByTarget = new Map<number, ParsedReview[]>();
-  for (const review of reviews) {
-    const list = reviewsByTarget.get(review.targetEventId);
-    if (list) list.push(review);
-    else reviewsByTarget.set(review.targetEventId, [review]);
-  }
-
-  return candidates.map((candidate) => {
-    const targeted = reviewsByTarget.get(candidate.id) ?? [];
-    let pass = 0;
-    let revise = 0;
-    let needsDecision = 0;
-    let bestScore = 0;
-    const reviewers: string[] = [];
-
-    for (const review of targeted) {
-      if (reviewers.length < MAX_REVIEWERS_STORED) {
-        reviewers.push(review.reviewer.actor);
-      }
-      if (review.verdict === "pass") {
-        pass++;
-        if (review.score > bestScore) bestScore = review.score;
-      } else if (review.verdict === "revise") {
-        revise++;
-      } else if (review.verdict === "needs_decision") {
-        needsDecision++;
-      }
-    }
-
-    return {
-      candidate,
-      pass,
-      revise,
-      needsDecision,
-      bestScore,
-      reviewers,
-      summary: {
-        id: candidate.id,
-        actor: candidate.actor,
-        actor_name: candidate.actorName,
-        kind: candidate.kind,
-        summary: candidate.summary,
-        pass,
-        revise,
-        reviewers,
-      },
-    };
-  });
+  const all = [...verdicts.values()];
+  const summaryOf = (verdict: WorkReviewVerdict) =>
+    all.find((review) => review.verdict === verdict)?.summary ?? null;
+  return {
+    version: {
+      ...version,
+      pass: all.filter((review) => review.verdict === "pass").length,
+      revise: all.filter((review) => review.verdict === "revise").length,
+      reviewers: all.map((review) => review.name).slice(0, MAX_NAMES_STORED),
+    },
+    reviseSummary: summaryOf("revise"),
+    decisionSummary: summaryOf("needs_decision"),
+  };
 }
 
 function structuralEqual(a: unknown, b: unknown): boolean {
@@ -573,242 +441,154 @@ function structuralEqual(a: unknown, b: unknown): boolean {
   return true;
 }
 
-function buildDecisionNotification(
-  task: Pick<ReconcileTaskRecord, "id" | "name">,
-  round: number,
-  prompt: string
-): Pick<TaskWorkPlan, "notifyTitle" | "notifyBody" | "notifyIdempotencyKey"> {
+// ---------------------------------------------------------------------------
+// Pure planner
+// ---------------------------------------------------------------------------
+
+const unchanged = (
+  work: TaskWorkState | null,
+  reason: string
+): TaskWorkPlan => ({
+  changed: false,
+  nextWork: work,
+  needsNotify: false,
+  reason,
+});
+
+/** A person's decision, applied exactly as they made it. */
+function planDecision(
+  task: ReconcileTaskRecord,
+  events: readonly ReconcileWorkEvent[],
+  now: Date,
+  { decision, eventId }: VerifiedDecision
+): TaskWorkPlan {
+  const prev = task.work ?? newWork(task, now);
+  const acted = {
+    ...prev,
+    acted_decision_id: decision.id,
+    last_decision_event_id: eventId,
+  };
+  const decided: TaskWorkState = {
+    ...acted,
+    phase_at: now.toISOString(),
+    deadline_at: null,
+    task_fp: task.task_fp,
+    decision_prompt: null,
+    steer: sanitizeNote(decision.note),
+  };
+  const apply = (nextWork: TaskWorkState, reason: string): TaskWorkPlan => ({
+    changed: true,
+    nextWork,
+    needsNotify: false,
+    reason,
+  });
+
+  if (decision.action === "stop") {
+    return apply({ ...decided, phase: "stopped" }, "human_stop");
+  }
+
+  if (decision.action === "revise") {
+    if (CLOSED_TASK_STATUSES.includes(task.status)) {
+      return apply({ ...decided, phase: "stopped" }, "revise_on_closed_task");
+    }
+    const versions = currentLines(events, prev.versions);
+    const longest = Math.max(0, ...versions.map((v) => v.number));
+    return apply(
+      {
+        ...decided,
+        phase: "working",
+        deadline_at: later(now, WORKING_WINDOW_MS),
+        versions,
+        ready_event_id: null,
+        accepted_event_id: null,
+        accepted_summary: null,
+        version_limit: longest + VERSIONS_BEFORE_ASKING,
+        versions_after_event_id: eventId,
+      },
+      "human_revise"
+    );
+  }
+
+  // The version the person read, even if it was replaced a moment earlier.
+  const targetId = decision.target_event_id ?? prev.ready_event_id;
+  const target =
+    prev.versions.find((v) => v.id === targetId) ??
+    events
+      .filter((ev) => ev.id === targetId && isUsableVersion(ev))
+      .map(describeLine)[0];
+  if (!target) {
+    return task.work
+      ? apply(acted, "accept_missing_target")
+      : unchanged(null, "accept_without_work");
+  }
+  const note = sanitizeNote(decision.note, 240);
+  return apply(
+    {
+      ...decided,
+      phase: "accepted",
+      steer: null,
+      ready_event_id: target.id,
+      accepted_event_id: target.id,
+      accepted_summary: truncateText(
+        note ? `${target.summary} — ${note}` : target.summary,
+        600
+      ),
+    },
+    "human_accept"
+  );
+}
+
+const later = (now: Date, ms: number) =>
+  new Date(now.getTime() + ms).toISOString();
+
+function newWork(task: ReconcileTaskRecord, now: Date): TaskWorkState {
   return {
-    notifyTitle: truncateText(`Decision needed: ${task.name}`, 200),
-    notifyBody: truncateText(
-      `Task #${task.id} (${task.name}) round ${round} needs a human decision: ${prompt}`,
-      1000
-    ),
-    notifyIdempotencyKey: `task-work-decision:${task.id}:r${round}`,
+    v: 2,
+    phase: "working",
+    phase_at: now.toISOString(),
+    deadline_at: later(now, WORKING_WINDOW_MS),
+    task_fp: task.task_fp,
+    versions: [],
+    steer: null,
+    ready_event_id: null,
+    accepted_event_id: null,
+    accepted_summary: null,
+    decision_prompt: null,
+    notified: false,
+    version_limit: VERSIONS_BEFORE_ASKING,
+    versions_after_event_id: 0,
+    reviews_after_event_id: 0,
+    acted_decision_id: null,
+    last_decision_event_id: 0,
   };
 }
 
-// ---------------------------------------------------------------------------
-// Pure Deterministic Planner
-// ---------------------------------------------------------------------------
-
+/**
+ * Assistants build on each other: each version replaces the one before it, so
+ * a task normally has one current version. It is ready once an assistant other
+ * than its author passes it. A person is asked only when that cannot settle it.
+ */
 export function planTaskWork(
   task: ReconcileTaskRecord,
   events: readonly ReconcileWorkEvent[],
   now: Date
 ): TaskWorkPlan {
-  const nowIso = now.toISOString();
-  const currentFp = task.task_fp;
-  const isClosed = CLOSED_TASK_STATUSES.includes(task.status);
-  const prevWork = task.work;
+  const prev = task.work;
+  const verified = findVerifiedDecision(task, events);
+  if (verified) return planDecision(task, events, now, verified);
 
-  // 1. Verified human decision takes priority.
-  const verifiedDecision = findVerifiedDecision(task, events);
-
-  if (verifiedDecision) {
-    const { decision, eventId: decEventId } = verifiedDecision;
-
-    // Stale expected_round: acknowledge without applying.
-    if (
-      decision.expected_round != null &&
-      (prevWork == null || decision.expected_round !== prevWork.round)
-    ) {
-      if (!prevWork) {
-        return {
-          changed: false,
-          nextWork: null,
-          needsNotify: false,
-          reason: "stale_decision_without_work",
-        };
-      }
-      return {
-        changed: true,
-        nextWork: {
-          ...prevWork,
-          acted_decision_id: decision.id,
-          last_decision_event_id: decEventId,
-        },
-        needsNotify: false,
-        reason: "stale_decision_acknowledged",
-      };
-    }
-
-    if (decision.action === "stop") {
-      const nextWork: TaskWorkState = prevWork
-        ? {
-            ...prevWork,
-            phase: "stopped",
-            phase_at: nowIso,
-            deadline_at: null,
-            task_fp: currentFp,
-            decision_prompt: null,
-            steer:
-              decision.note !== undefined && decision.note !== null
-                ? sanitizeNote(decision.note)
-                : (prevWork.steer ?? null),
-            acted_decision_id: decision.id,
-            last_decision_event_id: decEventId,
-          }
-        : {
-            v: WORK_VERSION,
-            round: 1,
-            auto_revise_used: false,
-            phase: "stopped",
-            phase_at: nowIso,
-            deadline_at: null,
-            task_fp: currentFp,
-            steer: sanitizeNote(decision.note),
-            acted_decision_id: decision.id,
-            last_decision_event_id: decEventId,
-            candidates: [],
-          };
-      return {
-        changed: true,
-        nextWork,
-        needsNotify: false,
-        reason: "human_stop",
-      };
-    }
-
-    if (decision.action === "retry") {
-      if (isClosed) {
-        if (!prevWork) {
-          return {
-            changed: false,
-            nextWork: null,
-            needsNotify: false,
-            reason: "retry_ignored_closed_task",
-          };
-        }
-        return {
-          changed: true,
-          nextWork: {
-            ...prevWork,
-            phase: "stopped",
-            phase_at: nowIso,
-            deadline_at: null,
-            task_fp: currentFp,
-            decision_prompt: null,
-            acted_decision_id: decision.id,
-            last_decision_event_id: decEventId,
-          },
-          needsNotify: false,
-          reason: "retry_stopped_closed_task",
-        };
-      }
-      const nextRound = (prevWork?.round ?? 0) + 1;
-      const nextWork: TaskWorkState = {
-        v: WORK_VERSION,
-        round: nextRound,
-        auto_revise_used: false,
-        phase: "collecting",
-        phase_at: nowIso,
-        deadline_at: new Date(
-          now.getTime() + COLLECTING_WINDOW_MS
-        ).toISOString(),
-        task_fp: currentFp,
-        steer: sanitizeNote(decision.note),
-        pinned_candidate_ids: [],
-        winner_event_id: null,
-        accepted_event_id: null,
-        accepted_summary: null,
-        decision_prompt: null,
-        acted_decision_id: decision.id,
-        last_decision_event_id: decEventId,
-        ...(prevWork?.notified_round != null
-          ? { notified_round: prevWork.notified_round }
-          : {}),
-        candidates: [],
-      };
-      return {
-        changed: true,
-        nextWork,
-        needsNotify: false,
-        reason: "human_retry",
-      };
-    }
-
-    if (decision.action === "accept") {
-      if (!prevWork) {
-        return {
-          changed: false,
-          nextWork: null,
-          needsNotify: false,
-          reason: "accept_ignored_no_work",
-        };
-      }
-      const targetId =
-        decision.target_event_id ?? prevWork.winner_event_id ?? null;
-      const roundCandidates = collectRoundCandidates(events, prevWork.round);
-      const chosenFromState = prevWork.candidates.find(
-        (c) => c.id === targetId
-      );
-      const chosenFromEvents = roundCandidates.find((c) => c.id === targetId);
-      const chosenSummary =
-        chosenFromState?.summary ?? chosenFromEvents?.summary ?? null;
-
-      if (targetId == null || !chosenSummary) {
-        return {
-          changed: true,
-          nextWork: {
-            ...prevWork,
-            acted_decision_id: decision.id,
-            last_decision_event_id: decEventId,
-          },
-          needsNotify: false,
-          reason: "accept_missing_target_acknowledged",
-        };
-      }
-
-      const note = sanitizeNote(decision.note, 240);
-      const acceptedSummary = truncateText(
-        note ? `${chosenSummary} — ${note}` : chosenSummary,
-        600
-      );
-
-      return {
-        changed: true,
-        nextWork: {
-          ...prevWork,
-          phase: "accepted",
-          phase_at: nowIso,
-          deadline_at: null,
-          task_fp: currentFp,
-          winner_event_id: targetId,
-          accepted_event_id: targetId,
-          accepted_summary: acceptedSummary,
-          decision_prompt: null,
-          acted_decision_id: decision.id,
-          last_decision_event_id: decEventId,
-        },
-        needsNotify: false,
-        reason: "human_accept",
-      };
-    }
+  if (prev?.phase === "accepted" || prev?.phase === "stopped") {
+    return unchanged(prev, `closed_${prev.phase}`);
   }
-
-  // 2. Closed task or edited task fingerprint invalidates active non-terminal work.
-  if (isClosed) {
-    if (
-      !prevWork ||
-      prevWork.phase === "accepted" ||
-      prevWork.phase === "stopped"
-    ) {
-      return {
-        changed: false,
-        nextWork: prevWork,
-        needsNotify: false,
-        reason: "task_closed_noop",
-      };
-    }
+  if (CLOSED_TASK_STATUSES.includes(task.status)) {
+    if (!prev) return unchanged(null, "task_closed");
     return {
       changed: true,
       nextWork: {
-        ...prevWork,
+        ...prev,
         phase: "stopped",
-        phase_at: nowIso,
+        phase_at: now.toISOString(),
         deadline_at: null,
-        task_fp: currentFp,
         decision_prompt: null,
       },
       needsNotify: false,
@@ -816,370 +596,146 @@ export function planTaskWork(
     };
   }
 
-  if (
-    prevWork &&
-    prevWork.task_fp !== currentFp &&
-    prevWork.phase !== "accepted" &&
-    prevWork.phase !== "stopped"
-  ) {
-    return {
-      changed: true,
-      nextWork: {
-        ...prevWork,
-        phase: "stopped",
-        phase_at: nowIso,
-        deadline_at: null,
-        task_fp: currentFp,
-        decision_prompt: null,
-      },
-      needsNotify: false,
-      reason: "task_edited_stopped",
-    };
-  }
-
-  // 3. Frozen/terminal phases never flip on late arrivals.
-  if (
-    prevWork &&
-    (prevWork.phase === "ready" ||
-      prevWork.phase === "accepted" ||
-      prevWork.phase === "paused" ||
-      prevWork.phase === "stopped")
-  ) {
-    return {
-      changed: false,
-      nextWork: prevWork,
-      needsNotify: false,
-      reason: `frozen_${prevWork.phase}`,
-    };
-  }
-
-  // 4. `needs_decision` expiry -> quiet `paused` (never auto-accept), or notify recovery.
-  if (prevWork && prevWork.phase === "needs_decision") {
-    const expired =
-      prevWork.deadline_at != null &&
-      now.getTime() >= Date.parse(prevWork.deadline_at);
-    if (expired) {
-      return {
-        changed: true,
-        nextWork: {
-          ...prevWork,
-          phase: "paused",
-          phase_at: nowIso,
-          deadline_at: null,
-        },
-        needsNotify: false,
-        reason: "needs_decision_expired_paused",
-      };
-    }
-    if (prevWork.notified_round !== prevWork.round) {
-      const prompt =
-        prevWork.decision_prompt ?? "Human decision required on task work.";
-      return {
-        changed: false,
-        nextWork: prevWork,
-        needsNotify: true,
-        ...buildDecisionNotification(task, prevWork.round, prompt),
-        reason: "needs_decision_notify_recovery",
-      };
-    }
-    return {
-      changed: false,
-      nextWork: prevWork,
-      needsNotify: false,
-      reason: "needs_decision_waiting",
-    };
-  }
-
-  // 5. Active phases: lazy-open (`null`), `collecting`, or `reviewing`.
-  const round = prevWork?.round ?? 1;
-  const roundCandidates = collectRoundCandidates(events, round);
-
-  // Lazy open on the first valid candidate for an eligible task.
-  let working: TaskWorkState;
-  if (!prevWork) {
+  const lines = currentLines(events, prev?.versions ?? []);
+  if (!prev) {
     if (!ELIGIBLE_PRIORITIES.includes(task.priority ?? "")) {
-      return {
-        changed: false,
-        nextWork: null,
-        needsNotify: false,
-        reason: "priority_not_eligible",
-      };
+      return unchanged(null, "priority_not_eligible");
     }
-    if (roundCandidates.length === 0) {
-      return {
-        changed: false,
-        nextWork: null,
-        needsNotify: false,
-        reason: "no_candidates",
-      };
-    }
-    working = {
-      v: WORK_VERSION,
-      round: 1,
-      auto_revise_used: false,
-      phase: "collecting",
-      phase_at: nowIso,
-      deadline_at: new Date(now.getTime() + COLLECTING_WINDOW_MS).toISOString(),
-      task_fp: currentFp,
-      steer: null,
-      candidates: [],
-    };
-  } else {
-    working = { ...prevWork };
+    if (lines.length === 0) return unchanged(null, "no_work");
   }
 
-  if (working.phase === "collecting") {
-    const collectingExpired =
-      working.deadline_at != null &&
-      now.getTime() >= Date.parse(working.deadline_at);
-
-    if (roundCandidates.length === 0 && collectingExpired) {
-      return {
-        changed: true,
-        nextWork: {
-          ...working,
-          phase: "paused",
-          phase_at: nowIso,
-          deadline_at: null,
-          candidates: [],
-        },
-        needsNotify: false,
-        reason: "collecting_empty_paused",
-      };
-    }
-
-    const shouldEnterReviewing =
-      roundCandidates.length >= MAX_CANDIDATES_CONVERGE ||
-      (collectingExpired && roundCandidates.length >= 1);
-
-    if (!shouldEnterReviewing) {
-      const visibleReviews = collectRoundReviews(
-        events,
-        round,
-        roundCandidates
-      );
-      const tallies = tallyCandidates(roundCandidates, visibleReviews);
-      const nextWork: TaskWorkState = {
-        ...working,
-        candidates: tallies.map((t) => t.summary),
-      };
-      const changed = !prevWork || !structuralEqual(prevWork, nextWork);
-      return {
-        changed,
-        nextWork,
-        needsNotify: false,
-        reason: prevWork ? "collecting_updated" : "collecting_opened",
-      };
-    }
-
-    // Pin candidate IDs on transition from collecting -> reviewing.
-    working = {
-      ...working,
-      phase: "reviewing",
-      phase_at: nowIso,
-      deadline_at: new Date(now.getTime() + REVIEWING_WINDOW_MS).toISOString(),
-      pinned_candidate_ids: roundCandidates.map((c) => c.id),
-    };
-  }
-
-  // `reviewing` phase: only pinned candidates participate.
-  const pinnedIds =
-    working.pinned_candidate_ids && working.pinned_candidate_ids.length > 0
-      ? working.pinned_candidate_ids
-      : roundCandidates.map((c) => c.id);
-  const pinnedSet = new Set(pinnedIds);
-  const pinnedCandidates = roundCandidates.filter((c) => pinnedSet.has(c.id));
-
-  const validReviews = collectRoundReviews(events, round, pinnedCandidates);
-  const tallies = tallyCandidates(pinnedCandidates, validReviews);
-  const candidateSummaries = tallies.map((t) => t.summary);
-
-  const reviewDeadlineReached =
-    working.deadline_at != null &&
-    now.getTime() >= Date.parse(working.deadline_at);
-
-  const needsDecisionReview = validReviews.find(
-    (r) => r.verdict === "needs_decision"
+  let work: TaskWorkState = prev ?? newWork(task, now);
+  const candidates = lines.filter((v) => v.id > work.versions_after_event_id);
+  const shown = candidates.length > 0 ? candidates : lines;
+  const hasNewVersion = shown.some(
+    (v) => !prev?.versions.some((known) => known.id === v.id)
   );
-  if (needsDecisionReview) {
-    const prompt = truncateText(needsDecisionReview.summary, 400);
-    const nextWork: TaskWorkState = {
-      ...working,
-      phase: "needs_decision",
-      phase_at: nowIso,
-      deadline_at: new Date(
-        now.getTime() + NEEDS_DECISION_WINDOW_MS
-      ).toISOString(),
-      decision_prompt: prompt,
-      pinned_candidate_ids: pinnedIds,
-      candidates: candidateSummaries,
-    };
-    return {
-      changed: true,
-      nextWork,
-      needsNotify: nextWork.notified_round !== round,
-      ...buildDecisionNotification(task, round, prompt),
-      reason: "review_needs_decision",
+  const taskEdited = work.task_fp !== task.task_fp;
+  if (taskEdited) {
+    const reviewIds = events
+      .filter((ev) => ev.semantic_type === "work.review")
+      .map((ev) => ev.id);
+    work = {
+      ...work,
+      task_fp: task.task_fp,
+      reviews_after_event_id: Math.max(
+        work.reviews_after_event_id,
+        ...reviewIds
+      ),
     };
   }
 
-  const allPinnedReviewed =
-    tallies.length > 0 &&
-    tallies.every((t) => t.pass + t.revise + t.needsDecision > 0);
+  const reviewed = shown.map((v) =>
+    applyReviews(v, events, work.reviews_after_event_id)
+  );
+  work = { ...work, versions: reviewed.map((r) => r.version) };
 
-  if (allPinnedReviewed || reviewDeadlineReached) {
-    // Clean passing candidates: >= 1 independent verified pass and 0 revise/needs_decision.
-    const cleanPassing = tallies
-      .filter((t) => t.pass >= 1 && t.revise === 0 && t.needsDecision === 0)
-      .sort((a, b) => {
-        if (b.pass !== a.pass) return b.pass - a.pass;
-        if (b.bestScore !== a.bestScore) return b.bestScore - a.bestScore;
-        return a.candidate.id - b.candidate.id;
-      });
+  const moveTo = (
+    phase: WorkPhase,
+    reason: string,
+    fields: Partial<TaskWorkState> = {}
+  ): TaskWorkPlan => ({
+    changed: true,
+    nextWork: {
+      ...work,
+      phase,
+      phase_at: now.toISOString(),
+      deadline_at: null,
+      ready_event_id: null,
+      decision_prompt: null,
+      ...fields,
+    },
+    needsNotify: phase === "needs_decision",
+    reason,
+  });
+  const ask = (prompt: string, reason: string) =>
+    moveTo("needs_decision", reason, {
+      deadline_at: later(now, NEEDS_DECISION_WINDOW_MS),
+      decision_prompt: truncateText(prompt, 400),
+      notified: false,
+    });
+  const expired =
+    work.deadline_at !== null && now.getTime() >= Date.parse(work.deadline_at);
 
-    if (cleanPassing.length > 0) {
-      const winner = cleanPassing[0];
-      const nextWork: TaskWorkState = {
-        ...working,
-        phase: "ready",
-        phase_at: nowIso,
-        deadline_at: null,
-        winner_event_id: winner.candidate.id,
-        decision_prompt: null,
-        pinned_candidate_ids: pinnedIds,
-        candidates: candidateSummaries,
-      };
-      return {
-        changed: true,
-        nextWork,
-        needsNotify: false,
-        reason: "review_converged_ready",
-      };
-    }
+  // A person's question stays open: newer versions show up, but only the
+  // person (or a day of silence) closes it.
+  if (work.phase === "needs_decision") {
+    if (expired) return moveTo("paused", "decision_expired");
+    return {
+      changed: !structuralEqual(prev, work),
+      nextWork: work,
+      needsNotify: !work.notified,
+      reason: "decision_waiting",
+    };
+  }
 
-    const hasAnyPass = tallies.some((t) => t.pass > 0);
-    const firstRevise = validReviews.find((r) => r.verdict === "revise");
+  // Paused work wakes up, and ready work reopens, when someone builds on it.
+  // An edited task also needs ready work checked again.
+  if (work.phase === "paused" && !hasNewVersion) {
+    return unchanged(prev, "paused");
+  }
+  if (work.phase === "ready" && !hasNewVersion && !taskEdited) {
+    return unchanged(prev, "ready");
+  }
 
-    // Conflicting verdicts (pass + revise on same candidate, no clean winner).
-    if (hasAnyPass && firstRevise) {
-      const prompt = truncateText(
-        `Conflicting reviews: ${firstRevise.summary}`,
-        400
-      );
-      const nextWork: TaskWorkState = {
-        ...working,
-        phase: "needs_decision",
-        phase_at: nowIso,
-        deadline_at: new Date(
-          now.getTime() + NEEDS_DECISION_WINDOW_MS
-        ).toISOString(),
-        decision_prompt: prompt,
-        pinned_candidate_ids: pinnedIds,
-        candidates: candidateSummaries,
-      };
-      return {
-        changed: true,
-        nextWork,
-        needsNotify: nextWork.notified_round !== round,
-        ...buildDecisionNotification(task, round, prompt),
-        reason: "review_conflict_needs_decision",
-      };
-    }
+  const eligible = reviewed.filter((r) =>
+    candidates.some((v) => v.id === r.version.id)
+  );
+  const passed = eligible.filter(
+    (r) => r.version.pass > 0 && !r.reviseSummary && !r.decisionSummary
+  );
+  const moved = work.phase !== "working" || hasNewVersion || taskEdited;
+  const timedOut = expired && !moved;
+  const settled =
+    timedOut || eligible.every((r) => r.version.reviewers.length > 0);
 
-    // Pure revise without a clean winner.
-    if (firstRevise) {
-      if (!working.auto_revise_used) {
-        const nextRound = round + 1;
-        const nextWork: TaskWorkState = {
-          ...working,
-          round: nextRound,
-          auto_revise_used: true,
-          phase: "collecting",
-          phase_at: nowIso,
-          deadline_at: new Date(
-            now.getTime() + COLLECTING_WINDOW_MS
-          ).toISOString(),
-          steer: truncateText(firstRevise.summary, 600),
-          pinned_candidate_ids: [],
-          winner_event_id: null,
-          decision_prompt: null,
-          candidates: [],
-        };
-        return {
-          changed: true,
-          nextWork,
-          needsNotify: false,
-          reason: "review_auto_revise",
-        };
+  const question = eligible.find((r) => r.decisionSummary)?.decisionSummary;
+  if (question) return ask(question, "reviewer_asked");
+  if (settled && passed.length === 1) {
+    return moveTo("ready", "passed", { ready_event_id: passed[0].version.id });
+  }
+  if (settled && passed.length > 1) {
+    return ask(
+      "Assistants took different approaches and more than one passed review. Pick one.",
+      "several_passed"
+    );
+  }
+  if (eligible.some((r) => r.version.number >= work.version_limit)) {
+    return ask(
+      "Assistants keep replacing each other's work without agreeing. Accept it, say what to change, or stop.",
+      "too_many_versions"
+    );
+  }
+  if (timedOut) {
+    if (eligible.length === 0) return moveTo("paused", "no_work_paused");
+    const objection = eligible.find((r) => r.reviseSummary)?.reviseSummary;
+    return objection
+      ? ask(
+          `Changes were asked for and nobody made them: ${objection}`,
+          "revise_expired"
+        )
+      : ask("Nobody else has checked this work yet.", "review_expired");
+  }
+
+  const nextWork: TaskWorkState = moved
+    ? {
+        ...work,
+        phase: "working",
+        phase_at: work.phase === "working" ? work.phase_at : now.toISOString(),
+        deadline_at: later(now, WORKING_WINDOW_MS),
+        ready_event_id: null,
       }
-
-      const prompt = truncateText(
-        `Revision requested after auto-revise: ${firstRevise.summary}`,
-        400
-      );
-      const nextWork: TaskWorkState = {
-        ...working,
-        phase: "needs_decision",
-        phase_at: nowIso,
-        deadline_at: new Date(
-          now.getTime() + NEEDS_DECISION_WINDOW_MS
-        ).toISOString(),
-        decision_prompt: prompt,
-        pinned_candidate_ids: pinnedIds,
-        candidates: candidateSummaries,
-      };
-      return {
-        changed: true,
-        nextWork,
-        needsNotify: nextWork.notified_round !== round,
-        ...buildDecisionNotification(task, round, prompt),
-        reason: "review_revise_exhausted_needs_decision",
-      };
-    }
-
-    // Review deadline expired with zero verified independent reviews.
-    const prompt =
-      "Review window expired without an independent review. Review candidates and accept, retry, or stop.";
-    const nextWork: TaskWorkState = {
-      ...working,
-      phase: "needs_decision",
-      phase_at: nowIso,
-      deadline_at: new Date(
-        now.getTime() + NEEDS_DECISION_WINDOW_MS
-      ).toISOString(),
-      decision_prompt: prompt,
-      pinned_candidate_ids: pinnedIds,
-      candidates: candidateSummaries,
-    };
-    return {
-      changed: true,
-      nextWork,
-      needsNotify: nextWork.notified_round !== round,
-      ...buildDecisionNotification(task, round, prompt),
-      reason: "review_expired_needs_decision",
-    };
-  }
-
-  // Still reviewing: persist updated tallies or initial transition to reviewing.
-  const nextWork: TaskWorkState = {
-    ...working,
-    pinned_candidate_ids: pinnedIds,
-    candidates: candidateSummaries,
-  };
-  const changed = !prevWork || !structuralEqual(prevWork, nextWork);
+    : work;
   return {
-    changed,
+    changed: !structuralEqual(prev, nextWork),
     nextWork,
     needsNotify: false,
-    reason:
-      prevWork?.phase === "reviewing"
-        ? "reviewing_updated"
-        : "reviewing_entered",
+    reason: prev ? "working" : "opened",
   };
 }
 
 // ---------------------------------------------------------------------------
-// Reaction Entrypoint (Bounded Backlog, Batched Queries, CAS, Crash Recovery)
+// Entrypoint: bounded backlog, batched reads, compare-and-swap writes
 // ---------------------------------------------------------------------------
 
 interface TaskQueryRow {
@@ -1198,6 +754,17 @@ interface EventQueryRow {
   metadata: Record<string, unknown> | string | null;
   client_id: string | null;
   created_by: string | null;
+  supersedes_event_id: number | string | null;
+}
+
+interface KnowledgeRow {
+  id: number;
+  entity_ids: number[];
+  semantic_type: string;
+  payload_text: string | null;
+  metadata: Record<string, unknown> | null;
+  client_name: string | null;
+  supersedes_event_id: number | null;
 }
 
 function sqlLiteral(value: string): string {
@@ -1234,14 +801,25 @@ function observedNow(ctx: ReactionContext): Date {
 const sqlList = (values: readonly string[]) =>
   values.map(sqlLiteral).join(", ");
 
-const TASK_FP_SQL = `md5(concat_ws(chr(31), e.name, COALESCE(e.metadata->>'status', ''),
+const TASK_FP_SQL = `md5(concat_ws(chr(31), e.name,
   COALESCE(e.metadata->>'summary', ''), COALESCE(e.metadata->>'acceptance', '')))`;
+
+/** A current version the task does not show yet. */
+const NEW_VERSION_SQL = `EXISTS (
+  SELECT 1 FROM events ev
+  WHERE ev.entity_ids @> ARRAY[e.id]::bigint[]
+    AND ev.semantic_type = 'work.version'
+    AND NOT COALESCE(
+      e.metadata->'work'->'versions' @> jsonb_build_array(jsonb_build_object('id', ev.id)),
+      false
+    )
+)`;
 
 /**
  * Every task that might need a write. The planner decides which do, so this
  * stays broad, and the order is random: a task that matches but can never
- * progress (an inadmissible candidate, an untrusted decision) must not hold a
- * place in every run.
+ * progress (an unusable version, an untrusted decision) must not hold a place
+ * in every run.
  */
 const TASKS_SQL = `
   SELECT e.id, e.name, e.metadata, ${TASK_FP_SQL} AS task_fp
@@ -1249,21 +827,21 @@ const TASKS_SQL = `
   WHERE e.entity_type = 'task'
     AND e.deleted_at IS NULL
     AND (
-      e.metadata->'work'->>'phase' IN ('collecting', 'reviewing', 'needs_decision')
+      e.metadata->'work'->>'phase' IN ('working', 'needs_decision')
       OR e.metadata->'work_decision'->>'id' <> COALESCE(e.metadata->'work'->>'acted_decision_id', '')
       OR (
-        e.metadata->'work'->>'phase' IN ('ready', 'paused')
+        e.metadata->'work'->>'phase' = 'ready'
         AND e.metadata->'work'->>'task_fp' IS DISTINCT FROM ${TASK_FP_SQL}
+      )
+      OR (
+        e.metadata->'work'->>'phase' IN ('ready', 'paused')
+        AND (e.metadata->>'status' IN (${sqlList(CLOSED_TASK_STATUSES)}) OR ${NEW_VERSION_SQL})
       )
       OR (
         e.metadata->'work'->>'phase' IS NULL
         AND e.metadata->>'priority' IN (${sqlList(ELIGIBLE_PRIORITIES)})
         AND e.metadata->>'status' NOT IN (${sqlList(CLOSED_TASK_STATUSES)})
-        AND EXISTS (
-          SELECT 1 FROM events ev
-          WHERE ev.entity_ids @> ARRAY[e.id]::bigint[]
-            AND ev.semantic_type = 'work.candidate'
-        )
+        AND ${NEW_VERSION_SQL}
       )
     )
   ORDER BY random()
@@ -1271,30 +849,28 @@ const TASKS_SQL = `
 `;
 
 /**
- * The current round's candidates and reviews plus the receipt of the named
- * decision, for all tasks in one read. The per-caller bound keeps one busy
- * caller or task from crowding out the others.
+ * Current versions, reviews and the receipt of the named decision, for all
+ * tasks in one read. Replaced versions are not in `events` here. The
+ * per-caller bound keeps one busy caller or task from crowding out the others.
  */
 function eventsSql(tasks: readonly ReconcileTaskRecord[]): string {
   const targets = tasks
     .map(
       (task) =>
-        `(${task.id}::bigint, ${task.work?.round ?? 1}, ${sqlLiteral(task.work_decision?.id ?? "")})`
+        `(${task.id}::bigint, ${sqlLiteral(task.work_decision?.id ?? "")})`
     )
     .join(", ");
   return `
     SELECT * FROM (
       SELECT t.task_id, ev.id, ev.semantic_type, ev.origin_type, ev.payload_text,
-        ev.metadata, ev.client_id, ev.created_by,
+        ev.metadata, ev.client_id, ev.created_by, ev.supersedes_event_id,
         row_number() OVER (
-          PARTITION BY t.task_id, ev.semantic_type, ev.client_id ORDER BY ev.id
+          PARTITION BY t.task_id, ev.semantic_type, ev.client_id ORDER BY ev.id DESC
         ) AS caller_rank
-      FROM (VALUES ${targets}) AS t(task_id, round, decision_id)
+      FROM (VALUES ${targets}) AS t(task_id, decision_id)
       JOIN events ev ON ev.entity_ids @> ARRAY[t.task_id]
-      WHERE (
-          ev.semantic_type IN ('work.candidate', 'work.review')
-          AND ev.metadata->>'round' = t.round::text
-        ) OR (
+      WHERE ev.semantic_type IN ('work.version', 'work.review')
+        OR (
           ev.semantic_type = 'work.decision'
           AND ev.origin_type = 'view_interaction'
           AND ev.metadata->'value'->'set'->'work_decision'->>'id' = t.decision_id
@@ -1305,31 +881,117 @@ function eventsSql(tasks: readonly ReconcileTaskRecord[]): string {
   `;
 }
 
-async function resolveClientNames(
+/** Reads events by id. Each id also returns every version it replaced. */
+async function readWithHistory(
   client: ReactionClient,
-  rows: readonly EventQueryRow[]
-): Promise<Map<string, string>> {
-  const sampleEvents = new Map<string, number>();
-  for (const row of rows) {
-    if (row.client_id) sampleEvents.set(row.client_id, Number(row.id));
-  }
-  const clientByEvent = new Map(
-    [...sampleEvents].map(([clientId, eventId]) => [eventId, clientId])
-  );
-  const names = new Map<string, string>();
-  const ids = [...clientByEvent.keys()];
-  for (let i = 0; i < ids.length; i += 50) {
-    const chunk = ids.slice(i, i + 50);
-    const res = (await client.knowledge.read({
-      content_ids: chunk,
-      limit: chunk.length,
-    })) as { content?: Array<{ id: number; client_name?: string | null }> };
-    for (const item of res.content ?? []) {
-      const clientId = clientByEvent.get(Number(item.id));
-      if (clientId && item.client_name) names.set(clientId, item.client_name);
+  ids: readonly number[]
+): Promise<Map<number, KnowledgeRow>> {
+  const rows = new Map<number, KnowledgeRow>();
+  for (let i = 0; i < ids.length; i += READ_IDS) {
+    const content_ids = ids.slice(i, i + READ_IDS);
+    for (let page = 0; page < READ_PAGES_PER_CHUNK; page++) {
+      const res = (await client.knowledge.read({
+        content_ids,
+        limit: READ_PAGE,
+        offset: page * READ_PAGE,
+      })) as unknown as {
+        content?: KnowledgeRow[];
+        page?: { has_more?: boolean };
+      };
+      for (const row of res.content ?? []) rows.set(Number(row.id), row);
+      if (!res.page?.has_more) break;
     }
   }
-  return names;
+  return rows;
+}
+
+const toWorkEvent = (row: KnowledgeRow): ReconcileWorkEvent => ({
+  id: Number(row.id),
+  semantic_type: row.semantic_type as ReconcileWorkEvent["semantic_type"],
+  origin_type: null,
+  payload_text: row.payload_text,
+  metadata: row.metadata,
+  client_id: null,
+  client_name: row.client_name,
+  created_by: null,
+});
+
+/** The versions `id` replaced, oldest first, as far as they were read. */
+function historyOf(
+  id: number,
+  rows: ReadonlyMap<number, KnowledgeRow>
+): ReconcileWorkEvent[] {
+  const history: ReconcileWorkEvent[] = [];
+  let previous = rows.get(rows.get(id)?.supersedes_event_id ?? 0);
+  while (previous) {
+    history.unshift(toWorkEvent(previous));
+    previous = rows.get(previous.supersedes_event_id ?? 0);
+  }
+  return history;
+}
+
+async function loadEvents(
+  client: ReactionClient,
+  tasks: readonly ReconcileTaskRecord[]
+): Promise<Map<number, ReconcileWorkEvent[]>> {
+  const queried = (await client.query(eventsSql(tasks))) as EventQueryRow[];
+  const taskById = new Map(tasks.map((task) => [task.id, task]));
+  const isKnown = (taskId: number, eventId: number) =>
+    taskById.get(taskId)?.work?.versions.some((v) => v.id === eventId) ?? false;
+
+  // One event per app names it; replacements not shown yet need their history;
+  // an accepted version may have been replaced since the person read it.
+  const sampleByClient = new Map<string, number>();
+  const ids = new Set<number>();
+  for (const row of queried) {
+    if (row.client_id) sampleByClient.set(row.client_id, Number(row.id));
+    if (
+      row.semantic_type === "work.version" &&
+      row.supersedes_event_id !== null &&
+      !isKnown(Number(row.task_id), Number(row.id))
+    ) {
+      ids.add(Number(row.id));
+    }
+  }
+  for (const id of sampleByClient.values()) ids.add(id);
+  for (const { id, work_decision } of tasks) {
+    const target = work_decision?.target_event_id;
+    if (target && !isKnown(id, target)) ids.add(target);
+  }
+  const rows = await readWithHistory(client, [...ids]);
+
+  const byTask = new Map<number, ReconcileWorkEvent[]>(
+    tasks.map((task) => [task.id, []])
+  );
+  for (const row of queried) {
+    const id = Number(row.id);
+    byTask.get(Number(row.task_id))?.push({
+      id,
+      semantic_type: row.semantic_type,
+      origin_type: row.origin_type,
+      payload_text: row.payload_text,
+      metadata: parseJsonField(row.metadata),
+      client_id: row.client_id,
+      client_name: row.client_id
+        ? rows.get(sampleByClient.get(row.client_id) ?? 0)?.client_name
+        : null,
+      created_by: row.created_by,
+      ...(row.semantic_type === "work.version"
+        ? { history: historyOf(id, rows) }
+        : {}),
+    });
+  }
+  for (const { id: taskId, work_decision } of tasks) {
+    const events = byTask.get(taskId) ?? [];
+    const target = rows.get(work_decision?.target_event_id ?? 0);
+    if (
+      target?.entity_ids.map(Number).includes(taskId) &&
+      !events.some((ev) => ev.id === Number(target.id))
+    ) {
+      events.push({ ...toWorkEvent(target), replaced: true });
+    }
+  }
+  return byTask;
 }
 
 export default async function reconcileTaskWork(
@@ -1364,24 +1026,7 @@ export default async function reconcileTaskWork(
     };
   });
 
-  const eventRows = (await client.query(eventsSql(tasks))) as EventQueryRow[];
-  const clientNames = await resolveClientNames(client, eventRows);
-  const eventsByTask = new Map<number, ReconcileWorkEvent[]>();
-  for (const row of eventRows) {
-    const taskId = Number(row.task_id);
-    const list = eventsByTask.get(taskId) ?? [];
-    list.push({
-      id: Number(row.id),
-      semantic_type: row.semantic_type,
-      origin_type: row.origin_type,
-      payload_text: row.payload_text,
-      metadata: parseJsonField(row.metadata),
-      client_id: row.client_id,
-      client_name: row.client_id ? clientNames.get(row.client_id) : null,
-      created_by: row.created_by,
-    });
-    eventsByTask.set(taskId, list);
-  }
+  const eventsByTask = await loadEvents(client, tasks);
 
   const appliesDecision = ({
     task,
@@ -1390,7 +1035,8 @@ export default async function reconcileTaskWork(
     task: ReconcileTaskRecord;
     plan: TaskWorkPlan;
   }) =>
-    plan.nextWork?.last_decision_event_id !== task.work?.last_decision_event_id;
+    (plan.nextWork?.last_decision_event_id ?? 0) !==
+    (task.work?.last_decision_event_id ?? 0);
   // People's decisions first; the rest waits for the next run past the limit.
   const due = tasks
     .map((task) => ({
@@ -1428,22 +1074,18 @@ export default async function reconcileTaskWork(
         if (!(await writeWork(task, task.work, work))) continue;
         totals.updated++;
       }
-      if (
-        plan.needsNotify &&
-        plan.notifyTitle &&
-        plan.notifyBody &&
-        plan.notifyIdempotencyKey
-      ) {
+      if (plan.needsNotify) {
         const { entity } = await client.entities.get({ entity_id: task.id });
         await client.notifications.send({
-          title: plan.notifyTitle,
-          body: plan.notifyBody,
+          title: truncateText(`Decision needed: ${task.name}`, 200),
+          body: work.decision_prompt ?? "Assistants need your decision.",
           recipients: "admins",
           resource_url: entity.view_url,
-          idempotency_key: plan.notifyIdempotencyKey,
+          // One per question, also when a crash makes a later run send it.
+          idempotency_key: `task-work-decision:${task.id}:${work.phase_at}`,
         });
         totals.notified++;
-        await writeWork(task, work, { ...work, notified_round: work.round });
+        await writeWork(task, work, { ...work, notified: true });
       }
     } catch (err) {
       totals.errors++;

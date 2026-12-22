@@ -1,22 +1,22 @@
 import { describe, expect, test } from "bun:test";
 import taskWorkRules from "../task-work.rules.ts";
 import {
-  COLLECTING_WINDOW_MS,
   NEEDS_DECISION_WINDOW_MS,
   planTaskWork,
-  REVIEWING_WINDOW_MS,
   type ReconcileTaskRecord,
   type ReconcileWorkEvent,
   type TaskWorkDecision,
-  type TaskWorkState,
+  type TaskWorkPlan,
+  VERSIONS_BEFORE_ASKING,
   validateWorkPayload,
-  WORK_VERSION,
+  WORKING_WINDOW_MS,
 } from "../work-reconciler.reaction.ts";
 
 const VALID_BODY =
   "Investigated the indexing regression across three recent worker runs and verified the exact SQL plan change causing the latency spike. Proposed patch isolates the batch read without changing public APIs.";
 
 const T0 = new Date("2026-04-01T10:00:00.000Z");
+const after = (ms: number) => new Date(T0.getTime() + ms);
 
 function makeTask(
   overrides: Partial<ReconcileTaskRecord> = {}
@@ -33,71 +33,50 @@ function makeTask(
   };
 }
 
-function makeCandidate(
+/** `history` is what this version replaced, oldest first. */
+function version(
   id: number,
-  clientId: string | null,
-  clientName: string | null,
-  overrides: Partial<ReconcileWorkEvent> & {
-    round?: number;
-    kind?: "analysis" | "research" | "draft";
-    summary?: string;
-    confidence?: "verified" | "hypothesis";
-  } = {}
+  app: string | null,
+  history: ReconcileWorkEvent[] = [],
+  body = VALID_BODY
 ): ReconcileWorkEvent {
-  const {
-    round = 1,
-    kind = "analysis",
-    summary = `Candidate #${id} summary`,
-    confidence = "verified",
-    ...rest
-  } = overrides;
   return {
     id,
-    semantic_type: "work.candidate",
-    origin_type: "api",
-    payload_text: VALID_BODY,
-    metadata: { round, kind, summary, confidence },
-    client_id: clientId,
-    client_name: clientName,
+    semantic_type: "work.version",
+    origin_type: null,
+    payload_text: body,
+    metadata: {
+      kind: "analysis",
+      summary: `Version ${id}`,
+      confidence: "verified",
+    },
+    client_id: app && `client-${app}`,
+    client_name: app,
     created_by: "user_1",
-    ...rest,
+    history,
   };
 }
 
-function makeReview(
+function review(
   id: number,
-  targetEventId: number,
-  clientId: string | null,
-  clientName: string | null,
+  target: number,
+  app: string | null,
   verdict: "pass" | "revise" | "needs_decision",
-  overrides: Partial<ReconcileWorkEvent> & {
-    round?: number;
-    score?: number;
-    summary?: string;
-  } = {}
+  clientId = app && `client-${app}`
 ): ReconcileWorkEvent {
-  const {
-    round = 1,
-    score = 0.9,
-    summary = `Review #${id} (${verdict})`,
-    ...rest
-  } = overrides;
   return {
     id,
     semantic_type: "work.review",
-    origin_type: "api",
+    origin_type: null,
     payload_text: VALID_BODY,
     metadata: {
-      round,
-      target_event_id: targetEventId,
+      target_event_id: target,
       verdict,
-      score,
-      summary,
+      summary: `Review ${id}: ${verdict}`,
     },
     client_id: clientId,
-    client_name: clientName,
+    client_name: app,
     created_by: "user_1",
-    ...rest,
   };
 }
 
@@ -158,7 +137,7 @@ function makeDecisionEvent(
   };
 }
 
-describe("work-reconciler pure planning and hygiene", () => {
+describe("task work planning", () => {
   test("content hygiene rejects short/long payloads, secrets, control chars, and bidi overrides", () => {
     expect(validateWorkPayload(VALID_BODY).ok).toBe(true);
     expect(validateWorkPayload("too short").ok).toBe(false);
@@ -179,269 +158,275 @@ describe("work-reconciler pure planning and hygiene", () => {
     expect(validateWorkPayload(`${VALID_BODY}\u202Ebidi`).ok).toBe(false);
   });
 
-  test("lazy opens round 1, pins candidates at 3 or deadline, and converges deterministically", () => {
-    const task = makeTask();
-    const c1 = makeCandidate(10, "cli_a", "Claude Code", { summary: "Plan A" });
-    const c2 = makeCandidate(11, "cli_b", "Codex CLI", { summary: "Plan B" });
+  test("assistants build on one version until someone other than its author passes it", () => {
+    const v1 = version(10, "Claude Code");
+    const opened = planTaskWork(makeTask(), [v1], T0).nextWork;
+    expect(opened?.phase).toBe("working");
 
-    // 2 candidates before deadline -> stays collecting.
-    const step1 = planTaskWork(task, [c1, c2], T0);
-    expect(step1.changed).toBe(true);
-    expect(step1.nextWork).toMatchObject({
-      v: WORK_VERSION,
-      round: 1,
-      auto_revise_used: false,
-      phase: "collecting",
-      deadline_at: new Date(T0.getTime() + COLLECTING_WINDOW_MS).toISOString(),
-    });
-    expect(step1.nextWork?.candidates).toHaveLength(2);
-
-    // Collecting deadline expires -> transitions to reviewing with pinned_candidate_ids.
-    const tAfterCollect = new Date(T0.getTime() + COLLECTING_WINDOW_MS);
-    const step2 = planTaskWork(
-      makeTask({ work: step1.nextWork }),
-      [c1, c2],
-      tAfterCollect
-    );
-    expect(step2.nextWork?.phase).toBe("reviewing");
-    expect(step2.nextWork?.pinned_candidate_ids).toEqual([10, 11]);
-    expect(step2.nextWork?.deadline_at).toBe(
-      new Date(tAfterCollect.getTime() + REVIEWING_WINDOW_MS).toISOString()
-    );
-
-    // Late candidate during reviewing is NOT pinned, and a review targeting it is ignored.
-    const c3Late = makeCandidate(12, "cli_c", "Gemini CLI", {
-      summary: "Late C",
-    });
-    const rLate = makeReview(20, 12, "cli_a", "Claude Code", "pass", {
-      score: 1,
-    });
-    // Self-review (same client_id) and same normalized name across another client_id are rejected.
-    const rSelfId = makeReview(21, 10, "cli_a", "Claude Code", "pass", {
-      score: 1,
-    });
-    const rSelfName = makeReview(
-      22,
-      10,
-      "cli_a_dup",
-      "  claude   code! ",
-      "pass",
-      { score: 1 }
-    );
-    // PAT (client_id = null) review is excluded from independent review.
-    const rPat = makeReview(23, 10, null, null, "pass", { score: 1 });
-    // Wrong-round review is quarantined.
-    const rWrongRound = makeReview(24, 10, "cli_b", "Codex CLI", "pass", {
-      round: 2,
-      score: 1,
-    });
-
-    const step3 = planTaskWork(
-      makeTask({ work: step2.nextWork }),
-      [c1, c2, c3Late, rLate, rSelfId, rSelfName, rPat, rWrongRound],
-      new Date(tAfterCollect.getTime() + 60_000)
-    );
-    expect(step3.nextWork?.phase).toBe("reviewing");
-    expect(step3.nextWork?.candidates.map((c) => c.pass)).toEqual([0, 0]);
-
-    // Independent verified reviews arrive for both pinned candidates; higher score wins deterministically.
-    const r1 = makeReview(25, 10, "cli_b", "Codex CLI", "pass", { score: 0.8 });
-    const r2 = makeReview(26, 11, "cli_a", "Claude Code", "pass", {
-      score: 0.95,
-    });
-    const step4 = planTaskWork(
-      makeTask({ work: step2.nextWork }),
-      [c1, c2, r1, r2],
-      new Date(tAfterCollect.getTime() + 120_000)
-    );
-    expect(step4.nextWork?.phase).toBe("ready");
-    expect(step4.nextWork?.winner_event_id).toBe(11);
-    expect(step4.nextWork?.deadline_at).toBeNull();
-
-    // Late revise after ready NEVER flips ready.
-    const rLateRevise = makeReview(27, 11, "cli_c", "Gemini CLI", "revise");
-    const step5 = planTaskWork(
-      makeTask({ work: step4.nextWork }),
-      [c1, c2, r1, r2, rLateRevise],
-      new Date(tAfterCollect.getTime() + 180_000)
-    );
-    expect(step5.changed).toBe(false);
-    expect(step5.nextWork?.phase).toBe("ready");
-    expect(step5.nextWork?.winner_event_id).toBe(11);
-  });
-
-  test("auto-revise triggers at most once per retry, then escalates to needs_decision and expires to paused", () => {
-    const c1 = makeCandidate(10, "cli_a", "Claude Code");
-    const reviewingWork: TaskWorkState = {
-      v: 2,
-      round: 1,
-      auto_revise_used: false,
-      phase: "reviewing",
-      phase_at: T0.toISOString(),
-      deadline_at: new Date(T0.getTime() + REVIEWING_WINDOW_MS).toISOString(),
-      task_fp: "fp-1",
-      pinned_candidate_ids: [10],
-      candidates: [],
-    };
-    const revise1 = makeReview(11, 10, "cli_b", "Codex CLI", "revise", {
-      summary: "Add retry bounds for empty queues",
-    });
-
-    const autoRevised = planTaskWork(
-      makeTask({ work: reviewingWork }),
-      [c1, revise1],
-      new Date(T0.getTime() + 60_000)
-    );
-    expect(autoRevised.nextWork).toMatchObject({
-      round: 2,
-      auto_revise_used: true,
-      phase: "collecting",
-      steer: "Add retry bounds for empty queues",
-    });
-
-    // Round 2 revised again -> needs_decision with deduplicated notification key.
-    const c2 = makeCandidate(20, "cli_a", "Claude Code", { round: 2 });
-    const reviewingR2: TaskWorkState = {
-      ...autoRevised.nextWork!,
-      phase: "reviewing",
-      pinned_candidate_ids: [20],
-      deadline_at: new Date(
-        T0.getTime() + 2 * REVIEWING_WINDOW_MS
-      ).toISOString(),
-    };
-    const revise2 = makeReview(21, 20, "cli_b", "Codex CLI", "revise", {
-      round: 2,
-      summary: "Still disagrees on failure policy",
-    });
-    const tR2 = new Date(T0.getTime() + 90_000);
-    const escalated = planTaskWork(
-      makeTask({ work: reviewingR2 }),
-      [c1, revise1, c2, revise2],
-      tR2
-    );
-    expect(escalated.nextWork?.phase).toBe("needs_decision");
-    expect(escalated.nextWork?.deadline_at).toBe(
-      new Date(tR2.getTime() + NEEDS_DECISION_WINDOW_MS).toISOString()
-    );
-    expect(escalated.needsNotify).toBe(true);
-    expect(escalated.notifyIdempotencyKey).toBe("task-work-decision:42:r2");
-
-    // Expiry of needs_decision -> quiet paused (never auto-accept).
-    const tExpired = new Date(tR2.getTime() + NEEDS_DECISION_WINDOW_MS);
-    const paused = planTaskWork(
-      makeTask({ work: { ...escalated.nextWork!, notified_round: 2 } }),
-      [c1, revise1, c2, revise2],
-      tExpired
-    );
-    expect(paused.nextWork?.phase).toBe("paused");
-    expect(paused.nextWork?.accepted_event_id ?? null).toBeNull();
-    expect(paused.needsNotify).toBe(false);
-  });
-
-  test("honors verified human decisions (Web + allowlisted CLI), rejects forged/pending/third-party, and handles stale expected_round", () => {
-    const readyWork: TaskWorkState = {
-      v: 2,
-      round: 2,
-      auto_revise_used: true,
-      phase: "ready",
-      phase_at: T0.toISOString(),
-      deadline_at: null,
-      task_fp: "fp-1",
-      winner_event_id: 50,
-      candidates: [
+    // Codex improves it. A pass of the old version says nothing about the new one.
+    const v2 = version(12, "Codex CLI", [v1]);
+    const improved = planTaskWork(
+      makeTask({ work: opened }),
+      [v2, review(11, 10, "Gemini CLI", "pass")],
+      after(60_000)
+    ).nextWork;
+    expect(improved).toMatchObject({
+      phase: "working",
+      deadline_at: after(60_000 + WORKING_WINDOW_MS).toISOString(),
+      versions: [
         {
-          id: 50,
-          actor: "client:cli_a",
-          actor_name: "Claude Code",
-          kind: "analysis",
-          summary: "Winner summary",
-          pass: 1,
-          revise: 0,
-          reviewers: ["client:cli_b"],
+          id: 12,
+          number: 2,
+          author: "Codex CLI",
+          contributors: ["Claude Code", "Codex CLI"],
+          pass: 0,
         },
       ],
-    };
+    });
 
-    const decision: TaskWorkDecision = {
+    // Its author, another login of its author, and an unidentified caller don't count.
+    const notIndependent = [
+      review(13, 12, "Codex CLI", "pass"),
+      review(14, 12, " codex   cli! ", "pass", "client-other"),
+      review(15, 12, null, "pass"),
+    ];
+    expect(
+      planTaskWork(
+        makeTask({ work: improved }),
+        [v2, ...notIndependent],
+        after(120_000)
+      ).nextWork?.versions[0]?.pass
+    ).toBe(0);
+
+    // The assistant whose version was replaced may pass the replacement.
+    const ready = planTaskWork(
+      makeTask({ work: improved }),
+      [v2, review(16, 12, "Claude Code", "pass")],
+      after(120_000)
+    ).nextWork;
+    expect(ready).toMatchObject({ phase: "ready", ready_event_id: 12 });
+
+    // Someone still improves it: back to work, now waiting for a check of v3.
+    const reopened = planTaskWork(
+      makeTask({ work: ready }),
+      [version(17, "Gemini CLI", [v1, v2])],
+      after(180_000)
+    ).nextWork;
+    expect(reopened).toMatchObject({
+      phase: "working",
+      ready_event_id: null,
+      versions: [{ id: 17, number: 3 }],
+    });
+  });
+
+  test("an objection blocks a version until it is replaced or a reviewer changes their mind", () => {
+    const v1 = version(10, "Claude Code");
+    const work = planTaskWork(makeTask(), [v1], T0).nextWork;
+    const objection = review(11, 10, "Codex CLI", "revise");
+    const pass = review(12, 10, "Gemini CLI", "pass");
+    const blocked = planTaskWork(
+      makeTask({ work }),
+      [v1, objection, pass],
+      after(60_000)
+    ).nextWork;
+    expect(blocked).toMatchObject({
+      phase: "working",
+      versions: [{ pass: 1, revise: 1 }],
+    });
+
+    expect(
+      planTaskWork(
+        makeTask({ work: blocked }),
+        [v1, objection, pass, review(13, 10, "Codex CLI", "pass")],
+        after(120_000)
+      ).nextWork?.phase
+    ).toBe("ready");
+
+    const asked = planTaskWork(
+      makeTask({ work: blocked }),
+      [v1, objection, pass],
+      after(WORKING_WINDOW_MS)
+    );
+    expect(asked.nextWork?.phase).toBe("needs_decision");
+    expect(asked.nextWork?.decision_prompt).toContain("Review 11: revise");
+    expect(asked.needsNotify).toBe(true);
+  });
+
+  test("a person picks only when separate approaches both pass", () => {
+    const a = version(10, "Claude Code");
+    const b = version(11, "Codex CLI");
+    const work = planTaskWork(makeTask(), [a, b], T0).nextWork;
+    expect(work?.versions).toHaveLength(2);
+    const passA = review(12, 10, "Codex CLI", "pass");
+    const passB = review(13, 11, "Claude Code", "pass");
+    const next = (events: ReconcileWorkEvent[], now = after(60_000)) =>
+      planTaskWork(makeTask({ work }), events, now).nextWork;
+
+    // The other approach still deserves its check, but not forever.
+    expect(next([a, b, passA])?.phase).toBe("working");
+    expect(next([a, b, passA], after(WORKING_WINDOW_MS))).toMatchObject({
+      phase: "ready",
+      ready_event_id: 10,
+    });
+    expect(next([a, b, passA, passB])?.phase).toBe("needs_decision");
+
+    // Claude Code moves over to build on Codex's approach: one line again.
+    expect(next([a, version(14, "Claude Code", [b])])?.versions).toMatchObject([
+      { id: 14, contributors: ["Codex CLI", "Claude Code"] },
+    ]);
+  });
+
+  test("an unusable replacement does not take the good version with it", () => {
+    const v1 = version(10, "Claude Code");
+    const broken = version(11, "Codex CLI", [v1], "Same, fixed a typo.");
+    expect(
+      planTaskWork(makeTask(), [broken], T0).nextWork?.versions
+    ).toMatchObject([{ id: 10, number: 1, author: "Claude Code" }]);
+  });
+
+  test("assistants that keep replacing each other end up asking a person", () => {
+    const chain: ReconcileWorkEvent[] = [];
+    let plan: TaskWorkPlan | null = null;
+    for (let i = 0; i < VERSIONS_BEFORE_ASKING; i++) {
+      const app = i % 2 === 0 ? "Claude Code" : "Codex CLI";
+      const tip = version(10 + i, app, [...chain]);
+      chain.push(tip);
+      plan = planTaskWork(
+        makeTask({ work: plan?.nextWork ?? null }),
+        [tip],
+        after(i * 60_000)
+      );
+      expect(plan.nextWork?.phase).toBe(
+        i === VERSIONS_BEFORE_ASKING - 1 ? "needs_decision" : "working"
+      );
+    }
+  });
+
+  test("an open question outlives newer versions, then goes quiet and wakes on new work", () => {
+    const v1 = version(10, "Claude Code");
+    const work = planTaskWork(makeTask(), [v1], T0).nextWork;
+    const asked = planTaskWork(
+      makeTask({ work }),
+      [v1, review(11, 10, "Codex CLI", "needs_decision")],
+      T0
+    ).nextWork;
+    expect(asked?.phase).toBe("needs_decision");
+
+    const v2 = version(12, "Codex CLI", [v1]);
+    const waiting = planTaskWork(
+      makeTask({ work: asked }),
+      [v2],
+      after(60_000)
+    ).nextWork;
+    expect(waiting).toMatchObject({
+      phase: "needs_decision",
+      versions: [{ id: 12 }],
+    });
+
+    const paused = planTaskWork(
+      makeTask({ work: waiting }),
+      [v2],
+      after(NEEDS_DECISION_WINDOW_MS)
+    ).nextWork;
+    expect(paused).toMatchObject({ phase: "paused", accepted_event_id: null });
+    expect(
+      planTaskWork(
+        makeTask({ work: paused }),
+        [version(13, "Claude Code", [v1, v2])],
+        after(NEEDS_DECISION_WINDOW_MS + 60_000)
+      ).nextWork?.phase
+    ).toBe("working");
+  });
+
+  test("editing the task asks for a fresh check, not new work", () => {
+    const v1 = version(10, "Claude Code");
+    const pass = review(11, 10, "Codex CLI", "pass");
+    const ready = planTaskWork(makeTask(), [v1, pass], T0).nextWork;
+    expect(ready?.phase).toBe("ready");
+
+    const edited = planTaskWork(
+      makeTask({ work: ready, task_fp: "fp-2" }),
+      [v1, pass],
+      after(60_000)
+    ).nextWork;
+    expect(edited).toMatchObject({ phase: "working", versions: [{ pass: 0 }] });
+    expect(
+      planTaskWork(
+        makeTask({ work: edited, task_fp: "fp-2" }),
+        [v1, pass, review(12, 10, "Codex CLI", "pass")],
+        after(120_000)
+      ).nextWork?.phase
+    ).toBe("ready");
+  });
+
+  test("only a person's own click decides, and a change request needs a newer version", () => {
+    const v1 = version(50, "Claude Code");
+    const pass = review(51, 50, "Codex CLI", "pass");
+    const ready = planTaskWork(makeTask(), [v1, pass], T0).nextWork;
+    const decide = (
+      decision: TaskWorkDecision,
+      opts: Parameters<typeof makeDecisionEvent>[3] = {},
+      field: TaskWorkDecision | null = decision
+    ) =>
+      planTaskWork(
+        makeTask({ work: ready, work_decision: field }),
+        [v1, pass, makeDecisionEvent(60, 42, decision, opts)],
+        T0
+      );
+    const accept: TaskWorkDecision = {
       id: "dec_1",
       action: "accept",
       target_event_id: 50,
-      expected_round: 2,
     };
 
-    // Forged knowledge.save (origin_type = 'api') -> ignored.
-    const forged = planTaskWork(
-      makeTask({ work: readyWork, work_decision: decision }),
-      [makeDecisionEvent(60, 42, decision, { originType: "api" })],
-      T0
-    );
-    expect(forged.changed).toBe(false);
+    // Saved as knowledge instead of clicked, still awaiting approval, or by an unknown app.
+    expect(decide(accept, { originType: "api" }).changed).toBe(false);
+    expect(decide(accept, { pendingApproval: true }, null).changed).toBe(false);
+    expect(
+      decide(accept, { clientId: "x", clientName: "Some App" }).changed
+    ).toBe(false);
 
-    // Pending approval receipt while work_decision has not yet been written -> ignored.
-    const pending = planTaskWork(
-      makeTask({ work: readyWork, work_decision: null }),
-      [makeDecisionEvent(61, 42, decision, { pendingApproval: true })],
-      T0
-    );
-    expect(pending.changed).toBe(false);
+    for (const opts of [
+      {},
+      { pendingApproval: true },
+      { clientId: "cli", clientName: "Lobu CLI" },
+    ]) {
+      expect(decide(accept, opts).nextWork).toMatchObject({
+        phase: "accepted",
+        accepted_event_id: 50,
+        acted_decision_id: "dec_1",
+        last_decision_event_id: 60,
+      });
+    }
+    expect(decide({ ...accept, target_event_id: 999 }).nextWork).toMatchObject({
+      phase: "ready",
+      acted_decision_id: "dec_1",
+    });
 
-    // Once approved, task.metadata.work_decision carries decision.id matching the held receipt -> accepted.
-    const approvedAfterPending = planTaskWork(
-      makeTask({ work: readyWork, work_decision: decision }),
-      [makeDecisionEvent(61, 42, decision, { pendingApproval: true })],
-      T0
+    const revised = decide({
+      id: "dec_2",
+      action: "revise",
+      note: "Cover empty queues",
+    }).nextWork;
+    expect(revised).toMatchObject({
+      phase: "working",
+      steer: "Cover empty queues",
+    });
+    const next = (events: ReconcileWorkEvent[]) =>
+      planTaskWork(makeTask({ work: revised }), events, after(60_000)).nextWork;
+    // Another pass of the version the person sent back changes nothing.
+    expect(next([v1, pass, review(61, 50, "Gemini CLI", "pass")])?.phase).toBe(
+      "working"
     );
-    expect(approvedAfterPending.changed).toBe(true);
-    expect(approvedAfterPending.nextWork?.phase).toBe("accepted");
-    expect(approvedAfterPending.nextWork?.accepted_event_id).toBe(50);
-
-    // Unauthorized third-party OAuth client -> ignored.
-    const thirdParty = planTaskWork(
-      makeTask({ work: readyWork, work_decision: decision }),
-      [
-        makeDecisionEvent(62, 42, decision, {
-          clientId: "cli_evil",
-          clientName: "Random Third Party App",
-        }),
-      ],
-      T0
-    );
-    expect(thirdParty.changed).toBe(false);
-
-    // Allowlisted CLI client with stale expected_round -> acknowledged without applying.
-    const staleDecision: TaskWorkDecision = {
-      ...decision,
-      id: "dec_stale",
-      expected_round: 1,
-    };
-    const stale = planTaskWork(
-      makeTask({ work: readyWork, work_decision: staleDecision }),
-      [
-        makeDecisionEvent(63, 42, staleDecision, {
-          clientId: "cli_lobu",
-          clientName: "Lobu CLI",
-        }),
-      ],
-      T0
-    );
-    expect(stale.changed).toBe(true);
-    expect(stale.nextWork?.phase).toBe("ready");
-    expect(stale.nextWork?.acted_decision_id).toBe("dec_stale");
-
-    // Lobu Web session (client_id = null) -> accepted!
-    const accepted = planTaskWork(
-      makeTask({ work: readyWork, work_decision: decision }),
-      [makeDecisionEvent(64, 42, decision, { clientId: null })],
-      T0
-    );
-    expect(accepted.changed).toBe(true);
-    expect(accepted.nextWork?.phase).toBe("accepted");
-    expect(accepted.nextWork?.accepted_event_id).toBe(50);
-    expect(accepted.nextWork?.acted_decision_id).toBe("dec_1");
-    expect(accepted.nextWork?.last_decision_event_id).toBe(64);
+    expect(
+      next([
+        version(62, "Codex CLI", [v1]),
+        review(63, 62, "Claude Code", "pass"),
+      ])
+    ).toMatchObject({ phase: "ready", ready_event_id: 62 });
   });
 
-  test("task-work.rules.ts enforces v=2, monotonic round, and winner/accepted invariants", () => {
+  test("the task rules require the event a ready or accepted state points at", () => {
     const runRule = (
       committed: Record<string, unknown>,
       next: Record<string, unknown>
@@ -468,29 +453,17 @@ describe("work-reconciler pure planning and hygiene", () => {
     };
 
     expect(runRule({}, {})).toBeNull();
-    expect(
-      runRule({}, { work: { v: 1, round: 1, phase: "collecting" } })
-    ).toMatch(/v must be 2/);
-    expect(
-      runRule({}, { work: { v: 2, round: 0, phase: "collecting" } })
-    ).toMatch(/round must be an integer >= 1/);
-    expect(
-      runRule(
-        { work: { v: 2, round: 3, phase: "collecting" } },
-        { work: { v: 2, round: 2, phase: "collecting" } }
-      )
-    ).toMatch(/cannot decrease/);
-    expect(runRule({}, { work: { v: 2, round: 1, phase: "ready" } })).toMatch(
-      /winner_event_id/
+    expect(runRule({}, { work: { v: 1, phase: "working" } })).toMatch(
+      /v must be 2/
+    );
+    expect(runRule({}, { work: { v: 2, phase: "ready" } })).toMatch(
+      /ready_event_id/
+    );
+    expect(runRule({}, { work: { v: 2, phase: "accepted" } })).toMatch(
+      /accepted_event_id/
     );
     expect(
-      runRule({}, { work: { v: 2, round: 1, phase: "accepted" } })
-    ).toMatch(/accepted_event_id/);
-    expect(
-      runRule(
-        { work: { v: 2, round: 1, phase: "reviewing" } },
-        { work: { v: 2, round: 1, phase: "ready", winner_event_id: 99 } }
-      )
+      runRule({}, { work: { v: 2, phase: "ready", ready_event_id: 99 } })
     ).toBeNull();
   });
 });

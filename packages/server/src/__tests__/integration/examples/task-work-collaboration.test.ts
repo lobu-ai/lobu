@@ -27,9 +27,7 @@ import teamConfig, {
   taskWorkReconciler,
 } from "../../../../../../examples/lobu-team/lobu.config";
 import reconcileTaskWork, {
-  COLLECTING_WINDOW_MS,
   NEEDS_DECISION_WINDOW_MS,
-  REVIEWING_WINDOW_MS,
   type TaskWorkDecision,
   type TaskWorkState,
 } from "../../../../../../examples/lobu-team/work-reconciler.reaction";
@@ -45,7 +43,7 @@ const TEST_ENV: Env = {
 
 useViewValidator(TEST_ENV);
 
-const VALID_CANDIDATE_TEXT =
+const VALID_WORK_TEXT =
   "Completed end-to-end profiling of the batch ingestion pipeline across three synthetic runs and verified that scoping the event lookup to the bounded batch eliminates the regression without modifying any public contract.";
 const VALID_REVIEW_TEXT =
   "Independently verified the proposed query plan and boundary conditions against the acceptance criteria. Confirmed there are no regressions or schema mutations, and all error paths degrade safely.";
@@ -322,28 +320,24 @@ async function setupWorkspace() {
   };
 }
 
-async function saveCandidate(
+async function saveVersion(
   taskId: number,
   ctx: AuthContext,
-  opts: {
-    round?: number;
-    kind?: "analysis" | "research" | "draft";
-    summary?: string;
-    content?: string;
-  } = {}
+  opts: { replaces?: number; summary?: string; changes?: string; content?: string } = {}
 ) {
   const res = (await executeTool(
     "save_memory",
     {
-      title: opts.summary ?? "Candidate work artifact",
-      content: opts.content ?? VALID_CANDIDATE_TEXT,
-      semantic_type: "work.candidate",
+      title: opts.summary ?? "Work on the task",
+      content: opts.content ?? VALID_WORK_TEXT,
+      semantic_type: "work.version",
       entity_ids: [taskId],
+      ...(opts.replaces ? { supersedes_event_id: opts.replaces } : {}),
       metadata: {
-        round: opts.round ?? 1,
-        kind: opts.kind ?? "analysis",
-        summary: opts.summary ?? "Candidate summary",
+        kind: "analysis",
+        summary: opts.summary ?? "Work summary",
         confidence: "verified",
+        ...(opts.changes ? { changes: opts.changes } : {}),
       },
     },
     TEST_ENV,
@@ -356,28 +350,17 @@ async function saveReview(
   taskId: number,
   targetEventId: number,
   ctx: AuthContext,
-  opts: {
-    round?: number;
-    verdict?: "pass" | "revise" | "needs_decision";
-    score?: number;
-    summary?: string;
-    content?: string;
-  } = {}
+  verdict: "pass" | "revise" | "needs_decision" = "pass",
+  summary = "Checked independently"
 ) {
   const res = (await executeTool(
     "save_memory",
     {
-      title: opts.summary ?? "Independent work review",
-      content: opts.content ?? VALID_REVIEW_TEXT,
+      title: summary,
+      content: VALID_REVIEW_TEXT,
       semantic_type: "work.review",
       entity_ids: [taskId],
-      metadata: {
-        round: opts.round ?? 1,
-        target_event_id: targetEventId,
-        verdict: opts.verdict ?? "pass",
-        score: opts.score ?? 0.9,
-        summary: opts.summary ?? "Independent review passed",
-      },
+      metadata: { target_event_id: targetEventId, verdict, summary },
     },
     TEST_ENV,
     ctx
@@ -385,228 +368,280 @@ async function saveReview(
   return res.id;
 }
 
-describe("lock-free task work collaboration (real Postgres e2e)", () => {
-  it("compiles task-work view, converges parallel OAuth candidates to ready, and runs accept/retry/stop actions", async () => {
-    const f = await setupWorkspace();
-    const taskId = await f.createTask("Parallel convergence task");
-
-    const clientA = await createTestOAuthClient({ client_name: "Claude Code" });
-    const clientB = await createTestOAuthClient({ client_name: "Codex CLI" });
-
-    const c1 = await saveCandidate(taskId, f.appCtx(clientA.client_id), {
-      summary: "Analysis from Claude Code",
-    });
-    const c2 = await saveCandidate(taskId, f.appCtx(clientB.client_id), {
-      summary: "Draft from Codex CLI",
-      kind: "draft",
-    });
-
-    const t0 = new Date("2026-04-01T10:00:00.000Z");
-    await f.runReconciler(t0);
-    let meta = await f.getTaskMeta(taskId);
-    expect(meta.work?.phase).toBe("collecting");
-    expect(meta.work?.candidates.map((c) => c.id)).toEqual([c1, c2]);
-    // Stored as written: the next compare-and-swap expects this exact value.
-    expect(meta.work?.steer).toBeNull();
-    expect(meta.work?.candidates.map((c) => c.actor_name)).toEqual([
-      "Claude Code",
-      "Codex CLI",
-    ]);
-
-    // Advance past collecting deadline -> enters reviewing with pinned candidates.
-    const tReview = new Date(t0.getTime() + COLLECTING_WINDOW_MS + 1000);
-    await f.runReconciler(tReview);
-    meta = await f.getTaskMeta(taskId);
-    expect(meta.work?.phase).toBe("reviewing");
-    expect(meta.work?.pinned_candidate_ids).toEqual([c1, c2]);
-
-    // Independent cross-reviews converge deterministically to ready (higher score wins).
-    await saveReview(taskId, c1, f.appCtx(clientB.client_id), {
-      verdict: "pass",
-      score: 0.75,
-      summary: "Solid analysis",
-    });
-    await saveReview(taskId, c2, f.appCtx(clientA.client_id), {
-      verdict: "pass",
-      score: 0.95,
-      summary: "Cleaner implementation draft",
-    });
-
-    await f.runReconciler(new Date(tReview.getTime() + 60_000));
-    meta = await f.getTaskMeta(taskId);
-    expect(meta.work?.phase).toBe("ready");
-    expect(meta.work?.winner_event_id).toBe(c2);
-
-    // Invoke real web view action: accept -> reconciler marks accepted without overwriting summary/next_action.
-    const cookie = (await createTestSession(f.owner.id)).cookieHeader;
-    const acceptDecision: TaskWorkDecision = {
-      id: "dec-accept-1",
-      action: "accept",
-      target_event_id: c2,
-      expected_round: 1,
-      note: "Ship this draft",
-    };
-    const acceptRes = await post(
-      `/api/${f.org.slug}/views/task-work/actions/accept`,
+describe("assistants building on each other's task work (real Postgres e2e)", () => {
+  const T0 = new Date("2026-04-01T10:00:00.000Z");
+  const after = (ms: number) => new Date(T0.getTime() + ms);
+  const clickInWeb = async (
+    f: Awaited<ReturnType<typeof setupWorkspace>>,
+    taskId: number,
+    decision: TaskWorkDecision
+  ) => {
+    const res = await post(
+      `/api/${f.org.slug}/views/task-work/actions/${decision.action}`,
       {
         body: {
-          value: {
-            entity_id: taskId,
-            set: { work_decision: acceptDecision },
-          },
-          expected: { work_decision: null },
-          interaction_id: "web-accept-1",
+          value: { entity_id: taskId, set: { work_decision: decision } },
+          interaction_id: `web-${decision.id}`,
         },
-        cookie,
+        cookie: (await createTestSession(f.owner.id)).cookieHeader,
       }
     );
-    expect(acceptRes.status).toBe(200);
+    expect(res.status).toBe(200);
+  };
 
-    await f.runReconciler(new Date(tReview.getTime() + 120_000));
-    meta = await f.getTaskMeta(taskId);
-    expect(meta.work?.phase).toBe("accepted");
-    expect(meta.work?.accepted_event_id).toBe(c2);
-    expect(meta.work?.acted_decision_id).toBe("dec-accept-1");
-    expect(meta.summary).toBe("Initial summary for Parallel convergence task");
+  /** Two assistants, and one version by the first that the second has passed. */
+  const setupReady = async (name: string) => {
+    const f = await setupWorkspace();
+    const claude = f.appCtx(
+      (await createTestOAuthClient({ client_name: "Claude Code" })).client_id
+    );
+    const codex = f.appCtx(
+      (await createTestOAuthClient({ client_name: "Codex CLI" })).client_id
+    );
+    const taskId = await f.createTask(name);
+    const v1 = await saveVersion(taskId, claude);
+    await saveReview(taskId, v1, codex);
+    await f.runReconciler(T0);
+    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
+      phase: "ready",
+      ready_event_id: v1,
+    });
+    return { f, claude, codex, taskId, v1 };
+  };
+
+  it("lets one assistant replace another's version, checks the newest one, and applies a person's choices", async () => {
+    const f = await setupWorkspace();
+    const taskId = await f.createTask("Shared task");
+    const claude = f.appCtx(
+      (await createTestOAuthClient({ client_name: "Claude Code" })).client_id
+    );
+    const codex = f.appCtx(
+      (await createTestOAuthClient({ client_name: "Codex CLI" })).client_id
+    );
+
+    const v1 = await saveVersion(taskId, claude, { summary: "First analysis" });
+    await f.runReconciler(T0);
+    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
+      phase: "working",
+      // Stored as written: the next compare-and-swap expects this exact value.
+      steer: null,
+      versions: [{ id: v1, number: 1, contributors: ["Claude Code"] }],
+    });
+
+    // Codex improves it. A second improvement of the same version is told to
+    // build on the newer one instead of silently forking the work.
+    await saveReview(taskId, v1, codex);
+    const v2 = await saveVersion(taskId, codex, {
+      replaces: v1,
+      summary: "Analysis with the missing case",
+      changes: "Added the empty-queue case",
+    });
+    await expect(saveVersion(taskId, claude, { replaces: v1 })).rejects.toThrow(
+      `already superseded by event ${v2}`
+    );
+    await f.runReconciler(after(60_000));
+    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
+      phase: "working",
+      versions: [
+        {
+          id: v2,
+          number: 2,
+          author: "Codex CLI",
+          contributors: ["Claude Code", "Codex CLI"],
+          pass: 0,
+        },
+      ],
+    });
+
+    await saveReview(taskId, v2, claude);
+    await f.runReconciler(after(120_000));
+    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
+      phase: "ready",
+      ready_event_id: v2,
+      versions: [{ id: v2, reviewers: ["Claude Code"] }],
+    });
+
+    // The person sends it back; only a version made after that counts.
+    await clickInWeb(f, taskId, {
+      id: "dec-revise",
+      action: "revise",
+      note: "Cover the retry path too",
+    });
+    await f.runReconciler(after(180_000));
+    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
+      phase: "working",
+      steer: "Cover the retry path too",
+      ready_event_id: null,
+    });
+    const v3 = await saveVersion(taskId, claude, {
+      replaces: v2,
+      summary: "Analysis with retries",
+    });
+    await saveReview(taskId, v3, codex);
+    await f.runReconciler(after(240_000));
+    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
+      phase: "ready",
+      ready_event_id: v3,
+      versions: [{ number: 3 }],
+    });
+
+    await clickInWeb(f, taskId, {
+      id: "dec-accept",
+      action: "accept",
+      target_event_id: v3,
+      note: "Ship it",
+    });
+    await f.runReconciler(after(300_000));
+    let meta = await f.getTaskMeta(taskId);
+    expect(meta.work).toMatchObject({
+      phase: "accepted",
+      accepted_event_id: v3,
+      accepted_summary: "Analysis with retries — Ship it",
+      acted_decision_id: "dec-accept",
+    });
+    expect(meta.summary).toBe("Initial summary for Shared task");
     expect(meta.next_action).toBe("Keep original next action");
 
-    // Invoke retry action via web view -> increments round and resets auto_revise_used.
-    const retryDecision: TaskWorkDecision = {
-      id: "dec-retry-2",
-      action: "retry",
-      expected_round: 1,
-      note: "Focus on edge-case throughput",
-    };
-    const retryRes = await post(
-      `/api/${f.org.slug}/views/task-work/actions/retry`,
-      {
-        body: {
-          value: {
-            entity_id: taskId,
-            set: { work_decision: retryDecision },
-          },
-          expected: { work_decision: acceptDecision },
-          interaction_id: "web-retry-2",
-        },
-        cookie,
-      }
-    );
-    expect(retryRes.status).toBe(200);
-
-    await f.runReconciler(new Date(tReview.getTime() + 180_000));
+    await clickInWeb(f, taskId, { id: "dec-stop", action: "stop" });
+    await f.runReconciler(after(360_000));
     meta = await f.getTaskMeta(taskId);
-    expect(meta.work?.phase).toBe("collecting");
-    expect(meta.work?.round).toBe(2);
-    expect(meta.work?.auto_revise_used).toBe(false);
-    expect(meta.work?.steer).toBe("Focus on edge-case throughput");
-
-    // Invoke stop action via web view -> transitions to stopped.
-    const stopDecision: TaskWorkDecision = {
-      id: "dec-stop-3",
-      action: "stop",
-      expected_round: 2,
-    };
-    const stopRes = await post(
-      `/api/${f.org.slug}/views/task-work/actions/stop`,
-      {
-        body: {
-          value: {
-            entity_id: taskId,
-            set: { work_decision: stopDecision },
-          },
-          expected: { work_decision: retryDecision },
-          interaction_id: "web-stop-3",
-        },
-        cookie,
-      }
-    );
-    expect(stopRes.status).toBe(200);
-
-    await f.runReconciler(new Date(tReview.getTime() + 240_000));
-    meta = await f.getTaskMeta(taskId);
-    expect(meta.work?.phase).toBe("stopped");
-    expect(meta.work?.acted_decision_id).toBe("dec-stop-3");
+    expect(meta.work).toMatchObject({
+      phase: "stopped",
+      acted_decision_id: "dec-stop",
+    });
   }, 60_000);
 
-  it("rejects self-review (same client_id or normalized client_name) and excludes PAT reviews", async () => {
-    const f = await setupWorkspace();
-    const taskId = await f.createTask("Provenance boundary task");
-
-    const clientA = await createTestOAuthClient({ client_name: "Claude Code" });
-    const clientASibling = await createTestOAuthClient({
-      client_name: "  claude   code  ",
-    });
-    const clientB = await createTestOAuthClient({ client_name: "Codex CLI" });
-
-    const c1 = await saveCandidate(taskId, f.appCtx(clientA.client_id), {
-      summary: "Candidate by Claude Code",
+  it("reopens ready work when someone improves it, and still honors a person who accepted the version they read", async () => {
+    const { f, codex, claude, taskId, v1 } = await setupReady("Reopened task");
+    const v2 = await saveVersion(taskId, codex, { replaces: v1 });
+    await f.runReconciler(after(60_000));
+    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
+      phase: "working",
+      versions: [{ id: v2 }],
     });
 
-    const t0 = new Date("2026-04-01T10:00:00.000Z");
-    await f.runReconciler(t0);
-    const tReview = new Date(t0.getTime() + COLLECTING_WINDOW_MS + 1000);
-    await f.runReconciler(tReview);
-
-    // 1. Same client_id self-review -> ignored.
-    await saveReview(taskId, c1, f.appCtx(clientA.client_id), {
-      verdict: "pass",
-      score: 1,
+    await clickInWeb(f, taskId, {
+      id: "dec-accept",
+      action: "accept",
+      target_event_id: v1,
     });
-    // 2. Different client_id with same normalized client_name -> ignored.
-    await saveReview(taskId, c1, f.appCtx(clientASibling.client_id), {
-      verdict: "pass",
-      score: 1,
-    });
-    // 3. PAT (client_id = null) review -> ignored.
-    await saveReview(taskId, c1, f.patCtx(), {
-      verdict: "pass",
-      score: 1,
+    await f.runReconciler(after(120_000));
+    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
+      phase: "accepted",
+      accepted_event_id: v1,
     });
 
-    await f.runReconciler(new Date(tReview.getTime() + 60_000));
-    let meta = await f.getTaskMeta(taskId);
-    expect(meta.work?.phase).toBe("reviewing");
-    expect(meta.work?.candidates[0]?.pass).toBe(0);
-
-    // 4. Genuine independent OAuth client review -> converges to ready.
-    await saveReview(taskId, c1, f.appCtx(clientB.client_id), {
-      verdict: "pass",
-      score: 0.88,
+    // Another task's version is not something this task can accept.
+    const other = await f.createTask("Other task");
+    const foreign = await saveVersion(other, claude);
+    await clickInWeb(f, taskId, {
+      id: "dec-foreign",
+      action: "accept",
+      target_event_id: foreign,
     });
-    await f.runReconciler(new Date(tReview.getTime() + 120_000));
-    meta = await f.getTaskMeta(taskId);
-    expect(meta.work?.phase).toBe("ready");
-    expect(meta.work?.winner_event_id).toBe(c1);
+    await f.runReconciler(after(180_000));
+    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
+      accepted_event_id: v1,
+      acted_decision_id: "dec-foreign",
+    });
   }, 60_000);
 
-  it("blocks forged knowledge.save decisions and third-party OAuth view actions, while accepting Web and allowlisted CLI", async () => {
+  it("falls back to the last good version when a replacement is unusable", async () => {
     const f = await setupWorkspace();
-    const taskId = await f.createTask("Decision trust boundary task");
-    const clientA = await createTestOAuthClient({ client_name: "Claude Code" });
-    const clientB = await createTestOAuthClient({ client_name: "Codex CLI" });
+    const taskId = await f.createTask("Careless replacement task");
+    const claude = f.appCtx(
+      (await createTestOAuthClient({ client_name: "Claude Code" })).client_id
+    );
+    const v1 = await saveVersion(taskId, claude, { summary: "The good one" });
+    const v2 = await saveVersion(taskId, f.patCtx(), {
+      replaces: v1,
+      content: "Same as before.",
+    });
+    await f.runReconciler(T0);
+    expect((await f.getTaskMeta(taskId)).work?.versions).toMatchObject([
+      { id: v1, number: 1, summary: "The good one" },
+    ]);
+
+    const v3 = await saveVersion(taskId, claude, { replaces: v2 });
+    await f.runReconciler(after(60_000));
+    expect((await f.getTaskMeta(taskId)).work?.versions).toMatchObject([
+      { id: v3, number: 2 },
+    ]);
+  }, 60_000);
+
+  it("asks a person to pick only when separate approaches both pass", async () => {
+    const f = await setupWorkspace();
+    const taskId = await f.createTask("Two approaches task");
+    const claude = f.appCtx(
+      (await createTestOAuthClient({ client_name: "Claude Code" })).client_id
+    );
+    const codex = f.appCtx(
+      (await createTestOAuthClient({ client_name: "Codex CLI" })).client_id
+    );
+    const a = await saveVersion(taskId, claude);
+    const b = await saveVersion(taskId, codex);
+    await saveReview(taskId, a, codex);
+    await saveReview(taskId, b, claude);
+    expect(await f.runReconciler(T0)).toMatchObject({ notified: 1 });
+    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
+      phase: "needs_decision",
+      versions: [{ id: a }, { id: b }],
+    });
+    await clickInWeb(f, taskId, {
+      id: "dec-pick",
+      action: "accept",
+      target_event_id: b,
+    });
+    await f.runReconciler(after(60_000));
+    expect((await f.getTaskMeta(taskId)).work?.accepted_event_id).toBe(b);
+  }, 60_000);
+
+  it("does not count reviews by the author, another login of the author, or an unidentified caller", async () => {
+    const f = await setupWorkspace();
+    const taskId = await f.createTask("Independent review task");
+    const login = async (client_name: string) =>
+      f.appCtx((await createTestOAuthClient({ client_name })).client_id);
+    const claude = await login("Claude Code");
+    const v1 = await saveVersion(taskId, claude);
+    await saveReview(taskId, v1, claude);
+    await saveReview(taskId, v1, await login("  claude   code  "));
+    await saveReview(taskId, v1, f.patCtx());
+    await f.runReconciler(T0);
+    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
+      phase: "working",
+      versions: [{ pass: 0, reviewers: [] }],
+    });
+
+    await saveReview(taskId, v1, await login("Codex CLI"));
+    await f.runReconciler(after(60_000));
+    expect((await f.getTaskMeta(taskId)).work?.phase).toBe("ready");
+  }, 60_000);
+
+  it("ignores forged decisions and clicks by unknown apps, and accepts a click in the Lobu CLI", async () => {
+    const { f, taskId, v1 } = await setupReady("Decision trust task");
     const thirdParty = await createTestOAuthClient({
       client_name: "Untrusted Agent App",
     });
     const lobuCli = await createTestOAuthClient({ client_name: "Lobu CLI" });
-
-    const c1 = await saveCandidate(taskId, f.appCtx(clientA.client_id));
-    const t0 = new Date("2026-04-01T10:00:00.000Z");
-    await f.runReconciler(t0);
-    const tReview = new Date(t0.getTime() + COLLECTING_WINDOW_MS + 1000);
-    await f.runReconciler(tReview);
-    await saveReview(taskId, c1, f.appCtx(clientB.client_id), {
-      verdict: "pass",
-    });
-    await f.runReconciler(new Date(tReview.getTime() + 60_000));
-    expect((await f.getTaskMeta(taskId)).work?.phase).toBe("ready");
-
-    // 1. Forged work.decision via save_memory + direct work_decision write by an OAuth app -> ignored.
-    const forgedDecision: TaskWorkDecision = {
-      id: "dec-forged",
+    const accept = (id: string): TaskWorkDecision => ({
+      id,
       action: "accept",
-      target_event_id: c1,
-      expected_round: 1,
-    };
+      target_event_id: v1,
+    });
+    const invoke = (ctx: AuthContext, decision: TaskWorkDecision) =>
+      executeTool(
+        "invoke_view_action",
+        {
+          view: "task-work",
+          action: "accept",
+          value: { entity_id: taskId, set: { work_decision: decision } },
+          interaction_id: `click-${decision.id}`,
+        },
+        TEST_ENV,
+        ctx
+      ) as Promise<{ applied?: unknown; created: boolean; event_id: number }>;
+
+    const forgedDecision = accept("dec-forged");
     const thirdPartyCtx = f.appCtx(thirdParty.client_id);
     const thirdPartySdk = buildClientSDK(thirdPartyCtx, TEST_ENV);
     await executeTool(
@@ -642,16 +677,28 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
       entity_id: taskId,
       metadata: { work_decision: forgedDecision },
     });
-    await f.runReconciler(new Date(tReview.getTime() + 90_000));
+    await f.runReconciler(after(30_000));
     expect((await f.getTaskMeta(taskId)).work?.phase).toBe("ready");
 
-    // 2. Unauthorized third-party OAuth client calling invoke_view_action -> ignored.
-    const thirdPartyDecision: TaskWorkDecision = {
-      id: "dec-third-party",
-      action: "accept",
-      target_event_id: c1,
-      expected_round: 1,
-    };
+    await invoke(thirdPartyCtx, accept("dec-third-party"));
+    await f.runReconciler(after(60_000));
+    expect((await f.getTaskMeta(taskId)).work?.phase).toBe("ready");
+
+    const cli = f.appCtx(lobuCli.client_id);
+    const first = await invoke(cli, accept("dec-cli"));
+    const replay = await invoke(cli, accept("dec-cli"));
+    expect(first).toMatchObject({ created: true });
+    expect(replay).toMatchObject({ created: false, event_id: first.event_id });
+    await f.runReconciler(after(90_000));
+    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
+      phase: "accepted",
+      accepted_event_id: v1,
+      acted_decision_id: "dec-cli",
+    });
+  }, 60_000);
+
+  it("does not take a PAT caller for a person in Lobu Web", async () => {
+    const { f, taskId, v1 } = await setupReady("PAT self-accept task");
     await executeTool(
       "invoke_view_action",
       {
@@ -659,61 +706,21 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
         action: "accept",
         value: {
           entity_id: taskId,
-          set: { work_decision: thirdPartyDecision },
+          set: {
+            work_decision: { id: "dec-pat", action: "accept", target_event_id: v1 },
+          },
         },
-        interaction_id: "third-party-click-1",
+        interaction_id: "pat-click-1",
       },
       TEST_ENV,
-      thirdPartyCtx
+      f.patCtx()
     );
-    await f.runReconciler(new Date(tReview.getTime() + 120_000));
+    await f.runReconciler(after(60_000));
     expect((await f.getTaskMeta(taskId)).work?.phase).toBe("ready");
-
-    // 3. Allowlisted CLI client calling invoke_view_action -> accepted!
-    const cliDecision: TaskWorkDecision = {
-      id: "dec-cli-1",
-      action: "accept",
-      target_event_id: c1,
-      expected_round: 1,
-    };
-    const cliInvoke = (await executeTool(
-      "invoke_view_action",
-      {
-        view: "task-work",
-        action: "accept",
-        value: {
-          entity_id: taskId,
-          set: { work_decision: cliDecision },
-        },
-        interaction_id: "cli-click-1",
-      },
-      TEST_ENV,
-      f.appCtx(lobuCli.client_id)
-    )) as { applied?: { entity_id: number } };
-    expect(cliInvoke.applied).toMatchObject({ entity_id: taskId });
-    await f.runReconciler(new Date(tReview.getTime() + 150_000));
-    const meta = await f.getTaskMeta(taskId);
-    expect(meta.work?.phase).toBe("accepted");
-    expect(meta.work?.accepted_event_id).toBe(c1);
-    expect(meta.work?.acted_decision_id).toBe("dec-cli-1");
   }, 60_000);
 
-  it("does not advance work on a pending_approval view-action receipt", async () => {
-    const f = await setupWorkspace();
-    const taskId = await f.createTask("Pending approval task");
-    const clientA = await createTestOAuthClient({ client_name: "Claude Code" });
-    const clientB = await createTestOAuthClient({ client_name: "Codex CLI" });
-
-    const c1 = await saveCandidate(taskId, f.appCtx(clientA.client_id));
-    const t0 = new Date("2026-04-01T10:00:00.000Z");
-    await f.runReconciler(t0);
-    const tReview = new Date(t0.getTime() + COLLECTING_WINDOW_MS + 1000);
-    await f.runReconciler(tReview);
-    await saveReview(taskId, c1, f.appCtx(clientB.client_id), {
-      verdict: "pass",
-    });
-    await f.runReconciler(new Date(tReview.getTime() + 60_000));
-    expect((await f.getTaskMeta(taskId)).work?.phase).toBe("ready");
+  it("waits for approval when a person's click is held for it", async () => {
+    const { f, taskId, v1: c1 } = await setupReady("Pending approval task");
 
     // Owner manually claims `work_decision`, forcing a member's view action into pending_approval.
     await executeTool(
@@ -725,7 +732,6 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
           work_decision: {
             id: "owner-seed-lock",
             action: "stop",
-            expected_round: 99,
           },
         },
         manual_edit: true,
@@ -738,7 +744,6 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
       id: "dec-pending-1",
       action: "accept",
       target_event_id: c1,
-      expected_round: 1,
     };
     const clicked = await post(`/api/${f.org.slug}/views/task-work/actions/accept`, {
       body: {
@@ -754,7 +759,7 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     expect(invoked.pending_approval).toMatchObject({ entity_id: taskId });
     expect(invoked.applied).toBeUndefined();
 
-    await f.runReconciler(new Date(tReview.getTime() + 120_000));
+    await f.runReconciler(after(120_000));
     let meta = await f.getTaskMeta(taskId);
     expect(meta.work?.phase).toBe("ready");
     expect(meta.work?.accepted_event_id ?? null).toBeNull();
@@ -777,14 +782,49 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     expect(approveRes.status).toBe(200);
     expect(await approveRes.json()).toMatchObject({ approved: true });
 
-    await f.runReconciler(new Date(tReview.getTime() + 180_000));
+    await f.runReconciler(after(180_000));
     meta = await f.getTaskMeta(taskId);
     expect(meta.work?.phase).toBe("accepted");
     expect(meta.work?.accepted_event_id).toBe(c1);
     expect(meta.work?.acted_decision_id).toBe("dec-pending-1");
   }, 60_000);
 
-  it("enforces write_approval_policies locking task.work against app and non-reconciler agent principals while allowing the reconciler automation, and enforces task-work.rules.ts", async () => {
+  it("applies the decision the person made, not a task field edited afterwards, and never replays an old one", async () => {
+    const { f, codex, taskId, v1 } = await setupReady("Tampered decision task");
+    const v2 = await saveVersion(taskId, codex);
+    await f.runReconciler(after(30_000));
+
+    const accept: TaskWorkDecision = {
+      id: "dec-human",
+      action: "accept",
+      target_event_id: v1,
+    };
+    await clickInWeb(f, taskId, accept);
+    const agentSdk = buildClientSDK(codex, TEST_ENV);
+    await agentSdk.entities.update({
+      entity_id: taskId,
+      metadata: { work_decision: { ...accept, target_event_id: v2 } },
+    });
+    await f.runReconciler(after(60_000));
+    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
+      phase: "accepted",
+      accepted_event_id: v1,
+    });
+
+    await clickInWeb(f, taskId, { id: "dec-stop", action: "stop" });
+    await f.runReconciler(after(120_000));
+    await agentSdk.entities.update({
+      entity_id: taskId,
+      metadata: { work_decision: accept },
+    });
+    await f.runReconciler(after(180_000));
+    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
+      phase: "stopped",
+      acted_decision_id: "dec-stop",
+    });
+  }, 60_000);
+
+  it("lets a workspace policy lock task.work to the reconciler, and enforces task-work.rules.ts", async () => {
     const f = await setupWorkspace();
     const taskId = await f.createTask("Policy protected task");
     const appClient = await createTestOAuthClient({ client_name: "External App" });
@@ -835,67 +875,26 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
       { ...f.ownerCtx, agentId: otherAgent.agentId },
       TEST_ENV
     );
-    const validWork: TaskWorkState = {
-      v: 2,
-      round: 1,
-      auto_revise_used: false,
-      phase: "collecting",
-      phase_at: new Date().toISOString(),
-      deadline_at: null,
-      task_fp: "synthetic",
-      candidates: [],
-    };
+    await saveVersion(taskId, f.appCtx(appClient.client_id));
+    await f.runReconciler(T0);
+    const { work } = await f.getTaskMeta(taskId);
+    expect(work?.phase).toBe("working");
 
-    // Non-reconciler agent is denied direct writes to `work` at the manage_entity seam.
     await expect(
-      agentSdk.entities.update({
-        entity_id: taskId,
-        metadata: { work: validWork },
-      })
+      agentSdk.entities.update({ entity_id: taskId, metadata: { work } })
     ).rejects.toThrow(/denied|not allowed|blocked|policy/i);
-
-    // Reconciler automation succeeds writing `work`.
-    await saveCandidate(taskId, f.appCtx(appClient.client_id));
-    await f.runReconciler(new Date("2026-04-01T10:00:00.000Z"));
-    expect((await f.getTaskMeta(taskId)).work?.phase).toBe("collecting");
-
-    // task-work.rules.ts rejects illegal state invariants even from the reconciler.
     await expect(
       f.reconcilerSdk.entities.update({
         entity_id: taskId,
-        metadata: {
-          work: { ...validWork, phase: "ready", winner_event_id: null },
-        },
+        metadata: { work: { ...work, phase: "ready" } },
       })
-    ).rejects.toThrow(/winner_event_id/);
-
-    await expect(
-      f.reconcilerSdk.entities.update({
-        entity_id: taskId,
-        metadata: {
-          work: { ...validWork, round: 2 },
-        },
-      })
-    ).resolves.toBeDefined();
-
-    await expect(
-      f.reconcilerSdk.entities.update({
-        entity_id: taskId,
-        metadata: {
-          work: { ...validWork, round: 1 },
-        },
-      })
-    ).rejects.toThrow(/cannot decrease/);
+    ).rejects.toThrow(/ready_event_id/);
   }, 60_000);
 
-  it("yields to a concurrent writer, replays an interaction_id once, and ignores a stale expected_round", async () => {
+  it("yields to a concurrent writer", async () => {
     const f = await setupWorkspace();
-    const taskId = await f.createTask("Concurrency and stale round task");
-    const clientA = await createTestOAuthClient({ client_name: "Claude Code" });
-    const clientB = await createTestOAuthClient({ client_name: "Codex CLI" });
-
-    const c1 = await saveCandidate(taskId, f.appCtx(clientA.client_id));
-    const t0 = new Date("2026-04-01T10:00:00.000Z");
+    const taskId = await f.createTask("Concurrency task");
+    await saveVersion(taskId, f.patCtx());
 
     // Another writer commits `work` after this run read it: the run must yield.
     const sql = getTestDb();
@@ -910,170 +909,76 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     await sql.begin(async (tx) => {
       await tx`SELECT id FROM entities WHERE id = ${taskId} FOR UPDATE`;
       const [{ pid }] = await tx`SELECT pg_backend_pid() AS pid`;
-      contended = f.runReconciler(t0);
+      contended = f.runReconciler(T0);
       await vi.waitUntil(() => isBlocking(pid), { timeout: 20_000, interval: 50 });
       await tx`
-        UPDATE entities SET metadata = metadata || '{"work": {"v": 2, "round": 7}}'::jsonb
+        UPDATE entities SET metadata = metadata || '{"work": {"v": 2, "steer": "theirs"}}'::jsonb
         WHERE id = ${taskId}
       `;
     });
     expect(await contended).toMatchObject({ updated: 0, conflicts: 1, errors: 0 });
-    expect((await f.getTaskMeta(taskId)).work?.round).toBe(7);
-    await sql`UPDATE entities SET metadata = metadata - 'work' WHERE id = ${taskId}`;
-    await f.runReconciler(t0);
-
-    // Advance to reviewing -> ready.
-    const tReview = new Date(t0.getTime() + COLLECTING_WINDOW_MS + 1000);
-    await f.runReconciler(tReview);
-    await saveReview(taskId, c1, f.appCtx(clientB.client_id), {
-      verdict: "pass",
-    });
-    await f.runReconciler(new Date(tReview.getTime() + 60_000));
-
-    // Exact interaction_id replay on invoke_view_action is idempotent.
-    const lobuCli = await createTestOAuthClient({ client_name: "Lobu CLI" });
-    const staleDecision: TaskWorkDecision = {
-      id: "dec-stale-r2",
-      action: "accept",
-      target_event_id: c1,
-      expected_round: 2, // wrong round (current is 1)
-    };
-    const invokeArgs = {
-      view: "task-work",
-      action: "accept",
-      value: { entity_id: taskId, set: { work_decision: staleDecision } },
-      interaction_id: "idempotent-click-1",
-    };
-    const first = (await executeTool(
-      "invoke_view_action",
-      invokeArgs,
-      TEST_ENV,
-      f.appCtx(lobuCli.client_id)
-    )) as { created: boolean; event_id: number };
-    const replay = (await executeTool(
-      "invoke_view_action",
-      invokeArgs,
-      TEST_ENV,
-      f.appCtx(lobuCli.client_id)
-    )) as { created: boolean; event_id: number };
-    expect(first.created).toBe(true);
-    expect(replay.created).toBe(false);
-    expect(replay.event_id).toBe(first.event_id);
-
-    // Reconciler acknowledges stale expected_round without advancing to accepted.
-    await f.runReconciler(new Date(tReview.getTime() + 120_000));
-    const meta = await f.getTaskMeta(taskId);
-    expect(meta.work?.phase).toBe("ready");
-    expect(meta.work?.acted_decision_id).toBe("dec-stale-r2");
-    expect(meta.work?.accepted_event_id ?? null).toBeNull();
+    expect((await f.getTaskMeta(taskId)).work?.steer).toBe("theirs");
   }, 60_000);
 
-  it("handles expiry sweeps, crash-after-CAS notify recovery, and closed/edited task invalidation", async () => {
-    const f = await setupWorkspace();
-    const taskNotify = await f.createTask("Needs decision expiry task");
-    const taskEdited = await f.createTask("Edited invalidation task");
-    const taskClosed = await f.createTask("Closed invalidation task");
-
-    const clientA = await createTestOAuthClient({ client_name: "Claude Code" });
-    const clientB = await createTestOAuthClient({ client_name: "Codex CLI" });
-
-    const cNotify = await saveCandidate(
-      taskNotify,
-      f.appCtx(clientA.client_id)
-    );
-    await saveCandidate(taskEdited, f.appCtx(clientA.client_id));
-    await saveCandidate(taskClosed, f.appCtx(clientA.client_id));
-
-    const t0 = new Date("2026-04-01T10:00:00.000Z");
-    await f.runReconciler(t0);
-
-    // Move to reviewing via collecting expiry sweep.
-    const tReview = new Date(t0.getTime() + COLLECTING_WINDOW_MS + 1000);
-    await f.runReconciler(tReview);
-    expect((await f.getTaskMeta(taskNotify)).work?.phase).toBe("reviewing");
-
-    // Submit needs_decision review and simulate a crash AFTER CAS write (before notify).
-    await saveReview(taskNotify, cNotify, f.appCtx(clientB.client_id), {
-      verdict: "needs_decision",
-      summary: "Requires product trade-off approval",
-    });
+  it("notifies once per question even after a crash, goes quiet when nobody answers, and stops closed tasks", async () => {
+    const { f, codex, taskId: closed } = await setupReady("Closed task");
+    const taskId = await f.createTask("Needs decision task");
+    const v1 = await saveVersion(taskId, f.patCtx());
+    await saveReview(taskId, v1, codex, "needs_decision", "Is downtime acceptable?");
 
     const crashingSdk = {
       ...f.reconcilerSdk,
       notifications: {
         ...f.reconcilerSdk.notifications,
         send: async () => {
-          throw new Error("Simulated crash after CAS");
+          throw new Error("Simulated crash after the write");
         },
       },
     };
-    const tEscalate = new Date(tReview.getTime() + 60_000);
-    const crashedRun = await f.runReconcilerWith(
-      tEscalate,
+    const crashed = await f.runReconcilerWith(
+      T0,
       crashingSdk as unknown as typeof f.reconcilerSdk
     );
-    expect(crashedRun.errors).toBe(1);
-    const afterCrash = await f.getTaskMeta(taskNotify);
-    expect(afterCrash.work?.phase).toBe("needs_decision");
-    expect(afterCrash.work?.notified_round).toBeUndefined();
-
-    // Next healthy run recovers notification and stamps notified_round = 1 (deduped via idempotency_key).
-    const recoveredRun = await f.runReconciler(
-      new Date(tEscalate.getTime() + 60_000)
-    );
-    expect(recoveredRun.notified).toBe(1);
-    expect((await f.getTaskMeta(taskNotify)).work?.notified_round).toBe(1);
-
-    const alerts = await f.ownerSdk.notifications.list({ limit: 20 });
-    expect(alerts.notifications).toHaveLength(1);
-    expect(JSON.stringify(alerts.notifications)).toContain(
-      `/${f.org.slug}/task/needs-decision-expiry-task`
-    );
-
-    // A follow-up run does NOT duplicate the notification.
-    const repeatRun = await f.runReconciler(
-      new Date(tEscalate.getTime() + 120_000)
-    );
-    expect(repeatRun.notified).toBe(0);
-    expect((await f.ownerSdk.notifications.list({ limit: 20 })).notifications).toHaveLength(1);
-
-    // Expire needs_decision -> quiet paused (never auto-accept).
-    const tExpired = new Date(
-      tEscalate.getTime() + NEEDS_DECISION_WINDOW_MS + 1000
-    );
-    await f.runReconciler(tExpired);
-    const pausedMeta = await f.getTaskMeta(taskNotify);
-    expect(pausedMeta.work?.phase).toBe("paused");
-    expect(pausedMeta.work?.accepted_event_id ?? null).toBeNull();
-
-    // Edit task summary and close taskClosed -> both transition to stopped.
-    await f.ownerSdk.entities.update({
-      entity_id: taskEdited,
-      metadata: { summary: "Scope changed completely" },
+    expect(crashed.errors).toBe(1);
+    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
+      phase: "needs_decision",
+      decision_prompt: "Is downtime acceptable?",
+      notified: false,
     });
+
+    expect(await f.runReconciler(after(60_000))).toMatchObject({ notified: 1 });
+    expect(await f.runReconciler(after(120_000))).toMatchObject({ notified: 0 });
+    const { notifications } = await f.ownerSdk.notifications.list({ limit: 20 });
+    expect(notifications).toHaveLength(1);
+    expect(JSON.stringify(notifications)).toContain(
+      `/${f.org.slug}/task/needs-decision-task`
+    );
+
+    await f.runReconciler(after(NEEDS_DECISION_WINDOW_MS));
+    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
+      phase: "paused",
+      accepted_event_id: null,
+    });
+
     await f.ownerSdk.entities.update({
-      entity_id: taskClosed,
+      entity_id: closed,
       metadata: { status: "done" },
     });
-
-    await f.runReconciler(
-      new Date(tExpired.getTime() + REVIEWING_WINDOW_MS + 1000)
-    );
-    expect((await f.getTaskMeta(taskEdited)).work?.phase).toBe("stopped");
-    expect((await f.getTaskMeta(taskClosed)).work?.phase).toBe("stopped");
+    await f.runReconciler(after(NEEDS_DECISION_WINDOW_MS + 60_000));
+    expect((await f.getTaskMeta(closed)).work?.phase).toBe("stopped");
   }, 60_000);
 
   it("drains a backlog larger than 15 tasks across consecutive runs well below 200 SDK calls", async () => {
     const f = await setupWorkspace();
-    const clientA = await createTestOAuthClient({ client_name: "Claude Code" });
+    const claude = f.appCtx(
+      (await createTestOAuthClient({ client_name: "Claude Code" })).client_id
+    );
     const taskIds: number[] = [];
-
     for (let i = 0; i < 20; i++) {
       const id = await f.createTask(`Backlog task ${i + 1}`);
       taskIds.push(id);
-      await saveCandidate(id, f.appCtx(clientA.client_id), {
-        summary: `Candidate for backlog task ${i + 1}`,
-      });
+      const v1 = await saveVersion(id, claude);
+      await saveVersion(id, claude, { replaces: v1 });
     }
 
     let sdkCalls = 0;
@@ -1106,114 +1011,19 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
       },
     } as unknown as typeof f.reconcilerSdk;
 
-    const t0 = new Date("2026-04-01T10:00:00.000Z");
-    const run1 = await f.runReconcilerWith(t0, countedSdk);
-    expect(run1.selected).toBe(20);
-    expect(run1.updated).toBe(15);
-    expect(sdkCalls).toBeLessThan(25);
-
-    const callsAfterRun1 = sdkCalls;
-    const run2 = await f.runReconcilerWith(
-      new Date(t0.getTime() + 1000),
-      countedSdk
-    );
-    expect(run2.updated).toBe(5);
-    expect(sdkCalls - callsAfterRun1).toBeLessThan(15);
-    expect(sdkCalls).toBeLessThan(200);
-
+    expect(await f.runReconcilerWith(T0, countedSdk)).toMatchObject({
+      selected: 20,
+      updated: 15,
+    });
+    expect(await f.runReconcilerWith(after(1000), countedSdk)).toMatchObject({
+      updated: 5,
+    });
+    expect(sdkCalls).toBeLessThan(40);
     for (const id of taskIds) {
-      expect((await f.getTaskMeta(id)).work?.phase).toBe("collecting");
+      expect((await f.getTaskMeta(id)).work?.versions).toMatchObject([
+        { number: 2 },
+      ]);
     }
-  }, 60_000);
-
-  const T0 = new Date("2026-04-01T10:00:00.000Z");
-  const after = (ms: number) => new Date(T0.getTime() + ms);
-  const clickInWeb = async (
-    f: Awaited<ReturnType<typeof setupWorkspace>>,
-    taskId: number,
-    decision: TaskWorkDecision
-  ) => {
-    const res = await post(
-      `/api/${f.org.slug}/views/task-work/actions/${decision.action}`,
-      {
-        body: {
-          value: { entity_id: taskId, set: { work_decision: decision } },
-          interaction_id: `web-${decision.id}`,
-        },
-        cookie: (await createTestSession(f.owner.id)).cookieHeader,
-      }
-    );
-    expect(res.status).toBe(200);
-  };
-
-  it("does not take a PAT caller for a person in Lobu Web", async () => {
-    const f = await setupWorkspace();
-    const taskId = await f.createTask("PAT self-accept task");
-    const c1 = await saveCandidate(taskId, f.patCtx());
-    await f.runReconciler(T0);
-
-    await executeTool(
-      "invoke_view_action",
-      {
-        view: "task-work",
-        action: "accept",
-        value: {
-          entity_id: taskId,
-          set: {
-            work_decision: {
-              id: "dec-pat",
-              action: "accept",
-              target_event_id: c1,
-              expected_round: 1,
-            },
-          },
-        },
-        interaction_id: "pat-click-1",
-      },
-      TEST_ENV,
-      f.patCtx()
-    );
-    await f.runReconciler(after(60_000));
-    expect((await f.getTaskMeta(taskId)).work?.phase).toBe("collecting");
-  }, 60_000);
-
-  it("applies the decision the person made, not a task field edited afterwards, and never replays an old one", async () => {
-    const f = await setupWorkspace();
-    const taskId = await f.createTask("Tampered decision task");
-    const clientA = await createTestOAuthClient({ client_name: "Claude Code" });
-    const clientB = await createTestOAuthClient({ client_name: "Codex CLI" });
-    const c1 = await saveCandidate(taskId, f.appCtx(clientA.client_id));
-    const c2 = await saveCandidate(taskId, f.appCtx(clientB.client_id));
-    await f.runReconciler(T0);
-
-    const accept: TaskWorkDecision = {
-      id: "dec-human",
-      action: "accept",
-      target_event_id: c1,
-    };
-    await clickInWeb(f, taskId, accept);
-    const agentSdk = buildClientSDK(f.appCtx(clientB.client_id), TEST_ENV);
-    await agentSdk.entities.update({
-      entity_id: taskId,
-      metadata: { work_decision: { ...accept, target_event_id: c2 } },
-    });
-    await f.runReconciler(after(60_000));
-    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
-      phase: "accepted",
-      accepted_event_id: c1,
-    });
-
-    await clickInWeb(f, taskId, { id: "dec-stop", action: "stop" });
-    await f.runReconciler(after(120_000));
-    await agentSdk.entities.update({
-      entity_id: taskId,
-      metadata: { work_decision: accept },
-    });
-    await f.runReconciler(after(180_000));
-    expect((await f.getTaskMeta(taskId)).work).toMatchObject({
-      phase: "stopped",
-      acted_decision_id: "dec-stop",
-    });
   }, 60_000);
 
   it("keeps serving new tasks when older ones can never progress", async () => {
@@ -1221,23 +1031,23 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     const client = await createTestOAuthClient({ client_name: "Claude Code" });
     const ctx = f.appCtx(client.client_id);
     for (let i = 0; i < 16; i++) {
-      // Too short to be admitted, so the task never opens.
-      await saveCandidate(await f.createTask(`Stuck task ${i + 1}`), ctx, {
+      // Too short to be usable, so work never starts.
+      await saveVersion(await f.createTask(`Stuck task ${i + 1}`), ctx, {
         content: "Too short.",
       });
     }
     const taskId = await f.createTask("Healthy task");
-    await saveCandidate(taskId, ctx);
+    await saveVersion(taskId, ctx);
     await f.runReconciler(T0);
-    expect((await f.getTaskMeta(taskId)).work?.phase).toBe("collecting");
+    expect((await f.getTaskMeta(taskId)).work?.phase).toBe("working");
   }, 60_000);
 
-  it("does not let one task's event history hide another task's candidates", async () => {
+  it("does not let one task's event history hide other work", async () => {
     const f = await setupWorkspace();
     const client = await createTestOAuthClient({ client_name: "Claude Code" });
     const ctx = f.appCtx(client.client_id);
     const noisy = await f.createTask("Noisy task");
-    const flood = await saveCandidate(noisy, ctx);
+    const flood = await saveVersion(noisy, ctx);
     await getTestDb()`
       INSERT INTO events (entity_ids, origin_id, title, payload_type, payload_text,
         occurred_at, semantic_type, connector_key, metadata, organization_id, client_id, created_by)
@@ -1246,29 +1056,29 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
       FROM events, generate_series(1, 600) n WHERE id = ${flood}
     `;
     const quiet = await f.createTask("Quiet task");
-    await saveCandidate(quiet, ctx);
+    await saveVersion(quiet, ctx);
     const other = await createTestOAuthClient({ client_name: "Codex CLI" });
-    const second = await saveCandidate(noisy, f.appCtx(other.client_id));
+    const second = await saveVersion(noisy, f.appCtx(other.client_id));
     await f.runReconciler(T0);
-    expect((await f.getTaskMeta(quiet)).work?.phase).toBe("collecting");
-    expect(
-      (await f.getTaskMeta(noisy)).work?.candidates.map((c) => c.id)
-    ).toEqual([flood, second]);
+    expect((await f.getTaskMeta(quiet)).work?.phase).toBe("working");
+    const { work } = await f.getTaskMeta(noisy);
+    expect(work?.versions).toHaveLength(2);
+    expect(work?.versions.map((v) => v.id)).toContain(second);
   }, 60_000);
 
-  it("opens rounds only on critical or high tasks and gives unidentified callers one slot between them", async () => {
+  it("starts work only on critical or high tasks, unless a person asks for it", async () => {
     const f = await setupWorkspace();
     const client = await createTestOAuthClient({ client_name: "Claude Code" });
     const low = await f.createTask("Low priority task", { priority: "low" });
-    await saveCandidate(low, f.appCtx(client.client_id));
-    const high = await f.createTask("High priority task");
-    const anonymous = await saveCandidate(high, f.patCtx());
-    await saveCandidate(high, f.patCtx(f.member.id));
-    const named = await saveCandidate(high, f.appCtx(client.client_id));
+    await saveVersion(low, f.appCtx(client.client_id));
     await f.runReconciler(T0);
     expect((await f.getTaskMeta(low)).work ?? null).toBeNull();
-    expect(
-      (await f.getTaskMeta(high)).work?.candidates.map((c) => c.id)
-    ).toEqual([anonymous, named]);
+
+    await clickInWeb(f, low, { id: "dec-ask", action: "revise", note: "Look into this" });
+    await f.runReconciler(after(60_000));
+    expect((await f.getTaskMeta(low)).work).toMatchObject({
+      phase: "working",
+      steer: "Look into this",
+    });
   }, 60_000);
 });
