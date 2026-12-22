@@ -1,0 +1,163 @@
+import { beforeAll, expect, mock, test } from "bun:test";
+import { JSDOM } from "jsdom";
+import { connectorSdkMock } from "./connector-sdk.mock";
+
+mock.module("@lobu/connector-sdk", connectorSdkMock);
+let RedditConnector: typeof import("../reddit").default;
+beforeAll(async () => {
+  RedditConnector = (await import("../reddit")).default;
+});
+
+const threadUrl = "https://www.reddit.com/r/synthetic/comments/abc123/a_thread/";
+const replyUrl =
+  "https://www.reddit.com/r/synthetic/comments/abc123/comment/def456/";
+
+const box = (attributes: string, text = "") => `
+  <comment-composer-host post-id="t3_abc123" ${attributes}>
+    <div data-testid="trigger-button" tabindex="0"></div>
+    <faceplate-form hidden>
+      <shreddit-composer><div contenteditable="true" tabindex="0"><p>${text}</p></div></shreddit-composer>
+      <button type="submit">Comment</button>
+    </faceplate-form>
+  </comment-composer-host>`;
+
+/**
+ * A Reddit thread behind a page activation. As on Reddit, the thread's box
+ * opens on focus, a reply box on click, and a paste adds a paragraph per line.
+ */
+function thread(html: string) {
+  const dom = new JSDOM(html, { url: threadUrl, runScripts: "outside-only" });
+  const { window } = dom;
+  const { document } = window;
+  const clicks: string[] = [];
+  window.HTMLElement.prototype.getClientRects = function () {
+    return (this.closest("[hidden]") ? [] : [{}]) as any;
+  };
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  window.setTimeout = ((fn: () => void) => {
+    queueMicrotask(fn);
+    return 1;
+  }) as any;
+  window.eval(`
+    globalThis.DataTransfer = class { setData(_, v) { this.v = v } getData() { return this.v } };
+    globalThis.ClipboardEvent = class extends Event {
+      constructor(type, init) { super(type, init); this.clipboardData = init.clipboardData }
+    };`);
+  document.addEventListener("click", (event: Event) => {
+    const target = event.target as HTMLElement;
+    clicks.push(target.dataset.testid ?? target.textContent ?? "");
+    if (target.textContent !== "Reply") return;
+    const row = target.closest("shreddit-comment-action-row")!;
+    row.insertAdjacentHTML("beforeend", box('parent-id="t1_def456"'));
+    row.querySelector("faceplate-form")!.removeAttribute("hidden");
+  });
+  document.addEventListener("focusin", (event: Event) => {
+    const target = event.target as HTMLElement;
+    if (target.dataset.testid === "trigger-button")
+      target.nextElementSibling!.removeAttribute("hidden");
+  });
+  document.addEventListener("paste", (event: any) => {
+    event.target.innerHTML = event.clipboardData
+      .getData("text/plain")
+      .split("\n")
+      .map((line: string) => `<p>${line}</p>`)
+      .join("");
+  });
+  const visited: any[] = [];
+  const browser: any = {
+    dispatch: async (key: string, input: any) => {
+      if (key === "navigate") {
+        visited.push(input);
+        return { tab_id: 7, current_url: input.url };
+      }
+      if (key !== "evaluate") throw new Error(`unexpected ${key}`);
+      return { value: await window.eval(input.expression) };
+    },
+  };
+  const prepare = (input: Record<string, unknown>) =>
+    new RedditConnector().execute({
+      actionKey: "prepare_comment",
+      input,
+      browser,
+    } as any);
+  const lines = (selector: string) =>
+    [...document.querySelectorAll(`${selector} [contenteditable] > *`)].map(
+      (line) => line.textContent
+    );
+  return { document, clicks, visited, prepare, lines };
+}
+
+const comment = `<shreddit-comment thingid="t1_def456">
+  <shreddit-comment-action-row comment-id="t1_def456"><span slot="comment-reply"><button>Reply</button></span></shreddit-comment-action-row>
+</shreddit-comment>`;
+
+test("fills the thread's comment box, keeps line breaks and never submits", async () => {
+  const page = thread(box("") + comment);
+  const body = "First point\n\nSecond point";
+  expect(
+    await page.prepare({ url: threadUrl, body, reason: "Asked for this" })
+  ).toMatchObject({
+    success: true,
+    output: { prepared: true, submitted: false, tab_id: 7, staged_text: body },
+  });
+  expect(page.visited).toMatchObject([
+    { url: threadUrl, require_page_activation: true },
+  ]);
+  expect(page.lines("comment-composer-host")).toEqual([
+    "First point",
+    "",
+    "Second point",
+  ]);
+  expect(page.clicks).toEqual([]);
+  expect(
+    page.document.getElementById("lobu-handoff-banner")?.textContent
+  ).toContain("Asked for this");
+});
+
+test("a comment link fills that comment's reply box, not the thread's", async () => {
+  const page = thread(box("") + comment);
+  expect(
+    await page.prepare({ url: replyUrl, body: "Thanks" })
+  ).toMatchObject({ success: true });
+  expect(page.lines('[parent-id="t1_def456"]')).toEqual(["Thanks"]);
+  expect(page.lines("comment-composer-host:not([parent-id])")).toEqual([""]);
+  expect(page.clicks).toEqual(["Reply"]);
+});
+
+test("text already in the box is left alone", async () => {
+  const page = thread(box("", "My own words"));
+  expect(await page.prepare({ url: threadUrl, body: "A draft" })).toMatchObject(
+    { success: false, error: expect.stringContaining("already has text") }
+  );
+  expect(page.lines("comment-composer-host")).toEqual(["My own words"]);
+  expect(page.document.getElementById("lobu-handoff-banner")).toBeNull();
+});
+
+test("a thread with no comment box, or a missing comment, is reported", async () => {
+  expect(
+    await thread("<main></main>").prepare({ url: threadUrl, body: "A draft" })
+  ).toMatchObject({ success: false, error: expect.stringContaining("locked") });
+  const page = thread(box(""));
+  expect(await page.prepare({ url: replyUrl, body: "A draft" })).toMatchObject({
+    success: false,
+    error: expect.stringContaining("deleted"),
+  });
+  expect(page.clicks).toEqual([]);
+});
+
+test("a link the opened page could not match is refused before any browser step", async () => {
+  for (const url of [
+    "https://old.reddit.com/r/synthetic/comments/abc123/a_thread/",
+    "https://www.reddit.com.example.com/r/synthetic/comments/abc123/a_thread/",
+    `${threadUrl}?utm_source=share`,
+    "https://www.reddit.com/r/synthetic/",
+    "https://www.reddit.com/message/comments/abc123/",
+    "abc123",
+  ]) {
+    const page = thread(box(""));
+    expect(await page.prepare({ url, body: "A draft" })).toMatchObject({
+      success: false,
+    });
+    expect(page.visited).toEqual([]);
+  }
+});
