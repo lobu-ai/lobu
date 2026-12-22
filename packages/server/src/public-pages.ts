@@ -10,6 +10,7 @@ import {
   type RelationshipColumnSpec,
 } from './utils/entity-management';
 import { entityLinkMatchSql } from './utils/content-search';
+import { orderedSchemaFields } from './utils/default-entity-template';
 import { ToolUserError } from './utils/errors';
 import { escapeHtml } from './utils/html';
 import { VIEW_PATH_MARKER, workspaceViewPath } from '@lobu/core/contracts/tools/view-path';
@@ -310,19 +311,121 @@ function buildEntityUrlFromListItem(ownerSlug: string, entity: PublicEntityListI
   return buildEntityUrl(ownerSlug, [{ entity_type: entity.entity_type, slug: entity.slug }]);
 }
 
-function findMetadataDescription(
-  metadata: Record<string, unknown> | null | undefined
-): string | null {
-  if (!metadata || typeof metadata !== 'object') return null;
+interface RecordFact {
+  key: string;
+  label: string;
+  value: unknown;
+  schema: MetadataSchema;
+  text: string;
+}
 
-  for (const key of ['description', 'summary', 'tagline', 'about', 'content']) {
-    const value = metadata[key];
-    if (typeof value === 'string' && collapseWhitespace(value)) {
-      return collapseWhitespace(value);
-    }
+type MetadataSchema = Record<string, unknown> | null | undefined;
+
+/**
+ * The fields of a stored object that its schema shows, with the schema's labels
+ * and order. A schema that declares fields is the whole list, so an undeclared
+ * or hidden key is never rendered; an object without one shows its own keys.
+ */
+function recordFacts(value: Record<string, unknown>, schema: MetadataSchema): RecordFact[] {
+  const declared = Object.keys((schema?.properties as object | undefined) ?? {}).length > 0;
+  const fields = declared
+    ? (orderedSchemaFields(schema) ?? [])
+    : Object.keys(value).map((key) => ({ key, label: sentenceCase(key), def: {} }));
+  return fields
+    .map(({ key, label, def }) => {
+      const fieldSchema = def as Record<string, unknown>;
+      return {
+        key,
+        label,
+        value: value[key],
+        schema: fieldSchema,
+        text: factText(value[key], fieldSchema),
+      };
+    })
+    .filter((fact) => fact.text.length > 0);
+}
+
+/** A stored value as a reader would write it; empty when there is nothing to show. */
+function factText(value: unknown, schema: MetadataSchema): string {
+  if (value == null) return '';
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+  if (Array.isArray(value)) {
+    const itemSchema = schema?.items as MetadataSchema;
+    const nested = value.some((item) => item !== null && typeof item === 'object');
+    return value
+      .map((item) => factText(item, itemSchema))
+      .filter(Boolean)
+      .join(nested ? '; ' : ', ');
   }
+  if (typeof value === 'object') {
+    return recordFacts(value as Record<string, unknown>, schema)
+      .map((fact) => `${fact.label}: ${fact.text}`)
+      .join(', ');
+  }
+  if (schema?.format === 'date-time') return formatDate(String(value)) ?? '';
+  return collapseWhitespace(String(value));
+}
 
+function isWebUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || value.includes(' ') || !URL.canParse(value)) return false;
+  const { protocol } = new URL(value);
+  return protocol === 'https:' || protocol === 'http:';
+}
+
+function renderFactValue(value: unknown, schema: MetadataSchema): string {
+  if (isWebUrl(value)) {
+    return `<a class="break-words underline hover:opacity-80" rel="nofollow noopener" href="${escapeAttribute(value)}">${escapeHtml(value)}</a>`;
+  }
+  if (Array.isArray(value) && value.some((item) => isWebUrl(item) || typeof item === 'object')) {
+    const itemSchema = schema?.items as MetadataSchema;
+    const items = value.filter((item) => factText(item, itemSchema));
+    return `<ul class="m-0 grid list-none gap-1 p-0">${items
+      .map((item) => `<li>${renderFactValue(item, itemSchema)}</li>`)
+      .join('')}</ul>`;
+  }
+  return escapeHtml(factText(value, schema));
+}
+
+function renderFactList(facts: RecordFact[]): string {
+  return `<dl class="grid gap-3">${facts
+    .map(
+      (fact) => `
+        <div class="rounded-lg bg-card p-4">
+          <dt class="text-xs uppercase tracking-wide text-muted-foreground">${escapeHtml(fact.label)}</dt>
+          <dd class="mt-2 leading-relaxed text-foreground">${renderFactValue(fact.value, fact.schema)}</dd>
+        </div>
+      `
+    )
+    .join('')}</dl>`;
+}
+
+/** The record's own prose, when a field it shows holds some. */
+function recordProse(facts: RecordFact[]): string | null {
+  for (const key of ['description', 'summary', 'tagline', 'about', 'content']) {
+    const prose = facts.find((fact) => fact.key === key && typeof fact.value === 'string');
+    if (prose) return prose.text;
+  }
   return null;
+}
+
+/**
+ * What a record page says about its subject: the record's own prose, else its
+ * plain facts, else the title of its latest update.
+ */
+function describeRecord(
+  identity: string,
+  facts: RecordFact[],
+  latestTitle: string | null | undefined
+): string {
+  const prose = recordProse(facts);
+  if (prose) return prose;
+  const plain = facts.filter((fact) =>
+    [fact.value].flat().every((item) => typeof item !== 'object' && !isWebUrl(item))
+  );
+  if (plain.length > 0) {
+    return `${identity} ${plain.map((fact) => `${fact.label}: ${fact.text}`).join(' · ')}`;
+  }
+  return latestTitle ? `${identity} Latest: ${collapseWhitespace(latestTitle)}` : identity;
 }
 
 function renderStatList(stats: Array<{ label: string; value: string }>): string {
@@ -719,7 +822,7 @@ function buildEntityTypeModel(params: {
             .filter(Boolean)
             .join(' • '),
           body:
-            findMetadataDescription(entity.metadata) ||
+            recordProse(recordFacts(entity.metadata ?? {}, params.entityType.metadata_schema)) ||
             snippet((entity.metadata?.domain as string | undefined) ?? '', 120) ||
             null,
         })),
@@ -775,6 +878,7 @@ function buildEntityTypeModel(params: {
 function buildEntityModel(
   organization: PublicOrganization,
   resolvedPath: ResolvePathResult,
+  entityType: PublicEntityTypeDefinition | null,
   requestUrl: string,
   localPath: LocalPath
 ): PublicPageModel {
@@ -789,65 +893,23 @@ function buildEntityModel(
   );
   const canonicalUrl = absoluteUrl(canonicalPath, origin);
   const entity = resolvedPath.entity;
+  const typeName = entityType?.name ?? sentenceCase(entity.entity_type);
+  const facts = recordFacts(entity.metadata ?? {}, entityType?.metadata_schema);
+  const recentContent = resolvedPath.bootstrap?.recent_content ?? [];
   const description = truncateText(
-    findMetadataDescription(entity.metadata) ||
-      `${entity.name} in ${organization.name}. ${formatCountLabel(
-        entity.total_content,
-        'knowledge item'
-      )}, ${formatCountLabel(entity.active_connections, 'connector')}, and ${formatCountLabel(
-        entity.automations_count,
-        'automation'
-      )}.`,
+    describeRecord(
+      `${entity.name}, ${typeName} in ${organization.name}.`,
+      facts,
+      recentContent.find((item) => item.title)?.title
+    ),
     180
   );
 
-  const metadataEntries = Object.entries(entity.metadata || {})
-    .filter(([, value]) => {
-      if (value == null) return false;
-      if (typeof value === 'string') return collapseWhitespace(value).length > 0;
-      if (Array.isArray(value)) return value.length > 0;
-      if (typeof value === 'object')
-        return Object.keys(value as Record<string, unknown>).length > 0;
-      return true;
-    })
-    .slice(0, 8);
-
   const sections = [
-    {
-      title: 'Overview',
-      html: renderStatList([
-        { label: 'Knowledge', value: formatCountLabel(entity.total_content, 'item') },
-        {
-          label: 'Connectors',
-          value: formatCountLabel(entity.active_connections, 'active connector'),
-        },
-        { label: 'Automations', value: formatCountLabel(entity.automations_count, 'active automation') },
-      ]),
-    },
-    {
-      title: 'Details',
-      html:
-        metadataEntries.length > 0
-          ? `<dl class="grid gap-3">${metadataEntries
-              .map(
-                ([key, value]) => `
-                  <div class="rounded-lg bg-card p-4">
-                    <dt class="text-xs uppercase tracking-wide text-muted-foreground">${escapeHtml(sentenceCase(key))}</dt>
-                    <dd class="mt-2 leading-relaxed text-foreground">${escapeHtml(
-                      Array.isArray(value)
-                        ? value.join(', ')
-                        : typeof value === 'object'
-                          ? JSON.stringify(value)
-                          : String(value)
-                    )}</dd>
-                  </div>
-                `
-              )
-              .join('')}</dl>`
-          : '<p class="text-muted-foreground">No additional public metadata is available for this entity.</p>',
-    },
+    { title: 'Details', shown: facts.length > 0, html: renderFactList(facts) },
     {
       title: 'Child Entities',
+      shown: resolvedPath.children.length > 0,
       html: renderLinkList(
         resolvedPath.children.map((child) => ({
           href: buildEntityUrl(organization.slug, [
@@ -869,8 +931,9 @@ function buildEntityModel(
     },
     {
       title: 'Recent Knowledge',
+      shown: recentContent.length > 0,
       html: renderLinkList(
-        (resolvedPath.bootstrap?.recent_content ?? []).map((item) => ({
+        recentContent.map((item) => ({
           href: item.source_url || canonicalPath,
           title: item.title || `Knowledge item #${item.id}`,
           meta: [item.platform, item.author_name, formatDate(item.occurred_at || item.created_at)]
@@ -881,7 +944,7 @@ function buildEntityModel(
         localPath
       ),
     },
-  ];
+  ].filter((section) => section.shown);
 
   return {
     status: 200,
@@ -914,7 +977,7 @@ function buildEntityModel(
     ],
     bodyHtml: renderPublicShell(
       entity.name,
-      sentenceCase(entity.entity_type),
+      typeName,
       description,
       sections,
       [
@@ -1274,13 +1337,12 @@ export async function buildPublicPageModel(
     }
 
     if ((segments.length - 1) % 2 === 0) {
-      const resolvedPath = await resolvePublicPath(
-        { path: normalizedPath, include_bootstrap: true },
-        env,
-        toolCtx
-      );
+      const [resolvedPath, entityType] = await Promise.all([
+        resolvePublicPath({ path: normalizedPath, include_bootstrap: true }, env, toolCtx),
+        getPublicEntityType(organization.id, segments.at(-2)!),
+      ]);
       return applyBootstrapStrip(
-        buildEntityModel(organization, resolvedPath, requestUrl, localPath),
+        buildEntityModel(organization, resolvedPath, entityType, requestUrl, localPath),
         subdomainOrg
       );
     }

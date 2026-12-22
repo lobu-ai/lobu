@@ -19,9 +19,9 @@ type TemplateNode = Record<string, unknown>;
 
 /**
  * One renderable field from a metadata schema: its key, its annotations, and
- * the label every surface must agree on. File-local: chat reaches these rules
- * through the template `buildDefaultEntityTemplate` emits, not by calling the
- * field walker itself, so there is one path rather than two that can drift.
+ * the label every surface must agree on. Chat reaches these rules through the
+ * template `buildDefaultEntityTemplate` emits; the server-rendered public pages
+ * call the field walker directly because they emit HTML, not a template.
  */
 interface SchemaField {
   key: string;
@@ -53,13 +53,12 @@ function labelFor(key: string, def: SchemaProperty): string {
 }
 
 /**
- * Build a default render template from a metadata schema, or null when the
- * schema has no usable properties (free-form type → keep the dashboard).
+ * The fields a metadata schema shows, or null when it shows none.
  *
  * Field order honors a numeric `x-table-column` annotation when present,
  * otherwise declaration order. Fields annotated `x-hidden` are skipped.
  */
-function orderedSchemaFields(
+export function orderedSchemaFields(
   metadataSchema: Record<string, unknown> | null | undefined
 ): SchemaField[] | null {
   const properties = (metadataSchema as { properties?: unknown } | null | undefined)?.properties;
@@ -79,6 +78,10 @@ function orderedSchemaFields(
     .map(({ key, def }) => ({ key, def, label: labelFor(key, def) }));
 }
 
+/**
+ * Build a default render template from a metadata schema, or null when the
+ * schema has no usable properties (free-form type → keep the dashboard).
+ */
 export function buildDefaultEntityTemplate(
   metadataSchema: Record<string, unknown> | null | undefined
 ): TemplateNode | null {
