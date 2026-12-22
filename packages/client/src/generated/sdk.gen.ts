@@ -56,6 +56,9 @@ import type {
   GetGithubAppInstallCallbackResponses,
   GetGithubAppInstallData,
   GetGithubAppInstallResponses,
+  ListConnectedAppsData,
+  ListConnectedAppsErrors,
+  ListConnectedAppsResponses,
   ListMetricsData,
   ListMetricsErrors,
   ListMetricsResponses,
@@ -735,7 +738,7 @@ export const manageViews = <ThrowOnError extends boolean = false>(
 /**
  * List organizations the authenticated user belongs to, plus any public workspaces the session can read
  *
- * List organizations the authenticated user belongs to, plus any public workspaces the session can read. Managed connector providers include structured managed_auth onboarding metadata. SDK alternative: client.organizations.list via `query_sdk` / `run_sdk`.
+ * List organizations the authenticated user belongs to, plus any public workspaces the session can read. `authorized` is true where this connection can act; a member workspace with false needs a reconnect with consent for it.
  */
 export const listOrganizations = <ThrowOnError extends boolean = false>(
   options: Options<ListOrganizationsData, ThrowOnError>,
@@ -750,6 +753,31 @@ export const listOrganizations = <ThrowOnError extends boolean = false>(
     ThrowOnError
   >({
     url: "/api/{orgSlug}/list_organizations",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List active Connected App registrations in this workspace, 100 per page
+ *
+ * List active Connected App registrations in this workspace, 100 per page. Group by app_key, retaining each client_id for attribution. An optional literal skill_prefix filters to apps covered by matching enabled skills.
+ */
+export const listConnectedApps = <ThrowOnError extends boolean = false>(
+  options: Options<ListConnectedAppsData, ThrowOnError>,
+): RequestResult<
+  ListConnectedAppsResponses,
+  ListConnectedAppsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ListConnectedAppsResponses,
+    ListConnectedAppsErrors,
+    ThrowOnError
+  >({
+    url: "/api/{orgSlug}/list_connected_apps",
     ...options,
     headers: {
       "Content-Type": "application/json",

@@ -261,8 +261,8 @@ workspace after `client.org(slug)`.
    run's pinned version, never a cached copy. A `status: "completed"` receipt
    needs no further call.
 3. `automations.completeWindow({ automation_id, run_id, window_token,
-   extracted_data })` finishes every claimed window, quiet ones included with
-   empty output. A 409 means the work changed or another client claimed it:
+   extracted_data })` finishes every window you processed, quiet ones included
+   with empty output. A 409 means the work changed or another client claimed it:
    refresh `listDue`.
 
 Claiming and completing a window write to the workspace, so only callers with
@@ -503,15 +503,25 @@ await client.automations.completeWindow({
 });
 ```
 
-**Every claim must end in a `completeWindow` call, including a window that held
-nothing worth acting on.** The arrival mark advances only inside the completion
-transaction, so a claim that is simply abandoned lets the lease expire, marks the
-run `timeout`, leaves the mark where it was, and serves the same arrivals again on
-the next claim — indefinitely. Submit the completion with whatever the extraction
-contract allows for an empty result rather than dropping the lease. Completion
-advances over the entire assigned arrival range, including unread rows. A partial
-read is sufficient only when it fulfills the Automation instructions; an empty
-page with a continuation does not prove an empty window.
+**Every window you processed must end in a `completeWindow` call, including one
+that held nothing worth acting on.** The arrival mark advances only inside the
+completion transaction, so submit whatever the extraction contract allows for an
+empty result. Completion advances over the entire assigned arrival range,
+including unread rows. A partial read is sufficient only when it fulfills the
+Automation instructions; an empty page with a continuation does not prove an empty
+window.
+
+**If you could not do the work, do not complete the window.** This covers a source
+or tool that is down, missing access, and work meant for another client. Completing
+it marks those arrivals handled, and no later run sees them. Stop instead: the
+lease expires, the run ends `timeout`, the mark stays where it was, and the same
+arrivals are due again. The expiry counts as a failure, so an Automation nobody
+can process pauses for a person to review instead of being skipped quietly.
+
+To leave notes for whoever takes the window next, save them with `knowledge.save`,
+and replace them with `supersedes_event_id` as the work moves on.
+`automations.submitFeedback` is not a handoff channel: it corrects the output of a
+completed run and needs owner or admin access.
 
 A feed with `readWindowAxis` uses its live reader for `@feed` sources. Other
 sync-capable feeds retain their stored-arrival read. Read-only feeds must support

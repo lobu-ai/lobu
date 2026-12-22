@@ -70,9 +70,9 @@ export const METHOD_METADATA: Record<string, MethodMetadata> = {
 	// organizations
 	"organizations.list": {
 		summary:
-			"List organizations the authenticated user belongs to, plus public orgs they can read. Managed-OAuth lenders are listed to everyone and carry structured managed_auth metadata with connector keys, the connect method, and consent/login requirements; a lender is not a workspace to join or select.",
+			"List organizations the authenticated user belongs to, plus public orgs they can read. `authorized` is true where this connection can act (its current workspace, or one client.org(slug) accepts); is_member alone does not mean that. An OAuth connection needs the user to reconnect with consent for a member workspace listed with authorized false; a connection bound to one workspace reaches others only through their own /mcp/{slug}. Managed-OAuth lenders are listed to everyone and carry structured managed_auth metadata with connector keys, the connect method, and consent/login requirements; a lender is not a workspace to join or select.",
 		access: "read",
-		example: "const orgs = await client.organizations.list();",
+		example: "const orgs = await client.organizations.list(); const usable = orgs.filter((org) => org.authorized);",
 	},
 	"organizations.current": {
 		summary: "Return the selected workspace, or null on an account client before client.org(target).",
@@ -353,7 +353,7 @@ export default async (_ctx, client) => {
 	},
 	"knowledge.save": {
 		summary:
-			"Persist a knowledge event, optionally associated with entities. For metadata-backed structured rendering from an event kind, set payload_type: 'empty'; the default text payload bypasses that renderer.",
+			"Persist a knowledge event, optionally associated with entities. To render structured data with the event kind's jsonTemplate, set payload_type: 'empty' and pass payload_data (or metadata); a text or markdown body bypasses that template. A React view attached to the kind (views.set) renders the event with any payload_type, so keep a readable markdown body there as the fallback.",
 		access: "write",
 		example:
 			"await client.knowledge.save({ entity_ids: [42], content: 'CEO confirmed Q4 revenue ...', semantic_type: 'fact' });",
@@ -715,7 +715,7 @@ export default async (_ctx, client) => {
 	},
 	"automations.completeWindow": {
 		summary:
-			"Submit LLM-extracted data for an Automation window and advance the Automation arrival mark. Requires a signed window_token. Required after every claimNextWindow, including when the window held nothing actionable: the mark moves only inside this call, so an unfinished claim lets the lease expire, times the run out, and serves the same content again on the next claim.",
+			"Submit LLM-extracted data for an Automation window and advance the Automation arrival mark. Requires a signed window_token. Required for every claimed window you processed, including one that held nothing actionable: the mark moves only inside this call. If you could not do the work, do not complete it: that marks it handled and it is skipped. Stop instead; the lease expires and the same content is due again. An expired claim counts as a failure, and repeated failures pause the Automation for a person to review.",
 		access: "write",
 		signature:
 			"automations.completeWindow(input: { automation_id: string; run_id: number; window_token?: string; window_tokens?: string[]; extracted_data: Record<string, unknown>; client_id?: string; model?: string; run_metadata?: Record<string, unknown>; template_version_id?: number }): Promise<{ action: 'complete_window'; automation_id: string; run_id: number; window_start: string; window_end: string; content_linked: number }>",
@@ -724,7 +724,7 @@ export default async (_ctx, client) => {
 	},
 	"automations.claimNextWindow": {
 		summary:
-			"Atomically claim an external Automation's unclaimed arrival window and return bounded source context plus a fenced window_token. This write requires authorization to process the Automation. Only the first page includes context.instructions with the prompt and skills pinned to the run's version. A new claim requires no native agent/device assignment or an installed legacy external override; assigned native runs use trigger. Existing caller-owned external leases can still renew. The window is [arrival mark, now - settle) over events.created_at, not a calendar period. The result's status is 'claimed' (a lease with context) or 'completed' (skipped_unchanged: the due window had nothing new and was already booked as a no-op; no completeWindow needed). The caller MUST finish a claimed window with completeWindow, even for an empty or non-actionable window. Continue event pages with run_id and context.page.next_cursor. Continue each live source with run_id, source_name and sources_page[name].next_cursor as source_cursor. Keep every window_token for completeWindow; code may aggregate rows before returning results to the model. Each live source reports its own window_axis.",
+			"Atomically claim an external Automation's unclaimed arrival window and return bounded source context plus a fenced window_token. This write requires authorization to process the Automation. Only the first page includes context.instructions with the prompt and skills pinned to the run's version. A new claim requires no native agent/device assignment or an installed legacy external override; assigned native runs use trigger. Existing caller-owned external leases can still renew. The window is [arrival mark, now - settle) over events.created_at, not a calendar period. The result's status is 'claimed' (a lease with context) or 'completed' (skipped_unchanged: the due window had nothing new and was already booked as a no-op; no completeWindow needed). Finish every window you processed with completeWindow, even an empty or non-actionable one. Never complete one you could not process; let its lease expire. Continue event pages with run_id and context.page.next_cursor. Continue each live source with run_id, source_name and sources_page[name].next_cursor as source_cursor. Keep every window_token for completeWindow; code may aggregate rows before returning results to the model. Each live source reports its own window_axis.",
 		access: "write",
 		signature:
 			"automations.claimNextWindow(input: { automation_id: string; lease_seconds?: number; limit?: number; run_id?: number; before_occurred_at?: string; before_id?: number; source_name?: string; source_cursor?: string }): Promise<AutomationClaimNextWindowResult>",
@@ -747,7 +747,8 @@ export default async (_ctx, client) => {
 		access: "read",
 	},
 	"automations.submitFeedback": {
-		summary: "Submit field-level corrections for an Automation window.",
+		summary:
+			"Correct named fields in a completed Automation run's output. This is review of a finished result, not a handoff: to pass working notes between agents, use knowledge.save and replace the note with supersedes_event_id.",
 		access: "admin",
 	},
 	"automations.getFeedback": {

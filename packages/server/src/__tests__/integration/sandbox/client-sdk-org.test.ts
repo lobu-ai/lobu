@@ -125,6 +125,49 @@ describe("ClientSDK.org() accessor", () => {
       expect(organizations.map((organization) => organization.id)).not.toContain(orgB.id);
     });
 
+    it("organizations.list marks as authorized exactly the workspaces client.org accepts", async () => {
+      const publicMember = await createTestOrganization({
+        name: "Org Public Member",
+        slug: "org-public-member-sdk",
+        visibility: "public",
+      });
+      await addUserToOrganization(user1.id, publicMember.id, "member");
+      const bound = buildCtx(user1.id, orgA.id, [orgA.id, orgB.id]);
+      const pat = {
+        ...bound,
+        tokenType: "pat" as const,
+        allowCrossOrg: false,
+        grantedOrganizationIds: null,
+        directSearchFederation: false,
+      };
+      const callers: Array<[string, ToolContext, string[]]> = [
+        ["partial grant", bound, [orgA.id, orgB.id]],
+        ["reconnected grant", buildCtx(user1.id, orgA.id, [orgA.id, orgB.id, publicMember.id]), [orgA.id, orgB.id, publicMember.id]],
+        ["agent-bound", { ...bound, agentId: "workspace-agent" }, [orgA.id]],
+        ["no grant snapshot", pat, [orgA.id]],
+      ];
+      for (const [label, caller, expected] of callers) {
+        const auth = {
+          ...caller, tokenOrganizationId: orgA.id, requestedAgentId: caller.agentId ?? null,
+          clientId: "synthetic-client", requestUrl: "http://localhost/mcp", baseUrl: "http://localhost",
+        } as AuthContext;
+        const ctx = toToolContext(auth);
+        const sdk = buildClientSDK(ctx, testEnv);
+        const listed = await sdk.organizations.list();
+        expect(listed.map((o) => o.id), label).toContain(publicMember.id);
+        expect(listed.filter((o) => o.authorized).map((o) => o.id).sort(), label).toEqual([...expected].sort());
+        for (const o of listed) {
+          // A connection's own workspace needs no switch; every other row must agree with the gate.
+          if (o.id === ctx.organizationId) continue;
+          const accepted = await sdk.org(o.slug).then(() => true, () => false);
+          expect(accepted, `${label}: ${o.slug}`).toBe(o.authorized);
+        }
+        const tool = (await executeTool("list_organizations", {}, testEnv, auth)) as Array<{ slug: string; authorized: boolean }>;
+        expect(tool.map((o) => [o.slug, o.authorized]).sort(), label).toEqual(listed.map((o) => [o.slug, o.authorized]).sort());
+      }
+      expect(await buildClientSDK(bound, testEnv).organizations.current()).toMatchObject({ id: orgA.id, authorized: true });
+    });
+
     it("organizations.list preserves membership discovery when no OAuth grant snapshot exists", async () => {
       const ctx = {
         ...buildCtx(user1.id, orgA.id),
