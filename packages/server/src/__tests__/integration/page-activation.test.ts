@@ -7,6 +7,7 @@ import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
 import { restRecreateBrowserHandoff } from "../../notifications/routes";
 import {
 	createNotificationForUsers,
+	getUnreadCount,
 	listNotifications,
 } from "../../notifications/service";
 import { createConnectorOperationRun } from "../../runs/queue-service";
@@ -147,25 +148,56 @@ describe("page-activated operation runs", () => {
 		expect(feed.items.find(item => item.notification_id === result.event_id)?.browser_handoff?.state).toBe("ready");
 	});
 
-	it("keeps preparation visible after opening and only reports completion after the action succeeds", async () => {
+	it("keeps a draft in the inbox while it is being filled, and drops it once the box is filled", async () => {
 		const seeded = await seed();
 		const created = await createNotificationForUsers([seeded.user.id], {
 			organizationId: seeded.org.id, type: "agent_message", title: "Prepare a draft",
 			browserUrl: "https://x.com/ada/status/123", browserRunId: seeded.run.id,
 		});
-		await sql`UPDATE notification_targets SET read_at = now() WHERE event_id = ${created.eventId}`;
+		const inbox = { organizationId: seeded.org.id, userId: seeded.user.id };
+		const activityCard = async () => (await listOrgActivity({ ...inbox, ownerSlug: seeded.org.slug, includeRuns: false }))
+			.items.find(item => item.notification_id === created.eventId);
 		const activated = await request(appFor(seeded.user.id, seeded.org.id), "chrome-mini", seeded.run.id, "https://x.com/ada/status/123");
 		expect(activated.status).toBe(200);
-		for (const status of ["pending", "running", "completed"] as const) {
+		for (const status of ["pending", "running"] as const) {
 			await sql`UPDATE runs SET status = ${status} WHERE id = ${seeded.run.id}`;
-			const listed = await listNotifications({ organizationId: seeded.org.id, userId: seeded.user.id, attentionOnly: true });
-			expect(listed.notifications[0]?.browser_handoff).toMatchObject({
-				run_id: seeded.run.id, state: status === "completed" ? "completed" : "preparing",
-			});
-			const activity = await listOrgActivity({ organizationId: seeded.org.id, userId: seeded.user.id, ownerSlug: seeded.org.slug, includeRuns: false });
-			expect(activity.items.find(item => item.notification_id === created.eventId)?.browser_handoff?.state).toBe(status === "completed" ? "completed" : "preparing");
+			const listed = await listNotifications({ ...inbox, attentionOnly: true });
+			expect(listed.notifications[0]?.browser_handoff).toMatchObject({ run_id: seeded.run.id, state: "preparing" });
+			expect(await activityCard()).toMatchObject({ unread: true, browser_handoff: { state: "preparing" } });
+			expect(await getUnreadCount(seeded.org.id, seeded.user.id)).toBe(1);
 		}
+
+		// The filled tab is the reminder now, so nobody has to dismiss the notice.
+		await sql`UPDATE runs SET status = 'completed' WHERE id = ${seeded.run.id}`;
+		expect((await listNotifications({ ...inbox, attentionOnly: true })).notifications).toEqual([]);
+		expect((await listNotifications({ ...inbox, unreadOnly: true })).notifications).toEqual([]);
+		expect(await getUnreadCount(seeded.org.id, seeded.user.id)).toBe(0);
+		// It stays in history.
+		expect((await listNotifications(inbox)).notifications[0]?.browser_handoff).toMatchObject({ state: "completed" });
+		expect(await activityCard()).toMatchObject({ unread: false, browser_handoff: { state: "completed" } });
+
+		// A question on the same kind of notice is not answered by filling the box.
+		const [question] = await sql<{ id: number }>`
+			INSERT INTO runs (organization_id, run_type, connector_key, action_key, approval_status, status, created_at)
+			VALUES (${seeded.org.id}, 'action', 'x', 'ask', 'pending', 'pending', NOW()) RETURNING id
+		`;
+		const proposal = await createTestEvent({
+			organization_id: seeded.org.id, title: "Post it?", content: "Synthetic question", semantic_type: "operation",
+		});
+		await sql`UPDATE events SET run_id = ${question.id}, interaction_type = 'approval' WHERE id = ${proposal.id}`;
+		const asked = await createNotificationForUsers([seeded.user.id], {
+			organizationId: seeded.org.id, type: "action_approval_needed", title: "Post it?",
+			resourceType: "event", resourceId: String(proposal.id),
+			browserUrl: "https://x.com/ada/status/123", browserRunId: seeded.run.id,
+		});
+		expect(await getUnreadCount(seeded.org.id, seeded.user.id)).toBe(1);
+		expect((await listNotifications({ ...inbox, attentionOnly: true })).notifications.map(row => row.id)).toEqual([asked.eventId]);
+		await sql`UPDATE runs SET approval_status = 'approved' WHERE id = ${question.id}`;
+		expect(await getUnreadCount(seeded.org.id, seeded.user.id)).toBe(0);
+
+		// A draft that could not be filled still needs its reader.
 		await sql`UPDATE runs SET status = 'failed', error_message = 'Composer text did not match' WHERE id = ${seeded.run.id}`;
+		expect(await getUnreadCount(seeded.org.id, seeded.user.id)).toBe(1);
 		const failed = await listNotifications({ organizationId: seeded.org.id, userId: seeded.user.id });
 		expect(failed.notifications[0]?.browser_handoff).toMatchObject({ state: "expired", error_message: "Composer text did not match" });
 	});
@@ -785,10 +817,10 @@ describe("page-activated operation runs", () => {
 	it("keeps an undismissed browser-handoff draft beyond the recent-window cap", async () => {
 		const seeded = await seed();
 		// An older undismissed draft that predates 55 newer notifications: the
-		// recent-window slice would drop it, but the "stays until Done" contract
-		// must keep it in the lens regardless.
+		// recent-window slice would drop it, but an unopened draft
+		// must stay in the lens regardless.
 		//
-		// Waiting, preparing, and prepared drafts remain until Done. A draft
+		// Waiting and preparing drafts remain until filled or dismissed. A draft
 		// with no linked run resolves `expired`; once read, it must not consume
 		// an attention slot. Seed both a ready draft and an expired one here.
 		await createNotificationForUsers([seeded.user.id], {
