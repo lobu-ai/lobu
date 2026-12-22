@@ -1,6 +1,6 @@
 import { publicVisitorContext } from './authz/public-browse-context';
 import { publicHomeHref } from './views/public-home';
-import { getDb } from './db/client';
+import { getDb, pgTextArray } from './db/client';
 import type { Env } from './index';
 import type { ToolContext } from './tools/registry';
 import { type ResolvePathResult, resolvePath } from './tools/resolve_path';
@@ -399,13 +399,31 @@ function renderFactList(facts: RecordFact[]): string {
     .join('')}</dl>`;
 }
 
-/** The record's own prose, when a field it shows holds some. */
+const PROSE_KEYS = ['description', 'summary', 'tagline', 'about', 'content'];
+
+/**
+ * The record's own prose, when a field it shows holds some. A record without
+ * any stays readable but is not offered to search engines: its page is a name
+ * and a link or two. {@link recordProseSql} is the same rule for the sitemap.
+ */
 function recordProse(facts: RecordFact[]): string | null {
-  for (const key of ['description', 'summary', 'tagline', 'about', 'content']) {
+  for (const key of PROSE_KEYS) {
     const prose = facts.find((fact) => fact.key === key && typeof fact.value === 'string');
     if (prose) return prose.text;
   }
   return null;
+}
+
+/** SQL form of {@link recordProse}, given the placeholder bound to PROSE_KEYS. */
+function recordProseSql(entity: string, entityType: string, placeholder: string): string {
+  const properties = `COALESCE(${entityType}.metadata_schema->'properties', '{}'::jsonb)`;
+  return `EXISTS (
+    SELECT 1 FROM unnest(${placeholder}::text[]) AS prose(key)
+    WHERE jsonb_typeof(${entity}.metadata->prose.key) = 'string'
+      AND btrim(${entity}.metadata->>prose.key, E' \\t\\r\\n') <> ''
+      AND (${properties} = '{}'::jsonb OR ${properties}->prose.key IS NOT NULL)
+      AND ${properties}->prose.key->'x-hidden' IS DISTINCT FROM 'true'::jsonb
+  )`;
 }
 
 /**
@@ -603,6 +621,32 @@ async function getPublicEntityType(
     [organizationId, slug]
   );
   return rows[0] ?? null;
+}
+
+/**
+ * The type and owning workspace of the record a path resolved to. A path can
+ * reach another public workspace's record, so neither follows from the URL.
+ */
+async function getRecordType(
+  organizationId: string,
+  entity: NonNullable<ResolvePathResult['entity']>
+): Promise<{ type: PublicEntityTypeDefinition | null; ownerId: string }> {
+  // A derived record is a row of this workspace's own type, not a stored entity.
+  if (entity.is_derived) {
+    return {
+      type: await getPublicEntityType(organizationId, entity.entity_type),
+      ownerId: organizationId,
+    };
+  }
+  const sql = getDb();
+  const [row] = await sql<PublicEntityTypeDefinition & { owner_id: string }>`
+    SELECT et.id, et.slug, et.name, et.description, et.icon, et.color, et.metadata_schema,
+      e.organization_id AS owner_id
+    FROM entities e
+    JOIN entity_types et ON et.id = e.entity_type_id
+    WHERE e.id = ${entity.id}
+  `;
+  return { type: row ?? null, ownerId: row?.owner_id ?? organizationId };
 }
 
 async function getPublicEntityTypeList(
@@ -812,20 +856,20 @@ function buildEntityTypeModel(params: {
     {
       title: `${params.entityType.name} Directory`,
       html: renderLinkList(
-        params.entityList.entities.map((entity) => ({
-          href: buildEntityUrlFromListItem(params.organization.slug, entity),
-          title: entity.name,
-          meta: [
-            formatCountLabel(entity.total_content, 'knowledge item'),
-            entity.parent_name ? `Parent: ${entity.parent_name}` : null,
-          ]
-            .filter(Boolean)
-            .join(' • '),
-          body:
-            recordProse(recordFacts(entity.metadata ?? {}, params.entityType.metadata_schema)) ||
-            snippet((entity.metadata?.domain as string | undefined) ?? '', 120) ||
-            null,
-        })),
+        params.entityList.entities.map((entity) => {
+          const facts = recordFacts(entity.metadata ?? {}, params.entityType.metadata_schema);
+          return {
+            href: buildEntityUrlFromListItem(params.organization.slug, entity),
+            title: entity.name,
+            meta: [
+              formatCountLabel(entity.total_content, 'knowledge item'),
+              entity.parent_name ? `Parent: ${entity.parent_name}` : null,
+            ]
+              .filter(Boolean)
+              .join(' • '),
+            body: recordProse(facts) ?? facts.find((fact) => fact.key === 'domain')?.text,
+          };
+        }),
         params.localPath
       ),
     },
@@ -878,7 +922,7 @@ function buildEntityTypeModel(params: {
 function buildEntityModel(
   organization: PublicOrganization,
   resolvedPath: ResolvePathResult,
-  entityType: PublicEntityTypeDefinition | null,
+  record: Awaited<ReturnType<typeof getRecordType>>,
   requestUrl: string,
   localPath: LocalPath
 ): PublicPageModel {
@@ -893,8 +937,10 @@ function buildEntityModel(
   );
   const canonicalUrl = absoluteUrl(canonicalPath, origin);
   const entity = resolvedPath.entity;
-  const typeName = entityType?.name ?? sentenceCase(entity.entity_type);
-  const facts = recordFacts(entity.metadata ?? {}, entityType?.metadata_schema);
+  const typeName = record.type?.name ?? sentenceCase(entity.entity_type);
+  const facts = recordFacts(entity.metadata ?? {}, record.type?.metadata_schema);
+  // Matches the sitemap: described records, under their own workspace only.
+  const offered = recordProse(facts) !== null && record.ownerId === organization.id;
   const recentContent = resolvedPath.bootstrap?.recent_content ?? [];
   const description = truncateText(
     describeRecord(
@@ -951,7 +997,7 @@ function buildEntityModel(
     title: `${entity.name} | ${organization.name} | Lobu`,
     description,
     canonicalUrl,
-    robots: publicRobots(organization),
+    robots: offered ? publicRobots(organization) : 'noindex,follow',
     openGraphImage: organization.logo,
     structuredData: [
       buildStructuredBreadcrumbs(origin, [
@@ -1337,12 +1383,17 @@ export async function buildPublicPageModel(
     }
 
     if ((segments.length - 1) % 2 === 0) {
-      const [resolvedPath, entityType] = await Promise.all([
-        resolvePublicPath({ path: normalizedPath, include_bootstrap: true }, env, toolCtx),
-        getPublicEntityType(organization.id, segments.at(-2)!),
-      ]);
+      const resolvedPath = await resolvePublicPath(
+        { path: normalizedPath, include_bootstrap: true },
+        env,
+        toolCtx
+      );
+      if (!resolvedPath.entity) {
+        throw new Error('Entity page requires a resolved entity');
+      }
+      const record = await getRecordType(organization.id, resolvedPath.entity);
       return applyBootstrapStrip(
-        buildEntityModel(organization, resolvedPath, entityType, requestUrl, localPath),
+        buildEntityModel(organization, resolvedPath, record, requestUrl, localPath),
         subdomainOrg
       );
     }
@@ -1460,6 +1511,7 @@ export async function buildSitemapEntries(origin: string): Promise<SitemapEntry[
           et.slug AS entity_type,
           e.slug,
           e.parent_id,
+          ${recordProseSql('e', 'et', '$2')} AS described,
           ('/' || o.slug || '/' || et.slug || '/' || e.slug) AS path,
           e.updated_at
         FROM entities e
@@ -1479,6 +1531,7 @@ export async function buildSitemapEntries(origin: string): Promise<SitemapEntry[
           et_child.slug AS entity_type,
           child.slug,
           child.parent_id,
+          ${recordProseSql('child', 'et_child', '$2')} AS described,
           (entity_paths.path || '/' || et_child.slug || '/' || child.slug) AS path,
           child.updated_at
         FROM entities child
@@ -1494,9 +1547,10 @@ export async function buildSitemapEntries(origin: string): Promise<SitemapEntry[
         entity_paths.updated_at::text AS updated_at
       FROM entity_paths
       JOIN "organization" o ON o.id = entity_paths.organization_id
+      WHERE entity_paths.described
       ORDER BY entity_paths.path ASC
     `,
-    listedParams
+    [...listedParams, pgTextArray(PROSE_KEYS)]
   );
 
   const viewRows = await sql.unsafe<{

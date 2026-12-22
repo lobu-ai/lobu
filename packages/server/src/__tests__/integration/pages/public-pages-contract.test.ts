@@ -46,6 +46,11 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
       visibility: 'public',
     });
     await createTestOrganization({
+      name: 'Other Public Org',
+      slug: 'other-public-org',
+      visibility: 'public',
+    });
+    await createTestOrganization({
       name: 'Private Contract Org',
       slug: 'private-contract-org',
       visibility: 'private',
@@ -88,13 +93,17 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
       organization_id: publicOrg.id,
       created_by: user.id,
     });
-    await createTestEntity({
+    const product = await createTestEntity({
       name: 'Acme Product',
       entity_type: 'product',
       organization_id: publicOrg.id,
       parent_id: brand.id,
       created_by: user.id,
     });
+    await sql`
+      UPDATE entities SET metadata = ${sql.json({ description: 'A described record.' })}
+      WHERE id IN (${brand.id}, ${product.id})
+    `;
     await createTestEvent({
       entity_id: brand.id,
       title: 'Brand launch feedback',
@@ -108,6 +117,7 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
       properties: {
         registry_code: { type: 'string', 'x-hidden': true },
         summary: { type: 'string', 'x-hidden': true },
+        domain: { type: 'string', 'x-hidden': true },
         founded_year: { type: 'integer', title: 'Founded' },
         homepage: { type: 'string', format: 'uri', title: 'Website' },
         offices: {
@@ -150,8 +160,19 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
       created_by: user.id,
     });
     await sql`
-      UPDATE entities SET metadata = ${sql.json({ registry_code: 'REG-HIDDEN-3', summary: 'HIDDEN prose' })}
+      UPDATE entities SET metadata = ${sql.json({ registry_code: 'REG-HIDDEN-3', summary: 'HIDDEN prose', domain: 'HIDDEN.example' })}
       WHERE id = ${bareSupplier.id}
+    `;
+    const describedChild = await createTestEntity({
+      name: 'Bare Supply Kit',
+      entity_type: 'product',
+      organization_id: publicOrg.id,
+      parent_id: bareSupplier.id,
+      created_by: user.id,
+    });
+    await sql`
+      UPDATE entities SET metadata = ${sql.json({ description: 'A kit with its own text.' })}
+      WHERE id = ${describedChild.id}
     `;
 
     // System built-in types are per-tenant internals and must not be advertised in the sitemap.
@@ -277,8 +298,8 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
   });
 
   it('renders record facts the way the type schema describes them', async () => {
-    const renderedPage = async (path: string) => {
-      const response = await get(`/public-contract-org/${path}`, {
+    const renderedPage = async (path: string, workspace = 'public-contract-org') => {
+      const response = await get(`/${workspace}/${path}`, {
         headers: { Accept: 'text/html' },
         env: { PUBLIC_GATEWAY_URL: publicGatewayUrl },
       });
@@ -308,6 +329,11 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
     expect(barePage).not.toContain('No public items yet.');
     expect(barePage).not.toContain('0 connectors');
     expect(barePage).not.toContain('0 active');
+
+    // The schema is the record's own, however the URL reaches it: an encoded
+    // type segment, or another public workspace's path.
+    expect(await renderedPage('suppl%69er/bare-supply')).not.toContain('HIDDEN');
+    expect(await renderedPage('supplier/bare-supply', 'other-public-org')).not.toContain('HIDDEN');
 
     // The type's listing takes its blurbs from the same shown fields.
     const listing = await renderedPage('supplier');
@@ -340,6 +366,35 @@ describe.skipIf(!WEB_AVAILABLE)('public page contract', () => {
       '<loc>http://localhost/public-contract-org/brand/acme-brand/product/acme-product</loc>'
     );
     expect(sitemapXml).not.toContain('private-contract-org');
+  });
+
+  it('offers search engines only records with their own description', async () => {
+    const env = { PUBLIC_GATEWAY_URL: publicGatewayUrl };
+    const sitemapXml = await (await get('/sitemap.xml', { env })).text();
+    const robots = async (path: string) => {
+      const response = await get(path, { headers: { Accept: 'text/html' }, env });
+      expect(response.status).toBe(200);
+      return /<meta name="robots" content="([^"]*)"/.exec(await response.text())?.[1];
+    };
+
+    // The hidden `summary` on Bare Supply is not a description a visitor sees,
+    // but its described child still counts.
+    const cases = [
+      { path: '/public-contract-org/brand/acme-brand', offered: true },
+      { path: '/public-contract-org/supplier/bare-supply/product/bare-supply-kit', offered: true },
+      { path: '/public-contract-org/supplier/northwind-supply', offered: false },
+      { path: '/public-contract-org/supplier/bare-supply', offered: false },
+      // Another workspace's described record, served under this one's path.
+      { path: '/other-public-org/brand/acme-brand', offered: false },
+    ];
+    for (const { path, offered } of cases) {
+      expect(sitemapXml.includes(`<loc>http://localhost${path}</loc>`), path).toBe(offered);
+      expect(await robots(path), path).toBe(
+        offered ? 'index,follow,max-image-preview:large' : 'noindex,follow'
+      );
+    }
+    // The type's own page stays listed.
+    expect(sitemapXml).toContain('<loc>http://localhost/public-contract-org/supplier</loc>');
   });
 
   it('sitemap omits public workspaces not named in LOBU_DISCOVERABLE_ORGS', async () => {
