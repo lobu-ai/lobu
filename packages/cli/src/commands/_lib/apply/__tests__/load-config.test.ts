@@ -572,8 +572,9 @@ describe("loadDesiredStateFromConfig", () => {
         `// kept: this file has nothing to merge`,
         `import { ReactionContext } from "@lobu/connector-sdk";`,
         `import { z } from "npm:not-installed-here@1.0.0";`,
+        `import { only } from "installed-on-the-server";`,
         `import type { Row } from "../shared/types";`,
-        `export default async (ctx: ReactionContext, row: Row) => z(row);`,
+        `export default async (ctx: ReactionContext, row: Row) => z(only(row));`,
         ``,
       ].join("\n");
       const shipped = await load(
@@ -598,9 +599,9 @@ describe("loadDesiredStateFromConfig", () => {
     });
 
     test.each([
-      ["../../outside", /jobs\/rank\.ts.*leaves the project/s],
-      ["/etc/hosts", /jobs\/rank\.ts.*leaves the project/s],
-      ["./missing", /jobs\/rank\.ts.*Could not resolve "\.\/missing"/s],
+      ["../../outside", /leaves the project: .* \(jobs\/rank\.ts:1\)$/],
+      ["/etc/hosts", /leaves the project: .* \(jobs\/rank\.ts:1\)$/],
+      ["./missing", /Could not resolve "\.\/missing" \(jobs\/rank\.ts:1\)$/],
     ])("rejects an import of %s", async (specifier, message) => {
       await expect(
         load(

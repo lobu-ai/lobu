@@ -6,19 +6,40 @@ import {
   SDK_SPECIFIER_RE,
 } from "../../internal/connector-compiler.js";
 
-/** Imports the server's own compiler resolves when it receives the source. */
+const resolvingLocally = Symbol("resolving-locally");
+
+/**
+ * Imports the server's own compiler resolves when it receives the source: the
+ * SDK, `npm:` specifiers, and any package this project has not installed.
+ */
 const serverProvidedImports: Plugin = {
   name: "server-provided-imports",
   setup(b) {
     for (const filter of [SDK_SPECIFIER_RE, /^npm:/])
       b.onResolve({ filter }, ({ path }) => ({ path, external: true }));
+    b.onResolve({ filter: /^[^./]/ }, async (args) => {
+      if (args.pluginData?.[resolvingLocally]) return undefined;
+      const { path, importer, resolveDir, kind, namespace } = args;
+      const found = await b.resolve(path, {
+        importer,
+        resolveDir,
+        kind,
+        namespace,
+        pluginData: { ...args.pluginData, [resolvingLocally]: true },
+      });
+      return found.errors.length > 0 ? { path, external: true } : undefined;
+    });
   },
 };
 
 function describeBuildFailure(error: unknown): string {
   const first = (error as Partial<BuildFailure>).errors?.[0];
   if (!first) return error instanceof Error ? error.message : String(error);
-  const at = first.location;
+  // A containment error is located in the plugin that raised it, with the
+  // author's import in a note. Name only a file inside the project.
+  const at = [first, ...first.notes]
+    .map(({ location }) => location)
+    .find((location) => location && !location.file.startsWith("../"));
   return at ? `${first.text} (${at.file}:${at.line})` : first.text;
 }
 
