@@ -6,13 +6,17 @@
  * workspace off. The Lobu web app (a signed-in session) keeps working.
  */
 import { beforeEach, describe, expect, it } from 'vitest';
+import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
+import type { Env } from '../../../index';
 import { proposeEntityCreate } from '../../../tools/admin/entity-field-approval';
+import { manageEntity } from '../../../tools/admin/manage_entity';
 import type { ToolContext } from '../../../tools/registry';
 import { ensureMemberEntity } from '../../../utils/member-entity';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
   createTestAccessToken,
+  createTestAgent,
   createTestOAuthClient,
   createTestOrganization,
   createTestPAT,
@@ -134,6 +138,25 @@ describe('member changes need a human', () => {
       body: { action: 'delete', entity_id: Number(ownerEntity.entity_id), dry_run: true },
     });
     expect((await lastOwner.json()).message).toContain('would NOT');
+    expect(await memberRole()).toBe('member');
+  });
+
+  it('previews an agent member delete that policy sends to a person as queued, not refused', async () => {
+    const agent = await createTestAgent({ organizationId: org.id, ownerUserId: owner.userId });
+    await upsertEntityApprovalPolicy(org.id, {
+      resourceClass: 'entity', principalKind: 'agent', principalId: agent.agentId, effects: { delete: 'approval' },
+    });
+    const agentCtx = {
+      organizationId: org.id, userId: owner.userId, memberRole: 'owner', agentId: agent.agentId,
+      isAuthenticated: true, clientId: null, scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
+      tokenType: 'oauth', scopedToOrg: true, allowCrossOrg: false,
+    } as unknown as ToolContext;
+    for (const force_delete_tree of [false, true]) {
+      const remove = { action: 'delete' as const, entity_id: member.entityId, force_delete_tree };
+      const preview = await manageEntity({ ...remove, dry_run: true }, {} as Env, agentCtx);
+      expect(preview).toMatchObject({ dry_run: true, message: expect.stringContaining('would be queued for approval') });
+      expect(await manageEntity(remove, {} as Env, agentCtx)).toMatchObject({ approval_queued: true });
+    }
     expect(await memberRole()).toBe('member');
   });
 
