@@ -4,11 +4,11 @@ Lobu instance created with `@lobu/cli` v{{CLI_VERSION}}
 
 ## Quick Start
 
-Lobu boots as a single Node process. By default `lobu run` starts an embedded PostgreSQL (with pgvector) and stores data under `~/.lobu/data`. Set `DATABASE_URL` in `.env` only when you want to use an external Postgres instead.
+Lobu boots as a single Node process. `DATABASE_URL` in `.env` selects the database. A `file://` value starts an embedded PostgreSQL (with pgvector): `file://.` keeps this project's data in `./.lobu/pgdata`. To use an external Postgres, set it to a `postgres://` connection string.
 
 ```bash
 # 1. Boot Lobu (gateway + workers + memory backend in one Node process)
-lobu run    # or: lobu dev / lobu start
+npx @lobu/cli@latest run
 
 # 2. Stop with Ctrl+C
 ```
@@ -20,9 +20,9 @@ Logs go to stdout — pipe to your supervisor of choice (`pm2`, `systemd`, etc.)
 Pull the latest CLI to pick up gateway + worker improvements:
 
 ```bash
-# The CLI ships the embedded backend it boots, so updating the CLI
+# Each CLI version runs the matching Lobu server, so updating the CLI
 # updates Lobu itself. No image pull, no compose restart.
-npm i -g @lobu/cli@latest && lobu run
+npx @lobu/cli@latest run
 ```
 
 Compare your `.env` with the latest `.env.example` in the [Lobu repo](https://github.com/lobu-ai/lobu) when upgrading and add any new required variables.
@@ -33,13 +33,13 @@ Compare your `.env` with the latest `.env.example` in the [Lobu repo](https://gi
 
 Edit `.env` to configure:
 
-- `DATABASE_URL` — optional external Postgres connection string (with pgvector). If unset, `lobu run` uses its embedded PostgreSQL.
+- `DATABASE_URL` — `file://<dir>` for embedded PostgreSQL with data in `<dir>/.lobu/pgdata`, or a `postgres://` connection string for an external one (with pgvector)
 - `PUBLIC_GATEWAY_URL` — Public URL for OAuth callbacks
 - `WORKER_ALLOWED_DOMAINS` — Allowed domains for worker network access
 
 ### Chat Connections
 
-Declare chat integrations as project-level `defineConnection(...)` entries in `lobu.config.ts`, then run `lobu apply`. Interactive setup and credential rotation are also available from Connections in the web app.
+Declare chat integrations as project-level `defineConnection(...)` entries in `lobu.config.ts`, then run `npx @lobu/cli@latest apply`. Interactive setup and credential rotation are also available from Connections in the web app.
 
 ### Worker Customization
 

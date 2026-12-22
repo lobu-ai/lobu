@@ -95,9 +95,45 @@ npx @lobu/cli@latest call run_sdk --arg title='Trigger Automation' \
   --context local
 ```
 
-The trigger returns a `run_id`; poll
+The trigger returns a `run_id` and an `execution` that says who does the work.
+
+When `execution.lane` is `managed_agent` or `device_worker`, Lobu runs it. Poll
 `client.operations.getRun(Number("<run-id>"))` until it reaches a terminal
-status. Keep external actions approval-gated unless the user explicitly approves
+status.
+
+When `execution.lane` is `external_client`, no agent is assigned and polling
+alone never finishes the run. Follow `execution.next_action.kind`:
+
+- `complete_window`: read the Automation's `prompt` with
+  `client.automations.get({ automation_id: "<automation-id>" })` and the run's window with
+  `query_sdk`, do the work, then submit the result with `run_sdk`. Use the
+  `window_token` from the window read. If that read returns an
+  `extraction_schema`, `extracted_data` must match it:
+
+  ```ts
+  // query_sdk
+  export default async (_ctx, client) =>
+    client.knowledge.read({
+      automation_id: Number("<automation-id>"),
+      run_id: Number("<run-id>"),
+    });
+
+  // run_sdk
+  export default async (_ctx, client) =>
+    client.automations.completeWindow({
+      automation_id: "<automation-id>",
+      run_id: Number("<run-id>"),
+      window_token: "<window-token>",
+      extracted_data: {},
+    });
+  ```
+
+- `resume_claim`: you already hold this run. Call
+  `client.automations.claimNextWindow(run.execution.next_action.input)`, then
+  complete it the same way.
+- `handled_elsewhere`: another client holds the run. Leave it alone.
+
+Keep external actions approval-gated unless the user explicitly approves
 them. If the Automation declares persisted output, search for a distinctive value
 from that output:
 

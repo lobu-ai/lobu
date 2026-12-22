@@ -31,6 +31,8 @@ import { isPortFree } from "./dev.js";
 // The project name becomes agents/<name>, so anything weaker scaffolds a
 // project the server refuses on first contact.
 const PROJECT_NAME_PATTERN = /^[a-z][a-z0-9-]{2,59}$/;
+/** Printed commands must work for someone who ran init without a global `lobu`. */
+const LOBU_COMMAND = "npx @lobu/cli@latest";
 const NETWORK_CHOICES = ["restricted", "open", "isolated"] as const;
 type NetworkChoice = (typeof NETWORK_CHOICES)[number];
 const MEMORY_CHOICES = ["none", "lobu-cloud", "lobu-custom"] as const;
@@ -78,30 +80,6 @@ async function pickFreePort(
   return start;
 }
 
-/**
- * The hardcoded `ClaudeOAuthModule` (providerId="claude") on the gateway
- * already handles both Anthropic OAuth tokens AND raw ANTHROPIC_API_KEY via
- * the same upstream slug. We surface it as a synthetic `--provider claude`
- * choice (with `anthropic` accepted as an alias) so scaffold users can pick
- * Claude without having to know about openrouter or the OAuth flow.
- */
-const SYNTHETIC_CLAUDE_PROVIDER: RegistryProvider = {
-  id: "claude",
-  name: "Claude (Anthropic)",
-  description: "Claude models via the native Anthropic API",
-  providers: [
-    {
-      displayName: "Claude (Anthropic)",
-      envVarName: "ANTHROPIC_API_KEY",
-      upstreamBaseUrl: "https://api.anthropic.com",
-      // No hardcoded default model: `init` asks for one, and a model left
-      // unset must be chosen before the agent runs.
-      apiKeyInstructions:
-        "Get your API key from https://console.anthropic.com/settings/keys",
-    },
-  ],
-};
-
 const PROVIDER_ALIASES: Record<string, string> = {
   anthropic: "claude",
 };
@@ -110,20 +88,8 @@ function resolveProviderAlias(id: string): string {
   return PROVIDER_ALIASES[id] ?? id;
 }
 
-function getAllProviders(): RegistryProvider[] {
-  return [SYNTHETIC_CLAUDE_PROVIDER, ...loadProviderRegistry()];
-}
-
-function getProviderByIdWithSynth(id: string): RegistryProvider | undefined {
-  const resolved = resolveProviderAlias(id);
-  if (resolved === SYNTHETIC_CLAUDE_PROVIDER.id) {
-    return SYNTHETIC_CLAUDE_PROVIDER;
-  }
-  return getProviderById(resolved);
-}
-
 function printProviderList(): void {
-  const providers = getAllProviders();
+  const providers = loadProviderRegistry();
   if (providers.length === 0) {
     console.log(
       chalk.yellow(
@@ -495,7 +461,7 @@ export async function initCommand(
       }),
   })) as NetworkChoice;
 
-  const providerSkills = getAllProviders();
+  const providerSkills = loadProviderRegistry();
   const providerChoices = [
     { name: "Skip — I'll add a provider later", value: "" },
     ...providerSkills.map((s) => ({
@@ -531,7 +497,7 @@ export async function initCommand(
   let providerModel: string | undefined;
   let selectedProvider: RegistryProvider | undefined;
   if (providerId) {
-    selectedProvider = getProviderByIdWithSynth(providerId);
+    selectedProvider = getProviderById(providerId);
     const p = selectedProvider?.providers?.[0];
     if (p) {
       if (options.providerKey) {
@@ -808,7 +774,9 @@ export async function initCommand(
     if (!here) {
       console.log(chalk.cyan(`  ${n++}. cd ${projectName}`));
     }
-    console.log(chalk.cyan(`  ${n++}. Start the local stack: lobu run`));
+    console.log(
+      chalk.cyan(`  ${n++}. Start the local stack: ${LOBU_COMMAND} run`)
+    );
     console.log(
       chalk.dim(
         databaseUrl.startsWith("file:")
@@ -817,12 +785,14 @@ export async function initCommand(
       )
     );
     if (lobuUrl) {
-      console.log(chalk.cyan(`  ${n++}. Connect an agent: lobu connect`));
+      console.log(
+        chalk.cyan(`  ${n++}. Connect an agent: ${LOBU_COMMAND} connect`)
+      );
     }
     if (enableHostedSlack) {
       console.log(
         chalk.cyan(
-          `  ${n++}. Link the project to Lobu Cloud and register it: lobu login && lobu org set <slug> && lobu apply`
+          `  ${n++}. Link the project to Lobu Cloud and register it: ${LOBU_COMMAND} login && ${LOBU_COMMAND} org set <slug> && ${LOBU_COMMAND} apply`
         )
       );
       console.log(

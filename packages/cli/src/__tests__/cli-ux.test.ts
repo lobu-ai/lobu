@@ -7,12 +7,14 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadDesiredStateFromConfig } from "../commands/_lib/apply/desired-state";
 import { agentScaffoldCommand } from "../commands/agent";
 import { isPortFree } from "../commands/dev";
+import { checkPortAvailability } from "../commands/doctor";
 import { initCommand } from "../commands/init";
 import { loadProjectLink, saveProjectLink } from "../internal/project-link";
 
@@ -53,6 +55,31 @@ describe("isPortFree", () => {
         server.close();
       });
     }
+  });
+});
+
+describe("doctor port check", () => {
+  async function statusAgainst(body: string): Promise<string> {
+    const server = createHttpServer((_req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(body);
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("no port");
+      return (await checkPortAvailability(address.port)).status;
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  }
+
+  test("passes when Lobu itself holds the port, fails for anything else", async () => {
+    expect(
+      await statusAgainst(JSON.stringify({ status: "ok", service: "lobu-api" }))
+    ).toBe("ok");
+    expect(await statusAgainst(JSON.stringify({ status: "ok" }))).toBe("fail");
+    expect(await statusAgainst("not json")).toBe("fail");
   });
 });
 
