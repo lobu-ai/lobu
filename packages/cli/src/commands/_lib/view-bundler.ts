@@ -36,6 +36,7 @@ import {
 } from "@lobu/core/contracts/tools/view-runtime";
 import { build, type Metafile, transform } from "esbuild";
 import { createSourceCapture } from "../../internal/connector-compiler.js";
+import { assertBundlePortable } from "./source-bundler.js";
 
 export interface BundledView extends RetainedSource {
   compiledCode: string;
@@ -122,45 +123,4 @@ export async function collectViewWatchFiles(entry: string): Promise<string[]> {
     files.add(resolve(workdir, input));
   }
   return [...files].sort();
-}
-
-/**
- * Generated bundles must be portable: no developer home, checkout, or worktree
- * directory may leak into the shipped bytes (or the stored view breaks on any
- * other machine and leaks machine state). esbuild emits relative names by
- * default; this is the backstop that fails the apply when it does not.
- */
-export function assertBundlePortable(
-  compiledCode: string,
-  entry: string
-): void {
-  // Decode percent escapes individually: a JavaScript bundle can also contain
-  // literal percent signs, so decoding the whole bundle as a URI would throw.
-  const decodedCode = compiledCode.replace(/%([0-9a-f]{2})/gi, (_, hex) =>
-    String.fromCharCode(Number.parseInt(hex, 16))
-  );
-  const suspects: string[] = [entry, dirname(entry)];
-  const home = process.env.HOME ?? process.env.USERPROFILE;
-  if (home) suspects.push(home);
-  for (const suspect of suspects) {
-    if (
-      suspect &&
-      (compiledCode.includes(suspect) || decodedCode.includes(suspect))
-    ) {
-      throw new Error(
-        `view bundle embeds the local path ${JSON.stringify(suspect)} — bundles must be portable`
-      );
-    }
-  }
-  const encoded = decodedCode.match(/file:\/\/[^"'`\s]*/gi) ?? [];
-  for (const url of encoded) {
-    // Libraries may compare origins against the bare protocol marker. It has
-    // no machine path; trailing escapes belong to an embedded string's quote.
-    if (/^file:\/\/\\*$/i.test(url)) continue;
-    // A URL with a host or path still leaks machine state, including foreign
-    // build-machine paths that the checkout checks above cannot recognize.
-    throw new Error(
-      `view bundle embeds a file URL ${JSON.stringify(url)} — bundles must be portable`
-    );
-  }
 }

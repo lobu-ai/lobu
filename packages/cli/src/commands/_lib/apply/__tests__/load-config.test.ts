@@ -502,6 +502,128 @@ describe("loadDesiredStateFromConfig", () => {
     expect(rs?.sourceCode).toContain("client.knowledge.save");
   });
 
+  describe("local source files with imports", () => {
+    const project = (files: Record<string, string>) => {
+      dir = mkdtempSync(join(import.meta.dir, "imports-"));
+      for (const [path, contents] of Object.entries({
+        "lobu.config.ts": [
+          `import { defineAgent, defineConfig, defineAutomation, defineEntityType, reactionFromFile, rulesFromFile } from "@lobu/cli/config";`,
+          `const a = defineAgent({ id: "a" });`,
+          `export default defineConfig({ agents: [a],`,
+          `  entities: [defineEntityType({ key: "invoice", rules: rulesFromFile("./rules/invoice.ts") })],`,
+          `  automations: [defineAutomation({ agent: a, slug: "w", prompt: "p", reaction: reactionFromFile("./jobs/rank.ts") })],`,
+          `});`,
+          ``,
+        ].join("\n"),
+        "jobs/rank.ts": `export default async () => {};\n`,
+        "rules/invoice.ts": `export default () => {};\n`,
+        ...files,
+      })) {
+        mkdirSync(join(dir, "app", path, ".."), { recursive: true });
+        writeFileSync(join(dir, "app", path), contents);
+      }
+      // A real neighbour, so an escape is refused rather than merely missing.
+      writeFileSync(join(dir, "outside.ts"), `export default "private";`);
+      return join(dir, "app");
+    };
+    const load = async (cwd: string) => {
+      const { state } = await loadDesiredStateFromConfig({ cwd });
+      return {
+        reaction: state.automations[0]?.reactionScript?.sourceCode ?? "",
+        rules: state.memorySchema.entityTypes[0]?.rulesSource?.sourceCode ?? "",
+      };
+    };
+    /** Run shipped source the way the server receives it: one file, no project. */
+    const run = async (source: string) => {
+      const file = join(dir as string, `shipped-${Bun.hash(source)}.mjs`);
+      writeFileSync(file, source);
+      return import(file);
+    };
+
+    test("ships one file that runs without the project, for reactions and write rules", async () => {
+      const shipped = await load(
+        project({
+          "jobs/rank.ts": [
+            `import { rank } from "../shared/rank";`,
+            `import { label } from "@acme/tasks";`,
+            `export const prepare = async () => ({ rows: [{ n: 1 }] });`,
+            `export default async () => rank([3, 1, 2]).map(label);`,
+          ].join("\n"),
+          "rules/invoice.ts": [
+            `import { closed } from "../shared/status.ts";`,
+            `export default (row: { status: string }) => closed.includes(row.status);`,
+          ].join("\n"),
+          "shared/rank.ts": `export const rank = (xs: number[]) => [...xs].sort((a, b) => a - b);`,
+          "shared/status.ts": `export const closed = ["done", "dismissed"];`,
+          "node_modules/@acme/tasks/package.json": `{"name":"@acme/tasks","version":"1.0.0","type":"module","main":"index.ts"}`,
+          "node_modules/@acme/tasks/index.ts": `export const label = (n: number): string => \`görev \${n}\`;`,
+        })
+      );
+      const job = await run(shipped.reaction);
+      expect(await job.default()).toEqual(["görev 1", "görev 2", "görev 3"]);
+      expect(await job.prepare()).toEqual({ rows: [{ n: 1 }] });
+      expect((await run(shipped.rules)).default({ status: "done" })).toBe(true);
+      expect(shipped.reaction).not.toContain(dir);
+      expect(shipped.reaction).not.toContain(process.env.HOME);
+    });
+
+    test("ships a file unchanged when only types or server-provided modules are imported", async () => {
+      const source = [
+        `// kept: this file has nothing to merge`,
+        `import { ReactionContext } from "@lobu/connector-sdk";`,
+        `import { z } from "npm:not-installed-here@1.0.0";`,
+        `import { only } from "installed-on-the-server";`,
+        `import type { Row } from "../shared/types";`,
+        `export default async (ctx: ReactionContext, row: Row) => z(only(row));`,
+        ``,
+      ].join("\n");
+      const shipped = await load(
+        project({
+          "jobs/rank.ts": source,
+          "shared/types.ts": `export interface Row { n: number }`,
+        })
+      );
+      expect(shipped.reaction).toBe(source);
+    });
+
+    test("keeps server-provided imports when it merges a file", async () => {
+      const { reaction } = await load(
+        project({
+          "jobs/rank.ts": `import { sdk } from "@lobu/connector-sdk";\nimport { n } from "./n";\nexport default async () => sdk(n);`,
+          "jobs/n.ts": `import { x } from "npm:not-installed-here@1.0.0";\nexport const n = x(1);`,
+        })
+      );
+      expect(reaction).toContain(`from "@lobu/connector-sdk"`);
+      expect(reaction).toContain(`from "npm:not-installed-here@1.0.0"`);
+      expect(reaction).not.toContain(`from "./n"`);
+    });
+
+    test.each([
+      ["../../outside", /leaves the project: .* \(jobs\/rank\.ts:1\)$/],
+      ["/etc/hosts", /leaves the project: .* \(jobs\/rank\.ts:1\)$/],
+      ["./missing", /Could not resolve "\.\/missing" \(jobs\/rank\.ts:1\)$/],
+    ])("rejects an import of %s", async (specifier, message) => {
+      await expect(
+        load(
+          project({
+            "jobs/rank.ts": `import x from ${JSON.stringify(specifier)};\nexport default async () => x;`,
+          })
+        )
+      ).rejects.toThrow(message);
+    });
+
+    test("applies the size cap after merging", async () => {
+      await expect(
+        load(
+          project({
+            "rules/invoice.ts": `import { big } from "./big";\nexport default () => big;`,
+            "rules/big.ts": `export const big = "${"x".repeat(33 * 1024)}";`,
+          })
+        )
+      ).rejects.toThrow(/`rules` exceeds the 32768-byte cap/);
+    });
+  });
+
   test("rejects a reaction path that escapes the config dir or is missing", async () => {
     const write = (reaction: string) => {
       dir = mkdtempSync(join(import.meta.dir, "badreaction-"));

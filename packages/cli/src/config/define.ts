@@ -175,7 +175,8 @@ export type EntityWriteRule<Fields = Record<string, unknown>> = (
 /**
  * A local write-rule source file, compiled server-side at apply time and run at
  * the entity write seam. Carries only the path as plain data — the module is
- * NOT imported at config-eval time. Mirrors {@link ReactionSource}.
+ * NOT imported at config-eval time. Its imports are merged in at apply time, as
+ * for {@link ReactionSource}.
  */
 export interface EntityRulesSource {
   readonly kind: "entityRulesSource";
@@ -701,7 +702,8 @@ export type PreparationHandler = (
  * a default completion reaction, both run in the shared sandbox. Built with {@link reactionFromFile} and set on
  * {@link Automation.reaction}. Like {@link ConnectorSource}, this carries only the
  * path as plain data — the handler module is NOT imported at config-eval time;
- * `lobu apply` reads the raw source and the server compiles it.
+ * `lobu apply` merges in the project files and installed packages it imports,
+ * and the server compiles the result.
  */
 export interface ReactionSource {
   readonly kind: "reactionSource";

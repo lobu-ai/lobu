@@ -42,6 +42,7 @@ import type {
 } from "../../../config/index.js";
 import { ValidationError } from "../../memory/_lib/errors.js";
 import { checkProjectDeps } from "../ensure-deps-installed.js";
+import { mergeSourceImports } from "../source-bundler.js";
 import {
   type AgentMarkdown,
   mapProjectToDesiredState,
@@ -96,7 +97,8 @@ export interface DesiredEntityType extends EntityTypeDisplayFields {
    */
   resolutionPolicy?: Record<string, unknown>;
   /**
-   * Write rules as raw source, read from the `rulesFromFile(path)` marker.
+   * Write rules as source, read from the `rulesFromFile(path)` marker with any
+   * imported project files and packages merged in.
    * Present only when declared, so a type without rules never churns the diff.
    * The server compiles it; the CLI never ships a compiled artifact.
    */
@@ -154,7 +156,8 @@ export interface DesiredAutomation {
    * Reaction script — TypeScript source compiled + executed in an isolate at
    * automation-firing time. Authored as a sibling `.ts` file referenced by
    * `defineAutomation({ reaction: reactionFromFile("./reactions/foo.reaction.ts") })`;
-   * the CLI reads it and pushes raw source via `set_reaction_script`.
+   * the CLI merges in the project files and packages it imports and pushes the
+   * source via `set_reaction_script`.
    * Omitted preserves a previously installed reaction; explicit `null`
    * (from `defineAutomation({ reaction: null })`) removes it.
    */
@@ -1175,16 +1178,7 @@ async function resolveViewSources(
 const REACTION_SCRIPT_MAX_BYTES = 256 * 1024;
 const ENTITY_RULES_MAX_BYTES = 32 * 1024;
 
-/**
- * Resolve + read a local source file referenced from the config: relative POSIX
- * path under the config directory, ends in `.ts`, no `..` / absolute / backslash
- * segments, under a byte cap. Ships RAW source — the server compiles it.
- *
- * Shared by Automation reaction scripts and entity-type write rules. Both ship
- * source the same way and both need the same containment checks, so they get one
- * implementation rather than two that drift; only the wording differs.
- */
-function resolveLocalSourceFile(args: {
+interface LocalSourceFile {
   cwd: string;
   /** e.g. `Automation "daily-digest"` — names the owner in every error. */
   owner: string;
@@ -1196,8 +1190,32 @@ function resolveLocalSourceFile(args: {
   maxBytes: number;
   /** Appended to the size error to say what a sane file looks like. */
   sizeHint: string;
-}): { sourcePath: string; sourceCode: string } {
-  const { cwd, owner, field, example, rel, maxBytes, sizeHint } = args;
+}
+
+function assertSourceSize(
+  { owner, field, maxBytes, sizeHint }: LocalSourceFile,
+  sourceCode: string
+): void {
+  if (Buffer.byteLength(sourceCode, "utf8") > maxBytes) {
+    throw new ValidationError(
+      `${owner} \`${field}\` exceeds the ${maxBytes}-byte cap — ${sizeHint}`
+    );
+  }
+}
+
+/**
+ * Resolve + read a local source file referenced from the config: relative POSIX
+ * path under the config directory, ends in `.ts`, no `..` / absolute / backslash
+ * segments, under a byte cap. Ships RAW source — the server compiles it.
+ *
+ * Shared by reaction scripts, entity-type write rules and policy files, which
+ * need the same containment checks; only the wording differs.
+ */
+function resolveLocalSourceFile(args: LocalSourceFile): {
+  sourcePath: string;
+  sourceCode: string;
+} {
+  const { cwd, owner, field, example, rel } = args;
   const trimmed = rel.trim();
   if (!trimmed) {
     throw new ValidationError(
@@ -1243,21 +1261,38 @@ function resolveLocalSourceFile(args: {
       `${owner} \`${field}\` ${trimmed} does not exist (resolved to ${abs})`
     );
   }
-  if (Buffer.byteLength(sourceCode, "utf8") > maxBytes) {
-    throw new ValidationError(
-      `${owner} \`${field}\` exceeds the ${maxBytes}-byte cap — ${sizeHint}`
-    );
-  }
+  assertSourceSize(args, sourceCode);
   return { sourcePath: abs, sourceCode };
 }
 
-/** Ships RAW source; the server compiles it on receipt via `set_reaction_script`. */
+/**
+ * {@link resolveLocalSourceFile}, plus whatever the file imports. The byte cap
+ * covers the merged result, since that is what ships.
+ */
+async function resolveLocalSourceModule(
+  args: LocalSourceFile
+): Promise<{ sourcePath: string; sourceCode: string }> {
+  const file = resolveLocalSourceFile(args);
+  let merged: string | null;
+  try {
+    merged = await mergeSourceImports(file.sourcePath, args.cwd);
+  } catch (error) {
+    throw new ValidationError(
+      `${args.owner} \`${args.field}\` ${args.rel.trim()} could not be bundled: ${(error as Error).message}`
+    );
+  }
+  if (merged === null) return file;
+  assertSourceSize(args, merged);
+  return { ...file, sourceCode: merged };
+}
+
+/** The server compiles the shipped source on receipt via `set_reaction_script`. */
 function resolveReactionScript(
   cwd: string,
   automationSlug: string,
   rel: string
-): { sourcePath: string; sourceCode: string } {
-  return resolveLocalSourceFile({
+): Promise<{ sourcePath: string; sourceCode: string }> {
+  return resolveLocalSourceModule({
     cwd,
     owner: `Automation ${JSON.stringify(automationSlug)}`,
     field: "reaction",
@@ -1270,8 +1305,8 @@ function resolveReactionScript(
 }
 
 /**
- * Entity-type write rules (`rulesFromFile(path)`). Ships RAW source; the server
- * compiles it into `entity_types.rules_compiled` on receipt.
+ * Entity-type write rules (`rulesFromFile(path)`). The server compiles the
+ * shipped source into `entity_types.rules_compiled` on receipt.
  *
  * Capped far below a reaction script on purpose: a rule runs inside the write
  * transaction on every write to its type, so it is meant to be a page of
@@ -1281,8 +1316,8 @@ function resolveEntityRules(
   cwd: string,
   entityTypeKey: string,
   rel: string
-): { sourcePath: string; sourceCode: string } {
-  return resolveLocalSourceFile({
+): Promise<{ sourcePath: string; sourceCode: string }> {
+  return resolveLocalSourceModule({
     cwd,
     owner: `Entity type ${JSON.stringify(entityTypeKey)}`,
     field: "rules",
@@ -1421,19 +1456,19 @@ export async function loadDesiredStateFromConfig(
   // by path. The mapper stays pure; resolve + read each raw source here for the
   // server to compile. state.automations[i] aligns with
   // typedProject.automations[i] (the mapper maps them in order).
-  (typedProject.automations ?? []).forEach((automation, i) => {
+  for (const [i, automation] of (typedProject.automations ?? []).entries()) {
     // Gate on absence, not truthiness — a present-but-empty
     // `reactionFromFile("")` must reach the validator (which rejects it),
     // matching parseAutomation.
-    if (automation.reaction === undefined) return;
+    if (automation.reaction === undefined) continue;
     const dw = state.automations[i];
-    if (!dw) return;
+    if (!dw) continue;
     // Explicit `null` removes a previously installed reaction. Carried through
     // the diff as declared and applied via set_reaction_script("").
     // Omitted (`undefined`) preserves.
     if (automation.reaction === null) {
       dw.reactionScript = null;
-      return;
+      continue;
     }
     // `reaction` is typed ReactionSource, but jiti evaluates the config without
     // typechecking, so a stale `reaction: "./x.reaction.ts"` string slips
@@ -1446,20 +1481,20 @@ export async function loadDesiredStateFromConfig(
         `Automation "${automation.slug}": set reaction with reactionFromFile("./x.reaction.ts"), not a bare string path.`
       );
     }
-    dw.reactionScript = resolveReactionScript(
+    dw.reactionScript = await resolveReactionScript(
       opts.cwd,
       automation.slug,
       reactionPath
     );
-  });
+  }
 
   // Entity-type write rules: same shape as reaction scripts — a sibling `.ts`
-  // referenced by path, read here (raw) rather than in the pure mapper.
+  // referenced by path, read here rather than in the pure mapper.
   // state.memorySchema.entityTypes[i] aligns with typedProject.entities[i].
-  (typedProject.entities ?? []).forEach((entity, i) => {
-    if (entity.rules === undefined) return;
+  for (const [i, entity] of (typedProject.entities ?? []).entries()) {
+    if (entity.rules === undefined) continue;
     const desired = state.memorySchema?.entityTypes?.[i];
-    if (!desired) return;
+    if (!desired) continue;
     // Typed as EntityRulesSource, but jiti evaluates the config without
     // typechecking, so a bare string path slips through and would read `.path`
     // as undefined. Reject it with a clear message, matching the reaction path.
@@ -1469,8 +1504,12 @@ export async function loadDesiredStateFromConfig(
         `Entity type "${entity.key}": set rules with rulesFromFile("./rules/x.ts"), not a bare string path.`
       );
     }
-    desired.rulesSource = resolveEntityRules(opts.cwd, entity.key, rulesPath);
-  });
+    desired.rulesSource = await resolveEntityRules(
+      opts.cwd,
+      entity.key,
+      rulesPath
+    );
+  }
 
   if (state.policies)
     state.policies = resolvePolicySources(state.policies, opts.cwd);
