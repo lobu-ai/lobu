@@ -33,6 +33,9 @@ export async function removeWorkspaceCredentials(
 ): Promise<void> {
   // Open sign-in links hold the PKCE verifier and are what a callback claims.
   await tx`DELETE FROM connect_tokens WHERE organization_id = ${organizationId}`;
+  // Lock every profile, including one that is already blank: a write to it may
+  // be in progress.
+  await tx`SELECT id FROM auth_profiles WHERE organization_id = ${organizationId} ORDER BY id FOR UPDATE`;
   await tx`
     UPDATE auth_profiles
     SET auth_data = '{}'::jsonb, account_id = NULL, status = 'revoked', updated_at = now()
@@ -41,14 +44,15 @@ export async function removeWorkspaceCredentials(
   `;
   // At most one workspace holds an app install (`app_installations_active_tenant`),
   // so an install left active would keep that GitHub or Slack account from
-  // ever being connected to another one.
+  // ever being connected to another one. A Slack install that was claimed but
+  // never activated still carries its bot token.
   await tx`
     UPDATE app_installations
     SET status = CASE WHEN status IN ('active', 'pending') THEN 'suspended' ELSE status END,
-        metadata = metadata - 'tokens_enc',
+        metadata = metadata - 'bot_token_enc',
         updated_at = now()
     WHERE organization_id = ${organizationId}
-      AND (status IN ('active', 'pending') OR metadata ? 'tokens_enc')
+      AND (status IN ('active', 'pending') OR metadata ? 'bot_token_enc')
   `;
   // A deleted workspace keeps its rows indefinitely, so its sources are
   // switched off rather than left to every reader to filter: syncs, live

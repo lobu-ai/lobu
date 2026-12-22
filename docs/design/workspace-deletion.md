@@ -133,15 +133,18 @@ failure like the 2026-10-15 500 is no longer silent.
   `agent_secrets` (which also holds chat bot tokens and connection secrets).
   Auth profiles stay as empty `revoked` rows, because deleting one would delete
   its runs. App installations become `suspended`, so the same GitHub or Slack
-  account can be connected to another workspace. Kept: a person's own Lobu
+  account can be connected to another workspace. The bot token an unfinished
+  Slack install keeps on that row goes too. Kept: a person's own Lobu
   sign-in (any `account` row not named `lobu-connector:<organization>:…`), and a
   connector sign-in that another workspace uses.
 
   A run already executing at the delete finishes, but fails if it still needs a
-  credential. A sign-in, sync or app install that finishes after the delete
-  stores nothing: each checks that the workspace is live, either under the
-  organization row lock (`lockLiveOrganization`) or after it holds the auth
-  profile the delete must update (`isOrganizationLive`).
+  credential. Work that waits on another service can outlast the delete: a
+  sign-in, sync, app install, model token refresh, model provider or chat
+  connection save, or webhook registration. It then stores nothing, because each
+  checks that the workspace is live while it holds the organization row or the
+  auth profile the delete must lock (`lockLiveOrganization`,
+  `isOrganizationLive`).
 
   Tokens are removed from Lobu, not revoked at the provider. The person can
   still see and remove the grant in that provider's settings.

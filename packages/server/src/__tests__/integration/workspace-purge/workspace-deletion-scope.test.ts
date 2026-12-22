@@ -23,10 +23,15 @@
 import type { Context } from "hono";
 import { beforeEach, describe, expect, it } from "vitest";
 import { type DbClient, getDb, pgBigintArray } from "../../../db/client";
+import { AuthProfilesManager } from "../../../gateway/auth/settings/auth-profiles-manager";
 import { UserAuthProfileStore } from "../../../gateway/auth/settings/user-auth-profile-store";
+import { TokenRefreshJob } from "../../../gateway/proxy/token-refresh-job";
 import type { Env } from "../../../index";
 import { createPostgresAppInstallationStore } from "../../../lobu/stores/app-installation-store";
+import { orgContext } from "../../../lobu/stores/org-context";
 import { PostgresSecretStore } from "../../../lobu/stores/postgres-secret-store";
+import { manageInferenceProviders } from "../../../tools/admin/manage_inference_providers";
+import type { ToolContext } from "../../../tools/registry";
 import { persistAuthCredentials } from "../../../utils/auth-credential-secrets";
 import { createAuthProfile } from "../../../utils/auth-profiles";
 import { createConnectToken } from "../../../utils/connect-tokens";
@@ -301,6 +306,14 @@ describe("workspace deletion request scope", () => {
       externalTenantId: `tenant-${slug}`,
       status: "active",
     });
+    // A Slack install claimed for the workspace whose activation has not
+    // finished: the bot token is still on the row.
+    await sql`
+      INSERT INTO app_installations
+        (organization_id, provider, provider_instance, provider_app_id, external_tenant_id, status, metadata)
+      VALUES (${org.id}, 'slack', 'cloud', 'cloud', ${`T-${slug}`}, 'pending',
+        ${sql.json({ team_name: "Synthetic", bot_token_enc: "synthetic-ciphertext" })})
+    `;
     return { org, user, agent, env, interactive, browser, oauth, legacy, connections, connectorAccount, loginAccount, link, install };
   }
 
@@ -319,7 +332,8 @@ describe("workspace deletion request scope", () => {
           AND (auth_data <> '{}'::jsonb OR account_id IS NOT NULL OR status <> 'revoked')) AS usable_profiles,
         (SELECT count(*)::int FROM connections WHERE organization_id = ${seeded.org.id}
           AND (status <> 'paused' OR account_id IS NOT NULL)) AS usable_connections,
-        (SELECT count(*)::int FROM app_installations WHERE organization_id = ${seeded.org.id} AND status = 'active') AS installs
+        (SELECT count(*)::int FROM app_installations WHERE organization_id = ${seeded.org.id} AND status IN ('active', 'pending')) AS installs,
+        (SELECT count(*)::int FROM app_installations WHERE organization_id = ${seeded.org.id} AND metadata ? 'bot_token_enc') AS install_tokens
     `;
     return counts;
   }
@@ -334,6 +348,7 @@ describe("workspace deletion request scope", () => {
     usable_profiles: 0,
     usable_connections: 0,
     installs: 0,
+    install_tokens: 0,
   };
 
   const requestDeletion = (organizationId: string) =>
@@ -352,7 +367,8 @@ describe("workspace deletion request scope", () => {
       login_accounts: 1,
       usable_profiles: 5,
       usable_connections: 5,
-      installs: 1,
+      installs: 2,
+      install_tokens: 1,
     });
 
     await requestDeletion(target.org.id);
@@ -446,9 +462,13 @@ describe("workspace deletion request scope", () => {
     expect(synced.auth_data).toMatchObject({ cookies: [{ name: "sid", value: "late" }] });
   });
 
-  it("removes a credential whose write is in progress, and refuses one that starts later", async () => {
+  it.each(["active", "revoked"])("removes a credential being written to an %s profile, and refuses one that starts later", async (status) => {
     const sql = getTestDb();
     const target = await seedCredentials("deletion-credential-race");
+    if (status === "revoked") {
+      // Already as the delete leaves it, so nothing on the row itself changes.
+      await sql`UPDATE auth_profiles SET auth_data = '{}'::jsonb, status = 'revoked' WHERE id = ${target.env.id}`;
+    }
     let deletion: Promise<unknown> | undefined;
     await getDb().begin(async (tx: DbClient) => {
       await persistAuthCredentials({
@@ -522,6 +542,75 @@ describe("workspace deletion request scope", () => {
     }
     expect(scanned).toContain(live.org.id);
     expect(scanned).not.toContain(target.org.id);
+  });
+
+  it("stores nothing when a model sign-in refresh answers after the delete", async () => {
+    const target = await seedCredentials("deletion-late-refresh");
+    const live = await seedCredentials("deletion-late-refresh-live");
+    const secrets = new PostgresSecretStore();
+    const userAuthProfiles = new UserAuthProfileStore(secrets);
+    const manager = new AuthProfilesManager({
+      ephemeralProfiles: { get: () => undefined } as never,
+      declaredAgents: { get: () => undefined } as never,
+      userAuthProfiles,
+      secretStore: secrets,
+    });
+    for (const seeded of [target, live]) {
+      await orgContext.run({ organizationId: seeded.org.id }, () =>
+        userAuthProfiles.upsert(seeded.user.id, seeded.agent.agentId, {
+          id: `refresh-${seeded.org.id}`,
+          provider: "claude",
+          model: "*",
+          credential: "expired",
+          label: "Model",
+          authType: "oauth",
+          createdAt: 0,
+          metadata: { refreshToken: "synthetic-refresh", expiresAt: 1 },
+        }),
+      );
+      const job = new TokenRefreshJob(manager, [
+        {
+          providerId: "claude",
+          refresher: {
+            refreshToken: async () => {
+              if (seeded === target) await requestDeletion(target.org.id);
+              return {
+                accessToken: "late",
+                refreshToken: "late-refresh",
+                expiresAt: Date.now() + 3_600_000,
+              } as never;
+            },
+          },
+        },
+      ]);
+      await job.refreshForUserAgent(seeded.user.id, seeded.agent.agentId);
+    }
+    expect(await stored(target)).toEqual(NOTHING_LEFT);
+    const [refreshed] = await orgContext.run({ organizationId: live.org.id }, () =>
+      manager.getStoredProviderProfiles(live.agent.agentId, "claude", live.user.id),
+    );
+    expect(refreshed.credential).toBe("late");
+  });
+
+  it("refuses a model provider key saved by a request that outlived the delete", async () => {
+    const target = await seedCredentials("deletion-late-provider-key");
+    const save = (slug: string) =>
+      manageInferenceProviders(
+        { action: "create", slug, kind: "openai", apiKey: "synthetic-provider-key" } as never,
+        {} as never,
+        {
+          organizationId: target.org.id,
+          userId: target.user.id,
+          memberRole: "owner",
+          isAuthenticated: true,
+          scopes: ["mcp:read", "mcp:write", "mcp:admin"],
+        } as unknown as ToolContext,
+      );
+    await save("before");
+    expect((await stored(target)).secrets).toBe(3);
+    await requestDeletion(target.org.id);
+    await expect(save("after")).rejects.toThrow("This workspace has been deleted");
+    expect(await stored(target)).toEqual(NOTHING_LEFT);
   });
 
   it("frees an app install for another workspace and refuses it for the deleted one", async () => {

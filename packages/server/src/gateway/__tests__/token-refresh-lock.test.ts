@@ -42,10 +42,11 @@ const fakeDb = Object.assign(
     unsafe: (query: string) => {
       if (/pg_advisory_xact_lock/i.test(query)) {
         calls.push({ kind: "advisory_lock", text: query });
-      } else {
-        calls.push({ kind: "other", text: query });
+        return Promise.resolve([]);
       }
-      return Promise.resolve([]);
+      calls.push({ kind: "other", text: query });
+      // The workspace is live.
+      return Promise.resolve([{ "?column?": 1 }]);
     },
     begin: async (fn: (sql: unknown) => Promise<unknown>) => fn(fakeDb),
   }
