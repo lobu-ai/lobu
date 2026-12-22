@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import taskWorkRules from "../task-work.rules.ts";
 import {
   NEEDS_DECISION_WINDOW_MS,
   planTaskWork,
@@ -8,7 +7,6 @@ import {
   type TaskWorkDecision,
   type TaskWorkPlan,
   VERSIONS_BEFORE_ASKING,
-  validateWorkPayload,
   WORKING_WINDOW_MS,
 } from "../work-reconciler.reaction.ts";
 
@@ -61,7 +59,7 @@ function review(
   id: number,
   target: number,
   app: string | null,
-  verdict: "pass" | "revise" | "needs_decision",
+  verdict: "pass" | "revise" | "needs_decision" | "cannot_check",
   clientId = app && `client-${app}`
 ): ReconcileWorkEvent {
   return {
@@ -138,26 +136,6 @@ function makeDecisionEvent(
 }
 
 describe("task work planning", () => {
-  test("content hygiene rejects short/long payloads, secrets, control chars, and bidi overrides", () => {
-    expect(validateWorkPayload(VALID_BODY).ok).toBe(true);
-    expect(validateWorkPayload("too short").ok).toBe(false);
-    expect(validateWorkPayload("a".repeat(6001)).ok).toBe(false);
-    expect(
-      validateWorkPayload(`${VALID_BODY} sk-proj-1234567890abcdef`).ok
-    ).toBe(false);
-    expect(validateWorkPayload(`${VALID_BODY} ghp_1234567890abcdef`).ok).toBe(
-      false
-    );
-    expect(
-      validateWorkPayload(`${VALID_BODY} xoxb-123456-789012-abcdef`).ok
-    ).toBe(false);
-    expect(
-      validateWorkPayload(`${VALID_BODY} -----BEGIN PRIVATE KEY-----`).ok
-    ).toBe(false);
-    expect(validateWorkPayload(`${VALID_BODY}\u0007bell`).ok).toBe(false);
-    expect(validateWorkPayload(`${VALID_BODY}\u202Ebidi`).ok).toBe(false);
-  });
-
   test("assistants build on one version until someone other than its author passes it", () => {
     const v1 = version(10, "Claude Code");
     const opened = planTaskWork(makeTask(), [v1], T0).nextWork;
@@ -187,7 +165,9 @@ describe("task work planning", () => {
     // Its author, another login of its author, and an unidentified caller don't count.
     const notIndependent = [
       review(13, 12, "Codex CLI", "pass"),
-      review(14, 12, " codex   cli! ", "pass", "client-other"),
+      review(14, 12, " codex   cli ", "pass", "client-other"),
+      review(18, 12, "Codex on Mac mini", "pass"),
+      review(19, 12, "Codex (lobu)", "pass"),
       review(15, 12, null, "pass"),
     ];
     expect(
@@ -199,12 +179,14 @@ describe("task work planning", () => {
     ).toBe(0);
 
     // The assistant whose version was replaced may pass the replacement.
-    const ready = planTaskWork(
+    const passed = planTaskWork(
       makeTask({ work: improved }),
       [v2, review(16, 12, "Claude Code", "pass")],
       after(120_000)
-    ).nextWork;
+    );
+    const ready = passed.nextWork;
     expect(ready).toMatchObject({ phase: "ready", ready_event_id: 12 });
+    expect(passed.needsNotify).toBe(true);
 
     // Someone still improves it: back to work, now waiting for a check of v3.
     const reopened = planTaskWork(
@@ -250,6 +232,45 @@ describe("task work planning", () => {
     expect(asked.nextWork?.phase).toBe("needs_decision");
     expect(asked.nextWork?.decision_prompt).toContain("Review 11: revise");
     expect(asked.needsNotify).toBe(true);
+  });
+
+  test("a reviewer who could not open the sources neither approves nor objects", () => {
+    const v1 = version(10, "Muse");
+    const work = planTaskWork(makeTask(), [v1], T0).nextWork;
+    const blocked = review(11, 10, "Codex CLI", "cannot_check");
+    const waiting = planTaskWork(
+      makeTask({ work }),
+      [v1, blocked],
+      after(60_000)
+    ).nextWork;
+    expect(waiting).toMatchObject({
+      phase: "working",
+      versions: [
+        {
+          pass: 0,
+          revise: 0,
+          reviewers: [],
+          could_not_check: ["Codex CLI"],
+        },
+      ],
+    });
+    expect(
+      planTaskWork(
+        makeTask({ work: waiting }),
+        [v1, blocked],
+        after(WORKING_WINDOW_MS)
+      ).nextWork
+    ).toMatchObject({
+      phase: "needs_decision",
+      decision_prompt: "Nobody could check this work: Review 11: cannot_check",
+    });
+    expect(
+      planTaskWork(
+        makeTask({ work: waiting }),
+        [v1, blocked, review(12, 10, "Claude Code", "pass")],
+        after(120_000)
+      ).nextWork?.phase
+    ).toBe("ready");
   });
 
   test("a person picks only when separate approaches both pass", () => {
@@ -379,18 +400,15 @@ describe("task work planning", () => {
       target_event_id: 50,
     };
 
-    // Saved as knowledge instead of clicked, still awaiting approval, or by an unknown app.
+    // Saved as knowledge instead of clicked, still awaiting approval, or clicked
+    // in an app, where the assistant could have clicked too.
     expect(decide(accept, { originType: "api" }).changed).toBe(false);
     expect(decide(accept, { pendingApproval: true }, null).changed).toBe(false);
     expect(
-      decide(accept, { clientId: "x", clientName: "Some App" }).changed
+      decide(accept, { clientId: "cli", clientName: "Lobu CLI" }).changed
     ).toBe(false);
 
-    for (const opts of [
-      {},
-      { pendingApproval: true },
-      { clientId: "cli", clientName: "Lobu CLI" },
-    ]) {
+    for (const opts of [{}, { pendingApproval: true }]) {
       expect(decide(accept, opts).nextWork).toMatchObject({
         phase: "accepted",
         accepted_event_id: 50,
@@ -424,46 +442,5 @@ describe("task work planning", () => {
         review(63, 62, "Claude Code", "pass"),
       ])
     ).toMatchObject({ phase: "ready", ready_event_id: 62 });
-  });
-
-  test("the task rules require the event a ready or accepted state points at", () => {
-    const runRule = (
-      committed: Record<string, unknown>,
-      next: Record<string, unknown>
-    ) => {
-      let denied: string | null = null;
-      try {
-        taskWorkRules({
-          op: "update",
-          committed,
-          patch: next,
-          next: { ...committed, ...next },
-          changed: (f) =>
-            JSON.stringify(committed[f]) !== JSON.stringify(next[f]),
-          deny: (reason) => {
-            denied = reason;
-            throw new Error(reason);
-          },
-          escalate: () => undefined,
-        });
-      } catch {
-        // expected on deny
-      }
-      return denied;
-    };
-
-    expect(runRule({}, {})).toBeNull();
-    expect(runRule({}, { work: { v: 1, phase: "working" } })).toMatch(
-      /v must be 2/
-    );
-    expect(runRule({}, { work: { v: 2, phase: "ready" } })).toMatch(
-      /ready_event_id/
-    );
-    expect(runRule({}, { work: { v: 2, phase: "accepted" } })).toMatch(
-      /accepted_event_id/
-    );
-    expect(
-      runRule({}, { work: { v: 2, phase: "ready", ready_event_id: 99 } })
-    ).toBeNull();
   });
 });

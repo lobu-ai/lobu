@@ -9,7 +9,12 @@ export type WorkPhase =
   | "stopped";
 
 export type WorkKind = "analysis" | "research" | "draft";
-export type WorkReviewVerdict = "pass" | "revise" | "needs_decision";
+export type WorkReviewVerdict =
+  | "pass"
+  | "revise"
+  | "needs_decision"
+  /** The reviewer could not open what the work is based on: no verdict. */
+  | "cannot_check";
 
 /** The current version of one line of work: what it says now and who built it. */
 export interface WorkVersionSummary {
@@ -24,6 +29,8 @@ export interface WorkVersionSummary {
   pass: number;
   revise: number;
   reviewers: string[];
+  /** Could not open its sources, so their verdict counts neither way. */
+  could_not_check: string[];
 }
 
 export interface TaskWorkState {
@@ -95,7 +102,7 @@ export const MAX_LINES = 5;
 /** Matches the task schema; one more would fail every later write. */
 const MAX_NAMES_STORED = 20;
 /** How long the latest version may wait for someone to check or improve it. */
-export const WORKING_WINDOW_MS = 60 * 60_000;
+export const WORKING_WINDOW_MS = 24 * 60 * 60_000;
 export const NEEDS_DECISION_WINDOW_MS = 24 * 60 * 60_000;
 /** Assistants that keep replacing each other's work are not converging. */
 export const VERSIONS_BEFORE_ASKING = 8;
@@ -108,93 +115,45 @@ const READ_IDS = 25;
 const READ_PAGE = 100;
 /** Bounds one run's reads; no real line of work gets this long. */
 const READ_PAGES_PER_CHUNK = 5;
+/** Shorter text is a stub, not work or a reasoned verdict. */
 export const MIN_CONTENT_LENGTH = 100;
-export const MAX_CONTENT_LENGTH = 6000;
-/**
- * Apps whose clicks count as a person's. OAuth client names are self-declared
- * and any local agent can use the CLI login, so this keeps honest assistants
- * from deciding for a person; it does not stop a hostile one. Decisions
- * therefore only ever change `task.work`.
- */
-const DECISION_CLIENTS = new Set(["lobu cli", "bb"]);
 
 const CLOSED_TASK_STATUSES = ["done", "deferred"];
 /** Assistants may start work only on these; a person can ask on any task. */
-const ELIGIBLE_PRIORITIES = ["critical", "high"];
+const ELIGIBLE_PRIORITIES = ["critical", "high", "medium"];
 const VALID_KINDS = new Set<unknown>(["analysis", "research", "draft"]);
-const VALID_VERDICTS = new Set<unknown>(["pass", "revise", "needs_decision"]);
-
-// Block secret tokens, control characters (except \t, \n, \r), and Unicode bidi overrides/isolates.
-const SECRET_PATTERNS: readonly RegExp[] = [
-  /\bsk-[A-Za-z0-9_-]{8,}/,
-  /\bghp_[A-Za-z0-9]{10,}/,
-  /\bgho_[A-Za-z0-9]{10,}/,
-  /\bgithub_pat_[A-Za-z0-9_]{10,}/,
-  /\bxox[baprs]-[A-Za-z0-9-]{8,}/,
-  /-----BEGIN\b/,
-  /\bAKIA[0-9A-Z]{16}\b/,
-];
-// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character hygiene check
-const CONTROL_CHAR_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
-const BIDI_CHAR_RE = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/;
+const VALID_VERDICTS = new Set<unknown>([
+  "pass",
+  "revise",
+  "needs_decision",
+  "cannot_check",
+]);
 
 // ---------------------------------------------------------------------------
-// Hygiene, provenance and verification
+// Provenance and verification
 // ---------------------------------------------------------------------------
 
-export function normalizeActorName(name: string | null | undefined): string {
-  if (!name) return "";
-  return name
-    .trim()
+/**
+ * One assistant under all its logins. Apps name a second login after the
+ * machine or workspace: "Codex on Mac mini", "Codex (lobu)", "Codex CLI".
+ */
+export function normalizeActorName(name: string): string {
+  const words = name
     .toLowerCase()
-    .replace(/\s+/g, " ")
-    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+    .split("(")[0]
+    .split(" on ")[0]
+    .split(" ")
+    .filter(Boolean);
+  if (words.length > 1 && words.at(-1) === "cli") words.pop();
+  return words.join(" ");
 }
 
-export function hasDisallowedContent(text: string): string | null {
-  if (CONTROL_CHAR_RE.test(text)) return "control_chars";
-  if (BIDI_CHAR_RE.test(text)) return "bidi_chars";
-  for (const pattern of SECRET_PATTERNS) {
-    if (pattern.test(text)) return "secret_token";
-  }
-  return null;
-}
+const hasEnoughText = (text: string | null | undefined) =>
+  (text?.trim().length ?? 0) >= MIN_CONTENT_LENGTH;
 
-export function validateWorkPayload(text: string | null | undefined): {
-  ok: boolean;
-  reason?: string;
-} {
-  if (typeof text !== "string") {
-    return { ok: false, reason: "missing_payload" };
-  }
-  const trimmed = text.trim();
-  if (trimmed.length < MIN_CONTENT_LENGTH) {
-    return { ok: false, reason: "payload_too_short" };
-  }
-  if (trimmed.length > MAX_CONTENT_LENGTH) {
-    return { ok: false, reason: "payload_too_long" };
-  }
-  const problem = hasDisallowedContent(trimmed);
-  if (problem) {
-    return { ok: false, reason: problem };
-  }
-  return { ok: true };
-}
-
-function validateSummaryText(summary: unknown, maxLength = 240): string | null {
-  if (typeof summary !== "string") return null;
-  const trimmed = summary.trim();
-  if (trimmed.length === 0 || trimmed.length > maxLength) return null;
-  if (hasDisallowedContent(trimmed)) return null;
-  return trimmed;
-}
-
-function sanitizeNote(note: unknown, maxLength = 600): string | null {
-  if (typeof note !== "string") return null;
-  const trimmed = note.trim();
-  if (trimmed.length === 0) return null;
-  if (hasDisallowedContent(trimmed)) return null;
-  return trimmed.slice(0, maxLength);
+function shortText(value: unknown, maxLength: number): string | null {
+  if (typeof value !== "string" || value.trim() === "") return null;
+  return truncateText(value.trim(), maxLength);
 }
 
 function truncateText(text: string, maxLength: number): string {
@@ -249,17 +208,15 @@ interface VerifiedDecision {
   eventId: number;
 }
 
-/** Lobu Web, or an app a person clicks in. A PAT also has no client id, but
- * over MCP its receipt says so. Over REST it is indistinguishable from Web. */
-function isPersonsClick(
+/**
+ * Only a click in Lobu Web. In any other app the assistant can click as easily
+ * as the person, so it could accept its own work. A PAT also has no client id,
+ * but over MCP its receipt says so. Over REST it is indistinguishable from Web.
+ */
+const isPersonsClick = (
   event: ReconcileWorkEvent,
   interaction: Record<string, unknown>
-): boolean {
-  if (event.client_id) {
-    return DECISION_CLIENTS.has(normalizeActorName(event.client_name));
-  }
-  return interaction.surface === "web" && !!event.created_by;
-}
+) => !event.client_id && interaction.surface === "web" && !!event.created_by;
 
 /**
  * `task.work_decision` only names the decision to act on: any writer can edit
@@ -308,14 +265,14 @@ function isUsableVersion(event: ReconcileWorkEvent): boolean {
   return (
     event.semantic_type === "work.version" &&
     VALID_KINDS.has(event.metadata?.kind) &&
-    validateSummaryText(event.metadata?.summary) !== null &&
-    validateWorkPayload(event.payload_text).ok
+    shortText(event.metadata?.summary, 240) !== null &&
+    hasEnoughText(event.payload_text)
   );
 }
 
 /**
  * A line of work, described by its newest usable version: a careless
- * replacement (too short, a leaked key) must not take the good work with it.
+ * replacement must not take the good work with it.
  */
 function describeLine(tip: ReconcileWorkEvent): WorkVersionSummary | null {
   const chain = [...(tip.history ?? []), tip].filter(isUsableVersion);
@@ -330,10 +287,11 @@ function describeLine(tip: ReconcileWorkEvent): WorkVersionSummary | null {
     author: authorOf(latest) ?? UNIDENTIFIED,
     contributors: [...contributors].slice(0, MAX_NAMES_STORED),
     kind: latest.metadata?.kind as WorkKind,
-    summary: validateSummaryText(latest.metadata?.summary) ?? "",
+    summary: shortText(latest.metadata?.summary, 240) ?? "",
     pass: 0,
     revise: 0,
     reviewers: [],
+    could_not_check: [],
   };
 }
 
@@ -365,6 +323,8 @@ interface ReviewedVersion {
   version: WorkVersionSummary;
   reviseSummary: string | null;
   decisionSummary: string | null;
+  /** Why a reviewer could not check it. */
+  blockedSummary: string | null;
 }
 
 /**
@@ -384,8 +344,8 @@ function applyReviews(
     if (ev.semantic_type !== "work.review" || ev.id <= afterEventId) continue;
     if (ev.metadata?.target_event_id !== version.id) continue;
     if (!VALID_VERDICTS.has(ev.metadata.verdict)) continue;
-    const summary = validateSummaryText(ev.metadata.summary);
-    if (!summary || !validateWorkPayload(ev.payload_text).ok) continue;
+    const summary = shortText(ev.metadata.summary, 240);
+    if (!summary || !hasEnoughText(ev.payload_text)) continue;
     const reviewer = authorOf(ev);
     if (!reviewer || isSameAssistant(reviewer, version.author)) continue;
     verdicts.set(normalizeActorName(reviewer), {
@@ -397,15 +357,22 @@ function applyReviews(
   const all = [...verdicts.values()];
   const summaryOf = (verdict: WorkReviewVerdict) =>
     all.find((review) => review.verdict === verdict)?.summary ?? null;
+  const namesOf = (blocked: boolean) =>
+    all
+      .filter((review) => (review.verdict === "cannot_check") === blocked)
+      .map((review) => review.name)
+      .slice(0, MAX_NAMES_STORED);
   return {
     version: {
       ...version,
       pass: all.filter((review) => review.verdict === "pass").length,
       revise: all.filter((review) => review.verdict === "revise").length,
-      reviewers: all.map((review) => review.name).slice(0, MAX_NAMES_STORED),
+      reviewers: namesOf(false),
+      could_not_check: namesOf(true),
     },
     reviseSummary: summaryOf("revise"),
     decisionSummary: summaryOf("needs_decision"),
+    blockedSummary: summaryOf("cannot_check"),
   };
 }
 
@@ -474,7 +441,7 @@ function planDecision(
     deadline_at: null,
     task_fp: task.task_fp,
     decision_prompt: null,
-    steer: sanitizeNote(decision.note),
+    steer: shortText(decision.note, 600),
   };
   const apply = (nextWork: TaskWorkState, reason: string): TaskWorkPlan => ({
     changed: true,
@@ -521,7 +488,7 @@ function planDecision(
       ? apply(acted, "accept_missing_target")
       : unchanged(null, "accept_without_work");
   }
-  const note = sanitizeNote(decision.note, 240);
+  const note = shortText(decision.note, 240);
   return apply(
     {
       ...decided,
@@ -643,16 +610,16 @@ export function planTaskWork(
       deadline_at: null,
       ready_event_id: null,
       decision_prompt: null,
+      notified: false,
       ...fields,
     },
-    needsNotify: phase === "needs_decision",
+    needsNotify: phase === "needs_decision" || phase === "ready",
     reason,
   });
   const ask = (prompt: string, reason: string) =>
     moveTo("needs_decision", reason, {
       deadline_at: later(now, NEEDS_DECISION_WINDOW_MS),
       decision_prompt: truncateText(prompt, 400),
-      notified: false,
     });
   const expired =
     work.deadline_at !== null && now.getTime() >= Date.parse(work.deadline_at);
@@ -675,7 +642,7 @@ export function planTaskWork(
     return unchanged(prev, "paused");
   }
   if (work.phase === "ready" && !hasNewVersion && !taskEdited) {
-    return unchanged(prev, "ready");
+    return { ...unchanged(prev, "ready"), needsNotify: !work.notified };
   }
 
   const eligible = reviewed.filter((r) =>
@@ -709,12 +676,19 @@ export function planTaskWork(
   if (timedOut) {
     if (eligible.length === 0) return moveTo("paused", "no_work_paused");
     const objection = eligible.find((r) => r.reviseSummary)?.reviseSummary;
-    return objection
-      ? ask(
-          `Changes were asked for and nobody made them: ${objection}`,
-          "revise_expired"
-        )
-      : ask("Nobody else has checked this work yet.", "review_expired");
+    if (objection) {
+      return ask(
+        `Changes were asked for and nobody made them: ${objection}`,
+        "revise_expired"
+      );
+    }
+    const blocked = eligible.find((r) => r.blockedSummary)?.blockedSummary;
+    return ask(
+      blocked
+        ? `Nobody could check this work: ${blocked}`
+        : "No other assistant has checked this work yet. Accept it as it is, ask for changes, or stop.",
+      "review_expired"
+    );
   }
 
   const nextWork: TaskWorkState = moved
@@ -831,7 +805,10 @@ const TASKS_SQL = `
       OR e.metadata->'work_decision'->>'id' <> COALESCE(e.metadata->'work'->>'acted_decision_id', '')
       OR (
         e.metadata->'work'->>'phase' = 'ready'
-        AND e.metadata->'work'->>'task_fp' IS DISTINCT FROM ${TASK_FP_SQL}
+        AND (
+          e.metadata->'work'->>'task_fp' IS DISTINCT FROM ${TASK_FP_SQL}
+          OR e.metadata->'work'->>'notified' = 'false'
+        )
       )
       OR (
         e.metadata->'work'->>'phase' IN ('ready', 'paused')
@@ -1076,12 +1053,18 @@ export default async function reconcileTaskWork(
       }
       if (plan.needsNotify) {
         const { entity } = await client.entities.get({ entity_id: task.id });
+        const ready = work.versions.find((v) => v.id === work.ready_event_id);
         await client.notifications.send({
-          title: truncateText(`Decision needed: ${task.name}`, 200),
-          body: work.decision_prompt ?? "Assistants need your decision.",
+          title: truncateText(
+            `${ready ? "Ready for you" : "Decision needed"}: ${task.name}`,
+            200
+          ),
+          body:
+            work.decision_prompt ??
+            `${ready?.summary ?? ""}\n\nBy ${ready?.author ?? UNIDENTIFIED}, checked by ${ready?.reviewers.join(", ")}.`,
           recipients: "admins",
           resource_url: entity.view_url,
-          // One per question, also when a crash makes a later run send it.
+          // One per phase change, also when a crash makes a later run send it.
           idempotency_key: `task-work-decision:${task.id}:${work.phase_at}`,
         });
         totals.notified++;

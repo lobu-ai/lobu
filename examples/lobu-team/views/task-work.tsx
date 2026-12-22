@@ -35,6 +35,7 @@ export const view = defineView({
       updates: { entityType: "task", fields: ["work_decision"] },
       emits: "work.decision",
     },
+    finish: { updates: { entityType: "task", fields: ["status"] } },
   },
 });
 
@@ -56,6 +57,7 @@ interface WorkVersion {
   pass: number;
   revise: number;
   reviewers: string[];
+  could_not_check: string[];
 }
 
 interface TaskWork {
@@ -171,7 +173,11 @@ function describeAuthors(version: WorkVersion): string {
 }
 
 function describeReviews(version: WorkVersion): string {
-  if (version.reviewers.length === 0) return "Not checked by anyone else yet";
+  if (version.reviewers.length === 0) {
+    return version.could_not_check.length > 0
+      ? `Not checked yet: ${version.could_not_check.join(", ")} could not open its sources`
+      : "Not checked by anyone else yet";
+  }
   const names = version.reviewers.join(", ");
   return version.revise > 0
     ? `Checked by ${names}: changes needed`
@@ -196,6 +202,7 @@ export default function TaskWorkView() {
     revise: useAction("revise"),
     stop: useAction("stop"),
   };
+  const finishTask = useAction("finish");
 
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
@@ -271,6 +278,20 @@ export default function TaskWorkView() {
     taskQuery.refetch();
   };
 
+  const finish = async () => {
+    setBusy(true);
+    setFeedback(null);
+    const res = await finishTask(
+      { entity_id: taskId, set: { status: "done" } },
+      { expected: { status: metadata?.status ?? "open" } }
+    );
+    setBusy(false);
+    setFeedback(
+      res.ok ? null : (res.error ?? "The task could not be marked done.")
+    );
+    taskQuery.refetch();
+  };
+
   return (
     <Card
       title="Task work"
@@ -293,11 +314,29 @@ export default function TaskWorkView() {
         {work?.accepted_summary ? (
           <div style={{ fontSize: 13 }}>
             <strong>Accepted:</strong> {work.accepted_summary}
+            {metadata?.status === "done" ? null : (
+              <div
+                style={{
+                  display: "flex",
+                  gap: 12,
+                  alignItems: "center",
+                  marginTop: 6,
+                }}
+              >
+                <span style={{ ...MUTED, flex: 1 }}>
+                  You approved the work. The task itself is still open.
+                </span>
+                <Button size="sm" disabled={busy} onClick={finish}>
+                  Mark task done
+                </Button>
+              </div>
+            )}
           </div>
         ) : null}
         {pendingDecision ? (
           <div style={MUTED}>
-            Waiting to apply: {DECISION_LABEL[pendingDecision.action]}
+            Waiting to apply: {DECISION_LABEL[pendingDecision.action]}. Only
+            choices made on the Lobu website count.
           </div>
         ) : null}
 

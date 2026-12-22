@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactionClient, ReactionContext } from "@lobu/connector-sdk";
+import type { AutomationClaimNextWindowResult } from "@lobu/core/contracts/tools/manage-automations";
 import type { Env } from "../../../index";
 import {
   evaluateEntityFieldUpdates,
@@ -24,6 +25,7 @@ import {
 import { post } from "../../setup/test-helpers";
 import { useViewValidator } from "../../setup/view-validator";
 import teamConfig, {
+  taskWorkQueue,
   taskWorkReconciler,
 } from "../../../../../../examples/lobu-team/lobu.config";
 import reconcileTaskWork, {
@@ -49,7 +51,6 @@ const VALID_REVIEW_TEXT =
   "Independently verified the proposed query plan and boundary conditions against the acceptance criteria. Confirmed there are no regressions or schema mutations, and all error paths degrade safely.";
 
 let viewSource: string;
-let rulesSource: string;
 let reactionSource: string;
 
 beforeAll(async () => {
@@ -57,10 +58,6 @@ beforeAll(async () => {
   await initWorkspaceProvider();
   viewSource = await readFile(
     new URL("../../../../../../examples/lobu-team/views/task-work.tsx", import.meta.url),
-    "utf8"
-  );
-  rulesSource = await readFile(
-    new URL("../../../../../../examples/lobu-team/task-work.rules.ts", import.meta.url),
     "utf8"
   );
   reactionSource = await readFile(
@@ -123,7 +120,6 @@ async function setupWorkspace() {
         ...(taskDecl.required ? { required: taskDecl.required } : {}),
       },
       event_kinds: taskDecl.eventKinds,
-      rules_source: rulesSource,
     },
     TEST_ENV,
     ownerCtx
@@ -323,7 +319,13 @@ async function setupWorkspace() {
 async function saveVersion(
   taskId: number,
   ctx: AuthContext,
-  opts: { replaces?: number; summary?: string; changes?: string; content?: string } = {}
+  opts: {
+    replaces?: number;
+    summary?: string;
+    changes?: string;
+    content?: string;
+    evidence?: { kind: string; ref: string }[];
+  } = {}
 ) {
   const res = (await executeTool(
     "save_memory",
@@ -337,6 +339,7 @@ async function saveVersion(
         kind: "analysis",
         summary: opts.summary ?? "Work summary",
         confidence: "verified",
+        evidence_refs: opts.evidence ?? [{ kind: "entity", ref: String(taskId) }],
         ...(opts.changes ? { changes: opts.changes } : {}),
       },
     },
@@ -511,6 +514,105 @@ describe("assistants building on each other's task work (real Postgres e2e)", ()
     });
   }, 60_000);
 
+  it("hands each assistant its turn from the shared list, and a wrong first draft gets corrected and checked again", async () => {
+    const f = await setupWorkspace();
+    const muse = f.appCtx(
+      (await createTestOAuthClient({ client_name: "Muse" })).client_id
+    );
+    const claude = f.appCtx(
+      (await createTestOAuthClient({ client_name: "Claude Code (lobu)" })).client_id
+    );
+    const queue = await f.ownerSdk.automations.create({
+      slug: taskWorkQueue.slug,
+      name: taskWorkQueue.name,
+      prompt: taskWorkQueue.prompt,
+      triggers: taskWorkQueue.triggers,
+      sources: Object.entries(taskWorkQueue.sources!).map(([name, src]) => ({
+        name,
+        ...(typeof src === "string" ? { query: src } : src),
+      })),
+    });
+    const automation_id = String(queue.automation_id);
+    type Row = { id: number; versions?: { id: number; author: string }[] };
+    /** One scheduled visit: start a run, do what the list asks, finish it. */
+    const visit = async (
+      ctx: AuthContext,
+      work: (list: { to_check: Row[]; to_start: Row[] }) => Promise<void>
+    ) => {
+      const sdk = buildClientSDK(ctx, TEST_ENV);
+      await sdk.automations.trigger({ automation_id });
+      const claim = (await sdk.automations.claimNextWindow({
+        automation_id,
+      })) as AutomationClaimNextWindowResult;
+      if (claim.status !== "claimed") throw new Error("Expected a claimed run");
+      await work(claim.context.sources as never);
+      await sdk.automations.completeWindow({
+        automation_id,
+        run_id: claim.run_id,
+        window_token: claim.context.window_token,
+        extracted_data: {},
+      });
+    };
+    const ids = (rows: Row[]) => rows.map((row) => Number(row.id));
+
+    const medium = await f.createTask("Count the July failures", { priority: "medium" });
+    const high = await f.createTask("Explain the slow import");
+    await f.createTask("Someday idea", { priority: "low" });
+    await f.createTask("Finished task", { status: "done" });
+
+    let v1 = 0;
+    await visit(muse, async (list) => {
+      expect(ids(list.to_check)).toEqual([]);
+      expect(ids(list.to_start)).toEqual([high, medium]);
+      await expect(saveVersion(medium, muse, { evidence: [] })).rejects.toThrow(
+        /evidence_refs/
+      );
+      v1 = await saveVersion(medium, muse, { summary: "There were 12 failures" });
+    });
+    await f.runReconciler(T0);
+
+    let v2 = 0;
+    await visit(claude, async (list) => {
+      expect(ids(list.to_start)).toEqual([high]);
+      expect(list.to_check).toMatchObject([
+        { versions: [{ id: v1, author: "Muse" }] },
+      ]);
+      v2 = await saveVersion(medium, claude, {
+        replaces: v1,
+        summary: "There were 21 failures",
+        changes: "The cited log says 21, not 12",
+      });
+    });
+    await f.runReconciler(after(60_000));
+    expect((await f.getTaskMeta(medium)).work).toMatchObject({
+      phase: "working",
+      versions: [{ id: v2, pass: 0 }],
+    });
+
+    await visit(muse, async (list) => {
+      expect(list.to_check).toMatchObject([
+        { versions: [{ id: v2, author: "Claude Code (lobu)" }] },
+      ]);
+      await saveReview(medium, v2, muse);
+    });
+    expect(await f.runReconciler(after(120_000))).toMatchObject({ notified: 1 });
+    expect((await f.getTaskMeta(medium)).work).toMatchObject({
+      phase: "ready",
+      ready_event_id: v2,
+    });
+    await visit(claude, async (list) => expect(ids(list.to_check)).toEqual([]));
+
+    // Enough is waiting for a person: no new work until some of it is decided.
+    for (let i = 0; i < 4; i++) {
+      await saveVersion(await f.createTask(`Waiting task ${i}`), muse);
+    }
+    await f.runReconciler(after(180_000));
+    await visit(muse, async (list) => {
+      expect(ids(list.to_check)).toHaveLength(4);
+      expect(ids(list.to_start)).toEqual([]);
+    });
+  }, 60_000);
+
   it("reopens ready work when someone improves it, and still honors a person who accepted the version they read", async () => {
     const { f, codex, claude, taskId, v1 } = await setupReady("Reopened task");
     const v2 = await saveVersion(taskId, codex, { replaces: v1 });
@@ -617,7 +719,7 @@ describe("assistants building on each other's task work (real Postgres e2e)", ()
     expect((await f.getTaskMeta(taskId)).work?.phase).toBe("ready");
   }, 60_000);
 
-  it("ignores forged decisions and clicks by unknown apps, and accepts a click in the Lobu CLI", async () => {
+  it("ignores forged decisions and clicks in any app, which an assistant could make itself", async () => {
     const { f, taskId, v1 } = await setupReady("Decision trust task");
     const thirdParty = await createTestOAuthClient({
       client_name: "Untrusted Agent App",
@@ -690,10 +792,13 @@ describe("assistants building on each other's task work (real Postgres e2e)", ()
     expect(first).toMatchObject({ created: true });
     expect(replay).toMatchObject({ created: false, event_id: first.event_id });
     await f.runReconciler(after(90_000));
+    expect((await f.getTaskMeta(taskId)).work?.phase).toBe("ready");
+
+    await clickInWeb(f, taskId, accept("dec-web"));
+    await f.runReconciler(after(120_000));
     expect((await f.getTaskMeta(taskId)).work).toMatchObject({
       phase: "accepted",
       accepted_event_id: v1,
-      acted_decision_id: "dec-cli",
     });
   }, 60_000);
 
@@ -824,7 +929,7 @@ describe("assistants building on each other's task work (real Postgres e2e)", ()
     });
   }, 60_000);
 
-  it("lets a workspace policy lock task.work to the reconciler, and enforces task-work.rules.ts", async () => {
+  it("lets a workspace policy lock task.work to the reconciler", async () => {
     const f = await setupWorkspace();
     const taskId = await f.createTask("Policy protected task");
     const appClient = await createTestOAuthClient({ client_name: "External App" });
@@ -883,12 +988,6 @@ describe("assistants building on each other's task work (real Postgres e2e)", ()
     await expect(
       agentSdk.entities.update({ entity_id: taskId, metadata: { work } })
     ).rejects.toThrow(/denied|not allowed|blocked|policy/i);
-    await expect(
-      f.reconcilerSdk.entities.update({
-        entity_id: taskId,
-        metadata: { work: { ...work, phase: "ready" } },
-      })
-    ).rejects.toThrow(/ready_event_id/);
   }, 60_000);
 
   it("yields to a concurrent writer", async () => {
@@ -949,7 +1048,10 @@ describe("assistants building on each other's task work (real Postgres e2e)", ()
     expect(await f.runReconciler(after(60_000))).toMatchObject({ notified: 1 });
     expect(await f.runReconciler(after(120_000))).toMatchObject({ notified: 0 });
     const { notifications } = await f.ownerSdk.notifications.list({ limit: 20 });
-    expect(notifications).toHaveLength(1);
+    expect(notifications.map((n) => n.title).sort()).toEqual([
+      "Decision needed: Needs decision task",
+      "Ready for you: Closed task",
+    ]);
     expect(JSON.stringify(notifications)).toContain(
       `/${f.org.slug}/task/needs-decision-task`
     );
@@ -1066,7 +1168,7 @@ describe("assistants building on each other's task work (real Postgres e2e)", ()
     expect(work?.versions.map((v) => v.id)).toContain(second);
   }, 60_000);
 
-  it("starts work only on critical or high tasks, unless a person asks for it", async () => {
+  it("starts no work on low priority tasks unless a person asks for it", async () => {
     const f = await setupWorkspace();
     const client = await createTestOAuthClient({ client_name: "Claude Code" });
     const low = await f.createTask("Low priority task", { priority: "low" });
