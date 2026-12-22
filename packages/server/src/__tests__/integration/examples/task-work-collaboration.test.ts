@@ -212,7 +212,7 @@ async function setupWorkspace() {
   };
   const reconcilerSdk = buildClientSDK(reconcilerCtx, TEST_ENV);
 
-  const oauthCtx = (clientId: string, userId = owner.id): AuthContext => ({
+  const appCtx = (clientId: string, userId = owner.id): AuthContext => ({
     ...ownerCtx,
     userId,
     clientId,
@@ -313,7 +313,7 @@ async function setupWorkspace() {
     reconcilerId,
     reconcilerCtx,
     reconcilerSdk,
-    oauthCtx,
+    appCtx,
     patCtx,
     createTask,
     getTaskMeta,
@@ -393,10 +393,10 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     const clientA = await createTestOAuthClient({ client_name: "Claude Code" });
     const clientB = await createTestOAuthClient({ client_name: "Codex CLI" });
 
-    const c1 = await saveCandidate(taskId, f.oauthCtx(clientA.client_id), {
+    const c1 = await saveCandidate(taskId, f.appCtx(clientA.client_id), {
       summary: "Analysis from Claude Code",
     });
-    const c2 = await saveCandidate(taskId, f.oauthCtx(clientB.client_id), {
+    const c2 = await saveCandidate(taskId, f.appCtx(clientB.client_id), {
       summary: "Draft from Codex CLI",
       kind: "draft",
     });
@@ -421,12 +421,12 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     expect(meta.work?.pinned_candidate_ids).toEqual([c1, c2]);
 
     // Independent cross-reviews converge deterministically to ready (higher score wins).
-    await saveReview(taskId, c1, f.oauthCtx(clientB.client_id), {
+    await saveReview(taskId, c1, f.appCtx(clientB.client_id), {
       verdict: "pass",
       score: 0.75,
       summary: "Solid analysis",
     });
-    await saveReview(taskId, c2, f.oauthCtx(clientA.client_id), {
+    await saveReview(taskId, c2, f.appCtx(clientA.client_id), {
       verdict: "pass",
       score: 0.95,
       summary: "Cleaner implementation draft",
@@ -538,7 +538,7 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     });
     const clientB = await createTestOAuthClient({ client_name: "Codex CLI" });
 
-    const c1 = await saveCandidate(taskId, f.oauthCtx(clientA.client_id), {
+    const c1 = await saveCandidate(taskId, f.appCtx(clientA.client_id), {
       summary: "Candidate by Claude Code",
     });
 
@@ -548,12 +548,12 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     await f.runReconciler(tReview);
 
     // 1. Same client_id self-review -> ignored.
-    await saveReview(taskId, c1, f.oauthCtx(clientA.client_id), {
+    await saveReview(taskId, c1, f.appCtx(clientA.client_id), {
       verdict: "pass",
       score: 1,
     });
     // 2. Different client_id with same normalized client_name -> ignored.
-    await saveReview(taskId, c1, f.oauthCtx(clientASibling.client_id), {
+    await saveReview(taskId, c1, f.appCtx(clientASibling.client_id), {
       verdict: "pass",
       score: 1,
     });
@@ -569,7 +569,7 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     expect(meta.work?.candidates[0]?.pass).toBe(0);
 
     // 4. Genuine independent OAuth client review -> converges to ready.
-    await saveReview(taskId, c1, f.oauthCtx(clientB.client_id), {
+    await saveReview(taskId, c1, f.appCtx(clientB.client_id), {
       verdict: "pass",
       score: 0.88,
     });
@@ -589,12 +589,12 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     });
     const lobuCli = await createTestOAuthClient({ client_name: "Lobu CLI" });
 
-    const c1 = await saveCandidate(taskId, f.oauthCtx(clientA.client_id));
+    const c1 = await saveCandidate(taskId, f.appCtx(clientA.client_id));
     const t0 = new Date("2026-04-01T10:00:00.000Z");
     await f.runReconciler(t0);
     const tReview = new Date(t0.getTime() + COLLECTING_WINDOW_MS + 1000);
     await f.runReconciler(tReview);
-    await saveReview(taskId, c1, f.oauthCtx(clientB.client_id), {
+    await saveReview(taskId, c1, f.appCtx(clientB.client_id), {
       verdict: "pass",
     });
     await f.runReconciler(new Date(tReview.getTime() + 60_000));
@@ -607,7 +607,7 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
       target_event_id: c1,
       expected_round: 1,
     };
-    const thirdPartyCtx = f.oauthCtx(thirdParty.client_id);
+    const thirdPartyCtx = f.appCtx(thirdParty.client_id);
     const thirdPartySdk = buildClientSDK(thirdPartyCtx, TEST_ENV);
     await executeTool(
       "save_memory",
@@ -688,7 +688,7 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
         interaction_id: "cli-click-1",
       },
       TEST_ENV,
-      f.oauthCtx(lobuCli.client_id)
+      f.appCtx(lobuCli.client_id)
     )) as { applied?: { entity_id: number } };
     expect(cliInvoke.applied).toMatchObject({ entity_id: taskId });
     await f.runReconciler(new Date(tReview.getTime() + 150_000));
@@ -704,12 +704,12 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     const clientA = await createTestOAuthClient({ client_name: "Claude Code" });
     const clientB = await createTestOAuthClient({ client_name: "Codex CLI" });
 
-    const c1 = await saveCandidate(taskId, f.oauthCtx(clientA.client_id));
+    const c1 = await saveCandidate(taskId, f.appCtx(clientA.client_id));
     const t0 = new Date("2026-04-01T10:00:00.000Z");
     await f.runReconciler(t0);
     const tReview = new Date(t0.getTime() + COLLECTING_WINDOW_MS + 1000);
     await f.runReconciler(tReview);
-    await saveReview(taskId, c1, f.oauthCtx(clientB.client_id), {
+    await saveReview(taskId, c1, f.appCtx(clientB.client_id), {
       verdict: "pass",
     });
     await f.runReconciler(new Date(tReview.getTime() + 60_000));
@@ -855,7 +855,7 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     ).rejects.toThrow(/denied|not allowed|blocked|policy/i);
 
     // Reconciler automation succeeds writing `work`.
-    await saveCandidate(taskId, f.oauthCtx(appClient.client_id));
+    await saveCandidate(taskId, f.appCtx(appClient.client_id));
     await f.runReconciler(new Date("2026-04-01T10:00:00.000Z"));
     expect((await f.getTaskMeta(taskId)).work?.phase).toBe("collecting");
 
@@ -894,7 +894,7 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     const clientA = await createTestOAuthClient({ client_name: "Claude Code" });
     const clientB = await createTestOAuthClient({ client_name: "Codex CLI" });
 
-    const c1 = await saveCandidate(taskId, f.oauthCtx(clientA.client_id));
+    const c1 = await saveCandidate(taskId, f.appCtx(clientA.client_id));
     const t0 = new Date("2026-04-01T10:00:00.000Z");
 
     // Another writer commits `work` after this run read it: the run must yield.
@@ -925,7 +925,7 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     // Advance to reviewing -> ready.
     const tReview = new Date(t0.getTime() + COLLECTING_WINDOW_MS + 1000);
     await f.runReconciler(tReview);
-    await saveReview(taskId, c1, f.oauthCtx(clientB.client_id), {
+    await saveReview(taskId, c1, f.appCtx(clientB.client_id), {
       verdict: "pass",
     });
     await f.runReconciler(new Date(tReview.getTime() + 60_000));
@@ -948,13 +948,13 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
       "invoke_view_action",
       invokeArgs,
       TEST_ENV,
-      f.oauthCtx(lobuCli.client_id)
+      f.appCtx(lobuCli.client_id)
     )) as { created: boolean; event_id: number };
     const replay = (await executeTool(
       "invoke_view_action",
       invokeArgs,
       TEST_ENV,
-      f.oauthCtx(lobuCli.client_id)
+      f.appCtx(lobuCli.client_id)
     )) as { created: boolean; event_id: number };
     expect(first.created).toBe(true);
     expect(replay.created).toBe(false);
@@ -979,10 +979,10 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
 
     const cNotify = await saveCandidate(
       taskNotify,
-      f.oauthCtx(clientA.client_id)
+      f.appCtx(clientA.client_id)
     );
-    await saveCandidate(taskEdited, f.oauthCtx(clientA.client_id));
-    await saveCandidate(taskClosed, f.oauthCtx(clientA.client_id));
+    await saveCandidate(taskEdited, f.appCtx(clientA.client_id));
+    await saveCandidate(taskClosed, f.appCtx(clientA.client_id));
 
     const t0 = new Date("2026-04-01T10:00:00.000Z");
     await f.runReconciler(t0);
@@ -993,7 +993,7 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     expect((await f.getTaskMeta(taskNotify)).work?.phase).toBe("reviewing");
 
     // Submit needs_decision review and simulate a crash AFTER CAS write (before notify).
-    await saveReview(taskNotify, cNotify, f.oauthCtx(clientB.client_id), {
+    await saveReview(taskNotify, cNotify, f.appCtx(clientB.client_id), {
       verdict: "needs_decision",
       summary: "Requires product trade-off approval",
     });
@@ -1071,7 +1071,7 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     for (let i = 0; i < 20; i++) {
       const id = await f.createTask(`Backlog task ${i + 1}`);
       taskIds.push(id);
-      await saveCandidate(id, f.oauthCtx(clientA.client_id), {
+      await saveCandidate(id, f.appCtx(clientA.client_id), {
         summary: `Candidate for backlog task ${i + 1}`,
       });
     }
@@ -1182,8 +1182,8 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     const taskId = await f.createTask("Tampered decision task");
     const clientA = await createTestOAuthClient({ client_name: "Claude Code" });
     const clientB = await createTestOAuthClient({ client_name: "Codex CLI" });
-    const c1 = await saveCandidate(taskId, f.oauthCtx(clientA.client_id));
-    const c2 = await saveCandidate(taskId, f.oauthCtx(clientB.client_id));
+    const c1 = await saveCandidate(taskId, f.appCtx(clientA.client_id));
+    const c2 = await saveCandidate(taskId, f.appCtx(clientB.client_id));
     await f.runReconciler(T0);
 
     const accept: TaskWorkDecision = {
@@ -1192,7 +1192,7 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
       target_event_id: c1,
     };
     await clickInWeb(f, taskId, accept);
-    const agentSdk = buildClientSDK(f.oauthCtx(clientB.client_id), TEST_ENV);
+    const agentSdk = buildClientSDK(f.appCtx(clientB.client_id), TEST_ENV);
     await agentSdk.entities.update({
       entity_id: taskId,
       metadata: { work_decision: { ...accept, target_event_id: c2 } },
@@ -1219,7 +1219,7 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
   it("keeps serving new tasks when older ones can never progress", async () => {
     const f = await setupWorkspace();
     const client = await createTestOAuthClient({ client_name: "Claude Code" });
-    const ctx = f.oauthCtx(client.client_id);
+    const ctx = f.appCtx(client.client_id);
     for (let i = 0; i < 16; i++) {
       // Too short to be admitted, so the task never opens.
       await saveCandidate(await f.createTask(`Stuck task ${i + 1}`), ctx, {
@@ -1235,7 +1235,7 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
   it("does not let one task's event history hide another task's candidates", async () => {
     const f = await setupWorkspace();
     const client = await createTestOAuthClient({ client_name: "Claude Code" });
-    const ctx = f.oauthCtx(client.client_id);
+    const ctx = f.appCtx(client.client_id);
     const noisy = await f.createTask("Noisy task");
     const flood = await saveCandidate(noisy, ctx);
     await getTestDb()`
@@ -1248,7 +1248,7 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     const quiet = await f.createTask("Quiet task");
     await saveCandidate(quiet, ctx);
     const other = await createTestOAuthClient({ client_name: "Codex CLI" });
-    const second = await saveCandidate(noisy, f.oauthCtx(other.client_id));
+    const second = await saveCandidate(noisy, f.appCtx(other.client_id));
     await f.runReconciler(T0);
     expect((await f.getTaskMeta(quiet)).work?.phase).toBe("collecting");
     expect(
@@ -1260,11 +1260,11 @@ describe("lock-free task work collaboration (real Postgres e2e)", () => {
     const f = await setupWorkspace();
     const client = await createTestOAuthClient({ client_name: "Claude Code" });
     const low = await f.createTask("Low priority task", { priority: "low" });
-    await saveCandidate(low, f.oauthCtx(client.client_id));
+    await saveCandidate(low, f.appCtx(client.client_id));
     const high = await f.createTask("High priority task");
     const anonymous = await saveCandidate(high, f.patCtx());
     await saveCandidate(high, f.patCtx(f.member.id));
-    const named = await saveCandidate(high, f.oauthCtx(client.client_id));
+    const named = await saveCandidate(high, f.appCtx(client.client_id));
     await f.runReconciler(T0);
     expect((await f.getTaskMeta(low)).work ?? null).toBeNull();
     expect(
