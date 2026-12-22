@@ -308,7 +308,8 @@ export function buildLinkedInNetworkExpression(
     const confirm = async names => {
       const dialog = await wait(() => dialogs()[0] || null, null, 50);
       if (!dialog) return;
-      const button = buttonNamed(dialog, names)[0];
+      // The dialog opens with only its title; the text and buttons load after it.
+      const button = await wait(() => buttonNamed(dialog, names)[0] || null, null, 25);
       if (!button) {
         const message = quoted(text(dialog));
         await dismiss(dialog);
@@ -494,9 +495,12 @@ export function buildLinkedInNetworkExpression(
       await closeMenu(top.more);
       return limited;
     }
-    // Some headers and More menus now render Connect as a link back to the
-    // member. Keep the same invitation dialog and its target check in both
-    // layouts without clicking a control that might send immediately.
+    // Some headers and More menus render Connect as a link back to the member,
+    // or to LinkedIn's home page with the real target only in the click
+    // handler. Its label already names the member, so take the target from this
+    // verified profile page. Keep the same invitation dialog and its target
+    // check in every layout without clicking a control that might send
+    // immediately.
     const link = controls.invite.closest('a[href]');
     if (!enabled(link) || !enabled(controls.invite))
       throw unrecognized('LinkedIn Connect option has no enabled invitation link');
@@ -504,9 +508,10 @@ export function buildLinkedInNetworkExpression(
     if (invite.origin !== 'https://www.linkedin.com' || invite.username || invite.password)
       throw unrecognized('LinkedIn Connect option has no invitation link');
     if (invite.pathname !== '/preload/custom-invite/') {
-      const member = /^\/in\/([^/]+)\/?$/.exec(invite.pathname);
+      const target = invite.pathname === '/' ? location.pathname : invite.pathname;
+      const member = /^\/in\/([^/]+)\/?$/.exec(target);
       if (!member || invite.href !== invite.origin + invite.pathname ||
-          !link.getAttribute('href').trim() || pathOf(invite.pathname) !== req.path ||
+          !link.getAttribute('href').trim() || pathOf(target) !== req.path ||
           pathOf(location.pathname) !== req.path || location.origin !== invite.origin)
         throw unrecognized('LinkedIn Connect option does not match the requested profile');
       invite.pathname = '/preload/custom-invite/';
