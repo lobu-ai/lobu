@@ -36,10 +36,10 @@ export interface RequestSession {
  * which runs the whole FK cascade at once: a large workspace outlives the
  * statement timeout, and tables with no FK keep orphaned rows. This plugin's
  * before hook short-circuits the endpoint (the same mechanism as
- * `memberRolePlugin`) and records a deletion request instead; the
- * `workspace-purge` task removes it in the background. The organization
- * plugin sets `disableOrganizationDeletion`, so
- * the synchronous path cannot run even if this hook were bypassed.
+ * `memberRolePlugin`) and records a deletion request instead, which hides and
+ * stops the workspace and erases nothing. The organization plugin sets
+ * `disableOrganizationDeletion`, so the synchronous path cannot run even if
+ * this hook were bypassed.
  *
  * Sibling before hooks never see each other's header rewrites (Better Auth
  * merges them only after every hook ran), so the bearer plugin's token → cookie
@@ -112,7 +112,7 @@ export function workspaceDeletionPlugin(
 
   // The deletion marker is written only by `requestWorkspaceDeletion`, after
   // the owner and personal-workspace checks above. Accepting it from a client
-  // would let an admin hide a workspace with no owner decision and no purge.
+  // would let an admin hide a workspace with no owner decision.
   const refuseReservedMetadata = createAuthMiddleware(async (ctx) => {
     const metadata =
       ctx.path === ORGANIZATION_CREATE_PATH ? ctx.body?.metadata : ctx.body?.data?.metadata;

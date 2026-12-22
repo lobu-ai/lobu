@@ -1,9 +1,13 @@
-# Workspace deletion as a background purge
+# Workspace deletion: hidden at once, erased by hand
 
 Status: implemented (`auth/organization-delete.ts`, `workspace/deletion.ts`,
-`workspace/purge.ts`). No new table and no new public route. The existing
-delete endpoint changes from synchronous to "deleting". See "Implementation
-notes" at the end for where the build differs from the plan below.
+`workspace/purge.ts`, `packages/server/scripts/purge-deleted-workspace.ts`). No
+new table and no new public route. See "Implementation notes" at the end for
+where the build differs from the plan below.
+
+Changed on 2026-12-22: deleting a workspace no longer erases it. The delete
+hides and stops the workspace and keeps its data. An operator starts the erase
+by hand. Until then the delete also queued the erase.
 
 Evidence checked on 2026-10-15 against `origin/main` at
 [`9ac7d26500227d09ec0c52fa5468ba7e2ca78472`](https://github.com/lobu-ai/lobu/tree/9ac7d26500227d09ec0c52fa5468ba7e2ca78472).
@@ -38,31 +42,34 @@ That workspace was removed by hand instead. The steps were:
 2. Delete the rows in the tables listed above.
 3. Delete the `organization` row.
 
-This design turns those steps into the product's delete.
+This design turns those steps into one task that an operator queues.
 
 ## Decision
 
 **Who starts a delete, and where it runs, are separate.**
 
-- **Who starts it:** the workspace owner, from Settings → Delete. There is no
-  platform-admin command (decided 2026-10-15): an abandoned or abusive
-  workspace is removed by an operator directly in the production database.
-- **Where it runs:** on the server, as one background task.
+- **Who deletes:** the workspace owner, from Settings → Delete. This hides and
+  stops the workspace. It erases nothing.
+- **Who erases:** an operator, with
+  `packages/server/scripts/purge-deleted-workspace.ts`. The script refuses a
+  workspace its owner has not deleted. No API, SDK or CLI command starts an
+  erase.
+- **Where the erase runs:** on the server, as one background task.
 
 ### Flow
 
 1. **Request.**
    - The delete endpoint, still owner-only and still refusing personal workspaces (`isPersonalOrgDeletionBlocked`), records the request on `organization.metadata` (`deletion_requested_at`, `deletion_requested_by`). That is an existing text column storing JSON, so there is no schema change.
-   - It writes the audit row and enqueues one `workspace-purge` task on the existing runs queue.
-   - It returns at once. The UI shows the workspace as deleting.
+   - It writes the audit row, stops the workspace's work and gives other workspaces their own copies of any public type they borrowed. All of it commits together, or the workspace stays live.
 2. **Hidden immediately.** A workspace with `deletion_requested_at` set is excluded from:
    - workspace listings;
    - membership and access checks;
    - scheduled Automations and feed syncs;
    - chat routing.
 
-   From the user's point of view it is gone. The purge only reclaims storage.
-3. **`workspace-purge` task.** It is resumable and lease-fenced with a heartbeat, like other queue tasks. Every step is idempotent, so a lost lease just resumes.
+   From the user's point of view it is gone. The rows stay in the database, and
+   so does the slug: no other workspace can take it until the erase.
+3. **`workspace-purge` task, when an operator queues it.** It is resumable and lease-fenced with a heartbeat, like other queue tasks. Every step is idempotent, so a lost lease just resumes.
    1. Delete `events` in batches. Each batch is its own transaction with `SET LOCAL lobu.allow_event_delete = 'on'`; embeddings, classifications and other event children cascade per batch.
    2. Delete the workspace's rows in every org-scoped table without a cascading foreign key (the list above).
    3. Settle the OAuth registrations homed in the workspace, so the organization delete cannot cascade into other workspaces. See "OAuth registrations" under "Implementation notes".
@@ -109,6 +116,13 @@ failure like the 2026-10-15 500 is no longer silent.
   chat-claim pickers), the due-Automation, due-feed and `scheduled_jobs`
   materializers, and the chat connection store. The request also cancels the
   workspace's pending runs.
+- **Stopped.** A deleted workspace can stay in the database indefinitely, so the
+  request switches its work off instead of relying on every reader to filter.
+  Active connections and feeds become `paused`, and active Automations become
+  `archived`. Live listeners, webhooks, membership syncs, event triggers, and
+  the health and overdue-schedule notices act on active rows only. The rows
+  stopped this way have `updated_at` equal to `deletion_requested_at`, which
+  tells them apart from rows the workspace had already switched off.
 - **Better Auth endpoints.** Its organization endpoints read through its own
   adapter, so one plugin before hook guards every `/organization/*` endpoint
   (delete checks its own target), before it runs. The target is every
@@ -125,7 +139,13 @@ failure like the 2026-10-15 500 is no longer silent.
   The request also sets `visibility = 'private'`: every anonymous read (public
   REST, public pages, sitemap, cross-workspace schema and search reads)
   filters on `visibility = 'public'`, so that one write hides the workspace
-  from all of them. Deletion is terminal, so nothing restores it.
+  from all of them. No product surface restores it.
+- **Borrowed types.** Creating a record falls back to a public workspace's type
+  with that slug, so other workspaces' rows can use this workspace's types.
+  Once it stops being public they could no longer resolve them. The request
+  therefore copies each borrowed type to its borrower and moves the rows onto
+  the copy (`rehomeBorrowedTypes`). The purge repeats the step for rows that
+  raced the request and for workspaces deleted before it did this.
   The embedded gateway's default-workspace lookup lost its per-replica cache,
   so the next request after the deletion (or after a member is removed)
   already resolves elsewhere on every replica. The member-role
@@ -136,6 +156,19 @@ failure like the 2026-10-15 500 is no longer silent.
   enumerates every registered organization endpoint off the live auth
   instance. Residual: a request that passed the check just before the
   deletion committed can still land after it.
+- **Running an erase.** Run the script with the server's environment, for
+  example in the server pod:
+
+  ```bash
+  # List deleted workspaces that are still in the database.
+  bun packages/server/scripts/purge-deleted-workspace.ts
+  # Show what an erase would remove.
+  bun packages/server/scripts/purge-deleted-workspace.ts --organization <id>
+  # Queue the erase. It cannot be undone.
+  bun packages/server/scripts/purge-deleted-workspace.ts --organization <id> --execute
+  ```
+
+  If the task runs out of attempts, run the last command again. It resumes.
 - **Purge order.** Events, then runs (both unbounded per workspace), then
   identity associations are retired through the governed unlink path (a live
   one blocks both entity and organization deletes), then entities leaf-first
