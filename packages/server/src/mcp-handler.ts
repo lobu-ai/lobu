@@ -75,7 +75,7 @@ import {
   toToolContext,
 } from './tools/execute';
 import { resolveViewWorkspace } from './tools/open_view';
-import { pickSoleGrant, resolveSoleGrant } from './tools/workspace-targets';
+import { resolveSoleGrant } from './tools/workspace-targets';
 import { VIEW_WORKSPACE_META_KEY } from '@lobu/core/contracts/tools/view-runtime';
 import { getMcpResultContent } from './tools/mcp-result-content';
 import { getMcpResultMeta, mcpScopeDenial } from './tools/mcp-result-meta';
@@ -101,7 +101,6 @@ import {
   buildWorkspaceInstructions,
   directMcpInstructions,
 } from './utils/workspace-instructions';
-import { listLiveGrantedMemberWorkspaces } from './auth/oauth/workspace-grants';
 import logger from './utils/logger';
 import { getClientIP } from './utils/rate-limiter';
 import { organizationIdLiveSql } from './workspace/deletion-state';
@@ -1199,53 +1198,19 @@ async function listsAsSoleGrant(authCtx: AuthContext): Promise<boolean> {
   }
 }
 
+/**
+ * Hosts treat `initialize` instructions as server metadata: ChatGPT scans them
+ * with one login and shows that copy to every user of the connector. Never put
+ * the caller's workspaces, role or scope here; tool results and errors name the
+ * workspaces a caller can target.
+ */
 async function buildSessionInstructions(authCtx: AuthContext): Promise<string | undefined> {
   // Only verified worker-originated requests carry sourceContext. A client may
   // request an agent binding in initialize metadata, but that must not grant it
   // the tenant-authored agent instructions intended for Lobu-managed workers.
-  const audience =
-    authCtx.sourceContext != null || authCtx.actingAutomationId != null
-      ? 'managed-agent'
-      : 'direct-mcp';
-  const base = authCtx.organizationId
-    ? ((await buildWorkspaceInstructions(authCtx.organizationId, { audience })) ?? '')
-    : directMcpInstructions();
-  const workspaces =
-    authCtx.tokenType === 'oauth' && authCtx.userId && authCtx.grantedOrganizationIds !== null
-      ? await listLiveGrantedMemberWorkspaces({
-          userId: authCtx.userId,
-          grantedOrganizationIds:
-            authCtx.agentId || authCtx.actingAutomationId
-              ? authCtx.organizationId
-                ? [authCtx.organizationId]
-                : []
-              : authCtx.grantedOrganizationIds,
-        })
-      : [];
-  if (!workspaces.length) return base || undefined;
-  const consented = (['admin', 'write', 'read'] as const).find((level) =>
-    hasRequiredMcpScope(level, authCtx.scopes)
-  );
-  const labels = workspaces.map((workspace) => {
-    const roleCeiling = isAdminOrOwnerRole(workspace.role) ? 'admin' : 'write';
-    const level = consented === 'admin' && roleCeiling === 'write' ? 'write' : consented;
-    const qualifiers = [
-      workspace.personal ? 'personal' : null,
-      level ?? null,
-    ].filter((value): value is string => value !== null);
-    return qualifiers.length > 0
-      ? `${workspace.slug} (${qualifiers.join(', ')})`
-      : workspace.slug;
-  });
-  const soleGrant = pickSoleGrant(toAccountToolContext(authCtx), workspaces);
-  const grantLine =
-    `Granted workspaces: ${labels.join(', ')}. ` +
-    (soleGrant
-      ? `The default workspace is ${soleGrant.slug}. Views require explicit workspace selection.`
-      : authCtx.directSearchFederation
-      ? 'Unqualified memory searches span granted workspaces. Workspace-specific actions require an explicit target.'
-      : 'This connection operates in its explicitly bound workspace.');
-  return [base, grantLine].filter(Boolean).join('\n\n');
+  const managedAgent = authCtx.sourceContext != null || authCtx.actingAutomationId != null;
+  if (!managedAgent || !authCtx.organizationId) return directMcpInstructions();
+  return (await buildWorkspaceInstructions(authCtx.organizationId)) ?? undefined;
 }
 
 /** Agent/Automation policy is workspace-bound; it must never inherit a user's

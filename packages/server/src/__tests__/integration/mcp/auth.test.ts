@@ -2054,7 +2054,7 @@ describe('MCP Authentication', () => {
       expect(result.error).toBeUndefined();
       expect(result.rows).toEqual([{ ok: 1 }]);
 
-      const initialize = async () =>
+      const initialize = async (bearer = token) =>
         (
           await post('/mcp', {
             body: {
@@ -2067,14 +2067,45 @@ describe('MCP Authentication', () => {
                 clientInfo: { name: 'single-grant-test', version: '1.0' },
               },
             },
-            token,
+            token: bearer,
           })
         ).json();
       const initBody = await initialize();
-      // A first-run client with a single grant also receives the workspace
-      // and access guidance after the static text. Keep it within Claude Code's budget.
       expect(initBody.result?.instructions.length).toBeLessThanOrEqual(4096);
-      expect(initBody.result?.instructions).toContain(singletonOrg.slug);
+      // A host may serve one user's instructions to every user of its shared
+      // connector, so another person with other workspaces, role and scope gets
+      // the same text, and it names nobody's workspace.
+      const otherUser = await createTestUser({});
+      const otherOrgs = await Promise.all(
+        ['instructions-other-one', 'instructions-other-two'].map((slug) => createTestOrganization({ name: slug, slug }))
+      );
+      for (const other of otherOrgs) await addUserToOrganization(otherUser.id, other.id, 'owner');
+      const { token: otherToken } = await createTestAccessToken(otherUser.id, null, client.client_id, {
+        grantedOrganizationIds: otherOrgs.map((other) => other.id),
+        scope: 'mcp:read mcp:write mcp:admin',
+      });
+      const otherInstructions = (await initialize(otherToken)).result?.instructions;
+      for (const slug of [singletonOrg.slug, ...otherOrgs.map((other) => other.slug)]) {
+        expect(initBody.result?.instructions).not.toContain(slug);
+        expect(otherInstructions).not.toContain(slug);
+      }
+      expect(otherInstructions).toBe(initBody.result?.instructions);
+      // Hosts scan the tool and UI resource listings the same way.
+      for (const method of ['tools/list', 'resources/list']) {
+        for (const bearer of [token, otherToken]) {
+          const listed = await mcpRequest(method, {}, { token: bearer });
+          expect(listed.error, method).toBeUndefined();
+          for (const slug of [singletonOrg.slug, ...otherOrgs.map((other) => other.slug)]) {
+            expect(JSON.stringify(listed.result), method).not.toContain(slug);
+          }
+        }
+      }
+      // The workspaces are read at call time instead, from the caller's own grant.
+      const reachable = async (bearer: string) =>
+        (await mcpToolsCall<any>('open_view', {}, { token: bearer })).picker.workspaces
+          .map((workspace: { slug: string }) => workspace.slug).sort();
+      expect(await reachable(token)).toEqual([singletonOrg.slug]);
+      expect(await reachable(otherToken)).toEqual(otherOrgs.map((other) => other.slug).sort());
       expect(initBody.result?.instructions).not.toMatch(/connections\.|client\.|automations\.|skill:\/\/|https?:\/\//);
       const attention = await mcpToolsCall<any>('query_sdk', {
         script: `export default async (_ctx, client) => {
