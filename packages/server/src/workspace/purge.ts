@@ -27,6 +27,7 @@ import {
   withIdentityPrivilege,
 } from '../utils/relationship-validation';
 import logger from '../utils/logger';
+import { deleteWorkspaceConnectorAccounts } from './credentials';
 import { DELETION_REQUESTED_AT_KEY } from './deletion-state';
 
 export interface WorkspacePurgeTaskPayload {
@@ -357,6 +358,11 @@ export async function runWorkspacePurgeTask(
     );
     return deleted.count;
   });
+
+  // 11. Connector sign-ins. `account` has no organization column. The deletion
+  //    request removes these; what is left was written by a request that raced
+  //    it, or belongs to a workspace deleted before it did.
+  await batch('connector_accounts', (tx) => deleteWorkspaceConnectorAccounts(tx, organizationId));
 
   logger.info(
     { event: 'workspace_purge_finished', organizationId, taskRunId: ctx.taskRunId, counts },

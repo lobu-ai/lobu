@@ -107,6 +107,7 @@ import {
 	publishTurnToolEventsBestEffort,
 } from "./agent-turn";
 import { authorizeRunForWorker } from "./shared";
+import { lockLiveOrganization } from "../workspace/deletion-state";
 import { classifyRunOutcome } from "../runs/run-outcome";
 import { runLeaseFence, runOwnerFence } from "../runs/run-lease";
 import {
@@ -200,7 +201,7 @@ async function reactivateProfileCascade(
 	tx: DbClient,
 	authProfileId: number,
 	organizationId: string,
-	profileKind: AuthProfileKind | null,
+	profileKind: AuthProfileKind,
 	authData: {
 		credentials: Record<string, unknown>;
 		metadata: Record<string, unknown>;
@@ -250,7 +251,12 @@ async function reactivateProfileCascade(
     `;
 }
 
+/**
+ * The profile a finishing run writes back to, locked. Null once the workspace
+ * is deleted: its credentials are gone, and the run must not store one again.
+ */
 async function readCompletionAuthProfile(sql: DbClient, organizationId: string, id: number) {
+	if (!(await lockLiveOrganization(sql, organizationId))) return null;
 	const rows = (await sql`
     SELECT id, profile_kind, auth_data, slug FROM auth_profiles
     WHERE organization_id = ${organizationId} AND id = ${id}
@@ -2634,36 +2640,32 @@ export async function completeAuthRun(c: Context<{ Bindings: Env }>) {
 			const authProfileId = runRows[0]?.auth_profile_id ?? null;
 			const organizationId = runRows[0]?.organization_id;
 
-			if (
-				req.status === "success" &&
-				authProfileId &&
-				req.credentials &&
-				organizationId
-			) {
+			const authProfile =
+				authProfileId && organizationId
+					? await readCompletionAuthProfile(tx, organizationId, authProfileId)
+					: null;
+			if (!authProfile) return updatedRuns;
+
+			if (req.status === "success" && req.credentials) {
 				// The profile kind decides whether the returned credentials are
 				// secret-ref'd (bearer kinds) or written through as session state
 				// (browser_session / interactive) — see reactivateProfileCascade.
-				const authProfile = await readCompletionAuthProfile(
-					tx,
-					organizationId,
-					authProfileId
-				);
 				await reactivateProfileCascade(
 					tx,
-					authProfileId,
+					Number(authProfile.id),
 					organizationId,
-					authProfile?.profile_kind ?? null,
+					authProfile.profile_kind,
 					{
 						credentials: req.credentials,
 						metadata: req.metadata ?? {},
 					}
 				);
-			} else if (req.status === "failed" && authProfileId) {
+			} else if (req.status === "failed") {
 				await tx`
 	        UPDATE auth_profiles
 	        SET status = 'error',
 	            updated_at = current_timestamp
-	        WHERE id = ${authProfileId}
+	        WHERE id = ${authProfile.id}
 	      `;
 			}
 			return updatedRuns;

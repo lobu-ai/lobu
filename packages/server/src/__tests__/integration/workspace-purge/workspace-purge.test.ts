@@ -360,6 +360,15 @@ describe("workspace purge", () => {
 		await addUserToOrganization(target.userId, bystander.id, "owner");
 		await seedWorkspace(target.organizationId, target.userId, 50);
 		await seedWorkspace(bystander.id, target.userId, 50);
+		// Connector sign-ins live on the user's `account` rows, which no
+		// organization key reaches. Deleting removes them; one written by a
+		// request that raced the delete is left for the erase.
+		const connectorAccount = (organizationId: string) => sql`
+			INSERT INTO account (id, "accountId", "providerId", "userId", "refreshToken", "createdAt", "updatedAt")
+			VALUES (${`grant-${organizationId}`}, ${`lobu-connector:${organizationId}:synthetic.source:1`}, 'synthetic',
+			        ${target.userId}, 'synthetic-refresh', now(), now())
+		`;
+		await connectorAccount(bystander.id);
 		const bystanderBefore = await rowCountsFor(bystander.id);
 
 		const deleted = await call(
@@ -373,6 +382,7 @@ describe("workspace purge", () => {
 		// Deleting alone queues no erase and keeps the workspace's events.
 		expect(await pendingPurgeTask(target.organizationId)).toHaveLength(0);
 		expect((await rowCountsFor(target.organizationId)).events).toBeGreaterThan(50);
+		await connectorAccount(target.organizationId);
 		const taskRunId = await requestWorkspacePurge(sql, target.organizationId);
 		const tasks = await pendingPurgeTask(target.organizationId);
 		expect(tasks.map((task) => Number(task.id))).toEqual([taskRunId]);
@@ -395,6 +405,10 @@ describe("workspace purge", () => {
 		const [org] = await sql`SELECT 1 FROM organization WHERE id = ${target.organizationId}`;
 		expect(org).toBeUndefined();
 		expect(await rowCountsFor(bystander.id)).toEqual(bystanderBefore);
+		const grants = await sql`SELECT id FROM account WHERE "providerId" = 'synthetic'`;
+		expect(grants.map((grant) => grant.id)).toEqual([`grant-${bystander.id}`]);
+		const logins = await sql`SELECT 1 FROM account WHERE "userId" = ${target.userId} AND "providerId" = 'credential'`;
+		expect(logins).toHaveLength(1);
 
 		const [task] = await sql`SELECT action_output FROM runs WHERE id = ${tasks[0].id}`;
 		expect(task.action_output.removed.events).toBe(eventsBefore);

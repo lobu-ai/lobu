@@ -1,4 +1,5 @@
 import { getDb, pgTextArray, tsTime } from "../../db/client.js";
+import { lockLiveOrganization, WorkspaceDeletedError } from "../../workspace/deletion-state.js";
 
 /** Advisory-lock tag that serializes activation for one tenant tuple. */
 function activeTenantLockTag(key: AppInstallationTenantKey): string {
@@ -346,6 +347,11 @@ export function createPostgresAppInstallationStore(): AppInstallationStore {
       // contended. This is the convergence guarantee under N replicas, mirroring
       // the repo's pg_advisory_xact_lock pattern (auth/credentials.ts).
       return sql.begin(async (tx) => {
+        // A provider can return an installer long after they left for it, so the
+        // workspace they chose may be gone. Refuse, and leave the slot free.
+        if (!(await lockLiveOrganization(tx, install.organizationId))) {
+          throw new WorkspaceDeletedError();
+        }
         await tx.unsafe("SELECT pg_advisory_xact_lock(hashtext($1))", [
           activeTenantLockTag(install),
         ]);

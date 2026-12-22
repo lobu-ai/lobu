@@ -17,6 +17,7 @@ import { expireStaleConnectTokens } from '../../../utils/connect-tokens';
 import { OAUTH_SCOPE_PAUSE_LAST_ERROR, syncOAuthConnectionsForAuthProfile } from '../../../utils/oauth-connection-state';
 import { generateCodeChallenge } from '../../../utils/pkce';
 import { initWorkspaceProvider } from '../../../workspace';
+import { requestWorkspaceDeletion } from '../../../workspace/deletion';
 import { listNotifications } from '../../../notifications/service';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import { addUserToOrganization, createTestConnection, createTestConnectorDefinition, createTestSession, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
@@ -415,6 +416,32 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
     const response = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-stale-code`, {}, {} as Env);
     expect(response.headers.get('location')).toContain('auth_result=failed');
     expect(await state(s.connection.id)).toEqual(before);
+  });
+
+  it.each(['reconnect', 'new account'] as const)('refuses a %s sign-in whose workspace is deleted before it returns', async (flow) => {
+    const s = await seed();
+    const sql = getTestDb();
+    const { connect_url } = (flow === 'reconnect'
+      ? await s.client.reauthenticate(s.connection.id)
+      : await manageAuthProfiles({ action: 'create_auth_profile', connector_key: KEY, profile_kind: 'oauth_account',
+          display_name: 'Synthetic late account', app_auth_profile_slug: s.app.slug }, {} as Env, s.ctx)) as { connect_url: string };
+    const token = new URL(connect_url).pathname.split('/').at(-3)!;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === 'https://provider.example/token') {
+        await requestWorkspaceDeletion(sql, { organizationId: s.org.id, requestedBy: s.user.id, actorSource: 'ui' });
+        return Response.json({ access_token: 'synthetic-late-token', refresh_token: 'synthetic-late-refresh', scope: [BASE, OLD].join(' ') });
+      }
+      if (url === 'https://provider.example/userinfo') return Response.json({ id: 'synthetic-provider-user' });
+      return originalFetch(input, init);
+    }) as typeof fetch;
+    const response = await connectRoutes.request(`/oauth/callback?state=${token}&code=synthetic-late-code`, {}, {} as Env);
+    expect(response.status).toBe(302);
+    expect(response.headers.get('location')).toMatch(/(auth_result|error)=failed/);
+    expect(await sql`SELECT id FROM account WHERE "userId" = ${s.user.id} AND "providerId" = 'synthetic'`).toHaveLength(0);
+    expect(await sql`SELECT id FROM auth_profiles WHERE organization_id = ${s.org.id}
+      AND (status <> 'revoked' OR account_id IS NOT NULL OR auth_data <> '{}'::jsonb)`).toHaveLength(0);
+    expect(await sql`SELECT id FROM connections WHERE organization_id = ${s.org.id} AND status <> 'paused'`).toHaveLength(0);
   });
 
   it('rejects a different upstream identity without replacing the existing grant', async () => {
