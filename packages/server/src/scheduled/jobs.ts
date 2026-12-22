@@ -93,8 +93,7 @@ import { QueueReportedError } from '../gateway/infrastructure/queue/types';
 import { emit } from '../events/emitter';
 import { buildAgentSettingsUrl, renderAgentError } from '../utils/url-builder';
 import { migrateLegacyPlaintextAuthData } from '../utils/auth-credential-secrets';
-import type { WorkspacePurgeTaskPayload } from '../workspace/deletion';
-import { runWorkspacePurgeTask } from '../workspace/purge';
+import { runWorkspacePurgeTask, type WorkspacePurgeTaskPayload } from '../workspace/purge';
 
 function asDeliveryContext(value: unknown): ScheduledDeliveryContext | null {
   if (!value || typeof value !== 'object') return null;
@@ -644,7 +643,8 @@ function registerMaintenanceTasks(
     }
   });
 
-  // Reclaim a requested workspace's rows in lease-fenced, resumable batches.
+  // Erase a deleted workspace's rows in lease-fenced, resumable batches. Only
+  // an operator queues it (scripts/purge-deleted-workspace.ts).
   scheduler.register(WORKSPACE_PURGE_TASK, async (ctx) => {
     await runWorkspacePurgeTask(ctx.payload as WorkspacePurgeTaskPayload, {
       taskRunId: ctx.taskRunId,

@@ -1,15 +1,19 @@
 /**
- * Workspace deletion as a background purge (docs/design/workspace-deletion.md).
+ * Workspace deletion and the operator's purge (docs/design/workspace-deletion.md).
  *
- * `POST /api/auth/organization/delete` records a request, hides the workspace
- * and enqueues one `workspace-purge` task; the task removes every org-scoped
- * row in lease-fenced batches. These tests drive the real endpoint, then run
- * the task the way the queue does: claim its `runs` row, then call the handler.
+ * `POST /api/auth/organization/delete` hides and stops the workspace and keeps
+ * its rows. An operator queues the `workspace-purge` task, which removes every
+ * org-scoped row in lease-fenced batches. These tests drive the real endpoint,
+ * queue the purge as the operator script does, then run the task the way the
+ * queue does: claim its `runs` row, then call the handler.
  */
 
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { materializeDueAutomationRuns } from "../../../automations/automation";
+import { runAutomationScheduleOverdueNotificationSweep } from "../../../automations/schedule-overdue-notifications";
 import { clearAuthCacheForTests, createAuth } from "../../../auth/index";
 import { OAuthProvider } from "../../../auth/oauth/provider";
 import { resolveGrantedWorkspaceTarget } from "../../../auth/oauth/workspace-grants";
@@ -31,6 +35,7 @@ import {
 	MultiTenantProvider,
 } from "../../../workspace/multi-tenant";
 import {
+	requestWorkspacePurge,
 	runWorkspacePurgeTask,
 	WORKSPACE_PURGE_BATCH_SIZE,
 	WORKSPACE_PURGE_UNLINKED_TABLES,
@@ -41,6 +46,7 @@ import {
 	addUserToOrganization,
 	createTestAccessToken,
 	createTestAgent,
+	createTestConnection,
 	createTestEntity,
 	createTestEvent,
 	createTestOAuthClient,
@@ -313,11 +319,12 @@ async function createBorrowedPair(workspace: TestWorkspace): Promise<[number, nu
 async function deleteAndPurge(target: { organizationId: string; token: string }) {
 	const deleted = await call("/organization/delete", { organizationId: target.organizationId }, target.token);
 	expect(deleted.status).toBe(200);
-	const [task] = await pendingPurgeTask(target.organizationId);
-	await claimPurgeTask(task.id, "test-holder");
+	expect(await pendingPurgeTask(target.organizationId)).toHaveLength(0);
+	const taskRunId = await requestWorkspacePurge(getTestDb(), target.organizationId);
+	await claimPurgeTask(taskRunId, "test-holder");
 	return runWorkspacePurgeTask(
 		{ organizationId: target.organizationId },
-		{ taskRunId: task.id, claimedBy: "test-holder" },
+		{ taskRunId, claimedBy: "test-holder" },
 	);
 }
 
@@ -363,8 +370,12 @@ describe("workspace purge", () => {
 		expect(deleted.status).toBe(200);
 		expect(deleted.body.id).toBe(target.organizationId);
 
+		// Deleting alone queues no erase and keeps the workspace's events.
+		expect(await pendingPurgeTask(target.organizationId)).toHaveLength(0);
+		expect((await rowCountsFor(target.organizationId)).events).toBeGreaterThan(50);
+		const taskRunId = await requestWorkspacePurge(sql, target.organizationId);
 		const tasks = await pendingPurgeTask(target.organizationId);
-		expect(tasks).toHaveLength(1);
+		expect(tasks.map((task) => Number(task.id))).toEqual([taskRunId]);
 		// The task row must outlive the organization it purges.
 		expect(tasks[0].organization_id).toBeNull();
 		const before = await rowCountsFor(target.organizationId);
@@ -406,6 +417,7 @@ describe("workspace purge", () => {
 
 		const deleted = await call("/organization/delete", { organizationId: target.organizationId }, target.token);
 		expect(deleted.status).toBe(200);
+		await requestWorkspacePurge(sql, target.organizationId);
 		const [task] = await pendingPurgeTask(target.organizationId);
 		await claimPurgeTask(task.id, "pat-purge-holder");
 		await runWorkspacePurgeTask(
@@ -449,6 +461,7 @@ describe("workspace purge", () => {
 
 		const deleted = await call("/organization/delete", { organizationId: target.organizationId }, target.token);
 		expect(deleted.status).toBe(200);
+		await requestWorkspacePurge(sql, target.organizationId);
 		const [task] = await pendingPurgeTask(target.organizationId);
 		await claimPurgeTask(task.id, "test-holder");
 		await runWorkspacePurgeTask(
@@ -526,7 +539,20 @@ describe("workspace purge", () => {
 		})) as { relationship: { id: number } };
 		expect(ownLink.relationship.id).not.toBe(borrowedLink.relationship.id);
 
-		const counts = await deleteAndPurge(lender);
+		// The delete hands the types over at once: with nothing erased, the
+		// borrower still creates and finds records of the type it borrowed.
+		const deleted = await call("/organization/delete", { organizationId: lender.organizationId }, lender.token);
+		expect(deleted.status).toBe(200);
+		expect(await sql`SELECT 1 FROM entity_types WHERE organization_id = ${lender.organizationId}`).not.toHaveLength(0);
+		const later = (await borrower.owner.entities.create({ entity_type: "listed-company", name: "Later Corp" })) as {
+			entity: { id: number };
+		};
+		const found = (await borrower.owner.entities.list({ entity_type: "listed-company" })) as {
+			entities: { id: number }[];
+		};
+		expect(found.entities.map((row) => Number(row.id)).sort()).toEqual([alpha, beta, later.entity.id].sort());
+
+		await deleteAndPurge(lender);
 
 		expect(await sql`SELECT 1 FROM organization WHERE id = ${lender.organizationId}`).toHaveLength(0);
 		expect(await sql`SELECT 1 FROM entity_types WHERE organization_id = ${lender.organizationId}`).toHaveLength(0);
@@ -588,8 +614,6 @@ describe("workspace purge", () => {
 		const byId = new Map(adopterEdges.map((row) => [Number(row.id), row.deleted_at]));
 		expect(byId.get(borrowedLink.relationship.id)).not.toBeNull();
 		expect(byId.get(ownLink.relationship.id)).toBeNull();
-
-		expect(counts).toMatchObject({ borrowed_entity_types: 1, borrowed_relationship_types: 1 });
 	});
 
 	it.each(["from", "to", "virtual"] as const)("rehomes private relationships with a retired %s endpoint", async (deletedSide) => {
@@ -645,7 +669,7 @@ describe("workspace purge", () => {
 			metadata: { _lobu_claims: { manual: { private_target: peer.org.id } } },
 		});
 
-		const counts = await deleteAndPurge(lender);
+		await deleteAndPurge(lender);
 
 		expect(await sql`SELECT 1 FROM organization WHERE id = ${lender.organizationId}`).toHaveLength(0);
 		const [rehomed] = await sql`
@@ -666,7 +690,6 @@ describe("workspace purge", () => {
 			slug: "competes-with",
 			purpose: null,
 		});
-		expect(counts).toMatchObject({ borrowed_relationship_types: 1, borrowed_type_relationships: 1 });
 		expect((await account.listLinks({ entity_id: deletedSide === "from" ? to : from })).relationships).toEqual([]);
 		// Rehoming retained history must not permit restoring an edge to a dead endpoint.
 		await sql`UPDATE entity_relationships SET deleted_at = now() WHERE id = ${relationshipId}`;
@@ -674,18 +697,18 @@ describe("workspace purge", () => {
 			.rejects.toThrow(/ordinary endpoints and type/);
 	});
 
-	it("finishes copying borrowed types on a fresh request after the task gave up", async () => {
+	it("leaves the workspace live when borrowed types cannot be copied", async () => {
 		const sql = getTestDb();
 		const lender = await seedPublicTypeLender("type-lender-retry");
 		const borrower = await TestWorkspace.create({ name: "Type borrower retry" });
 		const [alpha, beta] = await createBorrowedPair(borrower);
-		const link = (await borrower.owner.entities.link({
+		await borrower.owner.entities.link({
 			from_entity_id: alpha,
 			to_entity_id: beta,
 			relationship_type_slug: "competes-with",
-		})) as { relationship: { id: number } };
+		});
 
-		// The edge repoint fails after the entity copies committed.
+		// The edge repoint fails after the entity copies were written.
 		await sql.unsafe(`
 			CREATE FUNCTION test_purge_fail_edge_repoint() RETURNS trigger AS $$
 			BEGIN
@@ -697,40 +720,71 @@ describe("workspace purge", () => {
 			CREATE TRIGGER test_purge_fail_edge_repoint BEFORE UPDATE OF relationship_type_id ON entity_relationships
 			FOR EACH ROW EXECUTE FUNCTION test_purge_fail_edge_repoint()
 		`);
-		const deleted = await call("/organization/delete", { organizationId: lender.organizationId }, lender.token);
-		expect(deleted.status).toBe(200);
-		const [first] = await pendingPurgeTask(lender.organizationId);
-		await claimPurgeTask(first.id, "first-holder");
-		await expect(
-			runWorkspacePurgeTask({ organizationId: lender.organizationId }, { taskRunId: first.id, claimedBy: "first-holder" }),
-		).rejects.toThrow(/test-injected repoint failure/);
-		const [partial] = await sql`SELECT entity_type_id FROM entities WHERE id = ${alpha}`;
-		expect(Number(partial.entity_type_id)).not.toBe(lender.entityTypeId);
-		expect(await sql`SELECT 1 FROM organization WHERE id = ${lender.organizationId}`).toHaveLength(1);
-		await sql`DROP TRIGGER test_purge_fail_edge_repoint ON entity_relationships`;
+		const failed = await call("/organization/delete", { organizationId: lender.organizationId }, lender.token);
+		expect(failed.status).toBe(500);
+		expect((await getOrgBySlug(lender.slug))?.id).toBe(lender.organizationId);
+		const [untouched] = await sql`SELECT entity_type_id FROM entities WHERE id = ${alpha}`;
+		expect(Number(untouched.entity_type_id)).toBe(lender.entityTypeId);
 
-		// Attempts exhausted: the queue marks the row failed, and only a fresh
-		// request from the owner enqueues the purge again.
-		await sql`UPDATE runs SET status = 'failed', claimed_by = NULL WHERE id = ${first.id}`;
+		await sql`DROP TRIGGER test_purge_fail_edge_repoint ON entity_relationships`;
 		const again = await call("/organization/delete", { organizationId: lender.organizationId }, lender.token);
 		expect(again.status).toBe(200);
-		const [second] = await pendingPurgeTask(lender.organizationId);
-		expect(second.id).not.toBe(first.id);
-		await claimPurgeTask(second.id, "second-holder");
-		await runWorkspacePurgeTask(
-			{ organizationId: lender.organizationId },
-			{ taskRunId: second.id, claimedBy: "second-holder" },
-		);
+		const [moved] = await sql`
+			SELECT t.organization_id FROM entities e JOIN entity_types t ON t.id = e.entity_type_id WHERE e.id = ${alpha}
+		`;
+		expect(moved.organization_id).toBe(borrower.org.id);
+	});
 
-		expect(await sql`SELECT 1 FROM organization WHERE id = ${lender.organizationId}`).toHaveLength(0);
-		const copies = await sql`SELECT id FROM entity_types WHERE organization_id = ${borrower.org.id}`;
-		expect(copies).toHaveLength(1);
-		const entities = await sql`SELECT DISTINCT entity_type_id FROM entities WHERE id IN (${alpha}, ${beta})`;
-		expect(entities.map((row) => Number(row.entity_type_id))).toEqual([Number(copies[0].id)]);
-		const relCopies = await sql`SELECT id FROM entity_relationship_types WHERE organization_id = ${borrower.org.id}`;
-		expect(relCopies).toHaveLength(1);
-		const [edge] = await sql`SELECT relationship_type_id FROM entity_relationships WHERE id = ${link.relationship.id}`;
-		expect(Number(edge.relationship_type_id)).toBe(Number(relCopies[0].id));
+	it("erases only when an operator runs the script, and again after the task gave up", async () => {
+		const sql = getTestDb();
+		const target = await signUpOwnerWithWorkspace("operator");
+		const live = await createTestOrganization();
+		await seedWorkspace(target.organizationId, target.userId, 5);
+		const script = fileURLToPath(new URL("../../../../scripts/purge-deleted-workspace.ts", import.meta.url));
+		const run = (...args: string[]) => {
+			const result = spawnSync("bun", [script, ...args], { encoding: "utf8", env: process.env });
+			const json = result.stdout.indexOf("{\n");
+			return {
+				status: result.status,
+				stderr: result.stderr,
+				output: json < 0 ? null : JSON.parse(result.stdout.slice(json)),
+			};
+		};
+
+		// A live workspace is refused, whoever asks.
+		const refused = run("--organization", target.organizationId, "--execute");
+		expect(refused.status).not.toBe(0);
+		expect(refused.stderr).toContain("is not deleted");
+		expect(run("--organization", "no-such-workspace", "--execute").status).not.toBe(0);
+
+		const deleted = await call("/organization/delete", { organizationId: target.organizationId }, target.token);
+		expect(deleted.status).toBe(200);
+		const kept = await rowCountsFor(target.organizationId);
+
+		const listed = run().output.deleted_workspaces as { id: string; purge_run_id: number | null }[];
+		expect(listed.map((row) => row.id)).toEqual([target.organizationId]);
+		expect(listed.map((row) => row.id)).not.toContain(live.id);
+		expect(listed[0].purge_run_id).toBeNull();
+		const preview = run("--organization", target.organizationId);
+		expect(preview.output).toMatchObject({ queued: false, would_erase: { events: kept.events, entities: kept.entities } });
+		expect(await pendingPurgeTask(target.organizationId)).toHaveLength(0);
+
+		const first = run("--organization", target.organizationId, "--execute").output.run_id as number;
+		// Queued once however often it is asked for.
+		expect(Number(run("--organization", target.organizationId, "--execute").output.run_id)).toBe(Number(first));
+		await sql`UPDATE runs SET status = 'failed' WHERE id = ${first}`;
+		const second = run("--organization", target.organizationId, "--execute").output.run_id as number;
+		expect(Number(second)).not.toBe(Number(first));
+		await claimPurgeTask(second, "test-holder");
+		await runWorkspacePurgeTask(
+			{ organizationId: target.organizationId },
+			{ taskRunId: Number(second), claimedBy: "test-holder" },
+		);
+		expect(await rowCountsFor(target.organizationId)).toEqual({});
+
+		// An erase that stopped after the workspace row went can still resume.
+		await sql`UPDATE runs SET status = 'failed' WHERE id = ${second}`;
+		expect(run("--organization", target.organizationId, "--execute").output).toMatchObject({ queued: true, workspace: null });
 	});
 
 	it("keeps an OAuth registration other workspaces use and deletes one only it used", async () => {
@@ -826,6 +880,7 @@ describe("workspace purge", () => {
 
 		const deleted = await call("/organization/delete", { organizationId: target.organizationId }, target.token);
 		expect(deleted.status).toBe(200);
+		await requestWorkspacePurge(sql, target.organizationId);
 		const [task] = await pendingPurgeTask(target.organizationId);
 		await claimPurgeTask(task.id, "test-holder");
 		const counts = await runWorkspacePurgeTask(
@@ -916,6 +971,7 @@ describe("workspace purge", () => {
 			target.token,
 		);
 		expect(deleted.status).toBe(200);
+		await requestWorkspacePurge(sql, target.organizationId);
 		const [task] = await pendingPurgeTask(target.organizationId);
 
 		// Another holder takes the lease while the first events batch runs: the
@@ -1400,7 +1456,7 @@ describe("workspace purge", () => {
 		expect(await preview("invitation-listing-live")).toBe(200);
 	});
 
-	it("takes a public workspace off every anonymous surface before the purge runs", async () => {
+	it("takes a deleted public workspace off every anonymous surface", async () => {
 		const sql = getTestDb();
 		const target = await signUpOwnerWithWorkspace("public");
 		await sql`UPDATE organization SET visibility = 'public' WHERE id = ${target.organizationId}`;
@@ -1434,7 +1490,6 @@ describe("workspace purge", () => {
 				)
 			).status,
 		).toBe(200);
-		expect(await pendingPurgeTask(target.organizationId)).toHaveLength(1);
 		expect(await publicRest()).toBe(404);
 		expect(await publicPage()).toBeNull();
 		expect((await sitemapLocs()).some((loc) => loc.includes(`/${target.slug}`))).toBe(false);
@@ -1477,7 +1532,7 @@ describe("workspace purge", () => {
 		expect(after).not.toBe(target.organizationId);
 	});
 
-	it("hides a requested workspace before the purge runs", async () => {
+	it("hides and stops a deleted workspace", async () => {
 		const sql = getTestDb();
 		const target = await signUpOwnerWithWorkspace("hidden");
 		const live = await createTestOrganization();
@@ -1524,7 +1579,8 @@ describe("workspace purge", () => {
 			await sql`
 				INSERT INTO runs (organization_id, run_type, status) VALUES (${organizationId}, 'sync', 'pending')
 			`;
-			return { automationId: Number(automation.id), connectionId };
+			const source = await createTestConnection({ organization_id: organizationId, connector_key: "test.source" });
+			return { automationId: Number(automation.id), connectionId, sourceId: source.id };
 		};
 		const hidden = await seedSchedules(target.organizationId);
 		const visible = await seedSchedules(live.id);
@@ -1602,6 +1658,27 @@ describe("workspace purge", () => {
 			WHERE organization_id = ${live.id} AND last_fired_at IS NOT NULL
 		`;
 		expect(fired).toBe(1);
+
+		// Its sources and Automations are off, so nothing that acts on active rows
+		// (live listeners, webhooks, membership syncs, event triggers, health and
+		// overdue notices) reaches a workspace that now stays in the database.
+		const states = async (seeded: typeof hidden) => {
+			const [row] = await sql`
+				SELECT
+					(SELECT status FROM connections WHERE id = ${seeded.sourceId}) AS source,
+					(SELECT status FROM feeds WHERE connection_id = ${seeded.sourceId}) AS feed,
+					(SELECT status FROM automations WHERE id = ${seeded.automationId}) AS automation
+			`;
+			return row;
+		};
+		expect(await states(hidden)).toEqual({ source: "paused", feed: "paused", automation: "archived" });
+		expect(await states(visible)).toEqual({ source: "active", feed: "active", automation: "active" });
+		await sql`DELETE FROM runs WHERE run_type = 'automation'`;
+		await sql`
+			UPDATE automations SET next_run_at = now() - interval '7 days'
+			WHERE id IN (${hidden.automationId}, ${visible.automationId})
+		`;
+		expect(await runAutomationScheduleOverdueNotificationSweep()).toMatchObject({ scanned: 1, notified: 1 });
 
 		// Chat routing no longer resolves the workspace's connections.
 		const store = createPostgresAgentConnectionStore();

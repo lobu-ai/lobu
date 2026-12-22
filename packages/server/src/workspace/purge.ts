@@ -1,7 +1,8 @@
 /**
- * The `workspace-purge` task: reclaim a deleted workspace's storage.
+ * The `workspace-purge` task: erase a deleted workspace's rows.
  *
- * This task removes a requested workspace's rows in the background
+ * Deleting a workspace only hides and stops it. Its rows stay until an operator
+ * starts this task by hand with `scripts/purge-deleted-workspace.ts`
  * (docs/design/workspace-deletion.md).
  * One FK cascade from `organization` cannot do it: a large workspace's
  * `events` → `event_embeddings` cascade outlives the statement timeout, a
@@ -16,6 +17,8 @@
 
 import { releaseClientHomedInOrganization } from '../auth/oauth/clients';
 import { type DbClient, getDb, pgBigintArray } from '../db/client';
+import { WORKSPACE_PURGE_TASK } from '../scheduled/task-definitions';
+import { enqueueTasksInTransaction } from '../scheduled/task-scheduler';
 import { hardDeleteEntityRows, repointEntityRowsToOwnType } from '../utils/entity-management';
 import { IDENTITY_DECISION_METADATA_KEY } from '../utils/relationship-claims';
 import {
@@ -25,7 +28,10 @@ import {
 } from '../utils/relationship-validation';
 import logger from '../utils/logger';
 import { DELETION_REQUESTED_AT_KEY } from './deletion-state';
-import type { WorkspacePurgeTaskPayload } from './deletion';
+
+export interface WorkspacePurgeTaskPayload {
+  organizationId: string;
+}
 
 export const WORKSPACE_PURGE_BATCH_SIZE = 2_000;
 
@@ -114,6 +120,57 @@ export class WorkspacePurgeLeaseLostError extends Error {
     super(`workspace-purge task ${taskRunId} lost its lease`);
     this.name = 'WorkspacePurgeLeaseLostError';
   }
+}
+
+/**
+ * Queue the erase of a deleted workspace and return its task's run id.
+ *
+ * Operator-only: `scripts/purge-deleted-workspace.ts` is the one production
+ * caller, and no request path may reach it. Refuses a workspace nobody
+ * deleted. A missing organization row is accepted only when an earlier purge
+ * got far enough to remove it and still has other tables to clear. While a
+ * purge is queued or running, the idempotency key returns that one.
+ *
+ * The task row carries no `organization_id` on purpose: `runs` cascades from
+ * `organization`, and the purge deletes that row. Keeping the task row org-less
+ * lets it survive as the durable record of the purge.
+ */
+export async function requestWorkspacePurge(
+  sql: DbClient,
+  organizationId: string,
+): Promise<number> {
+  const idempotencyKey = `workspace-purge:${organizationId}`;
+  return sql.begin(async (tx) => {
+    const [org] = await tx<{ requested_at: string | null }>`
+      SELECT (metadata)::jsonb ->> ${DELETION_REQUESTED_AT_KEY} AS requested_at
+      FROM organization WHERE id = ${organizationId}
+      FOR UPDATE
+    `;
+    if (org && org.requested_at === null) {
+      throw new Error(`Workspace ${organizationId} is not deleted, so it cannot be erased`);
+    }
+    if (!org) {
+      const earlier = await tx`
+        SELECT 1 FROM runs
+        WHERE run_type = 'task' AND action_key = ${WORKSPACE_PURGE_TASK}
+          AND idempotency_key = ${idempotencyKey}
+        LIMIT 1
+      `;
+      if (earlier.length === 0) throw new Error(`No workspace ${organizationId}`);
+    }
+    const queued = await enqueueTasksInTransaction<WorkspacePurgeTaskPayload>(tx, [
+      {
+        name: WORKSPACE_PURGE_TASK,
+        payload: { organizationId },
+        // Every attempt resumes where the last one stopped, so a generous
+        // budget only buys more progress, never repeated work.
+        opts: { idempotencyKey, maxAttempts: 20 },
+      },
+    ]);
+    const runId = queued.get(idempotencyKey);
+    if (runId === undefined) throw new Error(`Purge of workspace ${organizationId} was not queued`);
+    return runId;
+  });
 }
 
 export async function runWorkspacePurgeTask(
@@ -237,7 +294,9 @@ export async function runWorkspacePurgeTask(
     //    reference restricts the type cascade (the purge could never finish)
     //    and the relationship reference cascades (their edges would vanish),
     //    so each borrower first gets its own copy of the type, or keeps the
-    //    same-slug type it already has, and its rows move onto it.
+    //    same-slug type it already has, and its rows move onto it. The
+    //    deletion request already did this (`rehomeBorrowedTypes`); what is
+    //    left is a row that raced it, or a workspace deleted before it did.
     while (
       (await fencedBatch(sql, ctx.taskRunId, owner, counts, (tx) =>
         rehomeBorrowedEntityTypes(tx, organizationId),
@@ -347,6 +406,19 @@ async function fencedBatch(
       `;
     }
     return removed;
+  });
+}
+
+/**
+ * Move every row other workspaces hold on this workspace's types, inside the
+ * caller's transaction. The deletion request runs it, because a borrower can no
+ * longer resolve the type once this workspace stops being public.
+ */
+export async function rehomeBorrowedTypes(tx: DbClient, organizationId: string): Promise<void> {
+  const moved = (counts: PurgeCounts) => Object.values(counts).some((count) => count > 0);
+  while (moved(await rehomeBorrowedEntityTypes(tx, organizationId)));
+  await withAclPrivilege(tx, async () => {
+    while (moved(await rehomeBorrowedRelationshipTypes(tx, organizationId)));
   });
 }
 
