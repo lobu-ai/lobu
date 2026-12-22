@@ -75,6 +75,7 @@ describe('public pages > crawler-facing responses', () => {
       visibility: 'public',
     });
     await createTestEntity({ name: 'Lisbon', entity_type: 'city', organization_id: org.id });
+    await createTestEntity({ name: 'Porto', entity_type: 'city', organization_id: org.id });
     await createTestEntity({ name: 'Retired Thing', entity_type: 'retired', organization_id: org.id });
     liveEntitySlug = `/${org.slug}/city/lisbon`;
     deletedTypeEntitySlug = `/${org.slug}/retired/retired-thing`;
@@ -87,8 +88,17 @@ describe('public pages > crawler-facing responses', () => {
     // The workspace was created long ago; its content changed recently.
     await sql`UPDATE "organization" SET "createdAt" = '2024-01-02' WHERE id = ${org.id}`;
     await sql`
-      UPDATE entities SET updated_at = '2026-10-01T12:00:00Z'
-      WHERE organization_id = ${org.id} AND slug = 'lisbon'
+      UPDATE entity_types SET updated_at = '2024-01-02' WHERE organization_id = ${org.id}
+    `;
+    await sql`
+      UPDATE entities SET updated_at = '2026-10-01T12:00:00Z',
+        metadata = ${sql.json({ description: 'A described record.' })}
+      WHERE organization_id = ${org.id} AND slug IN ('lisbon', 'retired-thing')
+    `;
+    // No description, so not listed itself, but its workspace page shows it.
+    await sql`
+      UPDATE entities SET updated_at = '2026-10-05T12:00:00Z'
+      WHERE organization_id = ${org.id} AND slug = 'porto'
     `;
   });
 
@@ -118,8 +128,7 @@ describe('public pages > crawler-facing responses', () => {
     it('dates a workspace by its newest type or entity, not its creation', async () => {
       const entries = await buildSitemapEntries(ORIGIN);
       const home = entries.find((entry) => entry.loc === `${ORIGIN}/${org.slug}`);
-      expect(home?.lastmod).not.toMatch(/^2024-01-02/);
-      expect(home?.lastmod && home.lastmod >= '2026-10-01').toBe(true);
+      expect(home?.lastmod).toBe('2026-10-05');
     });
   });
 
