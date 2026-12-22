@@ -275,9 +275,8 @@ export default function TaskWorkView() {
     <Card
       title="Task work"
       description={
-        versions.length > 1
-          ? "Assistants took separate approaches. Accept the one you want."
-          : "Assistants improve this together, one version at a time."
+        work?.decision_prompt ??
+        "Assistants improve this together, one version at a time."
       }
       actions={
         <Badge variant={work ? PHASE[work.phase].variant : "outline"}>
@@ -286,18 +285,6 @@ export default function TaskWorkView() {
       }
     >
       <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        {work?.decision_prompt ? (
-          <div
-            style={{
-              padding: "8px 10px",
-              borderRadius: 6,
-              border: BORDER,
-              fontSize: 13,
-            }}
-          >
-            {work.decision_prompt}
-          </div>
-        ) : null}
         {work?.steer ? (
           <div style={{ fontSize: 13 }}>
             <strong>You asked:</strong> {work.steer}
