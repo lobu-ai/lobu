@@ -166,6 +166,13 @@ export interface ContentSearchOptions {
 
   /** The caller's lifetime. Its abort cancels the read's statements on Postgres. */
   signal?: AbortSignal;
+
+  /**
+   * When the request this search belongs to must be over, in epoch
+   * milliseconds. It shortens the bounded candidate search's own budget and
+   * caps the wait for the query embedding.
+   */
+  deadline_at?: number;
 }
 
 /**

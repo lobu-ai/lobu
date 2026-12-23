@@ -5,6 +5,7 @@
 
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Value } from '@sinclair/typebox/value';
 import { describeError } from '@lobu/core';
 import type { Env } from '../../../index';
@@ -1338,4 +1339,52 @@ describe('search_memory direct OAuth workspace federation', () => {
       );
     }
   });
+
+  it('shares one deadline between the embedding and every workspace', async () => {
+    const orgIds = [orgA.id, orgB.id];
+    for (let index = 0; index < 4; index++) {
+      const org = await createTestOrganization({ name: `Federation Deadline ${index}` });
+      await addUserToOrganization(user.id, org.id, 'owner');
+      orgIds.push(org.id);
+    }
+    // Accepts every request and never answers.
+    const service = createServer(() => {});
+    await new Promise<void>((resolve) => service.listen(0, '127.0.0.1', resolve));
+    const run = async () => {
+      const { port } = service.address() as AddressInfo;
+      const startedAt = performance.now();
+      const result = await search(
+        { query: 'scope needle' },
+        { EMBEDDINGS_SERVICE_URL: `http://127.0.0.1:${port}`, EMBEDDINGS_TIMEOUT_MS: '12000' } as Env,
+        context({ grantedOrganizationIds: orgIds })
+      );
+      return { result, ms: performance.now() - startedAt };
+    };
+    const holder = await getTestDb().reserve();
+    try {
+      const textOnly = await run();
+      expect(textOnly.result.content?.map((item) => item.id)).toContain(sharedEvent.id);
+      expect(textOnly.result.coverage).toMatchObject({
+        status: 'partial', reason: 'query_embedding_unavailable',
+      });
+      expect(textOnly.ms).toBeLessThan(8_000);
+
+      // Six workspaces run in two waves: with a budget each, the second would
+      // start only after the first had spent its own.
+      await holder`BEGIN`;
+      await holder`LOCK TABLE event_embeddings IN ACCESS EXCLUSIVE MODE`;
+      await holder`LOCK TABLE automations IN ACCESS EXCLUSIVE MODE`;
+      const release = setTimeout(() => void holder`ROLLBACK`.execute(), 20_000);
+      const stuck = await run().finally(() => clearTimeout(release));
+      expect(stuck.result.coverage?.status).toBe('partial');
+      expect(stuck.result.coverage?.workspaces).toHaveLength(6);
+      expectValidSearchResult(stuck.result);
+      expect(stuck.ms).toBeLessThan(8_000);
+    } finally {
+      await holder`ROLLBACK`;
+      holder.release();
+      service.closeAllConnections();
+      await new Promise((resolve) => service.close(resolve));
+    }
+  }, 60_000);
 });

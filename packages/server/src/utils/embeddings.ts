@@ -251,12 +251,14 @@ function truncateToBytes(text: string, maxBytes: number): string {
  * @param texts - Array of texts to embed
  * @param env - Environment with embeddings service configuration
  * @param model - Model to embed under; defaults to the deployment's configured model
+ * @param limits - The caller's lifetime, and a wait shorter than the deployment's own timeout
  * @returns Array of 768-dimensional embedding vectors
  */
 export async function generateEmbeddings(
   texts: string[],
   env: Env,
-  model?: string | null
+  model?: string | null,
+  limits: { signal?: AbortSignal; timeoutMs?: number } = {}
 ): Promise<number[][]> {
   if (texts.length === 0) {
     return [];
@@ -266,9 +268,15 @@ export async function generateEmbeddings(
 
   const url = resolveEmbeddingServiceUrl(env);
   const parsedTimeout = Number.parseInt(env.EMBEDDINGS_TIMEOUT_MS || '', 10);
-  const timeoutMs = Number.isFinite(parsedTimeout) ? parsedTimeout : DEFAULT_TIMEOUT_MS;
+  const timeoutMs = Math.min(
+    Number.isFinite(parsedTimeout) ? parsedTimeout : DEFAULT_TIMEOUT_MS,
+    limits.timeoutMs ?? Number.POSITIVE_INFINITY
+  );
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  const timeout = setTimeout(
+    () => controller.abort(new Error(`Embeddings request timed out after ${timeoutMs}ms`)),
+    timeoutMs
+  );
 
   try {
     const headers: Record<string, string> = {
@@ -286,7 +294,9 @@ export async function generateEmbeddings(
         texts: texts.map((text) => truncateToBytes(text, MAX_EMBEDDING_TEXT_BYTES)),
         model: requestedModel,
       }),
-      signal: controller.signal,
+      signal: limits.signal
+        ? AbortSignal.any([controller.signal, limits.signal])
+        : controller.signal,
     });
 
     if (!response.ok) {
@@ -354,16 +364,27 @@ export async function generateEmbeddings(
  * Embed a search query, or return null when the embeddings service cannot.
  * Count embedding failures separately from SQL failures so text-only fallback
  * remains observable.
+ *
+ * With a `deadlineAt` (epoch milliseconds) the embedding may use half of the
+ * time left; the other half stays with the search, which can still answer from
+ * text. A caller that leaves gets its own abort reason, not a failed embedding.
  */
 export async function generateQueryEmbedding(
   query: string,
   env: Env,
-  model?: string | null
+  options: { model?: string | null; signal?: AbortSignal; deadlineAt?: number } = {}
 ): Promise<number[] | null> {
+  const { model, signal, deadlineAt } = options;
   try {
-    const [embedding] = await generateEmbeddings([query], env, model);
+    const [embedding] = await generateEmbeddings([query], env, model, {
+      signal,
+      ...(deadlineAt !== undefined && {
+        timeoutMs: Math.max(1, Math.trunc((deadlineAt - Date.now()) / 2)),
+      }),
+    });
     return embedding;
   } catch (err) {
+    signal?.throwIfAborted();
     incrementCounter('lobu_recall_query_embedding_failures_total');
     logger.warn(
       { err: getErrorMessage(err) },

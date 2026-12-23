@@ -12,6 +12,7 @@ import { cleanupTestDatabase, getTestDb } from "../../__tests__/setup/test-db";
 import {
   addUserToOrganization,
   createTestAgent,
+  createTestEntity,
   createTestOrganization,
   createTestUser,
   insertChatConnectionRow,
@@ -296,6 +297,54 @@ describe("search_memory channel recall", () => {
       });
     } finally {
       vi.restoreAllMocks();
+      await holder`ROLLBACK`;
+      holder.release();
+    }
+  });
+
+  it("answers without the transcript when reading it is stuck", async () => {
+    const org = await createTestOrganization({ name: "Stuck Transcript Org" });
+    const user = await createTestUser();
+    await addUserToOrganization(user.id, org.id, "owner");
+    const agent = await createTestAgent({ organizationId: org.id });
+    const entity = await createTestEntity({
+      name: "Quarterly Revenue",
+      organization_id: org.id,
+      created_by: user.id,
+    });
+    await bindChannelWithMessages({
+      organizationId: org.id,
+      createdBy: user.id,
+      agentId: agent.agentId,
+      connectionId: "conn-stuck",
+      channelId: "C-STUCK",
+      messages: ["quarterly revenue is up"],
+    });
+    const run = () =>
+      search(
+        { query: "quarterly revenue" },
+        {} as Parameters<typeof search>[1],
+        {
+          organizationId: org.id,
+          userId: user.id,
+          agentId: agent.agentId,
+        } as Parameters<typeof search>[2],
+      );
+    expect((await run()).conversation_messages).toHaveLength(1);
+
+    const holder = await getTestDb().reserve();
+    try {
+      await holder`BEGIN`;
+      await holder`LOCK TABLE channel_messages IN ACCESS EXCLUSIVE MODE`;
+      const release = setTimeout(() => void holder`ROLLBACK`.execute(), 12_000);
+      const startedAt = performance.now();
+      const result = await run().finally(() => clearTimeout(release));
+      // Sooner than the 8 seconds a pre-turn recall waits.
+      expect(performance.now() - startedAt).toBeLessThan(8_000);
+      expect(result.entity?.id).toBe(entity.id);
+      expect(result.conversation_messages).toBeUndefined();
+      expect(result.coverage).toMatchObject({ status: "partial", local_sources: ["events"] });
+    } finally {
       await holder`ROLLBACK`;
       holder.release();
     }

@@ -9,7 +9,14 @@ import { buildEventResourceFilterClause } from './resource-filter';
 import type { Env } from '../../index';
 import { type DbClient, pgTextArray } from '../../db/client';
 import { incrementCounter } from '../../gateway/metrics/prometheus';
-import { boundedQuery, boundedRead, cancellable, type BoundedReadOptions } from '../bounded-read';
+import {
+  boundedQuery,
+  boundedRead,
+  cancellable,
+  readBoundsUntil,
+  statementTimeoutUntil,
+  type BoundedReadOptions,
+} from '../bounded-read';
 import { CONTENT_READ_STATEMENT_TIMEOUT_MS, CONTENT_RECALL_SNIPPET_CHARS } from '../content-read-bounds';
 import {
   buildConnectionFilter,
@@ -116,8 +123,6 @@ const savedLiftSql = (score: string) =>
 const SUBSTRING_RECALL_TIMEOUT_MS = 1200;
 // Allow one wave ahead of us. Wait outside the pool with bounded backoff.
 const SUBSTRING_ADMISSION_DELAYS_MS = [25, 50, 100, 200, 250, 250, 250, 100];
-// Allow PostgreSQL's cancellation to arrive before the outer pool-wait deadline.
-const RECALL_CANCEL_GRACE_MS = 100;
 
 function recordRecallFailure(error: unknown): void {
   incrementCounter('lobu_recall_query_failures_total', {
@@ -447,7 +452,11 @@ export async function searchContentBySingleQuery(
     : null;
   let queryEmbeddingUnavailable = false;
   if (!queryEmbedding && env?.EMBEDDINGS_SERVICE_URL) {
-    queryEmbedding = await generateQueryEmbedding(trimmedQuery, env, embeddingModel);
+    queryEmbedding = await generateQueryEmbedding(trimmedQuery, env, {
+      model: embeddingModel,
+      signal: options.signal,
+      deadlineAt: options.deadline_at,
+    });
     queryEmbeddingUnavailable = queryEmbedding === null;
   }
   const hasEmbedding = queryEmbedding !== null;
@@ -467,21 +476,24 @@ export async function searchContentBySingleQuery(
     hasEmbedding;
   const hasTextCandidates = useCandidatePath && trimmedQuery.length >= 3;
   const hasSubstringCandidates = hasTextCandidates && trimmedQuery.length <= SUBSTRING_QUERY_MAX_CHARS;
-  const deadline = performance.now() + CANDIDATE_QUERY_TIMEOUT_MS;
-  const remainingRecallMs = () =>
-    Math.max(1, Math.ceil(deadline - performance.now()) - RECALL_CANCEL_GRACE_MS);
-  // The shared deadline also covers waiting for a database connection.
-  const budgetSignal = hasSubstringCandidates ? AbortSignal.timeout(CANDIDATE_QUERY_TIMEOUT_MS) : undefined;
-  const recallSignal = budgetSignal && options.signal
-    ? AbortSignal.any([budgetSignal, options.signal])
-    : budgetSignal ?? options.signal;
+  // Recall's statements share one deadline when there are several of them, or
+  // when the request sets one. It also covers waiting for a database connection.
+  const recallDeadlineAt = Math.min(
+    Date.now() + CANDIDATE_QUERY_TIMEOUT_MS,
+    options.deadline_at ?? Number.POSITIVE_INFINITY
+  );
+  const sharesDeadline = hasSubstringCandidates || options.deadline_at !== undefined;
+  const remainingRecallMs = () => statementTimeoutUntil(recallDeadlineAt);
+  const recallSignal = sharesDeadline
+    ? readBoundsUntil(recallDeadlineAt, options.signal).signal
+    : options.signal;
   // Recall opted into a bounded answer. Without a query embedding it cannot use
   // the candidate path, but it still must not outlast the candidate budget.
   const exactRead = { signal: options.signal, statementTimeoutMs: CONTENT_READ_STATEMENT_TIMEOUT_MS };
   const read: BoundedSearchRead = options.approximate_candidate_search === true
     ? (query, params) => runBoundedRecallQuery(sql, query, params, {
       signal: recallSignal,
-      statementTimeoutMs: budgetSignal ? remainingRecallMs() : CANDIDATE_QUERY_TIMEOUT_MS,
+      statementTimeoutMs: sharesDeadline ? remainingRecallMs() : CANDIDATE_QUERY_TIMEOUT_MS,
     })
     : (query, params) => boundedQuery(sql, query, params, exactRead);
   const queryTsqueries = await selectQueryTsqueries(trimmedQuery, {
