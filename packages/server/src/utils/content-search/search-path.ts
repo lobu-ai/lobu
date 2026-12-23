@@ -211,11 +211,14 @@ function literalMatch(alias: string, param: string): string {
   return `${alias}.payload_text ILIKE '%' || replace(replace(replace(${param}, '!', '!!'), '%', '!%'), '_', '!_') || '%' ESCAPE '!'`;
 }
 
-// Keep the full check off GIN when using a narrower index condition. It
-// must still run before LIMIT, including on the shared index scan.
-function phraseMatch(probeParam?: string): string {
+// `IS TRUE` keeps the literal check off the trigram index when the phrase's
+// words already narrow the rows. It must still run before LIMIT, including on
+// the shared index scan.
+function phraseMatch(wordsParam?: string): string {
   const literal = literalMatch('f', '$1');
-  return probeParam ? `${literalMatch('f', probeParam)} AND (${literal}) IS TRUE` : literal;
+  return wordsParam
+    ? `f.search_tsv @@ plainto_tsquery('english', ${wordsParam}) AND (${literal}) IS TRUE`
+    : literal;
 }
 
 type PhraseHit = { id: string; organization_id: string };
@@ -236,7 +239,7 @@ export class FederatedPhrase {
   ) {}
 
   async candidates(
-    sql: DbClient, query: string, organizationId: string, probe: string | undefined,
+    sql: DbClient, query: string, organizationId: string, words: string | undefined,
     signal: AbortSignal
   ): Promise<string[] | null | undefined> {
     if (query !== this.query || !this.organizationIds.includes(organizationId)) return undefined;
@@ -246,10 +249,10 @@ export class FederatedPhrase {
     this.pending ??= readSubstringCandidates<PhraseHit>(
       sql,
       `SELECT f.id::text, f.organization_id FROM current_event_records f
-       WHERE ${phraseMatch(probe ? '$3' : undefined)}
+       WHERE ${phraseMatch(words ? '$3' : undefined)}
          AND f.organization_id = ANY($2::text[])
        LIMIT ${CANDIDATE_VECTOR_LIMIT + 1}`,
-      [query, pgTextArray(this.organizationIds), ...(probe ? [probe] : [])],
+      [query, pgTextArray(this.organizationIds), ...(words ? [words] : [])],
       this.requestSignal
     );
     const rows = await raceAbort(this.pending, signal);
@@ -294,27 +297,36 @@ export interface QueryTsqueries {
   ranked: string | null;
   /** Recall's fulltext candidate arm: the ranked words cut to `CANDIDATE_TEXT_MATCH_BUDGET`. */
   candidates: string | null;
-  /** A literal part of the query for the trigram index, always rechecked in full. */
-  substringProbe?: string;
+  /** Words every row holding the literal query must have, when few rows have them all. */
+  phraseWords?: string;
 }
 
-// Trigram GIN reads a posting list per trigram, including common question
-// words. A production question read 87k buffers vs 27k for the span of
-// its three rare terms. Keep the original punctuation, spacing and case.
-// Statistics select a necessary condition only, never decide membership.
-function substringProbe(query: string, words: QueryWordFrequency[]): string | undefined {
-  if (query.length > SUBSTRING_QUERY_MAX_CHARS || query.length < 32) return;
-  const rare = new Set(words.filter(w =>
-    w.floor_frequency != null && w.frequency == null && w.lexemes.length > 0
-  ).map(w => w.token));
-  if (rare.size < 3) return;
-  const matches = [...query.matchAll(/[a-z0-9]+/gi)].filter(m => rare.has(m[0].toLowerCase()));
-  if (new Set(matches.map(m => m[0].toLowerCase())).size < 3) return;
-  const first = matches[0];
-  const last = matches.at(-1);
-  if (!first || !last) return;
-  const span = query.slice(first.index, last.index + last[0].length);
-  return span.length >= 16 && span.length <= query.length - 10 ? span : undefined;
+// Rows expected to hold all of a phrase's words, at most, for the word index to
+// find the phrase. Each one's text is then read to check the literal phrase.
+const PHRASE_WORD_MATCH_LIMIT = 5000;
+
+/**
+ * Trigram GIN reads a posting list per trigram, however common: a production
+ * question found nowhere read 64k buffers in 1.8s, past the arm's limit, and
+ * the word index ruled it out in 31ms. A row holding the literal query also
+ * holds its words, except its first and last, which can be the cut end of a
+ * longer word, and words inside an HTML tag, which full text does not index.
+ * Common words match too many rows, so those phrases stay on the trigram index.
+ */
+function phraseWords(query: string, words: QueryWordFrequency[]): string | undefined {
+  const stats = words[0];
+  if (query.length > SUBSTRING_QUERY_MAX_CHARS || stats?.floor_frequency == null) return;
+  const inner = query.split(/\s+/).slice(1, -1).join(' ');
+  const tokens = new Set(tsqueryTokens(inner));
+  const seen = new Set<string>();
+  let rows = stats.total_rows;
+  for (const word of words) {
+    const key = word.lexemes.join(' ');
+    if (!key || !tokens.has(word.token) || seen.has(key)) continue;
+    seen.add(key);
+    rows *= word.frequency ?? stats.floor_frequency / 2;
+  }
+  return seen.size > 0 && rows <= PHRASE_WORD_MATCH_LIMIT ? inner : undefined;
 }
 
 /** Runs one read under the calling search's own bound. */
@@ -353,7 +365,7 @@ export async function selectQueryTsqueries(
   return {
     ranked: tsquery(ranked),
     candidates: tsquery(candidates),
-    substringProbe: substringProbe(queryText, frequencies),
+    phraseWords: phraseWords(queryText, frequencies),
   };
 }
 
@@ -1065,7 +1077,7 @@ export async function searchContentBySingleQuery(
       // filtered bitmap/index access before the same newest-id candidate cap.
       if (hasSubstringCandidates) {
         // Keep bigint identifiers exact as they round-trip through the JS client.
-        const match = phraseMatch(queryTsqueries.substringProbe ? `$${baseParamIdx}` : undefined);
+        const match = phraseMatch(queryTsqueries.phraseWords ? `$${baseParamIdx}` : undefined);
         // This statement has to measure the scope itself. Only a time window
         // keeps a large workspace's scope within the limit. Without one, a
         // scope that fits means a small workspace, where the index source
@@ -1325,13 +1337,13 @@ export async function searchContentBySingleQuery(
   if (fulltextTsquery !== null) queryParams.push(fulltextTsquery);
   let partialRecall = false;
   if (substringCandidateSql && recallSignal) {
-    const probe = queryTsqueries.substringProbe;
+    const words = queryTsqueries.phraseWords;
     let ids = await options.federatedPhrase?.candidates(
-      sql, trimmedQuery, options.organization_id!, probe, recallSignal
+      sql, trimmedQuery, options.organization_id!, words, recallSignal
     );
     if (ids === undefined) {
       const substringParams = queryParams.slice(0, baseParamIdx - 1);
-      if (probe) substringParams.push(probe);
+      if (words) substringParams.push(words);
       const rows = await readSubstringCandidates(
         sql, substringCandidateSql, substringParams, recallSignal, remainingRecallMs()
       );

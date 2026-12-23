@@ -38,6 +38,8 @@ capped candidate arms, then scores only those candidates:
   `idx_events_search_tsv` GIN, ranked by `ts_rank_cd`, capped at 200.
 - **Substring arm.** `payload_text ILIKE '%q%'` through the global trigram GIN
   `idx_events_raw_content_trgm`, capped at the newest 200.
+  When few rows are expected to hold the phrase's inner words, the lookup finds
+  them through `idx_events_search_tsv` instead and checks the literal text.
 
 The arms' indexes have no workspace in the key. The two problems that follow
 were measured below.

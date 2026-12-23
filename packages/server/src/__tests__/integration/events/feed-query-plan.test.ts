@@ -21,7 +21,7 @@ import { getContent } from '../../../tools/get_content';
 import { getTool, type ToolContext } from '../../../tools/registry';
 import { SUBSTRING_RECALL_LOCK_NAMESPACE, SUBSTRING_RECALL_SLOTS } from '../../../utils/content-search/fts';
 import { listContentInternal } from '../../../utils/content-search/list-path';
-import { FederatedPhrase, runBoundedRecallQuery, searchContentBySingleQuery, selectQueryTsqueries } from '../../../utils/content-search/search-path';
+import { FederatedPhrase, runBoundedRecallQuery, searchContentBySingleQuery } from '../../../utils/content-search/search-path';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -74,7 +74,7 @@ function capturingClient(
 
 function substringFault(fault: string) {
   return (query: string) => query.replace(
-    /WHERE ([a-z]+\.payload_text ILIKE)/g,
+    /WHERE ([a-z]+\.(?:payload_text ILIKE|search_tsv @@ plainto_tsquery))/g,
     fault === 'failure' ? 'WHERE (SELECT 1 / 0) = 1 AND $1' : 'WHERE (SELECT pg_sleep(7)) IS NOT NULL AND $1'
   );
 }
@@ -108,6 +108,11 @@ async function planOf({ query, params }: CapturedQuery, analyze = false, recall 
   };
   visit(rows[0]['QUERY PLAN'][0].Plan);
   return nodes;
+}
+
+/** The phrase lookup, through either the trigram index or the word index. */
+function isPhraseLookup(query: string): boolean {
+  return query.includes('WHERE f.payload_text ILIKE') || query.includes('WHERE f.search_tsv @@ plainto_tsquery');
 }
 
 function expectIndexConditions(plan: PlanNode[], indexName: string, condition: RegExp): void {
@@ -362,7 +367,7 @@ describe('activity feed queries stay organization-bounded', () => {
     expect(result.content.map((row) => row.origin_id).sort()).toEqual([
       'own-1', 'own-2', 'own-3', 'own-4',
     ]);
-    const search = captured.find((c) => c.query.includes('WHERE f.payload_text ILIKE'));
+    const search = captured.find((c) => isPhraseLookup(c.query));
     if (!search) throw new Error('search did not issue a substring candidate query');
     const plan = await planOf(search, true);
     const substringScans = plan.filter((node) =>
@@ -423,7 +428,7 @@ describe('activity feed queries stay organization-bounded', () => {
       }
       for (const statement of statements) {
         const kind = /search_candidates AS/.test(statement.query) ? 'recall'
-          : statement.query.includes('WHERE f.payload_text ILIKE') ? 'substring' : null;
+          : isPhraseLookup(statement.query) ? 'substring' : null;
         if (!kind) continue;
         const rows = rowsRead(await planOf(statement, true, true));
         if (rows > scope) overScope.push({ query, statement: kind, rows });
@@ -432,36 +437,42 @@ describe('activity feed queries stay organization-bounded', () => {
     expect(overScope).toEqual([]);
   });
 
-  it('uses a selective trigram probe and rechecks the whole phrase before the candidate limit', async () => {
+  it('narrows a phrase by its inner words and checks the whole phrase before the candidate limit', async () => {
     const sql = getTestDb();
     const org = await createTestOrganization({ name: 'Selective phrase' });
     const core = 'Oriole %_ Meadow Quill';
-    const query = 'where was the ' + core;
+    // Copied text can start and end inside a word.
+    const query = 'pected the ' + core;
     await sql`INSERT INTO events (organization_id, semantic_type, payload_text, origin_id)
-      VALUES (${org.id}, 'content', ${query.toUpperCase()}, 'whole-phrase'),
+      VALUES (${org.id}, 'content', ${`They ins${query}ton`.toUpperCase()}, 'whole-phrase'),
         (${org.id}, 'content', ${query.replace('%_', 'any')}, 'wildcard')`;
     // More recent hits on the same words must not displace the one literal
     // match. The original can still enter from the phrase arm after the
     // full-text arm has filled with newer items.
     await sql`INSERT INTO events (organization_id, semantic_type, payload_text, origin_id)
       SELECT ${org.id}, 'content', ${core}, 'overlap-' || g FROM generate_series(1, 240) g`;
-    const captured: CapturedQuery[] = [];
-    const result = await searchContentBySingleQuery(capturingClient(sql, captured), query, {
-      read_restrictions: [],
-      organization_id: org.id,
-      sort_by: 'score',
-      limit: 5,
-      approximate_candidate_search: true,
-      query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
-    });
-    expect(result.content[0]?.origin_id).toBe('whole-phrase');
-    const lookup = captured.find(c => c.query.includes('WHERE f.payload_text ILIKE'))!;
-    const rows = await runBoundedRecallQuery(sql, lookup.query, lookup.params);
-    expect(rows).toHaveLength(1);
-    const selection = await selectQueryTsqueries(query, {
-      candidateArm: true, read: (text, params) => runBoundedRecallQuery(sql, text, params),
-    });
-    expect(selection.substringProbe).toBe(core);
+    // The seeded corpus repeats a few words in most rows, so set how many rows
+    // the words are expected to match: few for the word index, many for trigrams.
+    for (const [rows, route] of [
+      [1_000, 'WHERE f.search_tsv @@ plainto_tsquery'],
+      [1_000_000, 'WHERE f.payload_text ILIKE'],
+    ] as const) {
+      const captured: CapturedQuery[] = [];
+      const client = capturingClient(sql, captured, text =>
+        text.replace('SELECT c.reltuples', `SELECT ${rows}::real`));
+      const result = await searchContentBySingleQuery(client, query, {
+        read_restrictions: [],
+        organization_id: org.id,
+        sort_by: 'score',
+        limit: 5,
+        approximate_candidate_search: true,
+        query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+      });
+      expect(result.content[0]?.origin_id).toBe('whole-phrase');
+      const lookup = captured.find(c => isPhraseLookup(c.query))!;
+      expect(lookup.query).toContain(route);
+      expect(await runBoundedRecallQuery(sql, lookup.query, lookup.params)).toHaveLength(1);
+    }
   });
 
   it('scans the phrase index once across workspaces, including later waves', async () => {
@@ -489,7 +500,7 @@ describe('activity feed queries stay organization-bounded', () => {
     };
     await Promise.all(orgs.slice(0, 2).map(run));
     await run(orgs[2]);
-    const scans = captured.filter(c => c.query.includes('WHERE f.payload_text ILIKE'));
+    const scans = captured.filter(c => isPhraseLookup(c.query));
     expect(scans.length).toBe(1);
     expect(await runBoundedRecallQuery(sql, scans[0].query, scans[0].params)).toHaveLength(3);
   });
@@ -518,7 +529,7 @@ describe('activity feed queries stay organization-bounded', () => {
       expect(result.partial_recall).toBe(true);
       expect(result.content.map(row => row.origin_id).sort()).toEqual(['keyword', 'vector']);
     }
-    expect(captured.filter(c => c.query.includes('WHERE f.payload_text ILIKE'))).toHaveLength(1);
+    expect(captured.filter(c => isPhraseLookup(c.query))).toHaveLength(1);
   });
 
   it('lets a workspace leave a shared phrase scan while request cancellation stops all waiters', async () => {
@@ -531,7 +542,7 @@ describe('activity feed queries stay organization-bounded', () => {
       const cancelled = cancelRequest ? request : first;
       const reason = new Error('cancelled');
       const sql = capturingClient(getTestDb(), [], text => {
-        if (text.includes('WHERE f.payload_text ILIKE')) cancelled.abort(reason);
+        if (isPhraseLookup(text)) cancelled.abort(reason);
         return text;
       });
       const shared = new FederatedPhrase(query, [feedOrgId, other.id], request.signal);
@@ -555,7 +566,7 @@ describe('activity feed queries stay organization-bounded', () => {
   it('shares substring capacity across a burst without losing substring-only hits', async () => {
     const sql = capturingClient(getTestDb(), [], (query) =>
       query.replace(
-        /WHERE ([a-z]+\.payload_text ILIKE)/g,
+        /WHERE ([a-z]+\.(?:payload_text ILIKE|search_tsv @@ plainto_tsquery))/g,
         'WHERE (SELECT pg_sleep(0.6)) IS NOT NULL AND $1'
       )
     );
@@ -634,7 +645,7 @@ describe('activity feed queries stay organization-bounded', () => {
       const debug = db.options.debug;
       let scans = 0;
       db.options.debug = (_connection, text) => {
-        if (text.includes('WHERE f.payload_text ILIKE')) scans++;
+        if (isPhraseLookup(text)) scans++;
       };
       try {
         const result = await getTool('query_sdk')!.handler({
