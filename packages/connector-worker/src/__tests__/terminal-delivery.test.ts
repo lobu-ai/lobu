@@ -8,9 +8,17 @@
  */
 
 import { describe, expect, it } from 'bun:test';
-import { WorkerDecodeError } from '../daemon/client.js';
-import type { ExecutorClient } from '../daemon/client.js';
-import { completeActionOnce } from '../daemon/terminal-delivery.js';
+import { WorkerDecodeError, WorkerHttpError } from '../daemon/client.js';
+import type { ExecutorClient, PollResponse } from '../daemon/client.js';
+import { executeRun } from '../daemon/executor.js';
+import {
+  completeActionOnce,
+  completeAgentTurnOnce,
+  completeAuthOnce,
+  completeEmbeddingsOnce,
+  completeSyncOnce,
+} from '../daemon/terminal-delivery.js';
+import { reportTerminalFailure } from '../daemon/terminal-failure.js';
 
 type CompletePayload = Parameters<ExecutorClient['completeAction']>[0];
 
@@ -81,5 +89,95 @@ describe('completeActionOnce', () => {
 
     await expect(completeActionOnce(client, PAYLOAD, FAST)).rejects.toThrow('ECONNRESET 6');
     expect(attempts).toBe(6);
+  });
+});
+
+/** Every terminal route shares one script: each call takes the next answer, then all succeed. */
+function scriptedClient(answers: Error[]) {
+  const sent: Array<{ route: string; payload: unknown }> = [];
+  const route = (name: string) => async (...args: unknown[]) => {
+    sent.push({ route: name, payload: args.at(-1) });
+    const answer = answers.shift();
+    if (answer) throw answer;
+    return { status: 'failed' };
+  };
+  const routes = [
+    'complete',
+    'completeAction',
+    'completeAuth',
+    'completeEmbeddings',
+    'completeAutomation',
+    'completeAgentTurn',
+  ];
+  const client = {
+    id: 'wk-terminal-delivery',
+    heartbeat: async () => ({}),
+    ...Object.fromEntries(routes.map((name) => [name, route(name)])),
+  } as unknown as ExecutorClient;
+  return { client, sent };
+}
+
+const badGateway = () => new WorkerHttpError(502, '/complete', 'Bad Gateway');
+const notInProgress = () => new WorkerHttpError(409, '/complete', 'Run is not in progress');
+
+describe('a run closed before its report was re-sent', () => {
+  const lanes = {
+    sync: completeSyncOnce,
+    action: completeActionOnce,
+    auth: completeAuthOnce,
+    embeddings: completeEmbeddingsOnce,
+  };
+
+  it.each(Object.entries(lanes))('%s: settles when the earlier attempt may have landed', async (_lane, deliver) => {
+    const { client, sent } = scriptedClient([badGateway(), notInProgress()]);
+    await deliver(client, PAYLOAD as never, FAST);
+    expect(sent).toHaveLength(2);
+  });
+
+  it.each(Object.entries(lanes))('%s: surfaces a 409 to the first attempt', async (_lane, deliver) => {
+    const { client, sent } = scriptedClient([notInProgress()]);
+    await expect(deliver(client, PAYLOAD as never, FAST)).rejects.toThrow('409');
+    expect(sent).toHaveLength(1);
+  });
+
+  it('agent turn: surfaces a divergent completion even after a lost attempt', async () => {
+    const { client, sent } = scriptedClient([badGateway(), notInProgress()]);
+    await expect(completeAgentTurnOnce(client, PAYLOAD as never)).rejects.toThrow('409');
+    expect(sent).toHaveLength(2);
+  });
+});
+
+describe('reportTerminalFailure', () => {
+  it.each([
+    ['sync', 'complete'],
+    ['embed_backfill', 'complete'],
+    ['action', 'completeAction'],
+    ['auth', 'completeAuth'],
+    ['automation', 'completeAutomation'],
+    ['agent_turn', 'completeAgentTurn'],
+  ])('%s: re-sends the same failure after a 502', async (runType, route) => {
+    const { client, sent } = scriptedClient([badGateway()]);
+    await reportTerminalFailure(client, { run_id: 1, run_type: runType } as PollResponse, 'no backend');
+    expect(sent.map((call) => call.route)).toEqual([route, route]);
+    expect(sent[1]).toEqual(sent[0]);
+  });
+});
+
+describe('sign-in run', () => {
+  it('never replaces an undelivered success with a failure', async () => {
+    const { client, sent } = scriptedClient([new WorkerHttpError(413, '/complete-auth', 'Too Large')]);
+    const executor = {
+      execute: async () => ({ mode: 'authenticate', auth: { credentials: { session: 'synthetic' } } }),
+    };
+
+    const result = await executeRun(
+      client,
+      { run_id: 1, run_type: 'auth', connector_key: 'synthetic', compiled_code: 'unused' } as PollResponse,
+      {},
+      { executor: executor as never }
+    );
+
+    expect(result.error).toContain('413');
+    expect(sent.map((call) => (call.payload as { status: string }).status)).toEqual(['success']);
   });
 });

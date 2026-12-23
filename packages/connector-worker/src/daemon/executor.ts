@@ -18,11 +18,26 @@ import {
   hasDaemonBuiltinConnector,
 } from './builtins/index.js';
 import { executeAgentTurnRun } from './agent-turn.js';
-import { WorkerHttpError, type ContentItem, type ExecutorClient, type PollResponse } from './client.js';
+import {
+  WorkerHttpError,
+  type CompleteAuthRequest,
+  type CompleteEmbeddingsRequest,
+  type CompleteRequest,
+  type ContentItem,
+  type ExecutorClient,
+  type LaneClient,
+  type PollResponse,
+} from './client.js';
 import { attachedInteractiveSession, attachInteractiveSession } from './interactive-session.js';
 import { log } from './log.js';
 import { reportTerminalFailure } from './terminal-failure.js';
-import { completeActionOnce, completeSyncOnce } from './terminal-delivery.js';
+import {
+  completeActionOnce,
+  completeAuthOnce,
+  completeEmbeddingsOnce,
+  completeSyncOnce,
+  isRetriableDeliveryFailure,
+} from './terminal-delivery.js';
 import type { SyncExecutor, ExecutorResult } from '../executor/interface.js';
 import { envelopeToContentItem } from '../executor/runtime.js';
 import { PartialEmbeddingError } from '../embeddings-requests.js';
@@ -311,10 +326,37 @@ export async function executeRun(
 }
 
 /**
+ * Await a run's one terminal report and return its outcome. A report that never
+ * got an answer keeps that outcome: the gateway may already hold it, so a failure
+ * sent after an undelivered success could only contradict work that was done.
+ * The stale-run reaper closes a run whose report never landed.
+ */
+async function deliverOutcome(
+  run: string,
+  delivery: Promise<void>,
+  outcome: { itemsCollected: number; error?: string }
+): Promise<{ itemsCollected: number; error?: string }> {
+  try {
+    await delivery;
+    if (!outcome.error) log.info(`[executor] ${run} completed: ${outcome.itemsCollected} items`);
+    return outcome;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    log.error(`[executor] ${run} completion delivery failed:`, error);
+    return {
+      itemsCollected: outcome.itemsCollected,
+      error: outcome.error
+        ? `${outcome.error}; completion delivery failed: ${message}`
+        : `Completion delivery failed: ${message}`,
+    };
+  }
+}
+
+/**
  * Execute a sync run (feed data ingestion)
  */
 async function executeSyncRun(
-  client: ExecutorClient,
+  client: LaneClient,
   job: PollResponse,
   env: Env,
   cfg: ExecutorConfig
@@ -334,20 +376,11 @@ async function executeSyncRun(
     throw new Error('Invalid run: missing run_id or connector_key');
   }
 
-  const deliver = async (payload: Parameters<ExecutorClient['complete']>[0], executionError?: string) => {
-    try {
-      await completeSyncOnce(client, payload);
-      if (payload.status === 'success') {
-        log.info(`[executor] Sync run ${run_id} completed: ${payload.items_collected ?? 0} items`);
-      }
-      return { itemsCollected: payload.items_collected ?? 0, ...(executionError ? { error: executionError } : {}) };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      log.error(`[executor] Sync run ${run_id} completion delivery failed:`, error);
-      return { itemsCollected: payload.items_collected ?? 0,
-        error: executionError ? `${executionError}; completion delivery failed: ${message}` : `Completion delivery failed: ${message}` };
-    }
-  };
+  const deliver = (payload: CompleteRequest, executionError?: string) =>
+    deliverOutcome(`Sync run ${run_id}`, completeSyncOnce(client, payload), {
+      itemsCollected: payload.items_collected ?? 0,
+      ...(executionError ? { error: executionError } : {}),
+    });
 
   const execution = await resolveJobExecution(
     select,
@@ -395,7 +428,7 @@ async function executeSyncRun(
   };
 
   startHeartbeat();
-  let terminalPayload: Parameters<ExecutorClient['complete']>[0];
+  let terminalPayload: CompleteRequest;
   let executionError: string | undefined;
 
   try {
@@ -547,7 +580,7 @@ function extractExecutionDiagnostics(error: unknown):
  * Execute an action run (async action with approval)
  */
 async function executeActionRun(
-  client: ExecutorClient,
+  client: LaneClient,
   job: PollResponse,
   env: Env,
   cfg: ExecutorConfig
@@ -682,7 +715,7 @@ async function executeActionRun(
  * to the UI via the API. On success, credentials land on the auth profile.
  */
 async function executeAuthRun(
-  client: ExecutorClient,
+  client: LaneClient,
   job: PollResponse,
   env: Env,
   cfg: ExecutorConfig
@@ -693,6 +726,12 @@ async function executeAuthRun(
   if (!run_id || !connector_key) {
     throw new Error('Invalid auth run: missing run_id or connector_key');
   }
+  const deliver = (payload: Omit<CompleteAuthRequest, 'run_id' | 'worker_id'>) =>
+    deliverOutcome(
+      `Auth run ${run_id}`,
+      completeAuthOnce(client, { run_id, worker_id: client.id, ...payload }),
+      { itemsCollected: 0, ...(payload.status === 'failed' ? { error: payload.error_message } : {}) }
+    );
   // Interactive auth runs wait on human input (QR scans, OTP entry, OAuth
   // redirects) — a fixed timeout would kill the pairing mid-flow. Terminate
   // via the UI cancel signal instead (timeoutMs: 0 on either lane).
@@ -705,13 +744,7 @@ async function executeAuthRun(
   if (!execution.ok) {
     const errorMessage = `Auth run ${run_id} (${connector_key}): ${execution.error}`;
     log.error('[executor]', errorMessage);
-    await client.completeAuth({
-      run_id,
-      worker_id: client.id,
-      status: 'failed',
-      error_message: errorMessage,
-    });
-    return { itemsCollected: 0, error: errorMessage };
+    return deliver({ status: 'failed', error_message: errorMessage });
   }
   const compiled_code = execution.code;
   const laneExecutor = execution.executor;
@@ -727,6 +760,7 @@ async function executeAuthRun(
     }
   }, cfg.heartbeatIntervalMs);
 
+  let terminalPayload: Parameters<typeof deliver>[0];
   try {
     const result = await executeCompiledConnector({
       compiledCode: compiled_code,
@@ -751,65 +785,58 @@ async function executeAuthRun(
         },
         onAwaitAuthSignal: async (name, opts) => {
           const deadline = opts?.timeoutMs ? Date.now() + opts.timeoutMs : null;
+          let answeredAt = Date.now();
           while (true) {
             if (deadline !== null && Date.now() > deadline) {
               throw new Error(`awaitSignal('${name}') timed out`);
             }
-            const resp = await client.pollAuthSignal({
-              run_id,
-              worker_id: client.id,
-              signal_name: name,
-            });
-            if (resp.signal) return resp.signal;
+            try {
+              const resp = await client.pollAuthSignal({
+                run_id,
+                worker_id: client.id,
+                signal_name: name,
+              });
+              if (resp.signal) return resp.signal;
+              answeredAt = Date.now();
+            } catch (err) {
+              // The user may still be scanning or typing while a gateway
+              // restarts, so keep asking until the connector's own deadline.
+              const giveUpAt = deadline ?? answeredAt + AUTH_SIGNAL_OUTAGE_MS;
+              if (!isRetriableDeliveryFailure(err) || Date.now() > giveUpAt) throw err;
+              log.debug('[executor] Auth signal poll failed:', err);
+            }
             await delay(1500);
           }
         },
       },
     });
 
-    clearInterval(heartbeatInterval);
-
-    if (result.mode !== 'authenticate' || !result.auth?.credentials) {
-      await client.completeAuth({
-        run_id,
-        worker_id: client.id,
-        status: 'failed',
-        error_message: 'authenticate() returned no credentials',
-      });
-      return { itemsCollected: 0, error: 'no credentials' };
-    }
-
-    await client.completeAuth({
-      run_id,
-      worker_id: client.id,
-      status: 'success',
-      credentials: result.auth.credentials,
-      metadata: result.auth.metadata,
-    });
-
-    log.info(`[executor] Auth run ${run_id} completed`);
-    return { itemsCollected: 0 };
+    terminalPayload =
+      result.mode === 'authenticate' && result.auth?.credentials
+        ? {
+            status: 'success',
+            credentials: result.auth.credentials,
+            metadata: result.auth.metadata,
+          }
+        : { status: 'failed', error_message: 'authenticate() returned no credentials' };
   } catch (error) {
-    clearInterval(heartbeatInterval);
-    const errorMessage = error instanceof Error ? error.message : String(error);
     log.error(`[executor] Auth run ${run_id} failed:`, error);
-
-    const diag = extractExecutionDiagnostics(error);
-
-    try {
-      await client.completeAuth({
-        run_id,
-        worker_id: client.id,
-        status: 'failed',
-        error_message: errorMessage,
-        ...(diag ?? {}),
-      });
-    } catch (completeErr) {
-      log.debug('[executor] completeAuth after failure errored:', completeErr);
-    }
-    return { itemsCollected: 0, error: errorMessage };
+    terminalPayload = {
+      status: 'failed',
+      error_message: error instanceof Error ? error.message : String(error),
+      ...(extractExecutionDiagnostics(error) ?? {}),
+    };
+  } finally {
+    clearInterval(heartbeatInterval);
   }
+  return deliver(terminalPayload);
 }
+
+/**
+ * How long an auth-signal wait that names no deadline outlasts a gateway that
+ * has stopped answering: the reaper closes a run 120s after its last heartbeat.
+ */
+const AUTH_SIGNAL_OUTAGE_MS = 120_000;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -819,7 +846,7 @@ function delay(ms: number): Promise<void> {
  * Execute an embed_backfill run (generate embeddings for events missing them)
  */
 async function executeEmbedBackfillRun(
-  client: ExecutorClient,
+  client: LaneClient,
   job: PollResponse,
   _env: Env,
   cfg: ExecutorConfig
@@ -830,6 +857,18 @@ async function executeEmbedBackfillRun(
     throw new Error('Invalid embed_backfill run: missing run_id');
   }
 
+  const fail = (errorMessage: string) =>
+    deliverOutcome(
+      `Embed backfill run ${run_id}`,
+      completeSyncOnce(client, {
+        run_id,
+        worker_id: client.id,
+        status: 'failed',
+        error_message: errorMessage,
+      }),
+      { itemsCollected: 0, error: errorMessage }
+    );
+
   // Parse event_ids from action_input
   let input: Record<string, unknown> | null | undefined;
   if (typeof action_input === 'string') {
@@ -839,13 +878,7 @@ async function executeEmbedBackfillRun(
       const msg = err instanceof Error ? err.message : String(err);
       const errorMessage = `Invalid action_input JSON: ${msg}`;
       log.info(`[executor] Embed backfill run ${run_id}: invalid action_input JSON:`, msg);
-      await client.complete({
-        run_id,
-        worker_id: client.id,
-        status: 'failed',
-        error_message: errorMessage,
-      });
-      return { itemsCollected: 0, error: errorMessage };
+      return fail(errorMessage);
     }
   } else {
     input = action_input;
@@ -854,13 +887,7 @@ async function executeEmbedBackfillRun(
 
   if (eventIds.length === 0) {
     log.info(`[executor] Embed backfill run ${run_id}: no event_ids`);
-    await client.complete({
-      run_id,
-      worker_id: client.id,
-      status: 'failed',
-      error_message: 'No event_ids in action_input',
-    });
-    return { itemsCollected: 0, error: 'No event_ids' };
+    return fail('No event_ids in action_input');
   }
 
   log.info(`[executor] Starting embed_backfill run ${run_id} for ${eventIds.length} events`);
@@ -879,18 +906,25 @@ async function executeEmbedBackfillRun(
     }
   }, cfg.heartbeatIntervalMs);
 
+  const deliver = (embeddings: CompleteEmbeddingsRequest['embeddings'], batchError?: string) =>
+    deliverOutcome(
+      `Embed backfill run ${run_id}`,
+      completeEmbeddingsOnce(client, {
+        run_id,
+        worker_id: client.id,
+        embeddings,
+        ...(batchError ? { error_message: batchError } : {}),
+      }),
+      { itemsCollected: embeddings.length, ...(batchError ? { error: batchError } : {}) }
+    );
+
   try {
     // Fetch event content from the API
     const events = await client.fetchEventsForEmbedding(eventIds);
 
     if (events.length === 0) {
       log.info(`[executor] Embed backfill run ${run_id}: all events already have embeddings`);
-      await client.completeEmbeddings({
-        run_id,
-        worker_id: client.id,
-        embeddings: [],
-      });
-      return { itemsCollected: 0 };
+      return await deliver([]);
     }
 
     // Generate embeddings in batch — backfill runs are explicitly the
@@ -943,33 +977,11 @@ async function executeEmbedBackfillRun(
     // Submit embeddings back to the API with any error, so completeEmbeddings
     // keeps the vectors it got and finalizes the run as `failed` rather than
     // as a success.
-    await client.completeEmbeddings({
-      run_id,
-      worker_id: client.id,
-      embeddings: results,
-      ...(batchError ? { error_message: batchError } : {}),
-    });
-
-    if (batchError) {
-      return { itemsCollected: results.length, error: batchError };
-    }
-
-    log.info(
-      `[executor] Embed backfill run ${run_id} completed: ${results.length}/${events.length} embeddings`
-    );
-    return { itemsCollected: results.length };
+    return await deliver(results, batchError);
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     log.error(`[executor] Embed backfill run ${run_id} failed:`, error);
-
-    await client.complete({
-      run_id,
-      worker_id: client.id,
-      status: 'failed',
-      error_message: errorMessage,
-    });
-
-    return { itemsCollected: 0, error: errorMessage };
+    return await fail(errorMessage);
   } finally {
     clearInterval(heartbeatInterval);
   }

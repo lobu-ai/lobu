@@ -1,15 +1,23 @@
 /**
- * Bounded delivery of an immutable terminal outcome. Execution and failure
- * reporting share the retry loop and its classification; sync/action and
- * agent-turn budgets differ. WorkerDecodeError identifies an unreadable
- * response, not an execution failure, and is surfaced without retrying.
+ * Bounded delivery of an immutable terminal outcome. Every run type ends here:
+ * they share the retry loop and its classification, and differ in budget.
+ * WorkerDecodeError identifies an unreadable response, not an execution
+ * failure, and is surfaced without retrying.
  */
 import { WorkerDecodeError, WorkerHttpError } from './client.js';
 import type {
+  CompleteActionRequest,
   CompleteAgentTurnRequest,
   CompleteAgentTurnResponse,
+  CompleteAuthRequest,
+  CompleteAutomationRequest,
+  CompleteAutomationResponse,
+  CompleteEmbeddingsRequest,
+  CompleteRequest,
   ExecutorClient,
+  LaneClient,
 } from './client.js';
+import { log } from './log.js';
 
 interface TerminalDeliveryPolicy {
   deadlineMs: number;
@@ -20,22 +28,22 @@ interface TerminalDeliveryPolicy {
 }
 
 /**
- * Syncs/actions ride out a gateway rollout: a dying replica answers 5xx or
+ * Connector runs ride out a gateway rollout: a dying replica answers 5xx or
  * drops the connection, and an immediate retry would reach the same one. Six
  * attempts back off 1s, 2s, 4s, 8s, 16s, all inside 90s -- the reaper writes
  * a run off 120s after its last heartbeat, and the executor stops heartbeating
  * up to 30s before delivery starts. A 4xx other than 429 is the gateway's
  * answer and is not re-sent.
  */
-const ACTION_DELIVERY: TerminalDeliveryPolicy = {
+const CONNECTOR_DELIVERY: TerminalDeliveryPolicy = {
   deadlineMs: 90_000,
   attempts: 6,
   backoffMs: 1_000,
   retriable: isRetriableDeliveryFailure,
 };
 
-/** Compresses a sync/action delivery budget; tests pass this to keep backoff fast. */
-type DeliveryTiming = Partial<Pick<TerminalDeliveryPolicy, 'deadlineMs' | 'backoffMs'>>;
+/** Compresses a connector run's delivery budget; tests pass this to keep backoff fast. */
+export type DeliveryTiming = Partial<Pick<TerminalDeliveryPolicy, 'deadlineMs' | 'backoffMs'>>;
 
 /**
  * Agent turns retry transient delivery failures across a short gateway outage.
@@ -46,6 +54,18 @@ const AGENT_TURN_DELIVERY: TerminalDeliveryPolicy = {
   deadlineMs: 60_000,
   attempts: 4,
   backoffMs: 1_000,
+  retriable: isRetriableDeliveryFailure,
+};
+
+/**
+ * A device Automation keeps heartbeating while its exit report is delivered, so
+ * it can wait longer: pauses of 2s, 4s, 8s, 16s and 32s, about a minute, with
+ * 30s for the first attempt.
+ */
+const AUTOMATION_DELIVERY: TerminalDeliveryPolicy = {
+  deadlineMs: 180_000,
+  attempts: 6,
+  backoffMs: 2_000,
   retriable: isRetriableDeliveryFailure,
 };
 
@@ -84,9 +104,10 @@ async function withTerminalDeliveryTimeout<T>(
  * commonest transient failure, and abandoning it there would leave the rest of
  * the deadline unused. The timeout does not cancel the in-flight request, so a
  * retry can reach a gateway that already accepted the first one -- that is
- * safe because terminal writes are fenced: syncs and actions by
+ * safe because terminal writes are fenced: connector runs by
  * `status = 'running' AND claimed_by = worker_id` (a duplicate cannot repeat
- * the terminal write or its side effects), an agent turn's by the run row lock
+ * the terminal write or its side effects), an Automation exit report by that
+ * fence plus its `finalize_attempt`, an agent turn's by the run row lock
  * plus its stored completion hash (an exact retry is acknowledged, a divergent
  * one 409s).
  */
@@ -112,32 +133,98 @@ async function deliverTerminal<T>(
         Math.max(1, Math.floor(remaining / attemptsLeft))
       );
     } catch (error) {
-      if (!policy.retriable(error)) throw error;
+      const retriable = policy.retriable(error);
+      log.debug(
+        `[executor] Terminal report failed (try ${attempt + 1}/${policy.attempts}, retriable=${retriable ? 'yes' : 'no'}):`,
+        error
+      );
+      if (!retriable) throw error;
       lastError = error;
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
-export async function completeSyncOnce(
-  client: ExecutorClient,
-  payload: Parameters<ExecutorClient['complete']>[0],
+/** `executeRun` is given the full client and hands its lanes the narrowed view of it. */
+function terminalReports(client: LaneClient): ExecutorClient {
+  return client as ExecutorClient;
+}
+
+/**
+ * Deliver a connector run's report. A 409 to a re-sent report means the run is
+ * already closed, normally by the earlier attempt whose answer was lost, so the
+ * report is settled. The gateway answers a fleet worker 200 in the same state;
+ * only a device worker, authorized per run, sees the 409.
+ */
+async function deliverConnectorOutcome(
+  send: () => Promise<void>,
   timing: DeliveryTiming = {}
 ): Promise<void> {
-  await deliverTerminal(() => client.complete(payload), { ...ACTION_DELIVERY, ...timing });
+  let resend = false;
+  await deliverTerminal(
+    async () => {
+      const mayHaveLanded = resend;
+      resend = true;
+      try {
+        await send();
+      } catch (error) {
+        if (mayHaveLanded && error instanceof WorkerHttpError && error.status === 409) return;
+        throw error;
+      }
+    },
+    { ...CONNECTOR_DELIVERY, ...timing }
+  );
+}
+
+export async function completeSyncOnce(
+  client: LaneClient,
+  payload: CompleteRequest,
+  timing?: DeliveryTiming
+): Promise<void> {
+  await deliverConnectorOutcome(() => terminalReports(client).complete(payload), timing);
 }
 
 export async function completeActionOnce(
-  client: ExecutorClient,
-  payload: Parameters<ExecutorClient['completeAction']>[0],
-  timing: DeliveryTiming = {}
+  client: LaneClient,
+  payload: CompleteActionRequest,
+  timing?: DeliveryTiming
 ): Promise<void> {
-  await deliverTerminal(() => client.completeAction(payload), { ...ACTION_DELIVERY, ...timing });
+  await deliverConnectorOutcome(() => terminalReports(client).completeAction(payload), timing);
+}
+
+export async function completeAuthOnce(
+  client: LaneClient,
+  payload: CompleteAuthRequest,
+  timing?: DeliveryTiming
+): Promise<void> {
+  await deliverConnectorOutcome(() => terminalReports(client).completeAuth(payload), timing);
+}
+
+export async function completeEmbeddingsOnce(
+  client: LaneClient,
+  payload: CompleteEmbeddingsRequest,
+  timing?: DeliveryTiming
+): Promise<void> {
+  await deliverConnectorOutcome(() => terminalReports(client).completeEmbeddings(payload), timing);
+}
+
+export function completeAutomationOnce(
+  client: LaneClient,
+  runId: number,
+  payload: CompleteAutomationRequest
+): Promise<CompleteAutomationResponse> {
+  return deliverTerminal(
+    () => terminalReports(client).completeAutomation(runId, payload),
+    AUTOMATION_DELIVERY
+  );
 }
 
 export function completeAgentTurnOnce(
-  client: ExecutorClient,
+  client: LaneClient,
   payload: CompleteAgentTurnRequest
 ): Promise<CompleteAgentTurnResponse> {
-  return deliverTerminal(() => client.completeAgentTurn(payload), AGENT_TURN_DELIVERY);
+  return deliverTerminal(
+    () => terminalReports(client).completeAgentTurn(payload),
+    AGENT_TURN_DELIVERY
+  );
 }
