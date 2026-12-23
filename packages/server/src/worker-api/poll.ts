@@ -26,6 +26,8 @@ import {
   ensureAutomationAgentExists,
   parseAutomationRunPayload,
 } from '../automations/automation';
+import { advanceScheduleAfterTerminalFailure } from '../automations/schedule-cursor';
+import { recordAutomationRunFailure } from '../automations/scheduled-failure-policy';
 import { buildAutomationRunWorkerAccess } from '../gateway/services/run-worker-access';
 import { readSnapshotJsonl } from '../gateway/services/transcript-snapshot';
 import { resolvePublicOrigin } from '../utils/public-origin';
@@ -49,6 +51,7 @@ import { notifyThreadResponse } from '../gateway/orchestration/turn-liveness';
 import type { Env } from '../index';
 import { supportsExactPageActivation } from '../runs/page-activation';
 import { claimPendingAutomationRun } from '../runs/queue-service';
+import { AUTOMATION_RUN_TYPE } from '../runs/run-types';
 import { resolveRunSkills } from '../skills/run-skills';
 import {
   type MaterializedDueFeedRun,
@@ -127,8 +130,11 @@ const FLEET_LOAD_PENALTY_SECONDS = 60;
  * have a durable card, so the run failure and failed-card supersede share one
  * short transaction. When `chargeSyncFeed` is set, a sync run's feed charge
  * also joins that transaction (feed-sync-failure.ts), so the run cannot go
- * terminal beside the uncharged feed that its claim stamped 'pending'. Other
- * worker lanes retain the existing single-row terminal transition.
+ * terminal beside the uncharged feed that its claim stamped 'pending'. An
+ * Automation run likewise counts toward the scheduled-failure pause and moves
+ * the cron cursor: with the cursor left due, the next tick would create the
+ * same failing run again every minute. Other worker lanes retain the existing
+ * single-row terminal transition.
  */
 export async function failClaimedWorkerRun(params: {
   runId: number;
@@ -148,6 +154,9 @@ export async function failClaimedWorkerRun(params: {
       action_key: string | null;
       feed_id: number | null;
       dry_run: boolean;
+      automation_id: string | number | null;
+      dispatch_source: string | null;
+      executor_kind: string | null;
     }>`
       UPDATE runs
       SET status = ${nativeRun?.run_metadata?.cancel_requested_at ? 'cancelled' : 'failed'},
@@ -157,7 +166,9 @@ export async function failClaimedWorkerRun(params: {
           ${sourceReadScrubAssignments(tx)}
       WHERE id = ${params.runId}
         ${runLeaseFence(tx, params.workerId)}
-      RETURNING organization_id, run_type, approval_status, action_key, feed_id, dry_run
+      RETURNING organization_id, run_type, approval_status, action_key, feed_id, dry_run,
+                automation_id, approved_input->>'dispatch_source' AS dispatch_source,
+                approved_input->'executor'->>'kind' AS executor_kind
     `;
     if (rows.length === 0) return false;
 
@@ -175,6 +186,14 @@ export async function failClaimedWorkerRun(params: {
         errorCode: null,
         runId: params.runId,
       });
+    }
+    if (row.run_type === AUTOMATION_RUN_TYPE && row.automation_id != null) {
+      const automationId = Number(row.automation_id);
+      await recordAutomationRunFailure(tx, automationId, {
+        dispatchSource: row.dispatch_source,
+        executorKind: row.executor_kind,
+      });
+      await advanceScheduleAfterTerminalFailure(tx, automationId, row.dispatch_source);
     }
     // Both approval-gated and auto action runs carry an operation card, so a
     // pre-dispatch failure supersedes either. Only the approval-gated lane
