@@ -94,14 +94,22 @@ describe("member claim repair", () => {
 			await sql.unsafe("DROP FUNCTION test_refuse_member_write()");
 		}
 		expect(await resolves("u_invited")).toBe(false);
+		// Demoted while drifted: the role change finds the record by the lost claim,
+		// so the record keeps the invitation's role.
+		const [member] = await sql<{ id: string }>`SELECT id FROM "member" WHERE "userId" = 'u_invited'`;
+		const demoted = await post("/api/auth/organization/update-member-role", {
+			cookie: (await createTestSession("u_owner")).cookieHeader,
+			body: { organizationId: ORG_ID, memberId: member.id, role: "member" },
+		});
+		expect(demoted.status).toBe(200);
 
 		const first = await runMemberClaimRepair();
 
 		expect(await resolves("u_invited")).toBe(true);
 		expect(first).toEqual({ repaired: 1, unrepaired: [] });
-		// The placeholder was adopted, exactly as accepting should have left it.
+		// The placeholder was adopted, with the role the member has now.
 		expect(await memberRecords("invited@acme.test")).toEqual([
-			{ id: expect.any(Number), role: "admin", status: "active" },
+			{ id: expect.any(Number), role: "member", status: "active" },
 		]);
 		await expect(runMemberClaimRepair()).resolves.toEqual({ repaired: 0, unrepaired: [] });
 	});

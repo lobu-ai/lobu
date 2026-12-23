@@ -113,9 +113,11 @@ async function repairMember(
 		if (await emailRecordIsClaimed(organizationId, userId, member.email)) {
 			return "email_held_by_another_member";
 		}
-		// An accepted invitee may still have the placeholder record created for the
-		// invitation; provisioning adopts it but leaves its status alone.
-		await updateMemberEntityStatus(organizationId, member.email, "active");
+		// Provisioning adopts an existing record, such as the placeholder created for
+		// an invitation, but leaves its status and role alone. A role changed while
+		// the claim was missing never reached that record. This runs first so that a
+		// failure leaves the member drifted and the next run tries again.
+		await updateMemberEntityStatus(organizationId, member.email, "active", member.role);
 		await provisionMemberAndCoreIdentities(organizationId, {
 			userId,
 			email: member.email,
