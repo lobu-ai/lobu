@@ -103,27 +103,26 @@ export async function fillLinkedInDraft(input, kit) {
   } else if (input.kind === "prepare_post") {
     if (document.querySelector(selectors.post.openComposer))
       fail("A composer is already open; finish or close it first");
-    const buttons = [
-      ...document.querySelectorAll(selectors.post.opener),
-    ].filter(
-      (button) =>
-        visible(button) &&
-        (button.getAttribute("aria-label") ?? button.textContent)?.trim() ===
-          selectors.post.openerName
-    );
-    if (buttons.length !== 1)
-      fail("The personal post composer entry point is unavailable");
-    buttons[0].click();
-    for (let attempt = 0; attempt < 40; attempt++) {
-      const editors = [
-        ...document.querySelectorAll(selectors.post.editor),
-      ].filter(visible);
-      if (editors.length === 1) {
-        editor = editors[0];
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
+    const openers = () =>
+      [...document.querySelectorAll(selectors.post.opener)].filter(
+        (button) =>
+          visible(button) &&
+          (button.getAttribute("aria-label") ?? button.textContent)?.trim() ===
+            selectors.post.openerName
+      );
+    const editors = () =>
+      [...document.querySelectorAll(selectors.post.editor)].filter(visible);
+    // LinkedIn lays this control out only while its tab is in front.
+    await kit.waitFor(() => openers().length > 0, 15000, 45000);
+    if (openers().length !== 1)
+      fail(
+        document.hidden
+          ? "LinkedIn shows Start a post only while its tab is in front; recreate the draft and stay on the tab until it is filled"
+          : "The personal post composer entry point is unavailable"
+      );
+    openers()[0].click();
+    await kit.waitFor(() => editors().length === 1, 10000);
+    if (editors().length === 1) editor = editors()[0];
     if (!editor) fail("The personal post composer did not open");
     const dialog = editor.closest(selectors.post.dialog);
     if (!dialog || dialog.querySelector(selectors.post.attachment))
@@ -176,17 +175,20 @@ export async function fillLinkedInComment(input, kit) {
     return r.width > 0 && r.height > 0;
   }
 
+  // The messaging overlay on the same page has a text box of its own.
+  const isCommentBox = (el) => visible(el) && !el.closest('[class*="msg-"]');
+
   function findComposer() {
     for (const sel of composerSelectors) {
-      try {
-        const el = document.querySelector(sel);
-        if (el && visible(el)) return el;
-      } catch {}
+      const el = [...document.querySelectorAll(sel)].find(isCommentBox);
+      if (el) return el;
     }
     // Broader: any visible contenteditable textbox in a comments region.
     for (const region of document.querySelectorAll(commentRegions)) {
-      const el = region.querySelector('[contenteditable="true"]');
-      if (el && visible(el)) return el;
+      const el = [
+        ...region.querySelectorAll('[contenteditable="true"]'),
+      ].find(isCommentBox);
+      if (el) return el;
     }
     return null;
   }
@@ -210,40 +212,27 @@ export async function fillLinkedInComment(input, kit) {
     );
   }
 
-  function openComposer() {
-    if (findComposer()) return true;
-    const nodes = Array.from(
-      document.querySelectorAll('button, [role="button"]')
+  function findOpener() {
+    return [...document.querySelectorAll('button, [role="button"]')].find(
+      (el) =>
+        visible(el) &&
+        isOpenLabel(
+          el.getAttribute("aria-label") || el.innerText || el.textContent
+        )
     );
-    for (const el of nodes) {
-      if (!visible(el)) continue;
-      const label = (
-        el.getAttribute("aria-label") ||
-        el.innerText ||
-        el.textContent ||
-        ""
-      )
-        .replace(/\s+/g, " ")
-        .trim();
-      if (isSubmitLabel(label)) continue;
-      if (isOpenLabel(label)) {
-        el.click();
-        return true;
-      }
-    }
-    return false;
   }
 
-  openComposer();
-  await sleep(600);
+  await kit.waitFor(() => findComposer() || findOpener(), 15000, 45000);
   let composer = findComposer();
-  if (!composer) {
-    openComposer();
-    await sleep(800);
-    composer = findComposer();
+  // LinkedIn ignores the control until it finishes loading, so try again.
+  for (let attempt = 0; !composer && attempt < 3; attempt++) {
+    findOpener()?.click();
+    composer = await kit.waitFor(findComposer, 4000);
   }
   if (!composer)
     return { prepared: false, submitted: false, reason: "composer_not_found" };
+  // LinkedIn restores an unsent comment just after the box opens.
+  await sleep(600);
   if (kit.holdsDraft(composer)) {
     return kit.holdsThisDraft(composer, input.body)
       ? { prepared: true, submitted: false, reason: "already_prepared" }
