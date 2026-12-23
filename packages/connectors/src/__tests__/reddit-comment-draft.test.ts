@@ -22,11 +22,16 @@ const box = (attributes: string, text = "") => `
   </comment-composer-host>`;
 
 /**
- * A Reddit thread behind a page activation. As on Reddit, the thread's box
- * opens on focus, a reply box on click, and a paste adds a paragraph per line.
+ * A Reddit thread behind a page activation, opened from the side panel: the
+ * page is not focused, so Chrome delivers no focus events and only the box's own
+ * focus() opens it. A reply box opens on click; a paste adds a paragraph per line.
  */
 function thread(html: string) {
-  const dom = new JSDOM(html, { url: threadUrl, runScripts: "outside-only" });
+  const dom = new JSDOM(html, {
+    url: threadUrl,
+    runScripts: "outside-only",
+    pretendToBeVisual: true,
+  });
   const { window } = dom;
   const { document } = window;
   const clicks: string[] = [];
@@ -34,7 +39,16 @@ function thread(html: string) {
     return (this.closest("[hidden]") ? [] : [{}]) as any;
   };
   window.HTMLElement.prototype.scrollIntoView = () => {};
-  window.setTimeout = ((fn: () => void) => {
+  // Background-tab timers: at most one a second, on a clock that keeps up.
+  let now = 0;
+  let returnsAt = 0;
+  let onReturn = () => {};
+  window.performance.now = () => now;
+  Object.defineProperty(document, "hidden", { get: () => now < returnsAt });
+  window.setTimeout = ((fn: () => void, ms: number) => {
+    const wasHidden = document.hidden;
+    now += Math.max(ms, 1000);
+    if (wasHidden && !document.hidden) onReturn();
     queueMicrotask(fn);
     return 1;
   }) as any;
@@ -51,11 +65,10 @@ function thread(html: string) {
     row.insertAdjacentHTML("beforeend", box('parent-id="t1_def456"'));
     row.querySelector("faceplate-form")!.removeAttribute("hidden");
   });
-  document.addEventListener("focusin", (event: Event) => {
-    const target = event.target as HTMLElement;
-    if (target.dataset.testid === "trigger-button")
-      target.nextElementSibling!.removeAttribute("hidden");
-  });
+  window.HTMLElement.prototype.focus = function () {
+    if (this.localName === "comment-composer-host")
+      this.querySelector("faceplate-form")!.removeAttribute("hidden");
+  };
   document.addEventListener("paste", (event: any) => {
     event.target.innerHTML = event.clipboardData
       .getData("text/plain")
@@ -84,7 +97,20 @@ function thread(html: string) {
     [...document.querySelectorAll(`${selector} [contenteditable] > *`)].map(
       (line) => line.textContent
     );
-  return { document, clicks, visited, prepare, lines };
+  /** The user is on another tab until `ms`; Reddit then loads the rest. */
+  const inBackgroundUntil = (ms: number, load: () => void) => {
+    returnsAt = ms;
+    onReturn = load;
+  };
+  return {
+    document,
+    clicks,
+    visited,
+    prepare,
+    lines,
+    elapsed: () => now,
+    inBackgroundUntil,
+  };
 }
 
 const comment = `<shreddit-comment thingid="t1_def456">
@@ -124,13 +150,53 @@ test("a comment link fills that comment's reply box, not the thread's", async ()
   expect(page.clicks).toEqual(["Reply"]);
 });
 
+test("a reply waits for the user to return to its tab", async () => {
+  const actionRow = "shreddit-comment-action-row";
+  const background = (returnsAt: number) => {
+    const page = thread(box("") + comment);
+    const row = page.document.querySelector(actionRow)!;
+    const parent = row.parentElement!;
+    row.remove();
+    page.inBackgroundUntil(returnsAt, () => parent.append(row));
+    return page;
+  };
+  const page = background(30_000);
+  expect(await page.prepare({ url: replyUrl, body: "Thanks" })).toMatchObject({
+    success: true,
+  });
+  expect(page.lines('[parent-id="t1_def456"]')).toEqual(["Thanks"]);
+
+  const away = background(600_000);
+  expect(await away.prepare({ url: replyUrl, body: "Thanks" })).toMatchObject({
+    success: false,
+    error: expect.stringContaining("in front"),
+  });
+  expect(away.elapsed()).toBeLessThan(80_000);
+});
+
 test("text already in the box is left alone", async () => {
   const page = thread(box("", "My own words"));
   expect(await page.prepare({ url: threadUrl, body: "A draft" })).toMatchObject(
     { success: false, error: expect.stringContaining("already has text") }
   );
   expect(page.lines("comment-composer-host")).toEqual(["My own words"]);
-  expect(page.document.getElementById("lobu-handoff-banner")).toBeNull();
+  // The draft is still on the page, for the user to copy.
+  expect(
+    page.document.getElementById("lobu-handoff-banner")?.textContent
+  ).toContain("A draft");
+});
+
+test("a box that never opens is given up on within a minute, with the draft shown", async () => {
+  const page = thread(box(""));
+  page.document.querySelector<HTMLElement>("comment-composer-host")!.focus =
+    () => {};
+  expect(await page.prepare({ url: threadUrl, body: "A draft" })).toMatchObject(
+    { success: false, error: expect.stringContaining("did not open") }
+  );
+  expect(page.elapsed()).toBeLessThan(60_000);
+  expect(
+    page.document.getElementById("lobu-handoff-banner")?.textContent
+  ).toContain("A draft");
 });
 
 test("a thread with no comment box, or a missing comment, is reported", async () => {

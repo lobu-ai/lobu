@@ -6,7 +6,10 @@
  * and stops. HARD RULE — never auto-post: nothing here or in a site adapter
  * clicks a submit control, presses Enter, or opens a tab of its own.
  */
-import type { ChromeActionDispatcher } from "@lobu/connector-sdk";
+import {
+  buildInjectHandoffBannerExpression,
+  type ChromeActionDispatcher,
+} from "@lobu/connector-sdk";
 import { draftPageKit, draftTextMatches } from "./draft-page-kit.js";
 import { inertScriptArgument } from "./inert-script-argument.js";
 
@@ -35,7 +38,8 @@ interface ActivatedDraft<S extends DraftStage> {
 
 /**
  * navigate (page activation required) → stage → verify prepared, unsubmitted
- * and the read-back → optional banner.
+ * and the read-back → optional banner. When the composer cannot be filled, the
+ * page shows the draft's text instead, so the user can still copy it.
  */
 export async function prepareActivatedDraft<S extends DraftStage>(
   dispatcher: ChromeActionDispatcher,
@@ -56,7 +60,44 @@ export async function prepareActivatedDraft<S extends DraftStage>(
   if (typeof tabId !== "number") throw new Error(draft.tabUnavailable);
   draft.assertPageOpen?.(nav.current_url);
 
-  const stage = await draft.stage(tabId);
+  // Best-effort: a note never decides whether the draft was staged.
+  const showBanner = async (expression: string) => {
+    try {
+      const out = await dispatcher.dispatch<{ value?: { ok?: boolean } }>(
+        "evaluate",
+        { tab_id: tabId, expression, await_promise: true, ...fence }
+      );
+      return out.value?.ok === true;
+    } catch {
+      return false;
+    }
+  };
+
+  let stage: S;
+  try {
+    stage = verifiedStage(draft, await draft.stage(tabId));
+  } catch (error) {
+    await showBanner(
+      buildInjectHandoffBannerExpression({
+        title: "Lobu could not fill this draft",
+        instruction: "Copy it into the box yourself. Nothing was submitted.",
+        footer: draft.body,
+        composerSelectors: [],
+      })
+    );
+    throw error;
+  }
+
+  // After verification: a banner claiming a staged draft on a page without
+  // one would be a lie.
+  const bannerShown = draft.banner ? await showBanner(draft.banner) : false;
+  return { tabId, stage, bannerShown };
+}
+
+function verifiedStage<S extends DraftStage>(
+  draft: ActivatedDraft<S>,
+  stage: S | undefined
+): S {
   if (!stage || stage.prepared !== true || stage.submitted !== false) {
     throw new Error(
       draft.notStaged?.(stage) ??
@@ -72,22 +113,7 @@ export async function prepareActivatedDraft<S extends DraftStage>(
         "The draft text could not be verified; review the composer"
     );
   }
-
-  // After verification: a banner claiming a staged draft on a page without
-  // one would be a lie.
-  let bannerShown = false;
-  if (draft.banner) {
-    try {
-      const out = await dispatcher.dispatch<{ value?: { ok?: boolean } }>(
-        "evaluate",
-        { tab_id: tabId, expression: draft.banner, await_promise: true, ...fence }
-      );
-      bannerShown = out.value?.ok === true;
-    } catch {
-      // Best-effort; the draft is already staged.
-    }
-  }
-  return { tabId, stage, bannerShown };
+  return stage;
 }
 
 /** The shared page kit as an expression, for page code to call directly. */
