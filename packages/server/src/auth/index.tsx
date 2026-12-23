@@ -477,6 +477,7 @@ export async function createAuth(
 							},
 							changedFields: ["user_id", "role"],
 							actorSource: "ui",
+							hasLifecycleEvent: true,
 						});
 						try {
 							await ensureMemberEntity({
@@ -486,15 +487,6 @@ export async function createAuth(
 								email: user.email,
 								image: user.image ?? undefined,
 								role: member.role,
-							});
-							recordLifecycleEvent({
-								organizationId: org.id,
-								entityType: "member",
-								op: "created",
-								entityId: member.id,
-								summary: `Member "${user.name || 'a member'}" added`,
-								extra: { user_id: user.id, role: member.role },
-								hasStateChangeEvent: true,
 							});
 						} catch (err) {
 							// A swallow here is how projection drift enters: the member
@@ -514,6 +506,16 @@ export async function createAuth(
 								"[Auth] Failed to create $member entity after addMember",
 							);
 						}
+						// Outside the try: this row activates subscribed Automations, and
+						// the member was added whether or not the projection worked.
+						recordLifecycleEvent({
+							organizationId: org.id,
+							entityType: "member",
+							op: "created",
+							entityId: member.id,
+							summary: `Member "${user.name || 'a member'}" added`,
+							extra: { user_id: user.id, role: member.role },
+						});
 					},
 					afterAcceptInvitation: async ({
 						invitation,
@@ -596,22 +598,24 @@ export async function createAuth(
 							summary: `Member "${user.name || 'a member'}" removed`,
 							state: null,
 							actorSource: "ui",
+							hasLifecycleEvent: true,
 						});
 						try {
 							await deleteMemberEntity(org.id, user.email);
-							recordLifecycleEvent({
-								organizationId: org.id,
-								entityType: "member",
-								op: "deleted",
-								entityId: user.id,
-								summary: `Member "${user.name || 'a member'}" removed`,
-							});
 						} catch (err) {
 							console.error(
 								"[Auth] Failed to clean up $member entity after removeMember:",
 								err,
 							);
 						}
+						// Outside the try for the same reason as in afterAddMember.
+						recordLifecycleEvent({
+							organizationId: org.id,
+							entityType: "member",
+							op: "deleted",
+							entityId: user.id,
+							summary: `Member "${user.name || 'a member'}" removed`,
+						});
 					},
 					afterCreateInvitation: async ({
 						invitation,

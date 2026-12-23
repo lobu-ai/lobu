@@ -16,6 +16,7 @@ import {
   createTestConnectorDefinition,
   createTestEntity,
   createTestSession,
+  createTestUser,
 } from '../../setup/test-fixtures';
 import { post } from '../../setup/test-helpers';
 import { TestApiClient, TestWorkspace } from '../../setup/test-mcp-client';
@@ -26,6 +27,8 @@ import {
 import { runWithActingAutomation } from '../../../utils/acting-automation-context';
 import { ensureMemberEntity } from '../../../utils/member-entity';
 import { activateWorkspaceEventTask } from '../../../automations/workspace-event';
+import { createAuth } from '../../../auth/index';
+import { getEnvFromProcess } from '../../../utils/env';
 import { WORKSPACE_EVENT_ACTIVATION_TASK } from '../../../scheduled/task-definitions';
 import { MAX_COALESCED_AUTOMATION_EVENT_INPUTS } from '../../../automations/workspace-event-contract';
 
@@ -759,6 +762,17 @@ describe('one change starts each subscriber once', () => {
     return counts;
   }
 
+  /** A run can read as an ordinary member, so the event it points at must be readable by one. */
+  async function expectActivationReadableByMember(organizationId: string, userId: string) {
+    const activations = await queuedActivations(organizationId);
+    expect(activations).toHaveLength(1);
+    const reader = await TestApiClient.for({ organizationId, userId, memberRole: 'member' });
+    const { content } = (await reader.knowledge.read({
+      content_ids: [activations[0]!.eventId],
+    })) as { content: Array<{ id: number }> };
+    expect(content.map((row) => Number(row.id))).toEqual([activations[0]!.eventId]);
+  }
+
   it('runs once for a deleted connection', async () => {
     const { workspace, organizationId, entity, unbound, bound, matching } = await scenario(
       'connection.deleted',
@@ -886,5 +900,40 @@ describe('one change starts each subscriber once', () => {
     expect(response.status).toBe(200);
 
     expect(await runsPerSubscriber(organizationId, 'member.deleted', 2, [unbound])).toEqual([1]);
+    await expectActivationReadableByMember(organizationId, owner.id);
+  });
+
+  it('runs once for a member removed through the sign-in route', async () => {
+    const { workspace, organizationId, unbound } = await scenario('member.deleted');
+    const { member, owner } = workspace.users;
+    const [membership] = await getTestDb()`
+      SELECT id FROM member
+      WHERE "organizationId" = ${organizationId} AND "userId" = ${member.id}
+    `;
+    const session = await createTestSession(owner.id);
+    const response = await post('/api/auth/organization/remove-member', {
+      cookie: session.cookieHeader,
+      body: { memberIdOrEmail: membership!.id, organizationId },
+    });
+    expect(response.status).toBe(200);
+
+    expect(await runsPerSubscriber(organizationId, 'member.deleted', 2, [unbound])).toEqual([1]);
+    await expectActivationReadableByMember(organizationId, owner.id);
+  });
+
+  it('runs once for an added member', async () => {
+    const { workspace, organizationId, unbound } = await scenario('member.created');
+    const joiner = await createTestUser({ email: 'joiner@test.example.com' });
+    const auth = await createAuth(getEnvFromProcess());
+    // Server-only Better Auth call: no HTTP route adds a member directly.
+    const { addMember } = auth.api as unknown as {
+      addMember(input: {
+        body: { userId: string; organizationId: string; role: string };
+      }): Promise<unknown>;
+    };
+    await addMember({ body: { userId: joiner.id, organizationId, role: 'member' } });
+
+    expect(await runsPerSubscriber(organizationId, 'member.created', 2, [unbound])).toEqual([1]);
+    await expectActivationReadableByMember(organizationId, workspace.users.owner.id);
   });
 });

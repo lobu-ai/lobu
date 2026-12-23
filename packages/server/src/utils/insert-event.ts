@@ -1259,8 +1259,8 @@ interface ConnectionlessAuditInsertOptions {
    */
   lockAndPruneEntityRefs?: boolean;
   /**
-   * Set when a config or workspace event already records this change under the
-   * same `<subject>.<op>` type. Activation dedupes by event id, so a copy that
+   * Set when another row already activates for this change under the same
+   * `<subject>.<op>` type. Activation dedupes by event id, so a copy that
    * also activated would start every subscriber a second time.
    */
   skipActivation?: boolean;
@@ -1792,8 +1792,8 @@ interface LifecycleEventParams {
   extra?: Record<string, unknown>;
   createdBy?: string | null;
   /**
-   * The same change is also recorded as a config or workspace event. That row
-   * activates subscribed Automations, so this one must not.
+   * The same change is also recorded as a config event. That row activates
+   * subscribed Automations, so this one must not.
    */
   hasStateChangeEvent?: boolean;
 }
@@ -1872,7 +1872,14 @@ interface StateChangeEventParams<ResourceKind extends AuditResourceKind> {
 export interface ConfigChangeEventParams extends StateChangeEventParams<ConfigResourceKind> {}
 
 export interface WorkspaceChangeEventParams
-  extends StateChangeEventParams<WorkspaceAuditResourceKind> {}
+  extends StateChangeEventParams<WorkspaceAuditResourceKind> {
+  /**
+   * The same change is also recorded as a lifecycle event. Workspace rows are
+   * readable by owners and admins only, so the lifecycle row, which any member
+   * can read, activates subscribed Automations and this one must not.
+   */
+  hasLifecycleEvent?: boolean;
+}
 
 /**
  * Record a state mutation as a `semantic_type='change'` event with the full
@@ -1930,7 +1937,8 @@ function stateChangePayload(
 
 function recordStateChangeEvent(
   params: StateChangeEventParams<AuditResourceKind>,
-  category: 'config' | 'workspace'
+  category: 'config' | 'workspace',
+  skipActivation?: boolean
 ): void {
   const externalId = `${category}_${params.resourceKind}_${params.op}_${params.resourceId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -1949,7 +1957,8 @@ function recordStateChangeEvent(
         createdBy: params.createdBy ?? null,
         clientId: params.clientId ?? null,
       },
-      { subject: params.resourceKind, op: params.op }),
+      { subject: params.resourceKind, op: params.op },
+      { skipActivation }),
     AUDIT_EVENT_RETRY
   ).catch((err) => {
     logger.error(
@@ -1988,13 +1997,14 @@ export async function insertWorkspaceChangeEventInTransaction(
   params: WorkspaceChangeEventParams,
   sql: DbClient
 ): Promise<InsertedEvent> {
-  return insertStateChangeEventInTransaction(params, 'workspace', sql);
+  return insertStateChangeEventInTransaction(params, 'workspace', sql, params.hasLifecycleEvent);
 }
 
 async function insertStateChangeEventInTransaction(
   params: StateChangeEventParams<AuditResourceKind>,
   category: 'config' | 'workspace',
-  sql: DbClient
+  sql: DbClient,
+  skipActivation?: boolean
 ): Promise<InsertedEvent> {
   const originId = `${category}_${params.resourceKind}_${params.op}_${params.resourceId}_${crypto.randomUUID()}`;
   return insertConnectionlessAuditEvent(
@@ -2012,12 +2022,12 @@ async function insertStateChangeEventInTransaction(
       clientId: params.clientId ?? null,
     },
     { subject: params.resourceKind, op: params.op },
-    { sql }
+    { sql, skipActivation }
   );
 }
 
 export function recordWorkspaceChangeEvent(params: WorkspaceChangeEventParams): void {
-  recordStateChangeEvent(params, 'workspace');
+  recordStateChangeEvent(params, 'workspace', params.hasLifecycleEvent);
 }
 
 export function recordLifecycleEvent(params: LifecycleEventParams, sql?: DbClient): void | Promise<InsertedEvent> {
