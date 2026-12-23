@@ -229,13 +229,14 @@ function withFixture(
 ) {
   const root = mkdtempSync(join(tmpdir(), "lobu-canary-test-"));
   try {
-    mkdirSync(`${root}/scripts`);
+    mkdirSync(`${root}/scripts/lib`, { recursive: true });
     mkdirSync(`${root}/bin`);
     for (const file of [
       "canary-publish.mjs",
       "publish-packages.mjs",
       "release-provenance.mjs",
       "runtime-components.mjs",
+      "lib/published-runtime-readiness.mjs",
     ]) {
       copyFileSync(
         new URL(`../${file}`, import.meta.url),
@@ -320,6 +321,18 @@ else if (args[0] === 'publish') {
 } else process.exit(2);
 `
     );
+    // Registry reads see only what the npm stub above has published.
+    writeFileSync(
+      `${root}/registry-stub.cjs`,
+      `globalThis.fetch = async (url, init) => {
+  if (init?.method === 'HEAD') return new Response(null);
+  const [name, version] = new URL(url).pathname.slice(1).split('/').map(decodeURIComponent);
+  const published = JSON.parse(require('node:fs').readFileSync('${root}/published.json', 'utf8'));
+  if (published[name] !== version) return new Response(null, { status: 500 });
+  return Response.json({ name, version, dist: { tarball: 'https://registry.test/' + name } });
+};
+`
+    );
     writeFileSync(
       `${root}/bin/bun`,
       "#!/usr/bin/env node\nrequire('node:fs').writeFileSync('bun.lock', '{}');\n"
@@ -342,6 +355,8 @@ else process.exit(1);
           "node",
           op === "publish"
             ? [
+                "--require",
+                `${root}/registry-stub.cjs`,
                 "scripts/publish-packages.mjs",
                 "--skip-bump",
                 "--skip-build",

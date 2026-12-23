@@ -17,6 +17,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { waitForRuntimeComponents } from "./lib/published-runtime-readiness.mjs";
 import { COMPONENTS, lockRuntimeComponent } from "./runtime-components.mjs";
 
 // Anchored to this file, not process.cwd(), so the manifest reads below resolve
@@ -489,6 +490,27 @@ async function publishRuntimeComponents(otp, tag) {
   }
 }
 
+// npm accepts a publish before it serves the package. 29.1.0's server runtime
+// took about 20 minutes, during which the new `latest` CLI could not start.
+// The publish jobs' timeout-minutes must stay above this.
+const CLI_DOWNLOADS_WAIT_MS = 60 * 60_000;
+const CLI_DOWNLOADS_POLL_MS = 15_000;
+
+/** Wait for every @lobu package an installed CLI downloads. */
+async function waitForCliDownloads(cli) {
+  const version = workspacePackageVersion("@lobu/cli");
+  await waitForRuntimeComponents(
+    [
+      ...lobuRuntimeDeps(cli.dir, cli.transform).map((name) => ({
+        name,
+        version: workspacePackageVersion(name),
+      })),
+      ...Object.values(COMPONENTS).map(({ name }) => ({ name, version })),
+    ],
+    { waitMs: CLI_DOWNLOADS_WAIT_MS, pollMs: CLI_DOWNLOADS_POLL_MS }
+  );
+}
+
 function parseArgs(argv) {
   // Positional bump: patch | minor | major | <explicit-version> | skip
   // Flags: --otp=<code>, --skip-build, --skip-bump
@@ -578,6 +600,7 @@ async function main() {
             "Cannot publish CLI while a release dependency is unavailable"
           );
         await publishRuntimeComponents(otp, tag);
+        await waitForCliDownloads(pkg);
       }
       await publishPackage(pkg, otp, tag);
     } catch (error) {
