@@ -657,9 +657,9 @@ test(
 
     // Removing needs the overflow menu; without one the connector says so.
     const connected = linkedIn({ relation: "connected" }, { header: "buttons" });
-    await expect(connected.run("remove_connection", { profile_url: PROFILE })).rejects.toThrow(
-      "no Remove connection option"
-    );
+    const removed = await connected.run("remove_connection", { profile_url: PROFILE });
+    expect(removed).toMatchObject({ success: false, output: { code: "page_unrecognized" } });
+    expect(removed.error).toContain("no Remove connection option");
     expect(li.world.foreignClicks).toEqual([]);
     expect(li.tabsClosed()).toBe(true);
     expect(connected.tabsClosed()).toBe(true);
