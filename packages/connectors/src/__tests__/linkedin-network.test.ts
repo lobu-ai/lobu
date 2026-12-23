@@ -512,6 +512,7 @@ test(
     const refused = await li.run("send_connection_request", { profile_url: PROFILE });
     expect(refused).toMatchObject({
       success: false,
+      error_code: "ACTION_FAILED",
       output: { code: "email_required" },
     });
     expect(li.world.invitationsSent).toBe(0);
@@ -656,9 +657,9 @@ test(
 
     // Removing needs the overflow menu; without one the connector says so.
     const connected = linkedIn({ relation: "connected" }, { header: "buttons" });
-    const removed = await connected.run("remove_connection", { profile_url: PROFILE });
-    expect(removed.success).toBe(false);
-    expect(removed.error).toContain("no Remove connection option");
+    await expect(connected.run("remove_connection", { profile_url: PROFILE })).rejects.toThrow(
+      "no Remove connection option"
+    );
     expect(li.world.foreignClicks).toEqual([]);
     expect(li.tabsClosed()).toBe(true);
     expect(connected.tabsClosed()).toBe(true);
@@ -672,6 +673,8 @@ test(
     const li = linkedIn({}, { header: "unrecognized" });
     const result = await li.run("send_connection_request", { profile_url: PROFILE });
     expect(result).toMatchObject({ success: false, output: { code: "page_unrecognized" } });
+    // Ours to repair, so no code may blame the caller.
+    expect(result.error_code).toBeUndefined();
     expect(result.error).toContain(
       'LinkedIn profile header was not found; the page shows "Get in touch'
     );
@@ -708,9 +711,9 @@ test(
   "fails when the page shows a change LinkedIn did not store, and still closes its tab",
   async () => {
     const li = linkedIn({}, { persist: false });
-    const result = await li.run("set_follow", { target_url: PROFILE, following: true });
-    expect(result.success).toBe(false);
-    expect(result.error).toContain("did not persist");
+    await expect(li.run("set_follow", { target_url: PROFILE, following: true })).rejects.toThrow(
+      "did not persist"
+    );
     expect(li.tabsClosed()).toBe(true);
   },
   SLOW
@@ -731,9 +734,7 @@ test(
       ["list_sent_invitations", {}],
     ] as const) {
       // The page throws, so the failed evaluate step is the action's error.
-      const result = await li.run(action, input);
-      expect(result.success).toBe(false);
-      expect(result.error).toContain("not the connected account");
+      await expect(li.run(action, input)).rejects.toThrow("not the connected account");
     }
     expect(li.world.member).toEqual({ relation: "none", following: false });
     expect(li.world.invitationsSent).toBe(0);
@@ -805,7 +806,7 @@ test("rejects invalid input before touching the browser", async () => {
     ["list_sent_invitations", { limit: 0 }, "limit must be"],
   ] as const) {
     const result = await li.run(action, input);
-    expect(result.success).toBe(false);
+    expect(result).toMatchObject({ success: false, error_code: "VALIDATION" });
     expect(result.error).toContain(error);
   }
   expect(li.calls).toEqual([]);
