@@ -566,8 +566,10 @@ export function createServerLifecycle(
 		// `check-stalled-executions` cron no longer calls reapStaleRuns().
 		const stopReaper = startStaleRunReaper();
 
-		// 6. Wrapper app + HTTP server. Timeouts are locked at 75/76s so SSE
-		// streams (MCP) survive idle periods above the typical 60s LB timeout.
+		// 6. Wrapper app + HTTP server. An idle connection must outlive the
+		// proxy's own idle limit (90s by default in Traefik, 60s in most load
+		// balancers): a proxy that reuses a connection this server is just
+		// closing gets a reset, and answers a POST it cannot retry with a 502.
 		const wrapper = buildWrapperApp(env, lobuApp);
 		const requestListener = getRequestListener(wrapper.fetch);
 		let activeHandlers = 0;
@@ -582,8 +584,8 @@ export function createServerLifecycle(
 			}
 		};
 		const httpServer = http.createServer();
-		httpServer.keepAliveTimeout = 75_000;
-		httpServer.headersTimeout = 76_000;
+		httpServer.keepAliveTimeout = 100_000;
+		httpServer.headersTimeout = 101_000;
 
 		// 7. Vite dev middleware in development; otherwise wire Hono directly.
 		const vite = await mountViteDev(httpServer, honoListener);
