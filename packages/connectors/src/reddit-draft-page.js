@@ -60,9 +60,10 @@ export async function fillRedditComment(input, kit) {
   let editor = openEditor();
   // Reddit ignores the control until it finishes loading, so try again.
   for (let attempt = 0; !editor && attempt < 3 && opener(); attempt++) {
-    // The thread's box opens on focus and ignores a click; Reply is a button.
+    // Reply is a button. The thread's box opens on a focus event, which Chrome
+    // withholds while the side panel has focus, so call the box's own focus().
     if (commentId) opener().click();
-    else opener().focus();
+    else composer().focus();
     editor = await waitFor(openEditor, 4000);
   }
   if (!editor)

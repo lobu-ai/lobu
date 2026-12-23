@@ -22,8 +22,9 @@ const box = (attributes: string, text = "") => `
   </comment-composer-host>`;
 
 /**
- * A Reddit thread behind a page activation. As on Reddit, the thread's box
- * opens on focus, a reply box on click, and a paste adds a paragraph per line.
+ * A Reddit thread behind a page activation, opened from the side panel: the
+ * page is not focused, so Chrome delivers no focus events and only the box's own
+ * focus() opens it. A reply box opens on click; a paste adds a paragraph per line.
  */
 function thread(html: string) {
   const dom = new JSDOM(html, { url: threadUrl, runScripts: "outside-only" });
@@ -51,11 +52,10 @@ function thread(html: string) {
     row.insertAdjacentHTML("beforeend", box('parent-id="t1_def456"'));
     row.querySelector("faceplate-form")!.removeAttribute("hidden");
   });
-  document.addEventListener("focusin", (event: Event) => {
-    const target = event.target as HTMLElement;
-    if (target.dataset.testid === "trigger-button")
-      target.nextElementSibling!.removeAttribute("hidden");
-  });
+  window.HTMLElement.prototype.focus = function () {
+    if (this.localName === "comment-composer-host")
+      this.querySelector("faceplate-form")!.removeAttribute("hidden");
+  };
   document.addEventListener("paste", (event: any) => {
     event.target.innerHTML = event.clipboardData
       .getData("text/plain")
