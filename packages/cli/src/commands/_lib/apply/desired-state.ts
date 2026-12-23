@@ -1396,7 +1396,8 @@ export async function loadProjectConfig(
     pathToFileURL(configPath).href,
     // Validation must not populate node_modules/.cache/jiti. `lobu run` loads
     // the config again after each save, so a module kept in memory from the
-    // first load would re-apply the old config over the edit.
+    // first load would re-apply the old config over the edit. This covers .ts
+    // and .js; Node still caches imported .json, .cjs and .mjs files.
     { alias, fsCache: false, moduleCache: false }
   );
   let project: unknown;
