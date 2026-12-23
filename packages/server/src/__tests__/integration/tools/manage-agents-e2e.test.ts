@@ -43,6 +43,7 @@ import { executeTool, toToolContext } from "../../../tools/execute";
 import { buildAgentsNamespace } from "../../../sandbox/namespaces/agents";
 import { buildCatalogNamespace } from "../../../sandbox/namespaces/catalog";
 import { initWorkspaceProvider } from "../../../workspace";
+import { expectHeldWithItsNotification } from "../../setup/held-approval";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	addUserToOrganization,
@@ -770,6 +771,31 @@ describe("manage_agents — builder gate e2e", () => {
 			SELECT name FROM agents WHERE organization_id = ${orgId} AND id = 'legacy-bot'
 		`;
 		expect(nameRows[0]?.name).toBe("Human Name");
+	});
+
+	it("the proposing agent, and no other agent, can withdraw its held change", async () => {
+		const pending = (await executeTool(
+			"manage_agents",
+			{ action: "create", agent_id: "withdrawn-bot", name: "Withdrawn Bot" },
+			TEST_ENV,
+			agentCtx,
+		)) as PendingApproval;
+		expect(pending.status).toBe("pending_approval");
+		const cancelAs = (ctx: AuthContext) =>
+			executeTool("manage_operations", { action: "cancel", run_id: pending.run_id }, TEST_ENV, ctx);
+		const other = await createTestAgent({ organizationId: orgId, ownerUserId: ownerId });
+		expect(await cancelAs({ ...agentCtx, agentId: other.agentId })).toHaveProperty("error");
+		expect(await cancelAs(agentCtx)).toMatchObject({ action: "cancel", cancelled: true });
+		const [run] = await getTestDb()`
+			SELECT status, approval_status FROM runs WHERE id = ${pending.run_id} AND organization_id = ${orgId}
+		`;
+		expect(run).toEqual({ status: "cancelled", approval_status: "withdrawn" });
+	});
+
+	it("holds a change only together with its approval notification", async () => {
+		await expectHeldWithItsNotification(orgId, () =>
+			executeTool("manage_agents", { action: "create", agent_id: "noticed-bot", name: "Noticed Bot" }, TEST_ENV, agentCtx),
+		);
 	});
 
 	it("agent delete is denied outright (a human must delete an agent)", async () => {

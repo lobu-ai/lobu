@@ -60,7 +60,6 @@ import {
 } from '../../utils/relationship-validation';
 import { measureColumns } from '../../utils/infer-measures';
 import type { Env } from '../../index';
-import logger from '../../utils/logger';
 import { insertEvent } from '../../utils/insert-event';
 import {
   ApprovalKind,
@@ -719,7 +718,11 @@ async function governEntitySchemaMutation(
   }
   const sql = getDb();
   const initiator = resolveRunInitiator(ctx);
+  // Read before the transaction: these use their own connections, and a held
+  // mutation commits its notification with the run and card.
   const { ownerSlug, baseUrl } = await getOrgUrlContext(ctx);
+  const chatOrigin = await resolveApprovalChatOrigin(ctx);
+  const actionOrigin = await resolveActionOrigin(ctx);
   const outcome = await sql.begin(async (tx) => {
     await lockIdentityOrganization(tx, ctx.organizationId);
     // Config audit rows and pending runs both reference the organization. Claim
@@ -824,12 +827,28 @@ async function governEntitySchemaMutation(
       },
       { sql: tx }
     );
+    const approvalUrl = buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl);
+    const eventId = Number(event.id);
+    await notifyActionApprovalNeeded({
+      orgId: ctx.organizationId,
+      runId,
+      actionKey: MANAGE_ENTITY_SCHEMA_ACTION_KEY,
+      connectionName: label,
+      eventId,
+      approvalUrl,
+      connectionId: chatOrigin.connectionId,
+      channelId: chatOrigin.channelId,
+      teamId: chatOrigin.teamId,
+      requesterUserId: ctx.userId,
+      mcpActivity: currentMcpActivityAttribution(ctx),
+      actionOrigin,
+    }, tx);
     return {
       kind: 'pending' as const,
       runId,
-      eventId: Number(event.id),
+      eventId,
+      approvalUrl,
       proposal,
-      label,
     };
   });
 
@@ -843,25 +862,7 @@ async function governEntitySchemaMutation(
     };
   }
 
-  const { runId, eventId, proposal, label } = outcome;
-
-  const approvalUrl = buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl);
-  const chatOrigin = await resolveApprovalChatOrigin(ctx);
-  const actionOrigin = await resolveActionOrigin(ctx);
-  notifyActionApprovalNeeded({
-    orgId: ctx.organizationId,
-    runId,
-    actionKey: MANAGE_ENTITY_SCHEMA_ACTION_KEY,
-    connectionName: label,
-    eventId,
-    approvalUrl,
-    connectionId: chatOrigin.connectionId,
-    channelId: chatOrigin.channelId,
-    teamId: chatOrigin.teamId,
-    requesterUserId: ctx.userId,
-    mcpActivity: currentMcpActivityAttribution(ctx),
-    actionOrigin,
-  }).catch((error) => logger.error(error, 'Failed to send entity schema approval notification'));
+  const { runId, eventId, approvalUrl, proposal } = outcome;
 
   return {
     schema_type: proposal.schema_type,

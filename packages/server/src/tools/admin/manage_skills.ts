@@ -65,7 +65,6 @@ import { ApprovalKind, approvalContext, normalApprovalImpact } from '../../utils
 import { redactConfigState } from '../../utils/config-redaction';
 import { ToolUserError } from '../../utils/errors';
 import { insertEvent } from '../../utils/insert-event';
-import logger from '../../utils/logger';
 import { requireOrgReadAccess, requireOrgWriteAccess } from '../../utils/organization-access';
 import { lockOrganizationForRelationshipClaims } from '../../utils/relationship-claims';
 import { buildResourcePermalink } from '../../utils/url-builder';
@@ -244,8 +243,9 @@ async function governSkillWrite(args: WriteArgs, ctx: ToolContext): Promise<Mana
 
 /**
  * Hold a write for human approval: a pending `runs` row plus its approval
- * card, committed together. The write is checked first (existence, revision,
- * name) so a request that could never apply fails now, not after a review.
+ * card, inbox rows and delivery task, committed together. The write is checked
+ * first (existence, revision, name) so a request that could never apply fails
+ * now, not after a review.
  */
 async function queueSkillWriteForApproval(
   proposal: ManageSkillsProposal,
@@ -254,6 +254,9 @@ async function queueSkillWriteForApproval(
   const sql = getDb();
   const initiator = resolveRunInitiator(ctx);
   const label = `Skill: ${describeManageSkillsProposal(proposal)}`;
+  const { ownerSlug, baseUrl } = await getOrgUrlContext(ctx);
+  const chatOrigin = await resolveApprovalChatOrigin(ctx);
+  const actionOrigin = await resolveActionOrigin(ctx);
   const { runId, eventId } = await sql.begin(async (tx) => {
     await lockOrganizationForRelationshipClaims(tx, ctx.organizationId);
     const current = await checkSkillWrite(tx, ctx.organizationId, proposal.write, { lock: false });
@@ -306,27 +309,23 @@ async function queueSkillWriteForApproval(
       },
       { sql: tx },
     );
-    return { runId, eventId: Number(event.id) };
+    const eventId = Number(event.id);
+    await notifyActionApprovalNeeded({
+      orgId: ctx.organizationId,
+      runId,
+      actionKey: MANAGE_SKILLS_ACTION_KEY,
+      connectionName: label,
+      eventId,
+      approvalUrl: buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl),
+      connectionId: chatOrigin.connectionId,
+      channelId: chatOrigin.channelId,
+      teamId: chatOrigin.teamId,
+      requesterUserId: ctx.userId ?? null,
+      mcpActivity: currentMcpActivityAttribution(ctx),
+      actionOrigin,
+    }, tx);
+    return { runId, eventId };
   });
-
-  const { ownerSlug, baseUrl } = await getOrgUrlContext(ctx);
-  const approvalUrl = buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl);
-  const chatOrigin = await resolveApprovalChatOrigin(ctx);
-  const actionOrigin = await resolveActionOrigin(ctx);
-  notifyActionApprovalNeeded({
-    orgId: ctx.organizationId,
-    runId,
-    actionKey: MANAGE_SKILLS_ACTION_KEY,
-    connectionName: label,
-    eventId,
-    approvalUrl,
-    connectionId: chatOrigin.connectionId,
-    channelId: chatOrigin.channelId,
-    teamId: chatOrigin.teamId,
-    requesterUserId: ctx.userId ?? null,
-    mcpActivity: currentMcpActivityAttribution(ctx),
-    actionOrigin,
-  }).catch((error) => logger.error(error, 'Failed to send manage_skills approval notification'));
 
   return {
     status: 'pending_approval',

@@ -33,7 +33,7 @@ import {
   type ManageAutomationsProposal,
   type ManageAutomationsResult,
 } from '@lobu/core/contracts/tools/manage-automations';
-import { resolveActingPrincipal, resolveWritePolicyDecision } from '../../authz/entity-policy';
+import { type ActingPrincipal, resolveActingPrincipal, resolveWritePolicyDecision } from '../../authz/entity-policy';
 import { createDbClientFromEnv, getDb, withSessionAdvisoryLock } from '../../db/client';
 import type { Env } from '../../index';
 import {
@@ -50,7 +50,6 @@ import {
   highApprovalImpact,
   normalApprovalImpact,
 } from '../../utils/approval-context';
-import logger from '../../utils/logger';
 import { buildResourcePermalink } from '../../utils/url-builder';
 import { parsePositiveIntegerId, ToolUserError } from '../../utils/errors';
 import {
@@ -705,12 +704,13 @@ function buildAutomationApprovalInputSchema(fields: Record<string, unknown>): Re
  * {@link applyManageAutomationsProposal}.
  *
  * `acting` is the principal resolved at gate time (same seam as the foreign-
- * owner check) and is persisted on the proposal so apply can re-validate.
+ * owner check) and is persisted on the proposal so apply can re-validate, and
+ * on the run so operations.cancel recognizes the proposer.
  */
 async function queueAutomationWriteForApproval(
   args: ManageAutomationsArgs,
   ctx: ToolContext,
-  acting: { actingAgentId: string | null; actingAutomationId: string | null }
+  acting: { actingAgentId: string | null; actingAutomationId: string | null; principal: ActingPrincipal }
 ): Promise<ManageAutomationsResult> {
   const proposal = buildAutomationProposal(args, acting);
   if (args.action !== 'create' && args.action !== 'create_from_version') {
@@ -753,15 +753,19 @@ async function queueAutomationWriteForApproval(
   // nested proposal in metadata for the apply path / history replay.
   const displayInput = pickAutomationApprovalDisplayFields(args);
   const inputSchema = buildAutomationApprovalInputSchema(displayInput);
-  // Atomic: the pending run and its approval card commit together. If the card
-  // INSERT fails, the run must not exist — otherwise the proposal is durably
-  // pending but the events-only approval surface shows nothing (the #2033
-  // divergence, same as the connector queue path).
+  const { ownerSlug, baseUrl } = await getOrgUrlContext(ctx);
+  // At most one chat destination — see resolveApprovalChatOrigin.
+  const chatOrigin = await resolveApprovalChatOrigin(ctx);
+  const actionOrigin = await resolveActionOrigin(ctx);
+  // Atomic: the pending run, its approval card, the inbox rows and the delivery
+  // task commit together. A failure leaves no proposal at all, never one that
+  // is durably pending with nobody told about it.
   const { runId, eventId } = await sql.begin(async (tx) => {
     const inserted = await tx`
       INSERT INTO runs (
         organization_id, run_type, action_key, action_input,
         created_by_user_id, initiator_kind, initiator_ref,
+        policy_principal_kind, policy_principal_id,
         approval_status, status, created_at
       ) VALUES (
         ${ctx.organizationId}, 'internal', ${MANAGE_AUTOMATIONS_ACTION_KEY},
@@ -769,6 +773,7 @@ async function queueAutomationWriteForApproval(
         ${initiatorColumns.createdByUserId},
         ${initiatorColumns.initiatorKind},
         ${tx.json(initiatorColumns.initiatorRef)},
+        ${acting.principal.kind}, ${acting.principal.id},
         'pending', 'pending', current_timestamp
       )
       RETURNING id
@@ -816,31 +821,25 @@ async function queueAutomationWriteForApproval(
       },
       { sql: tx },
     );
-    return { runId, eventId: Number(event.id) };
+    const eventId = Number(event.id);
+    // The approval run is the review subject, including creation before an
+    // Automation exists. Event cards and peek reuse the same native review.
+    await notifyActionApprovalNeeded({
+      orgId: ctx.organizationId,
+      runId,
+      actionKey: MANAGE_AUTOMATIONS_ACTION_KEY,
+      connectionName: label,
+      eventId,
+      approvalUrl: buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl),
+      connectionId: chatOrigin.connectionId,
+      channelId: chatOrigin.channelId,
+      teamId: chatOrigin.teamId,
+      requesterUserId: ctx.userId ?? null,
+      mcpActivity: currentMcpActivityAttribution(ctx),
+      actionOrigin,
+    }, tx);
+    return { runId, eventId };
   });
-
-  const { ownerSlug, baseUrl } = await getOrgUrlContext(ctx);
-  // The approval run is the review subject, including creation before an
-  // Automation exists. Event cards and peek reuse the same native review.
-  const approvalUrl = buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl);
-
-  // At most one chat destination — see resolveApprovalChatOrigin.
-  const chatOrigin = await resolveApprovalChatOrigin(ctx);
-  const actionOrigin = await resolveActionOrigin(ctx);
-  notifyActionApprovalNeeded({
-    orgId: ctx.organizationId,
-    runId,
-    actionKey: MANAGE_AUTOMATIONS_ACTION_KEY,
-    connectionName: label,
-    eventId,
-    approvalUrl,
-    connectionId: chatOrigin.connectionId,
-    channelId: chatOrigin.channelId,
-    teamId: chatOrigin.teamId,
-    requesterUserId: ctx.userId ?? null,
-    mcpActivity: currentMcpActivityAttribution(ctx),
-    actionOrigin,
-  }).catch((error) => logger.error(error, 'Failed to send manage_automations approval notification'));
 
   return {
     action: args.action as
@@ -1105,6 +1104,7 @@ async function gateAutomationWrite(
     return queueAutomationWriteForApproval(args, ctx, {
       actingAgentId,
       actingAutomationId,
+      principal: actor,
     });
   }
   throw new ToolUserError(

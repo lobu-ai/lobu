@@ -87,7 +87,6 @@ import {
   highApprovalImpact,
   normalApprovalImpact,
 } from '../../utils/approval-context';
-import logger from '../../utils/logger';
 import { buildResourcePermalink } from '../../utils/url-builder';
 import { ToolUserError } from '../../utils/errors';
 import { requireOrgReadAccess, requireOrgWriteAccess } from '../../utils/organization-access';
@@ -615,11 +614,14 @@ function buildProposal(args: WriteArgs): ManageAgentsProposal {
  * `interaction_type='approval'` event holding the proposed change AND the
  * current agent row (for the frontend diff). The mutation is applied later by
  * manage_operations' approve handler via {@link applyManageAgentsProposal}.
+ * `actor` is the principal the gate decided for; stamped on the run so
+ * operations.cancel recognizes the proposer.
  */
 async function queueWriteForApproval(
   args: WriteArgs,
   ctx: ToolContext,
-  env: Env
+  env: Env,
+  actor: ActingPrincipal
 ): Promise<ManageAgentsResult> {
   const proposal = buildProposal(args);
   // create needs an owner to attribute the new agent to — fail at request time
@@ -651,10 +653,13 @@ async function queueWriteForApproval(
 
   const initiatorColumns = resolveRunInitiator(ctx);
   const label = actionLabel(proposal.action, proposal.agent_id);
-  // Atomic: the pending run and its approval card commit together. If the card
-  // INSERT fails, the run must not exist — otherwise the proposal is durably
-  // pending but the events-only approval surface shows nothing (the #2033
-  // divergence, same as the connector queue path).
+  const { ownerSlug, baseUrl } = await getOrgUrlContext(ctx);
+  // At most one chat destination — see resolveApprovalChatOrigin.
+  const chatOrigin = await resolveApprovalChatOrigin(ctx);
+  const actionOrigin = await resolveActionOrigin(ctx);
+  // Atomic: the pending run, its approval card, the inbox rows and the delivery
+  // task commit together. A failure leaves no proposal at all, never one that
+  // is durably pending with nobody told about it.
   const { runId, eventId } = await orgContext.run({ organizationId: ctx.organizationId }, () => sql.begin(async (tx) => {
     if (proposal.action === 'update' && current) {
       // Capture the pre-image of every field and setting this update touches,
@@ -709,6 +714,7 @@ async function queueWriteForApproval(
       INSERT INTO runs (
         organization_id, run_type, action_key, action_input,
         created_by_user_id, initiator_kind, initiator_ref,
+        policy_principal_kind, policy_principal_id,
         approval_status, status, created_at
       ) VALUES (
         ${ctx.organizationId}, 'internal', ${MANAGE_AGENTS_ACTION_KEY},
@@ -716,6 +722,7 @@ async function queueWriteForApproval(
         ${initiatorColumns.createdByUserId},
         ${initiatorColumns.initiatorKind},
         ${tx.json(initiatorColumns.initiatorRef)},
+        ${actor.kind}, ${actor.id},
         'pending', 'pending', current_timestamp
       )
       RETURNING id
@@ -759,34 +766,26 @@ async function queueWriteForApproval(
       },
       { sql: tx },
     );
-    return { runId, eventId: Number(event.id) };
+    const eventId = Number(event.id);
+    // One run-scoped review for creation, updates and deletion. The event/peek
+    // renders the held proposal and its decision controls without depending on
+    // an existing resource's editable settings page.
+    await notifyActionApprovalNeeded({
+      orgId: ctx.organizationId,
+      runId,
+      actionKey: MANAGE_AGENTS_ACTION_KEY,
+      connectionName: label,
+      eventId,
+      approvalUrl: buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl),
+      connectionId: chatOrigin.connectionId,
+      channelId: chatOrigin.channelId,
+      teamId: chatOrigin.teamId,
+      requesterUserId: ctx.userId ?? null,
+      mcpActivity: currentMcpActivityAttribution(ctx),
+      actionOrigin,
+    }, tx);
+    return { runId, eventId };
   }));
-
-  const { ownerSlug, baseUrl } = await getOrgUrlContext(ctx);
-  // One run-scoped review for creation, updates and deletion. The event/peek
-  // renders the held proposal and its decision controls without depending on
-  // an existing resource's editable settings page.
-  const approvalUrl = buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl);
-
-  // At most one chat destination — see resolveApprovalChatOrigin.
-  const chatOrigin = await resolveApprovalChatOrigin(ctx);
-  const actionOrigin = await resolveActionOrigin(ctx);
-  notifyActionApprovalNeeded({
-    orgId: ctx.organizationId,
-    runId,
-    actionKey: MANAGE_AGENTS_ACTION_KEY,
-    connectionName: label,
-    eventId,
-    approvalUrl,
-    connectionId: chatOrigin.connectionId,
-    channelId: chatOrigin.channelId,
-    teamId: chatOrigin.teamId,
-    requesterUserId: ctx.userId ?? null,
-    mcpActivity: currentMcpActivityAttribution(ctx),
-    actionOrigin,
-  }).catch((error) =>
-    logger.error(error, 'Failed to send manage_agents approval notification')
-  );
 
   return {
     action: proposal.action,
@@ -907,7 +906,7 @@ async function dispatchAgentWrite(
     );
   }
   if (decision === 'require_approval') {
-    return queueWriteForApproval(args, ctx, env);
+    return queueWriteForApproval(args, ctx, env, actor);
   }
   // allow → apply immediately (validate the proposal first so an immediate apply
   // enforces the same required-field checks the queued path does).
