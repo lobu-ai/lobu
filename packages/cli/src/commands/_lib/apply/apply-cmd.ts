@@ -44,6 +44,8 @@ import {
   validateConnectionAgainstConnector,
 } from "./desired-state.js";
 import {
+  automationCreatePayload,
+  automationPayload,
   buildUpdatePayload,
   computeDiff,
   type DiffPlan,
@@ -74,7 +76,6 @@ import {
   renderProgress,
 } from "./render.js";
 import {
-  automationExecutionConfig,
   declaredConnectorKeys,
   isRecord,
   referencedConnectorKeys,
@@ -1072,28 +1073,17 @@ export async function executePlan(
       const w = row.desired;
       let automationId: string | undefined;
       if (row.verb === "create") {
+        const nonEmpty = <T>(list: T[] | undefined) =>
+          list?.length ? list : undefined;
         const created = await ctx.client.createAutomation({
           slug: w.slug,
-          agentId: w.agent,
-          name: w.name,
-          description: w.description,
-          prompt: w.prompt,
-          ...(w.skills?.length ? { skills: w.skills } : {}),
-          ...(w.reactionScript
-            ? { reaction_script: w.reactionScript.sourceCode }
-            : {}),
-          triggers: w.triggers,
-          sources: w.sources,
-          reactions_guidance: w.reactionsGuidance,
-          device_worker_id: w.deviceWorkerId,
-          min_cooldown_seconds: w.minCooldownSeconds,
-          tags: w.tags,
-          agent_kind: w.agentKind,
-          execution_config:
-            w.executionConfig !== undefined || w.model !== undefined
-              ? automationExecutionConfig(w.model, undefined, w.executionConfig)
-              : undefined,
+          ...automationCreatePayload(w),
+          // The server applies its default to a list or outputs it was not sent.
+          skills: nonEmpty(w.skills),
+          sources: nonEmpty(w.sources),
+          tags: nonEmpty(w.tags),
           outputs: w.outputs,
+          reaction_script: w.reactionScript?.sourceCode,
         });
         automationId = created.automation_id;
       } else if (row.verb === "update") {
@@ -1136,34 +1126,7 @@ export async function executePlan(
         if (scalarForUpdate.length > 0) {
           await ctx.client.updateAutomation({
             automation_id: automationId,
-            ...(scalarForUpdate.includes("triggers")
-              ? { triggers: w.triggers ?? [] }
-              : {}),
-            ...(scalarForUpdate.includes("managed_agent_id")
-              ? { managed_agent_id: w.agent }
-              : {}),
-            ...(scalarForUpdate.includes("device_worker_id")
-              ? { device_worker_id: w.deviceWorkerId ?? null }
-              : {}),
-            ...(scalarForUpdate.includes("min_cooldown_seconds") &&
-            w.minCooldownSeconds !== undefined
-              ? { min_cooldown_seconds: w.minCooldownSeconds }
-              : {}),
-            ...(scalarForUpdate.includes("tags") && w.tags
-              ? { tags: w.tags }
-              : {}),
-            ...(scalarForUpdate.includes("agent_kind")
-              ? { agent_kind: w.agentKind ?? null }
-              : {}),
-            ...(scalarForUpdate.includes("execution_config")
-              ? {
-                  execution_config: automationExecutionConfig(
-                    w.model,
-                    remote?.execution_config,
-                    w.executionConfig
-                  ),
-                }
-              : {}),
+            ...automationPayload(scalarForUpdate, w, remote),
           });
         }
         // b2) Explicit module removal follows scalar updates so the remaining
@@ -1181,27 +1144,13 @@ export async function executePlan(
         if (row.versionBoundFields && row.versionBoundFields.length > 0) {
           await ctx.client.createAutomationVersion({
             automation_id: automationId,
-            ...(versionBound.has("name") && w.name !== undefined
-              ? { name: w.name }
-              : {}),
-            ...(versionBound.has("description")
-              ? { description: w.description ?? "" }
-              : {}),
-            ...(versionBound.has("prompt") ? { prompt: w.prompt } : {}),
-            ...(versionBound.has("skills") ? { skills: w.skills ?? [] } : {}),
-            ...(versionBound.has("sources") && w.sources !== undefined
-              ? { sources: w.sources }
-              : {}),
-            ...(versionBound.has("reactions_guidance") &&
-            w.reactionsGuidance !== undefined
-              ? { reactions_guidance: w.reactionsGuidance }
-              : {}),
-            ...(versionBound.has("outputs")
-              ? { outputs: w.outputs ?? null }
-              : {}),
-            ...(triggersWithVersionChange
-              ? { triggers: w.triggers ?? [] }
-              : {}),
+            ...automationPayload(
+              [
+                ...versionBound,
+                ...(triggersWithVersionChange ? ["triggers"] : []),
+              ],
+              w
+            ),
           });
         }
       }

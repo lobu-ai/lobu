@@ -179,10 +179,10 @@ export interface DesiredAutomation {
 }
 
 /** Apply-internal trigger form; `connectionSlug` is resolved before mutation. */
-export type DesiredAutomationEventTrigger = AutomationEventTrigger & {
+type DesiredAutomationEventTrigger = AutomationEventTrigger & {
   connectionSlug?: string;
 };
-export type DesiredAutomationTrigger =
+type DesiredAutomationTrigger =
   | DesiredAutomationEventTrigger
   | AutomationWorkspaceEventTrigger
   | AutomationScheduleTrigger;

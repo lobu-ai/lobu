@@ -41,6 +41,7 @@ import type {
   RemoteRelationshipType,
 } from "../apply/client.js";
 import { resolveApplyClient } from "../apply/client.js";
+import type { AutomationField } from "../apply/diff.js";
 
 interface InitFromOrgOptions {
   /** Target directory to scaffold into (must be empty / not a Lobu project). */
@@ -533,64 +534,69 @@ function emitAutomation(
   const agentRef = w.managed_agent_id
     ? agentHandles.get(w.managed_agent_id)
     : undefined;
-  const fields: string[] = [];
-  if (w.managed_agent_id) {
-    fields.push(`agent: ${agentRef ?? str(w.managed_agent_id)}`);
-  }
-  fields.push(`slug: ${str(w.slug)}`);
-  if (w.name) fields.push(`name: ${str(w.name)}`);
-  if (w.description) fields.push(`description: ${str(w.description)}`);
-  if (w.triggers?.length) {
-    const triggers = w.triggers.map((trigger) => {
-      if (
-        trigger.kind !== "event" ||
-        trigger.source === "workspace" ||
-        trigger.connection_id == null
-      ) {
-        return trigger;
-      }
-      const connectionHandle = connectionHandlesById.get(trigger.connection_id);
-      if (!connectionHandle) return trigger;
-      const rest = { ...trigger };
-      delete rest.connection_id;
-      return { ...rest, connection: tsExpression(connectionHandle) };
-    });
-    fields.push(`triggers: ${emitValue(triggers, 1)}`);
-  }
-  // Emit the author-facing prompt verbatim and preserve the pinned skill names.
-  // generateProject warns when the library flags a frozen copy, because the
-  // next apply then re-freezes the library's current body.
-  if (w.prompt?.trim()) fields.push(`prompt: ${str(w.prompt)}`);
-  if (w.skills?.length) {
-    fields.push(`skills: [${w.skills.map((s) => str(s.name)).join(", ")}]`);
-  }
-  if (w.outputs) {
-    fields.push(`outputs: ${emitValue(w.outputs, 1)}`);
-  }
-  if (w.sources?.length) {
-    const sourceObj = Object.fromEntries(
-      w.sources.map((s) => [
-        s.name,
-        s.context ? { query: s.query, context: true } : s.query,
-      ])
-    );
-    fields.push(`sources: ${emitValue(sourceObj, 1)}`);
-  }
-  if (
-    w.min_cooldown_seconds !== undefined &&
-    w.min_cooldown_seconds !== null &&
-    w.min_cooldown_seconds !== 0
-  ) {
-    fields.push(`minCooldownSeconds: ${w.min_cooldown_seconds}`);
-  }
-  if (w.tags?.length) fields.push(`tags: ${emitValue(w.tags, 1)}`);
-  if (w.reactions_guidance) {
-    fields.push(`reactionsGuidance: ${str(w.reactions_guidance)}`);
-  }
-  if (w.agent_kind) fields.push(`agentKind: ${str(w.agent_kind)}`);
-  if (w.execution_config && declarableExecutionConfig(w)) {
-    fields.push(`executionConfig: ${emitValue(w.execution_config, 1)}`);
-  }
+  const triggers = w.triggers?.map((trigger) => {
+    if (
+      trigger.kind !== "event" ||
+      trigger.source === "workspace" ||
+      trigger.connection_id == null
+    ) {
+      return trigger;
+    }
+    const connectionHandle = connectionHandlesById.get(trigger.connection_id);
+    if (!connectionHandle) return trigger;
+    const rest = { ...trigger };
+    delete rest.connection_id;
+    return { ...rest, connection: tsExpression(connectionHandle) };
+  });
+  // One entry per field `lobu apply` manages, so adding a field there does not
+  // compile until it is exported here. `undefined` leaves the field out.
+  const source: Record<AutomationField | "slug", string | undefined> = {
+    agent: w.managed_agent_id
+      ? (agentRef ?? str(w.managed_agent_id))
+      : undefined,
+    slug: str(w.slug),
+    name: w.name ? str(w.name) : undefined,
+    description: w.description ? str(w.description) : undefined,
+    triggers: triggers?.length ? emitValue(triggers, 1) : undefined,
+    // Emit the author-facing prompt verbatim and preserve the pinned skill names.
+    // generateProject warns when the library flags a frozen copy, because the
+    // next apply then re-freezes the library's current body.
+    prompt: w.prompt?.trim() ? str(w.prompt) : undefined,
+    skills: w.skills?.length
+      ? `[${w.skills.map((s) => str(s.name)).join(", ")}]`
+      : undefined,
+    outputs: w.outputs ? emitValue(w.outputs, 1) : undefined,
+    sources: w.sources?.length
+      ? emitValue(
+          Object.fromEntries(
+            w.sources.map((s) => [
+              s.name,
+              s.context ? { query: s.query, context: true } : s.query,
+            ])
+          ),
+          1
+        )
+      : undefined,
+    minCooldownSeconds: w.min_cooldown_seconds
+      ? String(w.min_cooldown_seconds)
+      : undefined,
+    tags: w.tags?.length ? emitValue(w.tags, 1) : undefined,
+    reactionsGuidance: w.reactions_guidance
+      ? str(w.reactions_guidance)
+      : undefined,
+    agentKind: w.agent_kind ? str(w.agent_kind) : undefined,
+    executionConfig:
+      w.execution_config && declarableExecutionConfig(w)
+        ? emitValue(w.execution_config, 1)
+        : undefined,
+    // Carried by executionConfig; declaring both is an error.
+    model: undefined,
+    // Names one machine; see automationSettingsNotExported.
+    deviceWorkerId: undefined,
+  };
+  const fields = Object.entries(source).flatMap(([field, value]) =>
+    value === undefined ? [] : [`${field}: ${value}`]
+  );
 
   let reactionFile: { relPath: string; body: string } | undefined;
   if (reactionScript) {
