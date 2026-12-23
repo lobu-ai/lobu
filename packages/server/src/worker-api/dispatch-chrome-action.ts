@@ -67,6 +67,10 @@ import {
 /** Live unique index: one chrome connection per (org, device_worker) pin. */
 const CHROME_DEVICE_PIN_UNIQUE = 'idx_connections_org_connector_device_live';
 
+/** How often, and for how long, an account probe is repeated once its unloaded page is in view. Leaves a 30 s read time to finish. */
+const PROBE_RELOAD_POLL_MS = 1_000;
+const PROBE_RELOAD_WAIT_MS = 8_000;
+
 /**
  * In-process rebind mutex on globalThis so duplicate module evaluations
  * (bun test / vitest path variants) still share one lock map.
@@ -910,16 +914,30 @@ export async function dispatchChromeActionToExtension(params: {
     const tabId = nav.output?.tab_id;
     if (typeof tabId !== 'number') return { status: 'failed', error_message: 'Browser account probe did not return a tab.' };
     // Setup is interactive: the user needs to see the provider's sign-in page.
-    // Source reads and draft checks use the same probe without taking focus.
+    // Source reads and draft checks start the same probe without taking focus.
     if (parent.action_key === BROWSER_VERIFY_OPERATION) {
       const focused = await probeStep('focus_tab', { tab_id: tabId, draw_attention: true });
       if (focused.status !== 'completed') return focused;
     }
-    const evaluated: ChromeActionDispatchResult = selectedAccountId !== undefined && tabId === sourceTab?.tab_id
+    const readIdentity = () => probeStep('evaluate', { tab_id: tabId, expression: probe.expression, await_promise: true });
+    let evaluated: ChromeActionDispatchResult = selectedAccountId !== undefined && tabId === sourceTab?.tab_id
       ? { status: 'completed', output: { value: { accountId: selectedAccountId } } }
-      : await probeStep('evaluate', { tab_id: tabId, expression: probe.expression, await_promise: true });
+      : await readIdentity();
+    let interruption = browserPageInterruption(evaluated.output?.value);
+    // A site may first serve a page that only finishes loading in view. Show the
+    // tab the host opened for this probe and read it again. A page visit keeps
+    // the user's own tab in front.
+    if (interruption?.reason === 'loading_failure' && !leasedTab && !sourceTab && parent.activation_kind !== 'page_visit') {
+      const shown = await probeStep('focus_tab', { tab_id: tabId, draw_attention: false });
+      if (shown.status !== 'completed') return shown;
+      const deadline = Date.now() + PROBE_RELOAD_WAIT_MS;
+      while (interruption?.reason === 'loading_failure' && Date.now() < deadline && !abortSignal?.aborted) {
+        await new Promise(resolve => setTimeout(resolve, PROBE_RELOAD_POLL_MS));
+        evaluated = await readIdentity();
+        interruption = browserPageInterruption(evaluated.output?.value);
+      }
+    }
     if (evaluated.status !== 'completed') return evaluated;
-    const interruption = browserPageInterruption(evaluated.output?.value);
     if (interruption) return { status: 'failed', interruption, error_message: interruption.message };
     const identity = evaluated.output?.value as { accountId?: unknown; displayName?: unknown } | null;
     const accountId = typeof identity?.accountId === 'string' ? identity.accountId.trim() : '';

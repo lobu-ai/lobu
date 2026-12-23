@@ -9,8 +9,9 @@ export async function tiktokPage(command, args = {}) {
 		}
 	};
 	assertNoChallenge();
+	const appData = () => document.querySelector("#__UNIVERSAL_DATA_FOR_REHYDRATION__");
 	const scope = () => {
-		const script = document.querySelector("#__UNIVERSAL_DATA_FOR_REHYDRATION__");
+		const script = appData();
 		return script ? JSON.parse(script.textContent).__DEFAULT_SCOPE__ || {} : {};
 	};
 	const identity = () => {
@@ -28,8 +29,16 @@ export async function tiktokPage(command, args = {}) {
 		interrupt("loading_failure", "TikTok page did not expose the requested content");
 	};
 	if (command === "identity") {
-		try { return await wait(identity); } catch (error) {
-			if (error.browser_interruption !== "loading_failure") throw error;
+		// TikTok sometimes serves an automatic browser check first. It has none of
+		// the app's data, stalls in a hidden tab and replaces itself when it passes.
+		// Report it at once, never as signed out, so the host can show the tab.
+		try {
+			return await wait(() => {
+				if (document.readyState === "complete" && !appData()) interrupt("loading_failure", "TikTok did not finish loading");
+				return identity();
+			});
+		} catch (error) {
+			if (error.browser_interruption !== "loading_failure" || !appData()) throw error;
 			return null;
 		}
 	}
