@@ -26,6 +26,45 @@ upgrading. Find them with `list_feeds` (`status: "paused"`) and resume each one
 you want with `update_feed` (`status: "active"`). Re-entering credentials
 through a connect link needs at least one enabled feed on the connection.
 
+## [29.1.0](https://github.com/lobu-ai/lobu/compare/lobu-v29.0.0...lobu-v29.1.0) (2026-12-23)
+
+
+### Features
+
+* **cli:** let reaction and write-rule files import project files and packages ([#5634](https://github.com/lobu-ai/lobu/issues/5634)) ([3fe7b72](https://github.com/lobu-ai/lobu/commit/3fe7b72107d5f928d2e64c91be5ba1f3170748d1))
+* **connectors:** prepare Reddit comments for the user to submit ([#5632](https://github.com/lobu-ai/lobu/issues/5632)) ([8d89a39](https://github.com/lobu-ai/lobu/commit/8d89a39067294a526d9890ccff1071ac7b8df57b))
+* **entities:** enable private links for granted stored and virtual records ([#5603](https://github.com/lobu-ai/lobu/issues/5603)) ([5ba9d25](https://github.com/lobu-ai/lobu/commit/5ba9d2541550d9a8f199f6c51cceb40ff9efe514))
+* **events:** record who and which app created an entity ([#5628](https://github.com/lobu-ai/lobu/issues/5628)) ([c21f7bb](https://github.com/lobu-ai/lobu/commit/c21f7bb2133a035529ad7f16ef7e075ee20da4a6))
+* **lobu-team:** let assistants build on each other's work on a task ([#5620](https://github.com/lobu-ai/lobu/issues/5620)) ([9c9dda3](https://github.com/lobu-ai/lobu/commit/9c9dda3d452f040ca28dc35b26a4a997f7c5d124))
+* **public-pages:** add via-Lobu attribution footer on public pages ([#5610](https://github.com/lobu-ai/lobu/issues/5610)) ([6ba7ce3](https://github.com/lobu-ai/lobu/commit/6ba7ce394f972d3269d3cc5d147d579598980f1e))
+* **seo:** add read-only Google Ads Keyword Planner connector ([#5602](https://github.com/lobu-ai/lobu/issues/5602)) ([aaab2d0](https://github.com/lobu-ai/lobu/commit/aaab2d00c85a26c8e53e69a98c9fa23615304d15))
+* **server:** keep a deleted workspace's data until an operator erases it ([#5621](https://github.com/lobu-ai/lobu/issues/5621)) ([3cba4ec](https://github.com/lobu-ai/lobu/commit/3cba4ec1ecd4bf6febb0403d657be5aafe5a8b4a))
+
+
+### Bug Fixes
+
+* **automations:** resolve window cap ids before joining events ([#5631](https://github.com/lobu-ai/lobu/issues/5631)) ([5f7cf91](https://github.com/lobu-ai/lobu/commit/5f7cf91958e0211dd69922e952263eb08a049879))
+* **automations:** show no next run for archived Automations ([#5625](https://github.com/lobu-ai/lobu/issues/5625)) ([2b268ab](https://github.com/lobu-ai/lobu/commit/2b268abb3e2fbfe10bd4be26494f9eb8eb96e8a8))
+* **cli:** correct doctor's port check, the provider list and first-run guidance ([#5624](https://github.com/lobu-ai/lobu/issues/5624)) ([5faff35](https://github.com/lobu-ai/lobu/commit/5faff358b4514cd14340ea8ce9fd595b28985f3f))
+* **connectors:** fill Reddit comments when the page is not focused ([#5637](https://github.com/lobu-ai/lobu/issues/5637)) ([f903f12](https://github.com/lobu-ai/lobu/commit/f903f12c1d2016697e41db2d9050139368eb333b))
+* **connectors:** fill X and LinkedIn drafts inside the page, in any tab state ([#5639](https://github.com/lobu-ai/lobu/issues/5639)) ([510d4e7](https://github.com/lobu-ai/lobu/commit/510d4e7156961b2b955d0a9934180e7dc12aadee))
+* **connectors:** read LinkedIn's current comments and never click an open box's Comment button ([#5640](https://github.com/lobu-ai/lobu/issues/5640)) ([5f091b1](https://github.com/lobu-ai/lobu/commit/5f091b1ff6b42dbffae64fde8abd2e4d66422bf9))
+* **db:** index the events foreign keys to automations ([#5622](https://github.com/lobu-ai/lobu/issues/5622)) ([d6e6b50](https://github.com/lobu-ai/lobu/commit/d6e6b50f6a5fce43aa7503a2c9ec7fa7316ff7f6))
+* **dev:** bootstrap native BB worktrees without nested worktrees ([#5607](https://github.com/lobu-ai/lobu/issues/5607)) ([fe27eed](https://github.com/lobu-ai/lobu/commit/fe27eede4bf39103a7e850a7ae67f0f765b7af16))
+* **entities:** protect relationship reads and suggest cross-workspace matches ([#5600](https://github.com/lobu-ai/lobu/issues/5600)) ([c47c574](https://github.com/lobu-ai/lobu/commit/c47c574dc7f2b8d6fb29e7782ebd4ac7395e52f4))
+* **entities:** report member delete refusals in a dry run ([#5629](https://github.com/lobu-ai/lobu/issues/5629)) ([74ff7db](https://github.com/lobu-ai/lobu/commit/74ff7dbc7df6ca004f79ee6eddcb0f93e626092a))
+* **linkedin:** accept site-root Connect links and wait for late confirmation dialogs ([#5626](https://github.com/lobu-ai/lobu/issues/5626)) ([8871945](https://github.com/lobu-ai/lobu/commit/887194533cf2dd9419d630a77218b5d40e49d9ee))
+* **lobu-team:** keep user errors low regardless of workspace reach ([#5608](https://github.com/lobu-ai/lobu/issues/5608)) ([029a4cd](https://github.com/lobu-ai/lobu/commit/029a4cde62f425cd9caed46487fdea2a2ceec802))
+* **lobu-team:** report refused DataForSEO searches and resolve redirect links ([#5615](https://github.com/lobu-ai/lobu/issues/5615)) ([1fd4b77](https://github.com/lobu-ai/lobu/commit/1fd4b77876545308c4787cb97bdf30bd56e41f70))
+* **mcp:** keep caller workspaces out of shared connection instructions ([#5614](https://github.com/lobu-ai/lobu/issues/5614)) ([d381318](https://github.com/lobu-ai/lobu/commit/d3813182bfb15d459db56749a124e7863651288c))
+* **notifications:** settle a browser draft once its box is filled ([#5633](https://github.com/lobu-ai/lobu/issues/5633)) ([e8c68ee](https://github.com/lobu-ai/lobu/commit/e8c68ee6a11ee733cae41b08398db74b794aff3e))
+* **notifications:** show which app a draft notice is for ([#5636](https://github.com/lobu-ai/lobu/issues/5636)) ([6ab9367](https://github.com/lobu-ai/lobu/commit/6ab9367f22bdc8563091fa3a042d72a0137dc0f0))
+* **notifications:** withdraw dismissed drafts and settle unopened ones ([#5635](https://github.com/lobu-ai/lobu/issues/5635)) ([d73962f](https://github.com/lobu-ai/lobu/commit/d73962fad06c9a022d827e3313176217d82d6342))
+* **public-pages:** offer search engines only records with their own description ([#5618](https://github.com/lobu-ai/lobu/issues/5618)) ([3c6ac14](https://github.com/lobu-ai/lobu/commit/3c6ac14e8b7065f64b24e2da332881cae5415ea7))
+* **public-pages:** show record facts the way the type schema describes them ([#5617](https://github.com/lobu-ai/lobu/issues/5617)) ([528f3c7](https://github.com/lobu-ai/lobu/commit/528f3c7114f0e37ca65396675bdc5d982379fff4))
+* **server:** remove a workspace's saved credentials when it is deleted ([#5627](https://github.com/lobu-ai/lobu/issues/5627)) ([eace3b1](https://github.com/lobu-ai/lobu/commit/eace3b18d0f9bcc24d796c5ea6a8da2d5115b9a2))
+* **server:** show which workspaces a connection can act in ([#5630](https://github.com/lobu-ai/lobu/issues/5630)) ([b112d0a](https://github.com/lobu-ai/lobu/commit/b112d0a2ffacbdeba2253071ea413d9b8a624d4a))
+
 ## [29.0.0](https://github.com/lobu-ai/lobu/compare/lobu-v28.1.0...lobu-v29.0.0) (2026-12-21)
 
 
