@@ -7,7 +7,7 @@
  * parse is not re-sent.
  */
 
-import { describe, expect, it } from 'bun:test';
+import { afterAll, describe, expect, it, mock } from 'bun:test';
 import { WorkerDecodeError, WorkerHttpError } from '../daemon/client.js';
 import type { ExecutorClient, PollResponse } from '../daemon/client.js';
 import { executeRun } from '../daemon/executor.js';
@@ -19,6 +19,7 @@ import {
   completeSyncOnce,
 } from '../daemon/terminal-delivery.js';
 import { reportTerminalFailure } from '../daemon/terminal-failure.js';
+import * as runtimeModule from '../executor/runtime.js';
 
 type CompletePayload = Parameters<ExecutorClient['completeAction']>[0];
 
@@ -164,11 +165,21 @@ describe('reportTerminalFailure', () => {
 });
 
 describe('sign-in run', () => {
+  // Module mocks are process-wide: another file's runtime may still be installed.
+  const runtime = { ...runtimeModule };
+  afterAll(() => {
+    mock.module('../executor/runtime.js', () => runtime);
+  });
+
   it('never replaces an undelivered success with a failure', async () => {
     const { client, sent } = scriptedClient([new WorkerHttpError(413, '/complete-auth', 'Too Large')]);
     const executor = {
       execute: async () => ({ mode: 'authenticate', auth: { credentials: { session: 'synthetic' } } }),
     };
+    mock.module('../executor/runtime.js', () => ({
+      ...runtime,
+      executeCompiledConnector: executor.execute,
+    }));
 
     const result = await executeRun(
       client,
