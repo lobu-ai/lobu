@@ -34,8 +34,14 @@ export function requiredSdkAccess(metadata: MethodAccessMetadata): Exclude<Metho
 
 export type MethodMetadata = MethodAccessMetadata & {
 	summary: string;
-	/** Exact callable signature when the method shape is easy to misinfer. */
+	/**
+	 * Hand-written signature, for a shape the action schema cannot express (a
+	 * positional id, a method with no action). Every other method's signature is
+	 * printed from its schema; see `sdk-signatures.ts`.
+	 */
 	signature?: string;
+	/** Resolved result type for a printed signature. `unknown` if omitted. */
+	returns?: string;
 	throws?: readonly string[];
 	/** Single-line copy-pasteable snippet. */
 	example?: string;
@@ -93,8 +99,8 @@ export const METHOD_METADATA: Record<string, MethodMetadata> = {
 		summary:
 			"Read complete duplicate components across all live entities and identity claims of one entity type. Page whole components with next_cursor; components over 26 candidates are explicitly withheld. Pages contain at most 199 proposed decisions. Current-state sweep: concurrent changes behind the cursor are reconsidered next sweep. Writes nothing. Each decision links two current group roots using the configured identity relationship; entities.link rechecks evidence and policy.",
 		access: "read",
-		signature:
-			"entities.discoverDuplicates(input: { entity_type: string; limit?: number; cursor?: string }): Promise<{ action: 'discover_duplicates'; candidates_scanned: number; components: Array<{ component_id: number; candidate_count: number; candidate_entity_ids: number[]; oversized: boolean; deferred_candidates: number; decisions: Array<{ from_entity_id: number; to_entity_id: number; relationship_type_slug: string }> }>; next_cursor: string | null }>",
+		returns:
+			"{ action: 'discover_duplicates'; candidates_scanned: number; components: Array<{ component_id: number; candidate_count: number; candidate_entity_ids: number[]; oversized: boolean; deferred_candidates: number; decisions: Array<{ from_entity_id: number; to_entity_id: number; relationship_type_slug: string }> }>; next_cursor: string | null }",
 		example:
 			"const page = await client.entities.discoverDuplicates({ entity_type: '<entity-type>', limit: 50 });",
 	},
@@ -102,8 +108,6 @@ export const METHOD_METADATA: Record<string, MethodMetadata> = {
 		summary:
 			"List entities in the current organization with optional filters. For shared tasks, a work plate, or what-next / what next, discover entitySchema.listTypes first and query the workspace's opted-in task type; no task schema is built in. Returns `{ action, entities, metadata }` where `entities` is the page and `metadata` carries `total_count`, `has_more`, `limit`, `offset`. `sort_by` takes a built-in key (name, created_at, domain, total_content, active_connections, automations_count, children_count) or `metadata.<field>` for a scalar property declared on `entity_type`.",
 		access: "read",
-		signature:
-			"entities.list(input?: { entity_type?: string; parent_id?: number | null; search?: string; filters?: Array<{ field: string; op: 'eq' | 'neq'; value: string | number | boolean | null } | { field: string; op: 'lt' | 'lte' | 'gt' | 'gte'; value: string | number }>; segment?: string; limit?: number; offset?: number; sort_by?: string; sort_order?: 'asc' | 'desc' }): Promise<unknown>",
 		example:
 			"const { entities } = await client.entities.list({ entity_type: 'company' });",
 		usageExample: `// All companies in the workspace, newest first.
@@ -119,8 +123,6 @@ export default async (_ctx, client) => {
 	"entities.get": {
 		summary: "Fetch a stored entity or typed source key. entity_type accepts a local slug or a discovered numeric type ID; the latter identifies its owner without switching execution workspaces. Foreign type IDs are read only through the public visitor projection, never with local owner/source credentials.",
 		access: "read",
-		signature:
-			"entities.get(input: { entity_id: number | string; entity_type?: string | number; include_deleted?: boolean }): Promise<unknown>",
 		throws: ["EntityNotFound"],
 		example: "const entity = await client.entities.get({ entity_id: 42 });",
 		usageExample: `export default async (_ctx, client) => {
@@ -169,8 +171,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Delete an entity. force_delete_tree hard-deletes the whole descendant tree (event history is kept, only detached); dry_run previews what would be removed/detached without mutating.",
 		access: "admin",
-		signature:
-			"entities.delete(input: { entity_id: number; force_delete_tree?: boolean; dry_run?: boolean }): Promise<unknown>",
 		example:
 			"await client.entities.delete({ entity_id: 42, force_delete_tree: true, dry_run: true });",
 	},
@@ -178,8 +178,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Create a relationship between two entities. Account OAuth can target a granted private workspace with a stored ID or a numeric type ID plus a stable source key. Only the authoring workspace lists the link, and both records must remain readable. Identity-purpose relationships associate retained records; applied, queued approval, suppressed, and preview results are distinct. Needs the two entity IDs AND a relationship TYPE that already exists — if the relationship type is new, call `entitySchema.createRelType` first; list existing ones with `entitySchema.listRelTypes()`. (`entitySchema.addRule` does NOT create a type; it restricts the allowed source/target entity-type pairs on a type that already exists.)",
 		access: "write",
-		signature:
-			"entities.link(input: { from_entity_id: number | string; from_entity_type?: string | number; to_entity_id: number | string; to_entity_type?: string | number; relationship_type_slug: string; source?: 'ui' | 'llm' | 'feed' | 'api'; confidence?: number; metadata?: object; dry_run?: boolean }): Promise<unknown>",
 		example:
 			"await client.entities.link({ from_entity_id: 42, to_entity_id: 43, relationship_type_slug: 'customer_of' });",
 		usageExample: `// Two-hop: the relationship TYPE must exist before linking. Ensure it
@@ -216,8 +214,6 @@ export default async (_ctx, client) => {
 	"entities.listLinks": {
 		summary: "List relationships for a stored entity or source-backed record. entity_type accepts a local slug or discovered numeric type ID. Authored links stay scoped to this workspace. For a stored anchor, include_matches adds up to 10 same-record suggestions from other granted workspaces, separate from links and counts. Record reads accept cursor: null then next_cursor.",
 		access: "read",
-		signature:
-			"entities.listLinks(input: { entity_id?: number | string; entity_type?: string | number; include_matches?: boolean; record?: { type: string; key: string }; cursor?: string | null; direction?: 'outbound' | 'inbound' | 'both'; relationship_type_slug?: string; source?: 'ui' | 'llm' | 'feed' | 'api'; confidence_min?: number; include_deleted?: boolean; limit?: number; offset?: number }): Promise<unknown>",
 	},
 
 	// entitySchema
@@ -229,8 +225,6 @@ export default async (_ctx, client) => {
 		summary:
 			"List entity types. Defaults to accessible (current org plus public schemas); pass list_scope: 'organization' for only the bound org.",
 		access: "read",
-		signature:
-			"entitySchema.listTypes(input?: { list_scope?: 'accessible' | 'organization' }): Promise<unknown>",
 	},
 	"entitySchema.getType": {
 		summary:
@@ -299,8 +293,6 @@ export default async (_ctx, client) => {
 		summary:
 			"List relationship types. Defaults to accessible (current org plus public schemas); pass list_scope: 'organization' for only the bound org.",
 		access: "read",
-		signature:
-			"entitySchema.listRelTypes(input?: { list_scope?: 'accessible' | 'organization' }): Promise<unknown>",
 	},
 	"entitySchema.getRelType": {
 		summary:
@@ -366,8 +358,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Read knowledge events by id (`content_ids`, an array — there is no singular `content_id` arg), or Automation-window context. Pass automation_id with run_id to bind the read to that queued run's persisted version, window, and trigger inputs.",
 		access: "read",
-		signature:
-			"knowledge.read(input: { content_ids?: number[]; automation_id?: number; run_id?: number; semantic_type?: string | string[]; entity_id?: number; entity_types?: string[]; query?: string; since?: string; until?: string; limit?: number; ... }): Promise<unknown>",
 		example: "await client.knowledge.read({ content_ids: [2321593] });",
 	},
 	"knowledge.delete": {
@@ -491,10 +481,8 @@ export default async (ctx, client) => {
 	},
 	"schedules.create": {
 		summary:
-			"Create a one-shot or recurring schedule (send_notification or wake_agent). Requires admin. REQUIRES description, run_at (ISO timestamp of the first/only firing), and payload — the payload's `type` discriminant selects the handler and its required fields.",
+			"Create a one-shot or recurring schedule (send_notification or wake_agent). Requires admin. REQUIRES description, run_at (ISO timestamp of the first/only firing), and payload — the payload's `type` discriminant selects the handler and its required fields. `timezone` is the IANA zone a `cron` is read in.",
 		access: "admin",
-		signature:
-			"schedules.create(input: { description: string; run_at: string /* ISO */; cron?: string; timezone?: string /* IANA, for cron */; until_at?: string; idempotency_key?: string; payload: { type: 'send_notification'; title: string; body?: string; recipients?: 'admins' | 'all' | string[]; resource_url?: string } | { type: 'wake_agent'; agent_id: string; prompt: string; thread_id?: string; reason?: string; model?: string } }): Promise<unknown>",
 		example: `await client.schedules.create({
   description: 'Follow up in 1h',
   run_at: '2026-07-05T12:00:00Z',
@@ -515,8 +503,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Patch a schedule (next run, cron, wake_agent prompt). The schedule is addressed by `id` (not `schedule_id`). Requires admin.",
 		access: "admin",
-		signature:
-			"schedules.update(input: { id: string; description?: string; run_at?: string; cron?: string | null; prompt?: string; model?: string }): Promise<unknown>",
 		example:
 			"await client.schedules.update({ id: 'schedule-id', run_at: '2026-07-22T09:00:00Z' });",
 	},
@@ -524,15 +510,12 @@ export default async (_ctx, client) => {
 		summary:
 			"Pause or resume a schedule, addressed by `id` (not `schedule_id`). Requires admin.",
 		access: "admin",
-		signature:
-			"schedules.pause(input: { id: string; paused?: boolean }): Promise<unknown>",
 		example: "await client.schedules.pause({ id: 'schedule-id' });",
 	},
 	"schedules.cancel": {
 		summary:
 			"Permanently delete a schedule, addressed by `id` (not `schedule_id`). Requires admin.",
 		access: "admin",
-		signature: "schedules.cancel(input: { id: string }): Promise<unknown>",
 		example: "await client.schedules.cancel({ id: 'schedule-id' });",
 	},
 
@@ -540,13 +523,14 @@ export default async (_ctx, client) => {
   "notifications.listInboxes": {
     summary: "Discover an organization's published send-only notification inboxes. Requires an authenticated sending workspace; grants no recipient-workspace access. Returns only published keys, descriptions and data schemas.",
     access: "read",
-    signature: "notifications.listInboxes(input: { organization: string }): Promise<{ inboxes: { key: string; description: string; input_schema: object }[] }>",
+		returns:
+			"{ inboxes: { key: string; description: string; input_schema: object }[] }",
     example: "await client.notifications.listInboxes({ organization: 'support-team' });",
   },
   "notifications.submit": {
     summary: "Submit an approved report, such as a Lobu issue report (bug, inconsistency, feature request or docs gap), to a published org-owned inbox from your current workspace. No sender connector, secret or recipient membership is required. Title is 1–200 characters, body at most 1000, schema-validated data at most 16 KiB, idempotency_key 1–300. Receipt confirms durable acceptance, not triage or resolution. Sending is rate-limited to 30 per minute per sending/receiving workspace. Never share secrets or unrelated private data. Obtain exact content consent or explicit unattended submission authorization first.",
     access: "write",
-    signature: "notifications.submit(input: { organization: string; inbox: string; title: string; body?: string; data?: object; idempotency_key: string }): Promise<{ status: 'received'; receipt: string }>",
+		returns: "{ status: 'received'; receipt: string }",
     example: "await client.notifications.submit({ organization: 'support-team', inbox: 'support.report', title: 'Approved report', body: 'Reviewed description', idempotency_key: 'report-unique-key' });",
   },
 	"notifications.list": {
@@ -578,8 +562,8 @@ export default async (_ctx, client) => {
 		summary:
 			"Send a notification to org users. With a flat object `input_schema`, it becomes a human question on the existing approval/rejection rail: in-app surfaces render answer controls, chat delivery links to Lobu when input is needed, and the returned `run_id` can be read with `operations.getRun` until its output contains `{ answer: ... }`. Supported answer schemas contain primitive fields, scalar enum choices, string or scalar-enum arrays, and optional nullable wrappers; nested objects, references, combinators other than those nullable wrappers, constants, and string/number/array constraints are rejected. An unsupported `input_schema` fails the call with HTTP 422. Optional `expires_at` (ISO 8601, only with `input_schema`, at least 5 minutes from now and within the workspace approval TTL, else HTTP 422) sets the question's deadline: once it passes, approve/reject are refused and `operations.getRun` reads `approval_status: 'expired'` within about a minute; the result echoes `expires_at` (null without one), and an idempotent repeat keeps the original deadline. Optional `on_expire` (only with `expires_at`; a single plain-text line of 1-40 characters after trimming, else HTTP 422) says what you will do at the deadline, e.g. \"Sends as written\": the inbox then reads \"Sends as written in 3h\" instead of \"Expires in 3h\". Lobu does not act on it; the result echoes it (null without one) and an idempotent repeat keeps the original. Withdraw a question before its deadline with `operations.cancel(run_id)`. Without `input_schema`, it sends an FYI. With `semantic_type`, the notification renders as a content event through the event-kind pipeline: `data` feeds the kind's `jsonTemplate` in the Memory/Events view, the inbox keeps the markdown `body`, and the kind is validated against `$member.event_kinds` (422 on an unregistered kind or invalid non-empty data). `recipients` selects whose in-app inbox receives it and never chooses a chat destination: a chat post happens only through an explicit `connection_id` or the Automation's configured `delivery_target`, and without either the notification stays in the inbox. Use `browser_url` with `browser_handoff_run_id` to link a page-activated operation. Pass `automation_source` while holding that run's window lease from `automations.claimNextWindow` to attribute the notification to the Automation and route it to the Automation's `delivery_target`; without the lease it is ignored.",
 		access: "write",
-		signature:
-			"notifications.send(input: { title: string; body?: string; card?: CardElement; recipients?: 'admins' | 'all' | string[]; resource_url?: string; browser_url?: string; browser_handoff_run_id?: number; idempotency_key?: string; connection_id?: string; data?: object; semantic_type?: string; input_schema?: object; expires_at?: string; on_expire?: string; automation_source?: { automation_id: number; run_id: number } }): Promise<{ notified_count: number; event_id: number | null; url: string | null; run_id?: number; expires_at: string | null; on_expire: string | null }>",
+		returns:
+			"{ notified_count: number; event_id: number | null; url: string | null; run_id?: number; expires_at: string | null; on_expire: string | null }",
 		example:
 			"await client.notifications.send({ title: 'Choose a launch window', input_schema: { type: 'object', properties: { window: { enum: ['Monday', 'Friday'] } }, required: ['window'] } });",
 		usageExample: `// Ask a human and return the durable handle the caller can poll.
@@ -621,8 +605,8 @@ export default async (_ctx, client) => {
 		summary:
 			"List external Automation work visible to the caller. State 'due' identifies unclaimed work counted in attention. State 'claimed_by_you' identifies an existing lease with a run_id. Reading never claims work, creates a run or renews a lease. Claiming requires separate authorization and workspace write access.",
 		access: "read",
-		signature:
-			"automations.listDue(input?: { limit?: number }): Promise<{ due: Array<{ automation_id: number; name: string; state: 'due' | 'claimed_by_you'; run_id?: number; due_at: string; next_action: { method: 'automations.claimNextWindow'; input: { automation_id: string; run_id?: number } } }> }>",
+		returns:
+			"{ due: Array<{ automation_id: number; name: string; state: 'due' | 'claimed_by_you'; run_id?: number; due_at: string; next_action: { method: 'automations.claimNextWindow'; input: { automation_id: string; run_id?: number } } }> }",
 		example:
 			"const { due } = await client.automations.listDue();\nreturn due.filter(item => item.state === 'due');",
 	},
@@ -641,8 +625,8 @@ export default async (_ctx, client) => {
 			"Create an Automation. Successful creates return the canonical `{ action: 'create', automation_id, version, status }` receipt; policy-gated creates return a pending approval receipt with `run_id`. Requires slug. Window/manual Automations also need prompt, skills, or a reaction module. managed_agent_id supplies identity and permissions; device_worker_id places execution on a registered device, with optional agent_kind selecting its local CLI. A macOS device pin requires managed_agent_id, with or without agent_kind, because the device mints each run's session from that agent. Analysis without either assignment uses authorized external clients for manual/scheduled windows; clients own their wakeups. Code-only modules need managed_agent_id. Declare named outputs as `{ entity, key, name? }` or `{ event }`, or omit outputs for a run-result/reaction-only Automation. Event output rows are standard drafts with required content and optional title, metadata, author, source_url, occurred_at, parent_event_id, payload_type, idempotency_key, and entity_ids. entity_ids on a row replace the bound entities of the Automation for that row (omit to keep them); each id must be an entity in the same workspace the run may write, or the completion fails. Outputs require window execution. Each sources[] entry requires `name` and `query`: an @feed reference for a configured feed, or read-only SELECT/WITH SQL. Event SQL projects an `id` column; `context: true` permits aggregate context without event IDs. Window-capable live feeds use their existing reader and report per-source pagination. entity_id is optional for an org-scoped Automation.",
 		access: "admin",
 		throws: ["EntityNotFound"],
-		signature:
-			"automations.create(input: { slug: string; managed_agent_id?: string | null; prompt?: string; device_worker_id?: string | null; agent_kind?: 'claude-code' | 'codex' | 'opencode' | 'pi' | 'agy' | null; ... }): Promise<{ action: 'create'; automation_id: string; version: number; status: string; ... } | { action: 'create'; status: 'pending_approval'; run_id: number; ... }>",
+		returns:
+			"{ action: 'create'; automation_id: string; version: number; status: string; ... } | { action: 'create'; status: 'pending_approval'; run_id: number; ... }",
 		example:
 			"const created = await client.automations.create({ slug: 'pricing', managed_agent_id: 'agt_123', device_worker_id: 'device-worker-uuid', agent_kind: 'opencode', prompt: 'Extract pricing records and notable changes.', outputs: { prices: { entity: 'price', key: ['sku'] }, alerts: { event: 'observation' } }, sources: [{ name: 'content', query: 'SELECT id, content FROM events ORDER BY occurred_at DESC' }] }); const automationId = 'automation_id' in created ? created.automation_id : undefined; // undefined when the create was policy-gated into an approval",
 		usageExample: `// Stand up an Automation that extracts pricing entities from recent events.
@@ -675,8 +659,7 @@ export default async (_ctx, client) => {
 			"Create or reuse an immediate Automation run. The typed result identifies the durable execution owner. Pending runs use their persisted managed_agent, device_worker, or external_client lane. An existing external lease returns owner caller with a resume_claim action when this caller owns it, or owner another_caller with handled_elsewhere. A pending external_client run uses next_action.read (knowledge.read with automation_id + run_id) then automations.completeWindow. created is false when an active run was reused.",
 		access: "external",
 		enforcedTier: "write",
-		signature:
-			"automations.trigger(input: { automation_id: string }): Promise<AutomationTriggerResult>",
+		returns: "AutomationTriggerResult",
 		example:
 			"const run = await client.automations.trigger({ automation_id: '42' });",
 		usageExample: `export default async (_ctx, client) => {
@@ -707,8 +690,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Attach a raw TS reaction script (fires on window completion). The source goes in `reaction_script`; empty string removes it.",
 		access: "admin",
-		signature:
-			"automations.setReactionScript(input: { automation_id: string; reaction_script: string }): Promise<unknown>",
 		example:
 			"await client.automations.setReactionScript({ automation_id: '42', reaction_script: 'export default async (ctx, client) => { /* … */ };' });",
 		throws: ["CompileError"],
@@ -717,8 +698,8 @@ export default async (_ctx, client) => {
 		summary:
 			"Submit LLM-extracted data for an Automation window and advance the Automation arrival mark. Requires a signed window_token. Required for every claimed window you processed, including one that held nothing actionable: the mark moves only inside this call. If you could not do the work, do not complete it: that marks it handled and it is skipped. Stop instead; the lease expires and the same content is due again. An expired claim counts as a failure, and repeated failures pause the Automation for a person to review.",
 		access: "write",
-		signature:
-			"automations.completeWindow(input: { automation_id: string; run_id: number; window_token?: string; window_tokens?: string[]; extracted_data: Record<string, unknown>; client_id?: string; model?: string; run_metadata?: Record<string, unknown>; template_version_id?: number }): Promise<{ action: 'complete_window'; automation_id: string; run_id: number; window_start: string; window_end: string; content_linked: number }>",
+		returns:
+			"{ action: 'complete_window'; automation_id: string; run_id: number; window_start: string; window_end: string; content_linked: number }",
 		example:
 			"const claim = await client.automations.claimNextWindow({ automation_id: '42' });\nif (claim.status === 'claimed') {\n  await client.automations.completeWindow({ automation_id: '42', run_id: claim.run_id, window_token: claim.context.window_token, extracted_data: { signals: [] } });\n}",
 	},
@@ -726,8 +707,7 @@ export default async (_ctx, client) => {
 		summary:
 			"Atomically claim an external Automation's unclaimed arrival window and return bounded source context plus a fenced window_token. This write requires authorization to process the Automation. Only the first page includes context.instructions with the prompt and skills pinned to the run's version. A new claim requires no native agent/device assignment or an installed legacy external override; assigned native runs use trigger. Existing caller-owned external leases can still renew. The window is [arrival mark, now - settle) over events.created_at, not a calendar period. The result's status is 'claimed' (a lease with context) or 'completed' (skipped_unchanged: the due window had nothing new and was already booked as a no-op; no completeWindow needed). Finish every window you processed with completeWindow, even an empty or non-actionable one. Never complete one you could not process; let its lease expire. Continue event pages with run_id and context.page.next_cursor. Continue each live source with run_id, source_name and sources_page[name].next_cursor as source_cursor. Keep every window_token for completeWindow; code may aggregate rows before returning results to the model. Each live source reports its own window_axis.",
 		access: "write",
-		signature:
-			"automations.claimNextWindow(input: { automation_id: string; lease_seconds?: number; limit?: number; run_id?: number; before_occurred_at?: string; before_id?: number; source_name?: string; source_cursor?: string }): Promise<AutomationClaimNextWindowResult>",
+		returns: "AutomationClaimNextWindowResult",
 		example:
 			"const claim = await client.automations.claimNextWindow({ automation_id: '42' });\nif (claim.status === 'completed') return; // nothing new: already booked as a no-op",
 	},
@@ -771,23 +751,17 @@ export default async (_ctx, client) => {
 	"connections.list": {
 		summary: "List configured connection metadata. Administrators can see other users' private connections here; this does not grant access to their data or credentials. Use operations.listAvailable to discover executable targets. Reuse an existing connection and ask its owner to reconnect when authorization is needed.",
 		access: "read",
-		signature:
-			"connections.list(input?: { connector_key?: string; status?: string; setup_attempt_id?: string; limit?: number; offset?: number }): Promise<unknown>",
 	},
 	"catalog.listCatalog": {
 		summary:
-			"List global catalog entries. `kinds` values are plural: 'connectors', 'skills', 'automations' (defaults to all).",
+			"List global catalog entries. `kinds` values are plural: 'connectors', 'skills', 'automations' (defaults to all). Not paginated.",
 		access: "read",
-		signature:
-			"catalog.listCatalog(input?: { kinds?: Array<'connectors' | 'skills' | 'automations'> }): Promise<unknown> // not paginated",
 		example: "await client.catalog.listCatalog({ kinds: ['connectors'] });",
 	},
 	"catalog.listInstalled": {
 		summary:
 			"List installed resources. `kinds` values are plural: org kinds 'connectors'/'automations', agent kinds 'skills'/'providers' (agent kinds need `agent_id`; 'skills' lists the workspace library skills that apply to that agent, see client.skills). Pass `include_catalog: true` to merge global catalog entries with installed/installable flags. Each connector entry carries identity + capability flags. For an INSTALLED connector's full auth/feeds/actions/options schema, query it directly with `query_sql` → `SELECT auth_schema, feeds_schema, actions_schema, options_schema FROM connector_definitions WHERE key = '<connector>' AND status = 'active'` instead of pulling every connector's schemas through this list; for an AVAILABLE (not-yet-installed) connector, its schema is on the `list_catalog` entry's `detail`.",
 		access: "read",
-		signature:
-			"catalog.listInstalled(input?: { kinds?: string[]; agent_id?: string; include_catalog?: boolean }): Promise<unknown>",
 		example:
 			"await client.catalog.listInstalled({ kinds: ['connectors'], include_catalog: true });",
 	},
@@ -832,15 +806,13 @@ export default async (_ctx, client) => {
 	"connections.setupOptions": {
     summary: "Discover verified managed OAuth, hosted cloud chat, and local setup before requesting app credentials. Read-only; returned options are not connected accounts. cloud_status unavailable means discovery failed, not that no offer exists. Open the returned URL for human consent and follow its local bootstrap instructions. On account-scoped MCP first select an authorized workspace with client.org, unless the session has a single granted workspace.",
     access: "read",
-    signature: "connections.setupOptions(input: { connector_key: string }): Promise<ConnectionSetupOptions>",
+		returns: "ConnectionSetupOptions",
     example: "await client.connections.setupOptions({ connector_key: 'google.gmail' });",
   },
 	"connections.connectManaged": {
 		summary:
 			"Run against the cloud runtime with a live managed OAuth offer from organizations.list. On account-scoped /mcp, first select an authorized home workspace with const home = await client.org(homeSlug), then call home.connections.connectManaged (a session with a single granted workspace may call client.connections.connectManaged directly). The lender org belongs in managed_by_org; the caller does not join it and it does not need to be selectable by this MCP authorization. Validates the live offer and returns a consent URL plus the grant's `slug`. The cloud keeps only the caller-owned consent grant with zero feeds. Call again with the same arguments to check progress (status 'active' means ready), then declare the local connection with `managedBy: { org: <managed_by_org>, connectionSlug: <slug> }` and run `lobu apply` so data access runs locally.",
 		access: "write",
-		signature:
-			"connections.connectManaged(input: { managed_by_org: string; connector_key: string; display_name?: string; slug?: string; config?: object }): Promise<unknown>",
 		example:
 			"await client.connections.connectManaged({ managed_by_org: '<organizations.list offer>', connector_key: 'google.gmail' });",
 	},
@@ -848,8 +820,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Update a connection's config, auth profile, status, slug, or device binding. The label field is `display_name` (not `name`). `config` merges into the stored config by default; pass `replace_config: true` alongside it to store exactly the object you send. `device_worker_id` reassigns which device runs this connection; null moves it back to the server (serverless), which the connector must not require a capability for. `visibility` ('org' | 'private') shares the connection with the workspace or makes it creator-only; only the connection's creator may change it, and personal-credential connections cannot be shared.",
 		access: "write",
-		signature:
-			"connections.update(input: { connection_id: number; display_name?: string; slug?: string; status?: string; agent_id?: string | null; auth_profile_slug?: string | null; app_auth_profile_slug?: string | null; config?: object; entity_ids?: number[]; device_worker_id?: string | null; replace_config?: boolean; visibility?: 'org' | 'private' }): Promise<unknown>",
 		example:
 			"await client.connections.update({ connection_id: 42, display_name: 'Team calendar' });",
 	},
@@ -881,8 +851,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Enable a reviewed catalog connector with connector_id, or install a connector definition from exactly one explicit source (source_url | source_uri | source_code | mcp_url). Organization-local: if the key is already installed for this org the active definition is updated in place (prior versions stay retained for rollbackConnectorVersion); the global catalog is never modified. To change an existing connector's source, prefer validateConnectorSource then updateConnectorSource.",
 		access: "admin",
-		signature:
-			"connections.installConnector(input: { connector_id?: string; source_url?: string; source_uri?: string; source_code?: string; compiled_code?: string; source_files?: { entrypoint: string; files: Record<string, string> }; dependencies?: Record<string, string>; compiled?: boolean; mcp_url?: string; auth_values?: Record<string, string> }): Promise<unknown>",
 		example:
 			"await client.connections.installConnector({ connector_id: 'google.gmail' });",
 	},
@@ -897,8 +865,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Read the installed source for a connector in this organization (organization-local): the active (or a specific retained) version's source_code/source_path, source_files and exact dependencies (source_complete indicates retained author files), its code hash, and the retained version history usable with rollbackConnectorVersion.",
 		access: "admin",
-		signature:
-			"connections.getConnectorSource(input: { connector_key: string; version?: string }): Promise<unknown>",
 		example:
 			"const src = await client.connections.getConnectorSource({ connector_key: 'google.gmail' });",
 	},
@@ -906,8 +872,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Compile connector source and return extracted metadata or compiler diagnostics WITHOUT persisting anything — the safe preflight before updateConnectorSource. Returns { valid: false, diagnostics } on compile/metadata failure; on success reports the extracted key/name/version, whether that key is installed in this org, and whether the version collides with a retained version.",
 		access: "admin",
-		signature:
-			"connections.validateConnectorSource(input: { source_code: string; compiled_code?: string; source_files?: { entrypoint: string; files: Record<string, string> }; dependencies?: Record<string, string>; compiled?: boolean }): Promise<unknown>",
 		example:
 			"const check = await client.connections.validateConnectorSource({ source_code });",
 	},
@@ -915,8 +879,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Replace an installed connector's source (organization-local; never the global catalog). The source's definition.key must equal connector_key and definition.version must be bumped when the code changes — the prior version stays retained for rollbackConnectorVersion. Existing connections, feeds, and credentials stay attached. Pass expected_version for an optimistic concurrency check.",
 		access: "admin",
-		signature:
-			"connections.updateConnectorSource(input: { connector_key: string; source_code: string; compiled_code?: string; source_files?: { entrypoint: string; files: Record<string, string> }; dependencies?: Record<string, string>; compiled?: boolean; expected_version?: string }): Promise<unknown>",
 		example:
 			"await client.connections.updateConnectorSource({ connector_key: 'google.gmail', source_code, expected_version: '1.4.2' });",
 	},
@@ -924,8 +886,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Re-activate a previously installed version of a connector in one operation (organization-local). The retained code is re-validated before the definition flips; existing connections and feeds stay attached. List retained versions with getConnectorSource.",
 		access: "admin",
-		signature:
-			"connections.rollbackConnectorVersion(input: { connector_key: string; version: string }): Promise<unknown>",
 		example:
 			"await client.connections.rollbackConnectorVersion({ connector_key: 'google.gmail', version: '1.4.2' });",
 	},
@@ -989,7 +949,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Confirm an operation run held by a workspace check (execute returned status 'pending_check'). Direct MCP clients must first show the user what will happen along with the rule note and receive their explicit confirmation. Managed agents and Automations evaluate the rule note themselves and confirm if the action satisfies it; otherwise cancel and adjust the request. Pass one sentence recording why the action meets the rule; it is recorded with the run. Only the requester can confirm, only before expires_at, and only with the held input: to change the input, cancel and execute again. The policy is re-read first: if it now requires human approval, the run is withdrawn (reason 'policy_changed') and execute must be called again. Returns the same result as execute.",
 		access: "write",
-		signature: "operations.confirm(input: { run_id: number; statement: string }): Promise<unknown>",
 		example:
 			"await client.operations.confirm({ run_id: 123, statement: 'The recipient is the customer the user named, and no figures are included.' });",
 	},
@@ -1012,23 +971,17 @@ export default async (_ctx, client) => {
 		summary:
 			"List data-sync feeds. `status` filters by lifecycle (active|paused); `health` filters active feeds on non-paused connections by runtime health ('failing' = last sync failed or consecutive failures, 'healthy' = otherwise) — use it to find active-but-failing feeds the status filter cannot surface. Paused feeds and feeds on paused connections are excluded. Result carries `total` and `has_more`.",
 		access: "read",
-		signature:
-			"feeds.list(input?: { connection_id?: number; status?: 'active' | 'paused'; health?: 'healthy' | 'failing'; feed_ids?: number[]; entity_id?: number; limit?: number; offset?: number }): Promise<unknown>",
 	},
 	"feeds.get": {
 		summary:
 			"Get feed metadata and recent sync runs without querying its source. Search local knowledge with knowledge.search; query source-backed feeds explicitly with feeds.readMany.",
 		access: "read",
-		signature:
-			"feeds.get(input: { feed_id: number }): Promise<unknown>",
 		example: "const feed = await client.feeds.get({ feed_id: 42 });",
 	},
 	"feeds.readMany": {
 		summary:
 			"Explicitly query several source-backed feeds in parallel. Each read has its own query, sort, limit, and opaque cursor; sources are deadline-bounded and fail independently. Sequence feeds sharing one recovery-enabled browser account: competing reads fail without taking ownership. A BROWSER_INTERRUPTED result may include an expiring recovery_id. After authorized browser recovery or human completion, pass it once with the identical original read request for a fresh expected-account read on the retained tab. A recovery_id does not override policy or an agent's stop instructions.",
 		access: "read",
-		signature:
-			"feeds.readMany(input: { reads: Array<{ feed_id: number; query?: string; sort?: { column: string; order: 'asc' | 'desc' }; limit?: number; cursor?: string; recovery_id?: string }>; timeout_ms?: number }): Promise<unknown>",
 		example:
 			"const feeds = await client.feeds.readMany({ reads: [{ feed_id: 42, query: 'urgent', limit: 25 }, { feed_id: 43 }] });",
 	},
@@ -1036,16 +989,12 @@ export default async (_ctx, client) => {
 		summary:
 			"Create a configured feed for a connection. Its connector-declared operations decide whether it can sync, read from the source, or do both. A syncable feed has no cron unless `schedule` is set; call feeds.trigger to sync immediately. Needs the `connection_id` from connections.connect and a connector-declared `feed_key` (search_sdk '<connector>' lists the keys, e.g. rss → 'articles'). Pass connector-specific settings in `config`.",
 		access: "admin",
-		signature:
-			"feeds.create(input: { connection_id: number; feed_key: string; display_name?: string; entity_ids?: number[]; config?: object; schedule?: string | null; timezone?: string }): Promise<unknown>",
 		example:
 			"await client.feeds.create({ connection_id: 42, feed_key: 'articles', config: { feed_urls: ['https://example.com/feed.xml'] } });",
 	},
 	"feeds.update": {
 		summary: "Update a feed.",
 		access: "admin",
-		signature:
-			"feeds.update(input: { feed_id: number; display_name?: string; status?: 'active' | 'paused'; entity_ids?: number[]; config?: object; replace_config?: boolean; schedule?: string | null; timezone?: string | null }): Promise<unknown>",
 	},
 	"feeds.delete": {
 		summary: "Delete a feed.",
@@ -1057,8 +1006,6 @@ export default async (_ctx, client) => {
 			"Trigger an immediate sync for a feed (external side-effect). Pass dry_run: true to execute the connector for real but persist nothing — no events, entities or attachments, and the feed's checkpoint and sync state do not move; the run executes asynchronously, and once it completes a capped preview of what would have been ingested is on its dry_run_preview, readable via feeds.get. Use it to test a feed's config or credentials without writing to the workspace. Two limits: it cannot undo side effects the connector causes UPSTREAM (marking a message read, etc.), and it occupies the feed's single active-sync slot while it runs.",
 		access: "external",
 		enforcedTier: "admin",
-		signature:
-			"feeds.trigger(input: { feed_id: number; dry_run?: boolean }): Promise<unknown>",
 		example:
 			"await client.feeds.trigger({ feed_id: 42 });\n// Validate without writing anything; read the preview via feeds.get once the run completes:\nawait client.feeds.trigger({ feed_id: 42, dry_run: true });",
 	},
@@ -1066,7 +1013,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Re-collect a feed from scratch: clear its sync cursor so the next sync starts over. Collected events are kept (re-collected items dedupe on origin_id); status, schedule and failure state are unchanged, and the source acknowledgment (source_ack) is preserved. Refused while the feed has an active sync run. Does not start a sync; call feeds.trigger afterwards or wait for the schedule.",
 		access: "admin",
-		signature: "feeds.recollect(input: { feed_id: number }): Promise<unknown>",
 		example:
 			"await client.feeds.recollect({ feed_id: 42 });\nawait client.feeds.trigger({ feed_id: 42 });",
 	},
@@ -1076,50 +1022,43 @@ export default async (_ctx, client) => {
 		summary:
 			"List this workspace's inference providers and health metadata, without credentials.",
 		access: "read",
-		signature:
-			"inferenceProviders.list(): Promise<{ providers: InferenceProviderListItem[] }>",
+		returns: "{ providers: InferenceProviderListItem[] }",
 	},
 	"inferenceProviders.create": {
 		summary:
 			"Create an org-shared API-key inference provider. No model is seeded: pass `capabilities.text.model` (an id from the provider's live model list) to make it runnable; the first runnable provider becomes the org default. OAuth sign-in stays on the interactive settings page.",
 		access: "admin",
-		signature:
-			"inferenceProviders.create(input: { slug: string; kind: string; apiKey: string; displayName?: string; capabilities?: InferenceCapabilities }): Promise<{ provider: InferenceProviderSummary & { isDefault: boolean } }>",
+		returns: "{ provider: InferenceProviderSummary & { isDefault: boolean } }",
 	},
 	"inferenceProviders.update": {
 		summary:
 			"Rename a provider. Omitted or blank displayName preserves its name; slug and kind are immutable.",
 		access: "admin",
-		signature:
-			"inferenceProviders.update(input: { slug: string; displayName?: string }): Promise<{ provider: InferenceProviderSummary }>",
+		returns: "{ provider: InferenceProviderSummary }",
 	},
 	"inferenceProviders.setDefault": {
 		summary:
 			"Select the org default. Requires a configured text model and an org-shared API key; personal OAuth providers cannot become the org default.",
 		access: "admin",
-		signature:
-			"inferenceProviders.setDefault(input: { slug: string }): Promise<{ success: true; slug: string; isDefault: true }>",
+		returns: "{ success: true; slug: string; isDefault: true }",
 	},
 	"inferenceProviders.setCapability": {
 		summary:
 			"Replace one text, image, stt or tts capability block; other modalities are preserved. Blocks accept base_url, model and models_endpoint. An empty block clears that modality's configuration.",
 		access: "admin",
-		signature:
-			"inferenceProviders.setCapability(input: { slug: string; modality: 'text' | 'image' | 'stt' | 'tts'; block: InferenceCapabilityBlock }): Promise<{ provider: InferenceProviderSummary }>",
+		returns: "{ provider: InferenceProviderSummary }",
 	},
 	"inferenceProviders.rotateKey": {
 		summary:
 			"Rotate a provider's API key in the existing vault. Never returns or audits the key value; OAuth credentials require interactive sign-in.",
 		access: "admin",
-		signature:
-			"inferenceProviders.rotateKey(input: { slug: string; value: string }): Promise<{ success: true }>",
+		returns: "{ success: true }",
 	},
 	"inferenceProviders.delete": {
 		summary:
 			"Soft-delete an inference provider and promote the oldest surviving runnable provider if it was the default. Does not revoke a personal OAuth grant from a headless call.",
 		access: "admin",
-		signature:
-			"inferenceProviders.delete(input: { slug: string }): Promise<{ success: true }>",
+		returns: "{ success: true }",
 	},
 
 	// authProfiles
@@ -1129,10 +1068,8 @@ export default async (_ctx, client) => {
 		enforcedTier: "admin",
 	},
 	"authProfiles.list": {
-		summary: "List reusable auth profiles.",
+		summary: "List reusable auth profiles. Not paginated.",
 		access: "read",
-		signature:
-			"authProfiles.list(input?: { connector_key?: string; provider?: string; profile_kind?: 'env' | 'oauth_app' | 'oauth_account' | 'browser_session' }): Promise<unknown> // not paginated",
 	},
 	"authProfiles.get": {
 		summary:
@@ -1158,8 +1095,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Update an auth profile. Set reconnect=true on an OAuth-account profile to issue a fresh connect_url. Use app_auth_profile_slug for an unbound account; an existing grant retains its bound app.",
 		access: "write",
-		signature:
-			"authProfiles.update(input: { auth_profile_slug: string; app_auth_profile_slug?: string; display_name?: string; slug?: string; credentials?: Record<string, string>; auth_data?: Record<string, unknown>; requested_scopes?: string[]; status?: string; reconnect?: boolean }): Promise<unknown>",
 		example:
 			"await client.authProfiles.update({ auth_profile_slug: 'google-calendar-account', reconnect: true });",
 	},
@@ -1177,17 +1112,13 @@ export default async (_ctx, client) => {
 		access: "admin",
 	},
 	"classifiers.list": {
-		summary: "List classifier templates.",
+		summary: "List classifier templates. Not paginated.",
 		access: "read",
-		signature:
-			"classifiers.list(input?: { entity_id?: number; status?: string }): Promise<unknown> // not paginated",
 	},
 	"classifiers.create": {
 		summary:
 			"Create a classifier (a label schema). Requires `slug`, `name`, `attribute_key`, and `attribute_values`. `attribute_values` is an OBJECT keyed by value slug — each entry needs a `description` and may carry `examples` (string array), not a flat list. Labels are then written with `classifiers.classify`.",
 		access: "admin",
-		signature:
-			"classifiers.create(input: { slug: string; name: string; attribute_key: string; attribute_values: Record<string, { description: string; examples?: string[] }>; entity_id?: number; description?: string; created_by?: string }): Promise<unknown>",
 		example:
 			"await client.classifiers.create({ slug: 'sentiment', name: 'Sentiment', attribute_key: 'sentiment', attribute_values: { positive: { description: 'Positive tone', examples: ['Great work!'] } } });",
 	},
@@ -1200,8 +1131,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Write labels on one or many content records (single or batch); the only way labels are written. An Automation labels events by reading them and calling this. When omitted, `source` defaults to 'user' for a person and 'llm' for an Automation or agent; Automations and agents cannot write 'user' labels. Only 'user' labels are manual, and they win at read time. `confidence` is 0..1; omitted or null leaves an 'llm' label unscored and defaults a 'user' label to 1. `value: null` removes your label. The classifier is addressed by `classifier_slug` (a string — NOT the numeric `classifier_id` other CRUD methods use).",
 		access: "admin",
-		signature:
-			"classifiers.classify(input: { classifier_slug: string; content_id?: number; value?: string | null; confidence?: number | null; reasoning?: string; classifications?: Array<{ content_id: number; value: string | null; confidence?: number | null; reasoning?: string }>; source?: 'llm' | 'user' }): Promise<unknown>",
 		example:
 			"await client.classifiers.classify({ classifier_slug: 'sentiment', classifications: [{ content_id: 101, value: 'positive', confidence: 0.9 }] });",
 	},
@@ -1215,22 +1144,21 @@ export default async (_ctx, client) => {
 		summary:
 			"List the workspace skill library, ordered by (sort_order, name). Archived skills only with include_archived.",
 		access: "read",
-		signature:
-			"skills.list(input?: { include_archived?: boolean; cursor?: string; limit?: number }): Promise<{ items: WorkspaceSkill[]; next_cursor: string | null }>",
+		returns: "{ items: WorkspaceSkill[]; next_cursor: string | null }",
 		example: "await client.skills.list({ limit: 20 });",
 	},
 	"skills.get": {
 		summary: "Get one skill by id, or an unarchived skill by name. Pass exactly one.",
 		access: "read",
-		signature: "skills.get(input: { id?: string; name?: string }): Promise<{ skill: WorkspaceSkill }>",
+		returns: "{ skill: WorkspaceSkill }",
 		example: "await client.skills.get({ name: 'release-notes' });",
 	},
 	"skills.put": {
 		summary:
 			"Create a skill (omit id, expected_revision 0) or replace one (its id and current revision; a stale revision is a 409). The whole skill is replaced: omitted applies_to means everyone, enabled true, sort_order 0. Names are fixed once created. An agent principal is held for approval when a skill_config rule asks. Requires admin tier + skill_config create/update.",
 		access: "admin",
-		signature:
-			"skills.put(input: { skill: { name: string; description: string; content: string; provenance?: string; applies_to?: SkillSubject[]; enabled?: boolean; sort_order?: number }; id?: string; expected_revision: number }): Promise<{ skill: WorkspaceSkill } | { status: 'pending_approval'; run_id: number; event_id: number; message: string; proposal: object }>",
+		returns:
+			"{ skill: WorkspaceSkill } | { status: 'pending_approval'; run_id: number; event_id: number; message: string; proposal: object }",
 		example:
 			"await client.skills.put({ skill: { name: 'release-notes', description: 'Draft release notes', content: '# Release notes\\n...', applies_to: [{ principal_kind: 'agent', principal_id: 'writer' }] }, expected_revision: 0 });",
 	},
@@ -1238,16 +1166,16 @@ export default async (_ctx, client) => {
 		summary:
 			"Archive a skill at its current revision (a stale revision is a 409). Requires admin tier + skill_config delete.",
 		access: "admin",
-		signature:
-			"skills.archive(input: { id: string; expected_revision: number }): Promise<{ skill: WorkspaceSkill } | { status: 'pending_approval'; run_id: number }>",
+		returns:
+			"{ skill: WorkspaceSkill } | { status: 'pending_approval'; run_id: number }",
 		example: "await client.skills.archive({ id: skill.id, expected_revision: skill.revision });",
 	},
 	"skills.installFromCatalog": {
 		summary:
 			"Add a catalog skill (catalog.listCatalog kinds ['skills']) to the library with provenance = its catalog id. applies_to defaults to everyone. Requires admin tier + skill_config create.",
 		access: "admin",
-		signature:
-			"skills.installFromCatalog(input: { catalog_id: string; applies_to?: SkillSubject[] }): Promise<{ skill: WorkspaceSkill } | { status: 'pending_approval'; run_id: number }>",
+		returns:
+			"{ skill: WorkspaceSkill } | { status: 'pending_approval'; run_id: number }",
 		example: "await client.skills.installFromCatalog({ catalog_id: 'bundled/lobu' });",
 	},
 
@@ -1259,8 +1187,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Get one view's metadata + source by key. Params: { key }. Metadata only in list; get adds source_code.",
 		access: "read",
-		signature:
-			"views.get(input: { key: string }): Promise<unknown>",
 		example:
 			"await client.views.get({ key: 'pipeline' });",
 	},
@@ -1268,8 +1194,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Store a view, the authored surface for interactive pages and dashboards: a React module (@lobu/views) upserted by the key it declares. Inspect available native entity/event pages, views.list/get and project components first; honor user designs and existing overrides, and reuse what fits. Reuse UI from the top down: configure the largest suitable surface or component first (segment, filters, search, preset and layout), then compose its exported parts and shared controls only for concrete unmet requirements, then smaller primitives. Write custom UI only for the remaining gap and explain why the larger options do not fit. Verify current exports and host compatibility; native renderer components are not automatically React imports. Surface missing exports rather than inventing an API or copying the native implementation. Discover reusable UI with search_sdk('@lobu/views/components') or a component name. Import from @lobu/views/components: EntityCollection({entityType, preset?, selection?, layout?, allowedLayouts?, controls?, onOpenRecord?}) for a type's native collection as on its /<type> page (saved filters, search, filter chips, segment, table/board, record peek; read-only, visiting-user reads, invalid selection or unknown/viewer preset renders an error, plain table on hosts without native components); EntityListPage(title, table? or children) for complete lists over rows you read; DataTable(columns, rows, keyOf) for SQL/TypeScript rows; EntityRecordPage(entity, owner, schema?) for records; EntityTableView, RecordSpecSheet, SchemaValue and EntityAvatar for smaller pieces. SchemaGraph() draws the visiting user’s live workspace schema read-only on the native graph canvas. SchemaGraph({schema}) draws a supplied SchemaSpec; add base: 'workspace' for proposal vs live, or base: another spec for snapshot vs snapshot. SchemaSpec is { entityTypes: [{slug, name?, description?, metadata_schema?, event_kinds?}], relationshipTypes: [{slug, name?, metadata_schema?, rules: [{source_entity_type_slug, target_entity_type_slug}]}] }. Specs are full snapshots, not patches. Added/removed/changed types are marked with metadata-field, event-kind and rule details; existing entity types open native pages, proposals stay in place. It never edits or applies schema. Leaf names match entitySchema inputs: compose entity_types/relationship_types list results with listRules by relationship_type_id; apply later using createType/createRelType (name required) and addRule separately. AutomationReference, AgentReference and ConnectorReference resolve saved identity with mode: live, mounted workspace and saved ID/key. AutomationDefinition({value}), AgentDefinition({value}) and ConnectorDefinition({value}) render complete supplied definition objects read-only, including nested settings, using native product bodies. They perform no fetching, code execution, saving or approval. For changes, compose existing Tabs with Current / Proposed panels (default Proposed), using the same Definition component for each; JsonDiff(before, after) is optional technical detail. Label authored snapshots as previews; keep writes on existing guarded actions/native reviews. No proposal endpoint is needed to render a change. Page and definition bodies are controlled; references use visiting-user permission checks. Structured reads use useQuery(tool(\"manage_entity\", {action: \"list\", entity_type, ...})); do not embed SDK TypeScript strings in a view. useHost().openRecord({entity_id, entity_type?}, {mode: 'peek'}) opens native record details, with a page fallback on other hosts; theme follows live host context. Mutations use declared useAction intents, never run_sdk. The runtime kit also provides Card, DataTable, FilterBar, SearchField, SelectField, BarChart, LineChart, PieChart, Sparkline, Link, LoadingState (skeleton lines), Skeleton (a pulsing block sized like the content it stands for), EmptyState, ErrorState, TruncatedNotice and formatCompact. These are defaults: compose, wrap or replace them with custom React components for specialized UX. Read Custom Views in /api/skill/lobu on the selected runtime for the full contract. Use views when exploration helps: linked charts, filters, drilldowns and Canvas/SVG; bundle extra npm libraries through the CLI, with no runtime CDN or fetch. Compiles source_code server-side unless compiled_code is supplied. Params: { source_code, compiled_code?, source_files?, dependencies?, last_writer? }. Supply source_files and dependencies together (use {} for local-only files); source_code is still required and must equal source_files.files[source_files.entrypoint]. The module is the only declaration: it must `export const view = defineView({ key, name?, description?, attach, params?, actions? })` written out as a literal (no variables, spreads or ${} templates; the server reads it without running the module) and default-export the component. attach lists the pages the view appears on, one per entry: { record: '<type>', id? } is a card on each record page of the type (or one pinned record) that opens fullscreen in the peek, { collection: '<type>', when? } a tab on the type's list page, { workspace: true } a top-level workspace page at /<key> (its key must not equal an entity type slug), and { event: '<kind>', type? } one event's page at /events/<id>/-/views/<key> and its peek (read it with read_knowledge({ content_ids: [scope.event] }) and select that exact ID from the returned lineage). Workspace attachment alone does not render events. Event attachments match semantic_type, not metadata schema names; use a dedicated registered kind rather than generic summary. One view may list several pages and branch on useScope(); event scope must stay on scope.event, never fall back to the latest event or a date param. The view reads useHost().displayMode ('inline' card or 'fullscreen') to choose a summary or the full rendering; params are typed URL params ({ type, default?, filter? }; a param with filter: { label, options? } is offered in the host's filter bar above the view and shows its value as a chip), read with `const [params, setParams] = useParams()`. actions map names to the event kind each emits. Preserve readable fallback content and verify each attached page/peek, narrow sizing, interactions, errors and truncation; compilation alone is not UI proof. Every set is browser-validated against the installed runtime before storage; invalid rendering returns 422, unavailable validation returns 503, and a concurrent save returns 409, preserving the saved view. Identical validated content (source, declaration, compiled bundle, retained files and dependencies) avoids a write (written:false) but still requires the validator.",
 		access: "admin",
-		signature:
-			"views.set(input: { source_code: string; compiled_code?: string; source_files?: { entrypoint: string; files: Record<string, string> }; dependencies?: Record<string, string> }): Promise<unknown>",
 		example:
 			"await client.views.set({ source_code: `import { defineView, tool, useQuery } from '@lobu/views';\nimport { EntityListPage, DataTable } from '@lobu/views/components';\nexport const view = defineView({ key: 'pipeline', name: 'Pipeline', attach: [{ collection: 'deal' }] });\nexport default function Pipeline() {\n  const deals = useQuery(tool('manage_entity', { action: 'list', entity_type: 'deal', limit: 100 }));\n  return <EntityListPage title=\"Pipeline\" loading={deals.loading} error={deals.error} onRetry={deals.refetch}><DataTable columns={[{ key: 'name', header: 'Name' }]} rows={deals.data?.entities ?? []} keyOf={r => r.id ?? r.slug} loading={deals.loading} error={deals.error} onRetry={deals.refetch} />{deals.data?.metadata.has_more && <p>More records are available; add pagination.</p>}</EntityListPage>;\n}` });",
 	},
@@ -1277,8 +1201,6 @@ export default async (_ctx, client) => {
 		summary:
 			"List every view's metadata (never bundles or sources). Takes no params.",
 		access: "read",
-		signature:
-			"views.list(): Promise<unknown>",
 		example:
 			"await client.views.list({});",
 	},
@@ -1286,8 +1208,6 @@ export default async (_ctx, client) => {
 		summary:
 			"Delete a view by key. Params: { key }.",
 		access: "admin",
-		signature:
-			"views.remove(input: { key: string }): Promise<unknown>",
 		example:
 			"await client.views.remove({ key: 'pipeline' });",
 	},
@@ -1296,15 +1216,12 @@ export default async (_ctx, client) => {
 		summary:
 			"Read workspace navigation and default landing pages. Returns { revision, config?, sections, memberHomeHref?, publicHomeHref? }. Members get memberHomeHref when their workspace entry view resolves. publicHomeHref is the signed-out destination for a public workspace. Sections contain only links this caller can open. Owners and admins with admin access also get the stored config (null for automatic navigation). Preserve that config when editing and pass revision to setNavigation.",
 		access: "read",
-		signature: "views.getNavigation(): Promise<unknown>",
 		example: "const nav = await client.views.getNavigation();",
 	},
 	"views.setNavigation": {
 		summary:
 			"Replace workspace navigation atomically with { expected_revision, config }. Set config.memberHomeViewKey to a workspace view key to open it by default for members. Omit it for standard Home. publicHomeViewKey independently selects a public workspace's signed-out landing page. Both require a view attached to the workspace. Neither changes access. Preserve existing settings and sections. A null config resets to automatic navigation (all workspace views). An empty sections array hides custom entries. The document is { schemaVersion: 1, memberHomeViewKey?, publicHomeViewKey?, sections: [{ id, label?, placement?, items: [{ id, label?, icon?, target?, children? }] }] }. A target is { kind: 'view', key, scope?, params? } | { kind: 'collection', entityType } | { kind: 'record', entityId } | { kind: 'link', href } (workspace-relative path or https URL). An item without a target is a labeled group. With both, the label opens the target and children expand separately. Use unique ids, up to 32 levels, 100 sections, 5000 items and 1 MiB. Every target must resolve on save (400). On a stale revision (409), read again and reapply.",
 		access: "admin",
-		signature:
-			"views.setNavigation(input: { expected_revision: number; config: NavigationConfig | null }): Promise<unknown>",
 		example:
 			"const { revision, config } = await client.views.getNavigation();\nconst nav = config ?? { schemaVersion: 1, sections: [{ id: 'work', items: [{ id: 'pipeline', target: { kind: 'view', key: 'pipeline' } }] }] };\nawait client.views.setNavigation({ expected_revision: revision, config: { ...nav, memberHomeViewKey: 'pipeline' } });",
 	},
@@ -1312,10 +1229,8 @@ export default async (_ctx, client) => {
 	// metrics — governed measures (prefer over client.query / query_sql)
 	"metrics.list": {
 		summary:
-			"Discover governed declared and SQL-derived business metrics such as spend or net worth, with available measures, dimensions, and segments. Keyword-search with `q`, then call `metrics.query`.",
+			"Discover governed declared and SQL-derived business metrics such as spend or net worth, with available measures, dimensions, and segments. Keyword-search with `q`, then call `metrics.query`. Not paginated.",
 		access: "read",
-		signature:
-			"metrics.list(input?: { entity_type?: string; q?: string }): Promise<unknown> // not paginated",
 		example:
 			"const { entity_types } = await client.metrics.list({ q: 'net worth' });",
 		usageExample: `// Discover governed measures before running one.
