@@ -74,9 +74,8 @@ app:
     # are cut. Keep below terminationGracePeriodSeconds (and roughly aligned
     # with lifecycle.preStopSleepSeconds).
     SHUTDOWN_READINESS_DRAIN_MS: "5000"
-    # Bounded wait for in-flight HTTP requests to finish before process exit.
-    # Open event streams are ended first and do not use it. Keep below the
-    # remaining grace-period budget.
+    # Bounded wait for in-flight HTTP responses (incl. SSE/MCP streams) to drain
+    # before process exit. Keep below the remaining grace-period budget.
     HTTP_CLOSE_TIMEOUT_MS: "10000"
     # Model for agents served by the deployment's environment provider keys,
     # as `<provider>/<model id>`. No model id ships in the provider registry,
