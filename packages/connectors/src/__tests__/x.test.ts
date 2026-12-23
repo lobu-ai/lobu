@@ -49,7 +49,6 @@ let readGraphqlCursor: any;
 // biome-ignore lint/suspicious/noExplicitAny: dynamic import after mock
 let replaceGraphqlCursor: any;
 let xGraphqlInterceptPattern: typeof import("../x").xGraphqlInterceptPattern;
-let guardXReplyDispatch: typeof import("../x").guardXReplyDispatch;
 
 beforeAll(async () => {
 	const mod = await import("../x");
@@ -74,7 +73,6 @@ beforeAll(async () => {
 	readGraphqlCursor = mod.readGraphqlCursor;
 	replaceGraphqlCursor = mod.replaceGraphqlCursor;
 	xGraphqlInterceptPattern = mod.xGraphqlInterceptPattern;
-	guardXReplyDispatch = mod.guardXReplyDispatch;
 });
 
 describe("X GraphQL response matching", () => {
@@ -2505,86 +2503,96 @@ describe("XConnector home_feed", () => {
 
 // ── prepare_reply ───────────────────────────────────────────────
 //
-// X ignores ?text= on every intent/compose URL, so typing into the composer is
-// the only handoff that exists. These tests pin the two properties that matter:
-// the draft lands verbatim, and nothing ever submits it.
+// X ignores ?text= on every intent/compose URL, so filling the reply box is the
+// only handoff that exists. These tests pin the two properties that matter: the
+// draft lands verbatim, and nothing ever submits it.
 
-/** A dispatcher that plays back a healthy x.com post page. */
-function stagingDispatcher(
-	overrides: {
-		composerName?: string;
-		stagedText?: string;
-		currentUrl?: string;
-		submitEnabled?: boolean;
-		typedOutcome?: "confirmed" | "no_change" | "unverifiable";
-		/** The composer sits below the fold, so only an offscreen snapshot lists it. */
-		composerOffscreen?: boolean;
-		a11ySnapshots?: readonly [
-			{ refId: number; documentEpoch: number },
-			...Array<{ refId: number; documentEpoch: number }>,
-		];
+const POST_ID = "2083959735481716957";
+const blocks = (text: string) =>
+	`<div data-contents="true">${text
+		.split("\n")
+		.map((line) => `<div data-block="true"><span>${line || "<br>"}</span></div>`)
+		.join("")}</div>`;
+const emptyBox = blocks("");
+/** X's reply composer: the text box, attachments beside it, then Reply. */
+const composerHtml = (box = emptyBox, media = "", button = "tweetButtonInline") =>
+	`<div><div><div data-testid="tweetTextarea_0" contenteditable="true" tabindex="0">${box}</div></div>${media}<button data-testid="${button}" aria-disabled="true">Reply</button></div>`;
+
+/**
+ * An X post behind a page activation, opened from the side panel: evaluate runs
+ * in it, and pasting fills the box with a block per line, as X's editor does.
+ */
+function postPage(
+	html = composerHtml(),
+	{
+		path = `/someone/status/${POST_ID}`,
+		currentUrl = `https://x.com${path}`,
+		accepts = (text: string) => text,
+		allowsReply = true,
 	} = {},
 ) {
+	const dom = new JSDOM(html, {
+		url: `https://x.com${path}`,
+		runScripts: "outside-only",
+	});
+	const { window } = dom;
+	const { document } = window;
+	const pastes: string[] = [];
+	const clicks: string[] = [];
 	const calls: Array<{ action: string; input: Record<string, unknown> }> = [];
-	let typedText = "";
-	let treeReadCount = 0;
-	const dispatcher = {
+	window.HTMLElement.prototype.scrollIntoView = () => {};
+	let now = 0;
+	const timers: Array<{ at: number; run: () => void }> = [];
+	window.performance.now = () => now;
+	window.setTimeout = ((fn: () => void, ms: number) => {
+		now += ms;
+		for (const timer of timers.splice(0)) {
+			if (timer.at <= now) timer.run();
+			else timers.push(timer);
+		}
+		queueMicrotask(fn);
+		return 1;
+	}) as any;
+	window.eval(`
+		globalThis.DataTransfer = class { setData(_, v) { this.v = v } getData() { return this.v } };
+		globalThis.ClipboardEvent = class extends Event {
+			constructor(type, init) { super(type, init); this.clipboardData = init.clipboardData }
+		};`);
+	document.addEventListener("click", (event: Event) =>
+		clicks.push((event.target as HTMLElement).textContent ?? ""),
+	);
+	document.addEventListener("paste", (event: any) => {
+		const text = event.clipboardData.getData("text/plain");
+		pastes.push(text);
+		event.target.innerHTML = blocks(accepts(text));
+		if (allowsReply)
+			document.querySelector("button")!.removeAttribute("aria-disabled");
+	});
+	const browser = {
 		dispatch: async (action: string, input: Record<string, unknown>) => {
 			calls.push({ action, input });
-			switch (action) {
-				case "navigate":
-					return {
-						tab_id: 42,
-						current_url: overrides.currentUrl ?? (input.url as string),
-					};
-				case "wait_for_selector":
-					return { found: true };
-				case "get_accessibility_tree": {
-					const snapshots =
-						overrides.a11ySnapshots ??
-						([{ refId: 36, documentEpoch: 3 }] as const);
-					const snapshot =
-						snapshots[Math.min(treeReadCount, snapshots.length - 1)];
-					treeReadCount += 1;
-					// Like the extension's interactive filter: a node outside the
-					// viewport is left out unless include_offscreen asks for it.
-					const listsComposer =
-						!overrides.composerOffscreen || input.include_offscreen === true;
-					return {
-						document_epoch: snapshot.documentEpoch,
-						tree: [
-							{ ref_id: 29, role: "button", name: "5 Replies. Reply" },
-							...(listsComposer
-								? [
-										{
-											ref_id: snapshot.refId,
-											role: "textbox",
-											name: overrides.composerName ?? "Post text",
-										},
-									]
-								: []),
-						],
-					};
-				}
-				case "type_ref":
-					typedText = input.text as string;
-					return { typed: typedText.length, outcome: overrides.typedOutcome ?? "confirmed" };
-				case "evaluate":
-					return {
-						value: {
-							composers: 1,
-							staged_text: overrides.stagedText ?? typedText,
-							holds_draft: typedText !== "",
-							submit_enabled: overrides.submitEnabled ?? true,
-						},
-					};
-				default:
-					return { ok: true };
-			}
+			if (action === "navigate") return { tab_id: 42, current_url: currentUrl };
+			if (action !== "evaluate") throw new Error(`unexpected ${action}`);
+			return { value: await window.eval(String(input.expression)) };
 		},
 	};
-	return { dispatcher, calls };
+	return {
+		document,
+		browser,
+		calls,
+		pastes,
+		clicks,
+		box: () => document.querySelector('[data-testid="tweetTextarea_0"]')!,
+		/** Change the page once `ms` have passed. */
+		after: (ms: number, run: () => void) => timers.push({ at: ms, run }),
+	};
 }
+
+const stageReply = (
+	browser: { dispatch: (action: string, input: Record<string, unknown>) => Promise<any> },
+	body = "hi",
+	extra: Record<string, unknown> = { banner: false },
+) => prepareXReply(browser, { tweetUrl: POST_ID, body, ...extra });
 
 describe("normalizeXPostUrl", () => {
 	test("accepts a bare numeric tweet id (the origin_id on X events)", () => {
@@ -2681,555 +2689,147 @@ describe("prepare_reply action contract", () => {
 });
 
 describe("prepareXReply", () => {
-	test("stages the draft verbatim and never submits", async () => {
-		const { dispatcher, calls } = stagingDispatcher();
-		const body =
-			"nintendo didn't lose because they had principles — they bet on cartridges";
+	const draft = "First line, with a link https://example.com\n\nSecond paragraph";
 
-		const result = await prepareXReply(dispatcher, {
-			tweetUrl: "2083959735481716957",
-			body,
+	test.each(["tweetButtonInline", "tweetButton"])(
+		"fills the empty reply box line for line and never submits (%s)",
+		async (button) => {
+			const { browser, box, clicks, pastes } = postPage(composerHtml(emptyBox, "", button));
+			const result = await stageReply(browser, draft);
+			expect(result).toMatchObject({
+				prepared: true,
+				submitted: false,
+				submit_blocked: false,
+				staged_text: draft,
+				tweet_url: `https://x.com/i/web/status/${POST_ID}`,
+			});
+			// Opening the same draft again must not paste it twice.
+			expect((await stageReply(browser, draft)).prepared).toBe(true);
+			expect(pastes).toEqual([draft]);
+			expect(box().querySelectorAll("[data-block]")).toHaveLength(3);
+			expect(clicks).toEqual([]);
+		},
+	);
+
+	test("waits for a reply box that loads late", async () => {
+		const { browser, document, after } = postPage("<main></main>");
+		after(9000, () => {
+			document.querySelector("main")!.innerHTML = composerHtml();
 		});
+		expect((await stageReply(browser)).staged_text).toBe("hi");
+	});
 
-		expect(result.prepared).toBe(true);
-		expect(result.submitted).toBe(false);
-		expect(result.staged_text).toBe(body);
-		expect(result.tweet_url).toBe(
-			"https://x.com/i/web/status/2083959735481716957",
+	// Never overwrite or append to what the user (or an earlier run) left in X,
+	// and never guess between two boxes. X keeps attached media beside the text
+	// box, so a photo-only draft leaves the box itself empty.
+	test.each([
+		{ name: "text", html: composerHtml(blocks("my own half-written reply")), error: /already contains a draft/ },
+		{ name: "an embedded image", html: composerHtml('<img src="https://example.com/a.jpg" alt="">'), error: /already contains a draft/ },
+		{
+			name: "attached media",
+			html: composerHtml(emptyBox, '<div data-testid="attachments"></div>'),
+			error: /already contains a draft/,
+		},
+		{ name: "a second composer", html: composerHtml() + composerHtml(), error: /Another composer is open/ },
+		{ name: "no Reply button", html: composerHtml(emptyBox, "", "other"), error: /There is no reply box/ },
+	])("leaves the page alone when it holds $name", async ({ html, error }) => {
+		const { browser, document, pastes } = postPage(html);
+		const before = document.body.innerHTML;
+		const failure: Error = await stageReply(browser).then(
+			() => expect.unreachable(),
+			(thrown) => thrown,
 		);
+		expect(failure.message).toMatch(error);
+		// Run errors are kept: the user's own draft must not be copied into one.
+		expect(failure.message).not.toContain("half-written");
+		expect(pastes).toEqual([]);
+		expect(document.body.innerHTML).toStartWith(before);
+	});
 
-		const typed = calls.find((c) => c.action === "type_ref");
-		expect(typed?.input.text).toBe(body);
-		expect(typed?.input.ref).toEqual({ ref_id: 36, document_epoch: 3 });
-		// Omitting clear_first clears the box, which would destroy a user draft,
-		// and require_empty has the extension refuse a box that is not empty.
-		expect(typed?.input.clear_first).toBe(false);
-		expect(typed?.input.require_empty).toBe(true);
+	test("refuses a draft X restores when the box takes focus", async () => {
+		const { browser, box, pastes } = postPage();
+		box().addEventListener("focus", () => {
+			box().innerHTML = blocks("restored draft");
+		});
+		await expect(stageReply(browser)).rejects.toThrow(/already contains a draft/);
+		expect(pastes).toEqual([]);
+		expect(box().textContent).toBe("restored draft");
+	});
 
-		// The only click is the one that focuses the composer.
-		const clicks = calls.filter((c) => c.action === "click_ref");
-		expect(clicks).toHaveLength(1);
-		expect(clicks[0].input.ref).toEqual({ ref_id: 36, document_epoch: 3 });
-		// The guard token is stripped before reaching the extension.
-		expect(clicks[0].input.allowed_click).toBeUndefined();
-		// The composer click is origin-guarded like every other dispatch here —
-		// X is an SPA and can navigate away between the wait and the click.
-		expect(clicks[0].input.allowed_origins).toEqual([
-			"x.com",
-			"*.x.com",
-			"twitter.com",
-			"*.twitter.com",
-		]);
+	test("refuses when the tab shows a different post by then", async () => {
+		const { browser, pastes } = postPage(composerHtml(), {
+			path: "/someone/status/2083959735481716000",
+		});
+		await expect(stageReply(browser)).rejects.toThrow(/moved to another page/);
+		expect(pastes).toEqual([]);
 	});
 
 	// X normalizes the composer content, so an NFD draft reads back as NFC. That
 	// is the same text, not a staging failure.
 	test("accepts a draft that X re-composes to NFC", async () => {
-		const body = "cafe\u0301 chess \u1E9B\u0323";
-		const { dispatcher } = stagingDispatcher({
-			stagedText: body.normalize("NFC"),
+		const { browser } = postPage(composerHtml(), {
+			accepts: (text) => text.normalize("NFC"),
 		});
-
-		const result = await prepareXReply(dispatcher, {
-			tweetUrl: "2083959735481716957",
-			body,
-		});
-
+		const result = await stageReply(browser, "cafe\u0301 chess \u1E9B\u0323");
 		expect(result.prepared).toBe(true);
-		expect(result.submitted).toBe(false);
 	});
 
-	// The draft rule: never overwrite or append to what the user (or an earlier
-	// run) left in the reply box. The page's own read decides, before focusing.
-	// X renders attached media beside the text box, in the same composer as the
-	// toolbar, so a photo-only draft leaves the box itself empty.
-	const emptyBox =
-		'<div data-contents="true"><div data-block="true"><span><br data-text="true"></span></div></div>';
-	/** X's reply composer: the text box, attachments beside it, then the toolbar. */
-	const composerHtml = (
-		box: string,
-		{ media = "", obscured = false }: { media?: string; obscured?: boolean } = {},
-	) =>
-		`<div><div><div data-testid="tweetTextarea_0" contenteditable="true" role="textbox" aria-label="Post text"${obscured ? " data-obscured" : ""}>${box}</div></div>${media}<div data-testid="toolBar"><button data-testid="tweetButtonInline">Reply</button></div></div>`;
-	/**
-	 * A page the whole flow runs against: evaluate runs in it, the snapshot lists
-	 * its textboxes (data-obscured stands in for the extension's hit test), and
-	 * type_ref writes into the element its ref names, so typing into a box the
-	 * reads never checked shows up.
-	 */
-	function composerPage(html: string) {
-		const dom = new JSDOM(html, { runScripts: "outside-only" });
-		const page = dom.window;
-		Object.defineProperty(page.HTMLElement.prototype, "innerText", {
-			get() {
-				return this.textContent;
-			},
+	test("fails loudly when X keeps only part of the draft", async () => {
+		const { browser } = postPage(composerHtml(), {
+			accepts: (text) => text.slice(0, 9),
 		});
-		const { dispatcher, calls } = stagingDispatcher();
-		const reads: Array<Record<string, unknown>> = [];
-		const refs = new Map<number, Element>();
-		let epoch = 0;
-		const hostError = (message: string, code: string) =>
-			Object.assign(new Error(message), { code });
-		const browser = {
-			dispatch: async (action: string, input: Record<string, unknown>) => {
-				if (action === "evaluate") {
-					calls.push({ action, input });
-					const value = await page.eval(String(input.expression));
-					reads.push(value);
-					return { value };
-				}
-				if (action === "get_accessibility_tree") {
-					calls.push({ action, input });
-					epoch += 1;
-					refs.clear();
-					const tree = [...page.document.querySelectorAll('[role="textbox"]')].map(
-						(el, index) => {
-							refs.set(index + 1, el);
-							return {
-								ref_id: index + 1,
-								role: "textbox",
-								name: el.getAttribute("aria-label") ?? "",
-								...(el.hasAttribute("data-obscured") ? { obscured: true } : {}),
-							};
-						},
-					);
-					return { document_epoch: epoch, tree };
-				}
-				if (action === "type_ref") {
-					calls.push({ action, input });
-					const ref = input.ref as { ref_id: number; document_epoch: number };
-					const field = ref.document_epoch === epoch ? refs.get(ref.ref_id) : undefined;
-					if (!field) throw hostError("type_ref: stale ref", "STALE_REF");
-					// Like the extension: require_empty needs an explicit
-					// clear_first: false and refuses a box holding text or media;
-					// clear_first (default true) replaces the box.
-					if (input.require_empty === true) {
-						if (input.clear_first !== false)
-							throw hostError("type_ref: 'require_empty' needs 'clear_first': false", "VALIDATION");
-						if (
-							field.textContent?.trim() ||
-							field.querySelector("img, video, audio, [contenteditable=false]")
-						)
-							throw hostError(
-								"type_ref: the field already holds content (require_empty); nothing was typed",
-								"FIELD_NOT_EMPTY",
-							);
-					}
-					field.textContent =
-						input.clear_first === false
-							? `${field.textContent}${input.text}`
-							: String(input.text);
-					return { typed: String(input.text).length, outcome: "confirmed" };
-				}
-				return dispatcher.dispatch(action, input);
-			},
-		};
-		const boxes = () => [...page.document.querySelectorAll('[data-testid="tweetTextarea_0"]')];
-		return { page, calls, reads, boxes, browser };
-	}
-	const stageReply = (browser: {
-		dispatch: (action: string, input: Record<string, unknown>) => Promise<unknown>;
-	}) =>
-		prepareXReply(browser, {
-			tweetUrl: "2083959735481716957",
-			body: "hi",
-			banner: false,
-		});
-	const touchedComposer = (calls: Array<{ action: string }>) =>
-		calls.filter((c) => c.action === "click_ref" || c.action === "type_ref");
-	test.each([
-		{ box: "<span>my own half-written reply</span>", media: "", prepares: false },
-		{ box: '<img src="https://pbs.twimg.com/media/synthetic.jpg" alt="">', media: "", prepares: false },
-		{
-			box: emptyBox,
-			media:
-				'<div data-testid="attachments"><img src="https://pbs.twimg.com/media/synthetic.jpg" alt=""></div>',
-			prepares: false,
-		},
-		{ box: emptyBox, media: "", prepares: true },
-	])("reads the reply composer before typing: $box $media", async ({
-		box,
-		media,
-		prepares,
-	}) => {
-		const { page, calls, reads, boxes, browser } = composerPage(composerHtml(box, { media }));
-		try {
-			if (prepares) {
-				expect((await stageReply(browser)).staged_text).toBe("hi");
-				expect(boxes()[0].textContent).toBe("hi");
-			} else {
-				await expect(stageReply(browser)).rejects.toThrow(
-					/The reply composer already contains a draft/,
-				);
-				expect(touchedComposer(calls)).toEqual([]);
-				expect(boxes()[0].innerHTML).toBe(box);
-				// Browser action results are kept with the run: a refusal must not
-				// carry off the draft the user left in X.
-				expect(reads.some((read) => "staged_text" in read)).toBe(false);
-			}
-		} finally {
-			page.close();
-		}
-	});
-
-	// X's compose dialog over a reply box leaves two composer boxes in the
-	// page. No read can say which one a ref types into, so nothing is typed.
-	test("refuses while another composer is open over the reply box", async () => {
-		const { page, calls, boxes, browser } = composerPage(
-			composerHtml(emptyBox, { obscured: true }) + composerHtml(emptyBox),
-		);
-		try {
-			await expect(stageReply(browser)).rejects.toThrow(/holds 2 composers/);
-			expect(touchedComposer(calls)).toEqual([]);
-			expect(boxes().map((box) => box.innerHTML)).toEqual([emptyBox, emptyBox]);
-		} finally {
-			page.close();
-		}
-	});
-
-	// A covered "Post text" box (the extension's hit test) is not a candidate:
-	// the ref goes to the one box a user could reach, the one the reads checked.
-	test("types into the reachable composer, never a covered one", async () => {
-		const { page, boxes, browser } = composerPage(
-			`<div contenteditable="true" role="textbox" aria-label="Post text" data-obscured></div>${composerHtml(emptyBox)}`,
-		);
-		try {
-			await stageReply(browser);
-			expect(page.document.querySelector("[data-obscured]")?.textContent).toBe("");
-			expect(boxes()[0].textContent).toBe("hi");
-		} finally {
-			page.close();
-		}
-	});
-
-	// Attachments sit beside the box, in the composer holding the toolbar.
-	// Without that composer the draft cannot be read, so it is not empty.
-	test("refuses when the composer around the box cannot be found", async () => {
-		const { page, calls, browser } = composerPage(
-			`<div data-testid="tweetTextarea_0" contenteditable="true" role="textbox" aria-label="Post text">${emptyBox}</div>`,
-		);
-		try {
-			await expect(stageReply(browser)).rejects.toThrow(/could not read the reply composer/);
-			expect(touchedComposer(calls)).toEqual([]);
-		} finally {
-			page.close();
-		}
-	});
-
-	// The read above runs before the composer is focused. A draft X restores
-	// when the box takes focus (or the user typing) is caught by the read after
-	// the click, and require_empty refuses text that lands later still.
-	test("refuses a draft that appears between the read and the typing", async () => {
-		const { page, boxes, calls, browser } = composerPage(composerHtml(emptyBox));
-		try {
-			const attempt = prepareXReply(
-				{
-					dispatch: async (action, input) => {
-						if (action === "click_ref")
-							boxes()[0].innerHTML = "<span>typed meanwhile</span>";
-						return browser.dispatch(action, input);
-					},
-				},
-				{ tweetUrl: "2083959735481716957", body: "hi", banner: false },
-			);
-			await expect(attempt).rejects.toThrow(
-				/The reply composer already contains a draft/,
-			);
-			expect(boxes()[0].textContent).toBe("typed meanwhile");
-			expect(calls.some((c) => c.action === "type_ref")).toBe(false);
-		} finally {
-			page.close();
-		}
-	});
-
-	// Enter / Cmd+Enter submits a reply, so no key press leaves this flow, and
-	// the only click allowed is the one that focuses the composer.
-	test.each([
-		{ action: "press_key", input: { key: "Enter" }, error: /blocked press_key/ },
-		{
-			action: "click_ref",
-			input: { ref: { ref_id: 29, document_epoch: 3 } },
-			error: /blocked click_ref/,
-		},
-	])("the dispatch guard refuses $action before it reaches the browser", async ({
-		action,
-		input,
-		error,
-	}) => {
-		const { dispatcher, calls } = stagingDispatcher();
 		await expect(
-			guardXReplyDispatch(dispatcher).dispatch(action, { tab_id: 42, ...input }),
-		).rejects.toThrow(error);
-		expect(calls).toEqual([]);
-	});
-
-	test("errors instead of typing when no textbox is on the page", async () => {
-		const { dispatcher } = stagingDispatcher();
-		await expect(
-			prepareXReply(
-				{
-					dispatch: async (action, input) => {
-						if (action === "get_accessibility_tree") {
-							return { document_epoch: 1, tree: [] };
-						}
-						return dispatcher.dispatch(action, input);
-					},
-				},
-				{ tweetUrl: "2083959735481716957", body: "hi" },
-			),
-		).rejects.toThrow(/could not locate the reply composer/);
-	});
-
-	// X re-renders the timeline in place, so a ref captured before a render can
-	// go stale between get_accessibility_tree and click_ref. The action must
-	// re-extract and retry the click once instead of failing on a transient race.
-	// The host's STALE_REF code decides; the message is only a rendering of it
-	// (here the host's fallback when a step names no message).
-	const staleRef = (message: string) =>
-		Object.assign(new Error(message), { code: "STALE_REF" });
-	test("retries once when the composer click hits a stale a11y ref", async () => {
-		const { dispatcher, calls } = stagingDispatcher({
-			a11ySnapshots: [
-				{ refId: 36, documentEpoch: 3 },
-				{ refId: 47, documentEpoch: 4 },
-			],
-		});
-		let clickAttempts = 0;
-		const result = await prepareXReply(
-			{
-				dispatch: async (action, input) => {
-					if (action === "click_ref") {
-						clickAttempts += 1;
-						if (clickAttempts === 1) {
-							throw staleRef("Chrome action 'click_ref' failed");
-						}
-					}
-					return dispatcher.dispatch(action, input);
-				},
-			},
-			{ tweetUrl: "2083959735481716957", body: "hi" },
-		);
-
-		expect(result.prepared).toBe(true);
-		expect(clickAttempts).toBe(2);
-		const trees = calls.filter((c) => c.action === "get_accessibility_tree");
-		expect(trees).toHaveLength(2);
-		const clicks = calls.filter((c) => c.action === "click_ref");
-		expect(clicks).toHaveLength(1);
-		const typed = calls.find((c) => c.action === "type_ref");
-		expect(typed?.input.ref).toEqual({ ref_id: 47, document_epoch: 4 });
-	});
-
-	test("retries the focus and type once when typing hits a stale a11y ref", async () => {
-		const { dispatcher, calls } = stagingDispatcher({
-			a11ySnapshots: [
-				{ refId: 36, documentEpoch: 3 },
-				{ refId: 47, documentEpoch: 4 },
-			],
-		});
-		let typeAttempts = 0;
-		const result = await prepareXReply(
-			{
-				dispatch: async (action, input) => {
-					if (action === "type_ref") {
-						typeAttempts += 1;
-						if (typeAttempts === 1) {
-							throw staleRef("type_ref: stale ref (epoch 3)");
-						}
-					}
-					return dispatcher.dispatch(action, input);
-				},
-			},
-			{ tweetUrl: "2083959735481716957", body: "hi" },
-		);
-
-		expect(result.prepared).toBe(true);
-		expect(typeAttempts).toBe(2);
-		expect(
-			calls.filter((c) => c.action === "get_accessibility_tree"),
-		).toHaveLength(2);
-		expect(calls.filter((c) => c.action === "click_ref")).toHaveLength(2);
-		const typed = calls.find((c) => c.action === "type_ref");
-		expect(typed?.input.ref).toEqual({ ref_id: 47, document_epoch: 4 });
-	});
-
-	test("fails when the composer click stays stale across the retry", async () => {
-		const { dispatcher } = stagingDispatcher();
-		await expect(
-			prepareXReply(
-				{
-					dispatch: async (action, input) => {
-						if (action === "click_ref") {
-							throw staleRef("click_ref: stale ref (epoch 3)");
-						}
-						return dispatcher.dispatch(action, input);
-					},
-				},
-				{ tweetUrl: "2083959735481716957", body: "hi" },
-			),
-		).rejects.toThrow(/stale ref/);
-	});
-
-	// Only the box X names "Post text" is the composer. Anything else, a submit
-	// control or the same box in another UI language, refuses rather than
-	// falling back to whichever textbox comes first.
-	test.each(["Reply", "Gönderi metni"])(
-		"refuses a textbox named %s instead of guessing",
-		async (composerName) => {
-			const { dispatcher, calls } = stagingDispatcher({ composerName });
-			await expect(
-				prepareXReply(dispatcher, {
-					tweetUrl: "2083959735481716957",
-					body: "hi",
-				}),
-			).rejects.toThrow(/could not locate the reply composer/);
-			expect(
-				calls.filter((c) => c.action === "click_ref" || c.action === "type_ref"),
-			).toEqual([]);
-		},
-	);
-
-	test("fails when the composer does not take the text", async () => {
-		const { dispatcher } = stagingDispatcher({ typedOutcome: "no_change" });
-		await expect(
-			prepareXReply(dispatcher, {
-				tweetUrl: "2083959735481716957",
-				body: "hi",
-			}),
-		).rejects.toThrow(/did not take the text/);
-	});
-
-	test("fails loudly when the composer content does not match the draft", async () => {
-		const { dispatcher } = stagingDispatcher({ stagedText: "half a dr" });
-		await expect(
-			prepareXReply(dispatcher, {
-				tweetUrl: "2083959735481716957",
-				body: "half a draft that got truncated",
-			}),
+			stageReply(browser, "half a draft that got truncated"),
 		).rejects.toThrow(/does not match the draft/);
 	});
 
-	// X counts a URL as 23 characters however long it really is, and NFC-
-	// normalizes first. A raw code-unit cap here would refuse to stage drafts X
-	// accepts, so there is deliberately no pre-flight length check.
-	test("stages a URL-bearing draft that exceeds 280 code units", async () => {
-		const { dispatcher } = stagingDispatcher();
-		const url = `https://example.com/${"path/".repeat(60)}`;
-		const body = `worth a read ${url}`;
-		expect(body.length).toBeGreaterThan(280);
+	// X counts a URL as 23 characters however long it really is. A code-unit cap
+	// here would refuse drafts X accepts, so X's own Reply button decides.
+	test("leaves the length rule to X", async () => {
+		const long = `worth a read https://example.com/${"path/".repeat(60)}`;
+		expect((await stageReply(postPage().browser, long)).submit_blocked).toBe(false);
 
-		const result = await prepareXReply(dispatcher, {
-			tweetUrl: "2083959735481716957",
-			body,
-		});
-
-		expect(result.prepared).toBe(true);
-		expect(result.staged_text).toBe(body);
-		expect(result.submit_blocked).toBe(false);
-	});
-
-	test("stages a CJK draft rather than guessing at weighted length", async () => {
-		const { dispatcher } = stagingDispatcher();
-		// 200 CJK characters weigh 400 to X but are only 200 code units — the
-		// mirror image of the URL case, and equally not ours to adjudicate.
-		const body = "検".repeat(200);
-
-		const result = await prepareXReply(dispatcher, {
-			tweetUrl: "2083959735481716957",
-			body,
-		});
-
-		expect(result.prepared).toBe(true);
-		expect(result.staged_text).toBe(body);
-	});
-
-	test("reports X's own refusal via submit_blocked instead of guessing", async () => {
-		const { dispatcher } = stagingDispatcher({ submitEnabled: false });
-
-		const result = await prepareXReply(dispatcher, {
-			tweetUrl: "2083959735481716957",
-			body: "a draft X will not accept as written",
-		});
-
-		// Still staged — the human is looking at the tab and can trim it there.
-		expect(result.prepared).toBe(true);
-		expect(result.submit_blocked).toBe(true);
-		expect(result.message).toMatch(/Reply disabled/);
+		const refused = await stageReply(
+			postPage(composerHtml(), { allowsReply: false }).browser,
+			"a draft X will not accept as written",
+		);
+		// Still staged: the human is looking at the tab and can trim it there.
+		expect(refused).toMatchObject({ prepared: true, submit_blocked: true });
+		expect(refused.message).toMatch(/Reply disabled/);
 	});
 
 	test("still rejects an empty body without touching the browser", async () => {
-		const { dispatcher, calls } = stagingDispatcher();
-		await expect(
-			prepareXReply(dispatcher, {
-				tweetUrl: "2083959735481716957",
-				body: "   ",
-			}),
-		).rejects.toThrow(/must be non-empty/);
+		const { browser, calls } = postPage();
+		await expect(stageReply(browser, "   ")).rejects.toThrow(/must be non-empty/);
 		expect(calls).toHaveLength(0);
 	});
 
-	// The a11y walker keeps only in-viewport nodes by default, and one image in
-	// the post is enough to push X's reply composer past the fold (measured:
-	// innerHeight 779, composer top 830). The extraction would then find no
-	// textbox and the run would die claiming the composer does not exist, on a
-	// page that plainly has one.
-	test("finds a reply composer below the fold", async () => {
-		const { dispatcher } = stagingDispatcher({ composerOffscreen: true });
-		const result = await prepareXReply(dispatcher, {
-			tweetUrl: "2083959735481716957",
-			body: "hi",
-		});
-		expect(result.prepared).toBe(true);
-	});
-
-	test("reports the auth wall instead of typing into a logged-out page", async () => {
-		const { dispatcher, calls } = stagingDispatcher({
+	test("reports the auth wall instead of filling a logged-out page", async () => {
+		const { browser, pastes } = postPage(composerHtml(), {
 			currentUrl: "https://x.com/i/flow/login",
 		});
 		const result = await new XConnector().execute({
 			actionKey: "prepare_reply",
-			input: { tweet_id: "2083959735481716957", body: "hi" },
+			input: { tweet_id: POST_ID, body: "hi" },
 			credentials: null,
 			config: {},
-			browser: dispatcher,
+			browser,
 		});
 		expect(result).toMatchObject({
 			success: false,
 			error: expect.stringMatching(/Not logged into X/),
 			error_code: "AUTH_MISSING",
 		});
-		expect(calls.some((call) => call.action === "click_ref")).toBe(false);
+		expect(pastes).toEqual([]);
 	});
-});
 
-describe("prepare_reply page activation", () => {
 	test("requires the exact user-opened page instead of selecting a browser", async () => {
-		const { dispatcher, calls } = stagingDispatcher();
-
-		await prepareXReply(dispatcher, {
-			tweetUrl: "2083959735481716957",
-			body: "staged only after I visit the post",
-		});
-
+		const { browser, calls } = postPage();
+		await stageReply(browser);
 		const navigate = calls.find((call) => call.action === "navigate");
 		expect(navigate?.input.require_page_activation).toBe(true);
 		expect(navigate?.input).not.toHaveProperty("open_in_new_tab");
 		expect(navigate?.input).not.toHaveProperty("target_browser_connection_id");
-	});
-
-	test("never leaks the internal allowed_click guard token to the extension", async () => {
-		const { dispatcher, calls } = stagingDispatcher();
-
-		await prepareXReply(dispatcher, {
-			tweetUrl: "2083959735481716957",
-			body: "check the click payload",
-		});
-
-		const click = calls.find((c) => c.action === "click_ref");
-		expect(click).toBeDefined();
-		// allowed_click is the internal guard token and must still be stripped.
-		expect(click?.input).not.toHaveProperty("allowed_click");
 	});
 });
 
@@ -3238,7 +2838,7 @@ describe("prepare_reply page activation", () => {
 // injects this banner; X did not.
 describe("prepare_reply handoff banner", () => {
 	test("injects the reason above the composer", async () => {
-		const { dispatcher, calls } = stagingDispatcher();
+		const { browser: dispatcher, calls } = postPage();
 
 		const result = await prepareXReply(dispatcher, {
 			tweetUrl: "2083959735481716957",
@@ -3260,7 +2860,7 @@ describe("prepare_reply handoff banner", () => {
 	});
 
 	test("banner:false suppresses injection entirely", async () => {
-		const { dispatcher, calls } = stagingDispatcher();
+		const { browser: dispatcher, calls } = postPage();
 
 		const result = await prepareXReply(dispatcher, {
 			tweetUrl: "2083959735481716957",
@@ -3278,7 +2878,7 @@ describe("prepare_reply handoff banner", () => {
 	});
 
 	test("a failed banner never fails the staged draft", async () => {
-		const { dispatcher } = stagingDispatcher();
+		const { browser: dispatcher } = postPage();
 		const inner = dispatcher.dispatch;
 		dispatcher.dispatch = async (
 			action: string,

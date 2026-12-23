@@ -2352,18 +2352,6 @@ async function stageLinkedInComment(
   tabId: number,
   body: string
 ): Promise<Record<string, unknown> | undefined> {
-  // Give the post chrome a beat to hydrate the social-action bar.
-  try {
-    await dispatcher.dispatch("wait_for_selector", {
-      tab_id: tabId,
-      selector:
-        'button, [role="button"], .feed-shared-social-action-bar, .comments-comment-box',
-      timeout_ms: 8000,
-      ...chromeOriginsInput(),
-    });
-  } catch {
-    // Non-fatal — the DOM fill below still checks the composer.
-  }
   let stage: Record<string, unknown> | undefined;
   try {
     stage = await runDraftPageProgram(dispatcher, tabId, {

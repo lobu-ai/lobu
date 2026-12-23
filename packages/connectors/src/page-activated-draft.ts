@@ -116,8 +116,8 @@ function verifiedStage<S extends DraftStage>(
   return stage;
 }
 
-/** The shared page kit as an expression, for page code to call directly. */
-export function draftPageKitExpression(label: string): string {
+/** The shared page kit as an expression, handed to every page program. */
+function draftPageKitExpression(label: string): string {
   return `(${draftPageKit.toString()})(${draftTextMatches.toString()}, ${inertScriptArgument(label)})`;
 }
 

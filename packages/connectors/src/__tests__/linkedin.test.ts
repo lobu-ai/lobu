@@ -3837,7 +3837,6 @@ describe("prepare_comment helpers", () => {
     const keys = log.map((e) => e.key);
     expect(keys).toEqual([
       "navigate",
-      "wait_for_selector",
       "evaluate",
       "evaluate",
     ]);
