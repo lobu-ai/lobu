@@ -16,7 +16,10 @@ import type { StoredConnection } from "@lobu/core";
 import { createLogger } from "@lobu/core";
 import { type DbClient, type DbQuery, tsTime } from "../../db/client";
 import { deleteConnectionAclRow } from "../../authz/acl-observability";
-import { settleConnectionHolds } from "../../operations/settle-connection-holds";
+import {
+  type ExpiredConnectionApprovals,
+  settleConnectionHolds,
+} from "../../operations/settle-connection-holds";
 import {
   lockOrganizationForRelationshipClaims,
   retractConnectionRelationshipClaims,
@@ -221,6 +224,9 @@ export function managedTenantAdvisoryLockKey(
  * keeps the existing row's `agent_id`, or adopts one from an enterprise
  * generation retired by the same write; without it, `agent_id` is written from
  * `conn.agentId` (set or clear).
+ *
+ * Returns the approvals expired by a retired enterprise generation, for the
+ * caller to refresh in chat after its transaction commits.
  */
 export async function upsertChatConnectionProjection(
   sql: any,
@@ -229,7 +235,7 @@ export async function upsertChatConnectionProjection(
   orgId: string,
   credentialMode: ChatCredentialMode,
   opts?: { preserveAgentId?: boolean },
-): Promise<void> {
+): Promise<ExpiredConnectionApprovals[]> {
   const slug = runtimeConnectionIdToSlug(conn.id);
   const status = legacyStatusToConnections(conn.status);
   const rawTeamId = conn.metadata?.teamId;
@@ -253,6 +259,7 @@ export async function upsertChatConnectionProjection(
     chatMetadata: conn.metadata ?? {},
   };
   let inheritedAgentId: string | null = null;
+  const expired: ExpiredConnectionApprovals[] = [];
 
   if (status === "active" && externalTenantId) {
     // Universal order (see chatTenantAdvisoryLockKey): tenant advisories up
@@ -355,7 +362,10 @@ export async function upsertChatConnectionProjection(
         for (const retired of supersededEnterprise as Array<{
           id: string;
         }>) {
-          await settleConnectionHolds(sql, orgId, retired.id);
+          expired.push({
+            organizationId: orgId,
+            runIds: await settleConnectionHolds(sql, orgId, retired.id),
+          });
           await retractConnectionRelationshipClaims(sql, {
             organizationId: orgId,
             connectionId: retired.id,
@@ -470,6 +480,7 @@ export async function upsertChatConnectionProjection(
       error_message = EXCLUDED.error_message,
       updated_at = now()
   `;
+  return expired;
 }
 
 /**
@@ -502,13 +513,15 @@ export async function resolveActiveChatConnectionTenant(
 
 /** Soft-delete the `connections` projection for a chat connection (by slug),
  *  inside the caller's transaction. Mirrors the legacy hard delete and removes
- *  the derived `authz_source_acl_state` row. */
+ *  the derived `authz_source_acl_state` row. Returns the approvals it expired,
+ *  for the caller to refresh in chat after its transaction commits. */
 export async function softDeleteChatConnectionProjection(
   sql: any,
   orgId: string | null | undefined,
   connectionId: string,
-): Promise<void> {
+): Promise<ExpiredConnectionApprovals[]> {
   const slug = runtimeConnectionIdToSlug(connectionId);
+  const expired: ExpiredConnectionApprovals[] = [];
   if (orgId) {
     await lockOrganizationForRelationshipClaims(sql, orgId);
     const tombstoned = (await sql`
@@ -517,7 +530,10 @@ export async function softDeleteChatConnectionProjection(
       RETURNING id::text AS id
     `) as Array<{ id: string }>;
     for (const row of tombstoned) {
-      await settleConnectionHolds(sql, orgId, row.id);
+      expired.push({
+        organizationId: orgId,
+        runIds: await settleConnectionHolds(sql, orgId, row.id),
+      });
       await retractConnectionRelationshipClaims(sql, {
         organizationId: orgId,
         connectionId: row.id,
@@ -544,7 +560,10 @@ export async function softDeleteChatConnectionProjection(
       RETURNING id::text AS id, organization_id
     `) as Array<{ id: string; organization_id: string }>;
     for (const row of tombstoned) {
-      await settleConnectionHolds(sql, row.organization_id, row.id);
+      expired.push({
+        organizationId: row.organization_id,
+        runIds: await settleConnectionHolds(sql, row.organization_id, row.id),
+      });
       await retractConnectionRelationshipClaims(sql, {
         organizationId: row.organization_id,
         connectionId: row.id,
@@ -555,4 +574,5 @@ export async function softDeleteChatConnectionProjection(
       });
     }
   }
+  return expired;
 }
