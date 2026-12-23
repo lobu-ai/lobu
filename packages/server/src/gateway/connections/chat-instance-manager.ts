@@ -23,6 +23,7 @@ import {
 import { getDb } from "../../db/client.js";
 import { unreadNotificationFilter } from "../../notifications/service.js";
 import { settleConnectionHolds } from "../../operations/settle-connection-holds.js";
+import { buildConnectionVisibilityClause } from "../../utils/content-search/visibility.js";
 import { lockOrganizationForRelationshipClaims } from "../../utils/relationship-claims.js";
 import { orgContext, tryGetOrgId } from "../../lobu/stores/org-context.js";
 import { slugToRuntimeConnectionId } from "../../lobu/stores/connections-projection.js";
@@ -145,6 +146,12 @@ export async function resolveSlackHomeContext(
 ): Promise<SlackHomeContext | null> {
   try {
     const db = getDb();
+    // Any workspace-linked Slack user sees this list, so read it as nobody in
+    // particular: org-visible connections and unrestricted resources only.
+    const visibility = buildConnectionVisibilityClause(
+      { organizationId, userId: null, baseParamIndex: 3 },
+      "ev",
+    );
     const [countRows, recentRows] = await Promise.all([
       db`
         SELECT
@@ -165,7 +172,8 @@ export async function resolveSlackHomeContext(
       // supersession-masked, internal corrections excluded, newest first.
       // Also excludes server-owned workspace audit rows — same boundary as
       // ordinary-member resolve_path bootstrap (not owner/admin).
-      db`
+      db.unsafe(
+        `
         SELECT
           ev.title,
           ev.payload_text,
@@ -173,12 +181,15 @@ export async function resolveSlackHomeContext(
           extract(epoch FROM COALESCE(ev.occurred_at, ev.created_at))::bigint AS ts
         FROM current_event_records ev
         LEFT JOIN connections cn ON cn.id = ev.connection_id
-        WHERE ev.organization_id = ${organizationId}
+        WHERE ev.organization_id = $1
           AND ev.semantic_type <> 'correction'
           AND NOT (ev.metadata ? '_lobu_workspace_audit')
+          ${visibility.sql}
         ORDER BY COALESCE(ev.occurred_at, ev.created_at) DESC
-        LIMIT ${SLACK_HOME_RECENT_LIMIT}
+        LIMIT $2
       `,
+        [organizationId, SLACK_HOME_RECENT_LIMIT, ...visibility.params],
+      ),
     ]);
     const row = countRows[0] as
       | {
