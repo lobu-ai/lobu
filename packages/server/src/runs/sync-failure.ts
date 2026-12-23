@@ -1,8 +1,10 @@
 import {
+	classifyErrorKind,
 	classifyToolError,
 	createSpan,
 	describeError,
 	recordError,
+	type ToolErrorCode,
 } from "@lobu/core";
 import logger from "../utils/logger";
 
@@ -31,13 +33,16 @@ export interface SyncFailure {
 	exitSignal: string | null;
 	/** Reason of a `dependency_unavailable` marker the connector failed with. */
 	dependencyReason: string | null;
+	/** The typed code the worker reported for this failure, as stored on the feed. */
+	errorCode: ToolErrorCode | null;
 }
 
 /**
  * The kind and code follow only from structure the server holds: a dependency
- * marker, or how the worker ended the run; the rest is ours (system). The
- * completion's `error_code` is stored on the feed for connector-health and is
- * not used for grouping here, so existing issues keep their fingerprints.
+ * marker, how the worker ended the run, or the completion's `error_code`; the
+ * rest is ours (system). The completion's code sets the kind alone: it is left
+ * off the error, whose code is part of the fingerprint, so existing issues keep
+ * theirs.
  */
 function syncFailureError(failure: SyncFailure) {
 	const scope = `sync ${failure.connectorKey}.${failure.feedKey}`;
@@ -57,7 +62,7 @@ function syncFailureError(failure: SyncFailure) {
 		? { error: { name: "SyncFailed", message, code }, options: { scope } }
 		: {
 				error: { name: "SyncFailed", message },
-				options: { scope, kind: "system" as const },
+				options: { scope, kind: classifyErrorKind(failure.errorCode, null) },
 			};
 }
 
@@ -86,6 +91,9 @@ export function recordSyncFailure(failure: SyncFailure): void {
 			error_type: report.type,
 			error_kind: report.kind,
 			...(report.code ? { error_code: report.code } : {}),
+			// Not `error_code`: that field is the issue's code, and this one did
+			// not take part in the fingerprint.
+			...(failure.errorCode ? { sync_error_code: failure.errorCode } : {}),
 			source: "sync_failure",
 			organization_id: failure.organizationId,
 			run_id: failure.runId,

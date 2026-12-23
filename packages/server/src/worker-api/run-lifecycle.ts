@@ -1609,6 +1609,7 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 						exitCode: run.exit_code ?? null,
 						exitSignal: run.exit_signal ?? null,
 						dependencyReason: dependencyUnavailable?.reason ?? null,
+						errorCode: recordedCode,
 					};
 				}
 
