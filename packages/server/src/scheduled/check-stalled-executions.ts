@@ -67,6 +67,7 @@ import {
   delegatedBrowserAffinitySql,
   selectedConnectorVersionArtifactSql,
 } from '../utils/connector-execution-placement';
+import { queueApprovalNotificationCardRefresh } from '../notifications/service';
 import { classifyRunOutcome } from '../runs/run-outcome';
 import {
   supersedeActionEvent,
@@ -347,6 +348,8 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
       // sync retries or other stale actions. The UPDATE reasserts the complete
       // staleness predicate, so a worker heartbeat/completion that wins after
       // the candidate read makes this a no-op rather than being overwritten.
+      // Copies of the card already sent to chat are refreshed after the commit:
+      // the approving request does that when it returns, and here it may not have.
       const approvedCandidates = (await reserved`
         SELECT id, organization_id, run_type, action_key, action_input, action_output, claimed_by
         FROM public.runs
@@ -387,7 +390,10 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
               candidate.claimed_by,
               sql
             );
-            if (eventId !== null) approvedRunsReaped += 1;
+            if (eventId !== null) {
+              approvedRunsReaped += 1;
+              queueApprovalNotificationCardRefresh(candidate.organization_id, [runId]);
+            }
             continue;
           }
 
@@ -438,7 +444,10 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
             }
             return true;
           });
-          if (didReap) approvedRunsReaped += 1;
+          if (didReap) {
+            approvedRunsReaped += 1;
+            queueApprovalNotificationCardRefresh(candidate.organization_id, [runId]);
+          }
         } catch (error) {
           logger.error(
             { run_id: runId, error: String(error) },

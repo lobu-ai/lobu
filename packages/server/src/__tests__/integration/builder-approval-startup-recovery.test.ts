@@ -18,16 +18,18 @@
  * before saving one.
  */
 
+import { Card, CardText } from "chat";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { RunsQueue } from "../../gateway/infrastructure/queue/runs-queue";
 import type { Env } from "../../index";
+import { __setChatInstanceManagerForTests } from "../../lobu/gateway";
 import { reapStaleRuns } from "../../scheduled/check-stalled-executions";
 import { manageOperations } from "../../tools/admin/manage_operations";
 import type { ToolContext } from "../../tools/registry";
 import { insertEvent } from "../../utils/insert-event";
 import { initWorkspaceProvider } from "../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../setup/test-db";
-import { createTestAgent, ownerToolContext, seedOwnerContext } from "../setup/test-fixtures";
+import { createTestAgent, createTestEvent, ownerToolContext, seedOwnerContext } from "../setup/test-fixtures";
 
 // Fail ONLY the terminal 'completed' card INSERT, so approve's apply succeeds
 // and persists its output while phase 2 rolls back — the state a real card
@@ -135,7 +137,33 @@ describe("RunsQueue startup recovery and builder approvals", () => {
 	afterEach(async () => {
 		await getTestDb().unsafe(DROP_FAIL_TRIGGER);
 		await getTestDb().unsafe(DROP_FAIL_OUTPUT_TRIGGER);
+		__setChatInstanceManagerForTests(null);
 	});
+
+	/** The approval as already delivered to a chat, with edits to it recorded. */
+	async function deliverToChat(runId: number) {
+		const [proposal] = await getTestDb()`
+			SELECT id FROM events WHERE run_id = ${runId} AND interaction_type = 'approval' AND interaction_status = 'pending'
+		`;
+		await createTestEvent({
+			organization_id: orgId, title: "Ship it?", content: "Review this", semantic_type: "notification",
+			metadata: {
+				notification_type: "action_approval_needed", resource_type: "event", resource_id: String(proposal.id),
+				card: Card({ title: "Ship it?", children: [CardText("Awaiting review")] }),
+				delivery: [{ connectionId: "conn-slack", channelKey: "slack:C1", messageId: "1.1", threadId: "C1" }],
+			},
+		});
+		const editMessageContent = vi.fn(async () => undefined);
+		__setChatInstanceManagerForTests({ editMessageContent });
+		return {
+			/** The delivered copy was settled once, by the sweep. */
+			expectSettled: async () => {
+				await vi.waitFor(() => expect(editMessageContent).toHaveBeenCalledTimes(1));
+				expect(JSON.stringify(editMessageContent.mock.calls[0])).toContain("*Approved*");
+			},
+			editMessageContent,
+		};
+	}
 
 	async function currentCard(runId: number) {
 		const [card] = await getTestDb()<{ title: string; interaction_status: string; payload_text: string }>`
@@ -161,6 +189,7 @@ describe("RunsQueue startup recovery and builder approvals", () => {
 		const runId = await seedPendingRun(orgId, userId, "manage_agents", {
 			action: "update", agent_id: agent.agentId, name: "Renamed", base: { name: "Crash agent" },
 		});
+		const chat = await deliverToChat(runId);
 		await sql.unsafe(FAIL_OUTPUT_TRIGGER);
 		await expect(
 			manageOperations({ action: "approve", run_id: runId }, {} as Env, humanCtx),
@@ -171,6 +200,7 @@ describe("RunsQueue startup recovery and builder approvals", () => {
 		await reapStaleRuns();
 		const [fresh] = await sql`SELECT status FROM runs WHERE id = ${runId}`;
 		expect(fresh.status).toBe("running");
+		expect(chat.editMessageContent).not.toHaveBeenCalled();
 
 		await silence(runId);
 		await reapStaleRuns();
@@ -186,11 +216,13 @@ describe("RunsQueue startup recovery and builder approvals", () => {
 		expect(card.interaction_status).toBe("failed");
 		expect(card.title).toContain(agent.agentId);
 		expect(card.payload_text).toContain("may have been applied");
+		await chat.expectSettled();
 	});
 
 	it("finishes an approved run from its saved output without a second approve", async () => {
 		const sql = getTestDb();
 		const runId = await seedPendingRun(orgId, userId);
+		const chat = await deliverToChat(runId);
 		await sql.unsafe(FAIL_COMPLETED_TRIGGER);
 		await expect(
 			manageOperations(
@@ -209,6 +241,21 @@ describe("RunsQueue startup recovery and builder approvals", () => {
 		expect(await currentCard(runId)).toMatchObject({
 			interaction_status: "completed", title: expect.stringContaining("Ship it?"),
 		});
+		await chat.expectSettled();
+	});
+
+	it("settles the chat copy when an approved connector action times out", async () => {
+		const runId = await seedPendingRun(orgId, userId, "search_items");
+		const chat = await deliverToChat(runId);
+		await getTestDb()`
+			UPDATE runs SET run_type = 'action', approval_status = 'approved', status = 'running',
+			    claimed_by = 'gateway-inline-synthetic'
+			WHERE id = ${runId}
+		`;
+		await silence(runId);
+		await reapStaleRuns();
+		expect((await currentCard(runId)).interaction_status).toBe("failed");
+		await chat.expectSettled();
 	});
 
 	it("keeps a slow apply alive past the reaper threshold", async () => {
