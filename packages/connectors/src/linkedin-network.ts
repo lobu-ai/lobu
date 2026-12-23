@@ -15,8 +15,12 @@ import type {
 } from "@lobu/connector-sdk";
 import { requireBrowser } from "@lobu/connector-sdk";
 import { inertScriptArgument } from "./inert-script-argument.js";
-import { LINKEDIN_ALLOWED_ORIGINS } from "./linkedin-browser-script.js";
+import {
+  LINKEDIN_ALLOWED_ORIGINS,
+  linkedInScratchTab,
+} from "./linkedin-browser-script.js";
 import { canonicalCompanyUrl, canonicalProfileUrl } from "./linkedin-search.js";
+import { inScratchTab } from "./scratch-tab.js";
 
 /**
  * Connection requests this connector sends per LinkedIn account per UTC day
@@ -557,33 +561,6 @@ async function navigate(
   });
 }
 
-/** Run page work in a scratch tab that is always closed. */
-async function inScratchTab<T>(
-  browser: ChromeActionDispatcher,
-  url: string,
-  work: (tabId: number) => Promise<T>
-): Promise<T> {
-  let tabId: number | undefined;
-  try {
-    const nav = await browser.dispatch<{ tab_id?: number }>("navigate", {
-      url,
-      new_tab: true,
-      wait_for_load: true,
-      allowed_origins: LINKEDIN_ALLOWED_ORIGINS,
-    });
-    tabId = nav.tab_id;
-    if (typeof tabId !== "number")
-      throw new Error("LinkedIn scratch tab was not created");
-    return await work(tabId);
-  } finally {
-    if (typeof tabId === "number")
-      await browser.dispatch("close_tab", {
-        tab_id: tabId,
-        allowed_origins: LINKEDIN_ALLOWED_ORIGINS,
-      });
-  }
-}
-
 class InputError extends Error {}
 
 function savedAccount(ctx: ActionContext): string {
@@ -659,7 +636,7 @@ async function writeAndVerify(
   act: (tabId: number) => Promise<PageResult>,
   reached: (state: LinkedInRelationship) => boolean
 ): Promise<ActionResult> {
-  return inScratchTab(browser, url, async (tabId) => {
+  return inScratchTab(browser, linkedInScratchTab(url), async (tabId) => {
     const effect = await act(tabId);
     if (isRefusal(effect))
       return {
@@ -860,12 +837,15 @@ export function listLinkedInSentInvitations(
     const limit = (raw as number | undefined) ?? DEFAULT_LISTED_INVITATIONS;
     const account = savedAccount(ctx);
     const browser = requireBrowser(ctx);
-    const output = await inScratchTab(browser, SENT_INVITATIONS_URL, (tabId) =>
-      evaluate<Record<string, unknown>>(browser, tabId, {
-        op: "list",
-        limit,
-        account,
-      })
+    const output = await inScratchTab(
+      browser,
+      linkedInScratchTab(SENT_INVITATIONS_URL),
+      (tabId) =>
+        evaluate<Record<string, unknown>>(browser, tabId, {
+          op: "list",
+          limit,
+          account,
+        })
     );
     return { success: true, output };
   });

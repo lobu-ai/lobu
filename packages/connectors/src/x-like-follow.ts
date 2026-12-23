@@ -10,6 +10,7 @@
  */
 
 import type { ChromeActionDispatcher } from "@lobu/connector-sdk";
+import { inScratchTab } from "./scratch-tab.js";
 import { normalizeXHandle } from "./x-identity.js";
 
 const origins = ["x.com", "*.x.com", "twitter.com", "*.twitter.com"];
@@ -182,17 +183,11 @@ async function writeThenVerify<T>(
 	build: (desired: boolean | null) => string,
 	valid: (value: unknown) => value is T,
 ): Promise<{ effect: T; persisted: T }> {
-	let tabId: number | undefined;
-	try {
-		const nav = await browser.dispatch<{ tab_id?: number }>("navigate", {
-			url,
-			new_tab: true,
-			wait_for_load: true,
-			allowed_origins: origins,
-		});
-		tabId = nav.tab_id;
-		if (typeof tabId !== "number")
-			throw new Error("X scratch tab was not created");
+	const tab = {
+		open: { url, wait_for_load: true, allowed_origins: origins },
+		unavailable: "X scratch tab was not created",
+	};
+	return inScratchTab(browser, tab, async (tabId) => {
 		const evaluate = async (state: boolean | null): Promise<T> => {
 			// A page throw fails the evaluate step, so dispatch rejects with its
 			// message.
@@ -214,13 +209,7 @@ async function writeThenVerify<T>(
 			allowed_origins: origins,
 		});
 		return { effect, persisted: await evaluate(null) };
-	} finally {
-		if (typeof tabId === "number")
-			await browser.dispatch("close_tab", {
-				tab_id: tabId,
-				allowed_origins: origins,
-			});
-	}
+	});
 }
 
 export interface SetXLikeResult {

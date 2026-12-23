@@ -11,6 +11,7 @@ import {
 	type FeedReadResult,
 	type RuntimeConnectorDefinition,
 } from "@lobu/connector-sdk";
+import { inScratchTab } from "./scratch-tab.js";
 import { tiktokPage } from "./tiktok-web-page.js";
 import { tiktokInboxPage } from "./tiktok-inbox-page.js";
 
@@ -77,12 +78,10 @@ async function page(browser: ChromeActionDispatcher, tabId: number, command: str
 	return object(output.value);
 }
 
-async function scratch<T>(browser: ChromeActionDispatcher, run: (tabId: number) => Promise<T>): Promise<T> {
-	const nav = await browser.dispatch("navigate", { url: "about:blank", new_tab: true, retain_on_interruption: true, allowed_origins: ORIGINS });
-	if (typeof nav.tab_id !== "number") throw new Error("TikTok scratch tab was not created");
-	try { return await run(nav.tab_id); }
-	finally { await browser.dispatch("close_tab", { tab_id: nav.tab_id, allowed_origins: ORIGINS }); }
-}
+const SCRATCH_TAB = {
+	open: { url: "about:blank", retain_on_interruption: true, allowed_origins: ORIGINS },
+	unavailable: "TikTok scratch tab was not created",
+};
 
 async function waitFor(browser: ChromeActionDispatcher, tabId: number, selector: string): Promise<void> {
 	try { await browser.dispatch("wait_for_selector", { tab_id: tabId, selector, timeout_ms: 15000, allowed_origins: ORIGINS }); }
@@ -182,7 +181,7 @@ async function readTikTokSnapshot(ctx: FeedReadContext): Promise<FeedReadResult>
 		url += `/search?q=${encodeURIComponent(query)}`;
 	} else if (ctx.feedKey !== "for_you") throw new Error(`Unsupported TikTok feed: ${ctx.feedKey}`);
 	const browser = requireBrowser(ctx);
-	return scratch(browser, async tabId => {
+	return inScratchTab(browser, SCRATCH_TAB, async tabId => {
 		let sessionId: string | undefined;
 		try {
 			if (ctx.feedKey !== "search") {
@@ -221,7 +220,7 @@ async function readTikTokInbox(ctx: FeedReadContext): Promise<FeedReadResult> {
 	assertInboxSourceRead(ctx, "TikTok");
 	assertPositiveReadLimit(ctx);
 	const browser = requireBrowser(ctx);
-	return scratch(browser, async tabId => {
+	return inScratchTab(browser, SCRATCH_TAB, async tabId => {
 		await navigate(browser, tabId, ORIGIN);
 		const result = await browser.dispatch("evaluate", {
 			tab_id: tabId,
@@ -284,7 +283,7 @@ export default class TikTokConnector extends ConnectorRuntime {
 			const photoIndices = ctx.input.photo_indices ?? [0];
 			if (ctx.actionKey === "inspect_post" && (!Array.isArray(times) || !times.length || times.length > 6 || times.some(t => typeof t !== "number" || !Number.isFinite(t) || t < 0))) throw new Error("frame_times must contain 1 to 6 nonnegative seconds");
 			if (ctx.actionKey === "inspect_post" && (!Array.isArray(photoIndices) || !photoIndices.length || photoIndices.length > 10 || photoIndices.some(t => typeof t !== "number" || !Number.isInteger(t) || t < 0))) throw new Error("photo_indices must contain 1 to 10 nonnegative integers");
-			const output = await scratch(browser, async tabId => {
+			const output = await inScratchTab(browser, SCRATCH_TAB, async tabId => {
 				const detail = await sourcePost(browser, tabId, url);
 				const args = { url, source_item: detail.item };
 				const post = { ...normalizeTikTokPost(detail.item), liked: detail.liked };
