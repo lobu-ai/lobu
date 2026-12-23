@@ -169,6 +169,45 @@ describe('compiled browser source reads', () => {
     expect((await sql`SELECT status FROM feeds WHERE id = ${feedId}`)[0].status).toBe('active');
   });
 
+  it.each([
+    { name: 'the same verified account', replacement: {}, moves: true },
+    { name: 'a different account', replacement: { accountId: 'other-account' }, moves: false },
+    { name: 'the same account that was never verified', replacement: { verifiedAt: null }, moves: false },
+    { name: 'the same account waiting for sign-in', replacement: { status: 'pending_auth' as const }, moves: false },
+    { name: "a colleague's login to the same account", replacement: { colleague: true }, moves: false },
+  ])('moves a connection to another browser only with $name (moves: $moves)', async ({ replacement, moves }) => {
+    await liveDefinition();
+    const sql = getTestDb();
+    const verifiedAt = new Date().toISOString();
+    const original = await ensureLiveBrowserProfile({ organizationId: orgId, connectorKey: SOURCE_KEY, deviceWorkerId: deviceId, userId });
+    await sql`UPDATE auth_profiles SET status = 'active', auth_data = ${sql.json({ mode: 'live', account_id: 'fixture-account', verified_at: verifiedAt })} WHERE id = ${original.id}`;
+    await sql`UPDATE connections SET auth_profile_id = ${original.id}, visibility = 'private' WHERE id = ${connectionId}`;
+    const colleague = await createTestUser({ email: 'colleague@example.test' });
+    await addUserToOrganization(colleague.id, orgId, 'member');
+    const [other] = await sql`INSERT INTO device_workers
+      (user_id, worker_id, platform, app_version, capabilities, label, organization_id, last_seen_at, connector_manifests)
+      SELECT user_id, 'synthetic-second-browser', platform, app_version, capabilities, 'Second browser', organization_id, NOW(), connector_manifests
+      FROM device_workers WHERE id = ${deviceId}::uuid RETURNING id`;
+    const target = await createAuthProfile({ organizationId: orgId, connectorKey: SOURCE_KEY,
+      displayName: 'Second browser account', profileKind: 'browser_session', status: replacement.status ?? 'active',
+      createdBy: replacement.colleague ? colleague.id : userId, deviceWorkerId: other.id,
+      authData: { mode: 'live', account_id: replacement.accountId ?? 'fixture-account',
+        ...(replacement.verifiedAt === null ? {} : { verified_at: verifiedAt }) } });
+
+    const result = await manageConnections({ action: 'update', connection_id: connectionId,
+      device_worker_id: other.id, auth_profile_slug: target.slug }, {} as Env, context());
+
+    const [saved] = await sql`SELECT auth_profile_id, device_worker_id, status, visibility FROM connections WHERE id = ${connectionId}`;
+    if (moves) {
+      expect(result).toMatchObject({ action: 'update' });
+      expect(saved).toEqual({ auth_profile_id: target.id, device_worker_id: other.id, status: 'active', visibility: 'private' });
+    } else {
+      expect(result).toMatchObject({ error: expect.any(String) });
+      expect(saved).toMatchObject({ auth_profile_id: original.id, device_worker_id: deviceId });
+    }
+    expect((await sql`SELECT status FROM feeds WHERE id = ${feedId}`)[0].status).toBe('active');
+  });
+
   it.each(['fixture-account', 'other-account'])('keeps an account-bound connection on its offline browser when another is online (%s there)', async (signedIn) => {
     await liveDefinition();
     const sql = getTestDb();
