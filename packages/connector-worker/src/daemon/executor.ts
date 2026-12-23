@@ -19,7 +19,6 @@ import {
 } from './builtins/index.js';
 import { executeAgentTurnRun } from './agent-turn.js';
 import {
-  WorkerHttpError,
   type CompleteAuthRequest,
   type CompleteEmbeddingsRequest,
   type CompleteRequest,
