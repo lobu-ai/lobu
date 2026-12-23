@@ -35,7 +35,11 @@ function thread(html: string) {
     return (this.closest("[hidden]") ? [] : [{}]) as any;
   };
   window.HTMLElement.prototype.scrollIntoView = () => {};
-  window.setTimeout = ((fn: () => void) => {
+  // Background-tab timers: at most one a second, on a clock that keeps up.
+  let now = 0;
+  window.performance.now = () => now;
+  window.setTimeout = ((fn: () => void, ms: number) => {
+    now += Math.max(ms, 1000);
     queueMicrotask(fn);
     return 1;
   }) as any;
@@ -84,7 +88,7 @@ function thread(html: string) {
     [...document.querySelectorAll(`${selector} [contenteditable] > *`)].map(
       (line) => line.textContent
     );
-  return { document, clicks, visited, prepare, lines };
+  return { document, clicks, visited, prepare, lines, elapsed: () => now };
 }
 
 const comment = `<shreddit-comment thingid="t1_def456">
@@ -130,7 +134,23 @@ test("text already in the box is left alone", async () => {
     { success: false, error: expect.stringContaining("already has text") }
   );
   expect(page.lines("comment-composer-host")).toEqual(["My own words"]);
-  expect(page.document.getElementById("lobu-handoff-banner")).toBeNull();
+  // The draft is still on the page, for the user to copy.
+  expect(
+    page.document.getElementById("lobu-handoff-banner")?.textContent
+  ).toContain("A draft");
+});
+
+test("a box that never opens is given up on within a minute, with the draft shown", async () => {
+  const page = thread(box(""));
+  page.document.querySelector<HTMLElement>("comment-composer-host")!.focus =
+    () => {};
+  expect(await page.prepare({ url: threadUrl, body: "A draft" })).toMatchObject(
+    { success: false, error: expect.stringContaining("did not open") }
+  );
+  expect(page.elapsed()).toBeLessThan(60_000);
+  expect(
+    page.document.getElementById("lobu-handoff-banner")?.textContent
+  ).toContain("A draft");
 });
 
 test("a thread with no comment box, or a missing comment, is reported", async () => {

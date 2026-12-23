@@ -13,10 +13,12 @@ export async function fillRedditComment(input, kit) {
     [...root.querySelectorAll(selector)].find(
       (element) => element.getAttribute(name) === value
     );
+  // Chrome slows timers in a background tab, so measure time, not turns.
   async function waitFor(read, ms) {
-    for (let waited = 0; ; waited += 100) {
+    const deadline = performance.now() + ms;
+    for (;;) {
       const found = read();
-      if (found || waited >= ms) return found;
+      if (found || performance.now() >= deadline) return found;
       await sleep(100);
     }
   }
@@ -68,7 +70,9 @@ export async function fillRedditComment(input, kit) {
   }
   if (!editor)
     kit.fail(
-      "The comment box is not available; the thread may be locked, or this account may not be able to comment here"
+      opener()
+        ? "The comment box did not open"
+        : "There is no comment box; the thread may be locked, or this account may not be able to comment here"
     );
 
   // Reddit restores an unsent comment just after the box opens.
