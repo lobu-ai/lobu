@@ -57,6 +57,7 @@ import { feedWebhookDrivenSql } from "../../../../connectors/feed-health-semanti
 import {
   getAuthProfileById,
   getAuthProfileBySlug,
+  browserSessionIsUsable,
   getBrowserSessionReadiness,
 } from "../../../../utils/auth-profiles";
 import { DEVICE_ONLINE_WINDOW_SECONDS } from "../../../../utils/device-liveness";
@@ -2152,11 +2153,23 @@ export async function handleUpdate(
         return { denial: withFailureCode({ error: 'You can only manage OAuth account profiles you created, on your own connections. Ask the account owner to reconnect.' }, "PERMISSION") };
       }
       if (authSelection.pendingLiveBrowser || nextAuthProfileId !== lockedRows[0].auth_profile_id) {
-        const retained = await tx`SELECT id FROM auth_profiles
+        const [retained] = await tx`SELECT connector_key, created_by, auth_data->>'account_id' AS account_id FROM auth_profiles
           WHERE id = ${lockedRows[0].auth_profile_id} AND organization_id = ${organizationId}
             AND profile_kind = 'browser_session' AND auth_data->>'mode' = 'live'`;
-        if (retained.length) {
-          return { denial: withFailureCode({ error: 'A live browser account cannot be replaced on an existing connection. Create a separate connection to preserve the original source identity.' }, "VALIDATION") };
+        // Another browser may take over the connection only when it is verified as
+        // signed in to the same account, so the connection's source identity,
+        // history and feeds still describe one login. The lock holds that
+        // verification until this write commits.
+        const [sameAccount] = retained?.account_id && nextAuthProfileId
+          ? await tx`SELECT id, auth_data FROM auth_profiles
+              WHERE id = ${nextAuthProfileId} AND organization_id = ${organizationId}
+                AND connector_key = ${retained.connector_key} AND created_by = ${retained.created_by}
+                AND profile_kind = 'browser_session' AND auth_data->>'mode' = 'live'
+                AND status = 'active' AND auth_data->>'account_id' = ${retained.account_id}
+              FOR UPDATE`
+          : [];
+        if (retained && !(sameAccount && browserSessionIsUsable(sameAccount.auth_data, retained.connector_key))) {
+          return { denial: withFailureCode({ error: 'A live browser account cannot be replaced on an existing connection, except by the same account verified in another browser. Create a separate connection to verify that browser and preserve the original source identity.' }, "VALIDATION") };
         }
       }
       if (hasAppAuthProfileArg && !callerIsAdmin && args.app_auth_profile_slug === null && lockedRows[0].app_auth_profile_id !== null) {
