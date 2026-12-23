@@ -308,30 +308,31 @@ const PHRASE_WORD_MATCH_LIMIT = 5000;
 /**
  * Trigram GIN reads a posting list per trigram, however common: a production
  * question found nowhere read 64k buffers in 1.8s, past the arm's limit, and
- * the word index ruled it out in 31ms. A row holding the literal query also
- * holds its words, except its first and last, which can be the cut end of a
- * longer word. Full text does not index tags or entities, so a query with
- * markup stays on the trigram index, as does one whose words match too many
- * rows. A plain phrase that a row holds only inside a tag is not found here.
+ * the word index ruled it out in 31ms. This returns words that every row
+ * holding the literal query also holds, so a match is never ruled out: only
+ * plain words with whitespace on both sides, because the parser reads a path,
+ * link or punctuated word differently depending on what surrounds it. The first
+ * and last word can be the cut end of a longer one. Text inside a tag is not
+ * indexed, so a query with an angle bracket stays on the trigram index, as does
+ * one whose words match too many rows. A plain phrase that a row holds only
+ * inside a tag is the one miss.
  */
 function phraseWords(query: string, words: QueryWordFrequency[]): string | undefined {
   const stats = words[0];
   if (query.length > SUBSTRING_QUERY_MAX_CHARS || stats?.floor_frequency == null) return;
-  if (['<', '>', '&'].some((markup) => query.includes(markup))) return;
-  // Cut only at ASCII whitespace and keep the text between as it is: some
-  // locales parse a non-breaking space as a letter.
-  const parts = query.split(/[ \t\r\n]+/);
-  const inner = query.slice(parts[0].length, -parts[parts.length - 1].length).trim();
-  const tokens = new Set(tsqueryTokens(inner));
+  if (query.includes('<') || query.includes('>')) return;
+  // ASCII whitespace only: some locales parse a non-breaking space as a letter.
+  const inner = query.toLowerCase().split(/[ \t\r\n]+/).slice(1, -1);
+  const plain = new Set(inner.filter((word) => tsqueryTokens(word)[0] === word));
   const seen = new Set<string>();
   let rows = stats.total_rows;
   for (const word of words) {
     const key = word.lexemes.join(' ');
-    if (!key || !tokens.has(word.token) || seen.has(key)) continue;
+    if (!key || !plain.has(word.token) || seen.has(key)) continue;
     seen.add(key);
     rows *= word.frequency ?? stats.floor_frequency / 2;
   }
-  return seen.size > 0 && rows <= PHRASE_WORD_MATCH_LIMIT ? inner : undefined;
+  return seen.size > 0 && rows <= PHRASE_WORD_MATCH_LIMIT ? [...plain].join(' ') : undefined;
 }
 
 /** Runs one read under the calling search's own bound. */

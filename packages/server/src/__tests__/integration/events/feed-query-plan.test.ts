@@ -478,6 +478,8 @@ describe('activity feed queries stay organization-bounded', () => {
   it.each([
     ['a tag', 'error in <CheckoutForm> component'],
     ['an entity', 'sales &amp; marketing'],
+    ['a relative path', 'run ./scripts/deploy.sh staging now'],
+    ['a bare link scheme', 'the https:// scheme'],
     ['non-breaking spaces', 'cobalt heron\u00a0quill lantern ridge'],
   ])('finds a phrase whose words full text reads differently: %s', async (_name, query) => {
     const sql = getTestDb();
