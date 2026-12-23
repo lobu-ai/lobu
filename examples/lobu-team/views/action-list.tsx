@@ -512,9 +512,9 @@ LEFT JOIN automations a ON a.id=(
 )
 LEFT JOIN (
   SELECT id, updated_at FROM entities WHERE entity_type='task' AND deleted_at IS NULL
-  ORDER BY updated_at DESC, id DESC LIMIT 501
+  ORDER BY updated_at DESC, id DESC LIMIT 500
 ) recent ON true
-ORDER BY recent.updated_at DESC, recent.id DESC LIMIT 501`;
+ORDER BY recent.updated_at DESC, recent.id DESC LIMIT 500`;
 const activityRead = (ids) => sql`WITH apps AS (
   SELECT jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb) AS client_id
 )
@@ -740,7 +740,7 @@ function Contact({ row }) {
 }
 function QuietTasks({ query, index, open, small }) {
   if (!query.data || query.error || query.truncated) return null;
-  const rows = query.data.slice(0, 500).flatMap((item) => {
+  const rows = query.data.flatMap((item) => {
     const task = index.get(Number(item.task_id));
     return task &&
       quietEdit(item.edited_at) &&
@@ -784,7 +784,7 @@ function QuietTasks({ query, index, open, small }) {
           ))}
         </details>
       )}
-      {query.data.length > 500 && (
+      {query.data.length === 500 && (
         <p className="hm-quiet">
           Edit dates cover the 500 most recently edited tasks.
         </p>
@@ -3243,9 +3243,9 @@ export default function Home() {
   const canOffer = Array.isArray(links.data) && !incompleteLinks;
   const schedule = useQuery(scheduleRead, { live: false });
   const edits = new Map(
-    (!schedule.error && Array.isArray(schedule.data) ? schedule.data : [])
-      .slice(0, 500)
-      .map((r) => [Number(r.task_id), r.edited_at])
+    (!schedule.error && Array.isArray(schedule.data) ? schedule.data : []).map(
+      (r) => [Number(r.task_id), r.edited_at]
+    )
   );
   const [version, refreshApps] = useState(0);
   const [roster, setRoster] = useState(null),

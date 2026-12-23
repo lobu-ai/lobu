@@ -16,6 +16,7 @@ import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
   createTestAccessToken,
   createTestOAuthClient,
+  createTestPAT,
   seedOwnerContext,
 } from "../../setup/test-fixtures";
 import { mcpToolsCall } from "../../setup/test-helpers";
@@ -105,14 +106,16 @@ async function setup() {
   });
   const automationId = Number(created.automation_id);
 
-  const connect = async (name: string) => {
+  const scope = "mcp:read mcp:write mcp:admin";
+  const signIn = async (name: string) => {
     const app = await createTestOAuthClient({ client_name: name });
-    const { token } = await createTestAccessToken(
-      user.id,
-      org.id,
-      app.client_id,
-      { scope: "mcp:read mcp:write mcp:admin" }
-    );
+    return createTestAccessToken(user.id, org.id, app.client_id, { scope });
+  };
+  const connect = async (
+    name: string,
+    access: Promise<{ token: string }> = signIn(name)
+  ) => {
+    const { token } = await access;
     const call = async <T>(method: string, input: unknown): Promise<T> => {
       const result = await mcpToolsCall(
         "run_sdk",
@@ -162,6 +165,10 @@ async function setup() {
     };
   };
 
+  /** An app that signs in with a personal access token instead of OAuth. */
+  const connectWithToken = (name: string) =>
+    connect(name, createTestPAT(user.id, org.id, { name, scope }));
+
   const createTask = async (name: string, metadata = {}) => {
     const { entity } = await sdk.entities.create({
       entity_type: "task",
@@ -193,7 +200,32 @@ async function setup() {
     (
       await sql`SELECT id FROM entities WHERE parent_id = ${parent} ORDER BY id`
     ).map((row) => Number(row.id));
-  return { sql, sdk, automationId, connect, createTask, task, rankings, helpers };
+  /** Edits made to a record, each with the fields it changed. */
+  const edits = async (id: number) =>
+    (
+      await sql`SELECT metadata FROM events WHERE organization_id = ${org.id}
+        AND semantic_type = 'change' AND ${id} = ANY(entity_ids)
+        AND metadata->>'_lobu_event_type' = 'entity.updated' ORDER BY id`
+    ).map((row) =>
+      (
+        row.metadata as { changes: Array<{ field: string }> }
+      ).changes.map((change) => change.field)
+    );
+  /** Make a run due by touching a task that has no helper. */
+  const nudge = () => createTask(`Import ${crypto.randomUUID()}`);
+  return {
+    sql,
+    sdk,
+    automationId,
+    connect,
+    connectWithToken,
+    createTask,
+    task,
+    rankings,
+    helpers,
+    edits,
+    nudge,
+  };
 }
 
 const rank = (ids: number[], extra: Record<string, unknown> = {}) => ({
@@ -219,6 +251,32 @@ const helperFor = (task_id: number) => ({
 });
 const queued = (window: Claimed) =>
   (window.context.sources?.home_queue ?? []) as unknown as QueueRow[];
+
+/** Answer every draft waiting for a check or a rewrite. */
+const respond = (action: string, text: string) => (window: Claimed) => ({
+  home_steps: queued(window).map(({ job, checkpoint }) => ({
+    job,
+    checkpoint,
+    action,
+    text,
+  })),
+});
+
+/** A draft by Alpha, waiting for its check. */
+async function withDraft() {
+  const f = await setup();
+  const alpha = await f.connect("Synthetic Alpha");
+  const beta = await f.connect("Synthetic Beta");
+  const parent = await f.createTask("Import one");
+  await alpha.run(() => rank([parent], helperFor(parent)));
+  const [job] = await f.helpers(parent);
+  await f.nudge();
+  const state = async () => {
+    const { status, home_cycle } = (await f.task(job!)).metadata;
+    return { status, ...home_cycle };
+  };
+  return { ...f, alpha, beta, parent, job: job!, state };
+}
 
 describe("lobu-team task review", () => {
   it("installs the High-value tasks page", async () => {
@@ -358,5 +416,130 @@ describe("lobu-team task review", () => {
       status: "deferred",
       home_cycle: { phase: "stopped" },
     });
+  });
+
+  it("saves each step of a helper subtask as one edit", async () => {
+    const f = await withDraft();
+    const before = (await f.edits(f.job)).length;
+    await f.beta.run(respond("pass", REVIEW_NOTE));
+    expect(await f.state()).toMatchObject({ status: "done", phase: "done" });
+    const [edit, ...more] = (await f.edits(f.job)).slice(before);
+    expect(edit).toEqual(expect.arrayContaining(["home_cycle", "status", "summary"]));
+    expect(more).toEqual([]);
+  });
+
+  it("asks a person after two failed checks, and keeps their answer while the task is blocked", async () => {
+    const f = await withDraft();
+    await f.beta.run(respond("revise", REVIEW_NOTE));
+    expect(await f.state()).toMatchObject({ status: "in_progress", phase: "revise" });
+    await f.alpha.run(respond("rewrite", `${DRAFT} The second page has 500 rows.`));
+    expect(await f.state()).toMatchObject({ phase: "review", round: 2, previous: DRAFT });
+    await f.beta.run(respond("revise", `${REVIEW_NOTE} The row count is wrong.`));
+    expect(await f.state()).toMatchObject({ status: "blocked", phase: "decision" });
+
+    const blocker = await f.createTask("Blocker");
+    await f.sdk.entities.link({
+      from_entity_id: blocker,
+      to_entity_id: f.parent,
+      relationship_type_slug: "blocks",
+    });
+    await f.sdk.entities.update({
+      entity_id: f.job,
+      metadata: { home_choice: "accept/synthetic-choice" },
+    });
+    await f.beta.run(() => ({}));
+    expect(await f.state()).toMatchObject({ status: "done", phase: "done" });
+  });
+
+  it("pauses a helper subtask while its task is blocked, then resumes it", async () => {
+    const f = await withDraft();
+    const blocker = await f.createTask("Blocker");
+    await f.sdk.entities.link({
+      from_entity_id: blocker,
+      to_entity_id: f.parent,
+      relationship_type_slug: "blocks",
+    });
+    await f.beta.run(() => ({}));
+    expect(await f.state()).toMatchObject({ status: "blocked", phase: "paused" });
+    await f.sdk.entities.update({ entity_id: blocker, metadata: { status: "done" } });
+    await f.beta.run(() => ({}));
+    expect(await f.state()).toMatchObject({ status: "in_progress", phase: "review" });
+  });
+
+  it("pauses a helper subtask nobody answered after two retries", async () => {
+    const f = await withDraft();
+    const phases: unknown[] = [];
+    for (let look = 0; look < 3; look++) {
+      await f.sql`UPDATE entities SET metadata = metadata || jsonb_build_object('home_cycle_at', (now() - interval '46 minutes')::text)
+        WHERE id = ${f.job}`;
+      await f.nudge();
+      await f.alpha.run(() => ({}));
+      const { phase, retries } = await f.state();
+      phases.push([phase, retries]);
+    }
+    expect(phases).toEqual([
+      ["review", 1],
+      ["review", 2],
+      ["paused", 2],
+    ]);
+  });
+
+  it("starts helpers only for tasks in the published ranking", async () => {
+    const f = await setup();
+    const app = await f.connect("Synthetic Alpha");
+    const kept = await f.createTask("Import one");
+    const dropped = await f.createTask("Import two");
+    await app.run(() => {
+      const review = rank([kept, dropped], helperFor(dropped));
+      // Blank once trimmed, so the ranking leaves this task out.
+      review.home_review.picks[1]!.why = " ".repeat(8);
+      return review;
+    });
+    const [ranking] = await f.rankings();
+    expect(ranking!.metadata.picks.map((pick) => pick.task_id)).toEqual([kept]);
+    expect(await f.helpers(dropped)).toEqual([]);
+  });
+
+  it("runs at most three helper subtasks at once", async () => {
+    const f = await setup();
+    const app = await f.connect("Synthetic Alpha");
+    const parents: number[] = [];
+    for (const name of ["one", "two", "three", "four"])
+      parents.push(await f.createTask(`Import ${name}`));
+    const suggest = (ids: number[]) =>
+      rank(ids, {
+        subtasks: ids.map((task_id, index) => ({
+          task_id,
+          kind: "analysis",
+          title: `Compare failed import set ${task_id}`,
+          body: `${DRAFT} This is set number ${index} of ${task_id}.`,
+        })),
+      });
+    await app.run(() => suggest(parents.slice(0, 2)));
+    await f.nudge();
+    await app.run(() => suggest(parents.slice(2)));
+    const counts = await Promise.all(
+      parents.map(async (id) => (await f.helpers(id)).length)
+    );
+    expect(counts).toEqual([1, 1, 1, 0]);
+  });
+
+  it("does not guess which app a token belongs to", async () => {
+    const f = await setup();
+    const laptop = await f.connectWithToken("Synthetic Alpha on laptop");
+    const parent = await f.createTask("Import one");
+    await laptop.run(() => rank([parent], helperFor(parent)));
+    const [job] = await f.helpers(parent);
+    expect((await f.task(job!)).metadata.home_cycle.writer_name).toBe(
+      "Synthetic Alpha on laptop"
+    );
+    await f.nudge();
+    const desktop = await f.connectWithToken("Synthetic Alpha on desktop");
+    await desktop.run(respond("pass", REVIEW_NOTE));
+    expect((await f.task(job!)).metadata.home_cycle.phase).toBe("review");
+    // Two tokens are at work now, so new work has no known writer.
+    const second = await f.createTask("Import two");
+    await laptop.run(() => rank([second], helperFor(second)));
+    expect(await f.helpers(second)).toEqual([]);
   });
 });

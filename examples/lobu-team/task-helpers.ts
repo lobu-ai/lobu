@@ -223,7 +223,6 @@ async function saveJob(
   next: Cycle,
   { stoppedStatus }: TaskReviewOptions
 ) {
-  const id = Number(job.id);
   const status = isRunning(next.phase)
     ? "in_progress"
     : next.phase === "done"
@@ -235,47 +234,38 @@ async function saveJob(
     [next.draft, next.note && `Review · ${next.note}`]
       .filter(Boolean)
       .join("\n\n") || next.goal;
-  let current = job.metadata;
-  const save = async (patch: Partial<JobMetadata>) => {
-    // Every field a person or another app could have changed meanwhile.
-    const expected = Object.fromEntries(
-      (
-        [
-          "home_cycle",
-          "home_cycle_at",
-          "home_response",
-          "home_response_at",
-          "home_choice",
-          "home_target",
-          "home_claimed_by",
-          "home_feedback",
-          "home_note",
-          "status",
-          "summary",
-          "next_action",
-        ] as const
-      ).map((key) => [key, current[key] ?? null])
-    );
-    const { entity } = acknowledged(
-      await client.entities.update({ entity_id: id, expected, metadata: patch })
-    );
-    const saved = entity?.metadata as unknown as JobMetadata | undefined;
-    // The saved copy orders keys its own way, so compare field by field.
-    const stored = saved?.home_cycle as Record<string, unknown> | undefined;
-    if (
-      !saved ||
-      !stored ||
-      Object.keys(stored).length !== Object.keys(next).length ||
-      Object.entries(next).some(([key, value]) => stored[key] !== value)
-    )
-      throw new Error("Subtask changed while saving");
-    current = saved;
-  };
-  await save({ home_cycle: next });
-  if (current.summary !== summary || current.next_action !== nextStep(next))
-    await save({ summary, next_action: nextStep(next) });
-  // Last, because an approval can hold one field while others are saved.
-  if (current.status !== status) await save({ status });
+  // Every field a person or another app could have changed meanwhile.
+  const expected = Object.fromEntries(
+    (
+      [
+        "home_cycle",
+        "home_cycle_at",
+        "home_response",
+        "home_response_at",
+        "home_choice",
+        "home_target",
+        "home_claimed_by",
+        "home_feedback",
+        "home_note",
+        "status",
+        "summary",
+        "next_action",
+      ] as const
+    ).map((key) => [key, job.metadata[key] ?? null])
+  );
+  // One update, so an interrupted run never leaves half a step behind.
+  acknowledged(
+    await client.entities.update({
+      entity_id: Number(job.id),
+      expected,
+      metadata: {
+        home_cycle: next,
+        summary,
+        next_action: nextStep(next),
+        status,
+      },
+    })
+  );
 }
 
 /**
@@ -368,7 +358,10 @@ function answer(
   };
 }
 
-/** The signed-in app that completed this run. */
+/**
+ * The app that completed this run, as the run records it. An app may give a
+ * different client ID there, so this keeps honest apps apart; it is not a lock.
+ */
 async function runActor(
   client: TaskReviewClient,
   clientId: string | null | undefined
@@ -376,6 +369,7 @@ async function runActor(
   if (!clientId) return null;
   const id = `app:${clientId}`;
   // A token has no app registration; its calls carry the token's name instead.
+  // With several tokens at work the name is a guess, so nobody is named.
   if (/^pat_\d+$/.test(clientId)) {
     const rows = (await client.query(
       `SELECT DISTINCT metadata->>'token_name' AS name FROM events
@@ -383,7 +377,7 @@ async function runActor(
          AND origin_type='tool_invocation' AND title='run_sdk completed'
          AND metadata->>'token_type'='pat' AND metadata->>'token_name' IS NOT NULL LIMIT 2`
     )) as Array<{ name: string }>;
-    return { id, name: rows.length === 1 ? rows[0]!.name.trim() : clientId };
+    return rows.length === 1 ? { id, name: rows[0]!.name.trim() } : null;
   }
   const calls = (await client.query(
     `SELECT id FROM events WHERE semantic_type='audit' AND origin_type='tool_invocation'
@@ -528,6 +522,13 @@ async function advance(
           ? "Stopped from Home."
           : "Parent or assignment changed. Check the current task.",
     };
+  } else if (
+    cycle.phase === "decision" &&
+    command === "accept" &&
+    cycle.draft
+  ) {
+    // The draft is finished either way, so a blocked parent does not matter.
+    next = { ...cycle, ...acted, phase: "done", reason: "Accepted on Home" };
   } else if (state === "blocked") {
     if (cycle.reason === BLOCKED_REASON && !command) return state;
     next = {
@@ -538,9 +539,7 @@ async function advance(
       reason: BLOCKED_REASON,
     };
   } else if (!isRunning(cycle.phase)) {
-    if (cycle.phase === "decision" && command === "accept" && cycle.draft)
-      next = { ...cycle, ...acted, phase: "done", reason: "Accepted on Home" };
-    else if (command === "retry" || cycle.reason === BLOCKED_REASON) {
+    if (command === "retry" || cycle.reason === BLOCKED_REASON) {
       if (!hasRoom) return "capacity";
       next = {
         ...cycle,
@@ -602,9 +601,7 @@ function suggestedPlans(
   const plans: Plan[] = [];
   for (const work of review.subtasks ?? []) {
     const task = candidates.find((row) => Number(row.task_id) === work.task_id);
-    const pick = review.picks
-      .slice(0, 5)
-      .find((item) => item.task_id === work.task_id);
+    const pick = review.picks.find((item) => item.task_id === work.task_id);
     const keys = [
       `${work.task_id}:${work.kind}`,
       plain(work.title),

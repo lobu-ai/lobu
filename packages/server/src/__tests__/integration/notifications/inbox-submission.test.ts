@@ -406,8 +406,14 @@ describe('published notification inbox end to end', () => {
     expect(unchanged.metadata).toMatchObject({ seen_24h: 17, status: 'ongoing' });
     // A decision outside the window, a missing one and a repeated one all
     // leave the report with its one task.
-    for (const reports of [[{ ...decision, report_id: receipt.id + 1000000 }], [], [decision, decision]])
-      expect(await triageIssueReport(triageContext(f, claimed, reports), client)).toMatchObject({ reports: first.reports });
+    for (const [reports, decided] of [[[{ ...decision, report_id: receipt.id + 1000000 }], 0], [[], 0], [[decision, decision], 1]] as const)
+      expect(await triageIssueReport(triageContext(f, claimed, [...reports]), client))
+        .toMatchObject({ reports: first.reports, decided, fallback: 1 - decided, untriaged: 1 - decided });
+    // A ranking that cannot be read never costs a report its task.
+    const unranked = triageContext(f, claimed, [decision]);
+    unranked.extracted_data.home_review = { picks: null };
+    expect(await triageIssueReport(unranked, client))
+      .toMatchObject({ reports: first.reports, home: { state: 'failed' }, collaboration: { state: 'ran' } });
     expect(await f.sql`SELECT e.id FROM entities e JOIN entity_types t ON t.id = e.entity_type_id
       WHERE e.organization_id = ${f.receiver.org.id} AND t.slug = 'task'`).toHaveLength(1);
     const wrongIssue = triageContext(f, claimed, [{ ...decision, issue_id: tasks[0].id }]);
@@ -646,5 +652,10 @@ describe('published notification inbox end to end', () => {
     const [untriaged] = await f.sql`SELECT count(*)::int AS alerts FROM events WHERE organization_id = ${f.receiver.org.id}
       AND metadata->>'_lobu_idempotency_key' = ${`issue-report-untriaged:${claimed.run_id}`}`;
     expect(untriaged.alerts).toBe(1);
+    // The reports used the call budget, so helper subtasks wait for the next run.
+    const { windows } = await f.receiverSdk.automations.get({ automation_id: String(f.triageId), page_size: 1 }) as unknown as {
+      windows: Array<{ reactions: Array<{ tool_result?: { result?: Record<string, unknown> } }> }> };
+    expect(windows[0]!.reactions.map((entry) => entry.tool_result?.result).find((result) => result?.collaboration))
+      .toMatchObject({ collaboration: { state: 'skipped' } });
   }, 60_000);
 });

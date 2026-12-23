@@ -58,9 +58,11 @@ interface WindowReport {
 }
 
 // The SDK allows 200 calls a run. The task ranking, one window read, at most
-// eight calls per report and one alert leave room for 24 reports: every
+// eight calls per report and two alerts leave room for 24 reports: every
 // decision the schema admits, plus four reports that came back without one.
 const REPORT_CAPACITY = 24;
+// Helper subtasks fit in the same run after this many reports.
+const REPORTS_WITH_HELPERS = 12;
 const WINDOW_READ_LIMIT = 1000;
 const PRIORITIES: Priority[] = ["critical", "high", "medium", "low"];
 const TASK_KINDS: TaskKind[] = ["bug", "feature", "ops", "content"];
@@ -371,7 +373,14 @@ export default function complete(
   ctx: ReactionContext,
   client: TaskReviewClient
 ): Promise<Record<string, unknown>> {
-  return runTaskReview(ctx, client, { stoppedStatus: "deferred" }, () =>
-    triageIssueReport(ctx, client)
+  return runTaskReview(
+    ctx,
+    client,
+    {
+      stoppedStatus: "deferred",
+      roomForHelpers: ({ reports }) =>
+        (reports as unknown[]).length <= REPORTS_WITH_HELPERS,
+    },
+    () => triageIssueReport(ctx, client)
   );
 }

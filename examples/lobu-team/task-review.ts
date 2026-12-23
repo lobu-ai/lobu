@@ -51,6 +51,11 @@ export interface TaskReviewClient extends ReactionClient {
 export interface TaskReviewOptions {
   /** The workspace's task status for a helper subtask that was stopped. */
   stoppedStatus: string;
+  /**
+   * Whether the Automation's own job left room in the 200-call limit. Helpers
+   * need up to 80 calls; without room they wait for the next run.
+   */
+  roomForHelpers?: (result: Record<string, unknown>) => boolean;
 }
 
 /** The longest ranking one run may publish. */
@@ -129,8 +134,13 @@ export const taskReviewInput = {
 const time = (value: unknown) => Date.parse(String(value));
 
 type Ranking =
-  | { state: "published"; id: number; pick_count: number; discarded: number }
-  | { state: "kept"; reason: string; id?: number }
+  | {
+      state: "published";
+      id: number;
+      task_ids: number[];
+      discarded: number;
+    }
+  | { state: "kept"; reason: string; id?: number; task_ids?: number[] }
   | { state: "no_review" };
 
 async function publishRanking(
@@ -203,7 +213,12 @@ async function publishRanking(
     JSON.stringify(previous.metadata.picks?.map((pick) => pick.task_id)) ===
       JSON.stringify(ids)
   )
-    return { state: "kept", reason: "unchanged", id: previous.id };
+    return {
+      state: "kept",
+      reason: "unchanged",
+      id: previous.id,
+      task_ids: ids,
+    };
   const source = {
     automation_id: Number(ctx.window.automation_id),
     run_id: Number(ctx.window.run_id),
@@ -240,7 +255,7 @@ async function publishRanking(
   return {
     state: "published",
     id: saved.id,
-    pick_count: picks.size,
+    task_ids: ids,
     discarded: review.picks.length - picks.size,
   };
 }
@@ -272,11 +287,16 @@ export async function runTaskReview(
   const review = ctx.extracted_data.home_review as TaskReview | undefined;
   const home = await attempt(() => publishRanking(ctx, client, review));
   const result = await job();
-  const current =
-    home.state === "published" ||
-    (home.state === "kept" && home.reason === "unchanged");
-  const collaboration = await attempt(() =>
-    runHelpers(ctx, client, options, current ? review : undefined)
-  );
+  // Only tasks in the ranking that now stands may get a helper.
+  const ranked = "task_ids" in home ? home.task_ids : undefined;
+  const accepted = review &&
+    ranked && {
+      ...review,
+      picks: review.picks.filter((pick) => ranked.includes(pick.task_id)),
+    };
+  const collaboration =
+    options.roomForHelpers?.(result) === false
+      ? { state: "skipped", reason: "call_budget" }
+      : await attempt(() => runHelpers(ctx, client, options, accepted));
   return { ...result, home, collaboration };
 }
