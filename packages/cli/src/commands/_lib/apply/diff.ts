@@ -1567,9 +1567,14 @@ function remoteOnlyDefinitionRow(
   } as DiffRow;
 }
 
-/** The skill names a remote Automation's current version froze, in order. */
+/**
+ * The skill names an Automation's current version froze, in order. The server
+ * lists frozen copies; a baseline records the bare names the config declared.
+ */
 const remoteSkillNames = (remote?: RemoteAutomation): string[] =>
-  (remote?.skills ?? []).map((copy) => copy.name);
+  (remote?.skills ?? []).map((copy: string | { name: string }) =>
+    typeof copy === "string" ? copy : copy.name
+  );
 
 /**
  * One Automation field. Besides the two-way diff and the write, the baseline
