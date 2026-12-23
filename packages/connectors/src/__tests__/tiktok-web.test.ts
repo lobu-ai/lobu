@@ -653,6 +653,18 @@ describe("typed browser interruption transport", () => {
 		});
 	});
 
+	test.each([
+		{ page: "automatic browser check", script: null, expected: { __lobu_browser_interruption: { reason: "loading_failure" } } },
+		{ page: "signed-out app", script: { textContent: '{"__DEFAULT_SCOPE__":{}}' }, expected: null },
+	])("the account probe tells an unloaded page from a signed-out one ($page)", async ({ script, expected }) => {
+		const document = { readyState: "complete",
+			querySelector: (selector: string) => selector === "#__UNIVERSAL_DATA_FOR_REHYDRATION__" ? script : null };
+		const expression = new TikTokConnector().definition.browser!.accountProbe!.expression;
+		const result = await new Function("document", "setTimeout", `return ${expression}`)(document, (fn: () => void) => fn());
+		if (expected) expect(result).toMatchObject(expected);
+		else expect(result).toBeNull();
+	});
+
 	test("keeps loading failure distinct from visible verification", async () => {
 		const document = { querySelector: (selector: string) => selector === "#captcha-verify-container-main-page" ? null
 			: { textContent: JSON.stringify({ __DEFAULT_SCOPE__: { "webapp.app-context": { user: { uid: "123" } } } }) }, querySelectorAll: () => [] };

@@ -365,6 +365,8 @@ describe('compiled browser source reads', () => {
     changedAccount?: boolean;
     /** Probes after this many return no identity. */
     missingIdentityAfter?: number;
+    /** This many probes find a page that has not loaded. */
+    unloadedProbes?: number;
     cleanupFails?: boolean;
     cleanupMarker?: boolean;
     loseOwnershipOnCleanup?: boolean;
@@ -384,6 +386,7 @@ describe('compiled browser source reads', () => {
         current_url: (navigations === 1 ? options.firstNavigationLandsAt : undefined) ?? job.action_input.url,
         ...(!options.missingTabIdentity ? { browser_tab: { tab_id: 77, target_id: 'synthetic-target', window_id: 3 } } : {}) }
         : challenge ? { value: { __lobu_browser_interruption: { reason: 'challenge_required', message: 'Synthetic visible verification' } } }
+        : probe && probes <= (options.unloadedProbes ?? 0) ? { value: { __lobu_browser_interruption: { reason: 'loading_failure', message: 'Synthetic unloaded page' } } }
         : probe ? { value: options.missingIdentityAfter !== undefined && probes > options.missingIdentityAfter ? null
           : { accountId: options.changedAccount && probes > 1 ? 'changed-account' : 'fixture-account' } }
         : job.operation_key === 'close_tab' ? { cleanup_ack: !options.cleanupFails, closed: true,
@@ -468,6 +471,25 @@ describe('compiled browser source reads', () => {
     await expectScrubbed();
   });
 
+  it('shows its own tab when the account page only finishes loading in view, then reads', async () => {
+    await recoverySetup();
+    const reading = recoveryRead();
+    const jobs = await serveRecovery(reading, { unloadedProbes: 2 });
+    expect((await reading).results[0]).toMatchObject({ ok: true, rows: ROWS });
+    expect(jobs.slice(0, 5).map(job => job.operation_key)).toEqual(['navigate', 'evaluate', 'focus_tab', 'evaluate', 'evaluate']);
+    expect(jobs[2].action_input).toMatchObject({ tab_id: 77, draw_attention: false });
+    await expectScrubbed();
+  });
+  it('reports an account page that never loads without marking the account signed out', async () => {
+    const profile = await recoverySetup();
+    const reading = recoveryRead();
+    const jobs = await serveRecovery(reading, { unloadedProbes: Infinity });
+    expect((await reading).results[0]).toMatchObject({ ok: false, interruption: { reason: 'loading_failure' } });
+    expect(jobs.filter(job => job.operation_key === 'focus_tab')).toHaveLength(1);
+    expect(jobs.at(-1)?.operation_key).toBe('close_tab');
+    expect((await getTestDb()`SELECT status FROM auth_profiles WHERE id = ${profile.id}`)[0].status).toBe('active');
+    await expectScrubbed();
+  });
   it('preserves structured navigation failure during the account probe and closes its exact created target', async () => {
     await recoverySetup(); const reading = recoveryRead(); const jobs = await serveRecovery(reading, { navigationFails: true });
     const failure = (await reading).results[0];
