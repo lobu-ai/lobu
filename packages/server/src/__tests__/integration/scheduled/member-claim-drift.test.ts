@@ -1,45 +1,144 @@
 import { beforeEach, describe, expect, test } from "vitest";
 import { provisionMemberAndCoreIdentities } from "../../../auth/subject-identities";
+import { resolvableMemberClaimExists } from "../../../authz/member-claim-predicate";
 import { getDb } from "../../../db/client";
-import { runMemberClaimDriftCheck } from "../../../scheduled/member-claim-drift";
+import { runMemberClaimRepair } from "../../../scheduled/member-claim-drift";
+import { ensureMemberEntity } from "../../../utils/member-entity";
+import { initWorkspaceProvider } from "../../../workspace";
+import { requestWorkspaceDeletion } from "../../../workspace/deletion";
 import { cleanupTestDatabase } from "../../setup/test-db";
+import { createTestSession } from "../../setup/test-fixtures";
+import { post } from "../../setup/test-helpers";
 
 const ORG_ID = "member-drift-org";
 
-async function seedUserAndMember(userId: string, email: string): Promise<void> {
-	const sql = getDb();
-	await sql`
+async function seedUser(userId: string, email: string): Promise<void> {
+	await getDb()`
     INSERT INTO "user" (id, name, email, "emailVerified", "createdAt", "updatedAt")
     VALUES (${userId}, ${email}, ${email}, true, now(), now())
   `;
-	await sql`
+}
+
+async function seedUserAndMember(userId: string, email: string, role = "member"): Promise<void> {
+	await seedUser(userId, email);
+	await getDb()`
     INSERT INTO "member" (id, "organizationId", "userId", role, "createdAt")
-    VALUES (${`m_${userId}`}, ${ORG_ID}, ${userId}, 'member', now())
+    VALUES (${`m_${userId}`}, ${ORG_ID}, ${userId}, ${role}, now())
   `;
 }
 
-describe("member claim drift detection", () => {
+/** What every ACL gate asks: does this member resolve to their own record? */
+async function resolves(userId: string): Promise<boolean> {
+	const sql = getDb();
+	const [row] = await sql<{ found: boolean }>`
+    SELECT ${resolvableMemberClaimExists(sql, sql`${ORG_ID}`, sql`${userId}`)} AS found
+  `;
+	return row.found;
+}
+
+async function memberRecords(email: string) {
+	return getDb()<{ id: number; role: string; status: string }>`
+    SELECT e.id::int AS id, e.metadata->>'role' AS role, e.metadata->>'status' AS status
+    FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
+    WHERE e.organization_id = ${ORG_ID} AND et.slug = '$member'
+      AND e.metadata->>'email' = ${email} AND e.deleted_at IS NULL
+  `;
+}
+
+describe("member claim repair", () => {
 	beforeEach(async () => {
 		await cleanupTestDatabase();
-		const sql = getDb();
-		await sql`
+		await initWorkspaceProvider();
+		await getDb()`
       INSERT INTO organization (id, name, slug, visibility)
       VALUES (${ORG_ID}, ${ORG_ID}, ${ORG_ID}, 'private')
     `;
 	});
 
-	test("counts missing claims and every live claim that blocks repair", async () => {
+	test("repairs a member whose accepted invitation lost its identity write", async () => {
 		const sql = getDb();
-
-		await seedUserAndMember("u_healthy", "healthy@acme.test");
+		await seedUserAndMember("u_owner", "owner@acme.test", "owner");
 		await provisionMemberAndCoreIdentities(ORG_ID, {
-			userId: "u_healthy",
-			email: "healthy@acme.test",
-			name: "Healthy",
+			userId: "u_owner",
+			email: "owner@acme.test",
+			name: "Owner",
+			role: "owner",
+		});
+		// The invitee's placeholder record, as creating the invitation leaves it.
+		await seedUser("u_invited", "invited@acme.test");
+		await ensureMemberEntity({
+			organizationId: ORG_ID,
+			createdByUserId: "u_owner",
+			name: "Invited",
+			email: "invited@acme.test",
+			role: "admin",
+			status: "invited",
+		});
+		await sql`
+      INSERT INTO invitation (id, "organizationId", email, role, status, "expiresAt", "inviterId")
+      VALUES ('inv_1', ${ORG_ID}, 'invited@acme.test', 'admin', 'pending', now() + interval '1 day', 'u_owner')
+    `;
+		// The database refuses the projection while the invitation is accepted.
+		await sql.unsafe(`CREATE FUNCTION test_refuse_member_write() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'synthetic projection failure'; END $$`);
+		await sql.unsafe(`CREATE TRIGGER test_refuse_member_write BEFORE UPDATE ON entities
+      FOR EACH ROW EXECUTE FUNCTION test_refuse_member_write()`);
+		try {
+			const accepted = await post("/api/auth/organization/accept-invitation", {
+				cookie: (await createTestSession("u_invited")).cookieHeader,
+				body: { invitationId: "inv_1" },
+			});
+			expect(accepted.status).toBe(200);
+		} finally {
+			await sql.unsafe("DROP TRIGGER test_refuse_member_write ON entities");
+			await sql.unsafe("DROP FUNCTION test_refuse_member_write()");
+		}
+		expect(await resolves("u_invited")).toBe(false);
+
+		const first = await runMemberClaimRepair();
+
+		expect(await resolves("u_invited")).toBe(true);
+		expect(first).toEqual({ repaired: 1, unrepaired: [] });
+		// The placeholder was adopted, exactly as accepting should have left it.
+		expect(await memberRecords("invited@acme.test")).toEqual([
+			{ id: expect.any(Number), role: "admin", status: "active" },
+		]);
+		await expect(runMemberClaimRepair()).resolves.toEqual({ repaired: 0, unrepaired: [] });
+	});
+
+	test("creates a missing record with the member's real role and skips deleted workspaces", async () => {
+		await seedUserAndMember("u_drifted", "drifted@acme.test");
+		const sql = getDb();
+		await sql`
+      INSERT INTO organization (id, name, slug, visibility)
+      VALUES ('member-drift-deleted', 'Deleted', 'member-drift-deleted', 'private')
+    `;
+		await sql`
+      INSERT INTO "member" (id, "organizationId", "userId", role, "createdAt")
+      VALUES ('m_deleted_org', 'member-drift-deleted', 'u_drifted', 'owner', now())
+    `;
+		await requestWorkspaceDeletion(sql, {
+			organizationId: "member-drift-deleted",
+			requestedBy: "u_drifted",
+			actorSource: "ui",
 		});
 
-		await seedUserAndMember("u_drifted", "drifted@acme.test");
+		await expect(runMemberClaimRepair()).resolves.toEqual({ repaired: 1, unrepaired: [] });
+		expect(await resolves("u_drifted")).toBe(true);
+		expect(await memberRecords("drifted@acme.test")).toEqual([
+			{ id: expect.any(Number), role: "member", status: "active" },
+		]);
+	});
 
+	test("names the members it must not repair and leaves the claims in their way alone", async () => {
+		const sql = getDb();
+		const claims = () => sql`
+      SELECT id, entity_id, identifier, source_connector FROM entity_identities
+      WHERE organization_id = ${ORG_ID} AND namespace = 'auth_user_id' AND deleted_at IS NULL
+      ORDER BY id
+    `;
+
+		// Claim held by a record that is not a member.
 		await seedUserAndMember("u_person", "person@acme.test");
 		await sql`
       INSERT INTO entity_types (organization_id, slug, name, created_at, updated_at)
@@ -61,6 +160,7 @@ describe("member claim drift detection", () => {
       VALUES (${ORG_ID}, ${person[0].id}, 'auth_user_id', 'u_person', 'auth:signup')
     `;
 
+		// Claim left live on a deleted member record.
 		await seedUserAndMember("u_deleted", "deleted@acme.test");
 		const deleted = await provisionMemberAndCoreIdentities(ORG_ID, {
 			userId: "u_deleted",
@@ -71,6 +171,7 @@ describe("member claim drift detection", () => {
       UPDATE entities SET deleted_at = now() WHERE id = ${deleted.memberEntityId}
     `;
 
+		// Claim written by an untrusted source.
 		await seedUserAndMember("u_wrong_source", "wrong-source@acme.test");
 		const wrongSource = await provisionMemberAndCoreIdentities(ORG_ID, {
 			userId: "u_wrong_source",
@@ -85,23 +186,69 @@ describe("member claim drift detection", () => {
         AND deleted_at IS NULL
     `;
 
-		await expect(runMemberClaimDriftCheck()).resolves.toEqual({
-			missingClaim: 4,
-			poisonClaim: 3,
+		// The record carrying this member's email already belongs to someone else.
+		// Adopting it would let both users act as the same member.
+		await seedUserAndMember("u_first", "shared@acme.test");
+		await provisionMemberAndCoreIdentities(ORG_ID, {
+			userId: "u_first",
+			email: "shared@acme.test",
+			name: "First",
 		});
+		await sql`UPDATE "user" SET email = 'moved@acme.test' WHERE id = 'u_first'`;
+		await seedUserAndMember("u_second", "shared@acme.test");
+
+		const before = await claims();
+		const result = await runMemberClaimRepair();
+
+		expect(result.repaired).toBe(0);
+		expect(new Map(result.unrepaired.map((row) => [row.userId, [row.organizationId, row.reason]]))).toEqual(
+			new Map([
+				["u_person", [ORG_ID, "claim_blocked"]],
+				["u_deleted", [ORG_ID, "claim_blocked"]],
+				["u_wrong_source", [ORG_ID, "claim_blocked"]],
+				["u_second", [ORG_ID, "email_held_by_another_member"]],
+			]),
+		);
+		expect(await claims()).toEqual(before);
 	});
 
-	test("reports zero when every member has a resolvable claim", async () => {
-		await seedUserAndMember("u_ok", "ok@acme.test");
-		await provisionMemberAndCoreIdentities(ORG_ID, {
-			userId: "u_ok",
-			email: "ok@acme.test",
-			name: "Ok",
-		});
+	test("works past members it cannot repair when a run is limited", async () => {
+		const sql = getDb();
+		for (const n of [1, 2]) {
+			await seedUserAndMember(`u_blocked_${n}`, `blocked-${n}@acme.test`);
+			await provisionMemberAndCoreIdentities(ORG_ID, {
+				userId: `u_blocked_${n}`,
+				email: `blocked-${n}@acme.test`,
+				name: "Blocked",
+			});
+		}
+		await sql`UPDATE entity_identities SET source_connector = 'connector:test' WHERE namespace = 'auth_user_id'`;
+		await seedUserAndMember("u_repairable", "repairable@acme.test");
 
-		await expect(runMemberClaimDriftCheck()).resolves.toEqual({
-			missingClaim: 0,
-			poisonClaim: 0,
+		await expect(runMemberClaimRepair(1)).resolves.toEqual({ repaired: 1, unrepaired: [] });
+		expect(await resolves("u_repairable")).toBe(true);
+	});
+
+	test("does not bring back a member removed while the run is in progress", async () => {
+		const sql = getDb();
+		await seedUserAndMember("u_removed", "removed@acme.test");
+		let commitRemoval!: () => void;
+		const hold = new Promise<void>((resolve) => { commitRemoval = resolve; });
+		let deleted!: () => void;
+		const rowDeleted = new Promise<void>((resolve) => { deleted = resolve; });
+		const removal = sql.begin(async (tx) => {
+			await tx`DELETE FROM "member" WHERE "userId" = 'u_removed'`;
+			deleted();
+			await hold;
 		});
+		await rowDeleted;
+		// The removal has not committed, so the run still finds the member drifted.
+		const run = runMemberClaimRepair();
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		commitRemoval();
+		await removal;
+
+		await expect(run).resolves.toEqual({ repaired: 0, unrepaired: [] });
+		expect(await memberRecords("removed@acme.test")).toEqual([]);
 	});
 });
