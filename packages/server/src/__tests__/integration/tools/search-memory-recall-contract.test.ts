@@ -368,6 +368,25 @@ describe('search_memory > recall contract', () => {
       expect(validateToolResult(UnifiedSearchResultSchema, result)).not.toBeNull();
       expect(ms).toBeLessThan(CALLER_WAITS_MS);
     });
+
+    it('keeps the memories of an entity asked for by id when its activity counts cannot be read', async () => {
+      const entityId = (await search({ query: 'Cognitive Links' }, env, ctx)).entity!.id;
+      // Only the counts read this column; recall reads other columns of the table.
+      const db = getTestDb();
+      await db`ALTER TABLE automations RENAME COLUMN entity_ids TO entity_ids_offline`;
+      try {
+        const result = await search({ entity_id: entityId, query: 'cognitive links strong' }, env, ctx);
+        expect(result.content?.map((item) => item.id)).toEqual(expect.arrayContaining(strongIds));
+        expect(result).toMatchObject({
+          entity: null, discovery_status: 'complete', coverage: { status: 'partial' },
+        });
+        expect(validateToolResult(UnifiedSearchResultSchema, result)).not.toBeNull();
+        // Nothing was recalled beside it, so its failure is the answer.
+        await expect(search({ entity_id: entityId }, env, ctx)).rejects.toThrow();
+      } finally {
+        await db`ALTER TABLE automations RENAME COLUMN entity_ids_offline TO entity_ids`;
+      }
+    });
   });
 
   it('opens an exact content id from reviewer-style "memory <id>" language', async () => {

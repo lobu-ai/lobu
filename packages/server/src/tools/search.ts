@@ -470,8 +470,8 @@ interface WorkspaceSearchExecution {
   preventShardEmbeddingGeneration?: boolean;
   /** That attempt failed, so every shard recalls on text alone. */
   queryEmbeddingUnavailable?: boolean;
-  /** Public-catalog entity resolved once and formatted on the first shard. */
-  preResolvedEntity?: EntityQueryRow;
+  /** Public-catalog entity resolved once and read in full on the first shard. */
+  preResolvedEntity?: ResolvedEntity;
   /** Entity authorization shared with content-only shards. */
   authorizedEntityId?: number;
   coverageScope?: SearchCoverage['scope'];
@@ -2438,14 +2438,7 @@ async function searchBeforeDeadline(
   // that already-authorized id without repeatedly querying the public catalog.
   const publicEntity =
     args.entity_id && (args.include_public_catalogs ?? true)
-      ? await fetchPublicEntityById(
-          args.entity_id,
-          authzScopeFromToolContext({
-            organizationId: targets[0].id,
-            userId: ctx.userId,
-          }),
-          ctx
-        )
+      ? await resolveEntityById(args.entity_id, null, true, [], ctx)
       : null;
 
   // Short, common literals are likely to fill the shared window. Keep those
@@ -2731,12 +2724,13 @@ async function searchWorkspaceImpl(
   if (args.entity_id) {
     // Resolve and authorize the entity BEFORE starting recall. Starting an
     // org-wide recall in parallel here used to return unrelated content even
-    // when the requested entity was absent/inaccessible.
+    // when the requested entity was absent/inaccessible. Only this keyed read
+    // comes first: the entity's activity counts can be slow, so they load
+    // beside recall.
     const entity =
-      (await fetchEntityById(
+      (await resolveEntityById(
         args.entity_id,
-        env,
-        connectionScope,
+        ctx.organizationId,
         args.include_public_catalogs ?? true,
         readRestrictions,
         ctx
@@ -2763,17 +2757,23 @@ async function searchWorkspaceImpl(
           suggestion: `Entity with ID ${args.entity_id} is not readable under this agent's entity read policy`,
         });
       }
+      const lookupEntity = async (): Promise<EntityLookup> =>
+        formatEntityResult(
+          await fetchEntityById(entity, connectionScope, readRestrictions, ctx),
+          args, ctx, connectionScope, readRestrictions
+        );
       const { entities, recall } = await settleEntityLookup(
-        ctx,
-        connectionScope,
-        workspaceSlug,
-        formatEntityResult(readable, args, ctx, connectionScope, readRestrictions),
-        recallFor(args.entity_id)
+        ctx, connectionScope, workspaceSlug, lookupEntity(), recallFor(args.entity_id)
       );
       return applyCoverageScope(
         withRecall(
+          // The entity exists; reading it in full failed or ran out of time.
           entities ??
-            emptyResult({ ...(title ? { title } : {}), entity_type: entity.entity_type }),
+            emptyResult({
+              ...(title ? { title } : {}),
+              entity_type: entity.entity_type,
+              discovery_status: 'complete',
+            }),
           recall
         ),
         execution
@@ -3202,65 +3202,70 @@ async function queryEntities(
   return rows;
 }
 
-async function fetchEntityById(
-  entityId: number,
-  _env: Env,
-  scope: AuthzScope,
-  includePublic: boolean,
-  readRestrictions: EntityReadRestrictions,
-  lifetime: SearchLifetime,
-) {
-  // Caller's org or any visibility=public catalog. Lets entity_id lookup find
-  // canonical entities (HMRC, banks) the agent has discovered via search.
-  // Operational counts are gated on caller org; connection counts also use
-  // the caller's row-visibility predicate.
-  const visibility = buildConnectionVisibilityClause({
-    organizationId: scope.organizationId, userId: scope.principal, personalMemoryPrincipal: scope.personalMemoryPrincipal, baseParamIndex: 4,
-  }, 'ev');
-  const params: unknown[] = [entityId, scope.organizationId, includePublic, ...visibility.params];
-  const readPredicate = entityReadPolicySql(readRestrictions, 'e', params);
-  const parentReadPredicate = entityReadPolicySql(readRestrictions, 'pe', params);
-  const childReadPredicate = entityReadPolicySql(readRestrictions, 'c', params);
-  const result = await boundedQuery<EntityQueryRow>(
-    getDb(),
-    `SELECT ${entitySelectColumns(2, scope, visibility.sql, childReadPredicate)}
-    ${entityJoinsSql(parentReadPredicate)}
+/** Who an entity id names, before anything about its activity is read. */
+type ResolvedEntity = Pick<EntityQueryRow, 'id' | 'organization_id' | 'entity_type'>;
+
+/** `$1` = entity id, `$2` = the caller's organization, `$3` = whether public catalogs count. */
+const readableEntityByIdSql = (readPredicate: string) => `
     LEFT JOIN organization eo ON eo.id = e.organization_id
     WHERE e.id = $1
       AND (e.organization_id = $2 OR ($3::boolean AND eo.visibility = 'public'))
-      AND e.deleted_at IS NULL AND ${readPredicate}`,
+      AND e.deleted_at IS NULL AND ${readPredicate}`;
+
+/**
+ * Resolve an entity id in the caller's org or any visibility=public catalog, or
+ * in public catalogs alone when `organizationId` is null. Lets entity_id lookup
+ * find canonical entities (HMRC, banks) the agent has discovered via search.
+ */
+async function resolveEntityById(
+  entityId: number,
+  organizationId: string | null,
+  includePublic: boolean,
+  readRestrictions: EntityReadRestrictions,
+  lifetime: SearchLifetime,
+): Promise<ResolvedEntity | null> {
+  const params: unknown[] = [entityId, organizationId, includePublic];
+  const readPredicate = entityReadPolicySql(readRestrictions, 'e', params);
+  const rows = await boundedQuery<ResolvedEntity>(
+    getDb(),
+    `SELECT e.id, e.organization_id, et.slug AS entity_type
+    FROM entities e
+    JOIN entity_types et ON et.id = e.entity_type_id
+    ${readableEntityByIdSql(readPredicate)}`,
     params,
     searchReadBounds(lifetime)
   );
-
-  if (result.length === 0) return null;
-
-  await attachOrganizationSlugs(result);
-  return result[0];
+  return rows[0] ?? null;
 }
 
-async function fetchPublicEntityById(
-  entityId: number,
+/**
+ * Read a resolved entity in full. Operational counts are gated on caller org;
+ * connection counts also use the caller's row-visibility predicate.
+ */
+async function fetchEntityById(
+  entity: ResolvedEntity,
   scope: AuthzScope,
-  lifetime: SearchLifetime
-): Promise<EntityQueryRow | null> {
+  readRestrictions: EntityReadRestrictions,
+  lifetime: SearchLifetime,
+): Promise<EntityQueryRow[]> {
   const visibility = buildConnectionVisibilityClause({
-    organizationId: scope.organizationId, userId: scope.principal, personalMemoryPrincipal: scope.personalMemoryPrincipal, baseParamIndex: 3,
+    organizationId: scope.organizationId, userId: scope.principal, personalMemoryPrincipal: scope.personalMemoryPrincipal, baseParamIndex: 4,
   }, 'ev');
-  const result = await boundedQuery<EntityQueryRow>(
+  const isPublic = entity.organization_id !== scope.organizationId;
+  const params: unknown[] = [entity.id, scope.organizationId, isPublic, ...visibility.params];
+  const readPredicate = entityReadPolicySql(readRestrictions, 'e', params);
+  const parentReadPredicate = entityReadPolicySql(readRestrictions, 'pe', params);
+  const childReadPredicate = entityReadPolicySql(readRestrictions, 'c', params);
+  const rows = await boundedQuery<EntityQueryRow>(
     getDb(),
-    `SELECT ${entitySelectColumns(1, scope, visibility.sql)}
-    ${entityJoinsSql()}
-    JOIN organization eo ON eo.id = e.organization_id
-    WHERE e.id = $2
-      AND eo.visibility = 'public'
-      AND e.deleted_at IS NULL`,
-    [scope.organizationId, entityId, ...visibility.params],
+    `SELECT ${entitySelectColumns(2, scope, visibility.sql, childReadPredicate)}
+    ${entityJoinsSql(parentReadPredicate)}
+    ${readableEntityByIdSql(readPredicate)}`,
+    params,
     searchReadBounds(lifetime)
   );
-  if (result.length === 0) return null;
-  await attachOrganizationSlugs(result);
-  return result[0];
+  await attachOrganizationSlugs(rows);
+  return rows;
 }
 
 // ============================================

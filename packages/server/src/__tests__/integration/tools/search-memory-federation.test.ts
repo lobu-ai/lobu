@@ -858,6 +858,21 @@ describe('search_memory direct OAuth workspace federation', () => {
     );
     expect(result.content?.map((item) => item.id) ?? []).not.toContain(publicEvent.id);
 
+    // Failing to read the entity's activity keeps what the workspaces recalled.
+    const db = getTestDb();
+    await db`ALTER TABLE automations RENAME COLUMN entity_ids TO entity_ids_offline`;
+    try {
+      const failed = await search(
+        { entity_id: publicEntity.id, query: 'foreign public tenant secret needle', content_limit: 20 },
+        {} as Env,
+        context()
+      );
+      expect(failed.content?.map((item) => item.id).sort()).toEqual([localA.id, localB.id].sort());
+      expect(failed.coverage?.status).toBe('partial');
+    } finally {
+      await db`ALTER TABLE automations RENAME COLUMN entity_ids_offline TO entity_ids`;
+    }
+
     const localOnly = await search(
       {
         entity_id: publicEntity.id,
