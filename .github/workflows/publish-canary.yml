@@ -125,7 +125,8 @@ jobs:
   publish:
     needs: attest
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # Includes up to 60 minutes for npm to serve the packages the CLI downloads.
+    timeout-minutes: 105
     environment: production
     permissions:
       contents: read

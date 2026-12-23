@@ -168,8 +168,8 @@ if [ -n "$RESOLVED" ]; then pass "lobu --version -> $RESOLVED"; else fail "lobu 
 # Lazy runtime packages are outside npm's CLI dependency graph and can remain
 # invisible after the CLI resolves. Inspect every exact installed descriptor
 # before the first component-using command, sharing the existing wait budget.
-# This only reads registry metadata; the commands below still install and
-# verify the actual published components themselves.
+# This only checks that each package file is served; the commands below still
+# install and verify the actual published components themselves.
 note "wait for published runtime versions"
 if node "$REPO_ROOT/scripts/lib/published-runtime-readiness.mjs" \
   "$INSTALL_DIR/node_modules/@lobu/cli/dist/runtime-components.json" \
