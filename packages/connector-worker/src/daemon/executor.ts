@@ -800,6 +800,8 @@ async function executeAuthRun(
             } catch (err) {
               // The user may still be scanning or typing while a gateway
               // restarts, so keep asking until the connector's own deadline.
+              // No per-poll timeout: the gateway clears a signal when it reads it,
+              // so abandoning a slow poll could lose what the user sent.
               const giveUpAt = deadline ?? answeredAt + AUTH_SIGNAL_OUTAGE_MS;
               if (!isRetriableDeliveryFailure(err) || Date.now() > giveUpAt) throw err;
               log.debug('[executor] Auth signal poll failed:', err);
