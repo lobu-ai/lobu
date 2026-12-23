@@ -51,10 +51,6 @@ import {
 import { createDbClientFromEnv, getDb, type DbClient } from '../../db/client';
 import type { Env } from '../../index';
 import {
-  currentMcpActivityAttribution,
-  currentMcpActivityEventMetadata,
-} from '../../lobu/stores/mcp-client-conversations';
-import {
   readAgentModels,
   resolveAgentModelInfo,
   validateModelRefsAgainstOrg,
@@ -77,23 +73,17 @@ import {
 } from '../../lobu/agent-settings';
 import { deriveToolActorSource } from '../../utils/apply-context';
 import { lockOrganizationForRelationshipClaims } from '../../utils/relationship-claims';
-import { resolveActionOrigin } from '../../notifications/action-origin';
-import { notifyActionApprovalNeeded } from '../../notifications/triggers';
-import { resolveApprovalChatOrigin } from './approval-delivery';
-import { insertEvent } from '../../utils/insert-event';
+import { holdInternalApproval, resolveApprovalDelivery } from './hold-internal-approval';
 import {
   ApprovalKind,
   approvalContext,
   highApprovalImpact,
   normalApprovalImpact,
 } from '../../utils/approval-context';
-import { buildResourcePermalink } from '../../utils/url-builder';
 import { ToolUserError } from '../../utils/errors';
 import { requireOrgReadAccess, requireOrgWriteAccess } from '../../utils/organization-access';
-import { resolveRunInitiator } from '../initiator';
 import type { ToolContext } from '../registry';
 import { validateToolArgs } from '../validate-args';
-import { getOrgUrlContext } from '../view-urls';
 import { action, defineActionTool } from './action-tool';
 import { eventClientId } from '../../auth/event-client-id';
 
@@ -651,15 +641,8 @@ async function queueWriteForApproval(
     throw new ToolUserError(`Agent "${proposal.agent_id}" not found`, 404);
   }
 
-  const initiatorColumns = resolveRunInitiator(ctx);
   const label = actionLabel(proposal.action, proposal.agent_id);
-  const { ownerSlug, baseUrl } = await getOrgUrlContext(ctx);
-  // At most one chat destination — see resolveApprovalChatOrigin.
-  const chatOrigin = await resolveApprovalChatOrigin(ctx);
-  const actionOrigin = await resolveActionOrigin(ctx);
-  // Atomic: the pending run, its approval card, the inbox rows and the delivery
-  // task commit together. A failure leaves no proposal at all, never one that
-  // is durably pending with nobody told about it.
+  const delivery = await resolveApprovalDelivery(ctx);
   const { runId, eventId } = await orgContext.run({ organizationId: ctx.organizationId }, () => sql.begin(async (tx) => {
     if (proposal.action === 'update' && current) {
       // Capture the pre-image of every field and setting this update touches,
@@ -710,81 +693,27 @@ async function queueWriteForApproval(
       Object.assign(current, row, base.settings && { settings: base.settings });
     }
 
-    const inserted = await tx`
-      INSERT INTO runs (
-        organization_id, run_type, action_key, action_input,
-        created_by_user_id, initiator_kind, initiator_ref,
-        policy_principal_kind, policy_principal_id,
-        approval_status, status, created_at
-      ) VALUES (
-        ${ctx.organizationId}, 'internal', ${MANAGE_AGENTS_ACTION_KEY},
-        ${tx.json(proposal as unknown as Record<string, unknown>)},
-        ${initiatorColumns.createdByUserId},
-        ${initiatorColumns.initiatorKind},
-        ${tx.json(initiatorColumns.initiatorRef)},
-        ${actor.kind}, ${actor.id},
-        'pending', 'pending', current_timestamp
-      )
-      RETURNING id
-    `;
-    const runId = Number((inserted[0] as { id: unknown }).id);
-
-    const event = await insertEvent(
-      {
-        entityIds: [],
-        organizationId: ctx.organizationId,
-        originId: `run_${runId}_pending`,
-        title: `${label} — pending approval`,
-        content: `Builder requested: ${label}`,
-        semanticType: 'operation',
-        runId,
-        interactionType: 'approval',
-        interactionStatus: 'pending',
-        interactionInput: proposal as unknown as Record<string, unknown>,
-        metadata: {
-          ...approvalContext(
-            ApprovalKind.Agent,
-            proposal.action === 'delete'
-              ? highApprovalImpact('This permanently deletes the agent and its configuration.')
-              : normalApprovalImpact()
-          ),
-          tool: 'manage_agents',
-          action_key: MANAGE_AGENTS_ACTION_KEY,
-          action: proposal.action,
-          agent_id: proposal.agent_id,
-          proposal,
-          current: current ?? null,
-          initiator: {
-            kind: initiatorColumns.initiatorKind,
-            ...initiatorColumns.initiatorRef,
-          },
-          status: 'pending_approval',
-          ...currentMcpActivityEventMetadata(ctx),
-        },
-        authorName: ctx.clientId ?? 'agent',
-        clientId: eventClientId(ctx),
-      },
-      { sql: tx },
-    );
-    const eventId = Number(event.id);
-    // One run-scoped review for creation, updates and deletion. The event/peek
-    // renders the held proposal and its decision controls without depending on
-    // an existing resource's editable settings page.
-    await notifyActionApprovalNeeded({
-      orgId: ctx.organizationId,
-      runId,
+    return holdInternalApproval(tx, ctx, {
       actionKey: MANAGE_AGENTS_ACTION_KEY,
-      connectionName: label,
-      eventId,
-      approvalUrl: buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl),
-      connectionId: chatOrigin.connectionId,
-      channelId: chatOrigin.channelId,
-      teamId: chatOrigin.teamId,
-      requesterUserId: ctx.userId ?? null,
-      mcpActivity: currentMcpActivityAttribution(ctx),
-      actionOrigin,
-    }, tx);
-    return { runId, eventId };
+      proposal,
+      proposer: actor,
+      label,
+      content: `Builder requested: ${label}`,
+      input: proposal as unknown as Record<string, unknown>,
+      context: approvalContext(
+        ApprovalKind.Agent,
+        proposal.action === 'delete'
+          ? highApprovalImpact('This permanently deletes the agent and its configuration.')
+          : normalApprovalImpact()
+      ),
+      metadata: {
+        action: proposal.action,
+        agent_id: proposal.agent_id,
+        proposal,
+        current: current ?? null,
+      },
+      delivery,
+    });
   }));
 
   return {
