@@ -89,6 +89,7 @@ import {
 } from './manage_automations/feedback';
 import { handleGetComponentReference } from './manage_automations/reference';
 import { handleList } from './manage_automations/list';
+import { assertAutomationEditFields } from './manage_automations/edit-fields';
 import {
   assertAutomationConfigVersionsUnchanged,
   readAutomationConfigVersions,
@@ -148,14 +149,7 @@ async function manageAutomationsImpl(
 
   const pgSql = createDbClientFromEnv(env);
 
-  // Field-level `update` validation runs before any access check or write-gate
-  // so the human-immediate and agent-approval paths reject identically (a
-  // version-owned / no-op update can never queue or apply). See
-  // {@link assertAutomationUpdateArgs} for the version-owned / entity_ids / status
-  // rationale.
-  if (args.action === 'update') {
-    assertAutomationUpdateArgs(args);
-  }
+  assertAutomationEditFields(args);
 
   // Validate organization access based on action type
   if (args.action === 'create') {
@@ -537,63 +531,6 @@ const AUTOMATION_APPROVAL_ROUTING_KEYS = new Set(['action']);
 
 /** Display sentinel for an explicit null clear (field present, value null). */
 const AUTOMATION_APPROVAL_CLEARED = '(cleared)';
-
-/**
- * Fields `handleUpdate` actually patches — mirrors its `updatedFields.push`
- * list and the UPDATE SET clause in crud.ts exactly. Version-owned fields
- * (name/description/prompt/sources), `entity_ids` (create_from_version-only)
- * are intentionally ABSENT: `handleUpdate` writes
- * none of them, so an `update` carrying any used to pass validation and return
- * success with `updated_fields: []` — a silent no-op the caller believed
- * applied. {@link assertAutomationUpdateArgs} rejects them up front (before the
- * write-gate), so neither the human-immediate nor the agent-approval path can
- * queue or apply a version-owned change via `update`.
- */
-const VERSION_OWNED_AUTOMATION_FIELDS = ['name', 'description', 'prompt', 'sources'] as const;
-
-const AUTOMATION_PATCHABLE_FIELDS = [
-  'execution_config',
-  // schedule/timezone are projections of triggers (resolveAutomationTriggerWrite);
-  // patch them only via triggers, not as direct writable fields.
-  'triggers',
-  'managed_agent_id',
-  'tags',
-  'device_worker_id',
-  'agent_kind',
-  'delivery_target',
-  'min_cooldown_seconds',
-] as const;
-
-/**
- * Validate `update` args before any access check or write-gate. Both the
- * human-immediate and the agent-approval paths flow through `manageAutomationsImpl`,
- * so calling this there makes a version-owned / no-op `update` reject
- * identically and never reach `handleUpdate` (which would otherwise return a
- * silent `updated_fields: []`).
- */
-function assertAutomationUpdateArgs(args: ManageAutomationsArgs): void {
-  if (args.automation_id == null) {
-    throw new ToolUserError('automation_id is required for update action');
-  }
-  const present = (keys: readonly string[]): string[] =>
-    keys.filter((k) => args[k as keyof ManageAutomationsArgs] !== undefined);
-  const versionOwned = present(VERSION_OWNED_AUTOMATION_FIELDS);
-  if (versionOwned.length > 0) {
-    throw new ToolUserError(
-      `update cannot change version-owned field(s) ${versionOwned.map((f) => `'${f}'`).join(', ')} — use action: 'create_version' to publish a new Automation version (name/description/prompt/sources inherit from the current version when omitted, and the persisted name cascades on set_as_current).`
-    );
-  }
-  if (args.entity_ids !== undefined) {
-    throw new ToolUserError(
-      "update cannot change entity_ids — entity targeting is set at create / create_from_version. To re-target per entity, clone a version with action: 'create_from_version'."
-    );
-  }
-  if (present(AUTOMATION_PATCHABLE_FIELDS).length === 0) {
-    throw new ToolUserError(
-      "update changes runtime config only (e.g. triggers, managed_agent_id, tags, execution_config) and needs at least one such field. It cannot change status — an Automation is retired via action: 'delete' (→ archived); name/description/prompt/sources are version-owned (action: 'create_version')."
-    );
-  }
-}
 
 /**
  * Flat automation mutation fields for the events-tab ActionApprovalCard fallback.

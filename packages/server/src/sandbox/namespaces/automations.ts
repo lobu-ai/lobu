@@ -20,14 +20,12 @@ import {
 	type ManageAutomationsArgs,
 	manageAutomations,
 } from "../../tools/admin/manage_automations";
+import type { AutomationEditField } from "../../tools/admin/manage_automations/edit-fields";
 import { getAutomation } from "../../tools/get_automation";
 import type { ToolContext } from "../../tools/registry";
 import { createActionCaller, idArg } from "./action-call";
 
 type AutomationId = string;
-type AutomationActionInput = Omit<ManageAutomationsArgs, "action" | "automation_id"> & {
-	automation_id?: AutomationId;
-};
 /** The contract's fields one action reads; `R` names the ones it requires. */
 type Input<
 	K extends keyof ManageAutomationsArgs,
@@ -74,22 +72,9 @@ export type AutomationCreateInput = Input<
 	"slug"
 >;
 
-/**
- * `tags` is patchable here even though the schema annotates it `[create]` —
- * `handleUpdate` lists it in `updatedFields` and writes it. Omitting it is the
- * drift `FlatActionInput` exists to prevent: a field the schema accepts that no
- * typed caller can reach.
- */
+/** Any other field is refused by the tool, so typed callers cannot send one either. */
 export type AutomationUpdateInput = Input<
-	| "automation_id"
-	| "triggers"
-	| "managed_agent_id"
-	| "device_worker_id"
-	| "agent_kind"
-	| "delivery_target"
-	| "min_cooldown_seconds"
-	| "execution_config"
-	| "tags",
+	"automation_id" | AutomationEditField<"update">,
 	"automation_id"
 >;
 
@@ -120,9 +105,10 @@ export type AutomationClaimNextWindowInput = Input<
 	"automation_id"
 >;
 
-export interface AutomationCreateVersionInput extends AutomationActionInput {
-	automation_id: AutomationId;
-}
+export type AutomationCreateVersionInput = Input<
+	"automation_id" | AutomationEditField<"create_version">,
+	"automation_id"
+>;
 
 export type AutomationVersionDetailsInput = Input<
 	"automation_id" | "version",
