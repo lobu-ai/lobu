@@ -1,4 +1,9 @@
 import type { ReactionClient, ReactionContext } from "@lobu/connector-sdk";
+import {
+  runTaskReview,
+  type TaskReviewClient,
+  taskReviewInput,
+} from "./task-review.ts";
 
 export const input = {
   type: "object",
@@ -15,22 +20,28 @@ export const input = {
           report_id: { type: "integer", minimum: 1 },
           summary: { type: "string", minLength: 1, maxLength: 2000 },
           kind: { enum: ["bug", "feature", "ops", "content"] },
+          priority: { enum: ["critical", "high", "medium", "low"] },
           task_id: { type: "integer", minimum: 1 },
           issue_id: { type: "integer", minimum: 1 },
         },
-        required: ["report_id", "summary", "kind"],
+        required: ["report_id", "summary", "kind", "priority"],
         additionalProperties: false,
       },
     },
+    ...taskReviewInput,
   },
   required: ["reports"],
   additionalProperties: false,
 };
 
+type Priority = "critical" | "high" | "medium" | "low";
+type TaskKind = "bug" | "feature" | "ops" | "content";
+
 interface Decision {
   report_id: number;
   summary: string;
-  kind: "bug" | "feature" | "ops" | "content";
+  kind: TaskKind;
+  priority?: Priority;
   task_id?: number;
   issue_id?: number;
 }
@@ -41,15 +52,69 @@ interface WindowReport {
   report_key: string;
   submission_key: string | null;
   failure_fingerprint: string | null;
+  report_kind: string | null;
+  expected: string | null;
+  actual: string | null;
 }
 
-// The SDK allows 200 calls a run. One window read, at most eight calls per
-// report and one alert leave room for 24 reports: every decision the schema
-// admits, plus four reports that came back without one.
+// The SDK allows 200 calls a run. The task ranking, one window read, at most
+// eight calls per report and one alert leave room for 24 reports: every
+// decision the schema admits, plus four reports that came back without one.
 const REPORT_CAPACITY = 24;
 const WINDOW_READ_LIMIT = 1000;
-const UNDECIDED_SUMMARY =
-  "No triage decision was returned for this report. Read the report and triage it manually.";
+const PRIORITIES: Priority[] = ["critical", "high", "medium", "low"];
+const TASK_KINDS: TaskKind[] = ["bug", "feature", "ops", "content"];
+
+function taskKindForReport(reportKind: string | null): TaskKind {
+  if (reportKind === "feature") return "feature";
+  if (reportKind === "docs") return "content";
+  if (reportKind === "bug" || reportKind === "inconsistency") return "bug";
+  return "ops";
+}
+
+function fallbackPriority(kind: TaskKind): Priority {
+  return kind === "content" ? "low" : "medium";
+}
+
+function reportText(value: string | null): string {
+  return (value ?? "").replace(/\s+/g, " ").trim();
+}
+
+/** Intake when a report arrives without a model decision: keep its category
+ * and the reporter's stated expectation/outcome, and flag it for manual
+ * verification instead of inventing a triage conclusion. */
+function fallbackDecision(report: WindowReport): Decision {
+  const kind = taskKindForReport(report.report_kind);
+  const expected = reportText(report.expected).slice(0, 160);
+  const actual = reportText(report.actual).slice(0, 200);
+  const detail = [
+    expected ? `Expected: ${expected}` : "",
+    actual ? `Actual: ${actual}` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const summary =
+    detail || "A Lobu issue report arrived without a triage decision.";
+  return {
+    report_id: Number(report.id),
+    summary,
+    kind,
+    priority: fallbackPriority(kind),
+  };
+}
+
+/** Task text stays short. The full report stays linked to the task, so a long
+ * summary ends at its last whole sentence, or else its last whole word. */
+const TASK_SUMMARY_LIMIT = 400;
+function taskSummary(text: string): string {
+  const value = text.trim();
+  if (value.length <= TASK_SUMMARY_LIMIT) return value;
+  const cut = value.slice(0, TASK_SUMMARY_LIMIT);
+  const sentence = cut.lastIndexOf(". ");
+  if (sentence > 80) return cut.slice(0, sentence + 1);
+  const word = cut.lastIndexOf(" ");
+  return `${word > 80 ? cut.slice(0, word) : cut}…`;
+}
 
 const literal = (value: string) => `'${value.replace(/'/g, "''")}'`;
 function id(value: unknown): number {
@@ -74,7 +139,7 @@ function instant(value: unknown): string {
  * decision still gets a task, a decision for a report outside the window is
  * ignored, and reports beyond the call budget are named in one alert.
  */
-export default async function triageIssueReport(
+async function triageIssueReport(
   ctx: ReactionContext,
   client: ReactionClient
 ): Promise<Record<string, unknown>> {
@@ -90,7 +155,10 @@ export default async function triageIssueReport(
       CASE WHEN e.metadata->>'_lobu_inbox_origin_id' = e.origin_id
         THEN (e.metadata->'inbox_submission')::text || ':' || (e.metadata->>'inbox_fingerprint')
       END AS submission_key,
-      e.payload_data->'evidence'->>'failure_fingerprint' AS failure_fingerprint
+      e.payload_data->'evidence'->>'failure_fingerprint' AS failure_fingerprint,
+      e.payload_data->>'kind' AS report_kind,
+      e.payload_data->>'expected' AS expected,
+      e.payload_data->>'actual' AS actual
     FROM events e
     WHERE e.semantic_type = 'product.issue'
       AND e.metadata->'inbox_submission'->>'inbox' = 'product.issue'
@@ -119,14 +187,12 @@ export default async function triageIssueReport(
     ...decided.map((report) => ({
       report,
       decision: decisionFor.get(Number(report.id)) as Decision,
+      fallback: false,
     })),
     ...undecided.slice(0, opened).map((report) => ({
       report,
-      decision: {
-        report_id: Number(report.id),
-        summary: UNDECIDED_SUMMARY,
-        kind: "bug",
-      } as Decision,
+      decision: fallbackDecision(report),
+      fallback: true,
     })),
   ];
   const source = {
@@ -140,16 +206,21 @@ export default async function triageIssueReport(
   work.sort(
     (a, b) => Number(!!b.decision.task_id) - Number(!!a.decision.task_id)
   );
-  for (const { report, decision } of work) {
+  for (const { report, decision, fallback } of work) {
     const reportId = id(Number(report.id));
     if (!/^[0-9a-f]{32}$/.test(report.report_key))
       throw new Error("Issue report has no stable source identity");
     if (
       !decision.summary?.trim() ||
       decision.summary.length > 2000 ||
-      !["bug", "feature", "ops", "content"].includes(decision.kind)
+      !TASK_KINDS.includes(decision.kind)
     )
       throw new Error("Invalid issue triage");
+    const priority: Priority = PRIORITIES.includes(
+      decision.priority as Priority
+    )
+      ? (decision.priority as Priority)
+      : fallbackPriority(decision.kind);
     const key = `issue-triage:${report.report_key}`;
     // The producer key persists the first decision. Replays keep its task
     // instead of rematching the same report or creating another task.
@@ -214,10 +285,12 @@ export default async function triageIssueReport(
               metadata: {
                 kind: decision.kind,
                 status: "open",
-                summary: decision.summary,
+                priority,
+                summary: taskSummary(decision.summary),
                 confidence: "hypothesis",
-                next_action:
-                  "Verify or reproduce the reported issue before changing issue lifecycle or counts.",
+                next_action: fallback
+                  ? "Read the linked report, set the priority, and reproduce the problem."
+                  : "Reproduce the problem described in the linked report.",
               },
               automation_source: source,
             });
@@ -267,15 +340,38 @@ export default async function triageIssueReport(
     });
     results.push({ report_id: reportId, task_id: id(Number(taskId)) });
   }
-  const untriaged = undecided.length - opened;
-  if (untriaged > 0) {
+  const withoutTask = undecided.length - opened;
+  if (opened > 0) {
+    await client.notifications.send({
+      title: "Lobu issue triage needs manual review",
+      body: `${opened} issue report${opened === 1 ? "" : "s"} in this window had no triage decision. Fallback tasks were filed from the report text and need manual classification and priority review.`,
+      recipients: "admins",
+      idempotency_key: `issue-report-fallback:${source.run_id}`,
+      automation_source: source,
+    });
+  }
+  if (withoutTask > 0) {
     await client.notifications.send({
       title: "Lobu issue reports need manual triage",
-      body: `${untriaged}${reports.length === WINDOW_READ_LIMIT ? " or more" : ""} issue reports stored between ${new Date(String(ctx.window.window_start)).toISOString()} and ${new Date(String(ctx.window.window_end)).toISOString()} have no task. Triage them from the product.issue inbox.`,
+      body: `${withoutTask}${reports.length === WINDOW_READ_LIMIT ? " or more" : ""} issue reports stored between ${new Date(String(ctx.window.window_start)).toISOString()} and ${new Date(String(ctx.window.window_end)).toISOString()} have no task. Triage them from the product.issue inbox.`,
       recipients: "admins",
       idempotency_key: `issue-report-untriaged:${source.run_id}`,
       automation_source: source,
     });
   }
-  return { reports: results, untriaged };
+  return {
+    reports: results,
+    decided: decided.length,
+    fallback: opened,
+    untriaged: undecided.length,
+  };
+}
+
+export default function complete(
+  ctx: ReactionContext,
+  client: TaskReviewClient
+): Promise<Record<string, unknown>> {
+  return runTaskReview(ctx, client, { stoppedStatus: "deferred" }, () =>
+    triageIssueReport(ctx, client)
+  );
 }

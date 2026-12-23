@@ -27,6 +27,11 @@ import type IssueTrackerReaction from "./issue-tracker.reaction.ts";
 import { productUsers } from "./product-users.ts";
 import type IssueTriageReaction from "./issue-triage.reaction.ts";
 import { issueTriagePrompt } from "./issue-triage.prompt.ts";
+import {
+  taskReviewEventKinds,
+  taskReviewFields,
+} from "./task-review.schema.ts";
+import { TASK_REVIEW_SOURCES } from "./task-review.sql.ts";
 import { taskWorkQueuePrompt } from "./task-work-queue.prompt.ts";
 import type reconcileTaskWork from "./work-reconciler.reaction.ts";
 
@@ -138,7 +143,8 @@ const task = defineEntityType({
       Type.Unsafe({
         type: "string",
         title: "Summary",
-        description: "What the work is and why it matters",
+        description:
+          "What goes wrong or is needed, and why it matters. One or two plain sentences, at most 50 words. Keep evidence, logs, IDs and drafts in linked records or notes, and replace this text when things change instead of adding to it.",
       })
     ),
     acceptance: Type.Optional(
@@ -149,7 +155,12 @@ const task = defineEntityType({
       })
     ),
     next_action: Type.Optional(
-      Type.Unsafe({ type: "string", title: "Next action" })
+      Type.Unsafe({
+        type: "string",
+        title: "Next action",
+        description:
+          "The one next step, and who does it if it is waiting on someone. One or two short sentences.",
+      })
     ),
     area: Type.Optional(
       Type.Unsafe({
@@ -186,6 +197,8 @@ const task = defineEntityType({
         type: "string",
         title: "Last observed",
         format: "date-time",
+        description:
+          "When someone last confirmed this task still matters or saw the problem happen.",
       })
     ),
     confidence: Type.Optional(
@@ -338,6 +351,7 @@ const task = defineEntityType({
         "x-hidden": true,
       })
     ),
+    ...taskReviewFields,
   },
   eventKinds: {
     "work.version": {
@@ -533,6 +547,16 @@ const trackedBy = defineRelationshipType({
     "Links an issue to the task that fixes it. One task can track several issues with the same cause.",
 });
 
+// The `related-to` links on the "High-value tasks" page are symmetric, which a
+// config cannot declare, so that type stays with the workspace.
+const blocks = defineRelationshipType({
+  key: "blocks",
+  name: "Blocks",
+  description:
+    "The first task must be done before the second is ready. The second task shows the first under Blocked by.",
+  rules: [{ source: task, target: task }],
+});
+
 const issueTracker = defineAutomation({
   agent: productOps,
   slug: "issue-tracker",
@@ -673,11 +697,12 @@ const issueInbox = defineEntityType({
     // Record-attached view actions validate their `emits` kind against `$member`
     // at save time (`manage_views`), so register `work.decision` here as well.
     "work.decision": WORK_DECISION_EVENT_KIND,
+    ...taskReviewEventKinds,
   },
 });
 
-// Product issue triage (#420) is edited in the workspace, so it is not part of
-// the applied automation set below. Exported for the inbox integration tests.
+// Triages reported issues and, in the same run, ranks the open tasks for the
+// "High-value tasks" page.
 export const issueTriage = defineAutomation({
   // No managed agent or device: authorized external MCP clients claim each
   // due window from automations.listDue() and complete it.
@@ -694,6 +719,12 @@ export const issueTriage = defineAutomation({
       FROM events
       WHERE semantic_type = 'product.issue'
         AND metadata->'inbox_submission'->>'inbox' = 'product.issue'`,
+    ...Object.fromEntries(
+      Object.entries(TASK_REVIEW_SOURCES).map(([name, query]) => [
+        name,
+        context(query),
+      ])
+    ),
   },
   prompt: issueTriagePrompt,
   reaction: reactionFromFile<typeof IssueTriageReaction>(
@@ -821,7 +852,7 @@ export default defineConfig({
     gmailOAuthApp,
   ],
   entities: [task, issue, productUsers, issueInbox],
-  relationships: [trackedBy],
+  relationships: [trackedBy, blocks],
   connections: [
     analytics,
     prometheus,
@@ -829,9 +860,11 @@ export default defineConfig({
     lobuTeamSlack,
     companyCloudflare,
   ],
-  // The external digest is maintained by scripts/configure-product-activity.ts
-  // and Product issue triage (#420) is edited in the workspace. Apply without
-  // prune to preserve both.
-  automations: [issueTracker, taskWorkReconciler, taskWorkQueue],
-  views: [viewFromFile("./views/task-work.tsx")],
+  // The external digest is maintained by scripts/configure-product-activity.ts.
+  // Apply without prune to preserve it.
+  automations: [issueTracker, issueTriage, taskWorkReconciler, taskWorkQueue],
+  views: [
+    viewFromFile("./views/task-work.tsx"),
+    viewFromFile("./views/action-list.tsx"),
+  ],
 });
