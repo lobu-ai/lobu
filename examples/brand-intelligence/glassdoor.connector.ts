@@ -22,45 +22,38 @@ import {
   type SyncResult,
 } from "@lobu/connector-sdk";
 
-const GLASSDOOR_ALLOWED_ORIGINS = ["glassdoor.com", "*.glassdoor.com"];
+// glassdoor.com sends UK visitors to the .co.uk site.
+const GLASSDOOR_ORIGINS = [
+  "https://www.glassdoor.com",
+  "https://www.glassdoor.co.uk",
+];
+const GLASSDOOR_ALLOWED_ORIGINS = [
+  "glassdoor.com",
+  "*.glassdoor.com",
+  "glassdoor.co.uk",
+  "*.glassdoor.co.uk",
+];
 
-// Derived from the live Glassdoor review DOM. Glassdoor rotates its class
-// names, so every field lists the stable `data-test` hook first and falls back
-// to the older class selectors the previous Playwright extract also carried.
+// Derived from the live Glassdoor review DOM. Glassdoor's class names carry a
+// build hash, so fields use its `data-test` hooks where the card has one.
 const REVIEW_SCRAPE_CONFIG = {
   scroll: { max: 6, stall: 3, waitMs: 1200, deep: true },
   loggedOutWhen: { pathRegex: "/(profile/login|member/login)\\b" },
-  rowSelector:
-    '[data-test="review-list-item"], .empReview, [data-test="employerReview"]',
+  rowSelector: '[data-test="review-detail"]',
   requireFields: ["body"],
   fields: {
-    // No selector ⇒ read the row element itself. `id` is derived from whichever
-    // identity attribute the card carries.
-    id: { take: "attr", attr: "data-review-id" },
+    link: { selector: 'a[href*="-RVW"]', take: "attr", attr: "href" },
     rating: {
-      selector: '[data-test="overall-rating"], .rating, [class*="rating"]',
+      selector: '[data-test="review-rating-label"]',
       take: "text",
       firstLine: true,
     },
-    title: {
-      selector: '[data-test="review-title"], .reviewLink, [class*="title"]',
-      take: "text",
-      firstLine: true,
-    },
-    pros: { selector: '[data-test="pros"], [data-pros], .pros', take: "text" },
-    cons: { selector: '[data-test="cons"], [data-cons], .cons', take: "text" },
-    date: {
-      selector: '[data-test="review-date"], .date, time',
-      take: "attr",
-      attr: "datetime",
-    },
-    dateText: {
-      selector: '[data-test="review-date"], .date, time',
-      take: "text",
-      firstLine: true,
-    },
+    title: { selector: "h3", take: "text", firstLine: true },
+    pros: { selector: '[data-test="review-text-PROS"]', take: "text" },
+    cons: { selector: '[data-test="review-text-CONS"]', take: "text" },
+    date: { selector: '[class*="reviewDate"]', take: "text", firstLine: true },
     author: {
-      selector: '[data-test="employee-info"], .authorInfo, [class*="author"]',
+      selector: '[data-test="content-avatar-label"]',
       take: "text",
       firstLine: true,
     },
@@ -71,11 +64,11 @@ const REVIEW_SCRAPE_CONFIG = {
 
 /**
  * Generates a deterministic external ID for a Glassdoor review.
- * Uses the native review ID from the DOM when available, otherwise
+ * Uses the native review ID from its link when available, otherwise
  * derives a stable hash from review content to avoid duplicates.
  */
 function deriveReviewExternalId(
-  companyName: string,
+  reviewsUrl: URL,
   review: GlassdoorReview
 ): string {
   if (review.id) return review.id;
@@ -89,11 +82,10 @@ function deriveReviewExternalId(
     .join("|");
 
   const hash = createHash("sha256")
-    .update(contentKey)
+    .update(`${reviewsUrl.pathname}|${contentKey}`)
     .digest("hex")
     .slice(0, 12);
-  const slug = companyName.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-  return `glassdoor-${slug}-${hash}`;
+  return `glassdoor-${hash}`;
 }
 
 /**
@@ -101,6 +93,7 @@ function deriveReviewExternalId(
  */
 interface GlassdoorReview {
   id: string;
+  link: string;
   rating: number;
   title: string;
   pros: string;
@@ -110,8 +103,7 @@ interface GlassdoorReview {
 }
 
 interface GlassdoorConfig {
-  company_name: string;
-  company_id?: string;
+  reviews_url: string;
   lookback_days?: number;
 }
 
@@ -121,10 +113,10 @@ export default class GlassdoorConnector extends ConnectorRuntime {
     name: "Glassdoor",
     description:
       "Reads employee reviews from Glassdoor through the paired Chrome extension.",
-    version: "2.1.2",
+    version: "3.0.0",
     faviconDomain: "glassdoor.com",
     browser: {
-      origins: ["https://www.glassdoor.com", "https://www.glassdoor.co.uk"],
+      origins: GLASSDOOR_ORIGINS,
     },
     authSchema: {
       methods: [{ type: "none" }],
@@ -137,16 +129,13 @@ export default class GlassdoorConnector extends ConnectorRuntime {
         description: "Reads employee reviews for a given company.",
         configSchema: {
           type: "object",
-          required: ["company_name"],
+          required: ["reviews_url"],
           properties: {
-            company_name: {
+            reviews_url: {
               type: "string",
-              minLength: 1,
-              description: "Company name for search-based lookup",
-            },
-            company_id: {
-              type: "string",
-              description: "Glassdoor company ID if known",
+              format: "uri",
+              description:
+                "The company's Glassdoor reviews page, e.g. https://www.glassdoor.com/Reviews/Acme-Reviews-E1234.htm",
             },
             lookback_days: {
               type: "integer",
@@ -178,28 +167,22 @@ export default class GlassdoorConnector extends ConnectorRuntime {
 
   private async syncFeed(ctx: SyncContext): Promise<SyncResult> {
     const config = ctx.config as unknown as GlassdoorConfig;
-    const { company_name, company_id } = config;
-
-    if (!company_name) {
-      return {
-        status: "complete",
-        metadata: { items_found: 0, error: "company_name is required" },
-      };
+    const reviewsUrl = new URL(config.reviews_url);
+    if (!GLASSDOOR_ORIGINS.includes(reviewsUrl.origin)) {
+      throw new Error(
+        "reviews_url must be a reviews page on www.glassdoor.com or www.glassdoor.co.uk"
+      );
     }
-
-    const baseUrl = company_id
-      ? `https://www.glassdoor.com/Reviews/company-reviews-${company_id}.htm`
-      : `https://www.glassdoor.com/Reviews/${company_name}-reviews-SRCH_KE0.htm`;
 
     const dispatcher = requireBrowser(ctx);
     const { items: rows, loggedIn } = await extensionDomScrape<GlassdoorRow>({
       dispatcher,
-      url: baseUrl,
+      url: reviewsUrl.href,
       config: REVIEW_SCRAPE_CONFIG,
       parseRows: (raw) => raw as GlassdoorRow[],
       allowedOrigins: GLASSDOOR_ALLOWED_ORIGINS,
-      // Reviews render for signed-out visitors too, but a signed-in tab sees
-      // the full list rather than the teaser, so prefer one the user has open.
+      // Signed-out visitors see only the first few reviews; a signed-in browser
+      // sees the full page.
     });
 
     if (!loggedIn) {
@@ -211,13 +194,20 @@ export default class GlassdoorConnector extends ConnectorRuntime {
       );
     }
 
+    // An out-of-date address and changed page markup both look like no rows.
+    if (rows.length === 0) {
+      throw new Error(
+        "No reviews found on the Glassdoor page. Check that reviews_url still opens the company's reviews."
+      );
+    }
+
     const reviews = rows
       .map((row) => normalizeReview(row))
       .filter((review) => Boolean(review.pros || review.cons));
     const itemsSkipped = rows.length - reviews.length;
 
     const events: EventEnvelope[] = reviews.map((review) => {
-      const externalId = deriveReviewExternalId(company_name, review);
+      const externalId = deriveReviewExternalId(reviewsUrl, review);
       const content = `${review.title}\n\nPros: ${review.pros}\n\nCons: ${review.cons}`;
 
       return {
@@ -227,7 +217,7 @@ export default class GlassdoorConnector extends ConnectorRuntime {
         occurred_at: review.date ? new Date(review.date) : new Date(),
         origin_type: "review",
         score: calculateEngagementScore("glassdoor", { rating: review.rating }),
-        source_url: `${baseUrl}#review_${review.id}`,
+        source_url: new URL(review.link, reviewsUrl).href,
         metadata: {
           rating: review.rating,
           title: review.title,
@@ -251,24 +241,26 @@ export default class GlassdoorConnector extends ConnectorRuntime {
  * here rather than in the page.
  */
 interface GlassdoorRow {
-  id?: string;
+  link?: string;
   rating?: string;
   title?: string;
   pros?: string;
   cons?: string;
   date?: string;
-  dateText?: string;
   author?: string;
 }
 
 function normalizeReview(row: GlassdoorRow): GlassdoorReview {
+  const link = row.link ?? "";
   return {
-    id: row.id ?? "",
+    // .../Employee-Review-Acme-E1234-RVW5678.htm
+    id: link.split("-RVW")[1]?.replace(".htm", "") ?? "",
+    link,
     rating: Number.parseFloat(row.rating ?? "0") || 0,
     title: row.title?.trim() ?? "",
     pros: row.pros?.trim() ?? "",
     cons: row.cons?.trim() ?? "",
-    date: (row.date || row.dateText || "").trim(),
+    date: row.date?.trim() ?? "",
     author: row.author?.trim() ?? "",
   };
 }
