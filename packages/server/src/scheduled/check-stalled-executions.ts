@@ -393,7 +393,9 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
       // other stale actions. A run held for a Check has no card and stays in the
       // bulk sweep. The UPDATE reasserts the complete staleness predicate, so a
       // worker heartbeat/completion that wins after the candidate read makes
-      // this a no-op rather than being overwritten.
+      // this a no-op rather than being overwritten. A row another transaction
+      // holds is left for the next tick, as in the bulk sweep: waiting for it
+      // here would keep the reaper lock and stop every other lane.
       const actionCandidates = (await reserved`
         SELECT id, organization_id, approval_status, action_output, claimed_by
         FROM public.runs
@@ -453,7 +455,7 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
                    outcome = $2,
                    completed_at = current_timestamp,
                    error_message = CASE WHEN status = 'pending' THEN $4 ELSE $3 END
-               WHERE id = $1
+               WHERE id = (SELECT id FROM public.runs WHERE id = $1 FOR UPDATE SKIP LOCKED)
                  AND run_type = 'action'
                  AND approval_status IS DISTINCT FROM 'check'
                  AND ${staleWhereSql}
