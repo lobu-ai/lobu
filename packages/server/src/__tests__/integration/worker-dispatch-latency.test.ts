@@ -6,8 +6,9 @@ import { WorkerPollLoop } from '../../../../connector-worker/src/daemon/poll-loo
 import { ResourceAdmission } from '../../../../connector-worker/src/daemon/resource-admission';
 import { app } from '../../index';
 import { requestFeedSync } from '../../runs/feed-notifications';
+import { createAuthProfile } from '../../utils/auth-profiles';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
-import { createTestConnection, createTestConnectorDefinition, createTestOrganization } from '../setup/test-fixtures';
+import { createTestConnection, createTestConnectorDefinition, createTestOrganization, createTestUser } from '../setup/test-fixtures';
 import { post } from '../setup/test-helpers';
 
 /**
@@ -162,6 +163,54 @@ describe('worker dispatch latency', () => {
     // The run never reached a worker, so its feed keeps the health it had.
     const [after] = await sql`SELECT last_sync_status, last_error, last_error_code FROM feeds WHERE id = ${feed.id}`;
     expect(after).toEqual(health);
+    expect(await (await poll()).json()).toMatchObject({ run_id: Number(run.id) });
+  });
+
+  it('hands a run back when the worker disconnects while its job is being built', async () => {
+    const sql = getTestDb();
+    const org = await createTestOrganization();
+    const user = await createTestUser();
+    const connectorKey = 'synthetic.lost-job';
+    await createTestConnectorDefinition({ key: connectorKey, name: 'Synthetic lost job', organization_id: org.id });
+    const connection = await createTestConnection({
+      connector_key: connectorKey, organization_id: org.id, created_by: user.id, visibility: 'private', createDefaultFeed: false,
+    });
+    const accountId = 'synthetic-lost-job-account';
+    await sql`
+      INSERT INTO "account" (id, "accountId", "providerId", "userId", "accessToken", "accessTokenExpiresAt", "createdAt", "updatedAt")
+      VALUES (${accountId}, ${accountId}, 'test', ${user.id}, 'synthetic-token', NOW() + INTERVAL '1 hour', NOW(), NOW())
+    `;
+    const profile = await createAuthProfile({
+      organizationId: org.id, connectorKey, displayName: 'Synthetic account', profileKind: 'oauth_account',
+      provider: 'test', accountId, status: 'active', createdBy: user.id,
+    });
+    await sql`UPDATE connections SET auth_profile_id = ${profile.id} WHERE id = ${connection.id}`;
+    const [feed] = await sql`
+      INSERT INTO feeds (organization_id, connection_id, feed_key, status, last_sync_status)
+      VALUES (${org.id}, ${connection.id}, 'items', 'active', 'success') RETURNING id
+    `;
+    const [run] = await sql`
+      INSERT INTO runs (organization_id, run_type, feed_id, connection_id, connector_key, connector_version, approval_status, status)
+      VALUES (${org.id}, 'sync', ${feed.id}, ${connection.id}, ${connectorKey}, '1.0.0', 'auto', 'pending') RETURNING id
+    `;
+    const poll = (signal?: AbortSignal) => post('/api/workers/poll', {
+      token, env: workerEnv, signal, body: { worker_id: 'synthetic-lost-job-worker', wait_seconds: 0 },
+    });
+    const status = async () => (await sql`SELECT status FROM runs WHERE id = ${run.id}`)[0].status;
+    const hangUp = new AbortController();
+    let lost!: ReturnType<typeof poll>;
+    // The job carries the account's access token, which is read after the claim commits.
+    await sql.begin(async (tx) => {
+      await tx`LOCK TABLE "account" IN ACCESS EXCLUSIVE MODE`;
+      lost = poll(hangUp.signal);
+      await vi.waitFor(async () => expect(await status()).toBe('running'), { timeout: 5000 });
+      hangUp.abort();
+    });
+    await lost;
+
+    expect(await status()).toBe('pending');
+    const [after] = await sql`SELECT last_sync_status FROM feeds WHERE id = ${feed.id}`;
+    expect(after.last_sync_status).toBe('success');
     expect(await (await poll()).json()).toMatchObject({ run_id: Number(run.id) });
   });
 
