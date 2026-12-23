@@ -11,7 +11,7 @@ beforeAll(async () => {
 
 const reviewsUrl = "https://www.glassdoor.com/Reviews/Acme-Reviews-E1234.htm";
 const row = {
-  link: "/Reviews/Employee-Review-Acme-E1234-RVW5678.htm",
+  link: "/Reviews/Employee-Review-Acme-E1234-RVW5678.htm?ref=list",
   rating: "4.0",
   title: "Good place",
   pros: "Kind team",
@@ -43,7 +43,7 @@ test("reads the configured reviews page and keeps each review's own id and link"
   expect(events[0]).toMatchObject({
     origin_id: "5678",
     source_url:
-      "https://www.glassdoor.com/Reviews/Employee-Review-Acme-E1234-RVW5678.htm",
+      "https://www.glassdoor.com/Reviews/Employee-Review-Acme-E1234-RVW5678.htm?ref=list",
     author_name: "Engineer",
     occurred_at: new Date("Dec 5, 2026"),
     metadata: { rating: 4, pros: "Kind team", cons: "Slow planning" },

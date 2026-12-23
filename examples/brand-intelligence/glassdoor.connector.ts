@@ -254,7 +254,7 @@ function normalizeReview(row: GlassdoorRow): GlassdoorReview {
   const link = row.link ?? "";
   return {
     // .../Employee-Review-Acme-E1234-RVW5678.htm
-    id: link.split("-RVW")[1]?.replace(".htm", "") ?? "",
+    id: link.split("-RVW")[1]?.split(".htm")[0] ?? "",
     link,
     rating: Number.parseFloat(row.rating ?? "0") || 0,
     title: row.title?.trim() ?? "",
