@@ -36,8 +36,9 @@ export type MethodMetadata = MethodAccessMetadata & {
 	summary: string;
 	/**
 	 * Hand-written signature, for a shape the action schema cannot express (a
-	 * positional id, a method with no action). Every other method's signature is
-	 * printed from its schema; see `sdk-signatures.ts`.
+	 * positional id, a method with no action, a call that needs one of two
+	 * optional fields). Every other method's signature is printed from its
+	 * schema; see `sdk-signatures.ts`.
 	 */
 	signature?: string;
 	/** Resolved result type for a printed signature. `unknown` if omitted. */
@@ -1150,7 +1151,7 @@ export default async (_ctx, client) => {
 	"skills.get": {
 		summary: "Get one skill by id, or an unarchived skill by name. Pass exactly one.",
 		access: "read",
-		returns: "{ skill: WorkspaceSkill }",
+		signature: "skills.get(input: { id?: string; name?: string }): Promise<{ skill: WorkspaceSkill }>",
 		example: "await client.skills.get({ name: 'release-notes' });",
 	},
 	"skills.put": {

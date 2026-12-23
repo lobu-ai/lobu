@@ -336,6 +336,8 @@ describe("sdkSearch signatures", () => {
 		["entitySchema.listRelTypes", ["include_deleted?: boolean"]],
 		["entitySchema.createRelType", ["slug: string", "name: string", "is_symmetric?: boolean"]],
 		["automations.update", ["automation_id: string", "tags?: string[]"]],
+		// The schema marks both optional; the handler needs exactly one.
+		["skills.get", ["input: {", "id?: string", "name?: string"]],
 	])("names every field %s accepts", async (path, fields) => {
 		const signature = await signatureOf(path);
 		expect(signature).toStartWith(`${path}(`);
