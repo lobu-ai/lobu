@@ -176,7 +176,8 @@ export async function fillLinkedInComment(input, kit) {
   }
 
   // The messaging overlay on the same page has a text box of its own.
-  const isCommentBox = (el) => visible(el) && !el.closest('[class*="msg-"]');
+  const inMessaging = (el) => el.closest('[class*="msg-"]');
+  const isCommentBox = (el) => visible(el) && !inMessaging(el);
 
   function findComposer() {
     for (const sel of composerSelectors) {
@@ -213,6 +214,10 @@ export async function fillLinkedInComment(input, kit) {
   }
 
   function findOpener() {
+    // SAFETY: an open comment box labels its submit button "Comment" as well,
+    // so while any text box exists, even one not recognized, nothing is clicked.
+    const boxes = [...document.querySelectorAll('[contenteditable="true"]')];
+    if (boxes.some((el) => !inMessaging(el))) return undefined;
     return [...document.querySelectorAll('button, [role="button"]')].find(
       (el) =>
         visible(el) &&

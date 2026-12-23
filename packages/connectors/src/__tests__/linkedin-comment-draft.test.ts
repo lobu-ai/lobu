@@ -116,6 +116,20 @@ test("opens the comment composer, fills it, and never clicks Post", async () => 
   }
 });
 
+test("never clicks Comment while a box it cannot use is already open", async () => {
+  // LinkedIn labels the box's own submit button "Comment" too.
+  const { dom, commands, clicks, prepare } = commentPage(
+    '<form><div contenteditable="true">An unsent comment</div><button>Comment</button></form>'
+  );
+  try {
+    await expect(prepare("Great insight, thanks")).rejects.toThrow();
+    expect(clicks).toEqual([]);
+    expect(commands).toEqual([]);
+  } finally {
+    dom.window.close();
+  }
+});
+
 test("a comment that did not land as written is not reported staged", async () => {
   const { dom, prepare } = commentPage(
     '<div tabindex="0" role="textbox" contenteditable="true"></div>'

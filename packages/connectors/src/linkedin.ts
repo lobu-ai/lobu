@@ -464,6 +464,9 @@ interface HomeFeedCommentCoverage {
   timedOut?: boolean;
 }
 
+/** One rendered comment or reply, on the feed, activity and post pages alike. */
+const COMMENT_ROW_SELECTOR = '[id^="replaceableComment_urn:li:comment:"]';
+
 const HOME_FEED_COMMENT_COUNT_TEXT_SELECTOR =
   ':scope:not([id^="replaceableComment_"]) div:has(+ hr + div button[aria-label="Open reactions menu"]):not([id^="replaceableComment_"] *) > div:last-child > div:first-child, .social-details-social-counts__comments, .social-details-social-counts__comments-count';
 const HOME_FEED_COMMENT_COUNT_LABEL_SELECTOR =
@@ -550,7 +553,7 @@ const HOME_FEED_SCRAPE_CONFIG = {
   scroll: { max: 8, stall: 3, waitMs: 1500, deep: true },
   loggedOutWhen: LINKEDIN_LOGGED_OUT_WHEN,
   rowSelector:
-    'div[componentkey^="expanded"][componentkey*="FeedType_MAIN_FEED_RELEVANCE"], [id^="replaceableComment_urn:li:comment:"]',
+    `div[componentkey^="expanded"][componentkey*="FeedType_MAIN_FEED_RELEVANCE"], ${COMMENT_ROW_SELECTOR}`,
   expandRows: {
     // Only actual post containers start with `expanded`; helper/component rows
     // share the FeedType suffix but must never drive another post's controls.
@@ -580,7 +583,7 @@ const HOME_FEED_SCRAPE_CONFIG = {
       regexFlags: "i",
     },
     items: {
-      selector: '[id^="replaceableComment_urn:li:comment:"]',
+      selector: COMMENT_ROW_SELECTOR,
       idAttr: "id",
     },
     open: {
@@ -730,7 +733,7 @@ const HOME_FEED_SCRAPE_CONFIG = {
       // Replies are nested beneath their parent comment on the current feed.
       // Starting the closest lookup at parentElement keeps top-level comments
       // empty while recording the enclosing durable comment id for replies.
-      closestSelector: '[id^="replaceableComment_urn:li:comment:"]',
+      closestSelector: COMMENT_ROW_SELECTOR,
       take: "attr",
       attr: "id",
     },
@@ -805,7 +808,7 @@ function myActivityScrapeConfig(feedType: string, maxScrolls: number) {
   return {
     ...cardConfig,
     fields,
-    rowSelector: `div[componentkey^="expanded"][componentkey*="${feedType}"], [id^="replaceableComment_urn:li:comment:"]`,
+    rowSelector: `div[componentkey^="expanded"][componentkey*="${feedType}"], ${COMMENT_ROW_SELECTOR}`,
     scroll: { ...cardConfig.scroll, max: maxScrolls },
   };
 }
@@ -2501,45 +2504,26 @@ export function commentBodiesMatch(
   return { ok: false };
 }
 
-/**
- * JS expression: scrape visible comments on a LinkedIn post/permalink page.
- * Best-effort DOM selectors — LinkedIn class names churn.
- */
-export function buildScrapeCommentsExpression(): string {
+/** JS expression: read the comments rendered on a LinkedIn post page. */
+function buildScrapeCommentsExpression(): string {
   return `(() => {
-  const roots = [
-    ...document.querySelectorAll('article.comments-comment-item'),
-    ...document.querySelectorAll('.comments-comment-item'),
-    ...document.querySelectorAll('.comments-comment-entity'),
-    ...document.querySelectorAll('[class*="comments-comment-item"]'),
-  ];
-  const seen = new Set();
-  const out = [];
-  for (const root of roots) {
-    if (!(root instanceof HTMLElement)) continue;
-    if (seen.has(root)) continue;
-    seen.add(root);
-    const textEl =
-      root.querySelector('.update-components-text') ||
-      root.querySelector('.comments-comment-item__main-content') ||
-      root.querySelector('[class*="comment-item__main"]') ||
-      root.querySelector('.feed-shared-inline-show-more-text') ||
-      root.querySelector('[data-test-id="main-feed-activity-card"] span[dir="ltr"]') ||
-      root.querySelector('span[dir="ltr"]');
-    let text = (textEl?.innerText || textEl?.textContent || '').replace(/\\s+/g, ' ').trim();
-    // Drop "See more" / "…more" chrome.
-    text = text.replace(/\\s*…?\\s*see more\\s*$/i, '').replace(/\\s*…more\\s*$/i, '').trim();
-    if (!text || text.length < 2) continue;
-    const authorEl =
-      root.querySelector('.comments-post-meta__name-text') ||
-      root.querySelector('.comments-comment-meta__description-title') ||
-      root.querySelector('a[href*="/in/"] span[aria-hidden="true"]') ||
-      root.querySelector('a[href*="/in/"]');
-    const author = (authorEl?.textContent || '').replace(/\\s+/g, ' ').trim() || undefined;
-    out.push({ author, text: text.slice(0, 2000) });
-    if (out.length >= 80) break;
+  const rowSelector = ${JSON.stringify(COMMENT_ROW_SELECTOR)};
+  const textOf = (el) =>
+    (el?.innerText || el?.textContent || '').replace(/\\s+/g, ' ').trim();
+  const comments = [];
+  for (const row of document.querySelectorAll(rowSelector)) {
+    // A comment row contains its replies, which are rows of their own.
+    const own = (selector) =>
+      [...row.querySelectorAll(selector)].filter((el) => el.closest(rowSelector) === row);
+    const text = own('[data-testid="expandable-text-box"]').map(textOf).join(' ').trim();
+    if (!text) continue;
+    const [name] = own('a[href*="/in/"] span[aria-hidden="true"], a[href*="/company/"] span[aria-hidden="true"]');
+    // The name link also carries the relationship, as in "Ada Lovelace • 1st".
+    const author = textOf(name).split('•')[0].trim() || undefined;
+    comments.push({ author, text: text.slice(0, 3000) });
+    if (comments.length >= 80) break;
   }
-  return { ok: true, comments: out, count: out.length, url: location.href };
+  return { comments };
 })()`;
 }
 
@@ -2595,8 +2579,7 @@ export async function verifyLinkedInStagedComment(
   try {
     await dispatcher.dispatch("wait_for_selector", {
       tab_id: tabId,
-      selector:
-        ".comments-comment-item, .comments-comment-entity, .feed-shared-update-v2, article",
+      selector: '[data-testid="expandable-text-box"]',
       timeout_ms: 8000,
       ...chromeOriginsInput(),
     });
@@ -2632,8 +2615,8 @@ export async function verifyLinkedInStagedComment(
   try {
     await dispatcher.dispatch("wait_for_selector", {
       tab_id: tabId,
-      selector: ".comments-comment-item, .comments-comment-entity",
-      timeout_ms: 3000,
+      selector: COMMENT_ROW_SELECTOR,
+      timeout_ms: 8000,
       ...chromeOriginsInput(),
     });
   } catch {
@@ -2656,7 +2639,7 @@ export async function verifyLinkedInStagedComment(
   try {
     // A page throw fails the evaluate step; the catch below reports it.
     const scrape = await dispatcher.dispatch<{
-      value?: { comments?: unknown; count?: number };
+      value?: { comments?: unknown };
     }>("evaluate", {
       tab_id: tabId,
       expression: buildScrapeCommentsExpression(),
@@ -2673,6 +2656,12 @@ export async function verifyLinkedInStagedComment(
           c.text.trim().length > 0 &&
           (c.author === undefined || typeof c.author === "string")
       );
+    }
+    if (!focus) {
+      // Nobody asked to see this tab, so do not leave it behind.
+      await dispatcher
+        .dispatch("close_tab", { tab_id: tabId, ...chromeOriginsInput() })
+        .catch(() => undefined);
     }
   } catch (err) {
     return {

@@ -30,7 +30,6 @@ let buildInjectHandoffBannerExpression: any;
 let truncateHandoffReason: any;
 let normalizeCommentMatchText: any;
 let commentBodiesMatch: any;
-let buildScrapeCommentsExpression: any;
 let verifyLinkedInStagedComment: any;
 let genericScrape: (
   config: Record<string, unknown>
@@ -97,7 +96,6 @@ beforeAll(async () => {
   truncateHandoffReason = mod.truncateHandoffReason;
   normalizeCommentMatchText = mod.normalizeCommentMatchText;
   commentBodiesMatch = mod.commentBodiesMatch;
-  buildScrapeCommentsExpression = mod.buildScrapeCommentsExpression;
   verifyLinkedInStagedComment = mod.verifyLinkedInStagedComment;
   genericScrape = (
     await import("../../../owletto/apps/chrome/tools.js")
@@ -3669,16 +3667,21 @@ describe("prepare_comment helpers", () => {
     expect(commentBodiesMatch("hello", "goodbye").ok).toBe(false);
   });
 
-  test("buildScrapeCommentsExpression is read-only (no submit)", () => {
-    const expr = buildScrapeCommentsExpression();
-    expect(expr).toContain("comments-comment-item");
-    expect(expr).not.toMatch(
-      /insertText|dispatchKeyEvent|key:\s*['"]Enter['"]/
+  test("verifyLinkedInStagedComment reads each comment and reply on the page as its own row", async () => {
+    const row = (id: number, author: string, text: string, replies = "") =>
+      `<div id="replaceableComment_urn:li:comment:(activity:7312345678901234567,${id})">
+        <a href="https://www.linkedin.com/in/member-${id}/"><span aria-hidden="true">${author} • 1st</span></a>
+        <p data-testid="expandable-text-box">${text}</p>${replies}
+      </div>`;
+    const dom = new JSDOM(
+      `<p data-testid="expandable-text-box">The post itself</p>${row(
+        1,
+        "Ada Lovelace",
+        "How do you share memory between agents?",
+        row(2, "Grace Hopper", "We keep it in one database.")
+      )}`,
+      { runScripts: "outside-only" }
     );
-    expect(expr).not.toMatch(/Post[\s\S]*\.click\(/);
-  });
-
-  test("verifyLinkedInStagedComment matches scraped comments", async () => {
     const log: string[] = [];
     const dispatcher = {
       dispatch: async (key: string, input: Record<string, unknown>) => {
@@ -3690,39 +3693,35 @@ describe("prepare_comment helpers", () => {
               "https://www.linkedin.com/feed/update/urn:li:activity:7312345678901234567",
           };
         }
-        if (key === "wait_for_selector") return { found: true };
         if (key === "evaluate") {
-          const expr = String(input.expression);
-          if (expr.includes("load more comments")) return { value: true };
-          return {
-            value: {
-              ok: true,
-              comments: [
-                { author: "Other", text: "unrelated" },
-                {
-                  author: "Burak",
-                  text: "Great insight — thanks for sharing.",
-                },
-              ],
-              count: 2,
-            },
-          };
+          return { value: dom.window.eval(String(input.expression)) };
         }
-        if (key === "focus_tab") return {};
-        throw new Error(`unexpected ${key}`);
+        return {};
       },
     };
-    const result = await verifyLinkedInStagedComment(dispatcher, {
-      postUrl: "7312345678901234567",
-      body: "Great insight — thanks for sharing.",
-      author_hint: "Burak",
+    const verify = (body: string, author_hint: string, focus: boolean) =>
+      verifyLinkedInStagedComment(dispatcher, {
+        postUrl: "7312345678901234567",
+        body,
+        author_hint,
+        focus,
+      });
+
+    const reply = await verify("We keep it in one database.", "Grace", true);
+    expect(reply).toMatchObject({
+      verified: true,
+      comments_scanned: 2,
+      match: { author: "Grace Hopper", match_kind: "exact" },
     });
-    expect(result.verified).toBe(true);
-    expect(result.comments_scanned).toBe(2);
-    expect(result.match?.author).toBe("Burak");
-    expect(result.match?.match_kind).toBe("exact");
-    expect(log).not.toContain("click_ref");
-    expect(log).not.toContain("type_ref");
+    // The tab was brought to the front for the user, so it stays open.
+    expect(log).toContain("focus_tab");
+    expect(log).not.toContain("close_tab");
+
+    // A reply's words must not count as the comment it sits under.
+    const parent = await verify("We keep it in one database.", "Ada", false);
+    expect(parent.verified).toBe(false);
+    expect(parent.reason).toBe("no_matching_comment_for_author");
+    expect(log.at(-1)).toBe("close_tab");
   });
 
   test("verifyLinkedInStagedComment reports no match cleanly", async () => {
