@@ -20,6 +20,7 @@
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { randomBytes } from 'node:crypto';
+import { materializeDueAutomationRuns } from '../../../automations/automation';
 import { runAutomationPreparationTask } from '../../../automations/preparation-task';
 import type { Env } from '../../../index';
 import { verifyWorkerToken } from '@lobu/core';
@@ -509,30 +510,48 @@ describe('headless Automation claim gate (automations.execute)', () => {
       platform: 'macos',
       capabilities: { 'automations.execute': true },
     });
+    await ctx.workspace.owner.automations.update({ automation_id: String(ctx.automationId),
+      triggers: [{ kind: 'schedule', cron: '0 9 * * *', skip_if_unchanged: false }] });
     await ctx.sql`UPDATE automations SET managed_agent_id = NULL WHERE id = ${ctx.automationId}`;
     const { token } = await createWorkerBoundPat(
       ctx.workspace.users.owner.id,
       ctx.workspace.org.id,
       'mac-agentless'
     );
-    const trig = await post(`/api/workers/me/automations/${ctx.automationId}/trigger`, { token });
-    expect(trig.status).toBe(200);
+    const pollBody = {
+      worker_id: 'mac-agentless',
+      platform: 'macos',
+      capabilities: { 'automations.execute': true },
+      agent_kinds: ['opencode'],
+    };
+    const failDueRun = async () => {
+      await ctx.sql`UPDATE automations SET next_run_at = now() - interval '1 minute' WHERE id = ${ctx.automationId}`;
+      expect((await materializeDueAutomationRuns({} as Env, ctx.dbClient)).runsCreated).toBe(1);
+      const pollRes = await post('/api/workers/poll', { token, body: pollBody });
+      expect(pollRes.status).toBe(200);
+      const job = (await pollRes.json()) as { skipped_run_id?: number; error?: string };
+      expect(job.skipped_run_id).toBeGreaterThan(0);
+      expect(job.error).toContain('no assigned agent');
+      const [run] = await ctx.sql`SELECT status FROM runs WHERE id = ${job.skipped_run_id}`;
+      expect(String(run.status)).toBe('failed');
+      const [automation] = await ctx.sql`
+        SELECT next_run_at, consecutive_scheduled_failures AS failures, schedule_auto_paused_at
+        FROM automations WHERE id = ${ctx.automationId}
+      `;
+      return automation as { next_run_at: Date | null; failures: number; schedule_auto_paused_at: Date | null };
+    };
 
-    const pollRes = await post('/api/workers/poll', {
-      token,
-      body: {
-        worker_id: 'mac-agentless',
-        platform: 'macos',
-        capabilities: { 'automations.execute': true },
-        agent_kinds: ['opencode'],
-      },
-    });
-    expect(pollRes.status).toBe(200);
-    const job = (await pollRes.json()) as { skipped_run_id?: number; error?: string };
-    expect(job.skipped_run_id).toBeGreaterThan(0);
-    expect(job.error).toContain('no assigned agent');
-    const [run] = await ctx.sql`SELECT status FROM runs WHERE id = ${job.skipped_run_id}`;
-    expect(String(run.status)).toBe('failed');
+    // The failure uses up its scheduled slot, so the next tick has nothing due.
+    const first = await failDueRun();
+    expect(new Date(first.next_run_at!).getTime()).toBeGreaterThan(Date.now());
+    expect(first.failures).toBe(1);
+    expect((await materializeDueAutomationRuns({} as Env, ctx.dbClient)).runsCreated).toBe(0);
+
+    // It also counts toward the pause that stops a permanently broken schedule.
+    for (let slot = 2; slot < 5; slot++) expect((await failDueRun()).failures).toBe(slot);
+    const paused = await failDueRun();
+    expect(paused.schedule_auto_paused_at).not.toBeNull();
+    expect(paused.next_run_at).toBeNull();
   });
 
   it('macOS daemon cancellation is terminal and idempotent', async () => {

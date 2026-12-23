@@ -60,13 +60,10 @@ import {
   announceFeedAutoPause,
   feedSyncFailureAssignments,
 } from '../connectors/feed-sync-failure';
-import { type DbClient, getDb } from '../db/client';
+import { type DbClient, getDb, pgBigintArray } from '../db/client';
 import { incrementCounter } from '../gateway/metrics/prometheus';
 import type { Env } from '../index';
-import {
-  delegatedBrowserAffinitySql,
-  selectedConnectorVersionArtifactSql,
-} from '../utils/connector-execution-placement';
+import { delegatedBrowserAffinitySql } from '../utils/connector-execution-placement';
 import { queueApprovalNotificationCardRefresh } from '../notifications/service';
 import { classifyRunOutcome } from '../runs/run-outcome';
 import {
@@ -231,6 +228,75 @@ interface ReapStaleRunsResult {
   dispatchFailures: DispatchFailureDiagnostic[];
 }
 
+/** Why no worker claimed each of these timed-out runs. Diagnosis only: it writes nothing. */
+async function describeDispatchFailures(
+  sql: ReservedSql,
+  runIds: number[]
+): Promise<DispatchFailureDiagnostic[]> {
+  if (runIds.length === 0) return [];
+  const failures = (await sql`
+    SELECT
+      t.id,
+      t.run_type,
+      t.connector_key,
+      t.connection_id,
+      c.device_worker_id,
+      dw.platform,
+      EXTRACT(EPOCH FROM (current_timestamp - t.created_at)) AS pending_age_seconds,
+      dw.last_seen_at,
+      cd.run_required_capability AS required_capability,
+      CASE
+        WHEN c.device_worker_id IS NULL
+          THEN 'fleet_or_unpinned_no_claim'
+        WHEN dw.id IS NULL
+          THEN 'pinned_device_missing'
+        WHEN ${delegatedBrowserAffinitySql(sql, {
+          platform: sql`dw.platform`,
+          connectorKey: sql`t.connector_key`,
+        })}
+          THEN 'fleet_or_browser_affinity_no_claim'
+        WHEN dw.last_seen_at < t.created_at
+          THEN 'no_device_poll_during_pending_window'
+        WHEN cd.run_required_capability IS NOT NULL
+          AND NOT COALESCE(
+            dw.capabilities @> jsonb_build_array(cd.run_required_capability),
+            false
+          )
+          THEN 'device_ineligible_required_capability'
+        ELSE 'device_activity_seen_but_unclaimed'
+      END AS reason
+    FROM public.runs t
+    LEFT JOIN public.connections c ON c.id = t.connection_id
+    LEFT JOIN public.device_workers dw ON dw.id = c.device_worker_id
+    LEFT JOIN LATERAL (
+      SELECT
+        definitions.required_capability AS run_required_capability
+      FROM public.connector_definitions definitions
+      WHERE definitions.key = t.connector_key
+        AND definitions.organization_id = t.organization_id
+        AND definitions.version = t.connector_version
+        AND definitions.status = 'active'
+      ORDER BY definitions.updated_at DESC, definitions.id DESC
+      LIMIT 1
+    ) cd ON true
+    WHERE t.id = ANY(${pgBigintArray(runIds)}::bigint[])
+    ORDER BY t.id
+  `) as unknown as Array<Record<string, unknown>>;
+  return failures.map((failure) => ({
+    runId: Number(failure.id),
+    runType: String(failure.run_type),
+    connectorKey: failure.connector_key == null ? null : String(failure.connector_key),
+    connectionId: failure.connection_id == null ? null : Number(failure.connection_id),
+    deviceWorkerId: failure.device_worker_id == null ? null : String(failure.device_worker_id),
+    platform: failure.platform == null ? null : String(failure.platform),
+    pendingAgeSeconds: Number(failure.pending_age_seconds),
+    lastDeviceActivityAt: failure.last_seen_at == null ? null : String(failure.last_seen_at),
+    requiredCapability:
+      failure.required_capability == null ? null : String(failure.required_capability),
+    reason: String(failure.reason) as DispatchFailureReason,
+  }));
+}
+
 /**
  * One pass of the stale-run reaper. Idempotent + cheap (single advisory-lock
  * SELECT plus one indexed UPDATE), safe to call on a 30s setInterval.
@@ -255,18 +321,19 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
     includePending: true,
   });
 
-  // An approved run settles with its card. A worker or the gateway holds an
-  // approved 'action'; only the approving gateway ever holds an approved
-  // 'internal' run, and only while 'running', so its never-claimed rows belong
-  // to the queue lanes and are not judged here.
+  // An action run or an approved proposal settles with its card. Only the
+  // approving gateway ever holds an approved 'internal' run, and only while
+  // 'running', so its never-claimed rows belong to the queue lanes and are not
+  // judged here. A run held for a Check has no card and stays in the bulk sweep.
   const staleInternalWhereSql = buildStaleRunWhereSql({
     runTypes: ['internal'],
     heartbeatSemantics: 'any-heartbeat',
     heartbeatStaleInterval: `${thresholdSeconds} seconds`,
     coarseStaleInterval: `${thresholdSeconds} seconds`,
   });
-  const staleApprovedWhereSql = `approval_status = 'approved' AND (
-    (run_type = 'action' AND ${staleWhereSql}) OR (${staleInternalWhereSql}))`;
+  const staleCardedWhereSql = `(
+    (run_type = 'action' AND approval_status IS DISTINCT FROM 'check' AND ${staleWhereSql})
+    OR (approval_status = 'approved' AND ${staleInternalWhereSql}))`;
 
   // pg_try_advisory_lock is session-scoped — the connection holds the lock
   // until we explicitly release. With postgres.js any random pool connection
@@ -341,34 +408,41 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
       // was ever allowed to claim it, so it is not a dispatch failure.
       const checkExpiredErrorMessage = 'policy_check_not_confirmed';
 
-      // Approval-gated runs have a durable card, so their timeout must
-      // supersede that card in the SAME transaction as the runs write. Process
-      // this rare lane separately from the bulk connector CTE below: one
+      // Action runs and approved proposals have a durable card, so their timeout
+      // must supersede that card in the SAME transaction as the runs write: when
+      // the card write fails, the run stays stale and the next tick settles both.
+      // Process this lane separately from the bulk connector CTE below: one
       // corrupt/missing card then rolls back only its own run and cannot block
-      // sync retries or other stale actions. The UPDATE reasserts the complete
-      // staleness predicate, so a worker heartbeat/completion that wins after
-      // the candidate read makes this a no-op rather than being overwritten.
-      // Copies of the card already sent to chat are refreshed after the commit:
+      // sync retries or other stale actions. A run held for a Check has no card
+      // and stays in the bulk sweep. The UPDATE reasserts the complete staleness
+      // predicate, so a worker heartbeat/completion that wins after the candidate
+      // read makes this a no-op rather than being overwritten. A row another
+      // transaction holds is left for the next tick, as in the bulk sweep: waiting
+      // for it here would keep the reaper lock and stop every other lane. Copies
+      // of an approval card already sent to chat are refreshed after the commit:
       // the approving request does that when it returns, and here it may not have.
-      const approvedCandidates = (await reserved`
-        SELECT id, organization_id, run_type, action_key, action_input, action_output, claimed_by
+      const actionCandidates = (await reserved`
+        SELECT id, organization_id, run_type, approval_status, action_key, action_input,
+               action_output, claimed_by
         FROM public.runs
-        WHERE ${reserved.unsafe(staleApprovedWhereSql)}
+        WHERE ${reserved.unsafe(staleCardedWhereSql)}
         ORDER BY id
       `) as unknown as Array<{
         id: number | string;
         organization_id: string;
         run_type: string;
+        approval_status: string;
         action_key: string | null;
         action_input: unknown;
         action_output: Record<string, unknown> | null;
         claimed_by: string | null;
       }>;
-      let approvedRunsReaped = 0;
-      for (const candidate of approvedCandidates) {
+      let actionsReaped = 0;
+      const neverClaimedRunIds: number[] = [];
+      for (const candidate of actionCandidates) {
         const runId = Number(candidate.id);
         try {
-          // A claimed run with a DURABLE action_output already persisted
+          // An approved run with a DURABLE action_output already persisted
           // is a terminalization-PENDING row: the external mutation succeeded
           // and only the 'completed' card write failed. Complete it from the
           // durable output — reporting a FALSE timeout here would mislabel an
@@ -377,7 +451,7 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
           // with the card, so a concurrent human retry or another pod's reaper
           // tick cannot double-finalize, and a card failure rolls it back for
           // the next tick to retry.
-          if (candidate.action_output != null) {
+          if (candidate.approval_status === 'approved' && candidate.action_output != null) {
             const eventId = await terminalizeApprovalRunCompleted(
               runId,
               candidate.organization_id,
@@ -391,7 +465,7 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
               sql
             );
             if (eventId !== null) {
-              approvedRunsReaped += 1;
+              actionsReaped += 1;
               queueApprovalNotificationCardRefresh(candidate.organization_id, [runId]);
             }
             continue;
@@ -399,10 +473,10 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
 
           const interrupted =
             candidate.run_type === 'internal' ? interruptedBuilderCard(candidate) : null;
-          const didReap = await sql.begin(async (tx) => {
+          const reason = await sql.begin(async (tx) => {
             const rows = await tx.unsafe<{
               organization_id: string;
-              action_key: string | null;
+              approval_status: string;
               error_message: string;
             }>(
               `UPDATE public.runs
@@ -410,9 +484,9 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
                    outcome = $2,
                    completed_at = current_timestamp,
                    error_message = CASE WHEN status = 'pending' THEN $4 ELSE $3 END
-               WHERE id = $1
-                 AND ${staleApprovedWhereSql}
-               RETURNING organization_id, action_key, error_message`,
+               WHERE id = (SELECT id FROM public.runs WHERE id = $1 FOR UPDATE SKIP LOCKED)
+                 AND ${staleCardedWhereSql}
+               RETURNING organization_id, approval_status, error_message`,
               [
                 runId,
                 classifyRunOutcome({ status: 'timeout' }),
@@ -420,7 +494,7 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
                 claimErrorMessage,
               ]
             );
-            if (rows.length === 0) return false;
+            if (rows.length === 0) return null;
 
             const errorMessage = rows[0].error_message;
             const eventId = await supersedeActionEvent(
@@ -437,21 +511,26 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
               null,
               tx
             );
-            if (eventId === undefined) {
+            // An auto run created before the dispatch card existed has none
+            // and must still end.
+            if (eventId === undefined && rows[0].approval_status === 'approved') {
               throw new Error(
                 `Cannot time out approval run ${runId}: its approval card is missing`
               );
             }
-            return true;
+            return errorMessage;
           });
-          if (didReap) {
-            approvedRunsReaped += 1;
+          if (reason === null) continue;
+          actionsReaped += 1;
+          if (candidate.approval_status === 'approved') {
             queueApprovalNotificationCardRefresh(candidate.organization_id, [runId]);
+          } else if (reason === claimErrorMessage) {
+            neverClaimedRunIds.push(runId);
           }
         } catch (error) {
           logger.error(
             { run_id: runId, error: String(error) },
-            '[reaper] Failed to atomically settle approved run'
+            '[reaper] Failed to atomically settle action run'
           );
         }
       }
@@ -491,7 +570,7 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
           SELECT id, status AS stale_status, approval_status AS stale_approval_status
           FROM public.runs
           WHERE ${reserved.unsafe(staleWhereSql)}
-            AND NOT (run_type = 'action' AND approval_status = 'approved')
+            AND NOT (run_type = 'action' AND approval_status IS DISTINCT FROM 'check')
           FOR UPDATE SKIP LOCKED
         ),
         timed_out AS (
@@ -507,9 +586,9 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
           FROM stale_candidates c
           WHERE r.id = c.id
           RETURNING r.id, r.run_type, r.feed_id, r.connection_id, r.connector_key,
-                    r.connector_version, r.organization_id, r.dry_run, r.created_at,
+                    r.connector_version, r.organization_id, r.dry_run,
                     r.connector_artifact_hash, r.target_device_worker_id,
-                    r.action_key, r.action_input, c.stale_status, c.stale_approval_status
+                    r.action_input, c.stale_status, c.stale_approval_status
         ),
         charged_embedding_events AS (
           UPDATE public.event_embedding_outbox pending
@@ -589,61 +668,6 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
                 AND r.id NOT IN (SELECT id FROM timed_out)
             )
           RETURNING id, feed_id
-        ),
-        dispatch_failures AS (
-          SELECT
-            t.id,
-            t.run_type,
-            t.connector_key,
-            t.connection_id,
-            c.device_worker_id,
-            dw.platform,
-            EXTRACT(EPOCH FROM (current_timestamp - t.created_at)) AS pending_age_seconds,
-            dw.last_seen_at,
-            cd.run_required_capability AS required_capability,
-            CASE
-              WHEN c.device_worker_id IS NULL
-                THEN 'fleet_or_unpinned_no_claim'
-              WHEN dw.id IS NULL
-                THEN 'pinned_device_missing'
-              WHEN ${delegatedBrowserAffinitySql(reserved, {
-                platform: reserved`dw.platform`,
-                connectorKey: reserved`t.connector_key`,
-              })}
-                THEN 'fleet_or_browser_affinity_no_claim'
-              WHEN dw.last_seen_at < t.created_at
-                THEN 'no_device_poll_during_pending_window'
-              WHEN cd.run_required_capability IS NOT NULL
-                AND NOT COALESCE(
-                  dw.capabilities @> jsonb_build_array(cd.run_required_capability),
-                  false
-                )
-                THEN 'device_ineligible_required_capability'
-              ELSE 'device_activity_seen_but_unclaimed'
-            END AS reason
-          FROM timed_out t
-          LEFT JOIN public.connections c ON c.id = t.connection_id
-          LEFT JOIN public.device_workers dw ON dw.id = c.device_worker_id
-          LEFT JOIN LATERAL (
-            SELECT
-              definitions.required_capability AS run_required_capability
-            FROM public.connector_definitions definitions
-            WHERE definitions.key = t.connector_key
-              AND definitions.organization_id = t.organization_id
-              AND definitions.version = t.connector_version
-              AND definitions.status = 'active'
-            ORDER BY definitions.updated_at DESC, definitions.id DESC
-            LIMIT 1
-          ) cd ON true
-          LEFT JOIN LATERAL (
-            ${selectedConnectorVersionArtifactSql(reserved, {
-              connectorKey: reserved`t.connector_key`,
-              version: reserved`t.connector_version`,
-              organizationId: reserved`t.organization_id`,
-            })}
-          ) run_cv ON true
-          WHERE t.stale_status = 'pending'
-            AND t.stale_approval_status IS DISTINCT FROM 'check'
         )
         SELECT
           (SELECT count(*)::int FROM timed_out) AS reaped,
@@ -664,55 +688,23 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
            )
            FROM charged_feeds
           ) AS charged_feeds,
-          (SELECT coalesce(
-             json_agg(json_build_object(
-               'runId', id,
-               'runType', run_type,
-               'connectorKey', connector_key,
-               'connectionId', connection_id,
-               'deviceWorkerId', device_worker_id,
-               'platform', platform,
-               'pendingAgeSeconds', pending_age_seconds,
-               'lastDeviceActivityAt', last_seen_at,
-               'requiredCapability', required_capability,
-               'reason', reason
-             )),
-             '[]'::json
-           )
-           FROM dispatch_failures
-          ) AS dispatch_failures,
-          -- Auto operation runs carry a dispatch card in the operation ledger
-          -- (operations/operation-run-card.ts). Terminalizing the run here
-          -- without superseding that card would leave it reading "dispatched"
-          -- forever, so the ledger would disagree with the run it describes.
-          -- Approval-gated action runs are excluded from this sweep entirely
-          -- (see the stale_candidates predicate), so every action row reaped
-          -- here is an auto one. A run held for a Check never got a card.
-          (SELECT coalesce(
-             json_agg(json_build_object(
-               'runId', id,
-               'organizationId', organization_id,
-               'actionKey', action_key,
-               'staleStatus', stale_status
-             )),
-             '[]'::json
-           )
-           FROM timed_out WHERE run_type = 'action' AND stale_approval_status IS DISTINCT FROM 'check'
-          ) AS timed_out_actions
+          (SELECT coalesce(json_agg(id), '[]'::json)
+           FROM timed_out
+           WHERE stale_status = 'pending' AND stale_approval_status IS DISTINCT FROM 'check'
+          ) AS never_claimed_run_ids
       `) as unknown as Array<{
         reaped: number;
         retries_created: number;
         high_embedding_retries: number;
         sync_eligible: number;
         charged_feeds: unknown;
-        dispatch_failures: unknown;
-        timed_out_actions: unknown;
+        never_claimed_run_ids: unknown;
       }>;
 
       const reapedRow = reaped[0];
       const reapedCount =
         agentTurnsReaped +
-        approvedRunsReaped +
+        actionsReaped +
         (reapedRow?.reaped ?? 0);
       const retriesCreated = reapedRow?.retries_created ?? 0;
       const syncEligible = reapedRow?.sync_eligible ?? 0;
@@ -720,50 +712,6 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
 
       if (reapedCount === 0) {
         return { acquired: true, reaped: 0, retriesCreated: 0, dispatchFailures: [] };
-      }
-
-      // Close out the operation ledger for every auto run this sweep reaped.
-      // Best-effort per row and deliberately outside the reap statement: the
-      // UPDATE has already committed, and a card write that throws must not
-      // resurrect a run that is durably terminal. `supersedeActionEvent`
-      // answers undefined for a run with no card — a run created by a pod that
-      // predates the dispatch card — which is not an error here.
-      const timedOutActionsRaw = reapedRow?.timed_out_actions;
-      const timedOutActions = Array.isArray(timedOutActionsRaw)
-        ? timedOutActionsRaw
-        : typeof timedOutActionsRaw === 'string'
-          ? JSON.parse(timedOutActionsRaw)
-          : [];
-      for (const row of timedOutActions as Array<{
-        runId: number;
-        organizationId: string;
-        actionKey: string | null;
-        staleStatus: string | null;
-      }>) {
-        // Mirror the CASE that set `runs.error_message` above: a row reaped at
-        // 'pending' was never claimed by a worker, so its cause is the claim
-        // timeout, not a lost heartbeat. Hardcoding one of the two here made
-        // the ledger card contradict the run it describes.
-        const reason =
-          row.staleStatus === 'pending' ? claimErrorMessage : heartbeatErrorMessage;
-        try {
-          await supersedeActionEvent(
-            row.runId,
-            row.organizationId,
-            'failed',
-            (operation) => `${operation} — timed out`,
-            (operation) => `Operation timed out: ${operation} — ${reason}`,
-            {
-              error_message: reason,
-              run_status: 'timeout',
-            }
-          );
-        } catch (err) {
-          logger.error(
-            { err, runId: row.runId },
-            '[reaper] Failed to supersede the operation card for a reaped auto run'
-          );
-        }
       }
 
       // After the reap committed, like every other lane: the feed is already
@@ -786,31 +734,15 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
         });
       }
 
-      const dispatchFailuresRaw = reapedRow?.dispatch_failures;
-      const parsedDispatchFailures = Array.isArray(dispatchFailuresRaw)
-        ? dispatchFailuresRaw
-        : typeof dispatchFailuresRaw === 'string'
-          ? JSON.parse(dispatchFailuresRaw)
-          : [];
-      const dispatchFailures = (parsedDispatchFailures as Array<Record<string, unknown>>).map(
-        (failure): DispatchFailureDiagnostic => ({
-          runId: Number(failure.runId),
-          runType: String(failure.runType),
-          connectorKey: failure.connectorKey == null ? null : String(failure.connectorKey),
-          connectionId: failure.connectionId == null ? null : Number(failure.connectionId),
-          deviceWorkerId:
-            failure.deviceWorkerId == null ? null : String(failure.deviceWorkerId),
-          platform: failure.platform == null ? null : String(failure.platform),
-          pendingAgeSeconds: Number(failure.pendingAgeSeconds),
-          lastDeviceActivityAt:
-            failure.lastDeviceActivityAt == null
-              ? null
-              : String(failure.lastDeviceActivityAt),
-          requiredCapability:
-            failure.requiredCapability == null ? null : String(failure.requiredCapability),
-          reason: String(failure.reason) as DispatchFailureReason,
-        })
+      const neverClaimedRaw = reapedRow?.never_claimed_run_ids;
+      neverClaimedRunIds.push(
+        ...((Array.isArray(neverClaimedRaw)
+          ? neverClaimedRaw
+          : typeof neverClaimedRaw === 'string'
+            ? JSON.parse(neverClaimedRaw)
+            : []) as number[])
       );
+      const dispatchFailures = await describeDispatchFailures(reserved, neverClaimedRunIds);
       for (const failure of dispatchFailures) {
         incrementCounter('lobu_worker_dispatch_failures_total', {
           run_type: failure.runType,
@@ -837,7 +769,7 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
       logger.warn(
         {
           reaped: reapedCount,
-          approvedRunsReaped,
+          actionsReaped,
           agentTurnsReaped,
           agentTurnErrorsDelivered,
           retriesCreated,
