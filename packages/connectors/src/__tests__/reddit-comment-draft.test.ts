@@ -27,7 +27,11 @@ const box = (attributes: string, text = "") => `
  * focus() opens it. A reply box opens on click; a paste adds a paragraph per line.
  */
 function thread(html: string) {
-  const dom = new JSDOM(html, { url: threadUrl, runScripts: "outside-only" });
+  const dom = new JSDOM(html, {
+    url: threadUrl,
+    runScripts: "outside-only",
+    pretendToBeVisual: true,
+  });
   const { window } = dom;
   const { document } = window;
   const clicks: string[] = [];
@@ -37,9 +41,14 @@ function thread(html: string) {
   window.HTMLElement.prototype.scrollIntoView = () => {};
   // Background-tab timers: at most one a second, on a clock that keeps up.
   let now = 0;
+  let returnsAt = 0;
+  let onReturn = () => {};
   window.performance.now = () => now;
+  Object.defineProperty(document, "hidden", { get: () => now < returnsAt });
   window.setTimeout = ((fn: () => void, ms: number) => {
+    const wasHidden = document.hidden;
     now += Math.max(ms, 1000);
+    if (wasHidden && !document.hidden) onReturn();
     queueMicrotask(fn);
     return 1;
   }) as any;
@@ -88,7 +97,20 @@ function thread(html: string) {
     [...document.querySelectorAll(`${selector} [contenteditable] > *`)].map(
       (line) => line.textContent
     );
-  return { document, clicks, visited, prepare, lines, elapsed: () => now };
+  /** The user is on another tab until `ms`; Reddit then loads the rest. */
+  const inBackgroundUntil = (ms: number, load: () => void) => {
+    returnsAt = ms;
+    onReturn = load;
+  };
+  return {
+    document,
+    clicks,
+    visited,
+    prepare,
+    lines,
+    elapsed: () => now,
+    inBackgroundUntil,
+  };
 }
 
 const comment = `<shreddit-comment thingid="t1_def456">
@@ -126,6 +148,30 @@ test("a comment link fills that comment's reply box, not the thread's", async ()
   expect(page.lines('[parent-id="t1_def456"]')).toEqual(["Thanks"]);
   expect(page.lines("comment-composer-host:not([parent-id])")).toEqual([""]);
   expect(page.clicks).toEqual(["Reply"]);
+});
+
+test("a reply waits for the user to return to its tab", async () => {
+  const actionRow = "shreddit-comment-action-row";
+  const background = (returnsAt: number) => {
+    const page = thread(box("") + comment);
+    const row = page.document.querySelector(actionRow)!;
+    const parent = row.parentElement!;
+    row.remove();
+    page.inBackgroundUntil(returnsAt, () => parent.append(row));
+    return page;
+  };
+  const page = background(30_000);
+  expect(await page.prepare({ url: replyUrl, body: "Thanks" })).toMatchObject({
+    success: true,
+  });
+  expect(page.lines('[parent-id="t1_def456"]')).toEqual(["Thanks"]);
+
+  const away = background(600_000);
+  expect(await away.prepare({ url: replyUrl, body: "Thanks" })).toMatchObject({
+    success: false,
+    error: expect.stringContaining("in front"),
+  });
+  expect(away.elapsed()).toBeLessThan(80_000);
 });
 
 test("text already in the box is left alone", async () => {

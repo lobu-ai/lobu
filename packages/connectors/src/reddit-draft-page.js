@@ -14,11 +14,15 @@ export async function fillRedditComment(input, kit) {
       (element) => element.getAttribute(name) === value
     );
   // Chrome slows timers in a background tab, so measure time, not turns.
-  async function waitFor(read, ms) {
-    const deadline = performance.now() + ms;
+  // `backgroundMs` is the longest wait for the user to return to the tab.
+  async function waitFor(read, ms, backgroundMs = ms) {
+    const latest = performance.now() + backgroundMs;
+    let deadline = performance.now() + ms;
     for (;;) {
       const found = read();
-      if (found || performance.now() >= deadline) return found;
+      const now = performance.now();
+      if (document.hidden) deadline = Math.min(now + ms, latest);
+      if (found || now >= deadline) return found;
       await sleep(100);
     }
   }
@@ -58,7 +62,9 @@ export async function fillRedditComment(input, kit) {
     opener = () =>
       composer()?.querySelector('[data-testid="trigger-button"]');
   }
-  await waitFor(() => openEditor() || visible(opener()), 15000);
+  // Reddit loads a comment's Reply button only while its tab is in front. All
+  // waits together stay inside the 80 seconds the browser gives this program.
+  await waitFor(() => openEditor() || visible(opener()), 15000, 45000);
   let editor = openEditor();
   // Reddit ignores the control until it finishes loading, so try again.
   for (let attempt = 0; !editor && attempt < 3 && opener(); attempt++) {
@@ -72,7 +78,9 @@ export async function fillRedditComment(input, kit) {
     kit.fail(
       opener()
         ? "The comment box did not open"
-        : "There is no comment box; the thread may be locked, or this account may not be able to comment here"
+        : document.hidden
+          ? "Reddit loads the comment box only while its tab is in front; recreate the draft and stay on the tab until it is filled"
+          : "There is no comment box; the thread may be locked, or this account may not be able to comment here"
     );
 
   // Reddit restores an unsent comment just after the box opens.
