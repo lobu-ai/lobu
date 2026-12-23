@@ -230,10 +230,10 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
   const sql = getDb();
   const thresholdSeconds = intervals.runsReaperStaleAfterSeconds;
 
-  // Shared staleness predicate (scheduled/stale-run-sweeper.ts). Connector
-  // claims don't stamp a heartbeat, so any non-NULL `last_heartbeat_at` means
-  // the executor beat at least once; rows with none are judged on
-  // COALESCE(claimed_at, created_at). One threshold covers both paths.
+  // Shared staleness predicate (scheduled/stale-run-sweeper.ts). A worker claim
+  // stamps the first `last_heartbeat_at`, so it does not prove the executor ever
+  // beat; rows with none are judged on COALESCE(claimed_at, created_at). One
+  // threshold covers both paths.
   const staleWhereSql = buildStaleRunWhereSql({
     // `agent_turn` runs on the SAME worker with the same claim + heartbeat
     // contract, but is reaped by `sweepStaleAgentTurnRuns` below rather than
