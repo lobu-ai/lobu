@@ -28,7 +28,7 @@ import {
 import logger from '../../utils/logger';
 import { validateNumericId } from '../../utils/sql-validation';
 import { boundedQuery, boundedRead, cancellable } from '../../utils/bounded-read';
-import { getConfiguredEmbeddingModel, hasEmbeddableTextSql, needsEmbeddingSql } from '../../utils/embeddings';
+import { getConfiguredEmbeddingModel, embeddableEventSql, needsEmbeddingSql } from '../../utils/embeddings';
 import { ToolUserError } from '../../utils/errors';
 import {
   CONTENT_READ_STATEMENT_TIMEOUT_MS,
@@ -498,7 +498,7 @@ export async function fetchPendingContent(opts: {
       AND ($3::bigint[] IS NULL OR q.event_id = ANY($3::bigint[]))
       AND f.superseded_by IS NULL
       AND ($2::text IS NULL OR f.metadata->>'agent_id' = $2::text)
-      AND ${hasEmbeddableTextSql('f')}
+      AND ${embeddableEventSql('f')}
       AND ${needsEmbeddingSql('f', model)}
       AND ${policy}
       ${scope.sql}

@@ -56,7 +56,7 @@ import { resolveBoundChannelRows, stripPlatformPrefix } from '../gateway/channel
 import { filterChannelsForRequester } from '../authz/channel-visibility';
 import { redactConnectionRows } from '../utils/connection-config-redaction';
 import { toVectorLiteral } from '../utils/entity-management';
-import { hasEmbeddableTextSql, generateQueryEmbedding, getConfiguredEmbeddingModel, needsEmbeddingSql } from '../utils/embeddings';
+import { embeddableEventSql, generateQueryEmbedding, getConfiguredEmbeddingModel, needsEmbeddingSql } from '../utils/embeddings';
 import { ToolUserError } from '../utils/errors';
 import { raceAbort } from '../utils/race-abort';
 import logger from '../utils/logger';
@@ -2085,7 +2085,7 @@ async function countSemanticPending(gate: AuthzScope, ctx: RecallContext): Promi
         WHERE q.organization_id = $1
           AND f.superseded_by IS NULL
           AND ($3::text IS NULL OR f.metadata->>'agent_id' = $3::text)
-          AND ${hasEmbeddableTextSql('f')}
+          AND ${embeddableEventSql('f')}
           AND ${needsEmbeddingSql('f', model)}
           AND ${INTERNAL_OPS_EXCLUSION_SQL}
           AND ${RECALL_BOOKKEEPING_EXCLUSION_SQL}
