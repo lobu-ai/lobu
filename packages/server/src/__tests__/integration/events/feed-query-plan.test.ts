@@ -475,6 +475,25 @@ describe('activity feed queries stay organization-bounded', () => {
     }
   });
 
+  it.each([
+    ['a tag', 'error in <CheckoutForm> component'],
+    ['an entity', 'sales &amp; marketing'],
+    ['non-breaking spaces', 'cobalt heron\u00a0quill lantern ridge'],
+  ])('finds a phrase whose words full text reads differently: %s', async (_name, query) => {
+    const sql = getTestDb();
+    const org = await createTestOrganization({ name: 'Phrase parsing' });
+    await createTestEvent({ organization_id: org.id, content: `Seen: ${query} today`, origin_id: 'exact' });
+    const captured: CapturedQuery[] = [];
+    const client = capturingClient(sql, captured, text =>
+      text.replace('SELECT c.reltuples', 'SELECT 1000::real'));
+    await searchContentBySingleQuery(client, query, {
+      read_restrictions: [], organization_id: org.id, sort_by: 'score', approximate_candidate_search: true,
+      query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+    });
+    const lookup = captured.find(c => isPhraseLookup(c.query))!;
+    expect(await runBoundedRecallQuery(sql, lookup.query, lookup.params)).toHaveLength(1);
+  });
+
   it('scans the phrase index once across workspaces, including later waves', async () => {
     const db = getTestDb();
     const orgs = await Promise.all(['A', 'B', 'C'].map(name =>

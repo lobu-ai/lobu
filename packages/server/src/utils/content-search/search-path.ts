@@ -310,13 +310,18 @@ const PHRASE_WORD_MATCH_LIMIT = 5000;
  * question found nowhere read 64k buffers in 1.8s, past the arm's limit, and
  * the word index ruled it out in 31ms. A row holding the literal query also
  * holds its words, except its first and last, which can be the cut end of a
- * longer word, and words inside an HTML tag, which full text does not index.
- * Common words match too many rows, so those phrases stay on the trigram index.
+ * longer word. Full text does not index tags or entities, so a query with
+ * markup stays on the trigram index, as does one whose words match too many
+ * rows. A plain phrase that a row holds only inside a tag is not found here.
  */
 function phraseWords(query: string, words: QueryWordFrequency[]): string | undefined {
   const stats = words[0];
   if (query.length > SUBSTRING_QUERY_MAX_CHARS || stats?.floor_frequency == null) return;
-  const inner = query.split(/\s+/).slice(1, -1).join(' ');
+  if (['<', '>', '&'].some((markup) => query.includes(markup))) return;
+  // Cut only at ASCII whitespace and keep the text between as it is: some
+  // locales parse a non-breaking space as a letter.
+  const parts = query.split(/[ \t\r\n]+/);
+  const inner = query.slice(parts[0].length, -parts[parts.length - 1].length).trim();
   const tokens = new Set(tsqueryTokens(inner));
   const seen = new Set<string>();
   let rows = stats.total_rows;
