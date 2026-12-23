@@ -34,6 +34,10 @@ interface ToolConfigChangeParams {
   state: Record<string, unknown> | null;
   /** Explicit pre-change snapshot for the audited fields (#3664). */
   before?: Record<string, unknown> | null;
+  /** Entities the changed object belongs to. */
+  entityIds?: number[];
+  /** Identifying fields a trigger's `match` can narrow on. */
+  matchFields?: Record<string, unknown>;
   /** Tool-level action (e.g. `update`, `create_version`, `set_reaction_script`). */
   action?: string | null;
   changedFields?: string[];
@@ -59,6 +63,8 @@ function toolConfigChangeEvent(
     summary: params.summary,
     state: params.state,
     ...(params.before === undefined ? {} : { before: params.before }),
+    ...(params.entityIds ? { entityIds: params.entityIds } : {}),
+    ...(params.matchFields ? { matchFields: params.matchFields } : {}),
     ...(params.action ? { action: params.action } : {}),
     ...(params.changedFields ? { changedFields: params.changedFields } : {}),
     applyId: ctx.applyId ?? null,

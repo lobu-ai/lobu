@@ -798,6 +798,7 @@ async function handleConnectImpl(
 			via: "connect",
 		},
     createdBy: userId ?? null,
+    hasStateChangeEvent: true,
   });
 
 

@@ -494,6 +494,7 @@ export async function createAuth(
 								entityId: member.id,
 								summary: `Member "${user.name || 'a member'}" added`,
 								extra: { user_id: user.id, role: member.role },
+								hasStateChangeEvent: true,
 							});
 						} catch (err) {
 							// A swallow here is how projection drift enters: the member

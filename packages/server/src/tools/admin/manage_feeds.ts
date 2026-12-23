@@ -48,7 +48,7 @@ import { resolveAutomationConnectionVisibilityUserId } from '../../authz/automat
 import { reconcileAtlassianMcpJiraSite } from '../../connect/atlassian-mcp-site';
 import { deriveFeedHealthSemantics, feedTriggerEligibilitySql, feedWebhookDrivenSql } from '../../connectors/feed-health-semantics';
 import { feedDefinitionSelection } from '../../connectors/feed-definition-selection';
-import { type DbClient, getDb, pgBigintArray } from '../../db/client';
+import { type DbClient, getDb, parsePgNumberArray, pgBigintArray } from '../../db/client';
 import type { Env } from '../../index';
 import {
   classifyPushdownFailure,
@@ -1114,7 +1114,7 @@ async function handleDeleteFeed(
     RETURNING id, feed_key, connection_id, entity_ids
   `;
 
-  if (rows.length === 0) return [];
+  if (rows.length === 0) return null;
 
   // Ownership confirmed — now safe to cancel this feed's active runs.
   await tx`
@@ -1122,34 +1122,36 @@ async function handleDeleteFeed(
     WHERE feed_id = ${args.feed_id} AND status = ANY(${runStatusLiteral(ACTIVE_RUN_STATUSES)}::text[])
   `;
 
+  const entityIds = parsePgNumberArray(rows[0].entity_ids);
+  const feedFields = {
+    feed_id: args.feed_id,
+    feed_key: rows[0].feed_key as string,
+    connection_id: rows[0].connection_id,
+  };
   await insertToolConfigChange(ctx, {
     resourceKind: 'feed',
     resourceId: args.feed_id,
     op: 'deleted',
-    summary: `Feed '${rows[0].feed_key}' deleted`,
+    summary: `Feed '${feedFields.feed_key}' deleted`,
     state: null,
     before: before[0] as Record<string, unknown>,
+    entityIds,
+    matchFields: feedFields,
   }, tx);
-    return rows;
+    return { entityIds, feedFields };
   });
-  if (deleted.length === 0) return withFailureCode({ error: 'Feed not found or already deleted' }, 'NOT_FOUND');
+  if (!deleted) return withFailureCode({ error: 'Feed not found or already deleted' }, 'NOT_FOUND');
 
   // Record change event in knowledge for audit trail
-  const feed = deleted[0];
-  const feedEntityIds = Array.isArray(feed.entity_ids) ? feed.entity_ids : [];
+  const { entityIds, feedFields } = deleted;
   recordChangeEvent({
-    entityIds: feedEntityIds.map(Number),
+    entityIds,
     organizationId,
     subject: 'feed',
     op: 'deleted',
-    title: `Feed deleted: ${feed.feed_key}`,
-    content: `Feed "${feed.feed_key}" (id: ${args.feed_id}) was deleted.`,
-    metadata: {
-      action: 'feed_deleted',
-      feed_id: args.feed_id,
-      feed_key: feed.feed_key,
-      connection_id: feed.connection_id,
-    },
+    title: `Feed deleted: ${feedFields.feed_key}`,
+    content: `Feed "${feedFields.feed_key}" (id: ${args.feed_id}) was deleted.`,
+    metadata: { action: 'feed_deleted', ...feedFields },
     createdBy: ctx.userId ?? null,
     clientId: eventClientId(ctx),
   });
