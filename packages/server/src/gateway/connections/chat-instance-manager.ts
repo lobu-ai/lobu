@@ -146,28 +146,33 @@ export async function resolveSlackHomeContext(
 ): Promise<SlackHomeContext | null> {
   try {
     const db = getDb();
-    // Any workspace-linked Slack user sees this list, so read it as nobody in
+    // Any workspace-linked Slack user sees this tab, so read it as nobody in
     // particular: org-visible connections and unrestricted resources only.
     const visibility = buildConnectionVisibilityClause(
-      { organizationId, userId: null, baseParamIndex: 3 },
+      { organizationId, userId: null, baseParamIndex: 2 },
       "ev",
     );
+    const params = [organizationId, ...visibility.params];
     const [countRows, recentRows] = await Promise.all([
-      db`
+      db.unsafe(
+        `
         SELECT
-          (SELECT slug FROM organization WHERE id = ${organizationId}) AS org_slug,
+          (SELECT slug FROM organization WHERE id = $1) AS org_slug,
           (SELECT count(*) FROM entities
-             WHERE organization_id = ${organizationId} AND deleted_at IS NULL)
+             WHERE organization_id = $1 AND deleted_at IS NULL)
             AS entities_tracked,
-          (SELECT count(*) FROM events
-             WHERE organization_id = ${organizationId}
-               AND created_at >= date_trunc('day', now())
+          (SELECT count(*) FROM events ev
+             WHERE ev.organization_id = $1
+               AND ev.created_at >= date_trunc('day', now())
                -- Owner/admin-only workspace-identity audit rows (member /
                -- invitation lifecycle). Slack App Home is shown to any
                -- workspace-linked Slack user, so never count them here.
-               AND NOT (metadata ? '_lobu_workspace_audit'))
+               AND NOT (ev.metadata ? '_lobu_workspace_audit')
+               ${visibility.sql})
             AS captured_today
       `,
+        params,
+      ),
       // Mirrors the web "recent" feed (resolve_path.ts fetchRecentContent):
       // supersession-masked, internal corrections excluded, newest first.
       // Also excludes server-owned workspace audit rows — same boundary as
@@ -186,9 +191,9 @@ export async function resolveSlackHomeContext(
           AND NOT (ev.metadata ? '_lobu_workspace_audit')
           ${visibility.sql}
         ORDER BY COALESCE(ev.occurred_at, ev.created_at) DESC
-        LIMIT $2
+        LIMIT ${SLACK_HOME_RECENT_LIMIT}
       `,
-        [organizationId, SLACK_HOME_RECENT_LIMIT, ...visibility.params],
+        params,
       ),
     ]);
     const row = countRows[0] as

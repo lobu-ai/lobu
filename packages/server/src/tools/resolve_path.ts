@@ -432,7 +432,12 @@ async function _resolvePath(
     excludeWorkspaceAudit: !canReadWorkspaceIdentity(workspaceCtx),
     excludeOperationalTrail: isPublicReader(workspaceCtx),
     scope: authzScopeFromToolContext(workspaceCtx),
-    restrictions: await entityReadRestrictions(sql, workspaceCtx),
+    // Agent policy only: a signed-out visitor has no userId and would otherwise
+    // be classified as an agent.
+    restrictions:
+      workspaceCtx.agentId || workspaceCtx.actingAutomationId
+        ? await entityReadRestrictions(sql, workspaceCtx)
+        : [],
   };
 
   const remaining = segments.slice(1);
@@ -443,7 +448,7 @@ async function _resolvePath(
       args.include_bootstrap
         ? fetchBootstrap(sql, workspaceCtx, workspace, null, readBoundary)
         : null,
-      resolveWorkspaceCounts(sql, workspace, workspaceCtx.userId),
+      resolveWorkspaceCounts(sql, workspace, readBoundary.scope, roleInResolvedWorkspace),
     ]);
     return emptyResult(workspace, bootstrap, counts);
   }
@@ -567,6 +572,7 @@ async function _resolvePath(
          WHERE f.organization_id = $1
            AND f.deleted_at IS NULL
            AND cn.deleted_at IS NULL
+           ${compileConnectionRowVisibility(readBoundary.scope, 'cn')}
            AND ${feedLinkedToBusinessEntitySql('$2::int', 'f', 'cn', '$1')}`,
         [workspace.id, Number(entityRow.id)],
       ),
@@ -684,7 +690,7 @@ async function _resolvePath(
     args.include_bootstrap
       ? fetchBootstrap(sql, workspaceCtx, workspace, resolvedEntity, readBoundary)
       : null,
-    resolveWorkspaceCounts(sql, workspace, workspaceCtx.userId),
+    resolveWorkspaceCounts(sql, workspace, readBoundary.scope, roleInResolvedWorkspace),
   ]);
 
   return {
@@ -982,7 +988,7 @@ async function fetchBootstrap(
       ? Promise.resolve(entity.total_content)
       : fetchContentCount(sql, workspace.id, null, readBoundary),
     entity?.is_derived ? Promise.resolve([]) : fetchRecentContent(sql, workspace.id, typeof entity?.id === "number" ? entity.id : null, readBoundary),
-    entity?.is_derived ? Promise.resolve([]) : fetchRecentFeeds(sql, workspace.id, typeof entity?.id === "number" ? entity.id : null, readBoundary.scope),
+    entity?.is_derived ? Promise.resolve([]) : fetchRecentFeeds(sql, workspace.id, typeof entity?.id === "number" ? entity.id : null, readBoundary),
   ]);
   const connectorDefinitions = await listWorkspaceConnectorDefinitions(
     sql,
@@ -1062,10 +1068,11 @@ const EMPTY_WORKSPACE_COUNTS: WorkspaceCounts = {
 function resolveWorkspaceCounts(
   sql: DbClient,
   workspace: ResolvedWorkspace,
-  userId: string | null
+  scope: AuthzScope,
+  role: string | null
 ): Promise<WorkspaceCounts> {
   return workspace.type === 'organization'
-    ? fetchWorkspaceCounts(sql, workspace.id, userId)
+    ? fetchWorkspaceCounts(sql, workspace.id, scope, role)
     : Promise.resolve(EMPTY_WORKSPACE_COUNTS);
 }
 
@@ -1086,8 +1093,11 @@ function resolveWorkspaceCounts(
 async function fetchWorkspaceCounts(
   sql: DbClient,
   organizationId: string,
-  userId: string | null
+  scope: AuthzScope,
+  role: string | null
 ): Promise<WorkspaceCounts> {
+  // Owners and admins manage every connection, as in the manage_connections list.
+  const connectionVisibility = isAdminOrOwnerRole(role) ? '' : compileConnectionRowVisibility(scope, 'cn');
   const [row] = await sql`
     SELECT
       (
@@ -1095,6 +1105,7 @@ async function fetchWorkspaceCounts(
         FROM connections cn
         WHERE cn.organization_id = ${organizationId}
           AND cn.deleted_at IS NULL
+          ${sql.unsafe(connectionVisibility)}
       ) AS connections,
       (
         SELECT COUNT(*)::int
@@ -1110,7 +1121,7 @@ async function fetchWorkspaceCounts(
       (
         SELECT COUNT(*)::int
         FROM device_workers dw
-        WHERE dw.user_id = ${userId}
+        WHERE dw.user_id = ${scope.principal}
       ) AS devices,
       (
         SELECT COUNT(DISTINCT CASE
@@ -1303,9 +1314,12 @@ async function fetchRecentFeeds(
   sql: DbClient,
   organizationId: string,
   entityId: number | null,
-  scope: AuthzScope
+  readBoundary: EventReadBoundary
 ): Promise<BootstrapFeedItem[]> {
-  const rows = await sql`
+  const params: unknown[] = [organizationId, entityId, BOOTSTRAP_RECENT_LIMIT];
+  const boundarySql = readBoundarySql(readBoundary, params);
+  const rows = await sql.unsafe<Record<string, unknown>>(
+    `
     WITH scoped_feeds AS (
       SELECT
         f.id,
@@ -1326,22 +1340,23 @@ async function fetchRecentFeeds(
         FROM connector_definitions
         WHERE key = c.connector_key
           AND status = 'active'
-          AND organization_id = ${organizationId}
+          AND organization_id = $1
         ORDER BY updated_at DESC
         LIMIT 1
       ) cd ON TRUE
-      WHERE f.organization_id = ${organizationId}
+      WHERE f.organization_id = $1
         AND f.deleted_at IS NULL
         AND c.deleted_at IS NULL
-        ${sql.unsafe(compileConnectionRowVisibility(scope, 'c'))}
-        AND (${entityId}::int IS NULL OR ${entityId}::int = ANY(f.entity_ids))
+        ${compileConnectionRowVisibility(readBoundary.scope, 'c')}
+        AND ($2::int IS NULL OR $2::int = ANY(f.entity_ids))
       ORDER BY COALESCE(f.updated_at, f.created_at) DESC
-      LIMIT ${BOOTSTRAP_RECENT_LIMIT}
+      LIMIT $3
     ),
     event_counts AS (
       SELECT ev.feed_id, COUNT(*)::int AS event_count
       FROM current_event_records ev
       WHERE ev.feed_id IN (SELECT id FROM scoped_feeds)
+      ${boundarySql}
       GROUP BY ev.feed_id
     )
     SELECT
@@ -1359,7 +1374,9 @@ async function fetchRecentFeeds(
     FROM scoped_feeds sf
     LEFT JOIN event_counts ec ON ec.feed_id = sf.id
     ORDER BY COALESCE(sf.updated_at, sf.created_at) DESC
-  `;
+  `,
+    params
+  );
 
   return (rows as Array<Record<string, unknown>>).map((row) => ({
     id: Number(row.id),
