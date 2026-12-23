@@ -206,8 +206,8 @@ interface SaveContentResult {
    * Semantic-index readiness for THIS content, probed at save time (not a fixed
    * literal): 'completed' when a current-model embedding already exists (e.g. an
    * embedding was supplied inline), 'pending' when the async embed backfill still
-   * has to produce one, 'not_applicable' when there is no text to embed so the
-   * backfill never will. While 'pending', semantic search may not yet return this
+   * has to produce one, 'not_applicable' when there is no text to embed or the row
+   * is run bookkeeping, so the backfill never will. While 'pending', semantic search may not yet return this
    * content — an exact read by id always works.
    */
   indexing_status: 'pending' | 'completed' | 'not_applicable';

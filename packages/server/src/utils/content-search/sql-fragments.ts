@@ -60,10 +60,14 @@ export const INTERNAL_OPS_EXCLUSION_SQL = internalOpsExclusionSql('f');
 // `interaction_type` is NOT NULL: compare the bare column so the planner uses
 // its statistics. Wrapped in COALESCE it estimated a few hundred matching rows
 // and nested-looped the anti-join (64s for a 300k-event public list read).
-function runArtifactExclusionSql(alias: string): string {
+function stampedRunArtifactExclusionSql(alias: string): string {
   return `${alias}.interaction_type = 'none'
            AND ${alias}.semantic_type IS DISTINCT FROM 'change_set'
-           AND jsonb_typeof(${alias}.metadata->'notification_type') IS DISTINCT FROM 'string'
+           AND jsonb_typeof(${alias}.metadata->'notification_type') IS DISTINCT FROM 'string'`;
+}
+
+function runArtifactExclusionSql(alias: string): string {
+  return `${stampedRunArtifactExclusionSql(alias)}
            AND NOT EXISTS (SELECT 1 FROM notification_targets nt WHERE nt.event_id = ${alias}.id)`;
 }
 
@@ -122,6 +126,20 @@ function changeLogExclusionSql(alias: string): string {
 export const RECALL_BOOKKEEPING_EXCLUSION_SQL = `(${runArtifactExclusionSql('f')}
            AND ${changeLogExclusionSql('f')}
            AND ${capturedInputSql} IS NOT TRUE)`;
+
+/**
+ * The rows of {@link RECALL_BOOKKEEPING_EXCLUSION_SQL} that never get a vector.
+ * Recall drops them after the distance index has returned them, so their
+ * vectors only add work to every workspace's search. An explicit semantic_type
+ * read still finds them by their words.
+ *
+ * Only what the row itself carries counts: `notification_targets` rows come and
+ * go after the event is written, and captured typing stays searchable history.
+ */
+export function unindexedBookkeepingExclusionSql(alias: string): string {
+  return `(${stampedRunArtifactExclusionSql(alias)}
+           AND ${changeLogExclusionSql(alias)})`;
+}
 
 const CONTEXT_CASE_SQL = `
         CASE
