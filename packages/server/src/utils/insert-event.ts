@@ -1790,6 +1790,8 @@ interface LifecycleEventParams {
   summary: string;
   /** Optional extra metadata merged under `metadata.extra`. */
   extra?: Record<string, unknown>;
+  /** As on {@link StateChangeEventParams}. */
+  matchFields?: Record<string, unknown>;
   createdBy?: string | null;
   /**
    * The same change is also recorded as a config event. That row activates
@@ -2048,6 +2050,7 @@ export function recordLifecycleEvent(params: LifecycleEventParams, sql?: DbClien
         semanticType: 'change',
         originType: `${params.entityType}_${params.op}`,
         metadata: {
+          ...(params.matchFields ?? {}),
           category: 'lifecycle',
           entity_type: params.entityType,
           op: params.op,

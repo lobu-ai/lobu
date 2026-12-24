@@ -683,7 +683,7 @@ describe('one change starts each subscriber once', () => {
     await cleanupTestDatabase();
   });
 
-  async function scenario(eventType: string, match?: Record<string, string>) {
+  async function scenario(eventType: string, ...matches: Array<Record<string, string>>) {
     const workspace = await TestWorkspace.create({ name: 'One Run Org' });
     const organizationId = workspace.org.id;
     const agent = await createTestAgent({
@@ -719,8 +719,11 @@ describe('one change starts each subscriber once', () => {
     };
     const unbound = await subscribe('unbound-subscriber');
     const bound = await subscribe('bound-subscriber', { entity_id: entity.id });
-    const matching = match ? await subscribe('matching-subscriber', { match }) : null;
-    return { workspace, organizationId, agent, entity, unbound, bound, matching };
+    const matching: number[] = [];
+    for (const [index, match] of matches.entries()) {
+      matching.push(await subscribe(`matching-subscriber-${index}`, { match }));
+    }
+    return { workspace, organizationId, agent, entity, subscribe, unbound, bound, matching };
   }
 
   /**
@@ -776,7 +779,9 @@ describe('one change starts each subscriber once', () => {
   it('runs once for a deleted connection', async () => {
     const { workspace, organizationId, entity, unbound, bound, matching } = await scenario(
       'connection.deleted',
-      { connector_key: 'example.source' }
+      { connector_key: 'example.source' },
+      { action: 'connection_deleted' },
+      { entity_type: 'connection' }
     );
     const connection = await createTestConnection({
       organization_id: organizationId,
@@ -790,14 +795,16 @@ describe('one change starts each subscriber once', () => {
     });
 
     expect(
-      await runsPerSubscriber(organizationId, 'connection.deleted', 3, [unbound, bound, matching!])
-    ).toEqual([1, 1, 1]);
+      await runsPerSubscriber(organizationId, 'connection.deleted', 3, [unbound, bound, ...matching])
+    ).toEqual([1, 1, 1, 1, 1]);
   });
 
   it('runs once for a deleted feed', async () => {
     const { workspace, organizationId, entity, unbound, bound, matching } = await scenario(
       'feed.deleted',
-      { feed_key: 'default' }
+      { feed_key: 'default' },
+      { action: 'feed_deleted' },
+      { resource_kind: 'feed' }
     );
     const connection = await createTestConnection({
       organization_id: organizationId,
@@ -814,13 +821,18 @@ describe('one change starts each subscriber once', () => {
     });
 
     expect(
-      await runsPerSubscriber(organizationId, 'feed.deleted', 2, [unbound, bound, matching!])
-    ).toEqual([1, 1, 1]);
+      await runsPerSubscriber(organizationId, 'feed.deleted', 2, [unbound, bound, ...matching])
+    ).toEqual([1, 1, 1, 1, 1]);
   });
 
   it('runs once for a deleted Automation', async () => {
     const { workspace, organizationId, agent, entity, unbound, bound, matching } =
-      await scenario('automation.deleted', { automation_name: 'Doomed' });
+      await scenario(
+        'automation.deleted',
+        { automation_name: 'Doomed' },
+        { action: 'delete' },
+        { entity_type: 'automation' }
+      );
     const doomed = (await workspace.owner.automations.create({
       slug: 'doomed',
       name: 'Doomed',
@@ -834,8 +846,8 @@ describe('one change starts each subscriber once', () => {
     });
 
     expect(
-      await runsPerSubscriber(organizationId, 'automation.deleted', 3, [unbound, bound, matching!])
-    ).toEqual([1, 1, 1]);
+      await runsPerSubscriber(organizationId, 'automation.deleted', 3, [unbound, bound, ...matching])
+    ).toEqual([1, 1, 1, 1, 1]);
   });
 
   it('runs once for each created Automation', async () => {
@@ -865,7 +877,11 @@ describe('one change starts each subscriber once', () => {
   });
 
   it('runs once for a renamed agent', async () => {
-    const { workspace, organizationId, agent, unbound } = await scenario('agent.updated');
+    const { workspace, organizationId, agent, unbound, matching } = await scenario(
+      'agent.updated',
+      { entity_type: 'agent', entity_id: 'one-run-agent' },
+      { entity_id: 'another-agent' }
+    );
     const session = await createTestSession(workspace.users.owner.id);
     const response = await post(`/api/${workspace.org.slug}/manage_agents`, {
       cookie: session.cookieHeader,
@@ -873,11 +889,16 @@ describe('one change starts each subscriber once', () => {
     });
     expect(response.status).toBe(200);
 
-    expect(await runsPerSubscriber(organizationId, 'agent.updated', 2, [unbound])).toEqual([1]);
+    expect(
+      await runsPerSubscriber(organizationId, 'agent.updated', 2, [unbound, ...matching])
+    ).toEqual([1, 1, 0]);
   });
 
   it('runs once for a removed member', async () => {
-    const { workspace, organizationId, unbound } = await scenario('member.deleted');
+    const { workspace, organizationId, subscribe, unbound, matching } = await scenario(
+      'member.deleted',
+      { resource_kind: 'member', actor_source: 'ui' }
+    );
     const { member, owner } = workspace.users;
     await ensureMemberEntity({
       organizationId,
@@ -892,6 +913,14 @@ describe('one change starts each subscriber once', () => {
       WHERE organization_id = ${organizationId}
         AND namespace = 'auth_user_id' AND identifier = ${member.id}
     `;
+    const [membership] = await getTestDb()`
+      SELECT id FROM member
+      WHERE "organizationId" = ${organizationId} AND "userId" = ${member.id}
+    `;
+    const byMembership = await subscribe('by-membership', {
+      match: { resource_id: String(membership!.id) },
+    });
+    const byUser = await subscribe('by-user', { match: { entity_id: member.id } });
     const session = await createTestSession(owner.id);
     const response = await post(`/api/${workspace.org.slug}/manage_entity`, {
       cookie: session.cookieHeader,
@@ -899,17 +928,31 @@ describe('one change starts each subscriber once', () => {
     });
     expect(response.status).toBe(200);
 
-    expect(await runsPerSubscriber(organizationId, 'member.deleted', 2, [unbound])).toEqual([1]);
+    expect(
+      await runsPerSubscriber(organizationId, 'member.deleted', 2, [
+        unbound,
+        ...matching,
+        byMembership,
+        byUser,
+      ])
+    ).toEqual([1, 1, 1, 1]);
     await expectActivationReadableByMember(organizationId, owner.id);
   });
 
   it('runs once for a member removed through the sign-in route', async () => {
-    const { workspace, organizationId, unbound } = await scenario('member.deleted');
+    const { workspace, organizationId, subscribe, unbound, matching } = await scenario(
+      'member.deleted',
+      { resource_kind: 'member', actor_source: 'ui' }
+    );
     const { member, owner } = workspace.users;
     const [membership] = await getTestDb()`
       SELECT id FROM member
       WHERE "organizationId" = ${organizationId} AND "userId" = ${member.id}
     `;
+    const byMembership = await subscribe('by-membership', {
+      match: { resource_id: String(membership!.id) },
+    });
+    const byUser = await subscribe('by-user', { match: { entity_id: member.id } });
     const session = await createTestSession(owner.id);
     const response = await post('/api/auth/organization/remove-member', {
       cookie: session.cookieHeader,
@@ -917,12 +960,22 @@ describe('one change starts each subscriber once', () => {
     });
     expect(response.status).toBe(200);
 
-    expect(await runsPerSubscriber(organizationId, 'member.deleted', 2, [unbound])).toEqual([1]);
+    expect(
+      await runsPerSubscriber(organizationId, 'member.deleted', 2, [
+        unbound,
+        ...matching,
+        byMembership,
+        byUser,
+      ])
+    ).toEqual([1, 1, 1, 1]);
     await expectActivationReadableByMember(organizationId, owner.id);
   });
 
   it('runs once for an added member', async () => {
-    const { workspace, organizationId, unbound } = await scenario('member.created');
+    const { workspace, organizationId, unbound, matching } = await scenario(
+      'member.created',
+      { resource_kind: 'member', actor_source: 'ui' }
+    );
     const joiner = await createTestUser({ email: 'joiner@test.example.com' });
     const auth = await createAuth(getEnvFromProcess());
     // Server-only Better Auth call: no HTTP route adds a member directly.
@@ -933,7 +986,9 @@ describe('one change starts each subscriber once', () => {
     };
     await addMember({ body: { userId: joiner.id, organizationId, role: 'member' } });
 
-    expect(await runsPerSubscriber(organizationId, 'member.created', 2, [unbound])).toEqual([1]);
+    expect(
+      await runsPerSubscriber(organizationId, 'member.created', 2, [unbound, ...matching])
+    ).toEqual([1, 1]);
     await expectActivationReadableByMember(organizationId, workspace.users.owner.id);
   });
 });

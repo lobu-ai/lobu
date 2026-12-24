@@ -532,6 +532,7 @@ export async function createAuth(
 							entityId: member.id,
 							summary: `Member "${user.name || 'a member'}" added`,
 							extra: { user_id: user.id, role: member.role },
+							matchFields: { resource_kind: "member", resource_id: member.id, actor_source: "ui" },
 						});
 					},
 					afterAcceptInvitation: async ({
@@ -632,6 +633,7 @@ export async function createAuth(
 							op: "deleted",
 							entityId: user.id,
 							summary: `Member "${user.name || 'a member'}" removed`,
+							matchFields: { resource_kind: "member", resource_id: member.id, actor_source: "ui" },
 						});
 					},
 					afterCreateInvitation: async ({

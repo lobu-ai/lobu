@@ -84,6 +84,20 @@ function subscribableEventType(
   return event.auditEventType ?? event.semanticType;
 }
 
+/**
+ * The fields a trigger's `match` compares. Configuration and workspace rows name
+ * their subject `resource_kind`/`resource_id`, lifecycle rows
+ * `entity_type`/`entity_id`. Only one row activates per change, so a filter
+ * written for the lifecycle names must hold on the row that stands in for it.
+ */
+function matchableFields(
+  event: Pick<WorkspaceEventRecord, 'auditEventType' | 'metadata'>
+): Record<string, unknown> {
+  const { resource_kind, resource_id } = event.metadata;
+  if (event.auditEventType === null || resource_kind === undefined) return event.metadata;
+  return { entity_type: resource_kind, entity_id: resource_id, ...event.metadata };
+}
+
 export function matchesWorkspaceEventTrigger(
   trigger: AutomationWorkspaceEventTrigger,
   event: Pick<
@@ -98,9 +112,8 @@ export function matchesWorkspaceEventTrigger(
   ) {
     return false;
   }
-  return Object.entries(trigger.match ?? {}).every(
-    ([key, expected]) => event.metadata[key] === expected
-  );
+  const fields = matchableFields(event);
+  return Object.entries(trigger.match ?? {}).every(([key, expected]) => fields[key] === expected);
 }
 
 async function loadWorkspaceEvent(

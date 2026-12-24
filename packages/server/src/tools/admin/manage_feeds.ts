@@ -1150,6 +1150,7 @@ async function handleDeleteFeed(
 
   const entityIds = parsePgNumberArray(rows[0].entity_ids);
   const feedFields = {
+    action: 'feed_deleted',
     feed_id: args.feed_id,
     feed_key: rows[0].feed_key as string,
     connection_id: rows[0].connection_id,
@@ -1177,7 +1178,7 @@ async function handleDeleteFeed(
     op: 'deleted',
     title: `Feed deleted: ${feedFields.feed_key}`,
     content: `Feed "${feedFields.feed_key}" (id: ${args.feed_id}) was deleted.`,
-    metadata: { action: 'feed_deleted', ...feedFields },
+    metadata: feedFields,
     createdBy: ctx.userId ?? null,
     clientId: eventClientId(ctx),
   });
