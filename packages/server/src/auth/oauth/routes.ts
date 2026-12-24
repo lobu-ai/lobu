@@ -205,7 +205,9 @@ function logTokenRejection(
       grantType: params?.grant_type ?? null,
       clientId: params?.client_id ?? null,
       userId: rejection?.userId ?? null,
-      resource: params?.resource?.slice(0, 300) ?? null,
+      // Whole, up to its 8 KB limit: a cut could hide a URL's credentials from
+      // the log scrubber.
+      resource: params?.resource ?? null,
       userAgent: c.req.header('user-agent')?.slice(0, 200) ?? null,
     },
     'OAuth token request refused'

@@ -291,6 +291,18 @@ describe('OAuth token request guards', () => {
       };
     }
 
+    it('never logs a credential from a refused resource, however long it is', async () => {
+      const { status, logs } = await refuse({
+        grant_type: 'refresh_token',
+        client_id: 'public-client',
+        refresh_token: 'fake-refresh',
+        resource: `https://alice:synthetic-uri-password${'x'.repeat(400)}@host.example/mcp`,
+      });
+      expect(status).toBe(400);
+      expect(logs).toHaveLength(1);
+      expect(JSON.stringify(logs)).not.toContain('synthetic-uri-password');
+    });
+
     it('tells a replaced refresh token apart from an unknown, expired or revoked one', async () => {
       const { sql, user, client, refreshToken } = await seedRefreshGrant();
       const params = {
