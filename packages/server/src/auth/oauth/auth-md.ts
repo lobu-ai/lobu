@@ -122,8 +122,9 @@ agent-attested (ID-JAG) zero-touch flow; do not attempt one.
 
 Send \`Authorization: Bearer <access_token>\` to the MCP endpoint you named in
 \`resource\`. The token is bound to that endpoint; REST API routes reject it.
-A token for \`${baseUrl}/mcp\` also works on \`${baseUrl}/mcp/<workspace-slug>\`
-for each workspace the user granted. A token for one workspace works only there.
+Except on a workspace subdomain, a token for \`/mcp\` also works on
+\`/mcp/<workspace-slug>\` on the same host for each workspace the user granted.
+A token for one workspace works only there.
 Access tokens last 24 hours; use the refresh token to get a new one.
 
 ### Talk MCP

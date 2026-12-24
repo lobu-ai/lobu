@@ -670,6 +670,15 @@ describe('MCP Authentication', () => {
         { resource: 'http://localhost/mcp' }
       );
       expect((await initialize(`/mcp/${foreignOrg.slug}`, formerMemberToken)).status).toBe(403);
+
+      // The retired default-workspace grant is refused here as on `/mcp`.
+      const { token: retiredToken } = await createTestAccessToken(
+        user.id,
+        org.id,
+        client.client_id,
+        { resource: 'http://localhost/mcp' }
+      );
+      expect((await initialize(`/mcp/${org.slug}`, retiredToken)).status).toBe(401);
     });
 
     it('enforces OAuth workspace grants on REST tools and rejects MCP audience replay', async () => {

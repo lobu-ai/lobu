@@ -9,8 +9,9 @@ import { OAuthProvider } from '../auth/oauth/provider';
 import { formatUngrantedMemberMessage } from '../auth/oauth/workspace-grants';
 import {
   buildMcpBearerChallenge,
+  getMcpResourceForRequest,
+  isBareResourceOfWorkspaceRequest,
   publicMcpRequestUrl,
-  tokenResourceCoversRequest,
 } from '../auth/oauth/resource-indicator';
 import type { AuthInfo } from '../auth/oauth/types';
 import { recordAuthRejection } from '../auth/span-attributes';
@@ -575,23 +576,25 @@ export class MultiTenantProvider implements WorkspaceProvider {
         );
       }
 
-      // RFC 8707-bound OAuth tokens are valid only for the MCP resource named
-      // during authorization, or a granted workspace beneath a bare `/mcp`, and
-      // cannot be replayed against REST routes. Legacy unbound tokens remain
-      // accepted for the device/CLI compatibility flow, subject to their
-      // immutable workspace grant below.
-      if (!isPat && authInfo.resource) {
-        const workspaceGranted =
-          requestedOrgId !== null &&
-          (authInfo.grantedOrganizationIds ?? []).includes(requestedOrgId);
-        if (
-          !isMcpRoute ||
-          !tokenResourceCoversRequest(
-            authInfo.resource,
-            publicMcpRequestUrl(c.req.raw),
-            workspaceGranted
-          )
-        ) {
+      // A token for the bare `/mcp` also covers the URL of a workspace it was
+      // granted. Membership is still checked below. Tokens from the retired
+      // default-workspace model stay refused, as they are on `/mcp`.
+      const bareTokenCoversWorkspace =
+        isMcpRoute &&
+        !authInfo.organizationId &&
+        requestedOrgId !== null &&
+        (authInfo.grantedOrganizationIds ?? []).includes(requestedOrgId) &&
+        isBareResourceOfWorkspaceRequest(authInfo.resource, publicMcpRequestUrl(c.req.raw));
+
+      // Otherwise RFC 8707-bound OAuth tokens are valid only for the exact MCP
+      // resource named during authorization and cannot be replayed against REST
+      // routes. Legacy unbound tokens remain accepted for the device/CLI
+      // compatibility flow, subject to their immutable workspace grant below.
+      if (!isPat && authInfo.resource && !bareTokenCoversWorkspace) {
+        const requestedResource = isMcpRoute
+          ? getMcpResourceForRequest(publicMcpRequestUrl(c.req.raw))
+          : null;
+        if (!requestedResource || authInfo.resource !== requestedResource) {
           recordAuthRejection('resource_mismatch', authInfo);
           return c.json(
             {

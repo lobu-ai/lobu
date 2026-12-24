@@ -4,8 +4,8 @@ import {
   canonicalizeMcpResource,
   getMcpResourceForRequest,
   getProtectedResourceMetadataUrl,
+  isBareResourceOfWorkspaceRequest,
   publicMcpRequestUrl,
-  tokenResourceCoversRequest,
 } from '../../auth/oauth/resource-indicator.js';
 import { __resetPublicOriginCachesForTests } from '../../utils/public-origin.js';
 
@@ -52,23 +52,21 @@ describe('MCP OAuth resource indicators', () => {
   });
 
   test.each([
-    // bound resource, request, workspace granted, covered
-    ['https://lobu.ai/mcp', 'https://lobu.ai/mcp', false, true],
-    ['https://lobu.ai/mcp', 'https://lobu.ai/mcp/acme', true, true],
-    ['https://app.lobu.ai/mcp', 'https://app.lobu.ai/mcp/acme', true, true],
-    ['https://lobu.ai/mcp', 'https://lobu.ai/mcp/acme', false, false],
-    ['https://lobu.ai/mcp', 'https://app.lobu.ai/mcp/acme', true, false],
-    ['https://lobu.ai/mcp', 'https://acme.lobu.ai/mcp', true, false],
-    ['https://lobu.ai/mcp', 'https://lobu.ai/api/acme/search_memory', true, false],
-    ['https://lobu.ai/mcp/acme', 'https://lobu.ai/mcp/acme', true, true],
-    ['https://lobu.ai/mcp/acme', 'https://lobu.ai/mcp/other', true, false],
-    ['https://lobu.ai/mcp/acme', 'https://lobu.ai/mcp', true, false],
-    ['https://acme.lobu.ai/mcp', 'https://acme.lobu.ai/mcp', true, true],
-    ['https://acme.lobu.ai/mcp', 'https://acme.lobu.ai/mcp/other', true, false],
-  ])('a token for %s used on %s (granted: %p) is covered: %p', (bound, request, granted, covered) => {
+    // bound resource, request, covered
+    ['https://lobu.ai/mcp', 'https://lobu.ai/mcp/acme', true],
+    ['https://app.lobu.ai/mcp', 'https://app.lobu.ai/mcp/acme', true],
+    ['https://lobu.ai/mcp', 'https://lobu.ai/mcp', false],
+    ['https://lobu.ai/mcp', 'https://app.lobu.ai/mcp/acme', false],
+    ['https://lobu.ai/mcp', 'https://acme.lobu.ai/mcp', false],
+    ['https://lobu.ai/mcp', 'https://lobu.ai/api/acme/search_memory', false],
+    ['https://lobu.ai/mcp/acme', 'https://lobu.ai/mcp/other', false],
+    ['https://lobu.ai/mcp/acme', 'https://lobu.ai/mcp', false],
+    ['https://acme.lobu.ai/mcp', 'https://acme.lobu.ai/mcp/other', false],
+    [undefined, 'https://lobu.ai/mcp/acme', false],
+  ])('a token for %s is a bare token for %s: %p', (bound, request, covered) => {
     process.env.AUTH_COOKIE_DOMAIN = '.lobu.ai';
     __resetPublicOriginCachesForTests();
-    expect(tokenResourceCoversRequest(bound, request, granted)).toBe(covered);
+    expect(isBareResourceOfWorkspaceRequest(bound, request)).toBe(covered);
   });
 
   test('builds an exact path-specific protected-resource challenge', () => {

@@ -161,27 +161,24 @@ export function getMcpResourceForRequest(requestUrl: string): string | null {
 }
 
 /**
- * Whether a token bound to `boundResource` may be used for this MCP request.
+ * Whether `boundResource` is the bare `/mcp` of the host this request calls at
+ * `/mcp/{workspace}`. The caller must also check the token's grant.
  *
- * The binding is an exact match, with one widening: a token for a host's bare
- * `/mcp` also covers `/mcp/{workspace}` on that same host when its grant
- * includes the workspace. The bare endpoint already reaches every granted
- * workspace, so this adds no access. Clients set up with a workspace URL can
- * still end up authorizing `/mcp`; refusing their token makes them refresh and
- * retry forever. A workspace-bound token is never widened, and `/mcp` on a
- * workspace subdomain is that workspace's endpoint, not a bare one.
+ * The bare endpoint already reaches every granted workspace, so accepting its
+ * token on a granted workspace's URL adds no access. Clients set up with a
+ * workspace URL can still end up authorizing `/mcp`; refusing their token makes
+ * them refresh and retry forever. `/mcp` on a workspace subdomain is that
+ * workspace's endpoint, not a bare one.
  */
-export function tokenResourceCoversRequest(
-  boundResource: string,
-  requestUrl: string,
-  workspaceGranted: boolean
+export function isBareResourceOfWorkspaceRequest(
+  boundResource: string | null | undefined,
+  requestUrl: string
 ): boolean {
   const requested = getMcpResourceForRequest(requestUrl);
   if (!requested) return false;
-  if (boundResource === requested) return true;
-  const { origin, hostname } = new URL(requested);
+  const { origin, hostname, pathname } = new URL(requested);
   return (
-    workspaceGranted &&
+    pathname !== '/mcp' &&
     boundResource === `${origin}/mcp` &&
     extractSubdomainOrg(hostname, getSubdomainZone(), RESERVED_SUBDOMAINS) === null
   );
