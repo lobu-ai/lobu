@@ -845,9 +845,11 @@ export async function fetchClassificationStats(opts: {
   const read = { signal: opts.signal, statementTimeoutMs: CONTENT_READ_STATEMENT_TIMEOUT_MS };
 
   // Build dynamic WHERE conditions using inline SQL
-  const conditions: string[] = ['1=1'];
-  const params: Array<string | number | null> = [];
-  let paramIndex = 1;
+  // The visibility clause below admits events with no connection, so the
+  // workspace has to be named here.
+  const conditions: string[] = ['f.organization_id = $1::text'];
+  const params: Array<string | number | null> = [visibilityScope.organizationId];
+  let paramIndex = 2;
 
   if (excludeWorkspaceAudit) {
     conditions.push(`NOT (f.metadata ? '_lobu_workspace_audit')`);

@@ -162,12 +162,13 @@ export async function ensureMemberEntity(params: EnsureMemberEntityParams): Prom
 }
 
 /**
- * Update a $member entity's status by email.
+ * Update a $member entity's status by email, and its recorded role when given.
  */
 export async function updateMemberEntityStatus(
   organizationId: string,
   email: string,
-  status: string
+  status: string,
+  role?: string
 ): Promise<void> {
   await ensureMemberEntityType(organizationId);
   const { emailField } = await resolveMemberSchemaFields(organizationId);
@@ -201,7 +202,7 @@ export async function updateMemberEntityStatus(
         patch: await validateEntityRowPatch({
           tx,
           ids: [Number(row.id)],
-          patch: { metadata: { ...(row.metadata ?? {}), status } },
+          patch: { metadata: { ...(row.metadata ?? {}), status, ...(role && { role }) } },
         }),
       });
     }
