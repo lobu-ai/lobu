@@ -47,7 +47,7 @@ import {
   createTestUser,
   seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
-import { del, ensureMcpSession, get, mcpListTools, mcpRequest, mcpToolsCall, post, testRequest } from '../../setup/test-helpers';
+import { captureLogEvents, del, ensureMcpSession, get, mcpListTools, mcpRequest, mcpToolsCall, post, testRequest } from '../../setup/test-helpers';
 import { TestMcpClient } from '../../setup/test-mcp-client';
 
 async function verifyDeviceCode(userCode: string, cookie: string): Promise<void> {
@@ -574,9 +574,21 @@ describe('MCP Authentication', () => {
         WHERE session_id = ${sessionId}
       `;
       clearInMemoryMcpSessionsForTests();
-      const stale = await post('/mcp', { token, headers, body });
+      const { result: stale, logs } = await captureLogEvents('mcp.session.not_found', () =>
+        post('/mcp', { token, headers, body }));
       expect(stale.status).toBe(404);
+      expect(logs).toEqual([expect.objectContaining({ reason: 'not_recoverable' })]);
       expect((await stale.json()).result).toBeUndefined();
+    });
+
+    it('logs which workspace a caller without a token asked for when it does not exist', async () => {
+      const { result: response, logs } = await captureLogEvents('auth.request.rejected', () =>
+        post('/mcp/no-such-workspace', { body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} } }));
+      expect(response.status).toBe(404);
+      expect(logs).toEqual([expect.objectContaining({
+        reason: 'workspace_not_found',
+        requestedResource: 'http://localhost/mcp/no-such-workspace',
+      })]);
     });
 
     it('rejects an OAuth token bound to a different MCP resource', async () => {
@@ -586,7 +598,8 @@ describe('MCP Authentication', () => {
 
       await expect(mcpListTools({ token, orgSlug: org2.slug })).rejects.toThrow();
 
-      const { result: response, attributes } = await requestSpanAttributes(() => post(`/mcp/${org2.slug}`, {
+      const { result: { result: response, attributes }, logs } = await captureLogEvents('auth.request.rejected', () => requestSpanAttributes(() => post(`/mcp/${org2.slug}`, {
+        headers: { 'User-Agent': 'audience-test/1.0' },
         body: {
           jsonrpc: '2.0',
           id: 1,
@@ -598,7 +611,17 @@ describe('MCP Authentication', () => {
           },
         },
         token,
-      }));
+      })));
+      // Naming both resources is what tells a looping client from a stolen token.
+      expect(logs).toEqual([expect.objectContaining({
+        reason: 'resource_mismatch',
+        userId: user.id,
+        clientId: client.client_id,
+        boundResource: `http://localhost/mcp/${org.slug}`,
+        requestedResource: `http://localhost/mcp/${org2.slug}`,
+        userAgent: 'audience-test/1.0',
+      })]);
+      expect(JSON.stringify(logs)).not.toContain(token);
       expect(response.status).toBe(401);
       expect(response.headers.get('WWW-Authenticate')).toBe(
         `Bearer resource_metadata="http://localhost/.well-known/oauth-protected-resource/mcp/${org2.slug}", scope="mcp:read mcp:write profile:read", error="invalid_token"`

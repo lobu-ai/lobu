@@ -52,6 +52,7 @@ import {
   isConfidentialClient,
   TOKEN_ENDPOINT_AUTH_METHODS,
   type OAuthError,
+  type OAuthRejectReason,
   parseScopes,
   refreshTokenLifetimeSeconds,
   verifyCodeChallenge,
@@ -162,7 +163,7 @@ export class OAuthProvider {
     params: TokenRequestParams
   ): Promise<OAuthTokenResponse | OAuthError> {
     if (!params.code || !params.code_verifier) {
-      return createOAuthError('invalid_request', 'Missing code or code_verifier');
+      return createOAuthError('invalid_request', 'Missing code or code_verifier', { reason: 'parameter_missing' });
     }
 
     const clientValidation = await this.authenticateClient(
@@ -174,7 +175,7 @@ export class OAuthProvider {
     }
     const client = clientValidation;
     if (!client.grant_types?.includes('authorization_code')) {
-      return createOAuthError('unauthorized_client', 'Client does not support authorization_code');
+      return createOAuthError('unauthorized_client', 'Client does not support authorization_code', { reason: 'grant_type_not_registered' });
     }
 
     // Atomically fetch and mark code as used to prevent replay attacks
@@ -189,19 +190,19 @@ export class OAuthProvider {
     `;
 
     if (codeResult.length === 0) {
-      return createOAuthError('invalid_grant', 'Invalid or expired authorization code');
+      return createOAuthError('invalid_grant', 'Invalid or expired authorization code', { reason: 'code_invalid' });
     }
 
     const authCode = codeResult[0] as StoredAuthorizationCode;
 
     // Validate client_id matches
     if (authCode.client_id !== params.client_id) {
-      return createOAuthError('invalid_grant', 'Client ID mismatch');
+      return createOAuthError('invalid_grant', 'Client ID mismatch', { reason: 'client_mismatch' });
     }
 
     // Validate redirect_uri matches (RFC 6749 Section 4.1.3)
     if (authCode.redirect_uri !== params.redirect_uri) {
-      return createOAuthError('invalid_grant', 'Redirect URI mismatch');
+      return createOAuthError('invalid_grant', 'Redirect URI mismatch', { reason: 'redirect_uri_mismatch' });
     }
 
     // Validate PKCE code_verifier
@@ -212,7 +213,7 @@ export class OAuthProvider {
         authCode.code_challenge_method as 'S256' | 'plain'
       )
     ) {
-      return createOAuthError('invalid_grant', 'Invalid code_verifier');
+      return createOAuthError('invalid_grant', 'Invalid code_verifier', { reason: 'pkce_mismatch' });
     }
 
     // Re-read and lock the claimed code while its tokens are inserted. A
@@ -231,7 +232,7 @@ export class OAuthProvider {
         FOR UPDATE
       `;
       if (liveCodeRows.length === 0) {
-        return createOAuthError('invalid_grant', 'Invalid or expired authorization code');
+        return createOAuthError('invalid_grant', 'Invalid or expired authorization code', { reason: 'code_invalid' });
       }
       const liveCode = liveCodeRows[0] as Pick<
         StoredAuthorizationCode,
@@ -244,7 +245,7 @@ export class OAuthProvider {
         liveCode.scope === null ? DEFAULT_SCOPES_STRING : liveCode.scope
       );
       if (!authorizedScope) {
-        return createOAuthError('invalid_scope', 'Authorization code has no public scopes');
+        return createOAuthError('invalid_scope', 'Authorization code has no public scopes', { reason: 'scope_invalid' });
       }
       return this.issueTokens(
         authCode.client_id,
@@ -270,7 +271,7 @@ export class OAuthProvider {
   async refreshAccessToken(params: TokenRequestParams): Promise<OAuthTokenResponse | OAuthError> {
     const presentedToken = params.refresh_token;
     if (!presentedToken) {
-      return createOAuthError('invalid_request', 'Missing refresh_token');
+      return createOAuthError('invalid_request', 'Missing refresh_token', { reason: 'parameter_missing' });
     }
 
     const client = await this.authenticateClient(params.client_id, params.client_secret);
@@ -278,27 +279,46 @@ export class OAuthProvider {
       return client;
     }
     if (!client.grant_types?.includes('refresh_token')) {
-      return createOAuthError('unauthorized_client', 'Client does not support refresh_token');
+      return createOAuthError('unauthorized_client', 'Client does not support refresh_token', { reason: 'grant_type_not_registered' });
     }
 
     const rotates = !isConfidentialClient(client);
-    const invalidGrant = createOAuthError('invalid_grant', 'Invalid or expired refresh token');
-    const [match] = await this.sql`
-      SELECT t.id, t.client_id FROM oauth_tokens t
+    // Read ended rows too, so a refusal can say what happened to the token.
+    const [match] = await this.sql<{
+      id: string;
+      client_id: string;
+      user_id: string;
+      revoked: boolean;
+      rotated: boolean;
+      expired: boolean;
+    }>`
+      SELECT t.id, t.client_id, t.user_id, t.revoked_at IS NOT NULL AS revoked,
+        t.rotated_at IS NOT NULL AS rotated, t.expires_at <= statement_timestamp() AS expired
+      FROM oauth_tokens t
       JOIN "user" u ON u.id = t.user_id
       WHERE t.token_hash = ${hashToken(presentedToken)}
         AND t.token_type = 'refresh'
-        AND (
-          (t.revoked_at IS NULL AND t.expires_at > statement_timestamp())
-          OR (${rotates} AND t.rotated_at IS NOT NULL)
-        )
         AND ${this.sql.unsafe(userLiveSql('u'))}
     `;
+    const invalidGrant = (reason: OAuthRejectReason) =>
+      createOAuthError(
+        'invalid_grant',
+        reason === 'refresh_token_replaced'
+          ? 'This refresh token was already replaced by a newer one. Reload the newest saved ' +
+              'refresh token and retry once; if that also fails, start a new sign-in'
+          : 'Invalid or expired refresh token. Reload the saved login and retry once; ' +
+              'if that also fails, start a new sign-in',
+        // A token presented by another client must not name its owner.
+        { reason, userId: match?.client_id === params.client_id ? match.user_id : null }
+      );
     if (!match) {
-      return invalidGrant;
+      return invalidGrant('refresh_token_unknown');
+    }
+    if (!(rotates && match.rotated) && (match.revoked || match.expired)) {
+      return invalidGrant(match.revoked ? 'refresh_token_revoked' : 'refresh_token_expired');
     }
     if (match.client_id !== params.client_id) {
-      return createOAuthError('invalid_grant', 'Client ID mismatch');
+      return createOAuthError('invalid_grant', 'Client ID mismatch', { reason: 'client_mismatch' });
     }
 
     return this.sql.begin(async (tx) => {
@@ -317,17 +337,13 @@ export class OAuthProvider {
         FROM oauth_tokens WHERE id = ${match.id}
       `;
       if (!current) {
-        return invalidGrant;
+        return invalidGrant('refresh_token_revoked');
       }
 
       const rotationAge = rotates ? current.rotation_age_seconds : null;
       if (rotationAge === null && (current.revoked_at || !current.unexpired)) {
-        return invalidGrant;
+        return invalidGrant(current.revoked_at ? 'refresh_token_revoked' : 'refresh_token_expired');
       }
-      if (current.resource && params.resource !== current.resource) {
-        return createOAuthError('invalid_grant', 'Refresh request resource must match the original resource');
-      }
-      const resource = current.resource || params.resource || null;
       if (rotationAge !== null && rotationAge >= PUBLIC_REFRESH_RETRY_SECONDS) {
         logger.info({
           event: 'oauth.refresh.reuse_observed',
@@ -335,14 +351,23 @@ export class OAuthProvider {
           rotationRowId: current.id,
           secondsSinceRotation: Math.floor(rotationAge),
         }, 'OAuth public refresh token reused after retry window');
-        return invalidGrant;
+        return invalidGrant('refresh_token_replaced');
       }
+      if (current.resource && params.resource !== current.resource) {
+        return createOAuthError(
+          'invalid_grant',
+          'Refresh request resource must match the original resource. The refresh token is ' +
+            'still valid: retry with the exact resource used at sign-in',
+          { reason: 'resource_mismatch', userId: current.user_id }
+        );
+      }
+      const resource = current.resource || params.resource || null;
 
       const grantedOrganizationIds = normalizeStoredGrantedOrganizationIds(
         current.granted_organization_ids
       );
       if (grantedOrganizationIds.length > 1 && !this.multiWorkspaceGrantIssuanceEnabled) {
-        return createOAuthError('invalid_grant', 'Multiple-workspace authorization is not enabled');
+        return createOAuthError('invalid_grant', 'Multiple-workspace authorization is not enabled', { reason: 'multi_workspace_disabled' });
       }
 
       // Legacy grants with device-only scopes need known device provenance.
@@ -351,23 +376,23 @@ export class OAuthProvider {
         (NON_PUBLIC_OAUTH_SCOPES as readonly string[]).includes(scope)
       );
       if (hasNonPublicScope && current.authorization_grant_type !== 'device_code') {
-        return createOAuthError('invalid_grant', 'Re-authorization required');
+        return createOAuthError('invalid_grant', 'Re-authorization required', { reason: 'reauthorization_required' });
       }
 
       // Scope validation failures leave an active refresh token usable.
       let scope = current.scope;
       if (params.scope !== undefined) {
         if (params.scope.trim().length === 0) {
-          return createOAuthError('invalid_scope', 'Requested scope must not be empty');
+          return createOAuthError('invalid_scope', 'Requested scope must not be empty', { reason: 'scope_invalid' });
         }
         const requestedScopesRaw = params.scope.split(' ').filter(Boolean);
         const requestedScopes = parseScopes(params.scope);
         if (requestedScopesRaw.length !== requestedScopes.length) {
-          return createOAuthError('invalid_scope', 'Requested scope contains unsupported values');
+          return createOAuthError('invalid_scope', 'Requested scope contains unsupported values', { reason: 'scope_invalid' });
         }
         const originalScopeSet = new Set(originalScopes);
         if (!requestedScopes.every((requestedScope) => originalScopeSet.has(requestedScope))) {
-          return createOAuthError('invalid_scope', 'Requested scope exceeds originally granted scope');
+          return createOAuthError('invalid_scope', 'Requested scope exceeds originally granted scope', { reason: 'scope_invalid' });
         }
         scope = requestedScopes.join(' ');
       }
@@ -394,12 +419,12 @@ export class OAuthProvider {
           JSON.stringify(normalizeStoredGrantedOrganizationIds(successor.granted_organization_ids)) !==
             JSON.stringify(grantedOrganizationIds)
         ) {
-          return invalidGrant;
+          return invalidGrant('refresh_retry_mismatch');
         }
 
         refreshToken = deriveRotatedRefreshToken(presentedToken, successor.id);
         if (hashToken(refreshToken) !== successor.token_hash) {
-          return invalidGrant;
+          return invalidGrant('refresh_retry_mismatch');
         }
         accessParentId = successor.id;
       } else {
@@ -415,7 +440,7 @@ export class OAuthProvider {
             RETURNING id
           `;
           if (!consumed) {
-            return invalidGrant;
+            return invalidGrant('refresh_token_revoked');
           }
 
           accessParentId = generateId();
@@ -440,7 +465,7 @@ export class OAuthProvider {
             RETURNING id
           `;
           if (!renewed) {
-            return invalidGrant;
+            return invalidGrant('refresh_token_revoked');
           }
         }
       }
@@ -484,7 +509,7 @@ export class OAuthProvider {
     sql: DbClient = this.sql
   ): Promise<OAuthTokenResponse | OAuthError> {
     if (grantedOrganizationIds.length > 1 && !this.multiWorkspaceGrantIssuanceEnabled) {
-      return createOAuthError('invalid_grant', 'Multiple-workspace authorization is not enabled');
+      return createOAuthError('invalid_grant', 'Multiple-workspace authorization is not enabled', { reason: 'multi_workspace_disabled' });
     }
     const accessToken = generateAccessToken();
     const refreshToken = generateRefreshToken();
@@ -539,13 +564,13 @@ export class OAuthProvider {
   ): Promise<OAuthClient | OAuthError> {
     const client = await this.clientsStore.getClient(clientId);
     if (!client) {
-      return createOAuthError('invalid_client', 'Unknown client_id');
+      return createOAuthError('invalid_client', 'Unknown client_id', { reason: 'client_unknown' });
     }
 
     const requiresSecret = isConfidentialClient(client);
 
     if (requiresSecret && secretRequired && !clientSecret) {
-      return createOAuthError('invalid_client', 'client_secret is required for this client');
+      return createOAuthError('invalid_client', 'client_secret is required for this client', { reason: 'client_secret_missing' });
     }
 
     // Public clients (token_endpoint_auth_method: none) authenticate with PKCE,
@@ -556,7 +581,7 @@ export class OAuthProvider {
     if (requiresSecret && clientSecret !== undefined) {
       const isValid = await this.clientsStore.verifyClientCredentials(clientId, clientSecret);
       if (!isValid) {
-        return createOAuthError('invalid_client', 'Invalid client credentials');
+        return createOAuthError('invalid_client', 'Invalid client credentials', { reason: 'client_secret_invalid' });
       }
     }
 
@@ -1090,7 +1115,7 @@ export class OAuthProvider {
    */
   async exchangeDeviceCode(params: TokenRequestParams): Promise<OAuthTokenResponse | OAuthError> {
     if (!params.device_code) {
-      return createOAuthError('invalid_request', 'Missing device_code');
+      return createOAuthError('invalid_request', 'Missing device_code', { reason: 'parameter_missing' });
     }
     // Derived once from the narrowed value: the closure below cannot re-narrow
     // `params.device_code`, and both log sites must share one correlation key.
@@ -1128,7 +1153,7 @@ export class OAuthProvider {
         const deviceCode = approved[0] as StoredDeviceCode;
         if (!deviceCode.user_id) {
           throw new OAuthTransactionRollback(
-            createOAuthError('server_error', 'Approved device code missing user_id')
+            createOAuthError('server_error', 'Approved device code missing user_id', { reason: 'device_code_invalid_state' })
           );
         }
         const issued = await this.issueTokens(
@@ -1195,36 +1220,36 @@ export class OAuthProvider {
 
     if (result.length === 0) {
       logExchangeMiss('unknown_device_code', null);
-      return createOAuthError('invalid_grant', 'Unknown device_code');
+      return createOAuthError('invalid_grant', 'Unknown device_code', { reason: 'device_code_unknown' });
     }
 
     const deviceCode = result[0] as Pick<StoredDeviceCode, 'status' | 'client_id' | 'expires_at' | 'resource'>;
 
     if (deviceCode.client_id !== params.client_id) {
       logExchangeMiss('client_mismatch', deviceCode.status);
-      return createOAuthError('invalid_grant', 'Client ID mismatch');
+      return createOAuthError('invalid_grant', 'Client ID mismatch', { reason: 'client_mismatch' });
     }
 
     if (deviceCode.resource && params.resource !== deviceCode.resource) {
       logExchangeMiss('resource_mismatch', deviceCode.status);
-      return createOAuthError('invalid_grant', 'Token request resource must match the device authorization resource');
+      return createOAuthError('invalid_grant', 'Token request resource must match the device authorization resource', { reason: 'resource_mismatch' });
     }
 
     if (new Date(deviceCode.expires_at) <= new Date()) {
       logExchangeMiss('expired', deviceCode.status);
-      return createOAuthError('expired_token', 'Device code has expired');
+      return createOAuthError('expired_token', 'Device code has expired', { reason: 'device_code_expired' });
     }
 
     switch (deviceCode.status) {
       case 'pending':
         logExchangeMiss('authorization_pending', deviceCode.status);
-        return createOAuthError('authorization_pending', 'User has not yet authorized');
+        return createOAuthError('authorization_pending', 'User has not yet authorized', { reason: 'device_authorization_pending' });
       case 'denied':
         logExchangeMiss('access_denied', deviceCode.status);
-        return createOAuthError('access_denied', 'User denied the authorization request');
+        return createOAuthError('access_denied', 'User denied the authorization request', { reason: 'device_access_denied' });
       default:
         logExchangeMiss('unexpected_status', deviceCode.status);
-        return createOAuthError('server_error', 'Unexpected device code status');
+        return createOAuthError('server_error', 'Unexpected device code status', { reason: 'device_code_invalid_state' });
     }
   }
 

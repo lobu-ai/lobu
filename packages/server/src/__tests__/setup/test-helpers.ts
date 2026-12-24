@@ -346,3 +346,24 @@ export async function mcpListTools(options?: {
 
   return response.result;
 }
+
+/** Records of one event as the log collector receives them, after the logger's scrubber. */
+export async function captureLogEvents<T>(event: string, run: () => Promise<T>) {
+  const chunks: string[] = [];
+  const write = process.stdout.write;
+  process.stdout.write = ((chunk: string | Uint8Array) => {
+    chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString());
+    return true;
+  }) as typeof process.stdout.write;
+  let result: T;
+  try {
+    result = await run();
+  } finally {
+    process.stdout.write = write;
+  }
+  const logs = chunks.join('').split('\n')
+    .filter((line) => line.includes(event))
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((record) => record.event === event);
+  return { result, logs };
+}

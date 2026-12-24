@@ -191,6 +191,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
       requestedOrgMissing &&
       (!bearerToken || bearerToken.startsWith('owl_pat_') || looksLikeWorkerToken(bearerToken))
     ) {
+      recordAuthRejection('workspace_not_found', c.req.raw);
       return organizationNotFound();
     }
 
@@ -530,7 +531,10 @@ export class MultiTenantProvider implements WorkspaceProvider {
         // unknown-workspace 404 for invalid and Better Auth bearer tokens.
         // Valid OAuth tokens take the indistinguishable grant-denial path
         // below.
-        if (requestedOrgMissing) return organizationNotFound();
+        if (requestedOrgMissing) {
+          recordAuthRejection('workspace_not_found', c.req.raw);
+          return organizationNotFound();
+        }
 
         // PATs are recognisable by their `owl_pat_` prefix — if one is sent
         // and verify fails, it's truly invalid, refuse fast. For everything
@@ -540,7 +544,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
         // a session lookup, so menu-bar / CLI clients holding a session
         // token from POST /api/local-init resolve there.
         if (isPat) {
-          recordAuthRejection('invalid_token');
+          recordAuthRejection('invalid_token', c.req.raw);
           return c.json(
             { error: 'invalid_token', error_description: 'Invalid or expired access token' },
             401,
@@ -553,7 +557,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
       } else {
 
       if (!authInfo.userId) {
-        recordAuthRejection('token_missing_user', authInfo);
+        recordAuthRejection('token_missing_user', c.req.raw, authInfo);
         return c.json(
           { error: 'invalid_token', error_description: 'Token missing user context' },
           401
@@ -565,7 +569,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
       // an existing MCP session. Legacy device grants still use the unscoped
       // account/worker endpoints, whose own middleware checks their scopes.
       if (isPat && !authInfo.organizationId && (requestedOrgId || isMcpRoute || !isUnscopedRoute)) {
-        recordAuthRejection('pat_unscoped', authInfo);
+        recordAuthRejection('pat_unscoped', c.req.raw, authInfo);
         return c.json(
           {
             error: 'invalid_token',
@@ -595,7 +599,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
           ? getMcpResourceForRequest(publicMcpRequestUrl(c.req.raw))
           : null;
         if (!requestedResource || authInfo.resource !== requestedResource) {
-          recordAuthRejection('resource_mismatch', authInfo);
+          recordAuthRejection('resource_mismatch', c.req.raw, authInfo);
           return c.json(
             {
               error: 'invalid_token',
@@ -608,7 +612,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
       }
 
       if (!isPat && requestedOrgMissing) {
-        recordAuthRejection('workspace_not_found', authInfo);
+        recordAuthRejection('workspace_not_found', c.req.raw, authInfo);
         return oauthWorkspaceUnavailable();
       }
 
@@ -650,7 +654,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
       if (authInfo.organizationId) {
         if (requestedOrgId && requestedOrgId !== authInfo.organizationId) {
           if (isPat) {
-            recordAuthRejection('token_org_mismatch', authInfo);
+            recordAuthRejection('token_org_mismatch', c.req.raw, authInfo);
             return c.json(
               {
                 error: 'forbidden',
@@ -696,7 +700,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
         isMcpRoute;
 
       if (!oauthTargetGranted && !allowPublicOrgWithoutMembership) {
-        recordAuthRejection('workspace_not_granted', authInfo);
+        recordAuthRejection('workspace_not_granted', c.req.raw, authInfo);
         // A live member whose grant predates the membership gets the
         // re-consent fix. Everyone else keeps the answer an unknown slug
         // gets, so the grant gate never confirms a workspace exists.
@@ -707,7 +711,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
       }
 
       if (!role && !allowPublicOrgWithoutMembership) {
-        recordAuthRejection('not_a_member', authInfo);
+        recordAuthRejection('not_a_member', c.req.raw, authInfo);
         return c.json(
           {
             error: 'forbidden',
@@ -817,7 +821,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
     // standards-compliant clients surface "bad token" rather than mistaking
     // it for "no auth needed."
     if (authHeader?.startsWith('Bearer ')) {
-      recordAuthRejection('invalid_token');
+      recordAuthRejection('invalid_token', c.req.raw);
       return c.json(
         { error: 'invalid_token', error_description: 'Invalid or expired access token' },
         401,
@@ -844,7 +848,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
     }
 
     if (!allowOrgLevelPublicRead && !allowAnonymousPublicOrgMcp) {
-      recordAuthRejection('missing_token');
+      recordAuthRejection('missing_token', c.req.raw);
       return c.json(
         {
           error: 'unauthorized',
