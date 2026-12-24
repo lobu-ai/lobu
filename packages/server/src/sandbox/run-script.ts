@@ -197,6 +197,8 @@ interface RunScriptResult {
 		code?: ToolErrorCode;
 		retryable?: boolean;
 		fix?: AccessFix;
+		/** The operation that stopped the script was refused because its device is offline, which is not an issue. Telemetry only. */
+		offlineRefusal?: true;
 		details?: unknown;
 		stack?: string;
 		line?: number;
@@ -339,6 +341,7 @@ type TrustedErrorClassification = {
 	fix?: AccessFix;
 	code: ToolErrorCode;
 	retryable?: boolean;
+	offlineRefusal?: true;
 };
 
 function classifyToolUserError(error: ToolUserError): ToolErrorCode {
@@ -1138,12 +1141,14 @@ export async function runScript(
 		code: ToolErrorCode,
 		includeRetryability = true,
 		fix?: AccessFix | null,
+		offlineRefusal = false,
 	): string => {
 		const token = randomUUID();
 		trustedErrorClassifications.set(token, {
 			code,
 			...(fix ? { fix } : {}),
 			...(includeRetryability ? { retryable: isRetryable(code) } : {}),
+			...(offlineRefusal ? { offlineRefusal: true as const } : {}),
 		});
 		return token;
 	};
@@ -1368,7 +1373,12 @@ export async function runScript(
 					name: error.name,
 					message: error.message,
 					details: safeErrorDetails(error.result),
-					classificationToken: trustErrorClassification(code, true, path === "operations.execute" ? accessFixOf(error.result.fix) : null),
+					classificationToken: trustErrorClassification(
+						code,
+						true,
+						path === "operations.execute" ? accessFixOf(error.result.fix) : null,
+						error.result.offline_refusal === true,
+					),
 				},
 			});
 			return guardMessage(json) ? json : terminalEnvelope();

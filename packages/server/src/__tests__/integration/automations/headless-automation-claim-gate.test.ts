@@ -18,7 +18,7 @@
  *   - macOS device with capabilities:{} → still claims (exemption)
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
 import { materializeDueAutomationRuns } from '../../../automations/automation';
 import { runAutomationPreparationTask } from '../../../automations/preparation-task';
@@ -154,6 +154,30 @@ describe('headless Automation claim gate (automations.execute)', () => {
     } });
     expect(exit.status).toBe(200);
     expect(await exit.json()).toMatchObject({ status: 'failed' });
+  });
+
+  it('hands an Automation run back when the device disconnects before its job is sent', async () => {
+    const workerId = 'vanishing-device';
+    const capabilities = { 'automations.execute': true };
+    const ctx = await setupDevicePinnedAutomation({ workerId, platform: 'headless', capabilities });
+    const { token } = await createWorkerBoundPat(ctx.workspace.users.owner.id, ctx.workspace.org.id, workerId);
+    const trigger = await post(`/api/workers/me/automations/${ctx.automationId}/trigger`, { token });
+    const { run_id } = await trigger.json() as { run_id: number };
+    const poll = (signal?: AbortSignal) => post('/api/workers/poll', { token, signal, body: { worker_id: workerId, capabilities } });
+    const read = async () => (await ctx.sql`
+      SELECT status, claimed_by, executed_by_device_worker_id FROM runs WHERE id = ${run_id}`)[0];
+    const hangUp = new AbortController();
+    let lost!: ReturnType<typeof poll>;
+    // The job names the Automation's agent, which is read after the claim commits.
+    await ctx.sql.begin(async (tx) => {
+      await tx`LOCK TABLE agents IN ACCESS EXCLUSIVE MODE`;
+      lost = poll(hangUp.signal);
+      await vi.waitFor(async () => expect((await read()).status).toBe('running'), { timeout: 5000 });
+      hangUp.abort();
+    });
+    await lost;
+    expect(await read()).toEqual({ status: 'pending', claimed_by: null, executed_by_device_worker_id: null });
+    expect(await (await poll()).json()).toMatchObject({ run_id });
   });
 
   it('withholds the device job until preparation commits and exposes its saved source', async () => {

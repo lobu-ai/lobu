@@ -5,10 +5,9 @@
  * The channel-visibility gate resolves a signed-in user to their `$member`
  * entity through one `entity_identities` row: namespace `auth_user_id`, source
  * `auth:signup`, on a live entity of type `$member`. That exact join is needed
- * by the drift alerter (count-all), the backfill scanner (`findDrift`), and the
- * backfill's post-write verification (`hasResolvableClaim`). Hand-copying it
- * across those flows lets them silently diverge if only one copy is updated, so
- * it lives here and every caller composes this fragment instead.
+ * by the hourly repair job (`scheduled/member-claim-drift.ts`) and by query_sql.
+ * Hand-copying it across flows lets them silently diverge if only one copy is
+ * updated, so it lives here and those callers compose this fragment instead.
  */
 
 import type { DbClient, DbQuery } from "../db/client";

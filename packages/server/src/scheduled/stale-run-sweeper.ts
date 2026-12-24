@@ -40,8 +40,8 @@ interface StaleRunSweepSpec {
 	/**
 	 * Which rows count as "heartbeating":
 	 *  - 'any-heartbeat': any non-NULL `last_heartbeat_at` (connector lanes —
-	 *    the claim doesn't stamp a heartbeat, so presence means the executor
-	 *    beat at least once).
+	 *    the claim stamps the first one, so a run whose worker never beat is
+	 *    judged from its claim).
 	 *  - 'beat-after-claim': only rows whose `last_heartbeat_at` advanced past
 	 *    `claimed_at` (automation lane — the claim seeds
 	 *    `last_heartbeat_at = claimed_at`, so equality means "never beat" and

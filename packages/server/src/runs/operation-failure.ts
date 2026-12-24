@@ -55,7 +55,7 @@ export function operationFailureMessage(
 export interface OperationFailureMarkers {
 	/** The typed cause, when the failure's structure names one. */
 	errorCode?: ToolErrorCode;
-	/** False when the failure is not the connector's: no issue is recorded, so no fingerprint is shown. */
+	/** False when the failure is not a defect to fix: no issue is recorded, so no fingerprint is shown. */
 	recordIssue?: false;
 	/** The run never started, so nothing changed and a new idempotency key runs it. */
 	notStarted?: true;
