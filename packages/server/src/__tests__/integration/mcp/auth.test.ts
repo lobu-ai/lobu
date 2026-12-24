@@ -612,6 +612,66 @@ describe('MCP Authentication', () => {
       });
     });
 
+    it('accepts a bare /mcp token on the URL of a workspace its grant includes, and nowhere else', async () => {
+      const foreignOrg = await createTestOrganization({ name: 'Bare Token Foreign Org' });
+      const { token } = await createAccountAccessToken(user.id, org.id, client.client_id, {
+        resource: 'http://localhost/mcp',
+      });
+      const initialize = (path: string, bearer = token) =>
+        post(path, {
+          token: bearer,
+          body: {
+            jsonrpc: '2.0',
+            id: 'bare-token-init',
+            method: 'initialize',
+            params: {
+              protocolVersion: MCP_PROTOCOL_VERSION,
+              capabilities: {},
+              clientInfo: { name: 'bare-token-test', version: '1.0' },
+            },
+          },
+        });
+
+      const granted = await initialize(`/mcp/${org.slug}`);
+      expect(granted.status).toBe(200);
+      // The session belongs to that workspace, with the member's own role.
+      const [session] = await getTestDb()`
+        SELECT organization_id, member_role, scoped_to_org FROM mcp_sessions
+        WHERE session_id = ${granted.headers.get('mcp-session-id')}
+      `;
+      expect(session).toMatchObject({
+        organization_id: org.id,
+        member_role: 'member',
+        scoped_to_org: true,
+      });
+
+      // Outside the grant nothing changes, and a workspace the caller belongs
+      // to, a private one they do not, a public one, and an unknown slug all
+      // get the same answer.
+      for (const slug of [org2.slug, foreignOrg.slug, publicOrg.slug, 'unknown-bare-token-org']) {
+        const denied = await initialize(`/mcp/${slug}`);
+        expect(denied.status).toBe(401);
+        expect(await denied.json()).toEqual({
+          error: 'invalid_token',
+          error_description: 'Access token is bound to a different MCP resource',
+        });
+      }
+      const rest = await post(`/api/${org.slug}/search_memory`, {
+        body: { query: 'bare-token-rest-probe', include_public_catalogs: false },
+        token,
+      });
+      expect(rest.status).toBe(401);
+
+      // A grant outlives the membership it was made under; access must not.
+      const { token: formerMemberToken } = await createAccountAccessToken(
+        user.id,
+        foreignOrg.id,
+        client.client_id,
+        { resource: 'http://localhost/mcp' }
+      );
+      expect((await initialize(`/mcp/${foreignOrg.slug}`, formerMemberToken)).status).toBe(403);
+    });
+
     it('enforces OAuth workspace grants on REST tools and rejects MCP audience replay', async () => {
       const { token } = await createAccountAccessToken(user.id, org.id, client.client_id);
       const grantedRead = await post(`/api/${org.slug}/search_memory`, {
