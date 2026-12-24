@@ -1,8 +1,6 @@
 import { type DbClient, parsePgNumberArray } from '../db/client';
 import { ToolUserError } from '../utils/errors';
-import { compileConnectionFkVisibility } from './connection-visibility';
-import { compileResourceVisibility } from './resource-visibility';
-import type { AuthzScope } from './scope';
+import { type EventReadScope, eventReadSql } from './event-read-scope';
 
 interface EventSource {
   origin_id: string | null;
@@ -15,9 +13,9 @@ interface EventSource {
 
 /** Recheck the writer's current access, even for a previously issued window
  * token. Inherit only ACL entities, never unrelated business record links. */
-export async function requireReadableEvent(sql: DbClient, scope: AuthzScope, id: number): Promise<EventSource> {
-  const conn = compileConnectionFkVisibility(scope, 3, 'e');
-  const resource = compileResourceVisibility(scope, 3 + conn.params.length, 'e');
+export async function requireReadableEvent(sql: DbClient, read: EventReadScope, id: number): Promise<EventSource> {
+  const params: unknown[] = [id];
+  const readable = eventReadSql(read, 'e', params);
   const [row] = await sql.unsafe<EventSource>(`
     SELECT e.origin_id, e.source_url, e.connection_id, e.origin_parent_id,
       e.metadata->>'_lobu_document_origin' AS document_origin,
@@ -25,8 +23,8 @@ export async function requireReadableEvent(sql: DbClient, scope: AuthzScope, id:
         AND et.organization_id = r.organization_id AND et.slug = '$resource'
         WHERE r.organization_id = e.organization_id AND r.id = ANY(e.entity_ids)) AS resources
     FROM events e
-    WHERE e.organization_id = $1::text AND e.id = $2::bigint
-      ${conn.sql} ${resource.sql}`, [scope.organizationId, id, ...conn.params, ...resource.params]);
+    WHERE e.id = $1::bigint
+      ${readable}`, params);
   if (!row) throw new ToolUserError('The memory was not found or is not readable by this caller.', 404, 'NOT_FOUND');
   return { ...row, resources: parsePgNumberArray(row.resources) };
 }

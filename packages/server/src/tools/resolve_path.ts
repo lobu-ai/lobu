@@ -14,12 +14,11 @@ import { getDb, pgTextArray } from '../db/client';
 import type { Env } from '../index';
 import { feedLinkedToBusinessEntitySql } from '../authz/channel-about';
 import { compileConnectionRowVisibility } from '../authz/connection-visibility';
-import { type EntityReadRestrictions, entityReadRestrictions, eventReadPolicySql } from '../authz/entity-read-policy';
+import { type EventReadScope, eventReadScopeFromToolContext, eventReadSql } from '../authz/event-read-scope';
 import { publicBrowseContext } from '../authz/public-browse-context';
-import { type AuthzScope, authzScopeFromToolContext } from '../authz/scope';
+import type { AuthzScope } from '../authz/scope';
 import { entityLinkMatchSql } from '../utils/content-search';
-import { internalOpsExclusionSql, operationalTrailExclusionSql } from '../utils/content-search/sql-fragments';
-import { buildConnectionVisibilityClause } from '../utils/content-search/visibility';
+import { internalOpsExclusionSql } from '../utils/content-search/sql-fragments';
 import { ToolUserError, toolErrorHttpStatus } from '../utils/errors';
 import { resolveMemberSchemaFieldsFromSchema } from '../utils/member-entity-type';
 import {
@@ -33,9 +32,7 @@ import { measureColumns as inferMeasureColumns } from '../utils/infer-measures';
 import { RESERVED_PATHS_SET } from '../utils/reserved';
 import { getWorkspaceProvider } from '../workspace';
 import {
-  canReadWorkspaceIdentity,
   isAdminOrOwnerRole,
-  isPublicReader,
   memberReadRole,
   requireWorkspaceContext,
 } from './access-control';
@@ -426,19 +423,7 @@ async function _resolvePath(
   const workspaceCtx = requireWorkspaceContext(resolvedCtx);
   await enforceInboundPreToolGuardrails(workspaceCtx);
   const roleInResolvedWorkspace = memberReadRole(workspaceCtx);
-  // Workspace-identity audit + template events: owner/admin of THIS workspace
-  // (or trusted system) only.
-  const readBoundary: EventReadBoundary = {
-    excludeWorkspaceAudit: !canReadWorkspaceIdentity(workspaceCtx),
-    excludeOperationalTrail: isPublicReader(workspaceCtx),
-    scope: authzScopeFromToolContext(workspaceCtx),
-    // Agent policy only: a signed-out visitor has no userId and would otherwise
-    // be classified as an agent.
-    restrictions:
-      workspaceCtx.agentId || workspaceCtx.actingAutomationId
-        ? await entityReadRestrictions(sql, workspaceCtx)
-        : [],
-  };
+  const eventRead = await eventReadScopeFromToolContext(sql, workspaceCtx);
 
   const remaining = segments.slice(1);
   let entitySegments: string[];
@@ -446,9 +431,9 @@ async function _resolvePath(
   if (remaining.length === 0) {
     const [bootstrap, counts] = await Promise.all([
       args.include_bootstrap
-        ? fetchBootstrap(sql, workspaceCtx, workspace, null, readBoundary)
+        ? fetchBootstrap(sql, workspaceCtx, workspace, null, eventRead)
         : null,
-      resolveWorkspaceCounts(sql, workspace, readBoundary.scope, roleInResolvedWorkspace),
+      resolveWorkspaceCounts(sql, workspace, eventRead.scope, roleInResolvedWorkspace),
     ]);
     return emptyResult(workspace, bootstrap, counts);
   }
@@ -564,7 +549,7 @@ async function _resolvePath(
       [connectionsCount],
       [automationsCount],
     ] = await Promise.all([
-      fetchContentCount(sql, workspace.id, Number(entityRow.id), readBoundary),
+      fetchContentCount(sql, Number(entityRow.id), eventRead),
       sql.unsafe<{ cnt: number }>(
         `SELECT COUNT(DISTINCT cn.connector_key) as cnt
          FROM feeds f
@@ -572,7 +557,7 @@ async function _resolvePath(
          WHERE f.organization_id = $1
            AND f.deleted_at IS NULL
            AND cn.deleted_at IS NULL
-           ${compileConnectionRowVisibility(readBoundary.scope, 'cn')}
+           ${compileConnectionRowVisibility(eventRead.scope, 'cn')}
            AND ${feedLinkedToBusinessEntitySql('$2::int', 'f', 'cn', '$1')}`,
         [workspace.id, Number(entityRow.id)],
       ),
@@ -688,9 +673,9 @@ async function _resolvePath(
 
   const [bootstrap, counts] = await Promise.all([
     args.include_bootstrap
-      ? fetchBootstrap(sql, workspaceCtx, workspace, resolvedEntity, readBoundary)
+      ? fetchBootstrap(sql, workspaceCtx, workspace, resolvedEntity, eventRead)
       : null,
-    resolveWorkspaceCounts(sql, workspace, readBoundary.scope, roleInResolvedWorkspace),
+    resolveWorkspaceCounts(sql, workspace, eventRead.scope, roleInResolvedWorkspace),
   ]);
 
   return {
@@ -970,7 +955,7 @@ async function fetchBootstrap(
   ctx: ToolContext,
   workspace: ResolvedWorkspace,
   entity: ResolvedEntityDetails | null,
-  readBoundary: EventReadBoundary
+  eventRead: EventReadScope
 ): Promise<ResolvePathBootstrap> {
   if (workspace.type !== 'organization') {
     return {
@@ -986,9 +971,9 @@ async function fetchBootstrap(
     listEntityTypes(sql, ctx),
     entity
       ? Promise.resolve(entity.total_content)
-      : fetchContentCount(sql, workspace.id, null, readBoundary),
-    entity?.is_derived ? Promise.resolve([]) : fetchRecentContent(sql, workspace.id, typeof entity?.id === "number" ? entity.id : null, readBoundary),
-    entity?.is_derived ? Promise.resolve([]) : fetchRecentFeeds(sql, workspace.id, typeof entity?.id === "number" ? entity.id : null, readBoundary),
+      : fetchContentCount(sql, null, eventRead),
+    entity?.is_derived ? Promise.resolve([]) : fetchRecentContent(sql, typeof entity?.id === "number" ? entity.id : null, eventRead),
+    entity?.is_derived ? Promise.resolve([]) : fetchRecentFeeds(sql, workspace.id, typeof entity?.id === "number" ? entity.id : null, eventRead),
   ]);
   const connectorDefinitions = await listWorkspaceConnectorDefinitions(
     sql,
@@ -1161,49 +1146,16 @@ async function fetchWorkspaceCounts(
   };
 }
 
-/** Which event rows a reader of a workspace's bootstrap may see. */
-interface EventReadBoundary {
-  /**
-   * Below owner/admin: hide the internal-ops trail (tool-invocation audit,
-   * config/lifecycle changes) and workspace-identity audit rows, which record
-   * member/invitation lifecycle.
-   */
-  excludeWorkspaceAudit: boolean;
-  /** Outside the workspace: hide operation cards, approvals and notifications. */
-  excludeOperationalTrail: boolean;
-  /** Whose private connections and restricted resources may be read. */
-  scope: AuthzScope;
-  /** The caller's agent/Automation record read blocks. */
-  restrictions: EntityReadRestrictions;
-}
-
 /**
- * `AND …` predicates on alias `ev` for a {@link EventReadBoundary}, binding
- * their values onto `params`. These rows reach public pages, so the visibility
- * checks are the ones read_knowledge applies.
+ * The caller's event read scope on alias `ev`. Below owner/admin the bootstrap
+ * also leaves out the internal-ops trail (tool-invocation audit,
+ * config/lifecycle changes).
  */
-function readBoundarySql(boundary: EventReadBoundary, params: unknown[]): string {
-  const clauses: string[] = [];
-  if (boundary.excludeWorkspaceAudit) {
-    clauses.push(
-      internalOpsExclusionSql('ev'),
-      `NOT (ev.metadata ? '_lobu_workspace_audit')`
-    );
-  }
-  if (boundary.excludeOperationalTrail) clauses.push(operationalTrailExclusionSql('ev'));
-  const visibility = buildConnectionVisibilityClause(
-    {
-      organizationId: boundary.scope.organizationId,
-      userId: boundary.scope.principal,
-      personalMemoryPrincipal: boundary.scope.personalMemoryPrincipal,
-      baseParamIndex: params.length + 1,
-    },
-    'ev'
-  );
-  params.push(...visibility.params);
-  clauses.push(eventReadPolicySql(boundary.restrictions, 'ev', params));
-  return `${clauses.map((clause) => `AND ${clause}`).join('\n      ')}
-      ${visibility.sql}`;
+function bootstrapEventSql(eventRead: EventReadScope, params: unknown[]): string {
+  const readableSql = eventReadSql(eventRead, 'ev', params);
+  return eventRead.excludeWorkspaceAudit
+    ? `${readableSql} AND ${internalOpsExclusionSql('ev')}`
+    : readableSql;
 }
 
 /**
@@ -1214,20 +1166,18 @@ function readBoundarySql(boundary: EventReadBoundary, params: unknown[]): string
  */
 async function fetchContentCount(
   sql: DbClient,
-  organizationId: string,
   entityId: number | null,
-  readBoundary: EventReadBoundary
+  eventRead: EventReadScope
 ): Promise<number> {
-  const params: unknown[] = [organizationId];
-  const boundarySql = readBoundarySql(readBoundary, params);
+  const params: unknown[] = [];
+  const readableSql = bootstrapEventSql(eventRead, params);
   const [row] = await sql.unsafe<{ total_content: number }>(`
     SELECT COUNT(*)::int AS total_content
     FROM current_event_records ev
-    WHERE ev.organization_id = $1
-      -- Exclude null-shaped internal events (P1 corrections) from the org content count.
-      AND ev.semantic_type <> 'correction'
+    -- Exclude null-shaped internal events (P1 corrections) from the org content count.
+    WHERE ev.semantic_type <> 'correction'
       -- Match fetchRecentContent so bootstrap totals and recent items agree.
-      ${boundarySql}
+      ${readableSql}
       ${entityId !== null
         ? `AND ${entityLinkMatchSql(`${Number(entityId)}::bigint`, 'ev')}`
         : ''}
@@ -1237,9 +1187,8 @@ async function fetchContentCount(
 
 async function fetchRecentContent(
   sql: DbClient,
-  organizationId: string,
   entityId: number | null,
-  readBoundary: EventReadBoundary
+  eventRead: EventReadScope
 ): Promise<BootstrapContentItem[]> {
   // Inline the entity-link match as raw SQL — this whole query is built as a
   // single sql.unsafe() statement rather than mixing sql.unsafe() fragments
@@ -1248,8 +1197,8 @@ async function fetchRecentContent(
     entityId !== null
       ? `AND ${entityLinkMatchSql(`${Number(entityId)}::bigint`, 'ev')}`
       : '';
-  const params: unknown[] = [organizationId, BOOTSTRAP_RECENT_LIMIT];
-  const boundarySql = readBoundarySql(readBoundary, params);
+  const params: unknown[] = [BOOTSTRAP_RECENT_LIMIT];
+  const readableSql = bootstrapEventSql(eventRead, params);
   const rows = await sql.unsafe<Record<string, unknown>>(
     `
     SELECT
@@ -1279,14 +1228,13 @@ async function fetchRecentContent(
       ev.occurred_at
     FROM current_event_records ev
     LEFT JOIN connections cn ON cn.id = ev.connection_id
-    WHERE ev.organization_id = $1
-      -- Exclude null-shaped internal events (P1 corrections) from the recent-content list.
-      AND ev.semantic_type <> 'correction'
+    -- Exclude null-shaped internal events (P1 corrections) from the recent-content list.
+    WHERE ev.semantic_type <> 'correction'
       -- Match fetchContentCount so bootstrap totals and recent items agree.
-      ${boundarySql}
+      ${readableSql}
       ${entityFilter}
     ORDER BY COALESCE(ev.occurred_at, ev.created_at) DESC
-    LIMIT $2
+    LIMIT $1
   `,
     params
   );
@@ -1314,10 +1262,10 @@ async function fetchRecentFeeds(
   sql: DbClient,
   organizationId: string,
   entityId: number | null,
-  readBoundary: EventReadBoundary
+  eventRead: EventReadScope
 ): Promise<BootstrapFeedItem[]> {
   const params: unknown[] = [organizationId, entityId, BOOTSTRAP_RECENT_LIMIT];
-  const boundarySql = readBoundarySql(readBoundary, params);
+  const readableSql = bootstrapEventSql(eventRead, params);
   const rows = await sql.unsafe<Record<string, unknown>>(
     `
     WITH scoped_feeds AS (
@@ -1347,7 +1295,7 @@ async function fetchRecentFeeds(
       WHERE f.organization_id = $1
         AND f.deleted_at IS NULL
         AND c.deleted_at IS NULL
-        ${compileConnectionRowVisibility(readBoundary.scope, 'c')}
+        ${compileConnectionRowVisibility(eventRead.scope, 'c')}
         AND ($2::int IS NULL OR $2::int = ANY(f.entity_ids))
       ORDER BY COALESCE(f.updated_at, f.created_at) DESC
       LIMIT $3
@@ -1356,7 +1304,7 @@ async function fetchRecentFeeds(
       SELECT ev.feed_id, COUNT(*)::int AS event_count
       FROM current_event_records ev
       WHERE ev.feed_id IN (SELECT id FROM scoped_feeds)
-      ${boundarySql}
+      ${readableSql}
       GROUP BY ev.feed_id
     )
     SELECT

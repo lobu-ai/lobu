@@ -3,6 +3,9 @@
  *   submit_feedback, get_feedback, list_promoted
  */
 
+import { compileRunConnectionVisibility } from '../../../authz/connection-visibility';
+import { eventReadScopeFromToolContext } from '../../../authz/event-read-scope';
+import { trustedSessionAutomation } from '../../../automations/automation-source';
 import { getDb } from '../../../db/client';
 import { notifyEventContentChanged } from '../../../events/emitter';
 import { parseJsonObject } from '@lobu/core';
@@ -133,6 +136,7 @@ export async function handleSubmitFeedback(
   const automationId = Number(args.automation_id);
 
   const organizationId = ctx.organizationId;
+  const { scope, restrictions } = await eventReadScopeFromToolContext(sql, ctx);
 
   // Correction-events (P1): every submit emits a correction event directly to the events spine
   // (semantic_type='correction'). The correction EVENT's id is the feedback id
@@ -142,13 +146,14 @@ export async function handleSubmitFeedback(
   const feedbackIds = await sql.begin(async (tx) => {
     const [run] = await tx`
       SELECT action_output
-      FROM runs
-      WHERE id = ${args.run_id}
-        AND automation_id = ${automationId}
-        AND organization_id = ${organizationId}
-        AND run_type = 'automation'
-        AND status = 'completed'
-        AND action_output IS NOT NULL
+      FROM runs r
+      WHERE r.id = ${args.run_id}
+        AND r.automation_id = ${automationId}
+        AND r.organization_id = ${organizationId}
+        AND r.run_type = 'automation'
+        AND r.status = 'completed'
+        AND r.action_output IS NOT NULL
+        ${tx.unsafe(compileRunConnectionVisibility(scope, 'r', restrictions))}
       FOR UPDATE
     `;
     if (!run) {
@@ -215,7 +220,8 @@ export async function handleGetFeedback(
   if (!args.automation_id) throw new ToolUserError('automation_id is required', 400);
 
   const feedback = await readAutomationFeedback(
-    ctx.organizationId, Number(args.automation_id), args.limit ?? 50, args.run_id
+    { ...await eventReadScopeFromToolContext(getDb(), ctx), actingAutomationId: trustedSessionAutomation(ctx)?.automationId },
+    Number(args.automation_id), args.limit ?? 50, args.run_id
   );
   return {
     action: 'get_feedback',

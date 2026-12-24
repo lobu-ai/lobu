@@ -7,7 +7,10 @@ import { presentStoredEventToConversation } from "../../../notifications/service
 import { insertEvent } from "../../../utils/insert-event";
 import { initWorkspaceProvider } from "../../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
+import { createTestAgent } from "../../setup/test-fixtures";
 import { TestWorkspace } from "../../setup/test-mcp-client";
+
+const audience = { userId: null, agentId: "synthetic-agent", automationId: null, teamId: null };
 
 describe("stored event summary delivery", () => {
   beforeAll(initWorkspaceProvider);
@@ -16,6 +19,7 @@ describe("stored event summary delivery", () => {
 
   it("keeps escaped summary text within the actual Slack section budget", async () => {
     const workspace = await TestWorkspace.create({ name: "Synthetic escaped summary" });
+    await createTestAgent({ organizationId: workspace.org.id, ownerUserId: workspace.users.owner.id, agentId: audience.agentId });
     const event = await insertEvent({
       organizationId: workspace.org.id, entityIds: [],
       originId: "synthetic-escaped-summary", semanticType: "synthetic.report",
@@ -39,7 +43,7 @@ describe("stored event summary delivery", () => {
       organizationId: workspace.org.id, eventId: event.id,
       connectionId: "synthetic-connection", platform: "slack",
       channelId: "synthetic-channel", channelKey: "slack:synthetic-channel",
-      conversationId: "synthetic-conversation",
+      conversationId: "synthetic-conversation", audience,
     })).resolves.toMatchObject({ ok: true });
     expect(sections.length).toBeGreaterThan(0);
     for (const section of sections) {
@@ -51,6 +55,7 @@ describe("stored event summary delivery", () => {
 
   it("delivers ordinary content and its canonical event link once across concurrent retries", async () => {
     const workspace = await TestWorkspace.create({ name: "Synthetic event presentation" });
+    await createTestAgent({ organizationId: workspace.org.id, ownerUserId: workspace.users.owner.id, agentId: audience.agentId });
     const event = await insertEvent({
       organizationId: workspace.org.id, entityIds: [],
       originId: "synthetic-summary-event", semanticType: "synthetic.report",
@@ -65,7 +70,7 @@ describe("stored event summary delivery", () => {
       organizationId: workspace.org.id, eventId: event.id,
       connectionId: "synthetic-connection", platform: "gchat",
       channelId: "synthetic-channel", channelKey: "gchat:synthetic-channel",
-      conversationId: "synthetic-conversation",
+      conversationId: "synthetic-conversation", audience,
     };
     const results = await Promise.all([
       presentStoredEventToConversation(input),

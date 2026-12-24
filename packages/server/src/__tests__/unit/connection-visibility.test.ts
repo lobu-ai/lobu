@@ -9,8 +9,8 @@ import { describe, expect, it } from 'bun:test';
 import { buildConnectionVisibilityClause } from '../../utils/content-search/visibility';
 import {
   compileConnectionFkVisibility,
-  compileConnectionFkVisibilityLiteral,
   compileConnectionRowVisibility,
+  compileSourceEventVisibility,
 } from '../../authz/connection-visibility';
 import { authzScopeFromToolContext, headlessScope } from '../../authz/scope';
 
@@ -65,11 +65,12 @@ describe('connection-visibility compiler (M1 one-compiler)', () => {
     expect(params).toEqual(['org_test', 'user_a']);
   });
 
-  it('literal FK form escapes values and keeps the NULL pass-through', () => {
-    const literal = compileConnectionFkVisibilityLiteral(headlessScope("o'rg"), 'r');
-    expect(literal).toContain("vc.organization_id = 'o''rg'");
+  it('source-event form escapes values and keeps the NULL pass-through', () => {
+    const literal = compileSourceEventVisibility(headlessScope("o'rg"), [], 'r');
+    expect(literal).toContain("vc.organization_id = 'o''rg'::text");
     expect(literal).toContain("r.connection_id IS NULL");
-    expect(literal).not.toContain('vc.created_by');
+    expect(literal).toContain('vc.created_by = NULL::text');
+    expect(literal).not.toMatch(/\$\d/);
   });
 
   it('authzScopeFromToolContext maps ctx.userId → principal', () => {

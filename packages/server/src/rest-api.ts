@@ -19,6 +19,8 @@ import { getScopedConnectorDefinition } from "./catalog/connector-definitions";
 import { listOrgInstalled } from "./catalog/installed";
 import { DbClosedError, getDb, parsePgTextArray } from "./db/client";
 import { EntityRowValidationError } from "./authz/entity-row-validation";
+import { requireReadableEvent } from "./authz/event-inheritance";
+import { anonymousEventReadScope, eventReadScopeFromToolContext, eventReadSqlLiteral } from "./authz/event-read-scope";
 import { isErrorReported, markErrorReported, routeFailure } from "./diagnostics";
 import { streamInvalidationEvents } from "./events/sse";
 import { fixedActionArgs } from "./http/rest-tool-routes";
@@ -464,6 +466,8 @@ export async function restInvokeEventAction(c: Context<{ Bindings: Env }>) {
 		if (typeof body.interaction_id !== "string") {
 			throw new ToolUserError("interaction_id is required", 400);
 		}
+		const db = getDb();
+		await requireReadableEvent(db, await eventReadScopeFromToolContext(db, ctx), eventId);
 		const result = await invokeTemplateEventAction({
 			organizationId: ctx.organizationId,
 			sourceEventId: eventId,
@@ -1011,6 +1015,7 @@ export async function publicRestGetConnector(c: Context<{ Bindings: Env }>) {
         (
           SELECT COUNT(*) FROM current_event_records e
           WHERE e.connection_id = f.connection_id AND e.feed_key = f.feed_key
+            ${sql.unsafe(eventReadSqlLiteral(anonymousEventReadScope(organizationId), "e"))}
         )::int AS event_count,
         f.last_sync_at,
         f.last_sync_status,

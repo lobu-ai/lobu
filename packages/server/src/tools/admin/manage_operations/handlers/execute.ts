@@ -790,7 +790,7 @@ async function pendingApprovalResult(
 		approval_url: approvalUrl,
 		status: "pending_approval",
 		message: pendingApprovalMessage(operationName, policy),
-		...(policy ? { policy } : {}),
+		...(policy ? { policy: requesterPolicyExplanation(policy) } : {}),
 	};
 }
 
@@ -1135,8 +1135,8 @@ export async function handleExecute(
 		},
 		"c",
 	);
-	const visibleRows = await sql.unsafe(
-		`SELECT 1
+	const visibleRows = await sql.unsafe<{ visibility: string }>(
+		`SELECT c.visibility
 		 FROM connections c
 		 WHERE c.organization_id = $1
 		   AND c.id = $2
@@ -1348,7 +1348,11 @@ export async function handleExecute(
 	// Denied operations must not publish a copy of an adopted run artifact.
 	await preparedFiles.publishAdoptions();
 	const notificationContext: ActionApprovalNotificationContext = {
-		...await resolveApprovalChatOrigin(ctx),
+		// The card spells out the operation's input. For a private connection it
+		// stays out of a shared conversation and goes to the requester directly.
+		...(visibleRows[0].visibility === "org" || ctx.sourceContext?.chatAccess === "member"
+			? await resolveApprovalChatOrigin(ctx)
+			: {}),
 		requesterUserId: visibilityUserId ?? ctx.userId ?? null,
 		mcpActivity: currentMcpActivityAttribution(ctx),
 		actionOrigin: await resolveActionOrigin(ctx),

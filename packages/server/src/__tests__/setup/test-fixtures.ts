@@ -22,6 +22,9 @@ import { getConfiguredEmbeddingModel } from '../../utils/embeddings';
 import type { ToolContext } from '../../tools/registry';
 import { provisionMemberAndCoreIdentities } from '../../auth/subject-identities';
 import { listCatalogConnectorDefinitions } from '../../utils/connector-catalog';
+import { ensureRelationshipType, upsertEdges } from '../../utils/edge-writes';
+import { MANUAL_RELATIONSHIP_CLAIM_KEY } from '../../utils/relationship-claims';
+import { withAclEdgeWrite } from '../../utils/relationship-validation';
 import { getTestDb } from './test-db';
 
 const TEST_SYSTEM_ORG_ID = 'default';
@@ -1230,4 +1233,41 @@ export async function linkChatIdentityInGraph(opts: {
     ON CONFLICT (organization_id, namespace, identifier, COALESCE(scope_key, '')) WHERE deleted_at IS NULL
     DO NOTHING
   `;
+}
+
+/** Deny one agent (every agent when `agentId` is null) reads of records of a type. */
+export async function denyAgentRecordRead(
+  organizationId: string, agentId: string | null, entityTypeSlug: string,
+): Promise<void> {
+  await upsertEntityApprovalPolicy(organizationId, {
+    resourceClass: 'entity', principalKind: 'agent', principalId: agentId, entityTypeSlug, effects: { read: 'deny' },
+  });
+}
+
+/** Make a user the verified member who holds a restricted `$resource`. */
+export async function grantTestResource(opts: {
+  organizationId: string;
+  userId: string;
+  resourceId: number;
+}): Promise<void> {
+  const sql = getTestDb();
+  const member = await createTestEntity({
+    name: 'Resource holder', entity_type: '$member', organization_id: opts.organizationId, created_by: opts.userId,
+  });
+  await sql`
+    INSERT INTO entity_identities (organization_id, entity_id, namespace, identifier, source_connector)
+    VALUES (${opts.organizationId}, ${member.id}, 'auth_user_id', ${opts.userId}, 'auth:signup')
+  `;
+  const relationshipTypeId = await ensureRelationshipType({
+    organizationId: opts.organizationId, slug: 'member_of', name: 'Member of',
+    description: 'Access resource membership', purpose: 'authorization',
+  });
+  await withAclEdgeWrite(sql, (tx) =>
+    upsertEdges({
+      db: tx, organizationId: opts.organizationId, relationshipTypeId,
+      pairs: [{ fromEntityId: member.id, toEntityId: opts.resourceId }],
+      source: 'manual', confidence: 1, createdBy: opts.userId,
+      claimKey: MANUAL_RELATIONSHIP_CLAIM_KEY, onConflict: 'ignore',
+    })
+  );
 }
