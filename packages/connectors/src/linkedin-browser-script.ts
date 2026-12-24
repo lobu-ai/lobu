@@ -1,18 +1,14 @@
 import type { ActionResult } from "@lobu/connector-sdk";
-import type { ScratchTab } from "./scratch-tab.js";
 
 export const LINKEDIN_HOME_URL = "https://www.linkedin.com/feed/foryou/";
 
 /** LinkedIn origins a scrape window or action tab is allowed to touch. */
 export const LINKEDIN_ALLOWED_ORIGINS = ["linkedin.com", "*.linkedin.com"];
 
-export const linkedInScratchTab = (url: string): ScratchTab => ({
-  open: {
-    url,
-    wait_for_load: true,
-    allowed_origins: LINKEDIN_ALLOWED_ORIGINS,
-  },
-  unavailable: "LinkedIn scratch tab was not created",
+export const linkedInScratchTab = (url: string) => ({
+  url,
+  wait_for_load: true,
+  allowed_origins: LINKEDIN_ALLOWED_ORIGINS,
 });
 
 /** A landed path that means the paired Chrome is signed out. */

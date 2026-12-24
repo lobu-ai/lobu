@@ -183,10 +183,7 @@ async function writeThenVerify<T>(
 	build: (desired: boolean | null) => string,
 	valid: (value: unknown) => value is T,
 ): Promise<{ effect: T; persisted: T }> {
-	const tab = {
-		open: { url, wait_for_load: true, allowed_origins: origins },
-		unavailable: "X scratch tab was not created",
-	};
+	const tab = { url, wait_for_load: true, allowed_origins: origins };
 	return inScratchTab(browser, tab, async (tabId) => {
 		const evaluate = async (state: boolean | null): Promise<T> => {
 			// A page throw fails the evaluate step, so dispatch rejects with its

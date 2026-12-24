@@ -80,10 +80,7 @@ async function page(browser: ChromeActionDispatcher, tabId: number, command: str
 	return object(output.value);
 }
 
-const SCRATCH_TAB = {
-	open: { url: "about:blank", retain_on_interruption: true, allowed_origins: ORIGINS },
-	unavailable: "TikTok scratch tab was not created",
-};
+const SCRATCH_TAB = { url: "about:blank", retain_on_interruption: true, allowed_origins: ORIGINS };
 
 async function waitFor(browser: ChromeActionDispatcher, tabId: number, selector: string): Promise<void> {
 	try { await browser.dispatch("wait_for_selector", { tab_id: tabId, selector, timeout_ms: 15000, allowed_origins: ORIGINS }); }

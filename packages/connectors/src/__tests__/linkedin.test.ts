@@ -3798,14 +3798,16 @@ describe("prepare_comment helpers", () => {
         return {};
       },
     };
-    await expect(
-      verifyLinkedInStagedComment(dispatcher, {
-        postUrl: "7312345678901234567",
-        body: "the staged draft",
-        focus: false,
-      })
-    ).rejects.toMatchObject({ code: "AUTH_MISSING" });
-    expect(closed).toEqual([3]);
+    for (const focus of [false, true]) {
+      await expect(
+        verifyLinkedInStagedComment(dispatcher, {
+          postUrl: "7312345678901234567",
+          body: "the staged draft",
+          focus,
+        })
+      ).rejects.toMatchObject({ code: "AUTH_MISSING" });
+    }
+    expect(closed).toEqual([3, 3]);
   });
 
   test("prepareLinkedInComment stages via evaluate (primary) and never clicks Post", async () => {

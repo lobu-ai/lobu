@@ -85,6 +85,7 @@ import {
   LINKEDIN_HOME_URL,
   LINKEDIN_LOGGED_OUT_WHEN,
   linkedInLoggedOutResult,
+  linkedInScratchTab,
 } from "./linkedin-browser-script.js";
 import { inScratchTab } from "./scratch-tab.js";
 
@@ -2557,13 +2558,8 @@ export async function verifyLinkedInStagedComment(
 
   return inScratchTab(
     dispatcher,
-    {
-      open: { url: postUrl, wait_for_load: true, ...chromeOriginsInput() },
-      unavailable: "verify_staged_comment: navigate did not return tab_id",
-      // A focused tab is in front of the user, so it stays.
-      keepOpen: focus,
-    },
-    async (tabId, currentUrl) => {
+    linkedInScratchTab(postUrl),
+    async (tabId, currentUrl, keepOpen) => {
       if (isLinkedInAuthWall(currentUrl)) {
         throw Object.assign(
           new Error(
@@ -2621,6 +2617,8 @@ export async function verifyLinkedInStagedComment(
       }
 
       if (focus) {
+        // A focused tab is in front of the user, so it stays.
+        keepOpen();
         try {
           await dispatcher.dispatch("focus_tab", {
             tab_id: tabId,

@@ -346,10 +346,7 @@ function openedList(body: string, row: OpenList): MapsSavedList {
 
 async function syncSavedPlaces(ctx: SyncContext): Promise<SyncResult> {
 	const browser = requireBrowser(ctx);
-	const tab = {
-		open: { url: MAPS_URL, retain_on_interruption: true, allowed_origins: ORIGINS },
-		unavailable: "Maps tab was not created",
-	};
+	const tab = { url: MAPS_URL, retain_on_interruption: true, allowed_origins: ORIGINS };
 	return inScratchTab(browser, tab, async (tabId) => {
 		await browser.dispatch("focus_tab", {
 			tab_id: tabId,
