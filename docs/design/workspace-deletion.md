@@ -62,6 +62,7 @@ This design turns those steps into one task that an operator queues.
 
 1. **Request.**
    - The delete endpoint, still owner-only and still refusing personal workspaces (`isPersonalOrgDeletionBlocked`), records the request on `organization.metadata` (`deletion_requested_at`, `deletion_requested_by`). That is an existing text column storing JSON, so there is no schema change.
+   - A personal workspace closes only with its owner's account: `POST /api/auth/delete-user` (`auth/account-delete.ts`) sets `user.deletion_requested_at` and makes the same request for it. Erasing the account's own rows is a separate step, as it is for the workspace.
    - It writes the audit row, removes the saved credentials, stops the workspace's work and gives other workspaces their own copies of any public type they borrowed. All of it commits together, or the workspace stays live.
 2. **Hidden immediately.** A workspace with `deletion_requested_at` set is excluded from:
    - workspace listings;

@@ -10,7 +10,7 @@ import logger from '../../utils/logger';
 import { deriveAppPrincipalId } from '../app-principal';
 import { findExistingPersonalOrg } from '../personal-org-provisioning';
 import { PersonalAccessTokenService } from '../tokens';
-import { organizationLiveSql } from '../../workspace/deletion-state';
+import { organizationLiveSql, userLiveSql } from '../../workspace/deletion-state';
 import { OAuthClientsStore } from './clients';
 import {
   DEFAULT_SCOPES_STRING,
@@ -284,13 +284,15 @@ export class OAuthProvider {
     const rotates = !isConfidentialClient(client);
     const invalidGrant = createOAuthError('invalid_grant', 'Invalid or expired refresh token');
     const [match] = await this.sql`
-      SELECT id, client_id FROM oauth_tokens
-      WHERE token_hash = ${hashToken(presentedToken)}
-        AND token_type = 'refresh'
+      SELECT t.id, t.client_id FROM oauth_tokens t
+      JOIN "user" u ON u.id = t.user_id
+      WHERE t.token_hash = ${hashToken(presentedToken)}
+        AND t.token_type = 'refresh'
         AND (
-          (revoked_at IS NULL AND expires_at > statement_timestamp())
-          OR (${rotates} AND rotated_at IS NOT NULL)
+          (t.revoked_at IS NULL AND t.expires_at > statement_timestamp())
+          OR (${rotates} AND t.rotated_at IS NOT NULL)
         )
+        AND ${this.sql.unsafe(userLiveSql('u'))}
     `;
     if (!match) {
       return invalidGrant;
@@ -593,6 +595,7 @@ export class OAuthProvider {
         AND t.token_type = 'access'
         AND t.revoked_at IS NULL
         AND t.expires_at > NOW()
+        AND ${this.sql.unsafe(userLiveSql('u'))}
     `;
 
     if (result.length === 0) return null;

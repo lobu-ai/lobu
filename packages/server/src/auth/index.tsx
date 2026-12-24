@@ -61,6 +61,7 @@ import { findExistingPersonalOrg } from "./personal-org-provisioning";
 import { resolveSession } from "./resolve-session";
 import { persistLoginChatIdentity } from "./subject-identities";
 import { AUTH_CLIENT_IP_HEADER, authAbuseProtection, authRateLimitStorage, withTrustedAuthIP } from "./abuse-protection";
+import { accountDeletionPlugin } from "./account-delete";
 import { accountSecurity } from "./account-security";
 
 /** SPA page the magic-link email opens; it forwards to verify on click. */
@@ -921,6 +922,7 @@ export async function createAuth(
 				origin: null,
 			}),
 			accountSecurity(),
+			accountDeletionPlugin(),
 		],
 
 		databaseHooks: {
