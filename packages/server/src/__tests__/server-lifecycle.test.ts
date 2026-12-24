@@ -49,7 +49,8 @@ vi.mock("../db/client", async (importOriginal) => ({
 	shutdownDb: vi.fn(async () => {}),
 }));
 vi.mock("../dev-vite", () => ({ mountViteDev: vi.fn(async () => null) }));
-vi.mock("../workspace", () => ({
+vi.mock("../workspace", async (importOriginal) => ({
+	...((await importOriginal()) as Record<string, unknown>),
 	initWorkspaceProvider: vi.fn(async () => undefined),
 }));
 // initLobuGateway must return the SAME app instance the test wires routes
@@ -764,6 +765,9 @@ describe("shutdown ordering (live drain)", () => {
 			shuttingDown = true;
 		});
 		vi.spyOn(lifecycleState, "isShuttingDown").mockImplementation(() => shuttingDown);
+		const eventStreamsEnd = new AbortController();
+		vi.spyOn(lifecycleState, "endEventStreams").mockImplementation(() => eventStreamsEnd.abort());
+		vi.spyOn(lifecycleState, "eventStreamsEndSignal").mockImplementation(() => eventStreamsEnd.signal);
 		const { shutdownDb } = await import("../db/client");
 		const { stopLobuGateway } = await import("../lobu/gateway");
 		vi.mocked(stopLobuGateway).mockImplementation(async () => {
@@ -792,7 +796,10 @@ describe("shutdown ordering (live drain)", () => {
 		// This harness replaces boot collaborators so shutdown can deliberately
 		// close the real pool. Cold-process bootstrap tests cover real auth init.
 		const auth = await import("../auth");
-		vi.spyOn(auth, "createAuth").mockResolvedValue({ $context: Promise.resolve({}) } as never);
+		vi.spyOn(auth, "createAuth").mockResolvedValue({
+			$context: Promise.resolve({}),
+			api: { getSession: async () => null },
+		} as never);
 		const { createServerLifecycle } = await import("../server-lifecycle");
 		await createServerLifecycle({
 			mode: "postgres",
@@ -1278,6 +1285,116 @@ describe("shutdown ordering (live drain)", () => {
 				completion.failing = 0;
 				process.emit("SIGTERM");
 				await exited;
+			}
+		},
+		20_000,
+	);
+
+	it.each(["SIGTERM", "SIGINT"] as const)(
+		"%s ends every open event stream so shutdown waits only for real requests",
+		async (signal) => {
+			// An open stream used to hold the listener until the whole close budget
+			// ran out. Each stream must also END rather than break: EventSource and
+			// the MCP client reconnect either way, but a broken one is an error.
+			const { cleanupTestDatabase } = await import("./setup/test-db");
+			await cleanupTestDatabase();
+			const org = await createTestOrganization({ visibility: "public" });
+			const workspace = await vi.importActual<typeof import("../workspace")>("../workspace");
+			await workspace.initWorkspaceProvider();
+			const { createAgentApi } = await import("../gateway/routes/public/agent");
+			const { SseManager } = await import("../gateway/services/sse-manager");
+			const { generateWorkerTokenWithExpiry } = await import("@lobu/core");
+			const { mcpSessionMap } = await import("../mcp-session-state");
+			const sseManager = new SseManager();
+			const conversationId = "synthetic-conversation";
+			const lobuApp = createAgentApi({
+				queueProducer: {} as never,
+				sessionManager: {
+					async getSession() {
+						return { conversationId, agentId: "synthetic-agent", userId: "synthetic-user", organizationId: org.id };
+					},
+				} as never,
+				sseManager,
+				publicGatewayUrl: "http://localhost",
+				artifactStore: {} as never,
+			});
+			// `../index` is replaced in this suite, so mount its real handlers.
+			const { app: mainApp } = await import("../index");
+			const { publicRestEventsStream } = await import("../rest-api");
+			const { handleMcp } = await import("../mcp-handler");
+			const { mcpAuth } = await import("../auth/middleware");
+			mainApp.get("/api/:orgSlug/public/events", publicRestEventsStream);
+			mainApp.all("/mcp/:orgSlug", mcpAuth, handleMcp);
+			const slowStarted = deferred();
+			lobuApp.get("/slow", async (c) => {
+				slowStarted.resolve();
+				await new Promise((resolve) => setTimeout(resolve, 300));
+				return c.json({ ok: true });
+			});
+			const events: string[] = [];
+			const { port, exited } = await bootLifecycle(lobuApp, { HTTP_CLOSE_TIMEOUT_MS: "8000" }, events);
+			const baseUrl = `http://127.0.0.1:${port}`;
+			// Like a proxy: the connection stays open after a response ends.
+			const agent = new http.Agent({ keepAlive: true });
+			const open = (path: string, headers: Record<string, string> = {}) => {
+				let ended!: (outcome: string) => void;
+				const outcome = new Promise<string>((resolve) => { ended = resolve; });
+				const connected = new Promise<number>((resolve, reject) => {
+					http.get(`${baseUrl}${path}`, { agent, headers: { accept: "text/event-stream", ...headers } }, (res) => {
+						res.on("error", (error) => ended(`error: ${error.message}`));
+						res.on("end", () => ended("ended"));
+						res.resume();
+						resolve(res.statusCode ?? 0);
+					}).on("error", reject);
+				});
+				return { connected, outcome };
+			};
+			const initialize = await fetch(`${baseUrl}/mcp/${org.slug}`, {
+				method: "POST",
+				headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+				body: JSON.stringify({
+					jsonrpc: "2.0", id: 1, method: "initialize",
+					params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "shutdown-test", version: "1" } },
+				}),
+			});
+			await initialize.arrayBuffer();
+			const { token: workerToken } = generateWorkerTokenWithExpiry("synthetic-user", conversationId, "synthetic-deployment", {
+				channelId: "synthetic-channel", agentId: "synthetic-agent", organizationId: org.id,
+			});
+			const streams = {
+				invalidation: open(`/api/${org.slug}/public/events`),
+				mcp: open(`/mcp/${org.slug}`, { "mcp-session-id": initialize.headers.get("mcp-session-id") ?? "" }),
+				agent: open("/lobu/api/v1/agents/synthetic-session/events", { authorization: `Bearer ${workerToken}` }),
+			};
+			for (const [name, stream] of Object.entries(streams)) {
+				expect(await stream.connected, name).toBe(200);
+			}
+			await vi.waitFor(() => expect(sseManager.connectionCount(conversationId)).toBe(1));
+			const slow = fetch(`${baseUrl}/lobu/slow`);
+			await slowStarted.promise;
+
+			const startedAt = Date.now();
+			process.emit(signal);
+			await exited;
+			const elapsedMs = Date.now() - startedAt;
+			try {
+				expect(Object.fromEntries(await Promise.all(
+					Object.entries(streams).map(async ([name, stream]) => [name, await Promise.race([
+						stream.outcome,
+						new Promise<string>((resolve) => setTimeout(resolve, 250, "still open")),
+					])]),
+				))).toEqual({ invalidation: "ended", mcp: "ended", agent: "ended" });
+				// The request in flight is still answered, and nothing waits past it.
+				expect((await slow).status).toBe(200);
+				if (signal === "SIGTERM") expect(elapsedMs).toBeLessThan(4_000);
+				expect(events).toEqual(["gateway-stopped", "db-closed", "exit"]);
+				expect(sseManager.connectionCount(conversationId)).toBe(0);
+			} finally {
+				agent.destroy();
+				for (const entry of mcpSessionMap.values()) {
+					await (entry as { transport: { close(): Promise<void> } }).transport.close();
+				}
+				mcpSessionMap.clear();
 			}
 		},
 		20_000,

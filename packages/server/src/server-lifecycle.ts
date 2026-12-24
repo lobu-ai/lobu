@@ -24,7 +24,7 @@ import { context, propagation, ROOT_CONTEXT } from "@opentelemetry/api";
 import { DbClosedError, isDbShutDown, shutdownDb } from "./db/client";
 import { createAuth } from "./auth";
 import { mountViteDev } from "./dev-vite";
-import { isShuttingDown, markShuttingDown } from "./lifecycle-state";
+import { endEventStreams, isShuttingDown, markShuttingDown } from "./lifecycle-state";
 import type { Env } from "./index";
 import { isAuthorizationReadOnlyToolName, app as mainApp } from "./index";
 import {
@@ -574,6 +574,12 @@ export function createServerLifecycle(
 		let checkHandlersDrained: (() => void) | undefined;
 		const honoListener = async (req: http.IncomingMessage, res: http.ServerResponse) => {
 			activeHandlers++;
+			// A response that began before shutdown (an event stream) carries no
+			// `Connection: close`, so once it ends its kept-alive socket would
+			// still hold the closed listener open. End that socket here.
+			res.once("finish", () => {
+				if (!httpServer.listening) req.socket.destroySoon();
+			});
 			try {
 				await requestListener(req, res);
 			} finally {
@@ -650,10 +656,12 @@ export function createServerLifecycle(
 			//      which the wrapper marks `Connection: close` during shutdown.
 			//      Closing a pipelined socket does not cancel other accepted
 			//      handlers on it, so await those even after `close()` completes.
-			//      `close()` alone never completes while non-idle sockets
-			//      such as SSE streams are open, so it is bounded by
-			//      HTTP_CLOSE_TIMEOUT_MS (default 10s). Requests still active after
-			//      that budget may be interrupted by the remaining teardown. SIGINT
+			//      `close()` never completes while an event stream is open, so end
+			//      those as soon as the listener refuses connections: their clients
+			//      reconnect to a serving replica, and the wait below is spent only
+			//      on real requests. It is bounded by HTTP_CLOSE_TIMEOUT_MS (default
+			//      10s). Requests still active after that budget may be interrupted
+			//      by the remaining teardown. SIGINT
 			//      is the interactive path (Ctrl-C in dev, Mac app quit), capped at
 			//      1s so local shutdown stays snappy.
 			await safe("httpServer.close", async () => {
@@ -680,6 +688,7 @@ export function createServerLifecycle(
 						checkHandlersDrained?.();
 					});
 					httpServer.closeIdleConnections();
+					endEventStreams();
 				});
 			});
 			//   c. Close Vite after the listener stops accepting new connections so
