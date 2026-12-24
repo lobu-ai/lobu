@@ -16,6 +16,7 @@ import { nextRunAt } from '../../../utils/cron';
 import { resolveUsernames } from '../../../utils/resolve-usernames';
 import { getNextNumericId } from '../helpers/db-helpers';
 import { assertAutomationConfigVersionsUnchanged } from './config-state';
+import type { AutomationEditArgs } from './edit-fields';
 import type { ToolContext } from '../../registry';
 import type { ManageAutomationsArgs, ManageAutomationsResult } from '../manage_automations';
 import {
@@ -52,7 +53,7 @@ import { syncAutomationChannelFeedsBestEffort } from '../../../automations/chann
 // ============================================
 
 export async function handleCreateVersion(
-  args: ManageAutomationsArgs,
+  args: AutomationEditArgs<'create_version'>,
   _env: unknown,
   ctx: ToolContext,
   base?: Record<string, string>
