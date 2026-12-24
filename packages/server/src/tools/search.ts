@@ -1282,8 +1282,11 @@ export function mergeFederatedSearchResults(
   callerMax?: ToolAccessLevel,
   /** Resolution inputs for the top match, its name tie, and sameKeyRecords. */
   resolutionInputs: ReadonlyMap<number, ResolutionInput> = new Map(),
-  /** Records elsewhere sharing a declared key with the top match (findSameKeyRecords). */
-  sameKeyRecords: readonly ResolutionRecord[] = [],
+  /**
+   * Records elsewhere sharing a declared key with the top match (findSameKeyRecords).
+   * Null when they could not be checked, which makes the coverage partial.
+   */
+  sameKeyRecords: readonly ResolutionRecord[] | null = [],
   /** No granted workspace holds a connection the caller can see (hasNoVisibleConnections). */
   noVisibleConnections = false
 ): UnifiedSearchResult {
@@ -1305,7 +1308,7 @@ export function mergeFederatedSearchResults(
   // A name tie is judged as a whole; otherwise only the top match's own
   // group matters. Either way a record found only by its declared key joins.
   const resolutionCandidates = deduplicateBy<ResolutionRecord>(
-    [...(ambiguousTop ? topNameMatches : top ? [top] : []), ...sameKeyRecords],
+    [...(ambiguousTop ? topNameMatches : top ? [top] : []), ...(sameKeyRecords ?? [])],
     (record) => String(record.id)
   );
   const groups = sameRecordGroups(resolutionCandidates, resolutionInputs).filter(
@@ -1392,9 +1395,10 @@ export function mergeFederatedSearchResults(
     }
     for (const message of conversationMessages) addReturned(message.workspace_slug);
   }
-  const status = workspaceCoverage.some((entry) => entry.status !== 'complete')
-    ? 'partial'
-    : 'complete';
+  const status =
+    sameKeyRecords === null || workspaceCoverage.some((entry) => entry.status !== 'complete')
+      ? 'partial'
+      : 'complete';
   const sourceEntityDiscovery = aggregateSourceEntityDiscovery(workspaceCoverage);
   const localSources = Array.from(
     new Set(workspaceCoverage.flatMap((entry) => entry.local_sources))
@@ -2511,7 +2515,7 @@ async function searchBeforeDeadline(
   ).catch((error: unknown) => {
     ctx.abortSignal?.throwIfAborted();
     logger.warn({ err: getErrorMessage(error) }, '[search] same-record guidance unavailable');
-    return { resolutionInputs: undefined, sameKeyRecords: undefined };
+    return { resolutionInputs: undefined, sameKeyRecords: null };
   });
   // Probe only when every shard came back empty and complete; any hit makes the
   // first-source guidance moot, and a partial search says to retry instead.

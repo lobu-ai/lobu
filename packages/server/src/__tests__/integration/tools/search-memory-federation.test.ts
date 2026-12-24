@@ -415,6 +415,40 @@ describe('search_memory direct OAuth workspace federation', () => {
     expect(undeclared.suggestion ?? '').not.toContain(`id ${delta.id}`);
   });
 
+  it('says the search was partial when it could not check for the same record elsewhere', async () => {
+    const sql = getTestDb();
+    await createTestEntity({
+      name: 'Ines Marlowe',
+      entity_type: 'person',
+      organization_id: orgA.id,
+      created_by: user.id,
+    });
+    const rules = [{ fields: ['email'], normalizer: 'email', onMatch: 'review' }];
+    await sql`
+      UPDATE entity_types SET metadata_schema = ${sql.json({ 'x-lobu-resolution': { rules } })}
+      WHERE slug = 'person' AND organization_id = ${orgA.id}
+    `;
+    const run = () =>
+      search(
+        { query: 'Ines Marlowe', fuzzy: false, include_content: false },
+        {} as Env,
+        context({ grantedOrganizationIds: [orgA.id, orgB.id] })
+      );
+    expect((await run()).coverage?.status).toBe('complete');
+
+    // Only the same-record check reads this column; the search itself does not.
+    await sql`ALTER TABLE entity_identities RENAME COLUMN connection_id TO connection_id_unreadable`;
+    try {
+      const result = await run();
+      expect(result.matches.map((match) => match.name)).toEqual(['Ines Marlowe']);
+      expect(result.coverage?.status).toBe('partial');
+      expect(result.suggestion).toContain('partial results');
+      expectValidSearchResult(result);
+    } finally {
+      await sql`ALTER TABLE entity_identities RENAME COLUMN connection_id_unreadable TO connection_id`;
+    }
+  });
+
   it('calls an auto_link match the same record only when no declared unique key or scoped claim conflicts', async () => {
     const sql = getTestDb();
     const alpha = await createTestEntity({
