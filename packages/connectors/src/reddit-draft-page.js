@@ -20,14 +20,19 @@ export async function fillRedditComment(input, kit) {
         host.getAttribute("post-id") === postId &&
         host.getAttribute("parent-id") === commentId
     );
-  const openEditor = () => {
-    const editor = composer()?.querySelector(
-      'shreddit-composer [contenteditable="true"]'
-    );
-    return visible(editor) ? editor : null;
-  };
+  const openEditor = () =>
+    [
+      composer()?.querySelector('shreddit-composer [contenteditable="true"]'),
+      composer()
+        ?.querySelector("shreddit-simple-composer")
+        ?.shadowRoot?.querySelector("[contenteditable]"),
+    ].find(visible);
+  // Reddit's phone layout has a plain box around its editor, with the text in
+  // `value`.
+  const phoneBox = (editor) => editor.getRootNode().host;
   // One paragraph element per line; innerText would add layout breaks.
   const read = (editor) =>
+    phoneBox(editor)?.value ??
     [...editor.children].map((line) => line.textContent).join("\n");
 
   const comment = () =>
@@ -70,7 +75,9 @@ export async function fillRedditComment(input, kit) {
     if (read(editor) !== body)
       kit.fail("The comment box already has text in it; nothing was changed");
   } else {
-    kit.pasteDraftText(editor, body);
+    // The phone box ignores a paste event, and keeps typed line breaks.
+    if (phoneBox(editor)) kit.insertDraftText(editor, body);
+    else kit.pasteDraftText(editor, body);
     await kit.waitFor(() => read(editor) === body, 3000);
   }
   editor.scrollIntoView({ block: "center" });

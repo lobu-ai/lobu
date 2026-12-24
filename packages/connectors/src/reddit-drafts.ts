@@ -83,10 +83,13 @@ export async function prepareRedditComment(
             instruction:
               "Edit it, then click Comment yourself. Lobu did not submit it.",
             composerSelectors: [
+              "shreddit-composer",
+              "shreddit-simple-composer",
+            ].map((box) =>
               commentId
-                ? `comment-composer-host[parent-id="${commentId}"] shreddit-composer`
-                : "comment-composer-host:not([parent-id]) shreddit-composer",
-            ],
+                ? `comment-composer-host[parent-id="${commentId}"] ${box}`
+                : `comment-composer-host:not([parent-id]) ${box}`
+            ),
             // Reddit's elements show only the children they expect, so the note
             // goes before the outermost one around the box.
             hostSelectors: [
