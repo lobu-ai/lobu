@@ -392,6 +392,8 @@ describe('feed failure backoff + auto-pause (#2033)', () => {
     it.each([
       { errorCode: 'AUTH_MISSING', kind: 'user' },
       { errorCode: 'UPSTREAM_5XX', kind: 'dependency' },
+      { errorCode: 'VALIDATION', kind: 'system' },
+      { errorCode: 'NOT_FOUND', kind: 'system' },
     ])('counts a sync failed with $errorCode as $kind on the issue it already had', async ({ errorCode, kind }) => {
       const org = await createTestOrganization();
       const connId = await insertConnection(org.id);
@@ -402,7 +404,7 @@ describe('feed failure backoff + auto-pause (#2033)', () => {
       expect(untyped.issues).toEqual([expect.objectContaining({ error_kind: 'system' })]);
       expect(typed.issues).toEqual([
         expect.objectContaining({
-          source: 'sync_failure', run_id: typed.runId, error_kind: kind, sync_error_code: errorCode,
+          source: 'sync_failure', run_id: typed.runId, error_kind: kind,
           error_fingerprint: untyped.issues[0].error_fingerprint,
         }),
       ]);

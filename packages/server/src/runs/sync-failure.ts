@@ -58,11 +58,16 @@ function syncFailureError(failure: SyncFailure) {
 		exitReason === "timeout" || exitReason === "oom" || exitReason === "crash"
 			? classifyToolError({ exitReason })
 			: null;
+	const kind = classifyErrorKind(failure.errorCode, null);
 	return code
 		? { error: { name: "SyncFailed", message, code }, options: { scope } }
 		: {
 				error: { name: "SyncFailed", message },
-				options: { scope, kind: classifyErrorKind(failure.errorCode, null) },
+				// A sync has no caller: only a missing sign-in is the user's to fix.
+				options: {
+					scope,
+					kind: kind === "user" && failure.errorCode !== "AUTH_MISSING" ? "system" : kind,
+				},
 			};
 }
 
@@ -91,9 +96,6 @@ export function recordSyncFailure(failure: SyncFailure): void {
 			error_type: report.type,
 			error_kind: report.kind,
 			...(report.code ? { error_code: report.code } : {}),
-			// Not `error_code`: that field is the issue's code, and this one did
-			// not take part in the fingerprint.
-			...(failure.errorCode ? { sync_error_code: failure.errorCode } : {}),
 			source: "sync_failure",
 			organization_id: failure.organizationId,
 			run_id: failure.runId,
