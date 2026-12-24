@@ -340,17 +340,22 @@ describe('recall query budget', () => {
       // The search answered, so nothing threw to a span: the lost recall has
       // to reach the issue tracker as its own record. A statement timeout is
       // the database refusing the work, so it is a dependency failure.
+      // The entity lookup counts each match's events, so the lock stops it too
+      // and it is reported beside the lost recall.
       const recorded = issues();
-      expect(recorded).toHaveLength(1);
-      expect(recorded[0]).toMatchObject({
-        error_kind: 'dependency',
-        error_code: '57014',
-        organization_id: org.id,
-      });
-      // One issue however Postgres words it, for any query in any workspace:
-      // nothing that varies per occurrence is part of what gets hashed.
-      for (const varying of [timeout.message, 'budget probe', org.id, org.slug]) {
-        expect(recorded[0].error_grouping).not.toContain(varying);
+      expect(recorded).toHaveLength(2);
+      expect(new Set(recorded.map((record) => record.error_fingerprint)).size).toBe(2);
+      for (const record of recorded) {
+        expect(record).toMatchObject({
+          error_kind: 'dependency',
+          error_code: '57014',
+          organization_id: org.id,
+        });
+        // One issue however Postgres words it, for any query in any workspace:
+        // nothing that varies per occurrence is part of what gets hashed.
+        for (const varying of [timeout.message, 'budget probe', org.id, org.slug]) {
+          expect(record.error_grouping).not.toContain(varying);
+        }
       }
     },
     CANDIDATE_QUERY_TIMEOUT_MS * 5

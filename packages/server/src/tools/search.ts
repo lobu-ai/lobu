@@ -31,7 +31,7 @@ import { canSeeMemberEmail, canSeeMemberList, redactMemberEmail, resolveMemberSc
 import { type AuthzScope, authzScopeFromToolContext } from '../authz/scope';
 import { compileConnectionRowVisibility } from '../authz/connection-visibility';
 import { hasNoVisibleConnections } from '../utils/connections';
-import { getDb, pgBigintArray, pgTextArray } from '../db/client';
+import { type DbClient, getDb, pgBigintArray, pgTextArray } from '../db/client';
 import type { EntityResolutionRule } from '@lobu/core/contracts/tools/manage-entity-schema';
 import { assessIdentityGroups, normalizedResolutionRuleKeys, readEntityResolutionRules, type ResolutionIdentity } from '../entity-resolution/policy';
 import { loadLiveEntityIdentities } from '../entity-resolution/identities';
@@ -49,7 +49,7 @@ import {
   operationalTrailExclusionSql,
   RECALL_BOOKKEEPING_EXCLUSION_SQL,
 } from '../utils/content-search/sql-fragments';
-import { boundedQuery } from '../utils/bounded-read';
+import { boundedQuery, boundedRead, cancellable, readBoundsUntil } from '../utils/bounded-read';
 import { toNumberOrUndefined } from '../utils/content-search/types';
 import { CONTENT_RECALL_SNIPPET_CHARS } from '../utils/content-read-bounds';
 import { resolveBoundChannelRows, stripPlatformPrefix } from '../gateway/channels/bound-channels';
@@ -57,7 +57,7 @@ import { filterChannelsForRequester } from '../authz/channel-visibility';
 import { redactConnectionRows } from '../utils/connection-config-redaction';
 import { toVectorLiteral } from '../utils/entity-management';
 import { embeddableEventSql, generateQueryEmbedding, getConfiguredEmbeddingModel, needsEmbeddingSql } from '../utils/embeddings';
-import { ToolUserError } from '../utils/errors';
+import { ToolUserError, toolErrorHttpStatus } from '../utils/errors';
 import { raceAbort } from '../utils/race-abort';
 import logger from '../utils/logger';
 import { expandSearchQueries } from '../utils/query-expansion';
@@ -412,7 +412,7 @@ const QUERY_EMBEDDING_UNAVAILABLE_SUGGESTION =
   'Search returned partial results ranked on text only: the query embedding was unavailable, so semantic matches may be missing. Retry the search.';
 
 const PARTIAL_RECALL_SUGGESTION =
-  'Search returned partial results. Some memory matches may be missing. Retry the search.';
+  'Search returned partial results. Some memory or entity matches may be missing. Retry the search.';
 
 // Deliberately generic: every tenant-specific value (workspace, type slug)
 // reaches the client only through the structured coverage entries, never
@@ -470,8 +470,8 @@ interface WorkspaceSearchExecution {
   preventShardEmbeddingGeneration?: boolean;
   /** That attempt failed, so every shard recalls on text alone. */
   queryEmbeddingUnavailable?: boolean;
-  /** Public-catalog entity resolved once and formatted on the first shard. */
-  preResolvedEntity?: EntityQueryRow;
+  /** Public-catalog entity resolved once and read in full on the first shard. */
+  preResolvedEntity?: ResolvedEntity;
   /** Entity authorization shared with content-only shards. */
   authorizedEntityId?: number;
   coverageScope?: SearchCoverage['scope'];
@@ -486,6 +486,35 @@ function applyCoverageScope(
   }
   // Federated searches apply the list cap once across all workspaces.
   return execution.coverageScope === 'all_granted' ? result : withSourceEntityHandoff(result);
+}
+
+/**
+ * One search has one deadline, which every store and every workspace it reads
+ * shares. It stays below the 8 seconds a pre-turn recall waits
+ * (`MEMORY_TOOL_TIMEOUT_MS` in @lobu/plugin-memory), so a slow store costs the
+ * caller that store's matches and never the whole answer.
+ */
+const SEARCH_DEADLINE_MS = 7_000;
+/** Time to assemble what the stores returned by the deadline. */
+const SEARCH_ANSWER_GRACE_MS = 500;
+
+/** An entity's connections and children stop this much sooner, so its match still makes the deadline. */
+const ENTITY_DETAILS_MARGIN_MS = 250;
+
+/** How long one search may keep reading: until its caller leaves or its deadline passes. */
+type SearchLifetime = Pick<ToolContext, 'abortSignal' | 'deadlineAt'>;
+
+function searchReadBounds(ctx: SearchLifetime) {
+  return readBoundsUntil(ctx.deadlineAt ?? Date.now() + SEARCH_DEADLINE_MS, ctx.abortSignal);
+}
+
+function searchTimedOut(): ToolUserError {
+  const code = 'UPSTREAM_TIMEOUT';
+  return new ToolUserError(
+    'The search ran out of time before it could answer. Retry shortly.',
+    toolErrorHttpStatus(code),
+    code
+  );
 }
 
 const FEDERATED_SEARCH_CONCURRENCY = 4;
@@ -560,7 +589,8 @@ async function resolveFederatedTargets(
 
 async function sharedRecallEmbedding(
   args: SearchArgs,
-  env: Env
+  env: Env,
+  ctx: SearchLifetime
 ): Promise<{ embedding?: number[]; attempted: boolean }> {
   if (
     args.query_embedding?.length ||
@@ -574,7 +604,10 @@ async function sharedRecallEmbedding(
       attempted: false,
     };
   }
-  const embedding = await generateQueryEmbedding(args.query.trim(), env);
+  const embedding = await generateQueryEmbedding(args.query.trim(), env, {
+    signal: ctx.abortSignal,
+    deadlineAt: ctx.deadlineAt,
+  });
   return { ...(embedding ? { embedding } : {}), attempted: true };
 }
 
@@ -1249,8 +1282,11 @@ export function mergeFederatedSearchResults(
   callerMax?: ToolAccessLevel,
   /** Resolution inputs for the top match, its name tie, and sameKeyRecords. */
   resolutionInputs: ReadonlyMap<number, ResolutionInput> = new Map(),
-  /** Records elsewhere sharing a declared key with the top match (findSameKeyRecords). */
-  sameKeyRecords: readonly ResolutionRecord[] = [],
+  /**
+   * Records elsewhere sharing a declared key with the top match (findSameKeyRecords).
+   * Null when they could not be checked, which makes the coverage partial.
+   */
+  sameKeyRecords: readonly ResolutionRecord[] | null = [],
   /** No granted workspace holds a connection the caller can see (hasNoVisibleConnections). */
   noVisibleConnections = false
 ): UnifiedSearchResult {
@@ -1272,7 +1308,7 @@ export function mergeFederatedSearchResults(
   // A name tie is judged as a whole; otherwise only the top match's own
   // group matters. Either way a record found only by its declared key joins.
   const resolutionCandidates = deduplicateBy<ResolutionRecord>(
-    [...(ambiguousTop ? topNameMatches : top ? [top] : []), ...sameKeyRecords],
+    [...(ambiguousTop ? topNameMatches : top ? [top] : []), ...(sameKeyRecords ?? [])],
     (record) => String(record.id)
   );
   const groups = sameRecordGroups(resolutionCandidates, resolutionInputs).filter(
@@ -1359,9 +1395,10 @@ export function mergeFederatedSearchResults(
     }
     for (const message of conversationMessages) addReturned(message.workspace_slug);
   }
-  const status = workspaceCoverage.some((entry) => entry.status !== 'complete')
-    ? 'partial'
-    : 'complete';
+  const status =
+    sameKeyRecords === null || workspaceCoverage.some((entry) => entry.status !== 'complete')
+      ? 'partial'
+      : 'complete';
   const sourceEntityDiscovery = aggregateSourceEntityDiscovery(workspaceCoverage);
   const localSources = Array.from(
     new Set(workspaceCoverage.flatMap((entry) => entry.local_sources))
@@ -1529,13 +1566,15 @@ async function fetchContentSnippets(
   excludeOperationalTrail?: boolean,
   entityId?: number,
   signal?: AbortSignal,
-  federatedPhrase?: FederatedPhrase
+  federatedPhrase?: FederatedPhrase,
+  deadlineAt?: number
 ): Promise<{ snippets: ContentSnippet[]; queryEmbeddingUnavailable: boolean; partialRecall: boolean }> {
   const result = await searchContentByText(
     query,
     {
       organization_id: gate.organizationId,
       signal,
+      deadline_at: deadlineAt,
       federatedPhrase,
       ...(entityId != null && { entity_id: entityId }),
       ...(excludeWorkspaceAudit && { exclude_workspace_audit: true }),
@@ -1709,9 +1748,23 @@ async function fetchConversationSnippets(
   gate: AuthzScope,
   workspaceSlug: string,
   query: string,
-  limit: number
+  limit: number,
+  lifetime: SearchLifetime
 ): Promise<ConversationSnippet[]> {
-  const sql = getDb();
+  const bounds = searchReadBounds(lifetime);
+  return boundedRead(getDb(), bounds, (sql) =>
+    readConversationSnippets(sql, gate, workspaceSlug, query, limit, bounds.signal)
+  );
+}
+
+async function readConversationSnippets(
+  sql: DbClient,
+  gate: AuthzScope,
+  workspaceSlug: string,
+  query: string,
+  limit: number,
+  signal: AbortSignal
+): Promise<ConversationSnippet[]> {
   // The calling agent (the transcript tenant fence) MUST be present — the
   // conversation reader guards on it before calling, and we defend here too.
   if (!gate.agentId) return [];
@@ -1755,7 +1808,7 @@ async function fetchConversationSnippets(
     termFilter = i === 0 ? clause : sql`${termFilter} AND ${clause}`;
   });
 
-  const rows = (await sql`
+  const rows = (await cancellable(sql`
     SELECT cm.id, cm.platform, cm.channel_id, cm.thread_id, cm.author_name,
            cm.author_entity_id, cm.text, cm.occurred_at
     FROM channel_messages cm
@@ -1764,7 +1817,7 @@ async function fetchConversationSnippets(
       AND (${termFilter})
     ORDER BY cm.occurred_at DESC
     LIMIT ${limit}
-  `) as Array<{
+  `, signal)) as Array<{
     id: number | string;
     platform: string;
     channel_id: string;
@@ -1792,6 +1845,8 @@ export interface RecallContext {
   query: string | null;
   federatedPhrase?: FederatedPhrase;
   signal?: AbortSignal;
+  /** The search's deadline (epoch milliseconds), shared by every store. */
+  deadlineAt?: number;
   /** Memory-scope filter for events content — the caller-supplied agent_id arg.
    * This is a CONTENT filter (which agent's memory), NOT a gate field; the
    * tenant/principal/calling-agent identity travels on the {@link AuthzScope}. */
@@ -1831,10 +1886,10 @@ export interface RecallContext {
 
 const MAX_SOURCE_FEEDS_IN_COVERAGE = 10;
 
-async function discoverSourceFeeds(gate: AuthzScope, workspaceSlug: string) {
-  const sql = getDb();
+async function discoverSourceFeeds(gate: AuthzScope, workspaceSlug: string, lifetime: SearchLifetime) {
   const vis = compileConnectionRowVisibility(gate, 'c');
-  const rows = (await sql.unsafe(
+  const rows = (await boundedQuery(
+    getDb(),
     `SELECT f.id AS feed_id, f.feed_key, f.display_name,
             c.slug AS connection_slug, c.connector_key
      FROM feeds f
@@ -1868,7 +1923,8 @@ async function discoverSourceFeeds(gate: AuthzScope, workspaceSlug: string) {
        ${vis}
      ORDER BY f.id
      LIMIT ${MAX_SOURCE_FEEDS_IN_COVERAGE + 1}`,
-    [gate.organizationId]
+    [gate.organizationId],
+    searchReadBounds(lifetime)
   )) as unknown as Array<{
     feed_id: number;
     feed_key: string;
@@ -1911,7 +1967,8 @@ async function discoverSourceEntityTypes(
   gate: AuthzScope,
   workspaceSlug: string,
   readRestrictions: EntityReadRestrictions,
-  options: NonNullable<RecallContext['sourceEntityTypes']>
+  options: NonNullable<RecallContext['sourceEntityTypes']>,
+  signal?: AbortSignal
 ): Promise<SourceEntityTypeDiscovery> {
   const { entityType } = options;
   if (readRestrictions.some((rule) => rule.entity_id === null && rule.entity_type_slug === null)) {
@@ -1931,7 +1988,9 @@ async function discoverSourceEntityTypes(
     filters += ` AND et.slug = $${params.length}`;
   }
   const vis = compileConnectionRowVisibility(gate, 'c');
-  const query = getDb().unsafe<{ slug: string; name: string }>(
+  const budget = AbortSignal.timeout(SOURCE_ENTITY_DISCOVERY_BUDGET_MS);
+  const rows = await boundedQuery<{ slug: string; name: string }>(
+    getDb(),
     `SELECT et.slug, et.name
      FROM entity_types et
      WHERE et.organization_id = $1
@@ -1949,9 +2008,12 @@ async function discoverSourceEntityTypes(
        )
      ORDER BY et.id
      LIMIT ${MAX_SOURCE_ENTITY_TYPES_IN_COVERAGE + 1}`,
-    params
+    params,
+    {
+      signal: signal ? AbortSignal.any([signal, budget]) : budget,
+      statementTimeoutMs: SOURCE_ENTITY_DISCOVERY_BUDGET_MS,
+    }
   );
-  const rows = await raceAbort(query, AbortSignal.timeout(SOURCE_ENTITY_DISCOVERY_BUDGET_MS));
   return {
     types: rows.slice(0, MAX_SOURCE_ENTITY_TYPES_IN_COVERAGE).map((row) => ({
       workspace_slug: workspaceSlug,
@@ -2033,9 +2095,10 @@ function buildCoverage(
 async function coverageForLocalSources(
   gate: AuthzScope,
   workspaceSlug: string,
-  local_sources: SearchCoverage['local_sources']
+  local_sources: SearchCoverage['local_sources'],
+  lifetime: SearchLifetime
 ): Promise<SearchCoverage> {
-  const [discovered] = await Promise.allSettled([discoverSourceFeeds(gate, workspaceSlug)]);
+  const [discovered] = await Promise.allSettled([discoverSourceFeeds(gate, workspaceSlug, lifetime)]);
   return buildCoverage(workspaceSlug, local_sources, discovered);
 }
 
@@ -2120,7 +2183,7 @@ async function countSemanticPending(gate: AuthzScope, ctx: RecallContext): Promi
  */
 function reportLocalRecallFailure(
   gate: AuthzScope,
-  store: 'events' | 'conversation',
+  store: 'events' | 'conversation' | 'entities',
   reason: unknown
 ): void {
   const { name, code } = (reason ?? {}) as { name?: unknown; code?: unknown };
@@ -2143,6 +2206,11 @@ export async function gatherLocalRecall(
   // Transcript rows have no entity_ids, so an entity-scoped query cannot
   // truthfully include them. Treat `{ entity_id, query }` as conjunctive.
   const shouldSearchConversation = Boolean(ctx.query && gate.agentId && ctx.entityId == null);
+  const deadlineAt = ctx.deadlineAt ?? Date.now() + SEARCH_DEADLINE_MS;
+  const lifetime: SearchLifetime = { abortSignal: ctx.signal, deadlineAt };
+  // The bounded reads stop themselves. This also releases an arm that is held
+  // up by one of its small unbounded lookups.
+  const { signal } = searchReadBounds(lifetime);
   const contentPromise = fetchContentSnippets(
     gate,
     ctx.workspaceSlug,
@@ -2157,20 +2225,21 @@ export async function gatherLocalRecall(
     ctx.excludeOperationalTrail,
     ctx.entityId,
     ctx.signal,
-    ctx.federatedPhrase
+    ctx.federatedPhrase,
+    deadlineAt
   );
   const conversationPromise = shouldSearchConversation
-    ? fetchConversationSnippets(gate, ctx.workspaceSlug, ctx.query as string, ctx.contentLimit)
+    ? fetchConversationSnippets(gate, ctx.workspaceSlug, ctx.query as string, ctx.contentLimit, lifetime)
     : Promise.resolve(null);
-  const coveragePromise = discoverSourceFeeds(gate, ctx.workspaceSlug);
+  const coveragePromise = discoverSourceFeeds(gate, ctx.workspaceSlug, lifetime);
   // Entity-scoped recall is an id read: it names no live type to hand off.
   const sourceEntityTypesPromise =
     ctx.sourceEntityTypes && ctx.entityId == null
-      ? discoverSourceEntityTypes(gate, ctx.workspaceSlug, ctx.readRestrictions, ctx.sourceEntityTypes)
+      ? discoverSourceEntityTypes(gate, ctx.workspaceSlug, ctx.readRestrictions, ctx.sourceEntityTypes, ctx.signal)
       : null;
   const [contentResult, conversationResult, sourceFeedsResult, sourceEntityTypesResult, semanticPending] =
     await Promise.allSettled([
-      contentPromise,
+      raceAbort(contentPromise, signal),
       conversationPromise,
       coveragePromise,
       sourceEntityTypesPromise,
@@ -2226,10 +2295,70 @@ function requireSearchSubject(args: SearchArgs): void {
   }
 }
 
+/** What the entity lookup answered. `partial` means a part of it could not be read. */
+interface EntityLookup {
+  result: UnifiedSearchResult | null;
+  partial: boolean;
+}
+
+/**
+ * Settle the entity lookup beside recall, like any other local store. A failed
+ * or late lookup leaves what recall found and marks its coverage partial. When
+ * entities were the only store asked, its failure is the answer.
+ */
+async function settleEntityLookup(
+  ctx: ToolContext,
+  gate: AuthzScope,
+  workspaceSlug: string,
+  lookup: Promise<EntityLookup>,
+  recalling: Promise<Partial<UnifiedSearchResult>>
+): Promise<{ entities: UnifiedSearchResult | null; recall: Partial<UnifiedSearchResult> }> {
+  const [found, recalled] = await Promise.allSettled([
+    raceAbort(lookup, searchReadBounds(ctx).signal),
+    recalling,
+  ]);
+  ctx.abortSignal?.throwIfAborted();
+  if (recalled.status === 'rejected') throw recalled.reason;
+  const recall = recalled.value;
+  if (found.status === 'rejected') {
+    if (!recall.coverage) throw found.reason;
+    reportLocalRecallFailure(gate, 'entities', found.reason);
+  }
+  const { result, partial } =
+    found.status === 'fulfilled' ? found.value : { result: null, partial: true };
+  if (partial) {
+    const coverage =
+      recall.coverage ?? (await coverageForLocalSources(gate, workspaceSlug, [], ctx));
+    recall.coverage = { ...coverage, status: 'partial' };
+  }
+  return { entities: result, recall };
+}
+
 async function searchImpl(
   args: SearchArgs,
   env: Env,
   ctx: AccountToolContext
+): Promise<UnifiedSearchResult> {
+  const deadlineAt = Math.min(
+    ctx.deadlineAt ?? Number.POSITIVE_INFINITY,
+    Date.now() + SEARCH_DEADLINE_MS
+  );
+  // Every store answers or gives up by the deadline. This releases the caller
+  // when a read before or after them (grants, guardrails, read policy) hangs.
+  const { signal } = readBoundsUntil(deadlineAt + SEARCH_ANSWER_GRACE_MS, ctx.abortSignal);
+  try {
+    return await raceAbort(searchBeforeDeadline(args, env, { ...ctx, deadlineAt }), signal);
+  } catch (error) {
+    ctx.abortSignal?.throwIfAborted();
+    if (error instanceof DOMException && error.name === 'TimeoutError') throw searchTimedOut();
+    throw error;
+  }
+}
+
+async function searchBeforeDeadline(
+  args: SearchArgs,
+  env: Env,
+  ctx: AccountToolContext & { deadlineAt: number }
 ): Promise<UnifiedSearchResult> {
   // Federation is deliberately narrower than "OAuth can address another
   // org". Only a DIRECT search call on bare `/mcp` receives this bit from the
@@ -2279,7 +2408,7 @@ async function searchImpl(
       enforceInboundPreToolGuardrails({ ...ctx, organizationId: target.id, memberRole: target.role })
     )
   );
-  const sharedEmbedding = await sharedRecallEmbedding(args, env);
+  const sharedEmbedding = await sharedRecallEmbedding(args, env, ctx);
 
   // A narrowed direct search is still routed through the grant resolver, but
   // does not need aggregation. This preserves the mature single-workspace
@@ -2313,13 +2442,7 @@ async function searchImpl(
   // that already-authorized id without repeatedly querying the public catalog.
   const publicEntity =
     args.entity_id && (args.include_public_catalogs ?? true)
-      ? await fetchPublicEntityById(
-          args.entity_id,
-          authzScopeFromToolContext({
-            organizationId: targets[0].id,
-            userId: ctx.userId,
-          })
-        )
+      ? await resolveEntityById(args.entity_id, null, true, [], ctx)
       : null;
 
   // Short, common literals are likely to fill the shared window. Keep those
@@ -2331,8 +2454,10 @@ async function searchImpl(
   const settled = await settleWithConcurrency(
     targets,
     FEDERATED_SEARCH_CONCURRENCY,
-    async (target, index) =>
-      searchWorkspaceImpl(
+    async (target, index) => {
+      // Too late to read anything: report the workspace as not searched.
+      if (Date.now() >= ctx.deadlineAt) throw searchTimedOut();
+      return searchWorkspaceImpl(
         {
           ...args,
           // Public catalogs are global reference data. Query them on exactly
@@ -2361,7 +2486,8 @@ async function searchImpl(
           ...(publicEntity ? { authorizedEntityId: args.entity_id } : {}),
           coverageScope: 'all_granted',
         }
-      )
+      );
+    }
   );
   ctx.abortSignal?.throwIfAborted();
 
@@ -2382,7 +2508,46 @@ async function searchImpl(
   }
   const ranked = rankFederatedMatches(fulfilledShards(settled));
   const tie = crossWorkspaceTopTie(ranked);
-  const top = ranked[0];
+  // Same-record guidance describes the matches; without it they still stand.
+  const { resolutionInputs, sameKeyRecords } = await raceAbort(
+    loadSameRecordEvidence(ranked[0], tie, targets, ctx),
+    searchReadBounds(ctx).signal
+  ).catch((error: unknown) => {
+    ctx.abortSignal?.throwIfAborted();
+    logger.warn({ err: getErrorMessage(error) }, '[search] same-record guidance unavailable');
+    return { resolutionInputs: undefined, sameKeyRecords: null };
+  });
+  // Probe only when every shard came back empty and complete; any hit makes the
+  // first-source guidance moot, and a partial search says to retry instead.
+  const noVisibleConnections =
+    settled.every(
+      (item) =>
+        item.status === 'fulfilled' &&
+        !hasSearchHits(item.value) &&
+        item.value.coverage?.status !== 'partial'
+    ) &&
+    (await hasNoVisibleConnections(
+      authzScopeFromToolContext({ ...ctx, organizationId: targets[0].id }),
+      targets.map((target) => target.id)
+    ));
+  return mergeFederatedSearchResults(
+    args,
+    targets,
+    settled,
+    guidanceAccessTier(ctx, highestGrantedRole(targets)),
+    resolutionInputs,
+    sameKeyRecords,
+    noVisibleConnections
+  );
+}
+
+/** What the merge needs to name records that are the same across workspaces. */
+async function loadSameRecordEvidence(
+  top: Entity | undefined,
+  tie: readonly Entity[],
+  targets: readonly GrantedMemberWorkspace[],
+  ctx: AccountToolContext
+): Promise<{ resolutionInputs: Map<number, ResolutionInput>; sameKeyRecords: ResolutionRecord[] }> {
   const resolutionInputs = await loadResolutionInputs(
     [...new Set([...(top ? [top.id] : []), ...tie.map((match) => match.id)])]
   );
@@ -2395,23 +2560,7 @@ async function searchImpl(
   const keyedInputs = await loadResolutionInputs(
     sameKeyRecords.map((record) => record.id).filter((id) => !resolutionInputs.has(id))
   );
-  // Probe only when every shard came back empty; any hit makes the
-  // first-source guidance moot.
-  const noVisibleConnections =
-    !fulfilledShards(settled).some(hasSearchHits) &&
-    (await hasNoVisibleConnections(
-      authzScopeFromToolContext({ ...ctx, organizationId: targets[0].id }),
-      targets.map((target) => target.id)
-    ));
-  return mergeFederatedSearchResults(
-    args,
-    targets,
-    settled,
-    guidanceAccessTier(ctx, highestGrantedRole(targets)),
-    new Map([...resolutionInputs, ...keyedInputs]),
-    sameKeyRecords,
-    noVisibleConnections
-  );
+  return { resolutionInputs: new Map([...resolutionInputs, ...keyedInputs]), sameKeyRecords };
 }
 
 /**
@@ -2469,7 +2618,10 @@ async function searchWorkspaceImpl(
 
   requireSearchSubject(args);
 
-  const readRestrictions = await entityReadRestrictions(getDb(), ctx);
+  const readRestrictions = await raceAbort(
+    entityReadRestrictions(getDb(), ctx),
+    searchReadBounds(ctx).signal
+  );
 
   // Type-scoped search: fail closed before querying when the agent can't read that type.
   if (args.entity_type) {
@@ -2497,7 +2649,7 @@ async function searchWorkspaceImpl(
   if (exactContent) {
     const result = title && !exactContent.title ? { ...exactContent, title } : exactContent;
     const withCoverage = withRecall(result, {
-      coverage: await coverageForLocalSources(connectionScope, workspaceSlug, ['events']),
+      coverage: await coverageForLocalSources(connectionScope, workspaceSlug, ['events'], ctx),
     });
     if (withCoverage.coverage) {
       withCoverage.coverage.scope = execution.coverageScope ?? 'current_workspace';
@@ -2517,7 +2669,7 @@ async function searchWorkspaceImpl(
     });
     return applyCoverageScope(
       withRecall(result, {
-        coverage: await coverageForLocalSources(connectionScope, workspaceSlug, ['events']),
+        coverage: await coverageForLocalSources(connectionScope, workspaceSlug, ['events'], ctx),
       }),
       execution
     );
@@ -2542,6 +2694,7 @@ async function searchWorkspaceImpl(
       ? gatherLocalRecall(connectionScope, {
           query: args.query ?? null,
           signal: ctx.abortSignal,
+          deadlineAt: ctx.deadlineAt,
           federatedPhrase: execution.federatedPhrase,
           contentAgentId: agentIdScope,
           contentLimit,
@@ -2575,14 +2728,16 @@ async function searchWorkspaceImpl(
   if (args.entity_id) {
     // Resolve and authorize the entity BEFORE starting recall. Starting an
     // org-wide recall in parallel here used to return unrelated content even
-    // when the requested entity was absent/inaccessible.
+    // when the requested entity was absent/inaccessible. Only this keyed read
+    // comes first: the entity's activity counts can be slow, so they load
+    // beside recall.
     const entity =
-      (await fetchEntityById(
+      (await resolveEntityById(
         args.entity_id,
-        env,
-        connectionScope,
+        ctx.organizationId,
         args.include_public_catalogs ?? true,
-        readRestrictions
+        readRestrictions,
+        ctx
       )) ?? execution.preResolvedEntity ?? null;
     if (entity) {
       // $member entities follow the manage_entity read policy, not the agent
@@ -2606,9 +2761,25 @@ async function searchWorkspaceImpl(
           suggestion: `Entity with ID ${args.entity_id} is not readable under this agent's entity read policy`,
         });
       }
-      const recall = await recallFor(args.entity_id);
+      const lookupEntity = async (): Promise<EntityLookup> =>
+        formatEntityResult(
+          await fetchEntityById(entity, connectionScope, readRestrictions, ctx),
+          args, ctx, connectionScope, readRestrictions
+        );
+      const { entities, recall } = await settleEntityLookup(
+        ctx, connectionScope, workspaceSlug, lookupEntity(), recallFor(args.entity_id)
+      );
       return applyCoverageScope(
-        withRecall(await formatEntityResult(readable, args, ctx, connectionScope, readRestrictions), recall),
+        withRecall(
+          // The entity exists; reading it in full failed or ran out of time.
+          entities ??
+            emptyResult({
+              ...(title ? { title } : {}),
+              entity_type: entity.entity_type,
+              discovery_status: 'complete',
+            }),
+          recall
+        ),
         execution
       );
     }
@@ -2648,28 +2819,27 @@ async function searchWorkspaceImpl(
     `[search] Querying entities for "${query ?? '(vector)'}" (entity_type=${args.entity_type}, fuzzy=${args.fuzzy}, has_embedding=${!!args.query_embedding})`
   );
 
-  // Matching a member on an email the response redacts confirms that email, so
-  // callers who cannot read member emails match members by name only.
-  const hiddenMemberEmailField = canSeeMemberEmail(memberReadRole(ctx))
-    ? null
-    : resolveMemberSchemaFieldsFromSchema(
-        args.metadata_filter ? await loadMemberMetadataSchema(ctx.organizationId) : null
-      ).emailField;
+  const lookupEntities = async (): Promise<EntityLookup> => {
+    // Matching a member on an email the response redacts confirms that email, so
+    // callers who cannot read member emails match members by name only.
+    const hiddenMemberEmailField = canSeeMemberEmail(memberReadRole(ctx))
+      ? null
+      : resolveMemberSchemaFieldsFromSchema(
+          args.metadata_filter ? await loadMemberMetadataSchema(ctx.organizationId) : null
+        ).emailField;
+    const rows = await queryEntities(
+      query, args, env, connectionScope, readRestrictions, hiddenMemberEmailField, ctx
+    );
+    const readable = await filterEntitiesByReadPolicy(ctx, [...rows], readRestrictions);
+    return readable.length > 0
+      ? formatEntityResult(readable, args, ctx, connectionScope, readRestrictions)
+      : { result: null, partial: false };
+  };
 
-  const [results, recall] = await Promise.all([
-    queryEntities(query, args, env, connectionScope, readRestrictions, hiddenMemberEmailField),
-    recallFor(),
-  ]);
-
-  if (results.length > 0) {
-    const readable = await filterEntitiesByReadPolicy(ctx, [...results], readRestrictions);
-    if (readable.length > 0) {
-      return applyCoverageScope(
-        withRecall(await formatEntityResult(readable, args, ctx, connectionScope, readRestrictions), recall),
-        execution
-      );
-    }
-  }
+  const { entities, recall } = await settleEntityLookup(
+    ctx, connectionScope, workspaceSlug, lookupEntities(), recallFor()
+  );
+  if (entities) return applyCoverageScope(withRecall(entities, recall), execution);
 
   // ========================================
   // NOT FOUND (or recall-only hit)
@@ -2694,6 +2864,7 @@ async function searchWorkspaceImpl(
         recall.coverage,
         guidanceAccessTier(ctx),
         execution.coverageScope !== 'all_granted' &&
+          recall.coverage?.status !== 'partial' &&
           (await hasNoVisibleConnections(connectionScope, [ctx.organizationId]))
       );
 
@@ -2790,8 +2961,8 @@ async function queryEntities(
   scope: AuthzScope,
   readRestrictions: EntityReadRestrictions,
   hiddenMemberEmailField: string | null,
+  lifetime: SearchLifetime,
 ) {
-  const sql = getDb();
   const fuzzyEnabled = args.fuzzy ?? true;
   const embedding = args.query_embedding;
   const hasEmbedding = !!embedding?.length;
@@ -3019,13 +3190,15 @@ async function queryEntities(
        ) winner
        CROSS JOIN LATERAL unnest(winner.ids, winner.scores) AS hit(id, match_score)`
     : rankedPage;
-  const rows = await sql.unsafe<EntityQueryRow>(
+  const rows = await boundedQuery<EntityQueryRow>(
+    getDb(),
     `WITH page AS (${page})
     SELECT ${entitySelectColumns(orgParamIdx, scope, visibility.sql, childReadPredicate)}, page.match_score,
       '${matchReason}' AS match_reason, page.vector_similarity
     ${entityJoinsSql(parentReadPredicate)} JOIN page ON page.id = e.id
     ORDER BY (e.organization_id = $${orgParamIdx}) DESC, page.match_score DESC, e.id ASC`,
-    params
+    params,
+    searchReadBounds(lifetime)
   );
 
   await attachOrganizationSlugs(rows);
@@ -3033,61 +3206,70 @@ async function queryEntities(
   return rows;
 }
 
-async function fetchEntityById(
-  entityId: number,
-  _env: Env,
-  scope: AuthzScope,
-  includePublic: boolean,
-  readRestrictions: EntityReadRestrictions,
-) {
-  const sql = getDb();
+/** Who an entity id names, before anything about its activity is read. */
+type ResolvedEntity = Pick<EntityQueryRow, 'id' | 'organization_id' | 'entity_type'>;
 
-  // Caller's org or any visibility=public catalog. Lets entity_id lookup find
-  // canonical entities (HMRC, banks) the agent has discovered via search.
-  // Operational counts are gated on caller org; connection counts also use
-  // the caller's row-visibility predicate.
-  const visibility = buildConnectionVisibilityClause({
-    organizationId: scope.organizationId, userId: scope.principal, personalMemoryPrincipal: scope.personalMemoryPrincipal, baseParamIndex: 4,
-  }, 'ev');
-  const params: unknown[] = [entityId, scope.organizationId, includePublic, ...visibility.params];
-  const readPredicate = entityReadPolicySql(readRestrictions, 'e', params);
-  const parentReadPredicate = entityReadPolicySql(readRestrictions, 'pe', params);
-  const childReadPredicate = entityReadPolicySql(readRestrictions, 'c', params);
-  const result = await sql.unsafe<EntityQueryRow>(
-    `SELECT ${entitySelectColumns(2, scope, visibility.sql, childReadPredicate)}
-    ${entityJoinsSql(parentReadPredicate)}
+/** `$1` = entity id, `$2` = the caller's organization, `$3` = whether public catalogs count. */
+const readableEntityByIdSql = (readPredicate: string) => `
     LEFT JOIN organization eo ON eo.id = e.organization_id
     WHERE e.id = $1
       AND (e.organization_id = $2 OR ($3::boolean AND eo.visibility = 'public'))
-      AND e.deleted_at IS NULL AND ${readPredicate}`,
-    params
+      AND e.deleted_at IS NULL AND ${readPredicate}`;
+
+/**
+ * Resolve an entity id in the caller's org or any visibility=public catalog, or
+ * in public catalogs alone when `organizationId` is null. Lets entity_id lookup
+ * find canonical entities (HMRC, banks) the agent has discovered via search.
+ */
+async function resolveEntityById(
+  entityId: number,
+  organizationId: string | null,
+  includePublic: boolean,
+  readRestrictions: EntityReadRestrictions,
+  lifetime: SearchLifetime,
+): Promise<ResolvedEntity | null> {
+  const params: unknown[] = [entityId, organizationId, includePublic];
+  const readPredicate = entityReadPolicySql(readRestrictions, 'e', params);
+  const rows = await boundedQuery<ResolvedEntity>(
+    getDb(),
+    `SELECT e.id, e.organization_id, et.slug AS entity_type
+    FROM entities e
+    JOIN entity_types et ON et.id = e.entity_type_id
+    ${readableEntityByIdSql(readPredicate)}`,
+    params,
+    searchReadBounds(lifetime)
   );
-
-  if (result.length === 0) return null;
-
-  await attachOrganizationSlugs(result);
-  return result[0];
+  return rows[0] ?? null;
 }
 
-async function fetchPublicEntityById(
-  entityId: number,
-  scope: AuthzScope
-): Promise<EntityQueryRow | null> {
+/**
+ * Read a resolved entity in full. Operational counts are gated on caller org;
+ * connection counts also use the caller's row-visibility predicate.
+ */
+async function fetchEntityById(
+  entity: ResolvedEntity,
+  scope: AuthzScope,
+  readRestrictions: EntityReadRestrictions,
+  lifetime: SearchLifetime,
+): Promise<EntityQueryRow[]> {
   const visibility = buildConnectionVisibilityClause({
-    organizationId: scope.organizationId, userId: scope.principal, personalMemoryPrincipal: scope.personalMemoryPrincipal, baseParamIndex: 3,
+    organizationId: scope.organizationId, userId: scope.principal, personalMemoryPrincipal: scope.personalMemoryPrincipal, baseParamIndex: 4,
   }, 'ev');
-  const result = await getDb().unsafe<EntityQueryRow>(
-    `SELECT ${entitySelectColumns(1, scope, visibility.sql)}
-    ${entityJoinsSql()}
-    JOIN organization eo ON eo.id = e.organization_id
-    WHERE e.id = $2
-      AND eo.visibility = 'public'
-      AND e.deleted_at IS NULL`,
-    [scope.organizationId, entityId, ...visibility.params]
+  const isPublic = entity.organization_id !== scope.organizationId;
+  const params: unknown[] = [entity.id, scope.organizationId, isPublic, ...visibility.params];
+  const readPredicate = entityReadPolicySql(readRestrictions, 'e', params);
+  const parentReadPredicate = entityReadPolicySql(readRestrictions, 'pe', params);
+  const childReadPredicate = entityReadPolicySql(readRestrictions, 'c', params);
+  const rows = await boundedQuery<EntityQueryRow>(
+    getDb(),
+    `SELECT ${entitySelectColumns(2, scope, visibility.sql, childReadPredicate)}
+    ${entityJoinsSql(parentReadPredicate)}
+    ${readableEntityByIdSql(readPredicate)}`,
+    params,
+    searchReadBounds(lifetime)
   );
-  if (result.length === 0) return null;
-  await attachOrganizationSlugs(result);
-  return result[0];
+  await attachOrganizationSlugs(rows);
+  return rows;
 }
 
 // ============================================
@@ -3113,7 +3295,7 @@ async function formatEntityResult(
   ctx: ToolContext,
   connectionScope: AuthzScope,
   readRestrictions: EntityReadRestrictions,
-): Promise<UnifiedSearchResult> {
+): Promise<EntityLookup> {
   const title = args.title?.trim() || undefined;
   // $member read policy mirrors manage_entity list/get: callers who are not
   // members of the row's workspace never see member entities (this closed an
@@ -3142,7 +3324,10 @@ async function formatEntityResult(
   }
   const identifiedRows = await filterEntityReadRows(getDb(), await attachEntityIdentities(getDb(), visibleRows), readRestrictions);
   if (identifiedRows.length === 0) {
-    return emptyResult({ ...(title ? { title } : {}), entity_type: args.entity_type || null });
+    return {
+      result: emptyResult({ ...(title ? { title } : {}), entity_type: args.entity_type || null }),
+      partial: false,
+    };
   }
   // Map rows to unified Entity format (all fields, nulls where not applicable)
   const matches: Entity[] = identifiedRows.map((row) => ({
@@ -3182,29 +3367,34 @@ async function formatEntityResult(
   // (display_name, config, feed entity names). Connections are per-tenant
   // operational data, never canonical, so skip them entirely for cross-org
   // public results.
-  let connections: ConnectionInfo[] | undefined;
   const primaryIsCallerOrg = String(primaryRow.organization_id) === ctx.organizationId;
-  if ((args.include_connections ?? true) && primaryIsCallerOrg) {
-    connections = await fetchConnectionsForEntity(
-      primaryEntity.id,
-      primaryEntity.workspace_slug ?? primaryEntity.organization_slug ?? '',
-      connectionScope
-    );
-  }
+  const detailsLifetime: SearchLifetime = {
+    abortSignal: ctx.abortSignal,
+    deadlineAt: (ctx.deadlineAt ?? Date.now() + SEARCH_DEADLINE_MS) - ENTITY_DETAILS_MARGIN_MS,
+  };
+  const loadConnections = async (): Promise<ConnectionInfo[] | undefined> =>
+    (args.include_connections ?? true) && primaryIsCallerOrg
+      ? fetchConnectionsForEntity(
+          primaryEntity.id,
+          primaryEntity.workspace_slug ?? primaryEntity.organization_slug ?? '',
+          connectionScope,
+          detailsLifetime
+        )
+      : undefined;
 
   // Fetch children for root entities (no parent). Children are scoped to
   // the primary's own org — preserves the parent-org boundary and stops
   // tenant-private "child of HMRC"-style rows from leaking when the primary
   // is a cross-org public entity. content_count is zeroed for cross-org
   // primaries to match the same invariant the parent's stats follow.
-  let children: UnifiedSearchResult['children'];
-  if (isRootEntity) {
+  const loadChildren = async (): Promise<UnifiedSearchResult['children']> => {
+    if (!isRootEntity) return undefined;
     const childVisibility = buildConnectionVisibilityClause({
       organizationId: connectionScope.organizationId, userId: connectionScope.principal, personalMemoryPrincipal: connectionScope.personalMemoryPrincipal, baseParamIndex: 4,
     }, 'ev');
     const childParams: unknown[] = [primaryIsCallerOrg, primaryEntity.id, primaryRow.organization_id, ...childVisibility.params];
     const childReadPredicate = entityReadPolicySql(readRestrictions, 'e', childParams);
-    const childRows = await getDb().unsafe<ChildEntityRow>(`
+    const childRows = await boundedQuery<ChildEntityRow>(getDb(), `
       SELECT
         e.id,
         e.name,
@@ -3226,8 +3416,8 @@ async function formatEntityResult(
         AND e.organization_id = $3 AND ${childReadPredicate}
       ORDER BY e.created_at DESC
       LIMIT ${MAX_CHILDREN}
-    `, childParams);
-    children = childRows.map((row) => ({
+    `, childParams, searchReadBounds(detailsLifetime));
+    return childRows.map((row) => ({
       id: Number(row.id),
       name: row.name,
       type: row.entity_type,
@@ -3236,7 +3426,23 @@ async function formatEntityResult(
       workspace_slug:
         primaryEntity.workspace_slug ?? primaryEntity.organization_slug ?? '',
     }));
+  };
+
+  // The match stands without its connections or children: a failed or late
+  // read of either leaves that list out and marks the answer partial.
+  const { signal } = searchReadBounds(detailsLifetime);
+  const details = await Promise.allSettled([
+    raceAbort(loadConnections(), signal),
+    raceAbort(loadChildren(), signal),
+  ]);
+  ctx.abortSignal?.throwIfAborted();
+  for (const detail of details) {
+    if (detail.status === 'rejected') {
+      reportLocalRecallFailure(connectionScope, 'entities', detail.reason);
+    }
   }
+  const connections = details[0].status === 'fulfilled' ? details[0].value : undefined;
+  const children = details[1].status === 'fulfilled' ? details[1].value : undefined;
 
   // Generate helpful suggestion based on connection status. Source setup is
   // admin-tier (`feeds.create`) and belongs to the entity's own workspace, so
@@ -3280,19 +3486,22 @@ async function formatEntityResult(
   }
 
   return {
-    ...(title ? { title } : {}),
-    entity_type: entityType,
-    entity: primaryEntity,
-    matches,
-    connections,
-    children,
-    discovery_status: 'complete',
-    suggestion,
-    view_url: viewUrl,
-    metadata: {
-      total_matches: matches.length,
-      page_size: matches.length,
+    result: {
+      ...(title ? { title } : {}),
+      entity_type: entityType,
+      entity: primaryEntity,
+      matches,
+      connections,
+      children,
+      discovery_status: 'complete',
+      suggestion,
+      view_url: viewUrl,
+      metadata: {
+        total_matches: matches.length,
+        page_size: matches.length,
+      },
     },
+    partial: details.some((detail) => detail.status === 'rejected'),
   };
 }
 
@@ -3305,10 +3514,11 @@ async function formatEntityResult(
 async function fetchConnectionsForEntity(
   entityId: number,
   workspaceSlug: string,
-  scope: AuthzScope
+  scope: AuthzScope,
+  lifetime: SearchLifetime
 ): Promise<ConnectionInfo[]> {
-  const sql = getDb();
-  const result = await sql`
+  const bounds = searchReadBounds(lifetime);
+  const result = await boundedRead(getDb(), bounds, (sql) => cancellable(sql`
     SELECT
       c.id as connection_id,
       c.connector_key,
@@ -3339,7 +3549,7 @@ async function fetchConnectionsForEntity(
       END,
       c.created_at DESC
     LIMIT 20
-  `;
+  `, bounds.signal));
 
   const redacted = (await redactConnectionRows(
     scope.organizationId,
