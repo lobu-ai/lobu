@@ -344,15 +344,6 @@ export class OAuthProvider {
       if (rotationAge === null && (current.revoked_at || !current.unexpired)) {
         return invalidGrant(current.revoked_at ? 'refresh_token_revoked' : 'refresh_token_expired');
       }
-      if (current.resource && params.resource !== current.resource) {
-        return createOAuthError(
-          'invalid_grant',
-          'Refresh request resource must match the original resource. The refresh token is ' +
-            'still valid: retry with the exact resource used at sign-in',
-          { reason: 'resource_mismatch', userId: current.user_id }
-        );
-      }
-      const resource = current.resource || params.resource || null;
       if (rotationAge !== null && rotationAge >= PUBLIC_REFRESH_RETRY_SECONDS) {
         logger.info({
           event: 'oauth.refresh.reuse_observed',
@@ -362,6 +353,15 @@ export class OAuthProvider {
         }, 'OAuth public refresh token reused after retry window');
         return invalidGrant('refresh_token_replaced');
       }
+      if (current.resource && params.resource !== current.resource) {
+        return createOAuthError(
+          'invalid_grant',
+          'Refresh request resource must match the original resource. The refresh token is ' +
+            'still valid: retry with the exact resource used at sign-in',
+          { reason: 'resource_mismatch', userId: current.user_id }
+        );
+      }
+      const resource = current.resource || params.resource || null;
 
       const grantedOrganizationIds = normalizeStoredGrantedOrganizationIds(
         current.granted_organization_ids

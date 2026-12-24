@@ -61,7 +61,8 @@ export function recordAuthRejection(
       reason,
       userId: token?.userId ?? null,
       clientId: token?.clientId ?? null,
-      tokenResource: token?.resource ?? null,
+      // Not `tokenResource`: the log scrubber redacts any key that names a token.
+      boundResource: token?.resource ?? null,
       requestedResource: getMcpResourceForRequest(publicMcpRequestUrl(request)),
       userAgent: request.headers.get('user-agent')?.slice(0, 200) ?? null,
     },

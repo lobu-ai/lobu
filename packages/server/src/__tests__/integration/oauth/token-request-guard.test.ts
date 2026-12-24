@@ -6,10 +6,10 @@ import { oauthRoutes } from '../../../auth/oauth/routes';
 import { hashToken } from '../../../auth/oauth/utils';
 import { pgTextArray } from '../../../db/client';
 import type { Env } from '../../../index';
-import logger from '../../../utils/logger';
 import { resetRateLimiterForTests } from '../../../utils/rate-limiter';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
+import { captureLogEvents } from '../../setup/test-helpers';
 import {
   addUserToOrganization,
   createTestOrganization,
@@ -278,26 +278,17 @@ describe('OAuth token request guards', () => {
   });
 
   describe('refused token requests', () => {
-    const rejections = (spy: ReturnType<typeof vi.spyOn>) =>
-      spy.mock.calls
-        .map(([record]) => record as Record<string, unknown>)
-        .filter((record) => record?.event === 'oauth.token.rejected');
-
     async function refuse(
       params: Record<string, string>,
       headers: Record<string, string> = {}
     ) {
-      const spy = vi.spyOn(logger, 'info');
-      try {
-        const response = await post(appForPeer(), TOKEN_PATHS[0], JSON.stringify(params), headers);
-        return {
-          status: response.status,
-          body: await response.json() as Record<string, unknown>,
-          logs: rejections(spy),
-        };
-      } finally {
-        spy.mockRestore();
-      }
+      const { result: response, logs } = await captureLogEvents('oauth.token.rejected', () =>
+        post(appForPeer(), TOKEN_PATHS[0], JSON.stringify(params), headers));
+      return {
+        status: response.status,
+        body: await response.json() as Record<string, unknown>,
+        logs,
+      };
     }
 
     it('tells a replaced refresh token apart from an unknown, expired or revoked one', async () => {
@@ -314,7 +305,10 @@ describe('OAuth token request guards', () => {
       const future = new Date(Date.now() + 3_600_000).toISOString();
 
       await setRow(past, past, future);
+      await sql`UPDATE oauth_tokens SET resource = 'https://app.example/mcp' WHERE id = 'token-guard-refresh-row'`;
+      // Without the bound resource too: a replaced token is never called still valid.
       const replaced = await refuse(params);
+      await sql`UPDATE oauth_tokens SET resource = NULL WHERE id = 'token-guard-refresh-row'`;
       await setRow(past, null, future);
       const revoked = await refuse(params);
       await setRow(null, null, past);

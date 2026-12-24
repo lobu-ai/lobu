@@ -953,7 +953,6 @@ function buildSessionNotFoundResponse(
     {
       event: 'mcp.session.not_found',
       reason,
-      sessionId: req.headers.get('mcp-session-id')?.slice(0, 64) ?? null,
       userAgent: req.headers.get('user-agent')?.slice(0, 200) ?? null,
     },
     'MCP session not found'
