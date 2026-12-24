@@ -411,14 +411,8 @@ interface FieldSpec<D, R, P> {
  * returns the real payload shape instead of whichever fragment happens to be
  * declared first.
  */
-interface FieldTable<
-  D,
-  R,
-  P,
-  F extends string,
-  S extends FieldSpec<D, R, P> = FieldSpec<D, R, P>,
-> {
-  readonly fields: Record<F, S>;
+interface FieldTable<D, R, P, F extends string> {
+  readonly fields: Record<F, FieldSpec<D, R, P>>;
 }
 
 /**
@@ -427,15 +421,10 @@ interface FieldTable<
  * list to keep in sync, and a payload fragment that isn't part of `P` is a
  * compile error at the entry that wrote it.
  */
-function defineFieldTable<
-  D,
-  R,
-  P,
-  S extends FieldSpec<D, R, P> = FieldSpec<D, R, P>,
->() {
-  return <T extends Record<string, S>>(
+function defineFieldTable<D, R, P>() {
+  return <T extends Record<string, FieldSpec<D, R, P>>>(
     fields: T
-  ): FieldTable<D, R, P, Extract<keyof T, string>, S> => ({ fields });
+  ): FieldTable<D, R, P, Extract<keyof T, string>> => ({ fields });
 }
 
 /**
@@ -1638,12 +1627,7 @@ const executionConfigPayload: AutomationFieldSpec["payload"] = (d, r) => ({
  * Reaction scripts are not here: Automation lists omit them, so there is nothing
  * to compare. Apply re-pushes a declared one every time.
  */
-const AUTOMATION_FIELDS = defineFieldTable<
-  DesiredAutomation,
-  RemoteAutomation,
-  AutomationWritePayload,
-  AutomationFieldSpec
->()({
+const AUTOMATION_FIELDS = {
   // Always managed: a config without triggers, prompt or outputs means none.
   triggers: automationField(
     "row",
@@ -1678,10 +1662,7 @@ const AUTOMATION_FIELDS = defineFieldTable<
   model: {
     lane: "row",
     wire: "execution_config",
-    declared: (d) =>
-      d.executionConfig !== undefined
-        ? (d.executionConfig?.model ?? null)
-        : d.model,
+    declared: (d) => d.model,
     stored: (r) => r.execution_config?.model ?? null,
     changed: (d, r) =>
       d.model !== undefined && d.model !== (r.execution_config?.model ?? null),
@@ -1721,12 +1702,15 @@ const AUTOMATION_FIELDS = defineFieldTable<
     (d) => d.reactionsGuidance
   ),
   outputs: automationField("version", "outputs", (d) => d.outputs ?? null),
-});
+} satisfies Record<
+  Exclude<keyof DesiredAutomation, "slug" | "reactionScript">,
+  AutomationFieldSpec
+>;
 
-export type AutomationField = keyof typeof AUTOMATION_FIELDS.fields;
+export type AutomationField = keyof typeof AUTOMATION_FIELDS;
 
 const AUTOMATION_FIELD_NAMES = Object.keys(
-  AUTOMATION_FIELDS.fields
+  AUTOMATION_FIELDS
 ) as AutomationField[];
 
 /** The payload for the named tool fields, such as a plan row's `changedFields`. */
@@ -1736,9 +1720,9 @@ export function automationPayload(
   remote?: RemoteAutomation
 ): Partial<AutomationWritePayload> {
   return buildUpdatePayload(
-    AUTOMATION_FIELDS,
+    { fields: AUTOMATION_FIELDS },
     AUTOMATION_FIELD_NAMES.filter((name) =>
-      wireFields.includes(AUTOMATION_FIELDS.fields[name].wire)
+      wireFields.includes(AUTOMATION_FIELDS[name].wire)
     ),
     desired,
     remote
@@ -1750,9 +1734,9 @@ export function automationCreatePayload(
   desired: DesiredAutomation
 ): Partial<AutomationWritePayload> {
   return buildUpdatePayload(
-    AUTOMATION_FIELDS,
+    { fields: AUTOMATION_FIELDS },
     AUTOMATION_FIELD_NAMES.filter(
-      (name) => AUTOMATION_FIELDS.fields[name].declared(desired) !== undefined
+      (name) => AUTOMATION_FIELDS[name].declared(desired) !== undefined
     ),
     desired
   );
@@ -1769,7 +1753,7 @@ export function effectiveAutomationAfterApply(
 ): Record<string, unknown> {
   const stored = Object.fromEntries(
     AUTOMATION_FIELD_NAMES.filter((name) => name !== "model").map((name) => {
-      const field = AUTOMATION_FIELDS.fields[name];
+      const field = AUTOMATION_FIELDS[name];
       return [field.wire, field.stored(remote)];
     })
   );
@@ -1781,9 +1765,7 @@ export function effectiveAutomationAfterApply(
 }
 
 const projectRemoteAutomation = (remote: RemoteAutomation) =>
-  AUTOMATION_FIELD_NAMES.map((name) =>
-    AUTOMATION_FIELDS.fields[name].stored(remote)
-  );
+  AUTOMATION_FIELD_NAMES.map((name) => AUTOMATION_FIELDS[name].stored(remote));
 
 /** Each field's config value, live value and value at the last apply. */
 function automationTriples(
@@ -1792,7 +1774,7 @@ function automationTriples(
   attribution?: RemoteAutomation
 ) {
   return AUTOMATION_FIELD_NAMES.map((name) => {
-    const { declared, stored } = AUTOMATION_FIELDS.fields[name];
+    const { declared, stored } = AUTOMATION_FIELDS[name];
     const value = declared(desired);
     return {
       field: name,
@@ -1915,7 +1897,7 @@ function diffAutomation(
 
   const changedIn = (lane: AutomationFieldSpec["lane"]): string[] => [
     ...new Set(
-      AUTOMATION_FIELD_NAMES.map((name) => AUTOMATION_FIELDS.fields[name])
+      AUTOMATION_FIELD_NAMES.map((name) => AUTOMATION_FIELDS[name])
         .filter((f) => f.lane === lane && f.changed(desired, remote))
         .map((f) => f.wire)
     ),

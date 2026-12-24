@@ -1073,16 +1073,9 @@ export async function executePlan(
       const w = row.desired;
       let automationId: string | undefined;
       if (row.verb === "create") {
-        const nonEmpty = <T>(list: T[] | undefined) =>
-          list?.length ? list : undefined;
         const created = await ctx.client.createAutomation({
           slug: w.slug,
           ...automationCreatePayload(w),
-          // The server applies its default to a list or outputs it was not sent.
-          skills: nonEmpty(w.skills),
-          sources: nonEmpty(w.sources),
-          tags: nonEmpty(w.tags),
-          outputs: w.outputs,
           reaction_script: w.reactionScript?.sourceCode,
         });
         automationId = created.automation_id;

@@ -1448,16 +1448,13 @@ export class ApplyClient {
    * versioned fields left out from the previous version.
    */
   async createAutomationVersion(
-    payload: Partial<AutomationWritePayload> & {
-      automation_id: string;
-      change_notes?: string;
-    }
+    payload: Partial<AutomationWritePayload> & { automation_id: string }
   ): Promise<{ version?: number }> {
     const body = await this.automationsTool<{ version?: number }>({
       action: "create_version",
       set_as_current: true,
       ...payload,
-      change_notes: payload.change_notes || "lobu apply",
+      change_notes: "lobu apply",
     });
     return body.version !== undefined ? { version: body.version } : {};
   }
