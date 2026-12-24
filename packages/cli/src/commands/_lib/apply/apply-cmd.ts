@@ -1076,6 +1076,8 @@ export async function executePlan(
         const created = await ctx.client.createAutomation({
           slug: w.slug,
           ...automationCreatePayload(w),
+          // A new Automation has no outputs to clear; null reads as that on its approval card.
+          outputs: w.outputs ?? undefined,
           reaction_script: w.reactionScript?.sourceCode,
         });
         automationId = created.automation_id;
