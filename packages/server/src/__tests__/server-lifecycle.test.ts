@@ -984,6 +984,18 @@ describe("shutdown ordering (live drain)", () => {
 		20_000,
 	);
 
+	it("keeps an idle connection open longer than the proxy in front of it does", async () => {
+		// Traefik, the chart's default ingress, reuses an upstream connection for
+		// up to 90s. If this server closes it first, a POST sent on it at that
+		// moment is reset and answered 502, because a proxy cannot safely retry it.
+		const { Hono } = await import("hono");
+		const { port, exited } = await bootLifecycle(new Hono(), {}, []);
+		const response = await postRaw(port, "/lobu/anything", {});
+		expect(Number(/timeout=(\d+)/.exec(String(response.headers["keep-alive"]))?.[1])).toBeGreaterThan(90);
+		process.emit("SIGTERM");
+		await exited;
+	}, 20_000);
+
 	it(
 		"stops admitting queue work at SIGTERM while active work and HTTP requests drain",
 		async () => {
