@@ -63,7 +63,8 @@ export function recordAuthRejection(
       clientId: token?.clientId ?? null,
       // Not `tokenResource`: the log scrubber redacts any key that names a token.
       boundResource: token?.resource ?? null,
-      requestedResource: getMcpResourceForRequest(publicMcpRequestUrl(request)),
+      requestedResource:
+        getMcpResourceForRequest(publicMcpRequestUrl(request))?.slice(0, 300) ?? null,
       userAgent: request.headers.get('user-agent')?.slice(0, 200) ?? null,
     },
     'Request refused by the auth gate'

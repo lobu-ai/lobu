@@ -298,6 +298,13 @@ function scrubKey(key: string): string {
   return scrubString(key);
 }
 
+/** Scanned from the end: `/[),.;]+$/` is quadratic on a long inner run. */
+function trailingPunctuation(text: string): string {
+  let start = text.length;
+  while (start > 0 && "),.;".includes(text.charAt(start - 1))) start--;
+  return text.slice(start);
+}
+
 function scrubString(value: string): string {
   // `postgres://user:pa55@host/db` carries its credential in the userinfo, not
   // in a query pair or a secret-named key, so neither pass below would see it.
@@ -308,13 +315,13 @@ function scrubString(value: string): string {
     QUERY_PAIR_PATTERN,
     (match, lead: string, name: string, raw: string) =>
       isSecretQueryParam(name)
-        ? `${lead}${name}=[REDACTED]${raw.match(/[),.;]+$/)?.[0] ?? ""}`
+        ? `${lead}${name}=[REDACTED]${trailingPunctuation(raw)}`
         : match
   );
   const withoutUrlQueries = withoutQueries.replace(URL_PATTERN, (candidate) => {
     // Trailing sentence punctuation is not part of the URL, but it is part of
     // the message: strip it to parse, then put it back.
-    const trailing = candidate.match(/[),.;]+$/)?.[0] ?? "";
+    const trailing = trailingPunctuation(candidate);
     const bare = trailing ? candidate.slice(0, -trailing.length) : candidate;
     try {
       const url = new URL(bare);
