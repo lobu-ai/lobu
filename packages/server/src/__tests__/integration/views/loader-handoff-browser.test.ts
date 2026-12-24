@@ -167,11 +167,11 @@ describe("loader handoff in a real browser", () => {
 							}
 						};
 						const doc = () => f.contentDocument;
-						out.mounted = await waitFor(() => {
-							const el = doc()?.querySelector('[data-testid="probe-state"]');
-							return el ? el.textContent : null;
-						});
-						await waitFor(() => (out.echoQ !== null ? "q" : null), 8000);
+						// A view renders its defaults until the host input arrives; its
+						// query waits for that input, so read the text after the query.
+						await waitFor(() => (out.echoQ !== null ? "q" : null));
+						out.mounted =
+							doc()?.querySelector('[data-testid="probe-state"]')?.textContent ?? null;
 						return out;
 					},
 					{ loaderHtml, shell }
