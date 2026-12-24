@@ -21,7 +21,7 @@ import {
   resolveConnectionWebhookConfig,
 } from "../../connect/webhook-registration.js";
 import { getDb } from "../../db/client.js";
-import { unreadNotificationFilter } from "../../notifications/service.js";
+import { queueApprovalNotificationCardRefresh, unreadNotificationFilter } from "../../notifications/service.js";
 import { settleConnectionHolds } from "../../operations/settle-connection-holds.js";
 import { buildConnectionVisibilityClause } from "../../utils/content-search/visibility.js";
 import { lockOrganizationForRelationshipClaims } from "../../utils/relationship-claims.js";
@@ -725,7 +725,7 @@ export class ChatInstanceManager {
     // tombstone must commit atomically with the pending run/card expiry in
     // `handleDelete`, never in a separate earlier commit.
     if (!opts?.skipTombstone) {
-      await sql.begin(async (tx) => {
+      const expiredRunIds = await sql.begin(async (tx) => {
         await lockOrganizationForRelationshipClaims(tx, row.organization_id);
         const tombstoned = await tx`
           UPDATE connections SET deleted_at = now(), updated_at = now()
@@ -733,8 +733,9 @@ export class ChatInstanceManager {
             AND deleted_at IS NULL
           RETURNING id
         `;
-        if (tombstoned.length) await settleConnectionHolds(tx, row.organization_id, connectionId);
+        return tombstoned.length ? settleConnectionHolds(tx, row.organization_id, connectionId) : [];
       });
+      queueApprovalNotificationCardRefresh(row.organization_id, expiredRunIds);
     }
     logger.info(
       { connectionId, connectorKey: row.connector_key },

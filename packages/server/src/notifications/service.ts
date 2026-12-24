@@ -26,6 +26,7 @@ import type { McpActivityAttribution } from "../lobu/stores/mcp-client-conversat
 import { resolveChatUserIdForUser } from "../lobu/stores/chat-identity.js";
 import { runtimeConnectionIdToSlug } from "../lobu/stores/connections-projection.js";
 import { getPlatformDescriptor } from "../gateway/connections/platforms/index.js";
+import type { ExpiredConnectionApprovals } from "../operations/settle-connection-holds";
 import { insertEvent } from "../utils/insert-event";
 import { automationNameColumn, automationNameJoin } from "../utils/automation-attribution-sql";
 import {
@@ -795,6 +796,13 @@ export function queueApprovalNotificationCardRefresh(
 			"[Notifications] Failed to settle approval cards",
 		),
 	);
+}
+
+/** The same refresh for approvals that expired because their connection was removed. */
+export function queueExpiredApprovalCardRefresh(expired: ExpiredConnectionApprovals[]): void {
+	for (const { organizationId, runIds } of expired) {
+		queueApprovalNotificationCardRefresh(organizationId, runIds);
+	}
 }
 
 export interface InteractiveEventCardRefreshTaskPayload {
