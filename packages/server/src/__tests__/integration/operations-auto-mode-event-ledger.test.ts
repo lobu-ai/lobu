@@ -771,9 +771,7 @@ describe("operation ledger under Auto policy", () => {
 		expect(beforeReap[0].interaction_status).toBe("approved");
 		expect(beforeReap[0].superseded_by).toBeNull();
 
-		// Expire the run's authoritative claim horizon. `approval_status` stays 'auto',
-		// which is what keeps it inside the bulk sweep — the approval lane is
-		// excluded from it by predicate.
+		// Expire the run's authoritative claim horizon.
 		await sql`
 			UPDATE runs
 			SET created_at = NOW() - INTERVAL '2 hours',
@@ -782,6 +780,30 @@ describe("operation ledger under Auto policy", () => {
 			    last_heartbeat_at = NULL
 			WHERE id = ${runId}
 		`;
+
+		// While the card cannot be written the run stays open too, so the next
+		// sweep settles both instead of leaving a finished run with an open card.
+		await sql.unsafe(`
+			CREATE FUNCTION test_fail_reap_card() RETURNS trigger AS $fn$
+			BEGIN
+				IF NEW.run_id = ${runId} THEN RAISE EXCEPTION 'simulated card write failure'; END IF;
+				RETURN NEW;
+			END;
+			$fn$ LANGUAGE plpgsql;
+			CREATE TRIGGER test_fail_reap_card_trg BEFORE INSERT ON events
+				FOR EACH ROW EXECUTE FUNCTION test_fail_reap_card();
+		`);
+		try {
+			await reapStaleRuns();
+		} finally {
+			await sql.unsafe(`
+				DROP TRIGGER test_fail_reap_card_trg ON events;
+				DROP FUNCTION test_fail_reap_card();
+			`);
+		}
+		const [heldRun] = await sql`SELECT status FROM runs WHERE id = ${runId}`;
+		expect(heldRun.status).toBe("pending");
+		expect(await operationLedger(orgId, runId)).toHaveLength(1);
 
 		const result = await reapStaleRuns();
 		expect(result.acquired).toBe(true);

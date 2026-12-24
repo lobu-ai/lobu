@@ -10,18 +10,22 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { Card, CardText } from "chat";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { createChatMutationPersistence } from "../../gateway/connections/chat-connection-service";
 import { ChatInstanceManager } from "../../gateway/connections/chat-instance-manager";
 import { SecretStoreRegistry } from "../../gateway/secrets/index";
 import { __setChatInstanceManagerForTests } from "../../lobu/gateway";
 import { createPostgresAppInstallationStore } from "../../lobu/stores/app-installation-store";
 import { PostgresSecretStore } from "../../lobu/stores/postgres-secret-store";
 import { createPostgresAgentConnectionStore } from "../../lobu/stores/postgres-stores";
+import { orgContext } from "../../lobu/stores/org-context";
 import { upsertSlackInstallByTeam } from "../../lobu/stores/slack-installations";
 import { insertEvent } from "../../utils/insert-event";
 import { cleanupTestDatabase, getTestDb } from "../setup/test-db";
 import {
 	createTestConnection,
+	createTestEvent,
 	createTestOrganization,
 	createTestUser,
 } from "../setup/test-fixtures";
@@ -414,12 +418,13 @@ describe("chat connection delete — teardown + tombstone/approval atomicity", (
 
 	async function seedManagedSlackConnection(
 		organizationId: string,
+		teamId = `T-${randomUUID().slice(0, 8)}`,
 	): Promise<number> {
 		const installRow = await upsertSlackInstallByTeam(
 			installStore,
 			secretStore,
 			organizationId,
-			`T-${randomUUID().slice(0, 8)}`,
+			teamId,
 			{ teamName: "Atomic Managed", botToken: "xoxb-atomic-managed" },
 		);
 		const rows = await getTestDb()`
@@ -620,6 +625,97 @@ describe("chat connection delete — teardown + tombstone/approval atomicity", (
 			);
 		} finally {
 			await dropDeleteSupersedeTrigger(sql);
+		}
+	});
+
+	/** The approval as delivered to a chat on a connection that stays connected. */
+	async function deliverApprovalCard(organizationId: string, runId: number): Promise<void> {
+		const [proposal] = await getTestDb()`
+			SELECT id FROM current_event_records
+			WHERE run_id = ${runId} AND interaction_type = 'approval'
+		`;
+		await createTestEvent({
+			organization_id: organizationId,
+			title: "Send message",
+			content: "Review this operation",
+			semantic_type: "notification",
+			metadata: {
+				notification_type: "action_approval_needed",
+				resource_type: "event",
+				resource_id: String(proposal.id),
+				card: Card({ title: "Send message", children: [CardText("Awaiting review")] }),
+				delivery: [{ connectionId: "still-connected", channelKey: "slack:C1", messageId: "1.1", threadId: "C1" }],
+			},
+		});
+	}
+
+	it.each([
+		{
+			path: "a revoked managed install",
+			seed: (organizationId: string) => seedManagedSlackConnection(organizationId),
+			remove: (connectionId: number) => manager.revokeManagedConnection(connectionId),
+		},
+		{
+			path: "a managed row whose install is already gone",
+			seed: async (organizationId: string) => {
+				const connectionId = await seedManagedSlackConnection(organizationId);
+				await getTestDb()`DELETE FROM app_installations WHERE organization_id = ${organizationId}`;
+				return connectionId;
+			},
+			remove: (connectionId: number) => manager.revokeManagedConnection(connectionId),
+		},
+		{
+			path: "a removed bot connection",
+			seed: seedByoChatConnection,
+			remove: async (_connectionId: number, organizationId: string, runtimeId: string) =>
+				orgContext.run({ organizationId }, () => manager.removeConnection(runtimeId)),
+		},
+		{
+			path: "a rolled-back connection create",
+			seed: seedByoChatConnection,
+			remove: async (_connectionId: number, organizationId: string, runtimeId: string) =>
+				createChatMutationPersistence({ organizationId }, manager).compensateCreate({
+					id: runtimeId, platform: "slack", organizationId, config: { platform: "slack" },
+					settings: {}, metadata: {}, status: "active", createdAt: 0, updatedAt: 0,
+				} as never),
+		},
+		{
+			path: "an organization-wide Slack install replaced by a workspace install",
+			seed: async (organizationId: string) => {
+				const connectionId = await seedManagedSlackConnection(organizationId, "E-GRID");
+				await getTestDb()`UPDATE app_installations SET status = 'revoked' WHERE organization_id = ${organizationId}`;
+				return connectionId;
+			},
+			remove: (_connectionId: number, organizationId: string) =>
+				upsertSlackInstallByTeam(installStore, secretStore, organizationId, "T-GRID", {
+					botToken: "xoxb-grid", enterpriseId: "E-GRID",
+				}),
+		},
+	])("settles the delivered approval card for $path", async ({ seed, remove }) => {
+		const sql = getTestDb();
+		await cleanupTestDatabase();
+		const org = await createTestOrganization({ name: "delivered card" });
+		const user = await createTestUser();
+		const connectionId = await seed(org.id, user.id);
+		const runId = await seedPendingApprovalRun({
+			organizationId: org.id,
+			connectionId,
+			connectorKey: "slack",
+			actionKey: "send_message",
+		});
+		await deliverApprovalCard(org.id, runId);
+		const [connection] = await sql`SELECT slug FROM connections WHERE id = ${connectionId}`;
+
+		const edit = vi.spyOn(manager, "editMessageContent").mockResolvedValue(undefined as never);
+		try {
+			await remove(connectionId, org.id, String(connection.slug).replace(/^agentconn-/, ""));
+			const [run] = await sql`SELECT approval_status FROM runs WHERE id = ${runId}`;
+			expect(run.approval_status).toBe("expired");
+			await vi.waitFor(() => expect(edit).toHaveBeenCalledTimes(1));
+			expect(edit.mock.calls[0][0]).toBe("still-connected");
+			expect(JSON.stringify(edit.mock.calls[0][1])).toContain("*Expired*");
+		} finally {
+			edit.mockRestore();
 		}
 	});
 });
