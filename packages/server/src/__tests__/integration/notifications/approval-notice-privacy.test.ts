@@ -6,6 +6,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
 import { type DbClient, parsePgNumberArray } from '../../../db/client';
+import { activateWorkspaceEventTask } from '../../../automations/workspace-event';
 import type { Env } from '../../../index';
 import { __setChatInstanceManagerForTests } from '../../../lobu/gateway';
 import { deliverNotificationTask, listNotifications } from '../../../notifications/service';
@@ -257,6 +258,29 @@ describe('approval notices are as private as their card', () => {
       expect(parsePgNumberArray(decided.entity_ids)).toEqual([record.id]);
       expect(await notices(blocked(), 'operation')).not.toContain('Confidential stage');
       expect(await notices(as(memberId, 'member'), 'operation')).toContain('Confidential stage');
+
+      // The link is for access: in a workspace that restyles the notice, which
+      // makes it a trigger, it starts no Automation that waits for the record.
+      await sql`
+        UPDATE entity_types SET event_kinds = ${sql.json({ entity_change_approval: { description: 'Our approval' } })}
+        WHERE organization_id = ${orgId} AND slug = 'sealed'
+      `;
+      for (const scope of [{ entity_id: record.id }, { entity_type: 'sealed' }, {}]) {
+        const { entity_id, ...filter } = scope as { entity_id?: number; entity_type?: string };
+        await executeTool('manage_automations', {
+          action: 'create', slug: `on-${Object.keys(scope)[0] ?? 'any'}`.replace('_', '-'), entity_id,
+          prompt: 'Look at the approval.', managed_agent_id: 'notice-agent',
+          triggers: [{ kind: 'event', source: 'workspace', event_types: ['entity_change_approval'], ...filter }],
+        }, ENV, as(ownerId, 'owner'));
+      }
+      const [notice] = await sql<{ id: number }[]>`
+        SELECT id FROM events WHERE organization_id = ${orgId} AND ${record.id} = ANY(entity_ids)
+          AND metadata->>'notification_type' = 'action_approval_needed'
+      `;
+      const eventId = Number(notice.id);
+      expect(await activateWorkspaceEventTask({
+        organizationId: orgId, eventId, rootEventIds: [eventId], depth: 1, causalAutomationIds: [],
+      })).toMatchObject({ matched: 1 });
     });
   });
 });

@@ -10,6 +10,9 @@ import type { EventReadScope } from '../authz/event-read-scope';
 import { getDb } from '../db/client';
 import { CONTENT_TEXT_HEAD_CHARS } from './content-read-bounds';
 
+/** How many of the newest corrections one read looks at. A page is at most 500. */
+const FEEDBACK_LOOKBACK = 1000;
+
 type FeedbackReadScope = Pick<EventReadScope, 'scope' | 'restrictions' | 'excludeOperationalTrail'> & {
   /** The Automation the caller is running as. */
   actingAutomationId?: number | null;
@@ -51,6 +54,9 @@ export async function readAutomationFeedback(
           OR (left(e.origin_id, 4) = 'run_' AND right(e.origin_id, 13) = '_batch_reject')
         )
         ${runId == null ? sql`` : sql`AND e.run_id = ${runId}`}
+      -- Read from the index in this order, so a long history costs no more.
+      ORDER BY e.created_at DESC, e.id DESC
+      LIMIT ${FEEDBACK_LOOKBACK}
     ), readable_run AS (
       -- Checking a run reads all its sources, so check each run once, newest
       -- correction first (OFFSET 0 keeps that order), and stop at the limit:
