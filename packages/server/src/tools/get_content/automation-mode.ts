@@ -7,6 +7,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { trustedSessionAutomation } from '../../automations/automation-source';
 import { loadBoundAutomationRun } from '../../automations/window-read-context';
 import { readSourceFeedPage } from '../../lib/source-feed-page';
 import { generateWindowToken, verifyWindowToken, type SourceWindowPage } from '../../utils/jwt';
@@ -20,6 +21,7 @@ import type { Outputs, UnprocessedRange, AutomationSource } from '../../types/au
 import { ToolUserError } from '../../utils/errors';
 import { buildScopedQuery, type DataSourceContext, executeDataSources, MAX_DATA_SOURCE_ROWS } from '../../utils/execute-data-sources';
 import { AUTOMATION_READ_MAX_BYTES, finalizeDynamicQueryRows } from '../../utils/content-read-bounds';
+import { approvalNoticeExclusionSql } from '../../utils/content-search/sql-fragments';
 import logger from '../../utils/logger';
 import { runMetric } from '../../metrics/run-metric';
 import { getRecentFeedbackSummary } from '../../utils/automation-feedback';
@@ -978,7 +980,9 @@ export async function handleAutomationMode(
   // reads keep the verified caller's own connection visibility.
   const visibilityUserId = context.userId ?? (automation.created_by as string);
 
-  const preparationSources = boundRun?.preparationSources ?? {};
+  // `prepare` read as the creator and does not record which rows it used.
+  const preparationSources =
+    (visibilityUserId === automation.created_by && boundRun?.preparationSources) || {};
   const preparationOffsets: Record<string, number> = {};
   let preparationOffset: number | undefined;
   let sourceContinuation: SourceWindowPage | undefined;
@@ -1139,11 +1143,13 @@ export async function handleAutomationMode(
           COUNT(*) as total
         FROM current_event_records c
         WHERE c.entity_ids && ARRAY[${entityIdPlaceholders}]::bigint[]
+          AND ${approvalNoticeExclusionSql('c')}
           AND c.created_at >= $${sourceEntityIds.length + 1}::timestamptz
+          AND c.organization_id = $${sourceEntityIds.length + 2}
         GROUP BY DATE_TRUNC('month', c.created_at)
         ORDER BY month
       `,
-        [...sourceEntityIds, lookbackIso]
+        [...sourceEntityIds, lookbackIso, context.organizationId]
       ),
       sql.unsafe(
         `
@@ -1154,10 +1160,11 @@ export async function handleAutomationMode(
         JOIN automation_run_events iwc ON c.id = iwc.event_id
         WHERE c.entity_ids && ARRAY[${entityIdPlaceholders}]::bigint[]
           AND c.created_at >= $${sourceEntityIds.length + 1}::timestamptz
-          AND iwc.automation_id = $${sourceEntityIds.length + 2}
+          AND c.organization_id = $${sourceEntityIds.length + 2}
+          AND iwc.automation_id = $${sourceEntityIds.length + 3}
         GROUP BY DATE_TRUNC('month', c.created_at)
       `,
-        [...sourceEntityIds, lookbackIso, automationId]
+        [...sourceEntityIds, lookbackIso, context.organizationId, automationId]
       ),
     ]);
 
@@ -1183,13 +1190,18 @@ export async function handleAutomationMode(
     logger.warn({ err, source }, '[get_content] Failed to fetch Automation context');
     return undefined;
   };
+  const historyRead = {
+    scope: { organizationId: context.organizationId, principal: visibilityUserId },
+    restrictions: context.agentId || context.actingAutomationId ? await entityReadRestrictions(sql, context) : [],
+    // Automation mode already requires membership or the Automation's own run.
+    excludeOperationalTrail: false,
+    actingAutomationId: trustedSessionAutomation(context)?.automationId,
+  };
   const [pastReactions, operations, pastFeedback] = await Promise.all([
-    getPastReactionsSummary(
-      { organizationId: context.organizationId, principal: visibilityUserId }, automationId, 30
-    ).catch(unavailable('past_reactions')),
+    getPastReactionsSummary(historyRead, automationId, 30).catch(unavailable('past_reactions')),
     getAvailableOperations(automationEntityIds, context.organizationId, Number(automationId))
       .catch(unavailable('available_operations')),
-    getRecentFeedbackSummary(context.organizationId, automationId, 10).catch(unavailable('past_feedback')),
+    getRecentFeedbackSummary(historyRead, automationId, 10).catch(unavailable('past_feedback')),
   ]);
 
   const response = (): GetContentResult => ({

@@ -23,7 +23,7 @@ import { resolveAutomationAttribution } from '../automations/automation-source';
 import { hasRequiredMcpScope } from '../auth/tool-access';
 import { resolvePersonalMemoryResource } from '../authz/personal-memory';
 import { inheritEventAccess, requireReadableEvent } from '../authz/event-inheritance';
-import { authzScopeFromToolContext } from '../authz/scope';
+import { eventReadScopeFromToolContext } from '../authz/event-read-scope';
 import { resolveChannelEntityId } from '../authz/channel-entity';
 import { type DbClient, getDb, parsePgNumberArray, pgBigintArray } from '../db/client';
 import type { Env } from '../index';
@@ -332,8 +332,11 @@ async function saveContentImpl(
     args.idempotency_key && entityNames.length > 0
       ? await findIdempotentEvent(sql, ctx.organizationId, args.idempotency_key)
       : undefined;
-  const scope = authzScopeFromToolContext(ctx);
-  if (storedSave) await requireReadableEvent(sql, scope, storedSave.id);
+  const eventRead = await eventReadScopeFromToolContext(sql, ctx);
+  // A receipt is the caller's own earlier save, so its record read blocks do
+  // not apply: a retry must return that save, not claim it never happened.
+  const receiptRead = { ...eventRead, restrictions: [] };
+  if (storedSave) await requireReadableEvent(sql, receiptRead, storedSave.id);
   const nameResolution = storedSave
     ? { entityIds: storedSave.entity_ids ?? [], unlinked: unlinkedFromMetadata(storedSave.metadata) }
     : await resolveEntityNameReferences(sql, entityNames, ctx);
@@ -482,7 +485,7 @@ async function saveContentImpl(
       [args.supersedes_event_id],
       ctx.memberRole
     );
-    predecessor = await requireReadableEvent(sql, scope, args.supersedes_event_id);
+    predecessor = await requireReadableEvent(sql, eventRead, args.supersedes_event_id);
     const superseding = await sql`
       SELECT id FROM events
       WHERE supersedes_event_id = ${args.supersedes_event_id}
@@ -509,7 +512,7 @@ async function saveContentImpl(
   // thread under the current source row even when a connector re-sync
   // supersedes the exact event id the Automation originally read.
   const parent = args.parent_event_id === undefined
-    ? undefined : await requireReadableEvent(sql, scope, args.parent_event_id);
+    ? undefined : await requireReadableEvent(sql, eventRead, args.parent_event_id);
   if (parent && !parent.origin_id) {
     throw new ToolUserError(`Cannot reply to event ${args.parent_event_id}: source has no origin id`, 422);
   }
@@ -580,7 +583,7 @@ async function saveContentImpl(
   let inserted = true;
   let persistedMetadata = eventMetadata;
   if (prior) {
-    await requireReadableEvent(sql, scope, prior.id);
+    await requireReadableEvent(sql, receiptRead, prior.id);
     if (prior.semantic_type !== semanticType) {
       throw new ToolUserError(
         `Idempotency key '${args.idempotency_key}' already belongs to semantic type '${prior.semantic_type}'`,
@@ -729,7 +732,7 @@ async function saveContentImpl(
             409
           );
         }
-        await requireReadableEvent(sql, scope, winner.id);
+        await requireReadableEvent(sql, receiptRead, winner.id);
         row = winner;
         inserted = false;
         persistedMetadata = winner.metadata;

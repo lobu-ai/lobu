@@ -563,6 +563,7 @@ export async function searchContentBySingleQuery(
     organizationId: options.visibility_scope?.organizationId,
     userId: options.visibility_scope?.userId ?? null,
     personalMemoryPrincipal: options.visibility_scope?.personalMemoryPrincipal ?? null,
+    excludeWorkspaceAudit: options.exclude_workspace_audit,
     baseParamIndex: visibilityParamIdx,
   });
   const entityTypesParamIdx = visibilityParamIdx + visibilityClause.params.length;
@@ -680,7 +681,6 @@ export async function searchContentBySingleQuery(
           ${producedClause.sql}
           ${analyzedClause.sql}
           ${visibilityClause.sql}
-          ${options.exclude_workspace_audit ? `AND NOT (f.metadata ? '_lobu_workspace_audit')` : ''}
           ${options.exclude_operational_trail ? `AND ${operationalTrailExclusionSql('f')}` : ''}
           ${
             // Internal-ops discovery filter (see the option's doc). An
@@ -895,8 +895,6 @@ export async function searchContentBySingleQuery(
       ? `, ${RECALL_SNIPPET_SQL} AS recall_snippet`
       : ''),
     orderBy: orderByExpr,
-    readPolicy: readPolicyClause.predicate,
-    excludeOperationalTrail: options.exclude_operational_trail,
   });
 
   const searchThreadCteSql = buildThreadMetaCteSql(

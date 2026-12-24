@@ -20,9 +20,11 @@ import {
   type ConnectionWebhookState,
   resolveConnectionWebhookConfig,
 } from "../../connect/webhook-registration.js";
+import { anonymousEventReadScope, eventReadSql } from "../../authz/event-read-scope.js";
 import { getDb } from "../../db/client.js";
 import { queueApprovalNotificationCardRefresh, unreadNotificationFilter } from "../../notifications/service.js";
 import { settleConnectionHolds } from "../../operations/settle-connection-holds.js";
+import { internalOpsExclusionSql } from "../../utils/content-search/sql-fragments.js";
 import { buildConnectionVisibilityClause } from "../../utils/content-search/visibility.js";
 import { lockOrganizationForRelationshipClaims } from "../../utils/relationship-claims.js";
 import { orgContext, tryGetOrgId } from "../../lobu/stores/org-context.js";
@@ -152,7 +154,10 @@ export async function resolveSlackHomeContext(
       { organizationId, userId: null, baseParamIndex: 2 },
       "ev",
     );
-    const params = [organizationId, ...visibility.params];
+    // The list prints titles to anyone in the Slack workspace, with or without a
+    // Lobu account: only what a signed-out visitor to a public workspace reads.
+    const recentParams: unknown[] = [];
+    const recentSql = eventReadSql(anonymousEventReadScope(organizationId), "ev", recentParams);
     const [countRows, recentRows] = await Promise.all([
       db.unsafe(
         `
@@ -171,12 +176,10 @@ export async function resolveSlackHomeContext(
                ${visibility.sql})
             AS captured_today
       `,
-        params,
+        [organizationId, ...visibility.params],
       ),
       // Mirrors the web "recent" feed (resolve_path.ts fetchRecentContent):
       // supersession-masked, internal corrections excluded, newest first.
-      // Also excludes server-owned workspace audit rows — same boundary as
-      // ordinary-member resolve_path bootstrap (not owner/admin).
       db.unsafe(
         `
         SELECT
@@ -186,14 +189,13 @@ export async function resolveSlackHomeContext(
           extract(epoch FROM COALESCE(ev.occurred_at, ev.created_at))::bigint AS ts
         FROM current_event_records ev
         LEFT JOIN connections cn ON cn.id = ev.connection_id
-        WHERE ev.organization_id = $1
-          AND ev.semantic_type <> 'correction'
-          AND NOT (ev.metadata ? '_lobu_workspace_audit')
-          ${visibility.sql}
+        WHERE ev.semantic_type <> 'correction'
+          ${recentSql}
+          AND ${internalOpsExclusionSql("ev")}
         ORDER BY COALESCE(ev.occurred_at, ev.created_at) DESC
         LIMIT ${SLACK_HOME_RECENT_LIMIT}
       `,
-        params,
+        recentParams,
       ),
     ]);
     const row = countRows[0] as

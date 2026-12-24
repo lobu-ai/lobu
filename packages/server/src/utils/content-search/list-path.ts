@@ -90,7 +90,7 @@ async function executeListQuery(args: {
   orderByForResultSet: string;
   orderByForProbe: string;
   latestClassificationsCteSql: string;
-  mkFinalSelect: (withClassifications: boolean, readPolicy: (alias: string) => string) => string;
+  mkFinalSelect: (withClassifications: boolean) => string;
   /** The caller's event read policy for the thread walk and parent/root joins. */
   readPolicy: (alias: string) => string;
   limit: number;
@@ -184,7 +184,7 @@ async function executeListQuery(args: {
         LIMIT ${validatedLimit}
       ),
       ${ctes}
-      ${args.mkFinalSelect(args.needClassifications, args.readPolicy)}`;
+      ${args.mkFinalSelect(args.needClassifications)}`;
   } else if (includeTotal) {
     querySQL = `
       WITH RECURSIVE result_set AS (
@@ -199,7 +199,7 @@ async function executeListQuery(args: {
         LIMIT $${limitIdx} OFFSET $${offsetIdx}
       ),
       ${ctes}
-      ${args.mkFinalSelect(args.needClassifications, args.readPolicy)}`;
+      ${args.mkFinalSelect(args.needClassifications)}`;
   } else {
     // No total to compare the offset against: overfetch one id (limitIdx binds
     // limit + 1 below) and trim it before enrichment. page_probe carries the
@@ -228,7 +228,7 @@ async function executeListQuery(args: {
         LIMIT ${validatedLimit}
       ),
       ${ctes}
-      ${args.mkFinalSelect(args.needClassifications, args.readPolicy)}`;
+      ${args.mkFinalSelect(args.needClassifications)}`;
   }
 
   const queryParams = args.useDateFeed
@@ -402,13 +402,11 @@ export async function listContentInternal(
 
   const listExtraColumns =
     'NULL as similarity, NULL as text_rank, 0 as combined_score, rs.cursor_fetched_count';
-  const mkFinalSelect = (withClassifications: boolean, readPolicy: (alias: string) => string) =>
+  const mkFinalSelect = (withClassifications: boolean) =>
     buildFinalSelect({
       withClassifications,
       extraColumns: listExtraColumns,
       orderBy: orderByForFinalSelect,
-      readPolicy,
-      excludeOperationalTrail: options.exclude_operational_trail,
     });
 
   if (hasClassificationFilters && filtersBySlug) {
@@ -493,7 +491,6 @@ export async function listContentInternal(
         agent_id: options.agent_id,
         client_id: options.client_id,
         mcp_activity: options.mcp_activity,
-        exclude_workspace_audit: options.exclude_workspace_audit,
         exclude_operational_trail: options.exclude_operational_trail,
         exclude_internal_ops: options.exclude_internal_ops,
         exclude_recall_bookkeeping: options.exclude_recall_bookkeeping,
@@ -532,6 +529,7 @@ export async function listContentInternal(
       organizationId: options.visibility_scope?.organizationId,
       userId: options.visibility_scope?.userId ?? null,
       personalMemoryPrincipal: options.visibility_scope?.personalMemoryPrincipal ?? null,
+      excludeWorkspaceAudit: options.exclude_workspace_audit,
       baseParamIndex: filterParamsBeforeVisibility.length + 1,
     });
     const filterParamsBeforeEntityTypes = [
@@ -648,6 +646,7 @@ export async function listContentInternal(
     organizationId: options.visibility_scope?.organizationId,
     userId: options.visibility_scope?.userId ?? null,
     personalMemoryPrincipal: options.visibility_scope?.personalMemoryPrincipal ?? null,
+    excludeWorkspaceAudit: options.exclude_workspace_audit,
     baseParamIndex: paramsBeforeVisibility.length + 1,
   });
   const paramsBeforeEntityTypes = [...paramsBeforeVisibility, ...visibilityClause.params];
@@ -671,7 +670,6 @@ export async function listContentInternal(
           AND ${connectionCondition}
           AND ${feedCondition}
           AND ${runCondition}
-          ${options.exclude_workspace_audit ? `AND NOT (f.metadata ? '_lobu_workspace_audit')` : ''}
           ${options.exclude_operational_trail ? `AND ${operationalTrailExclusionSql('f')}` : ''}
           ${
             // Internal-ops filter. Recall lands here, not on the search path,

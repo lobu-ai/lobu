@@ -6,14 +6,14 @@
 
 import type { ContentItem } from '@lobu/connector-sdk';
 import { parseJsonObject } from '@lobu/core';
-import { type EntityReadRestrictions, eventReadPolicySql } from '../../authz/entity-read-policy';
+import { compileConnectionRowVisibility } from '../../authz/connection-visibility';
+import { type EventReadScope, eventReadSql } from '../../authz/event-read-scope';
 import { type DbClient, parsePgNumberArray, pgBigintArray, pgTextArray } from '../../db/client';
 import {
   type ArtifactStore,
   eventArtifactBinding,
 } from '../../gateway/files/artifact-store';
 import { toNumberOrUndefined } from '../../utils/content-search/types';
-import { operationalTrailExclusionSql } from '../../utils/content-search/sql-fragments';
 import { resolveEntityRender } from '../../utils/default-entity-template';
 import { getConfiguredEmbeddingModel, indexingStatusSql } from '../../utils/embeddings';
 import { resolveEventKindData, resolveEventKindDefinition } from '../../utils/event-kind-validation';
@@ -239,33 +239,28 @@ export function indexingStatusFields(
 export async function buildContentItems(opts: {
   sql: DbClient;
   rawContent: ContentRow[];
-  /** NULL only for actor-owned audit rows; never hydrate workspace references. */
-  organizationId: string | null;
+  /**
+   * What the caller may read. A row's thread parent and root are other events,
+   * so they are hydrated only when this scope admits them. NULL only for
+   * actor-owned audit rows; never hydrate workspace references.
+   */
+  read: EventReadScope | null;
   ownerSlug: string | null;
   baseUrl: string | undefined;
   includePrivateAttribution: boolean;
-  /**
-   * The caller's record read blocks. A row's thread parent is hydrated here
-   * when it is not on the page, so a parent linked to a blocked record must be
-   * withheld by the same rule as the rows themselves.
-   */
-  readRestrictions: EntityReadRestrictions;
-  /** Apply the caller's access boundary to parent-context reads too. */
-  excludeOperationalTrail?: boolean;
   /** Status already checked by the same snapshot that selected every row. */
   indexingStatus?: IndexingStatus;
 }): Promise<ReadKnowledgeItem[]> {
   const {
     sql,
     rawContent,
-    organizationId,
+    read,
     ownerSlug,
     baseUrl,
     includePrivateAttribution,
-    readRestrictions,
-    excludeOperationalTrail = false,
     indexingStatus,
   } = opts;
+  const organizationId = read?.scope.organizationId ?? null;
 
   // Score and text-search paths intentionally return slimmer rows than exact
   // reads. Hydrate the attribution contract in one bounded query so all three
@@ -284,17 +279,15 @@ export async function buildContentItems(opts: {
             !f.client_id))
     )
     .map((f) => f.id);
-  const parentExternalIds = rawContent
-    .filter(
-      (f) => f.origin_parent_id && !rawContent.some((r) => r.origin_id === f.origin_parent_id)
-    )
-    .map((f) => f.origin_parent_id as string);
-  const uniqueParentIds = [...new Set(parentExternalIds)];
-  const parentParams: unknown[] = [pgTextArray(uniqueParentIds), organizationId];
-  const parentReadPolicy = eventReadPolicySql(readRestrictions, 'p', parentParams);
+  const pageOriginIds = new Set(rawContent.map((f) => f.origin_id));
+  const contextOriginIds = [
+    ...new Set(rawContent.flatMap((f) => [f.origin_parent_id, f.root_origin_id])),
+  ].filter((id): id is string => !!id && !pageOriginIds.has(id));
+  const contextParams: unknown[] = [pgTextArray(contextOriginIds)];
+  const contextReadable = read ? eventReadSql(read, 'p', contextParams) : '';
 
-  const [attributionRows, parentRows, indexingStatuses] = await Promise.all([
-    organizationId !== null && idsNeedingAttribution.length > 0
+  const [attributionRows, contextRows, indexingStatuses] = await Promise.all([
+    read !== null && idsNeedingAttribution.length > 0
       ? sql`
         SELECT
           e.id,
@@ -330,6 +323,8 @@ export async function buildContentItems(opts: {
             THEN (e.metadata->>'source_connection_id')::bigint
           END
          AND metadata_connection.organization_id = e.organization_id
+         -- save_memory callers choose this id, so it proves no access.
+         ${sql.unsafe(compileConnectionRowVisibility(read.scope, 'metadata_connection'))}
         LEFT JOIN runs source_run
           ON source_run.id = e.run_id
          AND source_run.organization_id = e.organization_id
@@ -349,16 +344,16 @@ export async function buildContentItems(opts: {
           AND e.id = ANY(${pgBigintArray(idsNeedingAttribution)}::bigint[])
       `
       : Promise.resolve([] as Array<Record<string, unknown>>),
-    organizationId !== null && uniqueParentIds.length > 0
+    read !== null && contextOriginIds.length > 0
       ? sql.unsafe<Record<string, unknown>>(`
-        SELECT p.origin_id, p.author_name, p.title, p.payload_text, p.occurred_at, p.source_url, p.score
+        SELECT DISTINCT ON (p.origin_id, p.connection_id)
+          p.origin_id, p.connection_id, p.author_name, p.title, p.payload_text, p.occurred_at,
+          to_jsonb(p.occurred_at) AS occurred_at_json, p.source_url, p.score
         FROM current_event_records p
         WHERE p.origin_id = ANY($1::text[])
-          AND p.organization_id = $2
-          AND ${parentReadPolicy}
-          ${excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('p')}` : ''}
-        LIMIT ${uniqueParentIds.length}
-      `, parentParams)
+          ${contextReadable}
+        ORDER BY p.origin_id, p.connection_id, p.occurred_at DESC NULLS LAST, p.id DESC
+      `, contextParams)
       : Promise.resolve([] as Array<Record<string, unknown>>),
     indexingStatus
       ? new Map(rawContent.map((f) => [Number(f.id), indexingStatus]))
@@ -370,18 +365,40 @@ export async function buildContentItems(opts: {
     attributionMap.set(Number(row.id), row as unknown as ContentRow);
   }
 
-  const parentContextMap = new Map<string, ContentItem['parent_context']>();
-  for (const row of parentRows) {
+  // An origin id is unique only within its connection, so the row's own
+  // connection wins; older replies kept the parent's id without its connection.
+  const ownContext = (f: ContentRow, originId: string | null | undefined) =>
+    contextRows.find(
+      (row) => row.origin_id === originId && String(row.connection_id) === String(f.connection_id)
+    );
+  const rootContext = (f: ContentRow): ContentItem['root_context'] => {
+    if (f.has_thread_root === undefined) return undefined;
+    // The thread walk that finds a root follows one connection.
+    const row = f.connection_id != null && f.has_thread_root ? ownContext(f, f.root_origin_id) : undefined;
+    return row
+      ? {
+          author_name: row.author_name as string,
+          title: row.title as string,
+          occurred_at: row.occurred_at_json as string,
+          source_url: row.source_url as string,
+          score: toNullableScore(row.score),
+        }
+      : null;
+  };
+  const parentContext = (f: ContentRow): ContentItem['parent_context'] => {
+    const row = ownContext(f, f.origin_parent_id)
+      ?? contextRows.find((candidate) => candidate.origin_id === f.origin_parent_id);
+    if (!row) return null;
     const text = String(row.payload_text ?? '');
-    parentContextMap.set(String(row.origin_id), {
+    return {
       author_name: String(row.author_name ?? ''),
       title: row.title ? String(row.title) : null,
       text_content: text.length > 200 ? `${text.slice(0, 200)}…` : text,
       occurred_at: String(row.occurred_at ?? ''),
       source_url: String(row.source_url ?? ''),
       score: toNullableScore(row.score),
-    });
-  }
+    };
+  };
 
   // Map to the canonical content item shape used across the app.
   const contentItems: ReadKnowledgeItem[] = rawContent.map((f) => {
@@ -483,11 +500,8 @@ export async function buildContentItems(opts: {
       superseded_by: f.superseded_by == null ? null : Number(f.superseded_by),
       is_superseded: f.superseded_by != null,
       run_id: f.run_id == null ? null : Number(f.run_id),
-      parent_context:
-        parentContextMap.get(f.origin_parent_id as string) ??
-        (f.parent_context as ContentItem['parent_context']) ??
-        null,
-      root_context: f.root_context as ContentItem['root_context'],
+      parent_context: parentContext(f),
+      root_context: rootContext(f),
       permalink: buildResourcePermalink(ownerSlug, { kind: 'event', eventId: f.id }, baseUrl) ?? null,
       ...indexingStatusFields(indexingStatuses, Number(f.id)),
     };

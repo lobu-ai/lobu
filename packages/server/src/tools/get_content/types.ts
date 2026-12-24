@@ -260,8 +260,8 @@ export interface ContentRow {
   supersedes_event_id?: number | null;
   superseded_by?: number | string | null;
   run_id?: number | string | null;
-  parent_context?: Record<string, unknown> | null;
-  root_context?: Record<string, unknown> | null;
+  /** Only where the thread was walked (list and search); those rows report `root_context`. */
+  has_thread_root?: boolean | null;
   client_id?: string | null;
   client_name?: string | null;
   connection_id?: number | null;

@@ -29,6 +29,7 @@ import {
 	type EntityApprovalPolicy,
 	listEntityApprovalPolicies,
 } from "./authz/entity-policy";
+import { eventReadScopeFromToolContext, eventReadSql } from "./authz/event-read-scope";
 import {
 	explainPermissionPolicy,
 	permissionPolicyCatalog,
@@ -138,6 +139,7 @@ import { isValidFrameAncestor } from "./utils/csp";
 import { getApplyContext } from "./utils/apply-context";
 import { errorMessage, ToolUserError } from "./utils/errors";
 import { insertWorkspaceChangeEventInTransaction } from "./utils/insert-event";
+import { extractAuthContext, toToolContext } from "./tools/execute";
 import { readMcpAppAsset, renderMcpAppTemplate } from "./utils/mcp-app-bundle";
 import { generateOpenAPISpec } from "./utils/openapi-generator";
 import {
@@ -1111,6 +1113,8 @@ async function handleContentDistribution(c: Context<{ Bindings: Env }>) {
 				? `AND f.connection_id IN (${connectionIds.map((_, i) => `$${i + 3}`).join(", ")})`
 				: "";
 		const params: unknown[] = [entityId, organizationId, ...connectionIds];
+		const eventRead = await eventReadScopeFromToolContext(sql, toToolContext(extractAuthContext(c)));
+		const readable = eventReadSql(eventRead, "f", params);
 
 		const platformSelect = groupByPlatform
 			? ", f.connector_key as platform"
@@ -1127,6 +1131,7 @@ async function handleContentDistribution(c: Context<{ Bindings: Env }>) {
       WHERE ${entityLinkMatchSql("$1::bigint", "f")}
         AND EXISTS (SELECT 1 FROM entities e WHERE e.id = $1 AND e.organization_id = $2)
         ${connectionFilter}
+        ${readable}
       GROUP BY TO_CHAR(DATE_TRUNC('day', COALESCE(f.occurred_at, f.created_at)), 'YYYY-MM-DD')${platformGroupBy}
       ORDER BY date ASC
     `,

@@ -2180,8 +2180,8 @@ export async function handleRejectBatch(
 		);
 		// A `correction` event — the durable, run-linked revision channel. Keyed to
 		// the automation (getRecentFeedbackSummary reads by automation_id) and associated
-		// with the entities the run touched, so both the automation's next turn and the
-		// entity/run views surface it. field_path='$batch_reject' marks it a
+		// with the entities the run touched. Events reads return it to its author only;
+		// everyone else reads it as the automation's feedback. field_path='$batch_reject' marks it a
 		// whole-run rejection (distinct from a single-field correction); the reason
 		// rides `note`, which the summary renders verbatim.
 		await insertEvent({

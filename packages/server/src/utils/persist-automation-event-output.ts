@@ -1,5 +1,5 @@
 import { inheritEventAccess, requireReadableEvent } from '../authz/event-inheritance';
-import { authzScopeFromToolContext } from '../authz/scope';
+import { eventReadScopeFromToolContext } from '../authz/event-read-scope';
 import type { DbClient } from '../db/client';
 import type { ToolContext } from '../tools/registry';
 import type { EventOutput } from '../types/automations';
@@ -158,7 +158,7 @@ export async function persistAutomationEventOutput(
   if (!Array.isArray(params.rows) || params.rows.length === 0) return [];
   // The signed headless run reads as its durable author, just as when
   // knowledge.read issued the window. Interactive callers keep their own scope.
-  const scope = authzScopeFromToolContext({
+  const eventRead = await eventReadScopeFromToolContext(params.tx, {
     ...params.ctx,
     organizationId: params.organizationId,
     automationReadPrincipalId: params.ctx.actingAutomationId === params.automationId
@@ -270,7 +270,7 @@ export async function persistAutomationEventOutput(
           422
         );
       }
-      parent = await requireReadableEvent(params.tx, scope, draft.parent_event_id);
+      parent = await requireReadableEvent(params.tx, eventRead, draft.parent_event_id);
       if (!parent.origin_id) {
         throw new ToolUserError(
           `outputs.${params.outputName}[${index}].parent_event_id does not resolve to a source event.`,
@@ -323,7 +323,10 @@ export async function persistAutomationEventOutput(
       automation_output: params.outputName,
     };
     const writeEvent = async (headId: number | null) => {
-      const predecessor = headId == null ? undefined : await requireReadableEvent(params.tx, scope, headId);
+      // The key belongs to this Automation: a read block on a record its own
+      // previous output links must not stop it from updating that output.
+      const predecessor = headId == null
+        ? undefined : await requireReadableEvent(params.tx, { ...eventRead, restrictions: [] }, headId);
       const access = inheritEventAccess(entityIds, parent, predecessor);
       return params.tx.savepoint((sp) =>
         insertEvent(
