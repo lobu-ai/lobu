@@ -43,7 +43,7 @@ import {
   resolveMaxAccessLevel,
 } from './auth/tool-access';
 import { createDbClientFromEnv } from './db/client';
-import { type AbortableStream, bindRequestAbortToStream } from './events/sse-abort-bridge';
+import { type AbortableStream, bindRequestAbortToStream, onEventStreamsEnd } from './events/sse-abort-bridge';
 import { formatToolResult } from './formatting/markdown-formatter';
 import type { Env } from './index';
 import { TEMPLATE_ACTION_CAPABILITY_META_KEY } from './interactions/template-action-capability';
@@ -1498,7 +1498,16 @@ export function withSSEHeartbeat(
   }, MCP_HEARTBEAT_INTERVAL_MS);
   intervalId.unref();
 
-  detachAbortBridge = bindRequestAbortToStream(signal, adapter);
+  const detachRequestAbort = bindRequestAbortToStream(signal, adapter);
+  const detachStreamsEnd = onEventStreamsEnd(() => {
+    closeWriter();
+    // Release the SDK's GET stream slot; the writer has already ended cleanly.
+    sourceAbort.abort();
+  });
+  detachAbortBridge = () => {
+    detachRequestAbort();
+    detachStreamsEnd();
+  };
 
   response.body
     .pipeTo(
