@@ -19,8 +19,12 @@ import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import type { AgentSettings } from "@lobu/core";
 import { RECORD_KEY_ANNOTATION } from "@lobu/core/contracts/entity-reference";
-import { resolvedEventExecution } from "@lobu/core/contracts/tools/manage-automations";
+import {
+  AutomationExecutionConfigSchema,
+  resolvedEventExecution,
+} from "@lobu/core/contracts/tools/manage-automations";
 import type { WorkspaceSkill } from "@lobu/core/contracts/tools/manage-skills";
+import { Value } from "@sinclair/typebox/value";
 import chalk from "chalk";
 import { UNRESOLVED_MODEL_SUFFIX } from "../../../config/index.js";
 import { printText } from "../../../internal/output.js";
@@ -496,6 +500,27 @@ function automationRequiresInstructions(
   );
 }
 
+/** False for a stored config `lobu apply` would refuse, such as a retired executor. */
+function declarableExecutionConfig(w: RemoteAutomation): boolean {
+  return (
+    w.execution_config == null ||
+    Value.Check(AutomationExecutionConfigSchema, w.execution_config)
+  );
+}
+
+/** Stored settings {@link emitAutomation} leaves out of the generated config. */
+function automationSettingsNotExported(w: RemoteAutomation): string[] {
+  return [
+    ...(w.device_worker_id
+      ? [`its paired device (deviceWorkerId: "${w.device_worker_id}")`]
+      : []),
+    ...(w.delivery_target ? ["its chat delivery channel"] : []),
+    ...(declarableExecutionConfig(w)
+      ? []
+      : ["its execution settings, which use a retired executor"]),
+  ];
+}
+
 function emitAutomation(
   w: RemoteAutomation,
   reactionScript: string | null,
@@ -508,10 +533,11 @@ function emitAutomation(
   const agentRef = w.managed_agent_id
     ? agentHandles.get(w.managed_agent_id)
     : undefined;
-  const fields: string[] = [
-    `agent: ${agentRef ?? str(w.managed_agent_id ?? "")}`,
-    `slug: ${str(w.slug)}`,
-  ];
+  const fields: string[] = [];
+  if (w.managed_agent_id) {
+    fields.push(`agent: ${agentRef ?? str(w.managed_agent_id)}`);
+  }
+  fields.push(`slug: ${str(w.slug)}`);
   if (w.name) fields.push(`name: ${str(w.name)}`);
   if (w.description) fields.push(`description: ${str(w.description)}`);
   if (w.triggers?.length) {
@@ -543,7 +569,10 @@ function emitAutomation(
   }
   if (w.sources?.length) {
     const sourceObj = Object.fromEntries(
-      w.sources.map((s) => [s.name, s.query])
+      w.sources.map((s) => [
+        s.name,
+        s.context ? { query: s.query, context: true } : s.query,
+      ])
     );
     fields.push(`sources: ${emitValue(sourceObj, 1)}`);
   }
@@ -559,6 +588,9 @@ function emitAutomation(
     fields.push(`reactionsGuidance: ${str(w.reactions_guidance)}`);
   }
   if (w.agent_kind) fields.push(`agentKind: ${str(w.agent_kind)}`);
+  if (w.execution_config && declarableExecutionConfig(w)) {
+    fields.push(`executionConfig: ${emitValue(w.execution_config, 1)}`);
+  }
 
   let reactionFile: { relPath: string; body: string } | undefined;
   if (reactionScript) {
@@ -960,6 +992,12 @@ function generateProject(
     ) {
       warnings.push(
         `Automation "${automation.slug}" has no stored instructions but is not event-turn-only — give it a prompt, attach at least one skill, or set a reaction script before the next \`lobu apply\`.`
+      );
+    }
+    const notExported = automationSettingsNotExported(automation);
+    if (notExported.length > 0) {
+      warnings.push(
+        `Automation "${automation.slug}": the config leaves out ${notExported.join(" and ")}. \`lobu apply\` to this workspace keeps the stored value; in another workspace, set it yourself.`
       );
     }
     for (const copy of automation.skills ?? []) {
