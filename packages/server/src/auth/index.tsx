@@ -212,10 +212,6 @@ export async function createAuth(
 			clientSecret: "",
 			scope: [],
 			disableDefaultScope: true,
-			// Apple sends the name only the first time somebody signs in.
-			mapProfileToUser: (profile) => ({
-				name: profile.name || profile.email?.split("@")[0],
-			}),
 		};
 	}
 
@@ -951,6 +947,11 @@ export async function createAuth(
 				},
 			},
 			user: {
+				update: {
+					// Better Auth saves an empty name when a linked login sends none, which
+					// Apple does after the first time. The account keeps the name it has.
+					before: async (user) => ({ data: user.name === "" ? { name: undefined } : {} }),
+				},
 				create: {
 					before: async (user, ctx) => {
 						// Single-user-mode chokepoint. The URL filter in index.ts
@@ -978,10 +979,12 @@ export async function createAuth(
 								});
 							}
 						}
+						// Apple sends the name only the first time somebody signs in.
+						const name = user.name || user.email?.split("@")[0] || "";
 						if (!user.image && user.email) {
-							return { data: { ...user, image: gravatarUrl(user.email) } };
+							return { data: { ...user, name, image: gravatarUrl(user.email) } };
 						}
-						return { data: user };
+						return { data: { ...user, name } };
 					},
 					after: async (user, context) => {
 						let personalOrgId: string | null = null;
