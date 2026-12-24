@@ -387,6 +387,23 @@ describe('OAuth token request guards', () => {
     });
   });
 
+  it('refuses every refresh token of a person who deleted their account', async () => {
+    const { sql, user, client, refreshToken } = await seedRefreshGrant();
+    const refresh = (token: string) => post(appForPeer(), TOKEN_PATHS[0], JSON.stringify({
+      grant_type: 'refresh_token', client_id: client.client_id, refresh_token: token,
+    }));
+    const rotated = await refresh(refreshToken);
+    expect(rotated.status).toBe(200);
+    const { refresh_token: newest } = await rotated.json() as { refresh_token: string };
+    await sql`UPDATE "user" SET deletion_requested_at = NOW() WHERE id = ${user.id}`;
+    // The replaced token is still inside its retry window.
+    for (const token of [refreshToken, newest]) {
+      const refused = await refresh(token);
+      expect(refused.status).toBe(400);
+      expect(await refused.json()).toMatchObject({ error: 'invalid_grant' });
+    }
+  });
+
   it('revokes a public client\'s rotated access token with its refresh token', async () => {
     const { client, refreshToken, provider } = await seedRefreshGrant();
     const rotated = await post(appForPeer(), TOKEN_PATHS[0], JSON.stringify({
