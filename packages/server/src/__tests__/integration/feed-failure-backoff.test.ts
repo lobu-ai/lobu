@@ -387,6 +387,29 @@ describe('feed failure backoff + auto-pause (#2033)', () => {
       expect(second.issues[0].error_fingerprint).toBe(first.issues[0].error_fingerprint);
     });
 
+    // The kind says whose move it is. It is not part of the fingerprint, so
+    // learning the cause must not split an issue that is already open.
+    it.each([
+      { errorCode: 'AUTH_MISSING', kind: 'user' },
+      { errorCode: 'UPSTREAM_5XX', kind: 'dependency' },
+      { errorCode: 'VALIDATION', kind: 'system' },
+      { errorCode: 'NOT_FOUND', kind: 'system' },
+    ])('counts a sync failed with $errorCode as $kind on the issue it already had', async ({ errorCode, kind }) => {
+      const org = await createTestOrganization();
+      const connId = await insertConnection(org.id);
+      const feedId = await insertFeed(org.id, connId, 0);
+      const failure = { error_message: 'redirected to the start page', exit_reason: 'error_message' };
+      const untyped = await failSync(org.id, feedId, connId, failure);
+      const typed = await failSync(org.id, feedId, connId, { ...failure, error_code: errorCode });
+      expect(untyped.issues).toEqual([expect.objectContaining({ error_kind: 'system' })]);
+      expect(typed.issues).toEqual([
+        expect.objectContaining({
+          source: 'sync_failure', run_id: typed.runId, error_kind: kind,
+          error_fingerprint: untyped.issues[0].error_fingerprint,
+        }),
+      ]);
+    });
+
     it('charges a run the worker killed at its deadline to the dependency, once', async () => {
       const org = await createTestOrganization();
       const connId = await insertConnection(org.id);
