@@ -161,6 +161,7 @@ export async function createAuth(
 			scope: string[];
 			disableDefaultScope: true;
 			redirectURI?: string;
+			mapProfileToUser?: (profile: { name?: string; email?: string }) => { name?: string };
 		}
 	> = {};
 	const genericOAuthConfigs: GenericOAuthEntry[] = [];
@@ -199,6 +200,22 @@ export async function createAuth(
 			...(getBuiltinProviderConfig(provider)?.sharedLoginCallback ? {
 				redirectURI: getSharedOAuthCallbackUrl(resolveBaseUrl({ request })),
 			} : {}),
+		};
+	}
+
+	// Lobu's iPhone app shows Apple's own sign-in sheet and sends the ID token it
+	// gets. Better Auth checks that token against Apple's keys and this bundle ID.
+	// There is no redirect, so there is no client secret either.
+	if (env.APPLE_APP_BUNDLE_ID) {
+		socialProviders.apple = {
+			clientId: env.APPLE_APP_BUNDLE_ID,
+			clientSecret: "",
+			scope: [],
+			disableDefaultScope: true,
+			// Apple sends the name only the first time somebody signs in.
+			mapProfileToUser: (profile) => ({
+				name: profile.name || profile.email?.split("@")[0],
+			}),
 		};
 	}
 

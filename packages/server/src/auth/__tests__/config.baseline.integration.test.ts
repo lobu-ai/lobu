@@ -97,6 +97,17 @@ describe("login provider baseline (integration)", () => {
 		expect(config.social.github).toBe(true);
 	});
 
+	it("tells Lobu's iPhone app about Apple only when its bundle ID is set", async () => {
+		const withApp = await getAuthConfig(
+			{ ...ENV, APPLE_APP_BUNDLE_ID: "ai.lobu.ios" } as Env,
+			{ organizationId: null },
+		);
+		expect(withApp.appleApp).toBe(true);
+		// The web page has no Apple button.
+		expect(withApp.social.apple).toBeUndefined();
+		expect((await getAuthConfig(ENV, { organizationId: null })).appleApp).toBe(false);
+	});
+
 	it("exposes AgentID metadata only when its credentials resolve", async () => {
 		const enabled = await getAuthConfig({
 			AGENTID_CLIENT_ID: "test-agentid-id",
