@@ -42,13 +42,7 @@ import {
 } from '../../authz/entity-policy';
 import type { WriteAction } from '../../authz/write-action-manifest';
 import { type DbClient, getDb } from '../../db/client';
-import {
-  currentMcpActivityAttribution,
-  currentMcpActivityEventMetadata,
-} from '../../lobu/stores/mcp-client-conversations';
 import { validateMetricReadModes } from '../../metrics/read-mode';
-import { resolveActionOrigin } from '../../notifications/action-origin';
-import { notifyActionApprovalNeeded } from '../../notifications/triggers';
 import { insertToolConfigChange } from './helpers/config-audit';
 import {
   enforceRoleScopeAccess,
@@ -60,7 +54,6 @@ import {
 } from '../../utils/relationship-validation';
 import { measureColumns } from '../../utils/infer-measures';
 import type { Env } from '../../index';
-import { insertEvent } from '../../utils/insert-event';
 import {
   ApprovalKind,
   approvalContext,
@@ -82,15 +75,11 @@ import {
 import { resolveUsernames } from '../../utils/resolve-usernames';
 import { ToolUserError } from '../../utils/errors';
 import { isUniqueViolation } from '../../utils/pg-errors';
-import { buildResourcePermalink } from '../../utils/url-builder';
 import { validateJsonTemplate } from '../../utils/validate-json-template';
 import type { ToolContext } from '../registry';
-import { resolveRunInitiator } from '../initiator';
 import { withValidatedArgs } from '../validate-args';
-import { getOrgUrlContext } from '../view-urls';
-import { resolveApprovalChatOrigin } from './approval-delivery';
+import { holdInternalApproval, resolveApprovalDelivery } from './hold-internal-approval';
 import { defineFlatActionTool, flatAction } from './action-tool';
-import { eventClientId } from '../../auth/event-client-id';
 
 export { ManageEntitySchemaResultSchema, ManageEntitySchemaSchema };
 
@@ -717,12 +706,7 @@ async function governEntitySchemaMutation(
     await enforceRoleScopeAccess('admin', ctx, `manage_entity_schema.${args.action}`);
   }
   const sql = getDb();
-  const initiator = resolveRunInitiator(ctx);
-  // Read before the transaction: these use their own connections, and a held
-  // mutation commits its notification with the run and card.
-  const { ownerSlug, baseUrl } = await getOrgUrlContext(ctx);
-  const chatOrigin = await resolveApprovalChatOrigin(ctx);
-  const actionOrigin = await resolveActionOrigin(ctx);
+  const delivery = await resolveApprovalDelivery(ctx);
   const outcome = await sql.begin(async (tx) => {
     await lockIdentityOrganization(tx, ctx.organizationId);
     // Config audit rows and pending runs both reference the organization. Claim
@@ -771,85 +755,27 @@ async function governEntitySchemaMutation(
       };
     }
     const label = entitySchemaApprovalLabel(proposal);
-    const inserted = await tx`
-      INSERT INTO runs (
-        organization_id, run_type, action_key, action_input,
-        created_by_user_id, initiator_kind, initiator_ref,
-        policy_principal_kind, policy_principal_id,
-        approval_status, status, created_at
-      ) VALUES (
-        ${ctx.organizationId}, 'internal', ${MANAGE_ENTITY_SCHEMA_ACTION_KEY},
-        ${tx.json(proposal as unknown as Record<string, unknown>)},
-        ${initiator.createdByUserId},
-        ${initiator.initiatorKind},
-        ${tx.json(initiator.initiatorRef)},
-        ${proposal.policy_principal_kind}, ${proposal.policy_principal_id},
-        'pending', 'pending', current_timestamp
-      )
-      RETURNING id
-    `;
-    const runId = Number((inserted[0] as { id: unknown }).id);
-    const event = await insertEvent(
-      {
-        entityIds: [],
-        organizationId: ctx.organizationId,
-        originId: `run_${runId}_pending`,
-        title: `${label} — pending approval`,
-        content: `MCP client requested: ${label}`,
-        semanticType: 'operation',
-        runId,
-        interactionType: 'approval',
-        interactionStatus: 'pending',
-        interactionInput: proposal.args,
-        metadata: {
-          ...approvalContext(
-            ApprovalKind.EntitySchema,
-            entitySchemaApprovalImpact(proposal)
-          ),
-          tool: 'manage_entity_schema',
-          action_key: MANAGE_ENTITY_SCHEMA_ACTION_KEY,
-          schema_type: proposal.schema_type,
-          action: proposal.action,
-          policy_action: proposal.policy_action,
-          slug: proposal.args.slug ?? null,
-          proposal,
-          review_fields: entitySchemaApprovalFields(proposal),
-          current: proposal.current,
-          initiator: {
-            kind: initiator.initiatorKind,
-            ...initiator.initiatorRef,
-          },
-          status: 'pending_approval',
-          ...currentMcpActivityEventMetadata(ctx),
-        },
-        authorName: ctx.clientId ?? 'MCP client',
-        clientId: eventClientId(ctx),
-      },
-      { sql: tx }
-    );
-    const approvalUrl = buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl);
-    const eventId = Number(event.id);
-    await notifyActionApprovalNeeded({
-      orgId: ctx.organizationId,
-      runId,
+    const held = await holdInternalApproval(tx, ctx, {
       actionKey: MANAGE_ENTITY_SCHEMA_ACTION_KEY,
-      connectionName: label,
-      eventId,
-      approvalUrl,
-      connectionId: chatOrigin.connectionId,
-      channelId: chatOrigin.channelId,
-      teamId: chatOrigin.teamId,
-      requesterUserId: ctx.userId,
-      mcpActivity: currentMcpActivityAttribution(ctx),
-      actionOrigin,
-    }, tx);
-    return {
-      kind: 'pending' as const,
-      runId,
-      eventId,
-      approvalUrl,
       proposal,
-    };
+      proposer: actor,
+      label,
+      content: `MCP client requested: ${label}`,
+      input: proposal.args,
+      context: approvalContext(ApprovalKind.EntitySchema, entitySchemaApprovalImpact(proposal)),
+      metadata: {
+        schema_type: proposal.schema_type,
+        action: proposal.action,
+        policy_action: proposal.policy_action,
+        slug: proposal.args.slug ?? null,
+        proposal,
+        review_fields: entitySchemaApprovalFields(proposal),
+        current: proposal.current,
+      },
+      author: 'MCP client',
+      delivery,
+    });
+    return { kind: 'pending' as const, ...held, proposal };
   });
 
   if (outcome.kind === 'applied') return outcome.result;

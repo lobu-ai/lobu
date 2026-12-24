@@ -36,21 +36,13 @@ import {
 import { type ActingPrincipal, resolveActingPrincipal, resolveWritePolicyDecision } from '../../authz/entity-policy';
 import { createDbClientFromEnv, getDb, withSessionAdvisoryLock } from '../../db/client';
 import type { Env } from '../../index';
-import {
-  currentMcpActivityAttribution,
-  currentMcpActivityEventMetadata,
-} from '../../lobu/stores/mcp-client-conversations';
-import { resolveActionOrigin } from '../../notifications/action-origin';
-import { notifyActionApprovalNeeded } from '../../notifications/triggers';
-import { resolveApprovalChatOrigin } from './approval-delivery';
-import { insertEvent } from '../../utils/insert-event';
+import { holdInternalApproval, resolveApprovalDelivery } from './hold-internal-approval';
 import {
   ApprovalKind,
   approvalContext,
   highApprovalImpact,
   normalApprovalImpact,
 } from '../../utils/approval-context';
-import { buildResourcePermalink } from '../../utils/url-builder';
 import { parsePositiveIntegerId, ToolUserError } from '../../utils/errors';
 import {
   requireOrgReadAccess,
@@ -59,10 +51,8 @@ import {
   requireWriteAccess,
 } from '../../utils/organization-access';
 import { assertAutomationInstructions } from '../../automations/triggers';
-import { resolveRunInitiator } from '../initiator';
 import type { ToolContext } from '../registry';
 import { withValidatedArgs } from '../validate-args';
-import { getOrgUrlContext } from '../view-urls';
 import { defineFlatActionTool, flatAction } from './action-tool';
 import { skillConfigReadAllowed, skillConfigReadAllowedFor } from '../../authz/skill-config-access';
 import { requireAutomationAccess, resolveAutomationSkillNames } from './manage_automations/shared';
@@ -93,7 +83,6 @@ import {
   assertAutomationConfigVersionsUnchanged,
   readAutomationConfigVersions,
 } from './manage_automations/config-state';
-import { eventClientId } from '../../auth/event-client-id';
 
 export {
   ListAutomationsResultSchema,
@@ -682,101 +671,39 @@ async function queueAutomationWriteForApproval(
     throw new ToolUserError(`Automation "${args.automation_id}" not found`, 404);
   }
 
-  const sql = getDb();
-  const initiatorColumns = resolveRunInitiator(ctx);
   const label = automationActionLabel(args);
   // Flat display fields for the events-tab fallback card (ActionApprovalCard
   // only renders input when interactionInputSchema is present). Keep the
   // nested proposal in metadata for the apply path / history replay.
   const displayInput = pickAutomationApprovalDisplayFields(args);
   const inputSchema = buildAutomationApprovalInputSchema(displayInput);
-  const { ownerSlug, baseUrl } = await getOrgUrlContext(ctx);
-  // At most one chat destination — see resolveApprovalChatOrigin.
-  const chatOrigin = await resolveApprovalChatOrigin(ctx);
-  const actionOrigin = await resolveActionOrigin(ctx);
-  // Atomic: the pending run, its approval card, the inbox rows and the delivery
-  // task commit together. A failure leaves no proposal at all, never one that
-  // is durably pending with nobody told about it.
-  const { runId, eventId } = await sql.begin(async (tx) => {
-    const inserted = await tx`
-      INSERT INTO runs (
-        organization_id, run_type, action_key, action_input,
-        created_by_user_id, initiator_kind, initiator_ref,
-        policy_principal_kind, policy_principal_id,
-        approval_status, status, created_at
-      ) VALUES (
-        ${ctx.organizationId}, 'internal', ${MANAGE_AUTOMATIONS_ACTION_KEY},
-        ${tx.json(proposal as unknown as Record<string, unknown>)},
-        ${initiatorColumns.createdByUserId},
-        ${initiatorColumns.initiatorKind},
-        ${tx.json(initiatorColumns.initiatorRef)},
-        ${acting.principal.kind}, ${acting.principal.id},
-        'pending', 'pending', current_timestamp
-      )
-      RETURNING id
-    `;
-    const runId = Number((inserted[0] as { id: unknown }).id);
-
-    const event = await insertEvent(
-      {
-        entityIds: args.entity_id != null ? [args.entity_id] : [],
-        organizationId: ctx.organizationId,
-        originId: `run_${runId}_pending`,
-        title: `${label} — pending approval`,
-        content: `Builder requested: ${label}`,
-        semanticType: 'operation',
-        runId,
-        interactionType: 'approval',
-        interactionStatus: 'pending',
-        interactionInputSchema: inputSchema,
-        interactionInput: displayInput,
-        metadata: {
-          ...approvalContext(
-            ApprovalKind.Automation,
-            args.action === 'delete'
-              ? highApprovalImpact('This archives the Automation and stops future runs.')
-              : normalApprovalImpact()
-          ),
-          tool: 'manage_automations',
-          action_key: MANAGE_AUTOMATIONS_ACTION_KEY,
-          action: args.action,
-          resourceKind: InteractionResourceKind.Automation,
-          automation_id: args.automation_id ?? null,
-          proposal,
-          current: current ?? null,
-          initiator: {
-            kind: initiatorColumns.initiatorKind,
-            ...initiatorColumns.initiatorRef,
-          },
-          status: 'pending_approval',
-          input_schema: inputSchema,
-          action_input: displayInput,
-          ...currentMcpActivityEventMetadata(ctx),
-        },
-        authorName: ctx.clientId ?? 'agent',
-        clientId: eventClientId(ctx),
-      },
-      { sql: tx },
-    );
-    const eventId = Number(event.id);
-    // The approval run is the review subject, including creation before an
-    // Automation exists. Event cards and peek reuse the same native review.
-    await notifyActionApprovalNeeded({
-      orgId: ctx.organizationId,
-      runId,
-      actionKey: MANAGE_AUTOMATIONS_ACTION_KEY,
-      connectionName: label,
-      eventId,
-      approvalUrl: buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl),
-      connectionId: chatOrigin.connectionId,
-      channelId: chatOrigin.channelId,
-      teamId: chatOrigin.teamId,
-      requesterUserId: ctx.userId ?? null,
-      mcpActivity: currentMcpActivityAttribution(ctx),
-      actionOrigin,
-    }, tx);
-    return { runId, eventId };
-  });
+  const delivery = await resolveApprovalDelivery(ctx);
+  const { runId, eventId } = await getDb().begin((tx) => holdInternalApproval(tx, ctx, {
+    actionKey: MANAGE_AUTOMATIONS_ACTION_KEY,
+    proposal,
+    proposer: acting.principal,
+    label,
+    content: `Builder requested: ${label}`,
+    entityIds: args.entity_id != null ? [args.entity_id] : [],
+    input: displayInput,
+    inputSchema,
+    context: approvalContext(
+      ApprovalKind.Automation,
+      args.action === 'delete'
+        ? highApprovalImpact('This archives the Automation and stops future runs.')
+        : normalApprovalImpact()
+    ),
+    metadata: {
+      action: args.action,
+      resourceKind: InteractionResourceKind.Automation,
+      automation_id: args.automation_id ?? null,
+      proposal,
+      current: current ?? null,
+      input_schema: inputSchema,
+      action_input: displayInput,
+    },
+    delivery,
+  }));
 
   return {
     action: args.action as

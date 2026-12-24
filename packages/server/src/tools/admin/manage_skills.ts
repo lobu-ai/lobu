@@ -31,7 +31,6 @@ import {
   type ManageSkillsResult,
   type WorkspaceSkill,
 } from '@lobu/core/contracts/tools/manage-skills';
-import { eventClientId } from '../../auth/event-client-id';
 import {
   type ActingPrincipal,
   resolveActingPrincipal,
@@ -47,12 +46,6 @@ import { listCatalogEntries } from '../../catalog/load';
 import { createDbClientFromEnv, type DbClient, getDb, pgBigintArray } from '../../db/client';
 import type { Env } from '../../index';
 import {
-  currentMcpActivityAttribution,
-  currentMcpActivityEventMetadata,
-} from '../../lobu/stores/mcp-client-conversations';
-import { resolveActionOrigin } from '../../notifications/action-origin';
-import { notifyActionApprovalNeeded } from '../../notifications/triggers';
-import {
   applySkillWrite,
   checkSkillWrite,
   getWorkspaceSkill,
@@ -64,16 +57,12 @@ import {
 import { ApprovalKind, approvalContext, normalApprovalImpact } from '../../utils/approval-context';
 import { redactConfigState } from '../../utils/config-redaction';
 import { ToolUserError } from '../../utils/errors';
-import { insertEvent } from '../../utils/insert-event';
 import { requireOrgReadAccess, requireOrgWriteAccess } from '../../utils/organization-access';
 import { lockOrganizationForRelationshipClaims } from '../../utils/relationship-claims';
-import { buildResourcePermalink } from '../../utils/url-builder';
-import { resolveRunInitiator } from '../initiator';
 import type { ToolContext } from '../registry';
-import { getOrgUrlContext } from '../view-urls';
 import { action, defineActionTool } from './action-tool';
-import { resolveApprovalChatOrigin } from './approval-delivery';
 import { insertToolConfigChange } from './helpers/config-audit';
+import { holdInternalApproval, resolveApprovalDelivery } from './hold-internal-approval';
 
 export { ManageSkillsResultSchema, ManageSkillsSchema };
 
@@ -242,89 +231,38 @@ async function governSkillWrite(args: WriteArgs, ctx: ToolContext): Promise<Mana
 }
 
 /**
- * Hold a write for human approval: a pending `runs` row plus its approval
- * card, inbox rows and delivery task, committed together. The write is checked
- * first (existence, revision, name) so a request that could never apply fails
- * now, not after a review.
+ * Hold a write for human approval. The write is checked first (existence,
+ * revision, name) so a request that could never apply fails now, not after a
+ * review.
  */
 async function queueSkillWriteForApproval(
   proposal: ManageSkillsProposal,
   ctx: ToolContext,
 ): Promise<ManageSkillsResult> {
   const sql = getDb();
-  const initiator = resolveRunInitiator(ctx);
   const label = `Skill: ${describeManageSkillsProposal(proposal)}`;
-  const { ownerSlug, baseUrl } = await getOrgUrlContext(ctx);
-  const chatOrigin = await resolveApprovalChatOrigin(ctx);
-  const actionOrigin = await resolveActionOrigin(ctx);
+  const delivery = await resolveApprovalDelivery(ctx);
   const { runId, eventId } = await sql.begin(async (tx) => {
     await lockOrganizationForRelationshipClaims(tx, ctx.organizationId);
     const current = await checkSkillWrite(tx, ctx.organizationId, proposal.write, { lock: false });
-    const [run] = await tx`
-      INSERT INTO runs (
-        organization_id, run_type, action_key, action_input,
-        created_by_user_id, initiator_kind, initiator_ref,
-        policy_principal_kind, policy_principal_id,
-        approval_status, status, created_at
-      ) VALUES (
-        ${ctx.organizationId}, 'internal', ${MANAGE_SKILLS_ACTION_KEY},
-        ${tx.json(proposal as unknown as Record<string, unknown>)},
-        ${initiator.createdByUserId},
-        ${initiator.initiatorKind},
-        ${tx.json(initiator.initiatorRef)},
-        ${proposal.policy_principal_kind}, ${proposal.policy_principal_id},
-        'pending', 'pending', current_timestamp
-      )
-      RETURNING id
-    `;
-    const runId = Number((run as { id: unknown }).id);
-    const event = await insertEvent(
-      {
-        entityIds: [],
-        organizationId: ctx.organizationId,
-        originId: `run_${runId}_pending`,
-        title: `${label} — pending approval`,
-        content: `Requested: ${label}`,
-        semanticType: 'operation',
-        runId,
-        interactionType: 'approval',
-        interactionStatus: 'pending',
-        interactionInput: skillProposalEventCopy(proposal) as Record<string, unknown>,
-        metadata: {
-          ...approvalContext(ApprovalKind.Approval, normalApprovalImpact()),
-          tool: 'manage_skills',
-          action_key: MANAGE_SKILLS_ACTION_KEY,
-          action: proposal.action,
-          policy_action: proposal.policy_action,
-          proposal: skillProposalEventCopy(proposal),
-          // The library's copy, digested like its audit rows: anyone who can
-          // read this event may lack skill_config read.
-          current: redactConfigState('skill', current ? { ...current } : null),
-          initiator: { kind: initiator.initiatorKind, ...initiator.initiatorRef },
-          status: 'pending_approval',
-          ...currentMcpActivityEventMetadata(ctx),
-        },
-        authorName: ctx.clientId ?? 'agent',
-        clientId: eventClientId(ctx),
-      },
-      { sql: tx },
-    );
-    const eventId = Number(event.id);
-    await notifyActionApprovalNeeded({
-      orgId: ctx.organizationId,
-      runId,
+    return holdInternalApproval(tx, ctx, {
       actionKey: MANAGE_SKILLS_ACTION_KEY,
-      connectionName: label,
-      eventId,
-      approvalUrl: buildResourcePermalink(ownerSlug, { kind: 'run', runId }, baseUrl),
-      connectionId: chatOrigin.connectionId,
-      channelId: chatOrigin.channelId,
-      teamId: chatOrigin.teamId,
-      requesterUserId: ctx.userId ?? null,
-      mcpActivity: currentMcpActivityAttribution(ctx),
-      actionOrigin,
-    }, tx);
-    return { runId, eventId };
+      proposal,
+      proposer: { kind: proposal.policy_principal_kind, id: proposal.policy_principal_id },
+      label,
+      content: `Requested: ${label}`,
+      input: skillProposalEventCopy(proposal) as Record<string, unknown>,
+      context: approvalContext(ApprovalKind.Approval, normalApprovalImpact()),
+      metadata: {
+        action: proposal.action,
+        policy_action: proposal.policy_action,
+        proposal: skillProposalEventCopy(proposal),
+        // The library's copy, digested like its audit rows: anyone who can
+        // read this event may lack skill_config read.
+        current: redactConfigState('skill', current ? { ...current } : null),
+      },
+      delivery,
+    });
   });
 
   return {
