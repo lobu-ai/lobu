@@ -16,6 +16,8 @@ const TOKEN = 'synthetic-auth-refresh-worker-token';
 const originalFetch = globalThis.fetch;
 let server: ReturnType<typeof serve>;
 let baseUrl: string;
+/** Stands in front of the app, as a restarting replica does. */
+let gateway: ((request: Request, next: () => Promise<Response>) => Promise<Response>) | null = null;
 
 beforeAll(async () => {
   await initWorkspaceProvider();
@@ -26,14 +28,17 @@ beforeAll(async () => {
     BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only',
   } as Env;
   server = serve({ hostname: '127.0.0.1', port: 0, overrideGlobalObjects: false,
-    fetch: (request) => app.fetch(request, env) });
+    fetch: (request) => {
+      const next = async () => app.fetch(request, env);
+      return gateway ? gateway(request, next) : next();
+    } });
   if (!server.listening) await new Promise<void>(resolve => server.once('listening', resolve));
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Missing HTTP listener');
   baseUrl = `http://127.0.0.1:${address.port}`;
 });
 beforeEach(async () => { await cleanupTestDatabase(); });
-afterEach(() => { globalThis.fetch = originalFetch; });
+afterEach(() => { globalThis.fetch = originalFetch; gateway = null; });
 afterAll(async () => {
   await new Promise<void>(resolve => server.close(() => resolve()));
   await cleanupTestDatabase();
@@ -388,4 +393,108 @@ describe('auth refresh preserves failure pauses over HTTP', () => {
     expect((await feed(s.healthy)).status).toBe('active');
     expect(await feed(s.manual)).toMatchObject({ status: 'paused', next_run_at: null });
   });
+});
+
+describe('worker reports survive a gateway restart over HTTP', () => {
+  const badGateway = () => new Response('bad gateway', { status: 502 });
+  /** Claimed sign-in run of a connector that waits for a code and returns it as its credential. */
+  async function signIn(s: Awaited<ReturnType<typeof seed>>) {
+    const runId = await runningRun(s, 'auth');
+    await getTestDb()`UPDATE runs SET created_by_user_id = ${s.user.id} WHERE id = ${runId}`;
+    const compiled_code = await createIsolateConnectorCompiler().compileConnectorForIsolateFromSource(`
+      import { ConnectorRuntime } from '@lobu/connector-sdk';
+      export default class SyntheticSignIn extends ConnectorRuntime {
+        definition = { key: '${KEY}', name: 'Synthetic sign-in', version: '1.0.0', feeds: {} };
+        async authenticate(ctx) {
+          const signal = await ctx.awaitSignal('code', { timeoutMs: 20000 });
+          return { credentials: { session: signal.code }, metadata: { account: 'synthetic' } };
+        }
+      }
+    `);
+    const session = await createTestSession(s.user.id);
+    const sent = await post(`/api/auth-runs/${runId}/signal`,
+      { name: 'code', payload: { code: 'synthetic-code' } }, session.cookieHeader);
+    expect(sent.status, await sent.text()).toBe(200);
+    return { runId, job: { run_id: runId, run_type: 'auth', connector_key: KEY, compiled_code } as never };
+  }
+  async function signInResult(s: Awaited<ReturnType<typeof seed>>, runId: number) {
+    const sql = getTestDb();
+    const [run] = await sql`SELECT status, error_message FROM runs WHERE id = ${runId}`;
+    const [profile] = await sql`SELECT status, auth_data FROM auth_profiles WHERE id = ${s.profile.id}`;
+    return { run, profile };
+  }
+  const signedIn = {
+    run: { status: 'completed', error_message: null },
+    profile: { status: 'active', auth_data: { session: 'synthetic-code' } },
+  };
+
+  it('keeps the credentials of a sign-in finished while the gateway restarts', async () => {
+    const s = await seed('interactive');
+    const { runId, job } = await signIn(s);
+    const refused = new Set<string>();
+    gateway = async (request, next) => {
+      const { pathname } = new URL(request.url);
+      if (!/poll-auth-signal|complete-auth/.test(pathname) || refused.has(pathname)) return next();
+      refused.add(pathname);
+      return badGateway();
+    };
+    const client = new WorkerClient({ apiUrl: baseUrl, workerId: WORKER, authToken: TOKEN, capabilities: {} });
+
+    const result = await executeRun(client, job, {}, {});
+
+    expect([...refused]).toEqual(['/api/workers/poll-auth-signal', '/api/workers/complete-auth']);
+    expect(result).toEqual({ itemsCollected: 0 });
+    expect(await signInResult(s, runId)).toMatchObject(signedIn);
+  }, 30_000);
+
+  it('accepts a device sync whose first report was stored but never answered', async () => {
+    const s = await seed();
+    const sql = getTestDb();
+    const [device] = await sql`INSERT INTO device_workers (user_id, worker_id, platform, capabilities, organization_id)
+      VALUES (${s.user.id}, ${WORKER}, 'macos', ${sql.json([])}, ${s.org.id}) RETURNING id`;
+    await sql`UPDATE connections SET device_worker_id = ${device.id}::uuid WHERE id = ${s.connection.id}`;
+    const runId = await runningRun(s);
+    const compiled_code = await createIsolateConnectorCompiler().compileConnectorForIsolateFromSource(`
+      import { ConnectorRuntime } from '@lobu/connector-sdk';
+      export default class SyntheticSync extends ConnectorRuntime {
+        definition = { key: '${KEY}', name: 'Synthetic sync', version: '1.0.0',
+          feeds: { healthy: { sync: async () => ({ status: 'complete' }) } } };
+      }
+    `);
+    const pat = await createTestPAT(s.user.id, s.org.id, { scope: 'device_worker:run' });
+    const answers: number[] = [];
+    gateway = async (request, next) => {
+      const response = await next();
+      if (!request.url.endsWith('/api/workers/complete')) return response;
+      answers.push(response.status);
+      return answers.length === 1 ? badGateway() : response;
+    };
+    const client = new WorkerClient({ apiUrl: baseUrl, workerId: WORKER, authToken: pat.token,
+      platform: 'macos', capabilities: {} });
+
+    const result = await executeRun(client, { run_id: runId, run_type: 'sync', connector_key: KEY,
+      feed_key: 'healthy', feed_id: s.healthy, compiled_code } as never, {}, { generateEmbeddings: false });
+
+    // The re-sent report finds the run closed by the first one.
+    expect(answers).toEqual([200, 409]);
+    expect(result).toEqual({ itemsCollected: 0 });
+    const [run] = await sql`SELECT status, error_message FROM runs WHERE id = ${runId}`;
+    expect(run).toEqual({ status: 'completed', error_message: null });
+  }, 30_000);
+
+  it('completes an embedding run whose first report the gateway dropped', async () => {
+    const s = await seed();
+    const runId = await runningRun(s, 'embed_backfill');
+    let reports = 0;
+    gateway = async (request, next) =>
+      request.url.endsWith('/complete-embeddings') && ++reports === 1 ? badGateway() : next();
+    const client = new WorkerClient({ apiUrl: baseUrl, workerId: WORKER, authToken: TOKEN, capabilities: {} });
+
+    const result = await executeRun(client, { run_id: runId, run_type: 'embed_backfill',
+      action_input: { event_ids: [2_000_000_000] } } as never, {}, {});
+
+    expect(result).toEqual({ itemsCollected: 0 });
+    const [run] = await getTestDb()`SELECT status, error_message FROM runs WHERE id = ${runId}`;
+    expect(run).toEqual({ status: 'completed', error_message: null });
+  }, 30_000);
 });

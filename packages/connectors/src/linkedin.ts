@@ -65,11 +65,11 @@ import {
   prepareActivatedDraft,
   runDraftPageProgram,
 } from "./page-activated-draft.js";
+import { InputError, refusalResult } from "./action-refusal.js";
 import { fillLinkedInComment } from "./linkedin-draft-page.js";
 import { prepareLinkedInDraft } from "./linkedin-drafts.js";
 import {
   decodeLinkedInRedirect,
-  LinkedInInputError,
   readLinkedInCompany,
   readLinkedInProfile,
   readSearchPage,
@@ -1137,7 +1137,7 @@ async function searchLinkedInPosts(ctx: ActionContext): Promise<ActionResult> {
     const keywords = requireLinkedInText(input, "keywords");
     const sort = input.sort ?? "relevant";
     if (sort !== "relevant" && sort !== "recent")
-      throw new LinkedInInputError('sort must be "relevant" or "recent"');
+      throw new InputError('sort must be "relevant" or "recent"');
     const page = readSearchPage(input);
     return async (dispatcher) => {
       const params = new URLSearchParams({
@@ -3079,7 +3079,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
     name: "LinkedIn",
     description:
       "Read LinkedIn feeds, notifications, and recent inbox messages through paired Chrome. Subscribe to source changes, store 1:1 message history on the people you talk to, answer direct messages, manage your network (connection requests, follows), and prepare message, post, or comment drafts for human submission.",
-    version: "3.29.1",
+    version: "3.29.2",
     faviconDomain: "linkedin.com",
     // Live feeds bind a signed-in Chrome account.
     browser: {
@@ -4129,17 +4129,16 @@ export default class LinkedInConnector extends ConnectorRuntime<
     try {
       if (ctx.actionKey === "set_like") {
         if (typeof ctx.input.liked !== "boolean") {
-          return { success: false, error: "liked must be a boolean" };
+          throw new InputError("liked must be a boolean");
         }
         const url =
           typeof ctx.input.post_url === "string"
             ? normalizeLinkedInPostUrl(ctx.input.post_url)
             : null;
         if (!url)
-          return {
-            success: false,
-            error: "post_url must identify an exact LinkedIn post",
-          };
+          throw new InputError(
+            "post_url must identify an exact LinkedIn post"
+          );
         return {
           success: true,
           output: await setLinkedInLike(
@@ -4206,7 +4205,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
       const body =
         typeof ctx.input.body === "string" ? ctx.input.body.trim() : "";
       if (!body) {
-        return { success: false, error: "body is required" };
+        throw new InputError("body is required");
       }
       const postUrlRaw =
         (typeof ctx.input.post_url === "string" && ctx.input.post_url.trim()) ||
@@ -4214,10 +4213,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
           ctx.input.activity_id.trim()) ||
         "";
       if (!postUrlRaw) {
-        return {
-          success: false,
-          error: "post_url or activity_id is required",
-        };
+        throw new InputError("post_url or activity_id is required");
       }
 
       // Require a supported DURABLE post identifier BEFORE any browser
@@ -4229,10 +4225,9 @@ export default class LinkedInConnector extends ConnectorRuntime<
         if (isGenericLinkedInFeedUrl(postUrlRaw)) {
           return notActionableMissingPostId(postUrlRaw);
         }
-        return {
-          success: false,
-          error: `post_url or activity_id must reference a specific LinkedIn post (got ${JSON.stringify(postUrlRaw)})`,
-        };
+        throw new InputError(
+          `post_url or activity_id must reference a specific LinkedIn post (got ${JSON.stringify(postUrlRaw)})`
+        );
       }
 
       const dispatcher = requireBrowser(ctx);
@@ -4267,13 +4262,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
       });
       return { success: true, output: { ...output, status: "prepared" } };
     } catch (error) {
-      // Keep a sign-in code: operation recovery reads it, never the text.
-      const code = (error as { code?: unknown } | null)?.code;
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
-        ...(code === "AUTH_MISSING" || code === "AUTH_INVALID" ? { error_code: code } : {}),
-      };
+      return refusalResult(error);
     }
   }
 
