@@ -162,6 +162,7 @@ export async function createAuth(
 			scope: string[];
 			disableDefaultScope: true;
 			redirectURI?: string;
+			mapProfileToUser?: (profile: { name?: string; email?: string }) => { name?: string };
 		}
 	> = {};
 	const genericOAuthConfigs: GenericOAuthEntry[] = [];
@@ -200,6 +201,18 @@ export async function createAuth(
 			...(getBuiltinProviderConfig(provider)?.sharedLoginCallback ? {
 				redirectURI: getSharedOAuthCallbackUrl(resolveBaseUrl({ request })),
 			} : {}),
+		};
+	}
+
+	// Lobu's iPhone app shows Apple's own sign-in sheet and sends the ID token it
+	// gets. Better Auth checks that token against Apple's keys and this bundle ID.
+	// There is no redirect, so there is no client secret either.
+	if (env.APPLE_APP_BUNDLE_ID) {
+		socialProviders.apple = {
+			clientId: env.APPLE_APP_BUNDLE_ID,
+			clientSecret: "",
+			scope: [],
+			disableDefaultScope: true,
 		};
 	}
 
@@ -337,8 +350,10 @@ export async function createAuth(
 				// Trust only the social providers that are actually configured for this org.
 				// Keep core auth connector-agnostic: provider trust should be data-driven from
 				// enabled login providers, not hardcoded per connector/provider in app code.
+				// Apple is left out: it says when it has not verified an address, and an
+				// unverified one must not open the account that already uses it.
 				trustedProviders: [
-					...Object.keys(socialProviders),
+					...Object.keys(socialProviders).filter((id) => id !== "apple"),
 					...genericOAuthConfigs.map((c) => c.providerId),
 				],
 				updateUserInfoOnLink: true,
@@ -934,6 +949,11 @@ export async function createAuth(
 				},
 			},
 			user: {
+				update: {
+					// Better Auth saves an empty name when a linked login sends none, which
+					// Apple does after the first time. The account keeps the name it has.
+					before: async (user) => ({ data: user.name === "" ? { name: undefined } : {} }),
+				},
 				create: {
 					before: async (user, ctx) => {
 						// Single-user-mode chokepoint. The URL filter in index.ts
@@ -961,10 +981,12 @@ export async function createAuth(
 								});
 							}
 						}
+						// Apple sends the name only the first time somebody signs in.
+						const name = user.name || user.email?.split("@")[0] || "";
 						if (!user.image && user.email) {
-							return { data: { ...user, image: gravatarUrl(user.email) } };
+							return { data: { ...user, name, image: gravatarUrl(user.email) } };
 						}
-						return { data: user };
+						return { data: { ...user, name } };
 					},
 					after: async (user, context) => {
 						let personalOrgId: string | null = null;

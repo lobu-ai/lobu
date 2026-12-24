@@ -485,6 +485,9 @@ const CANONICAL_SCAN_EXCLUSIONS = new Set([
   "packages/owletto/deploy/k8s/clusters/buremba-prod/cert-manager.yaml",
   "packages/owletto/deploy/k8s/infrastructure/barman-plugin/manifest.yaml",
   "packages/owletto/deploy/k8s/clusters/lobu-prod/barman-plugin.yaml",
+  // Built from the autoconsent and EasyList releases by apps/ios/clean/make.mjs.
+  "packages/owletto/apps/ios/extension/clean.js",
+  "packages/owletto/apps/ios/extension/clean.json",
 ]);
 
 function isCanonicalScanException(file: string): boolean {
@@ -578,6 +581,11 @@ function scanCanonicalVocabulary(violations: Violation[]): void {
           // spellings. Match member access only, so an owned key or prose using
           // the same words still fails the canonical vocabulary gate.
           .replace(/\.(?:collectionBehavior|animationBehavior)\b/gi, "")
+          // UIKit and SwiftUI own these two; member access only, as above.
+          .replace(
+            /\.(?:contentInsetAdjustmentBehavior|scrollBounceBehavior)\b/g,
+            ""
+          )
           // Chrome owns these exact `chrome.sidePanel` identifiers. Unlike the
           // AppKit names this matches the bare token, not just member access:
           // the extension stubs the setter as a bare object key in tests, and
