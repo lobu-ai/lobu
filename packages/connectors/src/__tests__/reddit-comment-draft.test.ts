@@ -198,6 +198,33 @@ test("a box that never opens is given up on within a minute, with the draft show
   ).toContain("A draft");
 });
 
+test("fills the plain box of Reddit's phone layout, which ignores a paste", async () => {
+  const page = thread(
+    `<comment-composer-host post-id="t3_abc123"><shreddit-simple-composer></shreddit-simple-composer></comment-composer-host>`
+  );
+  const phoneBox: any = page.document.querySelector("shreddit-simple-composer");
+  const editor = page.document.createElement("div");
+  editor.setAttribute("contenteditable", "true");
+  phoneBox.attachShadow({ mode: "open" }).append(editor);
+  Object.defineProperty(phoneBox, "value", { get: () => editor.textContent });
+  page.document.execCommand = ((_c: string, _s: boolean, text: string) => {
+    editor.textContent += text;
+    return true;
+  }) as any;
+  const body = "First point\n\nSecond point";
+  const filled = { success: true, output: { submitted: false, staged_text: body } };
+  expect(await page.prepare({ url: threadUrl, body })).toMatchObject(filled);
+  expect(phoneBox.value).toBe(body);
+  // The same draft again changes nothing; other text in the box is left alone.
+  expect(await page.prepare({ url: threadUrl, body })).toMatchObject(filled);
+  editor.textContent = "The user's own words";
+  await expect(page.prepare({ url: threadUrl, body })).rejects.toThrow(
+    "already has text"
+  );
+  expect(phoneBox.value).toBe("The user's own words");
+  expect(page.clicks).toEqual([]);
+});
+
 test("a thread with no comment box, or a missing comment, is reported", async () => {
   await expect(
     thread("<main></main>").prepare({ url: threadUrl, body: "A draft" })
