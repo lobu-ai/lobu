@@ -19,6 +19,7 @@ import { createTestOrganization } from "../../__tests__/setup/test-fixtures";
 import { clearCatalogCacheForTests } from "../../catalog/load";
 import { ensureConnectorInstalled } from "../../utils/ensure-connector-installed";
 import type { Env } from "../../index";
+import { createAuth } from "../index";
 import {
 	clearLoginProviderCachesForTests,
 	getAuthConfig,
@@ -106,6 +107,18 @@ describe("login provider baseline (integration)", () => {
 		// The web page has no Apple button.
 		expect(withApp.social.apple).toBeUndefined();
 		expect((await getAuthConfig(ENV, { organizationId: null })).appleApp).toBe(false);
+	});
+
+	it("does not link an Apple login to an account by an address Apple has not verified", async () => {
+		const auth = await createAuth(
+			{ ...ENV, APPLE_APP_BUNDLE_ID: "ai.lobu.ios" } as Env,
+			undefined,
+			{ cache: false },
+		);
+		expect(auth.options.socialProviders).toHaveProperty("apple");
+		const trusted = auth.options.account?.accountLinking?.trustedProviders;
+		expect(trusted).toContain("google");
+		expect(trusted).not.toContain("apple");
 	});
 
 	it("exposes AgentID metadata only when its credentials resolve", async () => {

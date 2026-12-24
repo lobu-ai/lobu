@@ -353,8 +353,10 @@ export async function createAuth(
 				// Trust only the social providers that are actually configured for this org.
 				// Keep core auth connector-agnostic: provider trust should be data-driven from
 				// enabled login providers, not hardcoded per connector/provider in app code.
+				// Apple is left out: it says when it has not verified an address, and an
+				// unverified one must not open the account that already uses it.
 				trustedProviders: [
-					...Object.keys(socialProviders),
+					...Object.keys(socialProviders).filter((id) => id !== "apple"),
 					...genericOAuthConfigs.map((c) => c.providerId),
 				],
 				updateUserInfoOnLink: true,
