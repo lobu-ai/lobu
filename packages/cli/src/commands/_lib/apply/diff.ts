@@ -1565,9 +1565,14 @@ function remoteOnlyDefinitionRow(
 // every apply that leaves remote-only sources/skills/tags intact look like
 // remote-moved drift and permanently block re-apply.
 
-/** The skill names a remote Automation's current version froze, in order. */
+/**
+ * The skill names an Automation's current version froze, in order. The server
+ * lists frozen copies; a baseline records the bare names the config declared.
+ */
 const remoteSkillNames = (remote?: RemoteAutomation): string[] =>
-  (remote?.skills ?? []).map((copy) => copy.name);
+  (remote?.skills ?? []).map((copy: string | { name: string }) =>
+    typeof copy === "string" ? copy : copy.name
+  );
 
 interface AutomationProjection {
   executionConfig?: RemoteAutomation["execution_config"];
