@@ -43,7 +43,7 @@ interface PersonalSubject {
 	/**
 	 * Role recorded on a NEWLY created `$member` (ignored when the entity already
 	 * exists — ensureMemberEntity never rewrites the role of an existing member).
-	 * Defaults to `owner` for the personal-org sign-up path; the backfill passes
+	 * Defaults to `owner` for the personal-org sign-up path; the repair job passes
 	 * the member row's actual role so a drifted non-owner is not minted as owner.
 	 */
 	role?: string;

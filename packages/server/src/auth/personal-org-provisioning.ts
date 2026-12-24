@@ -293,9 +293,9 @@ export async function ensurePersonalOrganization(
 		} catch (error) {
 			// Drift risk: the personal org + member row exist, but without the
 			// $member + auth:signup claim the user resolves to nothing in the authz
-			// gate. Structured to correlate with the drift detector; non-fatal so a
-			// failed identity write can't break org creation (it's retried on the
-			// next call — the helper is idempotent).
+			// gate. Structured to correlate with the member-claim-drift job; non-fatal
+			// so a failed identity write can't break org creation (it's retried on
+			// the next call — the helper is idempotent).
 			logger.error(
 				{
 					err: error,

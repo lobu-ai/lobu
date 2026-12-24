@@ -3618,7 +3618,7 @@ describe("prepare_comment helpers", () => {
     expect(action?.inputSchema?.properties).not.toHaveProperty(
       "browser_connection_id"
     );
-    expect(c.definition.version).toBe("3.29.1");
+    expect(c.definition.version).toBe("3.29.2");
     expect(String(action?.description ?? "")).toMatch(
       /NEVER opens a tab or submits/i
     );
@@ -3911,17 +3911,16 @@ describe("prepare_comment helpers", () => {
         throw new Error(`unexpected ${key}`);
       },
     };
-    const result = await new LinkedInConnector().execute({
+    const run = new LinkedInConnector().execute({
       actionKey: "prepare_comment",
       input: { activity_id: "7312345678901234567", body: "x" },
       credentials: null,
       config: {},
       browser: dispatcher,
     });
-    expect(result).toMatchObject({
-      success: false,
-      error: expect.stringMatching(/Not logged into LinkedIn/),
-      error_code: "AUTH_MISSING",
+    await expect(run).rejects.toMatchObject({
+      message: expect.stringMatching(/Not logged into LinkedIn/),
+      code: "AUTH_MISSING",
     });
   });
 

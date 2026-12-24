@@ -89,6 +89,11 @@ function initializeMetrics() {
     "counter"
   );
   registerMetric(
+    "lobu_worker_claims_released_total",
+    "Claimed runs returned to the queue because the poll was dropped before the job was sent, by worker kind and run type",
+    "counter"
+  );
+  registerMetric(
     "lobu_worker_polls_total",
     "Authorized worker polls received, by worker kind and platform",
     "counter"

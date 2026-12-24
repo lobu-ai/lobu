@@ -14,6 +14,7 @@ import {
 import { inScratchTab } from "./scratch-tab.js";
 import { tiktokPage } from "./tiktok-web-page.js";
 import { tiktokInboxPage } from "./tiktok-inbox-page.js";
+import { ActionRefusal, InputError, refusalResult } from "./action-refusal.js";
 
 const ORIGIN = "https://www.tiktok.com";
 const ORIGINS = [ORIGIN];
@@ -22,10 +23,10 @@ type RecordValue = Record<string, unknown>;
 const object = (value: unknown): RecordValue => value !== null && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : {};
 
 export function normalizeTikTokPostUrl(value: unknown): string {
-	if (typeof value !== "string") throw new Error("post_url is required");
-	const url = new URL(value);
-	if (url.origin !== ORIGIN || url.username || url.password || !/^\/@[A-Za-z0-9_.]{1,64}\/(video|photo)\/[0-9]+$/.test(url.pathname)) {
-		throw new Error("Expected a canonical https://www.tiktok.com/@creator/video/id or /photo/id URL");
+	if (typeof value !== "string") throw new InputError("post_url is required");
+	const url = URL.canParse(value) ? new URL(value) : null;
+	if (url?.origin !== ORIGIN || url.username || url.password || !/^\/@[A-Za-z0-9_.]{1,64}\/(video|photo)\/[0-9]+$/.test(url.pathname)) {
+		throw new InputError("Expected a canonical https://www.tiktok.com/@creator/video/id or /photo/id URL");
 	}
 	return `${ORIGIN}${url.pathname}`;
 }
@@ -71,9 +72,10 @@ function expression(command: string, args: RecordValue = {}): string {
 async function page(browser: ChromeActionDispatcher, tabId: number, command: string, args: RecordValue = {}): Promise<RecordValue> {
 	const output = await browser.dispatch("evaluate", { tab_id: tabId, expression: expression(command, args), allowed_origins: ORIGINS });
 	// Only the source-read bridge throws a typed interruption; operation and
-	// worker dispatchers return the marker as a completed value.
+	// worker dispatchers return the marker as a completed value, so an action
+	// names its cause here.
 	const interruption = object(object(output.value).__lobu_browser_interruption);
-	if (interruption.reason) throw new Error(String(interruption.message));
+	if (interruption.reason) throw new ActionRefusal(String(interruption.message), interruption.reason === "login_required" ? "AUTH_MISSING" : "BROWSER_INTERRUPTED");
 	if (!output.value || typeof output.value !== "object") throw new Error("TikTok page returned no data");
 	return object(output.value);
 }
@@ -237,7 +239,7 @@ async function readTikTokInbox(ctx: FeedReadContext): Promise<FeedReadResult> {
 
 export default class TikTokConnector extends ConnectorRuntime {
 	readonly definition: RuntimeConnectorDefinition = {
-		key: "tiktok.web", name: "TikTok", version: "1.1.10", faviconDomain: "tiktok.com",
+		key: "tiktok.web", name: "TikTok", version: "1.1.11", faviconDomain: "tiktok.com",
 		description: "Read TikTok through your signed-in paired browser, inspect post visuals, set likes, and prepare comments for human submission. Automations decide what to read and act on.",
 		browser: { origins: ORIGINS, authMethods: ["browser"], accountProbe: { url: ORIGIN, expression: expression("identity") } },
 		authSchema: { methods: [{ type: "browser", mode: "live" }] },
@@ -260,9 +262,9 @@ export default class TikTokConnector extends ConnectorRuntime {
 			const url = normalizeTikTokPostUrl(ctx.input.post_url);
 			const browser = requireBrowser(ctx);
 			if (ctx.actionKey === "prepare_comment") {
-				if (url.includes("/photo/")) throw new Error("Photo comment drafts are not supported yet");
+				if (url.includes("/photo/")) throw new InputError("Photo comment drafts are not supported yet");
 				const body = ctx.input.body;
-				if (typeof body !== "string" || !body.trim()) throw new Error("Comment body is required");
+				if (typeof body !== "string" || !body.trim()) throw new InputError("Comment body is required");
 				// Page activation preserves query parameters and fragments, unlike source permalinks.
 				const activatedUrl = new URL(String(ctx.input.post_url)).href;
 				const nav = await browser.dispatch("navigate", { url: activatedUrl, require_page_activation: true, allowed_origins: ORIGINS });
@@ -276,13 +278,13 @@ export default class TikTokConnector extends ConnectorRuntime {
 				if (staged.text !== body) throw new Error("TikTok comment draft did not match the requested text; review it in the browser");
 				return { success: true, output: { prepared: true, submitted: false, post_url: activatedUrl, tab_id: nav.tab_id, body } };
 			}
-			if (ctx.actionKey !== "set_like" && ctx.actionKey !== "inspect_post") throw new Error("Unsupported TikTok action");
-			if (ctx.actionKey === "set_like" && typeof ctx.input.liked !== "boolean") throw new Error("liked must be a boolean");
-			if (ctx.actionKey === "inspect_post" && (url.includes("/photo/") ? ctx.input.frame_times !== undefined : ctx.input.photo_indices !== undefined)) throw new Error("Use photo_indices for photos and frame_times for videos");
+			if (ctx.actionKey !== "set_like" && ctx.actionKey !== "inspect_post") throw new InputError("Unsupported TikTok action");
+			if (ctx.actionKey === "set_like" && typeof ctx.input.liked !== "boolean") throw new InputError("liked must be a boolean");
+			if (ctx.actionKey === "inspect_post" && (url.includes("/photo/") ? ctx.input.frame_times !== undefined : ctx.input.photo_indices !== undefined)) throw new InputError("Use photo_indices for photos and frame_times for videos");
 			const times = ctx.input.frame_times ?? [0];
 			const photoIndices = ctx.input.photo_indices ?? [0];
-			if (ctx.actionKey === "inspect_post" && (!Array.isArray(times) || !times.length || times.length > 6 || times.some(t => typeof t !== "number" || !Number.isFinite(t) || t < 0))) throw new Error("frame_times must contain 1 to 6 nonnegative seconds");
-			if (ctx.actionKey === "inspect_post" && (!Array.isArray(photoIndices) || !photoIndices.length || photoIndices.length > 10 || photoIndices.some(t => typeof t !== "number" || !Number.isInteger(t) || t < 0))) throw new Error("photo_indices must contain 1 to 10 nonnegative integers");
+			if (ctx.actionKey === "inspect_post" && (!Array.isArray(times) || !times.length || times.length > 6 || times.some(t => typeof t !== "number" || !Number.isFinite(t) || t < 0))) throw new InputError("frame_times must contain 1 to 6 nonnegative seconds");
+			if (ctx.actionKey === "inspect_post" && (!Array.isArray(photoIndices) || !photoIndices.length || photoIndices.length > 10 || photoIndices.some(t => typeof t !== "number" || !Number.isInteger(t) || t < 0))) throw new InputError("photo_indices must contain 1 to 10 nonnegative integers");
 			const output = await inScratchTab(browser, SCRATCH_TAB, async tabId => {
 				const detail = await sourcePost(browser, tabId, url);
 				const args = { url, source_item: detail.item };
@@ -312,7 +314,7 @@ export default class TikTokConnector extends ConnectorRuntime {
 			});
 			return { success: true, output };
 		} catch (error) {
-			return { success: false, error: error instanceof Error ? error.message : String(error) };
+			return refusalResult(error);
 		}
 	}
 }

@@ -182,7 +182,7 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     name: 'Gmail',
     description:
       'Syncs Gmail threads, live-reads matching messages, and supports sending, drafts, and replies.',
-    version: '1.1.0',
+    version: '1.1.1',
     faviconDomain: 'mail.google.com',
     authSchema: {
       methods: [
@@ -861,7 +861,7 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     const bcc = input.bcc as string | undefined;
 
     if (!to || !subject || !body) {
-      return { success: false, error: 'to, subject, and body are required.' };
+      return { success: false, error: 'to, subject, and body are required.', error_code: 'VALIDATION' };
     }
 
     const sendUrl = `${this.BASE_URL}/messages/send`;
@@ -890,9 +890,9 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     const bcc = input.bcc as string | undefined;
     const threadId = input.thread_id as string | undefined;
 
-    if (!body) return { success: false, error: 'body is required.' };
+    if (!body) return { success: false, error: 'body is required.', error_code: 'VALIDATION' };
     if (!threadId && (!to || !subject)) {
-      return { success: false, error: 'to and subject are required unless thread_id is given.' };
+      return { success: false, error: 'to and subject are required unless thread_id is given.', error_code: 'VALIDATION' };
     }
 
     const headers = threadId
@@ -929,7 +929,7 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     const threadId = request.thread_id as string;
     const body = request.body as string;
     const cc = request.cc as string | undefined;
-    if (!threadId || !body) return { success: false, error: 'thread_id and body are required.' };
+    if (!threadId || !body) return { success: false, error: 'thread_id and body are required.', error_code: 'VALIDATION' };
 
     let headers: ReturnType<typeof gmailReplyHeaders>;
     if (approved) {
@@ -965,7 +965,7 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     const maxResults = (input.max_results as number) || 10;
 
     if (!query) {
-      return { success: false, error: 'query is required.' };
+      return { success: false, error: 'query is required.', error_code: 'VALIDATION' };
     }
 
     const params = new URLSearchParams({
@@ -1017,11 +1017,11 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
     const threadId = input.thread_id as string;
 
     if (!threadId) {
-      return { success: false, error: 'thread_id is required.' };
+      return { success: false, error: 'thread_id is required.', error_code: 'VALIDATION' };
     }
 
     const thread = await this.loadThread(http, threadId);
-    if (!thread) return { success: false, error: 'Gmail thread error (404): thread not found' };
+    if (!thread) return { success: false, error: 'Gmail thread error (404): thread not found', error_code: 'NOT_FOUND' };
     const subject = this.getHeader(thread.messages[0], 'Subject') || '(no subject)';
 
     const messages = [];
@@ -1358,8 +1358,8 @@ export default class GmailConnector extends ConnectorRuntime<GmailCheckpoint, Gm
   ): Promise<ActionResult> {
     const messageId = input.message_id as string;
     const attachmentId = input.attachment_id as string;
-    if (!messageId) return { success: false, error: 'message_id is required.' };
-    if (!attachmentId) return { success: false, error: 'attachment_id is required.' };
+    if (!messageId) return { success: false, error: 'message_id is required.', error_code: 'VALIDATION' };
+    if (!attachmentId) return { success: false, error: 'attachment_id is required.', error_code: 'VALIDATION' };
 
     const envelope = await http.json<{ data?: string; size?: number }>(
       `${this.BASE_URL}/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`
