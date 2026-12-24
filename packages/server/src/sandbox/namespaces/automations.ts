@@ -19,6 +19,7 @@ import {
 	type ManageAutomationsArgs,
 	manageAutomations,
 } from "../../tools/admin/manage_automations";
+import { AUTOMATION_EDIT_FIELDS } from "../../tools/admin/manage_automations/edit-fields";
 import { getAutomation } from "../../tools/get_automation";
 import type { ToolContext } from "../../tools/registry";
 import type { ActionFields } from "../../tools/validate-args";
@@ -36,8 +37,7 @@ type AutomationId = string;
  * event trigger with execution 'turn' may omit all three
  * (`assertAutomationInstructions`), so none of them is required here.
  *
- * update: `tags` is patchable even though the schema annotates it `[create]`;
- * `handleUpdate` lists it in `updatedFields` and writes it.
+ * update, create_version: the tool refuses any field outside its own list.
  */
 const FIELDS = {
 	list: {
@@ -79,31 +79,11 @@ const FIELDS = {
 	},
 	update: {
 		required: ["automation_id"],
-		optional: [
-			"triggers",
-			"managed_agent_id",
-			"device_worker_id",
-			"agent_kind",
-			"delivery_target",
-			"min_cooldown_seconds",
-			"execution_config",
-			"tags",
-		],
+		optional: AUTOMATION_EDIT_FIELDS.update,
 	},
 	create_version: {
 		required: ["automation_id"],
-		optional: [
-			"name",
-			"description",
-			"prompt",
-			"skills",
-			"sources",
-			"outputs",
-			"reactions_guidance",
-			"triggers",
-			"change_notes",
-			"set_as_current",
-		],
+		optional: AUTOMATION_EDIT_FIELDS.create_version,
 	},
 	complete_window: {
 		required: ["automation_id", "run_id", "extracted_data"],
