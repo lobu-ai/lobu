@@ -1,10 +1,8 @@
 import { eventAttachmentsFor } from "@lobu/core/contracts/tools/view-attach";
 import { hasRequiredMcpScope } from "../auth/tool-access";
-import { authzScopeFromToolContext } from "../authz/scope";
+import { eventReadScopeFromToolContext, eventReadSql } from "../authz/event-read-scope";
 import { getDb, parsePgNumberArray, pgBigintArray } from "../db/client";
 import type { Env } from "../index";
-import { canReadWorkspaceIdentity, isPublicReader } from "../tools/access-control";
-import { buildExactIdScopeWhere } from "../tools/get_content/query";
 import { getContent } from "../tools/get_content/handler";
 import type { ToolContext } from "../tools/registry";
 import { ToolUserError } from "../utils/errors";
@@ -16,6 +14,7 @@ export interface EventViewSubject {
   origin_id: string;
   semantic_type: string;
   entity_ids: number[];
+  connection_id: number | null;
   superseded_by?: number | null;
 }
 
@@ -28,7 +27,7 @@ export async function resolveEventViewSubject(
   env: Env,
   ctx: ToolContext,
 ): Promise<EventViewSubject> {
-  // The SQL scope covers row visibility, not MCP scopes or entity read policy.
+  // The SQL scope covers row visibility, not MCP scopes or the entity policy denial.
   // Let getContent enforce those gates before disclosing an attachment mismatch.
   const canProbe = !ctx.agentId && !ctx.actingAutomationId && (
     (ctx.tokenType !== "oauth" && ctx.tokenType !== "pat") ||
@@ -39,24 +38,14 @@ export async function resolveEventViewSubject(
     // read. Matching rows still use getContent for the returned subject.
     const validatedEventId = validateNumericId(eventId, 'event');
     const db = getDb();
-    const probeScope = await buildExactIdScopeWhere(db, {
-      organizationId: ctx.organizationId,
-      visibilityScope: {
-        organizationId: ctx.organizationId,
-        userId: authzScopeFromToolContext(ctx).principal,
-        personalMemoryPrincipal: authzScopeFromToolContext(ctx).personalMemoryPrincipal,
-      },
-      excludeWorkspaceAudit: !canReadWorkspaceIdentity(ctx),
-      excludeOperationalTrail: isPublicReader(ctx),
-      baseParamIndex: 1,
-    });
-    const probe = await db.unsafe<EventViewSubject>(
+    const params: unknown[] = [];
+    const readable = eventReadSql(await eventReadScopeFromToolContext(db, ctx), 'f', params);
+    const probe = await db.unsafe<Omit<EventViewSubject, 'connection_id'>>(
       `SELECT f.id, f.origin_id, f.semantic_type, f.entity_ids, f.superseded_by
       FROM events f
-      LEFT JOIN connections c ON c.id = f.connection_id
-      WHERE f.id = ${validatedEventId} ${probeScope.sql}
+      WHERE f.id = ${validatedEventId} ${readable}
       LIMIT 1`,
-      probeScope.params
+      params
     );
     const head = probe[0] ?? null;
     if (head && head.superseded_by == null) {

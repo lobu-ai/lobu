@@ -99,6 +99,9 @@ describe("a custom event source may omit the keyset cursor columns", () => {
 				// Distinct timestamps so keyset ordering is deterministic, all within
 				// seconds of now so `since: 'today'` cannot lose one to midnight.
 				occurred_at: new Date(Date.now() - i * 1000),
+				// A window stops at the oldest open transaction, so rows stored this
+				// instant drop out of it while any other write is still committing.
+				created_at: new Date(Date.now() - 5_000),
 			});
 		}
 	});

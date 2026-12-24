@@ -5,6 +5,9 @@
  * distribution must include legacy entity_ids matches, metadata identity-link
  * matches, and undated rows via created_at fallback without leaking unrelated
  * entities/identities.
+ *
+ * Its counts, and the public connector page's feed totals, cover only events
+ * the caller may read.
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -19,6 +22,7 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
+  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { get } from '../../setup/test-helpers';
 
@@ -140,5 +144,69 @@ describe('content-distribution contract', () => {
     expect(byDate['2025-06-01']).toBe(1);
     expect(byDate['2025-06-02']).toBeUndefined();
     expect(Object.values(byDate).reduce((sum, count) => sum + count, 0)).toBe(1);
+  });
+});
+
+describe('event counts and the read rule', () => {
+  const connector = 'readable-count-connector';
+  let org: Awaited<ReturnType<typeof createTestOrganization>>;
+
+  beforeAll(async () => {
+    await cleanupTestDatabase();
+    await seedSystemEntityTypes();
+    org = await createTestOrganization({ name: 'Readable Count Org', visibility: 'public' });
+    await createTestConnectorDefinition({ key: connector, name: 'Readable Count', organization_id: org.id });
+  });
+
+  it("content-distribution does not count another member's private connection", async () => {
+    const oauthClient = await createTestOAuthClient();
+    const user = async (role: string) => {
+      const { id } = await createTestUser({ email: `readable-count-${role}@test.example.com` });
+      await addUserToOrganization(id, org.id, role);
+      return { id, token: (await createTestAccessToken(id, org.id, oauthClient.client_id)).token };
+    };
+    const holder = await user('member');
+    const owner = await user('owner');
+    const entity = await createTestEntity({ name: 'Counted', organization_id: org.id });
+    const connection = async (visibility: 'org' | 'private') => {
+      const { id } = await createTestConnection({
+        organization_id: org.id, connector_key: connector, created_by: holder.id, visibility,
+      });
+      await createTestEvent({
+        entity_id: entity.id, connection_id: id, organization_id: org.id, content: `${visibility} event`,
+      });
+      return id;
+    };
+    await connection('org');
+    const privateId = await connection('private');
+
+    const count = async (token: string, query = '') => {
+      const response = await get(`/api/${org.slug}/entities/${entity.id}/content-distribution${query}`, { token });
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { distribution: Array<{ count: number }> };
+      return body.distribution.reduce((sum, row) => sum + row.count, 0);
+    };
+    const onlyPrivate = `?group_by_platform=true&connection_ids=${privateId}`;
+    expect([await count(holder.token), await count(holder.token, onlyPrivate)]).toEqual([2, 1]);
+    expect([await count(owner.token), await count(owner.token, onlyPrivate)]).toEqual([1, 0]);
+  });
+
+  it('the public connector page does not count events of a restricted resource', async () => {
+    const key = 'public-count-connector';
+    await createTestConnectorDefinition({ key, name: 'Public Count', organization_id: org.id });
+    const connection = await createTestConnection({ organization_id: org.id, connector_key: key });
+    const resource = await createTestEntity({
+      name: 'Restricted repository', entity_type: '$resource', organization_id: org.id,
+    });
+    for (const entity_ids of [[], [resource.id]]) {
+      await createTestEvent({
+        entity_ids, connection_id: connection.id, feed_key: 'default', organization_id: org.id, content: 'Synced event',
+      });
+    }
+
+    const response = await get(`/api/${org.slug}/public/connectors/${key}`);
+    expect(response.status).toBe(200);
+    const { feeds } = (await response.json()) as { feeds: Array<{ event_count: number }> };
+    expect(feeds.map((feed) => feed.event_count)).toEqual([1]);
   });
 });

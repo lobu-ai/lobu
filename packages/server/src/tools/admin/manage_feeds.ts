@@ -41,7 +41,12 @@ import {
   feedLinkedEntityIdsSql,
   feedLinkedToBusinessEntitySql,
 } from '../../authz/channel-about';
-import { compileConnectionRowVisibility } from '../../authz/connection-visibility';
+import {
+  compileConnectionRowVisibility,
+  compileSourceEventVisibility,
+  sqlLiteral,
+} from '../../authz/connection-visibility';
+import { eventReadScopeFromToolContext } from '../../authz/event-read-scope';
 import { readSourceFeedPage, SourceCursorError } from '../../lib/source-feed-page';
 import { authzScopeFromToolContext, sourceReadScopeFromToolContext } from '../../authz/scope';
 import { resolveAutomationConnectionVisibilityUserId } from '../../authz/automation-connection-visibility';
@@ -552,6 +557,27 @@ async function handleListFeeds(
   };
 }
 
+/**
+ * Whether the caller may read what a `runs` row's dry run would have collected. A
+ * preview holds event content, so owners and admins get no bypass, unlike the
+ * feed's metadata. Its items name no source resource, so each is judged as an
+ * event the feed would write without one, except that the connection's creator
+ * can always check their own source.
+ */
+async function dryRunPreviewVisibilitySql(sql: DbClient, ctx: ToolContext): Promise<string> {
+  const read = await eventReadScopeFromToolContext(sql, ctx);
+  const scope = { ...read.scope, principal: await resolveAutomationConnectionVisibilityUserId(ctx, sql) };
+  return `EXISTS (
+    SELECT 1 FROM (
+      SELECT f.connection_id, f.entity_ids, 'none' AS interaction_type, c.created_by
+      FROM public.feeds f JOIN public.connections c ON c.id = f.connection_id
+      WHERE f.id = runs.feed_id
+    ) item
+    WHERE ${scope.principal === null ? 'FALSE' : `item.created_by = ${sqlLiteral(scope.principal)}`}
+      OR (TRUE ${compileSourceEventVisibility(scope, read.restrictions, 'item')})
+  )`;
+}
+
 async function handleReadFeed(
   args: Static<typeof ReadFeedAction>,
   ctx: ToolContext,
@@ -592,7 +618,7 @@ async function handleReadFeed(
 
   const runs = await sql`
     SELECT id, status, items_collected, error_message, created_at, completed_at, checkpoint, connector_version,
-           dry_run, dry_run_preview
+           dry_run, CASE WHEN ${sql.unsafe(await dryRunPreviewVisibilitySql(sql, ctx))} THEN dry_run_preview END AS dry_run_preview
     FROM runs
     WHERE feed_id = ${args.feed_id} AND run_type = 'sync'
     ORDER BY created_at DESC

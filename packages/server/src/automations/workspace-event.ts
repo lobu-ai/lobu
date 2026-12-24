@@ -136,7 +136,11 @@ async function loadWorkspaceEvent(
     if (lineage[0]?.superseded_by != null) return null;
     throw new Error(`Workspace event ${eventId} was not found`);
   }
-  const entityIds = parsePgNumberArray(row.entity_ids);
+  const metadata =
+    row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+  // An approval notice carries its card's record links for access only.
+  const entityIds = metadata.notification_type === 'action_approval_needed'
+    ? [] : parsePgNumberArray(row.entity_ids);
   const entityTypes =
     entityIds.length > 0
       ? await db<{ slug: string }>`
@@ -150,8 +154,6 @@ async function loadWorkspaceEvent(
         ORDER BY et.slug
       `
       : [];
-  const metadata =
-    row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
   let producerAutomationId = row.automation_id == null ? null : Number(row.automation_id);
   if (producerAutomationId == null && metadata.inbox_submission != null) {
     producerAutomationId = await loadInboxNotificationProducer(organizationId, eventId, db);

@@ -4,11 +4,18 @@ import { APPROVAL_RUN_TYPES } from "../utils/run-statuses";
 
 const approvalExpiryReason = "Connection deleted before approval; approval expired.";
 
+/** Approvals a connection's removal expired, for the caller to refresh once it commits. */
+export interface ExpiredConnectionApprovals {
+	organizationId: string;
+	runIds: number[];
+}
+
 /**
  * Settle the holds while their connection is being tombstoned. The caller must
  * hold the connection row lock inside the same transaction. A pending approval
  * would be unreviewable after the tombstone, so its card must advance atomically;
- * a Check has no approval card. Return the expired approvals for delivery cleanup.
+ * a Check has no approval card. Return the expired approvals: once the caller's
+ * transaction commits, their copies already delivered to chat must be refreshed.
  */
 export async function settleConnectionHolds(
 	tx: DbClient,

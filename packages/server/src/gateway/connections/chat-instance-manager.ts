@@ -20,9 +20,12 @@ import {
   type ConnectionWebhookState,
   resolveConnectionWebhookConfig,
 } from "../../connect/webhook-registration.js";
+import { anonymousEventReadScope, eventReadSql } from "../../authz/event-read-scope.js";
 import { getDb } from "../../db/client.js";
-import { unreadNotificationFilter } from "../../notifications/service.js";
+import { queueApprovalNotificationCardRefresh, unreadNotificationFilter } from "../../notifications/service.js";
 import { settleConnectionHolds } from "../../operations/settle-connection-holds.js";
+import { internalOpsExclusionSql } from "../../utils/content-search/sql-fragments.js";
+import { buildConnectionVisibilityClause } from "../../utils/content-search/visibility.js";
 import { lockOrganizationForRelationshipClaims } from "../../utils/relationship-claims.js";
 import { orgContext, tryGetOrgId } from "../../lobu/stores/org-context.js";
 import { slugToRuntimeConnectionId } from "../../lobu/stores/connections-projection.js";
@@ -145,27 +148,40 @@ export async function resolveSlackHomeContext(
 ): Promise<SlackHomeContext | null> {
   try {
     const db = getDb();
+    // Any workspace-linked Slack user sees this tab, so read it as nobody in
+    // particular: org-visible connections and unrestricted resources only.
+    const visibility = buildConnectionVisibilityClause(
+      { organizationId, userId: null, baseParamIndex: 2 },
+      "ev",
+    );
+    // The list prints titles to anyone in the Slack workspace, with or without a
+    // Lobu account: only what a signed-out visitor to a public workspace reads.
+    const recentParams: unknown[] = [];
+    const recentSql = eventReadSql(anonymousEventReadScope(organizationId), "ev", recentParams);
     const [countRows, recentRows] = await Promise.all([
-      db`
+      db.unsafe(
+        `
         SELECT
-          (SELECT slug FROM organization WHERE id = ${organizationId}) AS org_slug,
+          (SELECT slug FROM organization WHERE id = $1) AS org_slug,
           (SELECT count(*) FROM entities
-             WHERE organization_id = ${organizationId} AND deleted_at IS NULL)
+             WHERE organization_id = $1 AND deleted_at IS NULL)
             AS entities_tracked,
-          (SELECT count(*) FROM events
-             WHERE organization_id = ${organizationId}
-               AND created_at >= date_trunc('day', now())
+          (SELECT count(*) FROM events ev
+             WHERE ev.organization_id = $1
+               AND ev.created_at >= date_trunc('day', now())
                -- Owner/admin-only workspace-identity audit rows (member /
                -- invitation lifecycle). Slack App Home is shown to any
                -- workspace-linked Slack user, so never count them here.
-               AND NOT (metadata ? '_lobu_workspace_audit'))
+               AND NOT (ev.metadata ? '_lobu_workspace_audit')
+               ${visibility.sql})
             AS captured_today
       `,
+        [organizationId, ...visibility.params],
+      ),
       // Mirrors the web "recent" feed (resolve_path.ts fetchRecentContent):
       // supersession-masked, internal corrections excluded, newest first.
-      // Also excludes server-owned workspace audit rows — same boundary as
-      // ordinary-member resolve_path bootstrap (not owner/admin).
-      db`
+      db.unsafe(
+        `
         SELECT
           ev.title,
           ev.payload_text,
@@ -173,12 +189,14 @@ export async function resolveSlackHomeContext(
           extract(epoch FROM COALESCE(ev.occurred_at, ev.created_at))::bigint AS ts
         FROM current_event_records ev
         LEFT JOIN connections cn ON cn.id = ev.connection_id
-        WHERE ev.organization_id = ${organizationId}
-          AND ev.semantic_type <> 'correction'
-          AND NOT (ev.metadata ? '_lobu_workspace_audit')
+        WHERE ev.semantic_type <> 'correction'
+          ${recentSql}
+          AND ${internalOpsExclusionSql("ev")}
         ORDER BY COALESCE(ev.occurred_at, ev.created_at) DESC
         LIMIT ${SLACK_HOME_RECENT_LIMIT}
       `,
+        recentParams,
+      ),
     ]);
     const row = countRows[0] as
       | {
@@ -709,7 +727,7 @@ export class ChatInstanceManager {
     // tombstone must commit atomically with the pending run/card expiry in
     // `handleDelete`, never in a separate earlier commit.
     if (!opts?.skipTombstone) {
-      await sql.begin(async (tx) => {
+      const expiredRunIds = await sql.begin(async (tx) => {
         await lockOrganizationForRelationshipClaims(tx, row.organization_id);
         const tombstoned = await tx`
           UPDATE connections SET deleted_at = now(), updated_at = now()
@@ -717,8 +735,9 @@ export class ChatInstanceManager {
             AND deleted_at IS NULL
           RETURNING id
         `;
-        if (tombstoned.length) await settleConnectionHolds(tx, row.organization_id, connectionId);
+        return tombstoned.length ? settleConnectionHolds(tx, row.organization_id, connectionId) : [];
       });
+      queueApprovalNotificationCardRefresh(row.organization_id, expiredRunIds);
     }
     logger.info(
       { connectionId, connectorKey: row.connector_key },

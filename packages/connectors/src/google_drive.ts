@@ -333,7 +333,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     name: 'Google Drive',
     description:
       'Syncs Google Drive file metadata and text content, and reads a file on demand.',
-    version: '1.0.1',
+    version: '1.0.2',
     faviconDomain: 'drive.google.com',
     authSchema: {
       methods: [
@@ -850,11 +850,11 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     input: Record<string, unknown>
   ): Promise<ActionResult> {
     const fileId = input.file_id as string;
-    if (!fileId) return { success: false, error: 'file_id is required.' };
+    if (!fileId) return { success: false, error: 'file_id is required.', error_code: 'VALIDATION' };
 
     const file = await this.fetchFileMetadata(http, fileId);
     if (!file) {
-      return { success: false, error: `Drive file not found: ${fileId}` };
+      return { success: false, error: `Drive file not found: ${fileId}`, error_code: 'NOT_FOUND' };
     }
     return { success: true, output: this.driveFileToRow(file) };
   }
@@ -878,13 +878,13 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     input: Record<string, unknown>
   ): Promise<ActionResult> {
     const fileId = input.file_id as string;
-    if (!fileId) return { success: false, error: 'file_id is required.' };
+    if (!fileId) return { success: false, error: 'file_id is required.', error_code: 'VALIDATION' };
 
     const inlineMaxBytes = inlineContentBudget(input.inline_max_bytes);
 
     const file = await this.fetchFileMetadata(http, fileId);
     if (!file) {
-      return { success: false, error: `Drive file not found: ${fileId}` };
+      return { success: false, error: `Drive file not found: ${fileId}`, error_code: 'NOT_FOUND' };
     }
 
     const fetched = await this.fetchFileBytes(http, file);
