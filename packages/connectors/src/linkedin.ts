@@ -65,11 +65,11 @@ import {
   prepareActivatedDraft,
   runDraftPageProgram,
 } from "./page-activated-draft.js";
+import { InputError, refusalResult } from "./action-refusal.js";
 import { fillLinkedInComment } from "./linkedin-draft-page.js";
 import { prepareLinkedInDraft } from "./linkedin-drafts.js";
 import {
   decodeLinkedInRedirect,
-  LinkedInInputError,
   readLinkedInCompany,
   readLinkedInProfile,
   readSearchPage,
@@ -85,7 +85,9 @@ import {
   LINKEDIN_HOME_URL,
   LINKEDIN_LOGGED_OUT_WHEN,
   linkedInLoggedOutResult,
+  linkedInScratchTab,
 } from "./linkedin-browser-script.js";
+import { inScratchTab } from "./scratch-tab.js";
 
 // ── Types ──────────────────────────────────────────────────────
 
@@ -1137,7 +1139,7 @@ async function searchLinkedInPosts(ctx: ActionContext): Promise<ActionResult> {
     const keywords = requireLinkedInText(input, "keywords");
     const sort = input.sort ?? "relevant";
     if (sort !== "relevant" && sort !== "recent")
-      throw new LinkedInInputError('sort must be "relevant" or "recent"');
+      throw new InputError('sort must be "relevant" or "recent"');
     const page = readSearchPage(input);
     return async (dispatcher) => {
       const params = new URLSearchParams({
@@ -2554,170 +2556,159 @@ export async function verifyLinkedInStagedComment(
   const authorHint = opts.author_hint?.trim().toLowerCase() || undefined;
   const focus = opts.focus !== false;
 
-  const nav = await dispatcher.dispatch<{
-    tab_id?: number;
-    current_url?: string;
-  }>("navigate", {
-    url: postUrl,
-    new_tab: true,
-    wait_for_load: true,
-    ...chromeOriginsInput(),
-  });
-  const tabId = nav.tab_id;
-  if (typeof tabId !== "number") {
-    throw new Error("verify_staged_comment: navigate did not return tab_id");
-  }
-  if (isLinkedInAuthWall(nav.current_url)) {
-    throw Object.assign(
-      new Error(
-        `Not logged into LinkedIn (landed on ${nav.current_url}). Sign in in the paired Chrome profile, then retry.`
-      ),
-      { code: "AUTH_MISSING" as const }
-    );
-  }
+  return inScratchTab(
+    dispatcher,
+    linkedInScratchTab(postUrl),
+    async (tabId, currentUrl, keepOpen) => {
+      if (isLinkedInAuthWall(currentUrl)) {
+        throw Object.assign(
+          new Error(
+            `Not logged into LinkedIn (landed on ${currentUrl}). Sign in in the paired Chrome profile, then retry.`
+          ),
+          { code: "AUTH_MISSING" as const }
+        );
+      }
 
-  try {
-    await dispatcher.dispatch("wait_for_selector", {
-      tab_id: tabId,
-      selector: '[data-testid="expandable-text-box"]',
-      timeout_ms: 8000,
-      ...chromeOriginsInput(),
-    });
-  } catch {
-    // Non-fatal — page may still expose comments.
-  }
-
-  // Best-effort: expand the comments section / load more (never Post).
-  try {
-    await dispatcher.dispatch("evaluate", {
-      tab_id: tabId,
-      expression: `(() => {
-        const labels = [/^(load|show|view) more comments/i, /^\\d+\\s+comments?$/i, /^comments$/i];
-        const clickables = [
-          ...document.querySelectorAll('button, [role="button"], a'),
-        ];
-        const control = clickables.find((el) => {
-          const n = (el.textContent || '').replace(/\\s+/g, ' ').trim();
-          return n && labels.some((re) => re.test(n));
+      try {
+        await dispatcher.dispatch("wait_for_selector", {
+          tab_id: tabId,
+          selector: '[data-testid="expandable-text-box"]',
+          timeout_ms: 8000,
+          ...chromeOriginsInput(),
         });
-        if (control) {
-          try { control.click(); } catch (_) {}
+      } catch {
+        // Non-fatal — page may still expose comments.
+      }
+
+      // Best-effort: expand the comments section / load more (never Post).
+      try {
+        await dispatcher.dispatch("evaluate", {
+          tab_id: tabId,
+          expression: `(() => {
+            const labels = [/^(load|show|view) more comments/i, /^\\d+\\s+comments?$/i, /^comments$/i];
+            const clickables = [
+              ...document.querySelectorAll('button, [role="button"], a'),
+            ];
+            const control = clickables.find((el) => {
+              const n = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+              return n && labels.some((re) => re.test(n));
+            });
+            if (control) {
+              try { control.click(); } catch (_) {}
+            }
+            return !!control;
+          })()`,
+          await_promise: false,
+          ...chromeOriginsInput(),
+        });
+      } catch {
+        // Expand is optional.
+      }
+
+      try {
+        await dispatcher.dispatch("wait_for_selector", {
+          tab_id: tabId,
+          selector: COMMENT_ROW_SELECTOR,
+          timeout_ms: 8000,
+          ...chromeOriginsInput(),
+        });
+      } catch {
+        // A post can legitimately have no comments.
+      }
+
+      if (focus) {
+        // A focused tab is in front of the user, so it stays.
+        keepOpen();
+        try {
+          await dispatcher.dispatch("focus_tab", {
+            tab_id: tabId,
+            draw_attention: true,
+            ...chromeOriginsInput(),
+          });
+        } catch {
+          // Focus is best-effort.
         }
-        return !!control;
-      })()`,
-      await_promise: false,
-      ...chromeOriginsInput(),
-    });
-  } catch {
-    // Expand is optional.
-  }
+      }
 
-  try {
-    await dispatcher.dispatch("wait_for_selector", {
-      tab_id: tabId,
-      selector: COMMENT_ROW_SELECTOR,
-      timeout_ms: 8000,
-      ...chromeOriginsInput(),
-    });
-  } catch {
-    // A post can legitimately have no comments.
-  }
+      let comments: ScrapedComment[] = [];
+      try {
+        // A page throw fails the evaluate step; the catch below reports it.
+        const scrape = await dispatcher.dispatch<{
+          value?: { comments?: unknown };
+        }>("evaluate", {
+          tab_id: tabId,
+          expression: buildScrapeCommentsExpression(),
+          await_promise: true,
+          ...chromeOriginsInput(),
+        });
+        const raw = scrape.value?.comments;
+        if (Array.isArray(raw)) {
+          comments = raw.filter(
+            (c): c is ScrapedComment =>
+              !!c &&
+              typeof c === "object" &&
+              typeof c.text === "string" &&
+              c.text.trim().length > 0 &&
+              (c.author === undefined || typeof c.author === "string")
+          );
+        }
+      } catch (err) {
+        return {
+          verified: false,
+          post_url: postUrl,
+          body,
+          tab_id: tabId,
+          comments_scanned: 0,
+          reason: err instanceof Error ? err.message : String(err),
+          message: "Comment scrape failed (extension evaluate error).",
+        };
+      }
 
-  if (focus) {
-    try {
-      await dispatcher.dispatch("focus_tab", {
+      const candidates = authorHint
+        ? comments.filter((c) =>
+            (c.author ?? "").toLowerCase().includes(authorHint)
+          )
+        : comments;
+
+      for (const c of candidates) {
+        const m = commentBodiesMatch(body, c.text);
+        if (!m.ok) continue;
+        return {
+          verified: true,
+          post_url: postUrl,
+          body,
+          tab_id: tabId,
+          comments_scanned: comments.length,
+          match: {
+            author: c.author,
+            text_preview: c.text.slice(0, 160),
+            match_kind: m.kind,
+          },
+          message: `Verified: a visible comment matches the staged draft${
+            c.author ? ` (author: ${c.author})` : ""
+          }.`,
+        };
+      }
+
+      return {
+        verified: false,
+        post_url: postUrl,
+        body,
         tab_id: tabId,
-        draw_attention: true,
-        ...chromeOriginsInput(),
-      });
-    } catch {
-      // Focus is best-effort.
+        comments_scanned: comments.length,
+        reason:
+          comments.length === 0
+            ? "no_comments_visible"
+            : authorHint
+              ? "no_matching_comment_for_author"
+              : "no_matching_comment",
+        message:
+          comments.length === 0
+            ? "No comments visible on the post yet. The human may not have posted, comments may be collapsed, or the DOM selectors missed them."
+            : "Comments are visible but none matched the staged draft body. The human may have edited the text before posting.",
+      };
     }
-  }
-
-  let comments: ScrapedComment[] = [];
-  try {
-    // A page throw fails the evaluate step; the catch below reports it.
-    const scrape = await dispatcher.dispatch<{
-      value?: { comments?: unknown };
-    }>("evaluate", {
-      tab_id: tabId,
-      expression: buildScrapeCommentsExpression(),
-      await_promise: true,
-      ...chromeOriginsInput(),
-    });
-    const raw = scrape.value?.comments;
-    if (Array.isArray(raw)) {
-      comments = raw.filter(
-        (c): c is ScrapedComment =>
-          !!c &&
-          typeof c === "object" &&
-          typeof c.text === "string" &&
-          c.text.trim().length > 0 &&
-          (c.author === undefined || typeof c.author === "string")
-      );
-    }
-    if (!focus) {
-      // Nobody asked to see this tab, so do not leave it behind.
-      await dispatcher
-        .dispatch("close_tab", { tab_id: tabId, ...chromeOriginsInput() })
-        .catch(() => undefined);
-    }
-  } catch (err) {
-    return {
-      verified: false,
-      post_url: postUrl,
-      body,
-      tab_id: tabId,
-      comments_scanned: 0,
-      reason: err instanceof Error ? err.message : String(err),
-      message: "Comment scrape failed (extension evaluate error).",
-    };
-  }
-
-  const candidates = authorHint
-    ? comments.filter((c) =>
-        (c.author ?? "").toLowerCase().includes(authorHint)
-      )
-    : comments;
-
-  for (const c of candidates) {
-    const m = commentBodiesMatch(body, c.text);
-    if (!m.ok) continue;
-    return {
-      verified: true,
-      post_url: postUrl,
-      body,
-      tab_id: tabId,
-      comments_scanned: comments.length,
-      match: {
-        author: c.author,
-        text_preview: c.text.slice(0, 160),
-        match_kind: m.kind,
-      },
-      message: `Verified: a visible comment matches the staged draft${
-        c.author ? ` (author: ${c.author})` : ""
-      }.`,
-    };
-  }
-
-  return {
-    verified: false,
-    post_url: postUrl,
-    body,
-    tab_id: tabId,
-    comments_scanned: comments.length,
-    reason:
-      comments.length === 0
-        ? "no_comments_visible"
-        : authorHint
-          ? "no_matching_comment_for_author"
-          : "no_matching_comment",
-    message:
-      comments.length === 0
-        ? "No comments visible on the post yet. The human may not have posted, comments may be collapsed, or the DOM selectors missed them."
-        : "Comments are visible but none matched the staged draft body. The human may have edited the text before posting.",
-  };
+  );
 }
 
 export function filterPostsSinceCheckpoint(
@@ -3079,7 +3070,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
     name: "LinkedIn",
     description:
       "Read LinkedIn feeds, notifications, and recent inbox messages through paired Chrome. Subscribe to source changes, store 1:1 message history on the people you talk to, answer direct messages, manage your network (connection requests, follows), and prepare message, post, or comment drafts for human submission.",
-    version: "3.29.1",
+    version: "3.29.2",
     faviconDomain: "linkedin.com",
     // Live feeds bind a signed-in Chrome account.
     browser: {
@@ -4129,17 +4120,16 @@ export default class LinkedInConnector extends ConnectorRuntime<
     try {
       if (ctx.actionKey === "set_like") {
         if (typeof ctx.input.liked !== "boolean") {
-          return { success: false, error: "liked must be a boolean" };
+          throw new InputError("liked must be a boolean");
         }
         const url =
           typeof ctx.input.post_url === "string"
             ? normalizeLinkedInPostUrl(ctx.input.post_url)
             : null;
         if (!url)
-          return {
-            success: false,
-            error: "post_url must identify an exact LinkedIn post",
-          };
+          throw new InputError(
+            "post_url must identify an exact LinkedIn post"
+          );
         return {
           success: true,
           output: await setLinkedInLike(
@@ -4206,7 +4196,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
       const body =
         typeof ctx.input.body === "string" ? ctx.input.body.trim() : "";
       if (!body) {
-        return { success: false, error: "body is required" };
+        throw new InputError("body is required");
       }
       const postUrlRaw =
         (typeof ctx.input.post_url === "string" && ctx.input.post_url.trim()) ||
@@ -4214,10 +4204,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
           ctx.input.activity_id.trim()) ||
         "";
       if (!postUrlRaw) {
-        return {
-          success: false,
-          error: "post_url or activity_id is required",
-        };
+        throw new InputError("post_url or activity_id is required");
       }
 
       // Require a supported DURABLE post identifier BEFORE any browser
@@ -4229,10 +4216,9 @@ export default class LinkedInConnector extends ConnectorRuntime<
         if (isGenericLinkedInFeedUrl(postUrlRaw)) {
           return notActionableMissingPostId(postUrlRaw);
         }
-        return {
-          success: false,
-          error: `post_url or activity_id must reference a specific LinkedIn post (got ${JSON.stringify(postUrlRaw)})`,
-        };
+        throw new InputError(
+          `post_url or activity_id must reference a specific LinkedIn post (got ${JSON.stringify(postUrlRaw)})`
+        );
       }
 
       const dispatcher = requireBrowser(ctx);
@@ -4267,13 +4253,7 @@ export default class LinkedInConnector extends ConnectorRuntime<
       });
       return { success: true, output: { ...output, status: "prepared" } };
     } catch (error) {
-      // Keep a sign-in code: operation recovery reads it, never the text.
-      const code = (error as { code?: unknown } | null)?.code;
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
-        ...(code === "AUTH_MISSING" || code === "AUTH_INVALID" ? { error_code: code } : {}),
-      };
+      return refusalResult(error);
     }
   }
 

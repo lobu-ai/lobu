@@ -7,6 +7,7 @@ import {
 import { SDK_FIELD_ALIASES } from "../../../sandbox/sdk-aliases";
 import { buildClientSDK } from "../../../sandbox/client-sdk";
 import { getSdkPreflight } from "../../../sandbox/sdk-preflight";
+import { sdkMethodSignature } from "../../../sandbox/sdk-signatures";
 import type { Env } from "../../../index";
 import type { ToolContext } from "../../../tools/registry";
 
@@ -20,6 +21,12 @@ const testCtx: ToolContext = {
 	scopedToOrg: false,
 	allowCrossOrg: true,
 };
+
+/** The signature `search_sdk` shows, printed from the schema or hand-written. */
+function signatureOf(path: string): string {
+	const metadata = METHOD_METADATA[path];
+	return (metadata && sdkMethodSignature(path, metadata)) ?? "";
+}
 
 function enumerateSdkMethods(): {
 	namespaceMethods: string[];
@@ -156,9 +163,9 @@ describe("method-metadata", () => {
 		// The enums are validated at runtime (contract manage-entity.ts) but weren't
 		// in the search_sdk signatures, so a client had no way to discover the legal
 		// values before a call rejected.
-		const linkSig = METHOD_METADATA["entities.link"].signature ?? "";
+		const linkSig = signatureOf("entities.link");
 		expect(linkSig).toContain("source?: 'ui' | 'llm' | 'feed' | 'api'");
-		const listLinksSig = METHOD_METADATA["entities.listLinks"].signature ?? "";
+		const listLinksSig = signatureOf("entities.listLinks");
 		expect(listLinksSig).toContain(
 			"direction?: 'outbound' | 'inbound' | 'both'",
 		);
@@ -276,7 +283,7 @@ describe("method-metadata", () => {
 		expect(feed.summary).toContain("connection_id");
 		expect(feed.summary).toContain("feed_key");
 		expect(feed.summary).not.toContain("website");
-		expect(feed.signature ?? "").toContain("connection_id");
+		expect(signatureOf("feeds.create")).toContain("connection_id");
 		expect(feed.example ?? "").toContain("feed_key");
 		expect(feed.example ?? "").toContain("'articles'");
 	});
@@ -287,7 +294,7 @@ describe("method-metadata", () => {
 		// description/run_at fields or the payload discriminant, so every first
 		// call 400s. The signature must spell out both payload variants.
 		const create = METHOD_METADATA["schedules.create"];
-		const sig = create.signature ?? "";
+		const sig = signatureOf("schedules.create");
 		expect(sig).toContain("description: string");
 		expect(sig).toContain("run_at: string");
 		expect(sig).toContain("cron?: string");
@@ -316,7 +323,7 @@ describe("method-metadata", () => {
 		// {kind: 'connector'} and {kinds: ['connector']} both failed live with
 		// errors that never named the valid (plural) values.
 		const list = METHOD_METADATA["catalog.listCatalog"];
-		const sig = list.signature ?? "";
+		const sig = signatureOf("catalog.listCatalog");
 		expect(sig).toContain("'connectors'");
 		expect(sig).toContain("'skills'");
 		expect(sig).toContain("'automations'");
@@ -385,7 +392,7 @@ describe("method-metadata", () => {
 			["notifications.markRead", "notification_id"],
 		];
 		for (const [path, field] of positional) {
-			const sig = METHOD_METADATA[path]?.signature ?? "";
+			const sig = signatureOf(path);
 			expect(sig, path).toStartWith(`${path}(${field}:`);
 			expect(sig, path).toContain(`{ ${field} }`);
 		}
@@ -427,7 +434,7 @@ describe("method-metadata", () => {
 			["classifiers.create", ["attribute_values", "examples?: string[]"]],
 		];
 		for (const [path, fragments] of expectations) {
-			const sig = METHOD_METADATA[path]?.signature ?? "";
+			const sig = signatureOf(path);
 			for (const fragment of fragments) {
 				expect(sig, `${path} signature documents ${fragment}`).toContain(
 					fragment,
@@ -465,7 +472,7 @@ describe("method-metadata", () => {
 			expect(namespaceMethods, path).toContain(path);
 			const meta = METHOD_METADATA[path];
 			expect(meta, path).toBeDefined();
-			const doc = `${meta?.signature ?? ""} ${meta?.example ?? ""}`;
+			const doc = `${signatureOf(path)} ${meta?.example ?? ""}`;
 			for (const [alias, canonical] of Object.entries(aliases)) {
 				// an alias that equals its canonical field is a registry bug
 				expect(alias, path).not.toBe(canonical);

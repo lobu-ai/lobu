@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { NotificationDelivery } from "@lobu/core/contracts/tools/manage-operations";
+import type { ConversationAudience } from "./event-audience";
 
 type Attempt = NotificationDelivery["targets"][number]["attempts"][number];
 
@@ -11,6 +12,8 @@ export interface DeliveryRecord {
 	platform?: string;
 	messageId?: string;
 	threadId?: string;
+	/** Who reads the conversation an event was presented in. */
+	audience?: ConversationAudience;
 	attempts?: Attempt[];
 	taskRunId?: number;
 	taskAttempt?: number;

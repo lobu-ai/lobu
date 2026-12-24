@@ -26,6 +26,7 @@ import type { McpActivityAttribution } from "../lobu/stores/mcp-client-conversat
 import { resolveChatUserIdForUser } from "../lobu/stores/chat-identity.js";
 import { runtimeConnectionIdToSlug } from "../lobu/stores/connections-projection.js";
 import { getPlatformDescriptor } from "../gateway/connections/platforms/index.js";
+import type { ExpiredConnectionApprovals } from "../operations/settle-connection-holds";
 import { insertEvent } from "../utils/insert-event";
 import { automationNameColumn, automationNameJoin } from "../utils/automation-attribution-sql";
 import {
@@ -36,6 +37,7 @@ import {
 import logger from "../utils/logger";
 import { isUniqueViolation } from "../utils/pg-errors";
 import { withdrawUnopenedDraft } from "./browser-handoff";
+import { type ConversationAudience, conversationMayReadEvent } from "./event-audience";
 import { buildEventChatMessage } from "./event-card";
 import { CONNECTOR_OPERATION_APPROVAL_KIND } from "../utils/platform-notification-kinds";
 import {
@@ -529,13 +531,15 @@ interface StoredEventPresentationParams {
 	channelKey: string;
 	conversationId: string;
 	threadId?: string;
+	audience: ConversationAudience;
 }
 
 /**
  * Present an event summary and its canonical Lobu link in the invoking
  * conversation. Custom interactions live in the event's React view.
  * The worker supplies only an event id; destination and workspace come from
- * signed turn claims. The row-locked receipt deduplicates concurrent retries.
+ * signed turn claims, and an event the conversation's audience may not read
+ * answers like a missing one. The row-locked receipt deduplicates concurrent retries.
  */
 export async function presentStoredEventToConversation(
 	params: StoredEventPresentationParams,
@@ -563,7 +567,11 @@ async function presentStoredEventToConversationLocked(
     LIMIT 1
     FOR UPDATE
   `;
-	if (!row || row.superseded_by !== null) {
+	if (
+		!row ||
+		row.superseded_by !== null ||
+		!(await conversationMayReadEvent(sql, params, params.eventId))
+	) {
 		return { ok: false, reason: "not_found" };
 	}
 
@@ -615,6 +623,7 @@ async function presentStoredEventToConversationLocked(
 				conversationId: params.conversationId,
 				messageId: sent.messageId,
 				threadId: sent.threadId,
+				audience: params.audience,
 			},
 		],
 		card,
@@ -797,6 +806,13 @@ export function queueApprovalNotificationCardRefresh(
 	);
 }
 
+/** The same refresh for approvals that expired because their connection was removed. */
+export function queueExpiredApprovalCardRefresh(expired: ExpiredConnectionApprovals[]): void {
+	for (const { organizationId, runIds } of expired) {
+		queueApprovalNotificationCardRefresh(organizationId, runIds);
+	}
+}
+
 export interface InteractiveEventCardRefreshTaskPayload {
 	organizationId: string;
 	replacementEventId: number;
@@ -809,7 +825,8 @@ export interface InteractiveEventCardRefreshTaskPayload {
  * Tasks commit atomically with successor events. The advisory lock serializes
  * old/new tasks across pods, and each task resolves the live head only after it
  * acquires that lock. An older delayed task can therefore repeat the newest
- * edit, but cannot move a card back to stale controls. Gateway, edit, and
+ * edit, but cannot move a card back to stale controls. A conversation that may
+ * not read the live head keeps the version it was shown. Gateway, edit, and
  * metadata failures throw so the shared runs queue retries them.
  */
 export async function refreshInteractiveEventCardTask(
@@ -899,8 +916,19 @@ export async function refreshInteractiveEventCardTask(
 			body: row.payload_text,
 			url,
 		});
+		// Receipts older than recorded audiences have none and keep updating.
+		const readable: PersistedNotificationDeliveryRecord[] = [];
+		for (const delivery of deliveries) {
+			if (!delivery.audience || await conversationMayReadEvent(sql, {
+				organizationId: payload.organizationId,
+				connectionId: delivery.connectionId,
+				platform: delivery.channelKey?.split(":")[0],
+				channelId: delivery.channelKey,
+				audience: delivery.audience,
+			}, row.id)) readable.push(delivery);
+		}
 		await Promise.all(
-			deliveries.map((delivery) =>
+			readable.map((delivery) =>
 				manager.editMessageContent(delivery.connectionId, {
 					threadId: delivery.threadId,
 					messageId: delivery.messageId,
@@ -1376,11 +1404,36 @@ export async function deliverNotificationTask(
 }
 
 /**
+ * What a notice takes over from the card it is about, because it repeats the
+ * card's content: the record links, so an agent blocked from a record cannot
+ * read the notice either, and a connection that is not shared. The links are
+ * for access only (see `approvalNoticeExclusionSql`).
+ */
+async function subjectNoticeAccess(
+	params: Pick<CreateNotificationParams, "organizationId" | "resourceType" | "resourceId">,
+	sql: DbClient,
+): Promise<{ connectionId: number | null; entityIds: number[] }> {
+	const [card] = params.resourceType === "event" && params.resourceId
+		? await sql<{ connection_id: number | null; entity_ids: unknown }>`
+			SELECT e.entity_ids,
+				CASE WHEN c.visibility IS DISTINCT FROM 'org' THEN e.connection_id END AS connection_id
+			FROM events e
+			LEFT JOIN connections c ON c.id = e.connection_id
+			WHERE e.id = ${params.resourceId}::bigint AND e.organization_id = ${params.organizationId}
+		`
+		: [];
+	return {
+		connectionId: card?.connection_id == null ? null : Number(card.connection_id),
+		entityIds: parsePgNumberArray(card?.entity_ids),
+	};
+}
+
+/**
  * Notifications are events + per-user targets.
  *
- * The `events` table stores the notification's content (org-wide visibility,
- * searchable, addressable from the knowledge view); `notification_targets`
- * scopes inbox / read-state to the addressed users. "Send to admins" inserts
+ * The `events` table stores the notification's content (searchable, addressable
+ * from the knowledge view, readable org-wide unless its subject is not);
+ * `notification_targets` scopes inbox / read-state to the addressed users. "Send to admins" inserts
  * ONE event + N targets; "mark read" updates a target row; "unread count"
  * counts target rows without `read_at`.
  *
@@ -1444,6 +1497,7 @@ export async function createNotificationForUsers(
 		params.inboxSubmission ? { ...params, automationId: null } : params,
 		sql,
 	);
+	const access = await subjectNoticeAccess(params, sql);
 
 	let eventId: number;
 	try {
@@ -1454,7 +1508,8 @@ export async function createNotificationForUsers(
 				: metadata;
 			const event = await insertEvent(
 				{
-					entityIds: params.entityIds ?? [],
+					entityIds: [...new Set([...(params.entityIds ?? []), ...access.entityIds])],
+					connectionId: access.connectionId,
 					organizationId: params.organizationId,
 					// Notifications are minted here, not synced from a source, so there
 					// is no upstream identity to carry. A fresh uuid gives every

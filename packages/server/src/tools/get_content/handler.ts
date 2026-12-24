@@ -7,16 +7,11 @@
  */
 
 import { resolveAutomationConnectionVisibilityUserId } from '../../authz/automation-connection-visibility';
-import { type EntityReadRestrictions, entityReadRestrictions, filterEntityReadRows } from '../../authz/entity-read-policy';
+import { filterEntityReadRows } from '../../authz/entity-read-policy';
 import type { ContentItem } from '@lobu/connector-sdk';
-import {
-  resolveActingPrincipal,
-} from '../../authz/entity-policy';
 import { hasRequiredMcpScope } from '../../auth/tool-access';
 import {
-  canReadWorkspaceIdentity,
   isInProcessSystemCall,
-  isPublicReader,
   scopeRemedy,
   workspaceScopeDenialMessage,
 } from '../../tools/access-control';
@@ -32,7 +27,8 @@ import {
   TEMPLATE_ACTION_CAPABILITY_META_KEY,
 } from '../../interactions/template-action-capability';
 import { getLobuCoreServices } from '../../lobu/gateway';
-import { authzScopeFromToolContext, sourceReadScopeFromToolContext } from '../../authz/scope';
+import { eventReadScopeFromToolContext, eventReadSqlLiteral } from '../../authz/event-read-scope';
+import { sourceReadScopeFromToolContext } from '../../authz/scope';
 import { ToolUserError } from '../../utils/errors';
 import { readSourceRecordActivity } from '../../utils/source-record-reads';
 import {
@@ -274,16 +270,6 @@ async function getContentImpl(
     );
   }
 
-  // Workspace-identity audit events record member/invitation lifecycle
-  // (titles, member names, invitation status). Exclude them for everyone
-  // EXCEPT owners/admins and trusted in-process system contexts — the $member
-  // read policy reserves that lifecycle data for owner/admin. An Automation
-  // script reads it only when its creator is an owner/admin.
-  const excludeWorkspaceAudit = !canReadWorkspaceIdentity(ctx);
-  // A public workspace publishes its knowledge, not its operational trail
-  // (operation cards, approvals, notifications), to readers outside it.
-  const excludeOperationalTrail = isPublicReader(ctx);
-
   // Dual client: PG for auth, PG for data
   const pgSql = createDbClientFromEnv(env);
   const sql = getDb();
@@ -363,75 +349,68 @@ async function getContentImpl(
   // search_memory). Humans skip — role ACL is separate. Every content strategy
   // below applies these in SQL, so an event linked to a blocked record never
   // reaches a page, a count, a supersede chain, or a thread parent.
-  let readRestrictions: EntityReadRestrictions = [];
-  if (ctx.agentId || ctx.actingAutomationId) {
-    const actor = await resolveActingPrincipal(getDb(), {
-      organizationId: ctx.organizationId,
-      userId: ctx.userId,
-      agentId: ctx.agentId,
-      sessionAutomationId: ctx.actingAutomationId ?? null,
-    });
-    if (actor.kind !== 'user') {
-      const restrictions = await entityReadRestrictions(sql, ctx, actor);
-      readRestrictions = restrictions;
-      const assertReadable = async (records: Array<{ id: number | string }>) => {
-        if ((await filterEntityReadRows(sql, records, restrictions)).length !== records.length) {
-          throw new ToolUserError('Policy denies reading one or more requested entities for this principal.', 403);
-        }
-      };
-      const requestedRecords: Array<{ id: number | string }> = [];
-      const typeSlugs = new Set<string>();
-      if (args.record) typeSlugs.add(args.record.type);
-      if (args.entity_types?.length) {
-        for (const t of args.entity_types) {
-          if (typeof t === 'string' && t.trim()) typeSlugs.add(t.trim());
-        }
+  const eventRead = await eventReadScopeFromToolContext(sql, ctx);
+  const { restrictions, excludeWorkspaceAudit, excludeOperationalTrail } = eventRead;
+  if (restrictions.length > 0) {
+    const assertReadable = async (records: Array<{ id: number | string }>) => {
+      if ((await filterEntityReadRows(sql, records, restrictions)).length !== records.length) {
+        throw new ToolUserError('Policy denies reading one or more requested entities for this principal.', 403);
       }
-      if (args.entity_id) {
-        const typeRows = await sql<{ id: number; entity_type: string }>`
-          SELECT e.id, et.slug AS entity_type
-          FROM entities e
-          JOIN entity_types et ON et.id = e.entity_type_id
-          WHERE e.id = ${args.entity_id}
-            AND e.organization_id = ${ctx.organizationId}
-          LIMIT 1
-        `;
-        requestedRecords.push(...typeRows);
-        if (typeRows[0]?.entity_type) {
-          typeSlugs.add(String(typeRows[0].entity_type));
-        }
+    };
+    const requestedRecords: Array<{ id: number | string }> = [];
+    const typeSlugs = new Set<string>();
+    if (args.record) typeSlugs.add(args.record.type);
+    if (args.entity_types?.length) {
+      for (const t of args.entity_types) {
+        if (typeof t === 'string' && t.trim()) typeSlugs.add(t.trim());
       }
-      if (args.content_ids?.length) {
-        const eventTypeRows = await sql<{ id: number | null; entity_type: string | null }>`
-          SELECT DISTINCT e.id, et.slug AS entity_type
-          FROM events ev
-          LEFT JOIN LATERAL unnest(ev.entity_ids) linked(entity_id) ON TRUE
-          LEFT JOIN entities e
-            ON e.id = linked.entity_id
-           AND e.deleted_at IS NULL
-          LEFT JOIN entity_types et
-            ON et.id = e.entity_type_id
-           AND et.deleted_at IS NULL
-          WHERE ev.id = ANY(${pgBigintArray(args.content_ids)}::bigint[])
-            AND ev.organization_id = ${ctx.organizationId}
-        `;
-        requestedRecords.push(...eventTypeRows.flatMap(row => row.id === null ? [] : [{ id: row.id }]));
-        for (const row of eventTypeRows) {
-          // Unbound events use the workspace-wide $member policy envelope.
-          typeSlugs.add(row.entity_type ? String(row.entity_type) : '$member');
-        }
-      }
-      for (const slug of typeSlugs) {
-        if (restrictions.some(rule => rule.entity_id === null &&
-          (rule.entity_type_slug === null || rule.entity_type_slug === slug))) {
-          throw new ToolUserError(
-            `Policy denies reading entities of type '${slug}' for this principal.`,
-            403,
-          );
-        }
-      }
-      await assertReadable(requestedRecords);
     }
+    if (args.entity_id) {
+      const typeRows = await sql<{ id: number; entity_type: string }>`
+        SELECT e.id, et.slug AS entity_type
+        FROM entities e
+        JOIN entity_types et ON et.id = e.entity_type_id
+        WHERE e.id = ${args.entity_id}
+          AND e.organization_id = ${ctx.organizationId}
+        LIMIT 1
+      `;
+      requestedRecords.push(...typeRows);
+      if (typeRows[0]?.entity_type) {
+        typeSlugs.add(String(typeRows[0].entity_type));
+      }
+    }
+    if (args.content_ids?.length) {
+      // An event the caller could not read anyway must read as missing, not
+      // as a policy denial that names the type of record it links.
+      const eventTypeRows = await sql<{ id: number | null; entity_type: string | null }>`
+        SELECT DISTINCT e.id, et.slug AS entity_type
+        FROM events ev
+        LEFT JOIN LATERAL unnest(ev.entity_ids) linked(entity_id) ON TRUE
+        LEFT JOIN entities e
+          ON e.id = linked.entity_id
+         AND e.deleted_at IS NULL
+        LEFT JOIN entity_types et
+          ON et.id = e.entity_type_id
+         AND et.deleted_at IS NULL
+        WHERE ev.id = ANY(${pgBigintArray(args.content_ids)}::bigint[])
+          ${sql.unsafe(eventReadSqlLiteral({ ...eventRead, restrictions: [] }, 'ev'))}
+      `;
+      requestedRecords.push(...eventTypeRows.flatMap(row => row.id === null ? [] : [{ id: row.id }]));
+      for (const row of eventTypeRows) {
+        // Unbound events use the workspace-wide $member policy envelope.
+        typeSlugs.add(row.entity_type ? String(row.entity_type) : '$member');
+      }
+    }
+    for (const slug of typeSlugs) {
+      if (restrictions.some(rule => rule.entity_id === null &&
+        (rule.entity_type_slug === null || rule.entity_type_slug === slug))) {
+        throw new ToolUserError(
+          `Policy denies reading entities of type '${slug}' for this principal.`,
+          403,
+        );
+      }
+    }
+    await assertReadable(requestedRecords);
   }
 
   if (args.record) {
@@ -550,8 +529,8 @@ async function getContentImpl(
     // unauthed callers alike.
     const visibilityScope = {
       organizationId: ctx.organizationId,
-      userId: authzScopeFromToolContext(ctx).principal,
-      personalMemoryPrincipal: authzScopeFromToolContext(ctx).personalMemoryPrincipal,
+      userId: eventRead.scope.principal,
+      personalMemoryPrincipal: eventRead.scope.personalMemoryPrincipal,
     };
 
     // Log incoming classification filters for debugging
@@ -684,18 +663,13 @@ async function getContentImpl(
 
     if (pendingOnly) {
       ({ rawContent, total, pageInfo } = await fetchPendingContent({
-        args, sql, visibilityScope, excludeWorkspaceAudit, excludeOperationalTrail,
-        restrictions: readRestrictions, limit, offset, signal: ctx.abortSignal,
+        args, sql, eventRead, limit, offset, signal: ctx.abortSignal,
       }));
     } else if (isExactIdRead) {
       ({ rawContent, total, chainTotal, pageInfo } = await fetchByContentIds({
         args,
         sql,
-        organizationId: ctx.organizationId,
-        visibilityScope,
-        excludeWorkspaceAudit,
-        excludeOperationalTrail,
-        restrictions: readRestrictions,
+        eventRead,
         limit,
         offset,
         signal: ctx.abortSignal,
@@ -704,17 +678,13 @@ async function getContentImpl(
       ({ rawContent, total, pageInfo } = await fetchIncludeSuperseded({
         args,
         sql,
-        organizationId: ctx.organizationId,
         entityId,
         effectiveConnectionIds,
         effectivePlatform,
         sinceDate,
         untilDate,
-        visibilityScope,
+        eventRead,
         mcpActivity,
-        excludeWorkspaceAudit,
-        excludeOperationalTrail,
-        restrictions: readRestrictions,
         limit,
         offset,
         signal: ctx.abortSignal,
@@ -758,7 +728,7 @@ async function getContentImpl(
           exclude_operational_trail: true,
         }),
         visibility_scope: visibilityScope,
-        read_restrictions: readRestrictions,
+        read_restrictions: restrictions,
         signal: ctx.abortSignal,
       };
 
@@ -805,7 +775,7 @@ async function getContentImpl(
         ...(args.client_ids?.length && { client_id: args.client_ids }),
         ...(mcpActivity && { mcp_activity: mcpActivity }),
         visibility_scope: visibilityScope,
-        read_restrictions: readRestrictions,
+        read_restrictions: restrictions,
         run_id: args.run_id,
         analyzed_by_automation_id: args.analyzed_by_automation_id,
         exclude_automation_id: args.exclude_automation_id,
@@ -979,11 +949,8 @@ async function getContentImpl(
         effectivePlatform,
         sinceDate,
         untilDate,
-        visibilityScope,
+        eventRead,
         mcpActivity,
-        excludeWorkspaceAudit,
-        excludeOperationalTrail,
-        restrictions: readRestrictions,
         signal: ctx.abortSignal,
       });
     }
@@ -992,12 +959,10 @@ async function getContentImpl(
     const contentItems: ReadKnowledgeItem[] = await buildContentItems({
       sql,
       rawContent,
-      organizationId: ctx.organizationId,
+      read: eventRead,
       ownerSlug,
       baseUrl,
       includePrivateAttribution: ctx.memberRole != null,
-      readRestrictions,
-      excludeOperationalTrail,
       ...(pendingOnly && { indexingStatus: 'pending' }),
     });
     refreshEventArtifactDownloadUrls({

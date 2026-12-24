@@ -1807,6 +1807,9 @@ describe("operations.execute backend lifecycle", () => {
 				resourceClass: "connector_action", connectorKey: LOCAL, kind: "guardrail", note,
 				effects: { execute: "approval" },
 			});
+			// The rule's condition reaches the approver's card, never the requester.
+			const when = [{ field: "/value", op: "exists" }];
+			await sql`UPDATE write_approval_policies SET condition = ${sql.json(when)} WHERE id = ${guardrail.id}`;
 			const held = await manageOperations({
 				action: "execute", connection_id: localConnectionId, operation_key: "echo",
 				input: { value: "guardrail-held" }, idempotency_key: "operation-backend-test:guardrail-held",
@@ -1818,12 +1821,14 @@ describe("operations.execute backend lifecycle", () => {
 				SELECT metadata->'policy' AS policy FROM current_event_records
 				WHERE organization_id = ${orgId} AND run_id = ${held.run_id} AND interaction_type = 'approval'
 			`;
-			expect(card.policy).toEqual(policy);
+			expect(card.policy).toEqual({ ...policy, rules: [{ ...policy.rules[0], when }] });
 			const replay = await manageOperations({
 				action: "execute", connection_id: localConnectionId, operation_key: "echo",
 				input: { value: "guardrail-held" }, idempotency_key: "operation-backend-test:guardrail-held",
 			}, {} as Env, ctx);
-			expect(replay).toMatchObject({ status: "pending_approval", run_id: held.run_id, policy });
+			expect(replay).toMatchObject({ status: "pending_approval", run_id: held.run_id });
+			expect((replay as typeof held).policy).toEqual(policy);
+			await sql`UPDATE write_approval_policies SET condition = NULL WHERE id = ${guardrail.id}`;
 			expect(await chatSend({ operationKey: "echo", input: { value: "chat-send" }, idempotencyKey: "operation-backend-test:chat-held" }))
 				.toMatchObject({ status: "pending_approval" });
 			// The person's completed run still reads as theirs under the stricter rule.

@@ -44,10 +44,29 @@ export function linkedEntitiesReadPolicySql(restrictions: EntityReadRestrictions
     WHERE read_linked.id = ANY(${entityIdsSql}) AND NOT (${entityReadPolicySql(restrictions, 'read_linked', params)}))`;
 }
 
+/** Trusted SQL only. Feedback on an Automation run is a `correction` that names a
+ * `field_path`. It quotes the run's result, so an events read returns it to its
+ * author only (`authorSql`; none: to nobody). A member's note of the same kind
+ * names no field and passes. Everyone else reads feedback through
+ * `readAutomationFeedback`, which checks the run.
+ */
+export function feedbackReadSql(eventAlias: string, authorSql?: string): string {
+  return `(${eventAlias}.semantic_type <> 'correction' OR NOT (${eventAlias}.metadata ? 'field_path')${
+    authorSql ? ` OR ${eventAlias}.created_by = ${authorSql}` : ''})`;
+}
+
+/** Trusted SQL alias only. {@link linkedEventReadPolicySql} for a stored event. A caller
+ * with read blocks gets no feedback either: it may quote a withheld record it does not link.
+ */
+export function eventReadPolicySql(restrictions: EntityReadRestrictions, eventAlias: string, params: unknown[]): string {
+  if (restrictions.length === 0) return 'TRUE';
+  return `(${linkedEventReadPolicySql(restrictions, eventAlias, params)} AND ${feedbackReadSql(eventAlias)})`;
+}
+
 /** Trusted SQL alias only. An event is readable when every record it links is; an
  * unlinked event falls under the workspace-wide `$member` envelope, as read_knowledge does.
  */
-export function eventReadPolicySql(restrictions: EntityReadRestrictions, eventAlias: string, params: unknown[]): string {
+export function linkedEventReadPolicySql(restrictions: EntityReadRestrictions, eventAlias: string, params: unknown[]): string {
   if (restrictions.length === 0) return 'TRUE';
   if (restrictions.some(row => row.entity_type_slug === null && row.entity_id === null)) return 'FALSE';
   const linked = linkedEntitiesReadPolicySql(restrictions, `${eventAlias}.entity_ids`, params);

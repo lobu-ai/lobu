@@ -2120,6 +2120,7 @@ async function countSemanticPending(gate: AuthzScope, ctx: RecallContext): Promi
     organizationId: gate.organizationId,
     userId: gate.principal,
     personalMemoryPrincipal: gate.personalMemoryPrincipal,
+    excludeWorkspaceAudit: ctx.excludeWorkspaceAudit,
     baseParamIndex: params.length + 1,
   });
   params.push(...visibility.params);
@@ -2150,7 +2151,6 @@ async function countSemanticPending(gate: AuthzScope, ctx: RecallContext): Promi
           AND ${RECALL_BOOKKEEPING_EXCLUSION_SQL}
           ${ctx.excludeOperationalTrail ? `AND ${operationalTrailExclusionSql('f')}` : ''}
           AND ${readPredicate}
-          ${ctx.excludeWorkspaceAudit ? `AND NOT (f.metadata ? '_lobu_workspace_audit')` : ''}
           ${visibility.sql}
           ${entityPredicate}
         ORDER BY q.next_attempt_at, q.enqueued_at, q.event_id

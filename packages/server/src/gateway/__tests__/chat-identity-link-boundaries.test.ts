@@ -82,13 +82,16 @@ test("the confirmation page preserves form Origin without leaking the token in R
   expect(response.headers.get("referrer-policy")).toBe("strict-origin");
   expect(await response.text()).toContain('method="post"');
 
+  // Counted here, not in total: rendering the page takes seconds, and another
+  // file's background queue sweep can reach the same stubbed database meanwhile.
+  const callsBefore = sql.mock.calls.length;
   const rejected = await routes.request(`${origin}/connect/chat-identity`, {
     method: "POST",
     headers: { origin: "null", cookie: `${sessionCookieName(true)}=synthetic-session` },
     body: new URLSearchParams({ token: "synthetic-link" }),
   });
   expect(rejected.status).toBe(403);
-  expect(sql).toHaveBeenCalledTimes(4);
+  expect(sql).toHaveBeenCalledTimes(callsBefore);
 });
 
 test("failed account switching offers recovery without consuming the link", async () => {

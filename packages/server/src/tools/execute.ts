@@ -473,6 +473,10 @@ export async function executeTool(
             'lobu.failure_recorded_as': recorded.fingerprint,
             ...(recorded.runId !== undefined ? { 'lobu.run_id': recorded.runId } : {}),
           });
+        } else if ('offlineRefusal' in result.error && result.error.offlineRefusal === true) {
+          // The operation never started because its device is asleep, which is
+          // nobody's defect. Admission's log line keeps the count.
+          span?.setAttribute('lobu.operation_not_started', true);
         } else {
           const telemetry = scriptFailureTelemetry(result.error);
           recordError(span, telemetry.error, { scope, ...(telemetry.kind ? { kind: telemetry.kind } : {}) });

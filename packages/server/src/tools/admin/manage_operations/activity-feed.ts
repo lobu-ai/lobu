@@ -620,6 +620,8 @@ export async function listOrgActivity(opts: {
 						automationReadPrincipalId: opts.automationReadPrincipalId,
 					}),
 					"r",
+					// The cards hold no event content, so record read blocks do not apply.
+					[],
 				),
 			);
 			const rows = (await sql`

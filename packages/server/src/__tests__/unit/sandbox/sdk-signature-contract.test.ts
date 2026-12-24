@@ -1,4 +1,5 @@
 import {
+	afterAll,
 	beforeAll,
 	beforeEach,
 	describe,
@@ -8,6 +9,18 @@ import {
 } from "bun:test";
 import { Type } from "@sinclair/typebox";
 import type { Env } from "../../../index";
+import * as manageAgentsModule from "../../../tools/admin/manage_agents";
+import * as manageAuthProfilesModule from "../../../tools/admin/manage_auth_profiles";
+import * as manageAutomationsModule from "../../../tools/admin/manage_automations";
+import * as manageClassifiersModule from "../../../tools/admin/manage_classifiers";
+import * as manageConnectionsModule from "../../../tools/admin/manage_connections";
+import * as manageEntityModule from "../../../tools/admin/manage_entity";
+import * as manageEntitySchemaModule from "../../../tools/admin/manage_entity_schema";
+import * as manageFeedsModule from "../../../tools/admin/manage_feeds";
+import * as manageOperationsModule from "../../../tools/admin/manage_operations";
+import * as manageSchedulesModule from "../../../tools/admin/manage_schedules";
+import * as notifyModule from "../../../tools/admin/notify";
+import * as getAutomationModule from "../../../tools/get_automation";
 import type { ToolContext } from "../../../tools/registry";
 import { withValidatedArgs } from "../../../tools/validate-args";
 
@@ -24,47 +37,36 @@ const captureAction = withValidatedArgs(
 	},
 );
 
-mock.module("../../../tools/admin/manage_entity", () => ({
-	manageEntity: captureAction,
-}));
-mock.module("../../../tools/admin/manage_feeds", () => ({
-	manageFeeds: captureAction,
-}));
-mock.module("../../../tools/admin/manage_classifiers", () => ({
-	manageClassifiers: captureAction,
-}));
-mock.module("../../../tools/admin/manage_schedules", () => ({
-	manageSchedules: captureAction,
-}));
-mock.module("../../../tools/admin/manage_entity_schema", () => ({
-	manageEntitySchema: captureAction,
-}));
-mock.module("../../../tools/admin/manage_connections", () => ({
-	manageConnections: captureAction,
-}));
-mock.module("../../../tools/admin/manage_auth_profiles", () => ({
-	manageAuthProfiles: captureAction,
-}));
-mock.module("../../../tools/admin/manage_agents", () => ({
-	manageAgents: captureAction,
-}));
-mock.module("../../../tools/admin/manage_operations", () => ({
-	manageOperations: captureAction,
-}));
-mock.module("../../../tools/admin/notify", () => ({
-	notify: captureAction,
-}));
+// Bun keeps a module mock for the rest of the process. Each one keeps the real
+// module's other exports and is undone below, so later files see real handlers.
+const mockedHandlers: Array<
+	[path: string, real: object, handlers: Record<string, unknown>]
+> = [
+	["../../../tools/admin/manage_entity", { ...manageEntityModule }, { manageEntity: captureAction }],
+	["../../../tools/admin/manage_feeds", { ...manageFeedsModule }, { manageFeeds: captureAction }],
+	["../../../tools/admin/manage_classifiers", { ...manageClassifiersModule }, { manageClassifiers: captureAction }],
+	["../../../tools/admin/manage_schedules", { ...manageSchedulesModule }, { manageSchedules: captureAction }],
+	["../../../tools/admin/manage_entity_schema", { ...manageEntitySchemaModule }, { manageEntitySchema: captureAction }],
+	["../../../tools/admin/manage_connections", { ...manageConnectionsModule }, { manageConnections: captureAction }],
+	["../../../tools/admin/manage_auth_profiles", { ...manageAuthProfilesModule }, { manageAuthProfiles: captureAction }],
+	["../../../tools/admin/manage_agents", { ...manageAgentsModule }, { manageAgents: captureAction }],
+	["../../../tools/admin/manage_operations", { ...manageOperationsModule }, { manageOperations: captureAction }],
+	["../../../tools/admin/notify", { ...notifyModule }, { notify: captureAction }],
+	["../../../tools/admin/manage_automations", { ...manageAutomationsModule }, { manageAutomations: captureAction }],
+	["../../../tools/get_automation", { ...getAutomationModule }, {
+		getAutomation: async (input: Record<string, unknown>) => {
+			automationGets.push(input);
+			return input;
+		},
+	}],
+];
 
-mock.module("../../../tools/get_automation", () => ({
-	getAutomation: async (input: Record<string, unknown>) => {
-		automationGets.push(input);
-		return input;
-	},
-}));
-
-mock.module("../../../tools/admin/manage_automations", () => ({
-	manageAutomations: captureAction,
-}));
+for (const [path, real, handlers] of mockedHandlers) {
+	mock.module(path, () => ({ ...real, ...handlers }));
+}
+afterAll(() => {
+	for (const [path, real] of mockedHandlers) mock.module(path, () => real);
+});
 
 const ctx = {} as ToolContext;
 const env = {} as Env;

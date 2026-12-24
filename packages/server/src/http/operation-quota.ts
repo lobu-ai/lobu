@@ -99,7 +99,8 @@ export async function readQuotaCalls(c: Context) {
       return c.json({ error: "invalid_request", message: "Invalid usage-limit cursor." }, 400);
     }
   }
-  const visible = sql.unsafe(compileRunConnectionVisibility({ organizationId: org, principal }, "r"));
+  // Human admins only (above), so no agent read blocks apply.
+  const visible = sql.unsafe(compileRunConnectionVisibility({ organizationId: org, principal }, "r", []));
   // Bounded reference scan. Page boundaries are encrypted and can cross private calls.
   const batch = Math.max(50, +input * 4);
   const refs = await sql`WITH page AS MATERIALIZED (

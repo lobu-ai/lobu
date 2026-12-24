@@ -18,6 +18,7 @@ import {
 	type MapsListRow,
 	type MapsSavedList,
 } from "./google-maps-saved.js";
+import { inScratchTab } from "./scratch-tab.js";
 
 const ORIGIN = "https://www.google.com";
 const ORIGINS = [ORIGIN];
@@ -345,15 +346,8 @@ function openedList(body: string, row: OpenList): MapsSavedList {
 
 async function syncSavedPlaces(ctx: SyncContext): Promise<SyncResult> {
 	const browser = requireBrowser(ctx);
-	const nav = await browser.dispatch("navigate", {
-		url: MAPS_URL,
-		new_tab: true,
-		retain_on_interruption: true,
-		allowed_origins: ORIGINS,
-	});
-	if (typeof nav.tab_id !== "number") throw new Error("Maps tab was not created");
-	const tabId = nav.tab_id;
-	try {
+	const tab = { url: MAPS_URL, retain_on_interruption: true, allowed_origins: ORIGINS };
+	return inScratchTab(browser, tab, async (tabId) => {
 		await browser.dispatch("focus_tab", {
 			tab_id: tabId,
 			draw_attention: false,
@@ -399,9 +393,7 @@ async function syncSavedPlaces(ctx: SyncContext): Promise<SyncResult> {
 			if (index < lists.length - 1) await waitForSaved(browser, tabId);
 		}
 		return { status: "complete", metadata: { items_found: items, lists: lists.length } };
-	} finally {
-		await browser.dispatch("close_tab", { tab_id: tabId, allowed_origins: ORIGINS });
-	}
+	});
 }
 
 export default class GoogleMapsConnector extends ConnectorRuntime {

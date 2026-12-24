@@ -12,12 +12,11 @@
  *    connection via a `connection_id` column (events, event_classifications'
  *    underlying event, feeds). A NULL `connection_id` (system / non-connection
  *    rows) stays visible.
- *  - {@link compileConnectionFkVisibilityLiteral} — the same FK predicate with
- *    server-derived values escaped into the SQL, for tagged-template queries
- *    with no `$n` param list.
  *  - {@link compileConnectionRowVisibility} — for the `connections` row itself.
  *  - {@link compileRunConnectionVisibility} — for a `runs` row: the row rule
  *    applied to the run's connection, soft-deleted connections included.
+ *  - {@link connectionChangeVisibilitySql} — for a change-log row: the row rule
+ *    applied to the connection, or the feed's connection, it names.
  *
  * Rule: a connection is visible when `visibility = 'org'` OR it is the
  * principal's own private connection (`created_by = principal`). A `null`
@@ -25,7 +24,8 @@
  * form also excludes soft-deleted connections, matching the recall/content
  * seams' two-step flow.
  */
-import { resourceVisibilitySql } from './resource-visibility';
+import { compileResourceVisibility } from './resource-visibility';
+import { type EntityReadRestrictions, linkedEventReadPolicySql } from './entity-read-policy';
 import type { AuthzScope } from './scope';
 import { aclConnectionIdSql } from './acl-observability';
 
@@ -45,8 +45,21 @@ export function ownedChatConnectionsSelectSql(orgParam: string, userParam: strin
 }
 
 /** Quote a value as a SQL string literal (single-quote doubling). */
-function sqlLiteral(value: string): string {
+export function sqlLiteral(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
+}
+
+/**
+ * Inline a fragment's bound `$n` text values, for tagged templates that cannot
+ * bind them. One pass, so a `$n` inside an inlined value is never substituted again.
+ */
+export function inlineSqlParams(sql: string, params: readonly unknown[]): string {
+  return sql.replace(/\$(\d+)/g, (_placeholder, index: string) => {
+    const value = params[Number(index) - 1];
+    if (value === null) return 'NULL';
+    if (typeof value !== 'string') throw new Error('Access predicates inline text values only.');
+    return sqlLiteral(value);
+  });
 }
 
 function connectionVisibilityPredicate(tableAlias: string, principalSql: string | null): string {
@@ -63,43 +76,20 @@ export function compileConnectionColumnVisibility(tableAlias: string, principalC
  * Binds two params from `baseParamIndex`: the org id and the principal.
  * Returns an `AND (...)` fragment (no leading space).
  */
-function connectionFkVisibilitySql(
-  tableAlias: string,
-  orgSql: string,
-  principalSql: string | null,
-): string {
-  return `AND (${tableAlias}.connection_id IS NULL OR ${tableAlias}.connection_id IN (
-      SELECT vc.id FROM public.connections vc
-      WHERE vc.organization_id = ${orgSql}
-        AND vc.deleted_at IS NULL
-        AND ${connectionVisibilityPredicate('vc', principalSql)}
-    ))`;
-}
-
 export function compileConnectionFkVisibility(
   scope: AuthzScope,
   baseParamIndex: number,
   tableAlias: string
 ): { sql: string; params: Array<string | null> } {
-  const orgParam = `$${baseParamIndex}::text`;
-  const userParam = `$${baseParamIndex + 1}::text`;
   return {
-    sql: connectionFkVisibilitySql(tableAlias, orgParam, userParam),
+    sql: `AND (${tableAlias}.connection_id IS NULL OR ${tableAlias}.connection_id IN (
+      SELECT vc.id FROM public.connections vc
+      WHERE vc.organization_id = $${baseParamIndex}::text
+        AND vc.deleted_at IS NULL
+        AND ${connectionVisibilityPredicate('vc', `$${baseParamIndex + 1}::text`)}
+    ))`,
     params: [scope.organizationId, scope.principal],
   };
-}
-
-/**
- * The same FK predicate, with the org id and principal escaped into the SQL.
- * For tagged-template queries (`sql.unsafe(fragment)`) where `$n` placeholders
- * have no parameter list to bind against.
- */
-export function compileConnectionFkVisibilityLiteral(scope: AuthzScope, tableAlias: string): string {
-  return connectionFkVisibilitySql(
-    tableAlias,
-    sqlLiteral(scope.organizationId),
-    scope.principal == null ? null : sqlLiteral(scope.principal),
-  );
 }
 
 /**
@@ -115,24 +105,87 @@ export function compileConnectionRowVisibility(scope: AuthzScope, tableAlias: st
 }
 
 /**
+ * Predicate for a `semantic_type = 'change'` row. The change log names a
+ * connection or feed in `metadata`, not in `connection_id`, so such a row is
+ * readable exactly when that connection is. Soft-deleted connections and feeds
+ * stay in the lookup, so deleting one neither exposes a private connection's
+ * history nor erases an org connection's. Every other change passes.
+ * Owners and admins manage every connection, so their reads omit this.
+ */
+export function connectionChangeVisibilitySql(
+  eventAlias: string,
+  orgSql: string,
+  principalSql: string,
+): string {
+  const metadata = `${eventAlias}.metadata`;
+  const visibleConnection = `c.organization_id = ${orgSql} AND ${connectionVisibilityPredicate('c', principalSql)}`;
+  const connectionIds = `SELECT c.id::text FROM public.connections c WHERE ${visibleConnection}`;
+  const feedIds = `SELECT f.id::text FROM public.feeds f
+        JOIN public.connections c ON c.id = f.connection_id WHERE ${visibleConnection}`;
+  // Config and lifecycle rows name their subject; a deletion notice, its action.
+  return `CASE CASE WHEN ${metadata}->>'category' IN ('config', 'lifecycle')
+        THEN COALESCE(${metadata}->>'resource_kind', ${metadata}->>'entity_type')
+        ELSE ${metadata}->>'action' END
+      WHEN 'connection' THEN COALESCE(${metadata}->>'resource_id', ${metadata}->>'entity_id') IN (${connectionIds})
+      WHEN 'feed' THEN COALESCE(${metadata}->>'resource_id', ${metadata}->>'entity_id') IN (${feedIds})
+      WHEN 'connection_deleted' THEN ${metadata}->>'connection_id' IN (${connectionIds})
+      WHEN 'feed_deleted' THEN ${metadata}->>'connection_id' IN (${connectionIds})
+      ELSE TRUE END`;
+}
+
+/**
+ * What an events read hides below owner/admin: workspace-identity audit rows
+ * (member and invitation lifecycle) and changes to private connections. Both
+ * are written as `change`, tested first so other rows cost no JSON read.
+ */
+export function workspaceHistoryVisibilitySql(
+  eventAlias: string,
+  orgSql: string,
+  principalSql: string,
+): string {
+  return `(${eventAlias}.semantic_type <> 'change' OR (
+        NOT (${eventAlias}.metadata ? '_lobu_workspace_audit')
+        AND ${connectionChangeVisibilitySql(eventAlias, orgSql, principalSql)}))`;
+}
+
+/**
+ * Access rules for one event a stored copy was made from: its connection, its
+ * restricted resources and the caller's record read blocks. The alias needs
+ * `connection_id`, `entity_ids` and `interaction_type`. `AND ...` SQL text with
+ * server-derived values escaped.
+ */
+export function compileSourceEventVisibility(
+  scope: AuthzScope,
+  restrictions: EntityReadRestrictions,
+  tableAlias: string,
+): string {
+  const params: unknown[] = [];
+  const readBlocks = linkedEventReadPolicySql(restrictions, tableAlias, params);
+  const connection = compileConnectionFkVisibility(scope, params.length + 1, tableAlias);
+  params.push(...connection.params);
+  const resource = compileResourceVisibility(scope, params.length + 1, tableAlias);
+  params.push(...resource.params);
+  return inlineSqlParams(`AND ${readBlocks} ${connection.sql} ${resource.sql}`, params);
+}
+
+/**
  * Predicate for a `runs` row. A run that targets a connection carries that
  * connection's operation input and output (attachments included), so it is
  * readable exactly when the connection row is: the
  * {@link compileConnectionRowVisibility} rule, with no role bypass. An Automation run also
- * requires current read access to its source and produced events.
+ * requires current read access to its source and produced events, under the
+ * caller's agent/Automation read blocks too (`restrictions`; `[]` for a person).
  *
  * Unlike the FK form, a soft-deleted connection does not hide its runs:
  * deleting a connection neither exposes a private connection's history nor
  * erases an org connection's. Same plain-SQL `AND (...)` shape as the row form,
  * usable in tagged templates via `sql.unsafe(fragment)`.
  */
-export function compileRunConnectionVisibility(scope: AuthzScope, runAlias: string): string {
-  const resources = resourceVisibilitySql(
-    'evidence',
-    sqlLiteral(scope.organizationId),
-    scope.principal == null ? 'NULL::text' : sqlLiteral(scope.principal),
-    scope.personalMemoryPrincipal == null ? 'NULL::text' : sqlLiteral(scope.personalMemoryPrincipal),
-  );
+export function compileRunConnectionVisibility(
+  scope: AuthzScope,
+  runAlias: string,
+  restrictions: EntityReadRestrictions,
+): string {
   // Automation receipts duplicate extracted text. Check the run's indexed
   // inputs (including replays) and outputs (including inherited revisions).
   // Mixing permitted and denied documents must withhold the whole receipt.
@@ -151,7 +204,9 @@ export function compileRunConnectionVisibility(scope: AuthzScope, runAlias: stri
         SELECT dest.connection_id, dest.entity_ids, dest.interaction_type
         FROM public.events dest
         WHERE dest.run_id = ${runAlias}.id AND dest.organization_id = ${runAlias}.organization_id
+          -- Bookkeeping about the run, not content it produced.
+          AND dest.semantic_type NOT IN ('audit', 'correction')
       ) evidence
-      WHERE (TRUE ${compileConnectionFkVisibilityLiteral(scope, 'evidence')} ${resources}) IS NOT TRUE
+      WHERE (TRUE ${compileSourceEventVisibility(scope, restrictions, 'evidence')}) IS NOT TRUE
     ))`;
 }
