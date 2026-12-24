@@ -67,7 +67,7 @@ interface ActingAutomationSession {
  * it here is what lets those writes carry their run's causal ancestry without
  * the agent remembering to declare `automation_source`.
  */
-function trustedSessionAutomation(
+export function trustedSessionAutomation(
   ctx: Omit<ActingAutomationSession, 'organizationId'>
 ): AutomationAttribution | null {
   if (ctx.actingAutomationId != null) {

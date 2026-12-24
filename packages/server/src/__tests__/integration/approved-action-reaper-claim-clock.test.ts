@@ -6,9 +6,11 @@
  * human approves, the reaper judged the now-claimable row on its queue-time
  * `created_at`. Any approval that took longer than the reaper threshold was
  * timed out on the very next sweep, before a worker could poll it.
+ *
+ * One action run held by another transaction must not stop the sweep either.
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
 import type { Env } from "../../index";
 import { reapStaleRuns } from "../../scheduled/check-stalled-executions";
@@ -152,5 +154,39 @@ describe("stale-run reaper claim clock for approved action runs", () => {
 			SELECT status FROM runs WHERE id = ${runId}
 		`;
 		expect(row.status).toBe("timeout");
+	});
+
+	it("skips an automatic run another transaction holds and still settles the rest", async () => {
+		const sql = getTestDb();
+		const [held, free] = (await sql`
+			INSERT INTO runs (
+				organization_id, run_type, action_key, connector_key, connection_id,
+				approval_status, status, claimed_by, claimed_at, last_heartbeat_at, created_at
+			)
+			SELECT ${orgId}, 'action', 'needs_approval', ${CONNECTOR}, ${connectionId},
+				'auto', 'running', 'synthetic-lost-worker', lost_at, lost_at, lost_at
+			FROM (SELECT NOW() - INTERVAL '10 minutes' AS lost_at) t, generate_series(1, 2)
+			RETURNING id
+		`).map((row) => Number(row.id)).sort((a, b) => a - b);
+		const statuses = async () => Object.fromEntries(
+			(await sql`SELECT id, status FROM runs WHERE organization_id = ${orgId}`).map((row) => [Number(row.id), row.status]),
+		);
+
+		let sweep: Promise<unknown> | undefined;
+		const swept = vi.fn();
+		try {
+			await sql.begin(async (tx) => {
+				await tx`SELECT 1 FROM runs WHERE id = ${held} FOR UPDATE`;
+				sweep = reapStaleRuns().then(swept);
+				await vi.waitFor(() => expect(swept).toHaveBeenCalled(), { timeout: 5000 });
+			});
+		} finally {
+			await sweep;
+		}
+		expect(await statuses()).toEqual({ [held]: "running", [free]: "timeout" });
+
+		// The next sweep settles the one it had to leave.
+		await reapStaleRuns();
+		expect(await statuses()).toEqual({ [held]: "timeout", [free]: "timeout" });
 	});
 });

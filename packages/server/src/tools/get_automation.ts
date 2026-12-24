@@ -1,5 +1,5 @@
 import { compileRunConnectionVisibility } from '../authz/connection-visibility';
-import { authzScopeFromToolContext } from '../authz/scope';
+import { eventReadScopeFromToolContext } from '../authz/event-read-scope';
 import { visibleAutomationReactions } from '../utils/automation-reactions';
 import { identityMemberIdsSql } from '../utils/entity-identity';
 import { resolveAutomationExecutor } from './admin/manage_automations/executors';
@@ -221,6 +221,7 @@ interface AutomationQueryRow {
   sources: AutomationSource[] | null;
   reaction_script: string | null;
   organization_id: string | null;
+  created_by: string;
   latest_run_id: number | null;
   automation_run_status: string | null;
   automation_run_outcome: string | null;
@@ -356,10 +357,11 @@ async function getAutomationImpl(
     parsedUntil = parseUntilDate(args.content_until).toISOString();
   }
 
+  const read = await eventReadScopeFromToolContext(pgSql, ctx);
   const whereClauses: string[] = [
     `iw.run_type = 'automation'`,
     `iw.status = 'completed'`,
-    `iw.action_output IS NOT NULL ${compileRunConnectionVisibility(authzScopeFromToolContext(ctx), 'iw')}`,
+    `iw.action_output IS NOT NULL ${compileRunConnectionVisibility(read.scope, 'iw', read.restrictions)}`,
   ];
   const params: any[] = [];
 
@@ -469,7 +471,7 @@ async function getAutomationImpl(
     const runIdsLiteral = `{${runIds.join(',')}}`;
     const reactionRows = (await sql`
       SELECT wr.id, wr.source_run_id, wr.reaction_type, wr.tool_name, wr.tool_args, wr.tool_result, wr.created_at
-      ${visibleAutomationReactions(authzScopeFromToolContext(ctx), args.automation_id)}
+      ${visibleAutomationReactions(read, args.automation_id)}
         AND wr.source_run_id = ANY(${runIdsLiteral}::bigint[])
       ORDER BY wr.created_at DESC, wr.id DESC
       LIMIT 500
@@ -568,6 +570,7 @@ async function getAutomationImpl(
         i.sources,
         i.reaction_script,
         i.organization_id,
+        i.created_by,
         -- Selected version row (pinned current_version unless template_version overrides)
         sv.id as sel_version_id,
         sv.version as sel_version,
@@ -685,11 +688,15 @@ async function getAutomationImpl(
   // Step 5: Format results
   // ============================================
 
+  // `prepare` read as the creator and does not record which rows it used.
+  const isCreator = automationRow?.created_by === read.scope.principal;
+
   // Windows are sorted by window_start DESC: the previous window is windows[i + 1].
   const formattedWindows: AutomationWindow[] = typedWindows.map((w) => {
     const runId = ensureNumber(w.run_id);
     const stats = classificationStatsMap.get(runId);
     const fits = outputsByRunId.has(runId);
+    const { preparation_sources: _prepared, ...sharedMetadata } = w.run_metadata ?? {};
     return {
       run_id: ensureNumber(w.run_id),
       automation_id: String(w.automation_id),
@@ -708,7 +715,7 @@ async function getAutomationImpl(
       classification_stats: stats,
       model_used: w.model_used ?? '',
       client_id: w.client_id ?? undefined,
-      run_metadata: w.run_metadata ?? undefined,
+      run_metadata: (isCreator ? w.run_metadata : w.run_metadata && sharedMetadata) ?? undefined,
       execution_time_ms: w.execution_time_ms ?? 0,
       created_at: ensureIsoString(w.created_at, w.window_end) ?? '',
       version_id: w.version_id ?? undefined,

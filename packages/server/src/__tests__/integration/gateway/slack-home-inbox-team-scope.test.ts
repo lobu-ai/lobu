@@ -36,16 +36,19 @@ import {
   resolveSlackHomeContext,
   resolveSlackHomeUserInbox,
 } from '../../../gateway/connections/chat-instance-manager';
-import { getUnreadCount, listNotifications, markAllAsRead } from '../../../notifications/service';
+import { registerSlackAppHome } from '../../../gateway/connections/slack-platform-bridge';
+import { createNotificationForUsers, getUnreadCount, listNotifications, markAllAsRead } from '../../../notifications/service';
 import { notifyInvitationReceived } from '../../../notifications/triggers';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
+  createTestConnectorDefinition,
   createTestEvent,
   createTestOrganization,
   createTestUser,
   linkChatIdentityInGraph,
 } from '../../setup/test-fixtures';
+import { TestWorkspace } from '../../setup/test-mcp-client';
 
 const COLLIDING_SLACK_USER_ID = 'U_COLLIDE';
 
@@ -263,5 +266,39 @@ describe('resolveSlackHomeContext > workspace-identity audit rows', () => {
     expect(withAudit!.capturedToday).toBe(1);
     expect(withAudit!.recent.some((r) => r.title.includes('secret'))).toBe(false);
     expect(withAudit!.recent.some((r) => r.title.includes(normalTitle.slice(0, 20)))).toBe(true);
+  });
+
+  it('publishes no notification, change log or tool-call row to an unlinked Slack user', async () => {
+    const ws = await TestWorkspace.create({ name: 'Slack Home Trail Org' });
+    await createTestConnectorDefinition({ key: 'test.mailbox', name: 'Mailbox', organization_id: ws.org.id });
+    await ws.owner.connections.create({
+      connector_key: 'test.mailbox', display_name: 'Therapy notes',
+    } as never);
+    await createNotificationForUsers([ws.users.member.id], {
+      organizationId: ws.org.id, type: 'generic', title: 'Payroll failed for one person', body: 'Details',
+    });
+    await createTestEvent({
+      organization_id: ws.org.id, title: 'read_knowledge completed', content: 'call',
+      semantic_type: 'audit', origin_type: 'tool_invocation',
+    });
+    await createTestEvent({ organization_id: ws.org.id, title: 'Shared price list', content: 'Prices' });
+
+    const published: unknown[] = [];
+    let opened: (event: { userId: string }) => Promise<void> = async () => {};
+    registerSlackAppHome(
+      { onAppHomeOpened: (handler: typeof opened) => { opened = handler; } },
+      { id: 'home', platform: 'slack', organizationId: ws.org.id, settings: {}, metadata: { teamId: 'T_HOME' } } as never,
+      {
+        adapter: { publishHomeView: async (_userId: string, view: unknown) => { published.push(view); } },
+        resolveHomeContext: resolveSlackHomeContext,
+        resolveUserInbox: async () => null,
+      } as never
+    );
+    await opened({ userId: 'U_UNLINKED' });
+    const view = JSON.stringify(published);
+    expect(view).toContain('Shared price list');
+    expect(view).not.toMatch(/Payroll|Therapy|read_knowledge/);
+    // The count prints no content and still covers every row captured today.
+    expect((await resolveSlackHomeContext(ws.org.id))!.capturedToday).toBeGreaterThan(3);
   });
 });

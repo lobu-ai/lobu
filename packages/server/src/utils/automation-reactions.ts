@@ -4,7 +4,7 @@
 
 import { getDb } from '../db/client';
 import { compileRunConnectionVisibility } from '../authz/connection-visibility';
-import type { AuthzScope } from '../authz/scope';
+import type { EventReadScope } from '../authz/event-read-scope';
 import { CONTENT_TEXT_HEAD_CHARS } from './content-read-bounds';
 import { resolveActingPrincipal, listEntityApprovalPolicies } from '../authz/entity-policy';
 import { evaluateConnectorPolicy } from '../authz/connector-policy';
@@ -85,7 +85,10 @@ export async function getAvailableOperations(
  * A proposal can include private inputs even if its run never executed.
  * Without the linked action we cannot establish the connection's visibility.
  */
-export function visibleAutomationReactions(scope: AuthzScope, automationId: number | string) {
+export function visibleAutomationReactions(
+  { scope, restrictions }: Pick<EventReadScope, 'scope' | 'restrictions'>,
+  automationId: number | string
+) {
   const sql = getDb();
   return sql`
     FROM automation_reactions wr
@@ -107,8 +110,8 @@ export function visibleAutomationReactions(scope: AuthzScope, automationId: numb
      AND decision.action_key = 'agent_ask'
     WHERE wr.organization_id = ${scope.organizationId}
       AND wr.automation_id = ${automationId}
-      ${sql.unsafe(compileRunConnectionVisibility(scope, 'source'))}
-      ${sql.unsafe(compileRunConnectionVisibility(scope, 'linked_run'))}
+      ${sql.unsafe(compileRunConnectionVisibility(scope, 'source', restrictions))}
+      ${sql.unsafe(compileRunConnectionVisibility(scope, 'linked_run', restrictions))}
       AND (wr.reaction_type <> 'action_executed' OR linked_run.run_type = 'action')
       AND (wr.run_id IS NULL OR linked_run.id IS NOT NULL)
   `;
@@ -118,7 +121,7 @@ export function visibleAutomationReactions(scope: AuthzScope, automationId: numb
  * Build a human-readable summary of past automation reactions.
  */
 export async function getPastReactionsSummary(
-  scope: AuthzScope,
+  read: Pick<EventReadScope, 'scope' | 'restrictions'>,
   automationId: number | string,
   limit = 20
 ): Promise<string | undefined> {
@@ -140,7 +143,7 @@ export async function getPastReactionsSummary(
            decision.action_input AS decision_input,
            decision.action_output AS decision_output,
            decision.error_message AS decision_error
-    ${visibleAutomationReactions(scope, automationId)}
+    ${visibleAutomationReactions(read, automationId)}
     ORDER BY wr.created_at DESC, wr.id DESC
     LIMIT ${limit}
   `;

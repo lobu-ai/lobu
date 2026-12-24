@@ -12,6 +12,7 @@ import type { AuthInfo, PATCreateResponse, PATListItem, StoredPAT } from './oaut
 import { AVAILABLE_SCOPES, HUMAN_MINTED_PAT_SCOPES } from './oauth/scopes';
 import { calculateExpiry, generatePAT, getPATPrefix, hashToken, parseScopes } from './oauth/utils';
 import { recordLifecycleEvent } from '../utils/insert-event';
+import { userLiveSql } from '../workspace/deletion-state';
 
 /** The PAT columns the audit trail records. Never the token or its hash. */
 export interface AuditedAccessToken {
@@ -133,6 +134,7 @@ export class PersonalAccessTokenService {
       WHERE t.token_hash = ${tokenHash}
         AND t.revoked_at IS NULL
         AND (t.expires_at IS NULL OR t.expires_at > NOW())
+        AND ${this.sql.unsafe(userLiveSql('u'))}
     `;
 
     if (result.length === 0) return null;

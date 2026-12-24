@@ -279,7 +279,15 @@ describe('QUERYABLE_SCHEMA vs database (drift detection)', () => {
       'next_window_start',
       'last_completed_window_start',
     ]),
-    user: new Set(['email', 'phoneNumber', 'phoneNumberVerified', 'twoFactorEnabled']),
+    // deletion_requested_at: that somebody is deleting their account is not for
+    // the members of a workspace to read.
+    user: new Set([
+      'email',
+      'phoneNumber',
+      'phoneNumberVerified',
+      'twoFactorEnabled',
+      'deletion_requested_at',
+    ]),
   };
 
   /** relation name → physical column set, read once per drift test. */

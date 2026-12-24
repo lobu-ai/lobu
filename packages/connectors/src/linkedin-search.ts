@@ -14,6 +14,7 @@ import {
   extensionDomScrape,
   requireBrowser,
 } from "@lobu/connector-sdk";
+import { InputError, refusalResult } from "./action-refusal.js";
 import {
   LINKEDIN_ALLOWED_ORIGINS,
   LINKEDIN_LOGGED_OUT_WHEN,
@@ -32,8 +33,6 @@ const MAX_SKILLS = 50;
 
 /** LinkedIn's people-search connection-degree facet values. */
 const NETWORK_FACETS = { "1st": "F", "2nd": "S", "3rd": "O" } as const;
-
-class InputError extends Error {}
 
 function optionalText(input: Row, name: string): string | undefined {
   const value = input[name];
@@ -319,9 +318,7 @@ async function runAction(
   try {
     run = prepare(ctx.input);
   } catch (error) {
-    if (error instanceof InputError)
-      return { success: false, error: error.message };
-    throw error;
+    return refusalResult(error);
   }
   const output = await run(requireBrowser(ctx));
   if (!output) return linkedInLoggedOutResult();
@@ -1281,4 +1278,4 @@ export async function readLinkedInCompany(
   });
 }
 
-export { InputError as LinkedInInputError, requiredText, runAction };
+export { requiredText, runAction };

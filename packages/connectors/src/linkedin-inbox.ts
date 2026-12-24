@@ -16,6 +16,7 @@ import {
   type SyncContext,
   type SyncResult,
 } from "@lobu/connector-sdk";
+import { ActionRefusal } from "./action-refusal.js";
 import { linkedInInboxProgram } from "./linkedin-inbox-adapter.js";
 import { inertScriptArgument } from "./inert-script-argument.js";
 import { LINKEDIN_HOME_URL } from "./linkedin-browser-script.js";
@@ -53,7 +54,10 @@ function inboxOf(feedKey: string, config: unknown): unknown {
 function savedAccount(ctx: { sessionState?: Record<string, unknown> | null }): string {
   const account = ctx.sessionState?.account_id;
   if (typeof account !== "string" || !/^urn:li:fs_miniProfile:.+$/.test(account))
-    throw new Error("LinkedIn source requires the connection's saved account; reconnect this source");
+    throw new ActionRefusal(
+      "LinkedIn source requires the connection's saved account; reconnect this source",
+      "PRECONDITION_FAILED"
+    );
   return account;
 }
 
@@ -102,28 +106,21 @@ async function invoke<T>(
 export async function sendLinkedInMessage(
   ctx: ActionContext
 ): Promise<ActionResult> {
-  try {
-    const expectedAccount = savedAccount(ctx);
-    const browser = requireBrowser(ctx);
-    const output = await invoke<Record<string, unknown>>(
-      browser,
-      await readyTab(browser),
-      "send",
-      {
-        expected_account: expectedAccount,
-        conversation_id: ctx.input.conversation_id,
-        profile_url: ctx.input.profile_url,
-        text: ctx.input.text,
-        run_id: ctx.run.id,
-      }
-    );
-    return { success: true, output };
-  } catch (error) {
-    return {
-      success: false,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
+  const expectedAccount = savedAccount(ctx);
+  const browser = requireBrowser(ctx);
+  const output = await invoke<Record<string, unknown>>(
+    browser,
+    await readyTab(browser),
+    "send",
+    {
+      expected_account: expectedAccount,
+      conversation_id: ctx.input.conversation_id,
+      profile_url: ctx.input.profile_url,
+      text: ctx.input.text,
+      run_id: ctx.run.id,
+    }
+  );
+  return { success: true, output };
 }
 
 /**
@@ -134,26 +131,19 @@ export async function sendLinkedInMessage(
 export async function lookupLinkedInConversations(
   ctx: ActionContext
 ): Promise<ActionResult> {
-  try {
-    const expectedAccount = savedAccount(ctx);
-    const browser = requireBrowser(ctx);
-    const output = await invoke<Record<string, unknown>>(
-      browser,
-      await readyTab(browser),
-      "lookup",
-      {
-        expected_account: expectedAccount,
-        values: ctx.input.values,
-        query: ctx.input.query,
-      }
-    );
-    return { success: true, output };
-  } catch (error) {
-    return {
-      success: false,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
+  const expectedAccount = savedAccount(ctx);
+  const browser = requireBrowser(ctx);
+  const output = await invoke<Record<string, unknown>>(
+    browser,
+    await readyTab(browser),
+    "lookup",
+    {
+      expected_account: expectedAccount,
+      values: ctx.input.values,
+      query: ctx.input.query,
+    }
+  );
+  return { success: true, output };
 }
 
 export async function readLinkedInInbox<F>(
