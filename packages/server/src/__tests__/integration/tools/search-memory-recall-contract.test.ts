@@ -27,6 +27,8 @@
  * not be described as a fix.
  */
 
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { search, UnifiedSearchResultSchema } from '../../../tools/search';
 import { saveContent } from '../../../tools/save_content';
@@ -226,6 +228,165 @@ describe('search_memory > recall contract', () => {
     expect(textHit?.similarity).toBeUndefined();
     expect(result.content?.find((row) => row.id === strongIds[0])?.similarity).toBeCloseTo(STRONG_SIM);
     expect(validateToolResult(UnifiedSearchResultSchema, result)).not.toBeNull();
+  });
+
+  describe('one deadline for the whole call', () => {
+    // The memory plugin drops recall for the turn after 8 seconds
+    // (`MEMORY_TOOL_TIMEOUT_MS`), so every answer, partial or not, comes sooner.
+    const CALLER_WAITS_MS = 8_000;
+    const HOLD_MS = 12_000;
+
+    /** An embeddings service that accepts the request and answers after `delayMs`, or never. */
+    async function withEmbeddingsService<T>(delayMs: number | null, run: (env: Env) => Promise<T>): Promise<T> {
+      const service = createServer((_request, response) => {
+        if (delayMs === null) return;
+        setTimeout(() => {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ embeddings: [queryEmbedding], dimensions: EMBEDDING_DIM }));
+        }, delayMs);
+      });
+      await new Promise<void>((resolve) => service.listen(0, '127.0.0.1', resolve));
+      try {
+        const { port } = service.address() as AddressInfo;
+        return await run({
+          EMBEDDINGS_SERVICE_URL: `http://127.0.0.1:${port}`,
+          EMBEDDINGS_TIMEOUT_MS: String(HOLD_MS),
+        } as Env);
+      } finally {
+        service.closeAllConnections();
+        await new Promise((resolve) => service.close(resolve));
+      }
+    }
+
+    /** Run while reads of `table` wait on a lock, held at most `HOLD_MS`. */
+    async function whileLocked<T>(table: string, run: () => Promise<T>): Promise<T> {
+      const holder = await getTestDb().reserve();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await holder`BEGIN`;
+        await holder.unsafe(`LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE`);
+        timer = setTimeout(() => void holder`ROLLBACK`.execute(), HOLD_MS);
+        return await run();
+      } finally {
+        clearTimeout(timer);
+        await holder`ROLLBACK`;
+        holder.release();
+      }
+    }
+
+    /**
+     * Break only the entity lookup: name matching alone calls word_similarity().
+     * `body` replaces it; without one the lookup fails.
+     */
+    async function withWordSimilarity<T>(body: string | null, run: () => Promise<T>): Promise<T> {
+      const db = getTestDb();
+      await db`ALTER FUNCTION word_similarity(text, text) RENAME TO word_similarity_offline`;
+      try {
+        if (body) await db.unsafe(`CREATE FUNCTION word_similarity(text, text) RETURNS real LANGUAGE sql VOLATILE AS $$${body}$$`);
+        return await run();
+      } finally {
+        if (body) await db`DROP FUNCTION word_similarity(text, text)`;
+        await db`ALTER FUNCTION word_similarity_offline(text, text) RENAME TO word_similarity`;
+      }
+    }
+    const SLOW_MATCHING = `SELECT 0::real FROM pg_sleep(${HOLD_MS / 1000})`;
+
+    async function timed<T>(run: () => Promise<T>): Promise<{ value: T; ms: number }> {
+      const startedAt = performance.now();
+      const value = await run();
+      return { value, ms: performance.now() - startedAt };
+    }
+
+    it('answers from text when the embeddings service never replies', async () => {
+      const { value: result, ms } = await withEmbeddingsService(null, (stuck) =>
+        timed(() => search({ query: 'exact reviewer checklist' }, stuck, ctx))
+      );
+      expect(result.content?.map((item) => item.id)).toContain(exactMemoryId);
+      expect(result.coverage).toMatchObject({ status: 'partial', reason: 'query_embedding_unavailable' });
+      expect(validateToolResult(UnifiedSearchResultSchema, result)).not.toBeNull();
+      expect(ms).toBeLessThan(CALLER_WAITS_MS);
+    });
+
+    it('waits for a slow embedding that still leaves time to search', async () => {
+      const { value: result, ms } = await withEmbeddingsService(2_500, (slow) =>
+        timed(() => search({ query: 'cognitive links' }, slow, ctx))
+      );
+      expect(result.coverage?.reason).toBeUndefined();
+      expect(result.content?.find((item) => item.id === strongIds[0])?.similarity).toBeCloseTo(STRONG_SIM);
+      expect(ms).toBeLessThan(CALLER_WAITS_MS);
+    });
+
+    it.each(['embeddings service', 'entity lookup'] as const)('stops waiting on the %s when the caller leaves', async (stuckOn) => {
+      const caller = new AbortController();
+      const reason = new Error('synthetic caller left');
+      const run = (searchEnv: Env) => timed(() => {
+        setTimeout(() => caller.abort(reason), 500);
+        return search({ query: 'cognitive links strong' }, searchEnv, { ...ctx, abortSignal: caller.signal })
+          .catch((error: unknown) => error);
+      });
+      const { value, ms } = stuckOn === 'embeddings service'
+        ? await withEmbeddingsService(null, run)
+        : await withWordSimilarity(SLOW_MATCHING, () => run(env));
+      expect(value).toBe(reason);
+      expect(ms).toBeLessThan(2_000);
+    }, 60_000);
+
+    it('keeps recalled memories when the entity lookup is stuck', async () => {
+      const { value: result, ms } = await withWordSimilarity(SLOW_MATCHING, () =>
+        timed(() => search({ query: 'cognitive links strong' }, env, ctx))
+      );
+      expect(result.content?.map((item) => item.id)).toEqual(expect.arrayContaining(strongIds));
+      expect(result.entity).toBeNull();
+      expect(result.coverage).toMatchObject({ status: 'partial', local_sources: ['events'] });
+      expect(result.suggestion).toContain('partial');
+      expect(ms).toBeLessThan(CALLER_WAITS_MS);
+    }, 60_000);
+
+    it('keeps recalled memories when the entity lookup fails, and fails when it was the only store asked', async () => {
+      await withWordSimilarity(null, async () => {
+        const result = await search({ query: 'cognitive links' }, env, ctx);
+        expect(result.content?.map((item) => item.id)).toEqual(expect.arrayContaining(strongIds));
+        expect(result.coverage?.status).toBe('partial');
+        // Absence is not established, so no hit must not read as "create it".
+        const empty = await search({ query: 'zzyzx unmatched qwfp' }, env, ctx);
+        expect(empty.discovery_status).toBe('discovering');
+        expect(empty.suggestion).not.toContain('entities.create');
+        await expect(search({ query: 'cognitive links', include_content: false }, env, ctx)).rejects.toThrow();
+      });
+      expect((await search({ query: 'cognitive links' }, env, ctx)).coverage?.status).toBe('complete');
+    });
+
+    it.each([{ query: 'Cognitive Links' }, { by: 'id' }])('returns the entity when only its connections are stuck: %o', async (by) => {
+      const entityId = (await search({ query: 'Cognitive Links' }, env, ctx)).entity!.id;
+      const args = by.query ? { query: by.query } : { entity_id: entityId };
+      const { value: result, ms } = await whileLocked('connector_definitions', () =>
+        timed(() => search(args, env, ctx))
+      );
+      expect(result.entity?.id).toBe(entityId);
+      expect(result.connections).toBeUndefined();
+      expect(result.coverage?.status).toBe('partial');
+      expect(validateToolResult(UnifiedSearchResultSchema, result)).not.toBeNull();
+      expect(ms).toBeLessThan(CALLER_WAITS_MS);
+    });
+
+    it('keeps the memories of an entity asked for by id when its activity counts cannot be read', async () => {
+      const entityId = (await search({ query: 'Cognitive Links' }, env, ctx)).entity!.id;
+      // Only the counts read this column; recall reads other columns of the table.
+      const db = getTestDb();
+      await db`ALTER TABLE automations RENAME COLUMN entity_ids TO entity_ids_offline`;
+      try {
+        const result = await search({ entity_id: entityId, query: 'cognitive links strong' }, env, ctx);
+        expect(result.content?.map((item) => item.id)).toEqual(expect.arrayContaining(strongIds));
+        expect(result).toMatchObject({
+          entity: null, discovery_status: 'complete', coverage: { status: 'partial' },
+        });
+        expect(validateToolResult(UnifiedSearchResultSchema, result)).not.toBeNull();
+        // Nothing was recalled beside it, so its failure is the answer.
+        await expect(search({ entity_id: entityId }, env, ctx)).rejects.toThrow();
+      } finally {
+        await db`ALTER TABLE automations RENAME COLUMN entity_ids_offline TO entity_ids`;
+      }
+    });
   });
 
   it('opens an exact content id from reviewer-style "memory <id>" language', async () => {

@@ -10,6 +10,7 @@ import { formatUngrantedMemberMessage } from '../auth/oauth/workspace-grants';
 import {
   buildMcpBearerChallenge,
   getMcpResourceForRequest,
+  isBareResourceOfWorkspaceRequest,
   publicMcpRequestUrl,
 } from '../auth/oauth/resource-indicator';
 import type { AuthInfo } from '../auth/oauth/types';
@@ -575,11 +576,21 @@ export class MultiTenantProvider implements WorkspaceProvider {
         );
       }
 
-      // RFC 8707-bound OAuth tokens are valid only for the exact MCP resource
-      // named during authorization and cannot be replayed against REST routes.
-      // Legacy unbound tokens remain accepted for the device/CLI compatibility
-      // flow, subject to their immutable workspace grant below.
-      if (!isPat && authInfo.resource) {
+      // A token for the bare `/mcp` also covers the URL of a workspace it was
+      // granted. Membership is still checked below. Tokens from the retired
+      // default-workspace model stay refused, as they are on `/mcp`.
+      const bareTokenCoversWorkspace =
+        isMcpRoute &&
+        !authInfo.organizationId &&
+        requestedOrgId !== null &&
+        (authInfo.grantedOrganizationIds ?? []).includes(requestedOrgId) &&
+        isBareResourceOfWorkspaceRequest(authInfo.resource, publicMcpRequestUrl(c.req.raw));
+
+      // Otherwise RFC 8707-bound OAuth tokens are valid only for the exact MCP
+      // resource named during authorization and cannot be replayed against REST
+      // routes. Legacy unbound tokens remain accepted for the device/CLI
+      // compatibility flow, subject to their immutable workspace grant below.
+      if (!isPat && authInfo.resource && !bareTokenCoversWorkspace) {
         const requestedResource = isMcpRoute
           ? getMcpResourceForRequest(publicMcpRequestUrl(c.req.raw))
           : null;
@@ -679,6 +690,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
       const role = await getMembershipRole(effectiveOrgId, authInfo.userId);
       const allowPublicOrgWithoutMembership =
         !role &&
+        !bareTokenCoversWorkspace &&
         requestedOrgId === effectiveOrgId &&
         requestedOrgVisibility === 'public' &&
         isMcpRoute;

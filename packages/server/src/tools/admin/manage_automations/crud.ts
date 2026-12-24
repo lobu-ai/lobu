@@ -11,6 +11,7 @@ import {
   assertAutomationConfigVersionsUnchanged,
   automationAuditSnapshot,
 } from './config-state';
+import type { AutomationEditArgs } from './edit-fields';
 import type { Env } from '../../../index';
 import { ToolUserError } from '../../../utils/errors';
 import { isUniqueViolation } from '../../../utils/pg-errors';
@@ -533,7 +534,7 @@ export async function handleCreate(
 // ============================================
 
 export async function handleUpdate(
-  args: ManageAutomationsArgs,
+  args: AutomationEditArgs<'update'>,
   _env: Env,
   ctx: ToolContext,
   base?: Record<string, string>

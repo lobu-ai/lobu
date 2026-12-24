@@ -11,6 +11,7 @@ import { buildSkillsNamespace } from "../../../sandbox/namespaces/skills";
 import type { AuthContext } from "../../../tools/execute";
 import { executeTool, toToolContext } from "../../../tools/execute";
 import { initWorkspaceProvider } from "../../../workspace";
+import { expectHeldWithItsNotification } from "../../setup/held-approval";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	addUserToOrganization,
@@ -387,6 +388,12 @@ describe("manage_skills", () => {
 			.toMatchObject({ skill: { name: "proposed", revision: 1 } });
 		const [run] = await getTestDb()`SELECT status FROM runs WHERE id = ${pending.run_id} AND organization_id = ${orgId}`;
 		expect(run?.status).toBe("completed");
+	});
+
+	it("holds a write only together with its approval notification", async () => {
+		await expectHeldWithItsNotification(orgId, () =>
+			put(proposingAgentCtx, { expected_revision: 0, skill: body("noticed") }),
+		);
 	});
 
 	it("keeps library bodies out of every event copy and run read a read-denied agent can reach", async () => {

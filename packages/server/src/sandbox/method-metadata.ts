@@ -647,12 +647,12 @@ export default async (_ctx, client) => {
 	},
 	"automations.update": {
 		summary:
-			"Update runtime config only: triggers, managed_agent_id, execution_config, device_worker_id, agent_kind, delivery_target, min_cooldown_seconds, tags. Every update validates the resulting Automation: a macOS device pin requires managed_agent_id, with or without agent_kind. delivery_target is a strict bound chat destination `{ connection_id, channel_id }`; null clears it. Version-owned fields (name, description, prompt, sources) are immutable here — use createVersion. Status is not patchable here (an Automation is retired via delete → archived).",
+			"Update runtime config only: triggers, managed_agent_id, execution_config, device_worker_id, agent_kind, delivery_target, min_cooldown_seconds, tags. Every update validates the resulting Automation: a macOS device pin requires managed_agent_id, with or without agent_kind. delivery_target is a strict bound chat destination `{ connection_id, channel_id }`; null clears it. Any other field is refused: version-owned fields (name, description, prompt, skills, sources, outputs, reactions guidance) are immutable here — use createVersion. Status is not patchable here (an Automation is retired via delete → archived).",
 		access: "admin",
 	},
 	"automations.createVersion": {
 		summary:
-			"Create a new Automation version. Version-owned fields include name, description, prompt, skills, sources, outputs, and reactions guidance. Outputs use the same entity/event contract as create and require window execution.",
+			"Create a new Automation version. Version-owned fields include name, description, prompt, skills, sources, outputs, and reactions guidance. Outputs use the same entity/event contract as create and require window execution. Triggers may move with the version; other runtime config is refused — use update.",
 		access: "admin",
 	},
 	"automations.trigger": {
