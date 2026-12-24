@@ -16,6 +16,7 @@
 import type { Context } from 'hono';
 import * as invalidationEmitter from './emitter';
 import type { InvalidationEvent } from './emitter';
+import { onEventStreamsEnd } from './sse-abort-bridge';
 
 interface StreamOptions {
   /** Optional filter; return `null` to drop the event for this subscriber. */
@@ -36,6 +37,7 @@ export function streamInvalidationEvents(
   let cleanedUp = false;
   let cleanup: (() => void) | null = null;
   let onAbort: (() => void) | null = null;
+  let detachStreamsEnd = () => {};
 
   const runCleanup = () => {
     if (cleanedUp) return;
@@ -44,6 +46,7 @@ export function streamInvalidationEvents(
       requestSignal.removeEventListener('abort', onAbort);
       onAbort = null;
     }
+    detachStreamsEnd();
     cleanup?.();
     cleanup = null;
   };
@@ -109,6 +112,7 @@ export function streamInvalidationEvents(
 
       onAbort = () => runCleanup();
       requestSignal?.addEventListener('abort', onAbort, { once: true });
+      detachStreamsEnd = onEventStreamsEnd(runCleanup);
     },
     cancel() {
       runCleanup();

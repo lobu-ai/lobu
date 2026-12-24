@@ -26,6 +26,8 @@ import {
   ensureAutomationAgentExists,
   parseAutomationRunPayload,
 } from '../automations/automation';
+import { advanceScheduleAfterTerminalFailure } from '../automations/schedule-cursor';
+import { recordAutomationRunFailure } from '../automations/scheduled-failure-policy';
 import { buildAutomationRunWorkerAccess } from '../gateway/services/run-worker-access';
 import { readSnapshotJsonl } from '../gateway/services/transcript-snapshot';
 import { resolvePublicOrigin } from '../utils/public-origin';
@@ -49,6 +51,7 @@ import { notifyThreadResponse } from '../gateway/orchestration/turn-liveness';
 import type { Env } from '../index';
 import { supportsExactPageActivation } from '../runs/page-activation';
 import { claimPendingAutomationRun } from '../runs/queue-service';
+import { AUTOMATION_RUN_TYPE } from '../runs/run-types';
 import { resolveRunSkills } from '../skills/run-skills';
 import {
   type MaterializedDueFeedRun,
@@ -92,9 +95,9 @@ import {
   runScopedBrowserActionContext,
   trustedChromeActionInput,
 } from './browser-action-context';
-import { GATEWAY_INLINE_OWNER_PREFIX, runLeaseFence } from '../runs/run-lease';
+import { GATEWAY_INLINE_OWNER_PREFIX, runClaimFence, runLeaseFence } from '../runs/run-lease';
 import { isShuttingDown } from '../lifecycle-state';
-import { waitForWorkerWork } from '../runs/worker-wakeup';
+import { notifyWorkerWork, waitForWorkerWork } from '../runs/worker-wakeup';
 import { insertAgentTurnResponse, agentTurnClaimEligible, agentTurnLockKey, lockAgentTurnRun, nativeSessionBase, releaseNextAgentTurn } from '../runs/agent-turn-inputs';
 
 // A failure at the DISPATCH stage means the agent never ran: the run is not
@@ -122,13 +125,66 @@ const BACKGROUND_CLAIM_SETBACK_SECONDS = 10 * 60;
 // of its head start, one with five loses all of it.
 const FLEET_LOAD_PENALTY_SECONDS = 60;
 
+/** A feed's health as its claim found it, before the claim stamped it pending. */
+interface FeedHealth {
+  last_sync_status: string | null;
+  last_error: string | null;
+  last_error_code: string | null;
+}
+
+/**
+ * Put a claimed run back in the queue because its poll was dropped before the
+ * job was sent, so no worker can be running it. Fenced on that exact claim.
+ *
+ * The usage-limit receipt and the conversation's record of the operation stay:
+ * both are keyed to this run, so the next claim replays the receipt instead of
+ * counting the call twice.
+ */
+async function releaseUndeliveredClaim(params: {
+  runId: number;
+  workerId: string;
+  claimedAt: string;
+  feedHealth: FeedHealth | null;
+}): Promise<boolean> {
+  const { runId, workerId, claimedAt, feedHealth } = params;
+  return getDb().begin(async (tx) => {
+    const [released] = await tx<{ feed_id: number | null }>`
+      UPDATE runs
+      SET status = 'pending',
+          claimed_by = NULL,
+          claimed_at = NULL,
+          last_heartbeat_at = NULL,
+          executed_by_device_worker_id = NULL
+      WHERE id = ${runId}
+        ${runClaimFence(tx, { claimedBy: workerId, claimedAt, status: 'running' })}
+      RETURNING feed_id
+    `;
+    if (!released) return false;
+    if (feedHealth) {
+      await tx`
+        UPDATE feeds
+        SET last_sync_status = ${feedHealth.last_sync_status},
+            last_error = ${feedHealth.last_error},
+            last_error_code = ${feedHealth.last_error_code},
+            updated_at = current_timestamp
+        WHERE id = ${released.feed_id} AND last_sync_status = 'pending'
+      `;
+    }
+    await notifyWorkerWork(tx);
+    return true;
+  });
+}
+
 /**
  * Fail a run that this worker already claimed. Approval-gated actions also
  * have a durable card, so the run failure and failed-card supersede share one
  * short transaction. When `chargeSyncFeed` is set, a sync run's feed charge
  * also joins that transaction (feed-sync-failure.ts), so the run cannot go
- * terminal beside the uncharged feed that its claim stamped 'pending'. Other
- * worker lanes retain the existing single-row terminal transition.
+ * terminal beside the uncharged feed that its claim stamped 'pending'. An
+ * Automation run likewise counts toward the scheduled-failure pause and moves
+ * the cron cursor: with the cursor left due, the next tick would create the
+ * same failing run again every minute. Other worker lanes retain the existing
+ * single-row terminal transition.
  */
 export async function failClaimedWorkerRun(params: {
   runId: number;
@@ -148,6 +204,9 @@ export async function failClaimedWorkerRun(params: {
       action_key: string | null;
       feed_id: number | null;
       dry_run: boolean;
+      automation_id: string | number | null;
+      dispatch_source: string | null;
+      executor_kind: string | null;
     }>`
       UPDATE runs
       SET status = ${nativeRun?.run_metadata?.cancel_requested_at ? 'cancelled' : 'failed'},
@@ -157,7 +216,9 @@ export async function failClaimedWorkerRun(params: {
           ${sourceReadScrubAssignments(tx)}
       WHERE id = ${params.runId}
         ${runLeaseFence(tx, params.workerId)}
-      RETURNING organization_id, run_type, approval_status, action_key, feed_id, dry_run
+      RETURNING organization_id, run_type, approval_status, action_key, feed_id, dry_run,
+                automation_id, approved_input->>'dispatch_source' AS dispatch_source,
+                approved_input->'executor'->>'kind' AS executor_kind
     `;
     if (rows.length === 0) return false;
 
@@ -175,6 +236,14 @@ export async function failClaimedWorkerRun(params: {
         errorCode: null,
         runId: params.runId,
       });
+    }
+    if (row.run_type === AUTOMATION_RUN_TYPE && row.automation_id != null) {
+      const automationId = Number(row.automation_id);
+      await recordAutomationRunFailure(tx, automationId, {
+        dispatchSource: row.dispatch_source,
+        executorKind: row.executor_kind,
+      });
+      await advanceScheduleAfterTerminalFailure(tx, automationId, row.dispatch_source);
     }
     // Both approval-gated and auto action runs carry an operation card, so a
     // pre-dispatch failure supersedes either. Only the approval-gated lane
@@ -1078,6 +1147,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
         `;
         if (eligible.length === 0) return null;
       }
+      let feedHealth: FeedHealth | null = null;
       if (candidate.run_type === 'automation') {
         const claimed = await claimPendingAutomationRun(tx, {
           runId,
@@ -1088,7 +1158,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
         });
         if (!claimed) return null;
       } else {
-        const claimed = await tx`
+        const claimed = await tx<FeedHealth & { feed_id: number | null }>`
           WITH claimed_run AS (
             UPDATE runs
             SET status = 'running',
@@ -1105,6 +1175,14 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
                 OR expires_at > clock_timestamp()
               )
             RETURNING id, run_type, feed_id, dry_run
+          ), prior_feed AS MATERIALIZED (
+            -- Kept so a claim whose poll was dropped can put it back.
+            SELECT f.id, f.last_sync_status, f.last_error, f.last_error_code
+            FROM feeds f
+            JOIN claimed_run claimed ON claimed.feed_id = f.id
+            WHERE claimed.run_type = 'sync'
+              AND NOT claimed.dry_run
+            FOR UPDATE OF f
           ), marked_feed AS (
             -- Feed health describes connector/source execution, not queue
             -- admission. Only a successful worker claim starts a real sync.
@@ -1116,15 +1194,16 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
                 last_error = NULL,
                 last_error_code = NULL,
                 updated_at = current_timestamp
-            FROM claimed_run claimed
-            WHERE claimed.run_type = 'sync'
-              AND NOT claimed.dry_run
-              AND claimed.feed_id = f.id
+            FROM prior_feed prior
+            WHERE prior.id = f.id
             RETURNING f.id
           )
-          SELECT id FROM claimed_run
+          SELECT prior.id AS feed_id, prior.last_sync_status, prior.last_error, prior.last_error_code
+          FROM claimed_run LEFT JOIN prior_feed prior ON true
         `;
-        if (claimed.length === 0) throw lostClaim;
+        if (!claimed[0]) throw lostClaim;
+        const { feed_id: stampedFeed, ...prior } = claimed[0];
+        if (stampedFeed !== null) feedHealth = prior;
       }
 
       const rows = await tx`
@@ -1145,6 +1224,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
         r.organization_id,
         org.slug AS organization_slug,
         r.created_at AS run_created_at,
+        r.claimed_at::text AS claimed_at,
         r.auth_profile_id AS run_auth_profile_id,
         f.feed_key,
         f.config AS feed_config,
@@ -1247,7 +1327,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
           row.action_input = { ...input, turn: { ...turn, session_jsonl: sessionJsonl ?? '' } };
         }
       }
-      return row ?? null;
+      return row ? { ...row, feed_health: feedHealth } : null;
     });
 
   const claimWithDiagnostics = async () => {
@@ -1398,6 +1478,8 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
     connector_manifest_backed: boolean;
     connector_required_capability: string | null;
     run_created_at: string | Date | null;
+    claimed_at: string;
+    feed_health: FeedHealth | null;
     // Automation run fields (populated via LEFT JOINs)
     automation_id: number | null;
     organization_id: string;
@@ -1414,6 +1496,26 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
     run_auth_profile_id: number | null;
     auth_profile_auth_data: Record<string, unknown> | null;
   };
+
+  // The caller can hang up while its run is being claimed or its job is being
+  // built. Until the job is sent the run is still the server's to hand back;
+  // a response lost after that is not visible here.
+  const pollDropped = () => c.req.raw.signal.aborted;
+  const releaseDroppedClaim = async () => {
+    const released = await releaseUndeliveredClaim({
+      runId: row.run_id,
+      workerId: worker_id,
+      claimedAt: row.claimed_at,
+      feedHealth: row.feed_health,
+    });
+    if (released) incrementCounter('lobu_worker_claims_released_total', { worker_kind: workerKind, run_type: row.run_type });
+    logger.info(
+      { run_id: row.run_id, run_type: row.run_type, worker_id, device_worker_id: deviceWorkerId, released },
+      '[pollWorkerJob] Poll dropped before its claimed run was sent'
+    );
+    return c.json({ next_poll_seconds: 1, ...pollMetadata });
+  };
+  if (pollDropped()) return releaseDroppedClaim();
 
   // Legacy sunset signal (metrics only): a manifest-backed run claimed
   // with no exact manifest-hash authorization could only have matched the
@@ -1696,6 +1798,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
       }
     }
 
+    if (pollDropped()) return releaseDroppedClaim();
     return c.json({
       ...pollMetadata,
       run_id: row.run_id,
@@ -1997,6 +2100,7 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
       poll_elapsed_ms: performance.now() - pollStartedAt,
     };
   }
+  if (pollDropped()) return releaseDroppedClaim();
   return c.json({
     ...pollMetadata,
     run_id: row.run_id,

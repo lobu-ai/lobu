@@ -96,7 +96,7 @@ describe("LinkedIn source adapter", () => {
     try {
       for (const feedKey of ["notifications", "live_messages"])
         await expect(readLinkedInInbox({ ...context, feedKey } as any)).rejects.toThrow("saved account");
-      expect(await sendLinkedInMessage({ ...context, run: { id: "1" }, input: { conversation_id: "synthetic-thread", text: "Synthetic reply" } } as any)).toMatchObject({ success: false, error: expect.stringContaining("saved account") });
+      await expect(sendLinkedInMessage({ ...context, run: { id: "1" }, input: { conversation_id: "synthetic-thread", text: "Synthetic reply" } } as any)).rejects.toThrow("saved account");
       expect(sourceReads).toBe(0);
     } finally { dom.window.close(); }
   });
