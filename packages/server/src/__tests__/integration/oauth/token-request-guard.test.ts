@@ -6,6 +6,7 @@ import { oauthRoutes } from '../../../auth/oauth/routes';
 import { hashToken } from '../../../auth/oauth/utils';
 import { pgTextArray } from '../../../db/client';
 import type { Env } from '../../../index';
+import logger from '../../../utils/logger';
 import { resetRateLimiterForTests } from '../../../utils/rate-limiter';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
@@ -163,6 +164,18 @@ describe('OAuth token request guards', () => {
     expect((await post(appForPeer('203.0.113.10'), TOKEN_PATHS[0])).status).toBe(400);
   });
 
+  it('tells a client that registers too often when to come back', async () => {
+    const app = appForPeer('203.0.113.77');
+    const register = () => post(app, '/oauth/register', JSON.stringify({
+      client_name: 'Loop Client', redirect_uris: ['https://client.example/callback'],
+    }));
+    for (let i = 0; i < 10; i++) expect((await register()).status).toBe(201);
+    const refused = await register();
+    expect(refused.status).toBe(429);
+    expect(Number(refused.headers.get('Retry-After'))).toBeGreaterThan(0);
+    expect(Number(refused.headers.get('Retry-After'))).toBeLessThanOrEqual(3600);
+  });
+
   it.each(TOKEN_PATHS)('rejects oversized bodies at %s before grant processing', async (path) => {
     const response = await post(appForPeer(), path, JSON.stringify({
       ...INVALID_GRANT, extension: 'x'.repeat(32 * 1024),
@@ -262,6 +275,103 @@ describe('OAuth token request guards', () => {
     const valid = await post(app, TOKEN_PATHS[1],
       new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken }), headers);
     expect(valid.status).toBe(200);
+  });
+
+  describe('refused token requests', () => {
+    const rejections = (spy: ReturnType<typeof vi.spyOn>) =>
+      spy.mock.calls
+        .map(([record]) => record as Record<string, unknown>)
+        .filter((record) => record?.event === 'oauth.token.rejected');
+
+    async function refuse(
+      params: Record<string, string>,
+      headers: Record<string, string> = {}
+    ) {
+      const spy = vi.spyOn(logger, 'info');
+      try {
+        const response = await post(appForPeer(), TOKEN_PATHS[0], JSON.stringify(params), headers);
+        return {
+          status: response.status,
+          body: await response.json() as Record<string, unknown>,
+          logs: rejections(spy),
+        };
+      } finally {
+        spy.mockRestore();
+      }
+    }
+
+    it('tells a replaced refresh token apart from an unknown, expired or revoked one', async () => {
+      const { sql, user, client, refreshToken } = await seedRefreshGrant();
+      const params = {
+        grant_type: 'refresh_token', client_id: client.client_id, refresh_token: refreshToken,
+      };
+      const setRow = (revoked: string | null, rotated: string | null, expires: string) => sql`
+        UPDATE oauth_tokens SET revoked_at = ${revoked}::timestamptz,
+          rotated_at = ${rotated}::timestamptz, expires_at = ${expires}::timestamptz
+        WHERE id = 'token-guard-refresh-row'
+      `;
+      const past = new Date(Date.now() - 3_600_000).toISOString();
+      const future = new Date(Date.now() + 3_600_000).toISOString();
+
+      await setRow(past, past, future);
+      const replaced = await refuse(params);
+      await setRow(past, null, future);
+      const revoked = await refuse(params);
+      await setRow(null, null, past);
+      const expired = await refuse(params);
+      const unknown = await refuse({ ...params, refresh_token: 'never-issued' });
+
+      const cases = { replaced, revoked, expired, unknown };
+      for (const [name, result] of Object.entries(cases)) {
+        expect(result.status, name).toBe(400);
+        // The body stays a standard OAuth error (RFC 6749 section 5.2).
+        expect(Object.keys(result.body).sort(), name).toEqual([
+          'error', 'error_description', 'error_uri',
+        ]);
+        expect(result.body.error, name).toBe('invalid_grant');
+        expect(new URL(String(result.body.error_uri)).pathname, name).toBe('/auth.md');
+        expect(result.logs, name).toEqual([expect.objectContaining({
+          reason: `refresh_token_${name}`,
+          clientId: client.client_id,
+          grantType: 'refresh_token',
+          ...(name === 'unknown' ? {} : { userId: user.id }),
+        })]);
+        expect(JSON.stringify(result.logs), name).not.toContain(refreshToken);
+        expect(JSON.stringify(result.logs), name).not.toContain('never-issued');
+      }
+      // A caller can act on this: the newest saved token may still work.
+      expect(replaced.body.error_description).not.toBe(unknown.body.error_description);
+    });
+
+    it('names the refused client, resource and parameter failures', async () => {
+      const { sql, client, refreshToken } = await seedRefreshGrant('client_secret_post');
+      const params = {
+        grant_type: 'refresh_token', client_id: client.client_id,
+        client_secret: client.client_secret as string, refresh_token: refreshToken,
+      };
+      const { client_secret: _omitted, ...withoutSecret } = params;
+      await sql`
+        UPDATE oauth_tokens SET resource = 'https://app.example/mcp' WHERE id = 'token-guard-refresh-row'
+      `;
+      const results = [
+        [await refuse({ ...params, client_id: 'no-such-client' }), 'invalid_client', 'client_unknown'],
+        [await refuse(withoutSecret), 'invalid_client', 'client_secret_missing'],
+        [await refuse({ ...params, client_secret: 'wrong-secret' }), 'invalid_client', 'client_secret_invalid'],
+        [await refuse(params), 'invalid_grant', 'resource_mismatch'],
+        [await refuse({ grant_type: 'refresh_token' }), 'invalid_request', 'client_id_missing'],
+        [await refuse({ ...params, grant_type: 'password' }), 'unsupported_grant_type', 'grant_type_unsupported'],
+      ] as const;
+      for (const [result, error, reason] of results) {
+        expect(result.status, reason).toBe(400);
+        expect(result.body, reason).toMatchObject({ error });
+        expect(result.body, reason).not.toHaveProperty('reason');
+        expect(result.logs, reason).toEqual([expect.objectContaining({ error, reason })]);
+        expect(JSON.stringify(result.logs), reason).not.toContain('wrong-secret');
+      }
+      // A refused refresh leaves the stored grant usable.
+      const [row] = await sql`SELECT revoked_at FROM oauth_tokens WHERE id = 'token-guard-refresh-row'`;
+      expect(row.revoked_at).toBeNull();
+    });
   });
 
   it('revokes a public client\'s rotated access token with its refresh token', async () => {

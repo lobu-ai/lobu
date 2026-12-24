@@ -17,7 +17,7 @@ import {
   SpanKind,
 } from '@lobu/core';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-node';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { createAuthorizationIntent } from '../../../auth/oauth/authorization-intent';
 import { formatUngrantedMemberMessage } from '../../../auth/oauth/workspace-grants';
 import { hashToken } from '../../../auth/oauth/utils';
@@ -29,6 +29,7 @@ import {
 } from '../../../auth/span-attributes';
 import { parsePgTextArray } from '../../../db/client';
 import { clearInMemoryMcpSessionsForTests } from '../../../mcp-handler';
+import logger from '../../../utils/logger';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
@@ -78,6 +79,20 @@ async function requestSpanAttributes<T>(request: () => Promise<T>) {
     return { result, attributes: finished?.attributes ?? {} };
   } finally {
     await shutdownTracing();
+  }
+}
+
+/** The structured records of one event that the request logged. */
+async function requestLogs<T>(event: string, request: () => Promise<T>) {
+  const spy = vi.spyOn(logger, 'info');
+  try {
+    const result = await request();
+    const logs = spy.mock.calls
+      .map(([record]) => record as unknown as Record<string, unknown>)
+      .filter((record) => record?.event === event);
+    return { result, logs };
+  } finally {
+    spy.mockRestore();
   }
 }
 
@@ -574,9 +589,21 @@ describe('MCP Authentication', () => {
         WHERE session_id = ${sessionId}
       `;
       clearInMemoryMcpSessionsForTests();
-      const stale = await post('/mcp', { token, headers, body });
+      const { result: stale, logs } = await requestLogs('mcp.session.not_found', () =>
+        post('/mcp', { token, headers, body }));
       expect(stale.status).toBe(404);
+      expect(logs).toEqual([expect.objectContaining({ reason: 'not_recoverable', sessionId })]);
       expect((await stale.json()).result).toBeUndefined();
+    });
+
+    it('logs which workspace a caller without a token asked for when it does not exist', async () => {
+      const { result: response, logs } = await requestLogs('auth.request.rejected', () =>
+        post('/mcp/no-such-workspace', { body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} } }));
+      expect(response.status).toBe(404);
+      expect(logs).toEqual([expect.objectContaining({
+        reason: 'workspace_not_found',
+        requestedResource: 'http://localhost/mcp/no-such-workspace',
+      })]);
     });
 
     it('rejects an OAuth token bound to a different MCP resource', async () => {
@@ -586,7 +613,8 @@ describe('MCP Authentication', () => {
 
       await expect(mcpListTools({ token, orgSlug: org2.slug })).rejects.toThrow();
 
-      const { result: response, attributes } = await requestSpanAttributes(() => post(`/mcp/${org2.slug}`, {
+      const { result: { result: response, attributes }, logs } = await requestLogs('auth.request.rejected', () => requestSpanAttributes(() => post(`/mcp/${org2.slug}`, {
+        headers: { 'User-Agent': 'audience-test/1.0' },
         body: {
           jsonrpc: '2.0',
           id: 1,
@@ -598,7 +626,17 @@ describe('MCP Authentication', () => {
           },
         },
         token,
-      }));
+      })));
+      // Naming both resources is what tells a looping client from a stolen token.
+      expect(logs).toEqual([expect.objectContaining({
+        reason: 'resource_mismatch',
+        userId: user.id,
+        clientId: client.client_id,
+        tokenResource: `http://localhost/mcp/${org.slug}`,
+        requestedResource: `http://localhost/mcp/${org2.slug}`,
+        userAgent: 'audience-test/1.0',
+      })]);
+      expect(JSON.stringify(logs)).not.toContain(token);
       expect(response.status).toBe(401);
       expect(response.headers.get('WWW-Authenticate')).toBe(
         `Bearer resource_metadata="http://localhost/.well-known/oauth-protected-resource/mcp/${org2.slug}", scope="mcp:read mcp:write profile:read", error="invalid_token"`

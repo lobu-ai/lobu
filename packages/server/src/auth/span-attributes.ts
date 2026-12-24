@@ -1,4 +1,6 @@
 import { getCurrentSpan } from '@lobu/core';
+import logger from '../utils/logger';
+import { getMcpResourceForRequest, publicMcpRequestUrl } from './oauth/resource-indicator';
 
 // OTel semantic-convention name, as the HTTP span in server-lifecycle.ts sets it.
 const USER_ID_ATTRIBUTE = 'user.id';
@@ -27,7 +29,7 @@ export type AuthRejectReason =
   | 'pat_unscoped'
   /** An RFC 8707-bound OAuth token presented to a different resource. */
   | 'resource_mismatch'
-  /** An OAuth token naming a workspace slug that does not exist. */
+  /** The URL names a workspace slug that does not exist. */
   | 'workspace_not_found'
   /** An OAuth token whose immutable grant excludes the target workspace. */
   | 'workspace_not_granted'
@@ -44,12 +46,27 @@ type OAuthConsentDecision = 'approve' | 'deny';
 
 /**
  * Tag the request span with why the auth gate refused it, and with the user
- * and client once the token has named them.
+ * and client once the token has named them. Traces are sampled, so the same
+ * facts go to one log record: a client stuck in a loop is found by its user
+ * agent, and a resource mismatch by the two resources. Never log the bearer.
  */
 export function recordAuthRejection(
   reason: AuthRejectReason,
-  token?: { userId: string | null; clientId: string | null } | null
+  request: Request,
+  token?: { userId: string | null; clientId: string | null; resource?: string | null } | null
 ): void {
+  logger.info(
+    {
+      event: 'auth.request.rejected',
+      reason,
+      userId: token?.userId ?? null,
+      clientId: token?.clientId ?? null,
+      tokenResource: token?.resource ?? null,
+      requestedResource: getMcpResourceForRequest(publicMcpRequestUrl(request)),
+      userAgent: request.headers.get('user-agent')?.slice(0, 200) ?? null,
+    },
+    'Request refused by the auth gate'
+  );
   const span = getCurrentSpan();
   if (!span) return;
   span.setAttribute(AUTH_REJECT_REASON_ATTRIBUTE, reason);

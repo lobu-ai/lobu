@@ -361,9 +361,61 @@ export interface OAuthError {
   error_uri?: string;
 }
 
-export function createOAuthError(code: OAuthErrorCode, description?: string): OAuthError {
+/** Why a token-family request was refused, one value per refusing branch. */
+export type OAuthRejectReason =
+  | 'parameter_missing'
+  | 'client_id_missing'
+  | 'grant_type_missing'
+  | 'grant_type_unsupported'
+  | 'grant_type_not_registered'
+  | 'request_malformed'
+  | 'resource_untrusted'
+  | 'client_unknown'
+  | 'client_secret_missing'
+  | 'client_secret_invalid'
+  | 'client_mismatch'
+  | 'resource_mismatch'
+  | 'refresh_token_unknown'
+  | 'refresh_token_expired'
+  | 'refresh_token_revoked'
+  | 'refresh_token_replaced'
+  | 'refresh_retry_mismatch'
+  | 'multi_workspace_disabled'
+  | 'reauthorization_required'
+  | 'scope_invalid'
+  | 'code_invalid'
+  | 'redirect_uri_mismatch'
+  | 'pkce_mismatch'
+  | 'device_code_unknown'
+  | 'device_code_expired'
+  | 'device_authorization_pending'
+  | 'device_access_denied'
+  | 'device_code_invalid_state';
+
+interface OAuthRejection {
+  reason: OAuthRejectReason;
+  /** Owner of the presented grant, once the grant has been identified. */
+  userId?: string | null;
+}
+
+const OAUTH_REJECTION = Symbol('oauthRejection');
+
+/**
+ * Build an OAuth error body. `rejection` is for our logs only: it is stored
+ * under a symbol, so no serializer can put it in a response.
+ */
+export function createOAuthError(
+  code: OAuthErrorCode,
+  description?: string,
+  rejection?: OAuthRejection
+): OAuthError {
   return {
     error: code,
     error_description: description,
+    ...(rejection ? { [OAUTH_REJECTION]: rejection } : {}),
   };
+}
+
+export function getOAuthRejection(error: OAuthError): OAuthRejection | undefined {
+  return (error as { [OAUTH_REJECTION]?: OAuthRejection })[OAUTH_REJECTION];
 }

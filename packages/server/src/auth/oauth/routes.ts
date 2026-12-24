@@ -42,8 +42,10 @@ import type { AuthorizationParams, OAuthClientMetadata, TokenRequestParams } fro
 import {
   createOAuthError,
   deviceCodeCorrelationId,
+  getOAuthRejection,
   isSupportedTokenEndpointAuthMethod,
   readBasicClientCredentials,
+  type OAuthError,
   sanitizeClientAssetUrl,
   TOKEN_ENDPOINT_AUTH_METHODS,
   validateRedirectUri,
@@ -63,6 +65,7 @@ import { isManagedAuthLenderSlug } from '../../workspace/managed-auth-discovery'
 import { routeFailure } from '../../diagnostics';
 
 const oauthRoutes = new Hono<{ Bindings: Env }>();
+const DEVICE_CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
 const INVALID_DEVICE_CODE_MESSAGE = 'Invalid or expired user code';
 
 function getAuthorizationIntentSecret(env: Env): string | null {
@@ -180,6 +183,33 @@ async function parseTokenRequestBody(request: Request): Promise<Record<string, u
     return invalidTokenRequest('Token request body must be an object');
   }
   return parsed as Record<string, unknown>;
+}
+
+/**
+ * One record per refused token request, naming the client and the branch that
+ * refused it. Never log the credentials themselves. A device poll that is still
+ * waiting is normal traffic, and `oauth.device.exchange_result` covers it.
+ */
+function logTokenRejection(
+  c: { req: { header: (name: string) => string | undefined } },
+  error: OAuthError,
+  params?: TokenRequestParams
+): void {
+  if (error.error === 'authorization_pending') return;
+  const rejection = getOAuthRejection(error);
+  logger.info(
+    {
+      event: 'oauth.token.rejected',
+      error: error.error,
+      reason: rejection?.reason ?? null,
+      grantType: params?.grant_type ?? null,
+      clientId: params?.client_id ?? null,
+      userId: rejection?.userId ?? null,
+      resource: params?.resource ?? null,
+      userAgent: c.req.header('user-agent')?.slice(0, 200) ?? null,
+    },
+    'OAuth token request refused'
+  );
 }
 
 function validateTokenRequestParameters(params: Record<string, unknown>): Response | null {
@@ -562,6 +592,15 @@ oauthRoutes.post('/oauth/register', async (c) => {
       );
 
       if (!rateLimit.allowed) {
+        c.header('Retry-After', String(Math.max(1, rateLimit.resetInSeconds)));
+        logger.info(
+          {
+            event: 'oauth.register.rate_limited',
+            retryAfterSeconds: rateLimit.resetInSeconds,
+            userAgent: c.req.header('user-agent')?.slice(0, 200) ?? null,
+          },
+          'OAuth client registration rate limited'
+        );
         return c.json(createOAuthError('invalid_request', rateLimit.errorMessage), 429);
       }
     } catch (err) {
@@ -1630,10 +1669,14 @@ oauthRoutes.post('/oauth/token', async (c) => {
 
   const authHeader = c.req.header('authorization');
   if (authHeader && Buffer.byteLength(authHeader, 'utf8') > MAX_TOKEN_AUTHORIZATION_BYTES) {
+    logTokenRejection(c, createOAuthError('invalid_request', undefined, { reason: 'request_malformed' }));
     return invalidTokenRequest('Token authorization header is too large');
   }
   const parsed = await parseTokenRequestBody(c.req.raw);
-  if (parsed instanceof Response) return parsed;
+  if (parsed instanceof Response) {
+    logTokenRejection(c, createOAuthError('invalid_request', undefined, { reason: 'request_malformed' }));
+    return parsed;
+  }
   const params = parsed as unknown as TokenRequestParams;
 
   const basic = readBasicClientCredentials(authHeader);
@@ -1641,23 +1684,42 @@ oauthRoutes.post('/oauth/token', async (c) => {
   if (basic?.clientSecret && !params.client_secret) params.client_secret = basic.clientSecret;
 
   const parameterError = validateTokenRequestParameters(parsed);
-  if (parameterError) return parameterError;
+  if (parameterError) {
+    // The parameters failed validation, so none of them are safe to log.
+    logTokenRejection(c, createOAuthError('invalid_request', undefined, { reason: 'request_malformed' }));
+    return parameterError;
+  }
+
+  const refuse = (error: OAuthError) => {
+    logTokenRejection(c, error, params);
+    // An agent stopped here has only this body to go on, so link the recovery
+    // steps for the grants auth.md documents.
+    const documented =
+      (error.error === 'invalid_grant' || error.error === 'invalid_client') &&
+      (params.grant_type === 'refresh_token' || params.grant_type === DEVICE_CODE_GRANT);
+    return c.json(documented ? { ...error, error_uri: `${getBaseUrl(c)}/auth.md` } : error, 400);
+  };
 
   // Validate required params
   if (!params.grant_type) {
-    return c.json(createOAuthError('invalid_request', 'grant_type is required'), 400);
+    return refuse(
+      createOAuthError('invalid_request', 'grant_type is required', { reason: 'grant_type_missing' })
+    );
   }
 
   if (!params.client_id) {
-    return c.json(createOAuthError('invalid_request', 'client_id is required'), 400);
+    return refuse(
+      createOAuthError('invalid_request', 'client_id is required', { reason: 'client_id_missing' })
+    );
   }
 
   if (params.resource) {
     const resource = canonicalizeMcpResource(params.resource, publicMcpRequestUrl(c.req.raw));
     if (!resource) {
-      return c.json(
-        createOAuthError('invalid_request', 'The MCP resource must be a valid trusted URI'),
-        400
+      return refuse(
+        createOAuthError('invalid_request', 'The MCP resource must be a valid trusted URI', {
+          reason: 'resource_untrusted',
+        })
       );
     }
     params.resource = resource;
@@ -1676,19 +1738,20 @@ oauthRoutes.post('/oauth/token', async (c) => {
       result = await provider.refreshAccessToken(params);
       break;
 
-    case 'urn:ietf:params:oauth:grant-type:device_code':
+    case DEVICE_CODE_GRANT:
       result = await provider.exchangeDeviceCode(params);
       break;
 
     default:
-      return c.json(
-        createOAuthError('unsupported_grant_type', `Unsupported grant_type: ${params.grant_type}`),
-        400
+      return refuse(
+        createOAuthError('unsupported_grant_type', `Unsupported grant_type: ${params.grant_type}`, {
+          reason: 'grant_type_unsupported',
+        })
       );
   }
 
   if ('error' in result) {
-    return c.json(result, 400);
+    return refuse(result);
   }
 
   return c.json(result);
