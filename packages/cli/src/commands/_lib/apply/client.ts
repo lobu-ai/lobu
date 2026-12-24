@@ -6,7 +6,6 @@ import {
   getToolResultFailure,
   isPendingToolApproval,
 } from "@lobu/core";
-import type { FlatActionInput } from "@lobu/core/contracts/tools/action-input";
 import { RECORD_KEY_ANNOTATION } from "@lobu/core/contracts/entity-reference";
 import type {
   AuthProfileCreateInput,
@@ -14,6 +13,7 @@ import type {
   ManageAuthProfilesArgs,
 } from "@lobu/core/contracts/tools/manage-auth-profiles";
 import type {
+  AutomationUpdatePatch,
   LegacyAutomationExecutionConfig,
   ManageAutomationsArgs,
 } from "@lobu/core/contracts/tools/manage-automations";
@@ -189,6 +189,22 @@ export interface RemoteView {
 }
 
 export type SetViewPayload = ViewSetInput;
+
+/** The tool fields `lobu apply` writes on an Automation, across both edit actions. */
+export type AutomationWritePayload = Omit<
+  AutomationUpdatePatch,
+  "delivery_target"
+> &
+  Pick<
+    ManageAutomationsArgs,
+    | "name"
+    | "description"
+    | "prompt"
+    | "skills"
+    | "sources"
+    | "outputs"
+    | "reactions_guidance"
+  >;
 
 export interface RemoteAutomation {
   slug: string;
@@ -1394,167 +1410,52 @@ export class ApplyClient {
     return body.automations ?? [];
   }
 
-  /**
-   * Create an Automation owned by `agentId`. Duplicate-slug surfaces as a
-   * structured error the caller swallows for idempotency.
-   */
-  async createAutomation(
-    payload: FlatActionInput<
-      ManageAutomationsArgs,
-      | "slug"
-      | "name"
-      | "description"
-      | "prompt"
-      | "skills"
-      | "reaction_script"
-      | "triggers"
-      | "sources"
-      | "reactions_guidance"
-      | "device_worker_id"
-      | "min_cooldown_seconds"
-      | "tags"
-      | "agent_kind"
-      | "execution_config"
-      | "outputs",
-      "slug" | "prompt"
-    > & { agentId: ManageAutomationsArgs["managed_agent_id"] }
-  ): Promise<{ automation_id?: string }> {
-    const { body } = await this.request<{ automation_id?: string }>(
+  private async automationsTool<T>(body: ManageAutomationsArgs): Promise<T> {
+    const { body: parsed } = await this.request<T>(
       "POST",
       `/api/${this.orgSlug}/manage_automations`,
-      {
-        action: "create",
-        slug: payload.slug,
-        managed_agent_id: payload.agentId,
-        ...(payload.name ? { name: payload.name } : {}),
-        ...(payload.description ? { description: payload.description } : {}),
-        prompt: payload.prompt,
-        ...(payload.skills?.length ? { skills: payload.skills } : {}),
-        ...(payload.reaction_script !== undefined
-          ? { reaction_script: payload.reaction_script }
-          : {}),
-        ...(payload.triggers !== undefined
-          ? { triggers: payload.triggers }
-          : {}),
-        ...(payload.sources?.length ? { sources: payload.sources } : {}),
-        ...(payload.reactions_guidance !== undefined
-          ? { reactions_guidance: payload.reactions_guidance }
-          : {}),
-        ...(payload.device_worker_id !== undefined
-          ? { device_worker_id: payload.device_worker_id }
-          : {}),
-        ...(payload.min_cooldown_seconds !== undefined
-          ? { min_cooldown_seconds: payload.min_cooldown_seconds }
-          : {}),
-        ...(payload.tags?.length ? { tags: payload.tags } : {}),
-        ...(payload.agent_kind !== undefined
-          ? { agent_kind: payload.agent_kind }
-          : {}),
-        ...(payload.execution_config !== undefined
-          ? { execution_config: payload.execution_config }
-          : {}),
-        ...(payload.outputs !== undefined ? { outputs: payload.outputs } : {}),
-      }
+      body
     );
-    return {
-      ...(body.automation_id ? { automation_id: body.automation_id } : {}),
-    };
+    return parsed;
+  }
+
+  /** Duplicate-slug surfaces as a structured error the caller swallows for idempotency. */
+  async createAutomation(
+    payload: Partial<AutomationWritePayload> & {
+      slug: string;
+      reaction_script?: string;
+    }
+  ): Promise<{ automation_id?: string }> {
+    const body = await this.automationsTool<{ automation_id?: string }>({
+      action: "create",
+      ...payload,
+    });
+    return body.automation_id ? { automation_id: body.automation_id } : {};
   }
 
   /**
-   * Update the **scalar** fields on the `automations` row — these don't require
-   * a new version. Version-bound fields (prompt / sources / reactions_guidance /
-   * outputs) require `createAutomationVersion`
-   * instead.
-   *
-   * `null` clears nullable fields (device_worker_id, agent_kind) per the
-   * server contract.
+   * Update the fields on the `automations` row — these don't require a new
+   * version. `null` clears a nullable field.
    */
   async updateAutomation(
-    payload: FlatActionInput<
-      ManageAutomationsArgs,
-      | "automation_id"
-      | "triggers"
-      | "managed_agent_id"
-      | "device_worker_id"
-      | "min_cooldown_seconds"
-      | "tags"
-      | "agent_kind"
-      | "execution_config",
-      "automation_id"
-    >
+    payload: AutomationUpdatePatch & { automation_id: string }
   ): Promise<void> {
-    await this.request("POST", `/api/${this.orgSlug}/manage_automations`, {
-      action: "update",
-      automation_id: payload.automation_id,
-      ...(payload.triggers !== undefined ? { triggers: payload.triggers } : {}),
-      ...(payload.managed_agent_id !== undefined
-        ? { managed_agent_id: payload.managed_agent_id }
-        : {}),
-      ...(payload.device_worker_id !== undefined
-        ? { device_worker_id: payload.device_worker_id }
-        : {}),
-      ...(payload.min_cooldown_seconds !== undefined
-        ? { min_cooldown_seconds: payload.min_cooldown_seconds }
-        : {}),
-      ...(payload.tags !== undefined ? { tags: payload.tags } : {}),
-      ...(payload.agent_kind !== undefined
-        ? { agent_kind: payload.agent_kind }
-        : {}),
-      ...(payload.execution_config !== undefined
-        ? { execution_config: payload.execution_config }
-        : {}),
-    });
+    await this.automationsTool({ action: "update", ...payload });
   }
 
   /**
-   * Create a new automation_versions row carrying the version-bound fields, then
-   * upgrade the automation's `current_version_id` to that new version. Server
-   * inherits unset fields from the previous version row.
-   * name/description/prompt/sources are version-owned (update rejects them).
+   * Publish a new version and make it current. The server inherits the
+   * versioned fields left out from the previous version.
    */
   async createAutomationVersion(
-    payload: FlatActionInput<
-      ManageAutomationsArgs,
-      | "automation_id"
-      | "name"
-      | "description"
-      | "prompt"
-      | "skills"
-      | "sources"
-      | "outputs"
-      | "reactions_guidance"
-      | "change_notes"
-      | "triggers",
-      "automation_id"
-    >
+    payload: Partial<AutomationWritePayload> & { automation_id: string }
   ): Promise<{ version?: number }> {
-    const { body } = await this.request<{ version?: number }>(
-      "POST",
-      `/api/${this.orgSlug}/manage_automations`,
-      {
-        action: "create_version",
-        automation_id: payload.automation_id,
-        set_as_current: true,
-        ...(payload.name !== undefined ? { name: payload.name } : {}),
-        ...(payload.description !== undefined
-          ? { description: payload.description }
-          : {}),
-        ...(payload.prompt !== undefined ? { prompt: payload.prompt } : {}),
-        ...(payload.skills !== undefined ? { skills: payload.skills } : {}),
-        ...(payload.sources !== undefined ? { sources: payload.sources } : {}),
-        ...(payload.outputs !== undefined ? { outputs: payload.outputs } : {}),
-        ...(payload.reactions_guidance !== undefined
-          ? { reactions_guidance: payload.reactions_guidance }
-          : {}),
-        ...(payload.triggers !== undefined
-          ? { triggers: payload.triggers }
-          : {}),
-        ...(payload.change_notes
-          ? { change_notes: payload.change_notes }
-          : { change_notes: "lobu apply" }),
-      }
-    );
+    const body = await this.automationsTool<{ version?: number }>({
+      action: "create_version",
+      set_as_current: true,
+      ...payload,
+      change_notes: "lobu apply",
+    });
     return body.version !== undefined ? { version: body.version } : {};
   }
 
@@ -1566,7 +1467,7 @@ export class ApplyClient {
     automationId: string,
     reactionScript: string
   ): Promise<void> {
-    await this.request("POST", `/api/${this.orgSlug}/manage_automations`, {
+    await this.automationsTool({
       action: "set_reaction_script",
       automation_id: automationId,
       reaction_script: reactionScript,
@@ -1579,7 +1480,7 @@ export class ApplyClient {
    * failure is attributable.
    */
   async deleteAutomation(automationId: string): Promise<void> {
-    await this.request("POST", `/api/${this.orgSlug}/manage_automations`, {
+    await this.automationsTool({
       action: "delete",
       automation_ids: [automationId],
     });
