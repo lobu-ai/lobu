@@ -28,7 +28,8 @@ const [
   externalPort,
   proxyPort,
   externalProxyPort,
-] = await Promise.all(Array.from({ length: 6 }, freePort));
+  ...servicePorts
+] = await freePorts(8);
 const env = {
   PATH: process.env.PATH,
   HOME: home,
@@ -46,7 +47,6 @@ const env = {
   LOG_LEVEL: "warn",
 };
 const running = [];
-const servicePorts = [];
 try {
   const embedded = start(port, env);
   await healthy(embedded, port);
@@ -88,7 +88,7 @@ try {
   );
   await healthy(external, externalPort);
   await stop(external);
-  for (const backend of ["openai", "local"]) {
+  for (const [index, backend] of ["openai", "local"].entries()) {
     // The OpenAI service wrapper needs no local inference package. The local
     // variant adds exactly that component while continuing to use external PG.
     if (backend === "local")
@@ -97,8 +97,7 @@ try {
         join(remoteCache, versionDirectory, "embeddings"),
         "dir"
       );
-    const servicePort = await freePort();
-    servicePorts.push(servicePort);
+    const servicePort = servicePorts[index];
     const owned = start(
       externalPort,
       {
@@ -214,11 +213,16 @@ async function stop(child) {
     clearTimeout(timeout);
   }
 }
-async function freePort() {
-  const server = createServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const port = server.address().port;
-  await new Promise((done) => server.close(done));
-  return port;
+// Reserve every port at once. A port picked later can repeat one that belongs
+// to a server that is stopped between boots.
+async function freePorts(count) {
+  const servers = Array.from({ length: count }, () =>
+    createServer().listen(0, "127.0.0.1")
+  );
+  await Promise.all(servers.map((server) => once(server, "listening")));
+  const ports = servers.map((server) => server.address().port);
+  await Promise.all(
+    servers.map((server) => new Promise((done) => server.close(done)))
+  );
+  return ports;
 }

@@ -499,9 +499,10 @@ export async function createAuth(
 							// A swallow here is how projection drift enters: the member
 							// row commits but its $member + auth:signup claim doesn't, so
 							// the authz gate hides every enforced channel from them.
-							// Log structured so the member-claim-drift alerter's finding
-							// has a greppable cause; the hook still can't throw (that
-							// would fail the whole add-member request).
+							// The hourly member-claim-drift job repairs it. Log structured
+							// so what it cannot repair has a greppable cause; the hook
+							// still can't throw (that would fail the whole add-member
+							// request).
 							logger.error(
 								{
 									err,
