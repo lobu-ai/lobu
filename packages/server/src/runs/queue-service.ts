@@ -68,7 +68,7 @@ import { isUniqueViolation } from '../utils/pg-errors';
 import { ACTIVE_RUN_STATUSES, runStatusLiteral } from '../utils/run-statuses';
 import { chromeActionFloorRefusal } from './chrome-action-floor';
 import { normalizePageActivationUrls } from './page-activation';
-import { readOperationFailureMarkers } from './operation-failure';
+import { operationFailureRunMetadata, readOperationFailureMarkers } from './operation-failure';
 import { newGatewayInlineOwner } from './run-lease';
 import { AUTOMATION_RUN_TYPES_PG } from "./run-types.js";
 import { classifyRunOutcome } from './run-outcome';
@@ -430,7 +430,7 @@ export async function deviceManifestAdmissionError(
     return { message: describeDeviceConnectorSetupRequired(readiness), code: 'PRECONDITION_FAILED' };
   }
   if (readiness?.state === 'device_offline' && (deviceWorkerId == null || row.pin_online !== true)) {
-    return { message: describeDeviceConnectorOffline(readiness), code: 'UPSTREAM_UNAVAILABLE' };
+    return { message: describeDeviceConnectorOffline(readiness), code: 'UPSTREAM_UNAVAILABLE', reason: 'device_offline' };
   }
   return MANIFEST_UNAVAILABLE;
 }
@@ -439,6 +439,12 @@ export async function deviceManifestAdmissionError(
 export interface DeviceAdmissionRefusal {
   message: string;
   code: ToolErrorCode;
+  /**
+   * Set when the device serves the operation and is only asleep. Waking it is
+   * all that is needed, so the refusal is not an issue occurrence; every other
+   * refusal is something a person must fix.
+   */
+  reason?: 'device_offline';
 }
 
 const MANIFEST_UNAVAILABLE: DeviceAdmissionRefusal = {
@@ -1615,9 +1621,9 @@ export async function createConnectorOperationRun(params: {
    */
   errorCode: ToolErrorCode | null;
   /**
-   * How a failed replayed run answers: whether its failure was recorded as a
-   * connector issue, and whether it never started. A new run reads as both
-   * recorded and started.
+   * How a failed run answers: whether its failure is a connector issue, and
+   * whether it never started, as admission's refusals never do. A run that has
+   * not failed reads as both recorded and started.
    */
   failure: { issueRecorded: boolean; notStarted: boolean };
   claimedBy: string | null;
@@ -1740,9 +1746,17 @@ export async function createConnectorOperationRun(params: {
           params.runMetadata?.browser_context ?? params.sdkBrowserContext,
       }
     : runMetadata;
-  // The refusal's code is stored with it, so a keyed replay reports it typed.
+  // The refusal's code and markers are stored with it, so a keyed replay
+  // reports it typed and answers as the first call did.
   const insertMetadata = admissionError
-    ? { ...contextMetadata, error_code: admissionError.code }
+    ? {
+        ...contextMetadata,
+        ...operationFailureRunMetadata({
+          errorCode: admissionError.code,
+          notStarted: true,
+          ...(admissionError.reason === 'device_offline' ? { recordIssue: false as const } : {}),
+        }),
+      }
     : contextMetadata;
   const inserted = await sql<{
     id: number;
@@ -1921,6 +1935,20 @@ export async function createConnectorOperationRun(params: {
   logger.info(
     `[queue] Created action run ${runId} (${params.connectorKey}/${params.operationKey}, approval=${approvalStatus})`
   );
+  if (admissionError?.reason) {
+    // No issue is recorded for it, so this line keeps the rate countable.
+    logger.info(
+      {
+        source: 'operation_not_started',
+        reason: admissionError.reason,
+        organization_id: params.organizationId,
+        run_id: runId,
+        connector_key: params.connectorKey,
+        operation_key: params.operationKey,
+      },
+      'Operation not started'
+    );
+  }
   if (row.status === 'pending' && row.approval_status === 'auto') await notifyWorkerWork(sql);
   return {
     runId,
@@ -1930,7 +1958,7 @@ export async function createConnectorOperationRun(params: {
     actionOutput: row.action_output,
     errorMessage: row.error_message,
     errorCode: admissionError?.code ?? null,
-    failure: { issueRecorded: true, notStarted: false },
+    failure: readOperationFailureMarkers(insertMetadata),
     claimedBy: row.claimed_by,
   };
 }

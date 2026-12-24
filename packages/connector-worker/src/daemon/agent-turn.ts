@@ -39,7 +39,7 @@ import type {
 } from '../agent-turn/types.js';
 import { selectExecutor } from '../executor/select.js';
 import type { ExecutorConfig } from './executor.js';
-import { type ExecutorClient, trimTrailingSlashes, WorkerHttpError } from './client.js';
+import { type LaneClient, trimTrailingSlashes, WorkerHttpError } from './client.js';
 import { log } from './log.js';
 import { completeAgentTurnOnce } from './terminal-delivery.js';
 
@@ -88,7 +88,7 @@ function ensureWorkerTracing(): void {
 }
 
 export async function executeAgentTurnRun(
-  client: ExecutorClient,
+  client: LaneClient,
   job: PollResponse,
   env: Record<string, string | undefined>,
   cfg: ExecutorConfig
@@ -148,7 +148,7 @@ interface AgentTurnExecutionResult {
 }
 
 async function runAgentTurn(
-  client: ExecutorClient,
+  client: LaneClient,
   job: PollResponse,
   env: Record<string, string | undefined>,
   cfg: ExecutorConfig

@@ -127,6 +127,16 @@ export function withFailureCode<T extends Record<string, unknown>>(record: T, co
   return record;
 }
 
+/**
+ * Mark a failed operation result as refused because its device is offline. That
+ * is not an issue, so the script tool that surfaces the failure must not record
+ * one either. Host telemetry only: like the code above, serialization omits it.
+ */
+export function withOfflineRefusal<T extends Record<string, unknown>>(record: T): T {
+  Object.defineProperty(record, 'offline_refusal', { value: true, enumerable: false });
+  return record;
+}
+
 export function parsePositiveIntegerId(value: string, fieldName: string): number {
   if (!/^[1-9]\d*$/.test(value)) {
     throw new ToolUserError(`${fieldName} must be a positive integer`, 400);
