@@ -167,18 +167,17 @@ test("a reply waits for the user to return to its tab", async () => {
   expect(page.lines('[parent-id="t1_def456"]')).toEqual(["Thanks"]);
 
   const away = background(600_000);
-  expect(await away.prepare({ url: replyUrl, body: "Thanks" })).toMatchObject({
-    success: false,
-    error: expect.stringContaining("in front"),
-  });
+  await expect(away.prepare({ url: replyUrl, body: "Thanks" })).rejects.toThrow(
+    "in front"
+  );
   expect(away.elapsed()).toBeLessThan(80_000);
 });
 
 test("text already in the box is left alone", async () => {
   const page = thread(box("", "My own words"));
-  expect(await page.prepare({ url: threadUrl, body: "A draft" })).toMatchObject(
-    { success: false, error: expect.stringContaining("already has text") }
-  );
+  await expect(
+    page.prepare({ url: threadUrl, body: "A draft" })
+  ).rejects.toThrow("already has text");
   expect(page.lines("comment-composer-host")).toEqual(["My own words"]);
   // The draft is still on the page, for the user to copy.
   expect(
@@ -190,24 +189,85 @@ test("a box that never opens is given up on within a minute, with the draft show
   const page = thread(box(""));
   page.document.querySelector<HTMLElement>("comment-composer-host")!.focus =
     () => {};
-  expect(await page.prepare({ url: threadUrl, body: "A draft" })).toMatchObject(
-    { success: false, error: expect.stringContaining("did not open") }
-  );
+  await expect(
+    page.prepare({ url: threadUrl, body: "A draft" })
+  ).rejects.toThrow("did not open");
   expect(page.elapsed()).toBeLessThan(60_000);
   expect(
     page.document.getElementById("lobu-handoff-banner")?.textContent
   ).toContain("A draft");
 });
 
-test("a thread with no comment box, or a missing comment, is reported", async () => {
+/** Reddit's phone layout: a plain box that ignores a paste, text in `value`. */
+function addPhoneBox({ document }: ReturnType<typeof thread>) {
+  const phoneBox: any = document.createElement("shreddit-simple-composer");
+  const editor = document.createElement("div");
+  editor.setAttribute("contenteditable", "true");
+  phoneBox.attachShadow({ mode: "open" }).append(editor);
+  Object.defineProperty(phoneBox, "value", { get: () => editor.textContent });
+  document.execCommand = ((_c: string, _s: boolean, text: string) => {
+    editor.textContent += text;
+    return true;
+  }) as any;
+  document.querySelector("comment-composer-host")!.append(phoneBox);
+  return { phoneBox, editor };
+}
+
+test("fills the plain box of Reddit's phone layout, which ignores a paste", async () => {
+  const page = thread(
+    `<main><shreddit-async-loader><comment-composer-host post-id="t3_abc123"></comment-composer-host></shreddit-async-loader></main>`
+  );
+  const { phoneBox, editor } = addPhoneBox(page);
+  const body = "First point\n\nSecond point";
+  const filled = { success: true, output: { submitted: false, staged_text: body } };
+  expect(await page.prepare({ url: threadUrl, body })).toMatchObject(filled);
+  expect(phoneBox.value).toBe(body);
+  // The note sits right above the box, not at the end of the page.
   expect(
-    await thread("<main></main>").prepare({ url: threadUrl, body: "A draft" })
-  ).toMatchObject({ success: false, error: expect.stringContaining("locked") });
+    page.document.getElementById("lobu-handoff-banner")?.nextElementSibling
+      ?.localName
+  ).toBe("shreddit-async-loader");
+  // The same draft again changes nothing; other text in the box is left alone.
+  expect(await page.prepare({ url: threadUrl, body })).toMatchObject(filled);
+  editor.textContent = "The user's own words";
+  await expect(page.prepare({ url: threadUrl, body })).rejects.toThrow(
+    "already has text"
+  );
+  expect(phoneBox.value).toBe("The user's own words");
+  expect(page.clicks).toEqual([]);
+});
+
+test("with both boxes on the page, fills the one that is showing", async () => {
+  const body = "First point\n\nSecond point";
+  const filled = { output: { staged_text: body } };
+
+  const phone = thread(box(""));
+  const shown = addPhoneBox(phone);
+  expect(await phone.prepare({ url: threadUrl, body })).toMatchObject(filled);
+  expect(shown.phoneBox.value).toBe(body);
+  expect(phone.lines("shreddit-composer")).toEqual([""]);
+
+  const full = thread(box(""));
+  const hidden = addPhoneBox(full);
+  hidden.phoneBox.setAttribute("hidden", "");
+  hidden.editor.getClientRects = () => [] as any;
+  expect(await full.prepare({ url: threadUrl, body })).toMatchObject(filled);
+  expect(hidden.phoneBox.value).toBe("");
+  expect(full.lines("shreddit-composer")).toEqual([
+    "First point",
+    "",
+    "Second point",
+  ]);
+});
+
+test("a thread with no comment box, or a missing comment, is reported", async () => {
+  await expect(
+    thread("<main></main>").prepare({ url: threadUrl, body: "A draft" })
+  ).rejects.toThrow("locked");
   const page = thread(box(""));
-  expect(await page.prepare({ url: replyUrl, body: "A draft" })).toMatchObject({
-    success: false,
-    error: expect.stringContaining("deleted"),
-  });
+  await expect(
+    page.prepare({ url: replyUrl, body: "A draft" })
+  ).rejects.toThrow("deleted");
   expect(page.clicks).toEqual([]);
 });
 
@@ -223,6 +283,7 @@ test("a link the opened page could not match is refused before any browser step"
     const page = thread(box(""));
     expect(await page.prepare({ url, body: "A draft" })).toMatchObject({
       success: false,
+      error_code: "VALIDATION",
     });
     expect(page.visited).toEqual([]);
   }

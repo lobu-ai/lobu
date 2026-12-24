@@ -12,6 +12,7 @@
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';
+import { anonymousEventReadScope } from '../../../authz/event-read-scope';
 import { buildContentItems } from '../../../tools/get_content/render';
 import type { ContentRow } from '../../../tools/get_content/types';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
@@ -82,9 +83,8 @@ describe('get_content render — event auto-default template', () => {
 
   it('synthesizes a json_template for an empty metadata-only event of a schema-bearing kind', async () => {
     const [item] = await buildContentItems({
-      readRestrictions: [],
+      read: anonymousEventReadScope(orgId),
       sql: getTestDb(),
-      organizationId: orgId,
       ownerSlug: null,
       baseUrl: undefined,
       excerptsMap: new Map(),
@@ -112,8 +112,8 @@ describe('get_content render — event auto-default template', () => {
   it('keeps structured event data separate from routing metadata', async () => {
     const data = { amount: 42, stage: 'review', approved: false };
     const [item] = await buildContentItems({
-      readRestrictions: [],
-      sql: getTestDb(), organizationId: orgId, ownerSlug: null,
+      read: anonymousEventReadScope(orgId),
+      sql: getTestDb(), ownerSlug: null,
       baseUrl: undefined, includePrivateAttribution: false,
       rawContent: [row({
         id: 6, semantic_type: 'valuation', payload_type: 'empty',
@@ -127,9 +127,8 @@ describe('get_content render — event auto-default template', () => {
 
   it('carries the resolved interaction registry with an authored event template', async () => {
     const [item] = await buildContentItems({
-      readRestrictions: [],
+      read: anonymousEventReadScope(orgId),
       sql: getTestDb(),
-      organizationId: orgId,
       ownerSlug: null,
       baseUrl: undefined,
       excerptsMap: new Map(),
@@ -152,9 +151,8 @@ describe('get_content render — event auto-default template', () => {
 
   it('leaves a kind without a metadataSchema as a plain empty event', async () => {
     const [item] = await buildContentItems({
-      readRestrictions: [],
+      read: anonymousEventReadScope(orgId),
       sql: getTestDb(),
-      organizationId: orgId,
       ownerSlug: null,
       baseUrl: undefined,
       excerptsMap: new Map(),
@@ -174,9 +172,8 @@ describe('get_content render — event auto-default template', () => {
 
   it('does not touch an event that already has body content or a template', async () => {
     const [textItem, templated] = await buildContentItems({
-      readRestrictions: [],
+      read: anonymousEventReadScope(orgId),
       sql: getTestDb(),
-      organizationId: orgId,
       ownerSlug: null,
       baseUrl: undefined,
       excerptsMap: new Map(),

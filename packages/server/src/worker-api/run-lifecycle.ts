@@ -1609,6 +1609,7 @@ export async function completeWorkerJob(c: Context<{ Bindings: Env }>) {
 						exitCode: run.exit_code ?? null,
 						exitSignal: run.exit_signal ?? null,
 						dependencyReason: dependencyUnavailable?.reason ?? null,
+						errorCode: recordedCode,
 					};
 				}
 
@@ -2447,15 +2448,16 @@ export async function completeEmbeddings(c: Context<{ Bindings: Env }>) {
 			try {
 				await sql.begin(async (tx) => {
 					// Serialize with insertEvent's supersede UPDATE before replacing the
-					// vectors. FOR SHARE lets different model writers coexist, but makes a
-					// concurrent superseder wait and delete anything written here after it
-					// acquires the row.
+					// vectors, so a concurrent superseder waits and deletes anything written
+					// here after it acquires the row. A worker re-sends a report whose
+					// answer it lost while this one may still be writing: the two must take
+					// turns, or the second fails on the first one's new rows.
 					const liveEvent = await tx`
 						SELECT id
 						FROM events
 						WHERE id = ${eventId}
 						  AND superseded_by IS NULL
-						FOR SHARE
+						FOR NO KEY UPDATE
 					`;
 					await tx`DELETE FROM event_embeddings WHERE event_id = ${eventId} AND embedding_model = ${model}`;
 					// Superseded between backfill selection and now: the delete above is the

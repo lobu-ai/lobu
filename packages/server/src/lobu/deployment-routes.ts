@@ -15,8 +15,9 @@
  * join). Org-scoped + Postgres-backed — correct under N replicas.
  */
 
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { mcpAuth } from "../auth/middleware";
+import { connectionChangeVisibilitySql, sqlLiteral } from "../authz/connection-visibility";
 import { getDb } from "../db/client";
 import type { Env } from "../index";
 import { getApplyContext, parseApplyId } from "../utils/apply-context";
@@ -26,6 +27,7 @@ import {
 } from "../utils/config-redaction";
 import { isRestorableDeployment } from "../utils/deployment-pause";
 import { insertEvent } from "../utils/insert-event";
+import { isAdminOrOwnerRole } from "../tools/access-control";
 import { requireSessionOrAdminPat } from "./agent-routes";
 import { orgContext } from "./stores/org-context";
 
@@ -67,6 +69,20 @@ function clampLimit(raw: string | undefined, fallback: number, max: number) {
 	return Number.isFinite(parsed)
 		? Math.min(Math.max(parsed, 1), max)
 		: fallback;
+}
+
+/** Below owner/admin, a change to another member's private connection or feed is hidden. */
+function connectionChangeFilter(c: Context<{ Bindings: Env }>, alias: string) {
+	const sql = getDb();
+	if (isAdminOrOwnerRole(c.get("memberRole") as string | null)) return sql``;
+	const userId = c.get("user")?.id;
+	return sql.unsafe(
+		`AND ${connectionChangeVisibilitySql(
+			alias,
+			sqlLiteral(c.get("organizationId") as string),
+			userId ? sqlLiteral(userId) : "NULL::text",
+		)}`,
+	);
 }
 
 // ── Ingest a deployment summary (posted by `lobu apply`) ─────────────────────
@@ -255,6 +271,7 @@ routes.get("/", async (c) => {
 		      OR (metadata->>'category' = 'config' AND metadata->>'apply_id' IS NULL)
 		    )
 		  )
+		  ${connectionChangeFilter(c, "events")}
 		  ${useCursor ? sql`AND id < ${beforeId}` : sql``}
 		ORDER BY id DESC
 		LIMIT ${limit + 1}
@@ -316,9 +333,10 @@ routes.get("/", async (c) => {
 // LATERAL rides the config-changes partial index (org, created_at, id).
 
 async function fetchChangesWithBefore(
-	organizationId: string,
+	c: Context<{ Bindings: Env }>,
 	filter: { applyId?: string; eventId?: number },
 ) {
+	const organizationId = c.get("organizationId") as string;
 	const sql = getDb();
 	return sql`
 		SELECT
@@ -340,6 +358,7 @@ async function fetchChangesWithBefore(
 		WHERE e.organization_id = ${organizationId}
 		  AND e.semantic_type = 'change'
 		  AND e.metadata->>'category' = 'config'
+		  ${connectionChangeFilter(c, "e")}
 		  ${
 				filter.applyId !== undefined
 					? sql`AND e.metadata->>'apply_id' = ${filter.applyId}`
@@ -396,13 +415,12 @@ function toChangeDetail(row: Record<string, any>) {
 // Registered before `/:applyId` so the literal segment wins the match.
 
 routes.get("/changes/:eventId", async (c) => {
-	const organizationId = c.get("organizationId") as string;
 	const eventId = Number.parseInt(c.req.param("eventId"), 10);
 	if (!Number.isFinite(eventId)) {
 		return c.json({ error: "eventId must be a number" }, 400);
 	}
 
-	const rows = await fetchChangesWithBefore(organizationId, { eventId });
+	const rows = await fetchChangesWithBefore(c, { eventId });
 	if (rows.length === 0) return c.json({ error: "Change not found" }, 404);
 	return c.json({ change: toChangeDetail(rows[0]) });
 });
@@ -556,7 +574,7 @@ routes.get("/:applyId", async (c) => {
 		unknown
 	>;
 
-	const changeRows = await fetchChangesWithBefore(organizationId, { applyId });
+	const changeRows = await fetchChangesWithBefore(c, { applyId });
 
 	return c.json({
 		deployment: {

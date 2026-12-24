@@ -32,6 +32,15 @@ export function organizationIdLiveSql(organizationIdExpr: string): string {
   return `EXISTS (SELECT 1 FROM organization live_org WHERE live_org.id = ${organizationIdExpr} AND ${organizationLiveSql('live_org')})`;
 }
 
+/**
+ * SQL predicate: the `"user"` row aliased `alias` has not deleted its account.
+ * `auth/account-delete.ts` is the only writer. Every query that turns a stored
+ * credential into a person filters on it.
+ */
+export function userLiveSql(alias: string): string {
+  return `${alias}.deletion_requested_at IS NULL`;
+}
+
 /** A write that a deleted workspace refuses. */
 export class WorkspaceDeletedError extends Error {
   constructor() {

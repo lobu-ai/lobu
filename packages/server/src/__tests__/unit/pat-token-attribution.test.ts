@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import type { DbClient } from '../../db/client';
+import { anonymousEventReadScope } from '../../authz/event-read-scope';
 import { buildContentItems } from '../../tools/get_content/render';
 import type { ContentRow } from '../../tools/get_content/types';
 
@@ -8,7 +9,7 @@ async function render(
   includePrivateAttribution: boolean
 ) {
   const [item] = await buildContentItems({
-    readRestrictions: [],
+    read: anonymousEventReadScope('00000000-0000-4000-8000-000000000001'),
     sql: Object.assign(async () => [], { unsafe: async () => [] }) as unknown as DbClient,
     rawContent: [{
       id: 1,
@@ -18,7 +19,6 @@ async function render(
       metadata: { token_type: 'pat', token_name: 'nightly-export', other: 'preserved' },
       ...row,
     } as ContentRow],
-    organizationId: '00000000-0000-4000-8000-000000000001',
     ownerSlug: 'test-workspace',
     baseUrl: undefined,
     includePrivateAttribution,

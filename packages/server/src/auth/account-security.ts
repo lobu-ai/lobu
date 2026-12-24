@@ -3,6 +3,7 @@ import { createAuthMiddleware, getAuthoritativeSessionFromCtx, isAPIError } from
 import { deleteSessionCookie } from "better-auth/cookies";
 import { parseUserOutput } from "better-auth/db";
 import { twoFactor } from "better-auth/plugins";
+import { ACCOUNT_DELETE_PATH } from "./account-delete";
 import { authRateKey } from "./abuse-protection";
 import { logAuthObserved } from "./auth-observed";
 import { isTokenDerivedSession } from "./oauth/scopes";
@@ -10,6 +11,7 @@ import { isTokenDerivedSession } from "./oauth/scopes";
 const MANAGEMENT_PATHS = new Set([
 	"/two-factor/enable", "/two-factor/disable", "/two-factor/generate-backup-codes", "/two-factor/get-totp-uri",
 	"/passkey/generate-register-options", "/passkey/verify-registration", "/passkey/update-passkey", "/passkey/delete-passkey",
+	ACCOUNT_DELETE_PATH,
 ]);
 const VERIFIED_PATHS = new Set(["/two-factor/verify-totp", "/two-factor/verify-backup-code"]);
 const FIRST_FACTOR_PATHS = new Set([

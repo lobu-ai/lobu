@@ -17,7 +17,7 @@ import { ensureMemberEntityType } from '../../../utils/member-entity-type';
 import { persistAutomationEventOutput } from '../../../utils/persist-automation-event-output';
 import { computePendingWindow } from '../../../utils/window-utils';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createTestAgent, createTestConnection, createTestEntity, createTestEvent } from '../../setup/test-fixtures';
+import { createTestAgent, createTestConnection, createTestEntity, createTestEvent, denyAgentRecordRead } from '../../setup/test-fixtures';
 import { initWorkspaceProvider } from '../../../workspace';
 import { TestApiClient, TestWorkspace } from '../../setup/test-mcp-client';
 
@@ -89,7 +89,12 @@ async function setup(
 }
 
 /** Claim the next window, then complete it with `extracted`. */
-async function completeRun(h: Harness, extracted: Record<string, unknown>) {
+async function completeRun(
+  h: Harness,
+  extracted: Record<string, unknown>,
+  options: { client?: TestApiClient; beforeComplete?: () => Promise<void> } = {}
+) {
+  const client = options.client ?? h.api;
   await h.sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '10 minutes' WHERE id = ${h.automationId}`;
   const pending = await computePendingWindow(h.sql as unknown as DbClient, h.automationId);
   const queued = await createAutomationRun({
@@ -104,11 +109,12 @@ async function completeRun(h: Harness, extracted: Record<string, unknown>) {
     UPDATE runs SET status = 'running', claimed_at = NOW(), claimed_by = ${`lobu:${h.agentId}`}
     WHERE id = ${queued.runId}
   `;
-  const knowledge = (await h.api.knowledge.read({
+  const knowledge = (await client.knowledge.read({
     automation_id: h.automationId,
     run_id: queued.runId,
   })) as { window_token: string };
-  await h.api.automations.completeWindow({
+  await options.beforeComplete?.();
+  await client.automations.completeWindow({
     automation_id: String(h.automationId),
     window_token: knowledge.window_token,
     extracted_data: extracted,
@@ -247,6 +253,45 @@ describe('Automation event output entity_ids', () => {
       risks: [{ ...draft, parent_event_id: source.id, content: 'Revision' }],
     })).rejects.toMatchObject({ httpStatus: 409 });
     expect(await outputRows(h)).toEqual([initial]);
+  });
+
+  it('refuses a reply to an event the run agent is blocked from, but still updates its own output', async () => {
+    const h = await setup({ risks: { event: 'observation', key: ['topic'] } });
+    const { sql, workspace } = h;
+    const client = h.api.withAuth({ agentId: h.agentId });
+    const secret = await createTestEntity({
+      name: 'Secret account', entity_type: 'secret',
+      organization_id: workspace.org.id, created_by: workspace.users.owner.id,
+    });
+    const source = (entityIds: number[]) => createTestEvent({
+      organization_id: workspace.org.id, entity_ids: entityIds, content: 'Terms',
+    });
+    const open = await source([h.bound.id]);
+    const blocked = await source([h.bound.id, secret.id]);
+    const reply = (parentId: number, topic: string) => ({
+      risks: [{ content: topic, parent_event_id: parentId, metadata: { topic } }],
+    });
+    // Nothing is blocked yet: both parents and a linked output are accepted.
+    await completeRun(h, { risks: [
+      ...reply(open.id, 'open').risks, ...reply(blocked.id, 'blocked').risks,
+      { content: 'linked', metadata: { topic: 'linked' }, entity_ids: [secret.id] },
+    ] }, { client });
+    const initial = await outputRows(h);
+    expect(initial).toHaveLength(3);
+
+    // The block lands after the window was read, so its token still grants the parent.
+    const setBlock = () => denyAgentRecordRead(workspace.org.id, h.agentId, 'secret');
+    const rewind = () => sql`UPDATE automations SET next_window_start = NOW() - INTERVAL '1 hour' WHERE id = ${h.automationId}`;
+    await rewind();
+    await expect(completeRun(h, reply(blocked.id, 'late reply'), { client, beforeComplete: setBlock }))
+      .rejects.toMatchObject({ httpStatus: 404 });
+    await rewind();
+    expect(await outputRows(h)).toEqual(initial);
+    await completeRun(h, { risks: [
+      ...reply(open.id, 'open').risks, { content: 'replaced', metadata: { topic: 'linked' } },
+    ] }, { client });
+    const rows = await outputRows(h);
+    expect(rows.slice(3).map((row) => row.supersedes_event_id)).toEqual([initial[0].id, initial[2].id]);
   });
 
   it('reads synced Drive document text and workspace notes through the catalog source', async () => {

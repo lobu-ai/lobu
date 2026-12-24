@@ -8,7 +8,7 @@
  * `source_connector='save_content'`; because idx_entity_identities_live_unique_tenant_scoped
  * is on (org, namespace, identifier, COALESCE(scope_key, '')), the wrong-source row BLOCKED the correct
  * auth:signup insert forever — a permanent poison the member-claim-drift
- * detector reports but cannot repair. The fix writes `auth:signup` and heals
+ * job reports but will not overwrite. The fix writes `auth:signup` and heals
  * that legacy source on conflict without promoting other identity sources.
  *
  * DB-backed (save_content writes events + entity_identities), so it runs
@@ -18,7 +18,7 @@
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { ToolContext } from '../../../tools/registry';
 import { saveContent } from '../../../tools/save_content';
-import { runMemberClaimDriftCheck } from '../../../scheduled/member-claim-drift';
+import { runMemberClaimRepair } from '../../../scheduled/member-claim-drift';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -117,11 +117,8 @@ describe('saveContent > $member auth_user_id claim heals poison source', () => {
     expect(rows[0]!.source_connector).toBe('auth:signup');
     expect(rows[0]!.entity_id).toBe(memberId);
 
-    // The drift detector sees a resolvable claim now.
-    await expect(runMemberClaimDriftCheck()).resolves.toEqual({
-      missingClaim: 0,
-      poisonClaim: 0,
-    });
+    // The drift job finds nothing left to repair or report.
+    await expect(runMemberClaimRepair()).resolves.toEqual({ repaired: 0, unrepaired: [] });
   });
 
   it('does not promote a claim written by an untrusted source', async () => {
