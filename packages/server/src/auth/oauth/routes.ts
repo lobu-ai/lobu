@@ -197,6 +197,7 @@ function logTokenRejection(
 ): void {
   if (error.error === 'authorization_pending') return;
   const rejection = getOAuthRejection(error);
+  const resource = safeParseUrl(params?.resource);
   logger.info(
     {
       event: 'oauth.token.rejected',
@@ -205,9 +206,12 @@ function logTokenRejection(
       grantType: params?.grant_type ?? null,
       clientId: params?.client_id ?? null,
       userId: rejection?.userId ?? null,
-      // Whole, up to its 8 KB limit: a cut could hide a URL's credentials from
-      // the log scrubber.
-      resource: params?.resource ?? null,
+      // Only origin and path: a refused URL can carry credentials in spellings
+      // the log scrubber does not recognise.
+      resource:
+        resource && /^https?:$/.test(resource.protocol)
+          ? `${resource.origin}${resource.pathname}`.slice(0, 300)
+          : null,
       userAgent: c.req.header('user-agent')?.slice(0, 200) ?? null,
     },
     'OAuth token request refused'

@@ -291,16 +291,23 @@ describe('OAuth token request guards', () => {
       };
     }
 
-    it('never logs a credential from a refused resource, however long it is', async () => {
+    it.each([
+      ['non-web', 'custom:alice:synthetic-uri-password@host.example/mcp', null],
+      ['long', `https://alice:synthetic-uri-password${'x'.repeat(400)}@host.example/mcp`, 'https://host.example/mcp'],
+      ['spaced', 'https://alice:synthetic-uri-password x@host.example/mcp', 'https://host.example/mcp'],
+      ['slashless', 'https:alice:synthetic-uri-password@host.example/mcp', 'https://host.example/mcp'],
+      ['backslashed', 'https:\\\\alice:synthetic-uri-password@host.example/mcp', 'https://host.example/mcp'],
+    ])('never logs a credential from a refused %s resource', async (_name, resource, logged) => {
       const { status, logs } = await refuse({
         grant_type: 'refresh_token',
         client_id: 'public-client',
         refresh_token: 'fake-refresh',
-        resource: `https://alice:synthetic-uri-password${'x'.repeat(400)}@host.example/mcp`,
+        resource,
       });
       expect(status).toBe(400);
       expect(logs).toHaveLength(1);
       expect(JSON.stringify(logs)).not.toContain('synthetic-uri-password');
+      expect(logs[0]).toMatchObject({ resource: logged });
     });
 
     it('tells a replaced refresh token apart from an unknown, expired or revoked one', async () => {
