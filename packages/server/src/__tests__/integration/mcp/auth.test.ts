@@ -662,14 +662,17 @@ describe('MCP Authentication', () => {
       });
       expect(rest.status).toBe(401);
 
-      // A grant outlives the membership it was made under; access must not.
-      const { token: formerMemberToken } = await createAccountAccessToken(
-        user.id,
-        foreignOrg.id,
-        client.client_id,
-        { resource: 'http://localhost/mcp' }
-      );
-      expect((await initialize(`/mcp/${foreignOrg.slug}`, formerMemberToken)).status).toBe(403);
+      // A grant outlives the membership it was made under; access must not,
+      // even where the workspace is public.
+      for (const left of [foreignOrg, publicOrg]) {
+        const { token: formerMemberToken } = await createAccountAccessToken(
+          user.id,
+          left.id,
+          client.client_id,
+          { resource: 'http://localhost/mcp' }
+        );
+        expect((await initialize(`/mcp/${left.slug}`, formerMemberToken)).status).toBe(403);
+      }
 
       // The retired default-workspace grant is refused here as on `/mcp`.
       const { token: retiredToken } = await createTestAccessToken(

@@ -690,6 +690,7 @@ export class MultiTenantProvider implements WorkspaceProvider {
       const role = await getMembershipRole(effectiveOrgId, authInfo.userId);
       const allowPublicOrgWithoutMembership =
         !role &&
+        !bareTokenCoversWorkspace &&
         requestedOrgId === effectiveOrgId &&
         requestedOrgVisibility === 'public' &&
         isMcpRoute;
