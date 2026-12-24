@@ -14,6 +14,7 @@ import type {
   ChromeActionDispatcher,
 } from "@lobu/connector-sdk";
 import { requireBrowser } from "@lobu/connector-sdk";
+import { ActionRefusal, InputError } from "./action-refusal.js";
 import { inertScriptArgument } from "./inert-script-argument.js";
 import { LINKEDIN_ALLOWED_ORIGINS } from "./linkedin-browser-script.js";
 import { canonicalCompanyUrl, canonicalProfileUrl } from "./linkedin-search.js";
@@ -75,6 +76,12 @@ interface Refusal {
   message: string;
 }
 
+/**
+ * Refusals about a page this connector could not read, not about the member.
+ * They carry no error code, so they stay recorded as ours to repair.
+ */
+const UNKNOWN_LAYOUT = new Set(["page_unrecognized", "unexpected_dialog"]);
+
 type PageResult =
   | (LinkedInRelationship & {
       changed?: boolean;
@@ -82,7 +89,7 @@ type PageResult =
       invite_url?: string;
       requests_sent_today?: number;
       /** The write's own outcome was lost; only the reload can tell whether it landed. */
-      uncertain?: string;
+      uncertain?: unknown;
     })
   | Refusal;
 
@@ -584,16 +591,15 @@ async function inScratchTab<T>(
   }
 }
 
-class InputError extends Error {}
-
 function savedAccount(ctx: ActionContext): string {
   const account = ctx.sessionState?.account_id;
   if (
     typeof account !== "string" ||
     !account.startsWith("urn:li:fs_miniProfile:")
   )
-    throw new InputError(
-      "LinkedIn actions require the connection's saved account; reconnect this source"
+    throw new ActionRefusal(
+      "LinkedIn actions require the connection's saved account; reconnect this source",
+      "PRECONDITION_FAILED"
     );
   return account;
 }
@@ -666,6 +672,9 @@ async function writeAndVerify(
         success: false,
         error: effect.message,
         output: { code: effect.refused },
+        ...(UNKNOWN_LAYOUT.has(effect.refused)
+          ? {}
+          : { error_code: "ACTION_FAILED" as const }),
       };
     await navigate(browser, tabId, url);
     const persisted = await evaluate<LinkedInRelationship>(browser, tabId, {
@@ -674,9 +683,9 @@ async function writeAndVerify(
       path: target.path,
     });
     if (!reached(persisted))
-      throw new Error(
+      throw (
         effect.uncertain ??
-          `LinkedIn ${target.op} did not persist after reload`
+        new Error(`LinkedIn ${target.op} did not persist after reload`)
       );
     const { requests_sent_today } = effect;
     return {
@@ -695,178 +704,155 @@ async function writeAndVerify(
   });
 }
 
-async function guarded(
-  run: () => Promise<ActionResult>
-): Promise<ActionResult> {
-  try {
-    return await run();
-  } catch (error) {
-    return {
-      success: false,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
-}
-
-export function sendLinkedInConnectionRequest(
+export async function sendLinkedInConnectionRequest(
   ctx: ActionContext,
   now: Date = new Date()
 ): Promise<ActionResult> {
-  return guarded(async () => {
-    const target = profileTarget(ctx.input);
-    const note = optionalString(ctx.input, "note", MAX_NOTE_CHARS);
-    const email = optionalString(ctx.input, "email", MAX_EMAIL_CHARS);
-    if (email && (!email.includes("@") || email.includes(" ")))
-      throw new InputError("email must be an email address");
-    const budget = {
-      account: savedAccount(ctx),
-      daily_limit: DAILY_CONNECTION_REQUEST_LIMIT,
-      day: now.toISOString().slice(0, 10),
-    };
-    const browser = requireBrowser(ctx);
-    const profile = { kind: "profile" as const, path: target.path };
-    return writeAndVerify(
-      browser,
-      target.url,
-      { op: "connect", ...profile },
-      async (tabId) => {
-        const found = await evaluate<PageResult>(browser, tabId, {
-          op: "connect",
+  const target = profileTarget(ctx.input);
+  const note = optionalString(ctx.input, "note", MAX_NOTE_CHARS);
+  const email = optionalString(ctx.input, "email", MAX_EMAIL_CHARS);
+  if (email && (!email.includes("@") || email.includes(" ")))
+    throw new InputError("email must be an email address");
+  const budget = {
+    account: savedAccount(ctx),
+    daily_limit: DAILY_CONNECTION_REQUEST_LIMIT,
+    day: now.toISOString().slice(0, 10),
+  };
+  const browser = requireBrowser(ctx);
+  const profile = { kind: "profile" as const, path: target.path };
+  return writeAndVerify(
+    browser,
+    target.url,
+    { op: "connect", ...profile },
+    async (tabId) => {
+      const found = await evaluate<PageResult>(browser, tabId, {
+        op: "connect",
+        ...profile,
+        ...budget,
+      });
+      if (isRefusal(found) || !found.invite_url) return found;
+      const invite = new URL(found.invite_url);
+      if (
+        invite.origin !== "https://www.linkedin.com" ||
+        invite.pathname !== "/preload/custom-invite/"
+      )
+        throw new Error("LinkedIn offered an unexpected invitation link");
+      await navigate(browser, tabId, invite.href);
+      try {
+        return await evaluate<PageResult>(browser, tabId, {
+          op: "invite",
           ...profile,
           ...budget,
+          name: found.name,
+          note,
+          email,
         });
-        if (isRefusal(found) || !found.invite_url) return found;
-        const invite = new URL(found.invite_url);
-        if (
-          invite.origin !== "https://www.linkedin.com" ||
-          invite.pathname !== "/preload/custom-invite/"
-        )
-          throw new Error("LinkedIn offered an unexpected invitation link");
-        await navigate(browser, tabId, invite.href);
-        try {
-          return await evaluate<PageResult>(browser, tabId, {
-            op: "invite",
-            ...profile,
-            ...budget,
-            name: found.name,
-            note,
-            email,
-          });
-        } catch (error) {
-          // Sending can move the tab off the invite route before the page
-          // reports back; the reload decides whether the invitation exists.
-          return {
-            name: found.name,
-            following: found.following,
-            changed: true,
-            uncertain: error instanceof Error ? error.message : String(error),
-          };
-        }
-      },
-      (state) => state.relation === "pending" || state.relation === "connected"
-    );
-  });
+      } catch (error) {
+        // Sending can move the tab off the invite route before the page
+        // reports back; the reload decides whether the invitation exists.
+        return {
+          name: found.name,
+          following: found.following,
+          changed: true,
+          uncertain: error,
+        };
+      }
+    },
+    (state) => state.relation === "pending" || state.relation === "connected"
+  );
 }
 
-export function withdrawLinkedInConnectionRequest(
+export async function withdrawLinkedInConnectionRequest(
   ctx: ActionContext
 ): Promise<ActionResult> {
-  return guarded(async () => {
-    const target = profileTarget(ctx.input);
-    const browser = requireBrowser(ctx);
-    return writeAndVerify(
-      browser,
-      target.url,
-      { op: "withdraw", kind: "profile", path: target.path },
-      once(browser, {
-        op: "withdraw",
-        kind: "profile",
-        path: target.path,
-        account: savedAccount(ctx),
-      }),
-      (state) => state.relation !== "pending"
-    );
-  });
-}
-
-export function removeLinkedInConnection(
-  ctx: ActionContext
-): Promise<ActionResult> {
-  return guarded(async () => {
-    const target = profileTarget(ctx.input);
-    const browser = requireBrowser(ctx);
-    return writeAndVerify(
-      browser,
-      target.url,
-      { op: "remove", kind: "profile", path: target.path },
-      once(browser, {
-        op: "remove",
-        kind: "profile",
-        path: target.path,
-        account: savedAccount(ctx),
-      }),
-      (state) => state.relation !== "connected"
-    );
-  });
-}
-
-export function setLinkedInFollow(ctx: ActionContext): Promise<ActionResult> {
-  return guarded(async () => {
-    const following = ctx.input.following;
-    if (typeof following !== "boolean")
-      throw new InputError("following must be a boolean");
-    const raw = ctx.input.target_url;
-    const profile = typeof raw === "string" ? canonicalProfileUrl(raw) : null;
-    const company =
-      profile || typeof raw !== "string" ? null : canonicalCompanyUrl(raw);
-    const url = profile ?? company;
-    if (!url)
-      throw new InputError(
-        "target_url must be a LinkedIn member profile (linkedin.com/in/<slug>) or company page (linkedin.com/company/<slug>) URL"
-      );
-    const request = {
-      op: "follow" as const,
-      kind: profile ? ("profile" as const) : ("company" as const),
-      path: pathOf(url),
+  const target = profileTarget(ctx.input);
+  const browser = requireBrowser(ctx);
+  return writeAndVerify(
+    browser,
+    target.url,
+    { op: "withdraw", kind: "profile", path: target.path },
+    once(browser, {
+      op: "withdraw",
+      kind: "profile",
+      path: target.path,
       account: savedAccount(ctx),
-      following,
-    };
-    const browser = requireBrowser(ctx);
-    return writeAndVerify(
-      browser,
-      url,
-      request,
-      once(browser, request),
-      (state) => state.following === following
-    );
-  });
+    }),
+    (state) => state.relation !== "pending"
+  );
 }
 
-export function listLinkedInSentInvitations(
+export async function removeLinkedInConnection(
   ctx: ActionContext
 ): Promise<ActionResult> {
-  return guarded(async () => {
-    const raw = ctx.input.limit;
-    if (
-      raw !== undefined &&
-      (typeof raw !== "number" ||
-        !Number.isInteger(raw) ||
-        raw < 1 ||
-        raw > MAX_LISTED_INVITATIONS)
-    )
-      throw new InputError(
-        `limit must be an integer from 1 to ${MAX_LISTED_INVITATIONS}`
-      );
-    const limit = (raw as number | undefined) ?? DEFAULT_LISTED_INVITATIONS;
-    const account = savedAccount(ctx);
-    const browser = requireBrowser(ctx);
-    const output = await inScratchTab(browser, SENT_INVITATIONS_URL, (tabId) =>
-      evaluate<Record<string, unknown>>(browser, tabId, {
-        op: "list",
-        limit,
-        account,
-      })
+  const target = profileTarget(ctx.input);
+  const browser = requireBrowser(ctx);
+  return writeAndVerify(
+    browser,
+    target.url,
+    { op: "remove", kind: "profile", path: target.path },
+    once(browser, {
+      op: "remove",
+      kind: "profile",
+      path: target.path,
+      account: savedAccount(ctx),
+    }),
+    (state) => state.relation !== "connected"
+  );
+}
+
+export async function setLinkedInFollow(ctx: ActionContext): Promise<ActionResult> {
+  const following = ctx.input.following;
+  if (typeof following !== "boolean")
+    throw new InputError("following must be a boolean");
+  const raw = ctx.input.target_url;
+  const profile = typeof raw === "string" ? canonicalProfileUrl(raw) : null;
+  const company =
+    profile || typeof raw !== "string" ? null : canonicalCompanyUrl(raw);
+  const url = profile ?? company;
+  if (!url)
+    throw new InputError(
+      "target_url must be a LinkedIn member profile (linkedin.com/in/<slug>) or company page (linkedin.com/company/<slug>) URL"
     );
-    return { success: true, output };
-  });
+  const request = {
+    op: "follow" as const,
+    kind: profile ? ("profile" as const) : ("company" as const),
+    path: pathOf(url),
+    account: savedAccount(ctx),
+    following,
+  };
+  const browser = requireBrowser(ctx);
+  return writeAndVerify(
+    browser,
+    url,
+    request,
+    once(browser, request),
+    (state) => state.following === following
+  );
+}
+
+export async function listLinkedInSentInvitations(
+  ctx: ActionContext
+): Promise<ActionResult> {
+  const raw = ctx.input.limit;
+  if (
+    raw !== undefined &&
+    (typeof raw !== "number" ||
+      !Number.isInteger(raw) ||
+      raw < 1 ||
+      raw > MAX_LISTED_INVITATIONS)
+  )
+    throw new InputError(
+      `limit must be an integer from 1 to ${MAX_LISTED_INVITATIONS}`
+    );
+  const limit = (raw as number | undefined) ?? DEFAULT_LISTED_INVITATIONS;
+  const account = savedAccount(ctx);
+  const browser = requireBrowser(ctx);
+  const output = await inScratchTab(browser, SENT_INVITATIONS_URL, (tabId) =>
+    evaluate<Record<string, unknown>>(browser, tabId, {
+      op: "list",
+      limit,
+      account,
+    })
+  );
+  return { success: true, output };
 }

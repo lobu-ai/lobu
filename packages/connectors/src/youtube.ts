@@ -267,7 +267,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
     name: 'YouTube',
     description:
       'Syncs liked videos, playlists, and optional keyword search; on-demand actions for public and library search.',
-    version: '1.2.1',
+    version: '1.2.2',
     faviconDomain: 'youtube.com',
     authSchema: {
       methods: [
@@ -706,7 +706,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
   ): Promise<ActionResult> {
     const query = (input.query as string)?.trim();
     if (!query) {
-      return { success: false, error: 'query is required.' };
+      return { success: false, error: 'query is required.', error_code: 'VALIDATION' };
     }
     const maxResults = Math.min(Math.max((input.max_results as number) ?? 10, 1), 50);
     const includeTranscript = (input.include_transcript as boolean) ?? false;
@@ -720,13 +720,13 @@ export default class YouTubeConnector extends ConnectorRuntime {
   ): Promise<ActionResult> {
     const videoId = this.parseVideoId(input.video_id as string);
     if (!videoId) {
-      return { success: false, error: 'video_id is required.' };
+      return { success: false, error: 'video_id is required.', error_code: 'VALIDATION' };
     }
     const includeTranscript = (input.include_transcript as boolean) ?? true;
     const includeComments = (input.include_comments as boolean) ?? false;
     const details = await this.fetchVideoDetails(auth, [videoId]);
     if (details.length === 0) {
-      return { success: false, error: `Video '${videoId}' not found.` };
+      return { success: false, error: `Video '${videoId}' not found.`, error_code: 'NOT_FOUND' };
     }
     const video = await this.videoToSummary(details[0], auth, {
       includeTranscript,
@@ -742,7 +742,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
     this.requireOAuth(auth, 'search_liked_videos');
     const query = (input.query as string)?.trim();
     if (!query) {
-      return { success: false, error: 'query is required.' };
+      return { success: false, error: 'query is required.', error_code: 'VALIDATION' };
     }
     const maxResults = Math.min(Math.max((input.max_results as number) ?? 25, 1), 100);
     const likesPlaylistId = await this.fetchLikesPlaylistId(auth);
@@ -793,7 +793,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
     this.requireOAuth(auth, 'get_playlist');
     const playlistId = this.parsePlaylistId(input.playlist_id as string);
     if (!playlistId) {
-      return { success: false, error: 'playlist_id is required.' };
+      return { success: false, error: 'playlist_id is required.', error_code: 'VALIDATION' };
     }
     const query = (input.query as string)?.trim();
     const maxResults = Math.min(Math.max((input.max_results as number) ?? 50, 1), 100);
