@@ -1328,8 +1328,9 @@ function actingRunMetadata(actingRunId: number | null): Record<string, string> {
  * `idempotencyKey` is server-derived by the producer (for example from a
  * verified webhook delivery). The reserved org-wide unique index makes exact
  * retries converge across replicas; callers never need process-local state.
+ * A row derived from another event carries that event's `connectionId`.
  */
-export async function insertConnectionlessWorkspaceEvent(
+export async function insertWorkspaceEvent(
   params: InsertEventParams & { organizationId: string },
   idempotencyKey: string,
   options?: { sql?: DbClient }
@@ -1345,7 +1346,6 @@ export async function insertConnectionlessWorkspaceEvent(
     insertEvent(
       {
         ...params,
-        connectionId: null,
         automationId: producerAutomationId,
         metadata: {
           ...actingRunMetadata(actingRunId),

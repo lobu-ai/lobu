@@ -13,6 +13,7 @@ import type {
 import { ValidationError } from "../../memory/_lib/errors.js";
 import { isPlatformOwnedRelationshipSlug } from "../platform-owned-types.js";
 import type {
+  AutomationWritePayload,
   RemoteAgent,
   RemoteAuthProfile,
   RemoteAutomation,
@@ -30,7 +31,6 @@ import {
   type DesiredAgent,
   type DesiredAuthProfile,
   type DesiredAutomation,
-  type DesiredAutomationTrigger,
   type DesiredConnection,
   type DesiredConnectorDefinition,
   type DesiredEntityType,
@@ -50,7 +50,7 @@ import {
   type RemotePolicies,
 } from "./policies.js";
 import {
-  type AutomationSource,
+  automationExecutionConfig,
   canonical,
   declaredConnectorKeys,
   ENTITY_TYPE_DISPLAY_FIELDS,
@@ -402,7 +402,7 @@ function optionalNameChanged(
 interface FieldSpec<D, R, P> {
   changed: (desired: D, remote: R) => boolean;
   /** The payload fragment this field contributes when it HAS changed. */
-  payload: (desired: D) => Partial<P>;
+  payload: (desired: D, remote?: R) => Partial<P>;
 }
 
 /**
@@ -539,11 +539,12 @@ function tableToFields<D, R, P, F extends string>(
 export function buildUpdatePayload<D, R, P, F extends string>(
   table: FieldTable<D, R, P, F>,
   changedFields: readonly F[] | undefined,
-  desired: D
+  desired: D,
+  remote?: R
 ): Partial<P> {
   let payload: Partial<P> = {};
   for (const name of changedFields ?? []) {
-    payload = { ...payload, ...table.fields[name].payload(desired) };
+    payload = { ...payload, ...table.fields[name].payload(desired, remote) };
   }
   return payload;
 }
@@ -1555,118 +1556,234 @@ function remoteOnlyDefinitionRow(
   } as DiffRow;
 }
 
-// Automation three-way — whole-definition, over a normalized camelCase
-// projection of the fields the diff cares about. Write-only fields
-// (`reactionScript`) are excluded (always-repush, never attributed).
-//
-// Optional fields the config omits are UNMANAGED — same contract as the
-// two-way `diffAutomation` (only declared fields converge) and as entity-type
-// omittable facets. Projecting an omitted field as `[]`/`null` would make
-// every apply that leaves remote-only sources/skills/tags intact look like
-// remote-moved drift and permanently block re-apply.
-
-/** The skill names a remote Automation's current version froze, in order. */
+/**
+ * The skill names an Automation's current version froze, in order. The server
+ * lists frozen copies; a baseline records the bare names the config declared.
+ */
 const remoteSkillNames = (remote?: RemoteAutomation): string[] =>
-  (remote?.skills ?? []).map((copy) => copy.name);
+  (remote?.skills ?? []).map((copy: string | { name: string }) =>
+    typeof copy === "string" ? copy : copy.name
+  );
 
-interface AutomationProjection {
-  executionConfig?: RemoteAutomation["execution_config"];
-  agent?: string | null;
-  name?: string | null;
-  description?: string | null;
-  triggers?: DesiredAutomationTrigger[];
-  prompt?: string | null;
-  skills?: string[] | null;
-  sources?: AutomationSource[] | null;
-  reactionsGuidance?: string | null;
-  deviceWorkerId?: string | null;
-  model?: string | null;
-  minCooldownSeconds?: number | null;
-  tags?: string[] | null;
-  agentKind?: string | null;
-  outputs?: Record<string, unknown> | null;
+/**
+ * One Automation field. Besides the two-way diff and the write, the baseline
+ * comparison and the recorded snapshot need the value on each side, so an entry
+ * states both and `changed`/`payload` follow from them.
+ */
+interface AutomationFieldSpec
+  extends FieldSpec<
+    DesiredAutomation,
+    RemoteAutomation,
+    AutomationWritePayload
+  > {
+  /** The tool field, and the name in a plan's `changedFields`. */
+  wire: keyof AutomationWritePayload;
+  /**
+   *   - **row** lives on the `automations` row → `manage_automations update`.
+   *   - **version** lives on the `automation_versions` row → must go through
+   *     `create_version`, which bumps the current version (`update` refuses it).
+   */
+  lane: "row" | "version";
+  /**
+   * The configured value. `undefined` means the config does not manage this
+   * field: it never diffs, the baseline comparison takes the live value (or an
+   * apply that leaves remote-only sources alone would read as remote drift and
+   * block the next one), and the snapshot records what is stored.
+   */
+  declared: (desired: DesiredAutomation) => unknown;
+  stored: (remote: RemoteAutomation) => unknown;
+}
+
+function automationField<W extends keyof AutomationWritePayload>(
+  lane: AutomationFieldSpec["lane"],
+  wire: W,
+  declared: (d: DesiredAutomation) => AutomationWritePayload[W],
+  stored: (r: RemoteAutomation) => unknown = (r) => r[wire] ?? null
+): AutomationFieldSpec {
+  return {
+    lane,
+    wire,
+    declared,
+    stored,
+    changed: (d, r) =>
+      declared(d) !== undefined && !deepEqual(declared(d), stored(r)),
+    payload: (d) => ({ [wire]: declared(d) }),
+  };
+}
+
+/** Writing either half replaces the whole object, so both build it one way. */
+const executionConfigPayload: AutomationFieldSpec["payload"] = (d, r) => ({
+  execution_config: automationExecutionConfig(
+    d.model,
+    r?.execution_config,
+    d.executionConfig
+  ),
+});
+
+/**
+ * Every Automation field `lobu apply` manages, keyed by its name in
+ * `defineAutomation`. See {@link CONNECTION_FIELDS}.
+ *
+ * Reaction scripts are not here: Automation lists omit them, so there is nothing
+ * to compare. Apply re-pushes a declared one every time.
+ */
+const AUTOMATION_FIELDS = {
+  // Always managed: a config without triggers, prompt or outputs means none.
+  triggers: automationField(
+    "row",
+    "triggers",
+    (d) => d.triggers ?? [],
+    (r) => r.triggers ?? []
+  ),
+  agent: automationField("row", "managed_agent_id", (d) => d.agent),
+  deviceWorkerId: automationField(
+    "row",
+    "device_worker_id",
+    (d) => d.deviceWorkerId
+  ),
+  minCooldownSeconds: automationField(
+    "row",
+    "min_cooldown_seconds",
+    (d) => d.minCooldownSeconds
+  ),
+  tags: automationField(
+    "row",
+    "tags",
+    (d) => d.tags,
+    (r) => r.tags ?? []
+  ),
+  agentKind: automationField("row", "agent_kind", (d) => d.agentKind),
+  executionConfig: {
+    ...automationField("row", "execution_config", (d) => d.executionConfig),
+    payload: executionConfigPayload,
+  },
+  // Not a field of its own: the `model` helper edits one key of the stored
+  // execution_config and keeps the others.
+  model: {
+    lane: "row",
+    wire: "execution_config",
+    declared: (d) => d.model,
+    stored: (r) => r.execution_config?.model ?? null,
+    changed: (d, r) =>
+      d.model !== undefined && d.model !== (r.execution_config?.model ?? null),
+    payload: executionConfigPayload,
+  },
+  // Omittable: the server defaults the name to the slug, and comparing an
+  // omitted one would churn against that default.
+  name: automationField("version", "name", (d) => d.name),
+  description: automationField("version", "description", (d) => d.description),
+  prompt: automationField(
+    "version",
+    "prompt",
+    (d) => d.prompt,
+    (r) => r.prompt ?? ""
+  ),
+  skills: {
+    ...automationField("version", "skills", (d) => d.skills, remoteSkillNames),
+    // A version freezes each library skill's body at save time. Editing the
+    // library changes no name, so the name list alone would leave the Automation
+    // on the old body; the server flags such a copy `outdated` (or `missing`),
+    // and re-saving the version is how apply takes the library's current text.
+    changed: (d, r) =>
+      d.skills !== undefined &&
+      (!deepEqual(d.skills, remoteSkillNames(r)) ||
+        (r.skills ?? []).some((copy) => copy.missing || copy.outdated)),
+  },
+  // Sources live on the automations row but are written with a version.
+  sources: automationField(
+    "version",
+    "sources",
+    (d) => d.sources,
+    (r) => r.sources ?? []
+  ),
+  reactionsGuidance: automationField(
+    "version",
+    "reactions_guidance",
+    (d) => d.reactionsGuidance
+  ),
+  outputs: automationField("version", "outputs", (d) => d.outputs ?? null),
+} satisfies Record<
+  Exclude<keyof DesiredAutomation, "slug" | "reactionScript">,
+  AutomationFieldSpec
+>;
+
+export type AutomationField = keyof typeof AUTOMATION_FIELDS;
+
+const AUTOMATION_FIELD_NAMES = Object.keys(
+  AUTOMATION_FIELDS
+) as AutomationField[];
+
+/** The payload for the named tool fields, such as a plan row's `changedFields`. */
+export function automationPayload(
+  wireFields: readonly string[],
+  desired: DesiredAutomation,
+  remote?: RemoteAutomation
+): Partial<AutomationWritePayload> {
+  return buildUpdatePayload(
+    { fields: AUTOMATION_FIELDS },
+    AUTOMATION_FIELD_NAMES.filter((name) =>
+      wireFields.includes(AUTOMATION_FIELDS[name].wire)
+    ),
+    desired,
+    remote
+  );
+}
+
+/** Everything the config declares, for a create. */
+export function automationCreatePayload(
+  desired: DesiredAutomation
+): Partial<AutomationWritePayload> {
+  return buildUpdatePayload(
+    { fields: AUTOMATION_FIELDS },
+    AUTOMATION_FIELD_NAMES.filter(
+      (name) => AUTOMATION_FIELDS[name].declared(desired) !== undefined
+    ),
+    desired
+  );
 }
 
 /**
- * Desired Automation → projection. For fields the two-way diff only compares
- * when declared, an omitted value inherits the live remote (unmanaged) so
- * three-way attribution never false-blocks on preserved remote state.
- * Always-managed fields (`triggers`, `prompt`, `outputs`, `agent`, `name`)
- * use the same defaults as `diffAutomation`.
+ * The Automation as it stands after apply, in the remote's field names: declared
+ * fields from the config, the rest preserved from the pre-apply remote. This is
+ * what the next apply's baseline comparison reads.
  */
-export const projectDesiredAutomation = (
-  d: DesiredAutomation,
-  remote?: RemoteAutomation
-): AutomationProjection => ({
-  executionConfig:
-    d.executionConfig !== undefined
-      ? d.executionConfig
-      : (remote?.execution_config ?? null),
-  agent: d.agent ?? null,
-  // Name/description are optional in config; the server defaults name to the
-  // slug. Inherit live remote when omitted so a second apply does not
-  // false-block against the server default.
-  name: d.name !== undefined ? d.name : (remote?.name ?? null),
-  description:
-    d.description !== undefined
-      ? (d.description ?? null)
-      : (remote?.description ?? null),
-  triggers: d.triggers ?? [],
-  prompt: d.prompt ?? "",
-  skills: d.skills !== undefined ? d.skills : remoteSkillNames(remote),
-  sources: d.sources !== undefined ? d.sources : (remote?.sources ?? []),
-  reactionsGuidance:
-    d.reactionsGuidance !== undefined
-      ? d.reactionsGuidance
-      : (remote?.reactions_guidance ?? null),
-  deviceWorkerId:
-    d.deviceWorkerId !== undefined
-      ? d.deviceWorkerId
-      : (remote?.device_worker_id ?? null),
-  model:
-    d.executionConfig !== undefined
-      ? (d.executionConfig?.model ?? null)
-      : d.model !== undefined
-        ? d.model
-        : typeof remote?.execution_config?.model === "string"
-          ? (remote.execution_config.model as string)
-          : null,
-  minCooldownSeconds:
-    d.minCooldownSeconds !== undefined
-      ? d.minCooldownSeconds
-      : (remote?.min_cooldown_seconds ?? null),
-  tags: d.tags !== undefined ? d.tags : (remote?.tags ?? []),
-  agentKind:
-    d.agentKind !== undefined ? d.agentKind : (remote?.agent_kind ?? null),
-  // Config is declarative for outputs: omitting means "no durable outputs".
-  outputs: d.outputs ?? null,
-});
+export function effectiveAutomationAfterApply(
+  desired: DesiredAutomation,
+  remote: RemoteAutomation = { slug: desired.slug }
+): Record<string, unknown> {
+  const stored = Object.fromEntries(
+    AUTOMATION_FIELD_NAMES.filter((name) => name !== "model").map((name) => {
+      const field = AUTOMATION_FIELDS[name];
+      return [field.wire, field.stored(remote)];
+    })
+  );
+  return {
+    ...stored,
+    ...automationCreatePayload(desired),
+    ...executionConfigPayload(desired, remote),
+  };
+}
 
-const projectRemoteAutomation = (
-  w: RemoteAutomation
-): AutomationProjection => ({
-  executionConfig: w.execution_config ?? null,
-  agent: w.managed_agent_id ?? null,
-  // `?? null` mirrors projectDesiredAutomation: an unnamed remote Automation must
-  // compare EQUAL to the desired side that inherited it, or deepEqual(null,
-  // undefined) false-blocks the first baseline.
-  name: w.name ?? null,
-  description: w.description ?? null,
-  triggers: w.triggers ?? [],
-  prompt: w.prompt ?? "",
-  skills: remoteSkillNames(w),
-  sources: w.sources ?? [],
-  reactionsGuidance: w.reactions_guidance ?? null,
-  deviceWorkerId: w.device_worker_id ?? null,
-  model:
-    typeof w.execution_config?.model === "string"
-      ? (w.execution_config.model as string)
-      : null,
-  minCooldownSeconds: w.min_cooldown_seconds ?? null,
-  tags: w.tags ?? [],
-  agentKind: w.agent_kind ?? null,
-  outputs: w.outputs ?? null,
-});
+const projectRemoteAutomation = (remote: RemoteAutomation) =>
+  AUTOMATION_FIELD_NAMES.map((name) => AUTOMATION_FIELDS[name].stored(remote));
+
+/** Each field's config value, live value and value at the last apply. */
+function automationTriples(
+  desired: DesiredAutomation,
+  remote: RemoteAutomation,
+  attribution?: RemoteAutomation
+) {
+  return AUTOMATION_FIELD_NAMES.map((name) => {
+    const { declared, stored } = AUTOMATION_FIELDS[name];
+    const value = declared(desired);
+    return {
+      field: name,
+      desired: value === undefined ? stored(remote) : value,
+      remote: stored(remote),
+      attribution: attribution && stored(attribution),
+    };
+  });
+}
 
 function diffAutomationWithBaseline(
   desired: DesiredAutomation,
@@ -1683,9 +1800,8 @@ function diffAutomationWithBaseline(
     (a) => a.slug === desired.slug
   );
   if (!attr) {
-    const inSync = deepEqual(
-      projectDesiredAutomation(desired, remote),
-      projectRemoteAutomation(remote)
+    const inSync = automationTriples(desired, remote).every((t) =>
+      deepEqual(t.desired, t.remote)
     );
     if (inSync) {
       // Reaction scripts are write-only (Automation lists omit them), so a
@@ -1730,18 +1846,7 @@ function diffAutomationWithBaseline(
   // Per-field three-way: a remote-moved agent must not block a concurrent
   // config prompt change once the agent is adopted (desired==remote for that
   // field). Whole-object compare treated any residual mismatch as one block.
-  const dProj = projectDesiredAutomation(desired, remote);
-  const rProj = projectRemoteAutomation(remote);
-  const aProj = projectRemoteAutomation(attr);
-  const fieldNames = Object.keys(dProj) as Array<keyof AutomationProjection>;
-  const threeWay = classifyThreeWay(
-    fieldNames.map((field) => ({
-      field,
-      desired: dProj[field],
-      remote: rProj[field],
-      attribution: aProj[field],
-    }))
-  );
+  const threeWay = classifyThreeWay(automationTriples(desired, remote, attr));
   if (threeWay.blockingFields.length > 0) {
     return {
       row: {
@@ -1767,11 +1872,8 @@ function diffAutomationWithBaseline(
 }
 
 /**
- * Automation drift fields split into two routing categories:
- *   - **scalar** lives on the `automations` row → `manage_automations update`.
- *   - **version-bound** lives on the `automation_versions` row → must go through
- *     `create_version` + `upgrade` (server-side bumps `current_version_id`).
- * The diff returns both lists; apply-cmd routes accordingly.
+ * Two-way Automation diff. `versionBoundFields` names the changed fields whose
+ * lane is `version`; apply-cmd routes on it.
  *
  * Reaction scripts aren't returned by Automation lists (write-only on the row),
  * so we can't compare them — apply always re-pushes when declared (idempotent),
@@ -1793,96 +1895,15 @@ function diffAutomation(
     };
   }
 
-  const scalar: string[] = [];
-  if (!deepEqual(desired.triggers ?? [], remote.triggers ?? [])) {
-    scalar.push("triggers");
-  }
-  if (desired.agent !== (remote.managed_agent_id ?? null)) {
-    scalar.push("managed_agent_id");
-  }
-  if (
-    desired.deviceWorkerId !== undefined &&
-    desired.deviceWorkerId !== (remote.device_worker_id ?? undefined)
-  ) {
-    scalar.push("device_worker_id");
-  }
-  if (
-    desired.minCooldownSeconds !== undefined &&
-    desired.minCooldownSeconds !== (remote.min_cooldown_seconds ?? undefined)
-  ) {
-    scalar.push("min_cooldown_seconds");
-  }
-  if (
-    desired.tags !== undefined &&
-    !deepEqual(desired.tags, remote.tags ?? [])
-  ) {
-    scalar.push("tags");
-  }
-  if (
-    desired.agentKind !== undefined &&
-    desired.agentKind !== (remote.agent_kind ?? undefined)
-  ) {
-    scalar.push("agent_kind");
-  }
-  if (
-    (desired.executionConfig !== undefined &&
-      !deepEqual(desired.executionConfig, remote.execution_config ?? null)) ||
-    (desired.model !== undefined &&
-      desired.model !== (remote.execution_config?.model ?? null))
-  ) {
-    scalar.push("execution_config");
-  }
-
-  const versionBound: string[] = [];
-  // name/description are version-owned (manage_automations create_version only;
-  // update rejects them). Only compare when declared so an omitted name
-  // inherits the server slug default without perpetual churn.
-  if (desired.name !== undefined && desired.name !== (remote.name ?? "")) {
-    versionBound.push("name");
-  }
-  if (
-    desired.description !== undefined &&
-    (desired.description ?? null) !== (remote.description ?? null)
-  ) {
-    versionBound.push("description");
-  }
-  if (desired.prompt !== (remote.prompt ?? "")) {
-    versionBound.push("prompt");
-  }
-  // A version freezes each library skill's body at save time. Editing the
-  // library changes no name, so the name list alone would leave the Automation
-  // on the old body; the server flags such a copy `outdated` (or `missing`),
-  // and re-saving the version is how apply takes the library's current text.
-  if (
-    desired.skills !== undefined &&
-    (!deepEqual(desired.skills, remoteSkillNames(remote)) ||
-      (remote.skills ?? []).some((copy) => copy.missing || copy.outdated))
-  ) {
-    versionBound.push("skills");
-  }
-  // Sources live on the automations row but are written as part of create_version
-  // when changed (server copies them to the version's per-assignment scope).
-  // Diff against `remote.sources` (also from the row) and route through
-  // create_version so the version chain stays consistent.
-  if (
-    desired.sources !== undefined &&
-    !deepEqual(desired.sources, remote.sources ?? [])
-  ) {
-    versionBound.push("sources");
-  }
-  if (
-    desired.reactionsGuidance !== undefined &&
-    desired.reactionsGuidance !== (remote.reactions_guidance ?? "")
-  ) {
-    versionBound.push("reactions_guidance");
-  }
-  // Config is declarative: removing `outputs` means "no durable outputs", just
-  // like writing `outputs: null`. Compare that resolved value so deleting the
-  // declaration clears the previous version instead of silently inheriting it.
-  if (!deepEqual(desired.outputs ?? null, remote.outputs ?? null)) {
-    versionBound.push("outputs");
-  }
-  const changed = [...scalar, ...versionBound];
+  const changedIn = (lane: AutomationFieldSpec["lane"]): string[] => [
+    ...new Set(
+      AUTOMATION_FIELD_NAMES.map((name) => AUTOMATION_FIELDS[name])
+        .filter((f) => f.lane === lane && f.changed(desired, remote))
+        .map((f) => f.wire)
+    ),
+  ];
+  const versionBound = changedIn("version");
+  const changed: string[] = [...changedIn("row"), ...versionBound];
   if (reactionScriptDeclared) changed.push("reaction_script");
   if (changed.length === 0) {
     return {

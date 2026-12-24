@@ -7,7 +7,6 @@
  * reachable via `automations.manage({ action, ... })`.
  */
 
-import type { FlatActionInput } from "@lobu/core/contracts/tools/action-input";
 import type {
 	AutomationClaimNextWindowResult,
 	AutomationListDueResult,
@@ -20,17 +19,118 @@ import {
 	type ManageAutomationsArgs,
 	manageAutomations,
 } from "../../tools/admin/manage_automations";
-import type { AutomationEditField } from "../../tools/admin/manage_automations/edit-fields";
+import { AUTOMATION_EDIT_FIELDS } from "../../tools/admin/manage_automations/edit-fields";
 import { getAutomation } from "../../tools/get_automation";
 import type { ToolContext } from "../../tools/registry";
-import { createActionCaller, idArg } from "./action-call";
+import type { ActionFields } from "../../tools/validate-args";
+import { createActionCaller, idArg, type InputOfFields } from "./action-call";
 
 type AutomationId = string;
-/** The contract's fields one action reads; `R` names the ones it requires. */
-type Input<
-	K extends keyof ManageAutomationsArgs,
-	R extends K = never,
-> = FlatActionInput<ManageAutomationsArgs, K, R>;
+
+/**
+ * The fields each method reads. The contract is one flat object covering every
+ * action, so this is what types a method's input and prints its `search_sdk`
+ * signature.
+ *
+ * create: `slug` is the only hard requirement (`handleCreate`). The instruction
+ * requirement is satisfied by `prompt`, `skills`, OR `reaction_script`, and an
+ * event trigger with execution 'turn' may omit all three
+ * (`assertAutomationInstructions`), so none of them is required here.
+ *
+ * update, create_version: the tool refuses any field outside its own list.
+ */
+const FIELDS = {
+	list: {
+		required: [],
+		optional: [
+			"automation_id",
+			"entity_id",
+			"managed_agent_id",
+			"status",
+			"include_details",
+			"order_by",
+			"order_dir",
+			"run_status",
+			"limit",
+		],
+	},
+	list_due: { required: [], optional: ["limit"] },
+	create: {
+		required: ["slug"],
+		optional: [
+			"name",
+			"description",
+			"entity_id",
+			"prompt",
+			"skills",
+			"sources",
+			"triggers",
+			"outputs",
+			"reactions_guidance",
+			"reaction_script",
+			"managed_agent_id",
+			"device_worker_id",
+			"agent_kind",
+			"delivery_target",
+			"min_cooldown_seconds",
+			"execution_config",
+			"tags",
+		],
+	},
+	update: {
+		required: ["automation_id"],
+		optional: AUTOMATION_EDIT_FIELDS.update,
+	},
+	create_version: {
+		required: ["automation_id"],
+		optional: AUTOMATION_EDIT_FIELDS.create_version,
+	},
+	complete_window: {
+		required: ["automation_id", "run_id", "extracted_data"],
+		optional: [
+			"window_token",
+			"window_tokens",
+			"client_id",
+			"model",
+			"run_metadata",
+			"template_version_id",
+		],
+	},
+	claim_next_window: {
+		required: ["automation_id"],
+		optional: [
+			"lease_seconds",
+			"limit",
+			"run_id",
+			"before_occurred_at",
+			"before_id",
+			"source_name",
+			"source_cursor",
+		],
+	},
+	trigger: { required: ["automation_id"], optional: [] },
+	delete: { required: ["automation_ids"], optional: [] },
+	set_reaction_script: {
+		required: ["automation_id", "reaction_script"],
+		optional: [],
+	},
+	get_version_details: { required: ["automation_id"], optional: ["version"] },
+	get_component_reference: { required: [], optional: [] },
+	submit_feedback: {
+		required: ["automation_id", "run_id", "corrections"],
+		optional: [],
+	},
+	get_feedback: { required: ["automation_id"], optional: ["run_id", "limit"] },
+	create_from_version: {
+		required: ["version_id", "entity_ids"],
+		optional: ["name_pattern"],
+	},
+} as const satisfies Record<string, ActionFields<keyof ManageAutomationsArgs>>;
+
+type Input<Action extends keyof typeof FIELDS> = InputOfFields<
+	ManageAutomationsArgs,
+	(typeof FIELDS)[Action]
+>;
 
 export type AutomationListFilter = ListAutomationsArgs;
 
@@ -44,91 +144,16 @@ export type AutomationCreateResult =
 	| Extract<ManageAutomationsResult, { action: "create" }>
 	| (Omit<AutomationPendingApprovalResult, "action"> & { action: "create" });
 
-/**
- * `slug` is the only hard requirement (`handleCreate`). The instruction
- * requirement is satisfied by `prompt`, `skills`, OR `reaction_script`, and an
- * event trigger with execution 'turn' may omit all three
- * (`assertAutomationInstructions`) — so none of them is required here.
- */
-export type AutomationCreateInput = Input<
-	| "entity_id"
-	| "prompt"
-	| "skills"
-	| "sources"
-	| "triggers"
-	| "slug"
-	| "name"
-	| "description"
-	| "outputs"
-	| "reactions_guidance"
-	| "reaction_script"
-	| "managed_agent_id"
-	| "device_worker_id"
-	| "agent_kind"
-	| "delivery_target"
-	| "min_cooldown_seconds"
-	| "execution_config"
-	| "tags",
-	"slug"
->;
-
-/** Any other field is refused by the tool, so typed callers cannot send one either. */
-export type AutomationUpdateInput = Input<
-	"automation_id" | AutomationEditField<"update">,
-	"automation_id"
->;
-
-export type AutomationCompleteWindowInput = Input<
-	| "automation_id"
-	| "window_token"
-	| "window_tokens"
-	| "extracted_data"
-	| "client_id"
-	| "model"
-	| "run_id"
-	| "run_metadata"
-	| "template_version_id",
-	"automation_id" | "extracted_data" | "run_id"
->;
-
-export type AutomationListDueInput = Input<"limit">;
-
-export type AutomationClaimNextWindowInput = Input<
-	| "automation_id"
-	| "lease_seconds"
-	| "limit"
-	| "run_id"
-	| "before_occurred_at"
-	| "before_id"
-	| "source_name"
-	| "source_cursor",
-	"automation_id"
->;
-
-export type AutomationCreateVersionInput = Input<
-	"automation_id" | AutomationEditField<"create_version">,
-	"automation_id"
->;
-
-export type AutomationVersionDetailsInput = Input<
-	"automation_id" | "version",
-	"automation_id"
->;
-
-export type AutomationSubmitFeedbackInput = Input<
-	"automation_id" | "run_id" | "corrections",
-	"automation_id" | "run_id" | "corrections"
->;
-
-export type AutomationGetFeedbackInput = Input<
-	"automation_id" | "run_id" | "limit",
-	"automation_id"
->;
-
-export type AutomationCreateFromVersionInput = Input<
-	"version_id" | "entity_ids" | "name_pattern",
-	"version_id" | "entity_ids"
->;
+export type AutomationCreateInput = Input<"create">;
+export type AutomationUpdateInput = Input<"update">;
+export type AutomationCreateVersionInput = Input<"create_version">;
+export type AutomationCompleteWindowInput = Input<"complete_window">;
+export type AutomationListDueInput = Input<"list_due">;
+export type AutomationClaimNextWindowInput = Input<"claim_next_window">;
+export type AutomationVersionDetailsInput = Input<"get_version_details">;
+export type AutomationSubmitFeedbackInput = Input<"submit_feedback">;
+export type AutomationGetFeedbackInput = Input<"get_feedback">;
+export type AutomationCreateFromVersionInput = Input<"create_from_version">;
 
 /** The get_automation fields an SDK caller may pass; the tool schema owns their bounds. */
 export type AutomationGetInput = Pick<
@@ -179,7 +204,16 @@ export function buildAutomationsNamespace(
 	ctx: ToolContext,
 	env: Env,
 ): AutomationsNamespace {
-	const { manage, method } = createActionCaller(manageAutomations, env, ctx, "automations");
+	const { manage, method: actionMethod } = createActionCaller(
+		manageAutomations,
+		env,
+		ctx,
+		"automations",
+	);
+	const method = (
+		action: keyof typeof FIELDS,
+		mapArgs?: (...args: any[]) => object,
+	) => actionMethod(action, { mapArgs, fields: FIELDS[action] });
 
 	return {
 		manage,
@@ -196,7 +230,7 @@ export function buildAutomationsNamespace(
 		trigger: method("trigger"),
 		delete: method("delete"),
 		setReactionScript: method("set_reaction_script"),
-		getVersions: method("get_versions", {
+		getVersions: actionMethod("get_versions", {
 			mapArgs: (automation_id) => ({
 				automation_id: idArg(
 					"automations.getVersions",
@@ -206,9 +240,7 @@ export function buildAutomationsNamespace(
 				),
 			}),
 		}),
-		getVersionDetails: method("get_version_details", {
-			mapArgs: normalizeVersionDetailsInput,
-		}),
+		getVersionDetails: method("get_version_details", normalizeVersionDetailsInput),
 		getComponentReference: method("get_component_reference"),
 		submitFeedback: method("submit_feedback"),
 		getFeedback: method("get_feedback"),

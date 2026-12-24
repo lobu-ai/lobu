@@ -25,7 +25,7 @@ import { isPublicReader } from "../../../access-control";
 import type { ConnectorPolicyPrincipal } from "../../../../authz/connector-policy";
 import { resolvePolicyPrincipal } from "../../../../authz/policy-principal";
 import { compileRunConnectionVisibility } from "../../../../authz/connection-visibility";
-import { authzScopeFromToolContext } from "../../../../authz/scope";
+import { eventReadScopeFromToolContext } from "../../../../authz/event-read-scope";
 import { listOrgActivity } from "../activity-feed";
 import { ENTITY_CHANGE_ACTION_KEYS } from "../../run-decider";
 import {
@@ -128,10 +128,9 @@ function publicRunRecord(
  * so `total` cannot leak hidden runs) and get_run (a hidden run reads as a
  * missing one). The fragment embeds only server-derived values, escaped.
  */
-function runVisibility(sql: ReturnType<typeof getDb>, ctx: ToolContext) {
-  return sql.unsafe(
-    compileRunConnectionVisibility(authzScopeFromToolContext(ctx), "r"),
-  );
+async function runVisibilitySql(sql: ReturnType<typeof getDb>, ctx: ToolContext): Promise<string> {
+  const read = await eventReadScopeFromToolContext(sql, ctx);
+  return compileRunConnectionVisibility(read.scope, "r", read.restrictions);
 }
 
 /**
@@ -198,7 +197,7 @@ export async function handleListRuns(
   const sql = getDb();
 
   // Shared WHERE fragment so the count and page queries can't drift apart.
-  let where = sql`r.organization_id = ${ctx.organizationId} ${runVisibility(sql, ctx)}`;
+  let where = sql`r.organization_id = ${ctx.organizationId} ${sql.unsafe(await runVisibilitySql(sql, ctx))}`;
   if (args.run_types && args.run_types.length > 0) {
     // fetch_types:false means JS arrays aren't auto-serialized — use the
     // PG array-literal helpers (see db/client.ts).
@@ -358,7 +357,7 @@ export async function handleGetRun(
     WHERE r.id = ${args.run_id}
       AND r.organization_id = ${ctx.organizationId}
       AND r.run_type <> ALL(${pgTextArray([...LIST_RUNS_DEFAULT_EXCLUDED_RUN_TYPES])}::text[])
-      ${runVisibility(sql, ctx)}
+      ${sql.unsafe(await runVisibilitySql(sql, ctx))}
     LIMIT 1
   `;
 	if (rows.length === 0) return withFailureCode({ error: "Run not found" }, "NOT_FOUND");

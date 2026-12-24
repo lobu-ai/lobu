@@ -44,6 +44,7 @@ import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
+  createAutomationResultRun,
   createTestAgent,
   createTestConnection,
   createTestEntity,
@@ -562,9 +563,28 @@ describe("automation-mode unprocessed_ranges arrival bound", () => {
       sources: [{ name: "content", query: "@feed:default" }],
     })) as { automation_id: string };
     automationId = created.automation_id;
+
+    // Another workspace's fresh event tags this entity, and an old run links it.
+    const otherOrg = await createTestOrganization({ name: "Ranges Other Org" });
+    const foreign = await createTestEvent({
+      entity_id: entityId,
+      organization_id: otherOrg.id,
+      content: "foreign row",
+      created_at: new Date(now - DAY_MS),
+    });
+    const runId = await createAutomationResultRun({
+      automationId: Number(automationId),
+      organizationId: org.id,
+      windowStart: new Date(now - 2 * DAY_MS),
+      windowEnd: new Date(now),
+    });
+    await getTestDb()`
+      INSERT INTO automation_run_events (run_id, event_id, automation_id)
+      VALUES (${runId}, ${foreign.id}, ${Number(automationId)})
+    `;
   });
 
-  it("excludes arrivals older than the horizon and buckets by created_at", async () => {
+  it("excludes other workspaces and arrivals older than the horizon and buckets by created_at", async () => {
     const result = (await owner.knowledge.read({
       automation_id: automationId,
     })) as {
@@ -577,7 +597,7 @@ describe("automation-mode unprocessed_ranges arrival bound", () => {
     };
     const ranges = result.unprocessed_ranges ?? [];
     const total = ranges.reduce((sum, r) => sum + r.total_content, 0);
-    // Three events seeded, but only two arrived inside the horizon: the
+    // Three own events seeded, but only two arrived inside the horizon: the
     // 100-day-old arrival is excluded, while the backfill (occurred 200
     // days ago, stored 5 days ago) counts via its created_at arrival.
     // Bucketing by occurred_at would have dropped the backfill instead.

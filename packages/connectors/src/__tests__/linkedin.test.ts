@@ -3618,7 +3618,7 @@ describe("prepare_comment helpers", () => {
     expect(action?.inputSchema?.properties).not.toHaveProperty(
       "browser_connection_id"
     );
-    expect(c.definition.version).toBe("3.29.1");
+    expect(c.definition.version).toBe("3.29.2");
     expect(String(action?.description ?? "")).toMatch(
       /NEVER opens a tab or submits/i
     );
@@ -3758,8 +3758,10 @@ describe("prepare_comment helpers", () => {
   });
 
   test("verifyLinkedInStagedComment reports a page throw while scraping as the reason", async () => {
+    const log: string[] = [];
     const dispatcher = {
       dispatch: async (key: string, input: Record<string, unknown>) => {
+        log.push(key);
         if (key === "navigate") {
           return {
             tab_id: 3,
@@ -3782,6 +3784,30 @@ describe("prepare_comment helpers", () => {
     expect(result.verified).toBe(false);
     expect(result.reason).toBe("TypeError: synthetic scrape failure");
     expect(result.comments_scanned).toBe(0);
+    expect(log.at(-1)).toBe("close_tab");
+  });
+
+  test("verifyLinkedInStagedComment leaves no tab behind when LinkedIn is signed out", async () => {
+    const closed: unknown[] = [];
+    const dispatcher = {
+      dispatch: async (key: string, input: Record<string, unknown>) => {
+        if (key === "navigate") {
+          return { tab_id: 3, current_url: "https://www.linkedin.com/authwall" };
+        }
+        if (key === "close_tab") closed.push(input.tab_id);
+        return {};
+      },
+    };
+    for (const focus of [false, true]) {
+      await expect(
+        verifyLinkedInStagedComment(dispatcher, {
+          postUrl: "7312345678901234567",
+          body: "the staged draft",
+          focus,
+        })
+      ).rejects.toMatchObject({ code: "AUTH_MISSING" });
+    }
+    expect(closed).toEqual([3, 3]);
   });
 
   test("prepareLinkedInComment stages via evaluate (primary) and never clicks Post", async () => {
@@ -3887,17 +3913,16 @@ describe("prepare_comment helpers", () => {
         throw new Error(`unexpected ${key}`);
       },
     };
-    const result = await new LinkedInConnector().execute({
+    const run = new LinkedInConnector().execute({
       actionKey: "prepare_comment",
       input: { activity_id: "7312345678901234567", body: "x" },
       credentials: null,
       config: {},
       browser: dispatcher,
     });
-    expect(result).toMatchObject({
-      success: false,
-      error: expect.stringMatching(/Not logged into LinkedIn/),
-      error_code: "AUTH_MISSING",
+    await expect(run).rejects.toMatchObject({
+      message: expect.stringMatching(/Not logged into LinkedIn/),
+      code: "AUTH_MISSING",
     });
   });
 

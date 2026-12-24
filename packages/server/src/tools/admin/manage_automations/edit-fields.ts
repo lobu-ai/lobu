@@ -8,7 +8,7 @@ import { ToolUserError } from '../../../utils/errors';
  * {@link AutomationEditArgs}, so a handler cannot read a field missing here, and
  * the ClientSDK inputs derive from the same lists.
  */
-const AUTOMATION_EDIT_FIELDS = {
+export const AUTOMATION_EDIT_FIELDS = {
   // schedule/timezone are projections of triggers (resolveAutomationTriggerWrite);
   // patch them only via triggers, not as direct writable fields.
   update: [

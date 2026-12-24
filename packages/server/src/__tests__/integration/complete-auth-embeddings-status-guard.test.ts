@@ -402,6 +402,58 @@ describe('completeEmbeddings status guard (late-completion-after-timeout)', () =
     expect(embRows.length).toBe(1);
     expect(embRows[0].embedding_model).toBe('test-model');
   });
+
+  it('completes a run whose report was re-sent while the first was still writing', async () => {
+    const org = await createTestOrganization();
+    const eventId = await insertEvent(org.id);
+    const sql = getTestDb();
+    const [run] = (await sql`
+      INSERT INTO runs
+        (organization_id, run_type, status, claimed_by, claimed_at, created_at)
+      VALUES
+        (${org.id}, 'embed_backfill', 'running', ${WORKER_ID}, NOW(), NOW())
+      RETURNING id
+    `) as Array<{ id: number }>;
+    const report = () => mockWorkerCtx({
+      run_id: run.id,
+      worker_id: WORKER_ID,
+      embeddings: Array.from({ length: 20 }, (_, chunk) => ({
+        event_id: eventId,
+        chunk_index: chunk,
+        embedding: Array.from({ length: 768 }, () => 0.3),
+        embedding_model: 'test-model',
+      })),
+    });
+    const first = report();
+    const second = report();
+
+    // Hold the event until both reports wait on it, so they write together.
+    let writes: Promise<unknown> = Promise.resolve();
+    await sql.begin(async (tx) => {
+      await tx`SELECT id FROM events WHERE id = ${eventId} FOR UPDATE`;
+      writes = Promise.all([completeEmbeddings(first.ctx), completeEmbeddings(second.ctx)]);
+      await expect.poll(async () => {
+        const [row] = await sql<{ count: number }>`
+          SELECT count(*)::int AS count
+          FROM pg_stat_activity
+          WHERE datname = current_database()
+            AND wait_event_type = 'Lock'
+            AND query ILIKE '%superseded_by IS NULL%'
+        `;
+        return row?.count;
+      }, { timeout: 10_000 }).toBe(2);
+    });
+    await writes;
+
+    expect(first.result().body).toEqual({ success: true, updated: 1, failed: 0 });
+    expect(second.result().body).toEqual({ success: true, updated: 1, failed: 0 });
+    const [runAfter] = await sql<{ status: string; error_message: string | null }>`
+      SELECT status, error_message FROM runs WHERE id = ${run.id}
+    `;
+    expect(runAfter).toEqual({ status: 'completed', error_message: null });
+    const chunks = await sql`SELECT chunk_index FROM event_embeddings WHERE event_id = ${eventId}`;
+    expect(chunks).toHaveLength(20);
+  });
 });
 
 describe('completeAuthRun feed reactivation', () => {

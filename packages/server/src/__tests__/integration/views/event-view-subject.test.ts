@@ -203,13 +203,13 @@ describe('resolveEventViewSubject fast mismatch probe', () => {
   });
 
   it.each([
-    { memberRole: 'member' as const, metadata: { _lobu_workspace_audit: true } },
-    { memberRole: null, metadata: { notification_type: 'test-notification' } },
-  ])('withholds excluded metadata $metadata from role $memberRole', async ({ memberRole, metadata }) => {
+    { memberRole: 'member' as const, semantic_type: 'change', metadata: { _lobu_workspace_audit: true } },
+    { memberRole: null, semantic_type: 'note', metadata: { notification_type: 'test-notification' } },
+  ])('withholds excluded metadata $metadata from role $memberRole', async ({ memberRole, semantic_type, metadata }) => {
     const { view, ctx } = await setupKind('mismatch');
     const hidden = await fixtures.createTestEvent({
       organization_id: ctx.organizationId,
-      semantic_type: 'note',
+      semantic_type,
       content: 'Excluded event',
       metadata,
     });

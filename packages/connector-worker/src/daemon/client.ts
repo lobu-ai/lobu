@@ -83,6 +83,21 @@ export interface ExecutorClient {
   ): Promise<void>;
 }
 
+/** The calls that end a run. Only `terminal-delivery.ts` sends them. */
+type TerminalReport =
+  | 'complete'
+  | 'completeAction'
+  | 'completeEmbeddings'
+  | 'completeAuth'
+  | 'completeAutomation'
+  | 'completeAgentTurn';
+
+/**
+ * The client a run's executor receives: everything but the terminal reports, so
+ * a lane cannot end its run with a single send that a gateway restart would lose.
+ */
+export type LaneClient = Omit<ExecutorClient, TerminalReport>;
+
 // ============================================
 // Types
 // ============================================

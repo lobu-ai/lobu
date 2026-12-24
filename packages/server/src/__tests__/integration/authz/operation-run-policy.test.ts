@@ -365,6 +365,27 @@ describe('operation policy at durable dispatch', () => {
     expect(row).toMatchObject({status:'pending',approval_status:'approved',claimed_by:null});
     expect(row.run_metadata).not.toHaveProperty('error_code');
   },15_000);
+  it('counts a call once when the poll that claimed it is lost and a later poll claims it again',async()=>{
+    const budget_id=crypto.randomUUID();
+    // One call is the whole limit, so counting the same call twice would refuse it.
+    const [p]=await sql`INSERT INTO write_approval_policies(organization_id,resource_class,kind,hook,condition)
+      VALUES(${organizationId},'connector_action','guardrail','operation_quota',${sql.json([{budget_id,
+        targets:[{operation_key:qualifiedOperationKey(connectorKey,'perform')}],per:'pooled',max_calls:1,
+        window:{kind:'fixed',seconds:900},keep_call_history:false}])}) RETURNING id`;
+    await sql`INSERT INTO write_policy_action_effects(policy_id,action,effect) VALUES(${p.id},'execute','deny')`;
+    const app=new Hono<{ Bindings: Env }>();
+    app.use('*',async(c,next)=>{c.set('workerAuthMode','trusted');c.set('workerUserId',null);c.set('workerOrgIds',null);await next();});
+    app.post('/poll',pollWorkerJob);
+    const poll=async(signal?:AbortSignal)=>(await app.request('/poll',{method:'POST',signal,headers:{'content-type':'application/json'},
+      body:JSON.stringify({worker_id:'policy-lost-worker',capabilities:{},wait_seconds:0})},{} as Env)).json();
+    const used=()=>sql`SELECT count FROM rate_limits WHERE key LIKE ${'%'+budget_id+'%"used"%'}`;
+    const queued=await run({approval:'approved'});
+    await poll(AbortSignal.abort());
+    expect(await state(queued)).toMatchObject({status:'pending',approval_status:'approved',claimed_by:null});
+    expect(await used()).toEqual([{count:1}]);
+    expect(await poll()).toMatchObject({run_id:queued});
+    expect(await used()).toEqual([{count:1}]);
+  });
   it('evaluates a custom usage limit outside the claim, and sends a claim with a stale result back',async()=>{
     const budget_id=crypto.randomUUID();
     const source='export default ({ call, config }) => call.input.mode === "bulk" ? { key: "bulk", max: config.max, window: { seconds: 3600 } } : null;';

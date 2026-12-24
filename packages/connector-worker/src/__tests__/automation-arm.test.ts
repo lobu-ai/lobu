@@ -414,7 +414,9 @@ describe('deliverExitReport (delivery retry + classification)', () => {
       const report = await deliverExitReport(client, 7, okResult(), 3);
       expect(report).toEqual(lastResponse instanceof Error ? null : lastResponse);
       expect(calls).toEqual([3, 3, 3, 3, 3, 3]);
-      expect(delays).toEqual([2000, 4000, 8000, 16000, 32000]);
+      // The rest are each attempt's own timeout.
+      const pauses = [2000, 4000, 8000, 16000, 32000];
+      expect(delays.filter((delay) => pauses.includes(delay))).toEqual(pauses);
     } finally {
       timer.mockRestore();
     }
