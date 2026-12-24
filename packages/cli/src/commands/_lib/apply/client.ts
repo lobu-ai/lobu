@@ -200,6 +200,8 @@ export interface RemoteAutomation {
   goal_id?: number | null;
   agent_kind?: ManageAutomationsArgs["agent_kind"];
   execution_config?: LegacyAutomationExecutionConfig | null;
+  /** Read for the `init --from-org` notice; config has no field for it. */
+  delivery_target?: ManageAutomationsArgs["delivery_target"];
   min_cooldown_seconds?: number | null;
   tags?: string[] | null;
   sources?: AutomationSource[] | null;

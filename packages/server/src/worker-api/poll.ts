@@ -95,6 +95,7 @@ import {
   runScopedBrowserActionContext,
   trustedChromeActionInput,
 } from './browser-action-context';
+import { recordOperationFailure } from '../runs/operation-failure';
 import { GATEWAY_INLINE_OWNER_PREFIX, runClaimFence, runLeaseFence } from '../runs/run-lease';
 import { isShuttingDown } from '../lifecycle-state';
 import { notifyWorkerWork, waitForWorkerWork } from '../runs/worker-wakeup';
@@ -195,6 +196,7 @@ export async function failClaimedWorkerRun(params: {
   const sql = getDb();
   let delivered = false;
   let recordedFeedFailure: RecordedFeedSyncFailure | null = null;
+  const operationFailures: Parameters<typeof recordOperationFailure>[0][] = [];
   const transitioned = await sql.begin(async (tx) => {
     const nativeRun = await lockAgentTurnRun(tx, params.runId, true);
     const rows = await tx<{
@@ -207,6 +209,8 @@ export async function failClaimedWorkerRun(params: {
       automation_id: string | number | null;
       dispatch_source: string | null;
       executor_kind: string | null;
+      connector_key: string | null;
+      parent_run_id: number | null;
     }>`
       UPDATE runs
       SET status = ${nativeRun?.run_metadata?.cancel_requested_at ? 'cancelled' : 'failed'},
@@ -218,7 +222,8 @@ export async function failClaimedWorkerRun(params: {
         ${runLeaseFence(tx, params.workerId)}
       RETURNING organization_id, run_type, approval_status, action_key, feed_id, dry_run,
                 automation_id, approved_input->>'dispatch_source' AS dispatch_source,
-                approved_input->'executor'->>'kind' AS executor_kind
+                approved_input->'executor'->>'kind' AS executor_kind,
+                connector_key, parent_run_id
     `;
     if (rows.length === 0) return false;
 
@@ -269,9 +274,21 @@ export async function failClaimedWorkerRun(params: {
         );
       }
     }
+    if (row.run_type === 'action' && row.connector_key && row.action_key) {
+      operationFailures.push({
+        runId: params.runId,
+        organizationId: row.organization_id,
+        connectorKey: row.connector_key,
+        operationKey: row.action_key,
+        errorMessage: params.errorMessage,
+        parentRunId: row.parent_run_id,
+      });
+    }
     return true;
   });
   if (delivered) await notifyThreadResponse();
+  // The waiting caller is handed this failure's fingerprint to cite.
+  for (const failure of operationFailures) recordOperationFailure(failure);
   await announceFeedAutoPause(recordedFeedFailure);
   return transitioned;
 }
