@@ -198,23 +198,35 @@ test("a box that never opens is given up on within a minute, with the draft show
   ).toContain("A draft");
 });
 
-test("fills the plain box of Reddit's phone layout, which ignores a paste", async () => {
-  const page = thread(
-    `<comment-composer-host post-id="t3_abc123"><shreddit-simple-composer></shreddit-simple-composer></comment-composer-host>`
-  );
-  const phoneBox: any = page.document.querySelector("shreddit-simple-composer");
-  const editor = page.document.createElement("div");
+/** Reddit's phone layout: a plain box that ignores a paste, text in `value`. */
+function addPhoneBox({ document }: ReturnType<typeof thread>) {
+  const phoneBox: any = document.createElement("shreddit-simple-composer");
+  const editor = document.createElement("div");
   editor.setAttribute("contenteditable", "true");
   phoneBox.attachShadow({ mode: "open" }).append(editor);
   Object.defineProperty(phoneBox, "value", { get: () => editor.textContent });
-  page.document.execCommand = ((_c: string, _s: boolean, text: string) => {
+  document.execCommand = ((_c: string, _s: boolean, text: string) => {
     editor.textContent += text;
     return true;
   }) as any;
+  document.querySelector("comment-composer-host")!.append(phoneBox);
+  return { phoneBox, editor };
+}
+
+test("fills the plain box of Reddit's phone layout, which ignores a paste", async () => {
+  const page = thread(
+    `<main><shreddit-async-loader><comment-composer-host post-id="t3_abc123"></comment-composer-host></shreddit-async-loader></main>`
+  );
+  const { phoneBox, editor } = addPhoneBox(page);
   const body = "First point\n\nSecond point";
   const filled = { success: true, output: { submitted: false, staged_text: body } };
   expect(await page.prepare({ url: threadUrl, body })).toMatchObject(filled);
   expect(phoneBox.value).toBe(body);
+  // The note sits right above the box, not at the end of the page.
+  expect(
+    page.document.getElementById("lobu-handoff-banner")?.nextElementSibling
+      ?.localName
+  ).toBe("shreddit-async-loader");
   // The same draft again changes nothing; other text in the box is left alone.
   expect(await page.prepare({ url: threadUrl, body })).toMatchObject(filled);
   editor.textContent = "The user's own words";
@@ -223,6 +235,29 @@ test("fills the plain box of Reddit's phone layout, which ignores a paste", asyn
   );
   expect(phoneBox.value).toBe("The user's own words");
   expect(page.clicks).toEqual([]);
+});
+
+test("with both boxes on the page, fills the one that is showing", async () => {
+  const body = "First point\n\nSecond point";
+  const filled = { output: { staged_text: body } };
+
+  const phone = thread(box(""));
+  const shown = addPhoneBox(phone);
+  expect(await phone.prepare({ url: threadUrl, body })).toMatchObject(filled);
+  expect(shown.phoneBox.value).toBe(body);
+  expect(phone.lines("shreddit-composer")).toEqual([""]);
+
+  const full = thread(box(""));
+  const hidden = addPhoneBox(full);
+  hidden.phoneBox.setAttribute("hidden", "");
+  hidden.editor.getClientRects = () => [] as any;
+  expect(await full.prepare({ url: threadUrl, body })).toMatchObject(filled);
+  expect(hidden.phoneBox.value).toBe("");
+  expect(full.lines("shreddit-composer")).toEqual([
+    "First point",
+    "",
+    "Second point",
+  ]);
 });
 
 test("a thread with no comment box, or a missing comment, is reported", async () => {
