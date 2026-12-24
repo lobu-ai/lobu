@@ -135,6 +135,8 @@ describe("check-exposed-surface-naming", () => {
     create(
       APPKIT_BEHAVIOR_PROBE_FILE,
       "panel.collectionBehavior = NSWindow.CollectionBehavior.stationary\n" +
+        "web.scrollView.contentInsetAdjustmentBehavior = .never\n" +
+        "form.scrollBounceBehavior(.basedOnSize)\n" +
         "panel.animationBehavior = .none\n"
     );
     expect(runGuard()).toBe(0);
