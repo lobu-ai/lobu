@@ -23,6 +23,7 @@ import type { Env } from "../../../index";
 import type { AuthContext } from "../../../tools/execute";
 import { executeTool } from "../../../tools/execute";
 import { initWorkspaceProvider } from "../../../workspace";
+import { expectHeldWithItsNotification } from "../../setup/held-approval";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	createTestAgent,
@@ -513,6 +514,30 @@ describe("manage_automations — builder gate e2e", () => {
 				AND semantic_type = 'operation' AND interaction_type = 'approval'
 		`;
 		expect(eventRows[0]?.interaction_status).toBe("rejected");
+	});
+
+	it("the proposing agent, and no other agent, can withdraw its held change", async () => {
+		const pending = (await executeTool(
+			"manage_automations",
+			{ action: "create", slug: "withdrawn-automation", prompt: "Track.", managed_agent_id: agentId },
+			TEST_ENV,
+			agentCtx
+		)) as PendingApproval;
+		expect(pending.status).toBe("pending_approval");
+		const cancelAs = (ctx: AuthContext) =>
+			executeTool("manage_operations", { action: "cancel", run_id: pending.run_id }, TEST_ENV, ctx);
+		expect(await cancelAs({ ...agentCtx, agentId: otherAgentId })).toHaveProperty("error");
+		expect(await cancelAs(agentCtx)).toMatchObject({ action: "cancel", cancelled: true });
+		const [run] = await getTestDb()`
+			SELECT status, approval_status FROM runs WHERE id = ${pending.run_id} AND organization_id = ${orgId}
+		`;
+		expect(run).toEqual({ status: "cancelled", approval_status: "withdrawn" });
+	});
+
+	it("holds a change only together with its approval notification", async () => {
+		await expectHeldWithItsNotification(orgId, () =>
+			executeTool("manage_automations", { action: "create", slug: "noticed-automation", prompt: "Track.", managed_agent_id: agentId }, TEST_ENV, agentCtx),
+		);
 	});
 
 	it("foreign-owner create still 403s and does not queue a pending run", async () => {
