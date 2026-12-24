@@ -167,8 +167,9 @@ Verify the setup end to end before telling the user it worked:
    token authorized against \`${baseUrl}/mcp/<workspace-slug>\` (or a
    workspace subdomain) is bound to that workspace; call
    \`client.connections.list()\` directly as above, and do not call
-   \`client.org\` — it is rejected on a scoped token. A token authorized
-   against the bare \`${baseUrl}/mcp\` with one granted workspace also runs
+   \`client.org\` — it is rejected on a scoped token. The same holds when you
+   call \`/mcp/<workspace-slug>\` with a bare \`/mcp\` token. A token authorized
+   against the bare \`${baseUrl}/mcp\` and used there with one granted workspace also runs
    there directly; with several granted workspaces it must select one first:
    \`const ws = await client.org('<granted-workspace-slug>')\`, then
    \`ws.connections.list()\`. \`initialize\`'s instructions list the
