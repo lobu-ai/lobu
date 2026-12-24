@@ -2627,7 +2627,6 @@ export async function handleDelete(
       .map((row) => Number(row.entity_id))
       .filter((value) => Number.isFinite(value));
     const connectionFields = {
-      action: "connection_deleted",
       connection_id: args.connection_id,
       connector_key: tombstoned[0].connector_key,
       slug: tombstoned[0].slug,
@@ -2656,7 +2655,7 @@ export async function handleDelete(
     op: 'deleted',
     title: `Connection deleted: ${connName}`,
     content: `Connection "${connName}" (id: ${args.connection_id}, connector: ${conn.connector_key}) was deleted.`,
-    metadata: deleted.connectionFields,
+    metadata: { action: "connection_deleted", ...deleted.connectionFields },
     createdBy: ctx.userId ?? null,
     clientId: eventClientId(ctx),
   });
