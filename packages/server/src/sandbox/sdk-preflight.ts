@@ -1,6 +1,6 @@
 import type { MethodAccess } from "./method-metadata";
 import { METHOD_METADATA, requiredSdkAccess } from "./method-metadata";
-import { getArgsValidator } from "../tools/validate-args";
+import { getArgsValidator, type InputFields } from "../tools/validate-args";
 
 export interface SdkPreflightResult {
 	args: unknown[];
@@ -13,6 +13,12 @@ export type SdkPreflight = (
 ) => SdkPreflightResult | Promise<SdkPreflightResult>;
 
 const SDK_PREFLIGHT = Symbol("lobu.sdk-preflight");
+const SDK_INPUT = Symbol("lobu.sdk-input");
+
+interface SdkInput {
+	path: string;
+	fields: () => InputFields | undefined;
+}
 
 interface ValidatedSdkMethodOptions<TArgs extends unknown[]> {
 	path: string;
@@ -20,6 +26,8 @@ interface ValidatedSdkMethodOptions<TArgs extends unknown[]> {
 	projectArgs?: (validated: unknown) => unknown[];
 	rewriteError?: (error: unknown) => unknown;
 	transformResult?: (result: unknown) => unknown;
+	/** The object this method takes; omit it when the arguments are not one object. */
+	inputFields?: () => InputFields | undefined;
 }
 
 /**
@@ -75,7 +83,27 @@ export function createValidatedSdkMethod<
 		value: preflight,
 		enumerable: false,
 	});
-	return method;
+	return options.inputFields
+		? withSdkInput(options.path, options.inputFields, method)
+		: method;
+}
+
+/** Attach the schema fields `search_sdk` prints as the method's signature. */
+export function withSdkInput<T extends (...args: any[]) => unknown>(
+	path: string,
+	fields: SdkInput["fields"],
+	method: T,
+): T {
+	return Object.defineProperty(method, SDK_INPUT, {
+		value: { path, fields } satisfies SdkInput,
+		enumerable: false,
+	});
+}
+
+export function getSdkInput(value: unknown): SdkInput | undefined {
+	return typeof value === "function"
+		? (value as unknown as Record<symbol, SdkInput | undefined>)[SDK_INPUT]
+		: undefined;
 }
 
 export function getSdkPreflight(value: unknown): SdkPreflight | undefined {

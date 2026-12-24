@@ -24,6 +24,7 @@ import {
   type SyncResult,
 } from '@lobu/connector-sdk';
 import addFormats from 'ajv-formats';
+import { refusalResult } from './action-refusal.js';
 import { prepareRedditComment, REDDIT_ORIGIN } from './reddit-drafts.js';
 import {
   boundedReplyTree,
@@ -180,7 +181,7 @@ export default class RedditConnector extends ConnectorRuntime {
     name: 'Reddit',
     description:
       "Fetches posts and comments from Reddit subreddits or search queries, the connected user's home feed, and inbox notification references. Prepares comments in the paired Lobu Chrome extension for the user to submit.",
-    version: '1.7.0',
+    version: '1.7.1',
     faviconDomain: 'reddit.com',
     browser: {
       authMethods: ['browser'],
@@ -1162,7 +1163,7 @@ export default class RedditConnector extends ConnectorRuntime {
   // execute
   // -------------------------------------------------------------------------
   async execute(ctx: ActionContext): Promise<ActionResult> {
-    if (ctx.actionKey === 'prepare_comment') return prepareRedditComment(ctx);
+    if (ctx.actionKey === 'prepare_comment') return prepareRedditComment(ctx).catch(refusalResult);
     return { success: false, error: `Unknown action: ${ctx.actionKey}` };
   }
 

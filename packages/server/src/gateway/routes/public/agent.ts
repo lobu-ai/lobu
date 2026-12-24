@@ -14,7 +14,11 @@ import {
 import { type Context, Hono } from "hono";
 import { basePath } from "hono/route";
 import { streamSSE } from "hono/streaming";
-import { bindRequestAbortToStream } from "../../../events/sse-abort-bridge.js";
+import {
+  bindRequestAbortToStream,
+  onEventStreamsEnd,
+} from "../../../events/sse-abort-bridge.js";
+import { eventStreamsEndSignal } from "../../../lifecycle-state.js";
 import { isAdminOrOwnerRole } from "../../../tools/access-control.js";
 import { resolveRunInitiator } from "../../../tools/initiator.js";
 import {
@@ -1243,8 +1247,9 @@ export function createAgentApi(config: AgentApiConfig): Hono {
 
     return streamSSE(c, async (stream) => {
       // If the client already aborted between handler invocation and stream
-      // body execution, bail out before registering anything.
-      if (requestSignal?.aborted) {
+      // body execution, or the server stopped listening, bail out before
+      // registering anything.
+      if (requestSignal?.aborted || eventStreamsEndSignal().aborted) {
         return;
       }
 
@@ -1268,6 +1273,10 @@ export function createAgentApi(config: AgentApiConfig): Hono {
 
       stream.onAbort(cleanup);
       const detachAbortBridge = bindRequestAbortToStream(requestSignal, stream);
+      const detachStreamsEnd = onEventStreamsEnd(() => {
+        cleanup();
+        void stream.close();
+      });
 
       // Snapshot the backlog BEFORE registering, with no await in between so the
       // two run atomically on the single-threaded event loop. Otherwise a
@@ -1324,6 +1333,7 @@ export function createAgentApi(config: AgentApiConfig): Hono {
         }
       } finally {
         detachAbortBridge();
+        detachStreamsEnd();
         cleanup();
       }
     });
