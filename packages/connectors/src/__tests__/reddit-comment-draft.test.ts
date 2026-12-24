@@ -167,18 +167,17 @@ test("a reply waits for the user to return to its tab", async () => {
   expect(page.lines('[parent-id="t1_def456"]')).toEqual(["Thanks"]);
 
   const away = background(600_000);
-  expect(await away.prepare({ url: replyUrl, body: "Thanks" })).toMatchObject({
-    success: false,
-    error: expect.stringContaining("in front"),
-  });
+  await expect(away.prepare({ url: replyUrl, body: "Thanks" })).rejects.toThrow(
+    "in front"
+  );
   expect(away.elapsed()).toBeLessThan(80_000);
 });
 
 test("text already in the box is left alone", async () => {
   const page = thread(box("", "My own words"));
-  expect(await page.prepare({ url: threadUrl, body: "A draft" })).toMatchObject(
-    { success: false, error: expect.stringContaining("already has text") }
-  );
+  await expect(
+    page.prepare({ url: threadUrl, body: "A draft" })
+  ).rejects.toThrow("already has text");
   expect(page.lines("comment-composer-host")).toEqual(["My own words"]);
   // The draft is still on the page, for the user to copy.
   expect(
@@ -190,9 +189,9 @@ test("a box that never opens is given up on within a minute, with the draft show
   const page = thread(box(""));
   page.document.querySelector<HTMLElement>("comment-composer-host")!.focus =
     () => {};
-  expect(await page.prepare({ url: threadUrl, body: "A draft" })).toMatchObject(
-    { success: false, error: expect.stringContaining("did not open") }
-  );
+  await expect(
+    page.prepare({ url: threadUrl, body: "A draft" })
+  ).rejects.toThrow("did not open");
   expect(page.elapsed()).toBeLessThan(60_000);
   expect(
     page.document.getElementById("lobu-handoff-banner")?.textContent
@@ -200,14 +199,13 @@ test("a box that never opens is given up on within a minute, with the draft show
 });
 
 test("a thread with no comment box, or a missing comment, is reported", async () => {
-  expect(
-    await thread("<main></main>").prepare({ url: threadUrl, body: "A draft" })
-  ).toMatchObject({ success: false, error: expect.stringContaining("locked") });
+  await expect(
+    thread("<main></main>").prepare({ url: threadUrl, body: "A draft" })
+  ).rejects.toThrow("locked");
   const page = thread(box(""));
-  expect(await page.prepare({ url: replyUrl, body: "A draft" })).toMatchObject({
-    success: false,
-    error: expect.stringContaining("deleted"),
-  });
+  await expect(
+    page.prepare({ url: replyUrl, body: "A draft" })
+  ).rejects.toThrow("deleted");
   expect(page.clicks).toEqual([]);
 });
 
@@ -223,6 +221,7 @@ test("a link the opened page could not match is refused before any browser step"
     const page = thread(box(""));
     expect(await page.prepare({ url, body: "A draft" })).toMatchObject({
       success: false,
+      error_code: "VALIDATION",
     });
     expect(page.visited).toEqual([]);
   }
