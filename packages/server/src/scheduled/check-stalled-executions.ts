@@ -30,6 +30,10 @@ import { sweepAbandonedDeviceQueryResults } from '../lib/device-query-result';
  *    handled by the durable terminal-event resolution (run-completion.ts)
  *    + the dedicated `sweepStaleAutomationRuns` / `resetOrphanedAutomationRuns`
  *    helpers in automations/automation.ts.
+ *  - `internal` rows a human APPROVED (agent, Automation and question
+ *    proposals) — applied by the approving request itself under a
+ *    `gateway-inline-*` lease with the same heartbeat contract. If that
+ *    gateway dies, the approved-run lane below settles them.
  *  - lobu-queue lanes (`chat_message`, `schedule`, `agent_run`, `internal`,
  *    `task`) — claimed by RunsQueue with its own per-claim heartbeat on
  *    `claimed_at` and own 5-min stale sweep. Not touched here.
@@ -60,11 +64,13 @@ import { type DbClient, getDb, pgBigintArray } from '../db/client';
 import { incrementCounter } from '../gateway/metrics/prometheus';
 import type { Env } from '../index';
 import { delegatedBrowserAffinitySql } from '../utils/connector-execution-placement';
+import { queueApprovalNotificationCardRefresh } from '../notifications/service';
 import { classifyRunOutcome } from '../runs/run-outcome';
 import {
   supersedeActionEvent,
   terminalizeApprovalRunCompleted,
 } from '../tools/admin/approval-events';
+import { approvedRunName } from '../tools/admin/manage_operations/handlers/approvals';
 import { expireStaleConnectTokens } from '../utils/connect-tokens';
 import logger from '../utils/logger';
 import { reconcileAutomationRuns, sweepStaleAutomationRuns } from '../automations/automation';
@@ -300,17 +306,24 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
   // stamps the first `last_heartbeat_at`, so it does not prove the executor ever
   // beat; rows with none are judged on COALESCE(claimed_at, created_at). One
   // threshold covers both paths.
-  const staleWhereSql = buildStaleRunWhereSql({
-    // `agent_turn` runs on the SAME worker with the same claim + heartbeat
-    // contract, but is reaped by `sweepStaleAgentTurnRuns` below rather than
-    // the bulk CTE: an authoritative turn's timeout has to publish the
-    // thread_response its client is waiting on, in the same transaction.
-    runTypes: ['sync', 'action', 'embed_backfill', 'auth'],
+  const staleWhereFor = (runTypes: readonly string[]) => buildStaleRunWhereSql({
+    runTypes,
     heartbeatSemantics: 'any-heartbeat',
     heartbeatStaleInterval: `${thresholdSeconds} seconds`,
     coarseStaleInterval: `${thresholdSeconds} seconds`,
     includePending: true,
   });
+  // `agent_turn` runs on the SAME worker with the same claim + heartbeat
+  // contract, but is reaped by `sweepStaleAgentTurnRuns` below rather than
+  // the bulk CTE: an authoritative turn's timeout has to publish the
+  // thread_response its client is waiting on, in the same transaction.
+  const staleWhereSql = staleWhereFor(['sync', 'action', 'embed_backfill', 'auth']);
+  // An action run or an approved proposal settles with its card. A run held for
+  // a Check has no card and stays in the bulk sweep; other 'internal' rows are
+  // queue jobs that RunsQueue owns.
+  const staleCardedWhereSql = `${staleWhereFor(['action', 'internal'])}
+    AND CASE run_type WHEN 'action' THEN approval_status IS DISTINCT FROM 'check'
+        ELSE approval_status = 'approved' END`;
 
   // pg_try_advisory_lock is session-scoped — the connection holds the lock
   // until we explicitly release. With postgres.js any random pool connection
@@ -381,32 +394,39 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
 
       const heartbeatErrorMessage = 'worker_heartbeat_lost';
       const claimErrorMessage = 'worker_claim_timeout';
+      // A proposal is applied outside the transaction that claimed its run.
+      const interruptedErrorMessage =
+        'The server stopped before this approval finished. It may have been applied: check before requesting it again.';
       // A run held for a Check that its requester never confirmed. No worker
       // was ever allowed to claim it, so it is not a dispatch failure.
       const checkExpiredErrorMessage = 'policy_check_not_confirmed';
 
-      // Action runs have a durable card, so their timeout must supersede that
-      // card in the SAME transaction as the runs write: when the card write
-      // fails, the run stays stale and the next tick settles both. Process this
-      // lane separately from the bulk connector CTE below: one corrupt/missing
-      // card then rolls back only its own run and cannot block sync retries or
-      // other stale actions. A run held for a Check has no card and stays in the
-      // bulk sweep. The UPDATE reasserts the complete staleness predicate, so a
-      // worker heartbeat/completion that wins after the candidate read makes
-      // this a no-op rather than being overwritten. A row another transaction
-      // holds is left for the next tick, as in the bulk sweep: waiting for it
-      // here would keep the reaper lock and stop every other lane.
+      // Action runs and approved proposals have a durable card, so their timeout
+      // must supersede that card in the SAME transaction as the runs write: when
+      // the card write fails, the run stays stale and the next tick settles both.
+      // Process this lane separately from the bulk connector CTE below: one
+      // corrupt/missing card then rolls back only its own run and cannot block
+      // sync retries or other stale actions. A run held for a Check has no card
+      // and stays in the bulk sweep. The UPDATE reasserts the complete staleness
+      // predicate, so a worker heartbeat/completion that wins after the candidate
+      // read makes this a no-op rather than being overwritten. A row another
+      // transaction holds is left for the next tick, as in the bulk sweep: waiting
+      // for it here would keep the reaper lock and stop every other lane. Copies
+      // of an approval card already sent to chat are refreshed after the commit:
+      // the approving request does that when it returns, and here it may not have.
       const actionCandidates = (await reserved`
-        SELECT id, organization_id, approval_status, action_output, claimed_by
+        SELECT id, organization_id, run_type, approval_status, action_key, action_input,
+               action_output, claimed_by
         FROM public.runs
-        WHERE ${reserved.unsafe(staleWhereSql)}
-          AND run_type = 'action'
-          AND approval_status IS DISTINCT FROM 'check'
+        WHERE ${reserved.unsafe(staleCardedWhereSql)}
         ORDER BY id
       `) as unknown as Array<{
         id: number | string;
         organization_id: string;
+        run_type: string;
         approval_status: string;
+        action_key: string | null;
+        action_input: unknown;
         action_output: Record<string, unknown> | null;
         claimed_by: string | null;
       }>;
@@ -415,7 +435,8 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
       for (const candidate of actionCandidates) {
         const runId = Number(candidate.id);
         try {
-          // An approved action run with a DURABLE action_output already persisted
+          const name = approvedRunName(candidate);
+          // An approved run with a DURABLE action_output already persisted
           // is a terminalization-PENDING row: the external mutation succeeded
           // and only the 'completed' card write failed. Complete it from the
           // durable output — reporting a FALSE timeout here would mislabel an
@@ -430,8 +451,8 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
               candidate.organization_id,
               candidate.action_output,
               {
-                title: (operation) => `${operation} — completed`,
-                content: (operation) => `Operation completed: ${operation}`,
+                title: (operation) => `${name(operation)} — completed`,
+                content: (operation) => `Operation completed: ${name(operation)}`,
               },
               null,
               // Finalize the run exactly as read: if the gateway or another
@@ -440,7 +461,10 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
               candidate.claimed_by,
               sql
             );
-            if (eventId !== null) actionsReaped += 1;
+            if (eventId !== null) {
+              actionsReaped += 1;
+              queueApprovalNotificationCardRefresh(candidate.organization_id, [runId]);
+            }
             continue;
           }
 
@@ -456,14 +480,12 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
                    completed_at = current_timestamp,
                    error_message = CASE WHEN status = 'pending' THEN $4 ELSE $3 END
                WHERE id = (SELECT id FROM public.runs WHERE id = $1 FOR UPDATE SKIP LOCKED)
-                 AND run_type = 'action'
-                 AND approval_status IS DISTINCT FROM 'check'
-                 AND ${staleWhereSql}
+                 AND ${staleCardedWhereSql}
                RETURNING organization_id, approval_status, error_message`,
               [
                 runId,
                 classifyRunOutcome({ status: 'timeout' }),
-                heartbeatErrorMessage,
+                candidate.run_type === 'internal' ? interruptedErrorMessage : heartbeatErrorMessage,
                 claimErrorMessage,
               ]
             );
@@ -474,8 +496,8 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
               runId,
               rows[0].organization_id,
               'failed',
-              (operation) => `${operation} — timed out`,
-              (operation) => `Action timed out: ${operation} — ${errorMessage}`,
+              (operation) => `${name(operation)} — timed out`,
+              (operation) => `Action timed out: ${name(operation)} — ${errorMessage}`,
               {
                 error_message: errorMessage,
                 run_status: 'timeout',
@@ -494,13 +516,15 @@ export async function reapStaleRuns(): Promise<ReapStaleRunsResult> {
           });
           if (reason === null) continue;
           actionsReaped += 1;
-          if (candidate.approval_status !== 'approved' && reason === claimErrorMessage) {
+          if (candidate.approval_status === 'approved') {
+            queueApprovalNotificationCardRefresh(candidate.organization_id, [runId]);
+          } else if (reason === claimErrorMessage) {
             neverClaimedRunIds.push(runId);
           }
         } catch (error) {
           logger.error(
             { run_id: runId, error: String(error) },
-            '[reaper] Failed to atomically time out action run'
+            '[reaper] Failed to atomically settle action run'
           );
         }
       }

@@ -37,7 +37,6 @@ import { ENTITY_CHANGE_ACTION_KEYS, runDeciderUserIdSql } from "../../run-decide
 import type { ToolContext } from "../../../registry";
 import {
 	type ApprovalReviewer,
-	type CardText,
 	requireApprovalCard,
 	supersedeActionEvent,
 	terminalizeApprovalRunCompleted,
@@ -76,7 +75,7 @@ import {
 	type ManageSkillsProposal,
 } from "../../manage_skills";
 import { isDelegatedBrowserAffinityConnector } from "../../../../utils/connector-execution-placement";
-import { newGatewayInlineOwner, runLeaseFence } from "../../../../runs/run-lease";
+import { keepInlineRunLeaseAlive, newGatewayInlineOwner, runLeaseFence } from "../../../../runs/run-lease";
 import { approvalDeadlineOpen, settleLapsedApprovalDeadline } from "../../../../runs/approval-expiry";
 import { queueApprovalNotificationCardRefresh } from "../../../../notifications/service";
 import { ToolUserError, withFailureCode } from "../../../../utils/errors";
@@ -109,6 +108,20 @@ async function persistDurableApplyOutput(
 			AND approval_status = 'approved'
 			${runLeaseFence(sql, claimedBy)}
 	`;
+}
+
+/** What an approved run is called: a builder proposal as its own approve names it, else its card's label. */
+export function approvedRunName(run: {
+	run_type: string;
+	action_key: string | null;
+	action_input: unknown;
+}): (operation: string) => string {
+	const handler = run.run_type === "internal"
+		? getBuilderApprovalHandlers().find((candidate) => candidate.actionKey === run.action_key)
+		: undefined;
+	if (!handler?.isValidProposal(run.action_input)) return (operation) => operation;
+	const name = `${handler.nounLabel}: ${handler.describe(run.action_input)}`;
+	return () => name;
 }
 
 /**
@@ -147,29 +160,15 @@ async function tryReconcileTerminalization(
 		action_output: Record<string, unknown>;
 		claimed_by: string | null;
 	};
-	const output = row.action_output;
-	let title: CardText;
-	let content: CardText;
-	let message: string;
-	if (row.run_type === "internal") {
-		const handler = getBuilderApprovalHandlers().find(
-			(candidate) => candidate.actionKey === row.action_key,
-		);
-		if (!handler) return null;
-		const desc = handler.describe(row.action_input);
-		title = `${handler.nounLabel}: ${desc} — completed`;
-		content = `Builder action completed: ${desc}`;
-		message = `${handler.nounLabel} ${desc} approved and applied.`;
-	} else {
-		title = (operation) => `${operation} — completed`;
-		content = (operation) => `Operation completed: ${operation}`;
-		message = "Operation approved and executed.";
-	}
+	const name = approvedRunName(row);
 	const eventId = await terminalizeApprovalRunCompleted(
 		args.run_id,
 		ctx.organizationId,
-		output,
-		{ title, content },
+		row.action_output,
+		{
+			title: (operation) => `${name(operation)} — completed`,
+			content: (operation) => `Operation completed: ${name(operation)}`,
+		},
 		reviewer,
 		// This request did not claim the run — it is recovering one whose
 		// terminal write failed. Fence on the owner as read so a concurrent
@@ -187,7 +186,7 @@ async function tryReconcileTerminalization(
 		approved: true,
 		run_id: args.run_id,
 		event_id: eventId,
-		message,
+		message: "Operation approved and executed.",
 	};
 }
 
@@ -728,7 +727,11 @@ async function tryApproveBuilderRun(
 	// AFTER apply (the completed run/card transaction) is a PERSISTENCE
 	// failure, not a business failure, and must not be recorded as 'failed' via
 	// failBuilderRun.
+	//
+	// The lease is refreshed meanwhile, so the stale-run reaper times this run
+	// out only once the gateway applying it is gone.
 	let output: unknown;
+	const stopHeartbeat = keepInlineRunLeaseAlive(args.run_id, ctx.organizationId, claimedBy);
 	try {
 		const approvalCtx = {
 			...ctx,
@@ -769,6 +772,8 @@ async function tryApproveBuilderRun(
 			reviewer,
 			claimedBy,
 		);
+	} finally {
+		stopHeartbeat();
 	}
 
 	// Phase 2a (durable): persist the successful apply result BEFORE the
