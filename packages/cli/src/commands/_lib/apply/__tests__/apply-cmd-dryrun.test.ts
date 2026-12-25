@@ -16,10 +16,9 @@ import {
 } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import * as context from "../../../../internal/context.js";
-import * as credentials from "../../../../internal/credentials.js";
 import { ValidationError } from "../../../memory/_lib/errors.js";
 import { applyCommand } from "../apply-cmd.js";
+import { stubCliContext } from "./fixtures.js";
 
 // Silence printText / printError during tests.
 const silentWrite = (): boolean => true;
@@ -162,18 +161,7 @@ function makeAuthFetch(
 
 describe("applyCommand orchestration", () => {
   beforeEach(() => {
-    silenceOutput();
-    spyOn(context, "resolveContext").mockResolvedValue({
-      name: "prod",
-      url: "https://app.lobu.ai/api/v1",
-      source: "config",
-    });
-    spyOn(credentials, "getToken").mockResolvedValue("tok");
-    spyOn(context, "getActiveOrg").mockResolvedValue("acme");
-    spyOn(context, "loadContextConfig").mockResolvedValue({
-      currentContext: "prod",
-      contexts: { prod: { url: "https://app.lobu.ai/api/v1" } },
-    });
+    stubCliContext("acme");
   });
 
   test("dry-run makes no writes while the plan has every kind to create", async () => {
@@ -318,18 +306,7 @@ export default defineConfig({ agents: [] });
 
 describe("applyCommand org resolution", () => {
   beforeEach(() => {
-    silenceOutput();
-    spyOn(context, "resolveContext").mockResolvedValue({
-      name: "prod",
-      url: "https://app.lobu.ai/api/v1",
-      source: "config",
-    });
-    spyOn(credentials, "getToken").mockResolvedValue("tok");
-    spyOn(context, "getActiveOrg").mockResolvedValue(undefined);
-    spyOn(context, "loadContextConfig").mockResolvedValue({
-      currentContext: "prod",
-      contexts: { prod: { url: "https://app.lobu.ai/api/v1" } },
-    });
+    stubCliContext(undefined);
   });
 
   test("throws ValidationError when the target org is not in the user's org list", async () => {
@@ -446,18 +423,7 @@ describe("applyCommand org resolution", () => {
 
 describe("applyCommand — missing lobu.config.ts", () => {
   beforeEach(() => {
-    silenceOutput();
-    spyOn(context, "resolveContext").mockResolvedValue({
-      name: "prod",
-      url: "https://app.lobu.ai/api/v1",
-      source: "config",
-    });
-    spyOn(credentials, "getToken").mockResolvedValue("tok");
-    spyOn(context, "getActiveOrg").mockResolvedValue("acme");
-    spyOn(context, "loadContextConfig").mockResolvedValue({
-      currentContext: "prod",
-      contexts: { prod: { url: "https://app.lobu.ai/api/v1" } },
-    });
+    stubCliContext("acme");
   });
 
   test("throws a ValidationError when lobu.config.ts is absent", async () => {

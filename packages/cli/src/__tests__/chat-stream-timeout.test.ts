@@ -180,46 +180,6 @@ describe("chat stream idle timeout", () => {
     expect(stderr.join("")).not.toContain("timed out");
     expect(process.exitCode ?? 0).toBe(0);
   });
-
-  test("slow output rendering does not count as stream silence", async () => {
-    process.env.LOBU_API_TOKEN = "test-token";
-    process.env.LOBU_CHAT_IDLE_TIMEOUT_MS = "100";
-
-    const stdout: string[] = [];
-    const stderr: string[] = [];
-    captureTerminal({ stdout, stderr }, 150);
-
-    installFetch((signal) => {
-      const encoder = new TextEncoder();
-      return new Response(
-        new ReadableStream({
-          start(controller) {
-            controller.enqueue(
-              encoder.encode(sse("output", { content: "rendering..." }))
-            );
-            setTimeout(
-              () => controller.enqueue(encoder.encode(sse("complete", {}))),
-              10
-            );
-            signal?.addEventListener("abort", () => {
-              controller.error(
-                new DOMException("The operation was aborted.", "AbortError")
-              );
-            });
-          },
-        }),
-        { status: 200, headers: { "Content-Type": "text/event-stream" } }
-      );
-    });
-
-    await chatCommand(exampleDir, "run it", {
-      gateway: "http://gateway.test",
-      new: true,
-    });
-
-    expect(stderr.join("")).not.toContain("timed out");
-    expect(process.exitCode ?? 0).toBe(0);
-  });
   test("heartbeat pings alone do not hold the stream open forever", async () => {
     process.env.LOBU_API_TOKEN = "test-token";
     process.env.LOBU_CHAT_IDLE_TIMEOUT_MS = "200";

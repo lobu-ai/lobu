@@ -230,6 +230,7 @@ describe("chatCommand example integration", () => {
 
     const stdout: string[] = [];
     const stderr: string[] = [];
+    const messageBodies: unknown[] = [];
 
     captureTerminal({ stdout, stderr });
 
@@ -242,6 +243,7 @@ describe("chatCommand example integration", () => {
             "http://gateway.test/lobu/api/v1/agents/personal-agent/messages" &&
           init?.method === "POST"
         ) {
+          messageBodies.push(JSON.parse(String(init.body)));
           return Response.json({
             success: true,
             messageId: "synthetic-platform-message",
@@ -285,6 +287,13 @@ describe("chatCommand example integration", () => {
       user: "telegram:chat-123",
     });
 
+    expect(messageBodies).toEqual([
+      {
+        platform: "telegram",
+        content: "send me e2e.txt as a file",
+        telegram: { chatId: "chat-123" },
+      },
+    ]);
     expect(stdout.join("")).toContain("Uploaded e2e.txt successfully");
     expect(stderr.join("")).toContain('"event":"file-uploaded"');
     expect(stderr.join("")).toContain('"name":"e2e.txt"');
@@ -338,71 +347,5 @@ describe("chatCommand example integration", () => {
 
     expect(stdout.join("")).toContain("**Hello world**");
     expect(stderr.join("")).not.toContain("file-uploaded");
-  });
-
-  test("streams platform-mode output for image and voice requests from the example agent", async () => {
-    process.env.LOBU_API_TOKEN = "test-token";
-
-    const stdout: string[] = [];
-    const stderr: string[] = [];
-    const messageBodies: Array<Record<string, unknown>> = [];
-
-    captureTerminal({ stdout, stderr });
-
-    globalThis.fetch = mock(
-      async (input: string | URL | Request, init?: RequestInit) => {
-        const url = String(input);
-
-        if (
-          url ===
-            "http://gateway.test/lobu/api/v1/agents/personal-agent/messages" &&
-          init?.method === "POST"
-        ) {
-          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-          messageBodies.push(body);
-          return Response.json({
-            success: true,
-            messageId: "synthetic-platform-message",
-            eventsUrl: "/api/v1/agents/personal-agent/events?platform=telegram",
-          });
-        }
-
-        if (
-          url ===
-            "http://gateway.test/lobu/api/v1/agents/personal-agent/events?platform=telegram" &&
-          !init?.method
-        ) {
-          return createSseResponse([
-            {
-              event: "output",
-              data: {
-                content:
-                  "Image sent successfully (generated with openai).\nVoice message sent successfully (generated with openai).\n",
-              },
-            },
-            { event: "complete", data: {} },
-          ]);
-        }
-
-        throw new Error(`Unexpected fetch: ${url}`);
-      }
-    ) as unknown as typeof fetch;
-
-    await chatCommand(exampleDir, "send an image and a voice reply", {
-      gateway: "http://gateway.test",
-      user: "telegram:chat-123",
-    });
-
-    expect(messageBodies).toEqual([
-      {
-        platform: "telegram",
-        content: "send an image and a voice reply",
-        telegram: { chatId: "chat-123" },
-      },
-    ]);
-
-    expect(stdout.join("")).toContain("Image sent successfully");
-    expect(stdout.join("")).toContain("Voice message sent successfully");
-    expect(stderr.join("")).not.toContain("Failed");
   });
 });

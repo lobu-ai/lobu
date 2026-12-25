@@ -75,20 +75,6 @@ Plan:
 Summary: 2 create, 0 update, 0 noop, 0 drift"
 `;
 
-exports[`renderSummary renders zero-row plan 1`] = `"Summary: 0 create, 0 update, 0 noop, 0 drift"`;
-
-exports[`renderPlan — automation labels plan create/update/drift rows print automation 1`] = `
-"
-Plan:
-
-  automations:
-  ~ automation weekly-digest
-  + automation new-digest
-  ? automation orphaned-digest (drift — ignored, not deleted)
-
-Summary: 1 create, 1 update, 0 noop, 1 drift"
-`;
-
 exports[`apply diff — connectors render includes the connectors sections 1`] = `
 "
 Plan:

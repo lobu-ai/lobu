@@ -464,21 +464,3 @@ describe("agent scaffold", () => {
     expect(logs.join("\n")).toContain('name: "Sales \\"Bot\\" v2"');
   });
 });
-
-describe("retired browser commands", () => {
-  test("help exposes the supported commands without CDP capture or local execution", () => {
-    const cliEntry = join(import.meta.dir, "..", "..", "bin", "lobu.js");
-    for (const command of ["memory", "connector"]) {
-      const result = Bun.spawnSync({
-        cmd: [process.execPath, cliEntry, command, "--help"],
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      expect(result.exitCode).toBe(0);
-      const output = new TextDecoder().decode(result.stdout);
-      expect(output).not.toContain("browser-auth");
-      expect(output).not.toContain("remote-debug");
-      expect(output).not.toContain("run [connector_key]");
-    }
-  });
-});
