@@ -11,6 +11,7 @@ import {
 	createTestEntity,
 	insertChatConnectionRow,
 } from "../../setup/test-fixtures";
+import { captureErrorRecords } from "../../setup/test-helpers";
 import { TestWorkspace } from "../../setup/test-mcp-client";
 
 const MINUTE = 60 * 1000;
@@ -104,33 +105,6 @@ async function overdueNotifications(orgId: string, automationId: number) {
 	}>;
 }
 
-/** The error-level server log records `fn` writes: what the issue rollup reads. */
-async function captureErrorRecords(
-	fn: () => Promise<unknown>,
-): Promise<Array<Record<string, unknown>>> {
-	const lines: string[] = [];
-	const write = process.stdout.write;
-	process.stdout.write = ((chunk: string | Uint8Array) => {
-		lines.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString());
-		return true;
-	}) as typeof process.stdout.write;
-	try {
-		await fn();
-	} finally {
-		process.stdout.write = write;
-	}
-	return lines
-		.flatMap((chunk) => chunk.split("\n"))
-		.flatMap((line) => {
-			try {
-				const record = JSON.parse(line) as Record<string, unknown>;
-				return record.level === "error" || record.level === "fatal" ? [record] : [];
-			} catch {
-				return [];
-			}
-		});
-}
-
 const EMAIL_ENV = {
 	CLOUDFLARE_EMAIL_ACCOUNT_ID: "synthetic-account",
 	CLOUDFLARE_EMAIL_API_TOKEN: "synthetic-token",
@@ -208,17 +182,16 @@ describe("Automation schedule overdue notifications", () => {
 				error_fingerprint: expect.stringMatching(/^[0-9a-f]{32}$/),
 			}),
 		);
-		const first = await captureErrorRecords(() =>
+		const { records: first } = await captureErrorRecords(() =>
 			runAutomationScheduleOverdueNotificationSweep(),
 		);
 		expect(first).toEqual(expected);
 		expect(first[1].error_fingerprint).toBe(first[0].error_fingerprint);
 
 		// Still stuck on the next tick: reported again, though admins were told once.
-		let result: unknown;
-		const second = await captureErrorRecords(async () => {
-			result = await runAutomationScheduleOverdueNotificationSweep();
-		});
+		const { result, records: second } = await captureErrorRecords(() =>
+			runAutomationScheduleOverdueNotificationSweep(),
+		);
 		expect(result).toMatchObject({ notified: 0, errors: 0 });
 		expect(second).toEqual(expected);
 	});
@@ -232,10 +205,9 @@ describe("Automation schedule overdue notifications", () => {
 		const longAgo = new Date(Date.now() - 30 * HOUR);
 		await setDue(abandoned.automationId, longAgo, true, new Date(longAgo.getTime() - 20 * MINUTE));
 
-		let result: unknown;
-		const records = await captureErrorRecords(async () => {
-			result = await runAutomationScheduleOverdueNotificationSweep();
-		});
+		const { result, records } = await captureErrorRecords(() =>
+			runAutomationScheduleOverdueNotificationSweep(),
+		);
 		expect(result).toMatchObject({ notified: 2, errors: 0 });
 		expect(records).toEqual([]);
 	});

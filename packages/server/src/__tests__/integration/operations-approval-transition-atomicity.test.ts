@@ -20,7 +20,6 @@ import { SCOPE_CHECK_NOT_APPLICABLE } from "../../auth/tool-access";
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
 import postgres from "postgres";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { Context } from "hono";
 import type { Env } from "../../index";
 import {
 	DEVICE_FEED_READ_ACTION_KEY,
@@ -49,6 +48,7 @@ import {
 	ownerToolContext,
 	seedOwnerContext,
 } from "../setup/test-fixtures";
+import { mockWorkerCtx } from "../setup/worker-ctx";
 
 // Counts how many times the external POST /items mutation actually ran, so a
 // retry that re-executes the mutation is detectable (it must run exactly once).
@@ -208,28 +208,6 @@ async function seedThrowingBuilderRun(
 		authorName: "agent",
 	});
 	return runId;
-}
-
-/** Minimal worker context for driving the REAL completeActionRun handler. */
-function mockWorkerCtx(body: unknown): {
-	ctx: Context<{ Bindings: Env }>;
-	result: () => { body: unknown; status: number };
-} {
-	let captured: { body: unknown; status: number } = {
-		body: undefined,
-		status: 200,
-	};
-	const ctx = {
-		req: { json: async () => body, method: "POST", path: "/", raw: new Request("http://localhost/") },
-		var: {},
-		get: () => undefined,
-		set: () => undefined,
-		json: (b: unknown, status?: number) => {
-			captured = { body: b, status: status ?? 200 };
-			return captured as unknown as Response;
-		},
-	} as unknown as Context<{ Bindings: Env }>;
-	return { ctx, result: () => captured };
 }
 
 async function currentApprovalCard(
@@ -585,11 +563,8 @@ describe("approval-run transition atomicity", () => {
 			),
 		).rejects.toThrow(/completed approval-event write failure/);
 
-		// RED today: the `runs.status='completed'` write commits before the card
-		// INSERT throws, so the run is left terminal-completed while the card is
-		// stuck at 'confirmed'. GREEN after the fix: both writes share one
-		// transaction, so the terminal state rolls back and the run is NOT
-		// completed (or failed) — it stays in the approved/running claim state.
+		// Both writes share one transaction, so the terminal state rolls back and
+		// the run stays in the approved/running claim state.
 		const [run] = await sql`
 			SELECT approval_status, status, action_output
 			FROM runs
@@ -662,7 +637,6 @@ describe("approval-run transition atomicity", () => {
 		// The successful apply result (the human's ANSWER) is the entire outcome
 		// of an agent_ask — it must have been persisted DURABLY before the
 		// terminalization attempt, so a failed card write cannot lose it.
-		// (RED today: it rolls back with the completed write and reads null.)
 		expect(run.action_output).toEqual({ answer: { decision: "ship it" } });
 
 		// Card is still the 'confirmed' claim — no completed card, no failed card.
@@ -693,7 +667,7 @@ describe("approval-run transition atomicity", () => {
 
 		// Drop the failure trigger; a re-approve must RECONCILE the stuck run —
 		// terminalize it from the durable output — instead of reporting "not
-		// pending approval" (RED today: the run can never be approved again).
+		// pending approval".
 		await sql.unsafe(dropFailCardTrigger("completed"));
 		const retried = (await manageOperations(
 			{ action: "approve", run_id: runId },

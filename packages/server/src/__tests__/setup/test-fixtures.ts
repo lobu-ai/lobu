@@ -200,6 +200,18 @@ export async function markPersonalOrg(organizationId: string, userId: string): P
   `;
 }
 
+/** {@link ownerToolContext} for a named person, an agent, or an agent acting for a person. */
+export function actorToolContext(
+  organizationId: string,
+  actor: { userId?: string | null; agentId?: string | null },
+): ToolContext {
+  return {
+    ...ownerToolContext(organizationId, ''),
+    userId: actor.userId ?? null,
+    agentId: actor.agentId ?? null,
+  };
+}
+
 /**
  * Seed an org with `user` as owner, returning both plus a ready owner
  * `ToolContext`. Collapses the org + user + membership + context boilerplate
@@ -481,6 +493,24 @@ export async function createTestEntity(options: {
   };
 }
 
+/** An entity type that carries compiled entity rules. */
+export async function createTestEntityTypeWithRules(
+  organizationId: string, slug: string, rulesCompiled: string | null,
+): Promise<void> {
+  const sql = getTestDb();
+  await sql`
+    INSERT INTO entity_types (organization_id, slug, name, metadata_schema,
+                              rules_compiled, created_at, updated_at)
+    VALUES (${organizationId}, ${slug}, ${slug}, ${sql.json({ type: 'object' })},
+            ${rulesCompiled}, current_timestamp, current_timestamp)
+  `;
+}
+
+export async function readEntityMetadata(id: number): Promise<Record<string, unknown>> {
+  const [{ metadata }] = await getTestDb()`SELECT metadata FROM entities WHERE id = ${id}`;
+  return typeof metadata === 'string' ? JSON.parse(metadata) : metadata;
+}
+
 // ============================================
 // OAuth Client Fixtures
 // ============================================
@@ -641,7 +671,7 @@ export async function insertAgentTurnRun(message: Pick<MessagePayload, 'organiza
 export async function createTestPAT(
   userId: string,
   organizationId: string,
-  options?: { scope?: string; name?: string },
+  options?: { scope?: string; name?: string; workerId?: string | null },
 ): Promise<TestPAT> {
   const sql = getTestDb();
   const token = `owl_pat_${generateSecureToken(24)}`;
@@ -650,15 +680,24 @@ export async function createTestPAT(
 
   const [row] = await sql<{ id: number }[]>`
     INSERT INTO personal_access_tokens (
-      token_hash, token_prefix, user_id, organization_id, name, scope, created_at, updated_at
+      token_hash, token_prefix, user_id, organization_id, name, scope, worker_id, created_at, updated_at
     ) VALUES (
-      ${tokenHash}, ${tokenPrefix}, ${userId}, ${organizationId}, ${options?.name ?? 'Test PAT'}, ${options?.scope ?? null}, NOW(), NOW()
+      ${tokenHash}, ${tokenPrefix}, ${userId}, ${organizationId}, ${options?.name ?? 'Test PAT'}, ${options?.scope ?? null},
+      ${options?.workerId ?? null}, NOW(), NOW()
     )
     RETURNING id
   `;
 
   return { id: Number(row.id), token, userId, organizationId };
 }
+
+/**
+ * The PAT a paired device holds. A null `workerId` is the shape of every
+ * credential that was not minted for one device, OAuth access tokens included.
+ */
+export const createWorkerBoundPat = (
+  userId: string, organizationId: string, workerId: string | null, scope = 'device_worker:run',
+) => createTestPAT(userId, organizationId, { scope, workerId });
 
 // ============================================
 // Connector Definition Fixtures
@@ -716,6 +755,8 @@ export async function createTestConnectorDefinition(options: {
   feeds_schema?: Record<string, Record<string, unknown>>;
   auth_schema?: Record<string, unknown>;
   automation_events?: Array<Record<string, unknown>>;
+  actions_schema?: Record<string, unknown>;
+  supports_execute?: boolean;
   organization_id?: string | null;
 }): Promise<TestConnectorDefinition> {
   const sql = getTestDb();
@@ -747,7 +788,7 @@ export async function createTestConnectorDefinition(options: {
   await sql`
     INSERT INTO connector_definitions (
       key, name, version, feeds_schema, auth_schema, automation_events,
-      organization_id,
+      actions_schema, supports_execute, organization_id,
       status, created_at, updated_at
     ) VALUES (
       ${options.key},
@@ -756,6 +797,8 @@ export async function createTestConnectorDefinition(options: {
       ${sql.json(feedsSchema)},
       ${sql.json(options.auth_schema ?? {})},
       ${options.automation_events ? sql.json(options.automation_events) : null},
+      ${options.actions_schema ? sql.json(options.actions_schema) : null},
+      ${options.supports_execute ?? null},
       ${options.organization_id ?? null},
       'active',
       NOW(), NOW()

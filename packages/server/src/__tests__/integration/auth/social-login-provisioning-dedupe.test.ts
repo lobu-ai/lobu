@@ -9,7 +9,7 @@
  * user's stored grant.
  */
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../../index';
 import { createAuthProfile } from '../../../utils/auth-profiles';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
@@ -28,11 +28,12 @@ describe('social-login connection provisioning dedupes by account', () => {
   let provisionCalls: number;
   let userinfoUrls: Array<string | undefined>;
 
-  beforeEach(async () => {
-    await cleanupTestDatabase();
+  let provisionConnectorFromSocialLogin: typeof import('../../../auth/social-login-provisioning').provisionConnectorFromSocialLogin;
+
+  // One module graph for the file: a fresh one per case would also recompile
+  // the connector catalog every time.
+  beforeAll(async () => {
     vi.resetModules();
-    provisionCalls = 0;
-    userinfoUrls = [];
     vi.doMock('../../../connect/oauth-providers', async (importOriginal) => ({
       ...(await importOriginal<typeof import('../../../connect/oauth-providers')>()),
       fetchUserInfoWithRaw: async (params: { userinfoUrl?: string }) => {
@@ -49,14 +50,21 @@ describe('social-login connection provisioning dedupes by account', () => {
         return { connectionId: null, error: null };
       },
     }));
+    ({ provisionConnectorFromSocialLogin } = await import('../../../auth/social-login-provisioning'));
   });
 
-  afterEach(() => {
+  afterAll(() => {
     // The integration suite runs with isolate:false (shared module graph) —
     // clear these mocks so they cannot leak into sibling test files.
     vi.resetModules();
     vi.doUnmock('../../../connect/oauth-providers');
     vi.doUnmock('../../../utils/provisioned-connection');
+  });
+
+  beforeEach(async () => {
+    await cleanupTestDatabase();
+    provisionCalls = 0;
+    userinfoUrls = [];
   });
 
   /** Org + connector definition + app profile + account row shared by every case. */
@@ -134,9 +142,6 @@ describe('social-login connection provisioning dedupes by account', () => {
   }
 
   async function runProvision(organizationId: string, userId: string) {
-    const { provisionConnectorFromSocialLogin } = await import(
-      '../../../auth/social-login-provisioning'
-    );
     await provisionConnectorFromSocialLogin({
       env: {} as Env,
       organizationId,

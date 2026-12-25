@@ -271,6 +271,10 @@ describe("permission policy HTTP writes", () => {
 			{ ...connectorPolicy, effects: { delete: "auto" } },
 			{ ...connectorPolicy, effects: { execute: "unknown" } },
 			{ ...connectorPolicy, entity_type_slug: "fixture" },
+			{ resource_class: "agent_config", entity_type_slug: "fixture", effects: { update: "deny" } },
+			// A slug that is present but invalid must not fall back to the blanket row.
+			{ resource_class: "entity", entity_type_slug: 123, effects: { create: "deny" } },
+			{ resource_class: "entity", entity_type_slug: "   ", effects: { create: "deny" } },
 			{ ...connectorPolicy, operation_key: " " },
 			{ ...connectorPolicy, audience: "everyone" },
 		]) {

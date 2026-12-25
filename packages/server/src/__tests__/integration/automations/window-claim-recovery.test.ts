@@ -1074,21 +1074,10 @@ describe('Automation window claim and recovery', () => {
     const matched = await seedRecoveryBacklog();
     const healthy = await claim();
     await sql`UPDATE runs SET expires_at = NOW() - INTERVAL '1 second' WHERE id = ${healthy.run_id}`;
-    const previousPoolMax = process.env.DB_POOL_MAX;
-    await closeDbSingleton();
-    clearAuthCacheForTests();
-    process.env.DB_POOL_MAX = '1';
-    try {
-      // The source read needs a connection of its own, so it must run before
-      // the claim's transaction takes the only one.
-      const retried = await claim();
-      expect(retried.context.window_end).toBe(matched[100].toISOString());
-    } finally {
-      await closeDbSingleton();
-      clearAuthCacheForTests();
-      if (previousPoolMax === undefined) delete process.env.DB_POOL_MAX;
-      else process.env.DB_POOL_MAX = previousPoolMax;
-    }
+    // The source read needs a connection of its own, so it must run before
+    // the claim's transaction takes the only one.
+    const retried = await withOneConnectionPool(() => claim());
+    expect(retried.context.window_end).toBe(matched[100].toISOString());
   }, 30_000);
 
   it('rechecks a newest-first limited source against the shortened recovery range', async () => {

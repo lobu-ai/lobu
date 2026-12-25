@@ -8,7 +8,7 @@
  *   collide with another user's username.
  * - connector policy: auto-provisioned personal orgs start with All actions:
  *   Auto; team orgs start with Reads: Auto. Deleting either rule restores the
- *   built-in Ask default.
+ *   built-in Auto default.
  * - workspace audit: an `organization` created event and an `owner` member
  *   created event, both `semantic_type='change'` / `metadata.category='workspace'`
  *   with a redacted post-change state snapshot. These rows are what make
@@ -215,8 +215,9 @@ async function readWorkspaceEvents(organizationId: string) {
 async function waitForEvents(
 	organizationId: string,
 	expectedCount: number,
+	timeoutMs = 2000,
 ): Promise<unknown[]> {
-	const deadline = Date.now() + 2000;
+	const deadline = Date.now() + timeoutMs;
 	let rows: unknown[] = [];
 	while (Date.now() < deadline) {
 		rows = await readWorkspaceEvents(organizationId);
@@ -300,6 +301,7 @@ describe("personal org workspace audit events", () => {
 			username: null,
 		});
 		expect(first.created).toBe(true);
+		expect(await waitForEvents(first.organizationId, 2)).toHaveLength(2);
 
 		const second = await ensurePersonalOrganization({
 			id,
@@ -309,7 +311,8 @@ describe("personal org workspace audit events", () => {
 		});
 		expect(second.created).toBe(false);
 
-		const rows = await waitForEvents(first.organizationId, 2);
+		// Wait for a third row, so a late duplicate from the second call is seen.
+		const rows = await waitForEvents(first.organizationId, 3, 300);
 		expect(rows).toHaveLength(2);
 	});
 });

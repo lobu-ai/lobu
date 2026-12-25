@@ -16,11 +16,8 @@
 
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { DbClient } from '../../../db/client';
-import {
-  createAutomationRun,
-  createAutomationRunInTransaction,
-} from '../../../runs/queue-service';
-import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
+import { createAutomationRunInTransaction } from '../../../runs/queue-service';
+import { cleanupTestDatabase, getTestDb, waitForLockWait } from '../../setup/test-db';
 import { createTestAgent, createTestEntity } from '../../setup/test-fixtures';
 import { TestWorkspace } from '../../setup/test-mcp-client';
 
@@ -32,22 +29,6 @@ function deferred<T = void>() {
     reject = rej;
   });
   return { promise, resolve, reject };
-}
-
-async function waitForLockWait(sql: ReturnType<typeof getTestDb>, timeoutMs = 4000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const rows = (await sql`
-      SELECT count(*)::int AS n
-      FROM pg_stat_activity
-      WHERE datname = current_database()
-        AND wait_event_type = 'Lock'
-        AND pid <> pg_backend_pid()
-    `) as unknown as Array<{ n: number }>;
-    if (Number(rows[0]?.n) > 0) return;
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  throw new Error('timed out waiting for INSERT lock wait on held pending run');
 }
 
 async function setupAutomation() {
@@ -94,25 +75,10 @@ describe('createAutomationRun pending non-event unique index', () => {
   it('reuses existing pending scheduled run when manual insert hits idx_runs_pending_non_event_per_automation', async () => {
     const { sql, workspace, automationId, agentId } = await setupAutomation();
 
-    // Seed a pending scheduled run via createAutomationRun (different window from
-    // the manual attempt so runs_idempotency_key_uniq cannot absorb the conflict).
-    const scheduled = await createAutomationRun({
-      organizationId: workspace.org.id,
-      automationId,
-      agentId,
-      windowStart: '2026-01-01T00:00:00.000Z',
-      windowEnd: '2026-01-02T00:00:00.000Z',
-      dispatchSource: 'scheduled',
-    });
-    expect(scheduled.created).toBe(true);
-    expect(scheduled.status).toBe('pending');
-
-    // Soft-check path: sequential createAutomationRun reuses without INSERT.
-    // That does not exercise the catch. Force the TOCTOU path the bug needs:
-    // hold an uncommitted pending non-event row so findActiveAutomationRun misses
-    // it, then let createAutomationRun's INSERT collide with the partial unique index.
-    await sql`DELETE FROM runs WHERE id = ${scheduled.runId}`;
-
+    // A sequential createAutomationRun reuses the pending run without an INSERT,
+    // so it never reaches the catch. Force the race instead: hold an uncommitted
+    // pending non-event row so findActiveAutomationRun misses it, then let
+    // createAutomationRun's INSERT collide with the partial unique index.
     const held = deferred();
     const release = deferred();
     let heldRunId = 0;
@@ -183,7 +149,7 @@ describe('createAutomationRun pending non-event unique index', () => {
       )
     );
 
-    await waitForLockWait(sql);
+    await waitForLockWait('%INSERT INTO runs%');
     release.resolve();
     await holder;
 

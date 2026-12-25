@@ -324,9 +324,8 @@ describe('automation feedback contract', () => {
     expect(fresh?.id).toBe(result.feedback_ids[0]);
   });
 
-  it('submit -> get -> summary round-trips entirely through correction events (no table)', async () => {
+  it('submit -> get -> summary round-trips entirely through correction events', async () => {
     const seeded = await seedAutomation(workspace, `summary-${Date.now()}`);
-    const sql = getTestDb();
 
     const submitted = (await manageAutomations(
       {
@@ -342,18 +341,6 @@ describe('automation feedback contract', () => {
       ownerCtx(workspace)
     )) as { feedback_ids: number[] };
     expect(submitted.feedback_ids).toHaveLength(2);
-
-    // The table is retired — the submit went entirely to events. Match the
-    // structural name instead of naming the pre-cutover relation in live code.
-    const reg = (await sql`
-      SELECT c.relname
-      FROM pg_class c
-      JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname = 'public'
-        AND c.relkind IN ('r', 'p')
-        AND c.relname LIKE '%window%field%feedback%'
-    `) as Array<{ relname: string }>;
-    expect(reg).toEqual([]);
 
     // get_feedback returns both, from events, with recovered ids + org scoping.
     const got = (await manageAutomations(

@@ -41,37 +41,14 @@ function buildSlackChannelGraph(params: {
     resources: slackChannelsToResources(params.teamId, params.channels),
   });
 }
+import { seedOrgWithPersonType } from '../../setup/access-graph';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
-  addUserToOrganization,
   createTestConnection,
   createTestEntity,
-  createTestOrganization,
-  createTestUser,
 } from '../../setup/test-fixtures';
 
 const TEAM = 'T01ENG';
-
-async function ensureType(orgId: string, slug: string, name: string): Promise<void> {
-  const sql = getTestDb();
-  await sql`
-    INSERT INTO entity_types (organization_id, slug, name, created_at, updated_at)
-    VALUES (${orgId}, ${slug}, ${name}, current_timestamp, current_timestamp)
-    ON CONFLICT (organization_id, slug) WHERE organization_id IS NOT NULL AND deleted_at IS NULL
-    DO NOTHING
-  `;
-}
-
-async function seedOrg(name: string) {
-  const org = await createTestOrganization({ name });
-  const user = await createTestUser();
-  await addUserToOrganization(user.id, org.id, 'owner');
-  // The Slack builder auto-creates `person` entities for members; the type must
-  // exist in the org (prod seeds default types at org creation). Mirror the
-  // GitHub team-graph test.
-  await ensureType(org.id, 'person', 'Person');
-  return { org, user };
-}
 
 /** Seed a `$member` entity carrying both an auth_user_id and a (combined)
  * slack_user_id claim — i.e. a user who signed in AND linked Slack. */
@@ -129,7 +106,7 @@ describe('slack channel graph', () => {
   });
 
   it('builds channel entities + member_of edges and marks the connection enforced', async () => {
-    const { org, user } = await seedOrg('Slack Graph Org');
+    const { org, user } = await seedOrgWithPersonType('Slack Graph Org');
     const connection = await createTestConnection({
       organization_id: org.id,
       connector_key: 'slack',
@@ -189,7 +166,7 @@ describe('slack channel graph', () => {
   });
 
   it('retracts runtime ACL claims when the stored chat connection is deleted', async () => {
-    const { org, user } = await seedOrg('Slack Graph Cleanup Org');
+    const { org, user } = await seedOrgWithPersonType('Slack Graph Cleanup Org');
     const connection = await createTestConnection({
       organization_id: org.id,
       connector_key: 'slack',
@@ -218,7 +195,7 @@ describe('slack channel graph', () => {
   });
 
   it('collapses a member onto an already-signed-in $member (no second person)', async () => {
-    const { org, user } = await seedOrg('Collapse Org');
+    const { org, user } = await seedOrgWithPersonType('Collapse Org');
     const memberEntityId = await seedSignedInMember({
       orgId: org.id,
       userId: user.id,
@@ -244,7 +221,7 @@ describe('slack channel graph', () => {
   });
 
   it('is idempotent on re-run (edges + entities deduped, new member adds one edge)', async () => {
-    const { org } = await seedOrg('Idempotent Org');
+    const { org } = await seedOrgWithPersonType('Idempotent Org');
     const base = {
       organizationId: org.id,
       connectionId: 'conn-acme',
@@ -272,7 +249,7 @@ describe('slack channel graph', () => {
   });
 
   it('refreshes a renamed channel on the existing resource entity', async () => {
-    const { org } = await seedOrg('Channel rename org');
+    const { org } = await seedOrgWithPersonType('Channel rename org');
     const base = {
       organizationId: org.id,
       connectionId: 'conn-acme',
@@ -296,7 +273,7 @@ describe('slack channel graph', () => {
   });
 
   it('revokes a departed member — re-sync without Alice soft-deletes her edge', async () => {
-    const { org } = await seedOrg('Revoke Org');
+    const { org } = await seedOrgWithPersonType('Revoke Org');
     const base = { organizationId: org.id, connectionId: 'conn-acme', teamId: TEAM };
 
     await buildSlackChannelGraph({
@@ -318,7 +295,7 @@ describe('slack channel graph', () => {
   });
 
   it('keeps a departed member edge while another connection still claims it', async () => {
-    const { org } = await seedOrg('Shared grant org');
+    const { org } = await seedOrgWithPersonType('Shared grant org');
     const channel = {
       channelId: 'C01ENG',
       name: 'eng',
@@ -358,8 +335,8 @@ describe('slack channel graph', () => {
   });
 
   it('tenant-scopes channels by team — the same channel id in two orgs is two entities', async () => {
-    const a = await seedOrg('Tenant A');
-    const b = await seedOrg('Tenant B');
+    const a = await seedOrgWithPersonType('Tenant A');
+    const b = await seedOrgWithPersonType('Tenant B');
     for (const org of [a.org, b.org]) {
       await buildSlackChannelGraph({
         organizationId: org.id,
@@ -382,7 +359,7 @@ describe('slack channel graph', () => {
   });
 
   it('builds nothing without a team id or channels', async () => {
-    const { org } = await seedOrg('Empty Org');
+    const { org } = await seedOrgWithPersonType('Empty Org');
     const noTeam = await buildSlackChannelGraph({
       organizationId: org.id,
       connectionId: 'c',
