@@ -2243,6 +2243,25 @@ async function paginateTweetEndpoint(
 	return { tweets, pageCount };
 }
 
+function userTweetsUrl(
+	userId: string,
+	checkpoint: XCheckpoint,
+	nextToken?: string,
+): URL {
+	const url = new URL(
+		`https://api.x.com/2/users/${encodeURIComponent(userId)}/tweets`,
+	);
+	url.searchParams.set("max_results", "100");
+	url.searchParams.set("tweet.fields", TWEET_FIELDS);
+	if (checkpoint.last_tweet_id) {
+		url.searchParams.set("since_id", checkpoint.last_tweet_id);
+	}
+	if (nextToken) {
+		url.searchParams.set("pagination_token", nextToken);
+	}
+	return url;
+}
+
 async function syncViaOAuthApi(
 	ctx: SyncContext,
 	config: Record<string, unknown>,
@@ -2263,44 +2282,20 @@ async function syncViaOAuthApi(
 	const explicitSearchQuery =
 		typeof config.search_query === "string" ? config.search_query.trim() : "";
 
-	const tweets: XTweet[] = [];
-	let pageCount = 0;
-
+	let result: { tweets: XTweet[]; pageCount: number };
 	if (explicitSearchQuery.length === 0 && accountHandle) {
 		const userId = await resolveUserId(accountHandle, http);
-
-		const pages = paginateByCursor<XTweet, string>(
-			async (nextToken) => {
-				const url = new URL(
-					`https://api.x.com/2/users/${encodeURIComponent(userId)}/tweets`,
-				);
-				url.searchParams.set("max_results", "100");
-				url.searchParams.set("tweet.fields", TWEET_FIELDS);
-				if (checkpoint.last_tweet_id) {
-					url.searchParams.set("since_id", checkpoint.last_tweet_id);
-				}
-				if (nextToken) {
-					url.searchParams.set("pagination_token", nextToken);
-				}
-
-				const json = await http.get<XApiListResponse>(url.toString());
-				pageCount += 1;
-				return {
-					items: parseApiListResponse(json, accountHandle),
-					nextCursor: json.meta?.next_token,
-				};
-			},
-			{ maxPages },
+		result = await paginateTweetEndpoint(
+			http,
+			(nextToken) => userTweetsUrl(userId, checkpoint, nextToken),
+			maxPages,
+			accountHandle,
 		);
-
-		for await (const items of pages) {
-			tweets.push(...items);
-		}
 	} else {
 		const searchQuery = buildSearchQuery(config);
-
-		const pages = paginateByCursor<XTweet, string>(
-			async (nextToken) => {
+		result = await paginateTweetEndpoint(
+			http,
+			(nextToken) => {
 				const url = new URL("https://api.x.com/2/tweets/search/recent");
 				url.searchParams.set("query", searchQuery);
 				url.searchParams.set("max_results", "100");
@@ -2313,25 +2308,15 @@ async function syncViaOAuthApi(
 				if (nextToken) {
 					url.searchParams.set("next_token", nextToken);
 				}
-
-				const json = await http.get<XApiListResponse>(url.toString());
-				pageCount += 1;
-				return {
-					items: parseApiListResponse(json),
-					nextCursor: json.meta?.next_token,
-				};
+				return url;
 			},
-			{ maxPages },
+			maxPages,
 		);
-
-		for await (const items of pages) {
-			tweets.push(...items);
-		}
 	}
 
-	return finalizeSyncResult(tweets, checkpoint, {
+	return finalizeSyncResult(result.tweets, checkpoint, {
 		backend: "oauth_api",
-		api_calls: pageCount,
+		api_calls: result.pageCount,
 	});
 }
 
@@ -2420,20 +2405,7 @@ async function syncMyTweetsViaOAuthApi(
 
 	const { tweets, pageCount } = await paginateTweetEndpoint(
 		http,
-		(nextToken) => {
-			const url = new URL(
-				`https://api.x.com/2/users/${encodeURIComponent(userId)}/tweets`,
-			);
-			url.searchParams.set("max_results", "100");
-			url.searchParams.set("tweet.fields", TWEET_FIELDS);
-			if (checkpoint.last_tweet_id) {
-				url.searchParams.set("since_id", checkpoint.last_tweet_id);
-			}
-			if (nextToken) {
-				url.searchParams.set("pagination_token", nextToken);
-			}
-			return url;
-		},
+		(nextToken) => userTweetsUrl(userId, checkpoint, nextToken),
 		maxPages,
 		accountHandle,
 	);
@@ -3736,6 +3708,35 @@ async function syncXNotifications(ctx: SyncContext): Promise<SyncResult> {
 
 // ── Connector ──────────────────────────────────────────────────
 
+type XFeedSync = (
+	ctx: SyncContext,
+	config: Record<string, unknown>,
+	checkpoint: XCheckpoint,
+) => Promise<XSyncPage>;
+
+/** Feeds with both backends; any other feed key is a tweet search. */
+const X_FEED_BACKENDS: Record<
+	string,
+	{ oauth: XFeedSync; extension: XFeedSync }
+> = {
+	my_tweets: {
+		oauth: syncMyTweetsViaOAuthApi,
+		extension: syncMyTweetsViaExtension,
+	},
+	liked_tweets: {
+		oauth: syncLikedTweetsViaOAuthApi,
+		extension: syncLikedTweetsViaExtension,
+	},
+	bookmarks: {
+		oauth: syncBookmarksViaOAuthApi,
+		extension: syncBookmarksViaExtension,
+	},
+	direct_messages: {
+		oauth: syncDirectMessagesViaOAuthApi,
+		extension: syncDirectMessagesViaExtension,
+	},
+};
+
 export default class XConnector extends ConnectorRuntime {
 	readonly definition: RuntimeConnectorDefinition = {
 		key: "x",
@@ -4321,78 +4322,33 @@ export default class XConnector extends ConnectorRuntime {
 		const config = ctx.config as Record<string, unknown>;
 		const checkpoint = (ctx.checkpoint ?? {}) as XCheckpoint;
 		const feedKey = ctx.feedKey ?? "tweets";
-		const oauthScopes = X_OAUTH_FEED_SCOPES[feedKey];
 
-		// This feed reads the home page through the browser, regardless of
-		// whether an OAuth token is present.
+		// These two are read in the browser only, whether or not an OAuth token
+		// is present.
 		if (feedKey === "home_feed") {
 			return syncHomeFeedViaDomScrape(ctx, config, checkpoint);
 		}
-
-		if (feedKey === "my_tweets") {
-			if (resolveSyncBackend(ctx, config, oauthScopes) === "oauth_api") {
-				return syncOAuthWithOptionalFallback(
-					ctx,
-					config,
-					() => syncMyTweetsViaOAuthApi(ctx, config, checkpoint),
-					() => syncMyTweetsViaExtension(ctx, config, checkpoint),
-				);
-			}
-			return syncMyTweetsViaExtension(ctx, config, checkpoint);
-		}
-
-		// The Following list is read in the browser only.
 		if (feedKey === "following") {
 			return syncFollowingViaExtension(ctx, config, checkpoint);
 		}
 
-		if (feedKey === "liked_tweets") {
-			if (resolveSyncBackend(ctx, config, oauthScopes) === "oauth_api") {
-				return syncOAuthWithOptionalFallback(
-					ctx,
-					config,
-					() => syncLikedTweetsViaOAuthApi(ctx, config, checkpoint),
-					() => syncLikedTweetsViaExtension(ctx, config, checkpoint),
-				);
-			}
-			return syncLikedTweetsViaExtension(ctx, config, checkpoint);
-		}
-
-		if (feedKey === "bookmarks") {
-			if (resolveSyncBackend(ctx, config, oauthScopes) === "oauth_api") {
-				return syncOAuthWithOptionalFallback(
-					ctx,
-					config,
-					() => syncBookmarksViaOAuthApi(ctx, config, checkpoint),
-					() => syncBookmarksViaExtension(ctx, config, checkpoint),
-				);
-			}
-			return syncBookmarksViaExtension(ctx, config, checkpoint);
-		}
-
-		if (feedKey === "direct_messages") {
-			if (resolveSyncBackend(ctx, config, oauthScopes) === "oauth_api") {
-				return syncOAuthWithOptionalFallback(
-					ctx,
-					config,
-					() => syncDirectMessagesViaOAuthApi(ctx, config, checkpoint),
-					() => syncDirectMessagesViaExtension(ctx, config, checkpoint),
-				);
-			}
-			return syncDirectMessagesViaExtension(ctx, config, checkpoint);
-		}
-
-		// OAuth connections stay on the API even when scopes are missing; browser
-		// search requires this connection's browser grant.
-		if (resolveSyncBackend(ctx, config, oauthScopes) === "oauth_api") {
+		const { oauth, extension } = X_FEED_BACKENDS[feedKey] ?? {
+			oauth: syncViaOAuthApi,
+			extension: syncSearchViaExtension,
+		};
+		// OAuth connections stay on the API even when scopes are missing; a
+		// browser read requires this connection's browser grant.
+		if (
+			resolveSyncBackend(ctx, config, X_OAUTH_FEED_SCOPES[feedKey]) ===
+			"oauth_api"
+		) {
 			return syncOAuthWithOptionalFallback(
 				ctx,
 				config,
-				() => syncViaOAuthApi(ctx, config, checkpoint),
-				() => syncSearchViaExtension(ctx, config, checkpoint),
+				() => oauth(ctx, config, checkpoint),
+				() => extension(ctx, config, checkpoint),
 			);
 		}
-
-		return syncSearchViaExtension(ctx, config, checkpoint);
+		return extension(ctx, config, checkpoint);
 	}
 }

@@ -639,13 +639,7 @@ export function xDirectMessagesProgram() {
 	// A short row-identity hash for the in-page cursor: a page's returned set
 	// stays well under the 10,000-character cursor bound.
 	async function rowKey(id) {
-		const hash = await crypto.subtle.digest(
-			"SHA-256",
-			new TextEncoder().encode(id),
-		);
-		return Array.from(new Uint8Array(hash).slice(0, 6), (x) =>
-			x.toString(16).padStart(2, "0"),
-		).join("");
+		return (await digest(id)).slice(0, 12);
 	}
 	// The notification API is read from this same neutral page. In particular,
 	// never render /notifications or call its seen/read-state endpoints here.
@@ -794,13 +788,7 @@ export function xDirectMessagesProgram() {
 				occurred_at: new Date(sourceTime).toISOString(),
 				timestamp_basis: note ? "notification" : "post_created_at",
 			};
-			const hash = await crypto.subtle.digest(
-				"SHA-256",
-				new TextEncoder().encode(JSON.stringify(row)),
-			);
-			row.revision = Array.from(new Uint8Array(hash), (x) =>
-				x.toString(16).padStart(2, "0"),
-			).join("");
+			row.revision = await digest(JSON.stringify(row));
 			// Keep the content-sensitive revision, but never persist sync bodies in child action output.
 			if (input.metadataOnly) delete row.text;
 			all.push(row);
