@@ -178,6 +178,41 @@ describe('next pending Automation run dispatch on completion', () => {
     expect(rows.filter((row) => row.status === 'pending')).toHaveLength(1);
   });
 
+  it('drains a backlog in order, claiming one run per Automation per pass', async () => {
+    const h = await setup('drain-backlog');
+    const other = await setup('drain-backlog-other');
+    const script = { executor: { kind: 'script', source: 'export default async () => ({})' } };
+    const queued = [await insertFollowUp(h, { agent_id: 'missing-agent' })];
+    for (let i = 0; i < 5; i++) queued.push(await insertFollowUp(h, script));
+    const otherId = await insertFollowUp(other, script);
+    let transactions = 0;
+    const db = new Proxy(h.sql, {
+      get(target, key) {
+        if (key === 'begin') transactions++;
+        return Reflect.get(target, key);
+      },
+    }) as unknown as DbClient;
+
+    const started: number[] = [];
+    for (let pass = 0; pass < 5; pass++) {
+      await dispatchNextPendingAutomationRuns([h.automationId, other.automationId], db);
+      const running = await h.sql<{ id: string }>`
+        SELECT id FROM runs
+        WHERE automation_id = ${h.automationId} AND run_type = 'automation' AND status = 'running'
+      `;
+      expect(running).toHaveLength(1);
+      started.push(Number(running[0]!.id));
+      await h.sql`UPDATE runs SET status = 'completed', completed_at = NOW() WHERE id = ${started[pass]!}`;
+    }
+
+    // The failed run did not hold the lane, and the other Automation had its own.
+    expect((await runState(h, queued[0]!)).status).toBe('failed');
+    expect(started).toEqual(queued.slice(1));
+    expect((await runState(other, otherId)).status).toBe('running');
+    // At most a claim and a hand-off per run, however long the queue is.
+    expect(transactions).toBeLessThanOrEqual(2 * (queued.length + 1));
+  });
+
   it('dispatches the follow-up when complete_window commits', async () => {
     const h = await setup('complete-window');
     await h.sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '10 minutes' WHERE id = ${h.automationId}`;

@@ -1610,19 +1610,26 @@ export async function dispatchNextPendingAutomationRuns(
 	if (ids.length === 0) return;
 	const sql = db ?? getDb();
 	try {
-		const pending = await sql<{ id: string }>`
-			SELECT id FROM runs
+		const pending = await sql<{ id: string; automation_id: string; run_type: string }>`
+			SELECT id, automation_id, run_type FROM runs
 			WHERE automation_id = ANY(${pgBigintArray(ids)}::bigint[])
 			  AND run_type = ANY(${AUTOMATION_RUN_TYPES_PG}::text[])
 			  AND status = 'pending'
 			ORDER BY created_at ASC
 			LIMIT 100
 		`;
-		if (pending.length === 0) return;
-		await dispatchPendingAutomationRuns({
-			db: sql,
-			runIds: pending.map((row) => Number(row.id)),
-		});
+		// The claim guard admits one active run per Automation and run type, so
+		// after a dispatch the rest of that lane cannot be claimed in this pass.
+		const activeLanes = new Set<string>();
+		for (const row of pending) {
+			const lane = `${row.automation_id}:${row.run_type}`;
+			if (activeLanes.has(lane)) continue;
+			const { dispatched } = await dispatchPendingAutomationRuns({
+				db: sql,
+				runIds: [Number(row.id)],
+			});
+			if (dispatched > 0) activeLanes.add(lane);
+		}
 	} catch (error) {
 		logger.warn(
 			{ error, automationIds: ids },
