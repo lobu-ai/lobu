@@ -613,7 +613,7 @@ async function getAutomationImpl(
                 LIMIT 1)
            )
        AND sv.automation_id = i.automation_group_id
-      ${buildLatestAutomationRunJoinSql('i', 'wr')}
+      ${buildLatestAutomationRunJoinSql(read, 'i', 'wr')}
       WHERE i.id = $1
     `,
         [args.automation_id, requestedVersion, requestedVersionId]

@@ -46,6 +46,7 @@ export async function handleListActivity(
 		organizationId: ctx.organizationId,
 		userId: ctx.userId,
 		automationReadPrincipalId: ctx.automationReadPrincipalId,
+		restrictions: (await eventReadScopeFromToolContext(sql, ctx)).restrictions,
 		ownerSlug,
 		limit: args.limit,
 		includeNotifications: args.include_notifications,

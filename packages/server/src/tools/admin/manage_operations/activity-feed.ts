@@ -9,6 +9,7 @@
 import type { NotificationDelivery } from "@lobu/core/contracts/tools/manage-operations";
 import { AGENT_ERRORS } from "@lobu/core";
 import { compileRunConnectionVisibility } from "../../../authz/connection-visibility";
+import type { EntityReadRestrictions } from "../../../authz/entity-read-policy";
 import { authzScopeFromToolContext } from "../../../authz/scope";
 import { getDb, pgTextArray } from "../../../db/client";
 import { runErrorCode } from "../../../runs/run-outcome";
@@ -553,6 +554,8 @@ export async function listOrgActivity(opts: {
 	userId: string | null;
 	/** An Automation script's read principal (`ToolContext.automationReadPrincipalId`). */
 	automationReadPrincipalId?: string | null;
+	/** The record read blocks of the agent or Automation reading; none for a person. */
+	restrictions?: EntityReadRestrictions;
 	ownerSlug: string;
 	limit?: number;
 	includeNotifications?: boolean;
@@ -620,8 +623,8 @@ export async function listOrgActivity(opts: {
 						automationReadPrincipalId: opts.automationReadPrincipalId,
 					}),
 					"r",
-					// The cards hold no event content, so record read blocks do not apply.
-					[],
+					// A card shows the run's error, which can quote what the run read.
+					opts.restrictions ?? [],
 				),
 			);
 			const rows = (await sql`
