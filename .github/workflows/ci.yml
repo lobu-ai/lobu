@@ -848,6 +848,12 @@ jobs:
         working-directory: packages/owletto
         run: MCP_APP=view-native bunx vite build --config vite.config.mcp.ts
 
+      - name: Build the connector catalog
+        # Without the manifest every test worker, and every server a test spawns,
+        # compiles all connectors to list them: about 7s each, inside the
+        # deadline of whichever request comes first.
+        run: bun packages/server/scripts/build-catalog-manifests.ts
+
       - name: Verify Postgres health (fail fast if pgvector setup is broken)
         run: |
           for _ in {1..20}; do
@@ -860,11 +866,13 @@ jobs:
         # The baseline idx_events_embedding ivfflat index (lists=1000) needs
         # ~150MB to build; the default 64MB fails with "memory required is
         # 150 MB". The workers' pools together pass the default 100
-        # connections. Service containers can't override the postgres command,
-        # so set both at the system level and restart.
+        # connections. Production runs with JIT off; with it on, one large
+        # search query can spend 6s compiling. Service containers can't override
+        # the postgres command, so set these at the system level and restart.
         run: |
           PGPASSWORD=postgres psql -h 127.0.0.1 -p 5433 -U postgres \
-            -c "ALTER SYSTEM SET maintenance_work_mem='256MB'" -c "ALTER SYSTEM SET max_connections=500"
+            -c "ALTER SYSTEM SET maintenance_work_mem='256MB'" -c "ALTER SYSTEM SET max_connections=500" \
+            -c "ALTER SYSTEM SET jit=off"
           docker restart ${{ job.services.postgres.id }}
           for _ in {1..20}; do
             if pg_isready -h 127.0.0.1 -p 5433 -U postgres; then break; fi
@@ -1037,6 +1045,10 @@ jobs:
         working-directory: packages/owletto
         run: MCP_APP=view-native bunx vite build --config vite.config.mcp.ts
 
+      - name: Build the connector catalog
+        # See the Vitest job: tests otherwise compile every connector on demand.
+        run: bun packages/server/scripts/build-catalog-manifests.ts
+
       - name: Verify Postgres health (fail fast if pgvector setup is broken)
         run: |
           for _ in {1..20}; do
@@ -1046,10 +1058,11 @@ jobs:
           PGPASSWORD=postgres psql -h 127.0.0.1 -p 5433 -U postgres -d lobu_test \
             -c "CREATE EXTENSION IF NOT EXISTS vector"
 
-      - name: Raise maintenance_work_mem for ivfflat index builds
+      - name: Size Postgres for the suite
         run: |
           PGPASSWORD=postgres psql -h 127.0.0.1 -p 5433 -U postgres \
-            -c "ALTER SYSTEM SET maintenance_work_mem='256MB'" -c "SELECT pg_reload_conf()"
+            -c "ALTER SYSTEM SET maintenance_work_mem='256MB'" -c "ALTER SYSTEM SET jit=off" \
+            -c "SELECT pg_reload_conf()"
 
       - name: server root gateway suites (two Bun lanes, isolated Postgres)
         working-directory: packages/server
