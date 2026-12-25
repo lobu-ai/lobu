@@ -1366,6 +1366,17 @@ describe("executeAgentTurnRun streaming", () => {
  * discards a finished answer, and 409s if the first attempt had landed.
  */
 describe("executeAgentTurnRun completion delivery", () => {
+  let timer: { mockRestore: () => void };
+
+  // The 1s, 2s and 4s pauses between delivery attempts fire at once.
+  beforeEach(() => {
+    const realSetTimeout = globalThis.setTimeout;
+    timer = spyOn(globalThis, "setTimeout").mockImplementation(((handler, delay, ...args) =>
+      realSetTimeout(handler, [1000, 2000, 4000].includes(delay ?? 0) ? 0 : delay, ...args)) as typeof setTimeout);
+  });
+
+  afterEach(() => timer.mockRestore());
+
   const finished = () =>
     executorReturning({
       mode: "agent_turn",
@@ -1456,7 +1467,7 @@ describe("executeAgentTurnRun completion delivery", () => {
     expect(outcome.error).toBeDefined();
     expect(reported.calls.map((call) => call.status)).toEqual(Array(4).fill(status));
     for (const call of reported.calls) expect(call).toEqual(reported.calls[0]);
-  }, 15_000);
+  });
 });
 
 describe("agent turn tracing outcomes", () => {
