@@ -112,6 +112,62 @@ describe("lobu connect plans", () => {
     expect(plan.instructions).toContain("lobu-local-install tool");
   });
 
+  test("reconnecting Claude Code to a new URL replaces the stored one", async () => {
+    const home = mkdtempSync(join(tmpdir(), "lobu-connect-claude-"));
+    const stored = join(home, "url");
+    const log = join(home, "calls");
+    // Same behaviour as the real CLI: `mcp add` refuses a name it already has.
+    writeFileSync(
+      join(home, "claude"),
+      `#!/bin/sh
+echo "$2" >> "${log}"
+case "$2" in
+  add)
+    if [ -f "${stored}" ]; then
+      echo "MCP server lobu already exists in user config" >&2; exit 1
+    fi
+    echo "$8" > "${stored}" ;;
+  get)
+    echo "lobu:"
+    echo "  Scope: User config (available in all your projects)"
+    echo "  URL: $(cat "${stored}")" ;;
+  remove) rm "${stored}" ;;
+esac
+`,
+      { mode: 0o755 }
+    );
+    const path = process.env.PATH;
+    process.env.PATH = `${home}:${path}`;
+    const connect = async (url: string) => {
+      writeFileSync(log, "");
+      const plan = buildConnectPlan("claude-code", url);
+      const result = await configureTarget({
+        ...plan,
+        skillDirectory: undefined,
+      });
+      expect(result.status).toBe("configured");
+      expect(readFileSync(stored, "utf8").trim()).toBe(url);
+      return readFileSync(log, "utf8").trim().split("\n");
+    };
+    try {
+      expect(await connect("http://localhost:8787/mcp")).toEqual(["add"]);
+      // Unchanged URL: the entry, and any headers on it, stay as they are.
+      expect(await connect("http://localhost:8787/mcp")).toEqual([
+        "add",
+        "get",
+      ]);
+      expect(await connect("https://tunnel.example/mcp")).toEqual([
+        "add",
+        "get",
+        "remove",
+        "add",
+      ]);
+    } finally {
+      process.env.PATH = path;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test("OpenCode dry-run shows native MCP and skill setup without executing", async () => {
     const plan = buildConnectPlan(
       "opencode",

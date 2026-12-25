@@ -105,6 +105,26 @@ export function declaredConnectorKeys(
   return new Set(definitions.map((d) => d.key).filter((k): k is string => !!k));
 }
 
+/**
+ * Connector keys declared locally, including the best-effort `declaredKeyHint`
+ * parsed from a `connectorFromFile()` source whose `key` is still null. The
+ * server compiles the source at install time and stays the authority.
+ */
+export function locallyDeclaredConnectorKeys(state: {
+  connectors: {
+    definitions: ReadonlyArray<{
+      key: string | null;
+      declaredKeyHint?: string;
+    }>;
+  };
+}): Set<string> {
+  const keys = declaredConnectorKeys(state.connectors.definitions);
+  for (const def of state.connectors.definitions) {
+    if (def.declaredKeyHint) keys.add(def.declaredKeyHint);
+  }
+  return keys;
+}
+
 /** Connector keys referenced by desired auth profiles and connections. */
 export function referencedConnectorKeys(connectors: {
   authProfiles: ReadonlyArray<{ connector: string }>;

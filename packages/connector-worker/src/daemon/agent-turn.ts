@@ -336,19 +336,24 @@ async function runAgentTurn(
    *
    * Bounded on BOTH axes. `TURN_DELTA_DRAIN_BATCHES` caps how many batches it
    * will push, so a long reply cannot make the turn's completion wait on its
-   * whole backlog; and the loop stops the moment a batch fails to retire, so a
-   * server that is refusing cannot spin here. Whatever is left is not lost —
-   * the terminal `finalText` is the authoritative reply and repairs it.
+   * whole backlog; and the loop stops the moment a beat retires neither text
+   * nor traces, so a server that is refusing cannot spin here. Whatever is left
+   * is not lost — the terminal `finalText` is the authoritative reply, and the
+   * completion carries the traces.
    */
   const drainDeltas = async (): Promise<void> => {
     for (let batch = 0; batch < TURN_DELTA_DRAIN_BATCHES; batch += 1) {
       if (!pending && !inFlight && toolEvents.length === 0) return;
       const before = inFlight;
+      const hadText = Boolean(pending || inFlight);
+      const tracesBefore = toolEvents.length;
       await flushDelta();
-      // No progress — the batch is still in flight under the same sequence —
-      // means the server is not taking it, and retrying inline would only
-      // delay the completion the client is actually waiting for.
-      if (inFlight && inFlight === before) return;
+      // No progress — the batch is still in flight under the same sequence, or
+      // a beat with only traces left them all queued — means the server is not
+      // taking it, and retrying inline would only delay the completion the
+      // client is actually waiting for.
+      const stuck = hadText ? inFlight !== null && inFlight === before : toolEvents.length >= tracesBefore;
+      if (stuck) return;
     }
   };
 

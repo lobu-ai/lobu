@@ -7,6 +7,7 @@ import { loadCredentials } from "../../../internal/credentials.js";
 import { ValidationError } from "../../memory/_lib/errors.js";
 import { ApplyClient, type RemoteConnectorDefinition } from "./client.js";
 import type { DesiredState } from "./desired-state.js";
+import { locallyDeclaredConnectorKeys } from "./shared.js";
 
 type CatalogLoader = (
   organizationSlug: string
@@ -84,13 +85,7 @@ export async function hydrateManagedConnectorCatalog(
   const localByKey = new Map(
     localCatalog.map((definition) => [definition.key, definition])
   );
-  const locallyDeclared = new Set<string>();
-  for (const definition of state.connectors.definitions) {
-    if (definition.key) locallyDeclared.add(definition.key);
-    if (definition.declaredKeyHint) {
-      locallyDeclared.add(definition.declaredKeyHint);
-    }
-  }
+  const locallyDeclared = locallyDeclaredConnectorKeys(state);
 
   const requested = new Map<string, Map<string, string[]>>();
   for (const connection of state.connectors.connections) {

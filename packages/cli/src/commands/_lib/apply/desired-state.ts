@@ -264,17 +264,12 @@ export interface DesiredConnectorDefinition {
    * (server-compiled) value there.
    */
   declaredKeyHint?: string;
-  /** Local `.ts` path (absolute) — mutually exclusive with `sourceUrl`. */
-  sourcePath?: string;
+  /** Local `.ts` path (absolute). */
+  sourcePath: string;
   /** Project boundary for collecting local source; never sent to the server. */
-  sourceRoot?: string;
-  /** Remote URL — mutually exclusive with `sourcePath`. */
-  sourceUrl?: string;
-  /**
-   * Raw TypeScript source used for static inspection. Local sources are
-   * compiled before upload; remote sources are compiled by the server.
-   */
-  sourceCode?: string;
+  sourceRoot: string;
+  /** Raw TypeScript source, for static inspection; compiled before upload. */
+  sourceCode: string;
   /** Artifact and author files prepared while project dependencies are locked. */
   compiledArtifact?: RetainedSource & { compiledCode: string };
   /** For error messages — the `.connector.ts` file or `type: connector` doc. */
@@ -1450,7 +1445,7 @@ export async function loadDesiredStateFromConfig(
       return skills.map((skill) => ({ agentId: agent.id, skill }));
     })
   );
-  // `--only memory` maps no agents, so it reconciles no skills either.
+  // `--only memory` reconciles neither agents nor their skills.
   if (opts.only !== "memory") {
     state.skills = mergeDeclaredSkills(declaredSkills.flat());
   }

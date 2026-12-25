@@ -48,7 +48,7 @@ export interface ViewReapplyEvents {
 }
 
 /**
- * Reapply `set.files` on change and call `onChange` after 750 ms quiet.
+ * Reapply `set.files` on change and call `onChange` after `debounceMs` quiet.
  * Returns `close` plus `update`.
  *
  * One coordinator lives for the whole loop: `update` replaces only the
@@ -95,7 +95,8 @@ export function fileIdentity(path: string): string | null {
 
 export function startViewReapply(
   set: ViewReapplySet,
-  events: ViewReapplyEvents
+  events: ViewReapplyEvents,
+  debounceMs = 750
 ): { close: () => void; update: (next: ViewReapplySet) => void } {
   let subs: Array<ReturnType<typeof watch>> = [];
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -145,7 +146,7 @@ export function startViewReapply(
   };
   const schedule = () => {
     if (closed || timer) return;
-    timer = setTimeout(fire, 750);
+    timer = setTimeout(fire, debounceMs);
   };
   const subscribe = (files: string[]) => {
     for (const sub of subs) sub.close();
