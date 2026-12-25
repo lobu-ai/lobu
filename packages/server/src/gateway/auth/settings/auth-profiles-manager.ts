@@ -115,8 +115,8 @@ interface AuthProfilesManagerOptions {
  * 2. **User-scoped profiles** — durable per-user profiles keyed by
  *    `(userId, agentId)` in `UserAuthProfileStore`.
  * 3. **Declared credentials** — read-only credentials shipped with the
- *    agent's declared config (lobu.config.ts / SDK GatewayConfig.agents),
- *    surfaced via `DeclaredAgentRegistry`.
+ *    agent's declared config, surfaced via `DeclaredAgentRegistry`. The
+ *    gateway starts that registry empty.
  *
  * Callers pass `ProviderCredentialContext.userId` when they have one
  * (worker proxy, OAuth route, agent-config route). The agent-owner fallback
@@ -651,49 +651,6 @@ export class AuthProfilesManager {
     );
 
     return stored;
-  }
-
-  registerEphemeralProfile(input: UpsertAuthProfileInput): AuthProfile {
-    const modelScope = input.model?.trim() || ANY_MODEL_SCOPE;
-    const nextProfile: AuthProfile = {
-      id: input.id || crypto.randomUUID(),
-      provider: input.provider,
-      ...(input.credential ? { credential: input.credential } : {}),
-      ...(input.credentialRef ? { credentialRef: input.credentialRef } : {}),
-      authType: input.authType,
-      label: input.label,
-      model: modelScope,
-      metadata: input.metadata,
-      createdAt: Date.now(),
-    };
-
-    const current = this.ephemeralProfiles.get(input.agentId) || [];
-    const withoutSameScope = current.filter(
-      (profile) =>
-        !(
-          profile.provider === input.provider &&
-          profile.model === modelScope &&
-          (!input.id || profile.id !== input.id)
-        )
-    );
-
-    const providerProfiles: AuthProfile[] = [];
-    const otherProfiles: AuthProfile[] = [];
-    for (const profile of withoutSameScope) {
-      if (profile.provider === input.provider) {
-        providerProfiles.push(profile);
-      } else {
-        otherProfiles.push(profile);
-      }
-    }
-
-    const nextProfiles =
-      input.makePrimary !== false
-        ? [nextProfile, ...providerProfiles, ...otherProfiles]
-        : [...providerProfiles, nextProfile, ...otherProfiles];
-
-    this.ephemeralProfiles.set(input.agentId, nextProfiles);
-    return nextProfile;
   }
 
   async deleteProviderProfiles(

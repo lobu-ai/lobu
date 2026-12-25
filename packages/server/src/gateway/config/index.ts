@@ -15,8 +15,7 @@ type DeepPartial<T> = {
 };
 
 /**
- * Agent configuration passed programmatically via GatewayConfig.
- * Used in embedded mode to provision agents at startup without API calls.
+ * Input shape of a declared agent, read by `entryFromAgentConfig`.
  */
 export interface AgentConfig {
   id: string;
@@ -42,7 +41,6 @@ export interface AgentConfig {
  * Platform-specific configs (like Slack) are built separately
  */
 export interface GatewayConfig {
-  agents?: AgentConfig[];
   anthropicProxy: {
     anthropicBaseUrl?: string;
   };

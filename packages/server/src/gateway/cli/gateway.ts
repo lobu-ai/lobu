@@ -515,7 +515,7 @@ export function createGatewayApp(
     if (agentSettingsStore) {
       const agentConfigRouter = createAgentConfigRoutes({
         agentSettingsStore,
-        agentConfigStore: coreServices.getConfigStore()!,
+        agentConfigStore: coreServices.getConfigStore(),
         userAgentsStore: coreServices.getUserAgentsStore(),
         queue: coreServices.getQueue(),
         providerStores:

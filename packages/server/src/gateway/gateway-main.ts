@@ -33,10 +33,10 @@ const logger = createLogger("gateway");
  * 4. Gateway calls start() on each platform
  */
 interface GatewayOptions {
-	/** Agent settings + metadata store. Defaults to InMemoryAgentStore. */
-	configStore?: AgentConfigStore;
-	/** Runtime connection store. Defaults to InMemoryAgentStore. */
-	connectionStore?: AgentConnectionStore;
+	/** Agent settings + metadata store. */
+	configStore: AgentConfigStore;
+	/** Runtime connection store. */
+	connectionStore: AgentConnectionStore;
 	/** Provide bundled providers programmatically (skips file loading). */
 	providerRegistry?: ProviderRegistryEntry[];
 	/** Override the default secret-store registry (embedded mode). */
@@ -60,15 +60,15 @@ export class Gateway {
 
 	constructor(
 		config: GatewayConfig,
-		options?: GatewayOptions,
+		options: GatewayOptions,
 	) {
 		this.coreServices = new CoreServices(config, {
-			configStore: options?.configStore,
-			connectionStore: options?.connectionStore,
-			providerRegistry: options?.providerRegistry,
-			secretStore: options?.secretStore,
-			providerCredentialResolver: options?.providerCredentialResolver,
-			isReadOnlyLobuTool: options?.isReadOnlyLobuTool,
+			configStore: options.configStore,
+			connectionStore: options.connectionStore,
+			providerRegistry: options.providerRegistry,
+			secretStore: options.secretStore,
+			providerCredentialResolver: options.providerCredentialResolver,
+			isReadOnlyLobuTool: options.isReadOnlyLobuTool,
 		});
 	}
 
