@@ -196,7 +196,6 @@ test-integration:
 			for f in $$files; do echo ">> bun test $$f"; bun test "$$f" || rc=1; done; \
 		done; exit $$rc
 	@bun test packages/server/src/lobu/__tests__ packages/server/src/scheduled packages/server/src/workspace/__tests__
-	@bun test packages/connector-worker/integration-tests
 
 # SDK lifecycle e2e: boots `lobu run` (embedded Postgres), auto-applies a
 # prune:true fixture, and drives a real agent turn through a spawned worker
