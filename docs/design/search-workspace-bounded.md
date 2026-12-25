@@ -41,6 +41,8 @@ capped candidate arms, then scores only those candidates:
   When few rows are expected to hold the phrase's inner words, the lookup finds
   them through `idx_events_search_tsv` instead and checks the literal text.
   That route misses a phrase a row holds only inside an HTML tag.
+  A query of one word that many rows hold checks the newest rows first, and stops
+  there once 200 of them hold it. A time-windowed search always uses the lookup.
 
 The arms' indexes have no workspace in the key. The two problems that follow
 were measured below.
