@@ -18,8 +18,7 @@ describe("confined chat interactions", () => {
   test.each(["reply_only", "public_visitor"] as const)("%s can ask a question but cannot post an approval", async (chatAccess) => {
     spyOn(getRevokedTokenStore(), "isRevoked").mockResolvedValue(false);
     const postQuestion = mock(async () => ({ id: "question-test" }));
-    const postDurableApprovalCard = mock(async () => ({ id: "approval-test" }));
-    const app = createInteractionRoutes({ postQuestion, postDurableApprovalCard } as unknown as InteractionService);
+    const app = createInteractionRoutes({ postQuestion } as unknown as InteractionService);
     const token = generateWorkerToken("U0SENDER", "slack:C0TEST:own", "agent-turn:test", {
       organizationId: "org-confined-interactions", agentId: "agent-confined-interactions",
       platform: "slack", channelId: "C0TEST", connectionId: "slackinst-test", chatAccess,
@@ -31,7 +30,7 @@ describe("confined chat interactions", () => {
     });
     expect((await call({ question: "Continue?" })).status).toBe(200);
     expect(postQuestion).toHaveBeenCalledTimes(1);
-    expect((await call({ interactionType: "tool_approval", runId: 42 })).status).toBe(403);
-    expect(postDurableApprovalCard).not.toHaveBeenCalled();
+    expect((await call({ interactionType: "tool_approval", runId: 42 })).status).toBe(400);
+    expect(postQuestion).toHaveBeenCalledTimes(1);
   });
 });

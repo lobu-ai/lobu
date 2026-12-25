@@ -653,11 +653,11 @@ export function createAgentHistoryRoutes(deps: {
 			);
 		}
 
-		// Replay durable interaction cards the transcript doesn't carry (today the
-		// manage_agents write-gate approval). Reconstruct the session
-		// conversationId the worker stamped (same parts), then read the still-
-		// pending approval events. Self-cleaning: a resolved approval is
-		// superseded out of current_event_records. Without this the interactive
+		// Replay the approval cards the transcript doesn't carry. Reconstruct the
+		// session conversationId stamped when the change was held (same
+		// parts; see `webChatCardTarget`), then read the still-pending approval
+		// events. Self-cleaning: a resolved approval is superseded out of
+		// current_event_records. Without this the interactive
 		// approval card is lost on reload — only the model's text + link survive.
 		let interactions: HistoryInteraction[] = [];
 		if (scope.organizationId) {

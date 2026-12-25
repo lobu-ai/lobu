@@ -9,15 +9,10 @@ import {
   withChildSpan,
   type WorkerTokenData,
 } from "@lobu/core";
-import {
-	isApprovalAttribution,
-	isInteractionResourceKind,
-} from "@lobu/core/contracts/interaction-envelope";
 import { Hono } from "hono";
 import { getDb } from "../../../db/client.js";
 import { agentTurnIdentityFromClaims } from "../../../tools/turn-write-idempotency.js";
 import type { InteractionService } from "../../interactions.js";
-import { CHAT_SENDER_NOT_LINKED, isConfinedChatTurn } from "../../orchestration/chat-turn-actor.js";
 import { errorResponse, getVerifiedWorker } from "../shared/helpers.js";
 import { authenticateWorker } from "./middleware.js";
 import type { WorkerContext } from "./types.js";
@@ -101,10 +96,8 @@ export function createInteractionRoutes(
             ? body.interactionType
             : "question";
 
-        // Approval cards address workspace runs and update their events; only
-        // ordinary questions/links are confined to the signed source thread.
-        if (interactionType === "tool_approval" && isConfinedChatTurn(worker)) {
-          return errorResponse(c, CHAT_SENDER_NOT_LINKED, 403);
+        if (interactionType !== "question" && interactionType !== "link_button") {
+          return errorResponse(c, `Unknown interactionType "${interactionType}"`, 400);
         }
 
         logger.info(
@@ -140,52 +133,6 @@ export function createInteractionRoutes(
                 source,
                 messageId
               );
-              return c.json({ id: posted.id, status: "posted" });
-            }
-
-            // Durable approval card (runs/events-backed; an agent's manage_agents
-            // write gate). Routed to the API platform's
-            // tool:durable-approval-card subscription, which enqueues it onto the
-            // SAME owner-gated thread_response queue the other cards use.
-            if (interactionType === "tool_approval") {
-              const posted = await interactionService.postDurableApprovalCard(
-                userId,
-                conversationId,
-                channelId,
-                teamId,
-                connectionId,
-                platform || "unknown",
-                Number(body.runId),
-                typeof body.action === "string" ? body.action : "change",
-                (body.proposal ?? null) as Record<string, unknown> | null,
-                (body.current ?? null) as Record<string, unknown> | null,
-                source,
-                // entity_field_change (manage_entity) carries a human-owned-field
-                // diff + who proposed it; manage_agents leaves these null.
-                (body.fields ?? null) as Record<string, unknown> | null,
-                // Keep malformed/legacy cards non-fatal without lying to the
-                // downstream contract about their discriminator values.
-                isApprovalAttribution(body.attribution) ? body.attribution : null,
-                isInteractionResourceKind(body.resourceKind)
-                  ? body.resourceKind
-                  : null,
-                messageId
-              );
-              // The live approval card is a one-shot SSE push, and the transcript
-              // doesn't carry interaction parts — so on reload the card is lost.
-              // Stamp the conversation onto the durable approval event (manage_agents
-              // created it WITHOUT one — the tool ctx has no conversationId; the
-              // worker does) so the history endpoint can replay it. Routing-metadata
-              // only; `events` is append-only for DELETE, and once the approval is
-              // resolved the superseding event drops it from current_event_records.
-              await getDb()`
-                UPDATE events
-                SET metadata = coalesce(metadata, '{}'::jsonb)
-                  || jsonb_build_object('conversationId', ${conversationId}::text)
-                WHERE run_id = ${Number(body.runId)}
-                  AND interaction_type = 'approval'
-                  AND interaction_status = 'pending'
-              `;
               return c.json({ id: posted.id, status: "posted" });
             }
 

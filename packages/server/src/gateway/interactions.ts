@@ -3,10 +3,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { type BaseMessage, createLogger } from "@lobu/core";
-import type {
-  ApprovalAttribution,
-  InteractionResourceKind,
-} from "@lobu/core/contracts/interaction-envelope";
 
 const logger = createLogger("interactions");
 
@@ -109,36 +105,6 @@ export interface PostedLinkButton extends PostedInteraction {
   label: string;
   body?: string;
   linkType: "settings" | "install" | "oauth";
-}
-
-/**
- * Payload emitted on "tool:durable-approval-card" — a durable, runs/events-backed
- * approval (today: an agent's manage_agents create/update/delete gate).
- *
- * The write is already a pending `runs` row; Approve/Reject use
- * manage_operations. The API platform renders this event; chat approvals
- * arrive through the notification service.
- */
-export interface PostedDurableApproval extends PostedInteraction {
-  userId: string;
-  platform: string;
-  /** Pending run id; the SPA card's Approve/Reject target. */
-  runId: number;
-  /** create | update | delete. */
-  cardAction: string;
-  /** Proposed field values + the agent id (manage_agents). Null for entity_field_change. */
-  proposal: Record<string, unknown> | null;
-  /** Current agent row (null for create), for the proposed-vs-current diff. */
-  current: Record<string, unknown> | null;
-  /** entity_field_change diff: field_path -> proposed value. Null for manage_agents.
-   *  The SPA routes on this (non-empty) to the entity-field-change card. */
-  fields: Record<string, unknown> | null;
-  /** Who proposed the entity_field_change: 'agent' | 'automation'. Null for manage_agents. */
-  attribution: ApprovalAttribution | null;
-  /** Discriminator for the SPA: "agent" | "automation" | "entity". */
-  resourceKind: InteractionResourceKind | null;
-  /** Headless-origin marker (parity with PostedQuestion). */
-  source?: string;
 }
 
 /**
@@ -255,62 +221,6 @@ export class InteractionService extends EventEmitter {
     );
 
     this.emit("suggestion:created", posted);
-    return posted;
-  }
-
-  /**
-   * Post a durable approval card (runs/events-backed; today: the builder
-   * agent's manage_agents write gate). Fire-and-forget, like postQuestion.
-   * Emits "tool:durable-approval-card" for the API platform. Chat approvals
-   * are delivered through the notification service.
-   * Delivery is the SAME owner-gated thread_response path the other cards use.
-   */
-  async postDurableApprovalCard(
-    userId: string,
-    conversationId: string,
-    channelId: string,
-    teamId: string | undefined,
-    connectionId: string | undefined,
-    platform: string,
-    runId: number,
-    cardAction: string,
-    proposal: Record<string, unknown> | null,
-    current: Record<string, unknown> | null,
-    source?: string,
-    fields: Record<string, unknown> | null = null,
-    attribution: ApprovalAttribution | null = null,
-    resourceKind: InteractionResourceKind | null = null,
-    turnMessageId?: string
-  ): Promise<PostedDurableApproval> {
-    assertRoutableInteraction(connectionId, platform, "approval card");
-    if (this.beforeCreateHook) {
-      await this.beforeCreateHook(userId, conversationId);
-    }
-
-    const posted: PostedDurableApproval = {
-      id: `appr_${randomUUID()}`,
-      userId,
-      conversationId,
-      channelId,
-      teamId,
-      connectionId,
-      platform,
-      runId,
-      cardAction,
-      proposal,
-      current,
-      fields,
-      attribution,
-      resourceKind,
-      source,
-      turnMessageId,
-    };
-
-    logger.info(
-      `Posted durable approval card ${posted.id} for run ${runId} (${cardAction})`
-    );
-
-    this.emit("tool:durable-approval-card", posted);
     return posted;
   }
 

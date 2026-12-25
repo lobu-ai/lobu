@@ -242,7 +242,7 @@ async function queueSkillWriteForApproval(
   const sql = getDb();
   const label = `Skill: ${describeManageSkillsProposal(proposal)}`;
   const delivery = await resolveApprovalDelivery(ctx);
-  const { runId, eventId } = await sql.begin(async (tx) => {
+  const { runId, eventId, message } = await sql.begin(async (tx) => {
     await lockOrganizationForRelationshipClaims(tx, ctx.organizationId);
     const current = await checkSkillWrite(tx, ctx.organizationId, proposal.write, { lock: false });
     return holdInternalApproval(tx, ctx, {
@@ -269,7 +269,7 @@ async function queueSkillWriteForApproval(
     status: 'pending_approval',
     run_id: runId,
     event_id: eventId,
-    message: `${label} is queued for approval. Call get_approval with run_id ${runId} to show the confirmation card.`,
+    message,
     proposal: proposal as unknown as Record<string, unknown>,
   };
 }

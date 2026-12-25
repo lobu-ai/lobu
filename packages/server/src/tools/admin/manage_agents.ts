@@ -643,7 +643,7 @@ async function queueWriteForApproval(
 
   const label = actionLabel(proposal.action, proposal.agent_id);
   const delivery = await resolveApprovalDelivery(ctx);
-  const { runId, eventId } = await orgContext.run({ organizationId: ctx.organizationId }, () => sql.begin(async (tx) => {
+  const { runId, eventId, message } = await orgContext.run({ organizationId: ctx.organizationId }, () => sql.begin(async (tx) => {
     if (proposal.action === 'update' && current) {
       // Capture the pre-image of every field and setting this update touches,
       // under the same row lock applyUpdate compares it under, so the eventual
@@ -721,11 +721,7 @@ async function queueWriteForApproval(
     run_id: runId,
     event_id: eventId,
     status: 'pending_approval',
-    // An interactive approval card (change details + Approve/Reject buttons) is
-    // rendered into the chat from this result — so instruct the model to stay
-    // terse and NOT restate the change or paste a link. Narrating a Markdown
-    // "Approval Link" duplicates the card and leaves a dead link once resolved.
-    message: `${label} is queued for approval. A confirmation card with the change details and Approve/Reject buttons is now shown to the user in the chat — reply with at most one short sentence and do NOT restate the change or include an approval link.`,
+    message,
     proposal,
     current,
   };
