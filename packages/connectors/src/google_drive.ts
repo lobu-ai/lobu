@@ -41,6 +41,7 @@ import {
   type SyncContext,
   type SyncResult,
 } from '@lobu/connector-sdk';
+import { refusalResult } from './action-refusal';
 import { compileGoogleActions, executeGoogleAction, oauthScopes } from './_google/actions';
 import type { DiscoveryDocument } from './_google/discovery';
 import driveDiscovery from './_google/discovery/drive_v3.json';
@@ -821,6 +822,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
         return {
           success: false,
           error: 'Google Drive actions require Google OAuth credentials.',
+          error_code: 'AUTH_MISSING',
         };
       }
 
@@ -835,13 +837,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
           return await executeGoogleAction(DRIVE, ctx, http);
       }
     } catch (error) {
-      // An upstream HTTP failure reaches the runtime with its status, which
-      // classifies it; only this connector's own refusals become a result.
-      if (error instanceof HttpStatusError) throw error;
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
+      return refusalResult(error);
     }
   }
 
@@ -889,7 +885,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
 
     const fetched = await this.fetchFileBytes(http, file);
     if (!fetched.ok) {
-      return { success: false, error: fetched.error };
+      return { success: false, error: fetched.error, error_code: 'ACTION_FAILED' };
     }
 
     const filename = file.name ?? file.id;

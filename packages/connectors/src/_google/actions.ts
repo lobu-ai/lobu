@@ -24,6 +24,7 @@ import {
   methodParameters,
   type UploadMedia,
 } from './discovery';
+import { InputError, refusalResult } from '../action-refusal';
 import { classifyGoogleError, type GoogleError, googleToolErrorCode } from './errors';
 
 export interface GoogleApiPolicy {
@@ -219,7 +220,7 @@ export async function executeGoogleAction(
     if (typeof status === 'number') {
       return actionFailure(target.method.id, classifyGoogleError(status, typeof bodyText === 'string' ? bodyText : ''));
     }
-    return { success: false, error: error instanceof Error ? error.message : String(error) };
+    return refusalResult(error);
   }
 }
 
@@ -237,7 +238,7 @@ function actionFailure(methodId: string, error: GoogleError): ActionResult {
 function uploadMedia(media: unknown, method: DiscoveryMethod): UploadMedia {
   const file = media as Partial<ConnectorFile> | null;
   if (typeof file?.base64 !== 'string' || typeof file.content_type !== 'string') {
-    throw new Error(`${method.id}: \`media\` must be a file input (run_sdk ctx.files or a Lobu file reference).`);
+    throw new InputError(`${method.id}: \`media\` must be a file input (run_sdk ctx.files or a Lobu file reference).`);
   }
   return { bytes: Buffer.from(file.base64, 'base64'), contentType: file.content_type };
 }
@@ -252,11 +253,11 @@ async function downloadResult(response: Response, label: string): Promise<Action
   const tooBig = downloadSizeError(Number.isFinite(declared) && declared > 0 ? declared : undefined, label);
   if (tooBig) {
     await response.body?.cancel();
-    return { success: false, error: tooBig };
+    return { success: false, error: tooBig, error_code: 'ACTION_FAILED' };
   }
   const bytes = new Uint8Array(await response.arrayBuffer());
   const receivedTooBig = downloadSizeError(bytes.length, label);
-  if (receivedTooBig) return { success: false, error: receivedTooBig };
+  if (receivedTooBig) return { success: false, error: receivedTooBig, error_code: 'ACTION_FAILED' };
   const mimeType = response.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream';
   return { success: true, output: fileDownloadOutput({ bytes, filename: label, mimeType }) };
 }
