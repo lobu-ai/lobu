@@ -21,7 +21,6 @@
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';
-import { backfillSupersededBy } from '../../../events/backfill-superseded-by';
 import { getContent } from '../../../tools/get_content';
 import type { ToolContext } from '../../../tools/registry';
 import { insertEvent } from '../../../utils/insert-event';
@@ -176,8 +175,7 @@ describe('supersession > hidden, not deleted', () => {
  * Migration 20260702200000 adds `superseded_by` as the inverse edge of
  * `supersedes_event_id`. New superseding writes dual-write it in the same tx as
  * the superseding INSERT (utils/insert-event.ts); historical rows are filled by
- * the batched, resumable backfill (events/backfill-superseded-by.ts) and the
- * inline migration 20260702300000. Since 20260702300020 the masking view reads
+ * the inline migration 20260702300000. Since 20260702300020 the masking view reads
  * `WHERE superseded_by IS NULL` directly — masking DEPENDS on the stamp, which
  * is why the stamp is transactionally coupled to the supersede everywhere.
  */
@@ -295,84 +293,5 @@ describe('supersession > denormalized superseded_by lineage', () => {
     `;
     expect(Number(stamped.superseded_by)).toBe(Number(winnerId));
     expect(Number(superseders[0].id)).toBe(Number(winnerId));
-  });
-
-  it('backfill fills historical edges that predate the dual-write and stays idempotent', async () => {
-    const sql = getTestDb();
-
-    // Simulate a historical (pre-dual-write) supersede: raw INSERT that sets
-    // supersedes_event_id but leaves superseded_by NULL (bypassing insertEvent,
-    // exactly like the older successor inserted in the first describe block).
-    const original = await createTestEvent({
-      organization_id: org.id,
-      entity_id: entity.id,
-      content: 'historical v1',
-      semantic_type: 'preference',
-    });
-    const [succ] = await sql`
-      INSERT INTO events (
-        entity_ids, origin_id, payload_type, payload_text, occurred_at,
-        semantic_type, connector_key, metadata, organization_id,
-        supersedes_event_id, created_at
-      ) VALUES (
-        ${`{${entity.id}}`}::bigint[],
-        ${`historical-supersede-${original.id}`},
-        'text',
-        'historical v2',
-        NOW(),
-        'preference',
-        'test.connector',
-        ${sql.json({})},
-        ${org.id},
-        ${original.id},
-        NOW()
-      )
-      RETURNING id
-    `;
-    const successorId = Number(succ.id);
-
-    // Post-flip (20260702300020) the view keys masking on superseded_by, so an
-    // unstamped edge means the superseded row is still VISIBLE — this is
-    // exactly why the flip migration is ordered AFTER the inline backfill and
-    // why prod is pre-backfilled out of band. The backfill below is what
-    // restores masking for edges that predate the dual-write.
-    const [preBackfill] = await sql`
-      SELECT superseded_by FROM events WHERE id = ${original.id}
-    `;
-    expect(preBackfill.superseded_by).toBeNull();
-    const visibleBefore = await sql`
-      SELECT id FROM current_event_records WHERE id = ${original.id}
-    `;
-    expect(visibleBefore).toHaveLength(1);
-
-    // Dry-run reports the edge without writing.
-    const dry = await backfillSupersededBy({ db: sql, execute: false, sleepMs: 0 });
-    expect(dry.filled).toBeGreaterThanOrEqual(1);
-    const [stillNull] = await sql`
-      SELECT superseded_by FROM events WHERE id = ${original.id}
-    `;
-    expect(stillNull.superseded_by).toBeNull();
-
-    // Execute: the historical edge is now stamped.
-    const run1 = await backfillSupersededBy({ db: sql, execute: true, sleepMs: 0 });
-    expect(run1.filled).toBeGreaterThanOrEqual(1);
-    const [filled] = await sql`
-      SELECT superseded_by FROM events WHERE id = ${original.id}
-    `;
-    expect(Number(filled.superseded_by)).toBe(successorId);
-
-    // Re-run is a no-op (idempotent + resumable): nothing left to fill.
-    const run2 = await backfillSupersededBy({ db: sql, execute: true, sleepMs: 0 });
-    expect(run2.filled).toBe(0);
-
-    // Masking remains correct after the backfill.
-    const maskedAfter = await sql`
-      SELECT id FROM current_event_records WHERE id = ${original.id}
-    `;
-    expect(maskedAfter).toHaveLength(0);
-    const visibleAfter = await sql`
-      SELECT id FROM current_event_records WHERE id = ${successorId}
-    `;
-    expect(visibleAfter).toHaveLength(1);
   });
 });

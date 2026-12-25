@@ -34,7 +34,7 @@ import {
   type ManageAutomationsResult,
 } from '@lobu/core/contracts/tools/manage-automations';
 import { type ActingPrincipal, resolveActingPrincipal, resolveWritePolicyDecision } from '../../authz/entity-policy';
-import { createDbClientFromEnv, getDb, withSessionAdvisoryLock } from '../../db/client';
+import { getDb, withSessionAdvisoryLock } from '../../db/client';
 import type { Env } from '../../index';
 import { holdInternalApproval, resolveApprovalDelivery } from './hold-internal-approval';
 import {
@@ -135,7 +135,7 @@ async function manageAutomationsImpl(
     parsePositiveIntegerId(automationId, 'automation_ids');
   }
 
-  const pgSql = createDbClientFromEnv(env);
+  const pgSql = getDb();
 
   assertAutomationEditFields(args);
 

@@ -19,7 +19,7 @@ import {
   deriveWorkspaceEventCausality,
   type WorkspaceEventActivationTaskPayload,
 } from '../../../automations/workspace-event-contract';
-import { createDbClientFromEnv, getDb, parsePgNumberArray, pgBigintArray } from '../../../db/client';
+import { getDb, parsePgNumberArray, pgBigintArray } from '../../../db/client';
 import type { Env } from '../../../index';
 import { ToolUserError } from '../../../utils/errors';
 import { verifyWindowToken } from '../../../utils/jwt';
@@ -215,7 +215,7 @@ export async function handleCompleteWindow(
     }
   }
 
-  const pgSql = createDbClientFromEnv(env);
+  const pgSql = getDb();
   await requireAutomationAccess(pgSql, [String(automationId)], ctx, 'write');
 
   // The lane this caller belongs to. A live session and an eval replay must

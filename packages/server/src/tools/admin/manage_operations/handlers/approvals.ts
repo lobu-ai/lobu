@@ -326,8 +326,8 @@ function getBuilderApprovalHandlers(): BuilderApprovalHandler[] {
 			actionKey: MANAGE_AGENTS_ACTION_KEY,
 			nounLabel: "Agent",
 			isValidProposal: (p) => p != null,
-			apply: (p, ctx, env, owner) =>
-				applyManageAgentsProposal(p as ManageAgentsProposal, ctx, env, owner),
+			apply: (p, ctx, _env, owner) =>
+				applyManageAgentsProposal(p as ManageAgentsProposal, ctx, owner),
 			describe: (p) => {
 				const proposal = p as ManageAgentsProposal;
 				return `${proposal.action} ${proposal.agent_id}`;

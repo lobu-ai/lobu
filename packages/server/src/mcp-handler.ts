@@ -42,7 +42,7 @@ import {
   isPublicReadable,
   resolveMaxAccessLevel,
 } from './auth/tool-access';
-import { createDbClientFromEnv } from './db/client';
+import { getDb } from './db/client';
 import { type AbortableStream, bindRequestAbortToStream, onEventStreamsEnd } from './events/sse-abort-bridge';
 import { formatToolResult } from './formatting/markdown-formatter';
 import type { Env } from './index';
@@ -783,7 +783,7 @@ function createServerForContext(
       const rawJson = mcpRequestContext.getStore()?.rawJson ?? false;
       const text = rawJson
         ? JSON.stringify(publicResult)
-        : formatToolResult(name, publicResult, { includeRawJson: false });
+        : formatToolResult(name, publicResult);
       // A direct client learns here, about once a minute, what is waiting for
       // it: as `structuredContent.attention` for clients that read structured
       // results, and as a text line for those that read content. The line
@@ -1141,12 +1141,11 @@ async function deletePersistedSession(sessionId: string | null | undefined): Pro
 }
 
 async function resolveMembershipRole(
-  env: Env,
   organizationId: string | null,
   userId: string | null
 ): Promise<string | null> {
   if (!organizationId || !userId) return null;
-  const sql = createDbClientFromEnv(env);
+  const sql = getDb();
   const rows = await sql`
     SELECT m.role
     FROM "member" m
@@ -1260,10 +1259,10 @@ function restrictBoundIdentityWorkspaceAccess(authCtx: AuthContext): void {
  * Anonymous public-workspace browse (no userId) keeps a null role by design —
  * `resolveMembershipRole` returns null for a null user, so this is a no-op there.
  */
-async function hydrateScopedMemberRole(env: Env, authCtx: AuthContext): Promise<void> {
+async function hydrateScopedMemberRole(authCtx: AuthContext): Promise<void> {
   if (!authCtx.scopedToOrg || !authCtx.isAuthenticated) return;
   if (!authCtx.organizationId || !authCtx.userId) return;
-  authCtx.memberRole = await resolveMembershipRole(env, authCtx.organizationId, authCtx.userId);
+  authCtx.memberRole = await resolveMembershipRole(authCtx.organizationId, authCtx.userId);
 }
 
 const RECOVERY_OAUTH_BEARER_REQUIRED = Symbol('recovery-oauth-bearer-required');
@@ -1314,11 +1313,10 @@ async function recoverSessionAuthContext(
     }
     // Scoped sessions must resolve the caller's membership role too — otherwise
     // role-gated actions deny a legitimate owner/admin over `/mcp/{slug}`.
-    await hydrateScopedMemberRole(c.env, authCtx);
+    await hydrateScopedMemberRole(authCtx);
   } else {
     if (authCtx.organizationId !== persisted.organizationId) return null;
     authCtx.memberRole = await resolveMembershipRole(
-      c.env,
       persisted.organizationId,
       authCtx.userId
     );
@@ -1371,7 +1369,6 @@ export async function resolveRestToolAuthContext(c: Context<{ Bindings: Env }>):
 }
 
 async function recordMcpClientActivity(
-  env: Env,
   authCtx: AuthContext,
   req: Request,
   initialize?: {
@@ -1381,7 +1378,7 @@ async function recordMcpClientActivity(
 ): Promise<void> {
   if (!authCtx.clientId || authCtx.tokenType !== 'oauth') return;
 
-  const sql = createDbClientFromEnv(env);
+  const sql = getDb();
   const clientsStore = new OAuthClientsStore(sql);
 
   await clientsStore.touchClientActivity({
@@ -2008,11 +2005,10 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
         // `freshCtx` (scoped) carries a null memberRole — extractAuthContext
         // never looks up membership — so resolve it before it reaches the
         // role-gated tools, mirroring the unscoped branch below.
-        await hydrateScopedMemberRole(c.env, freshCtx);
+        await hydrateScopedMemberRole(freshCtx);
         requestAuthCtx.memberRole = freshCtx.memberRole;
       } else if (requestAuthCtx.organizationId && freshCtx.userId) {
         requestAuthCtx.memberRole = await resolveMembershipRole(
-          c.env,
           requestAuthCtx.organizationId,
           freshCtx.userId
         );
@@ -2027,7 +2023,7 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
       }
     }
 
-    await recordMcpClientActivity(c.env, requestAuthCtx, req);
+    await recordMcpClientActivity(requestAuthCtx, req);
 
     // An older request must not undo an identity upgrade published while it
     // awaited its membership and activity writes. Persist the current session binding, while tools
@@ -2119,7 +2115,7 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
             transport.close?.();
             return buildSessionNotFoundResponse(req, 'row_missing');
           }
-          await recordMcpClientActivity(c.env, recoveredAuthCtx, req);
+          await recordMcpClientActivity(recoveredAuthCtx, req);
           return handleTransportRequest(transport, req, clientIP, c.var.mcpAuthInfo?.agentTurn ?? null, recoveredAuthCtx);
         }
 
@@ -2172,11 +2168,11 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
     // Resolve the caller's membership role for scoped `/mcp/{slug}` sessions
     // before the session is created/persisted — extractAuthContext leaves it
     // null, which would deny role-gated actions to a real owner/admin.
-    await hydrateScopedMemberRole(c.env, authCtx);
+    await hydrateScopedMemberRole(authCtx);
     // Instructions reach the client only in this initialize response, so they
     // are built here and nowhere else.
     authCtx.instructions = await buildSessionInstructions(authCtx);
-    await recordMcpClientActivity(c.env, authCtx, req, initialize);
+    await recordMcpClientActivity(authCtx, req, initialize);
     authCtx.supportsMcpApps = supportsMcpApps(initialize?.capabilities);
     authCtx.supportsAppSandboxDomain = supportsAppSandboxDomain(initialize?.capabilities);
     authCtx.toolLevelAuth = keepsToolLevelAuth(initialize?.clientInfo);
