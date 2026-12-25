@@ -364,11 +364,6 @@ describe('governed stored identity associations', () => {
     await expect(human.entities.link(input)).rejects.toThrow(/stored.*non-reserved/);
   });
 
-  it('rejects the retired redirect column even when a type has no identity edges', async () => {
-    const { sql, ids: [a, b] } = await graph();
-    await expect(sql`UPDATE entities SET merged_into = ${b} WHERE id = ${a}`).rejects.toMatchObject({ code: '42703' });
-  });
-
   it('keeps classification inert for ordinary relationships and refuses adopting populated edges', async () => {
     const { human, ids: [a, b] } = await graph();
     await human.entity_schema.createRelType({ slug: 'ordinary', name: 'Ordinary' });

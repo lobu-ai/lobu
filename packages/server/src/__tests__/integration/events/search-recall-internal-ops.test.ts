@@ -144,19 +144,11 @@ describe('searchContentByText > exclude_internal_ops', () => {
     });
     const ids = result.content.map((r) => String(r.id));
     expect(ids).toContain(normalContentId);
+    // A member's own note stays, though its category label collides with an ops one.
+    expect(ids).toContain(memberNoteId);
     expect(ids).not.toContain(lifecycleRowId);
     expect(ids).not.toContain(configRowId);
     expect(ids).not.toContain(auditRowId);
-  });
-
-  it("keeps a member's own note that uses a colliding category label", async () => {
-    const result = await searchContentByText(QUERY, {
-      read_restrictions: [],
-      organization_id: orgId,
-      exclude_internal_ops: true,
-    });
-    const ids = result.content.map((r) => String(r.id));
-    expect(ids).toContain(memberNoteId);
   });
 
   it('explicit semantic_type filter overrides the exclusion', async () => {

@@ -6,19 +6,17 @@
  * REAL `query_sql` MCP tool handler — the exact path an agent's `query_sql`
  * call hits — as three principals: Alice, Bob, and a headless service caller.
  *
- * It prints a transcript so you can SEE the guarantee, and asserts it so it
- * can't rot: connection-sourced data never reaches a user beyond what that user
- * can access in the source system. The same holds for the `connections` rows
+ * The guarantee: connection-sourced data never reaches a user beyond what that
+ * user can access in the source system. The same holds for the `connections` rows
  * themselves (a private connection's display_name/account/config must not leak)
  * and for `feeds`, which inherit their connection's visibility. Run with:
  *
- *   cd packages/server && npx vitest run src/__tests__/integration/events/authz-e2e-demo.test.ts
+ *   cd packages/server && bun run test -- run src/__tests__/integration/events/authz-e2e-demo.test.ts
  */
 
 import { describe, expect, it } from 'vitest';
 import { querySql } from '../../../tools/admin/query_sql';
 import type { ToolContext } from '../../../tools/registry';
-import { validateAndScopeQuery } from '../../../utils/execute-data-sources';
 import {
   createTestConnection,
   createTestEvent,
@@ -131,40 +129,10 @@ describe('END-TO-END: per-user connection visibility through the real query_sql 
       connector_key: 'slack',
     });
 
-    // ---- show the predicate the seam injects below the tool -----------------
-    const scoped = validateAndScopeQuery(QUERY, org.id, { userId: alice.id });
-    const cteHead = scoped.sql.slice(0, scoped.sql.indexOf(')\n') + 1) || scoped.sql.slice(0, 600);
-
     // ---- run the REAL handler as each principal -----------------------------
     const aliceSees = await payloadsSeenBy(memberCtx(org.id, alice.id));
     const bobSees = await payloadsSeenBy(memberCtx(org.id, bob.id));
     const headlessSees = await payloadsSeenBy(headlessCtx(org.id));
-
-    // ---- transcript ---------------------------------------------------------
-    /* eslint-disable no-console */
-    console.log('\n========== AUTHZ END-TO-END DEMO ==========');
-    console.log('Org "Acme" — agent runs `query_sql`: %s\n', QUERY);
-    console.log('The seam injects this org+user-scoped CTE below the tool (excerpt):');
-    console.log(
-      cteHead
-        .split('\n')
-        .map((l) => '   ' + l)
-        .join('\n')
-    );
-    console.log('   ...  (params bound: org=%s, principal=<user id>)\n', org.id);
-    const row = (who: string, seen: string[]) =>
-      console.log(
-        '  %s sees %d row(s):\n%s',
-        who.padEnd(22),
-        seen.length,
-        seen.map((s) => `      • ${s}`).join('\n')
-      );
-    row('Alice (owns private)', aliceSees);
-    row('Bob (owns private)', bobSees);
-    row('Headless / service', headlessSees);
-    console.log('\n  ⇒ Alice never sees Bob\'s DM; Bob never sees Alice\'s; headless sees neither.');
-    console.log('==========================================\n');
-    /* eslint-enable no-console */
 
     // ---- assertions: the guarantee holds ------------------------------------
     expect(aliceSees).toContain(ALICE_SECRET);

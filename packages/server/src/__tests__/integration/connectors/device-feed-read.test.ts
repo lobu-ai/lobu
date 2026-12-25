@@ -641,15 +641,6 @@ describe('device-backed source feed read', () => {
 
   it('keeps an offline execution pin authoritative over another device\'s setup state', async () => {
     await setDeviceLastSeen('30 minutes');
-    const manifest = {
-      key: CONNECTOR_KEY,
-      version: CONNECTOR_VERSION,
-      name: 'Local Folder',
-      required_capability: 'local_directory',
-      runtime: { platforms: ['macos'] },
-      auth_schema: { methods: [{ type: 'none' }] },
-      feeds_schema: { [FEED_KEY]: { key: FEED_KEY, operations: ['read'] } },
-    };
     const sql = getTestDb();
     const other = (await sql`
       INSERT INTO device_workers
@@ -657,13 +648,7 @@ describe('device-backed source feed read', () => {
          organization_id, last_seen_at, connector_manifests)
       VALUES (${userId}, ${'wk-dir-setup-incomplete'}, 'macos', '9.9.0',
               ${sql.json([])}, 'Other Mac', ${orgId}, now(),
-              ${sql.json({
-                [CONNECTOR_KEY]: {
-                  manifest,
-                  manifest_hash: deviceManifestHash(manifest as DeviceConnectorManifest),
-                  received_at: new Date().toISOString(),
-                },
-              })})
+              ${sql.json(DIRECTORY_INVENTORY)})
       RETURNING id
     `) as Array<{ id: string }>;
 
@@ -683,30 +668,8 @@ describe('device-backed source feed read', () => {
   });
 
   it('reports setup_required for an auto-paused feed whose online manifest lacks permission', async () => {
-    const manifest = {
-      key: CONNECTOR_KEY,
-      version: CONNECTOR_VERSION,
-      name: 'Local Folder',
-      required_capability: 'local_directory',
-      runtime: { platforms: ['macos'] },
-      auth_schema: { methods: [{ type: 'none' }] },
-      feeds_schema: { [FEED_KEY]: { key: FEED_KEY, operations: ['read'] } },
-    };
-    const manifestHash = deviceManifestHash(manifest as DeviceConnectorManifest);
-    const sql = getTestDb();
-    await sql`
-      UPDATE device_workers
-      SET capabilities = ${sql.json([])},
-          connector_manifests = ${sql.json({
-            [CONNECTOR_KEY]: {
-              manifest,
-              manifest_hash: manifestHash,
-              received_at: new Date().toISOString(),
-            },
-          })}
-      WHERE id = ${deviceWorkerId}::uuid
-    `;
-    await sql`UPDATE feeds SET status = 'paused' WHERE id = ${feedId}`;
+    await setDeviceCapabilities([]);
+    await getTestDb()`UPDATE feeds SET status = 'paused' WHERE id = ${feedId}`;
 
     const error = await readSourceFeed({ deadlineAt: Date.now() + 30_000, scope: scope(), feedId }).then(
       () => null,
@@ -1204,6 +1167,29 @@ describe('device source-feed read lifecycle — deadlines and orphan sweeping', 
     `;
   });
 
+  /** Read the lifecycle feed directly; resolves to the error it failed with. */
+  const readUntilAborted = (signal: AbortSignal) =>
+    readDeviceFeed({
+      organizationId: lifecycleOrgId,
+      feedId: lifecycleFeedId,
+      feedKey: FEED_KEY,
+      feedConfig: {},
+      connectionId: lifecycleConnectionId,
+      connectorKey: CONNECTOR_KEY,
+      connectorVersion: CONNECTOR_VERSION,
+      manifestHash: DIRECTORY_MANIFEST_HASH,
+      connectorRuntime: { platforms: ['macos'] },
+      deviceOwnerUserId: lifecycleUserId,
+      deviceWorkerId: lifecycleDeviceId,
+      feedStatus: 'active',
+      requiredCapability: CAPABILITY,
+      query: 'tenancy deposit',
+      signal,
+    }).then(
+      () => null,
+      (err: Error) => err
+    );
+
   it('enforces the source deadline for a direct device read without a pager', async () => {
     const controller = new AbortController();
     const reading = readSourceFeed({
@@ -1238,26 +1224,7 @@ describe('device source-feed read lifecycle — deadlines and orphan sweeping', 
     setTimeout(() => controller.abort(), 400);
 
     const startedAt = Date.now();
-    const error = await readDeviceFeed({
-      organizationId: lifecycleOrgId,
-      feedId: lifecycleFeedId,
-      feedKey: FEED_KEY,
-      feedConfig: {},
-      connectionId: lifecycleConnectionId,
-      connectorKey: CONNECTOR_KEY,
-      connectorVersion: CONNECTOR_VERSION,
-      manifestHash: DIRECTORY_MANIFEST_HASH,
-      connectorRuntime: { platforms: ['macos'] },
-      deviceOwnerUserId: lifecycleUserId,
-      deviceWorkerId: lifecycleDeviceId,
-      feedStatus: 'active',
-      requiredCapability: CAPABILITY,
-      query: 'tenancy deposit',
-      signal: controller.signal,
-    }).then(
-      () => null,
-      (err: Error) => err
-    );
+    const error = await readUntilAborted(controller.signal);
     const elapsedMs = Date.now() - startedAt;
 
     if (!error) throw new Error('expected the aborted read to fail');
@@ -1284,26 +1251,7 @@ describe('device source-feed read lifecycle — deadlines and orphan sweeping', 
     const controller = new AbortController();
     controller.abort();
 
-    const error = await readDeviceFeed({
-      organizationId: lifecycleOrgId,
-      feedId: lifecycleFeedId,
-      feedKey: FEED_KEY,
-      feedConfig: {},
-      connectionId: lifecycleConnectionId,
-      connectorKey: CONNECTOR_KEY,
-      connectorVersion: CONNECTOR_VERSION,
-      manifestHash: DIRECTORY_MANIFEST_HASH,
-      connectorRuntime: { platforms: ['macos'] },
-      deviceOwnerUserId: lifecycleUserId,
-      deviceWorkerId: lifecycleDeviceId,
-      feedStatus: 'active',
-      requiredCapability: CAPABILITY,
-      query: 'tenancy deposit',
-      signal: controller.signal,
-    }).then(
-      () => null,
-      (err: Error) => err
-    );
+    const error = await readUntilAborted(controller.signal);
 
     if (!error) throw new Error('expected the aborted read to fail');
     expect(error.message).toMatch(/before the request reached the paired device/);

@@ -13,11 +13,8 @@
  *
  * Sibling coverage: delete-content-tombstone.test.ts pins the same contract
  * for the tombstone (delete) path; get-content-visibility.test.ts pins the
- * visibility predicate across the include_superseded branch. This file pins
- * the raw-table-vs-view split directly.
- *
- * Vitest CI gap note (mirrors neighbors): runs locally against the dev/CI
- * pgvector DB via DATABASE_URL; the integration job runs it in CI.
+ * visibility predicate across the include_superseded branch. The lineage suite
+ * below reads the raw table and the masking view directly.
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -76,65 +73,15 @@ describe('supersession > hidden, not deleted', () => {
     });
     originalId = original.id;
 
-    // Successor event that supersedes the original. createTestEvent does not
-    // expose supersedes_event_id, so insert the successor with the linkage
-    // directly — the same approach delete-content-tombstone.test.ts uses for
-    // the tombstone row.
-    const sql = getTestDb();
-    const [succ] = await sql`
-      INSERT INTO events (
-        entity_ids, origin_id, payload_type, payload_text, occurred_at,
-        semantic_type, connector_key, metadata, organization_id,
-        supersedes_event_id, created_at
-      ) VALUES (
-        ${`{${entity.id}}`}::bigint[],
-        ${`test-supersede-${originalId}`},
-        'text',
-        'Budget cap is 2000',
-        NOW(),
-        'preference',
-        'test.connector',
-        ${sql.json({})},
-        ${org.id},
-        ${originalId},
-        NOW()
-      )
-      RETURNING id
-    `;
-    successorId = Number(succ.id);
-    // The masking view now reads `WHERE superseded_by IS NULL`
-    // (20260702300020), so a raw supersede must stamp the inverse edge exactly
-    // like every production write does via insertEvent's same-tx dual-write.
-    await sql`
-      UPDATE events SET superseded_by = ${successorId}
-      WHERE id = ${originalId} AND superseded_by IS NULL
-    `;
-  });
-
-  it('keeps the superseded original PHYSICALLY present in the raw events table', async () => {
-    const sql = getTestDb();
-    const raw = await sql`SELECT id FROM events WHERE id = ${originalId}`;
-    expect(raw).toHaveLength(1);
-
-    // And the successor really does point at it.
-    const link = await sql`
-      SELECT supersedes_event_id FROM events WHERE id = ${successorId}
-    `;
-    expect(Number(link[0].supersedes_event_id)).toBe(originalId);
-  });
-
-  it('hides the superseded original from current_event_records (the masking view)', async () => {
-    const sql = getTestDb();
-    const inView = await sql`
-      SELECT id FROM current_event_records WHERE id = ${originalId}
-    `;
-    expect(inView).toHaveLength(0);
-
-    // The successor, having no newer superseder, IS in the view.
-    const successorInView = await sql`
-      SELECT id FROM current_event_records WHERE id = ${successorId}
-    `;
-    expect(successorInView).toHaveLength(1);
+    const successor = await insertEvent({
+      entityIds: [entity.id],
+      organizationId: org.id,
+      originId: `test-supersede-${originalId}`,
+      content: 'Budget cap is 2000',
+      semanticType: 'preference',
+      supersedesEventId: originalId,
+    });
+    successorId = Number(successor.id);
   });
 
   it('default get_content omits the superseded original but returns the successor', async () => {

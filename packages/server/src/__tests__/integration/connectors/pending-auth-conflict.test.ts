@@ -18,7 +18,6 @@
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Env } from '../../../index';
 import { manageAuthProfiles } from '../../../tools/admin/manage_auth_profiles';
-import type { ToolContext } from '../../../tools/registry';
 import {
   PendingAuthConflictError,
   createAuthProfile,
@@ -30,25 +29,11 @@ import {
   createTestOrganization,
   createTestUser,
   seedOwnerContext,
+  ownerToolContext as ctxFor,
 } from '../../setup/test-fixtures';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 
 const TEST_ENV = {} as Env;
-
-function ctxFor(organizationId: string, userId: string): ToolContext {
-  return {
-    organizationId,
-    userId,
-    memberRole: 'owner',
-    agentId: null,
-    isAuthenticated: true,
-    clientId: null,
-    scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
-    tokenType: 'oauth',
-    scopedToOrg: true,
-    allowCrossOrg: false,
-  } as ToolContext;
-}
 
 async function setupOAuthConnector(orgId: string) {
   await createTestConnectorDefinition({
@@ -250,25 +235,12 @@ describe('auth profiles — pending-auth conflict handling', () => {
       createdBy: user.id,
     });
 
-    await expect(
-      createAuthProfile({
-        organizationId: org.id,
-        connectorKey: 'demo.oauth',
-        displayName: 'Demo Account Again',
-        slug: 'demo-account-second',
-        profileKind: 'oauth_account',
-        provider: 'demo',
-        status: 'pending_auth',
-        createdBy: user.id,
-      })
-    ).rejects.toBeInstanceOf(PendingAuthConflictError);
-
     try {
       await createAuthProfile({
         organizationId: org.id,
         connectorKey: 'demo.oauth',
         displayName: 'Demo Account Again',
-        slug: 'demo-account-third',
+        slug: 'demo-account-second',
         profileKind: 'oauth_account',
         provider: 'demo',
         status: 'pending_auth',

@@ -14,9 +14,6 @@
  *      `include_superseded`.
  *   4. Refuse to delete events the caller does not own (other org).
  *   5. Report already-superseded targets without inserting another tombstone.
- *
- * Vitest CI gap: this file documents the contract and runs locally; CI
- * does not currently exercise it.
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';

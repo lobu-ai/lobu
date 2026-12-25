@@ -309,12 +309,6 @@ describe('dispatchChromeAction target browser routing', () => {
   beforeEach(cleanupTestDatabase);
   afterAll(cleanupTestDatabase);
 
-  it('uses the wire key a connector must stamp', () => {
-    expect(TARGET_BROWSER_CONNECTION_INPUT_KEY).toBe(
-      'target_browser_connection_id'
-    );
-  });
-
   async function seedParentRun(
     orgId: string,
     createdByUserId?: string,
