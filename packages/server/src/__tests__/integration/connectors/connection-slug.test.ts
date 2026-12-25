@@ -59,6 +59,7 @@ describe('connections.slug', () => {
   it('slugifyConnectionName lowercases, hyphenates, and trims', () => {
     expect(slugifyConnectionName('Acme Gmail Inbox')).toBe('acme-gmail-inbox');
     expect(slugifyConnectionName('  --Weird__Name!! ')).toBe('weird-name');
+    expect(slugifyConnectionName('日本語 mix 7')).toBe('mix-7');
     expect(slugifyConnectionName('!!!')).toBe('');
     expect(slugifyConnectionName(null)).toBe('');
   });
@@ -285,18 +286,6 @@ describe('connections.slug', () => {
       ORDER BY id
     `;
     expect(live.map((r) => r.slug as string)).toEqual(['collide', 'collide-2', 'collide-3']);
-  });
-
-  it('backfill slugify rules agree with slugifyConnectionName', () => {
-    // The migration uses lower(...) + regexp_replace('[^a-z0-9]+'->'-') + trim,
-    // which is exactly slugifyConnectionName / generateSlug.
-    for (const sample of ['Acme Gmail', 'X', 'a.b.c', '  weird__name!! ', '日本語 mix 7']) {
-      const expected = sample
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '');
-      expect(slugifyConnectionName(sample)).toBe(expected);
-    }
   });
 });
 

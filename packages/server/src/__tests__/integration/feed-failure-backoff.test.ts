@@ -17,7 +17,6 @@
  */
 
 import { Hono } from 'hono';
-import type { Context } from 'hono';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   emitFeedAutoPaused,
@@ -35,6 +34,8 @@ import {
   createTestOrganization,
   seedOwnerContext,
 } from '../setup/test-fixtures';
+import { captureErrorRecords } from '../setup/test-helpers';
+import { mockWorkerCtx } from '../setup/worker-ctx';
 
 const WORKER_ID = 'worker-backoff';
 // Tight, deterministic backoff for the test: base 1000ms, cap 60000ms, pause
@@ -54,48 +55,6 @@ afterAll(() => {
   delete process.env.FEED_BACKOFF_MAX_MS;
   delete process.env.FEED_PAUSE_AFTER_CONSECUTIVE_FAILURES;
 });
-
-function mockWorkerCtx(body: unknown): {
-  ctx: Context<{ Bindings: Env }>;
-  result: () => { body: unknown; status: number };
-} {
-  let captured: { body: unknown; status: number } = {
-    body: undefined,
-    status: 200,
-  };
-  const ctx = {
-    req: { json: async () => body },
-    var: {},
-    json: (b: unknown, status?: number) => {
-      captured = { body: b, status: status ?? 200 };
-      return captured as unknown as Response;
-    },
-  } as unknown as Context<{ Bindings: Env }>;
-  return { ctx, result: () => captured };
-}
-
-/** The error-level server log records `fn` writes: what the issue rollup reads. */
-async function captureErrorRecords(fn: () => Promise<void>): Promise<Array<Record<string, unknown>>> {
-  const lines: string[] = [];
-  const write = process.stdout.write;
-  process.stdout.write = ((chunk: string | Uint8Array) => {
-    lines.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString());
-    return true;
-  }) as typeof process.stdout.write;
-  try {
-    await fn();
-  } finally {
-    process.stdout.write = write;
-  }
-  return lines.flatMap((chunk) => chunk.split('\n')).flatMap((line) => {
-    try {
-      const record = JSON.parse(line) as Record<string, unknown>;
-      return record.level === 'error' || record.level === 'fatal' ? [record] : [];
-    } catch {
-      return [];
-    }
-  });
-}
 
 async function insertConnection(
   organizationId: string,
@@ -261,7 +220,7 @@ describe('feed failure backoff + auto-pause (#2033)', () => {
       error_message:
         '[lobu:dependency_unavailable:browser_offline] The selected browser is offline.',
     });
-    const issues = await captureErrorRecords(async () => {
+    const { records: issues } = await captureErrorRecords(async () => {
       await completeWorkerJob(ctx);
     });
     expect(result().body).toEqual({ success: true });
@@ -359,7 +318,7 @@ describe('feed failure backoff + auto-pause (#2033)', () => {
       const { ctx, result } = mockWorkerCtx({
         run_id: runId, worker_id: WORKER_ID, status: 'failed', items_collected: 0, ...body,
       });
-      const issues = await captureErrorRecords(async () => {
+      const { records: issues } = await captureErrorRecords(async () => {
         await completeWorkerJob(ctx);
       });
       expect(result().body).toEqual({ success: true });

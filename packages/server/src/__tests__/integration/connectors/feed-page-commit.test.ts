@@ -11,11 +11,9 @@
  */
 
 import { HTTPException } from 'hono/http-exception';
-import type { Context } from 'hono';
 import postgres from 'postgres';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DbClient } from '../../../db/client';
-import type { Env } from '../../../index';
 import { insertEvent, lockEventDedupIdentity } from '../../../utils/insert-event';
 import * as feedPageCommit from '../../../connectors/feed-page-commit';
 import * as eventWriter from '../../../utils/insert-event';
@@ -24,27 +22,10 @@ import logger from '../../../utils/logger';
 import { streamContent } from '../../../worker-api';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import { createTestOrganization } from '../../setup/test-fixtures';
+import { mockWorkerCtx } from '../../setup/worker-ctx';
 
 const WORKER_ID = 'worker-page-commit';
 const OLD_CHECKPOINT = { cursor: 'page-0' };
-
-function mockWorkerCtx(body: unknown): {
-  ctx: Context<{ Bindings: Env }>;
-  result: () => { body: unknown; status: number };
-} {
-  let captured: { body: unknown; status: number } = { body: undefined, status: 200 };
-  const ctx = {
-    req: { json: async () => body, method: 'POST', path: '/', raw: new Request('http://localhost/') },
-    var: {},
-    get: () => undefined,
-    set: () => undefined,
-    json: (b: unknown, status?: number) => {
-      captured = { body: b, status: status ?? 200 };
-      return captured as unknown as Response;
-    },
-  } as unknown as Context<{ Bindings: Env }>;
-  return { ctx, result: () => captured };
-}
 
 async function seedConnection(slug: string) {
   const sql = getTestDb();

@@ -632,15 +632,6 @@ describe('connector-health alerter', () => {
     expect(reasonFor(res.details, mostlyOff.id)).toBe('all_feeds_failing');
   });
 
-  // Guards the degraded threshold against noise: connection 3 ("healthy") has
-  // 2 expected feeds, one of them persistently failing AT the failure
-  // threshold. That is 1/2 = exactly degradedFailingRatio, so the ratio alone
-  // would fire — only the min-expected-feeds floor keeps it quiet.
-  it('does not flag a persistently failing feed on a 2-feed connection', async () => {
-    const res = await runConnectorHealthCheck();
-    expect(res.details.some((d) => d.connectionId === healthyId)).toBe(false);
-  });
-
   // The boundary, pinned explicitly and symmetrically. Same ratio (exactly
   // degradedFailingRatio, same persistent failure depth), differing ONLY in the
   // number of expected feeds — 2 stays quiet, 3 alerts. This is the shape a

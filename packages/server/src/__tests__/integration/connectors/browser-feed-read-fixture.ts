@@ -81,6 +81,7 @@ export let deviceId: string;
 export let connectionId: number;
 export let feedId: number;
 export let compiled: Awaited<ReturnType<typeof compileConnectorSource>>;
+let metadata: Awaited<ReturnType<typeof extractConnectorMetadata>>;
 
 export function context(): ToolContext {
   return { organizationId: orgId, userId, memberRole: 'owner', scopes: ['mcp:read', 'mcp:write', 'mcp:admin'] } as ToolContext;
@@ -139,7 +140,7 @@ export function setConnectionId(id: number): void {
 
 /** The per-test org, Chrome device, compiled source connection and feed every browser read file starts from. */
 export function useBrowserSourceFixture(): void {
-  beforeAll(async () => { await initWorkspaceProvider(); compiled = await compileConnectorSource(SOURCE); });
+  beforeAll(async () => { await initWorkspaceProvider(); compiled = await compileConnectorSource(SOURCE); metadata = await extractConnectorMetadata(compiled.compiledCode); });
   beforeEach(async () => {
     await cleanupTestDatabase();
     const sql = getTestDb();
@@ -160,8 +161,8 @@ export function useBrowserSourceFixture(): void {
         (key, name, version, organization_id, status, runtime, required_capability, feeds_schema, actions_schema, auth_schema, automation_events, browser)
         VALUES (${key}, ${key}, ${VERSION}, ${orgId}, 'active', ${isChrome ? sql.json(CHROME.runtime!) : null},
           ${isChrome ? 'browser.debugger' : null}, ${sql.json(isChrome ? {} : { items: { key: 'items', operations: ['read'], webhook: { mode: 'trigger', events: ['message.created'] } } })},
-          ${sql.json(isChrome ? CHROME.actions_schema! : (await extractConnectorMetadata(compiled.compiledCode)).actions!)}, ${sql.json({ methods: [{ type: 'none' }] })},
-          ${sql.json(isChrome ? [] : [{ key: 'message.created', label: 'New message', resourceType: 'message' }])}, ${isChrome ? null : sql.json((await extractConnectorMetadata(compiled.compiledCode)).browser!)})`;
+          ${sql.json(isChrome ? CHROME.actions_schema! : metadata.actions!)}, ${sql.json({ methods: [{ type: 'none' }] })},
+          ${sql.json(isChrome ? [] : [{ key: 'message.created', label: 'New message', resourceType: 'message' }])}, ${isChrome ? null : sql.json(metadata.browser!)})`;
       await sql`INSERT INTO connector_versions
         (organization_id, connector_key, version, compiled_code, compiled_code_hash, compile_config_hash, source_code, source_path)
         VALUES (${orgId}, ${key}, ${VERSION}, ${isChrome ? null : compiled.compiledCode},

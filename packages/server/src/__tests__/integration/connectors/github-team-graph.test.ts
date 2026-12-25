@@ -14,36 +14,14 @@ import {
   clearEntityLinkRulesCache,
 } from '../../../utils/entity-link-upsert';
 import { buildGithubTeamGraph } from '../../../gateway/routes/public/github-team-graph';
+import { ensureEntityType, seedOrgWithPersonType } from '../../setup/access-graph';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import {
-  addUserToOrganization,
-  createTestConnectorDefinition,
-  createTestOrganization,
-  createTestUser,
-} from '../../setup/test-fixtures';
-
-async function ensureType(orgId: string, slug: string, name: string): Promise<void> {
-  const sql = getTestDb();
-  const existing = await sql`
-    SELECT id FROM entity_types
-    WHERE organization_id = ${orgId} AND slug = ${slug} AND deleted_at IS NULL
-    LIMIT 1
-  `;
-  if (existing.length === 0) {
-    await sql`
-      INSERT INTO entity_types (organization_id, slug, name, created_at, updated_at)
-      VALUES (${orgId}, ${slug}, ${name}, current_timestamp, current_timestamp)
-    `;
-  }
-}
+import { createTestConnectorDefinition } from '../../setup/test-fixtures';
 
 async function seedOrg(name: string) {
-  const org = await createTestOrganization({ name });
-  const user = await createTestUser();
-  await addUserToOrganization(user.id, org.id, 'owner');
-  await ensureType(org.id, 'person', 'Person');
-  await ensureType(org.id, 'company', 'Company');
-  return org;
+  const seeded = await seedOrgWithPersonType(name);
+  await ensureEntityType(seeded.org.id, 'company', 'Company');
+  return seeded;
 }
 
 async function entitiesOfType(orgId: string, slug: string) {
@@ -79,7 +57,7 @@ describe('github team graph', () => {
   });
 
   it('builds the org company, member persons, and member_of edges (idempotent on re-run)', async () => {
-    const org = await seedOrg('Team Graph Org');
+    const { org } = await seedOrg('Team Graph Org');
 
     const result = await buildGithubTeamGraph({
       organizationId: org.id,
@@ -131,7 +109,7 @@ describe('github team graph', () => {
   });
 
   it('collapses a member onto an already-authored contributor (one person, not two)', async () => {
-    const org = await seedOrg('Collapse Org');
+    const { org } = await seedOrg('Collapse Org');
     // Octocat authored an issue first (poll path) — creates a person keyed on id.
     await createTestConnectorDefinition({
       key: 'github',
@@ -184,7 +162,7 @@ describe('github team graph', () => {
   });
 
   it('builds nothing for a User-account install (no org members)', async () => {
-    const org = await seedOrg('User Install Org');
+    const { org } = await seedOrg('User Install Org');
     const result = await buildGithubTeamGraph({
       organizationId: org.id,
       account: { login: 'solo-dev', id: 7, type: 'User' },
@@ -197,8 +175,8 @@ describe('github team graph', () => {
   });
 
   it('tenant-scoped: the same member in two orgs builds two distinct persons + companies', async () => {
-    const orgA = await seedOrg('Tenant A');
-    const orgB = await seedOrg('Tenant B');
+    const { org: orgA } = await seedOrg('Tenant A');
+    const { org: orgB } = await seedOrg('Tenant B');
 
     await buildGithubTeamGraph({
       organizationId: orgA.id,

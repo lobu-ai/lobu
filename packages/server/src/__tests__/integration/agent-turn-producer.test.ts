@@ -3771,22 +3771,6 @@ describe('agent turn producer', () => {
     expect(await agentTurnRuns()).toHaveLength(0);
   });
 
-  it('produces the turn for every agent, with no selection gate', async () => {
-    const org = await createTestOrganization();
-    // There is no env var and no allow-list any more: every agent runs
-    // natively. The turn is produced and owns the conversation's reply.
-    expect(
-      await enqueueMessage(messageFor(org.id), {
-        agentSettings: settingsStore,
-        catalog: catalogFor(claudeModule()),
-        gatewayUrl: GATEWAY_URL,
-      })
-    ).toBeUndefined();
-    const runs = await agentTurnRuns();
-    expect(runs).toHaveLength(1);
-    expect(runs[0]!.action_input.reply).toBeDefined();
-  });
-
   it("carries the message's image and non-image attachments as bytes", async () => {
     const org = await createTestOrganization();
     const message = messageFor(org.id);
@@ -4747,26 +4731,6 @@ describe('agent turn completion', () => {
     expect(rows[1]).toMatchObject({ finalText: 'Saved that for you.' });
   });
 
-  it('completes without a trace batch when the turn called nothing', async () => {
-    const workerId = 'fleet-tool-trace-none';
-    const runId = await claimedTurnRun(workerId);
-
-    // The field is optional and absent here: a turn that called no tool must
-    // not manufacture an empty trace row beside its answer.
-    const response = await postAsFleet('/api/workers/complete-agent-turn', {
-      run_id: runId,
-      worker_id: workerId,
-      status: 'completed',
-      session_jsonl: nativeSession(),
-      text: 'No tools needed.',
-    });
-    expect(response.status).toBe(200);
-
-    const rows = await threadResponses();
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ finalText: 'No tools needed.' });
-  });
-
   it('stamps repliedInBand so an in-band reply is not delivered twice', async () => {
     const workerId = 'fleet-in-band';
     const runId = await claimedTurnRun(workerId);
@@ -4809,7 +4773,9 @@ describe('agent turn completion', () => {
     });
 
     const rows = await threadResponses();
+    // One row: a turn that called no tool must not add an empty trace row.
     expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ finalText: 'here is the answer' });
     // Absent, not false: suppression acts on a positive signal only, never on
     // silence, so an older worker still gets its reply delivered.
     expect(rows[0].repliedInBand).toBeUndefined();
