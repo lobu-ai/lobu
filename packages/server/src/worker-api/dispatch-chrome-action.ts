@@ -116,6 +116,9 @@ export interface ChromeActionDispatchResult {
   interruption?: { reason: BrowserInterruptionReason; message: string };
 }
 
+/** Rolls back an enqueue whose browser is no longer the one the step was resolved for. */
+class BrowserBindingChangedError extends Error {}
+
 type ChromeConnRow = {
   connection_id: number;
   current_pin: string | null;
@@ -1022,6 +1025,16 @@ export async function dispatchChromeActionToExtension(params: {
         },
         db: tx,
       });
+      // The step runs on the browser its own row names, frozen from the chrome
+      // connection's pin at insert. That pin, or the data connection's, may have
+      // moved since the browser was resolved.
+      const [pins] = await tx`SELECT step.target_device_worker_id AS target, source.device_worker_id AS bound
+        FROM runs step
+        LEFT JOIN connections source ON source.id = ${parent.connection_id} AND source.deleted_at IS NULL
+        WHERE step.id = ${child.runId}`;
+      if (pins.target !== chromeConnection.deviceWorkerId || pins.bound !== chromeConnection.deviceWorkerId) {
+        throw new BrowserBindingChangedError();
+      }
       if (sourceDeadline) await tx`UPDATE runs SET expires_at = ${sourceDeadline} WHERE id = ${child.runId}`;
       if (child.status === 'pending') {
         await applyRunConnectorPolicyAtClaim({ organizationId, runId: child.runId, sql: tx });
@@ -1055,6 +1068,9 @@ export async function dispatchChromeActionToExtension(params: {
     runId = claim.runId;
   } catch (err) {
     if (err instanceof BrowserInterruptionError) return { status: 'failed', interruption: { reason: err.reason, message: err.message }, error_message: err.message };
+    if (err instanceof BrowserBindingChangedError) {
+      return dependencyUnavailableFailure('browser_binding_mismatch', 'The connection browser changed while this step was being queued. Nothing was sent; try again.');
+    }
     const msg = errorMessage(err);
     logger.error(
       { err: msg, parent_run_id: parentRunId, action_key: actionKey },
