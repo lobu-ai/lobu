@@ -1240,12 +1240,6 @@ afterEach(async () => {
 // Inbound: a connected app calling Lobu's own MCP server
 // ─────────────────────────────────────────────────────────────────────────
 
-/**
- * No built-in that accepts an app subject (only `forbidden-tools`) trips on
- * Lobu's own tools, so the inbound wiring is driven by a pre-tool check this
- * suite registers alongside the built-ins: it denies every call it sees.
- */
-
 /** A hosted web app's OAuth client, and the app key its tokens act as. */
 async function hostedApp(host: string) {
   const redirectUri = `https://${host}/oauth/callback`;

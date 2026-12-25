@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest';
-import { generateSecureToken, hashToken } from '../../../auth/oauth/utils';
 import { verifyBrowserConnection } from '../../../tools/admin/helpers/verify-browser-connection';
 import { sourceRecoveryHash } from '../../../lib/browser-recovery';
 import * as browserRecovery from '../../../lib/browser-recovery';
@@ -26,7 +25,7 @@ import * as sourceFeedPage from '../../../lib/source-feed-page';
 import { extractConnectorMetadata } from '../../../utils/connector-compiler';
 import * as inlineAttachments from '../../../utils/inline-attachments';
 import { getTestDb } from '../../setup/test-db';
-import { addUserToOrganization, createTestAgent, createTestOrganization, createTestUser } from '../../setup/test-fixtures';
+import { addUserToOrganization, createTestAgent, createTestOrganization, createTestUser, createWorkerBoundPat } from '../../setup/test-fixtures';
 import { post } from '../../setup/test-helpers';
 import { serveWorkerJobs } from '../../setup/worker-poll';
 import * as sourceListeners from '../../../runs/source-feed-listener';
@@ -520,9 +519,7 @@ describe('compiled browser source reads', () => {
   it('tells the device owner about a site grant the browser refuses after the read closed its step', async () => {
     const sql = getTestDb();
     // The extension completes with its own device token, as a paired browser does.
-    const token = `owl_pat_${generateSecureToken(24)}`;
-    await sql`INSERT INTO personal_access_tokens (token_hash, token_prefix, user_id, organization_id, name, scope, worker_id, created_at, updated_at)
-      VALUES (${hashToken(token)}, ${token.slice(0, 12)}, ${userId}, ${orgId}, 'Synthetic browser', 'device_worker:run', ${WORKER_ID}, NOW(), NOW())`;
+    const { token } = await createWorkerBoundPat(userId, orgId, WORKER_ID);
     const reading = manageFeeds({
       action: 'read_feeds', reads: [{ feed_id: feedId, query: 'private query', limit: 2 }], timeout_ms: 3000,
     }, {} as Env, context()) as Promise<Record<string, any>>;

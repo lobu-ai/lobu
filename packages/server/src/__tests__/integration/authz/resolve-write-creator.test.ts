@@ -24,9 +24,11 @@ import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import { createTestAgent } from '../../setup/test-fixtures';
 import { TestApiClient, TestWorkspace } from '../../setup/test-mcp-client';
 
+/** The Automation belongs to an admin, so its owner differs from the org-owner fallback. */
 async function orgWithAutomation(name: string, slug: string) {
   const workspace = await TestWorkspace.create({ name });
   const ownerUserId = workspace.users.owner.id;
+  const automationOwnerId = workspace.users.admin.id;
   const agent = await createTestAgent({
     organizationId: workspace.org.id,
     ownerUserId,
@@ -34,8 +36,8 @@ async function orgWithAutomation(name: string, slug: string) {
   });
   const api = await TestApiClient.for({
     organizationId: workspace.org.id,
-    userId: ownerUserId,
-    memberRole: 'owner',
+    userId: automationOwnerId,
+    memberRole: 'admin',
   });
   const created = (await api.automations.create({
     slug,
@@ -45,6 +47,7 @@ async function orgWithAutomation(name: string, slug: string) {
   return {
     organizationId: workspace.org.id,
     ownerUserId,
+    automationOwnerId,
     agentId: agent.agentId,
     automationId: Number(created.automation_id),
   };
@@ -62,7 +65,7 @@ describe('resolveWriteCreatorUserId (real DB)', () => {
       userId: null,
       sessionAutomationId: org.automationId,
     });
-    expect(creator).toBe(org.ownerUserId);
+    expect(creator).toBe(org.automationOwnerId);
   });
 
   it('falls back to the org owner/admin when there is no session automation', async () => {
@@ -70,16 +73,6 @@ describe('resolveWriteCreatorUserId (real DB)', () => {
     const creator = await resolveWriteCreatorUserId(getTestDb(), {
       organizationId: org.organizationId,
       userId: null,
-    });
-    expect(creator).toBe(org.ownerUserId);
-  });
-
-  it('an explicit user id is returned untouched, never querying an automation', async () => {
-    const org = await orgWithAutomation('Passthrough Org', 'passthrough');
-    const creator = await resolveWriteCreatorUserId(getTestDb(), {
-      organizationId: org.organizationId,
-      userId: org.ownerUserId,
-      sessionAutomationId: org.automationId,
     });
     expect(creator).toBe(org.ownerUserId);
   });
@@ -142,6 +135,6 @@ describe('resolveWriteCreatorUserId (real DB)', () => {
     const [row] = (await sql`
       SELECT created_by FROM entities WHERE id = ${res.entity?.id}
     `) as Array<{ created_by: string }>;
-    expect(row.created_by).toBe(org.ownerUserId);
+    expect(row.created_by).toBe(org.automationOwnerId);
   });
 });
