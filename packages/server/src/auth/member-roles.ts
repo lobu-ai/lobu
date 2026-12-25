@@ -54,10 +54,12 @@ export async function removeMemberInTransaction(
     organizationId: params.organizationId,
     resourceKind: 'member', resourceId: member.id as string, op: 'deleted',
     summary, state: null, actorSource: params.actorSource, createdBy: params.actorId,
+    hasLifecycleEvent: true,
   }, sql);
   await recordLifecycleEvent({
     organizationId: params.organizationId, entityType: 'member', op: 'deleted',
     entityId: member.userId as string, summary, createdBy: params.actorId,
+    matchFields: { resource_kind: 'member', resource_id: member.id, actor_source: params.actorSource },
   }, sql);
 }
 

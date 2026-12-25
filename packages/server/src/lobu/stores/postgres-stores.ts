@@ -125,6 +125,10 @@ function isRedactedSecretValue(value: unknown): value is string {
 	return typeof value === "string" && value.startsWith("***");
 }
 
+/**
+ * A caller that passes its transaction also writes the agent's config event in
+ * it, and that event is the one that activates subscribed Automations.
+ */
 export function createPostgresAgentConfigStore(transaction?: DbClient): AgentConfigStore {
 	const store: AgentConfigStore = {
 		async getSettings(agentId) {
@@ -276,6 +280,7 @@ export function createPostgresAgentConfigStore(transaction?: DbClient): AgentCon
 				summary: inserted
 					? `Agent "${metadata.name}" created`
 					: `Agent "${metadata.name}" updated`,
+				hasStateChangeEvent: transaction !== undefined,
 			}, transaction);
 		},
 		async updateMetadata(agentId, updates) {
@@ -305,6 +310,7 @@ export function createPostgresAgentConfigStore(transaction?: DbClient): AgentCon
 				op: "updated",
 				entityId: agentId,
 				summary: `Agent "${rows[0].name ?? agentId}" updated`,
+				hasStateChangeEvent: transaction !== undefined,
 			}, transaction);
 		},
 		async deleteMetadata(agentId) {
@@ -322,6 +328,7 @@ export function createPostgresAgentConfigStore(transaction?: DbClient): AgentCon
 					op: "deleted",
 					entityId: agentId,
 					summary: `Agent "${rows[0].name ?? agentId}" deleted`,
+					hasStateChangeEvent: transaction !== undefined,
 				}, transaction);
 			}
 		},

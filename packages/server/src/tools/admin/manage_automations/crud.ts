@@ -5,7 +5,7 @@
 
 import { assertAutomationModuleConfiguration, automationModuleHasAnalysis } from '../../../automations/preparation';
 import { skillConfigReadAllowed } from '../../../authz/skill-config-access';
-import { getDb, parsePgTextArray } from '../../../db/client';
+import { getDb, parsePgNumberArray, parsePgTextArray } from '../../../db/client';
 import {
   assertAutomationConfigVersion,
   assertAutomationConfigVersionsUnchanged,
@@ -515,6 +515,7 @@ export async function handleCreate(
       summary: `Automation "${args.name ?? args.slug}" created`,
       extra: { slug: args.slug, managed_agent_id: args.managed_agent_id ?? null },
       createdBy: ctx.userId ?? null,
+      hasStateChangeEvent: true,
     });
   }
 
@@ -928,8 +929,7 @@ export async function handleDelete(
       // write must not be archivable. organization_id fences that TOCTOU.
       // The preimage SELECT lives INSIDE the mutation tx (FOR UPDATE) so the
       // before snapshot, the archive write, and the audit share one commit.
-      let automation: Record<string, unknown> | null = null;
-      await sql.begin(async (tx) => {
+      const archived = await sql.begin(async (tx) => {
         const beforeRows = await tx`
         SELECT id, name, status, organization_id, managed_agent_id, agent_kind,
                device_worker_id::text AS device_worker_id, execution_config, model_config,
@@ -942,7 +942,7 @@ export async function handleDelete(
         FOR UPDATE
       `;
         const beforeRow = (beforeRows[0] ?? null) as Record<string, unknown> | null;
-        if (!beforeRow || beforeRow.status === 'archived') return;
+        if (!beforeRow || beforeRow.status === 'archived') return null;
         if (base) assertAutomationConfigVersion(beforeRow, base);
         const beforeSnapshot = automationAuditSnapshot(beforeRow);
         const updated = await tx`
@@ -953,8 +953,13 @@ export async function handleDelete(
           AND status != 'archived'
         RETURNING id, name, entity_ids, organization_id, triggers
       `;
-        if (updated.length === 0) return;
-        automation = updated[0] as Record<string, unknown>;
+        if (updated.length === 0) return null;
+        const automation = updated[0] as Record<string, unknown>;
+        const entityIds = parsePgNumberArray(automation.entity_ids);
+        const automationFields = {
+          automation_id: automationId,
+          automation_name: automation.name,
+        };
         await insertToolConfigChange(ctx, {
           organizationId: automation.organization_id as string,
           resourceKind: 'automation',
@@ -965,55 +970,52 @@ export async function handleDelete(
           before: beforeSnapshot,
           state: null,
           changedFields: ['status'],
+          entityIds,
+          matchFields: automationFields,
         }, tx);
+        return { automation, entityIds, automationFields };
       });
 
-      if (!automation) {
+      if (!archived) {
         results.push({
           automation_id: automationId,
           success: false,
           message: 'Automation not found or already archived',
         });
       } else {
-        const entityIdsRaw = (automation as Record<string, unknown>).entity_ids;
-        const entityIds = Array.isArray(entityIdsRaw) ? entityIdsRaw : [];
+        const { automation, entityIds, automationFields } = archived;
+        const organizationId = automation.organization_id as string;
+        const label = automation.name || automationId;
 
         // Record change event in knowledge for audit trail
-        if (entityIds.length > 0 && (automation as Record<string, unknown>).organization_id) {
-          recordChangeEvent({
-            entityIds: (entityIds as unknown[]).map(Number),
-            organizationId: (automation as Record<string, unknown>).organization_id as string,
-            subject: 'automation',
-            // `deleted`, not `archived`: the lifecycle and config writers for
-            // this same action below already stamp `automation.deleted`, and
-            // one action must not fork the shared vocabulary.
-            op: 'deleted',
-            title: `Automation archived: ${(automation as Record<string, unknown>).name || automationId}`,
-            content: `Automation "${(automation as Record<string, unknown>).name || automationId}" (id: ${automationId}) was archived.`,
-            metadata: {
-              action: 'automation_archived',
-              automation_id: automationId,
-              automation_name: (automation as Record<string, unknown>).name,
-            },
-            createdBy: ctx.userId ?? null,
-            clientId: eventClientId(ctx),
-          });
-        }
-        if ((automation as Record<string, unknown>).organization_id) {
-          await syncAutomationChannelFeedsBestEffort({
-            organizationId: (automation as Record<string, unknown>).organization_id as string,
-            before: ((automation as Record<string, unknown>).triggers ?? []) as ManageAutomationsArgs['triggers'],
-            sql,
-          });
-          recordLifecycleEvent({
-            organizationId: (automation as Record<string, unknown>).organization_id as string,
-            entityType: 'automation',
-            op: 'deleted',
-            entityId: automationId,
-            summary: `Automation "${(automation as Record<string, unknown>).name || automationId}" archived`,
-            createdBy: ctx.userId ?? null,
-          });
-        }
+        recordChangeEvent({
+          entityIds,
+          organizationId,
+          subject: 'automation',
+          // `deleted`, not `archived`: the lifecycle and config writers for
+          // this same action already stamp `automation.deleted`, and one
+          // action must not fork the shared vocabulary.
+          op: 'deleted',
+          title: `Automation archived: ${label}`,
+          content: `Automation "${label}" (id: ${automationId}) was archived.`,
+          metadata: { action: 'automation_archived', ...automationFields },
+          createdBy: ctx.userId ?? null,
+          clientId: eventClientId(ctx),
+        });
+        await syncAutomationChannelFeedsBestEffort({
+          organizationId,
+          before: (automation.triggers ?? []) as ManageAutomationsArgs['triggers'],
+          sql,
+        });
+        recordLifecycleEvent({
+          organizationId,
+          entityType: 'automation',
+          op: 'deleted',
+          entityId: automationId,
+          summary: `Automation "${label}" archived`,
+          createdBy: ctx.userId ?? null,
+          hasStateChangeEvent: true,
+        });
 
         results.push({
           automation_id: automationId,
@@ -1366,6 +1368,7 @@ export async function handleCreateFromVersion(
       summary: `Automation "${p.automationName}" created`,
       extra: { slug: p.automationSlug, via: 'create_from_version' },
       createdBy: ctx.userId ?? null,
+      hasStateChangeEvent: true,
     });
   }
 

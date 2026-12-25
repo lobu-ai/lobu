@@ -1439,6 +1439,7 @@ export async function handleCreate(
     summary: `Connection "${displayName}" created`,
     extra: { connector_key: args.connector_key, slug: inserted[0].slug },
     createdBy: ctx.userId ?? null,
+    hasStateChangeEvent: true,
   });
 
 
@@ -2615,8 +2616,25 @@ export async function handleDelete(
       connectionId: args.connection_id,
     });
 
-    await insertToolConfigChange(ctx, { resourceKind: "connection", resourceId: args.connection_id, op: "deleted", summary: `Connection '${tombstoned[0].display_name ?? tombstoned[0].slug ?? args.connection_id}' deleted`, before: beforeRows[0] as Record<string, unknown>, state: null }, tx);
-		return { tombstoned, expiredApprovalRunIds };
+    const affectedFeeds = await tx<{ entity_id: number | string | null }>`
+      SELECT DISTINCT unnest(entity_ids) AS entity_id
+      FROM feeds
+      WHERE connection_id = ${args.connection_id}
+        AND entity_ids IS NOT NULL
+        AND deleted_at IS NULL
+    `;
+    const entityIds = affectedFeeds
+      .map((row) => Number(row.entity_id))
+      .filter((value) => Number.isFinite(value));
+    const connectionFields = {
+      connection_id: args.connection_id,
+      connector_key: tombstoned[0].connector_key,
+      slug: tombstoned[0].slug,
+      display_name: tombstoned[0].display_name,
+    };
+
+    await insertToolConfigChange(ctx, { resourceKind: "connection", resourceId: args.connection_id, op: "deleted", summary: `Connection '${tombstoned[0].display_name ?? tombstoned[0].slug ?? args.connection_id}' deleted`, before: beforeRows[0] as Record<string, unknown>, state: null, entityIds, matchFields: connectionFields }, tx);
+		return { tombstoned, expiredApprovalRunIds, entityIds, connectionFields };
   });
   if (deleted === null) {
     return withFailureCode({ error: CONNECTION_ALREADY_DELETED_ERROR }, "NOT_FOUND");
@@ -2627,33 +2645,17 @@ export async function handleDelete(
 		deleted.expiredApprovalRunIds,
 	);
 	const conn = deleted.tombstoned[0];
-  const affectedFeeds = await sql`
-    SELECT DISTINCT unnest(entity_ids) AS entity_id
-    FROM feeds
-    WHERE connection_id = ${args.connection_id}
-      AND entity_ids IS NOT NULL
-      AND deleted_at IS NULL
-  `;
-  const entityIds = affectedFeeds
-    .map((row: { entity_id: number | string | null }) => Number(row.entity_id))
-    .filter((value) => Number.isFinite(value));
 	const connName =
 		conn.display_name || conn.connector_key || args.connection_id;
 	// Record change event in knowledge for audit trail
   recordChangeEvent({
-    entityIds: entityIds.map(Number),
+    entityIds: deleted.entityIds,
     organizationId,
     subject: 'connection',
     op: 'deleted',
     title: `Connection deleted: ${connName}`,
     content: `Connection "${connName}" (id: ${args.connection_id}, connector: ${conn.connector_key}) was deleted.`,
-    metadata: {
-			action: "connection_deleted",
-      connection_id: args.connection_id,
-      connector_key: conn.connector_key,
-      slug: conn.slug,
-      display_name: conn.display_name,
-    },
+    metadata: { action: "connection_deleted", ...deleted.connectionFields },
     createdBy: ctx.userId ?? null,
     clientId: eventClientId(ctx),
   });
@@ -2665,6 +2667,7 @@ export async function handleDelete(
     summary: `Connection "${connName}" deleted`,
     extra: { connector_key: conn.connector_key, slug: conn.slug },
     createdBy: ctx.userId ?? null,
+    hasStateChangeEvent: true,
   });
 
 
