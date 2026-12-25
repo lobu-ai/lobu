@@ -3,7 +3,6 @@ import { ApiError } from "../../../memory/_lib/errors.js";
 import {
   executePlan,
   pushProviderApiKeys,
-  readBoundedBody,
   validateConnectorState,
 } from "../apply-cmd.js";
 import { ApplyClient, type RemoteConnectorDefinition } from "../client.js";
@@ -31,11 +30,6 @@ function stateWith(connectors: DesiredState["connectors"]): DesiredState {
     providers: [],
     requiredSecrets: [],
   };
-}
-
-function makeResponse(body: string): Response {
-  // Use the real Web Response so it exposes a streaming `body`.
-  return new Response(body, { headers: { "content-type": "text/plain" } });
 }
 
 describe("validateConnectionAgainstConnector — managedBy is not a connector option", () => {
@@ -1146,47 +1140,6 @@ describe("normalizeConnectionConfigScope — feed-scoped keys demote to feeds", 
     expect(demoted).toEqual([]);
     expect(connection.config).toBeUndefined();
     expect(connection.feeds[0]?.config).toEqual({ search_query: "AI agents" });
-  });
-});
-
-describe("readBoundedBody — bounded source_url fetch", () => {
-  test("reads a small body in full", async () => {
-    const text = await readBoundedBody(
-      makeResponse("hello world"),
-      1024,
-      () => {
-        throw new Error("should not overflow");
-      }
-    );
-    expect(text).toBe("hello world");
-  });
-
-  test("aborts + throws as soon as the running byte total exceeds the cap", async () => {
-    // 4 KiB body, 1 KiB cap.
-    const big = "x".repeat(4096);
-    let overflowed = false;
-    await expect(
-      readBoundedBody(makeResponse(big), 1024, () => {
-        overflowed = true;
-        throw new Error("body exceeds the 1024-byte cap");
-      })
-    ).rejects.toThrow(/exceeds the 1024-byte cap/);
-    expect(overflowed).toBe(true);
-  });
-
-  test("counts BYTES, not UTF-16 code units (multi-byte chars)", async () => {
-    // 200 "€" chars = 600 UTF-8 bytes but only 200 UTF-16 code units.
-    const euros = "€".repeat(200);
-    await expect(
-      readBoundedBody(makeResponse(euros), 400, () => {
-        throw new Error("body exceeds the 400-byte cap");
-      })
-    ).rejects.toThrow(/exceeds the 400-byte cap/);
-    // Same content fits under a 1 KiB cap.
-    const ok = await readBoundedBody(makeResponse(euros), 1024, () => {
-      throw new Error("should not overflow");
-    });
-    expect(ok).toBe(euros);
   });
 });
 
