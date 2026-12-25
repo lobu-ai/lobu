@@ -47,9 +47,8 @@ export class EphemeralAuthProfileRegistry {
  *
  *   1. Declared (SDK-embedded) agents bypass storage entirely; their settings
  *      live in `DeclaredAgentRegistry` and are never persisted.
- *   2. Ephemeral auth profiles (seeded in-memory via `provider.key`) are
- *      tracked here so every `AuthProfilesManager` agrees on which agents
- *      have credentials.
+ *   2. Ephemeral (in-memory) auth profiles are tracked here so every
+ *      `AuthProfilesManager` agrees on which agents have credentials.
  */
 export class AgentSettingsStore {
   private readonly ephemeralAuthProfiles = new EphemeralAuthProfileRegistry();
