@@ -345,6 +345,63 @@ describe('getContent > org-wide entity_types filter', () => {
   });
 });
 
+describe('getContent > classification stats cover the listed rows only', () => {
+  it('applies every list filter to the counts', async () => {
+    const { org, user, ctx } = await seedOwnerOrg('Stats Filter Org', 'stats-filter@example.test');
+    const sql = getTestDb();
+    const person = await createTestEntity({ name: 'Ada', entity_type: 'person', organization_id: org.id });
+    const connection = await createTestConnection({ organization_id: org.id, connector_key: 'test.stats', created_by: user.id });
+    const [feed] = await sql`SELECT id FROM feeds WHERE connection_id = ${connection.id} LIMIT 1`;
+    const [run] = await sql`
+      INSERT INTO runs (organization_id, run_type, status, feed_id, connection_id)
+      VALUES (${org.id}, 'sync', 'completed', ${feed.id}, ${connection.id}) RETURNING id
+    `;
+    const [facet] = await sql`
+      INSERT INTO classify_facet (organization_id, slug, name, attribute_key, status, created_by)
+      VALUES (${org.id}, 'topic', 'Topic', 'topic', 'active', ${user.id}) RETURNING id
+    `;
+    const seed = async (topic: string, extra: Partial<Parameters<typeof createTestEvent>[0]>) => {
+      const event = await createTestEvent({ content: topic, organization_id: org.id, ...extra });
+      await sql`
+        INSERT INTO event_classifications (event_id, classifier_id, "values", source, is_manual)
+        VALUES (${event.id}, ${facet.id}, ${`{${topic}}`}::text[], 'user', true)
+      `;
+      return event.id;
+    };
+    await seed('other', { semantic_type: 'content' });
+    const listed = await seed('wanted', {
+      semantic_type: 'note',
+      entity_ids: [person.id],
+      connection_id: connection.id,
+      feed_id: Number(feed.id),
+      connector_key: 'test.stats',
+    });
+    await sql`
+      UPDATE events SET run_id = ${run.id}, score = 80, interaction_type = 'approval', interaction_status = 'pending'
+      WHERE id = ${listed}
+    `;
+
+    for (const filter of [
+      { semantic_type: 'note' },
+      { feed_ids: [Number(feed.id)] },
+      { run_ids: [Number(run.id)] },
+      { interaction_status: 'pending' },
+      { engagement_min: 50 },
+      { entity_types: ['person'] },
+      { platforms: ['test.stats'] },
+      { connection_ids: [Number(connection.id)] },
+    ]) {
+      const result = await getContent(
+        { ...filter, include_classification: 'summary' } as never,
+        {} as never,
+        ctx
+      );
+      expect(result.content.map((row) => row.id), JSON.stringify(filter)).toEqual([listed]);
+      expect(result.classification_stats, JSON.stringify(filter)).toEqual({ topic: { wanted: 1 } });
+    }
+  });
+});
+
 describe('getContent > resource filters intersect every stored read', () => {
   let ctx: ToolContext;
   const ids: number[] = [];

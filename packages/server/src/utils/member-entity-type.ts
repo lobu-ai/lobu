@@ -330,33 +330,21 @@ export async function ensureMemberEntityType(organizationId: string): Promise<vo
   //   allowlist, and silently re-adding it would override that choice. Only the
   //   only newly introduced system kinds are added.
   //
-  // Guarded UPDATE, then a SEPARATE read that primes the cache from current
-  // committed truth:
-  // - The UPDATE merges the system patch before `event_kinds` — a JSONB concat where the
-  //   RIGHT (live DB) side wins per key, so an org's authored kinds, including any
-  //   a CONCURRENT $member schema edit committed since our top-of-function SELECT,
-  //   are preserved; only missing system keys are added. The guard skips the write
-  //   when the registry is NULL (permissive) or both keys are already present (the
-  //   hot path: this runs on every save).
-  // - The read is a fresh statement whose snapshot opens AFTER the UPDATE returns,
-  //   so it always reflects committed truth — including a `guidance` another
-  //   replica backfilled concurrently. Two replicas racing this backfill: the one
-  //   that loses the row-lock wait re-checks its WHERE against the winner's
-  //   committed row (guidance now present), updates zero rows, then its SELECT
-  //   still reads the winner's `guidance` and primes a registry that carries it.
-  //   (A single-statement CTE that RETURNs-or-falls-back happens to be correct too
-  //   — READ COMMITTED advances a blocked modifying statement's snapshot past the
-  //   lock, so even its fallback SELECT sees the committed row — but two plain
-  //   statements make that correctness obvious without leaning on EvalPlanQual
-  //   snapshot-advance semantics. Verified against live PG.) Residual window: a
-  //   backfill another replica COMMITS after this SELECT's snapshot opens isn't
-  //   reflected until the 60s TTL lapses — the same bounded staleness every
-  //   $member.event_kinds edit already has (the cache is TTL-only, never cross-pod
-  //   busted), not a new regression.
+  // The registry read above is enough when there is nothing to add, which is the
+  // case on every save after the first. Otherwise the UPDATE merges the patch
+  // UNDER the live row (the right side of `||` wins per key), so kinds a
+  // concurrent $member edit committed survive, and re-checks its guard once it
+  // holds the row lock. A separate read then sees the committed result, including
+  // a backfill another replica won.
+  const existingKinds = (existing.event_kinds ?? null) as Record<string, EventKindDefinition> | null;
   const requiredKindPatch = {
     guidance: DEFAULT_MEMBER_EVENT_KINDS.guidance,
     draft_reply: DEFAULT_MEMBER_EVENT_KINDS.draft_reply,
   };
+  if (existingKinds === null || Object.keys(requiredKindPatch).every((kind) => kind in existingKinds)) {
+    primeMemberEventKinds(organizationId, existingKinds);
+    return;
+  }
   await sql`
     UPDATE entity_types
     SET event_kinds = ${sql.json(requiredKindPatch)} || event_kinds,

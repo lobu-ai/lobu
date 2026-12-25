@@ -22,7 +22,6 @@ import { type EntityReadRestrictions, entityReadRestrictions, filterEntityReadRo
 import { deriveToolActorSource } from '../../utils/apply-context';
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { createAjv, formatAjvError } from "@lobu/core/ajv";
 
 import {
 	ApprovalAttribution,
@@ -82,6 +81,7 @@ import {
 	resolveSourceBackedLinks,
 	updateEntity,
 } from "../../utils/entity-management";
+import { compileSchemaWithoutCoercion, formatAjvError } from "../../utils/ajv-singleton";
 import logger from "../../utils/logger";
 import { raceAbort } from "../../utils/race-abort";
 import { ToolUserError } from "../../utils/errors";
@@ -1834,9 +1834,6 @@ async function handleUpdateLink(
 	return updateRelationship(args, ctx);
 }
 
-// A patch cannot coerce unrelated fields while validating the merged document.
-const relationshipPatchAjv = createAjv({ allErrors: false, strict: false, coerceTypes: false });
-
 /** Shared SDK/view mutation path; an outer receipt transaction may own the commit. */
 export async function updateRelationship(
 	args: Static<typeof UpdateLinkAction>,
@@ -1893,13 +1890,9 @@ export async function updateRelationship(
 			if (exceedsValidationLimits(metadata)) throw new ToolUserError("Relationship metadata exceeds size/nesting limits", 400);
 			const [type] = await tx`SELECT metadata_schema FROM entity_relationship_types WHERE id = ${edge.relationship_type_id}`;
 			if (type?.metadata_schema) {
-				try {
-					const validate = relationshipPatchAjv.compile(type.metadata_schema);
-					if (!validate(metadata)) throw new ToolUserError(`Metadata validation failed: ${validate.errors?.map(formatAjvError).join("; ")}`, 400);
-				} finally {
-					// DB reads mint a new object each time; do not retain it or its $id.
-					relationshipPatchAjv.removeSchema(type.metadata_schema);
-				}
+				// A patch cannot coerce unrelated fields while validating the merged document.
+				const validate = compileSchemaWithoutCoercion(type.metadata_schema);
+				if (!validate(metadata)) throw new ToolUserError(`Metadata validation failed: ${validate.errors?.map(formatAjvError).join("; ")}`, 400);
 			}
 		}
 		const metadataChanged =

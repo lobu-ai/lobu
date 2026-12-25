@@ -1821,51 +1821,17 @@ export async function getEntity(
   if (!ctx.organizationId) return null;
   const includeDeleted = opts?.includeDeleted ?? false;
 
-  // Operational counts always scope to the caller's org. When `e` is a
-  // public-catalog entity, totals reflect the caller's events/feeds/automations/
-  // children that reference it — never cross-tenant activity around the
-  // public row.
-  //
   // Visibility branches checked here:
   //   1. caller's own org (always readable)
   //   2. public-catalog entity (anyone reads, except `$member`)
-  const visibility = buildConnectionVisibilityClause({
-    organizationId: ctx.organizationId, userId: ctx.userId, personalMemoryPrincipal: ctx.personalMemoryPrincipal, baseParamIndex: 3,
-  }, 'ev');
-  const params: unknown[] = [ctx.organizationId, entityId, ...visibility.params];
+  const params: unknown[] = [ctx.organizationId, entityId];
   const restrictions = opts?.readRestrictions ?? [];
   const readPredicate = entityReadPolicySql(restrictions, 'e', params);
   const parentReadPredicate = entityReadPolicySql(restrictions, 'pe', params);
-  const childReadPredicate = entityReadPolicySql(restrictions, 'c', params);
   const result = await sql.unsafe<CreatedEntity>(`
     SELECT
       e.id, e.organization_id, e.entity_type_id::int AS entity_type_id, et.slug AS entity_type, e.name, e.slug, pe.id AS parent_id, e.metadata, e.created_at,
-      pe.name as parent_name, pe.slug as parent_slug, pet.slug as parent_entity_type,
-      (
-        SELECT COUNT(*) FROM current_event_records ev
-        WHERE ${entityLinkMatchSql('e.id::bigint', 'ev')}
-          AND ev.organization_id = $1 ${visibility.sql}
-      ) as total_content,
-      (
-        SELECT COUNT(DISTINCT c.connector_key)
-        FROM feeds f
-        JOIN connections c ON c.id = f.connection_id
-        WHERE f.organization_id = $1
-          AND f.deleted_at IS NULL
-          AND c.deleted_at IS NULL
-          AND ${feedLinkedToBusinessEntitySql('e.id', 'f', 'c', 'e.organization_id')}
-      ) as active_connections,
-      (
-        SELECT COUNT(*) FROM automations i
-        WHERE e.id = ANY(i.entity_ids)
-          AND i.organization_id = $1
-      ) as automations_count,
-      (
-        SELECT COUNT(*) FROM entities c
-        WHERE c.parent_id = e.id
-          AND c.organization_id = $1
-          AND c.deleted_at IS NULL AND ${childReadPredicate}
-      ) as children_count
+      pe.name as parent_name, pe.slug as parent_slug, pet.slug as parent_entity_type
     FROM entities e
     JOIN entity_types et ON et.id = e.entity_type_id
     LEFT JOIN entities pe ON e.parent_id = pe.id AND ${parentReadPredicate}
@@ -2778,7 +2744,7 @@ export async function listEntities(
         AND ${feedLinkedToBusinessEntitySql('e.id', 'f', 'c', 'e.organization_id')}
     ) ac ON true
     LEFT JOIN LATERAL (SELECT COUNT(*) as cnt FROM automations i WHERE e.id = ANY(i.entity_ids)) ic ON true
-    LEFT JOIN LATERAL (SELECT COUNT(*) as cnt FROM entities c WHERE c.parent_id = e.id AND ${childReadPredicate}) cc ON true
+    LEFT JOIN LATERAL (SELECT COUNT(*) as cnt FROM entities c WHERE c.parent_id = e.id AND c.deleted_at IS NULL AND ${childReadPredicate}) cc ON true
     WHERE ${whereClause}
   `;
 

@@ -596,6 +596,19 @@ describe('tool invocation audit coverage', () => {
     expect(row!.payload_data.args_preview_redacted).toContain('"action":"list"');
   });
 
+  it('records the action of every declared manage_automations call, and no other', async () => {
+    await executeTool('manage_automations', { action: 'list_due' }, {} as Env, authCtxFor('pat'));
+    const declared = await latestAuditRow(orgId, 'manage_automations');
+    expect(declared!.payload_data.action).toBe('list_due');
+    expect(declared!.metadata.action).toBe('list_due');
+
+    await executeTool('manage_automations', { action: 'pasted text' }, {} as Env, authCtxFor('pat')).catch(() => null);
+    const unknown = await latestAuditRow(orgId, 'manage_automations');
+    expect(unknown!.id).not.toBe(declared!.id);
+    expect(unknown!.payload_data.action).toBeNull();
+    expect(JSON.stringify(unknown!.payload_data)).not.toContain('pasted text');
+  });
+
   it('args_sha256 is computed over SANITIZED args — a secret value cannot be verified against the hash', async () => {
     const argsWithSecretA = { query: 'probe', token: 'candidate-secret-A' };
     const argsWithSecretB = { query: 'probe', token: 'candidate-secret-B' };

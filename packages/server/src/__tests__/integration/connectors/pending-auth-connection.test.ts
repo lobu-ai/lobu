@@ -15,10 +15,12 @@ import { manageAuthProfiles } from '../../../tools/admin/manage_auth_profiles';
 import { manageConnections } from '../../../tools/admin/manage_connections';
 import { manageFeeds } from '../../../tools/admin/manage_feeds';
 import { buildClientSDK } from '../../../sandbox/client-sdk';
+import { createConnectToken, expireStaleConnectTokens } from '../../../utils/connect-tokens';
 import { getTestDb, cleanupTestDatabase } from '../../setup/test-db';
 import { initWorkspaceProvider } from '../../../workspace';
 import {
   addUserToOrganization,
+  createTestConnection,
   createTestConnectorDefinition,
   createTestOrganization,
   createTestUser,
@@ -49,6 +51,27 @@ describe('connectors — pending-auth oauth_account in the same apply', () => {
 
   beforeEach(async () => {
     await cleanupTestDatabase();
+  });
+
+  it('revokes an abandoned connection when a link without one expires in the same run', async () => {
+    const org = await createTestOrganization({ name: 'Expired Links Org' });
+    const sql = getTestDb();
+    const connection = await createTestConnection({ organization_id: org.id, connector_key: 'demo.oauth' });
+    await sql`UPDATE connections SET status = 'pending_auth' WHERE id = ${connection.id}`;
+    for (const connectionId of [undefined, connection.id]) {
+      await createConnectToken({
+        organizationId: org.id,
+        connectorKey: 'demo.oauth',
+        authType: 'oauth',
+        connectionId,
+        ttlSeconds: -1,
+      });
+    }
+
+    expect(await expireStaleConnectTokens()).toBe(2);
+
+    const [row] = await sql`SELECT status FROM connections WHERE id = ${connection.id}`;
+    expect(row.status).toBe('revoked');
   });
 
   it('creates a pending_auth auth profile row + connect token, then a pending_auth connection that references it', async () => {

@@ -2933,7 +2933,7 @@ function entitySelectColumns(callerOrgParamIdx: number, scope: AuthzScope, visib
     ), 0)
   ELSE 0 END as active_connection_count,
   CASE WHEN ${ownOrg} THEN
-    COALESCE((SELECT COUNT(*) FROM entities c WHERE c.parent_id = e.id AND c.organization_id = e.organization_id AND ${childReadPredicate}), 0)
+    COALESCE((SELECT COUNT(*) FROM entities c WHERE c.parent_id = e.id AND c.organization_id = e.organization_id AND c.deleted_at IS NULL AND ${childReadPredicate}), 0)
   ELSE 0 END as children_count,
   CASE WHEN ${ownOrg} THEN
     COALESCE((SELECT COUNT(*) FROM automations i WHERE e.id = ANY(i.entity_ids) AND i.organization_id = e.organization_id), 0)
@@ -3413,7 +3413,7 @@ async function formatEntityResult(
       FROM entities e
       JOIN entity_types et ON et.id = e.entity_type_id
       WHERE e.parent_id = $2
-        AND e.organization_id = $3 AND ${childReadPredicate}
+        AND e.organization_id = $3 AND e.deleted_at IS NULL AND ${childReadPredicate}
       ORDER BY e.created_at DESC
       LIMIT ${MAX_CHILDREN}
     `, childParams, searchReadBounds(detailsLifetime));
@@ -3533,14 +3533,18 @@ async function fetchConnectionsForEntity(
       ) as entity_names,
       c.created_at,
       c.updated_at,
-      COALESCE(COUNT(f.id), 0) as content_count
+      (
+        SELECT COUNT(*) FROM (
+          SELECT 1 FROM current_event_records f
+          WHERE f.connection_id = c.id
+          LIMIT ${CONTENT_COUNT_PROBE_LIMIT}
+        ) content_probe
+      ) as content_count
     FROM connections c
-    LEFT JOIN current_event_records f ON f.connection_id = c.id
     WHERE ${sql.unsafe(connectionLinkedToBusinessEntitySql(String(entityId), 'c', 'c.organization_id'))}
       AND c.organization_id = ${scope.organizationId}
       AND c.deleted_at IS NULL
       ${sql.unsafe(compileConnectionRowVisibility(scope, 'c'))}
-    GROUP BY c.id, c.connector_key, c.display_name, c.status, c.config, c.created_at, c.updated_at
     ORDER BY
       CASE c.status
         WHEN 'active' THEN 1
