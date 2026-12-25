@@ -1335,7 +1335,9 @@ function CollectionTable(props: EntityCollectionProps) {
       props.selection ?? props.defaultSelection
     ));
   } catch (error) {
-    invalid = error instanceof Error ? error.message : String(error);
+    // A preset can only be judged against a type that was read.
+    if (type.data?.entity_type)
+      invalid = error instanceof Error ? error.message : String(error);
   }
   const pageSize = Math.min(
     Math.max(1, Math.floor(props.pageSize ?? 50) || 50),
@@ -1453,7 +1455,7 @@ function CollectionTable(props: EntityCollectionProps) {
           onRetry={
             invalid
               ? undefined
-              : () => (type.error ? type.refetch() : list.refetch())
+              : () => (ready ? list.refetch() : type.refetch())
           }
         />
       ) : !list.loading && list.data && rows.length === 0 && props.empty ? (

@@ -114,6 +114,29 @@ describe('entity CRUD', () => {
     expect(got.entity?.name).toBe('Soft Deleted Co');
   });
 
+  it('drops a deleted child from the parent in list and search', async () => {
+    const create = async (name: string, parent_id?: number) =>
+      ((await owner.entities.create({ entity_type: 'company', name, parent_id })) as {
+        entity: { id: number };
+      }).entity.id;
+    const parent = await create('Parent With Children');
+    const kept = await create('Kept Child', parent);
+    await owner.entities.delete({ entity_id: await create('Deleted Child', parent) });
+
+    for (const sort_by of ['name', 'children_count']) {
+      const list = (await owner.entities.list({ entity_type: 'company', limit: 100, sort_by })) as {
+        entities: Array<{ id: number; children_count: number }>;
+      };
+      expect(Number(list.entities.find((e) => e.id === parent)?.children_count)).toBe(1);
+    }
+    const found = (await owner.knowledge.search({ entity_id: parent })) as {
+      matches: Array<{ stats: { children_count: number } }>;
+      children?: Array<{ id: number }>;
+    };
+    expect(found.matches[0].stats.children_count).toBe(1);
+    expect(found.children?.map((child) => child.id)).toEqual([kept]);
+  });
+
   describe('update with an expected precondition', () => {
     const env = {
       ENVIRONMENT: 'test',

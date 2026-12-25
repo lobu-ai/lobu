@@ -400,8 +400,7 @@ async function handleList(
     // internal apply id or user id. Members keep it (it is how the web host
     // distinguishes a config-owned row from a chat-authored one); readers
     // outside the workspace get every other field and no author identity.
-    views: views.map((view) => {
-      const row = projectView(view);
+    views: views.map((row) => {
       if (ctx.memberRole) return row;
       const { last_writer: _author, ...publicRow } = row;
       return publicRow as typeof row;

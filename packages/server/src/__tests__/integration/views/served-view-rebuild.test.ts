@@ -11,6 +11,8 @@ import type { Env } from "../../../index";
 import { executeTool, type AuthContext } from "../../../tools/execute";
 import {
 	compileView,
+	listViews,
+	projectView,
 	getServedView,
 	getView,
 	serverCompileStamp,
@@ -115,6 +117,18 @@ describe("getServedView", () => {
 
 		expect(served?.updated_at).toBe(before?.updated_at);
 		expect(served?.compiled_code).toBe(before?.compiled_code);
+	});
+
+	it("lists the same metadata a single read projects, stale build included", async () => {
+		await set({ source_code: SOURCE });
+		const projected = async () => projectView((await getView(orgId, "board"))!);
+		const fresh = await projected();
+		expect(await listViews(orgId)).toEqual([fresh]);
+
+		await makeStale();
+		const stale = await projected();
+		expect(stale.content_hash).not.toBe(fresh.content_hash);
+		expect(await listViews(orgId)).toEqual([stale]);
 	});
 
 	it("never rebuilds a caller-supplied bundle", async () => {
