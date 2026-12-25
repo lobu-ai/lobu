@@ -28,6 +28,7 @@ import {
 import { canReadWorkspaceIdentity, isInProcessSystemCall, isPublicReader, memberReadRole } from './access-control';
 import { AUDIT_SEMANTIC_TYPE, MEMBER_ENTITY_TYPE_SLUG } from './constants';
 import { canSeeMemberEmail, canSeeMemberList, redactMemberEmail, resolveMemberSchemaFieldsFromSchema } from '../utils/member-entity-type';
+import { type EventReadScope, eventReadScopeFromToolContext, eventReadSql, eventReadSqlLiteral } from '../authz/event-read-scope';
 import { type AuthzScope, authzScopeFromToolContext } from '../authz/scope';
 import { compileConnectionRowVisibility } from '../authz/connection-visibility';
 import { hasNoVisibleConnections } from '../utils/connections';
@@ -2635,6 +2636,7 @@ async function searchWorkspaceImpl(
   }
 
   const connectionScope: AuthzScope = authzScopeFromToolContext(ctx);
+  const eventRead: EventReadScope = { ...(await eventReadScopeFromToolContext(getDb(), ctx)), restrictions: readRestrictions };
 
   // Preserve compatibility with reviewer prompts and user language such as
   // "open memory 1234". The public schema already accepts a query string,
@@ -2763,8 +2765,8 @@ async function searchWorkspaceImpl(
       }
       const lookupEntity = async (): Promise<EntityLookup> =>
         formatEntityResult(
-          await fetchEntityById(entity, connectionScope, readRestrictions, ctx),
-          args, ctx, connectionScope, readRestrictions
+          await fetchEntityById(entity, eventRead, ctx),
+          args, ctx, eventRead
         );
       const { entities, recall } = await settleEntityLookup(
         ctx, connectionScope, workspaceSlug, lookupEntity(), recallFor(args.entity_id)
@@ -2828,11 +2830,11 @@ async function searchWorkspaceImpl(
           args.metadata_filter ? await loadMemberMetadataSchema(ctx.organizationId) : null
         ).emailField;
     const rows = await queryEntities(
-      query, args, env, connectionScope, readRestrictions, hiddenMemberEmailField, ctx
+      query, args, env, eventRead, hiddenMemberEmailField, ctx
     );
     const readable = await filterEntitiesByReadPolicy(ctx, [...rows], readRestrictions);
     return readable.length > 0
-      ? formatEntityResult(readable, args, ctx, connectionScope, readRestrictions)
+      ? formatEntityResult(readable, args, ctx, eventRead)
       : { result: null, partial: false };
   };
 
@@ -2889,7 +2891,7 @@ async function searchWorkspaceImpl(
 // tenants' activity volumes through aggregate counts. Each count is
 // gated on `e.organization_id = $callerOrg` so we return zeros for
 // cross-org rows. Connection counts additionally apply per-user visibility.
-function entitySelectColumns(callerOrgParamIdx: number, scope: AuthzScope, visibilitySql: string, childReadPredicate = 'TRUE'): string {
+function entitySelectColumns(callerOrgParamIdx: number, scope: AuthzScope, readableSql: string, childReadPredicate = 'TRUE'): string {
   const ownOrg = `e.organization_id = $${callerOrgParamIdx}`;
   const connectionVisibility = compileConnectionRowVisibility(scope, 'cn');
   return `
@@ -2900,7 +2902,7 @@ function entitySelectColumns(callerOrgParamIdx: number, scope: AuthzScope, visib
       SELECT COUNT(*) FROM (
         SELECT 1 FROM current_event_records ev
         WHERE ${entityLinkMatchSql('e.id::bigint', 'ev')}
-          AND ev.organization_id = e.organization_id ${visibilitySql}
+          AND ev.organization_id = e.organization_id ${readableSql}
         LIMIT ${CONTENT_COUNT_PROBE_LIMIT}
       ) content_probe
     ), 0)
@@ -2952,17 +2954,17 @@ const entityJoinsSql = (parentReadPredicate = 'TRUE') => `
  * - parent_id: filter by specific parent
  * - query_embedding: vector similarity search
  * - metadata_filter: key-value metadata conditions
- * - scope: organization and connection-visibility principal
+ * - eventRead: the caller's read scope, for the records and their event totals
  */
 async function queryEntities(
   query: string | null,
   args: SearchArgs,
   _env: Env,
-  scope: AuthzScope,
-  readRestrictions: EntityReadRestrictions,
+  eventRead: EventReadScope,
   hiddenMemberEmailField: string | null,
   lifetime: SearchLifetime,
 ) {
+  const { scope, restrictions: readRestrictions } = eventRead;
   const fuzzyEnabled = args.fuzzy ?? true;
   const embedding = args.query_embedding;
   const hasEmbedding = !!embedding?.length;
@@ -3147,10 +3149,7 @@ async function queryEntities(
     matchReason = 'exact_name';
   }
 
-  const visibility = buildConnectionVisibilityClause({
-    organizationId: scope.organizationId, userId: scope.principal, personalMemoryPrincipal: scope.personalMemoryPrincipal, baseParamIndex: params.length + 1,
-  }, 'ev');
-  params.push(...visibility.params);
+  const readable = eventReadSql(eventRead, 'ev', params);
   const parentReadPredicate = entityReadPolicySql(readRestrictions, 'pe', params);
   const childReadPredicate = entityReadPolicySql(readRestrictions, 'c', params);
   // Rank actual matching records within their group before paging. The selected
@@ -3193,7 +3192,7 @@ async function queryEntities(
   const rows = await boundedQuery<EntityQueryRow>(
     getDb(),
     `WITH page AS (${page})
-    SELECT ${entitySelectColumns(orgParamIdx, scope, visibility.sql, childReadPredicate)}, page.match_score,
+    SELECT ${entitySelectColumns(orgParamIdx, scope, readable, childReadPredicate)}, page.match_score,
       '${matchReason}' AS match_reason, page.vector_similarity
     ${entityJoinsSql(parentReadPredicate)} JOIN page ON page.id = e.id
     ORDER BY (e.organization_id = $${orgParamIdx}) DESC, page.match_score DESC, e.id ASC`,
@@ -3248,21 +3247,19 @@ async function resolveEntityById(
  */
 async function fetchEntityById(
   entity: ResolvedEntity,
-  scope: AuthzScope,
-  readRestrictions: EntityReadRestrictions,
+  eventRead: EventReadScope,
   lifetime: SearchLifetime,
 ): Promise<EntityQueryRow[]> {
-  const visibility = buildConnectionVisibilityClause({
-    organizationId: scope.organizationId, userId: scope.principal, personalMemoryPrincipal: scope.personalMemoryPrincipal, baseParamIndex: 4,
-  }, 'ev');
+  const { scope, restrictions: readRestrictions } = eventRead;
   const isPublic = entity.organization_id !== scope.organizationId;
-  const params: unknown[] = [entity.id, scope.organizationId, isPublic, ...visibility.params];
+  const params: unknown[] = [entity.id, scope.organizationId, isPublic];
+  const readable = eventReadSql(eventRead, 'ev', params);
   const readPredicate = entityReadPolicySql(readRestrictions, 'e', params);
   const parentReadPredicate = entityReadPolicySql(readRestrictions, 'pe', params);
   const childReadPredicate = entityReadPolicySql(readRestrictions, 'c', params);
   const rows = await boundedQuery<EntityQueryRow>(
     getDb(),
-    `SELECT ${entitySelectColumns(2, scope, visibility.sql, childReadPredicate)}
+    `SELECT ${entitySelectColumns(2, scope, readable, childReadPredicate)}
     ${entityJoinsSql(parentReadPredicate)}
     ${readableEntityByIdSql(readPredicate)}`,
     params,
@@ -3293,9 +3290,9 @@ async function formatEntityResult(
   entityRows: EntityQueryRow[],
   args: SearchArgs,
   ctx: ToolContext,
-  connectionScope: AuthzScope,
-  readRestrictions: EntityReadRestrictions,
+  eventRead: EventReadScope,
 ): Promise<EntityLookup> {
+  const { scope: connectionScope, restrictions: readRestrictions } = eventRead;
   const title = args.title?.trim() || undefined;
   // $member read policy mirrors manage_entity list/get: callers who are not
   // members of the row's workspace never see member entities (this closed an
@@ -3377,7 +3374,7 @@ async function formatEntityResult(
       ? fetchConnectionsForEntity(
           primaryEntity.id,
           primaryEntity.workspace_slug ?? primaryEntity.organization_slug ?? '',
-          connectionScope,
+          eventRead,
           detailsLifetime
         )
       : undefined;
@@ -3389,10 +3386,8 @@ async function formatEntityResult(
   // primaries to match the same invariant the parent's stats follow.
   const loadChildren = async (): Promise<UnifiedSearchResult['children']> => {
     if (!isRootEntity) return undefined;
-    const childVisibility = buildConnectionVisibilityClause({
-      organizationId: connectionScope.organizationId, userId: connectionScope.principal, personalMemoryPrincipal: connectionScope.personalMemoryPrincipal, baseParamIndex: 4,
-    }, 'ev');
-    const childParams: unknown[] = [primaryIsCallerOrg, primaryEntity.id, primaryRow.organization_id, ...childVisibility.params];
+    const childParams: unknown[] = [primaryIsCallerOrg, primaryEntity.id, primaryRow.organization_id];
+    const readable = eventReadSql(eventRead, 'ev', childParams);
     const childReadPredicate = entityReadPolicySql(readRestrictions, 'e', childParams);
     const childRows = await boundedQuery<ChildEntityRow>(getDb(), `
       SELECT
@@ -3404,7 +3399,7 @@ async function formatEntityResult(
             (SELECT COUNT(*) FROM (
               SELECT 1 FROM current_event_records ev
               WHERE ${entityLinkMatchSql('e.id::bigint', 'ev')}
-                AND ev.organization_id = e.organization_id ${childVisibility.sql}
+                AND ev.organization_id = e.organization_id ${readable}
               LIMIT ${CONTENT_COUNT_PROBE_LIMIT}
             ) child_content_probe),
             0
@@ -3514,9 +3509,10 @@ async function formatEntityResult(
 async function fetchConnectionsForEntity(
   entityId: number,
   workspaceSlug: string,
-  scope: AuthzScope,
+  eventRead: EventReadScope,
   lifetime: SearchLifetime
 ): Promise<ConnectionInfo[]> {
+  const { scope } = eventRead;
   const bounds = searchReadBounds(lifetime);
   const result = await boundedRead(getDb(), bounds, (sql) => cancellable(sql`
     SELECT
@@ -3535,7 +3531,7 @@ async function fetchConnectionsForEntity(
       c.updated_at,
       COALESCE(COUNT(f.id), 0) as content_count
     FROM connections c
-    LEFT JOIN current_event_records f ON f.connection_id = c.id
+    LEFT JOIN current_event_records f ON f.connection_id = c.id ${sql.unsafe(eventReadSqlLiteral(eventRead, 'f'))}
     WHERE ${sql.unsafe(connectionLinkedToBusinessEntitySql(String(entityId), 'c', 'c.organization_id'))}
       AND c.organization_id = ${scope.organizationId}
       AND c.deleted_at IS NULL

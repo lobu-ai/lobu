@@ -82,3 +82,13 @@ export function eventReadSqlLiteral(read: EventReadScope, alias: string): string
   const fragment = eventReadSql(read, alias, params);
   return inlineSqlParams(fragment, params);
 }
+
+/**
+ * {@link eventReadSqlLiteral} for the event total of a connection or feed. Owners
+ * and admins manage every connection, so they get the full total, also of a
+ * private connection whose events they cannot open. An agent with record read
+ * blocks never does, whoever it acts for.
+ */
+export function managedEventCountSqlLiteral(read: EventReadScope, alias: string, isAdmin: boolean): string {
+  return isAdmin && read.restrictions.length === 0 ? '' : eventReadSqlLiteral(read, alias);
+}
