@@ -27,15 +27,13 @@ import {
   writeNewFile,
 } from "../utils/template.js";
 import { isRecord } from "./_lib/apply/shared.js";
+import { AGENT_ID_PATTERN } from "./_lib/agents-view.js";
 import { installProjectDeps } from "./_lib/ensure-deps-installed.js";
 import { initFromOrg } from "./_lib/init-from-org/bootstrap.js";
 import { isPortFree } from "./dev.js";
 
-// Mirrors the server's sanitizeAgentId contract (gateway/routes/public/agents.ts):
-// lowercase alphanumeric with hyphens, 3-60 chars, starting with a letter.
-// The project name becomes agents/<name>, so anything weaker scaffolds a
-// project the server refuses on first contact.
-const PROJECT_NAME_PATTERN = /^[a-z][a-z0-9-]{2,59}$/;
+// The project name becomes agents/<name>.
+const PROJECT_NAME_PATTERN = AGENT_ID_PATTERN;
 /** Printed commands must work for someone who ran init without a global `lobu`. */
 const LOBU_COMMAND = "npx @lobu/cli@latest";
 const NETWORK_CHOICES = ["restricted", "open", "isolated"] as const;

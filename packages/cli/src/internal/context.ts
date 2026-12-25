@@ -155,10 +155,7 @@ export function validateMcpResource(value: unknown, gateway: string): string {
     value !== url.origin + url.pathname ||
     (url.pathname !== "/mcp" && (!slug || !ORG_SLUG_PATTERN.test(slug))) ||
     (url.protocol !== "https:" &&
-      !(
-        url.protocol === "http:" &&
-        ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
-      ))
+      !(url.protocol === "http:" && isLoopbackUrl(url.href)))
   ) {
     throw new Error(
       "Use an exact HTTPS URL ending in /mcp or /mcp/<workspace>. HTTP is allowed on loopback only."
@@ -522,6 +519,14 @@ function derivePort(parsed: URL): number | undefined {
  */
 function stripIpv6Brackets(hostname: string): string {
   return hostname.replace(/^\[|\]$/g, "");
+}
+
+/** Whether a URL points at this machine. IPv6 hosts keep their brackets. */
+export function isLoopbackUrl(url: string): boolean {
+  const hostname = URL.parse(url)?.hostname;
+  return (
+    hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]"
+  );
 }
 
 function normalizeAndValidateApiUrl(apiUrl: string): string {

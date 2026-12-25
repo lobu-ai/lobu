@@ -10,6 +10,7 @@ import {
 } from "@lobu/core";
 import {
   DEFAULT_CONTEXT_NAME,
+  isLoopbackUrl,
   LOBU_CONFIG_DIR,
   readMcpBinding,
   resolveContext,
@@ -236,17 +237,6 @@ async function tryLocalInit(contextName?: string): Promise<Credentials | null> {
     return creds;
   } catch {
     return null;
-  }
-}
-
-function isLoopbackUrl(url: string): boolean {
-  try {
-    const { hostname } = new URL(url);
-    return (
-      hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1"
-    );
-  } catch {
-    return false;
   }
 }
 

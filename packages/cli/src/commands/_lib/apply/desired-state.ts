@@ -102,7 +102,7 @@ export interface DesiredEntityType extends EntityTypeDisplayFields {
    * Present only when declared, so a type without rules never churns the diff.
    * The server compiles it; the CLI never ships a compiled artifact.
    */
-  rulesSource?: { sourcePath: string; sourceCode: string };
+  rulesSource?: { sourceCode: string };
   metadata?: Record<string, unknown>;
   /**
    * Present only for derived (SQL-view-backed) entity types; absent ⇒ stored
@@ -161,7 +161,7 @@ export interface DesiredAutomation {
    * Omitted preserves a previously installed reaction; explicit `null`
    * (from `defineAutomation({ reaction: null })`) removes it.
    */
-  reactionScript?: { sourcePath: string; sourceCode: string } | null;
+  reactionScript?: { sourceCode: string } | null;
   /** LLM guidance for the automation's downstream reaction agent. */
   reactionsGuidance?: string;
   /** UUID of a device worker to pin this automation's runs to (see `device_workers.id`). */
@@ -284,8 +284,6 @@ export interface DesiredView extends RetainedSource {
    * key is required, so the plan, the bundle and the action agree.
    */
   key: string;
-  /** Absolute path to the module. */
-  sourcePath: string;
   /** Raw module source, pushed verbatim beside the bundle. */
   sourceCode: string;
   /**
@@ -1143,7 +1141,6 @@ async function resolveViewSources(
     // same hash.
     views.push({
       key,
-      sourcePath: abs,
       sourceCode,
       contentHash: contentHash(
         sourceCode,
@@ -1266,7 +1263,7 @@ function resolveLocalSourceFile(args: LocalSourceFile): {
  */
 async function resolveLocalSourceModule(
   args: LocalSourceFile
-): Promise<{ sourcePath: string; sourceCode: string }> {
+): Promise<{ sourceCode: string }> {
   const file = resolveLocalSourceFile(args);
   let merged: string | null;
   try {
@@ -1276,9 +1273,9 @@ async function resolveLocalSourceModule(
       `${args.owner} \`${args.field}\` ${args.rel.trim()} could not be bundled: ${(error as Error).message}`
     );
   }
-  if (merged === null) return file;
+  if (merged === null) return { sourceCode: file.sourceCode };
   assertSourceSize(args, merged);
-  return { ...file, sourceCode: merged };
+  return { sourceCode: merged };
 }
 
 /** The server compiles the shipped source on receipt via `set_reaction_script`. */
@@ -1286,7 +1283,7 @@ function resolveReactionScript(
   cwd: string,
   automationSlug: string,
   rel: string
-): Promise<{ sourcePath: string; sourceCode: string }> {
+): Promise<{ sourceCode: string }> {
   return resolveLocalSourceModule({
     cwd,
     owner: `Automation ${JSON.stringify(automationSlug)}`,
@@ -1311,7 +1308,7 @@ function resolveEntityRules(
   cwd: string,
   entityTypeKey: string,
   rel: string
-): Promise<{ sourcePath: string; sourceCode: string }> {
+): Promise<{ sourceCode: string }> {
   return resolveLocalSourceModule({
     cwd,
     owner: `Entity type ${JSON.stringify(entityTypeKey)}`,

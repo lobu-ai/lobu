@@ -415,6 +415,37 @@ describe("agent scaffold", () => {
     expect(existsSync(join(cwd, "agents", "second", "USER.md"))).toBe(true);
   });
 
+  test.each([
+    ["sales--bot-", "const salesBot = defineAgent({"],
+    ["2nd-bot", undefined],
+    ["ab", undefined],
+  ])("agent id %s", async (agentId, snippet) => {
+    writeFileSync(join(cwd, "lobu.config.ts"), "export default {};\n");
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line) => {
+      lines.push(String(line));
+    });
+    const error = spyOn(console, "error").mockImplementation(() => undefined);
+    const exit = spyOn(process, "exit").mockImplementation(() => {
+      throw new Error("exit");
+    });
+    try {
+      const run = agentScaffoldCommand(agentId, { cwd });
+      if (snippet) {
+        await run;
+        expect(lines.join("\n")).toContain(snippet);
+      } else {
+        // The server would refuse this id.
+        await expect(run).rejects.toThrow("exit");
+        expect(existsSync(join(cwd, "agents"))).toBe(false);
+      }
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+      exit.mockRestore();
+    }
+  });
+
   test("escapes quotes in --name so the printed snippet stays valid TS", async () => {
     writeFileSync(
       join(cwd, "lobu.config.ts"),

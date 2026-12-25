@@ -255,7 +255,7 @@ async function resolveOrgSlug(
     options.apiBaseUrl,
     options.fetchImpl,
     { useStoredUserInfoEndpoint: options.useStoredUserInfoEndpoint }
-  ).catch(() => []);
+  );
 
   if (organizations.length === 1) {
     return validateOrgSlug(organizations[0]!.slug);
@@ -288,8 +288,21 @@ async function getOrganizationsFromUserInfo(
     token,
     { fetchImpl }
   );
-  if (!response.ok) return [];
-  return parseUserInfoOrganizations(await response.json().catch(() => null));
+  const body: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    const { status, statusText } = response;
+    let next = "Pass `--org <slug>` to name one.";
+    if (status === 401) {
+      next = process.env.LOBU_API_TOKEN
+        ? "Replace LOBU_API_TOKEN."
+        : "Run `lobu login`.";
+    }
+    throw new ApiError(
+      `Could not list the organizations of this login: ${extractApiError(body, status, statusText).message}. ${next}`,
+      status
+    );
+  }
+  return parseUserInfoOrganizations(body);
 }
 
 /**
