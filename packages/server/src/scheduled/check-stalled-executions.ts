@@ -834,7 +834,7 @@ function stopStaleRunReaper(): void {
 /**
  * Periodic housekeeping run by the 5-minute `check-stalled-executions`
  * TaskScheduler cron: automation reconcile + stale automation sweep + connect-token
- * expiry + 30-day retention. These don't justify a dedicated interval each.
+ * expiry + run retention. These don't justify a dedicated interval each.
  *
  * Stale-run reaping is NOT done here — it is owned exclusively by the 30s
  * `startStaleRunReaper` setInterval (server-lifecycle.ts), which is the single
@@ -865,18 +865,24 @@ export async function checkStalledExecutions(_env: Env): Promise<void> {
     logger.error({ error: connectTokenError }, '[StalledRuns] Error expiring connect tokens');
   }
 
-  // Clean up old completed runs (keep last 30 days). Delete in bounded
-  // batches to avoid long-held locks.
+  // Clean up old ended runs of every lane. A longer configured retention
+  // applies; a shorter one is for the lobu-queue lanes, which their own sweep
+  // prunes, so the other lanes keep 30 days. Delete in bounded batches to
+  // avoid long-held locks.
+  const retentionDays = Math.max(30, intervals.runsRetentionDays);
+  const failedRetentionDays = Math.max(30, intervals.failedRunsRetentionDays);
   const deleted = await sql`
     DELETE FROM runs
     WHERE id IN (
       SELECT id FROM runs
       WHERE status IN ('completed', 'failed', 'timeout', 'cancelled')
-        AND completed_at < current_timestamp - INTERVAL '30 days'
+        AND completed_at < current_timestamp - ${retentionDays}::int * interval '1 day'
+        AND (status <> 'failed'
+          OR completed_at < current_timestamp - ${failedRetentionDays}::int * interval '1 day')
       LIMIT 1000
     )
   `;
   if (deleted.count > 0) {
-    logger.info(`[StalledRuns] Cleaned up ${deleted.count} old runs (> 30 days)`);
+    logger.info(`[StalledRuns] Cleaned up ${deleted.count} old runs (> ${retentionDays} days)`);
   }
 }
