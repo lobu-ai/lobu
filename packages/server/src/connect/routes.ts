@@ -643,6 +643,13 @@ connectRoutes.post('/:token/complete', requireConnectToken, async (c) => {
 connectRoutes.post('/:token/cancel', requireConnectToken, async (c) => {
   const tokenRow = c.get('tokenRow');
 
+  if (tokenRow.auth_type !== 'env_keys') {
+    return c.json(
+      { error: 'This endpoint is for env_keys auth only. Use OAuth flow instead.' },
+      400
+    );
+  }
+
   const sql = getDb();
 
   await sql.begin(async (tx) => {

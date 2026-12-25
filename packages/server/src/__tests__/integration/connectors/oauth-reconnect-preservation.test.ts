@@ -1060,6 +1060,10 @@ describe('OAuth reconnect preserves the existing connection until consent', () =
       requested_scopes: [EXTRA], reconnect: true }, {} as Env, s.ctx);
     expect(result).toHaveProperty('connect_url');
     const token = new URL((result as { connect_url: string }).connect_url).pathname.split('/').at(-3)!;
+    // The credential-form cancel clears the profile, so it must refuse an OAuth link.
+    const cancelled = await connectRoutes.request(`/${token}/cancel`, { method: 'POST' }, {} as Env);
+    expect(await state(s.connection.id)).toEqual(before);
+    expect(cancelled.status).toBe(400);
     const response = await connectRoutes.request(`/oauth/callback?state=${token}&error=access_denied`, {}, {} as Env);
     expect(response.status).toBe(302);
     await syncOAuthConnectionsForAuthProfile(s.org.id, s.profile.id);
