@@ -109,7 +109,7 @@ export function createAudioRoutes(
    *
    * Response: {
    *   available: boolean,
-   *   provider?: string,
+   *   provider?: string, // the synthesis provider, or the transcription one if only that works
    *   features: { transcription: boolean, synthesis: boolean }
    * }
    */
