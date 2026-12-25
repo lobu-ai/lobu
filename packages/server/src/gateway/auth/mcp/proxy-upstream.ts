@@ -16,6 +16,7 @@ import {
 	McpTransportError,
 	parseJsonRpcResponse,
 } from "../../../mcp-proxy/http-response.js";
+import { onEventStreamsEnd } from "../../../events/sse-abort-bridge.js";
 import {
 	operatorMcpEgressDispatcher,
 	operatorMcpExemptHosts,
@@ -241,10 +242,16 @@ export class McpUpstreamClient {
 		const callId = newMcpCallId();
 		const requestBytes = body ? new TextEncoder().encode(body).byteLength : 0;
 		const startedAt = Date.now();
+		// A GET opens the upstream's event stream, which has no end of its own.
+		const isGet = method.toUpperCase() === "GET";
 		const abortScope = createMcpAbortScope({
-			timeoutMs: method.toUpperCase() === "GET" ? undefined : this.requestTimeoutMs,
+			timeoutMs: isGet ? undefined : this.requestTimeoutMs,
 			callerSignal,
 		});
+		// An upstream may hold back its headers until it has an event to send.
+		const detachStreamsEnd = isGet
+			? onEventStreamsEnd(() => abortScope.abort("upstream_abort"))
+			: undefined;
 		const finish = (
 			status: number | null,
 			responseBytes: number,
@@ -294,6 +301,8 @@ export class McpUpstreamClient {
 			abortScope.cleanup();
 			finish(null, 0, undefined, normalized);
 			throw normalized;
+		} finally {
+			detachStreamsEnd?.();
 		}
 
 		// An unknown-session response makes the cached handle unusable for future
@@ -311,11 +320,12 @@ export class McpUpstreamClient {
 		const isSse = (response.headers.get("content-type") ?? "")
 			.toLowerCase()
 			.includes("text/event-stream");
-		if (method.toUpperCase() === "GET" || (streamResponse && response.ok && isSse)) {
+		if (isGet || (streamResponse && response.ok && isSse)) {
 			// POST SSE is relayed immediately, but the POST/tool-call deadline stays
 			// active through body consumption. GET streams have no deadline.
 			return boundStreamingResponse(response, {
 				signal: abortScope.signal,
+				bindEnd: isGet && isSse ? onEventStreamsEnd : undefined,
 				cleanup: (error, bytes) => {
 					abortScope.cleanup();
 					finish(response.status, bytes ?? 0, undefined, error);
