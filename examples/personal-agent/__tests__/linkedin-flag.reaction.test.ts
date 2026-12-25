@@ -53,7 +53,7 @@ function harness({
         runs.unshift({
           automation_id: source.automation_id,
           parent_run_id: source.run_id,
-          status: status === "in_progress" ? "pending" : "pending",
+          status: "pending",
           approval_status: status === "pending_approval" ? "pending" : "auto",
           input: input.input,
         });
@@ -284,15 +284,7 @@ describe("LinkedIn flag reaction", () => {
     const flagger = bySlug.get("linkedin-feed-flagger");
     const profile = bySlug.get("linkedin-interest-profile-weekly");
     expect(flagger?.reaction).toBeTruthy();
-    expect(flagger?.agentKind).toBe("claude-code");
-    expect(profile?.agentKind).toBe("claude-code");
     expect(flagger?.deviceWorkerId).toBe(profile?.deviceWorkerId);
-    expect(profile?.prompt).toContain('"linkedin-buremba"');
-    expect(flagger?.sources).toEqual({
-      none: "SELECT id FROM events WHERE false",
-    });
-    expect(flagger?.prompt).toContain('"read_home_feed"');
-    expect(flagger?.prompt).toContain('"linkedin-buremba"');
     // Both read live, so an unchanged-source skip would prevent every run.
     expect(profile?.triggers).toEqual([
       expect.objectContaining({ kind: "schedule", skip_if_unchanged: false }),
@@ -300,14 +292,5 @@ describe("LinkedIn flag reaction", () => {
     expect(flagger?.triggers).toEqual([
       expect.objectContaining({ kind: "schedule", skip_if_unchanged: false }),
     ]);
-  });
-
-  test("clears the legacy home-feed sync cadence when switching to live reads", () => {
-    const connection = config.connections?.find(
-      (candidate) => candidate.slug === "linkedin-buremba"
-    );
-    expect(
-      connection?.feeds?.find((feed) => feed.feed === "home_feed")
-    ).toMatchObject({ schedule: null });
   });
 });

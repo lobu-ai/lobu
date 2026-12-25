@@ -79,14 +79,6 @@ const configSchema = {
       minLength: 1,
       description: "Business name for search-based lookup",
     },
-    lookback_days: {
-      type: "integer",
-      minimum: 1,
-      maximum: 730,
-      default: 365,
-      description:
-        "Number of days to look back for historical data. Default: 365 (1 year). Maximum: 730 (2 years).",
-    },
   },
 };
 
@@ -96,7 +88,7 @@ export default class TrustpilotConnector extends ConnectorRuntime {
     name: "Trustpilot",
     description:
       "Reads business reviews from Trustpilot through the paired Chrome extension.",
-    version: "2.1.1",
+    version: "2.1.2",
     faviconDomain: "trustpilot.com",
     browser: { origins: ["https://www.trustpilot.com"] },
     authSchema: {

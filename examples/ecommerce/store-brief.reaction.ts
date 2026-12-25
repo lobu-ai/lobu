@@ -37,7 +37,9 @@ interface FeedRead {
 }
 
 interface Feeds {
-  list(input: { connection_id: number }): Promise<unknown>;
+  list(input: {
+    connection_id: number;
+  }): Promise<{ feeds: Array<{ id: number; feed_key: string }> }>;
   readMany(input: {
     reads: Array<{
       feed_id: number;
@@ -60,20 +62,15 @@ const shopifyTime = (ms: number) =>
   `${new Date(ms).toISOString().slice(0, 19)}Z`;
 
 async function ordersFeedId(client: ReactionClient): Promise<number> {
-  const listed = (await client.connections.list({})) as
-    | { connections?: Array<{ id: number; connector_key: string }> }
-    | Array<{ id: number; connector_key: string }>;
-  const rows = Array.isArray(listed) ? listed : (listed.connections ?? []);
-  const connection = rows.find((c) => c.connector_key === CONNECTOR);
+  const { connections } = (await client.connections.list({})) as {
+    connections: Array<{ id: number; connector_key: string }>;
+  };
+  const connection = connections.find((c) => c.connector_key === CONNECTOR);
   if (!connection) throw new Error("No Shopify connection in this workspace");
-  const feeds = (client as unknown as { feeds: Feeds }).feeds;
-  const listedFeeds = (await feeds.list({ connection_id: connection.id })) as
-    | { feeds?: Array<{ id: number; feed_key: string }> }
-    | Array<{ id: number; feed_key: string }>;
-  const feedRows = Array.isArray(listedFeeds)
-    ? listedFeeds
-    : (listedFeeds.feeds ?? []);
-  const orders = feedRows.find((f) => f.feed_key === "orders");
+  const { feeds } = await (client as unknown as { feeds: Feeds }).feeds.list({
+    connection_id: connection.id,
+  });
+  const orders = feeds.find((f) => f.feed_key === "orders");
   if (!orders) throw new Error("The Shopify connection has no orders feed");
   return orders.id;
 }
