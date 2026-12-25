@@ -234,6 +234,7 @@ export function connectorSdkMock() {
       };
       url: string;
       parseResponse: (url: string, json: unknown) => unknown[];
+      checkAuth?: (currentUrl: string) => boolean;
       config?: {
         maxScrolls?: number;
         interceptPatterns?: Array<string | { regex: string; flags?: string }>;
@@ -253,6 +254,12 @@ export function connectorSdkMock() {
         network_intercept: true,
         url: opts.url,
       });
+      const landedUrl = observation?.current_url;
+      if (typeof landedUrl === 'string' && opts.checkAuth?.(landedUrl) === false) {
+        throw Object.assign(new Error('extensionNetworkSync: auth check failed'), {
+          code: 'AUTH_MISSING',
+        });
+      }
       // The extension buffers only responses whose URL matches a regex
       // intercept pattern; responses without a URL stand for matched ones.
       const regexes = (opts.config?.interceptPatterns ?? []).flatMap((p) =>
@@ -278,8 +285,7 @@ export function connectorSdkMock() {
           ),
         );
       }
-      // This stub models response parsing and custom pagination only. It does not
-      // model the real SDK's checkAuth or responseTimeoutMs semantics.
+      // This stub does not model the real SDK's responseTimeoutMs semantics.
       if (opts.triggerNextPage) {
         const tabId = Number(observation?.tab_id ?? 1);
         for (let page = 0; page < (opts.config?.maxScrolls ?? 0); page++) {

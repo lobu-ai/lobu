@@ -843,6 +843,8 @@ describe("isHomeFeedNoise", () => {
 		expect(
 			isHomeFeedNoise("Promoted · buy this thing now with extra words"),
 		).toBe(true);
+		expect(isHomeFeedNoise("Just got promoted to senior engineer!")).toBe(false);
+		expect(isHomeFeedNoise("Promoted to senior engineer today")).toBe(false);
 		expect(
 			isHomeFeedNoise("A genuine tweet with enough body to pass the filter"),
 		).toBe(false);

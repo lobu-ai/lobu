@@ -621,7 +621,7 @@ export function parseUsernameFromStatusPath(statusPath: string): string {
  */
 export function isHomeFeedNoise(body: string): boolean {
 	if (!body || body.trim().length < 5) return true;
-	if (/\bPromoted\b/i.test(body.slice(0, 80))) return true;
+	if (/^\s*Promoted\s*(?:·|$)/i.test(body)) return true;
 	return false;
 }
 

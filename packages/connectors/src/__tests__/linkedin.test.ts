@@ -392,6 +392,41 @@ describe("buildHomeFeedEvents", () => {
     expect(events).toEqual([]);
   });
 
+  test("dates posts and comments by their ids, not by the sync", () => {
+    const id = (at: string) => String(BigInt(Date.parse(at)) << 22n);
+    const postedAt = "2026-05-01T08:00:00.000Z";
+    const commentedAt = "2026-05-02T09:30:00.000Z";
+    const post = id(postedAt);
+    const rows = [
+      {
+        id: "post_token",
+        body: "A dated post with enough text to keep in the feed",
+        author: "Fixture Author",
+        post_identity: `urn:li:activity:${post}`,
+      },
+      {
+        id: `replaceableComment_urn:li:comment:(urn:li:activity:${post},${id(commentedAt)})`,
+        body: "Great work!",
+        author: "Fixture Commenter",
+      },
+      {
+        // This comment id carries no plausible time.
+        id: `replaceableComment_urn:li:comment:(urn:li:activity:${post},2222222222222222222)`,
+        body: "Congratulations!",
+        author: "Fixture Commenter",
+      },
+    ];
+    const first = buildHomeFeedEvents(rows, new Date("2026-05-29T12:00:00.000Z"));
+    const second = buildHomeFeedEvents(rows, new Date("2026-05-29T13:00:00.000Z"));
+    expect(first.map((event) => event.occurred_at.toISOString())).toEqual([
+      postedAt,
+      commentedAt,
+      postedAt,
+    ]);
+    // The same rows seen again produce no new stored version.
+    expect(second).toEqual(first);
+  });
+
   test("links a native comment to its copied-link parent when post identity is empty", () => {
     const occurredAt = new Date("2026-08-23T10:00:00.000Z");
     const events = buildHomeFeedEvents(
@@ -3383,6 +3418,26 @@ describe("LinkedInConnector live post author identity (member id)", () => {
     });
     expect(res.events[0].metadata.author_member_id).toBeUndefined();
   });
+
+  test.each(["company_updates", "jobs"])(
+    "%s reports LinkedIn's security check as signed out",
+    async (feedKey) => {
+      await expect(
+        runSync(new LinkedInConnector(), {
+          feedKey,
+          config: { company_url: "https://www.linkedin.com/company/acme/" },
+          checkpoint: {},
+          browser: {
+            dispatch: async () => ({
+              tab_id: 1,
+              current_url: "https://www.linkedin.com/checkpoint/challenge/verify",
+              result: { responses: [] },
+            }),
+          },
+        } as never)
+      ).rejects.toMatchObject({ code: "AUTH_MISSING" });
+    }
+  );
 
   test("company_updates collects new posts listed below a pinned one", async () => {
     // An activity id carries its creation time; Voyager often sends no other date.
