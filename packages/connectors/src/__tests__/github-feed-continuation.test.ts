@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, mock, test } from 'bun:test';
+import { beforeAll, describe, expect, mock, test, setSystemTime } from 'bun:test';
 import { connectorSdkMock, HttpStatusError } from './connector-sdk.mock';
 import { runSync } from './sync-harness';
 
@@ -154,20 +154,58 @@ describe('GitHub bounded feed traversal', () => {
 
   test('a partial star snapshot never emits removals; its completed snapshot does', async () => {
     const connector = new GitHubConnector();
-    const previous = { key: 'github_user_id:999', login: 'removed-user', user_id: 999 };
-    connector.fetchRepository = async () => ({ id: 1 });
+    const previous = { key: 'github_user_id:9999', login: 'removed-user', user_id: 9999 };
+    const requested = { repository: 0, pages: [] as number[] };
+    connector.fetchRepository = async () => { requested.repository++; return { id: 1 }; };
     connector.enqueueStargazerProfileEvent = async () => old;
-    connector.requestJson = async ({ url }: { url: string }) => new URL(url).searchParams.get('page') === '2'
-      ? [] : Array.from({ length: 100 }, (_, i) => ({ user: { login: `user-${i}`, id: i + 1 }, starred_at: old }));
+    connector.requestJson = async ({ url }: { url: string }) => {
+      const page = Number(new URL(url).searchParams.get('page'));
+      requested.pages.push(page);
+      return page > 10 ? [] : Array.from({ length: 100 }, (_, i) => {
+        const id = (page - 1) * 100 + i + 1;
+        return { user: { login: `user-${id}`, id }, starred_at: old };
+      });
+    };
     const first = await runSync(connector, { ...ctx, feedKey: 'stargazers', checkpoint: { stargazers: [previous] } });
     expect(first.status).toBe('more');
     expect(first.events.filter(e => e.origin_type === 'stargazer_unstarred')).toHaveLength(0);
     expect(first.checkpoint.stargazers).toEqual([previous]);
     const second = await runSync(connector, { ...ctx, feedKey: 'stargazers', checkpoint: first.checkpoint });
     expect(second.status).toBe('complete');
-    expect(second.checkpoint.stargazers).toHaveLength(100);
+    expect(second.checkpoint.stargazers).toHaveLength(1000);
     expect(second.events.filter(e => e.origin_type === 'stargazer_unstarred')).toHaveLength(1);
+    // 1,000 stars take two runs, each reading the repository and saving the list once.
+    expect(requested).toEqual({ repository: 2, pages: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] });
+
+    // A scan saved after a single page resumes at its next page.
+    requested.pages = [];
+    const { stargazer_scan: scan } = first.checkpoint;
+    const resumed = await runSync(connector, { ...ctx, feedKey: 'stargazers', checkpoint: {
+      stargazers: [previous], stargazer_scan: { ...scan, page: 10, current: scan.current.slice(0, 900) },
+    } });
+    expect(requested.pages).toEqual([10, 11]);
+    expect(resumed.checkpoint).toEqual(second.checkpoint);
   });
+
+  test('a slow star scan saves its progress before the run times out', async () => {
+    const connector = new GitHubConnector();
+    const now = Date.now();
+    connector.fetchRepository = async () => ({ id: 1 });
+    connector.enqueueStargazerProfileEvent = async () => old;
+    connector.requestJson = async () => {
+      setSystemTime(new Date(Date.now() + 61_000));
+      return Array.from({ length: 100 }, (_, i) => ({ user: { login: `user-${i}`, id: i + 1 }, starred_at: old }));
+    };
+    try {
+      setSystemTime(new Date(now));
+      const run = await runSync(connector, { ...ctx, feedKey: 'stargazers', checkpoint: null });
+      expect(run.status).toBe('more');
+      expect(run.checkpoint.stargazer_scan.page).toBe(3);
+    } finally {
+      setSystemTime();
+    }
+  });
+
   test('partial GraphQL errors cannot close a traversal', async () => {
     const connector = new GitHubConnector();
     connector.requestJson = async () => ({

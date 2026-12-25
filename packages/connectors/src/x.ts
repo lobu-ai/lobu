@@ -122,6 +122,8 @@ interface XCheckpoint {
 	/** Following walk position; absent when the next run starts at the top. */
 	following_cursor?: string;
 	following_walk_completed_at?: Date | string;
+	/** First row of the last OAuth list read, and the page budget it was read with. */
+	oauth_list?: { head_id: string; max_pages: number };
 }
 
 type XLikesBackfillStatus = "in_progress" | "complete";
@@ -2195,23 +2197,75 @@ async function readFollowingTimeline(
 	};
 }
 
-async function resolveAccountHandle(
-	config: Record<string, unknown>,
-	http?: HttpClient,
-): Promise<string> {
+function resolveAccountHandle(config: Record<string, unknown>): string {
 	const configured = normalizeHandle(
 		typeof config.account_handle === "string"
 			? config.account_handle
 			: undefined,
 	);
 	if (configured) return configured;
-	if (!http) {
-		throw new Error(
-			"account_handle is required when OAuth is unavailable for this feed",
-		);
+	throw new Error(
+		"account_handle is required when OAuth is unavailable for this feed",
+	);
+}
+
+/** The account a user-scoped OAuth feed reads: the configured handle, or the signed-in user. */
+async function resolveOAuthAccount(
+	config: Record<string, unknown>,
+	http: HttpClient,
+): Promise<{ userId: string; accountHandle: string }> {
+	const authUser = await resolveAuthenticatedUser(http);
+	const accountHandle =
+		normalizeHandle(
+			typeof config.account_handle === "string"
+				? config.account_handle
+				: undefined,
+		) ?? authUser.username;
+	const userId =
+		accountHandle.toLowerCase() === authUser.username.toLowerCase()
+			? authUser.id
+			: await resolveUserId(accountHandle, http);
+	return { userId, accountHandle };
+}
+
+/** Pages read even when nothing is new, so counters on recent rows stay fresh. */
+const OAUTH_MIN_PAGES = 2;
+
+/**
+ * Collect a newest-first list that has no lower bound to ask for, stopping
+ * after the page that holds the head of the previous read. A head that is gone,
+ * or a larger page budget than that read had, reads the full budget again.
+ */
+async function collectNewestFirst<T extends { id: string }>(
+	pages: AsyncIterable<T[]>,
+	maxPages: number,
+	known: XCheckpoint["oauth_list"],
+): Promise<{ items: T[]; list: XCheckpoint["oauth_list"] }> {
+	const items: T[] = [];
+	let pageCount = 0;
+	let reachedKnown = false;
+	for await (const page of pages) {
+		items.push(...page);
+		pageCount += 1;
+		reachedKnown ||= page.some((item) => item.id === known?.head_id);
+		if (
+			known &&
+			reachedKnown &&
+			maxPages <= known.max_pages &&
+			pageCount >= OAUTH_MIN_PAGES
+		)
+			break;
 	}
-	const user = await resolveAuthenticatedUser(http);
-	return user.username;
+	const head = items[0]?.id;
+	if (!head) return { items, list: known };
+	return {
+		items,
+		list: {
+			head_id: head,
+			max_pages:
+				known && reachedKnown ? Math.max(known.max_pages, maxPages) : maxPages,
+		},
+	};
 }
 
 async function paginateTweetEndpoint(
@@ -2219,8 +2273,12 @@ async function paginateTweetEndpoint(
 	buildUrl: (nextToken?: string) => URL,
 	maxPages: number,
 	defaultUsername?: string,
-): Promise<{ tweets: XTweet[]; pageCount: number }> {
-	const tweets: XTweet[] = [];
+	known?: XCheckpoint["oauth_list"],
+): Promise<{
+	tweets: XTweet[];
+	pageCount: number;
+	list: XCheckpoint["oauth_list"];
+}> {
 	let pageCount = 0;
 
 	const pages = paginateByCursor<XTweet, string>(
@@ -2236,11 +2294,8 @@ async function paginateTweetEndpoint(
 		{ maxPages },
 	);
 
-	for await (const items of pages) {
-		tweets.push(...items);
-	}
-
-	return { tweets, pageCount };
+	const { items, list } = await collectNewestFirst(pages, maxPages, known);
+	return { tweets: items, pageCount, list };
 }
 
 async function syncViaOAuthApi(
@@ -2411,12 +2466,7 @@ async function syncMyTweetsViaOAuthApi(
 
 	const http = createOAuthHttpClient(accessToken);
 	const maxPages = readMaxPages(config);
-	const authUser = await resolveAuthenticatedUser(http);
-	const accountHandle = await resolveAccountHandle(config, http);
-	const userId =
-		accountHandle === authUser.username
-			? authUser.id
-			: await resolveUserId(accountHandle, http);
+	const { userId, accountHandle } = await resolveOAuthAccount(config, http);
 
 	const { tweets, pageCount } = await paginateTweetEndpoint(
 		http,
@@ -2451,7 +2501,7 @@ async function syncMyTweetsViaExtension(
 	config: Record<string, unknown>,
 	checkpoint: XCheckpoint,
 ): Promise<XSyncPage> {
-	const accountHandle = await resolveAccountHandle(config);
+	const accountHandle = resolveAccountHandle(config);
 	const maxScrolls = readMaxPages(config);
 	const profileUrl = `https://x.com/${encodeURIComponent(accountHandle)}`;
 
@@ -2521,7 +2571,7 @@ async function syncLikedTweetsViaExtension(
 	config: Record<string, unknown>,
 	checkpoint: XCheckpoint,
 ): Promise<XSyncPage> {
-	const accountHandle = await resolveAccountHandle(config);
+	const accountHandle = resolveAccountHandle(config);
 	const likesUrl = `https://x.com/${encodeURIComponent(accountHandle)}/likes`;
 	const dispatcher = requireXBrowser(ctx);
 	const previouslyComplete = checkpoint.likes_backfill_status === "complete";
@@ -2637,7 +2687,7 @@ async function syncFollowingViaExtension(
 ): Promise<XSyncPage> {
 	const accountId = requireXAccount(ctx);
 	const dispatcher = requireXBrowser(ctx);
-	const accountHandle = await resolveAccountHandle(config);
+	const accountHandle = resolveAccountHandle(config);
 	const followingUrl = `https://x.com/${encodeURIComponent(accountHandle)}/following`;
 	const pageBudget = readPositiveInteger(config.pages_per_run, 5, 30);
 	const resumeCursor = checkpoint.following_cursor;
@@ -2740,14 +2790,9 @@ async function syncLikedTweetsViaOAuthApi(
 
 	const http = createOAuthHttpClient(accessToken);
 	const maxPages = readMaxPages(config);
-	const authUser = await resolveAuthenticatedUser(http);
-	const accountHandle = await resolveAccountHandle(config, http);
-	const userId =
-		accountHandle === authUser.username
-			? authUser.id
-			: await resolveUserId(accountHandle, http);
+	const { userId, accountHandle } = await resolveOAuthAccount(config, http);
 
-	const { tweets, pageCount } = await paginateTweetEndpoint(
+	const { tweets, pageCount, list } = await paginateTweetEndpoint(
 		http,
 		(nextToken) => {
 			const url = new URL(
@@ -2763,6 +2808,8 @@ async function syncLikedTweetsViaOAuthApi(
 			return url;
 		},
 		maxPages,
+		undefined,
+		checkpoint.oauth_list,
 	);
 
 	// Stamp the liker on every row: the `liker` attribution reads
@@ -2795,6 +2842,7 @@ async function syncLikedTweetsViaOAuthApi(
 		checkpoint: {
 			...checkpoint,
 			...result.checkpoint,
+			oauth_list: list,
 		} as unknown as Record<string, unknown>,
 	};
 }
@@ -2813,7 +2861,7 @@ async function syncBookmarksViaOAuthApi(
 	const maxPages = readMaxPages(config);
 	const authUser = await resolveAuthenticatedUser(http);
 
-	const { tweets, pageCount } = await paginateTweetEndpoint(
+	const { tweets, pageCount, list } = await paginateTweetEndpoint(
 		http,
 		(nextToken) => {
 			const url = new URL(
@@ -2829,9 +2877,11 @@ async function syncBookmarksViaOAuthApi(
 			return url;
 		},
 		maxPages,
+		undefined,
+		checkpoint.oauth_list,
 	);
 
-	return finalizeSyncResult(
+	const result = finalizeSyncResult(
 		tweets,
 		checkpoint,
 		{
@@ -2841,6 +2891,7 @@ async function syncBookmarksViaOAuthApi(
 		},
 		{ originType: "bookmark" },
 	);
+	return { ...result, checkpoint: { ...result.checkpoint, oauth_list: list } };
 }
 
 async function syncBookmarksViaExtension(
@@ -2892,7 +2943,6 @@ async function syncDirectMessagesViaOAuthApi(
 	const http = createOAuthHttpClient(accessToken);
 	const maxPages = readMaxPages(config);
 	const authUser = await resolveAuthenticatedUser(http);
-	const messages: XDmMessage[] = [];
 	let pageCount = 0;
 
 	const pages = paginateByCursor<XDmMessage, string>(
@@ -2920,11 +2970,12 @@ async function syncDirectMessagesViaOAuthApi(
 		{ maxPages },
 	);
 
-	for await (const items of pages) {
-		messages.push(...items);
-	}
-
-	return finalizeDmSyncResult(messages, checkpoint, {
+	const { items, list } = await collectNewestFirst(
+		pages,
+		maxPages,
+		checkpoint.oauth_list,
+	);
+	return finalizeDmSyncResult(items, { ...checkpoint, oauth_list: list }, {
 		backend: "oauth_api",
 		api_calls: pageCount,
 		feed: "direct_messages",

@@ -314,7 +314,12 @@ const LOOKBACK_PROP = {
 } as const;
 
 const STARGAZER_PROFILE_REFRESH_MS = 30 * 24 * 60 * 60 * 1000;
+/** Profiles read per page of 100 stargazers. */
 const STARGAZER_PROFILE_FETCH_LIMIT = 25;
+/** Every unfinished run saves both star lists, so read several pages before saving. */
+const STARGAZER_PAGES_PER_RUN = 10;
+/** No page starts after this, so the run ends well before the host's 10-minute limit. */
+const STARGAZER_TIME_BUDGET_MS = 2 * 60 * 1000;
 
 // Resume after at most 30 data pages, keeping the same immutable commit graph.
 const COMMITS_MAX_PAGES = 30;
@@ -1676,56 +1681,66 @@ export default class GitHubConnector extends ConnectorRuntime {
     const now = new Date(scan.started_at);
     const repoInfo = await this.fetchRepository(repo, token);
     const target = this.buildRepoTarget(repo, repoInfo);
-    let remainingProfileFetches = STARGAZER_PROFILE_FETCH_LIMIT;
-
-    const query = new URLSearchParams({ per_page: '100', page: String(scan.page) });
-    const stargazers = await this.requestJson<GitHubStargazerLike[]>({
-      url: `${githubRepoApiUrl(repo, '/stargazers')}?${query.toString()}`,
-      token, accept: 'application/vnd.github.star+json',
+    const deadline = Date.now() + STARGAZER_TIME_BUDGET_MS;
+    let page = scan.page;
+    let current = scan.current;
+    const unfinished = () => ({
+      events,
+      checkpoint: { ...checkpoint, stargazer_scan: { ...scan, page, current } },
+      status: 'more' as const,
     });
-    if (!Array.isArray(stargazers)) {
-      return { events: [], checkpoint: { ...checkpoint, stargazer_scan: scan }, status: 'more' };
-    }
-    for (const stargazer of stargazers) {
-      const user = stargazer.user ?? stargazer;
-      const login = user.login;
-      if (!login) continue;
 
-      const key = githubUserIdentityKey({ userId: user.id, login });
-      const starredAtIso = toIsoOrUndefined(stargazer.starred_at) ?? now.toISOString();
-      const starredAt = new Date(starredAtIso);
-      if (Number.isNaN(starredAt.getTime())) continue;
-
-      const previousStargazer = previousByKey.get(key);
-      const shouldRefreshProfile = this.shouldRefreshStargazerProfile(previousStargazer, now);
-      const profileFetchedAt = shouldRefreshProfile && remainingProfileFetches > 0
-        ? await this.enqueueStargazerProfileEvent({
-            events,
-            login,
-            token,
-            previousFetchedAt: previousStargazer?.profile_fetched_at ?? null,
-            fetchedAt: now,
-          })
-        : (previousStargazer?.profile_fetched_at ?? null);
-      if (shouldRefreshProfile && remainingProfileFetches > 0) remainingProfileFetches -= 1;
-
-      currentStargazers.push({
-        key,
-        login,
-        starred_at: starredAt.toISOString(),
-        user_id: user.id ?? previousStargazer?.user_id ?? null,
-        user_type: user.type ?? previousStargazer?.user_type ?? null,
-        html_url: user.html_url ?? previousStargazer?.html_url ?? `https://github.com/${login}`,
-        profile_fetched_at: profileFetchedAt,
+    while (true) {
+      if (page - scan.page === STARGAZER_PAGES_PER_RUN || Date.now() >= deadline) return unfinished();
+      let remainingProfileFetches = STARGAZER_PROFILE_FETCH_LIMIT;
+      const query = new URLSearchParams({ per_page: '100', page: String(page) });
+      const stargazers = await this.requestJson<GitHubStargazerLike[]>({
+        url: `${githubRepoApiUrl(repo, '/stargazers')}?${query.toString()}`,
+        token, accept: 'application/vnd.github.star+json',
       });
-
-      if (!previousStargazer) {
-        events.push(this.stargazerEvent({ repo, user, login, starredAt, target, source: 'github_stargazers_snapshot' }));
+      if (!Array.isArray(stargazers)) {
+        return unfinished();
       }
-    }
-    const current = [...new Map(currentStargazers.map(star => [star.key, star])).values()];
-    if (stargazers.length === 100) {
-      return { events, checkpoint: { ...checkpoint, stargazer_scan: { ...scan, page: scan.page + 1, current } }, status: 'more' };
+      for (const stargazer of stargazers) {
+        const user = stargazer.user ?? stargazer;
+        const login = user.login;
+        if (!login) continue;
+
+        const key = githubUserIdentityKey({ userId: user.id, login });
+        const starredAtIso = toIsoOrUndefined(stargazer.starred_at) ?? now.toISOString();
+        const starredAt = new Date(starredAtIso);
+        if (Number.isNaN(starredAt.getTime())) continue;
+
+        const previousStargazer = previousByKey.get(key);
+        const shouldRefreshProfile = this.shouldRefreshStargazerProfile(previousStargazer, now);
+        const profileFetchedAt = shouldRefreshProfile && remainingProfileFetches > 0
+          ? await this.enqueueStargazerProfileEvent({
+              events,
+              login,
+              token,
+              previousFetchedAt: previousStargazer?.profile_fetched_at ?? null,
+              fetchedAt: now,
+            })
+          : (previousStargazer?.profile_fetched_at ?? null);
+        if (shouldRefreshProfile && remainingProfileFetches > 0) remainingProfileFetches -= 1;
+
+        currentStargazers.push({
+          key,
+          login,
+          starred_at: starredAt.toISOString(),
+          user_id: user.id ?? previousStargazer?.user_id ?? null,
+          user_type: user.type ?? previousStargazer?.user_type ?? null,
+          html_url: user.html_url ?? previousStargazer?.html_url ?? `https://github.com/${login}`,
+          profile_fetched_at: profileFetchedAt,
+        });
+
+        if (!previousStargazer) {
+          events.push(this.stargazerEvent({ repo, user, login, starredAt, target, source: 'github_stargazers_snapshot' }));
+        }
+      }
+      current = [...new Map(currentStargazers.map(star => [star.key, star])).values()];
+      if (stargazers.length < 100) break;
+      page += 1;
     }
 
     const currentKeys = new Set(currentStargazers.map((stargazer) => stargazer.key));
