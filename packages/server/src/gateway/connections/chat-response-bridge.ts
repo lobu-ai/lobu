@@ -280,7 +280,14 @@ export class ChatResponseBridge implements ResponseRenderer {
     // reliably scanned mid-stream, so we don't stream at all. The full,
     // authoritative text is scanned and delivered at completion instead
     // (handleCompletion). Agents without output guardrails stream unchanged.
-    if (await this.hasOutputGuardrails(payload, ctx)) return null;
+    // A post-once strategy shows nothing mid-stream, so it needs no check here:
+    // handleCompletion scans the text it posts (see terminalStream).
+    if (
+      !strategy.deliversAtCompletion &&
+      (await this.hasOutputGuardrails(payload, ctx))
+    ) {
+      return null;
+    }
 
     // Full-replacement disposes the prior stream so the strategy starts fresh.
     const existingForReplacement = this.streams.get(key);
@@ -308,6 +315,30 @@ export class ChatResponseBridge implements ResponseRenderer {
     return null;
   }
 
+  /**
+   * The local stream a terminal row closes. A post-once strategy buffers deltas
+   * without checking reply rules, and the buffer may hold only this replica's
+   * share of the reply. Without the authoritative full text beside it, a scan
+   * could pass half a secret, so an agent with output guardrails drops it.
+   */
+  private async terminalStream(
+    key: string,
+    payload: ThreadResponsePayload,
+    ctx: ResponseContext
+  ): Promise<StreamState | undefined> {
+    const stream = this.streams.get(key);
+    if (
+      !stream ||
+      !ctx.strategy.deliversAtCompletion ||
+      payload.finalText != null ||
+      !(await this.hasOutputGuardrails(payload, ctx))
+    ) {
+      return stream;
+    }
+    if (this.streams.get(key) === stream) this.streams.delete(key);
+    return undefined;
+  }
+
   async handleCompletion(
     payload: ThreadResponsePayload,
     _sessionKey: string
@@ -318,7 +349,7 @@ export class ChatResponseBridge implements ResponseRenderer {
     const { connectionId, strategy, channelId } = ctx;
     const key = `${channelId}:${payload.conversationId}`;
 
-    const stream = this.streams.get(key);
+    const stream = await this.terminalStream(key, payload, ctx);
     if (stream) {
       // Close the iterator and drain the in-flight post regardless of
       // strategy — Slack's iterator is already closed (no-op), default's
@@ -610,7 +641,7 @@ export class ChatResponseBridge implements ResponseRenderer {
     // A native agent turn's error row (`turnRunId`) is never such a message:
     // its full-replacement span is a re-run restarting a PARTIAL answer
     // (worker-api/agent-turn.ts), so its error must still be posted.
-    const stream = this.streams.get(key);
+    const stream = await this.terminalStream(key, payload, ctx);
     const alreadyDeliveredCompleteMessage =
       !!stream?.wasFullyReplaced && payload.turnRunId == null;
     if (stream) {

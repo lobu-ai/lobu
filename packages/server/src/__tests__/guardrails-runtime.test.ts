@@ -22,6 +22,7 @@ import { AgentSettingsStore } from '../gateway/auth/settings/agent-settings-stor
 import { McpProxy } from '../gateway/auth/mcp/proxy';
 import { ApiResponseRenderer } from '../gateway/api/response-renderer';
 import { ChatResponseBridge } from '../gateway/connections/chat-response-bridge';
+import { PLATFORM_REGISTRY } from '../gateway/connections/platforms';
 import { UnifiedThreadResponseConsumer } from '../gateway/platform/unified-thread-consumer';
 import {
   flushPendingGuardrailAudits,
@@ -363,6 +364,98 @@ describe('ChatResponseBridge — wired output guardrail', () => {
     const rows = await fetchGuardrailEvents(orgId, 'output');
     expect(rows.length).toBe(1);
     expect(rows[0]!.metadata.reason).toBe('secret-scan');
+  });
+
+  describe.each(Object.keys(PLATFORM_REGISTRY))('streamed reply on %s', (platform) => {
+    const secret = 'sk-abcdefghij0123456789AB';
+
+    /** Every way a reply can leave through this platform lands in `sent`. */
+    function createPlatformBridge() {
+      const sent: string[] = [];
+      const send = async (content: unknown) => {
+        let text = '';
+        if (content && typeof (content as any)[Symbol.asyncIterator] === 'function') {
+          for await (const chunk of content as AsyncIterable<string>) text += chunk;
+        } else {
+          text = typeof content === 'string' ? content : JSON.stringify(content);
+        }
+        sent.push(text);
+        return { id: 'msg' };
+      };
+      const adapter = {
+        client: { chat: { postMessage: (body: { markdown_text: string }) => send(body.markdown_text) } },
+        postTerminalReply: (_threadId: string, markdown: string) => send(markdown),
+        postMessage: (_threadId: string, content: { markdown?: string } | string) =>
+          send(typeof content === 'string' ? content : content.markdown),
+      };
+      const target = { id: `${platform}:C1`, post: send, startTyping: async () => {} };
+      const bridge = new ChatResponseBridge({
+        getInstance: () => ({
+          connection: { agentId, organizationId: orgId, platform },
+          chat: { channel: () => target, getAdapter: () => adapter },
+          conversationState: undefined,
+        }),
+        has: () => true,
+        getPublicGatewayUrl: () => 'https://gateway.example.com',
+      } as any);
+      return { bridge, sent };
+    }
+
+    const row = {
+      messageId: 'm1',
+      channelId: `${platform}:C1`,
+      conversationId: `${platform}:C1`,
+      userId: 'u1',
+      teamId: 't1',
+      timestamp: 0,
+      platform,
+      platformMetadata: { connectionId: 'conn-1', chatId: `${platform}:C1` },
+    };
+
+    async function streamDeltas(bridge: ChatResponseBridge, deltas: string[]) {
+      for (const delta of deltas) await bridge.handleDelta({ ...row, delta }, 's');
+    }
+
+    it('blocks a secret split across deltas and sends only the block message', async () => {
+      const { bridge, sent } = createPlatformBridge();
+      await orgContext.run({ organizationId: orgId }, async () => {
+        await streamDeltas(bridge, ['here is sk-abcdefghij', '0123456789AB please']);
+        expect(sent).toEqual([]);
+        await bridge.handleCompletion(
+          { ...row, finalText: `here is ${secret} please`, processedMessageIds: ['m1'] },
+          's'
+        );
+      });
+      expect(sent).toEqual([expect.stringContaining('Message blocked by guardrail')]);
+    });
+
+    it('sends a clean reply once, whole, and only at completion', async () => {
+      const { bridge, sent } = createPlatformBridge();
+      await orgContext.run({ organizationId: orgId }, async () => {
+        await streamDeltas(bridge, ['a clean ', 'answer']);
+        expect(sent).toEqual([]);
+        await bridge.handleCompletion(
+          { ...row, finalText: 'a clean answer', processedMessageIds: ['m1'] },
+          's'
+        );
+      });
+      expect(sent).toEqual(['a clean answer']);
+    });
+
+    it('never sends the deltas this replica holds when the terminal row has no full text', async () => {
+      const { bridge, sent } = createPlatformBridge();
+      await orgContext.run({ organizationId: orgId }, async () => {
+        // The other half of the secret went to another replica, so a scan of
+        // this half alone would pass it.
+        await streamDeltas(bridge, ['here is sk-abcdefghij']);
+        await bridge.handleCompletion({ ...row, processedMessageIds: ['m1'] }, 's');
+        expect(sent).toEqual([]);
+
+        await bridge.handleDelta({ ...row, delta: 'here is sk-abcdefghij', isFullReplacement: true }, 's');
+        await bridge.handleError({ ...row, error: 'turn failed' }, 's');
+      });
+      expect(sent).toEqual(['Error: turn failed']);
+    });
   });
 
   // Finding 2 (grok [medium]) — FIXED: the per-stream state machine
