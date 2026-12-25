@@ -61,6 +61,7 @@ import {
   createTestConnectorDefinition,
   createTestOrganization,
   createTestUser,
+  ownerToolContext,
 } from '../../setup/test-fixtures';
 
 const TEST_ENV = {} as Env;
@@ -86,21 +87,8 @@ async function catalogRouteKey(connectorKey: string) {
   return oauthCredentialRouteKey(method);
 }
 
-function ctxFor(organizationId: string, userId: string): ToolContext {
-  return {
-    organizationId,
-    userId,
-    memberRole: 'owner',
-    agentId: null,
-    isAuthenticated: true,
-    clientId: null,
-    scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
-    tokenType: 'oauth',
-    scopedToOrg: true,
-    allowCrossOrg: false,
-		baseUrl: 'https://gateway.test/lobu',
-  } as ToolContext;
-}
+const ctxFor = (organizationId: string, userId: string): ToolContext =>
+  ({ ...ownerToolContext(organizationId, userId), baseUrl: 'https://gateway.test/lobu' });
 
 async function makeOAuthConnector(orgId: string, endpoints: Record<string, string> = {}) {
   await createTestConnectorDefinition({

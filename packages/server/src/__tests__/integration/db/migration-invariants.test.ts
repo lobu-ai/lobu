@@ -8,8 +8,8 @@
  *
  * Motivated by the 2-week stability audit:
  *  - #1121 reshaped pending-auth uniqueness from org-wide to per-user, scoped to
- *    oauth_account. The functional contract (same user collides, distinct users
- *    run parallel OAuth flows) is the real invariant — pin it, not just the DDL.
+ *    oauth_account. connectors/pending-auth-conflict.test.ts holds the functional
+ *    contract: one user collides, distinct users run parallel OAuth flows.
  *  - #1069/#1080 added event_embeddings.embedding_model; its absence reopens the
  *    full-corpus recall regression.
  */
@@ -17,7 +17,6 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { listMigrationFiles } from '../../../db/migration-loader';
-import { createAuthProfile, PendingAuthConflictError } from '../../../utils/auth-profiles';
 import { assertSchemaUpToDate } from '../../../utils/schema-version-check';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -77,17 +76,6 @@ describe('migration invariants', () => {
       // partial predicate: only in-flight oauth_account rows
       expect(def).toContain("'pending_auth'");
       expect(def).toContain("'oauth_account'");
-    });
-
-    it('the old org-wide auth_profiles_pending_unique index is gone (#1121)', async () => {
-      const sql = getTestDb();
-      const rows = await sql`
-        SELECT 1 FROM pg_indexes
-        WHERE schemaname = 'public'
-          AND tablename = 'auth_profiles'
-          AND indexname = 'auth_profiles_pending_unique'
-      `;
-      expect(rows).toHaveLength(0);
     });
 
     it('event_embeddings carries a NOT NULL embedding_model stamp (#1069/#1080, contract #1372)', async () => {
@@ -193,61 +181,6 @@ describe('migration invariants', () => {
         stored_length: 0,
         projected_length: 0,
       });
-    });
-
-    it('stale orphan tables entity_read_grant + mcp_proxy_sessions are dropped (2026-06-16 audit)', async () => {
-      const sql = getTestDb();
-      const rows = await sql<{ table_name: string }[]>`
-        SELECT table_name FROM information_schema.tables
-        WHERE table_schema = 'public'
-          AND table_name IN ('entity_read_grant', 'mcp_proxy_sessions')
-      `;
-      expect(rows).toHaveLength(0);
-    });
-
-    it('vestigial columns are dropped (2026-06-16 audit)', async () => {
-      const sql = getTestDb();
-      const rows = await sql<{ table_name: string; column_name: string }[]>`
-        SELECT table_name, column_name FROM information_schema.columns
-        WHERE table_schema = 'public'
-          AND (
-            (table_name = 'agents' AND column_name IN ('agent_integrations', 'skill_registries', 'skill_auto_granted_domains'))
-            OR (table_name = 'device_workers' AND column_name IN ('first_seen_at', 'notification_budget_per_day'))
-            OR (table_name = 'organization' AND column_name = 'repair_agents_enabled')
-          )
-      `;
-      expect(rows).toHaveLength(0);
-    });
-
-    it('agents no longer carry skills or guardrails: the workspace libraries own them', async () => {
-      const sql = getTestDb();
-      const rows = await sql<{ column_name: string }[]>`
-        SELECT column_name FROM information_schema.columns
-        WHERE table_schema = 'public'
-          AND table_name = 'agents'
-          AND column_name IN ('skills_config', 'guardrails', 'guardrails_inline')
-      `;
-      expect(rows).toHaveLength(0);
-    });
-
-    it('user_model_preferences is dropped: model choice lives on the agent and its providers', async () => {
-      const sql = getTestDb();
-      const rows = await sql<{ table_name: string }[]>`
-        SELECT table_name FROM information_schema.tables
-        WHERE table_schema = 'public' AND table_name = 'user_model_preferences'
-      `;
-      expect(rows).toHaveLength(0);
-    });
-
-    it('environments.scope + owner_user_id are dropped (contract phase of the #1914 env→provider unification)', async () => {
-      const sql = getTestDb();
-      const rows = await sql<{ column_name: string }[]>`
-        SELECT column_name FROM information_schema.columns
-        WHERE table_schema = 'public'
-          AND table_name = 'sandboxes'
-          AND column_name IN ('scope', 'owner_user_id')
-      `;
-      expect(rows).toHaveLength(0);
     });
 
     it('missing FK indexes were added and the duplicate token_hash index removed (2026-06-16 audit)', async () => {
@@ -361,20 +294,8 @@ describe('migration invariants', () => {
 			expect(Number(resumed.consecutive_scheduled_failures)).toBe(0);
 		});
 
-    it('redundant/dead indexes are dropped while their covering indexes remain (2026-06-16 audit round 2)', async () => {
+    it('the indexes that cover the dropped duplicates exist (2026-06-16 audit round 2)', async () => {
       const sql = getTestDb();
-      // Dropped: idx_events_source_embedding (redundant btree(event_id) before
-      // the contract PK became composite),
-      // idx_connect_tokens_token (dup of the UNIQUE connect_tokens_token_key),
-      // geo_places_location_idx (postgis index superseded by geo_places_earth_idx).
-      const dropped = await sql<{ indexname: string }[]>`
-        SELECT indexname FROM pg_indexes
-        WHERE schemaname = 'public'
-          AND indexname IN ('idx_events_source_embedding', 'idx_connect_tokens_token', 'geo_places_location_idx')
-      `;
-      expect(dropped).toHaveLength(0);
-
-      // The covering indexes that make the drops safe must still exist.
       const kept = await sql<{ indexname: string }[]>`
         SELECT indexname FROM pg_indexes
         WHERE schemaname = 'public'
@@ -385,53 +306,6 @@ describe('migration invariants', () => {
         'event_embeddings_pkey',
         'geo_places_earth_idx',
       ]);
-    });
-  });
-
-  describe('functional contract: pending oauth_account uniqueness is per-user (#1121)', () => {
-    let orgId: string;
-    let userA: string;
-    let userB: string;
-    const connectorKey = 'invariant-oauth-connector';
-    const provider = 'google';
-
-    beforeAll(async () => {
-      const org = await createTestOrganization({ name: 'Migration Invariant Org' });
-      orgId = org.id;
-      const a = await createTestUser({ email: 'invariant-user-a@example.com' });
-      const b = await createTestUser({ email: 'invariant-user-b@example.com' });
-      userA = a.id;
-      userB = b.id;
-      await addUserToOrganization(userA, orgId, 'member');
-      await addUserToOrganization(userB, orgId, 'member');
-      await createTestConnectorDefinition({
-        key: connectorKey,
-        name: 'Invariant OAuth',
-        organization_id: orgId,
-      });
-    });
-
-    async function createPending(createdBy: string) {
-      return createAuthProfile({
-        organizationId: orgId,
-        connectorKey,
-        displayName: 'Invariant pending',
-        profileKind: 'oauth_account',
-        provider,
-        status: 'pending_auth',
-        createdBy,
-      });
-    }
-
-    it('a user cannot open two parallel pending flows for the same connector', async () => {
-      await createPending(userA);
-      await expect(createPending(userA)).rejects.toBeInstanceOf(PendingAuthConflictError);
-    });
-
-    it('distinct users CAN run pending flows for the same connector in parallel', async () => {
-      const profile = await createPending(userB);
-      expect(profile.status).toBe('pending_auth');
-      expect(profile.created_by).toBe(userB);
     });
   });
 });

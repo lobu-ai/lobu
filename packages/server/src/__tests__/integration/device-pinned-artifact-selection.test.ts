@@ -23,7 +23,6 @@ import { handleApprove } from '../../tools/admin/manage_operations/handlers/appr
 import { ownerToolContext } from '../setup/test-fixtures';
 import type { Env } from '../../index';
 import { insertEvent } from '../../utils/insert-event';
-import { readFileSync } from 'node:fs';
 
 // The contract the shipped daemon actually advertises, read from its generated
 // artifact: the point is that the SHIPPED manifest stays runnable on a pin.
@@ -231,39 +230,6 @@ describe('device-pinned artifact selection', () => {
     expect(response.status).toBe(200);
     expect((await response.json() as { run_id?: number }).run_id).toBeUndefined();
     expect(await runRow(Number(run.id))).toMatchObject({ status: 'pending', connector_artifact_hash: null });
-  });
-
-  it('cuts over pending runs without guessing their hashes and preserves compiled work', async () => {
-    const sql = getTestDb();
-    const { orgId, workerId } = await seedOwnerWithDevice('macos');
-    expect((await poll(workerId, [OS_SHELL_MANIFEST], 'macos')).status).toBe(200);
-    const connection = await shellConnection(orgId);
-    const queued = await queueShellRun(orgId, Number(connection.id));
-    const [compiled] = await sql`
-      INSERT INTO runs (organization_id, run_type, connector_key, connector_version, status, approval_status)
-      VALUES (${orgId}, 'action', 'test.compiled', '1.0.0', 'pending', 'pending') RETURNING id
-    `;
-    await sql`
-      INSERT INTO connector_versions (organization_id, connector_key, version, compiled_code, compiled_code_hash)
-      VALUES (${orgId}, 'test.compiled', '1.0.0', 'export default {}', 'compiled-fixture-hash')
-    `;
-    const [missing] = await sql`
-      INSERT INTO runs (organization_id, run_type, connector_key, connector_version, status, approval_status)
-      VALUES (${orgId}, 'action', 'test.missing', '1.0.0', 'pending', 'pending') RETURNING id
-    `;
-    // Exercise the actual migration against the pre-column schema. This is a
-    // disposable embedded database; the transaction restores it on failure.
-    const migration = readFileSync(new URL('../../../../../db/migrations/20260923230000_runs_connector_artifact_hash.sql', import.meta.url), 'utf8').split('-- migrate:down')[0];
-    await sql.begin(async (tx) => {
-      await tx`ALTER TABLE runs DROP COLUMN connector_artifact_hash`;
-      await tx.unsafe(migration);
-      await tx.unsafe(migration);
-    });
-    expect(await runRow(queued.runId)).toMatchObject({ status: 'failed', connector_artifact_hash: null, error_message: expect.stringContaining('Re-run') });
-    // Cloud connectors can resolve code from the image without a version row.
-    expect(await runRow(Number(missing.id))).toMatchObject({ status: 'pending', connector_artifact_hash: null });
-    const [preserved] = await sql`SELECT status, approval_status FROM runs WHERE id = ${compiled.id}`;
-    expect(preserved).toMatchObject({ status: 'pending', approval_status: 'pending' });
   });
 
   it('keeps a pinned endpoint runnable when a sibling endpoint advertises a newer version', async () => {

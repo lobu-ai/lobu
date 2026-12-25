@@ -87,7 +87,6 @@ describe('get_content render — event auto-default template', () => {
       sql: getTestDb(),
       ownerSlug: null,
       baseUrl: undefined,
-      excerptsMap: new Map(),
       rawContent: [
         row({
           id: 1,
@@ -131,7 +130,6 @@ describe('get_content render — event auto-default template', () => {
       sql: getTestDb(),
       ownerSlug: null,
       baseUrl: undefined,
-      excerptsMap: new Map(),
       rawContent: [
         row({
           id: 5,
@@ -155,7 +153,6 @@ describe('get_content render — event auto-default template', () => {
       sql: getTestDb(),
       ownerSlug: null,
       baseUrl: undefined,
-      excerptsMap: new Map(),
       rawContent: [
         row({
           id: 2,
@@ -176,7 +173,6 @@ describe('get_content render — event auto-default template', () => {
       sql: getTestDb(),
       ownerSlug: null,
       baseUrl: undefined,
-      excerptsMap: new Map(),
       rawContent: [
         row({
           id: 3,

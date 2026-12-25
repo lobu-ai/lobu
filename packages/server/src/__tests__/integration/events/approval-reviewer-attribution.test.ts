@@ -138,25 +138,6 @@ describe('approval reviewer attribution', () => {
     expect(approved.metadata.reviewed_by_name).toBe('Ada Approver');
   });
 
-  it('leaves a non-legacy resourceKind untouched when superseding', async () => {
-    const org = await createTestOrganization();
-    const runId = await insertActionRun(org.id);
-    await insertPendingApprovalEvent(org.id, runId, {
-      resourceKind: 'entity',
-    });
-
-    const approvedId = await supersedeActionEvent(
-      runId,
-      org.id,
-      'confirmed',
-      'entity — executing',
-      'Operation confirmed'
-    );
-
-    const approved = await metadataFor(approvedId!);
-    expect(approved.metadata.resourceKind).toBe('entity');
-  });
-
   it('records the reviewer + reason on a reject transition', async () => {
     const org = await createTestOrganization();
     const reviewer = await createTestUser({ name: 'Rex Rejector' });

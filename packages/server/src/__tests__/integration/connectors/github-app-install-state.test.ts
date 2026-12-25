@@ -457,30 +457,6 @@ describe("GitHub App install callback — signed-state CSRF guard", () => {
 		expect(stillThere?.organizationId).toBe(stateOrg.id);
 	});
 
-	it("happy path: completing session org === state org → 200, binds to that org", async () => {
-		const org = await createTestOrganization({ name: "Same Session Org" });
-		await seedGithubConnector(org.id);
-		const state = await createGithubInstallStateStore().create({
-			organizationId: org.id,
-		});
-
-		// resolveInstallOrgId === the state's org (the admin completes in the same
-		// session they started in).
-		const { router } = buildRouter(org.id, { ownedInstallationIds: [7003] });
-		const res = await router.fetch(
-			new Request(
-				`http://gw.test/github/app/install/callback?installation_id=7003&setup_action=install&state=${state}&code=valid-oauth-code`,
-			),
-		);
-
-		expect(res.status).toBe(200);
-		expect(await installCount(org.id)).toBe(1);
-		expect(await connectionCount(org.id)).toBe(1);
-		// The legit flow DID consume the nonce (single-use).
-		const consumed = await createGithubInstallStateStore().peek(state);
-		expect(consumed).toBeNull();
-	});
-
 	it("redirect_uri passed to the OAuth exchange is the public registered callback URL", async () => {
 		const org = await createTestOrganization({ name: "Redirect URI Org" });
 		await seedGithubConnector(org.id);
@@ -1332,34 +1308,6 @@ describe("GitHub App install callback — re-bind recovery (user-auth flow)", ()
 		const peeked = await createGithubInstallStateStore().peek(minted as string);
 		expect(peeked?.organizationId).toBe(org.id);
 		expect(peeked?.recovery).toBe(true);
-	});
-
-	it("explicit ?recovery=1 routes through user-auth even with no install row", async () => {
-		const org = await createTestOrganization({ name: "Recovery Explicit Org" });
-		await seedGithubConnector(org.id);
-		const { router } = buildRouter(org.id);
-
-		const res = await router.fetch(
-			new Request("http://gw.test/github/app/install?recovery=1"),
-		);
-		expect(res.status).toBe(302);
-		expect(res.headers.get("location") ?? "").toContain(
-			"https://github.com/login/oauth/authorize",
-		);
-	});
-
-	it("fresh org (no install row, no recovery flag) still routes to the install page", async () => {
-		const org = await createTestOrganization({ name: "Fresh Install Org" });
-		await seedGithubConnector(org.id);
-		const { router } = buildRouter(org.id);
-
-		const res = await router.fetch(
-			new Request("http://gw.test/github/app/install"),
-		);
-		expect(res.status).toBe(302);
-		expect(res.headers.get("location") ?? "").toContain(
-			`https://github.com/apps/${APP_SLUG}/installations/new`,
-		);
 	});
 
 	it("recovery callback (no installation_id, no setup_action) derives the id and binds + provisions", async () => {

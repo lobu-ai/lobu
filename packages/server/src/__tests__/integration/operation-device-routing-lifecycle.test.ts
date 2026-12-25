@@ -7,7 +7,7 @@
  */
 
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { COMPILE_CONFIG_HASH } from "@lobu/connector-worker/compile";
 import type { Env } from "../../index";
 import { manageOperations } from "../../tools/admin/manage_operations";
@@ -144,8 +144,8 @@ describe("connection-to-device operation routing lifecycle", () => {
 		delete process.env.WORKER_API_TOKEN;
 	});
 
-	afterEach(async () => {
-		await cleanupTestDatabase();
+	afterAll(cleanupTestDatabase);
+	afterEach(() => {
 		delete process.env.LOBU_CLOUD_MODE;
 		delete process.env.WORKER_API_TOKEN;
 	});

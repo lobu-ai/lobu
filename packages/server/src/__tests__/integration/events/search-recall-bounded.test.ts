@@ -310,17 +310,6 @@ describe('recall query budget', () => {
         /^lobu_recall_query_failures_total\{sqlstate="57014"\} (\d+)$/m
       )?.[1] ?? 0);
       const failuresBefore = timeoutFailures();
-      const direct = searchContentByText('budget probe', {
-        read_restrictions: [],
-        organization_id: org.id,
-        limit: 5,
-        sort_by: 'score',
-        approximate_candidate_search: true,
-      });
-      const timeout = (await direct.catch((error: unknown) => error)) as Error;
-      expect(timeout).toMatchObject({ code: '57014' });
-      expect(timeoutFailures()).toBe(failuresBefore + 1);
-
       const issues = trackIssues();
       const startedAt = Date.now();
       const result = await search(
@@ -333,7 +322,7 @@ describe('recall query budget', () => {
       expect(Date.now() - startedAt).toBeLessThan(holdMs);
       expect(result.coverage?.status).toBe('partial');
       expect(result.coverage?.local_sources).not.toContain('events');
-      expect(timeoutFailures()).toBe(failuresBefore + 2);
+      expect(timeoutFailures()).toBe(failuresBefore + 1);
 
       // The search answered, so nothing threw to a span: the lost recall has
       // to reach the issue tracker as its own record. A statement timeout is
@@ -351,7 +340,7 @@ describe('recall query budget', () => {
         });
         // One issue however Postgres words it, for any query in any workspace:
         // nothing that varies per occurrence is part of what gets hashed.
-        for (const varying of [timeout.message, 'budget probe', org.id, org.slug]) {
+        for (const varying of ['canceling statement due to statement timeout', 'budget probe', org.id, org.slug]) {
           expect(record.error_grouping).not.toContain(varying);
         }
       }

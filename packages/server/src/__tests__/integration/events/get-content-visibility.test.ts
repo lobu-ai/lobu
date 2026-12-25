@@ -26,9 +26,6 @@
  *   - `classification_stats` only appears when the caller explicitly passes
  *     `include_classification: 'summary'`.
  *   - `score` distinguishes an absent score (null) from a recorded zero.
- *
- * NOTE: vitest is not yet wired into CI for this package. Stream C will fix
- * that. Until then, these tests run locally against the dev Postgres.
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -619,8 +616,6 @@ describe('getContent > visibility matrix on sibling branches (content_ids/includ
         content_ids: eventIds,
         limit: 100,
       }),
-      // content_ids needs the explicit ID set so we pass all candidate IDs.
-      includesAllByDefault: false,
     },
     {
       branch: 'include_superseded',
@@ -629,7 +624,6 @@ describe('getContent > visibility matrix on sibling branches (content_ids/includ
         include_superseded: true,
         limit: 100,
       }),
-      includesAllByDefault: true,
     },
     {
       branch: 'score',
@@ -638,7 +632,6 @@ describe('getContent > visibility matrix on sibling branches (content_ids/includ
         sort_by: 'score' as const,
         limit: 100,
       }),
-      includesAllByDefault: true,
     },
   ];
 

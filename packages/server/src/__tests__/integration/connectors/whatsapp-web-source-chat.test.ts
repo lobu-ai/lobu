@@ -14,14 +14,13 @@
  * dispatches to the paired browser, and the `send_message` operation.
  */
 
-import { EventEmitter } from "node:events";
 import type { Context } from "hono";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { planAutomationActivationsForRuntimeConnection } from "../../../automations/activation";
 import { assertAutomationDeliveryTarget } from "../../../automations/delivery-target";
 import { upsertEntityApprovalPolicy } from "../../../authz/entity-policy";
 import { AutomationSubscriptionService } from "../../../gateway/channels/automation-subscription-service";
-import { CommandRegistry, verifyWorkerToken } from "@lobu/core";
+import { CommandRegistry } from "@lobu/core";
 import { registerBuiltInCommands } from "../../../gateway/commands/built-in-commands";
 import type { Env } from "../../../index";
 import { createPreviewClaim } from "../../../preview/slack";
@@ -29,24 +28,19 @@ import { readSourceFeed } from "../../../lib/connector-pushdown";
 import { AgentSettingsStore } from "../../../gateway/auth/settings/agent-settings-store";
 import { AuthProfilesManager } from "../../../gateway/auth/settings/auth-profiles-manager";
 import { UserAuthProfileStore } from "../../../gateway/auth/settings/user-auth-profile-store";
-import { ChatInstanceManager } from "../../../gateway/connections/chat-instance-manager";
-import { ChatResponseBridge } from "../../../gateway/connections/chat-response-bridge";
-import { handleChatSourceIngress } from "../../../gateway/connections/chat-source-ingress";
-import { connectorTransportPlatforms } from "../../../gateway/connections/platforms/index";
-import { mintTurnToken } from "../../../gateway/orchestration/agent-turn-producer";
+import type { ChatInstanceManager } from "../../../gateway/connections/chat-instance-manager";
 import {
   chatOrganizationLimitKey,
   chatSenderLimitKey,
   UNLINKED_ORGANIZATION_TURNS_PER_HOUR,
 } from "../../../gateway/orchestration/chat-turn-actor";
-import { RunsQueue } from "../../../gateway/infrastructure/queue/runs-queue";
-import type { QueueJob } from "../../../gateway/infrastructure/queue/types";
+import type { RunsQueue } from "../../../gateway/infrastructure/queue/runs-queue";
 import { __setChatInstanceManagerForTests } from "../../../lobu/gateway";
 import { orgContext } from "../../../lobu/stores/org-context";
 import { createNotificationForUsers, deliverNotificationTask, resolveBotDeliveryTargets } from "../../../notifications/service";
 import { PostgresSecretStore } from "../../../lobu/stores/postgres-secret-store";
-import { createPostgresAgentConfigStore, createPostgresAgentConnectionStore } from "../../../lobu/stores/postgres-stores";
-import { CHAT_SOURCE_INGRESS_QUEUE, type ChatSourceIngressJob } from "../../../runs/chat-ingress-jobs";
+import { createPostgresAgentConfigStore } from "../../../lobu/stores/postgres-stores";
+import { CHAT_SOURCE_INGRESS_QUEUE } from "../../../runs/chat-ingress-jobs";
 import { receiveFeedNotifications } from "../../../runs/feed-notifications";
 import { sourceFeedScopeKey } from "../../../runs/source-feed-subscriptions";
 import { getNextNumericId } from "../../../tools/admin/helpers/db-helpers";
@@ -55,6 +49,16 @@ import { createAuthProfile } from "../../../utils/auth-profiles";
 import { upsertBundledConnectorForOrg } from "../../../utils/ensure-connector-installed";
 import { getRateLimiter, resetRateLimiterForTests } from "../../../utils/rate-limiter";
 import * as chromeDispatch from "../../../worker-api/dispatch-chrome-action";
+import {
+  buildSourceChatManager,
+  completeSourceTurns,
+  drainSourceIngress,
+  insertSourceAutomation,
+  mintedClaims,
+  replyTo,
+  sourceIngressJobs,
+  startIngressWorker,
+} from "../../setup/source-chat-harness";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
   addUserToOrganization,
@@ -126,23 +130,28 @@ function fakeWhatsAppTab(params: { actionKey: string; actionInput: Record<string
   return done({ value: { ok: true, results, hasMore: false } });
 }
 
-async function insertAutomation(slug: string, ...triggers: Array<Record<string, unknown>>): Promise<number> {
-  const [{ id }] = await sql`SELECT nextval('automations_id_seq') AS id`;
-  const automationId = Number(id);
-  const configuredAt = new Date((BASE_TIME - 60) * 1000).toISOString();
-  await sql`INSERT INTO automations (id, organization_id, slug, name, status, created_by, automation_group_id, managed_agent_id, created_at, updated_at, triggers)
-    VALUES (${automationId}, ${orgId}, ${slug}, ${slug}, 'active', ${ownerId}, ${automationId}, ${agentId},
-      ${configuredAt}::timestamptz, ${configuredAt}::timestamptz,
-      ${sql.json(triggers.map((trigger) => ({ kind: "event", connector_key: "whatsapp.web", connection_id: connectionId,
-        event_types: ["message.created"], execution: "turn", active_run: "queue", ...trigger })))})`;
-  const [row] = await sql`INSERT INTO automation_versions (automation_id, version, name, prompt, created_by)
-    VALUES (${automationId}, 1, ${slug}, 'Answer the sender.', ${ownerId}) RETURNING id`;
-  await sql`UPDATE automations SET current_version_id = ${row.id} WHERE id = ${automationId}`;
-  return automationId;
-}
+const insertAutomation = (slug: string, ...triggers: Array<Record<string, unknown>>) => insertSourceAutomation(
+  { orgId, ownerId, agentId, connectorKey: "whatsapp.web", connectionId, configuredAt: new Date((BASE_TIME - 60) * 1000) }, slug, ...triggers);
+const ingressJobs = () => sourceIngressJobs(orgId);
+const drain = () => drainSourceIngress(orgId);
+const startWorker = async () => { queue = await startIngressWorker(() => manager); };
+const completeTurns = (text?: string) => completeSourceTurns(manager, enqueued, text);
 
-const replyTo = (match?: Record<string, unknown>) =>
-  ({ output: "reply_to_source", ...(match ? { match } : {}) });
+function buildManager(): ChatInstanceManager {
+  const commands = new CommandRegistry();
+  const subscriptions = new AutomationSubscriptionService();
+  registerBuiltInCommands(commands, {
+    agentSettingsStore: { getSettings: async () => undefined } as never,
+    automationSubscriptionService: subscriptions,
+  });
+  return buildSourceChatManager((payload) => {
+    if (failNext === "turn dispatch") {
+      failNext = null;
+      throw new Error("synthetic queue outage");
+    }
+    enqueued.push(payload);
+  }, { getCommandRegistry: () => commands, getAutomationSubscriptionService: () => subscriptions });
+}
 
 /** The device's reference delivery for messages, in source order. */
 async function deliver(messageIds: string | string[], notificationId = "n-1", occurredAt: Date | null = new Date(BASE_TIME * 1000)) {
@@ -162,50 +171,10 @@ async function deliver(messageIds: string | string[], notificationId = "n-1", oc
   expect(receipt.active).toBe(true);
 }
 
-const ingressJobs = () => sql`SELECT id, status, attempts FROM runs
-  WHERE organization_id = ${orgId} AND queue_name = ${CHAT_SOURCE_INGRESS_QUEUE} ORDER BY id`;
-
 /** Why each ingress job answered or stayed silent, in source order. */
 const dispositions = async () => (await sql`SELECT run_metadata->>'disposition' AS disposition FROM runs
   WHERE organization_id = ${orgId} AND queue_name = ${CHAT_SOURCE_INGRESS_QUEUE} ORDER BY id`)
   .map((row) => row.disposition);
-
-async function startWorker(): Promise<void> {
-  queue = new RunsQueue();
-  await queue.start();
-  await queue.work(CHAT_SOURCE_INGRESS_QUEUE, (job: QueueJob<ChatSourceIngressJob>) =>
-    handleChatSourceIngress(manager, job));
-}
-
-/** Wait until every ingress job is terminal. */
-async function drain(): Promise<void> {
-  // Not `expect.poll`: under a faked `Date` it advances the clock by its interval
-  // each round, which can carry a test over a rate-limit window it froze.
-  for (let round = 0; round < 200; round += 1) {
-    const open = (await ingressJobs()).filter((job) => ["pending", "claimed", "running"].includes(job.status));
-    if (open.length === 0) return;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  throw new Error("ingress jobs did not settle within 20s");
-}
-
-/** The agent answers each dispatched turn; its completion is delivered by the chat bridge. */
-async function completeTurns(text = "Reply from the agent"): Promise<void> {
-  const bridge = new ChatResponseBridge(manager);
-  for (const payload of enqueued.splice(0)) {
-    await bridge.handleCompletion({
-      messageId: payload.messageId,
-      channelId: payload.channelId,
-      conversationId: payload.conversationId,
-      userId: payload.userId,
-      teamId: payload.teamId,
-      timestamp: Date.now(),
-      platform: payload.platform,
-      platformMetadata: payload.platformMetadata,
-      finalText: text,
-    } as any, "session");
-  }
-}
 
 /** The bridge's rate-limit identity for a WhatsApp sender (no native team). */
 const whatsAppSender = (senderId: string) =>
@@ -215,18 +184,6 @@ const whatsAppSender = (senderId: string) =>
 async function limiterCount(key: string): Promise<number> {
   const rows = await sql`SELECT count FROM rate_limit_counters WHERE key = ${key}`;
   return rows.reduce((total, row) => total + Number(row.count), 0);
-}
-
-/**
- * The worker token the producer signs for a dispatched turn, as the message
- * consumer hands it over: a claimed `messages` run, then the real mint.
- */
-async function mintedClaims(payload: Record<string, any>) {
-  const [input] = await sql`INSERT INTO runs (organization_id, run_type, queue_name, status, action_input)
-    VALUES (${payload.organizationId}, 'chat_message', 'messages', 'claimed', ${sql.json(payload)}) RETURNING id`;
-  const claims = verifyWorkerToken(await mintTurnToken(payload as any, Number(input.id)));
-  expect(claims).toBeTruthy();
-  return claims!;
 }
 
 /**
@@ -256,43 +213,6 @@ async function modelCredentialFor(claims: { agentId?: string; organizationId?: s
     return profile?.credential;
   });
 }
-
-function buildManager(): ChatInstanceManager {
-  const built = new ChatInstanceManager();
-  const interactions = new EventEmitter();
-  const commands = new CommandRegistry();
-  const subscriptions = new AutomationSubscriptionService();
-  registerBuiltInCommands(commands, {
-    agentSettingsStore: { getSettings: async () => undefined } as never,
-    automationSubscriptionService: subscriptions,
-  });
-  Object.assign(built as unknown as Record<string, unknown>, {
-    connectionStore: createPostgresAgentConnectionStore({ connectorTransportPlatforms: connectorTransportPlatforms() }),
-    publicGatewayUrl: "",
-    services: {
-      getAppInstallationStore: () => undefined,
-      getSecretStore: () => undefined,
-      getCommandRegistry: () => commands,
-      getAutomationSubscriptionService: () => subscriptions,
-      getInteractionService: () => interactions,
-      getArtifactStore: () => null,
-      getPublicGatewayUrl: () => "",
-      getQueueProducer: () => ({ enqueueMessage: async (payload: Record<string, any>) => {
-        if (failNext === "turn dispatch") {
-          failNext = null;
-          throw new Error("synthetic queue outage");
-        }
-        enqueued.push(payload);
-      } }),
-      getUserAgentsStore: () => undefined,
-      getTranscriptionService: () => undefined,
-      getAgentSettingsStore: () => undefined,
-      getSessionManager: () => undefined,
-    },
-  });
-  return built;
-}
-
 
 async function mintSourceClaim(targetOrgId: string, targetAgentId: string, userId = ownerId) {
   return createPreviewClaim({
@@ -425,7 +345,6 @@ describe("WhatsApp Web source chat", () => {
     await linkSourceGroup({ prefix, mentionsMe, ownMentionJids });
   }, 60_000);
 
-
   it("reconciles a committed link after a failed confirmation but rejects another chat", async () => {
     await insertAutomation("owner-reply", replyTo());
     const linked = await linkSourceGroup({ prefix: "", mentionsMe: true }, { failFirstSend: true });
@@ -515,7 +434,6 @@ describe("WhatsApp Web source chat", () => {
     await completeTurns();
     expect(sends.map((send) => send.input.chat_jid)).toEqual([GROUP_JID, OTHER_GROUP_JID, DM_JID]);
   }, 60_000);
-
 
   it.each(["source", "target"] as const)("requires current %s administrator authority for a source connection claim", async (workspace) => {
     const targetOrg = await createTestOrganization({ name: "Claim boundary" });

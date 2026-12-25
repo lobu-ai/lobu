@@ -16,9 +16,6 @@
  *     `supersedes_event_id` edges. A shared `run_id` is not lineage: connector
  *     feed runs can contain many unrelated items.
  *   - Requesting two ids from the same chain does not double-return it.
- *
- * Vitest CI gap note (mirrors neighbors): runs locally / in the CI integration
- * job against the pgvector DB via DATABASE_URL.
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';

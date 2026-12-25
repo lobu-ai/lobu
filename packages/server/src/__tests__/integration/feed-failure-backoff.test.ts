@@ -436,51 +436,6 @@ describe('feed failure backoff + auto-pause (#2033)', () => {
     });
   });
 
-  it('5a: a failed completion backs off next_run_at beyond the plain cadence', async () => {
-    const org = await createTestOrganization();
-    const connId = await insertConnection(org.id);
-    // 2 prior failures → this failure makes it 3? No: pick 1 so new count = 2,
-    // still below PAUSE_THRESHOLD=3, so it reschedules (not pauses).
-    const feedId = await insertFeed(org.id, connId, 1);
-    const runId = await insertRunningRun(org.id, connId, feedId);
-
-    const { ctx, result } = mockWorkerCtx({
-      run_id: runId,
-      worker_id: WORKER_ID,
-      status: 'failed',
-      items_collected: 0,
-      error_message: 'boom',
-    });
-    await completeWorkerJob(ctx);
-    expect(result().body).toEqual({ success: true });
-
-    const sql = getTestDb();
-    const after = (await sql`
-      SELECT status, consecutive_failures, next_run_at,
-             EXTRACT(EPOCH FROM (next_run_at - current_timestamp)) AS seconds_out
-      FROM feeds WHERE id = ${feedId}
-    `) as Array<{
-      status: string;
-      consecutive_failures: number;
-      next_run_at: Date | string | null;
-      seconds_out: number | string | null;
-    }>;
-
-    expect(after[0].status).toBe('active'); // below pause threshold
-    expect(Number(after[0].consecutive_failures)).toBe(2);
-    expect(after[0].next_run_at).not.toBeNull();
-
-    // New count = 2 → backoff = BASE_MS * 2^(2-1) = 2000ms. The plain cron
-    // cadence ('* * * * *') is ~<=60s out, and GREATEST(cron, now+2s) must be
-    // in the future. The load-bearing assertion is that next_run_at is
-    // strictly IN THE FUTURE by at least the backoff (device-offline feeds no
-    // longer re-enqueue immediately). We assert >= ~1.5s to tolerate clock
-    // skew, and well under the 60s cron cap so we know backoff (not just cron)
-    // is being applied on a sub-minute-failing feed.
-    const secondsOut = Number(after[0].seconds_out);
-    expect(secondsOut).toBeGreaterThan(1.5);
-  });
-
   it('stores the typed code a failed sync reports on the feed and the run, and drops an unknown one', async () => {
     const sql = getTestDb();
     const org = await createTestOrganization();

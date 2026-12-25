@@ -9,11 +9,10 @@
  *   3. Switch the configured model to a DIFFERENT same-dimension model B.
  *   4. Under model B, the same vector search must NOT return the model-A row
  *      (its vector lives in an incompatible space).
- *   5. Under model B, the backfill "needs embedding" query must flag the
- *      model-A row as stale so it gets re-embedded.
  *
- * Before the fix, steps 4 and 5 failed: search compared across models and
- * backfill only looked for missing (not stale) embeddings.
+ * Before the fix, step 4 failed: search compared across models. That the
+ * backfill re-embeds rows of a retired model is covered by
+ * scheduled/trigger-embed-backfill.test.ts.
  */
 
 import type { Context } from 'hono';
@@ -162,30 +161,6 @@ describe('embedding model swap E2E (Finding #3)', () => {
     });
     const ids = res.content.map((r) => Number(r.id));
     expect(ids).not.toContain(eventId);
-  });
-
-  it('under model B the backfill query flags the model-A row as stale', async () => {
-    process.env.EMBEDDINGS_MODEL = MODEL_B;
-    const sql = getTestDb();
-    // Mirror trigger-embed-backfill's needs-embedding predicate.
-    const staleRows = (await sql`
-      SELECT ev.id
-      FROM current_event_records ev
-      LEFT JOIN event_embeddings emb ON emb.event_id = ev.id
-      WHERE ev.id = ${eventId}
-        AND (emb.event_id IS NULL OR emb.embedding_model IS DISTINCT FROM ${MODEL_B})
-    `) as Array<{ id: number }>;
-    expect(staleRows.map((r) => Number(r.id))).toContain(eventId);
-
-    // And under model A it is NOT stale (no needless re-embed of current rows).
-    const freshRows = (await sql`
-      SELECT ev.id
-      FROM current_event_records ev
-      LEFT JOIN event_embeddings emb ON emb.event_id = ev.id
-      WHERE ev.id = ${eventId}
-        AND (emb.event_id IS NULL OR emb.embedding_model IS DISTINCT FROM ${MODEL_A})
-    `) as Array<{ id: number }>;
-    expect(freshRows).toHaveLength(0);
   });
 
   it('a model-B re-embed coexists with the model-A row (contract: PK includes model)', async () => {
