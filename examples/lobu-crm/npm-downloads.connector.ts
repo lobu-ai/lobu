@@ -32,7 +32,7 @@ export default class NpmDownloadsConnector extends ConnectorRuntime<
   readonly definition = {
     key: "npm-downloads",
     name: "npm downloads",
-    version: "1.1.0",
+    version: "1.1.1",
     authSchema: { methods: [{ type: "none" as const }] },
     feeds: {
       weekly: {
@@ -52,13 +52,17 @@ export default class NpmDownloadsConnector extends ConnectorRuntime<
     const res = await fetch(
       `https://api.npmjs.org/downloads/point/last-week/${encodeURIComponent(pkg)}`
     );
+    if (!res.ok) {
+      throw new Error(`npm downloads ${res.status}: ${await res.text()}`);
+    }
     const point = (await res.json()) as {
       downloads?: number;
       start?: string;
       end?: string;
     };
+    if (!point.end) throw new Error("npm downloads: response names no period");
     // One event per never-seen weekly period, keyed by the period end date.
-    if (!point.end || seen.has(point.end)) {
+    if (seen.has(point.end)) {
       await ctx.commit([], { seen_periods: [...seen] });
       return { status: "complete" };
     }

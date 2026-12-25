@@ -71,7 +71,7 @@ export default class WebsiteConnector extends ConnectorRuntime {
     name: "Website",
     description:
       "Fetches web pages over HTTP. Supports sitemap.xml for auto-discovery. Converts to markdown sections and tracks changes.",
-    version: "2.2.0",
+    version: "2.2.1",
     faviconDomain: "google.com",
     authSchema: {
       methods: [{ type: "none" }],
@@ -255,16 +255,22 @@ export default class WebsiteConnector extends ConnectorRuntime {
 
     const events: EventEnvelope[] = [];
     const newHashes: Record<string, string> = {};
+    // A page that is unchanged, empty or unreachable this time keeps the hashes
+    // of all its sections, so its next edit emits only what changed.
+    const keepHashes = (url: string) => {
+      for (const [key, hash] of Object.entries(previousHashes)) {
+        if (key === url || key.startsWith(`${url}#`)) newHashes[key] = hash;
+      }
+    };
+    const failures: unknown[] = [];
 
     for (let i = 0; i < urls.length; i++) {
       const url = urls[i];
       try {
         validatePublicUrl(url);
         const page = await this.extractPage(url);
-        if (!page) continue;
-
-        if (previousHashes[url] === page.contentHash) {
-          newHashes[url] = page.contentHash;
+        if (!page || previousHashes[url] === page.contentHash) {
+          keepHashes(url);
           continue;
         }
         newHashes[url] = page.contentHash;
@@ -283,8 +289,10 @@ export default class WebsiteConnector extends ConnectorRuntime {
           newHashes[key] = hash;
           events.push(event);
         }
-      } catch {
+      } catch (error) {
         // Best-effort per-URL fetch; continue with remaining URLs.
+        failures.push(error);
+        keepHashes(url);
       }
 
       if (i < urls.length - 1) {
@@ -292,13 +300,21 @@ export default class WebsiteConnector extends ConnectorRuntime {
       }
     }
 
+    // Nothing could be read: that is a failed sync, not a quiet one.
+    if (failures.length > 0 && failures.length === urls.length)
+      throw failures[0];
+
     await ctx.commit(events, {
       hashes: newHashes,
       last_sync_at: new Date().toISOString(),
     });
     return {
       status: "complete",
-      metadata: { pages_scraped: urls.length, events_created: events.length },
+      metadata: {
+        pages_scraped: urls.length - failures.length,
+        pages_failed: failures.length,
+        events_created: events.length,
+      },
     };
   }
   /**
@@ -409,9 +425,6 @@ export default class WebsiteConnector extends ConnectorRuntime {
     return this.parseSections(markdown).map((section, si) => {
       const sectionHash = this.hash(section.content);
       const sectionKey = `${url}#${section.anchor}`;
-      const parentKey = section.parentAnchor
-        ? `${url}#${section.parentAnchor}`
-        : undefined;
       return {
         key: sectionKey,
         hash: sectionHash,
@@ -424,9 +437,6 @@ export default class WebsiteConnector extends ConnectorRuntime {
           origin_type: "section",
           semantic_type: "section",
           score: 50,
-          origin_parent_id: parentKey
-            ? `web_section_${this.hash(parentKey)}`
-            : undefined,
           metadata: {
             heading: section.heading,
             heading_level: section.level,
@@ -581,17 +591,15 @@ export default class WebsiteConnector extends ConnectorRuntime {
     };
   }
 
-  private parseSections(
-    markdown: string
-  ): (PageSection & { parentAnchor?: string })[] {
+  private parseSections(markdown: string): PageSection[] {
     const lines = markdown.split("\n");
-    const sections: (PageSection & { parentAnchor?: string })[] = [];
+    const sections: PageSection[] = [];
     let currentHeading = "Introduction";
     let currentLevel = 1;
     let currentLines: string[] = [];
 
     // Per-slug counters so anchors stay stable when unrelated sections change.
-    // Only incremented when a section is emitted, not for heading stack entries.
+    // Only incremented when a section is emitted.
     const slugCounts = new Map<string, number>();
 
     const makeAnchor = (heading: string): string => {
@@ -601,25 +609,8 @@ export default class WebsiteConnector extends ConnectorRuntime {
       return count === 0 ? slug : `${slug}-${count}`;
     };
 
-    // Track parent heading stack for hierarchy.
-    // Anchors are assigned lazily when the heading's section is emitted.
-    const headingStack: { heading: string; level: number; anchor?: string }[] =
-      [];
-
     const emitSection = (heading: string, level: number, content: string) => {
-      const anchor = makeAnchor(heading);
-      // Update the heading stack entry for this heading so children can reference it
-      const stackEntry = headingStack.find(
-        (e) => e.heading === heading && e.anchor === undefined
-      );
-      if (stackEntry) stackEntry.anchor = anchor;
-      const parent =
-        headingStack.length > 0
-          ? headingStack[headingStack.length - 1]
-          : undefined;
-      const parentAnchor =
-        parent?.heading === heading ? undefined : parent?.anchor;
-      sections.push({ heading, level, content, anchor, parentAnchor });
+      sections.push({ heading, level, content, anchor: makeAnchor(heading) });
     };
 
     for (const line of lines) {
@@ -630,20 +621,8 @@ export default class WebsiteConnector extends ConnectorRuntime {
           emitSection(currentHeading, currentLevel, content);
         }
 
-        const newLevel = headingMatch[1].length;
-        const newHeading = headingMatch[2].trim();
-
-        // Pop stack until we find a parent with a lower level
-        while (
-          headingStack.length > 0 &&
-          headingStack[headingStack.length - 1].level >= newLevel
-        ) {
-          headingStack.pop();
-        }
-        headingStack.push({ heading: newHeading, level: newLevel });
-
-        currentHeading = newHeading;
-        currentLevel = newLevel;
+        currentHeading = headingMatch[2].trim();
+        currentLevel = headingMatch[1].length;
         currentLines = [];
       } else {
         currentLines.push(line);

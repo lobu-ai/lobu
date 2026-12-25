@@ -288,8 +288,8 @@ export async function readHealthSnapshot(
 export const DRY_RUN = false;
 
 const CONNECTION = "lobu-analytics";
-/** The client.query row cap for Postgres reads. */
-const MAX_ISSUE_ROWS = 5000;
+/** Below client.query's cap of 5000 rows, which cuts a read off silently. */
+const ISSUE_PAGE = 2000;
 const ENVIRONMENT = "summaries-prod";
 /**
  * Cloudflare's own 5xx are recorded per request host, not per namespace: the
@@ -858,10 +858,12 @@ async function resolveSplitReach(
 }
 
 // Tombstones included: a deleted issue still holds its slug.
-const ISSUES_SQL = `
+const issuesSql = (afterId: number) => `
 SELECT id, metadata, deleted_at IS NOT NULL AS deleted
 FROM entities
-WHERE entity_type = 'issue'`;
+WHERE entity_type = 'issue' AND id > ${afterId}
+ORDER BY id
+LIMIT ${ISSUE_PAGE}`;
 
 const CREATED_LAST_HOUR_SQL = `
 SELECT count(*)::int AS n
@@ -944,16 +946,15 @@ export async function runIssueTracker(
   initialHealthError?: string | null
 ): Promise<Record<string, unknown>> {
   const now = new Date();
-  const issueRows = (await client.query(ISSUES_SQL)) as Record<
-    string,
-    unknown
-  >[];
-  // client.query caps Postgres reads without an error. A truncated read would
-  // make existing fingerprints look new, so stop instead of guessing.
-  if (issueRows.length >= MAX_ISSUE_ROWS)
-    throw new Error(
-      `Read ${issueRows.length} issue records, the client.query cap; archive or delete old issues before the tracker can run`
-    );
+  // Read every page: a missed record would make its fingerprint look new.
+  const issueRows: Record<string, unknown>[] = [];
+  for (;;) {
+    const page = (await client.query(
+      issuesSql(num(issueRows.at(-1)?.id))
+    )) as Record<string, unknown>[];
+    issueRows.push(...page);
+    if (page.length < ISSUE_PAGE) break;
+  }
   const issues = issueRows
     .map(toIssue)
     .filter((i): i is IssueRecord => i !== null);

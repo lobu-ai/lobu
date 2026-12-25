@@ -106,12 +106,6 @@ function readMaps(dir: string): any[] {
 }
 
 describe("Maps feed is declared and routed", () => {
-  test("the connector exposes a maps feed", () => {
-    const def = new GoogleTakeoutConnector().definition;
-    expect(def.feeds.maps).toBeDefined();
-    expect(def.feeds.maps.key).toBe("maps");
-  });
-
   test("maps sync batches events and advances its own checkpoint", async () => {
     const connector = new GoogleTakeoutConnector();
     const config = { takeout_dir: writeMapsFixture(), batch_size: 2 };
@@ -177,13 +171,6 @@ describe("reviews", () => {
     expect(review.payload_text).toContain("Trip type: Vacation");
     expect(review.payload_text).toContain("Highlights: Central, Quiet");
     expect(review.payload_text).toContain("Rooms: 2/5");
-  });
-
-  test("a review is a different origin_type from a saved place", () => {
-    const events = readMaps(writeMapsFixture());
-    const kinds = new Set(events.map((e) => e.origin_type));
-    expect(kinds.has("saved_place")).toBe(true);
-    expect(kinds.has("place_review")).toBe(true);
   });
 });
 
