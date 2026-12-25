@@ -88,7 +88,11 @@ interface ArrivalClockRow {
  * `pg_stat_activity` shows `xact_start` only for sessions of a role the reader
  * may observe; every event writer runs as the application role the reader runs
  * as. The reader's own backend is excluded: its own writes are visible to it,
- * and its own `xact_start` is the `current_timestamp` already in `db_now`. The
+ * and its own `xact_start` is the `current_timestamp` already in `db_now`.
+ * An idle session is excluded too, though it can show an `xact_start`: Postgres
+ * wakes a LISTEN session for a notification in a transaction of its own, stamped
+ * with the session's last statement, which may be hours old. It writes no rows,
+ * and a writer is never `idle` while its transaction is open. The
  * backend list is a per-transaction snapshot, which is safe: a transaction
  * missing from it began after it was taken, hence after this transaction's
  * `current_timestamp` and past the horizon.
@@ -101,6 +105,7 @@ function arrivalClockColumns(sql: DbClient) {
       FROM pg_stat_activity activity
       WHERE activity.datname = current_database()
         AND activity.backend_type = 'client backend'
+        AND activity.state IS DISTINCT FROM 'idle'
         AND activity.pid <> pg_backend_pid()
     ) AS oldest_open_transaction
   `;
