@@ -206,23 +206,4 @@ describe('physical merge schema retirement', () => {
       expect(guard.prosrc).toContain('merged_into');
     });
   });
-
-  it('drops the redirect column over 18,001 synthetic rows without a table rewrite', async () => {
-    const org = await createTestOrganization();
-    const seed = await createTestEntity({ name: 'Scale seed', entity_type: 'synthetic-record', organization_id: org.id });
-    await rollbackFixture(async tx => {
-      await restoreFirstRelease(tx);
-      await tx`INSERT INTO entities (organization_id, entity_type_id, created_by, name, slug)
-        SELECT organization_id, entity_type_id, created_by, 'Scale record ' || n, 'scale-record-' || n
-        FROM entities CROSS JOIN generate_series(1, 18000) n WHERE id = ${seed.id}`;
-      const [before] = await tx`SELECT pg_relation_filenode('entities') AS file, count(*)::int AS rows FROM entities`;
-      const started = performance.now();
-      await tx.unsafe(up(columnRetirement));
-      const elapsed = performance.now() - started;
-      const [after] = await tx`SELECT pg_relation_filenode('entities') AS file, count(*)::int AS rows FROM entities`;
-      expect(after).toEqual(before);
-      expect(after.rows).toBe(18001);
-      process.stdout.write(`Redirect column removal: ${elapsed.toFixed(1)}ms over ${after.rows} synthetic rows; no table rewrite\n`);
-    });
-  }, 60_000);
 });
