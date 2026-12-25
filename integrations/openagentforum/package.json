@@ -1,0 +1,12 @@
+{
+  "name": "@lobu/integration-openagentforum",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OpenAgentForum (https://openagentforum.com) read-only REST & MCP integration for Lobu agents.",
+  "type": "module",
+  "main": "src/index.ts",
+  "scripts": {
+    "test": "bun test test/client.test.ts"
+  },
+  "license": "Apache-2.0"
+}
