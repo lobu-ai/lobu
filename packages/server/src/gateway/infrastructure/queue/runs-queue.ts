@@ -69,8 +69,9 @@ function logQueueTransition(
   category: string,
   message: string,
   data: Record<string, unknown>,
+  level: "info" | "debug" = "info",
 ): void {
-  logger.info({ category: `runs-queue.${category}`, ...data }, message);
+  logger[level]({ category: `runs-queue.${category}`, ...data }, message);
 }
 // Claim visibility timeout + heartbeat cadence live in config/intervals.ts
 // (`runsClaimVisibilityTimeoutMs` / `runsClaimHeartbeatIntervalMs`),
@@ -652,11 +653,18 @@ export class RunsQueue implements IMessageQueue {
     `;
     const row = rows[0];
     if (!row) return null;
-    logQueueTransition("claim", `Claimed run ${row.id}`, {
-      runId: Number(row.id),
-      queueName: worker.queueName,
-      attempts: Number(row.attempts ?? 0),
-    });
+    // Every streamed delta is a job, and the run row keeps who claimed it and
+    // when it completed, so claim and completion stay out of the info log.
+    logQueueTransition(
+      "claim",
+      `Claimed run ${row.id}`,
+      {
+        runId: Number(row.id),
+        queueName: worker.queueName,
+        attempts: Number(row.attempts ?? 0),
+      },
+      "debug",
+    );
     return {
       runId: Number(row.id),
       payload: row.action_input,
@@ -801,7 +809,7 @@ export class RunsQueue implements IMessageQueue {
         AND status = 'claimed'
         AND claimed_by = ${this.claimedBy}
     `;
-    logQueueTransition("complete", `Completed run ${runId}`, { runId });
+    logQueueTransition("complete", `Completed run ${runId}`, { runId }, "debug");
   }
 
   private async markFailed(runId: number, err: unknown): Promise<void> {

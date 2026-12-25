@@ -538,6 +538,7 @@ export class ProviderCatalogService {
     // A ref is routable when its (non-sentinel) provider module is present in
     // the policy's modules AND has a system key or stored credentials.
     const routableCache = new Map<string, boolean>();
+    const keyedProviders = new Map<ModelProviderModule, boolean>();
     const isRoutable = (ref: string): boolean => {
       // Synchronous predicate for enforceModelAllowList: we precompute below.
       return routableCache.get(ref) ?? false;
@@ -555,10 +556,14 @@ export class ProviderCatalogService {
           routableCache.set(ref, false);
           continue;
         }
-        const routable =
-          provider.hasSystemKey() ||
-          (await provider.hasCredentials(agentId, { organizationId, userId }));
-        routableCache.set(ref, routable);
+        let keyed = keyedProviders.get(provider);
+        if (keyed === undefined) {
+          keyed =
+            provider.hasSystemKey() ||
+            (await provider.hasCredentials(agentId, { organizationId, userId }));
+          keyedProviders.set(provider, keyed);
+        }
+        routableCache.set(ref, keyed);
       }
     }
     // A Lobu model ref is "<provider-slug>/<model>", and OpenRouter-style refs
