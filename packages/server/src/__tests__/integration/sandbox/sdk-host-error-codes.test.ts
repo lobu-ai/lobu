@@ -31,9 +31,10 @@ describe('SDK host user-input errors are typed', () => {
   let closeDbSingleton: typeof import('../../../db/client').closeDbSingleton;
 
   beforeAll(async () => {
-    // A sibling that imports sdk_run first can leave its cyclic registry entries
-    // uninitialized in Vitest's shared module cache. Load from the tool entrypoint.
+    // Load sdk_run ahead of the registry that imports it. A cycle between them
+    // would leave run_sdk and query_sdk without a handler here.
     vi.resetModules();
+    await import('../../../tools/sdk_run');
     ({ executeTool } = await import('../../../tools/execute'));
     ({ closeDbSingleton } = await import('../../../db/client'));
     const { initWorkspaceProvider } = await import('../../../workspace');
