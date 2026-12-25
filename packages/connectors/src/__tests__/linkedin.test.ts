@@ -3384,6 +3384,46 @@ describe("LinkedInConnector live post author identity (member id)", () => {
     expect(res.events[0].metadata.author_member_id).toBeUndefined();
   });
 
+  test("company_updates collects new posts listed below a pinned one", async () => {
+    // An activity id carries its creation time; Voyager often sends no other date.
+    const post = (name: string, postedAt: string) => ({
+      entityUrn: `urn:li:activity:${BigInt(Date.parse(postedAt)) << 22n}`,
+      commentary: { text: { text: name } },
+    });
+    const older = post("older", "2026-03-01T00:00:00.000Z");
+    const pinned = post("pinned", "2026-03-02T00:00:00.000Z");
+    const sync = (elements: unknown[], checkpoint: unknown) =>
+      runSync(new LinkedInConnector(), {
+        feedKey: "company_updates",
+        config: { company_url: "https://www.linkedin.com/company/acme/" },
+        checkpoint,
+        browser: {
+          dispatch: async () => ({
+            tab_id: 1,
+            result: {
+              responses: [
+                { body: JSON.stringify({ data: { data: { feed: { elements } } } }) },
+              ],
+            },
+          }),
+        },
+      } as never);
+    const texts = (run: { events: Array<{ payload_text: string }> }) =>
+      run.events.map((event) => event.payload_text);
+
+    const first = await sync([pinned, older], {});
+    expect(texts(first)).toEqual(["pinned", "older"]);
+    const fresh = post("fresh", "2026-03-03T00:00:00.000Z");
+    const second = await sync([pinned, fresh, older], first.checkpoint);
+    expect(texts(second)).toEqual(["fresh"]);
+    expect(second.events[0].occurred_at.toISOString()).toBe(
+      "2026-03-03T00:00:00.000Z"
+    );
+    const newest = post("newest", "2026-03-04T00:00:00.000Z");
+    const third = await sync([pinned, newest, fresh, older], second.checkpoint);
+    expect(texts(third)).toEqual(["newest"]);
+  });
+
   test("company_updates declares a company author keyed on the company slug", () => {
     const post = new LinkedInConnector().definition.feeds.company_updates
       .eventKinds.post;

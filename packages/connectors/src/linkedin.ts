@@ -2726,7 +2726,12 @@ export function filterPostsSinceCheckpoint(
     if (!post.id || !post.text || seenIds.has(post.id)) continue;
     seenIds.add(post.id);
 
-    if (checkpointPostId && post.id === checkpointPostId) break;
+    if (checkpointPostId && post.id === checkpointPostId) {
+      // A pinned post is listed above newer ones, so its position only marks
+      // the end of the new posts when the checkpoint has no timestamp.
+      if (checkpointTimestamp === null) break;
+      continue;
+    }
     if (
       checkpointTimestamp !== null &&
       post.publishedAt.getTime() <= checkpointTimestamp
@@ -2841,7 +2846,11 @@ export function parseCompanyUpdates(
 
     // Get timestamp
     const metadata = resolve(el["*metadata"] ?? el.metadata);
-    const publishedAt = metadata?.publishedAt ?? el.createdAt ?? Date.now();
+    const publishedAt =
+      metadata?.publishedAt ??
+      el.createdAt ??
+      linkedInPostedAt(`urn:li:activity:${id}`) ??
+      Date.now();
 
     posts.push({
       id,
@@ -4455,7 +4464,9 @@ export default class LinkedInConnector extends ConnectorRuntime<
         !currentUrl.includes("/login") && !currentUrl.includes("/authwall"),
     });
 
-    const posts = filterPostsSinceCheckpoint(result.items, checkpoint);
+    const posts = filterPostsSinceCheckpoint(result.items, checkpoint).sort(
+      (a, b) => b.publishedAt.getTime() - a.publishedAt.getTime()
+    );
     const events: EventEnvelope[] = posts.map((post) => ({
       origin_id: `li_post_${post.id}`,
       payload_text: post.text,
@@ -4484,10 +4495,6 @@ export default class LinkedInConnector extends ConnectorRuntime<
         shares: post.shares,
       },
     }));
-    events.sort(
-      (a, b) =>
-        new Date(b.occurred_at).getTime() - new Date(a.occurred_at).getTime()
-    );
 
     return {
       events,

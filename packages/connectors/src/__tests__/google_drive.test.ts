@@ -918,10 +918,9 @@ describe('GoogleDriveConnector view-churn guard', () => {
   const HOUR = 3600 * 1000;
   const iso = (ms: number) => new Date(ms).toISOString();
 
-  test('a view-only change does NOT re-fetch content', async () => {
-    // Verified against the live API: opening a Doc bumps viewedByMeTime and
-    // version but leaves modifiedTime alone, so the file reappears in
-    // changes.list with content we already have.
+  // Verified against the live API: opening or re-sharing a file puts it back
+  // in changes.list with its modifiedTime unchanged.
+  const viewOnly = async (content: Route) => {
     const now = Date.now();
     const connector = new GoogleDriveConnector();
     const drive = fakeDrive([
@@ -933,21 +932,35 @@ describe('GoogleDriveConnector view-churn guard', () => {
           newStartPageToken: 'T2',
         },
       ]),
-      contentBody('should not be fetched'),
+      content,
     ]);
     connector.client = () => drive.client;
-
-    const result = await runSync(connector, {
+    return await runSync(connector, {
       feedKey: 'files',
       config: { include_content: true },
       credentials: { accessToken: 'tok' },
       checkpoint: { page_token: 'T1', last_sync_at: iso(now - HOUR) },
     });
+  };
+
+  test('a view-only change keeps the stored text', async () => {
+    // The event replaces the stored version, so it must carry the text again.
+    const result = await viewOnly(contentBody('stored text'));
 
     expect(result.events).toHaveLength(1);
-    expect(result.events[0].metadata.content_included).toBe(false);
-    expect(drive.trace).not.toContain('media');
-    expect(drive.trace).not.toContain('export');
+    expect(result.events[0].payload_text).toBe('stored text');
+    expect(result.events[0].metadata.content_included).toBe(true);
+  });
+
+  test('an unavailable export of an unchanged file leaves the stored version alone', async () => {
+    const result = await viewOnly(contentBody('upstream exploded', 503));
+
+    expect(result.events).toHaveLength(0);
+    expect(result.checkpoint.page_token).toBe('T2');
+  });
+
+  test('a rate-limited export fails the run without moving the cursor', async () => {
+    await expect(viewOnly(contentBody('slow down', 429))).rejects.toMatchObject({ status: 429 });
   });
 
   test('a genuine edit after the last sync DOES re-fetch content', async () => {

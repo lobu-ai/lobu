@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, mock, test } from 'bun:test';
-import { connectorSdkMock } from './connector-sdk.mock';
+import { connectorSdkMock, HttpStatusError } from './connector-sdk.mock';
 import { runSync } from './sync-harness';
 
 mock.module('@lobu/connector-sdk', connectorSdkMock);
@@ -103,6 +103,53 @@ describe('GitHub bounded feed traversal', () => {
     expect(cursors.map(v => [v.cursor, v.commentCursor])).toEqual([
       [undefined, undefined], [undefined, 'comment-1'], ['discussion-1', undefined],
     ]);
+  });
+
+  test('a comment on a pull request hangs off the pull request event', async () => {
+    const connector = new GitHubConnector();
+    connector.requestJson = async () => [
+      { ...item(1), issue_url: 'https://api.github.com/repos/synthetic/pagination/issues/7',
+        html_url: 'https://github.com/synthetic/pagination/issues/7#issuecomment-1' },
+      { ...item(2), issue_url: 'https://api.github.com/repos/synthetic/pagination/issues/8',
+        html_url: 'https://github.com/synthetic/pagination/pull/8#issuecomment-2' },
+    ];
+    const { events } = await runSync(connector, { ...ctx, feedKey: 'issue_comments', checkpoint: null });
+    expect(events.map(e => [e.origin_id, e.origin_type, e.origin_parent_id, e.metadata.pull_number])).toEqual([
+      ['issue_comment_synthetic_pagination_1', 'issue_comment', 'issue_synthetic_pagination_7', undefined],
+      ['issue_comment_synthetic_pagination_2', 'issue_comment', 'pr_synthetic_pagination_8', 8],
+    ]);
+  });
+
+  test('a failed profile request keeps the stored profile and is retried', async () => {
+    const connector = new GitHubConnector();
+    const stale = { key: 'github_user_id:1', login: 'known', user_id: 1, profile_fetched_at: old };
+    let status = 503;
+    connector.fetchRepository = async () => ({ id: 1 });
+    connector.requestJson = async ({ url }: { url: string }) => {
+      if (!url.includes('/users/')) {
+        return [{ user: { login: 'known', id: 1 }, starred_at: old }, { user: { login: 'fresh', id: 2 }, starred_at: old }];
+      }
+      if (status !== 200) throw new HttpStatusError({ status });
+      const login = url.split('/').pop();
+      return { id: login === 'known' ? 1 : 2, login, bio: `Bio of ${login}`, followers: 5 };
+    };
+    const profiles = (run: { events: Array<{ origin_type: string; payload_text: string }> }) =>
+      run.events.filter(e => e.origin_type === 'stargazer_profile').map(e => e.payload_text);
+
+    const failed = await runSync(connector, { ...ctx, feedKey: 'stargazers', checkpoint: { stargazers: [stale] } });
+    expect(profiles(failed)).toEqual([]);
+    expect(failed.events.map(e => e.origin_type)).toEqual(['stargazer']);
+    expect(failed.checkpoint.stargazers.map(s => s.profile_fetched_at)).toEqual([old, null]);
+
+    status = 200;
+    const retried = await runSync(connector, { ...ctx, feedKey: 'stargazers', checkpoint: failed.checkpoint });
+    expect(profiles(retried)).toEqual(['Bio of known', 'Bio of fresh']);
+
+    // A profile that no longer exists is not asked for again on every sync.
+    status = 404;
+    const gone = await runSync(connector, { ...ctx, feedKey: 'stargazers', checkpoint: { stargazers: [stale] } });
+    expect(profiles(gone)).toEqual([]);
+    expect(gone.checkpoint.stargazers[0].profile_fetched_at).not.toBe(old);
   });
 
   test('a partial star snapshot never emits removals; its completed snapshot does', async () => {
