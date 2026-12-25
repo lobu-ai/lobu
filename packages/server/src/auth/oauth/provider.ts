@@ -19,7 +19,7 @@ import {
   stripNonPublicOAuthScopes,
 } from './scopes';
 import {
-  listLiveGrantedMemberWorkspaces,
+  listLiveGrantMemberships,
   normalizeStoredGrantedOrganizationIds,
 } from './workspace-grants';
 import type {
@@ -752,7 +752,7 @@ export class OAuthProvider {
     // Initial profile-only grants intentionally store an empty snapshot and
     // keep their existing account-inventory semantics.
     const grantedOrgs = restrictOrganizationInventory
-      ? await listLiveGrantedMemberWorkspaces({
+      ? await listLiveGrantMemberships({
           sql: this.sql,
           userId,
           grantedOrganizationIds,

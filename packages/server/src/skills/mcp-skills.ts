@@ -14,7 +14,7 @@
 import { createHash } from "node:crypto";
 import { isLibrarySkillName } from "@lobu/core/agent-tooling";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
-import { listLiveGrantedMemberWorkspaces } from "../auth/oauth/workspace-grants";
+import { listLiveGrantMemberships } from "../auth/oauth/workspace-grants";
 import { hasRequiredMcpScope } from "../auth/tool-access";
 import { skillConfigReader } from "../authz/skill-config-access";
 import { getDb } from "../db/client";
@@ -114,7 +114,7 @@ async function reachableWorkspaces(ctx: AccountToolContext): Promise<ReachableWo
 		if (slug) workspaces.push({ id: ctx.organizationId, slug });
 	}
 	if (ctx.allowCrossOrg && ctx.userId && Array.isArray(ctx.grantedOrganizationIds)) {
-		const granted = await listLiveGrantedMemberWorkspaces({
+		const granted = await listLiveGrantMemberships({
 			userId: ctx.userId,
 			grantedOrganizationIds: ctx.grantedOrganizationIds,
 		});

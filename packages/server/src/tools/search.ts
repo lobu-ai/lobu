@@ -19,10 +19,10 @@ import {
   type ToolAccessLevel,
 } from '../auth/tool-access';
 import {
-  type GrantedMemberWorkspace,
+  type LiveGrantMembership,
   findUngrantedMemberWorkspace,
   formatUngrantedMemberMessage,
-  listLiveGrantedMemberWorkspaces,
+  listLiveGrantMemberships,
   resolveGrantedWorkspaceTarget,
 } from '../auth/oauth/workspace-grants';
 import { canReadWorkspaceIdentity, isInProcessSystemCall, isPublicReader, memberReadRole } from './access-control';
@@ -553,7 +553,7 @@ async function resolveSingleWorkspace(
 async function resolveFederatedTargets(
   args: SearchArgs,
   ctx: AccountToolContext
-): Promise<GrantedMemberWorkspace[]> {
+): Promise<LiveGrantMembership[]> {
   if (!ctx.userId) return [];
   const grantedOrganizationIds = ctx.grantedOrganizationIds ?? [];
   if (args.workspace?.trim()) {
@@ -581,7 +581,7 @@ async function resolveFederatedTargets(
     }
     return [target];
   }
-  return listLiveGrantedMemberWorkspaces({
+  return listLiveGrantMemberships({
     userId: ctx.userId,
     grantedOrganizationIds,
   });
@@ -673,7 +673,7 @@ function mergeContentProvenance(values: readonly ContentSnippet[]): ContentSnipp
 }
 
 function asWorkspaceCoverage(
-  workspace: GrantedMemberWorkspace,
+  workspace: LiveGrantMembership,
   result: UnifiedSearchResult
 ): WorkspaceCoverage {
   const coverage = result.coverage;
@@ -698,7 +698,7 @@ function asWorkspaceCoverage(
 }
 
 function unavailableWorkspaceCoverage(
-  workspace: GrantedMemberWorkspace,
+  workspace: LiveGrantMembership,
   sourceEntityDiscoveryRan: boolean
 ): WorkspaceCoverage {
   return {
@@ -777,7 +777,7 @@ function guidanceAccessTier(
  * admin, `entitySchema.createType` is reachable in at least one place.
  */
 export function highestGrantedRole(
-  targets: readonly GrantedMemberWorkspace[]
+  targets: readonly LiveGrantMembership[]
 ): string | null {
   let best: string | null = null;
   for (const target of targets) {
@@ -1038,7 +1038,7 @@ function normalizedNumberMatchSql(
 async function findSameKeyRecords(
   top: ResolutionRecord | undefined,
   topInput: ResolutionInput | undefined,
-  targets: readonly Pick<GrantedMemberWorkspace, 'id' | 'slug' | 'role'>[],
+  targets: readonly Pick<LiveGrantMembership, 'id' | 'slug' | 'role'>[],
   ctx: AccountToolContext,
   peers?: RelationshipPeers,
 ): Promise<ResolutionRecord[]> {
@@ -1277,7 +1277,7 @@ function crossWorkspaceTieSuggestion(
 
 export function mergeFederatedSearchResults(
   args: SearchArgs,
-  targets: readonly GrantedMemberWorkspace[],
+  targets: readonly LiveGrantMembership[],
   settled: readonly PromiseSettledResult<UnifiedSearchResult>[],
   callerMax?: ToolAccessLevel,
   /** Resolution inputs for the top match, its name tie, and sameKeyRecords. */
@@ -2545,7 +2545,7 @@ async function searchBeforeDeadline(
 async function loadSameRecordEvidence(
   top: Entity | undefined,
   tie: readonly Entity[],
-  targets: readonly GrantedMemberWorkspace[],
+  targets: readonly LiveGrantMembership[],
   ctx: AccountToolContext
 ): Promise<{ resolutionInputs: Map<number, ResolutionInput>; sameKeyRecords: ResolutionRecord[] }> {
   const resolutionInputs = await loadResolutionInputs(
