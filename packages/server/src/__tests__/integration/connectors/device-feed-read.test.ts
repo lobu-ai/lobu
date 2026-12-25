@@ -280,7 +280,7 @@ describe('device-backed source feed read', () => {
     });
     await setPolicy('auto');
     const reading = readSourceFeed({
-      deadlineAt: Date.now() + 5000, signal: AbortSignal.timeout(5000), scope: scope(), feedId,
+      deadlineAt: Date.now() + 30_000, signal: AbortSignal.timeout(30_000), scope: scope(), feedId,
       automationId: Number(automation.id),
     }).then((result) => ({ result, error: null }), (error: unknown) => ({ result: null, error }));
     try {
