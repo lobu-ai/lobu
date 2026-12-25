@@ -11,6 +11,7 @@ import * as clientModule from "../client.js";
 import { buildDeploymentManifest } from "../deployment.js";
 import type { DesiredState } from "../desired-state.js";
 import { rollbackCommand, sanitizeSnapshotState } from "../rollback-cmd.js";
+import { emptyState } from "./fixtures.js";
 
 afterEach(() => mock.restore());
 
@@ -148,18 +149,6 @@ describe("sanitizeSnapshotState", () => {
 });
 
 describe("rollback pause ordering", () => {
-  function emptyState(): DesiredState {
-    return {
-      agents: [],
-      prune: false,
-      memorySchema: { entityTypes: [], relationshipTypes: [] },
-      automations: [],
-      connectors: { definitions: [], authProfiles: [], connections: [] },
-      providers: [],
-      requiredSecrets: [],
-    };
-  }
-
   function rollbackClient(opts: { pauseFails?: boolean } = {}) {
     const calls: string[] = [];
     const record = (name: string) => calls.push(name);

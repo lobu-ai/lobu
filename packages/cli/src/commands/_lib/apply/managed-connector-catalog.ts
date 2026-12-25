@@ -1,5 +1,5 @@
-import { apiBaseFromContextUrl } from "../../../internal/api-client.js";
 import {
+  apiUrlToGatewayOrigin,
   DEFAULT_CONTEXT_NAME,
   loadContextConfig,
 } from "../../../internal/context.js";
@@ -202,7 +202,7 @@ export async function loadManagedCloudConnectorCatalog(
   }
   return new ApplyClient(
     {
-      apiBaseUrl: apiBaseFromContextUrl(cloudUrl),
+      apiBaseUrl: apiUrlToGatewayOrigin(cloudUrl),
       orgSlug: organizationSlug,
       token: null,
     },
@@ -222,17 +222,8 @@ export async function isManagedCloudTarget(
   const envUrl = process.env.LOBU_CLOUD_URL?.trim();
   if (envUrl) candidates.push(envUrl);
 
-  let target: string;
-  try {
-    target = apiBaseFromContextUrl(apiBaseUrl);
-  } catch {
-    return false;
-  }
-  return candidates.some((candidate) => {
-    try {
-      return apiBaseFromContextUrl(candidate) === target;
-    } catch {
-      return false;
-    }
-  });
+  const target = apiUrlToGatewayOrigin(apiBaseUrl);
+  return candidates.some(
+    (candidate) => apiUrlToGatewayOrigin(candidate) === target
+  );
 }

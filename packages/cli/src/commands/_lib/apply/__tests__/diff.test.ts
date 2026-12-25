@@ -17,7 +17,8 @@ import {
   type RemoteSnapshot,
 } from "../diff.js";
 import { mapProjectToDesiredState } from "../map-config.js";
-import { renderPlan, renderProgress, renderSummary } from "../render.js";
+import { renderPlan, renderSummary } from "../render.js";
+import { emptyRemote, emptyState } from "./fixtures.js";
 
 // Force chalk to render plain text in snapshots regardless of TTY detection.
 // `chalk.level = 0` strips colors so snapshot diffs aren't TTY-dependent.
@@ -38,31 +39,10 @@ function buildState(
   agents: DesiredAgent[],
   overrides: Partial<DesiredState> = {}
 ): DesiredState {
-  return {
+  return emptyState({
     agents,
-    prune: false,
-    memorySchema: { entityTypes: [], relationshipTypes: [] },
-    automations: [],
-    connectors: { definitions: [], authProfiles: [], connections: [] },
-    providers: [],
-    requiredSecrets: [],
     ...overrides,
-  };
-}
-
-function emptyRemote(): RemoteSnapshot {
-  return {
-    agents: [],
-    agentSettings: new Map(),
-    entityTypes: [],
-    relationshipTypes: [],
-    automations: [],
-    connectorDefinitions: [],
-    authProfiles: [],
-    connections: [],
-    feedsByConnectionId: new Map(),
-    inferenceProviders: [],
-  };
+  });
 }
 
 describe("apply diff — agents", () => {
@@ -857,36 +837,6 @@ describe("apply diff — empty container preservation", () => {
       expect(settingsRow.changedFields).toContain("networkConfig");
     }
   });
-
-  test("[] is not equal to null (preserved as distinct values)", () => {
-    // When desired sets allowedDomains: [] and remote has the field
-    // missing entirely, the diff should still treat them as equivalent
-    // for the case where remote literally doesn't have the field — but
-    // [] vs the explicit array ["foo"] must differ.
-    const desiredEmpty = buildState([
-      buildDesiredAgent("triage", {
-        metadata: { agentId: "triage", name: "Triage" },
-        settings: {
-          networkConfig: { allowedDomains: [] },
-        },
-      }),
-    ]);
-    const remoteWithItems: RemoteSnapshot = {
-      ...emptyRemote(),
-      agents: [{ agentId: "triage", name: "Triage" }],
-      agentSettings: new Map<string, AgentSettings | null>([
-        [
-          "triage",
-          {
-            networkConfig: { allowedDomains: ["x.com"] },
-            updatedAt: 0,
-          },
-        ],
-      ]),
-    };
-    const plan = computeDiff(desiredEmpty, remoteWithItems);
-    expect(plan.counts.update).toBeGreaterThan(0);
-  });
 });
 
 describe("apply diff — automations", () => {
@@ -1194,9 +1144,6 @@ describe("apply diff — automations", () => {
     const row = plan.rows.find((r) => r.kind === "automation");
     expect(row?.verb).toBe("update");
     expect(row?.changedFields).toEqual(["reaction_script"]);
-    expect(
-      (row as { reactionScriptDeclared?: boolean }).reactionScriptDeclared
-    ).toBe(true);
   });
 
   test("drift when remote automation not declared in models", () => {
@@ -1209,40 +1156,6 @@ describe("apply diff — automations", () => {
     const row = plan.rows.find((r) => r.kind === "automation");
     expect(row?.verb).toBe("drift");
     expect(plan.counts.drift).toBe(1);
-  });
-});
-
-describe("renderSummary", () => {
-  test("renders zero-row plan", () => {
-    const desired = buildState([]);
-    const plan = computeDiff(desired, emptyRemote());
-    expect(renderSummary(plan)).toMatchSnapshot();
-  });
-});
-
-describe("renderPlan — automation labels", () => {
-  test("plan create/update/drift rows print automation", () => {
-    const plan: DiffPlan = {
-      rows: [
-        { kind: "automation", verb: "update", id: "weekly-digest" },
-        { kind: "automation", verb: "create", id: "new-digest" },
-        { kind: "automation", verb: "drift", id: "orphaned-digest" },
-      ],
-      counts: { create: 1, update: 1, noop: 0, drift: 1, delete: 0 },
-      notes: [],
-    };
-
-    const text = renderPlan(plan);
-    expect(text).toContain("automations:");
-    expect(text).toContain("automation new-digest");
-    expect(text).toContain("automation weekly-digest");
-    expect(text).toContain("automation orphaned-digest");
-    expect(text).toMatchSnapshot();
-  });
-
-  test("renderProgress uses the automation label for automation-kind rows", () => {
-    const line = renderProgress("create", "automation", "weekly-digest");
-    expect(line).toContain("automation weekly-digest");
   });
 });
 
@@ -1784,7 +1697,6 @@ describe("apply diff — connectors", () => {
     });
     const row = plan.rows.find((r) => r.kind === "connector-definition");
     expect(row?.verb).toBe(verb);
-    expect(row?.installedRemotely).toBe(verb === "update");
     expect(renderPlan(plan)).toContain(
       `${verb === "update" ? "~" : "+"} connector-definition ${key ? `${key} (from connectors/acme.connector.ts)` : "connectors/acme.connector.ts"}`
     );

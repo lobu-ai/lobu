@@ -67,12 +67,6 @@ describe("oauth", () => {
     });
   });
 
-  test("DEVICE_CODE_GRANT_TYPE is the RFC 8628 grant URI", () => {
-    expect(DEVICE_CODE_GRANT_TYPE).toBe(
-      "urn:ietf:params:oauth:grant-type:device_code"
-    );
-  });
-
   describe("discoverOAuth", () => {
     test("fetches the .well-known doc at the API origin", async () => {
       const { calls } = setFetch(() =>

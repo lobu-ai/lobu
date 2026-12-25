@@ -1,4 +1,5 @@
 import chalk from "chalk";
+import { isLoopbackUrl } from "../internal/context.js";
 import {
   getActiveOrg,
   getAgentApiToken,
@@ -44,17 +45,6 @@ interface WhoamiJson {
    */
   personalOrgSlug?: string;
   organizations: Array<{ slug: string; name?: string }>;
-}
-
-function isLoopbackUrl(url: string): boolean {
-  try {
-    const { hostname } = new URL(url);
-    return (
-      hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1"
-    );
-  } catch {
-    return false;
-  }
 }
 
 export async function whoamiCommand(options?: {

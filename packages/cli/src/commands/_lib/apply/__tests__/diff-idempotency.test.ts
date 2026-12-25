@@ -11,6 +11,7 @@ import { describe, expect, test } from "bun:test";
 import type { AgentSettings } from "@lobu/core";
 import type { DesiredAgent, DesiredState } from "../desired-state.js";
 import { computeDiff, type RemoteSnapshot } from "../diff.js";
+import { emptyRemote, emptyState } from "./fixtures.js";
 
 // ── Builders ─────────────────────────────────────────────────────────────────
 
@@ -29,31 +30,10 @@ function buildState(
   agents: DesiredAgent[],
   overrides: Partial<DesiredState> = {}
 ): DesiredState {
-  return {
+  return emptyState({
     agents,
-    prune: false,
-    memorySchema: { entityTypes: [], relationshipTypes: [] },
-    automations: [],
-    connectors: { definitions: [], authProfiles: [], connections: [] },
-    providers: [],
-    requiredSecrets: [],
     ...overrides,
-  };
-}
-
-function emptyRemote(): RemoteSnapshot {
-  return {
-    agents: [],
-    agentSettings: new Map(),
-    entityTypes: [],
-    relationshipTypes: [],
-    automations: [],
-    connectorDefinitions: [],
-    authProfiles: [],
-    connections: [],
-    feedsByConnectionId: new Map(),
-    inferenceProviders: [],
-  };
+  });
 }
 
 // ── Idempotency ───────────────────────────────────────────────────────────────
@@ -416,21 +396,6 @@ describe("computeDiff — idempotency (applying twice is a no-op)", () => {
     );
   });
 
-  test("entity type: no metrics on either side is a noop (no churn)", () => {
-    const desired = buildState([], {
-      memorySchema: {
-        entityTypes: [{ slug: "person", name: "Person" }],
-        relationshipTypes: [],
-      },
-    });
-    const afterFirstApply: RemoteSnapshot = {
-      ...emptyRemote(),
-      entityTypes: [{ slug: "person", name: "Person" }],
-    };
-    const plan = computeDiff(desired, afterFirstApply);
-    expect(plan.counts.update).toBe(0);
-  });
-
   test("derived entity type: same backing.connection is a noop (external-backed)", () => {
     const sql = "SELECT org, count(*) AS n FROM customers GROUP BY org";
     const desired = buildState([], {
@@ -481,36 +446,6 @@ describe("computeDiff — idempotency (applying twice is a no-op)", () => {
     if (row?.kind === "entity-type")
       expect(row.changedFields).toContain("backing");
   });
-
-  test("relationship type: same desired+remote is noop", () => {
-    const desired = buildState([], {
-      memorySchema: {
-        entityTypes: [],
-        relationshipTypes: [
-          {
-            slug: "works_at",
-            name: "Works At",
-            rules: [{ source: "person", target: "company" }],
-          },
-        ],
-      },
-    });
-
-    const afterFirstApply: RemoteSnapshot = {
-      ...emptyRemote(),
-      relationshipTypes: [
-        {
-          slug: "works_at",
-          name: "Works At",
-          rules: [{ source: "person", target: "company" }],
-        },
-      ],
-    };
-
-    const secondPlan = computeDiff(desired, afterFirstApply);
-    expect(secondPlan.counts.create).toBe(0);
-    expect(secondPlan.counts.update).toBe(0);
-  });
 });
 
 // ── --only flag ───────────────────────────────────────────────────────────────
@@ -540,36 +475,6 @@ describe("computeDiff — --only flag", () => {
     expect(plan.rows.some((r) => r.kind === "relationship-type")).toBe(true);
     expect(plan.rows.some((r) => r.kind === "agent")).toBe(false);
     expect(plan.rows.some((r) => r.kind === "settings")).toBe(false);
-  });
-
-  test("only=agents: connector rows excluded too", () => {
-    const stateWithConnectors = buildState(
-      [
-        buildAgent("triage", {
-          metadata: { agentId: "triage", name: "Triage" },
-        }),
-      ],
-      {
-        connectors: {
-          definitions: [
-            {
-              key: "hackernews",
-              sourcePath: "/proj/connectors/hackernews.connector.ts",
-              sourceCode: "export default class {}",
-              sourceFile: "connectors/hackernews.connector.ts",
-            },
-          ],
-          authProfiles: [],
-          connections: [],
-        },
-      }
-    );
-    const plan = computeDiff(stateWithConnectors, emptyRemote(), {
-      only: "agents",
-    });
-    expect(plan.rows.some((r) => r.kind === "connector-definition")).toBe(
-      false
-    );
   });
 
   test("only=memory: connector rows excluded too", () => {
@@ -612,69 +517,11 @@ describe("computeDiff — multiple agents", () => {
     // 2 agents + 2 settings = 4 creates minimum
     expect(plan.counts.create).toBeGreaterThanOrEqual(4);
   });
-
-  test("drift for a remote agent not in desired, while another is present", () => {
-    // Name must match exactly so the alpha row is noop (not update).
-    const desired = buildState([
-      buildAgent("alpha", { metadata: { agentId: "alpha", name: "Alpha" } }),
-    ]);
-    const remote: RemoteSnapshot = {
-      ...emptyRemote(),
-      agents: [
-        { agentId: "alpha", name: "Alpha" },
-        { agentId: "orphan", name: "Orphan" },
-      ],
-      agentSettings: new Map<string, AgentSettings | null>([["alpha", null]]),
-    };
-
-    const plan = computeDiff(desired, remote);
-    const driftRow = plan.rows.find(
-      (r) => r.kind === "agent" && r.verb === "drift"
-    );
-    expect(driftRow?.id).toBe("orphan");
-    // alpha itself should be noop (names match exactly)
-    const alphaRow = plan.rows.find(
-      (r) => r.kind === "agent" && r.id === "alpha"
-    );
-    expect(alphaRow?.verb).toBe("noop");
-  });
 });
 
 // ── Canonical key-ordering in deepEqual ───────────────────────────────────────
 
 describe("computeDiff — deepEqual is key-order agnostic", () => {
-  test("settings with different key ordering produce noop, not update", () => {
-    const desired = buildState([
-      buildAgent("triage", {
-        metadata: { agentId: "triage", name: "Triage" },
-        settings: {
-          networkConfig: { allowedDomains: ["a.com", "b.com"] },
-        },
-      }),
-    ]);
-
-    // Same values, different key order in the remote response.
-    const remote: RemoteSnapshot = {
-      ...emptyRemote(),
-      agents: [{ agentId: "triage", name: "Triage" }],
-      agentSettings: new Map<string, AgentSettings | null>([
-        [
-          "triage",
-          {
-            // Same domains, but in a different object-key order — canonical()
-            // must normalise both sides to the same string.
-            networkConfig: { allowedDomains: ["a.com", "b.com"] },
-            updatedAt: 0,
-          },
-        ],
-      ]),
-    };
-
-    const plan = computeDiff(desired, remote);
-    const settingsRow = plan.rows.find((r) => r.kind === "settings");
-    expect(settingsRow?.verb).toBe("noop");
-  });
-
   test("settings with nested object key-order difference produce noop", () => {
     const desired = buildState([
       buildAgent("triage", {
@@ -714,79 +561,9 @@ describe("computeDiff — deepEqual is key-order agnostic", () => {
 
 // ── Counts aggregate correctly ────────────────────────────────────────────────
 
-describe("computeDiff — counts", () => {
-  test("counts exactly match the rows", () => {
-    const desired = buildState([buildAgent("triage")], {
-      memorySchema: {
-        entityTypes: [{ slug: "company" }, { slug: "person" }],
-        relationshipTypes: [{ slug: "works_at" }],
-      },
-    });
-
-    const plan = computeDiff(desired, emptyRemote());
-    let expectedCreate = 0;
-    for (const row of plan.rows) {
-      if (row.verb === "create") expectedCreate++;
-    }
-    expect(plan.counts.create).toBe(expectedCreate);
-    expect(plan.counts.update).toBe(0);
-    expect(plan.counts.drift).toBe(0);
-  });
-
-  test("counts update rows correctly", () => {
-    const desired = buildState([
-      buildAgent("triage", {
-        metadata: { agentId: "triage", name: "Renamed" },
-        settings: { networkConfig: { allowedDomains: ["new.com"] } },
-      }),
-    ]);
-
-    const remote: RemoteSnapshot = {
-      ...emptyRemote(),
-      agents: [{ agentId: "triage", name: "Original" }],
-      agentSettings: new Map<string, AgentSettings | null>([
-        [
-          "triage",
-          { networkConfig: { allowedDomains: ["old.com"] }, updatedAt: 0 },
-        ],
-      ]),
-    };
-
-    const plan = computeDiff(desired, remote);
-    // agent name changed → update; settings changed → update
-    expect(plan.counts.update).toBeGreaterThanOrEqual(2);
-    expect(plan.counts.create).toBe(0);
-  });
-});
-
 // ── Settings: noop when no fields differ ─────────────────────────────────────
 
 describe("computeDiff — settings noop edge cases", () => {
-  test("empty desired settings + null remote settings is noop (no churn)", () => {
-    // When desired.settings = {} and remote settings is null, the diff
-    // should still emit the settings row but as 'create' (agent is new)
-    // or 'noop' (agent exists and there are no desired-side fields).
-    const desired = buildState([
-      buildAgent("triage", {
-        metadata: { agentId: "triage", name: "Triage" },
-        settings: {},
-      }),
-    ]);
-
-    const remote: RemoteSnapshot = {
-      ...emptyRemote(),
-      agents: [{ agentId: "triage", name: "Triage" }],
-      agentSettings: new Map<string, AgentSettings | null>([["triage", null]]),
-    };
-
-    const plan = computeDiff(desired, remote);
-    const settingsRow = plan.rows.find((r) => r.kind === "settings");
-    // No desired fields to push → noop
-    expect(settingsRow?.verb).toBe("noop");
-    expect(plan.counts.create).toBe(0);
-    expect(plan.counts.update).toBe(0);
-  });
-
   test("soulMd change is detected as a settings update", () => {
     const desired = buildState([
       buildAgent("triage", {

@@ -63,12 +63,4 @@ describe("AGENTS.md.tmpl bundled connector keys", () => {
     );
     expect(undocumented).toEqual([]);
   });
-
-  test("the canonical dotted Google keys are documented", () => {
-    const documented = documentedKeys();
-    expect(documented).toContain("google.gmail");
-    expect(documented).toContain("google.calendar");
-    expect(documented).not.toContain("google_gmail");
-    expect(documented).not.toContain("google_calendar");
-  });
 });

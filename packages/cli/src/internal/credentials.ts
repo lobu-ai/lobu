@@ -9,7 +9,9 @@ import {
   writeContextCredential,
 } from "@lobu/core";
 import {
+  apiUrlToGatewayOrigin,
   DEFAULT_CONTEXT_NAME,
+  isLoopbackUrl,
   LOBU_CONFIG_DIR,
   readMcpBinding,
   resolveContext,
@@ -192,7 +194,7 @@ async function tryLocalInit(contextName?: string): Promise<Credentials | null> {
   if (!isLoopbackUrl(target.url)) return null;
   try {
     const res = await fetch(
-      `${originFromContextUrl(target.url)}/api/local-init`,
+      `${apiUrlToGatewayOrigin(target.url)}/api/local-init`,
       {
         method: "POST",
         headers: { "X-Lobu-Client": "cli" },
@@ -237,25 +239,6 @@ async function tryLocalInit(contextName?: string): Promise<Credentials | null> {
   } catch {
     return null;
   }
-}
-
-function isLoopbackUrl(url: string): boolean {
-  try {
-    const { hostname } = new URL(url);
-    return (
-      hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1"
-    );
-  } catch {
-    return false;
-  }
-}
-
-function originFromContextUrl(input: string): string {
-  const url = new URL(input);
-  url.pathname = "";
-  url.search = "";
-  url.hash = "";
-  return url.toString().replace(/\/+$/, "");
 }
 
 export async function refreshCredentials(

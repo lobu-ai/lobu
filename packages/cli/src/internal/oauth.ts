@@ -6,6 +6,8 @@
  * device authorization grant (RFC 8628) + refresh-token grant.
  */
 
+import type { Credentials } from "./credentials.js";
+
 /** Registered name of the terminal `lobu` CLI. */
 export const LOBU_CLI_CLIENT_NAME = "Lobu CLI";
 const SOFTWARE_ID = "lobu-cli";
@@ -21,12 +23,11 @@ const SOFTWARE_ID = "lobu-cli";
 // explicitly; the CLI must too so `lobu login` tokens work for device workers.
 const SCOPE =
   "device_worker:run mcp:read mcp:write mcp:admin profile:read connections:token";
-const GRANT_DEVICE_CODE = "urn:ietf:params:oauth:grant-type:device_code";
+export const DEVICE_CODE_GRANT_TYPE =
+  "urn:ietf:params:oauth:grant-type:device_code";
 const GRANT_REFRESH_TOKEN = "refresh_token";
 /** RFC 8628 §3.5: on `slow_down`, the device MUST increase the interval by 5s. */
 const SLOW_DOWN_BUMP_SECONDS = 5;
-
-export const DEVICE_CODE_GRANT_TYPE = GRANT_DEVICE_CODE;
 
 export interface OAuthDiscovery {
   issuer: string;
@@ -141,7 +142,7 @@ export async function registerClient(
     client_name: clientName,
     software_id: SOFTWARE_ID,
     software_version: softwareVersion,
-    grant_types: [GRANT_DEVICE_CODE, GRANT_REFRESH_TOKEN],
+    grant_types: [DEVICE_CODE_GRANT_TYPE, GRANT_REFRESH_TOKEN],
     token_endpoint_auth_method: "none",
     scope: SCOPE,
   });
@@ -215,7 +216,7 @@ export async function pollDeviceToken(
   const body = await postJson(
     tokenEndpoint,
     withClient(client, {
-      grant_type: GRANT_DEVICE_CODE,
+      grant_type: DEVICE_CODE_GRANT_TYPE,
       device_code: deviceCode,
     })
   );
@@ -349,6 +350,47 @@ export async function revokeToken(
   await postJson(
     revocationEndpoint,
     withClient(client, { token, token_type_hint: hint })
+  );
+}
+
+/**
+ * Revoke a stored login at its issuer, unless `retained` still uses it.
+ * Best-effort like {@link revokeToken}.
+ */
+export async function revokeGrant(
+  existing: Credentials,
+  retained: Credentials | null
+): Promise<void> {
+  // A repeated grant may share tokens. Revoking a refresh token can also
+  // invalidate the access token associated with it.
+  if (
+    retained &&
+    (existing.accessToken === retained.accessToken ||
+      (existing.refreshToken &&
+        existing.refreshToken === retained.refreshToken))
+  )
+    return;
+  const oauth = existing.oauth;
+  if (!oauth?.revocationEndpoint || !oauth.clientId) return;
+
+  const client: RegisteredClient = {
+    clientId: oauth.clientId,
+    clientSecret: oauth.clientSecret,
+  };
+
+  if (existing.refreshToken) {
+    await revokeToken(
+      oauth.revocationEndpoint,
+      client,
+      existing.refreshToken,
+      "refresh_token"
+    );
+  }
+  await revokeToken(
+    oauth.revocationEndpoint,
+    client,
+    existing.accessToken,
+    "access_token"
   );
 }
 

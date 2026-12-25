@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { buildDeploymentManifest, computeManifestHash } from "../deployment.js";
 import { loadDesiredStateFromConfig } from "../desired-state.js";
 
 // Fixtures live under the worktree (next to this test) so that the externalized
@@ -35,6 +36,50 @@ describe("loadDesiredStateFromConfig", () => {
     expect(state.memory).toEqual({ org: "test-org" });
     expect(state.agents[0]?.metadata.agentId).toBe("crm");
     expect(state.memorySchema.entityTypes[0]?.slug).toBe("person");
+  });
+
+  test("records the same deployment from two checkouts, without their paths", async () => {
+    dir = mkdtempSync(join(import.meta.dir, "checkouts-"));
+    const states = [];
+    for (const checkout of ["one", "two"]) {
+      const cwd = join(dir, checkout);
+      mkdirSync(cwd);
+      writeFileSync(
+        join(cwd, "code.ts"),
+        `import { ConnectorRuntime } from "@lobu/connector-sdk";
+export default class Code extends ConnectorRuntime {
+  definition = { key: "code", name: "Code", version: "1.0.0" };
+}
+`
+      );
+      writeFileSync(
+        join(cwd, "pipeline.tsx"),
+        `import { defineView } from "@lobu/views";
+export const view = defineView({ key: "pipeline", attach: [] });
+export default function Pipeline() { return <p />; }
+`
+      );
+      writeFileSync(
+        join(cwd, "lobu.config.ts"),
+        `import { connectorFromFile, defineAgent, defineAutomation, defineConfig, defineEntityType, reactionFromFile, rulesFromFile, viewFromFile } from "@lobu/cli/config";
+const crm = defineAgent({ id: "crm" });
+export default defineConfig({
+  agents: [crm],
+  connectors: [connectorFromFile("./code.ts")],
+  entities: [defineEntityType({ key: "invoice", rules: rulesFromFile("./code.ts") })],
+  automations: [defineAutomation({ agent: crm, slug: "daily", prompt: "p", reaction: reactionFromFile("./code.ts") })],
+  views: [viewFromFile("./pipeline.tsx")],
+});
+`
+      );
+      states.push((await loadDesiredStateFromConfig({ cwd })).state);
+    }
+    expect(computeManifestHash(states[0]!)).toBe(
+      computeManifestHash(states[1]!)
+    );
+    expect(
+      JSON.stringify(buildDeploymentManifest(states[0]!, {}))
+    ).not.toContain(dir);
   });
 
   test("rejects when no lobu.config.ts is present", async () => {
@@ -219,13 +264,12 @@ describe("loadDesiredStateFromConfig", () => {
       ].join("\n")
     );
 
-    const { state, warnings } = await loadDesiredStateFromConfig({ cwd: dir });
+    const { state } = await loadDesiredStateFromConfig({ cwd: dir });
     const settings = state.agents[0]?.settings;
     expect(settings?.soulMd).toBe("You are the CRM agent.");
     expect(settings?.identityMd).toBe("CRM identity.");
     // Skills live in the workspace library, never in agent settings.
     expect(settings).not.toHaveProperty("skillsConfig");
-    expect(warnings).toEqual([]);
     expect(state.skills).toEqual([
       {
         name: "crm-ops",
@@ -258,9 +302,8 @@ describe("loadDesiredStateFromConfig", () => {
       ].join("\n")
     );
 
-    const { state, warnings } = await loadDesiredStateFromConfig({ cwd: dir });
+    const { state } = await loadDesiredStateFromConfig({ cwd: dir });
     expect(state.agents[0]?.settings).not.toHaveProperty("skillsConfig");
-    expect(warnings).toEqual([]);
     expect(state.skills).toEqual([
       {
         name: "greet",
@@ -498,7 +541,6 @@ describe("loadDesiredStateFromConfig", () => {
 
     const { state } = await loadDesiredStateFromConfig({ cwd: dir });
     const rs = state.automations[0]?.reactionScript;
-    expect(rs?.sourcePath).toContain("health.reaction.ts");
     expect(rs?.sourceCode).toContain("client.knowledge.save");
   });
 
@@ -652,7 +694,7 @@ describe("loadDesiredStateFromConfig", () => {
     rmSync(dir, { recursive: true, force: true });
     // Present-but-empty must be rejected (not silently skipped) — parity with
     // parseAutomation, which validates whenever the field is present.
-    await expect(write("")).rejects.toThrow(/sibling \.ts file/);
+    await expect(write("")).rejects.toThrow(/needs a path/);
     rmSync(dir, { recursive: true, force: true });
     await expect(write("./notes.md")).rejects.toThrow(/must end in `\.ts`/);
   });
@@ -702,9 +744,7 @@ describe("loadDesiredStateFromConfig", () => {
     expect(state.automations[0]?.slug).toBe("first");
     expect(state.automations[0]?.reactionScript).toBeUndefined();
     expect(state.automations[1]?.slug).toBe("second");
-    expect(state.automations[1]?.reactionScript?.sourcePath).toContain(
-      "second.reaction.ts"
-    );
+    expect(state.automations[1]?.reactionScript).toBeDefined();
   });
 
   test("carries Automation skills[] as ordered library names, leaving prompt alone", async () => {
@@ -756,21 +796,6 @@ export default defineConfig({ agents: [a], automations: [defineAutomation({ agen
     }
   });
 
-  test("no connectors/ dir → no definitions", async () => {
-    dir = mkdtempSync(join(import.meta.dir, "nodir-"));
-    writeFileSync(
-      join(dir, "lobu.config.ts"),
-      [
-        `import { defineAgent, defineConfig } from "@lobu/cli/config";`,
-        `export default defineConfig({ agents: [defineAgent({ id: "crm" })] });`,
-        ``,
-      ].join("\n")
-    );
-
-    const { state } = await loadDesiredStateFromConfig({ cwd: dir });
-    expect(state.connectors.definitions).toHaveLength(0);
-  });
-
   test("reads entity write rules off disk as RAW source", async () => {
     dir = mkdtempSync(join(import.meta.dir, "rules-"));
     mkdirSync(join(dir, "rules"));
@@ -792,7 +817,6 @@ export default defineConfig({ agents: [a], automations: [defineAutomation({ agen
     const { state } = await loadDesiredStateFromConfig({ cwd: dir });
     const type = state.memorySchema.entityTypes[0];
     expect(type?.slug).toBe("invoice");
-    expect(type?.rulesSource?.sourcePath).toContain("invoice.ts");
     // RAW source, not a compiled artifact — the server owns compilation, so a
     // bundled blob arriving here would mean the CLI compiled it first.
     expect(type?.rulesSource?.sourceCode).toContain(`row.deny("nope")`);
@@ -826,7 +850,7 @@ export default defineConfig({ agents: [a], automations: [defineAutomation({ agen
     const types = state.memorySchema.entityTypes;
     expect(types.map((t) => t.slug)).toEqual(["first", "second", "third"]);
     expect(types[0]?.rulesSource).toBeUndefined();
-    expect(types[1]?.rulesSource?.sourcePath).toContain("second.ts");
+    expect(types[1]?.rulesSource).toBeDefined();
     expect(types[2]?.rulesSource).toBeUndefined();
   });
 

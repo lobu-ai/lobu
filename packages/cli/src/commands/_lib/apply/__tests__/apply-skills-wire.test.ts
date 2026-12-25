@@ -4,42 +4,22 @@
  * library that enforces `manage_skills put`'s compare-and-set the way the
  * server does. Asserts on the JSON that actually leaves the process.
  */
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  mock,
-  spyOn,
-  test,
-} from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
   SkillInput,
   WorkspaceSkill,
 } from "@lobu/core/contracts/tools/manage-skills";
-import * as context from "../../../../internal/context.js";
-import * as credentials from "../../../../internal/credentials.js";
 import { applyCommand } from "../apply-cmd.js";
 import { rollbackCommand } from "../rollback-cmd.js";
+import { stubCliContext } from "./fixtures.js";
 
 const tempDirs: string[] = [];
 const originalWrite = process.stdout.write.bind(process.stdout);
 
 beforeEach(() => {
-  spyOn(process.stdout, "write").mockImplementation(() => true);
-  spyOn(context, "resolveContext").mockResolvedValue({
-    name: "prod",
-    url: "https://app.lobu.ai/api/v1",
-    source: "config",
-  });
-  spyOn(credentials, "getToken").mockResolvedValue("tok");
-  spyOn(context, "getActiveOrg").mockResolvedValue("acme");
-  spyOn(context, "loadContextConfig").mockResolvedValue({
-    currentContext: "prod",
-    contexts: { prod: { url: "https://app.lobu.ai/api/v1" } },
-  });
+  stubCliContext("acme");
 });
 
 afterEach(() => {

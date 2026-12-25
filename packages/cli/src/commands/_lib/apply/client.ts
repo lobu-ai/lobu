@@ -485,6 +485,176 @@ interface ApplyClientConfig {
 }
 
 /**
+ * The `manage_entity_schema` fields of one entity type. With the declared type
+ * alone it is a create; the other arguments carry what an update must respect.
+ */
+export function entityTypePayload(
+  // `metadata` is authoring-only — never sent to the server (see
+  // DesiredEntityType); extra properties on the passed value are ignored.
+  entity: Omit<DesiredEntityType, "metadata">,
+  /**
+   * The live type's `metadata_schema` extension keys
+   * ({@link RemoteEntityType.schemaExtras}), from the remote snapshot this
+   * apply already fetched. Hoisted core keys are stripped before merging; a
+   * declared resolution policy overrides its live extension, while every
+   * undeclared extension survives the rebuild.
+   */
+  schemaExtras?: Record<string, unknown>,
+  /**
+   * The live type's hoisted schema core (`properties`/`required`) when the
+   * config does not declare them itself. Required so a type that declares
+   * ONLY an extension (e.g. `resolutionPolicy`) does not wipe the server's
+   * complete metadata_schema by sending `properties: {}` — the config's
+   * declared value wins when present, the remote core round-trips otherwise.
+   */
+  remoteSchemaCore?: {
+    properties?: Record<string, unknown>;
+    required?: string[];
+  },
+  /**
+   * Facet names the apply diff flagged for CLEARING (prune removal of
+   * out-of-band eventKinds, derived→stored backing revert, metric removal).
+   * Facets are declared-only otherwise: an update fired for an unrelated
+   * field must never wipe live values the config does not own, and the server
+   * clears a facet only when its key is present in the payload.
+   */
+  clearFacets?: ReadonlySet<string>,
+  /**
+   * When true (prune off), remote-only property keys the config never
+   * declared are merged into the write so an unrelated config update cannot
+   * silently erase a UI-added property. When false (prune on), declared
+   * properties alone are the full schema.
+   */
+  preserveRemoteOnlyProperties = true
+): Record<string, unknown> {
+  // The server stores per-type fields as a single `metadata_schema` JSON
+  // Schema (`{ type, properties, required }`) — it does NOT read top-level
+  // `properties`/`required`. Fold them into `metadata_schema` so the schema
+  // actually persists (otherwise every apply re-reports a `properties`
+  // update because the stored schema stays empty).
+  const {
+    slug,
+    required,
+    properties,
+    eventKinds,
+    backing,
+    metrics,
+    resolutionPolicy,
+    collection,
+    recordKey,
+    rulesSource,
+  } = entity;
+  const payload: Record<string, unknown> = { slug };
+  // Declared display fields only: an omitted one is never sent, so the
+  // server keeps whatever it has (e.g. an icon set in the UI).
+  for (const field of ENTITY_TYPE_DISPLAY_FIELDS) {
+    if (entity[field] !== undefined) payload[field] = entity[field];
+  }
+  if (
+    properties !== undefined ||
+    required !== undefined ||
+    resolutionPolicy !== undefined ||
+    collection !== undefined ||
+    recordKey !== undefined ||
+    clearFacets?.has("collection") ||
+    clearFacets?.has("properties") ||
+    clearFacets?.has("required") ||
+    clearFacets?.has("resolutionPolicy")
+  ) {
+    // Strip config-owned keys from the extras bag so config always wins —
+    // spread order alone would let a stale `required` survive, because the
+    // config's `required` is only spread when non-empty. (When the config
+    // declares neither properties nor required we send no metadata_schema at
+    // all — the server then leaves the stored one alone, extras included.)
+    const extras: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(schemaExtras ?? {})) {
+      if (HOISTED_SCHEMA_KEYS.has(key)) continue;
+      if (
+        key === "x-lobu-collection" &&
+        (collection !== undefined || clearFacets?.has("collection"))
+      )
+        continue;
+      if (key === RECORD_KEY_ANNOTATION && recordKey !== undefined) continue;
+      // The resolution policy is config-owned when declared, and removed under
+      // prune — either way the declared/cleared value wins over out-of-band.
+      if (
+        (resolutionPolicy !== undefined ||
+          clearFacets?.has("resolutionPolicy")) &&
+        key === "x-lobu-resolution"
+      )
+        continue;
+      extras[key] = value;
+    }
+    // Declared properties/required win. When the config omits them:
+    //   - diff flagged a prune removal → send an empty core to clear them;
+    //   - otherwise → fall back to the live core so a fired update for an
+    //     unrelated field never silently clears the server's schema.
+    // When the config declares a partial properties object and prune is off,
+    // merge remote-only keys so UI-authored properties survive.
+    // A clear only applies when the config omits the facet. A plain diff
+    // (`lobu rollback` has no baseline) names a CHANGED properties field
+    // "properties", which is not a removal: declared properties always win.
+    const pruneClearProperties =
+      clearFacets?.has("properties") && properties === undefined;
+    const pruneClearRequired = clearFacets?.has("required");
+    const effectiveProperties = (() => {
+      if (pruneClearProperties) return {};
+      if (!properties) return remoteSchemaCore?.properties;
+      if (!preserveRemoteOnlyProperties) return properties;
+      const remoteOnly = Object.fromEntries(
+        Object.entries(remoteSchemaCore?.properties ?? {}).filter(
+          ([key]) => !(key in properties)
+        )
+      );
+      return { ...remoteOnly, ...properties };
+    })();
+    const effectiveRequired = required
+      ? required
+      : pruneClearRequired
+        ? undefined
+        : remoteSchemaCore?.required;
+    payload.metadata_schema = {
+      ...extras,
+      ...(resolutionPolicy ?? {}),
+      ...(collection !== undefined ? { "x-lobu-collection": collection } : {}),
+      ...(recordKey !== undefined
+        ? { [RECORD_KEY_ANNOTATION]: recordKey }
+        : {}),
+      type: "object",
+      properties: effectiveProperties ?? {},
+      ...(effectiveRequired && effectiveRequired.length > 0
+        ? { required: effectiveRequired }
+        : {}),
+    };
+  }
+  // Facets are declared-only, with an explicit clear when the diff flagged
+  // them (prune removal / derived-revert / metric removal). Sending `null`
+  // unconditionally — the old semantics — wiped out-of-band values whenever
+  // ANY field changed; the server clears a facet only when its key is present.
+  if (eventKinds !== undefined || clearFacets?.has("eventKinds")) {
+    payload.event_kinds = eventKinds ?? null;
+  }
+  if (backing !== undefined || clearFacets?.has("backing")) {
+    payload.backing = backing
+      ? {
+          sql: backing.sql,
+          ...(backing.connection ? { connection: backing.connection } : {}),
+        }
+      : null;
+  }
+  if (metrics !== undefined || clearFacets?.has("metrics")) {
+    payload.metrics_config = metrics ?? null;
+  }
+  // RAW source only — the server compiles it and owns `rules_compiled`. The
+  // CLI shipping a compiled artifact would pin the sandbox's build settings to
+  // whatever version of the CLI happened to run the apply.
+  if (rulesSource !== undefined || clearFacets?.has("rules")) {
+    payload.rules_source = rulesSource?.sourceCode ?? null;
+  }
+  return payload;
+}
+
+/**
  * Typed wrappers for the existing server endpoints `lobu apply` calls.
  *
  * The class is open over an injectable `fetchImpl` so tests can stub the
@@ -797,14 +967,6 @@ export class ApplyClient {
     );
   }
 
-  /** Soft-delete an org inference provider. */
-  async deleteInferenceProvider(slug: string): Promise<void> {
-    await this.request(
-      "DELETE",
-      `/api/${this.orgSlug}/agents/inference-providers/${encodeURIComponent(slug)}`
-    );
-  }
-
   // ── Skills ────────────────────────────────────────────────────────────────
 
   /**
@@ -1084,171 +1246,13 @@ export class ApplyClient {
   async upsertEntityType(
     /** The plan's verb for this row: whether the type exists remotely. */
     verb: SchemaWriteVerb,
-    // `metadata` is authoring-only — never sent to the server (see
-    // DesiredEntityType); extra properties on the passed value are ignored.
-    entity: Omit<DesiredEntityType, "metadata">,
-    /**
-     * The live type's `metadata_schema` extension keys
-     * ({@link RemoteEntityType.schemaExtras}), from the remote snapshot this
-     * apply already fetched. Hoisted core keys are stripped before merging; a
-     * declared resolution policy overrides its live extension, while every
-     * undeclared extension survives the rebuild.
-     */
-    schemaExtras?: Record<string, unknown>,
-    /**
-     * The live type's hoisted schema core (`properties`/`required`) when the
-     * config does not declare them itself. Required so a type that declares
-     * ONLY an extension (e.g. `resolutionPolicy`) does not wipe the server's
-     * complete metadata_schema by sending `properties: {}` — the config's
-     * declared value wins when present, the remote core round-trips otherwise.
-     */
-    remoteSchemaCore?: {
-      properties?: Record<string, unknown>;
-      required?: string[];
-    },
-    /**
-     * Facet names the apply diff flagged for CLEARING (prune removal of
-     * out-of-band eventKinds, derived→stored backing revert, metric removal).
-     * Facets are declared-only otherwise: an update fired for an unrelated
-     * field must never wipe live values the config does not own, and the server
-     * clears a facet only when its key is present in the payload.
-     */
-    clearFacets?: ReadonlySet<string>,
-    /**
-     * When true (prune off), remote-only property keys the config never
-     * declared are merged into the write so an unrelated config update cannot
-     * silently erase a UI-added property. When false (prune on), declared
-     * properties alone are the full schema.
-     */
-    preserveRemoteOnlyProperties = true
+    ...args: Parameters<typeof entityTypePayload>
   ): Promise<UpsertEntityTypeResult> {
-    // The server stores per-type fields as a single `metadata_schema` JSON
-    // Schema (`{ type, properties, required }`) — it does NOT read top-level
-    // `properties`/`required`. Fold them into `metadata_schema` so the schema
-    // actually persists (otherwise every apply re-reports a `properties`
-    // update because the stored schema stays empty).
-    const {
-      slug,
-      required,
-      properties,
-      eventKinds,
-      backing,
-      metrics,
-      resolutionPolicy,
-      collection,
-      recordKey,
-      rulesSource,
-    } = entity;
-    const payload: Record<string, unknown> = { slug };
-    // Declared display fields only: an omitted one is never sent, so the
-    // server keeps whatever it has (e.g. an icon set in the UI).
-    for (const field of ENTITY_TYPE_DISPLAY_FIELDS) {
-      if (entity[field] !== undefined) payload[field] = entity[field];
-    }
-    if (
-      properties !== undefined ||
-      required !== undefined ||
-      resolutionPolicy !== undefined ||
-      collection !== undefined ||
-      recordKey !== undefined ||
-      clearFacets?.has("collection") ||
-      clearFacets?.has("properties") ||
-      clearFacets?.has("required") ||
-      clearFacets?.has("resolutionPolicy")
-    ) {
-      // Strip config-owned keys from the extras bag so config always wins —
-      // spread order alone would let a stale `required` survive, because the
-      // config's `required` is only spread when non-empty. (When the config
-      // declares neither properties nor required we send no metadata_schema at
-      // all — the server then leaves the stored one alone, extras included.)
-      const extras: Record<string, unknown> = {};
-      for (const [key, value] of Object.entries(schemaExtras ?? {})) {
-        if (HOISTED_SCHEMA_KEYS.has(key)) continue;
-        if (
-          key === "x-lobu-collection" &&
-          (collection !== undefined || clearFacets?.has("collection"))
-        )
-          continue;
-        if (key === RECORD_KEY_ANNOTATION && recordKey !== undefined) continue;
-        // The resolution policy is config-owned when declared, and removed under
-        // prune — either way the declared/cleared value wins over out-of-band.
-        if (
-          (resolutionPolicy !== undefined ||
-            clearFacets?.has("resolutionPolicy")) &&
-          key === "x-lobu-resolution"
-        )
-          continue;
-        extras[key] = value;
-      }
-      // Declared properties/required win. When the config omits them:
-      //   - diff flagged a prune removal → send an empty core to clear them;
-      //   - otherwise → fall back to the live core so a fired update for an
-      //     unrelated field never silently clears the server's schema.
-      // When the config declares a partial properties object and prune is off,
-      // merge remote-only keys so UI-authored properties survive.
-      // A clear only applies when the config omits the facet. A plain diff
-      // (`lobu rollback` has no baseline) names a CHANGED properties field
-      // "properties", which is not a removal: declared properties always win.
-      const pruneClearProperties =
-        clearFacets?.has("properties") && properties === undefined;
-      const pruneClearRequired = clearFacets?.has("required");
-      const effectiveProperties = (() => {
-        if (pruneClearProperties) return {};
-        if (!properties) return remoteSchemaCore?.properties;
-        if (!preserveRemoteOnlyProperties) return properties;
-        const remoteOnly = Object.fromEntries(
-          Object.entries(remoteSchemaCore?.properties ?? {}).filter(
-            ([key]) => !(key in properties)
-          )
-        );
-        return { ...remoteOnly, ...properties };
-      })();
-      const effectiveRequired = required
-        ? required
-        : pruneClearRequired
-          ? undefined
-          : remoteSchemaCore?.required;
-      payload.metadata_schema = {
-        ...extras,
-        ...(resolutionPolicy ?? {}),
-        ...(collection !== undefined
-          ? { "x-lobu-collection": collection }
-          : {}),
-        ...(recordKey !== undefined
-          ? { [RECORD_KEY_ANNOTATION]: recordKey }
-          : {}),
-        type: "object",
-        properties: effectiveProperties ?? {},
-        ...(effectiveRequired && effectiveRequired.length > 0
-          ? { required: effectiveRequired }
-          : {}),
-      };
-    }
-    // Facets are declared-only, with an explicit clear when the diff flagged
-    // them (prune removal / derived-revert / metric removal). Sending `null`
-    // unconditionally — the old semantics — wiped out-of-band values whenever
-    // ANY field changed; the server clears a facet only when its key is present.
-    if (eventKinds !== undefined || clearFacets?.has("eventKinds")) {
-      payload.event_kinds = eventKinds ?? null;
-    }
-    if (backing !== undefined || clearFacets?.has("backing")) {
-      payload.backing = backing
-        ? {
-            sql: backing.sql,
-            ...(backing.connection ? { connection: backing.connection } : {}),
-          }
-        : null;
-    }
-    if (metrics !== undefined || clearFacets?.has("metrics")) {
-      payload.metrics_config = metrics ?? null;
-    }
-    // RAW source only — the server compiles it and owns `rules_compiled`. The
-    // CLI shipping a compiled artifact would pin the sandbox's build settings to
-    // whatever version of the CLI happened to run the apply.
-    if (rulesSource !== undefined || clearFacets?.has("rules")) {
-      payload.rules_source = rulesSource?.sourceCode ?? null;
-    }
-    return this.upsertSchemaResource(verb, "entity_type", payload);
+    return this.upsertSchemaResource(
+      verb,
+      "entity_type",
+      entityTypePayload(...args)
+    );
   }
 
   async listRelationshipTypes(): Promise<RemoteRelationshipType[]> {

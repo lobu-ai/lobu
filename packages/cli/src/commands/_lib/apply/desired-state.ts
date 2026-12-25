@@ -6,7 +6,6 @@ import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type {
   ConnectorAuthSchema,
-  ConnectorDefinition,
   EntityMetrics,
   FeedDefinition,
 } from "@lobu/connector-sdk";
@@ -102,7 +101,7 @@ export interface DesiredEntityType extends EntityTypeDisplayFields {
    * Present only when declared, so a type without rules never churns the diff.
    * The server compiles it; the CLI never ships a compiled artifact.
    */
-  rulesSource?: { sourcePath: string; sourceCode: string };
+  rulesSource?: { sourceCode: string };
   metadata?: Record<string, unknown>;
   /**
    * Present only for derived (SQL-view-backed) entity types; absent ⇒ stored
@@ -161,7 +160,7 @@ export interface DesiredAutomation {
    * Omitted preserves a previously installed reaction; explicit `null`
    * (from `defineAutomation({ reaction: null })`) removes it.
    */
-  reactionScript?: { sourcePath: string; sourceCode: string } | null;
+  reactionScript?: { sourceCode: string } | null;
   /** LLM guidance for the automation's downstream reaction agent. */
   reactionsGuidance?: string;
   /** UUID of a device worker to pin this automation's runs to (see `device_workers.id`). */
@@ -284,8 +283,6 @@ export interface DesiredView extends RetainedSource {
    * key is required, so the plan, the bundle and the action agree.
    */
   key: string;
-  /** Absolute path to the module. */
-  sourcePath: string;
   /** Raw module source, pushed verbatim beside the bundle. */
   sourceCode: string;
   /**
@@ -665,38 +662,22 @@ function schemaFromAuthMethods(
 }
 
 /**
- * Build per-connector validation schemas from a connector definition. Accepts
- * either a typed `ConnectorDefinition` (from `@lobu/connector-sdk`) or the
- * snake_cased shape from `manage_catalog` connector entries
- * (`options_schema`, `feeds_schema`, `auth_schema`).
+ * Build per-connector validation schemas from a connector definition. Takes the
+ * snake_cased shape of the `manage_catalog` connector entries.
  */
-export function resolveConnectorSchemas(
-  def:
-    | ConnectorDefinition
-    | {
-        options_schema?: Record<string, unknown> | null;
-        feeds_schema?: Record<string, unknown> | null;
-        auth_schema?: Record<string, unknown> | null;
-      }
-): ResolvedConnectorSchemas {
-  const optionsSchema =
-    ("optionsSchema" in def ? def.optionsSchema : undefined) ??
-    ("options_schema" in def ? (def.options_schema ?? undefined) : undefined) ??
-    undefined;
-  const feedsRaw =
-    ("feeds" in def ? def.feeds : undefined) ??
-    ("feeds_schema" in def ? (def.feeds_schema ?? undefined) : undefined) ??
-    undefined;
-  const authSchema =
-    ("authSchema" in def ? def.authSchema : undefined) ??
-    ("auth_schema" in def ? (def.auth_schema ?? undefined) : undefined) ??
-    undefined;
-
+export function resolveConnectorSchemas(def: {
+  options_schema?: Record<string, unknown> | null;
+  feeds_schema?: Record<string, unknown> | null;
+  auth_schema?: Record<string, unknown> | null;
+}): ResolvedConnectorSchemas {
   const feedKeys = new Set<string>();
   const feedConfigSchemas = new Map<string, Record<string, unknown>>();
-  if (feedsRaw && typeof feedsRaw === "object") {
+  if (def.feeds_schema) {
     for (const [feedKey, feedDef] of Object.entries(
-      feedsRaw as Record<string, FeedDefinition | Record<string, unknown>>
+      def.feeds_schema as Record<
+        string,
+        FeedDefinition | Record<string, unknown>
+      >
     )) {
       if (!feedDef || typeof feedDef !== "object") continue;
       feedKeys.add(feedKey);
@@ -708,10 +689,10 @@ export function resolveConnectorSchemas(
   }
 
   return {
-    ...(optionsSchema ? { optionsSchema } : {}),
+    ...(def.options_schema ? { optionsSchema: def.options_schema } : {}),
     feedKeys,
     feedConfigSchemas,
-    authKinds: schemaFromAuthMethods(authSchema),
+    authKinds: schemaFromAuthMethods(def.auth_schema ?? undefined),
   };
 }
 
@@ -928,7 +909,7 @@ interface LoadDesiredStateOptions {
   env?: NodeJS.ProcessEnv;
   /**
    * When set, only the named resource family is loaded — `"agents"` and
-   * `"memory"` both skip the `connectors/` dir (and its `$VAR` credential
+   * `"memory"` both skip the connectors (and their `$VAR` credential
    * expansion), so `--only agents` doesn't require connector secrets.
    */
   only?: "agents" | "memory";
@@ -980,45 +961,12 @@ function resolveConnectorSources(
   const defs: DesiredConnectorDefinition[] = [];
   for (const src of sources) {
     const rel = src.path.trim();
-    if (!rel) {
-      throw new ValidationError(
-        "connectorFromFile() requires a path to a `*.connector.ts` file"
-      );
-    }
-    if (rel.startsWith("/") || rel.includes("\\")) {
-      throw new ValidationError(
-        `connectorFromFile(${JSON.stringify(rel)}) must be a relative POSIX path (./foo.connector.ts) — absolute paths and backslashes are not allowed`
-      );
-    }
-    if (rel.split("/").some((seg) => seg === "..")) {
-      throw new ValidationError(
-        `connectorFromFile(${JSON.stringify(rel)}) must not contain \`..\` segments — keep the connector under the config directory`
-      );
-    }
-    if (!rel.endsWith(".ts")) {
-      throw new ValidationError(
-        `connectorFromFile(${JSON.stringify(rel)}) must point at a \`.ts\` file`
-      );
-    }
-    const abs = resolve(baseDir, rel);
-    const relPath = relative(baseDir, abs);
-    if (
-      relPath === ".." ||
-      relPath.startsWith(`..${sep}`) ||
-      isAbsolute(relPath)
-    ) {
-      throw new ValidationError(
-        `connectorFromFile(${JSON.stringify(rel)}) resolves outside the config directory (${abs})`
-      );
-    }
-    let sourceCode: string;
-    try {
-      sourceCode = readFileSync(abs, "utf-8");
-    } catch {
-      throw new ValidationError(
-        `connectorFromFile(${JSON.stringify(rel)}) does not exist (resolved to ${abs})`
-      );
-    }
+    const { sourcePath, sourceCode } = resolveLocalSourceFile({
+      cwd,
+      label: `connectorFromFile(${JSON.stringify(rel)})`,
+      example: 'connectorFromFile("./foo.connector.ts")',
+      rel,
+    });
     defs.push({
       // `key` stays null: the server compiles the source and is the
       // authoritative source of the real key, and null-ness gates the diff /
@@ -1031,7 +979,7 @@ function resolveConnectorSources(
       // server schema and rejects the new feeds.
       key: null,
       declaredKeyHint: extractDeclaredConnectorKey(sourceCode) ?? undefined,
-      sourcePath: abs,
+      sourcePath,
       sourceRoot: baseDir,
       sourceCode,
       sourceFile: rel.replace(/^\.\//, ""),
@@ -1072,47 +1020,18 @@ async function resolveViewSources(
   );
   for (const src of sources) {
     const rel = src.path.trim();
-    if (
-      !rel ||
-      rel.startsWith("/") ||
-      rel.includes("\\") ||
-      rel.split("/").some((seg) => seg === "..")
-    ) {
-      throw new ValidationError(
-        `viewFromFile(${JSON.stringify(src.path)}) must be a relative POSIX path under the config directory (./views/deal/pipeline.tsx)`
-      );
-    }
-    if (!/\.tsx?$/.test(rel)) {
-      throw new ValidationError(
-        `viewFromFile(${JSON.stringify(rel)}) must point at a \`.tsx\` or \`.ts\` file`
-      );
-    }
-    const abs = resolve(baseDir, rel);
-    const relPath = relative(baseDir, abs);
-    if (
-      relPath === ".." ||
-      relPath.startsWith(`..${sep}`) ||
-      isAbsolute(relPath)
-    ) {
-      throw new ValidationError(
-        `viewFromFile(${JSON.stringify(rel)}) resolves outside the config directory (${abs})`
-      );
-    }
-    let sourceCode: string;
-    try {
-      sourceCode = readFileSync(abs, "utf-8");
-    } catch {
-      throw new ValidationError(
-        `viewFromFile(${JSON.stringify(rel)}) does not exist (resolved to ${abs})`
-      );
-    }
-    if (Buffer.byteLength(sourceCode, "utf8") > VIEW_SOURCE_MAX_BYTES) {
-      throw new ValidationError(
-        `viewFromFile(${JSON.stringify(rel)}) is over the ${VIEW_SOURCE_MAX_BYTES} byte source cap`
-      );
-    }
-    const bundled = await bundleViewFromFile(abs, baseDir);
-    sourceCode = bundled.sourceFiles.files[bundled.sourceFiles.entrypoint]!;
+    const { sourcePath } = resolveLocalSourceFile({
+      cwd,
+      label: `viewFromFile(${JSON.stringify(rel)})`,
+      example: 'viewFromFile("./views/deal/pipeline.tsx")',
+      rel,
+      extensions: [".tsx", ".ts"],
+      maxBytes: VIEW_SOURCE_MAX_BYTES,
+      sizeHint: "a view should be a page, not a vendored library",
+    });
+    const bundled = await bundleViewFromFile(sourcePath, baseDir);
+    const sourceCode =
+      bundled.sourceFiles.files[bundled.sourceFiles.entrypoint]!;
     const { key, name, description, attach, params, actions, resources } =
       bundled.definition;
     if (seen.has(key)) {
@@ -1143,7 +1062,6 @@ async function resolveViewSources(
     // same hash.
     views.push({
       key,
-      sourcePath: abs,
       sourceCode,
       contentHash: contentHash(
         sourceCode,
@@ -1175,61 +1093,58 @@ const ENTITY_RULES_MAX_BYTES = 32 * 1024;
 
 interface LocalSourceFile {
   cwd: string;
-  /** e.g. `Automation "daily-digest"` — names the owner in every error. */
-  owner: string;
-  /** The config field, e.g. `reaction` or `rules`. */
-  field: string;
-  /** A correct call to show when the path is missing or malformed. */
+  /** The config field or call that names the file; starts every error. */
+  label: string;
+  /** A correct call to show when the path is missing. */
   example: string;
   rel: string;
-  maxBytes: number;
+  /** Defaults to `.ts` only. */
+  extensions?: string[];
+  maxBytes?: number;
   /** Appended to the size error to say what a sane file looks like. */
-  sizeHint: string;
+  sizeHint?: string;
 }
 
 function assertSourceSize(
-  { owner, field, maxBytes, sizeHint }: LocalSourceFile,
+  { label, maxBytes, sizeHint }: LocalSourceFile,
   sourceCode: string
 ): void {
-  if (Buffer.byteLength(sourceCode, "utf8") > maxBytes) {
+  if (maxBytes && Buffer.byteLength(sourceCode, "utf8") > maxBytes) {
     throw new ValidationError(
-      `${owner} \`${field}\` exceeds the ${maxBytes}-byte cap — ${sizeHint}`
+      `${label} exceeds the ${maxBytes}-byte cap — ${sizeHint}`
     );
   }
 }
 
 /**
  * Resolve + read a local source file referenced from the config: relative POSIX
- * path under the config directory, ends in `.ts`, no `..` / absolute / backslash
- * segments, under a byte cap. Ships RAW source — the server compiles it.
- *
- * Shared by reaction scripts, entity-type write rules and policy files, which
- * need the same containment checks; only the wording differs.
+ * path under the config directory, an allowed extension, no `..` / absolute /
+ * backslash segments, under the caller's byte cap.
  */
 function resolveLocalSourceFile(args: LocalSourceFile): {
   sourcePath: string;
   sourceCode: string;
 } {
-  const { cwd, owner, field, example, rel } = args;
+  const { cwd, label, example, rel, extensions = [".ts"] } = args;
   const trimmed = rel.trim();
   if (!trimmed) {
     throw new ValidationError(
-      `${owner} \`${field}\` must be a path to a sibling .ts file (e.g. \`${example}\`)`
+      `${label} needs a path to a source file (e.g. \`${example}\`)`
     );
   }
   if (trimmed.startsWith("/") || trimmed.includes("\\")) {
     throw new ValidationError(
-      `${owner} \`${field}\` must be a relative POSIX path (./foo.ts) — absolute paths and backslashes are not allowed`
+      `${label} must be a relative POSIX path (./foo.ts) — absolute paths and backslashes are not allowed`
     );
   }
   if (trimmed.split("/").some((seg) => seg === "..")) {
     throw new ValidationError(
-      `${owner} \`${field}\` must not contain \`..\` segments — keep the file under the config directory`
+      `${label} must not contain \`..\` segments — keep the file under the config directory`
     );
   }
-  if (!trimmed.endsWith(".ts")) {
+  if (!extensions.some((extension) => trimmed.endsWith(extension))) {
     throw new ValidationError(
-      `${owner} \`${field}\` must end in \`.ts\` (got ${JSON.stringify(trimmed)})`
+      `${label} must end in ${extensions.map((extension) => `\`${extension}\``).join(" or ")} (got ${JSON.stringify(trimmed)})`
     );
   }
   const baseDir = resolve(cwd);
@@ -1245,7 +1160,7 @@ function resolveLocalSourceFile(args: LocalSourceFile): {
     isAbsolute(relPath)
   ) {
     throw new ValidationError(
-      `${owner} \`${field}\` resolves outside the config directory (${abs})`
+      `${label} resolves outside the config directory (${abs})`
     );
   }
   let sourceCode: string;
@@ -1253,7 +1168,7 @@ function resolveLocalSourceFile(args: LocalSourceFile): {
     sourceCode = readFileSync(abs, "utf-8");
   } catch {
     throw new ValidationError(
-      `${owner} \`${field}\` ${trimmed} does not exist (resolved to ${abs})`
+      `${label}: ${trimmed} does not exist (resolved to ${abs})`
     );
   }
   assertSourceSize(args, sourceCode);
@@ -1266,19 +1181,19 @@ function resolveLocalSourceFile(args: LocalSourceFile): {
  */
 async function resolveLocalSourceModule(
   args: LocalSourceFile
-): Promise<{ sourcePath: string; sourceCode: string }> {
+): Promise<{ sourceCode: string }> {
   const file = resolveLocalSourceFile(args);
   let merged: string | null;
   try {
     merged = await mergeSourceImports(file.sourcePath, args.cwd);
   } catch (error) {
     throw new ValidationError(
-      `${args.owner} \`${args.field}\` ${args.rel.trim()} could not be bundled: ${(error as Error).message}`
+      `${args.label} ${args.rel.trim()} could not be bundled: ${(error as Error).message}`
     );
   }
-  if (merged === null) return file;
+  if (merged === null) return { sourceCode: file.sourceCode };
   assertSourceSize(args, merged);
-  return { ...file, sourceCode: merged };
+  return { sourceCode: merged };
 }
 
 /** The server compiles the shipped source on receipt via `set_reaction_script`. */
@@ -1286,11 +1201,10 @@ function resolveReactionScript(
   cwd: string,
   automationSlug: string,
   rel: string
-): Promise<{ sourcePath: string; sourceCode: string }> {
+): Promise<{ sourceCode: string }> {
   return resolveLocalSourceModule({
     cwd,
-    owner: `Automation ${JSON.stringify(automationSlug)}`,
-    field: "reaction",
+    label: `Automation ${JSON.stringify(automationSlug)} \`reaction\``,
     example: 'reactionFromFile("./reactions/foo.reaction.ts")',
     rel,
     maxBytes: REACTION_SCRIPT_MAX_BYTES,
@@ -1311,11 +1225,10 @@ function resolveEntityRules(
   cwd: string,
   entityTypeKey: string,
   rel: string
-): Promise<{ sourcePath: string; sourceCode: string }> {
+): Promise<{ sourceCode: string }> {
   return resolveLocalSourceModule({
     cwd,
-    owner: `Entity type ${JSON.stringify(entityTypeKey)}`,
-    field: "rules",
+    label: `Entity type ${JSON.stringify(entityTypeKey)} \`rules\``,
     example: 'rulesFromFile("./rules/invoice.ts")',
     rel,
     maxBytes: ENTITY_RULES_MAX_BYTES,
@@ -1340,8 +1253,7 @@ export function resolvePolicySources(
     if (policy.sourcePath === undefined) return policy;
     const { sourceCode } = resolveLocalSourceFile({
       cwd,
-      owner: `Policy ${JSON.stringify(policy.key)}`,
-      field: policy.collection === "usage_limits" ? "source" : "when.code",
+      label: `Policy ${JSON.stringify(policy.key)} \`${policy.collection === "usage_limits" ? "source" : "when.code"}\``,
       example: 'policyFromFile("./policies/bulk-exports.ts")',
       rel: policy.sourcePath,
       maxBytes: POLICY_SOURCE_MAX_BYTES,
@@ -1422,7 +1334,7 @@ export async function loadProjectConfig(
  */
 export async function loadDesiredStateFromConfig(
   opts: LoadDesiredStateOptions
-): Promise<{ state: DesiredState; configPath: string; warnings: string[] }> {
+): Promise<{ state: DesiredState; configPath: string }> {
   checkProjectDeps(opts.cwd);
   const env = opts.env ?? process.env;
   const { project: typedProject, configPath } = await loadProjectConfig(
@@ -1433,7 +1345,6 @@ export async function loadDesiredStateFromConfig(
   // Agent artifacts: SOUL/IDENTITY/USER.md (convention, from the agent dir).
   // The mapper stays pure (no file IO); we read the files here and merge them in.
   // Skills declared on an agent resolve here too and become library skills.
-  const warnings: string[] = [];
   const declaredSkills = await Promise.all(
     typedProject.agents.map(async (agent, i) => {
       const settings = state.agents[i]?.settings;
@@ -1532,6 +1443,5 @@ export async function loadDesiredStateFromConfig(
       )
     );
   }
-  // Surface load-time warnings to `lobu apply` (which prints them).
-  return { state, configPath, warnings };
+  return { state, configPath };
 }

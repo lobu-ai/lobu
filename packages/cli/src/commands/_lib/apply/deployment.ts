@@ -96,6 +96,10 @@ export function redactDesiredState(
     })),
     connectors: {
       ...state.connectors,
+      // Absolute paths differ per checkout and name the author's directories.
+      definitions: state.connectors.definitions.map(
+        ({ sourcePath: _sourcePath, sourceRoot: _sourceRoot, ...def }) => def
+      ),
       authProfiles: state.connectors.authProfiles.map((profile) => ({
         ...(profile as unknown as Record<string, unknown>),
         credentials: REDACTED_SENTINEL,
@@ -403,7 +407,6 @@ export function buildDeploymentManifest(
         definitions: definitions.map(
           ({
             sourceCode: _sourceCode,
-            sourceRoot: _sourceRoot,
             compiledArtifact: _compiledArtifact,
             ...def
           }) => def

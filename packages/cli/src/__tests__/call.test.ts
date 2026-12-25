@@ -142,7 +142,6 @@ describe("callCommand", () => {
       session: {
         mcpUrl: "https://example.test/mcp/acme",
         org: "acme",
-        tokenType: "Bearer",
       },
     });
   }
@@ -631,7 +630,7 @@ describe("runtime MCP credential (LOBU_API_TOKEN + LOBU_MEMORY_URL)", () => {
     spyOn(memoryAuth, "getUsableToken").mockResolvedValue({
       token: "runtime-worker-token",
       contextName: "default",
-      session: { mcpUrl: RUNTIME_URL, tokenType: "Bearer" },
+      session: { mcpUrl: RUNTIME_URL },
     });
     const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
     const fetchMock = mock(async (url: string, init?: RequestInit) => {
