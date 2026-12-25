@@ -218,13 +218,15 @@ describe('operation policy at durable dispatch', () => {
     };
     const label=(id:string)=>labels.find(l=>budget(l)===id) ?? id;
     const counters=async()=>(await sql<{key:string;count:number;window_started_at:Date;expires_at:Date}>
-      `SELECT key,count,window_started_at,expires_at FROM rate_limits WHERE key LIKE ${'operation-quota:%'+organizationId+'%'} ORDER BY key COLLATE "C"`)
+      `SELECT key,count,window_started_at,expires_at FROM rate_limits WHERE key LIKE ${'operation-quota:%'+organizationId+'%'}`)
       .map(row=>{
         const [version,org,id,scope,metric]=JSON.parse(row.key.slice('operation-quota:'.length));
         expect([version,org]).toEqual([1,organizationId]);
         return {counter:[label(id),scope==='pooled'?'pooled':scope===c1?'c1':scope===c2?'c2':scope,metric].join(':'),count:row.count,
           seconds:(+new Date(row.expires_at)-+new Date(row.window_started_at))/1000,expires_at:new Date(row.expires_at).toISOString()};
-      });
+      })
+      // Keys hold connection ids as text, whose order changes when an id gains a digit.
+      .sort((a,b)=>labels.findIndex(l=>a.counter.startsWith(l))-labels.findIndex(l=>b.counter.startsWith(l)) || (a.counter<b.counter ? -1 : 1));
     await claim('perform c1','perform',c1);
     await claim('perform c1, per-connection full','perform',c1);
     await claim('perform c2','perform',c2);
