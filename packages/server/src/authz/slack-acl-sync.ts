@@ -42,13 +42,14 @@ import { orgContext } from '../lobu/stores/org-context.js';
 import {
   type SlackChannelInput,
   slackAclSource,
+  slackChannelKey,
   slackChannelsToResources,
 } from '@lobu/connectors/slack-identity';
 import {
   clearConnectionAclError,
   markConnectionAclFailed,
 } from './acl-observability.js';
-import { buildAccessGraph, markAclFresh } from './access-graph.js';
+import { buildAccessGraph, listGrantedResourceKeys, markAclFresh } from './access-graph.js';
 import { bumpAclGeneration, captureAclSyncFence } from './acl-generation.js';
 import { withAclConnectionSyncLock } from './acl-sync-lock.js';
 
@@ -242,7 +243,26 @@ async function syncSlackConnectionAclLocked(
    * revocation had already contradicted for an earlier one.
    */
   const syncFence = await captureAclSyncFence(organizationId, sql);
+  const graph = {
+    organizationId,
+    connectionId,
+    connectorKey: slackAclSource.key,
+    resourceNamespace: slackAclSource.resourceNamespace,
+    memberIdentities: slackAclSource.memberIdentities,
+    syncFence,
+    // The stamp is connection-wide; each build below covers part of it.
+    markFresh: false,
+  };
   try {
+    // A channel that is no longer bound is not visited below, and may be the
+    // last one of its workspace. Omitting it would leave its old grants live
+    // while the stamp keeps blessing them, so retract its audience.
+    const boundKeys = new Set(
+      [...byTeam].flatMap(([teamId, ids]) => ids.map((id) => slackChannelKey(teamId, id))),
+    );
+    const retired = (await listGrantedResourceKeys(graph)).filter((key) => !boundKeys.has(key));
+    await buildAccessGraph({ ...graph, resources: retired.map((key) => ({ key, members: [] })) });
+
     for (const [teamId, channelIds] of byTeam) {
       const identity = await deps.resolveBotIdentity({ organizationId, teamId, connectionId });
       if (!identity) {
@@ -319,15 +339,8 @@ async function syncSlackConnectionAclLocked(
         channels.push({ channelId, name, isPrivate, memberSlackUserIds });
       }
       await buildAccessGraph({
-        organizationId,
-        connectionId,
-        connectorKey: slackAclSource.key,
-        resourceNamespace: slackAclSource.resourceNamespace,
-        memberIdentities: slackAclSource.memberIdentities,
+        ...graph,
         resources: slackChannelsToResources(teamId, channels),
-        syncFence,
-        // The stamp is connection-wide; this loop is per-workspace. See below.
-        markFresh: false,
       });
       teamsSynced += 1;
       channelsSynced += channels.length;

@@ -24,6 +24,8 @@ import {
 	slackChannelsToResources,
 } from "@lobu/connectors/slack-identity";
 import { buildAccessGraph } from "../../../authz/access-graph";
+import { querySql } from "../../../tools/admin/query_sql";
+import type { ToolContext } from "../../../tools/registry";
 import { gatherLocalRecall, type RecallContext, search } from "../../../tools/search";
 import { clearEntityLinkRulesCache } from "../../../utils/entity-link-upsert";
 import { ensureMemberEntity } from "../../../utils/member-entity";
@@ -73,22 +75,24 @@ async function bindChannel(opts: {
   agentId: string;
   channelId: string;
   text: string;
+  teamId?: string;
 }): Promise<void> {
   const sql = getTestDb();
+  const teamId = opts.teamId ?? TEAM;
   await createTestAutomationSubscription({
     organizationId: opts.orgId,
     agentId: opts.agentId,
     connectionSlug: `agentconn-${CONN}`,
     platform: "slack",
     channelId: opts.channelId,
-    teamId: TEAM,
+    teamId,
   });
   await sql`
     INSERT INTO channel_messages (
-      organization_id, connection_id, platform, channel_id,
+      organization_id, connection_id, platform, channel_id, team_id,
       platform_message_id, author_name, is_bot, text, occurred_at
     ) VALUES (
-      ${opts.orgId}, ${CONN}, 'slack', ${opts.channelId},
+      ${opts.orgId}, ${CONN}, 'slack', ${opts.channelId}, ${teamId},
       ${`${opts.channelId}-0`}, 'Alice', false, ${opts.text}, NOW()
     )
   `;
@@ -940,6 +944,69 @@ describe("slack channel visibility gate (e2e via search_memory)", () => {
 		expect(recalled2).toContain("C01ENG"); // still readable → still recalled
 		expect(recalled2).not.toContain("C01SEC"); // kicked → recall revoked
   });
+
+	it("retracts membership for channels that are no longer bound, in every workspace", async () => {
+		const { org, alice, agent } = await setupWorkspace();
+		const sql = getTestDb();
+		await bindChannel({
+			orgId: org.id,
+			agentId: agent.agentId,
+			channelId: "C02OPS",
+			teamId: "T02SIBLING",
+			text: "Sibling workspace: the quarterly revenue is late",
+		});
+		const sync = () =>
+			syncSlackConnectionAcl(
+				{
+					slackWeb: {
+						conversationMembers: async (team) => [team === TEAM ? "U01ALICE" : "U02ALICE"],
+						conversationInfo: async (_t, channelId) => ({ name: `name-${channelId}`, isPrivate: false }),
+					},
+					resolveBotIdentity: async ({ teamId }) => ({ token: teamId, botUserId: null }),
+				},
+				{ connectionId: CONN, organizationId: org.id },
+			);
+		await sql`
+			INSERT INTO entity_identities (organization_id, entity_id, namespace, identifier, source_connector)
+			SELECT organization_id, entity_id, 'slack_user_id', 'T02SIBLING:U02ALICE', 'connector:slack'
+			FROM entity_identities
+			WHERE organization_id = ${org.id} AND namespace = 'auth_user_id' AND identifier = ${alice.id}
+		`;
+		// Search recall already hides an unbound channel, so read the stored
+		// transcript through the seam that relies on the membership edge alone.
+		const readable = async () => {
+			const result = await querySql(
+				{ sql: "SELECT channel_id FROM channel_messages ORDER BY channel_id" },
+				{} as never,
+				{
+					organizationId: org.id, userId: alice.id, memberRole: "owner", agentId: null,
+					tokenType: "oauth", isAuthenticated: true, scopedToOrg: true,
+					allowCrossOrg: false, scopes: ["mcp:read"],
+				} as ToolContext,
+			);
+			return result.rows.map((row) => row.channel_id);
+		};
+
+		expect((await sync()).ok).toBe(true);
+		expect(await readable()).toEqual(["C01ENG", "C01SEC", "C02OPS"]);
+
+		await sql`
+			UPDATE automations SET status = 'archived'
+			WHERE organization_id = ${org.id}
+			  AND triggers->0->'match'->>'channel_id' IN ('C01SEC', 'C02OPS')
+		`;
+		expect((await sync()).ok).toBe(true);
+		expect(await readable()).toEqual(["C01ENG"]);
+
+		// Retiring a channel retracts access only; it must not rename the channel.
+		const names = await sql<{ name: string }>`
+			SELECT e.name FROM entities e
+			JOIN entity_identities ei ON ei.entity_id = e.id
+			WHERE e.organization_id = ${org.id} AND ei.namespace = 'slack_channel_id' AND e.deleted_at IS NULL
+			ORDER BY e.name
+		`;
+		expect(names.map((row) => row.name)).toEqual(["name-C01ENG", "name-C01SEC", "name-C02OPS"]);
+	});
 
 	it("still FAILS CLOSED on a systemic Slack error (not a stale-channel error)", async () => {
     const { org } = await setupWorkspace();

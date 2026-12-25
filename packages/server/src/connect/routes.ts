@@ -305,9 +305,11 @@ connectRoutes.get('/:token', async (c, next) => {
   // Fetch connector info for display
   const sql = getDb();
   const connectorRows = await sql`
-    SELECT name, description, auth_schema
+    SELECT name, description
     FROM connector_definitions
-    WHERE key = ${tokenRow.connector_key} AND status = 'active'
+    WHERE key = ${tokenRow.connector_key}
+      AND status = 'active'
+      AND organization_id = ${tokenRow.organization_id}
     LIMIT 1
   `;
 
@@ -315,7 +317,6 @@ connectRoutes.get('/:token', async (c, next) => {
     | {
         name: string;
         description: string | null;
-        auth_schema: Record<string, unknown> | null;
       }
     | undefined;
 
@@ -1011,7 +1012,11 @@ async function handleOAuthCallback(
   let displayNameOverride: string | null = null;
   if (userInfo?.name) {
     const [row] = await sql`
-      SELECT name FROM connector_definitions WHERE key = ${tokenRow.connector_key} LIMIT 1
+      SELECT name FROM connector_definitions
+      WHERE key = ${tokenRow.connector_key}
+        AND status = 'active'
+        AND organization_id = ${tokenRow.organization_id}
+      LIMIT 1
     `;
     const connectorName = (row as { name: string } | undefined)?.name ?? tokenRow.connector_key;
     displayNameOverride = `${connectorName} (${userInfo.name})`;
