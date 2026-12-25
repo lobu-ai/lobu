@@ -105,7 +105,7 @@ export class GitFileSource implements FileSystemSource {
       });
     } else {
       // Existing repo — fetch the same branch shallow.
-      await git.fetch({
+      const { fetchHead } = await git.fetch({
         fs: nodeFs,
         http,
         dir,
@@ -114,11 +114,12 @@ export class GitFileSource implements FileSystemSource {
         depth: 1,
         tags: false,
       });
-      // Move HEAD/working tree to the fetched tip.
+      // Check out the fetched commit itself: a fetch moves only the
+      // remote-tracking ref, so the local branch still names the first clone.
       await git.checkout({
         fs: nodeFs,
         dir,
-        ref: this.#parsed.ref,
+        ref: fetchHead ?? this.#parsed.ref,
         force: true,
       });
     }

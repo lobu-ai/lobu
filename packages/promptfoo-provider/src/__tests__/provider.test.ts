@@ -167,6 +167,18 @@ describe("LobuProvider tool_use SSE handling", () => {
     ]);
     expect(result.metadata.retrievedContext).toBeUndefined();
   });
+
+  test("reports a stream that closes before the turn completes as an error", async () => {
+    globalThis.fetch = createFetchStub([
+      sseEvent("output", { content: "half an ans", messageId: "msg-1" }),
+    ]) as any;
+
+    const provider = new LobuProvider({
+      config: { agent: "test-agent", gateway: "http://gateway", token: "tok" },
+    });
+    const result = await provider.callApi("hi");
+    expect(result.error).toMatch(/closed before/);
+  });
 });
 
 // Each test installs its own fetch mock that records every request and returns

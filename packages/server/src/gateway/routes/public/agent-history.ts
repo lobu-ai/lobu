@@ -233,6 +233,12 @@ function isSafeAgentId(id: string): boolean {
 	return SAFE_AGENT_ID.test(id);
 }
 
+/** The `limit` query parameter; the default unless it is a whole number above zero. */
+function pageLimit(c: Context, fallback: number, max: number): number {
+	const limit = Number(c.req.query("limit"));
+	return Number.isInteger(limit) && limit > 0 ? Math.min(limit, max) : fallback;
+}
+
 function isSafeThreadId(id: string): boolean {
 	return SAFE_THREAD_ID.test(id);
 }
@@ -624,7 +630,7 @@ export function createAgentHistoryRoutes(deps: {
 		}
 
 		const cursor = c.req.query("cursor") || "";
-		const limit = Math.min(parseInt(c.req.query("limit") || "200", 10), 200);
+		const limit = pageLimit(c, 200, 200);
 
 		const data = await readThreadMessages({
 			agentId: scope.agentId,
@@ -792,7 +798,7 @@ export function createAgentHistoryRoutes(deps: {
 		}
 
 		const cursor = c.req.query("cursor") || "";
-		const limit = Math.min(parseInt(c.req.query("limit") || "200", 10), 200);
+		const limit = pageLimit(c, 200, 200);
 
 		const data = await readConversationMessages({
 			agentId: scope.agentId,
@@ -838,7 +844,7 @@ export function createAgentHistoryRoutes(deps: {
 		if (!Number.isFinite(automationId)) {
 			return errorResponse(c, "Invalid automation id", 400);
 		}
-		const limit = Math.min(parseInt(c.req.query("limit") || "20", 10), 50);
+		const limit = pageLimit(c, 20, 50);
 		const runIdRaw = c.req.query("run_id");
 		const runId =
 			runIdRaw != null && runIdRaw !== "" ? Number(runIdRaw) : undefined;
@@ -909,7 +915,7 @@ export function createAgentHistoryRoutes(deps: {
 		}
 
 		const cursor = c.req.query("cursor") || "";
-		const limit = Math.min(parseInt(c.req.query("limit") || "50", 10), 200);
+		const limit = pageLimit(c, 50, 200);
 
 		const result = await readTranscript(scope.agentId, (resolved) =>
 			readSessionMessages(resolved, cursor, limit, scope.organizationId)
