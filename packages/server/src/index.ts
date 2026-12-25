@@ -795,9 +795,9 @@ app.use("/api/workers/*", async (c, next) => {
 				);
 			}
 			// User-scoped workers can only hit the endpoints needed to run a job
-			// end-to-end. Auth-artifact / embeddings / repair-thread endpoints are
-			// for server-side fleets and would leak across orgs without per-handler
-			// scoping (which we haven't added). Block them at the door.
+			// end-to-end. Embeddings / repair-thread endpoints are for server-side
+			// fleets and would leak across orgs without per-handler scoping (which
+			// we haven't added). Block them at the door.
 			const allowedPathsForUserWorker = new Set([
 				"/api/workers/poll",
 				"/api/workers/activate-page",
@@ -810,6 +810,13 @@ app.use("/api/workers/*", async (c, next) => {
 				// it claimed. Required for chrome-extension action tools to
 				// return their observation back to the gateway.
 				"/api/workers/complete-action",
+				// Sign-in runs (run_type='auth'): /poll hands a device the sign-in
+				// its own user started for a connector that runs on it. Each handler
+				// goes through authorizeRunForWorker, which admits only the
+				// device that claimed the run.
+				"/api/workers/emit-auth-artifact",
+				"/api/workers/poll-auth-signal",
+				"/api/workers/complete-auth",
 			]);
 			const requestPath = new URL(c.req.url).pathname;
 			// /api/workers/me/runs/<runId>/complete-automation — device-side Automation

@@ -25,7 +25,7 @@
  * seams' two-step flow.
  */
 import { compileResourceVisibility } from './resource-visibility';
-import { type EntityReadRestrictions, linkedEventReadPolicySql } from './entity-read-policy';
+import { type EntityReadRestrictions, linkedEventReadPolicySql, proposedChangeReadPolicySql } from './entity-read-policy';
 import type { AuthzScope } from './scope';
 import { aclConnectionIdSql } from './acl-observability';
 
@@ -166,6 +166,17 @@ export function compileSourceEventVisibility(
   const resource = compileResourceVisibility(scope, params.length + 1, tableAlias);
   params.push(...resource.params);
   return inlineSqlParams(`AND ${readBlocks} ${connection.sql} ${resource.sql}`, params);
+}
+
+/**
+ * {@link proposedChangeReadPolicySql} on a `runs` alias as plain SQL. It decides the
+ * content of the change only: the run stays listed, because an agent follows the
+ * status of its own proposal by run id.
+ */
+export function compileProposedChangeVisibility(runAlias: string, restrictions: EntityReadRestrictions): string {
+  const params: unknown[] = [];
+  const readable = proposedChangeReadPolicySql(restrictions, runAlias, params);
+  return inlineSqlParams(readable, params);
 }
 
 /**

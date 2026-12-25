@@ -2,13 +2,17 @@ import { serve } from '@hono/node-server';
 import { createIsolateConnectorCompiler } from '@lobu/connector-worker/compile';
 import { executeRun, WorkerClient } from '@lobu/connector-worker/daemon';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { intervals } from '../../../config/intervals';
+import { reapStaleRuns } from '../../../scheduled/check-stalled-executions';
+import { ensurePersonalOrganization } from '../../../auth/personal-org-provisioning';
+import { PersonalAccessTokenService } from '../../../auth/tokens';
 import { feedBackoff } from '../../../connectors/feed-backoff';
 import { app, type Env } from '../../../index';
 import { createAuthProfile, type AuthProfileKind } from '../../../utils/auth-profiles';
 import { createConnectToken } from '../../../utils/connect-tokens';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createTestConnection, createTestConnectorDefinition, createTestPAT, createTestSession, seedOwnerContext } from '../../setup/test-fixtures';
+import { addUserToOrganization, createTestConnection, createTestConnectorDefinition, createTestPAT, createTestSession, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
 
 const KEY = 'synthetic.auth-refresh';
 const WORKER = 'synthetic-auth-refresh-worker';
@@ -447,6 +451,29 @@ describe('worker reports survive a gateway restart over HTTP', () => {
     expect(await signInResult(s, runId)).toMatchObject(signedIn);
   }, 30_000);
 
+  it('ends a sign-in that was closed while it waited for the user', async () => {
+    const s = await seed('interactive');
+    const { runId, job } = await signIn(s);
+    const sql = getTestDb();
+    await sql`UPDATE runs SET auth_signal = NULL WHERE id = ${runId}`;
+    let polls = 0;
+    gateway = async (request, next) => {
+      const response = await next();
+      if (request.url.endsWith('/poll-auth-signal') && ++polls === 1) {
+        await sql`UPDATE runs SET status = 'timeout', error_message = 'worker_heartbeat_lost' WHERE id = ${runId}`;
+      }
+      return response;
+    };
+    const client = new WorkerClient({ apiUrl: baseUrl, workerId: WORKER, authToken: TOKEN, capabilities: {} });
+
+    const result = await executeRun(client, job, {}, {});
+
+    expect(polls).toBe(2);
+    expect(result.error).toContain('Run is not in progress');
+    expect(await signInResult(s, runId)).toMatchObject({
+      run: { status: 'timeout', error_message: 'worker_heartbeat_lost' }, profile: { status: 'pending_auth' } });
+  }, 30_000);
+
   it('accepts a device sync whose first report was stored but never answered', async () => {
     const s = await seed();
     const sql = getTestDb();
@@ -497,4 +524,211 @@ describe('worker reports survive a gateway restart over HTTP', () => {
     const [run] = await getTestDb()`SELECT status, error_message FROM runs WHERE id = ${runId}`;
     expect(run).toEqual({ status: 'completed', error_message: null });
   }, 30_000);
+});
+
+describe('a device signs in the connector it runs, over HTTP', () => {
+  const DEVICE = 'synthetic-sign-in-device';
+  const ENDPOINTS = ['poll-auth-signal', 'emit-auth-artifact', 'complete-auth'] as const;
+  type Credential = { token: string };
+
+  const deviceClient = (credential: Credential, workerId = DEVICE) => new WorkerClient({ apiUrl: baseUrl,
+    workerId, authToken: credential.token, platform: 'headless', capabilities: { 'os.shell': true } });
+  const deviceToken = (userId: string, organizationId: string) =>
+    createTestPAT(userId, organizationId, { scope: 'device_worker:run' });
+
+  /** A personal workspace whose owner connects a connector that runs on their device and asks for a code. */
+  async function connectOnDevice() {
+    const sql = getTestDb();
+    const user = await createTestUser({ email: 'device-owner@test.example.com' });
+    const { organizationId, slug } = await ensurePersonalOrganization(user);
+    const token = await deviceToken(user.id, organizationId);
+    const client = deviceClient(token);
+    expect((await client.poll(1)).run_id).toBeUndefined();
+    const [device] = await sql`SELECT id FROM device_workers WHERE worker_id = ${DEVICE}`;
+    const { cookieHeader } = await createTestSession(user.id);
+    const manage = async (body: Record<string, unknown>) => {
+      const response = await post(`/api/${slug}/manage_connections`, body, cookieHeader);
+      const result = await response.json();
+      expect(response.status, JSON.stringify(result)).toBe(200);
+      expect(result.error).toBeUndefined();
+      return result;
+    };
+    await manage({ action: 'install_connector', source_code: `
+      import { ConnectorRuntime } from '@lobu/connector-sdk';
+      export default class SyntheticDeviceSignIn extends ConnectorRuntime {
+        definition = { key: '${KEY}', name: 'Synthetic device sign-in', version: '1.0.0',
+          requiredCapability: 'os.shell', authSchema: { methods: [{ type: 'interactive' }] },
+          feeds: { healthy: { key: 'healthy', name: 'Healthy', sync: async () => ({ status: 'complete' }) } } };
+        async authenticate(ctx) {
+          await ctx.emit({ type: 'status', message: 'Enter the code' });
+          const signal = await ctx.awaitSignal('code', { timeoutMs: 20000 });
+          return { credentials: { session: signal.code }, metadata: { account: 'synthetic' } };
+        }
+      }
+    ` });
+    await manage({ action: 'create', connector_key: KEY, device_worker_id: device.id });
+    const [run] = await sql`SELECT id, auth_profile_id FROM runs WHERE run_type = 'auth'`;
+    const runId = Number(run.id);
+    const sendCode = async () => {
+      const sent = await post(`/api/auth-runs/${runId}/signal`,
+        { name: 'code', payload: { code: 'synthetic-code' } }, cookieHeader);
+      expect(sent.status, await sent.text()).toBe(200);
+    };
+    /** Everything a sign-in caller could read, spend or write. */
+    const state = async () => ({
+      run: (await sql`SELECT status, claimed_by, auth_signal, checkpoint, error_message FROM runs WHERE id = ${runId}`)[0],
+      profile: (await sql`SELECT status, auth_data FROM auth_profiles WHERE id = ${run.auth_profile_id}`)[0],
+    });
+    return { user, organizationId, token, client, runId, cookieHeader, sendCode, state };
+  }
+
+  /** Each endpoint's answer to one caller, none of which may give the code away. */
+  async function attempt(credential: Credential, runId: number, workerId?: string, endpoints: readonly string[] = ENDPOINTS) {
+    const answers: number[] = [];
+    for (const endpoint of endpoints) {
+      const response = await fetch(`${baseUrl}/api/workers/${endpoint}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${credential.token}` },
+        body: JSON.stringify({ run_id: runId, worker_id: workerId, signal_name: 'code',
+          artifact: { type: 'status', message: 'forged' }, status: 'success', credentials: { session: 'forged' } }),
+      });
+      expect(await response.text()).not.toContain('synthetic-code');
+      answers.push(response.status);
+    }
+    return answers;
+  }
+
+  it('claims the sign-in, shows its prompt, reads the code and stores the credentials', async () => {
+    const s = await connectOnDevice();
+    const job = await s.client.poll(1);
+    expect(job).toMatchObject({ run_id: s.runId, run_type: 'auth' });
+    await s.sendCode();
+
+    await executeRun(s.client, job, {}, {});
+
+    const shown = await fetch(`${baseUrl}/api/auth-runs/${s.runId}`, { headers: { cookie: s.cookieHeader } });
+    expect(await shown.json()).toMatchObject({ status: 'completed', error_message: null,
+      artifact: { type: 'status', message: 'Enter the code' } });
+    expect(await s.state()).toMatchObject({ run: { auth_signal: null },
+      profile: { status: 'active', auth_data: { session: 'synthetic-code' } } });
+  }, 30_000);
+
+  it('refuses every caller but the device that claimed the sign-in', async () => {
+    const s = await connectOnDevice();
+    // Not claimed yet, by anyone.
+    expect(await attempt(s.token, s.runId, DEVICE)).toEqual([409, 409, 409]);
+    expect(await s.client.poll(1)).toMatchObject({ run_id: s.runId });
+    await s.sendCode();
+    const before = await s.state();
+
+    // The owner's other device, under its own name and with a token bound to it.
+    expect((await deviceClient(s.token, 'other-device').poll(1)).run_id).toBeUndefined();
+    expect(await attempt(s.token, s.runId, 'other-device')).toEqual([403, 403, 403]);
+    const bound = await new PersonalAccessTokenService(getTestDb()).create(s.user.id, s.organizationId, 'Bound',
+      { scope: 'device_worker:run', workerId: 'other-device' });
+    expect(await attempt(bound, s.runId, DEVICE)).toEqual([403, 403, 403]);
+    expect(await attempt(s.token, s.runId)).toEqual([400, 400, 400]);
+
+    // A colleague in the same workspace, who knows the run and names the
+    // claiming worker, also after registering a device under that name.
+    const colleague = await createTestUser({ email: 'colleague@test.example.com' });
+    await addUserToOrganization(colleague.id, s.organizationId, 'admin');
+    const colleagueToken = await deviceToken(colleague.id, s.organizationId);
+    expect(await attempt(colleagueToken, s.runId, DEVICE)).toEqual([403, 403, 403]);
+    expect((await deviceClient(colleagueToken).poll(1)).run_id).toBeUndefined();
+    expect(await attempt(colleagueToken, s.runId, DEVICE)).toEqual([403, 403, 403]);
+    expect(await attempt(colleagueToken, s.runId, DEVICE, ['heartbeat', 'complete'])).toEqual([403, 403]);
+
+    // Someone from another workspace.
+    const outsider = await seedOwnerContext();
+    expect(await attempt(await deviceToken(outsider.user.id, outsider.org.id), s.runId, DEVICE))
+      .toEqual([403, 403, 403]);
+
+    // A token that is not a device grant.
+    expect(await attempt(await createTestPAT(s.user.id, s.organizationId), s.runId, DEVICE))
+      .toEqual([403, 403, 403]);
+
+    expect(await s.state()).toEqual(before);
+  });
+
+  it('refuses the device once it lost the sign-in or it ended', async () => {
+    const s = await connectOnDevice();
+    const sql = getTestDb();
+    await s.client.poll(1);
+    await s.sendCode();
+    // A fleet worker took it over; the column naming the last device stays.
+    await sql`UPDATE runs SET claimed_by = ${WORKER} WHERE id = ${s.runId}`;
+    let before = await s.state();
+    expect(await attempt(s.token, s.runId, DEVICE)).toEqual([403, 403, 403]);
+    expect(await attempt(s.token, s.runId, WORKER)).toEqual([403, 403, 403]);
+    expect(await s.state()).toEqual(before);
+
+    for (const status of ['completed', 'failed', 'cancelled', 'timeout']) {
+      await sql`UPDATE runs SET claimed_by = ${DEVICE}, status = ${status} WHERE id = ${s.runId}`;
+      before = await s.state();
+      expect(await attempt(s.token, s.runId, DEVICE), status).toEqual([409, 409, 409]);
+      expect(await s.state()).toEqual(before);
+    }
+  });
+
+  it('does not let a device end other work through the sign-in endpoints', async () => {
+    const s = await connectOnDevice();
+    await s.client.poll(1);
+    const sql = getTestDb();
+    await sql`UPDATE runs SET run_type = 'sync' WHERE id = ${s.runId}`;
+    const before = await s.state();
+    expect(await attempt(s.token, s.runId, DEVICE)).toEqual([403, 403, 403]);
+    expect(await s.state()).toEqual(before);
+  });
+
+  it("does not hand a person's sign-in to a colleague's device", async () => {
+    const s = await connectOnDevice();
+    const colleague = await createTestUser({ email: 'colleague@test.example.com' });
+    await addUserToOrganization(colleague.id, s.organizationId, 'admin');
+    const colleagueDevice = deviceClient(await deviceToken(colleague.id, s.organizationId), 'colleague-device');
+    expect((await colleagueDevice.poll(1)).run_id).toBeUndefined();
+    expect(await s.client.poll(1)).toMatchObject({ run_id: s.runId });
+  });
+
+  it('times out a sign-in that no device of its starter takes', async () => {
+    const s = await connectOnDevice();
+    const sql = getTestDb();
+    const age = async (seconds: number) => {
+      await sql`UPDATE runs SET created_at = now() - make_interval(secs => ${seconds}) WHERE id = ${s.runId}`;
+      await reapStaleRuns();
+      return (await s.state()).run;
+    };
+    expect(await age(intervals.runsReaperStaleAfterSeconds - 10)).toMatchObject({ status: 'pending' });
+    expect(await age(intervals.runsReaperStaleAfterSeconds + 10))
+      .toMatchObject({ status: 'timeout', error_message: 'worker_claim_timeout' });
+  });
+
+  it('serves the fleet worker that holds a sign-in and no fleet worker that lost it', async () => {
+    const s = await seed('interactive');
+    const runId = await runningRun(s, 'auth');
+    const sql = getTestDb();
+    await sql`UPDATE runs SET auth_signal = ${sql.json({ name: 'code', payload: { code: 'synthetic-code' } })} WHERE id = ${runId}`;
+    const read = () => sql`SELECT status, auth_signal, checkpoint FROM runs WHERE id = ${runId}`;
+    const before = await read();
+
+    const stale = { run_id: runId, worker_id: 'stale-worker' };
+    const artifact = { type: 'status', message: 'Enter the code' };
+    expect((await post('/api/workers/emit-auth-artifact', { ...stale, artifact })).status).toBe(409);
+    const refused = await post('/api/workers/poll-auth-signal', { ...stale, signal_name: 'code' });
+    expect([refused.status, await refused.json()]).toEqual([409, { error: 'Run is not in progress' }]);
+    expect(await read()).toEqual(before);
+
+    const held = { run_id: runId, worker_id: WORKER };
+    expect((await post('/api/workers/emit-auth-artifact', { ...held, artifact })).status).toBe(200);
+    const polls = [];
+    for (const signal_name of ['other', 'code', 'code']) {
+      const response = await post('/api/workers/poll-auth-signal', { ...held, signal_name });
+      expect(response.status).toBe(200);
+      polls.push(await response.json());
+    }
+    expect(polls).toEqual([{}, { signal: { code: 'synthetic-code' } }, {}]);
+    const done = await post('/api/workers/complete-auth', { ...held, status: 'success', credentials: { session: 'synthetic' } });
+    expect(await done.json()).toEqual({ success: true });
+    expect(await read()).toMatchObject([{ status: 'completed', checkpoint: { artifact } }]);
+  });
 });

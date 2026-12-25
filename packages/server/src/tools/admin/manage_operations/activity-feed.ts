@@ -8,7 +8,8 @@
 
 import type { NotificationDelivery } from "@lobu/core/contracts/tools/manage-operations";
 import { AGENT_ERRORS } from "@lobu/core";
-import { compileRunConnectionVisibility } from "../../../authz/connection-visibility";
+import { compileProposedChangeVisibility, compileRunConnectionVisibility } from "../../../authz/connection-visibility";
+import type { EntityReadRestrictions } from "../../../authz/entity-read-policy";
 import { authzScopeFromToolContext } from "../../../authz/scope";
 import { getDb, pgTextArray } from "../../../db/client";
 import { runErrorCode } from "../../../runs/run-outcome";
@@ -553,6 +554,8 @@ export async function listOrgActivity(opts: {
 	userId: string | null;
 	/** An Automation script's read principal (`ToolContext.automationReadPrincipalId`). */
 	automationReadPrincipalId?: string | null;
+	/** The record read blocks of the agent or Automation reading; none for a person. */
+	restrictions?: EntityReadRestrictions;
 	ownerSlug: string;
 	limit?: number;
 	includeNotifications?: boolean;
@@ -583,6 +586,7 @@ export async function listOrgActivity(opts: {
 			const { notifications } = await listNotifications({
 				organizationId: opts.organizationId,
 				userId: opts.userId,
+				restrictions: opts.restrictions,
 				// Match the run window (60) so notifications can survive the
 				// merge into the final chronological slice even at limit: 50.
 				limit: 60,
@@ -607,6 +611,8 @@ export async function listOrgActivity(opts: {
 			const agentFilter = opts.agentId
 				? sql`AND w.managed_agent_id = ${opts.agentId}`
 				: sql``;
+			const restrictions = opts.restrictions ?? [];
+			const proposalReadable = sql.unsafe(compileProposedChangeVisibility("r", restrictions));
 			// The run rule list_runs and get_run apply: a run on a private
 			// connection (a paired browser, a member's own OAuth account) shows
 			// only to that connection's creator, for members and public readers
@@ -620,14 +626,15 @@ export async function listOrgActivity(opts: {
 						automationReadPrincipalId: opts.automationReadPrincipalId,
 					}),
 					"r",
-					// The cards hold no event content, so record read blocks do not apply.
-					[],
+					// A card shows the run's error, which can quote what the run read.
+					restrictions,
 				),
 			);
 			const rows = (await sql`
         SELECT r.id, r.run_type, r.automation_id, r.connection_id, r.feed_id,
                r.connector_key, r.action_key AS operation_key,
-               r.approval_status, r.status, r.error_message, r.items_collected,
+               r.approval_status, r.status, r.items_collected,
+               CASE WHEN ${proposalReadable} THEN r.error_message END AS error_message,
                r.created_at, r.completed_at,
                f.feed_key, f.display_name AS feed_display_name,
                c.display_name AS connection_display_name,
@@ -727,6 +734,7 @@ export async function listOrgActivity(opts: {
 		const { notifications: attentionNotifications } = await listNotifications({
 			organizationId: opts.organizationId,
 			userId: opts.userId,
+			restrictions: opts.restrictions,
 			limit: 50,
 			attentionOnly: true,
 		});

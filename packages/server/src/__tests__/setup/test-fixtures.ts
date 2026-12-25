@@ -917,6 +917,15 @@ interface TestEvent {
   origin_id: string;
 }
 
+/**
+ * A `created_at` that an Automation window opened now is sure to reach. A window
+ * stops at the oldest open transaction, so a row stored after one that an earlier
+ * suite left open drops out of it. No test keeps a transaction open this long.
+ */
+export function settledArrival(): Date {
+  return new Date(Date.now() - 30 * 60_000);
+}
+
 export async function createTestEvent(options: {
   entity_id?: number;
   connection_id?: number;
@@ -931,8 +940,9 @@ export async function createTestEvent(options: {
    * When Lobu stored the row — the axis Automation windows run on.
    *
    * Defaults to `NOW()`, which the suite's collapsed arrival settle window
-   * (see `vitest.config.ts`) makes immediately claimable. Set it to simulate a
-   * late arrival, or to exercise the settle window itself.
+   * (see `vitest.config.ts`) makes claimable once no older transaction is open.
+   * Use {@link settledArrival} for a row the next window must hold. Set another
+   * time to simulate a late arrival, or to exercise the settle window itself.
    */
   created_at?: Date;
   origin_id?: string;

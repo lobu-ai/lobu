@@ -121,6 +121,11 @@ const savedLiftSql = (score: string) =>
 
 // Leave most of the recall deadline for keyword/vector retrieval and ranking.
 const SUBSTRING_RECALL_TIMEOUT_MS = 1200;
+// Newest rows of the workspace checked for a common word before the trigram
+// index is asked for every row that may hold it. On a large synthetic database, a
+// word in a third of the rows took 4.3s through the index and 20ms this way. The bound
+// is what a common word this workspace or caller never sees costs on top.
+const NEWEST_ROWS = 40_000;
 // Allow one wave ahead of us. Wait outside the pool with bounded backoff.
 const SUBSTRING_ADMISSION_DELAYS_MS = [25, 50, 100, 200, 250, 250, 250, 100];
 
@@ -304,6 +309,8 @@ export interface QueryTsqueries {
   candidates: string | null;
   /** Words every row holding the literal query must have, when few rows have them all. */
   phraseWords?: string;
+  /** The query is one plain word, frequent enough that the newest rows should fill the substring arm. */
+  commonWord?: boolean;
 }
 
 // Rows expected to hold all of a phrase's words, at most, for the word index to
@@ -377,6 +384,8 @@ export async function selectQueryTsqueries(
     ranked: tsquery(ranked),
     candidates: tsquery(candidates),
     phraseWords: phraseWords(queryText, frequencies),
+    commonWord: tokens[0] === queryText.toLowerCase() &&
+      (frequencies[0]?.frequency ?? 0) * NEWEST_ROWS >= 2 * CANDIDATE_VECTOR_LIMIT,
   };
 }
 
@@ -1037,8 +1046,8 @@ export async function searchContentBySingleQuery(
       // of joining events to itself.
       // The size test sits above each source, so the source it rejects never
       // starts, and each source keeps the plan it would have on its own.
-      const indexSource = (columns: string, matchSql: string, tail: string) => `SELECT ${columns}
-            FROM current_event_records f
+      const indexSource = (columns: string, matchSql: string, tail: string, rows = 'current_event_records') => `SELECT ${columns}
+            FROM ${rows} f
             ${filterJoins}
             WHERE ${matchSql}
               AND ${candidateFiltersSQL}${tail}`;
@@ -1102,6 +1111,26 @@ export async function searchContentBySingleQuery(
           ? `WITH ${vectorScopeCtes('f.id')}
           ${textCandidates('f.id::text', match, 'f.id + 0 DESC')}`
           : indexSource('f.id::text AS id', match, candidateTail('f.id + 0 DESC'));
+        // The newest rows holding the word are the arm's answer once they reach
+        // its cap. Otherwise the index lookup runs as it does for any query. A
+        // time window can hold older rows only, so it always uses the lookup.
+        // OFFSET 0 keeps the word from being checked in rows the caller cannot
+        // see, which costs far more than the filters that drop them.
+        if (queryTsqueries.commonWord && !windowed) {
+          substringCandidateSql = `WITH newest AS MATERIALIZED (
+            SELECT f.id FROM (${indexSource('f.id, f.payload_text', 'TRUE', ' ORDER BY f.id DESC OFFSET 0', `(
+              SELECT f.* FROM current_event_records f WHERE TRUE ${orgScope.sql}
+              ORDER BY f.id DESC LIMIT ${NEWEST_ROWS}
+            )`)}) f
+            WHERE ${match}
+            ORDER BY f.id DESC
+            LIMIT ${CANDIDATE_VECTOR_LIMIT}
+          )
+          SELECT id::text FROM newest WHERE (SELECT COUNT(*) FROM newest) = ${CANDIDATE_VECTOR_LIMIT}
+          UNION ALL
+          SELECT id FROM (${substringCandidateSql}) hits
+          WHERE (SELECT COUNT(*) FROM newest) < ${CANDIDATE_VECTOR_LIMIT}`;
+        }
         const substringParamIdx = tsqueryParamIdx + (fulltextTsquery === null ? 0 : 1);
         branches.push(`SELECT unnest($${substringParamIdx}::bigint[]) AS id`);
       }

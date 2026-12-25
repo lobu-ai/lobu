@@ -3,7 +3,7 @@ import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { DbClient } from '../../../db/client';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createTestEntity, createTestEvent, seedOwnerContext } from '../../setup/test-fixtures';
+import { createTestEntity, createTestEvent, seedOwnerContext, settledArrival } from '../../setup/test-fixtures';
 import { TestApiClient } from '../../setup/test-mcp-client';
 import type { Env } from '../../../index';
 import type { ToolContext } from '../../../tools/registry';
@@ -24,16 +24,6 @@ const ENV = { JWT_SECRET: 'test-jwt-secret-for-testing-only' } as Env;
  * itself and therefore agrees with whatever it wrote. Only this shape compares
  * them.
  */
-/**
- * An arrival a few seconds old: after the Automation's mark, and behind any
- * write still in flight. The window stops at the oldest open transaction, so a
- * row stamped at this very instant can land just past the horizon when a
- * claim follows it immediately.
- */
-function arrivedJustNow(): Date {
-  return new Date(Date.now() - 5_000);
-}
-
 describe('external MCP claim then completion', () => {
   let sql: DbClient;
   let orgId: string;
@@ -86,7 +76,7 @@ describe('external MCP claim then completion', () => {
       entity_id: entityId,
       organization_id: orgId,
       content: 'Arrival inside the claimed window',
-      created_at: arrivedJustNow(),
+      created_at: settledArrival(),
     });
 
     const claimed = (await api.automations.claimNextWindow({
@@ -267,7 +257,7 @@ describe('external MCP claim then completion', () => {
   it('keeps a paginated external claim completable until its explicit lease expires', async () => {
     for (const content of ['First arrival', 'Second arrival']) {
       await createTestEvent({
-        entity_id: entityId, organization_id: orgId, content, created_at: arrivedJustNow(),
+        entity_id: entityId, organization_id: orgId, content, created_at: settledArrival(),
       });
     }
     const first = await api.automations.claimNextWindow({

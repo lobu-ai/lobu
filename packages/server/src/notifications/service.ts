@@ -9,6 +9,8 @@ import {
   storedDeliveryRecords,
 } from "./delivery";
 import type { AdapterPostableMessage, CardElement } from "chat";
+import { inlineSqlParams } from "../authz/connection-visibility";
+import { type EntityReadRestrictions, eventReadPolicySql } from "../authz/entity-read-policy";
 import { loadConfiguredAutomationDeliveryTarget } from "../automations/delivery-target";
 import {
 	type DbClient,
@@ -1682,11 +1684,14 @@ function unreadSql(
  * A notification its reader may still see: one from a workspace the reader is
  * a member of right now, or an invitation addressed to the reader, which
  * arrives before membership. So a reader removed from a workspace stops
- * seeing and counting its notices at once, wherever they are shown. Queries
- * alias the target `t` and its event `e`.
+ * seeing and counting its notices at once, wherever they are shown. An agent
+ * reading its user's inbox passes its record read blocks (`restrictions`).
+ * Queries alias the target `t` and its event `e`.
  */
-function reachableNotificationSql(sql: DbClient, userId: string) {
-	return sql`(
+function reachableNotificationSql(sql: DbClient, userId: string, restrictions: EntityReadRestrictions = []) {
+	const params: unknown[] = [];
+	const readable = eventReadPolicySql(restrictions, "e", params);
+	return sql`${sql.unsafe(inlineSqlParams(readable, params))} AND (
 		EXISTS (
 			SELECT 1 FROM public."member" reader
 			WHERE reader."organizationId" = e.organization_id
@@ -1704,12 +1709,12 @@ function reachableNotificationSql(sql: DbClient, userId: string) {
  * actionable", and the per-row read state. Queries alias the target `t` and its
  * event `e`.
  */
-export function unreadNotificationFilter(sql: DbClient, userId: string) {
+export function unreadNotificationFilter(sql: DbClient, userId: string, restrictions?: EntityReadRestrictions) {
 	const authorization = connectionAuthorizationSql(sql, userId);
 	const approval = approvalDecisionSql(sql, userId);
 	return {
 		join: sql`${authorization.join} ${approval.join}`,
-		visible: sql`(${authorization.visible}) AND ${reachableNotificationSql(sql, userId)}`,
+		visible: sql`(${authorization.visible}) AND ${reachableNotificationSql(sql, userId, restrictions)}`,
 		unread: unreadSql(sql, authorization, approval),
 		isRead: sql`(t.read_at IS NOT NULL OR ${draftSettledSql(sql, approval)})`,
 	};
@@ -1718,6 +1723,8 @@ export function unreadNotificationFilter(sql: DbClient, userId: string) {
 export async function listNotifications(opts: {
 	organizationId: string;
 	userId: string;
+	/** The record read blocks of the agent reading its user's inbox; none for the user. */
+	restrictions?: EntityReadRestrictions;
 	cursor?: number | null;
 	limit?: number;
 	unreadOnly?: boolean;
@@ -1950,7 +1957,7 @@ export async function listNotifications(opts: {
     WHERE e.organization_id = ${opts.organizationId}
       AND t.user_id = ${opts.userId}
       AND (${authorization.visible})
-      AND ${reachableNotificationSql(sql, opts.userId)}
+      AND ${reachableNotificationSql(sql, opts.userId, opts.restrictions)}
       AND (${cursor}::bigint IS NULL OR e.id < ${cursor})
       AND (${!unreadOnly} OR ${unread})
       ${

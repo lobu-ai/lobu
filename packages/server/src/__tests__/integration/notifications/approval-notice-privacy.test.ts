@@ -3,15 +3,18 @@
  * proposed field values. It is readable by the card's readers only, reaches
  * the people who decide, and is posted to no channel for a private connection.
  */
+import { randomUUID } from 'node:crypto';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
 import { type DbClient, parsePgNumberArray } from '../../../db/client';
 import { activateWorkspaceEventTask } from '../../../automations/workspace-event';
 import type { Env } from '../../../index';
 import { __setChatInstanceManagerForTests } from '../../../lobu/gateway';
-import { deliverNotificationTask, listNotifications } from '../../../notifications/service';
+import { readAttention } from '../../../mcp-attention-notice';
+import { createNotificationForUsers, deliverNotificationTask, listNotifications } from '../../../notifications/service';
+import { buildNotificationsNamespace } from '../../../sandbox/namespaces/notifications';
 import { type AuthContext, executeTool } from '../../../tools/execute';
-import type { ToolSourceContext } from '../../../tools/registry';
+import type { ToolContext, ToolSourceContext } from '../../../tools/registry';
 import { executeDataSources } from '../../../utils/execute-data-sources';
 import { __setLocalFrontendForTests } from '../../../utils/public-origin';
 import { initWorkspaceProvider } from '../../../workspace';
@@ -29,6 +32,7 @@ import {
   insertChatConnectionRow,
   linkChatIdentityInGraph,
 } from '../../setup/test-fixtures';
+import { TestApiClient } from '../../setup/test-mcp-client';
 
 const ENV = {} as Env;
 const CONNECTOR = 'demo.notice.mail';
@@ -281,6 +285,96 @@ describe('approval notices are as private as their card', () => {
       expect(await activateWorkspaceEventTask({
         organizationId: orgId, eventId, rootEventIds: [eventId], depth: 1, causalAutomationIds: [],
       })).toMatchObject({ matched: 1 });
+    });
+
+    it('withholds proposed changes from run lists, activity, cards and notices, held or finished', async () => {
+      const sql = getTestDb();
+      await upsertEntityApprovalPolicy(orgId, {
+        resourceClass: 'entity', effects: { create: 'approval', update: 'approval', delete: 'approval' },
+      });
+      const sealed = (name: string) => createTestEntity({
+        name, entity_type: 'sealed', organization_id: orgId, created_by: ownerId,
+      });
+      const [changed, removed] = [await sealed('Quiet record'), await sealed('Hushed-delete record')];
+      const propose = (args: Record<string, unknown>) =>
+        executeTool('manage_entity', args, ENV, as(ownerId, 'owner', { agentId: 'notice-agent' }));
+      await propose({ action: 'update', entity_id: changed.id, metadata: { stage: 'Hushed-update' } });
+      await propose({ action: 'create', entity_type: 'sealed', name: 'Hushed-create record' });
+      await propose({ action: 'delete', entity_id: removed.id });
+      const proposals = await sql<{ id: number }[]>`
+        SELECT id FROM runs WHERE organization_id = ${orgId} AND run_type = 'internal' AND action_input::text LIKE '%Hushed-%'
+        ORDER BY id
+      `;
+      expect(proposals).toHaveLength(3);
+      // Applying one can fail on, and quote, the record's own values.
+      await sql`UPDATE runs SET error_message = 'Hushed-error' WHERE id = ${proposals[0].id}`;
+
+      const secrets = ['update', 'create', 'delete', 'error'];
+      const seen = (value: unknown) => secrets.filter((key) => JSON.stringify(value).includes(`Hushed-${key}`));
+      // Stored ids that are no ids: a run nobody can check, and a notice about something else.
+      const [malformed] = await sql<{ id: number }[]>`
+        INSERT INTO runs (organization_id, run_type, action_key, action_input, status, approval_status)
+        VALUES (${orgId}, 'internal', 'entity_change', ${sql.json({
+          operation: 'delete', entity_id: '99999999999999999999', current: { name: 'Hushed-malformed' },
+        })}, 'completed', 'approved') RETURNING id
+      `;
+      await createNotificationForUsers([ownerId], {
+        organizationId: orgId, type: 'action_approval_needed', title: 'Odd notice',
+        resourceType: 'invitation', resourceId: 'not-a-number',
+      });
+      const readAs = async (agentId?: string) => {
+        const client = await TestApiClient.for({ organizationId: orgId, userId: ownerId, memberRole: 'owner', agentId });
+        const { runs } = (await client.operations.listRuns({ run_types: ['internal'] } as never)) as {
+          runs: Array<{ id: number; status: string }>;
+        };
+        const events = as(ownerId, 'owner', { agentId });
+        const opened = (await Promise.all(proposals.map(({ id }) => client.operations.getRun(Number(id))))) as Array<{
+          run: { status: string };
+        }>;
+        const bad = JSON.stringify(await client.operations.getRun(Number(malformed.id)));
+        const inbox = await buildNotificationsNamespace(events, ENV).list({ limit: 50 });
+        const unread = await buildNotificationsNamespace(events, ENV).list({ limit: 50, unread_only: true });
+        const attention = await readAttention({ ...events, mcpSessionId: randomUUID() } as ToolContext);
+        expect(JSON.stringify(inbox)).toContain('Odd notice');
+        expect(bad.includes('Hushed-malformed')).toBe(agentId !== 'blocked-agent');
+        expect(attention?.unread_notifications).toBe(unread.notifications.length);
+        const { rows } = (await executeTool('query_sql', {
+          sql: "SELECT title, payload_text, metadata FROM events WHERE semantic_type IN ('operation', 'entity_change_approval', 'notification')",
+        }, ENV, events)) as { rows: unknown[] };
+        expect(rows, 'the query itself works').not.toHaveLength(0);
+        // The status of a proposal stays readable by run id.
+        expect(opened.map(({ run }) => run.status)).toEqual(
+          proposals.map(({ id }) => runs.find((run) => Number(run.id) === Number(id))?.status));
+        return {
+          statuses: opened.map(({ run }) => run.status),
+          list: seen(runs),
+          open: seen(opened),
+          activity: seen(await client.operations.listActivity({ limit: 50 } as never)),
+          inbox: seen(inbox),
+          cards: seen(await read(events, { semantic_type: 'operation', limit: 50 })),
+          notices: seen(await read(events, { semantic_type: 'entity_change_approval', limit: 50 })),
+          sql: seen(rows),
+          search: seen(await read(events, { query: 'Hushed', limit: 50 })),
+        };
+      };
+      const changes = ['update', 'create', 'delete'];
+      const none = { list: [], open: [], activity: [], inbox: [], cards: [], notices: [], sql: [], search: [] };
+      const all = {
+        list: secrets, open: secrets, activity: secrets, inbox: changes, cards: changes, notices: changes,
+        sql: changes, search: changes,
+      };
+      const pending = ['pending', 'pending', 'pending'];
+      expect(await readAs('blocked-agent')).toEqual({ statuses: pending, ...none });
+      expect(await readAs('notice-agent')).toEqual({ statuses: pending, ...all });
+      expect(await readAs()).toEqual({ statuses: pending, ...all });
+
+      for (const { id } of proposals) {
+        expect(await executeTool('manage_operations', { action: 'approve', run_id: Number(id) }, ENV,
+          as(ownerId, 'owner', { tokenType: 'session' }))).toMatchObject({ approved: true });
+      }
+      const finished = ['completed', 'completed', 'completed'];
+      expect(await readAs('blocked-agent')).toEqual({ statuses: finished, ...none });
+      expect(await readAs()).toMatchObject({ statuses: finished, list: secrets, open: secrets, cards: changes });
     });
   });
 });

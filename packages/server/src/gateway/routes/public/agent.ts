@@ -19,6 +19,7 @@ import {
   onEventStreamsEnd,
 } from "../../../events/sse-abort-bridge.js";
 import { eventStreamsEndSignal } from "../../../lifecycle-state.js";
+import { entityReadRestrictions } from "../../../authz/entity-read-policy.js";
 import { isAdminOrOwnerRole } from "../../../tools/access-control.js";
 import { resolveRunInitiator } from "../../../tools/initiator.js";
 import {
@@ -1712,6 +1713,12 @@ export function createAgentApi(config: AgentApiConfig): Hono {
           const { items } = await listOrgActivity({
             organizationId: messageOrganizationId,
             userId: attentionUserId,
+            // The agent reads the digest, so its own record blocks apply.
+            restrictions: await entityReadRestrictions(getDb(), {
+              organizationId: messageOrganizationId,
+              userId: attentionUserId,
+              agentId: realAgentId,
+            }),
             ownerSlug,
             limit: 12,
             aggregate: true,

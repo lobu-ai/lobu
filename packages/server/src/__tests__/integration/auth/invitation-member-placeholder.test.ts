@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	addUserToOrganization,
@@ -160,5 +160,158 @@ describe("invitation member placeholder", () => {
     `;
 		expect(rows).toHaveLength(1);
 		expect(rows[0].role).toBe("member");
+	});
+});
+
+describe("a $member record that shows another person's email", () => {
+	const email = "taken-over@test.example.com";
+	let org: { id: string; slug: string };
+	let ownerCookie: string;
+	let holderRecordId: number;
+	let newcomer: { id: string; cookie: string };
+
+	/** Everything of the holder's that must survive: the record and its claims. */
+	const holderState = async () => ({
+		record: await getTestDb()`SELECT * FROM entities WHERE id = ${holderRecordId}`,
+		claims: await getTestDb()`
+      SELECT * FROM entity_identities WHERE entity_id = ${holderRecordId} ORDER BY id
+    `,
+	});
+
+	/** Live `$member` records showing the email, other than the holder's. */
+	const otherRecords = () => getTestDb()<{
+		id: number;
+		role: string;
+		status: string;
+		user_ids: string[] | null;
+	}>`
+    SELECT e.id::int AS id, e.metadata->>'role' AS role, e.metadata->>'status' AS status,
+      (SELECT json_agg(ei.identifier) FROM entity_identities ei
+       WHERE ei.entity_id = e.id AND ei.namespace = 'auth_user_id' AND ei.deleted_at IS NULL) AS user_ids
+    FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
+    WHERE et.slug = '$member' AND e.organization_id = ${org.id} AND e.deleted_at IS NULL
+      AND e.metadata->>'email' = ${email} AND e.id <> ${holderRecordId}
+  `;
+
+	async function invite(): Promise<string> {
+		const response = await post("/api/auth/organization/invite-member", {
+			cookie: ownerCookie,
+			body: { organizationId: org.id, email, role: "member" },
+		});
+		expect(response.status).toBe(200);
+		return ((await response.json()) as { id: string }).id;
+	}
+
+	beforeEach(async () => {
+		await cleanupTestDatabase();
+		org = await createTestOrganization({
+			name: "Record Ownership Org",
+			slug: "record-ownership-org",
+			visibility: "public",
+		});
+		const owner = await createTestUser({ email: "owner@test.example.com" });
+		await addUserToOrganization(owner.id, org.id, "owner");
+		ownerCookie = (await createTestSession(owner.id)).cookieHeader;
+
+		// An admin who no longer has the address their record still shows. The
+		// suspended status makes any status write visible.
+		const holder = await createTestUser({ email });
+		await addUserToOrganization(holder.id, org.id, "admin");
+		const provisioned = await provisionMemberAndCoreIdentities(org.id, {
+			userId: holder.id,
+			email,
+			name: "Holder",
+			role: "admin",
+		});
+		holderRecordId = provisioned.memberEntityId;
+		const sql = getTestDb();
+		await sql`UPDATE "user" SET email = 'moved@test.example.com' WHERE id = ${holder.id}`;
+		await sql`
+      UPDATE entities SET metadata = metadata || '{"status":"suspended"}'::jsonb
+      WHERE id = ${holderRecordId}
+    `;
+
+		const user = await createTestUser({ email });
+		newcomer = { id: user.id, cookie: (await createTestSession(user.id)).cookieHeader };
+	});
+
+	it("gives a public joiner a record of their own", async () => {
+		const before = await holderState();
+
+		for (const status of ["joined", "already_member"]) {
+			const response = await post(`/api/${org.slug}/join`, { cookie: newcomer.cookie, body: {} });
+			expect(response.status).toBe(200);
+			expect(await response.json()).toMatchObject({ status, role: "member" });
+			expect(await holderState()).toEqual(before);
+			expect(await otherRecords()).toEqual([
+				{ id: expect.any(Number), role: "member", status: "active", user_ids: [newcomer.id] },
+			]);
+		}
+	});
+
+	it("provisions a person onto the record they already resolve to", async () => {
+		const sql = getTestDb();
+		const provision = (userId: string, address: string) =>
+			provisionMemberAndCoreIdentities(org.id, { userId, email: address, name: "Member", role: "admin" });
+		const [holder] = await sql`SELECT id FROM "user" WHERE email = 'moved@test.example.com'`;
+
+		// Under a new address, which the record does not show.
+		expect((await provision(holder.id, "moved@test.example.com")).memberEntityId).toBe(holderRecordId);
+
+		// A record two people already share, from before ownership was checked.
+		await sql`
+      INSERT INTO entity_identities (organization_id, entity_id, namespace, identifier, source_connector)
+      VALUES (${org.id}, ${holderRecordId}, 'auth_user_id', ${newcomer.id}, 'auth:signup')
+    `;
+		expect((await provision(newcomer.id, email)).memberEntityId).toBe(holderRecordId);
+
+		const members = await sql`
+      SELECT e.id FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
+      WHERE et.slug = '$member' AND e.organization_id = ${org.id} AND e.deleted_at IS NULL
+        AND e.metadata->>'email' IN (${email}, 'moved@test.example.com')
+    `;
+		expect(members.map((row) => Number(row.id))).toEqual([holderRecordId]);
+	});
+
+	it("keeps the holder's record through an invitation, its acceptance and a removal", async () => {
+		const before = await holderState();
+
+		const invitationId = await invite();
+		expect(await holderState()).toEqual(before);
+		const [placeholder] = await otherRecords();
+		expect(placeholder).toMatchObject({ role: "member", status: "invited", user_ids: null });
+
+		const accepted = await post("/api/auth/organization/accept-invitation", {
+			cookie: newcomer.cookie,
+			body: { invitationId },
+		});
+		expect(accepted.status).toBe(200);
+		expect(await holderState()).toEqual(before);
+		// The unclaimed placeholder is still adopted.
+		expect(await otherRecords()).toEqual([
+			{ ...placeholder, status: "active", user_ids: [newcomer.id] },
+		]);
+
+		const removed = await post("/api/auth/organization/remove-member", {
+			cookie: ownerCookie,
+			body: { organizationId: org.id, memberIdOrEmail: email },
+		});
+		expect(removed.status).toBe(200);
+		expect(await holderState()).toEqual(before);
+		expect(await otherRecords()).toEqual([]);
+	});
+
+	it.each(["reject", "cancel"])("keeps the holder's record after a %s of the invitation", async (action) => {
+		const before = await holderState();
+
+		const invitationId = await invite();
+		const response = await post(`/api/auth/organization/${action}-invitation`, {
+			cookie: action === "reject" ? newcomer.cookie : ownerCookie,
+			body: { invitationId },
+		});
+
+		expect(response.status).toBe(200);
+		expect(await holderState()).toEqual(before);
+		expect(await otherRecords()).toEqual([]);
 	});
 });

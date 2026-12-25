@@ -2526,16 +2526,22 @@ export async function completeEmbeddings(c: Context<{ Bindings: Env }>) {
  */
 export async function emitAuthArtifact(c: Context<{ Bindings: Env }>) {
 	try {
-		const { run_id, artifact } = await c.req.json<EmitAuthArtifactRequest>();
+		const { run_id, worker_id, artifact } = await c.req.json<EmitAuthArtifactRequest>();
+		const denied = await authorizeRunForWorker(c, run_id, worker_id, { signInOnly: true });
+		if (denied) return denied;
 
 		const sql = getDb();
 
-		await sql`
+		// Fenced on the lease: the run can end or be re-claimed after the check.
+		const shown = await sql`
       UPDATE runs
       SET checkpoint = ${sql.json({ artifact, emitted_at: new Date().toISOString() })},
           last_heartbeat_at = current_timestamp
       WHERE id = ${run_id}
+        ${runLeaseFence(sql, worker_id)}
+      RETURNING id
     `;
+		if (shown.length === 0) return c.json({ error: "Run is not in progress" }, 409);
 
 		return c.json({ success: true });
 	} catch (err: unknown) {
@@ -2551,18 +2557,23 @@ export async function emitAuthArtifact(c: Context<{ Bindings: Env }>) {
  */
 export async function pollAuthSignal(c: Context<{ Bindings: Env }>) {
 	try {
-		const { run_id, signal_name } = await c.req.json<PollAuthSignalRequest>();
+		const { run_id, worker_id, signal_name } = await c.req.json<PollAuthSignalRequest>();
+		const denied = await authorizeRunForWorker(c, run_id, worker_id, { signInOnly: true });
+		if (denied) return denied;
 
 		const sql = getDb();
 
+		// Fenced on the lease: the run can end or be re-claimed after the check.
 		const consumed = await sql.begin(async (tx) => {
 			const rows = (await tx`
         SELECT auth_signal FROM runs
         WHERE id = ${run_id}
+          ${runLeaseFence(tx, worker_id)}
         FOR UPDATE
       `) as Array<{ auth_signal: Record<string, unknown> | null }>;
+			if (rows.length === 0) return undefined;
 
-			const current = rows[0]?.auth_signal ?? null;
+			const current = rows[0].auth_signal;
 			if (!current) return null;
 			if (current.name !== signal_name) return null;
 
@@ -2570,6 +2581,7 @@ export async function pollAuthSignal(c: Context<{ Bindings: Env }>) {
 			return current.payload ?? {};
 		});
 
+		if (consumed === undefined) return c.json({ error: "Run is not in progress" }, 409);
 		return c.json(consumed ? { signal: consumed } : {});
 	} catch (err: unknown) {
 		throw routeFailure(c, c.json({ error: errorMessage(err) }, 500), err);
@@ -2597,7 +2609,7 @@ export async function completeAuthRun(c: Context<{ Bindings: Env }>) {
 		// an arbitrary auth run and inject credentials into the linked auth_profiles
 		// row. authorizeRunForWorker waves through token-auth (non-'user') mode, so
 		// the claimant/status guard inside finalizeRun is what protects that path.
-		const denied = await authorizeRunForWorker(c, req.run_id, req.worker_id);
+		const denied = await authorizeRunForWorker(c, req.run_id, req.worker_id, { signInOnly: true });
 		if (denied) return denied;
 
 		const sql = getDb();

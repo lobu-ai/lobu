@@ -31,7 +31,7 @@ import { computePendingWindow } from '../../../utils/window-utils';
 import { compileEntityRule } from '../../../authz/entity-rule-executor';
 import { promoteAutomationEntityOutput } from '../../../utils/promote-keyed-entities';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createTestAgent, createTestEntity, createTestEvent } from '../../setup/test-fixtures';
+import { createTestAgent, createTestEntity, createTestEvent, settledArrival } from '../../setup/test-fixtures';
 import { TestApiClient, TestWorkspace } from '../../setup/test-mcp-client';
 import {
   computeStableKey,
@@ -130,16 +130,6 @@ function ownerAuthCtx(orgId: string, userId: string): AuthContext {
     scopedToOrg: true,
     allowCrossOrg: false,
   };
-}
-
-/**
- * An arrival a few seconds old: after the Automation's mark, and behind any
- * fire-and-forget write this suite still has in flight. The window stops at the
- * oldest open transaction, so a row stamped at this very instant can land just
- * past the horizon when a claim follows it immediately.
- */
-function arrivedJustNow(): Date {
-  return new Date(Date.now() - 5_000);
 }
 
 async function setupKeyedAutomation(outputs: Record<string, EntityOutput> = OUTPUTS) {
@@ -279,7 +269,7 @@ describe('complete_window promotes keyed rows into entities (P2 phase 1)', () =>
       organization_id: workspace.org.id,
       content: 'Users report the app crashing and loading slowly.',
       occurred_at: new Date(Date.now() - 60 * 60 * 1000),
-      created_at: arrivedJustNow(),
+      created_at: settledArrival(),
     });
 
     const runId = await queueRunningRun(ctx);
@@ -453,7 +443,7 @@ describe('complete_window promotes keyed rows into entities (P2 phase 1)', () =>
       organization_id: workspace.org.id,
       content: 'Users report the app crashing and loading slowly.',
       occurred_at: new Date(Date.now() - 60 * 60 * 1000),
-      created_at: arrivedJustNow(),
+      created_at: settledArrival(),
     });
     // Content that exists in the org but is NOT part of this window's token:
     // stored long before the mark, so no window reaching forward can grant it.
@@ -547,7 +537,7 @@ describe('complete_window promotes keyed rows into entities (P2 phase 1)', () =>
       organization_id: workspace.org.id,
       content: 'Users report the app crashing and loading slowly.',
       occurred_at: new Date(Date.now() - 60 * 60 * 1000),
-      created_at: arrivedJustNow(),
+      created_at: settledArrival(),
     });
 
     const runId = await queueRunningRun(ctx);
@@ -634,7 +624,7 @@ describe('complete_window promotes keyed rows into entities (P2 phase 1)', () =>
       organization_id: workspace.org.id,
       content: 'Users report the app crashing and loading slowly.',
       occurred_at: new Date(Date.now() - 60 * 60 * 1000),
-      created_at: arrivedJustNow(),
+      created_at: settledArrival(),
     });
 
     const runId = await queueRunningRun(ctx);
@@ -685,7 +675,7 @@ describe('complete_window promotes keyed rows into entities (P2 phase 1)', () =>
       organization_id: workspace.org.id,
       content: 'Users report the app crashing and loading slowly.',
       occurred_at: new Date(Date.now() - 60 * 60 * 1000),
-      created_at: arrivedJustNow(),
+      created_at: settledArrival(),
     });
 
     const runId = await queueRunningRun(ctx);
@@ -1279,7 +1269,7 @@ describe('complete_window promotes keyed rows into entities (P2 phase 1)', () =>
       organization_id: workspace.org.id,
       content: 'Users report the app crashing and loading slowly.',
       occurred_at: new Date(Date.now() - 60 * 60 * 1000),
-      created_at: arrivedJustNow(),
+      created_at: settledArrival(),
     });
 
     const runId = await queueRunningRun(ctx);
@@ -1405,7 +1395,7 @@ describe('complete_window promotes keyed rows into entities (P2 phase 1)', () =>
       organization_id: workspace.org.id,
       content: 'Users report the app crashing.',
       occurred_at: new Date(Date.now() - 60 * 60 * 1000),
-      created_at: arrivedJustNow(),
+      created_at: settledArrival(),
     });
 
     const runId = await queueRunningRun(ctx);
@@ -1489,7 +1479,7 @@ describe('complete_window promotes keyed rows into entities (P2 phase 1)', () =>
       organization_id: workspace.org.id,
       content: 'Users report the app crashing and loading slowly.',
       occurred_at: new Date(Date.now() - 60 * 60 * 1000),
-      created_at: arrivedJustNow(),
+      created_at: settledArrival(),
     });
     const runId = await queueRunningRun(ctx);
     const token = await readWindowToken(ctx, runId);
@@ -1573,7 +1563,7 @@ describe('complete_window promotes keyed rows into entities (P2 phase 1)', () =>
       organization_id: workspace.org.id,
       content: 'Users report the app crashing and loading slowly.',
       occurred_at: new Date(Date.now() - 60 * 60 * 1000),
-      created_at: arrivedJustNow(),
+      created_at: settledArrival(),
     });
     const runId = await queueRunningRun(ctx);
     const token = await readWindowToken(ctx, runId);
@@ -1657,7 +1647,7 @@ describe('complete_window promotes keyed rows into entities (P2 phase 1)', () =>
       organization_id: workspace.org.id,
       content: 'Users report the app crashing and loading slowly.',
       occurred_at: new Date(Date.now() - 60 * 60 * 1000),
-      created_at: arrivedJustNow(),
+      created_at: settledArrival(),
     });
 
     // Pre-create a sibling under the parent whose slug is EXACTLY the one the
@@ -1719,7 +1709,7 @@ describe('complete_window promotes keyed rows into entities (P2 phase 1)', () =>
       organization_id: workspace.org.id,
       content: 'Users report the app crashing and loading slowly.',
       occurred_at: new Date(Date.now() - 60 * 60 * 1000),
-      created_at: arrivedJustNow(),
+      created_at: settledArrival(),
     });
 
     // Occupy the base slug and all nineteen readable suffixes. Promotion must reach
@@ -1783,7 +1773,7 @@ describe('complete_window promotes keyed rows into entities (P2 phase 1)', () =>
       organization_id: workspace.org.id,
       content: 'Users report the app crashing and loading slowly.',
       occurred_at: new Date(Date.now() - 60 * 60 * 1000),
-      created_at: arrivedJustNow(),
+      created_at: settledArrival(),
     });
 
     const runId = await queueRunningRun(ctx);
@@ -1880,7 +1870,7 @@ describe('complete_window promotes keyed rows into entities (P2 phase 1)', () =>
       organization_id: workspace.org.id,
       content: 'Users report the app crashing and loading slowly.',
       occurred_at: new Date(Date.now() - 60 * 60 * 1000),
-      created_at: arrivedJustNow(),
+      created_at: settledArrival(),
     });
 
     const runId = await queueRunningRun(ctx);

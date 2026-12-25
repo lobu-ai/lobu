@@ -1,5 +1,5 @@
 import { compileRunConnectionVisibility } from '../authz/connection-visibility';
-import { eventReadScopeFromToolContext } from '../authz/event-read-scope';
+import { eventReadScopeFromToolContext, eventReadSqlLiteral } from '../authz/event-read-scope';
 import { visibleAutomationReactions } from '../utils/automation-reactions';
 import { identityMemberIdsSql } from '../utils/entity-identity';
 import { resolveAutomationExecutor } from './admin/manage_automations/executors';
@@ -613,7 +613,7 @@ async function getAutomationImpl(
                 LIMIT 1)
            )
        AND sv.automation_id = i.automation_group_id
-      ${buildLatestAutomationRunJoinSql('i', 'wr')}
+      ${buildLatestAutomationRunJoinSql(read, 'i', 'wr')}
       WHERE i.id = $1
     `,
         [args.automation_id, requestedVersion, requestedVersionId]
@@ -902,8 +902,10 @@ async function getAutomationImpl(
       scopes: entityScopes,
       baseParamIndex: 1,
     });
-    const entityScopeCondition = entityLinkAutomationScoped.sql;
-    const entityScopeOnlyCondition = entityLinkOnly.sql;
+    // Count what the caller can open.
+    const readable = eventReadSqlLiteral(read, 'f');
+    const entityScopeCondition = `${entityLinkAutomationScoped.sql} ${readable}`;
+    const entityScopeOnlyCondition = `${entityLinkOnly.sql} ${readable}`;
     const entityLinkParams = entityLinkAutomationScoped.params;
     const entityLinkOnlyParams = entityLinkOnly.params;
 
