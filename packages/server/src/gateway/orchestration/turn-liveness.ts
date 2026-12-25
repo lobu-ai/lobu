@@ -57,7 +57,6 @@ import { intervals } from "../../config/intervals.js";
 import { getDb, type DbClient } from "../../db/client.js";
 import type { IMessageQueue } from "../infrastructure/queue/index.js";
 import { TERMINAL_DELIVERY_SEND_OPTS } from "../infrastructure/queue/index.js";
-import { completeAgentRunInputs } from "./agent-run-input.js";
 import { closeAgentTurnShownError, lockAgentTurnForMarker } from "../../runs/agent-turn-inputs.js";
 
 const logger = createLogger("turn-liveness");
@@ -593,12 +592,6 @@ async function enqueueTerminalError(
     },
     routing.organizationId ?? null
   );
-  await completeAgentRunInputs(
-    tx,
-    routing.organizationId ?? null,
-    routing.deploymentName,
-    [routing.messageId]
-  );
 }
 
 /**
@@ -647,7 +640,7 @@ export async function failTurnIfPending(
 
 /**
  * Retire the turn-liveness markers for `messageIds` inside the caller's
- * transaction, and complete their durable inputs.
+ * transaction.
  *
  * For TERMINAL delivery only: retiring it while a guest is still streaming
  * would leave that turn with no backstop. Both callers of
@@ -661,8 +654,7 @@ export async function failTurnIfPending(
 export async function dischargeTurnMarkers(
   tx: DbClient,
   deploymentName: string,
-  messageIds: readonly string[],
-  organizationId: string | null
+  messageIds: readonly string[]
 ): Promise<number> {
   let deleted = 0;
   for (const messageId of messageIds) {
@@ -675,9 +667,6 @@ export async function dischargeTurnMarkers(
     `;
     deleted += rows.length;
   }
-  await completeAgentRunInputs(tx, organizationId, deploymentName, [
-    ...messageIds,
-  ]);
   return deleted;
 }
 

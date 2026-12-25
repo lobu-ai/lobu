@@ -4,8 +4,6 @@ import type { IMessageQueue } from "../../infrastructure/queue/index.js";
 import type { DeploymentManager } from "../../orchestration/deployment-manager.js";
 import { MessageConsumer } from "../../orchestration/message-consumer.js";
 
-type RecordRunInput = (payload: MessagePayload, deploymentName: string) => Promise<void>;
-
 /**
  * A `MessageConsumer` whose tooling fold is stubbed, for tests that drive
  * `handleMessage` with fakes and must NOT touch Postgres.
@@ -20,9 +18,8 @@ export class TestMessageConsumer extends MessageConsumer {
   constructor(
     deploymentManager: DeploymentManager,
     queue: IMessageQueue = {} as IMessageQueue,
-    recordRunInput: RecordRunInput = async () => {},
   ) {
-    super(deploymentManager, queue, recordRunInput);
+    super(deploymentManager, queue);
   }
 
   /** No connector tooling contribution — fake-based tests never need one. */

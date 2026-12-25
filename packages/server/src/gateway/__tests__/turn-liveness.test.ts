@@ -14,11 +14,7 @@ import {
   expect,
   test,
 } from "bun:test";
-import {
-  AgentErrorCode,
-  generateWorkerToken,
-  verifyWorkerToken,
-} from "@lobu/core";
+import { AgentErrorCode } from "@lobu/core";
 import { intervals } from "../../config/intervals.js";
 import { getDb } from "../../db/client.js";
 import { RunsQueue } from "../infrastructure/queue/runs-queue.js";
@@ -32,11 +28,6 @@ import {
   sweepExpiredTurns,
   type TurnRouting,
 } from "../orchestration/turn-liveness.js";
-import {
-  attachFreshRunJobToken,
-  listPendingAgentRunInputs,
-  recordAgentRunInput,
-} from "../orchestration/agent-run-input.js";
 import {
   ensureDbForGatewayTests,
   resetTestDatabase,
@@ -110,67 +101,10 @@ async function expireAllMarkers(): Promise<void> {
 function discharge(
   deploymentName: string,
   messageId: string,
-  organizationId: string | null = null,
 ): Promise<number> {
   return getDb().begin((tx) =>
-    dischargeTurnMarkers(tx, deploymentName, [messageId], organizationId),
+    dischargeTurnMarkers(tx, deploymentName, [messageId]),
   );
-}
-
-async function durableInput(
-  deploymentName: string,
-  messageId: string,
-  organizationId = `org-${deploymentName}`,
-) {
-  const sql = getDb();
-  await sql`
-    INSERT INTO public.organization (id, name, slug)
-    VALUES (${organizationId}, ${organizationId}, ${organizationId})
-    ON CONFLICT (id) DO NOTHING
-  `;
-  const runs = await sql<{ id: number }>`
-    INSERT INTO public.runs (
-      organization_id, run_type, status, queue_name, action_input
-    ) VALUES (
-      ${organizationId}, 'chat_message', 'completed', 'message_queue',
-      ${sql.json({ messageId })}
-    ) RETURNING id
-  `;
-  const runId = Number(runs[0]!.id);
-  const payload = {
-    userId: "user-1",
-    conversationId: `conv-${deploymentName}`,
-    messageId,
-    channelId: "chan",
-    agentId: "agent-1",
-    organizationId,
-    botId: "bot",
-    platform: "api",
-    messageText: `input-${messageId}`,
-    platformMetadata: {},
-    agentOptions: {},
-    runId,
-    runJobToken: generateWorkerToken(
-      "user-1",
-      `conv-${deploymentName}`,
-      deploymentName,
-      {
-        channelId: "chan",
-        agentId: "agent-1",
-        organizationId,
-        platform: "api",
-        responseThreadId: "api:chan:thread-1",
-        runId,
-        messageId,
-        allowedDomains: ["api.example.com"],
-        deniedDomains: ["evil.example.com"],
-      },
-    ),
-  };
-  await recordAgentRunInput(payload, deploymentName);
-  const storedPayload = { ...payload };
-  delete storedPayload.runJobToken;
-  return { organizationId, payload, storedPayload };
 }
 
 describe("turn-liveness", () => {
@@ -196,104 +130,6 @@ describe("turn-liveness", () => {
     `;
     expect(await sweepExpiredTurns()).toBe(1);
     expect(await sweepExpiredTurns()).toBe(0);
-  });
-
-  test("durable inputs replay while live and complete atomically with the terminal reply", async () => {
-    await armTurnTimeout(queue, routing("dep-durable", "m-durable"));
-    const { organizationId, storedPayload } = await durableInput(
-      "dep-durable",
-      "m-durable",
-    );
-
-    expect(
-      (await listPendingAgentRunInputs("dep-durable")).map(
-        (input) => input.payload,
-      ),
-    ).toEqual([storedPayload]);
-    const durableRows = await getDb()<{
-      stores_token: boolean;
-      stores_timestamp: boolean;
-    }>`
-      SELECT
-        payload ? 'runJobToken' AS stores_token,
-        token_claims ? 'timestamp' AS stores_timestamp
-      FROM public.agent_run_input
-      WHERE organization_id = ${organizationId}
-        AND deployment_name = 'dep-durable'
-        AND message_id = 'm-durable'
-    `;
-    expect(durableRows[0]).toEqual({
-      stores_token: false,
-      stores_timestamp: false,
-    });
-
-    // Replay re-mints from the persisted claims — BOTH egress lists must
-    // survive the durable round trip, or a replayed run executes with the
-    // allowlist but without its deny subtraction.
-    const [pending] = await listPendingAgentRunInputs("dep-durable");
-    const replayed = attachFreshRunJobToken(pending!);
-    const replayedToken = verifyWorkerToken(replayed.runJobToken!);
-    expect(replayedToken!.allowedDomains).toEqual(["api.example.com"]);
-    expect(replayedToken!.deniedDomains).toEqual(["evil.example.com"]);
-    expect(replayedToken!.responseThreadId).toBe("api:chan:thread-1");
-
-    await discharge("dep-durable", "m-durable", organizationId);
-
-    expect(await listPendingAgentRunInputs("dep-durable")).toEqual([]);
-    const rows = await getDb()<{
-      status: string;
-      completed_at: Date | null;
-    }>`
-      SELECT status, completed_at
-      FROM public.agent_run_input
-      WHERE organization_id = ${organizationId}
-        AND deployment_name = 'dep-durable'
-        AND message_id = 'm-durable'
-    `;
-    expect(rows[0]?.status).toBe("completed");
-    expect(rows[0]?.completed_at).toBeTruthy();
-  });
-
-  test("scopes identical platform message ids to their deployments", async () => {
-    const organizationId = "org-shared-message-id";
-    await armTurnTimeout(queue, routing("dep-scope-a", "same-id"));
-    await armTurnTimeout(queue, routing("dep-scope-b", "same-id"));
-    const a = await durableInput("dep-scope-a", "same-id", organizationId);
-    const b = await durableInput("dep-scope-b", "same-id", organizationId);
-
-    expect(
-      (await listPendingAgentRunInputs("dep-scope-a")).map(
-        (input) => input.payload,
-      ),
-    ).toEqual([a.storedPayload]);
-    expect(
-      (await listPendingAgentRunInputs("dep-scope-b")).map(
-        (input) => input.payload,
-      ),
-    ).toEqual([b.storedPayload]);
-
-    await discharge("dep-scope-a", "same-id", organizationId);
-
-    expect(await listPendingAgentRunInputs("dep-scope-a")).toEqual([]);
-    expect(
-      (await listPendingAgentRunInputs("dep-scope-b")).map(
-        (input) => input.payload,
-      ),
-    ).toEqual([b.storedPayload]);
-  });
-
-  test("does not replay an input after its liveness marker terminalizes as an error", async () => {
-    await armTurnTimeout(queue, routing("dep-failed-input", "m-failed"));
-    await durableInput("dep-failed-input", "m-failed");
-    expect(await listPendingAgentRunInputs("dep-failed-input")).toHaveLength(1);
-
-    await failTurnIfPending(
-      "dep-failed-input",
-      "m-failed",
-      AgentErrorCode.WORKER_DIED,
-    );
-
-    expect(await listPendingAgentRunInputs("dep-failed-input")).toEqual([]);
   });
 
   test("arm then discharge: a real reply leaves no marker and no error", async () => {
