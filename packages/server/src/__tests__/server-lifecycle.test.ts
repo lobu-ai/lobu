@@ -28,6 +28,7 @@ import { completeSyncOnce, WorkerClient } from "@lobu/connector-worker/daemon";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSpan, currentTraceLogFields, initTracing, runInSpanContext, shutdownTracing, SpanKind, SpanStatusCode } from "@lobu/core";
 import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node";
+import { getFreePort } from "./setup/free-port";
 import { getTestDb } from "./setup/test-db";
 import { createTestOrganization } from "./setup/test-fixtures";
 
@@ -785,14 +786,7 @@ describe("shutdown ordering (live drain)", () => {
 			}) as never);
 		});
 		gwAppSlot.app = lobuApp;
-		const port = await new Promise<number>((resolve, reject) => {
-			const scout = net.createServer();
-			scout.on("error", reject);
-			scout.listen(0, "127.0.0.1", () => {
-				const { port } = scout.address() as net.AddressInfo;
-				scout.close(() => resolve(port));
-			});
-		});
+		const port = await getFreePort();
 		// This harness replaces boot collaborators so shutdown can deliberately
 		// close the real pool. Cold-process bootstrap tests cover real auth init.
 		const auth = await import("../auth");

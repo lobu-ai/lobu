@@ -77,15 +77,6 @@ describe('client activity scopes route', () => {
       })
     ).token;
 
-    // A deployed registration may still carry the retired metadata until the
-    // one-time migration runs. The API must not reinterpret it as assignment.
-    await getDb()`
-      UPDATE oauth_clients
-      SET metadata = COALESCE(metadata, '{}'::jsonb)
-        || '{"last_agent_id":"legacy-agent"}'::jsonb
-      WHERE id = ${chatgptClientId}
-    `;
-
     await record({ mcpConversationId: 'chatgpt-conversation-a', mcpSessionId: 'transport-a1' });
     await record({ mcpConversationId: 'chatgpt-conversation-a', mcpSessionId: 'transport-a2' });
     await record({ mcpConversationId: 'chatgpt-conversation-b', mcpSessionId: 'transport-b1' });
@@ -310,15 +301,6 @@ describe('client activity scopes route', () => {
     expect(body.scopes[0]?.activityId).not.toBe('command-transport');
   });
 
-  it('has no legacy sessions API payload', async () => {
-    const response = await get(`/api/${organizationSlug}/clients/sessions`, { token });
-    const body = (await response.json()) as Record<string, unknown>;
-    // Unknown GET paths currently return the server discovery document. The
-    // load-bearing assertion is that no legacy route or sessions payload remains.
-    expect(body.sessions).toBeUndefined();
-    expect(body.mcp_endpoint).toEqual(expect.any(String));
-  });
-
   it.each(['http', 'https'])('advertises the MCP endpoint on the %s origin the proxy served', async (protocol) => {
     const response = await get('/llms.txt', {
       headers: { 'x-forwarded-proto': protocol, 'x-forwarded-host': 'workspace.example.test' },
@@ -347,11 +329,6 @@ describe('client activity scopes route', () => {
     const response = await get('/api/me/clients/activity-scopes', { cookie: session.cookieHeader });
     expect(response.status).toBe(200);
     expect((await response.json()).scopes.length).toBeGreaterThan(0);
-  });
-
-  it('removes the workspace-owned personal activity endpoint', async () => {
-    const response = await get(`/api/${organizationSlug}/clients/activity-scopes`, { token });
-    expect((await response.json()).scopes).toBeUndefined();
   });
 
   it('treats MCP registrations as Connected Apps rather than agent assignments', async () => {

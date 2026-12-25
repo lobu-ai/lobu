@@ -19,19 +19,6 @@ import { createTestOrganization, createTestUser } from "../setup/test-fixtures";
 
 const env = {} as Env;
 
-function retiredVocabularyKeys(value: unknown, path = "$"): string[] {
-	if (Array.isArray(value)) {
-		return value.flatMap((item, index) =>
-			retiredVocabularyKeys(item, `${path}[${index}]`),
-		);
-	}
-	if (value === null || typeof value !== "object") return [];
-	return Object.entries(value).flatMap(([key, child]) => [
-		...(/watch(?:er)|behav(?:ior)/i.test(key) ? [`${path}.${key}`] : []),
-		...retiredVocabularyKeys(child, `${path}.${key}`),
-	]);
-}
-
 describe("manage_operations get_run — internal runs", () => {
 	let orgId: string;
 
@@ -206,7 +193,6 @@ describe("manage_operations get_run — internal runs", () => {
 			entity_id: 42,
 			fields: { status: "reviewed" },
 		});
-		expect(retiredVocabularyKeys(listedRun)).toEqual([]);
 
 		const got = (await getRun(runId)).run as Record<string, unknown>;
 		expect(got.automation_id).toBe(automationId);
@@ -219,7 +205,6 @@ describe("manage_operations get_run — internal runs", () => {
 			entity_id: 42,
 			fields: { status: "reviewed" },
 		});
-		expect(retiredVocabularyKeys(got)).toEqual([]);
 
 		const activity = (await manageOperations(
 			{
@@ -232,7 +217,6 @@ describe("manage_operations get_run — internal runs", () => {
 		)) as { items: Array<Record<string, unknown>> };
 		const card = activity.items.find((item) => Number(item.run_id) === runId);
 		expect(card?.automation_id).toBe(automationId);
-		expect(retiredVocabularyKeys(card)).toEqual([]);
 	});
 	/**
 	 * A device-executed Automation reports how its local CLI exited

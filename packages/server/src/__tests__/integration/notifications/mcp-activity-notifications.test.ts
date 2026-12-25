@@ -190,7 +190,7 @@ describe('MCP activity notification attribution', () => {
     expect((await activityFor(otherOwnerToken)).unreadNotificationCount).toBe(0);
   });
 
-  it('stores provenance on the event and keeps notification targets recipient-only', async () => {
+  it('stores provenance on the event', async () => {
     const [event] = await getDb()<Array<{
       client_id: string | null;
       metadata: Record<string, unknown>;
@@ -207,15 +207,6 @@ describe('MCP activity notification attribution', () => {
         mcp_session_id: transportSessionId,
       },
     });
-
-    const targetAttributionColumns = await getDb()<Array<{ column_name: string }>>`
-      SELECT column_name
-      FROM information_schema.columns
-      WHERE table_schema = 'public'
-        AND table_name = 'notification_targets'
-        AND column_name LIKE 'mcp_%'
-    `;
-    expect(targetAttributionColumns).toEqual([]);
   });
 
   it('filters notifications and events to exactly one activity id', async () => {

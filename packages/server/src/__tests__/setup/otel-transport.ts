@@ -1,10 +1,11 @@
 import { execFile, fork, spawn, type ChildProcess } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createConnection, createServer } from 'node:net';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { getFreePort } from './free-port';
 
 export interface TransportSpan {
   name: string;
@@ -14,17 +15,6 @@ export interface TransportSpan {
   serviceName?: string;
   status: number;
   orgId?: string;
-}
-
-export async function unusedLoopbackPort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
-  });
-  const port = (server.address() as { port: number }).port;
-  await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-  return port;
 }
 
 const delay = (ms: number) => new Promise<void>(resolve => {
@@ -55,7 +45,7 @@ export async function startTestCollector(binary: string) {
   const version = await promisify(execFile)(binary, ['--version'], { timeout: 5_000 });
   if (!version.stdout.includes('0.164.0')) throw new Error('OTLP smoke requires otelcol-contrib 0.164.0');
   const directory = await mkdtemp(join(tmpdir(), 'lobu-otel-collector-'));
-  const port = await unusedLoopbackPort();
+  const port = await getFreePort();
   const output = join(directory, 'traces.jsonl');
   const config = join(directory, 'collector.yaml');
   await writeFile(config, [

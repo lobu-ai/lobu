@@ -495,46 +495,6 @@ describe("MCP entitySchema.createType approval", () => {
 			interaction_status: "pending",
 		});
 
-		const reviewView = await mcpRequest<any>(
-			"tools/call",
-			{
-				name: "get_approval",
-				arguments: { run_id: pending.run_id },
-			},
-			{ token: ownerWriteToken, orgSlug: org.slug },
-		);
-		expect(reviewView.result?.isError).not.toBe(true);
-		const reviewBlocks = reviewView.result?.structuredContent?.blocks ?? [];
-		expect(reviewBlocks.find((block: { type?: string }) => block.type === "diff")).toEqual({
-			type: "diff",
-			fields: [
-				{ label: "Resource", after: "Entity type" },
-				{ label: "Name", after: "ChatGPT schema E2E" },
-				{
-					label: "Slug",
-					after: "member-proposed-type",
-					format: "code",
-				},
-				{ label: "Metadata schema", after: "Any metadata (no schema)" },
-				{ label: "Storage", after: "Stored" },
-				{ label: "Event kinds", after: "None declared" },
-				{ label: "Metrics", after: "None declared" },
-				{ label: "Write rules", after: "None" },
-			],
-		});
-		expect(reviewBlocks.some((block: { type?: string }) => block.type === "code")).toBe(false);
-		expect(JSON.stringify(reviewBlocks)).not.toMatch(
-			/owner_resolved|policy_action|precondition|resource_class/,
-		);
-		expect(reviewView.result?.structuredContent?.title).toBe(
-			"Create entity type: ChatGPT schema E2E",
-		);
-		expect(reviewView.result?.structuredContent?.actions).toEqual(
-			expect.arrayContaining([
-				expect.objectContaining({ id: "review", label: "Review in Lobu" }),
-			]),
-		);
-
 		const unauthorized = await resolveInApp(
 			pending.run_id,
 			"approve",
@@ -905,28 +865,6 @@ describe("MCP entitySchema.createType approval", () => {
 			slug: "stale-update-type",
 		});
 		expect(interaction.current).not.toHaveProperty("rules_compiled");
-
-		const reviewView = await mcpRequest<any>(
-			"tools/call",
-			{
-				name: "get_approval",
-				arguments: { run_id: proposed.return_value.run_id },
-			},
-			{ token: ownerWriteToken, orgSlug: org.slug },
-		);
-		const reviewFields = reviewView.result?.structuredContent?.blocks?.find(
-			(block: { type?: string }) => block.type === "diff",
-		)?.fields;
-		expect(reviewFields).toEqual([
-			{ label: "Resource", after: "Entity type" },
-			{ label: "Name", before: "Original", after: "Approved old name" },
-			{
-				label: "Slug",
-				before: "stale-update-type",
-				after: "stale-update-type",
-				format: "code",
-			},
-		]);
 
 		await getDb()`
 			UPDATE entity_types

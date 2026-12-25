@@ -27,7 +27,8 @@ import { MessageConsumer } from '../../gateway/orchestration/message-consumer';
 import { RunsQueue, insertQueueJob } from '../../gateway/infrastructure/queue/runs-queue';
 import { resolveRunInitiator } from '../../tools/initiator';
 import { UnifiedThreadResponseConsumer } from '../../gateway/platform/unified-thread-consumer';
-import { startOtelWorker, startTestCollector, unusedLoopbackPort, type TransportSpan } from '../setup/otel-transport';
+import { startOtelWorker, startTestCollector, type TransportSpan } from '../setup/otel-transport';
+import { getFreePort } from '../setup/free-port';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as db from '../../db/client';
 import { ApiKeyProviderModule } from '../../gateway/auth/api-key-provider-module';
@@ -5733,7 +5734,7 @@ describe('existing team bot replay (single-workspace Slack, unlinked channel sen
     const collectorBinary = process.env.LOBU_OTEL_COLLECTOR_BINARY;
     const collector = mode === 'collector' ? await startTestCollector(collectorBinary!) : undefined;
     const endpoint = collector?.endpoint ?? (mode === 'unavailable'
-      ? `http://127.0.0.1:${await unusedLoopbackPort()}` : undefined);
+      ? `http://127.0.0.1:${await getFreePort()}` : undefined);
     const previousEnv = {
       endpoint: process.env.OTEL_EXPORTER_OTLP_ENDPOINT,
       gateway: process.env.PUBLIC_GATEWAY_URL,
