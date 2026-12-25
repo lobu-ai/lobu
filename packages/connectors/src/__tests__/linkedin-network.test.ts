@@ -63,6 +63,21 @@ function linkedIn(
     return (this.isConnected && !this.closest("[hidden]") ? [{ width: 1 }] : []) as any;
   };
   win.scrollTo = () => {};
+  // The page waits on this clock: it jumps to the next timer instead of passing.
+  let clock = Date.now();
+  const timers: Array<{ at: number; run: () => void }> = [];
+  const later = (run: () => void, ms = 0) => {
+    timers.push({ at: clock + ms, run });
+    setImmediate(() => {
+      timers.sort((a, b) => a.at - b.at);
+      const next = timers.shift()!;
+      clock = Math.max(clock, next.at);
+      next.run();
+    });
+    return timers.length;
+  };
+  win.setTimeout = later as any;
+  (win as any).Date.now = () => clock;
   // Web Locks: one queue per browser, shared by every tab.
   let tail: Promise<unknown> = Promise.resolve();
   let lockWaiters = 0;
@@ -155,7 +170,7 @@ function linkedIn(
         then();
       };
     };
-    if (options.lateConfirmBody) setTimeout(loadBody, 500);
+    if (options.lateConfirmBody) later(loadBody, 500);
     else loadBody();
   };
 

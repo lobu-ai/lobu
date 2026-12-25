@@ -101,12 +101,12 @@ function syncContext(maxPages: number, checkpoint: Record<string, unknown> | nul
 test('completed traversal discovers a new post prepended before the old cursor', async () => {
   const listing = Array.from({ length: 11 }, (_, i) => postEdge(`post-${i}`, i + 60));
   const requestedCursors = mockListing(listing);
-  const first = await runSync(new ProductHuntConnector(), syncContext(2));
+  const first = await runSync(connectorWithoutDelay(), syncContext(2));
   expect(first.events).toHaveLength(11);
   expect(first.commits).toHaveLength(1);
 
   listing.unshift(postEdge('new-post', 0));
-  const second = await runSync(new ProductHuntConnector(), syncContext(2, first.checkpoint));
+  const second = await runSync(connectorWithoutDelay(), syncContext(2, first.checkpoint));
   expect(second.events.map((event) => event.origin_id)).toContain('producthunt_post_new-post');
   expect(requestedCursors[2]).toBeNull();
   expect(second.checkpoint?.last_cursor).toBeUndefined();

@@ -2546,7 +2546,7 @@ describe("LinkedInConnector home_feed", () => {
             document.body.append(option);
           });
       },
-      undefined,
+      { waitMs: 0 },
       // No iterative harvest follows this terminal pass. The unique replacement
       // must receive its own fresh expansion attempt immediately.
       { max: 0, stall: 0, waitMs: 0 }
@@ -2633,7 +2633,7 @@ describe("LinkedInConnector home_feed", () => {
         <div id="replaceableComment_urn:li:comment:(urn:li:activity:8333333333333333333,8444444444444444441)"><p>Commenter One • First rendered fixture comment</p></div>
         <div id="replaceableComment_urn:li:comment:(urn:li:activity:8333333333333333333,8444444444444444442)"><p>Commenter Two • Second rendered fixture comment</p></div>
         <div id="replaceableComment_urn:li:comment:(urn:li:activity:8333333333333333333,8444444444444444443)"><p>Commenter Three • Third rendered fixture comment</p></div>
-      </div>`);
+      </div>`, undefined, { waitMs: 0 });
 
     expect(res.events.map((event: any) => event.origin_id)).toEqual([
       "li_home_activity_8333333333333333333",
