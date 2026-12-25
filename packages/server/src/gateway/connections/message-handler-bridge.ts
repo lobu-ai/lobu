@@ -1029,11 +1029,12 @@ export class MessageHandlerBridge {
         if (adapter?.fetchMessages) {
           const result = await adapter.fetchMessages(thread.id, {
             limit: 50,
-            direction: recentThreadContext ? "backward" : "forward",
+            // The newest page: adapters return it oldest first, like `forward`.
+            direction: "backward",
           });
           const priorMessages = (result.messages ?? []).filter((prior: { id?: string; text?: string }) =>
             prior.id !== messageId && prior.text?.trim());
-          const firstRetained = recentThreadContext ? priorMessages.length - MAX_HISTORY_MESSAGES : 0;
+          const firstRetained = priorMessages.length - MAX_HISTORY_MESSAGES;
           for (const [index, prior] of priorMessages.entries()) {
             const text = prior.text.trim();
             const sentAt =
