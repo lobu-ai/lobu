@@ -28,6 +28,7 @@ import {
 	createTestEvent,
 	createTestOrganization,
 	createTestUser,
+	settledArrival,
 } from "../../setup/test-fixtures";
 import { TestApiClient } from "../../setup/test-mcp-client";
 
@@ -43,12 +44,6 @@ type ReadResult = {
 	>;
 	page: { has_more: boolean; next_cursor?: { occurred_at: string; id: number } };
 };
-
-/**
- * A window stops at the oldest open transaction, so a row stored after one that
- * an earlier suite left open drops out of it. No transaction here lives an hour.
- */
-const STORED_AT = new Date(Date.now() - 60 * 60 * 1000);
 
 describe("a custom event source may omit the keyset cursor columns", () => {
 	let owner: TestApiClient;
@@ -104,7 +99,7 @@ describe("a custom event source may omit the keyset cursor columns", () => {
 				content: `projection row ${i}`,
 				// Distinct timestamps so keyset ordering is deterministic.
 				occurred_at: new Date(Date.now() - i * 1000),
-				created_at: STORED_AT,
+				created_at: settledArrival(),
 			});
 		}
 	});
@@ -196,7 +191,7 @@ describe("a custom event source may omit the keyset cursor columns", () => {
 			feed_id: feedId,
 			content: "undateable row",
 			occurred_at: new Date(),
-			created_at: STORED_AT,
+			created_at: settledArrival(),
 		});
 		await sql`
       UPDATE events SET occurred_at = NULL

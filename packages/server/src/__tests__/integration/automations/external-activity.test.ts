@@ -7,7 +7,7 @@ import { materializeDueAutomationRuns, dispatchPendingAutomationRuns, sweepStale
 import { handleListDue } from '../../../tools/admin/manage_automations/list-due';
 import { handleClaimNextWindow } from '../../../tools/admin/manage_automations/claim-next-window';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { addUserToOrganization, createAccountAccessToken, createTestAccessToken, createTestAgent, createTestEvent, createTestOAuthClient, createTestUser, seedOwnerContext } from '../../setup/test-fixtures';
+import { addUserToOrganization, createAccountAccessToken, createTestAccessToken, createTestAgent, createTestEvent, createTestOAuthClient, createTestUser, seedOwnerContext, settledArrival } from '../../setup/test-fixtures';
 import { mcpRequest, mcpToolsCall } from '../../setup/test-helpers';
 import { createNotificationForUsers, markAsRead } from '../../../notifications/service';
 import * as workspaceGrants from '../../../auth/oauth/workspace-grants';
@@ -28,8 +28,6 @@ const EXTERNAL = { executor: { kind: 'external' } };
 // schedule default) would book such a window as a no-op before any claim, so
 // these suites opt out; the skip itself is covered by its own tests.
 const SCHEDULE = [{ kind: 'schedule', cron: '*/5 * * * *', timezone: 'UTC', skip_if_unchanged: false }];
-/** Inside the hour-long window. A window also stops at the oldest open transaction, which no test keeps open this long. */
-const storedMidWindow = () => new Date(Date.now() - 30 * 60_000);
 const SKIPPING_SCHEDULE = [{ kind: 'schedule', cron: '*/5 * * * *', timezone: 'UTC', skip_if_unchanged: true }];
 const CONTENT_SOURCE = [{ name: 'content', query: "SELECT id, occurred_at, payload_text FROM events WHERE semantic_type = 'content' ORDER BY occurred_at DESC, id DESC" }];
 
@@ -204,7 +202,7 @@ describe('external Automation activity', () => {
   it('counts a claimed external window whose source read fails', async () => {
     const id = await createExternal({ execution_config: null, managed_agent_id: null,
       sources: [{ name: 'broken', query: 'SELECT id, 1 / (id - id) AS value FROM events' }] });
-    await createTestEvent({ organization_id: ctx.organizationId!, content: 'Source execution must fail', created_at: storedMidWindow() });
+    await createTestEvent({ organization_id: ctx.organizationId!, content: 'Source execution must fail', created_at: settledArrival() });
     await sql`UPDATE automations SET consecutive_scheduled_failures = 4 WHERE id = ${Number(id)}`;
     await expect(api.automations.claimNextWindow({ automation_id: id })).rejects.toThrow();
     const [run] = await sql`SELECT status FROM runs WHERE automation_id = ${Number(id)}`;
@@ -347,7 +345,7 @@ describe('external Automation activity', () => {
 
   it('hands out a window with new content, records its fingerprint, and skips the quiet window after it', async () => {
     const id = await createExternal({ triggers: SKIPPING_SCHEDULE, sources: CONTENT_SOURCE });
-    await createTestEvent({ organization_id: ctx.organizationId!, content: 'Arrival inside the due window', created_at: storedMidWindow() });
+    await createTestEvent({ organization_id: ctx.organizationId!, content: 'Arrival inside the due window', created_at: settledArrival() });
     const claim = await api.automations.claimNextWindow({ automation_id: id });
     const [claimed] = await sql`SELECT status, approved_input FROM runs WHERE id = ${claim.run_id}`;
     expect(claimed.status).toBe('running');
@@ -394,7 +392,7 @@ describe('external Automation activity', () => {
 
   it('leaves a failed source inspection due with no run or checkpoint advance', async () => {
     const id = await createExternal({ triggers: SKIPPING_SCHEDULE, sources: [{ name: 'broken', query: 'SELECT id, 1 / (id - id) AS value FROM events' }] });
-    await createTestEvent({ organization_id: ctx.organizationId!, content: 'Source execution must fail', created_at: storedMidWindow() });
+    await createTestEvent({ organization_id: ctx.organizationId!, content: 'Source execution must fail', created_at: settledArrival() });
     const [before] = await sql`SELECT next_window_start, next_run_at FROM automations WHERE id = ${Number(id)}`;
     await expect(api.automations.claimNextWindow({ automation_id: id })).rejects.toThrow();
     const [after] = await sql`SELECT next_window_start, next_run_at FROM automations WHERE id = ${Number(id)}`;
