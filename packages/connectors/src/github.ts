@@ -16,6 +16,7 @@ import {
   type RuntimeConnectorDefinition,
   ConnectorRuntime,
   createHttpClient,
+  HttpStatusError,
   type EventAttributionRule,
   type EventEnvelope,
   type FeedWebhookDeclaration,
