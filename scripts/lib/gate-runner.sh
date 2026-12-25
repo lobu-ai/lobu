@@ -92,7 +92,7 @@ gate_unit() {
   bun test packages/server/src/utils/__tests__/catalog-connectors-compile.test.ts packages/server/src/utils/__tests__/compiler-core.test.ts packages/server/src/utils/__tests__/build-catalog-manifests-exit.test.ts --timeout 30000 || return 1
   bun test packages/connector-worker --timeout 30000 || return 1
   bun test packages/client packages/promptfoo-provider --timeout 30000 || return 1
-  bun test packages/connector-sdk --timeout 30000 || return 1
+  bun test packages/connector-sdk packages/device-connectors --timeout 30000 || return 1
   bun test packages/connectors --timeout 30000 || return 1
   bun test packages/embeddings --timeout 30000 || return 1
   bun test examples/personal-agent --timeout 30000 || return 1
