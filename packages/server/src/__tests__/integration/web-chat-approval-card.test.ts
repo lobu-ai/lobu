@@ -29,7 +29,6 @@ import {
   insertAgentTurnRun,
   insertChatConnectionRow,
   linkChatIdentityInGraph,
-  seedSystemEntityTypes,
 } from '../setup/test-fixtures';
 import { post } from '../setup/test-helpers';
 
@@ -123,7 +122,6 @@ async function stampedConversation(runId: number) {
 beforeAll(async () => {
   await cleanupTestDatabase();
   await initWorkspaceProvider();
-  await seedSystemEntityTypes();
   org = await createTestOrganization();
   owner = await createTestUser();
   await addUserToOrganization(owner.id, org.id, 'owner');
