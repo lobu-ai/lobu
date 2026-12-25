@@ -32,7 +32,7 @@ import {
 import { eventReadScopeFromToolContext, eventReadSql } from "./authz/event-read-scope";
 import {
 	explainPermissionPolicy,
-	permissionPolicyCatalog,
+	permissionMatrixOptions,
 	requireHumanWorkspaceAdmin,
 	requireOrganizationSettingsAdmin,
 	requirePolicyFloorReader,
@@ -355,11 +355,23 @@ async function serveStaticFile(
 	const body = await fs.readFile(filePath);
 	const extension = path.extname(filePath).toLowerCase();
 	const isHtml = extension === ".html";
+	// Built assets carry a content hash in their name, and the entry page links
+	// the icons and manifest with one in `?v=`. Any other file (the logo, fonts)
+	// keeps its URL when it changes.
+	const isFingerprinted =
+		path.posix.normalize(c.req.path).startsWith("/assets/") || Boolean(c.req.query("v"));
 
 	c.header("Content-Type", getContentTypeForStaticFile(filePath));
 	// The HTML references assets from the current image. After a rollout, an
 	// older entry page can point to chunks that no longer exist at the origin.
-	c.header("Cache-Control", isHtml ? "no-store" : "public, max-age=31536000, immutable");
+	c.header(
+		"Cache-Control",
+		isHtml
+			? "no-store"
+			: isFingerprinted
+				? "public, max-age=31536000, immutable"
+				: "public, max-age=86400",
+	);
 	if (isHtml) {
 		return c.html(injectRuntimeConfig(body.toString("utf-8")));
 	}
@@ -1217,46 +1229,10 @@ app.get("/api/:orgSlug/agent/:agentId/permissions", mcpAuth, async (c) => {
 			p.principalId === agentId &&
 			typeScoped(p),
 	);
-	// Types the org can create/update entities for: its own PLUS any public-catalog
-	// org's (visibility='public') — the same local-or-public resolution entity
-	// creation uses. The write gate keys on the slug, so a catalog-backed type
-	// (e.g. `company`) must be offerable as a per-type exception. Dedupe by slug,
-	// preferring the org-owned row. `$`-prefixed types are platform-managed
-	// system types, so omit them from operator-authored entity mutation policies.
-	const typeRows = await getDb()<{
-		slug: string;
-		name: string;
-		icon: string | null;
-	}>`
-    SELECT slug, name, icon FROM (
-      SELECT DISTINCT ON (et.slug) et.slug, et.name, et.icon
-      FROM entity_types et
-      LEFT JOIN organization o ON o.id = et.organization_id
-      WHERE et.deleted_at IS NULL
-        AND et.slug NOT LIKE '$%'
-        AND (et.organization_id = ${organizationId} OR o.visibility = 'public')
-      ORDER BY et.slug, (et.organization_id = ${organizationId}) DESC, et.id ASC
-    ) t
-    ORDER BY name ASC
-  `;
-	const catalog = await permissionPolicyCatalog(organizationId, c.get("user")?.id ?? null);
-	// Agents in this org (for agent_config target exceptions). Exclude the agent
-	// whose envelope we're editing so self-target rows aren't offered by default.
-	const agentRows = await getDb()<{ id: string; name: string }>`
-    SELECT id, name FROM agents
-    WHERE organization_id = ${organizationId}
-    ORDER BY name ASC, id ASC
-  `;
 	return c.json({
 		floor: floor.map(serializeEntityApprovalPolicy),
 		agent: agent.map(serializeEntityApprovalPolicy),
-		entity_types: typeRows.map((r) => ({
-			slug: r.slug,
-			name: r.name,
-			icon: r.icon,
-		})),
-		...catalog,
-		agents: agentRows.map((a) => ({ id: a.id, name: a.name })),
+		...(await permissionMatrixOptions(organizationId, c.get("user")?.id ?? null)),
 	});
 });
 
@@ -1284,41 +1260,13 @@ app.get("/api/:orgSlug/write-permissions", mcpAuth, async (c) => {
 			(p.principalKind === null ||
 				(p.principalKind === "agent" && p.principalId === null)),
 	);
-	const typeRows = await getDb()<{
-		slug: string;
-		name: string;
-		icon: string | null;
-	}>`
-    SELECT slug, name, icon FROM (
-      SELECT DISTINCT ON (et.slug) et.slug, et.name, et.icon
-      FROM entity_types et
-      LEFT JOIN organization o ON o.id = et.organization_id
-      WHERE et.deleted_at IS NULL
-        AND et.slug NOT LIKE '$%'
-        AND (et.organization_id = ${organizationId} OR o.visibility = 'public')
-      ORDER BY et.slug, (et.organization_id = ${organizationId}) DESC, et.id ASC
-    ) t
-    ORDER BY name ASC
-  `;
-	const catalog = await permissionPolicyCatalog(organizationId, c.get("user")?.id ?? null);
-	const agentRows = await getDb()<{ id: string; name: string }>`
-    SELECT id, name FROM agents
-    WHERE organization_id = ${organizationId}
-    ORDER BY name ASC, id ASC
-  `;
 	return c.json({
 		// Matrix adapter: floor is empty (no parent bound); `agent` holds the
 		// editable org-floor rows so the shared UI model can treat them as the
 		// override layer with no floor-tightening bound.
 		floor: [],
 		agent: floor.map(serializeEntityApprovalPolicy),
-		entity_types: typeRows.map((r) => ({
-			slug: r.slug,
-			name: r.name,
-			icon: r.icon,
-		})),
-		...catalog,
-		agents: agentRows.map((a) => ({ id: a.id, name: a.name })),
+		...(await permissionMatrixOptions(organizationId, c.get("user")?.id ?? null)),
 	});
 });
 

@@ -13,6 +13,7 @@ import { captureLogEvents } from '../../setup/test-helpers';
 import {
   addUserToOrganization,
   createTestOrganization,
+  createTestSession,
   createTestUser,
 } from '../../setup/test-fixtures';
 
@@ -213,6 +214,26 @@ describe('OAuth token request guards', () => {
       expect(await response.json()).toMatchObject({ error: 'invalid_request' });
     }
   );
+
+  it.each([
+    '/oauth/register',
+    '/oauth/device_authorization',
+    '/oauth/device/email',
+    '/oauth/device/approve',
+    '/oauth/revoke',
+  ])('rejects a JSON body that is not an object at %s', async (path) => {
+    const { cookieHeader } = await createTestSession((await createTestUser()).id);
+    for (const body of ['null', '[]', '"text"', '5']) {
+      const response = await post(appForPeer(), path, body, { Cookie: cookieHeader, Origin: 'http://localhost' }, {
+        ...TEST_ENV,
+        // The secret the test session cookie is signed with.
+        BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only',
+      });
+      const text = await response.text();
+      expect(response.status, `${body}: ${text}`).toBe(400);
+      expect(JSON.parse(text)).toMatchObject({ error: 'invalid_request' });
+    }
+  });
 
   it('rejects duplicate form parameters instead of choosing an ambiguous credential', async () => {
     const response = await post(appForPeer(), TOKEN_PATHS[0],
