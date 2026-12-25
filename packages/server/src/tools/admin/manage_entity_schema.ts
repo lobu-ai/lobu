@@ -1536,7 +1536,9 @@ async function etHandleUpdate(
   if (!result.backing_sql) {
     result.entity_count = await countEntitiesOfType(
       { id: Number(result.id), slug: result.slug, backing_sql: null, backing_source: null },
-      ctx
+      ctx,
+      undefined,
+      sql
     );
   }
 

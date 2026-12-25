@@ -172,8 +172,10 @@ export async function countEntitiesOfType(
 	type: EntityTypeCountInput,
 	ctx: ToolContext,
   readRestrictions?: EntityReadRestrictions,
+  /** Pass the open transaction, if any: a second pooled connection can deadlock the pool. */
+  db: DbClient = getDb(),
 ): Promise<number | undefined> {
-  const restrictions = readRestrictions ?? await entityReadRestrictions(getDb(), ctx);
+  const restrictions = readRestrictions ?? await entityReadRestrictions(db, ctx);
   if (restrictions.some(rule => rule.entity_id === null && (rule.entity_type_slug === null || rule.entity_type_slug === type.slug))) return 0;
 	if (type.backing_sql) {
 		try {
@@ -198,7 +200,7 @@ export async function countEntitiesOfType(
 	}
 	const params: unknown[] = [ctx.organizationId, type.id];
 	const readPredicate = entityReadPolicySql(restrictions, 'e', params);
-	const rows = await getDb().unsafe<{ count: number }>(`
+	const rows = await db.unsafe<{ count: number }>(`
     SELECT COUNT(*)::int AS count FROM entities e
     WHERE e.organization_id = $1 AND e.entity_type_id = $2 AND e.deleted_at IS NULL
       AND ${identityRootSql('e')} AND ${readPredicate}

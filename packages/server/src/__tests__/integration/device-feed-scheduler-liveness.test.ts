@@ -104,6 +104,25 @@ describe('scheduled feed device liveness', () => {
     }
   });
 
+  it('reports healthy while a due feed waits for the next poll, and unhealthy once it is an hour late', async () => {
+    const sql = getTestDb();
+    const { org, user } = await seedOwnerContext({ orgName: 'Scheduler Health Org' });
+    const key = 'test.scheduler-health';
+    await createTestConnectorDefinition({ key, name: key, organization_id: org.id });
+    const connection = await createTestConnection({ organization_id: org.id, connector_key: key,
+      created_by: user.id, createDefaultFeed: false });
+    const [feed] = await sql`INSERT INTO feeds (organization_id, connection_id, feed_key, status, schedule, next_run_at)
+      VALUES (${org.id}, ${connection.id}, 'default', 'active', '* * * * *', now() - interval '1 minute') RETURNING id`;
+
+    // No pending run exists yet: a poll creates and claims it in one step.
+    expect(await getSchedulerHealth({} as Env)).toMatchObject({ healthy: true, issues: [], metrics: { overdueFeeds: 1 } });
+
+    await sql`UPDATE feeds SET next_run_at = now() - interval '2 hours' WHERE id = ${feed.id}`;
+    expect(await getSchedulerHealth({} as Env)).toMatchObject({
+      healthy: false, issues: ['1 feeds overdue by up to 2.0 hours'],
+    });
+  });
+
   it('defers only an offline execution pin, and only until that device polls again', async () => {
     const sql = getTestDb();
     const { org, user } = await seedOwnerContext({
