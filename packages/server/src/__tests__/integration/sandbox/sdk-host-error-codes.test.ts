@@ -17,7 +17,6 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const CONNECTOR_KEY = 'demo.sdk-host-error-codes';
@@ -40,7 +39,6 @@ describe('SDK host user-input errors are typed', () => {
     const { initWorkspaceProvider } = await import('../../../workspace');
     await cleanupTestDatabase();
     await initWorkspaceProvider();
-    await seedSystemEntityTypes();
     const org = await createTestOrganization({ name: 'SDK Host Error Codes' });
     const user = await createTestUser({ email: 'sdk-host-error-codes@test.example.com' });
     await addUserToOrganization(user.id, org.id, 'owner');

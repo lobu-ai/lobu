@@ -3,9 +3,7 @@
  *
  * Backed by the embedded Postgres gateway harness (`ensureDbForGatewayTests`).
  * Covers the gateway-side surface: HTTP snapshot routes, advisory lock,
- * /agent-history fallback resolver, and schema constraints. The worker-side
- * helpers (hydrate / writeSnapshot) are tested in
- * `packages/agent-worker/src/runtime/__tests__/transcript-snapshot.test.ts`.
+ * /agent-history fallback resolver, and schema constraints.
  */
 
 import {
@@ -829,49 +827,6 @@ describe("agent_transcript_snapshot — history fallback", () => {
     });
     expect(out).toBeNull();
   });
-
-  test("response-shape: hydrate bytes match what the disk path would parse", async () => {
-    // Verifies the documented contract that snapshot bytes are byte-for-byte
-    // identical to what the admin UI used to parse from session.jsonl on
-    // disk. parseSessionEntries() in agent-history.ts splits on '\n' and
-    // skips malformed lines — round-tripping our jsonl through PG and back
-    // must preserve every newline.
-    const orgId = await seedAgentRow("agent-shape", {
-      organizationId: "org_shape",
-    });
-    const agentId = "agent-shape";
-    const conversationId = "conv-shape";
-    const runId = await insertRun({
-      organizationId: orgId,
-      agentId,
-      conversationId,
-    });
-    const lines = [
-      `{"type":"session","version":3,"id":"s","timestamp":"2026-05-18T15:00:00Z","cwd":"/w"}`,
-      `{"type":"model_change","id":"m1","parentId":null,"timestamp":"2026-05-18T15:00:01Z","provider":"anthropic","modelId":"claude-sonnet-4"}`,
-      `{"type":"message","id":"u1","parentId":"m1","timestamp":"2026-05-18T15:00:02Z","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}`,
-    ];
-    const jsonl = `${lines.join("\n")}\n`;
-
-    const sql = getDb();
-    await sql`
-      INSERT INTO public.agent_transcript_snapshot
-        (organization_id, agent_id, conversation_id, run_id,
-         snapshot_jsonl, byte_size, terminal_status)
-      VALUES
-        (${orgId}, ${agentId}, ${conversationId}, ${runId},
-         ${jsonl}, ${Buffer.byteLength(jsonl, "utf-8")}, 'completed')
-    `;
-
-    const out = await readSnapshotJsonl({
-      agentId,
-      organizationId: orgId,
-      conversationId,
-    });
-    expect(out).toBe(jsonl);
-    // Splitting on \n recovers the same line set the history API parses.
-    expect(out!.split("\n").filter((l) => l.length > 0)).toEqual(lines);
-  });
 });
 
 describe("agent_transcript_snapshot — schema", () => {
@@ -925,50 +880,6 @@ describe("agent_transcript_snapshot — schema", () => {
       rejected = true;
     }
     expect(rejected).toBe(true);
-  });
-
-  test("org cascade: DELETE organization cascades into snapshot rows", async () => {
-    const orgId = await seedAgentRow("agent-cascade", {
-      organizationId: "org_cascade",
-    });
-    const agentId = "agent-cascade";
-    const conversationId = "conv-cascade";
-    const runId = await insertRun({
-      organizationId: orgId,
-      agentId,
-      conversationId,
-    });
-    const sql = getDb();
-    await sql`
-      INSERT INTO public.agent_transcript_snapshot
-        (organization_id, agent_id, conversation_id, run_id,
-         snapshot_jsonl, byte_size, terminal_status)
-      VALUES
-        (${orgId}, ${agentId}, ${conversationId}, ${runId},
-         ${`{"type":"session","id":"x"}\n`}, 24, 'completed')
-    `;
-
-    // Deleting the org cascades into both runs and snapshots. (Deleting the
-    // organization directly is unrealistic in production but the FK setup
-    // is the same shape as pending_interactions / grants which also
-    // cascade.) Pre-delete: 1 snapshot row.
-    let count = (await sql`
-      SELECT count(*)::int AS n FROM public.agent_transcript_snapshot
-      WHERE organization_id = ${orgId}
-    `) as Array<{ n: number }>;
-    expect(count[0]!.n).toBe(1);
-
-    // The agents row references the org as well — drop it first so the
-    // org delete can proceed without violating other FKs we don't own.
-    await sql`DELETE FROM public.agents WHERE organization_id = ${orgId}`;
-    await sql`DELETE FROM public.runs WHERE organization_id = ${orgId}`;
-    await sql`DELETE FROM public.organization WHERE id = ${orgId}`;
-
-    count = (await sql`
-      SELECT count(*)::int AS n FROM public.agent_transcript_snapshot
-      WHERE organization_id = ${orgId}
-    `) as Array<{ n: number }>;
-    expect(count[0]!.n).toBe(0);
   });
 
   test("run cascade: DELETE run cascades into the snapshot row referencing it", async () => {

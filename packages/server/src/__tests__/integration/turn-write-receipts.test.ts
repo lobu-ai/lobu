@@ -47,7 +47,6 @@ import {
   insertChatConnectionRow,
   linkChatIdentityInGraph,
   ownerToolContext,
-  seedSystemEntityTypes,
 } from '../setup/test-fixtures';
 import { post } from '../setup/test-helpers';
 
@@ -156,7 +155,6 @@ const routes: Array<[string, string, () => unknown, () => ReturnType<typeof vi.f
 beforeAll(async () => {
   await cleanupTestDatabase();
   await initWorkspaceProvider();
-  await seedSystemEntityTypes();
   org = await createTestOrganization();
   owner = await createTestUser();
   await addUserToOrganization(owner.id, org.id, 'owner');

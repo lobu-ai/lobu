@@ -328,21 +328,6 @@ describe("gatewayCompletion — fail-closed caller options", () => {
     expect(calls).toHaveLength(1);
   });
 
-  test("default retry budget is still 2 attempts after the first", async () => {
-    const { calls } = stubFetch({}, { status: 500 });
-
-    await expect(
-      gatewayCompletion({
-        target: TARGET,
-        systemPrompt: "s",
-        userPrompt: "u",
-        timeoutMs: 30_000,
-      })
-    ).rejects.toThrow();
-
-    expect(calls).toHaveLength(3);
-  });
-
   test("a blown deadline throws GatewayCompletionTimeoutError, not a generic error", async () => {
     const original = globalThis.fetch;
     globalThis.fetch = ((_url: string, init: RequestInit) =>

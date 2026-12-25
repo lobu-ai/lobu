@@ -10,7 +10,6 @@ import {
   createTestEntity,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('saveContent supported event formats', () => {
@@ -22,7 +21,6 @@ describe('saveContent supported event formats', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Synthetic content formats' });
     user = await createTestUser({ email: 'content-formats@example.com' });

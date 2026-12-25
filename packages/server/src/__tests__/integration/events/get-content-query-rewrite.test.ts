@@ -36,7 +36,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import {
   createInferenceProvider,
@@ -114,7 +113,6 @@ describe('getContent > auto on-miss recall rescue', () => {
 
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Recall Rescue Org' });
     user = await createTestUser({ email: 'rescue@example.com' });

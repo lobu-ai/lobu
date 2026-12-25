@@ -46,7 +46,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 function ctxFor(
@@ -94,7 +93,6 @@ async function bulkSeedEvents(args: {
 beforeAll(async () => {
   await initWorkspaceProvider();
   await cleanupTestDatabase();
-  await seedSystemEntityTypes();
 });
 
 describe('search_memory connection visibility', () => {

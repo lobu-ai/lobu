@@ -33,7 +33,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 function ctxFor(organizationId: string, userId: string): ToolContext {
@@ -88,7 +87,6 @@ async function readClassificationCount(ctx: ToolContext): Promise<number> {
 describe('event_classifications read scope', () => {
   it('returns classifications on an entity-less event, matching what `events` shows', async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const org = await createTestOrganization({ name: 'Entityless Org' });
     const user = await createTestUser({ email: 'entityless@test.example.com' });
     await addUserToOrganization(user.id, org.id, 'owner');
@@ -118,7 +116,6 @@ describe('event_classifications read scope', () => {
 
   it('returns classifications on a connection-scoped event with no entity link', async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const org = await createTestOrganization({ name: 'Connection Org' });
     const user = await createTestUser({ email: 'connection@test.example.com' });
     await addUserToOrganization(user.id, org.id, 'owner');
@@ -146,7 +143,6 @@ describe('event_classifications read scope', () => {
 
   it('still hides another organization’s classifications', async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const mine = await createTestOrganization({ name: 'Mine' });
     const theirs = await createTestOrganization({ name: 'Theirs' });
     const user = await createTestUser({ email: 'tenancy@test.example.com' });
@@ -181,7 +177,6 @@ describe('event_classifications read scope', () => {
 
   it('keeps hiding classifications on another user’s private-connection event', async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const org = await createTestOrganization({ name: 'Private Conn Org' });
     const owner = await createTestUser({ email: 'owner@test.example.com' });
     const other = await createTestUser({ email: 'other@test.example.com' });
@@ -211,7 +206,6 @@ describe('event_classifications read scope', () => {
 
   it('hides classifications on a superseded event', async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const org = await createTestOrganization({ name: 'Supersede Org' });
     const user = await createTestUser({ email: 'supersede@test.example.com' });
     await addUserToOrganization(user.id, org.id, 'owner');
@@ -233,7 +227,6 @@ describe('event_classifications read scope', () => {
 
   it('returns classifications reached only through entity_ids', async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const org = await createTestOrganization({ name: 'Entity Org' });
     const user = await createTestUser({ email: 'entity@test.example.com' });
     await addUserToOrganization(user.id, org.id, 'owner');

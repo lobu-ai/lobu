@@ -18,7 +18,6 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { ensureMcpSession, mcpToolsCall, post } from '../../setup/test-helpers';
 
@@ -63,7 +62,6 @@ describe('tool invocation audit coverage', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const org = await createTestOrganization({
       name: 'Audit Coverage Org',
       slug: 'audit-coverage-org',

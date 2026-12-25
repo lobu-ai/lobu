@@ -54,7 +54,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const EMBEDDING_DIM = 768;
@@ -120,7 +119,6 @@ describe('github repo visibility gate (e2e via search_memory content)', () => {
   });
   beforeEach(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     clearEntityLinkRulesCache();
   });
 

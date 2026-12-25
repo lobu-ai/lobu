@@ -32,7 +32,6 @@ import {
   createTestOrganization,
   createTestUser,
   linkChatIdentityInGraph,
-  seedSystemEntityTypes,
   insertAgentTurnRun,
 } from '../../setup/test-fixtures';
 import { post } from '../../setup/test-helpers';
@@ -142,7 +141,6 @@ describe('chat turn: the sender\'s workspaces, reachable from a direct message o
 
   beforeEach(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     home = await createTestOrganization({ name: 'Reach Home Org' });
     personal = await createTestOrganization({ name: 'Reach Personal Org' });
     foreign = await createTestOrganization({ name: 'Reach Foreign Org' });

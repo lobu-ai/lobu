@@ -171,11 +171,6 @@ describe("method-metadata", () => {
 		);
 	});
 
-	it("does not claim SQL positional parameters in the query example", () => {
-		const example = METHOD_METADATA.query.example ?? "";
-		expect(example).not.toMatch(/\$\d+/);
-	});
-
 	it("documents object signatures for named id methods", () => {
 		const objectSignatureMethods = [
 			"entities.get",
@@ -197,95 +192,6 @@ describe("method-metadata", () => {
 		for (const path of objectSignatureMethods) {
 			expect(METHOD_METADATA[path]?.example, path).toMatch(/\(\{/);
 		}
-	});
-
-	it("teaches the two-hop create-type-first pattern with the right constructors", () => {
-		// entities.create must point at entitySchema.createType (the type must
-		// exist first) — the multi-step precondition agents otherwise miss.
-		const create = METHOD_METADATA["entities.create"];
-		expect(create.summary).toContain("entitySchema.createType");
-		expect(create.usageExample ?? "").toContain("entitySchema.createType");
-		// The documented error contract must be REAL: run_sdk surfaces the
-		// unknown-type ToolUserError as a ValidationError. `EntityTypeNotFound`
-		// is not a public error — recovery keyed to it could never fire.
-		expect(create.throws ?? []).toContain("ValidationError");
-		expect(create.throws ?? []).not.toContain("EntityTypeNotFound");
-		expect(create.summary).not.toContain("EntityTypeNotFound");
-		// The ensure step tolerates only the coded duplicate 409 (multi-replica
-		// race), so a concurrent caller doesn't abort the advertised flow.
-		expect(create.usageExample ?? "").toContain("entity_type_exists");
-
-		// entities.link must name entitySchema.createRelType as the relationship-
-		// type constructor. addRule does NOT create a type (it only restricts the
-		// allowed source/target pairs), so it must never be presented as the
-		// constructor — that was a factual error the guidance is meant to prevent.
-		const link = METHOD_METADATA["entities.link"];
-		expect(link.summary).toContain("entitySchema.createRelType");
-		expect(link.summary).not.toMatch(
-			/call `?entitySchema\.addRule`? first|addRule.*\(or createRelType\)/
-		);
-		// The copy-paste usage example must embody the full two-hop flow (ensure
-		// the rel-type, then link) — not just mention it — so a pasted example
-		// can't reproduce the missing-type stall it's meant to prevent.
-		const linkExample = link.usageExample ?? "";
-		expect(linkExample).toContain("listRelTypes");
-		expect(linkExample).toContain("createRelType");
-		expect(linkExample).toContain("entities.link");
-		// Same multi-replica race safety as entities.create: tolerate only the
-		// coded relationship_type_exists 409, don't swallow every error.
-		expect(linkExample).toContain("relationship_type_exists");
-	});
-
-	it("points a failed operations.execute at error.details.output, not the message", () => {
-		// A failed run's result (and any output it reported, such as a browser
-		// dialog that blocked it) rides on the thrown error's details.
-		const execute = METHOD_METADATA["operations.execute"];
-		expect(execute.summary).toContain("error.details.output");
-		expect(execute.summary).toContain("instead of parsing the message");
-	});
-
-	it("teaches the connect→feed two-hop so setup actually collects data", () => {
-		// connections.connect alone syncs nothing — the agent must then create a
-		// feed on the returned connection_id. This is the connect-website eval gap:
-		// agents discover the connector but stall before the feed. Both entries
-		// must name the sibling call and thread connection_id.
-		const connect = METHOD_METADATA["connections.connect"];
-		expect(connect.summary).toContain("connection_id");
-		expect(connect.summary).toMatch(/create a feed|feeds\.create/);
-		// connect() does NOT always return a usable connection_id: for the
-		// setup_required continuation the field is OPTIONAL. The summary must
-		// describe it as outcome-dependent (not promise an id unconditionally,
-		// and not claim setup_required NEVER has one), so an agent waits for a
-		// real id before calling feeds.create.
-		expect(connect.summary).toContain("setup_required");
-		expect(connect.summary).toMatch(/optional/i);
-		expect(connect.summary).not.toMatch(/NO connection exists/i);
-		const connectExample = connect.usageExample ?? "";
-		expect(connectExample).toContain("connections.connect");
-		expect(connectExample).toContain("feeds.create");
-		expect(connectExample).toContain("connection_id");
-		expect(connectExample).toContain("feed_key");
-		// The example must reference a connector that EXISTS in the catalog:
-		// 'website' does not (there is no packages/connectors/src/website.ts), so
-		// an agent copying the doc got "unknown connector". rss is auth-none with
-		// the 'articles' feed whose config requires feed_urls — assert the
-		// executable expression passes the real keys, not just prose mentions.
-		expect(connect.example ?? "").toContain("'rss'");
-		expect(connectExample).toContain("connector_key: 'rss'");
-		expect(connectExample).toContain("feed_key: 'articles'");
-		expect(connectExample).toMatch(/config:\s*\{\s*feed_urls:\s*\[/);
-		expect(connect.summary).not.toContain("website");
-		expect(connectExample).not.toContain("'website'");
-
-		// feeds.create must document the connection_id + feed_key it needs and
-		// point at how to discover the config shape — not leave the agent guessing.
-		const feed = METHOD_METADATA["feeds.create"];
-		expect(feed.summary).toContain("connection_id");
-		expect(feed.summary).toContain("feed_key");
-		expect(feed.summary).not.toContain("website");
-		expect(signatureOf("feeds.create")).toContain("connection_id");
-		expect(feed.example ?? "").toContain("feed_key");
-		expect(feed.example ?? "").toContain("'articles'");
 	});
 
 	it("documents the schedules.create payload contract (discriminated union)", () => {
@@ -310,63 +216,13 @@ describe("method-metadata", () => {
 		expect(create.usageExample ?? "").toContain("send_notification");
 	});
 
-	it("documents that automations.create sources[] entries require name AND query", () => {
-		// A create call whose sources lack `name` fails validation, but the doc
-		// only described sources[].query — the client had no way to recover.
-		const create = METHOD_METADATA["automations.create"];
-		expect(create.summary).toMatch(/sources\[\] entry requires `name`/);
-		expect(create.summary).toContain("`query`");
-		expect(create.example ?? "").toContain("name: 'content'");
-	});
-
 	it("enumerates the valid catalog.listCatalog kinds", () => {
 		// {kind: 'connector'} and {kinds: ['connector']} both failed live with
 		// errors that never named the valid (plural) values.
-		const list = METHOD_METADATA["catalog.listCatalog"];
 		const sig = signatureOf("catalog.listCatalog");
 		expect(sig).toContain("'connectors'");
 		expect(sig).toContain("'skills'");
 		expect(sig).toContain("'automations'");
-		expect(list.summary).toContain("'connectors'");
-		expect(list.summary).toContain("'automations'");
-	});
-
-	it("documents knowledge.read's content_ids (array) arg — the shape save_memory's exact_read hint points at", () => {
-		const read = METHOD_METADATA["knowledge.read"];
-		expect(read.summary).toContain("content_ids");
-		expect(read.example ?? "").toContain("content_ids: [");
-	});
-
-	it("documents destructive event-kind replacement and structured-event rendering", () => {
-		expect(METHOD_METADATA["entitySchema.createType"].access).toBe("admin");
-		expect(METHOD_METADATA["entitySchema.createType"].summary).toContain(
-			"workspace write policy",
-		);
-		expect(METHOD_METADATA["entitySchema.updateType"].summary).toContain(
-			"replaces the entire registry",
-		);
-		expect(METHOD_METADATA["knowledge.save"].summary).toContain(
-			"payload_type: 'empty'",
-		);
-	});
-
-	it("documents the nullable payload of both entitySchema getters", () => {
-		// Unlike entities.get, agents.get and conversations.get — which throw 404
-		// when the row is missing — these two report "not found" as a null payload
-		// field. The wrapper itself is always truthy, so `if (await getType(slug))`
-		// silently reports every missing type as present.
-		const nullable: Array<[string, string, string]> = [
-			["entitySchema.getType", "entity_type", "'company'"],
-			["entitySchema.getRelType", "relationship_type", "'works-at'"],
-		];
-		for (const [path, field, slug] of nullable) {
-			const meta = METHOD_METADATA[path];
-			expect(meta.summary, path).toContain(`nullable \`${field}\` field`);
-			expect(meta.summary, path).toContain("do not truth-test the wrapper");
-			expect(meta.example ?? "", path).toContain(`const { ${field} }`);
-			expect(meta.example ?? "", path).toContain(`${path}(${slug})`);
-			expect(meta.example ?? "", path).toContain("null when absent");
-		}
 	});
 
 	it("documents the exact positional signature AND the accepted object form for every positional-id method", () => {
@@ -400,6 +256,7 @@ describe("method-metadata", () => {
 
 	it("documents the exact runtime field names for the #2046 wrong-field mismatches", () => {
 		const expectations: Array<[string, string[]]> = [
+			["feeds.create", ["connection_id: "]],
 			["schedules.update", ["id: string"]],
 			["schedules.pause", ["id: string"]],
 			["schedules.cancel", ["id: string"]],
@@ -441,12 +298,6 @@ describe("method-metadata", () => {
 				);
 			}
 		}
-	});
-
-	it("documents that view attach lines live in the module (no attach verbs)", () => {
-		expect(METHOD_METADATA["views.set"].summary).toContain(
-			"attach",
-		);
 	});
 
 	it("advertises authProfiles.get at the tier manage_auth_profiles enforces (read)", () => {

@@ -52,7 +52,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('getContent > connection visibility folded into WHERE', () => {
@@ -100,7 +99,6 @@ describe('getContent > connection visibility folded into WHERE', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Visibility Org' });
     aliceUser = await createTestUser({ email: 'alice-vis@example.com' });
@@ -379,7 +377,6 @@ describe('getContent > response shape (view_url present, stats opt-in)', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Shape Org' });
     user = await createTestUser({ email: 'shape@example.com' });
@@ -512,7 +509,6 @@ describe('getContent > visibility matrix on sibling branches (content_ids/includ
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Sibling Branch Org' });
     aliceUser = await createTestUser({ email: 'alice-branches@example.com' });
@@ -812,7 +808,6 @@ describe('getContent > visibility on the search / query path', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Search Path Org' });
     aliceUser = await createTestUser({ email: 'alice-search@example.com' });
@@ -1076,7 +1071,6 @@ describe('getContent > empty-entity short-circuit (perf regression guard)', () =
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Perf Org' });
     user = await createTestUser({ email: 'perf@example.com' });
@@ -1170,7 +1164,6 @@ describe('getContent > source attribution fields across query branches', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Attribution Org' });
     user = await createTestUser({ email: 'attr@example.com' });
@@ -1347,7 +1340,6 @@ describe('getContent > per-row indexing_status', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Indexing Status Org' });
     aliceUser = await createTestUser({ email: 'alice-indexing@example.com' });

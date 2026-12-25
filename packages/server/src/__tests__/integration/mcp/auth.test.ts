@@ -33,7 +33,6 @@ import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
   createAccountAccessToken,
-  createExpiredAccessToken,
   createTestAccessToken,
   createTestAgent,
   createTestConnection,
@@ -45,7 +44,6 @@ import {
   createTestPAT,
   createTestSession,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { captureLogEvents, del, ensureMcpSession, get, mcpListTools, mcpRequest, mcpToolsCall, post, testRequest } from '../../setup/test-helpers';
 import { TestMcpClient } from '../../setup/test-mcp-client';
@@ -93,7 +91,6 @@ describe('MCP Authentication', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Test Org' });
     publicOrg = await createTestOrganization({
       name: 'Public Org',
@@ -947,7 +944,9 @@ describe('MCP Authentication', () => {
     });
 
     it('should reject expired OAuth access token', async () => {
-      const { token } = await createExpiredAccessToken(user.id, org.id, client.client_id);
+      const { token } = await createTestAccessToken(user.id, org.id, client.client_id, {
+        expiresIn: -3600,
+      });
 
       const response = await post('/mcp', {
         body: {

@@ -17,7 +17,6 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('notify > semantic_type (kind) payload', () => {
@@ -30,7 +29,6 @@ describe('notify > semantic_type (kind) payload', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Notify Kind Org' });
     user = await createTestUser({ email: 'notify-kind@example.com' });

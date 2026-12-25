@@ -15,7 +15,6 @@ import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   createTestConnection,
   createTestOrganization,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const WORKER_ID = 'browser-containment-worker';
@@ -47,7 +46,6 @@ describe('browser ingestion containment', () => {
 
   beforeEach(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Browser Containment Org' });
   });
 

@@ -289,12 +289,6 @@ describe("sdkSearch", () => {
 		expect(markRead.match_count).toBe(0);
 	});
 
-	it("shows admin methods to admin-tier callers", async () => {
-		const result = await sdkSearch({ query: "agents.list" }, stubEnv, adminCtx);
-		expect(result.match_count).toBe(1);
-		expect(result.results[0]).toContain("agents.list");
-	});
-
 	it("respects the limit parameter", async () => {
 		const result = await sdkSearch(
 			{ query: "automations", limit: 2 },

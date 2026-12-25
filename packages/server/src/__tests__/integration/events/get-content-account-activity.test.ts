@@ -7,7 +7,7 @@ import { getAccountContent } from '../../../tools/get_content';
 import type { AuthContext } from '../../../tools/execute';
 import { cleanupTestDatabase } from '../../setup/test-db';
 import { createTestOrganization, createTestUser, createTestOAuthClient,
-  addUserToOrganization, seedSystemEntityTypes } from '../../setup/test-fixtures';
+  addUserToOrganization } from '../../setup/test-fixtures';
 
 const activityId = 'fixture-shared-conversation';
 const transportId = 'fixture-shared-transport';
@@ -41,7 +41,6 @@ describe('actor-owned MCP audit reads', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     organizationId = (await createTestOrganization({ slug: 'account-reader-fixture' })).id;
     userId = (await createTestUser({ email: 'account-reader@example.test' })).id;
     otherUserId = (await createTestUser({ email: 'account-reader-other@example.test' })).id;

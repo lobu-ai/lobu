@@ -7,7 +7,6 @@ import {
   createTestOrganization,
   createTestSession,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { post } from '../../setup/test-helpers';
 
@@ -21,7 +20,6 @@ describe('MCP member write access', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Member Write Org', slug: 'member-write-org' });
     publicOrg = await createTestOrganization({
       name: 'Public Read Org',

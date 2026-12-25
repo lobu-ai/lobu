@@ -11,7 +11,6 @@ import {
   createTestOrganization,
   createTestUser,
   createTestSession,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { get } from '../../setup/test-helpers';
 
@@ -47,7 +46,6 @@ describe('client activity scopes route', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     const organization = await createTestOrganization({
       name: 'Client activity scopes',

@@ -44,7 +44,6 @@ import {
   createTestOrganization,
   createTestUser,
   createTestLoopPolicy,
-  seedSystemEntityTypes,
 } from './setup/test-fixtures';
 import { post } from './setup/test-helpers';
 import { createAuthProfile } from '../utils/auth-profiles';
@@ -1262,7 +1261,6 @@ describe("Inbound MCP — app-targeted pre-tool guardrails on Lobu's own tools",
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     orgA = await createTestOrganization({ slug: 'inbound-guardrails-a' });
     orgB = await createTestOrganization({ slug: 'inbound-guardrails-b' });
     const user = await createTestUser({ email: 'inbound-guardrails@example.test' });

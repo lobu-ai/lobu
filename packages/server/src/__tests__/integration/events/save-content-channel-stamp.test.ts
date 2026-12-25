@@ -23,7 +23,6 @@ import {
   createTestEntity,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('saveContent > channel entity stamp', () => {
@@ -36,7 +35,6 @@ describe('saveContent > channel entity stamp', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Channel Stamp Org' });
     user = await createTestUser({ email: 'channel-stamp@example.com' });

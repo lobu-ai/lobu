@@ -35,7 +35,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const QUERY = 'Nightly sync';
@@ -50,7 +49,6 @@ describe('searchContentByText > exclude_internal_ops', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     const org = await createTestOrganization({ name: 'Internal Ops Org' });
     orgId = org.id;

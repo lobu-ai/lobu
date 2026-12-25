@@ -17,7 +17,6 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { post } from '../../setup/test-helpers';
 
@@ -28,7 +27,6 @@ describe('MCP SDK tier reporting', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Tier Report Org', slug: 'tier-report-org' });
     owner = await createTestUser({ email: 'tier-owner@test.example.com' });
     await addUserToOrganization(owner.id, org.id, 'owner');

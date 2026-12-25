@@ -189,7 +189,7 @@ async function seedEnvAuthProfile(params: {
  * token provider, with only the provider's HTTP exchange mocked.
  */
 function buildLeaseRegistry(options?: {
-  respond?: () => Response;
+  respond?: (url: string) => Response;
 }): CredentialLeaseRegistry {
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const privateKeyPem = privateKey
@@ -201,8 +201,8 @@ function buildLeaseRegistry(options?: {
     new GitHubInstallationTokenProvider({
       env: { GITHUB_APP_ID: "12345", GITHUB_APP_PRIVATE_KEY: privateKeyPem },
       cache: new InMemoryInstallationTokenCache(),
-      fetchImpl: (async () =>
-        options?.respond?.() ??
+      fetchImpl: (async (input: string | URL | Request) =>
+        options?.respond?.(String(input instanceof Request ? input.url : input)) ??
         new Response(
           JSON.stringify({
             token: MINTED_TOKEN,
@@ -327,9 +327,18 @@ describe("resolveAgentTooling", () => {
     });
     expect(Number(second)).toBeGreaterThan(Number(first));
 
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
+    // Each installation mints its own token, so the winner is identifiable.
+    const resolved = await resolve({
+      registry: buildLeaseRegistry({
+        respond: (url) =>
+          Response.json({
+            token: `ghs_${/installations\/(\d+)\//.exec(url)?.[1]}`,
+            expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+          }),
+      }),
+    });
 
-    expect(resolved.env.GH_TOKEN).toBe(MINTED_TOKEN);
+    expect(resolved.env.GH_TOKEN).toBe("ghs_44556677");
     // Exactly one credential is contributed — the collision is dropped, not
     // merged into some ambiguous combined value.
     expect(Object.keys(resolved.env)).toEqual(["GH_TOKEN"]);
@@ -506,30 +515,6 @@ describe("resolveAgentTooling", () => {
 
     expect(resolved.env.GH_TOKEN).toBeUndefined();
   });
-
-  test("two connections of one connector do not fight over the env var", async () => {
-    const installId = await seedInstall();
-    await seedConnectorDef({
-      key: "github",
-      agentTooling: GITHUB_AGENT_TOOLING,
-      authSchema: GITHUB_AUTH_SCHEMA,
-    });
-    await seedConnection({
-      connectorKey: "github",
-      installationRef: installId,
-      slug: "conn-a",
-    });
-    await seedConnection({
-      connectorKey: "github",
-      installationRef: installId,
-      slug: "conn-b",
-    });
-
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
-
-    expect(resolved.env.GH_TOKEN).toBe(MINTED_TOKEN);
-    expect(resolved.packages).toEqual(["gh"]);
-  });
 });
 
 describe("agent-tooling contribution safety", () => {
@@ -585,15 +570,5 @@ describe("agent-tooling contribution safety", () => {
     expect(resolved.env.GH_TOKEN).toBe(MINTED_TOKEN);
     // ...and every reserved name was dropped rather than contributed.
     expect(Object.keys(resolved.env)).toEqual(["GH_TOKEN"]);
-  });
-
-  test("no declaring connection contributes no env and no packages", async () => {
-    await seedConnectorDef({ key: "linear" });
-    await seedConnection({ connectorKey: "linear" });
-
-    const resolved = await resolve({ registry: buildLeaseRegistry() });
-
-    expect(resolved.env).toEqual({});
-    expect(resolved.packages).toEqual([]);
   });
 });

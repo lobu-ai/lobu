@@ -32,7 +32,6 @@ import {
   createTestOrganization,
   createTestUser,
   ownerToolContext,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const ATTRIBUTE_VALUES = {
@@ -42,7 +41,6 @@ const ATTRIBUTE_VALUES = {
 
 async function seed(): Promise<{ orgId: string; userId: string; ctx: ToolContext }> {
   await cleanupTestDatabase();
-  await seedSystemEntityTypes();
   const org = await createTestOrganization({ name: 'Classify Contract Org' });
   const user = await createTestUser({ email: 'classify-contract@test.example.com' });
   await addUserToOrganization(user.id, org.id, 'owner');
@@ -464,7 +462,6 @@ describe('classification filter resolves slugs inside the caller’s organizatio
   it('ignores another organization’s classifier with the same slug', async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const sql = getTestDb();
     const mine = await createTestOrganization({ name: 'Mine' });
     const theirs = await createTestOrganization({ name: 'Theirs' });
