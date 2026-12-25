@@ -12,8 +12,8 @@
  *  - the limit is clamped and passed as maxResults, capping the id list;
  *  - the provider continuation token is returned and reused without re-walking;
  *  - an unsupported sort is rejected (Gmail is always date-desc), and no total is reported;
- *  - a single unreadable message (non-2xx metadata fetch) is skipped, not fatal;
- *  - missing credentials and an empty `q` throw.
+ *  - an unreadable message (non-2xx metadata fetch) rejects the read, never a partial page;
+ *  - missing credentials throw, and an empty `q` lists the whole mailbox.
  */
 
 import { HttpStatusError, type HttpClient } from '@lobu/connector-sdk';
@@ -63,8 +63,7 @@ interface Capture {
  * Build a fake `HttpClient` that answers Gmail's messages.list + messages.get
  * (metadata) endpoints from `messages`. The list endpoint honors `maxResults`
  * and `pageToken` (real forward pagination). `unreadable` ids return a non-2xx
- * from the metadata fetch so we can
- * assert the skip-on-404 path.
+ * from the metadata fetch.
  */
 function fakeClient(
   capture: Capture,
@@ -158,6 +157,8 @@ describe('Gmail feed source read', () => {
       'id', 'thread_id', 'subject', 'from', 'from_name', 'from_email', 'date', 'received_at', 'snippet', 'url', 'labels', 'is_draft',
     ]);
     expect(res.rows).toHaveLength(3);
+    // Gmail gives no reliable match count: the page length must not pass as a total.
+    expect(res.total).toBeUndefined();
     expect(res.rows[0]).toMatchObject({
       id: 'm1',
       thread_id: 't1',
@@ -173,35 +174,12 @@ describe('Gmail feed source read', () => {
     expect(res.rows[2]).toMatchObject({ subject: '(no subject)', from_name: null, from_email: null });
   });
 
-  it('does not report a (misleading) total for a partial page', async () => {
-    const cap: Capture = { listQueries: [], listMaxResults: [] };
-    const c = connectorWith(cap);
-    const res = await readThreads(c, { ...CREDS, query: 'in:inbox', config: {}, limit: 10 });
-    // Gmail gives no reliable match count — omitting total avoids reporting the
-    // page length as if it were the grand total.
-    expect(res.total).toBeUndefined();
-  });
-
   it('ANDs caller syntax onto configured q', async () => {
     const cap: Capture = { listQueries: [], listMaxResults: [] };
     const c = connectorWith(cap);
-    await readThreads(c, { ...CREDS, query: 'report urgent', config: { query: 'in:inbox' }, limit: 5 });
+    await readThreads(c, { ...CREDS, query: 'after:2020/01/01 from:linkedin.com', config: { query: 'in:all' }, limit: 5 });
     // Gmail q is space-separated = AND
-    expect(cap.listQueries).toEqual(['in:inbox report urgent']);
-  });
-
-  it('passes phrases as raw Gmail syntax', async () => {
-    const cap: Capture = { listQueries: [], listMaxResults: [] };
-    const c = connectorWith(cap);
-    await readThreads(c, { ...CREDS, query: 'weekly report', config: { query: 'in:inbox' }, limit: 5 });
-    expect(cap.listQueries).toEqual(['in:inbox weekly report']);
-  });
-
-  it('treats caller operator syntax as Gmail operators', async () => {
-    const cap: Capture = { listQueries: [], listMaxResults: [] };
-    const c = connectorWith(cap);
-    await readThreads(c, { ...CREDS, query: 'from:alice@x.com', config: { query: 'in:inbox' }, limit: 5 });
-    expect(cap.listQueries).toEqual(['in:inbox from:alice@x.com']);
+    expect(cap.listQueries).toEqual(['in:all after:2020/01/01 from:linkedin.com']);
   });
 
   it('clamps the limit and passes it as maxResults', async () => {
@@ -265,17 +243,5 @@ describe('Gmail feed source read', () => {
     const res = await readThreads(c, { ...CREDS, query: '', config: {}, limit: 10 });
     expect(cap.listQueries).toEqual(['']);
     expect(res.rows.length).toBeGreaterThan(0);
-  });
-
-  it('AND-composes feed scope with the caller query', async () => {
-    const cap: Capture = { listQueries: [], listMaxResults: [] };
-    const c = connectorWith(cap);
-    await readThreads(c, {
-      ...CREDS,
-      query: 'after:2020/01/01 from:linkedin.com',
-      config: { query: 'in:all' },
-      limit: 5,
-    });
-    expect(cap.listQueries).toEqual(['in:all after:2020/01/01 from:linkedin.com']);
   });
 });

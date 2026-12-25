@@ -13,7 +13,7 @@ import { initWorkspaceProvider } from '../../workspace';
 
 let workspaceReady: Promise<void> | null = null;
 
-function ensureWorkspaceProvider(): Promise<void> {
+export function ensureWorkspaceProvider(): Promise<void> {
   if (!workspaceReady) {
     workspaceReady = initWorkspaceProvider().then(() => {});
   }
@@ -27,7 +27,7 @@ function ensureWorkspaceProvider(): Promise<void> {
 /**
  * Default test environment variables
  */
-const testEnv: Env = {
+export const testEnv: Env = {
   ENVIRONMENT: 'test',
   DATABASE_URL: process.env.DATABASE_URL,
   JWT_SECRET: 'test-jwt-secret-for-testing-only',
@@ -127,24 +127,11 @@ export async function postForm(
   form: Record<string, string>,
   options?: { cookie?: string; env?: Partial<Env> }
 ): Promise<TestResponse> {
-  await ensureWorkspaceProvider();
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/x-www-form-urlencoded',
-  };
-  if (options?.cookie) headers.Cookie = options.cookie;
-  const request = new Request(`http://localhost${path}`, {
-    method: 'POST',
-    headers,
-    body: new URLSearchParams(form).toString(),
+  return post(path, {
+    ...options,
+    rawBody: new URLSearchParams(form).toString(),
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
   });
-  const env = { ...testEnv, ...options?.env };
-  const response = await app.fetch(request, env);
-  return {
-    status: response.status,
-    headers: response.headers,
-    json: () => response.json(),
-    text: () => response.text(),
-  };
 }
 
 // ============================================
@@ -347,8 +334,8 @@ export async function mcpListTools(options?: {
   return response.result;
 }
 
-/** Records of one event as the log collector receives them, after the logger's scrubber. */
-export async function captureLogEvents<T>(event: string, run: () => Promise<T>) {
+/** Structured log records `run` writes, as the log collector receives them, after the logger's scrubber. */
+export async function captureLogRecords<T>(run: () => Promise<T>) {
   const chunks: string[] = [];
   const write = process.stdout.write;
   process.stdout.write = ((chunk: string | Uint8Array) => {
@@ -361,9 +348,23 @@ export async function captureLogEvents<T>(event: string, run: () => Promise<T>) 
   } finally {
     process.stdout.write = write;
   }
-  const logs = chunks.join('').split('\n')
-    .filter((line) => line.includes(event))
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((record) => record.event === event);
-  return { result, logs };
+  const records = chunks.join('').split('\n').flatMap((line) => {
+    try {
+      return [JSON.parse(line) as Record<string, unknown>];
+    } catch {
+      return [];
+    }
+  });
+  return { result, records };
+}
+
+/** The error-level records `run` writes: what the issue rollup reads. */
+export async function captureErrorRecords<T>(run: () => Promise<T>) {
+  const { result, records } = await captureLogRecords(run);
+  return { result, records: records.filter(({ level }) => level === 'error' || level === 'fatal') };
+}
+
+export async function captureLogEvents<T>(event: string, run: () => Promise<T>) {
+  const { result, records } = await captureLogRecords(run);
+  return { result, logs: records.filter((record) => record.event === event) };
 }

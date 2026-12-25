@@ -9,7 +9,6 @@ import {
   createTestOrganization,
   createTestUser,
   addUserToOrganization,
-  seedSystemEntityTypes,
 } from '../../__tests__/setup/test-fixtures';
 import { cleanupTestDatabase, getTestDb } from '../../__tests__/setup/test-db';
 import { installConnectorFromMcpUrl } from '../../catalog/connector-definitions';
@@ -1170,7 +1169,6 @@ describe('MCP refresh-on-401 (dead access token)', () => {
     organizationId: string;
   }> {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const sql = getTestDb();
     const organization = await createTestOrganization({ name: 'Refresh MCP Org' });
     const owner = await createTestUser({ name: 'Refresh MCP Owner', email: 'refresh@example.com' });

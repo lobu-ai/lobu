@@ -44,6 +44,8 @@ import {
 	createTestAgent,
 	createTestOrganization,
 	createTestUser,
+	actorToolContext,
+	readEntityMetadata,
 } from "../../setup/test-fixtures";
 
 /**
@@ -81,36 +83,6 @@ const TEST_ENV = {} as Env;
 let escalateOnSizeCompiled: string;
 let escalateOnDeleteCompiled: string;
 let denyOnSizeCompiled: string;
-
-function ctxFor(
-	organizationId: string,
-	opts: { userId?: string | null; agentId?: string | null },
-): ToolContext {
-	return {
-		organizationId,
-		userId: opts.userId ?? null,
-		memberRole: "owner",
-		agentId: opts.agentId ?? null,
-		isAuthenticated: true,
-		clientId: null,
-		scopes: ["mcp:read", "mcp:write", "mcp:admin"],
-		tokenType: "oauth",
-		scopedToOrg: true,
-		allowCrossOrg: false,
-	} as unknown as ToolContext;
-}
-
-async function readMetadata(id: number): Promise<Record<string, unknown>> {
-	const sql = getTestDb();
-	const rows = await sql<{ metadata: unknown }[]>`
-    SELECT metadata FROM entities WHERE id = ${id}
-  `;
-	const raw = rows[0].metadata;
-	return (typeof raw === "string" ? JSON.parse(raw) : raw) as Record<
-		string,
-		unknown
-	>;
-}
 
 async function readName(id: number): Promise<string | null> {
 	const sql = getTestDb();
@@ -188,7 +160,7 @@ describe("an escalated card applies atomically or not at all", () => {
 
 	it("does not commit the rest of the card when one escalated field went stale", async () => {
 		const { org, user, agent, invoice } = await seed();
-		const agentCtx = ctxFor(org.id, { agentId: agent.agentId });
+		const agentCtx = actorToolContext(org.id, { agentId: agent.agentId });
 
 		// 1-2. The rule escalates `amount`, so the WHOLE proposal defers.
 		const result = await updateEntity(
@@ -199,7 +171,7 @@ describe("an escalated card applies atomically or not at all", () => {
 		);
 		expect(result.deferred).toBeTruthy();
 		// Nothing commits at propose time — that is the invariant being carried.
-		const atPropose = await readMetadata(invoice.id);
+		const atPropose = await readEntityMetadata(invoice.id);
 		expect(atPropose.amount).toBe(1000);
 		expect(atPropose.vendor ?? null).toBeNull();
 
@@ -215,9 +187,9 @@ describe("an escalated card applies atomically or not at all", () => {
 			invoice.id,
 			{ metadata: { amount: 40000 } },
 			TEST_ENV,
-			ctxFor(org.id, { userId: user.id }),
+			actorToolContext(org.id, { userId: user.id }),
 		);
-		expect((await readMetadata(invoice.id)).amount).toBe(40000);
+		expect((await readEntityMetadata(invoice.id)).amount).toBe(40000);
 
 		// 4. Approve the card as persisted.
 		await getTestDb().begin((tx) =>
@@ -228,7 +200,7 @@ describe("an escalated card applies atomically or not at all", () => {
 			),
 		);
 
-		const after = await readMetadata(invoice.id);
+		const after = await readEntityMetadata(invoice.id);
 		// The human's newer value must win — this part already works.
 		expect(after.amount).toBe(40000);
 		// THE REGRESSION: `vendor` is the other half of a unit the approver
@@ -239,7 +211,7 @@ describe("an escalated card applies atomically or not at all", () => {
 
 	it("rolls the metadata half back when the card's $name went stale", async () => {
 		const { org, user, agent, invoice } = await seed();
-		const agentCtx = ctxFor(org.id, { agentId: agent.agentId });
+		const agentCtx = actorToolContext(org.id, { agentId: agent.agentId });
 
 		// Attribute and metadata staleness must govern the whole approved unit,
 		// including when only the name changed after the proposal was queued.
@@ -262,7 +234,7 @@ describe("an escalated card applies atomically or not at all", () => {
 			invoice.id,
 			{ name: "INV-HUMAN" },
 			TEST_ENV,
-			ctxFor(org.id, { userId: user.id }),
+			actorToolContext(org.id, { userId: user.id }),
 		);
 
 		await getTestDb().begin((tx) =>
@@ -275,7 +247,7 @@ describe("an escalated card applies atomically or not at all", () => {
 
 		expect(await readName(invoice.id)).toBe("INV-HUMAN");
 		// Asserting only the name would pass with the metadata half committed.
-		expect((await readMetadata(invoice.id)).amount).toBe(1000);
+		expect((await readEntityMetadata(invoice.id)).amount).toBe(1000);
 	}, 60_000);
 
 	it.each([false, true])("validates an approved metadata/name transition together (stale name: %s)", async (stale) => {
@@ -289,7 +261,7 @@ describe("an escalated card applies atomically or not at all", () => {
 };`);
 		await sql`UPDATE entity_types SET rules_compiled = ${compiled}
       WHERE organization_id = ${org.id} AND slug = 'invoice'`;
-		const agentCtx = ctxFor(org.id, { agentId: agent.agentId });
+		const agentCtx = actorToolContext(org.id, { agentId: agent.agentId });
 		const result = await updateEntity(invoice.id, {
 			name: "ACME", metadata: { vendor: "ACME" },
 		}, TEST_ENV, agentCtx);
@@ -299,13 +271,13 @@ describe("an escalated card applies atomically or not at all", () => {
 		expect(proposal.fields).toEqual({ vendor: "ACME", $name: "ACME" });
 		if (stale) {
 			await updateEntity(invoice.id, { name: "Human label" }, TEST_ENV,
-				ctxFor(org.id, { userId: user.id }));
+				actorToolContext(org.id, { userId: user.id }));
 		}
 		const applied = await applyEntityFieldChangeProposal(
 			proposal as Parameters<typeof applyEntityFieldChangeProposal>[0], { userId: user.id },
 		);
 		expect(await readName(invoice.id)).toBe(stale ? "Human label" : "ACME");
-		expect((await readMetadata(invoice.id)).vendor).toBe(stale ? null : "ACME");
+		expect((await readEntityMetadata(invoice.id)).vendor).toBe(stale ? null : "ACME");
 		if (stale) {
 			expect(applied.changed).toBe(false);
 			expect(applied.stale.$name).toBeDefined();
@@ -316,7 +288,7 @@ describe("an escalated card applies atomically or not at all", () => {
 
 	it("CONTROL: a hold card with no escalation still applies its live fields", async () => {
 		const { org, user, agent, invoice } = await seed();
-		const humanCtx = ctxFor(org.id, { userId: user.id });
+		const humanCtx = actorToolContext(org.id, { userId: user.id });
 
 		// A human owns both fields, so the agent's write is held field by field —
 		// no rule escalates (`amount` stays under the threshold). This card carries
@@ -329,7 +301,7 @@ describe("an escalated card applies atomically or not at all", () => {
 			humanCtx,
 		);
 
-		const agentCtx = ctxFor(org.id, { agentId: agent.agentId });
+		const agentCtx = actorToolContext(org.id, { agentId: agent.agentId });
 		const result = await updateEntity(
 			invoice.id,
 			{ metadata: { vendor: "ACME", notes: "n1" } },
@@ -355,7 +327,7 @@ describe("an escalated card applies atomically or not at all", () => {
 			{ userId: user.id },
 		);
 
-		const after = await readMetadata(invoice.id);
+		const after = await readEntityMetadata(invoice.id);
 		// Stale field skipped, the other one still applies. Widening the atomicity
 		// check past escalated cards would strand this card instead.
 		expect(after.vendor).toBe("HUMAN");
@@ -365,7 +337,7 @@ describe("an escalated card applies atomically or not at all", () => {
 	it("durably audits a rule denial that appears when an approval is applied", async () => {
 		const sql = getTestDb();
 		const { org, user, agent, invoice } = await seed();
-		const agentCtx = ctxFor(org.id, { agentId: agent.agentId });
+		const agentCtx = actorToolContext(org.id, { agentId: agent.agentId });
 		const result = await updateEntity(
 			invoice.id,
 			{ metadata: { amount: 90000 } },
@@ -386,7 +358,7 @@ describe("an escalated card applies atomically or not at all", () => {
 			UPDATE entity_types SET rules_compiled = ${denyOnSizeCompiled}
 			WHERE organization_id = ${org.id} AND slug = 'invoice'
 		`;
-		const humanCtx = ctxFor(org.id, { userId: user.id });
+		const humanCtx = actorToolContext(org.id, { userId: user.id });
 		for (let delivery = 0; delivery < 2; delivery += 1) {
 			const approval = await manageOperations(
 				{ action: "approve", run_id: queued.id },
@@ -398,7 +370,7 @@ describe("an escalated card applies atomically or not at all", () => {
 			});
 		}
 
-		expect((await readMetadata(invoice.id)).amount).toBe(1000);
+		expect((await readEntityMetadata(invoice.id)).amount).toBe(1000);
 		const audits = await sql`
 			SELECT to_jsonb(entity_ids) AS entity_ids, metadata, payload_type
 			FROM events
@@ -451,7 +423,7 @@ describe("an approved DELETE card is honoured despite the rule that escalated it
       WHERE organization_id = ${org.id} AND slug = 'invoice'
     `;
 
-		const ctx = ctxFor(org.id, { userId: user.id });
+		const ctx = actorToolContext(org.id, { userId: user.id });
 		await proposeEntityDelete(ctx, {
 			entity_id: invoice.id,
 			entity_type: "invoice",
@@ -544,7 +516,7 @@ describe("entity approval apply shares the terminal approval transaction", () =>
 	it("rolls an approved create back when completion persistence fails", async () => {
 		const { org, user } = await seed();
 		const queued = await proposeEntityCreate(
-			ctxFor(org.id, { agentId: "atomic-create-agent" }),
+			actorToolContext(org.id, { agentId: "atomic-create-agent" }),
 			{
 				entity_data: {
 					entity_type: "invoice",
@@ -559,7 +531,7 @@ describe("entity approval apply shares the terminal approval transaction", () =>
 		);
 		await approveWithTerminalFailure(
 			queued.runId,
-			ctxFor(org.id, { userId: user.id }),
+			actorToolContext(org.id, { userId: user.id }),
 		);
 		expect(
 			await getTestDb()`SELECT id FROM entities
@@ -569,7 +541,7 @@ describe("entity approval apply shares the terminal approval transaction", () =>
 
 	it("rolls an approved update back when completion persistence fails", async () => {
 		const { org, user, agent, invoice } = await seed();
-		const agentCtx = ctxFor(org.id, { agentId: agent.agentId });
+		const agentCtx = actorToolContext(org.id, { agentId: agent.agentId });
 		const deferred = await updateEntity(
 			invoice.id,
 			{ metadata: { amount: 90000 } },
@@ -580,15 +552,15 @@ describe("entity approval apply shares the terminal approval transaction", () =>
 		const queued = await deferred.deferred!.queue(agentCtx, TEST_ENV);
 		await approveWithTerminalFailure(
 			queued.runId,
-			ctxFor(org.id, { userId: user.id }),
+			actorToolContext(org.id, { userId: user.id }),
 		);
-		expect((await readMetadata(invoice.id)).amount).toBe(1000);
+		expect((await readEntityMetadata(invoice.id)).amount).toBe(1000);
 	}, 60_000);
 
 	it("rolls an approved delete back when completion persistence fails", async () => {
 		const { org, user, invoice } = await seed();
 		const queued = await proposeEntityDelete(
-			ctxFor(org.id, { agentId: "atomic-delete-agent" }),
+			actorToolContext(org.id, { agentId: "atomic-delete-agent" }),
 			{
 				entity_id: invoice.id,
 				force_delete_tree: false,
@@ -603,7 +575,7 @@ describe("entity approval apply shares the terminal approval transaction", () =>
 		);
 		await approveWithTerminalFailure(
 			queued.runId,
-			ctxFor(org.id, { userId: user.id }),
+			actorToolContext(org.id, { userId: user.id }),
 		);
 		const [row] = await getTestDb()<[{ deleted_at: Date | null }]>`
 			SELECT deleted_at FROM entities WHERE id = ${invoice.id}
@@ -617,7 +589,7 @@ describe("entity approval apply shares the terminal approval transaction", () =>
 		await ensureMemberEntityType(org.id);
 		const email = "atomic-member-create@test.example.com";
 		const queued = await proposeEntityCreate(
-			ctxFor(org.id, { agentId: "atomic-member-create-agent" }),
+			actorToolContext(org.id, { agentId: "atomic-member-create-agent" }),
 			{
 				entity_data: {
 					entity_type: "$member",
@@ -642,7 +614,7 @@ describe("entity approval apply shares the terminal approval transaction", () =>
 		try {
 			await approveWithTerminalFailure(
 				queued.runId,
-				ctxFor(org.id, { userId: user.id }),
+				actorToolContext(org.id, { userId: user.id }),
 				{
 					CLOUDFLARE_EMAIL_ACCOUNT_ID: "test_account",
 					CLOUDFLARE_EMAIL_API_TOKEN: "cf_test_atomicity",
@@ -693,7 +665,7 @@ describe("entity approval apply shares the terminal approval transaction", () =>
 			)
 		`;
 		const queued = await proposeEntityDelete(
-			ctxFor(org.id, { agentId: "atomic-member-delete-agent" }),
+			actorToolContext(org.id, { agentId: "atomic-member-delete-agent" }),
 			{
 				entity_id: member.id,
 				force_delete_tree: false,
@@ -708,7 +680,7 @@ describe("entity approval apply shares the terminal approval transaction", () =>
 		);
 		await approveWithTerminalFailure(
 			queued.runId,
-			ctxFor(org.id, { userId: user.id }),
+			actorToolContext(org.id, { userId: user.id }),
 		);
 
 		const [entity] = await sql<[{ deleted_at: Date | null }]>`
@@ -735,11 +707,11 @@ describe("entity approval apply shares the terminal approval transaction", () =>
 			invoice.id,
 			{ metadata: { amount: 90000 }, manual_edit: true },
 			TEST_ENV,
-			ctxFor(org.id, { userId: user.id }),
+			actorToolContext(org.id, { userId: user.id }),
 		);
 		expect(result.deferred).toBeTruthy();
 		expect(result.manualEditApplied).toBe(false);
-		expect((await readMetadata(invoice.id)).amount).toBe(1000);
+		expect((await readEntityMetadata(invoice.id)).amount).toBe(1000);
 		const [row] = await getTestDb()<{ field_controls: unknown }[]>`
       SELECT field_controls FROM entities WHERE id = ${invoice.id}
     `;

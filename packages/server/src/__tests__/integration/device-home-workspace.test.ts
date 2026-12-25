@@ -33,7 +33,7 @@ import { reconcileDeviceCapabilities } from '../../worker-api/device-reconcile';
 import { activatePageRun } from '../../worker-api/page-activation';
 import { materializeDueFeeds, type DueFeedClaimContext } from '../../scheduled/check-due-feeds';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
-import { createTestConnection, createTestConnectorDefinition } from '../setup/test-fixtures';
+import { createTestConnection, createTestConnectorDefinition, createWorkerBoundPat } from '../setup/test-fixtures';
 import { TestApiClient } from '../setup/test-mcp-client';
 import { post } from '../setup/test-helpers';
 
@@ -83,20 +83,6 @@ async function addMember(orgId: string, userId: string, role: string) {
     INSERT INTO member (id, "organizationId", "userId", role, "createdAt")
     VALUES (${`mem_${generateSecureToken(4)}`}, ${orgId}, ${userId}, ${role}, NOW())
   `;
-}
-
-async function workerPat(userId: string, organizationId: string, workerId: string) {
-  const token = `owl_pat_${generateSecureToken(24)}`;
-  await getTestDb()`
-    INSERT INTO personal_access_tokens (
-      token_hash, token_prefix, user_id, organization_id, name, scope, worker_id,
-      created_at, updated_at
-    ) VALUES (
-      ${hashToken(token)}, ${token.substring(0, 12)}, ${userId}, ${organizationId},
-      ${`Test worker PAT (${workerId})`}, 'device_worker:run', ${workerId}, NOW(), NOW()
-    )
-  `;
-  return token;
 }
 
 async function pollShell(token: string, workerId: string, manifest = OS_SHELL_MANIFEST) {
@@ -279,7 +265,7 @@ describe('device home workspace chosen at pairing', () => {
     const { userId, personalOrgId } = await seedUser('Team Device Owner');
     const teamOrgId = await seedTeamOrg();
     await addMember(teamOrgId, userId, 'member');
-    const token = await workerPat(userId, teamOrgId, 'team-box');
+    const { token } = await createWorkerBoundPat(userId, teamOrgId, 'team-box');
 
     await pollShell(token, 'team-box');
 
@@ -305,7 +291,7 @@ describe('device home workspace chosen at pairing', () => {
       INSERT INTO device_workers (user_id, worker_id, platform, capabilities, organization_id)
       VALUES (${userId}, 'legacy-poll', 'headless', ${sql.json([])}, NULL)
     `;
-    await pollShell(await workerPat(userId, teamOrgId, 'legacy-poll'), 'legacy-poll');
+    await pollShell((await createWorkerBoundPat(userId, teamOrgId, 'legacy-poll')).token, 'legacy-poll');
     expect((await deviceRow(userId, 'legacy-poll')).organization_id).toBe(personalOrgId);
     expect(await shellConnections(teamOrgId)).toHaveLength(0);
     expect(await shellConnections(personalOrgId)).toHaveLength(1);
@@ -315,7 +301,7 @@ describe('device home workspace chosen at pairing', () => {
     const { userId, personalOrgId } = await seedUser('Mover');
     const teamOrgId = await seedTeamOrg();
     await addMember(teamOrgId, userId, 'admin');
-    const token = await workerPat(userId, personalOrgId, 'moving-box');
+    const { token } = await createWorkerBoundPat(userId, personalOrgId, 'moving-box');
 
     await pollShell(token, 'moving-box');
     const device = await deviceRow(userId, 'moving-box');
@@ -349,10 +335,10 @@ describe('device home workspace chosen at pairing', () => {
     await addMember(teamOrgId, alice.userId, 'owner');
     await addMember(teamOrgId, bob.userId, 'member');
 
-    await pollShell(await workerPat(alice.userId, teamOrgId, 'alice-box'), 'alice-box');
-    await pollShell(await workerPat(bob.userId, teamOrgId, 'bob-box'), 'bob-box');
+    await pollShell((await createWorkerBoundPat(alice.userId, teamOrgId, 'alice-box')).token, 'alice-box');
+    await pollShell((await createWorkerBoundPat(bob.userId, teamOrgId, 'bob-box')).token, 'bob-box');
     // A second poll of each must converge, not adopt the colleague's row.
-    await pollShell(await workerPat(alice.userId, teamOrgId, 'alice-box'), 'alice-box');
+    await pollShell((await createWorkerBoundPat(alice.userId, teamOrgId, 'alice-box')).token, 'alice-box');
 
     const aliceDevice = await deviceRow(alice.userId, 'alice-box');
     const bobDevice = await deviceRow(bob.userId, 'bob-box');
@@ -372,9 +358,9 @@ describe('device home workspace chosen at pairing', () => {
     const { userId } = await seedUser('Two Boxes');
     const teamOrgId = await seedTeamOrg();
     await addMember(teamOrgId, userId, 'member');
-    await pollShell(await workerPat(userId, teamOrgId, 'box-one'), 'box-one');
-    await pollShell(await workerPat(userId, teamOrgId, 'box-two'), 'box-two');
-    await pollShell(await workerPat(userId, teamOrgId, 'box-one'), 'box-one');
+    await pollShell((await createWorkerBoundPat(userId, teamOrgId, 'box-one')).token, 'box-one');
+    await pollShell((await createWorkerBoundPat(userId, teamOrgId, 'box-two')).token, 'box-two');
+    await pollShell((await createWorkerBoundPat(userId, teamOrgId, 'box-one')).token, 'box-one');
 
     const one = await deviceRow(userId, 'box-one');
     const two = await deviceRow(userId, 'box-two');
@@ -400,8 +386,8 @@ describe('device home workspace chosen at pairing', () => {
       const teamOrgId = await seedTeamOrg();
       await addMember(teamOrgId, alice.userId, 'member');
       await addMember(teamOrgId, bob.userId, 'member');
-      const aliceToken = await workerPat(alice.userId, teamOrgId, 'old-box');
-      const bobToken = await workerPat(bob.userId, teamOrgId, 'new-box');
+      const { token: aliceToken } = await createWorkerBoundPat(alice.userId, teamOrgId, 'old-box');
+      const { token: bobToken } = await createWorkerBoundPat(bob.userId, teamOrgId, 'new-box');
       const ctx = {
         sql,
         alice,
@@ -696,14 +682,14 @@ describe('device home workspace chosen at pairing', () => {
     const teamOrgId = await seedTeamOrg();
     await addMember(teamOrgId, alice.userId, 'owner');
     await addMember(teamOrgId, bob.userId, 'member');
-    await pollShell(await workerPat(alice.userId, teamOrgId, 'orphan-box'), 'orphan-box');
+    await pollShell((await createWorkerBoundPat(alice.userId, teamOrgId, 'orphan-box')).token, 'orphan-box');
     const [original] = await shellConnections(teamOrgId);
     await sql`
       UPDATE connections SET created_by = NULL, visibility = 'org', device_worker_id = NULL
       WHERE id = ${original.id}
     `;
 
-    await pollShell(await workerPat(bob.userId, teamOrgId, 'new-box'), 'new-box');
+    await pollShell((await createWorkerBoundPat(bob.userId, teamOrgId, 'new-box')).token, 'new-box');
     const connections = await shellConnections(teamOrgId);
     expect(connections).toHaveLength(2);
     expect(connections.find((row) => row.id === original.id)).toMatchObject({

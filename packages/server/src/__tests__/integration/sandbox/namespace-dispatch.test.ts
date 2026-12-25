@@ -17,7 +17,6 @@ import {
 	addUserToOrganization,
 	createTestOrganization,
 	createTestUser,
-	seedSystemEntityTypes,
 } from "../../setup/test-fixtures";
 
 const testEnv: Env = {
@@ -30,7 +29,6 @@ describe("ClientSDK namespace dispatch (read paths)", () => {
 
 	beforeAll(async () => {
 		await cleanupTestDatabase();
-		await seedSystemEntityTypes();
 		await initWorkspaceProvider();
 		const org = await createTestOrganization({
 			name: "Dispatch Org",

@@ -288,7 +288,7 @@ describe("list_feeds health filter and true total", () => {
 		).rejects.toThrow();
 	});
 
-	it("surfaces derived execution_mode / attention without incident_eligible", async () => {
+	it("surfaces derived execution_mode / attention", async () => {
 		const res = await list({ limit: 10 });
 		const byKey = new Map(
 			res.feeds.map((f) => [f.feed_key, f as Record<string, unknown>]),
@@ -320,9 +320,6 @@ describe("list_feeds health filter and true total", () => {
 		for (const feed of pausedParent.feeds) {
 			expect(feed.status).toBe("active");
 			expect(feed.attention).toBe("paused");
-		}
-		for (const f of res.feeds) {
-			expect(f).not.toHaveProperty("incident_eligible");
 		}
 	});
 

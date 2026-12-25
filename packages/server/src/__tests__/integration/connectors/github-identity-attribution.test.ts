@@ -41,24 +41,6 @@ import {
 const connectorKey = 'github';
 const feedKey = 'issues';
 
-/** The github person attribution rule, mirrored from the github connector. */
-const githubPersonAttribution = {
-  role: 'authored_by',
-  autoCreate: true,
-  target: {
-    entityType: 'person',
-    titlePath: 'metadata.author_login',
-    identities: [
-      { namespace: 'github_user_id', eventPath: 'metadata.author_id', primary: true },
-      { namespace: 'github_login', eventPath: 'metadata.author_login' },
-    ],
-  },
-  traits: {
-    github_login: { eventPath: 'metadata.author_login', mergeStrategy: 'prefer_non_empty' },
-    last_authored_at: { eventPath: 'occurred_at', mergeStrategy: 'overwrite' },
-  },
-};
-
 async function ensurePersonType(orgId: string): Promise<void> {
   const sql = getTestDb();
   const existing = await sql`
@@ -87,13 +69,7 @@ async function seedGithubConnector(orgId: string) {
     key: connectorKey,
     name: 'GitHub',
     organization_id: orgId,
-    feeds_schema: {
-      [feedKey]: {
-        eventKinds: {
-          issue: { attributions: [githubPersonAttribution] },
-        },
-      },
-    },
+    feeds_schema: declaredFeedsSchema(new GitHubConnector().definition),
   });
 }
 
@@ -369,12 +345,7 @@ describe('github member-identity attribution', () => {
     /** The org's real github declaration + compiled code, one connection, one stargazers feed. */
     async function seedStargazersFeed(orgId: string) {
       const sql = getTestDb();
-      await createTestConnectorDefinition({
-        key: connectorKey,
-        name: 'GitHub',
-        organization_id: orgId,
-        feeds_schema: declaredFeedsSchema(new GitHubConnector().definition),
-      });
+      await seedGithubConnector(orgId);
       await sql`UPDATE connector_versions SET compiled_code = ${compiledGithub} WHERE connector_key = ${connectorKey}`;
       const owner = await createTestUser();
       await addUserToOrganization(owner.id, orgId, 'admin');

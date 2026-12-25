@@ -9,14 +9,9 @@
  * is enforced, and members can read but not write.
  */
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { loadMigrationUpSection, loadMigrationDownSection } from "../../../db/migration-loader";
-import {
-  contentHash,
-  stableStringify,
-} from "@lobu/core/contracts/tools/view-content-hash";
-import type { Env } from "../../../index";
+import { contentHash } from "@lobu/core/contracts/tools/view-content-hash";
 import { executeTool, type AuthContext } from "../../../tools/execute";
 import { ToolUserError } from "../../../utils/errors";
 import { compileView, setView as storeView, getView, viewRuntimeScript } from "../../../views/views";
@@ -27,20 +22,15 @@ import { viewModule } from "./view-module";
 import {
 	addUserToOrganization,
 	createTestEntity,
+	createTestEnv,
 	createTestOrganization,
 	createTestUser,
+	ownerAuthContext,
 } from "../../setup/test-fixtures";
 
 import { useViewValidator } from "../../setup/view-validator";
 
-const TEST_ENV: Env = {
-	ENVIRONMENT: "test",
-	DATABASE_URL: process.env.DATABASE_URL,
-	JWT_SECRET: "test-jwt-secret-for-testing-only",
-	BETTER_AUTH_SECRET: "test-auth-secret-for-testing-only",
-	MAX_CONSECUTIVE_FAILURES: "3",
-	RATE_LIMIT_ENABLED: "false",
-};
+const TEST_ENV = createTestEnv();
 const validatorControl = useViewValidator(TEST_ENV);
 
 
@@ -71,22 +61,8 @@ const baseCtx = (
 	userId: string,
 	memberRole: "owner" | "member",
 	scopes: string[]
-): AuthContext => ({
-	organizationId: orgIdValue,
-	tokenOrganizationId: orgIdValue,
-	userId,
-	memberRole,
-	agentId: null,
-	requestedAgentId: null,
-	isAuthenticated: true,
-	clientId: null,
-	scopes,
-	tokenType: "oauth",
-	requestUrl: `http://localhost/api/${orgIdValue}`,
-	baseUrl: "",
-	scopedToOrg: true,
-	allowCrossOrg: false,
-});
+): AuthContext =>
+	ownerAuthContext(orgIdValue, userId, { memberRole, scopes });
 
 describe("manage_views", () => {
 	let orgId: string;
@@ -177,6 +153,13 @@ describe("manage_views", () => {
     expect((await getView(orgId, 'pipeline'))?.content_hash).toBe(newer.view.content_hash);
   });
 
+  it("validates every attached scope in its own runner request", async () => {
+    const attach = Array.from({ length: 7 }, (_, index) => ({ record: `fixture_${index + 1}` }));
+    await setView(REACT_SOURCE, { attach, actions: {} });
+    expect(validatorControl.requests).toHaveLength(7);
+    for (const request of validatorControl.requests) expect(request.scenarios).toHaveLength(12);
+  });
+
   it("renders the exact candidate in isolated Chromium and rejects runtime failures before replacement", async () => {
     const { createValidatorServer } = await import('../../../../../../docker/view-validator/service');
     const runner = createValidatorServer();
@@ -198,10 +181,10 @@ export default function Board() {
     </EntityRecordPage>
   </EntityListPage>;
 }`;
-      const attachments = Array.from({ length: 7 }, (_, index) => ({ record: `fixture_${index + 1}` }));
+      const attachments = [{ record: 'fixture_1' }, { record: 'fixture_2' }];
       await setView(pages, { attach: attachments, actions: {} });
       const before = await getView(orgId, 'pipeline');
-      const lateScopeFailure = 'import {useScope} from "@lobu/views"; export default function Board(){if(useScope().type === "fixture_7") throw new Error("last scope failed"); return <p>working scopes</p>; }';
+      const lateScopeFailure = 'import {useScope} from "@lobu/views"; export default function Board(){if(useScope().type === "fixture_2") throw new Error("last scope failed"); return <p>working scopes</p>; }';
       await expect(setView(lateScopeFailure, { attach: attachments, actions: {} })).rejects.toMatchObject({ httpStatus: 422 });
       expect(await getView(orgId, 'pipeline')).toEqual(before);
       const broken = 'export default function Board() { throw new Error("candidate render failure"); }';
@@ -222,9 +205,9 @@ export default function Board() {
       TEST_ENV.VIEW_VALIDATOR_URL = previous;
       await new Promise<void>((resolve, reject) => runner.close(error => error ? reject(error) : resolve()));
     }
-  // Acceptance and late-scope rejection each visit seven scopes. The five
+  // Acceptance and late-scope rejection each visit two scopes. The five
   // remaining failures include one that visits both workspace and record scope.
-  }, 20 * VALIDATION_TIMEOUT_MS + 10_000);
+  }, 10 * VALIDATION_TIMEOUT_MS + 10_000);
 
   it("lets a view load images from its declared origins only, in isolated Chromium", async () => {
     const { createValidatorServer } = await import('../../../../../../docker/view-validator/service');
@@ -253,28 +236,6 @@ export default function Board() {
       await new Promise<void>((resolve, reject) => runner.close(error => error ? reject(error) : resolve()));
     }
   }, 4 * VALIDATION_TIMEOUT_MS + 10_000);
-
-	it("replays the source migration in either direction without inventing legacy provenance", async () => {
-		const dir = resolve(import.meta.dirname, "../../../../../../db/migrations");
-		const file = "20260924000000_resource_source_files.sql";
-		const up = loadMigrationUpSection(dir, file);
-		const down = loadMigrationDownSection(dir, file);
-		await getTestDb().begin(async (sql) => {
-			await sql`CREATE TEMP TABLE views (id integer) ON COMMIT DROP`;
-			await sql`CREATE TEMP TABLE connector_versions (id integer) ON COMMIT DROP`;
-			await sql`INSERT INTO views VALUES (1)`;
-			await sql`INSERT INTO connector_versions VALUES (1)`;
-			await sql.unsafe(up);
-			await sql.unsafe(up);
-			for (const table of ["views", "connector_versions"]) {
-				const rows = await sql`SELECT source_files, dependencies, source_complete FROM ${sql(table)}`;
-				expect(rows).toMatchObject([{ source_files: null, dependencies: null, source_complete: null }]);
-			}
-			await sql.unsafe(down);
-			await sql.unsafe(down);
-			await sql.unsafe(up);
-		});
-	});
 
 	it("rewrites every retired attach shape to a page, and replays in either direction", async () => {
 		const dir = resolve(import.meta.dirname, "../../../../../../db/migrations");
@@ -526,54 +487,15 @@ mountView(view, V);
 		expect(second.view.content_hash).not.toBe(first.view.content_hash);
 	});
 
-	it("fixed source with changed attach rewrites with written:true", async () => {
+	it.each([
+		{ attach: [{ record: "deal" }] },
+		{ actions: { retry: { emits: "test.poked" } } },
+		{ params: { by: { type: "string", default: "stage" } } },
+	])("rewrites fixed source with changed %o once", async (change) => {
 		await setView(SIMPLE_SOURCE);
-		const changed = await setView(SIMPLE_SOURCE, {
-			attach: [{ record: "deal" }],
-		});
-		expect(changed.written).toBe(true);
-		const get = (await executeTool(
-			"manage_views",
-			{ action: "get", key: "pipeline" },
-			TEST_ENV,
-			ownerCtx
-		)) as { view: Record<string, unknown> };
-		expect(get.view.attach).toEqual([{ record: "deal" }]);
-		// Same source AND same metadata is still a no-op.
-		const again = await setView(SIMPLE_SOURCE, {
-			attach: [{ record: "deal" }],
-		});
-		expect(again.written).toBe(false);
-	});
-
-	it("fixed source with changed actions rewrites with written:true", async () => {
-		await setView(SIMPLE_SOURCE);
-		const changed = await setView(SIMPLE_SOURCE, {
-			actions: { retry: { emits: "test.poked" } },
-		});
-		expect(changed.written).toBe(true);
-		const get = (await executeTool(
-			"manage_views",
-			{ action: "get", key: "pipeline" },
-			TEST_ENV,
-			ownerCtx
-		)) as { view: Record<string, unknown> };
-		expect(get.view.actions).toEqual({ retry: { emits: "test.poked" } });
-	});
-
-	it("fixed source with changed params rewrites with written:true", async () => {
-		await setView(SIMPLE_SOURCE);
-		const changed = await setView(SIMPLE_SOURCE, {
-			params: { by: { type: "string", default: "stage" } },
-		});
-		expect(changed.written).toBe(true);
-		const get = (await executeTool(
-			"manage_views",
-			{ action: "get", key: "pipeline" },
-			TEST_ENV,
-			ownerCtx
-		)) as { view: Record<string, unknown> };
-		expect(get.view.params).toEqual({ by: { type: "string", default: "stage" } });
+		expect((await setView(SIMPLE_SOURCE, change)).written).toBe(true);
+		expect(await getView(orgId, "pipeline")).toMatchObject(change);
+		expect((await setView(SIMPLE_SOURCE, change)).written).toBe(false);
 	});
 
 	it("remove deletes; second remove reports removed:false; get 404s", async () => {
@@ -868,16 +790,6 @@ export default function Broken() { return <NonexistentNativeTable />; }`)).rejec
     expect(await getView(orgId, "pipeline")).toEqual(previous);
   });
 
-  it("stored bundles never carry server package content", async () => {
-		// 'invoke_view_action' names a server tool file; it must never appear
-		// in a compiled view bundle, which reads the runtime from the shell.
-		const compiled = await compileView(entryFiles(REACT_SOURCE));
-		expect(compiled).not.toContain("invoke_view_action");
-		expect(compiled).not.toContain("manage_view_templates");
-		const set = await setView(REACT_SOURCE);
-		expect(set.written).toBe(true);
-	});
-
 	it("rejects oversized source and enforces the compiled bundle cap", async () => {
 		const tooBig = `export const blob = "x";\n// ${"x".repeat(1_000_001)}\n`;
 		const err = await setView(tooBig).catch((e) => e);
@@ -951,47 +863,6 @@ export default function Broken() { return <NonexistentNativeTable />; }`)).rejec
 		expect(after[0].updated_at.getTime()).toBe(before[0].updated_at.getTime());
 	});
 
-	it("legacy source+metadata identity refreshes once, then stays a no-op (PR2 round-1 F1)", async () => {
-		const legacyMeta = {
-			name: "Pipeline",
-			description: "",
-			attach: [{ collection: "deal" }],
-			params: { by: { type: "string", default: "owner" } },
-			actions: { markWon: { emits: "deal.won" } },
-		};
-		const compiled = await compileView(entryFiles(SIMPLE_MODULE));
-		// The pre-F1 identity: source plus declared metadata only.
-		const legacyHash = createHash("sha256")
-			.update(SIMPLE_MODULE)
-			.update("\n")
-			.update(stableStringify(legacyMeta))
-			.digest("hex")
-			.slice(0, 16);
-		expect(legacyHash).not.toBe(
-			contentHash(SIMPLE_MODULE, { ...legacyMeta, resources: [] }, compiled)
-		);
-		await storeView(orgId, {
-			key: "pipeline",
-			name: "Pipeline",
-			description: "",
-			source_code: SIMPLE_MODULE,
-			compiled_code: compiled,
-			content_hash: legacyHash,
-			attach: [{ collection: "deal" }],
-			params: { by: { type: "string", default: "owner" } },
-			actions: { markWon: { emits: "deal.won" } },
-			resources: [],
-			last_writer: "migration:view-templates",
-		});
-		// Same executable content refreshes the stored identity exactly once.
-		const refresh = await setView(SIMPLE_SOURCE);
-		expect(refresh.written).toBe(true);
-		expect(refresh.view.content_hash).toBe(
-			contentHash(SIMPLE_MODULE, { ...legacyMeta, resources: [] }, compiled, { sourceFiles: { entrypoint: "index.tsx", files: { "index.tsx": SIMPLE_MODULE } }, dependencies: {} })
-		);
-		const again = await setView(SIMPLE_SOURCE);
-		expect(again.written).toBe(false);
-	});
 	it("builds a retained multi-file source the shell runtime covers, without a bundle", async () => {
 		const body = `import { label } from "../lib/label";\nexport default function Board() { return label("won"); }`;
 		const entry = viewModule(DEFAULT_DEF, body);

@@ -157,9 +157,6 @@ describe('connection visibility default depends on credential kind', () => {
     `) as Array<{ visibility: string }>;
     // The fix: personal creds → private even for an owner.
     expect(row.visibility).toBe('private');
-
-    delete process.env.VISOAUTH_CLIENT_ID;
-    delete process.env.VISOAUTH_CLIENT_SECRET;
   });
 
   it("an OWNER's non-personal (no auth_profile) connection still defaults to ORG", async () => {
@@ -295,50 +292,6 @@ describe('connection visibility default depends on credential kind', () => {
     expect(after.auth_profile_id).not.toBeNull();
     // The fix: rebinding onto personal creds floors visibility to private.
     expect(after.visibility).toBe('private');
-
-    delete process.env.VISOAUTH_CLIENT_ID;
-    delete process.env.VISOAUTH_CLIENT_SECRET;
-  });
-
-  it('the OAuth-callback downgrade SQL flips org→private only when the attached profile is personal', async () => {
-    // The GET /connect/oauth/callback route attaches the freshly-created
-    // oauth_account profile and runs this exact CASE. This pins the mechanism
-    // in isolation: downgrade org→private for a personal attach, leave a
-    // non-personal attach untouched. Mirrors connect/routes.ts; the route
-    // wiring itself is driven end to end in the OAuth callback describe below.
-    const org = await createTestOrganization({ name: 'Vis Org D' });
-    const user = await createTestUser({ name: 'Owner D' });
-    await addUserToOrganization(user.id, org.id, 'owner');
-    const sql = getTestDb();
-    await makeConnectors(org.id);
-
-    const mkConn = async (slug: string) => {
-      const [r] = (await sql`
-        INSERT INTO connections (organization_id, connector_key, slug, display_name, status, visibility, created_by)
-        VALUES (${org.id}, 'vis.oauth', ${slug}, ${slug}, 'pending_auth', 'org', ${user.id})
-        RETURNING id
-      `) as Array<{ id: number }>;
-      return r.id;
-    };
-    const personalId = await mkConn('cb-personal');
-    const sharedId = await mkConn('cb-shared');
-
-    const downgrade = (forcePrivate: boolean, id: number) => sql`
-      UPDATE connections
-      SET visibility = CASE WHEN ${forcePrivate} THEN 'private' ELSE visibility END
-      WHERE id = ${id}
-    `;
-    await downgrade(true, personalId); // attached profile kind was oauth_account
-    await downgrade(false, sharedId); // attached profile kind was not personal
-
-    const [p] = (await sql`
-      SELECT visibility FROM connections WHERE id = ${personalId}
-    `) as Array<{ visibility: string }>;
-    const [s] = (await sql`
-      SELECT visibility FROM connections WHERE id = ${sharedId}
-    `) as Array<{ visibility: string }>;
-    expect(p.visibility).toBe('private'); // personal attach → downgraded
-    expect(s.visibility).toBe('org'); // non-personal attach → untouched
   });
 
   it('the DB guard REJECTS any write leaving an oauth_account connection org-visible', async () => {
@@ -624,9 +577,6 @@ describe('OAuth callback downgrades a fresh personal connection to private (e2e)
     expect(after.profile_kind).toBe('oauth_account');
     expect(after.status).toBe('active');
     expect(after.visibility).toBe('private');
-
-    delete process.env.CBOAUTH_CLIENT_ID;
-    delete process.env.CBOAUTH_CLIENT_SECRET;
   });
 
   it('keeps same-provider connector OAuth grants isolated for the same upstream account', async () => {
@@ -757,9 +707,6 @@ describe('OAuth callback downgrades a fresh personal connection to private (e2e)
     expect(accounts.find((row) => row.connector_key === 'cb.gmail')?.access_token).toBe(
       'fake-access-token-gmail-code'
     );
-
-    delete process.env.CBOAUTH_CLIENT_ID;
-    delete process.env.CBOAUTH_CLIENT_SECRET;
   });
   it('migrates a legacy shared provider account to an isolated connector grant on reauth', async () => {
     const org = await createTestOrganization({ name: 'Legacy Grant Repair Org' });
@@ -892,8 +839,5 @@ describe('OAuth callback downgrades a fresh personal connection to private (e2e)
     `) as Array<{ scope: string | null; access_token: string | null }>;
     expect(legacy.scope).toBe('https://www.googleapis.com/auth/gmail.readonly');
     expect(legacy.access_token).toBe('gmail-overwrite-token');
-
-    delete process.env.CBOAUTH_CLIENT_ID;
-    delete process.env.CBOAUTH_CLIENT_SECRET;
   });
 });

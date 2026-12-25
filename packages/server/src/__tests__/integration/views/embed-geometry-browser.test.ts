@@ -91,25 +91,7 @@ describe("embedded view slot geometry in a real browser", () => {
 
 	beforeAll(async () => {
 		browser = await chromium.launch({ headless: true });
-		const compiled = await compileView({ entrypoint: "index.tsx", files: { "index.tsx": SOURCE } });
-		shell = renderViewShell(
-			{
-				key: "geo",
-				name: "geo",
-				description: "",
-				source_code: SOURCE,
-				compiled_code: compiled,
-				content_hash: "geohash000000000",
-				attach: [],
-				params: {},
-				actions: {},
-				resources: [],
-				last_writer: "geo",
-				updated_at: new Date().toISOString(),
-			},
-			"https://app.example/acme/",
-			await viewRuntimeScript()
-		);
+		shell = await shellFor("geo", SOURCE);
 		outerShell = await shellFor("outer", FOCUS_PARENT);
 		kidShell = await shellFor("kid", FOCUS_CHILD);
 	}, 120000);

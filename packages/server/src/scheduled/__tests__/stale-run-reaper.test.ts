@@ -639,7 +639,6 @@ describe("reapStaleRuns — connector lanes", () => {
 		const result = await reapStaleRuns();
 
 		expect(result.reaped).toBe(1);
-		// (RED today: the reaper marks it 'timeout' + the card 'failed'.)
 		expect(await statusOf(runId)).toBe("completed");
 		expect(await currentApprovalCardStatus(runId)).toBe("completed");
 		const [run] = (await getDb()`

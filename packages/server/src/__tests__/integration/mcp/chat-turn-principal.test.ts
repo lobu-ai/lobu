@@ -22,7 +22,7 @@
  * reads is the claim the producer writes.
  */
 
-import { generateWorkerToken, mintGatewayMcpToken, verifyWorkerToken, type MessagePayload } from '@lobu/core';
+import { generateWorkerToken, mintGatewayMcpToken, verifyWorkerToken } from '@lobu/core';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { mintTurnToken } from '../../../gateway/orchestration/agent-turn-producer';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
@@ -35,9 +35,9 @@ import {
   createTestOrganization,
   createTestUser,
   linkChatIdentityInGraph,
-  seedSystemEntityTypes,
   insertAgentTurnRun,
 } from '../../setup/test-fixtures';
+import { type ChatEvidence, chatTurnGatewayToken, DIRECT_AUTH, openTurnSession, slackChatMessage } from '../../setup/chat-turn';
 import { post, mcpToolsCall } from '../../setup/test-helpers';
 import { getConfiguredEmbeddingModel } from '../../../utils/embeddings';
 import { executeAutomationScript } from '../../../automations/reaction-executor';
@@ -53,79 +53,15 @@ const SENDER_PLATFORM_ID = 'U0SENDER';
 const STRANGER_PLATFORM_ID = 'U0STRANGER';
 const MESSAGE_ID = '1787292000.000777';
 
-const INITIALIZE_BODY = {
-  jsonrpc: '2.0',
-  method: 'initialize',
-  params: {
-    protocolVersion: '2025-03-26',
-    capabilities: {},
-    clientInfo: { name: 'chat-turn', version: '1.0.0' },
-  },
-  id: 0,
-};
+const THREAD = { agentId: AGENT_ID, teamId: TEAM_ID, channel: 'C0PRINCIPAL', threadId: MESSAGE_ID, connectionId: 'slackinst-chat-principal' };
 
-interface Evidence {
-  /** Structured DM flag the bridge stamps (`platformMetadata.isDirect`). */
-  isDirect?: boolean;
-  /** The platform's same-tenant verdict (`platformMetadata.senderVouched`). */
-  senderVouched?: boolean;
-}
-
-/** A Slack chat message exactly as the Chat SDK bridge enqueues it. */
-function slackChatMessage(organizationId: string, senderPlatformId: string, evidence: Evidence = {}): MessagePayload {
-  return {
-    userId: senderPlatformId,
-    conversationId: `slack:C0PRINCIPAL:${MESSAGE_ID}`,
-    messageId: MESSAGE_ID,
-    channelId: 'slack:C0PRINCIPAL',
-    // The bridge's top-level team is a worker routing key, not the native
-    // Slack team; the native one rides platformMetadata.
-    teamId: `slack:${TEAM_ID}`,
-    agentId: AGENT_ID,
-    organizationId,
-    botId: 'slack',
-    platform: 'slack',
-    messageText: 'save a note for me',
-    platformMetadata: {
-      connectionId: 'slackinst-chat-principal',
-      teamId: TEAM_ID,
-      senderId: senderPlatformId,
-      responseThreadId: `slack:C0PRINCIPAL:${MESSAGE_ID}`,
-      ...(evidence.isDirect !== undefined ? { isDirect: evidence.isDirect } : {}),
-      ...(evidence.senderVouched ? { senderVouched: true } : {}),
-    },
-    agentOptions: {},
-  } as MessagePayload;
-}
-
-/** The production turn mint, then the internal MCP hop the gateway forwards. */
-async function chatTurnGatewayMcpToken(
+const chatMessage = (organizationId: string, sender: string, evidence?: ChatEvidence) =>
+  slackChatMessage(THREAD, organizationId, sender, evidence);
+const chatTurnGatewayMcpToken = (
   organizationId: string,
-  senderPlatformId = SENDER_PLATFORM_ID,
-  evidence: Evidence = { isDirect: true },
-): Promise<string> {
-  const message = slackChatMessage(organizationId, senderPlatformId, evidence);
-  const turnToken = await mintTurnToken(message, await insertAgentTurnRun(message));
-  const gatewayToken = mintGatewayMcpToken(turnToken);
-  if (!gatewayToken) throw new Error('chat turn token did not verify');
-  return gatewayToken;
-}
-
-const DIRECT_AUTH = { 'X-Lobu-Memory-Direct-Auth': '1' };
-
-async function openSession(orgSlug: string, token: string): Promise<{ status: number; sessionId: string | null; body: any }> {
-  const response = await post(`/mcp/${orgSlug}`, { body: INITIALIZE_BODY, token, headers: DIRECT_AUTH });
-  const sessionId = response.headers.get('mcp-session-id');
-  const body = response.status === 200 ? null : await response.json();
-  if (sessionId) {
-    await post(`/mcp/${orgSlug}`, {
-      body: { jsonrpc: '2.0', method: 'notifications/initialized' },
-      token,
-      headers: { ...DIRECT_AUTH, 'mcp-session-id': sessionId },
-    });
-  }
-  return { status: response.status, sessionId, body };
-}
+  sender = SENDER_PLATFORM_ID,
+  evidence: ChatEvidence = { isDirect: true }
+) => chatTurnGatewayToken(chatMessage(organizationId, sender, evidence));
 
 let nextToolRequestId = 1;
 
@@ -144,7 +80,6 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
 
   beforeEach(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Chat Principal Org' });
     owner = await createTestUser({ email: 'chat-principal-owner@example.test' });
     linkedMember = await createTestUser({ email: 'chat-principal-member@example.test' });
@@ -162,16 +97,16 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
   });
 
   it('signs the linked member as the actor and keeps the platform sender as userId', async () => {
-    const dm = verifyWorkerToken(await mintTurnToken(slackChatMessage(org.id, SENDER_PLATFORM_ID, { isDirect: true }), 1));
+    const dm = verifyWorkerToken(await mintTurnToken(chatMessage(org.id, SENDER_PLATFORM_ID, { isDirect: true }), 1));
     expect(dm).toMatchObject({ userId: SENDER_PLATFORM_ID, actorUserId: linkedMember.id, chatAccess: 'member' });
-    const channel = verifyWorkerToken(await mintTurnToken(slackChatMessage(org.id, SENDER_PLATFORM_ID, { isDirect: false }), 1));
+    const channel = verifyWorkerToken(await mintTurnToken(chatMessage(org.id, SENDER_PLATFORM_ID, { isDirect: false }), 1));
     // In a group conversation the member's id rides along as attribution only.
     expect(channel).toMatchObject({ actorUserId: linkedMember.id, chatAccess: 'org_shared' });
   });
 
   it('writes memory as the linked member, admitted on an ordinary member role', async () => {
     const token = await chatTurnGatewayMcpToken(org.id);
-    const session = await openSession(org.slug, token);
+    const session = await openTurnSession(org.slug, token);
     expect(session.status).toBe(200);
     expect(session.sessionId).toBeTruthy();
 
@@ -206,7 +141,7 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
             }
 
             async function caller(sender: string, isDirect: boolean) {
-              const message = slackChatMessage(org.id, sender, { isDirect });
+              const message = chatMessage(org.id, sender, { isDirect });
               message.platform = platform;
               message.channelId = platform === 'slack' ? 'slack:C0PRINCIPAL'
                 : `whatsapp.web:${isDirect ? sender : '15550000000@g.us'}`;
@@ -222,7 +157,7 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
               });
               const token = mintGatewayMcpToken(turnToken);
               expect(token).toBeTruthy();
-              const session = await openSession(org.slug, token as string);
+              const session = await openTurnSession(org.slug, token as string);
               expect(session.status).toBe(200);
               expect(session.sessionId).toBeTruthy();
               return async (name: string, args: Record<string, unknown>) => {
@@ -267,7 +202,7 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
 
   async function dmCaller() {
     const token = await chatTurnGatewayMcpToken(org.id);
-    const session = await openSession(org.slug, token);
+    const session = await openTurnSession(org.slug, token);
     expect(session.status).toBe(200);
     return async (name: string, args: Record<string, unknown>, allowError = false): Promise<any> => {
       const response = await callTool(org.slug, token, session.sessionId as string, name, args);
@@ -425,7 +360,7 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
       await getTestDb()`DELETE FROM "member" WHERE "organizationId" = ${org.id} AND "userId" = ${linkedMember.id}`;
     }
     if (revocation === 'workspace membership') {
-      expect((await openSession(org.slug, await chatTurnGatewayMcpToken(org.id))).status).toBe(403);
+      expect((await openTurnSession(org.slug, await chatTurnGatewayMcpToken(org.id))).status).toBe(403);
     } else {
       const read = await alice('search_memory', { query: `memory ${saved.id}` });
       expect(read.content ?? []).toEqual([]);
@@ -463,7 +398,7 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
     const alice = await dmCaller();
     expect((await alice('save_memory', { content: 'Private guidance must not enter all prompts', semantic_type: 'guidance' }, true)).isError).toBe(true);
     const token = await chatTurnGatewayMcpToken(org.id, SENDER_PLATFORM_ID, { isDirect: false });
-    const session = await openSession(org.slug, token);
+    const session = await openTurnSession(org.slug, token);
     const response = await callTool(org.slug, token, session.sessionId as string, 'save_memory', { content: 'Unresolved group capture', semantic_type: 'observation' });
     expect((await response.json()).result.isError).toBe(true);
     expect(await getTestDb()`SELECT id FROM events WHERE organization_id = ${org.id} AND semantic_type IN ('guidance', 'observation')`).toHaveLength(0);
@@ -517,7 +452,7 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
     const worker = mintGatewayMcpToken(generateWorkerToken(linkedMember.id, 'synthetic-automation', 'agent-turn:synthetic', {
       platform: 'api', channelId: 'synthetic-automation', source: 'automation-run', agentId: AGENT_ID, organizationId: org.id,
     })) as string;
-    const session = await openSession(org.slug, worker);
+    const session = await openTurnSession(org.slug, worker);
     expect(session.status).toBe(200);
     const response = await callTool(org.slug, worker, session.sessionId as string, 'query_sql', {
       sql: `SELECT id FROM events WHERE id IN (${saved.id},${publicNote.id})`,
@@ -594,7 +529,7 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
   }
 
   async function listedConnections(token: string): Promise<string> {
-    const session = await openSession(org.slug, token);
+    const session = await openTurnSession(org.slug, token);
     expect(session.status).toBe(200);
     const response = await callTool(org.slug, token, session.sessionId as string, 'manage_connections', { action: 'list' });
     expect(response.status).toBe(200);
@@ -620,11 +555,11 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
     // No user principal: the member rides the token as attribution only, which
     // the lane copies into sourceContext.memberUserId → run initiator_ref
     // (unit: __tests__/unit/run-initiator.test.ts).
-    const claims = verifyWorkerToken(await mintTurnToken(slackChatMessage(org.id, SENDER_PLATFORM_ID, { isDirect: false }), 1));
+    const claims = verifyWorkerToken(await mintTurnToken(chatMessage(org.id, SENDER_PLATFORM_ID, { isDirect: false }), 1));
     expect(claims).toMatchObject({ userId: SENDER_PLATFORM_ID, actorUserId: linkedMember.id, chatAccess: 'org_shared' });
 
     // Never owner/admin, even for a member whose own role would allow more.
-    const session = await openSession(org.slug, token);
+    const session = await openTurnSession(org.slug, token);
     const admin = await callTool(org.slug, token, session.sessionId as string, 'manage_entity_schema', {
       action: 'create', slug: 'group_probe', name: 'Group probe',
     });
@@ -634,7 +569,7 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
   it('refuses a group-conversation turn once the member behind it is removed', async () => {
     const token = await chatTurnGatewayMcpToken(org.id, SENDER_PLATFORM_ID, { isDirect: false });
     await getTestDb()`DELETE FROM "member" WHERE "organizationId" = ${org.id} AND "userId" = ${linkedMember.id}`;
-    const session = await openSession(org.slug, token);
+    const session = await openTurnSession(org.slug, token);
     expect(session.status).toBe(403);
   });
 
@@ -642,7 +577,7 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
     await seedConnections();
     const token = await chatTurnGatewayMcpToken(org.id, STRANGER_PLATFORM_ID, { isDirect: false, senderVouched: true });
     const claims = verifyWorkerToken(await mintTurnToken(
-      slackChatMessage(org.id, STRANGER_PLATFORM_ID, { isDirect: false, senderVouched: true }), 1,
+      chatMessage(org.id, STRANGER_PLATFORM_ID, { isDirect: false, senderVouched: true }), 1,
     ));
     expect(claims).toMatchObject({ userId: STRANGER_PLATFORM_ID, chatAccess: 'org_shared' });
     expect(claims?.actorUserId).toBeUndefined();
@@ -653,7 +588,7 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
     expect(text).not.toContain('Owner private conn');
 
     // Never owner/admin: an admin-tier action is refused.
-    const session = await openSession(org.slug, token);
+    const session = await openTurnSession(org.slug, token);
     const admin = await callTool(org.slug, token, session.sessionId as string, 'manage_entity_schema', {
       action: 'create', slug: 'vouched_probe', name: 'Vouched probe',
     });
@@ -663,11 +598,11 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
   it('serves a public-org stranger exactly the anonymous public-read path', async () => {
     const publicOrg = await createTestOrganization({ name: 'Public Principal Org', visibility: 'public' });
     await createTestAgent({ organizationId: publicOrg.id, agentId: AGENT_ID, ownerUserId: owner.id });
-    const claims = verifyWorkerToken(await mintTurnToken(slackChatMessage(publicOrg.id, STRANGER_PLATFORM_ID), 1));
+    const claims = verifyWorkerToken(await mintTurnToken(chatMessage(publicOrg.id, STRANGER_PLATFORM_ID), 1));
     expect(claims?.chatAccess).toBe('public_visitor');
 
     const token = await chatTurnGatewayMcpToken(publicOrg.id, STRANGER_PLATFORM_ID, {});
-    const session = await openSession(publicOrg.slug, token);
+    const session = await openTurnSession(publicOrg.slug, token);
     expect(session.status).toBe(200);
     const write = await callTool(publicOrg.slug, token, session.sessionId as string, 'save_memory', {
       content: 'Stranger note.', semantic_type: 'note', title: 'stranger note', metadata: {},
@@ -686,24 +621,24 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
       channelId: 'slack:C0PRINCIPAL', platform: 'slack', agentId: AGENT_ID, organizationId: org.id,
       actorUserId: linkedMember.id,
     });
-    const refused = await openSession(org.slug, mintGatewayMcpToken(legacy) as string);
+    const refused = await openTurnSession(org.slug, mintGatewayMcpToken(legacy) as string);
     expect(refused.status).toBe(403);
   });
 
   it("is admitted or refused on the sender's membership, never the owner's role", async () => {
     // Demote the owner: the linked member's turn is unaffected.
     await getTestDb()`UPDATE member SET role = 'member' WHERE "organizationId" = ${org.id} AND "userId" = ${owner.id}`;
-    const admitted = await openSession(org.slug, await chatTurnGatewayMcpToken(org.id));
+    const admitted = await openTurnSession(org.slug, await chatTurnGatewayMcpToken(org.id));
     expect(admitted.status).toBe(200);
   });
 
   it('refuses an unvouched stranger of a private org with a typed error instead of borrowing the owner', async () => {
-    const claims = verifyWorkerToken(await mintTurnToken(slackChatMessage(org.id, STRANGER_PLATFORM_ID), 1));
+    const claims = verifyWorkerToken(await mintTurnToken(chatMessage(org.id, STRANGER_PLATFORM_ID), 1));
     expect(claims?.userId).toBe(STRANGER_PLATFORM_ID);
     expect(claims?.actorUserId).toBeUndefined();
     expect(claims?.chatAccess).toBe('reply_only');
 
-    const refused = await openSession(org.slug, await chatTurnGatewayMcpToken(org.id, STRANGER_PLATFORM_ID));
+    const refused = await openTurnSession(org.slug, await chatTurnGatewayMcpToken(org.id, STRANGER_PLATFORM_ID));
     expect(refused.status).toBe(403);
     expect(refused.body).toMatchObject({
       error: 'insufficient_scope',
@@ -723,9 +658,9 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
       platformUserId: STRANGER_PLATFORM_ID,
     });
 
-    const claims = verifyWorkerToken(await mintTurnToken(slackChatMessage(org.id, STRANGER_PLATFORM_ID), 1));
+    const claims = verifyWorkerToken(await mintTurnToken(chatMessage(org.id, STRANGER_PLATFORM_ID), 1));
     expect(claims?.actorUserId).toBeUndefined();
-    const refused = await openSession(org.slug, await chatTurnGatewayMcpToken(org.id, STRANGER_PLATFORM_ID));
+    const refused = await openTurnSession(org.slug, await chatTurnGatewayMcpToken(org.id, STRANGER_PLATFORM_ID));
     expect(refused.status).toBe(403);
   });
 
@@ -733,7 +668,7 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
     const token = await chatTurnGatewayMcpToken(org.id);
     await getTestDb()`DELETE FROM member WHERE "organizationId" = ${org.id} AND "userId" = ${linkedMember.id}`;
 
-    const refused = await openSession(org.slug, token);
+    const refused = await openTurnSession(org.slug, token);
     expect(refused.status).toBe(403);
     expect(refused.body).toMatchObject({
       error: 'insufficient_scope',

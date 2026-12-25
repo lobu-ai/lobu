@@ -16,6 +16,7 @@ import { buildAccessGraph } from "../../../authz/access-graph";
 import { EDGE_SOURCE_MANUAL } from "../../../utils/relationship-validation";
 import { clearEntityLinkRulesCache } from "../../../utils/entity-link-upsert";
 import { RELATIONSHIP_CLAIMS_METADATA_KEY } from "../../../utils/relationship-claims";
+import { ensureEntityType } from "../../setup/access-graph";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	addUserToOrganization,
@@ -27,20 +28,6 @@ import {
 
 const TEAM = "T01ABC";
 const CHANNEL = "C01ENG";
-
-async function ensureType(
-	orgId: string,
-	slug: string,
-	name: string,
-): Promise<void> {
-	const sql = getTestDb();
-	await sql`
-    INSERT INTO entity_types (organization_id, slug, name, created_at, updated_at)
-    VALUES (${orgId}, ${slug}, ${name}, current_timestamp, current_timestamp)
-    ON CONFLICT (organization_id, slug) WHERE organization_id IS NOT NULL AND deleted_at IS NULL
-    DO NOTHING
-  `;
-}
 
 async function aboutEdges(orgId: string) {
 	const sql = getTestDb();
@@ -72,8 +59,8 @@ describe("channel about edges", () => {
 		const org = await createTestOrganization({ name: "About Org" });
 		const user = await createTestUser();
 		await addUserToOrganization(user.id, org.id, "owner");
-		await ensureType(org.id, "person", "Person");
-		await ensureType(org.id, "company", "Company");
+		await ensureEntityType(org.id, "person", "Person");
+		await ensureEntityType(org.id, "company", "Company");
 
 		const company = await createTestEntity({
 			name: "Acme",
@@ -127,7 +114,7 @@ describe("channel about edges", () => {
 		const org = await createTestOrganization({ name: "Reverse Org" });
 		const user = await createTestUser();
 		await addUserToOrganization(user.id, org.id, "owner");
-		await ensureType(org.id, "company", "Company");
+		await ensureEntityType(org.id, "company", "Company");
 
 		const company = await createTestEntity({
 			name: "Beta Co",
@@ -164,7 +151,7 @@ describe("channel about edges", () => {
 		const org = await createTestOrganization({ name: "Shared About Org" });
 		const user = await createTestUser();
 		await addUserToOrganization(user.id, org.id, "owner");
-		await ensureType(org.id, "company", "Company");
+		await ensureEntityType(org.id, "company", "Company");
 		const company = await createTestEntity({
 			name: "Shared Co",
 			entity_type: "company",

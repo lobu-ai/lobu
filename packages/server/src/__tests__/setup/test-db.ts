@@ -22,7 +22,7 @@ import { clearMcpSessions } from './mcp-session-cache';
  * historical semantics (vitest invoked from repo root) still works even when
  * no match is found upstream.
  */
-function resolveMigrationsDir(startDir: string): string {
+export function resolveMigrationsDir(startDir: string): string {
   let dir = startDir;
   for (let i = 0; i < 6; i++) {
     const candidate = join(dir, 'db/migrations');
@@ -602,4 +602,20 @@ async function fixSchemaConstraints(db: postgres.Sql): Promise<void> {
   } catch {
     // Ignore if tables don't exist yet
   }
+}
+
+/** Wait until a query matching `queryLike` is blocked on a lock; throws if none ever is. */
+export async function waitForLockWait(queryLike: string, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const blocked = await getTestDb()`
+      SELECT 1 FROM pg_stat_activity
+      WHERE datname = current_database() AND wait_event_type = 'Lock'
+        AND pid <> pg_backend_pid() AND query ILIKE ${queryLike}
+      LIMIT 1
+    `;
+    if (blocked.length > 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`no query like ${queryLike} ever waited for a lock, so the race was not reached`);
 }

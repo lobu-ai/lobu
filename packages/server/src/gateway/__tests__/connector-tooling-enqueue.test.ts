@@ -8,16 +8,14 @@
  * nothing at all — and no resolver-level assertion can see that.
  */
 
-import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { type MessagePayload, verifyWorkerToken } from "@lobu/core";
 import { getDb } from "../../db/client.js";
 import {
-  buildRunJobToken,
   MessageConsumer,
 } from "../orchestration/message-consumer.js";
 import {
   DeploymentManager,
-  type DeploymentInfo,
   type OrchestratorConfig,
 } from "../orchestration/deployment-manager.js";
 import type { IMessageQueue } from "../infrastructure/queue/index.js";
@@ -36,20 +34,6 @@ const CONFIG: OrchestratorConfig = {
   cleanup: { initialDelayMs: 5000, intervalMs: 60000, veryOldDays: 7 },
 };
 
-class NoopManager extends DeploymentManager {
-  async listDeployments(): Promise<DeploymentInfo[]> {
-    return [];
-  }
-  protected async spawnDeployment(): Promise<void> {}
-  async scaleDeployment(): Promise<void> {}
-  async deleteDeployment(): Promise<void> {}
-  async updateDeploymentActivity(): Promise<void> {}
-  async validateWorkerImage(): Promise<void> {}
-  protected getDispatcherHost(): string {
-    return "localhost";
-  }
-}
-
 /** Exposes the protected fold. */
 class TestConsumer extends MessageConsumer {
   fold(data: MessagePayload): Promise<string> {
@@ -61,11 +45,16 @@ class TestConsumer extends MessageConsumer {
   }
 }
 
-function buildConsumer(): TestConsumer {
+function buildConsumer(
+  recordRunInput: (data: MessagePayload) => Promise<void> = async () => {}
+): TestConsumer {
   return new TestConsumer(
-    new NoopManager(CONFIG),
-    {} as unknown as IMessageQueue,
-    async () => {}
+    new DeploymentManager(CONFIG),
+    {
+      createQueue: mock(async () => {}),
+      send: mock(async () => "job-1"),
+    } as unknown as IMessageQueue,
+    recordRunInput
   );
 }
 
@@ -149,30 +138,22 @@ describe("connector tooling on the enqueue path", () => {
     // The remote runtime route reads the allowlist from the verified token and
     // never from the request body, so a fold that landed after the mint would
     // leave a remote sandbox with no egress — invisible to any assertion on the
-    // payload alone. Mints the token the same way handleMessage does, AFTER the
-    // fold, and reads it back through verification.
+    // payload alone. `recordRunInput` is the first seam after the mint; stop
+    // there, before the turn producer runs.
     await seedGitHubTooling();
-    const data = payload();
-
-    await buildConsumer().fold(data);
-    const token = buildRunJobToken({
-      userId: data.userId,
-      conversationId: data.conversationId,
-      deploymentName: "deploy-1",
-      channelId: data.channelId,
-      teamId: data.teamId,
-      agentId: data.agentId,
-      organizationId: data.organizationId,
-      platform: data.platform,
-      platformMetadata: data.platformMetadata,
-      // handleMessage mints with the id of the run row it just created; the
-      // fold under test does not touch either claim.
-      runId: 1,
-      messageId: data.messageId,
-      allowedDomains: data.networkConfig?.allowedDomains,
+    let token: string | undefined;
+    const consumer = buildConsumer(async (data) => {
+      token = data.runJobToken;
+      throw new Error("captured");
     });
 
-    const claims = verifyWorkerToken(token);
+    await expect(
+      (
+        consumer as unknown as { handleMessage(job: unknown): Promise<void> }
+      ).handleMessage({ id: "1", data: payload() })
+    ).rejects.toThrow("captured");
+
+    const claims = verifyWorkerToken(token!);
     expect(claims?.allowedDomains).toEqual(
       expect.arrayContaining(["api.github.com", "github.com"])
     );

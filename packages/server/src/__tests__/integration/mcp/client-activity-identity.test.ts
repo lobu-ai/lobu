@@ -5,7 +5,7 @@ import { resolveActionOrigin, resolveInteractionActionOrigin } from '../../../no
 import { resolveMcpActivityScope } from '../../../tools/get_content/mcp-activity-filter';
 import type { ToolContext } from '../../../tools/registry';
 import { cleanupTestDatabase } from '../../setup/test-db';
-import { addUserToOrganization, createTestAccessToken, createTestOAuthClient, createTestOrganization, createTestUser, seedSystemEntityTypes } from '../../setup/test-fixtures';
+import { addUserToOrganization, createTestAccessToken, createTestOAuthClient, createTestOrganization, createTestUser } from '../../setup/test-fixtures';
 import { get } from '../../setup/test-helpers';
 
 describe('MCP activity actor identity', () => {
@@ -27,7 +27,6 @@ describe('MCP activity actor identity', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ slug: 'activity-actor-first' });
     secondOrg = await createTestOrganization({ slug: 'activity-actor-second' });
     userId = (await createTestUser({ email: 'activity-actor@example.test' })).id;

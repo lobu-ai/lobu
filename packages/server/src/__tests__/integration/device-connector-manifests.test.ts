@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateSecureToken } from '../../auth/oauth/utils';
 import { upsertEntityApprovalPolicy } from '../../authz/entity-policy';
 import { parsePgTextArray } from '../../db/client';
@@ -20,7 +20,6 @@ import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
 import {
   createTestConnection,
   createTestConnectorDefinition,
-  createTestEvent,
   createTestOrganization,
   createTestUser,
 } from '../setup/test-fixtures';
@@ -216,19 +215,6 @@ async function seedHeadlessShellRun(orgId: string, version = HEADLESS_OS_SHELL_V
   return Number(run.id);
 }
 
-async function readFeedStatus(orgId: string, key = CONNECTOR_KEY) {
-  const sql = getTestDb();
-  const rows = (await sql`
-    SELECT f.status
-    FROM feeds f
-    JOIN connections c ON c.id = f.connection_id
-    WHERE c.organization_id = ${orgId} AND c.connector_key = ${key}
-    ORDER BY f.id ASC
-    LIMIT 1
-  `) as unknown as Array<{ status: string }>;
-  return rows[0]?.status ?? null;
-}
-
 async function readDefinition(orgId: string, key = CONNECTOR_KEY) {
   const sql = getTestDb();
   const rows = (await sql`
@@ -273,14 +259,6 @@ async function poll(
   if (options.backendCapacity !== undefined) body.backend_capacity = options.backendCapacity;
   return post('/api/workers/poll', {
     body,
-  });
-}
-
-async function pollFleet(workerId: string) {
-  return post('/api/workers/poll', {
-    body: { worker_id: workerId, capabilities: {} },
-    token: 'test-fleet-token',
-    env: { WORKER_API_TOKEN: 'test-fleet-token' },
   });
 }
 
@@ -404,9 +382,7 @@ describe('device connector manifests', () => {
     delete process.env.LOBU_CLOUD_MODE;
     delete process.env.WORKER_API_TOKEN;
   });
-  afterEach(async () => {
-    await cleanupTestDatabase();
-  });
+  afterAll(cleanupTestDatabase);
 
   it('accepts a released Mac audio manifest alongside current manifests', () => {
     const current = manifest();
@@ -2015,15 +1991,7 @@ describe('device connector manifests', () => {
     ).toBe(200);
     expect((await readChromeConnectorRows(orgId)).connections[0].device_worker_id).toBeNull();
 
-    await sql`
-      UPDATE runs
-      SET status = 'completed', completed_at = NOW()
-      WHERE organization_id = ${orgId} AND status IN ('pending', 'claimed', 'running')
-    `;
-    await sql`
-      UPDATE feeds SET next_run_at = '2099-01-01T00:00:00Z'
-      WHERE organization_id = ${orgId} AND feed_key = 'messages'
-    `;
+    await settleRunsAndFeeds(orgId);
     const messagesFeed = initial.feeds.find((feed) => feed.feed_key === 'messages');
     expect(messagesFeed).toBeDefined();
     const [run] = (await sql`

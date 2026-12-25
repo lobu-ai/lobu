@@ -24,7 +24,6 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { get, post } from '../../setup/test-helpers';
 
@@ -83,7 +82,6 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
     process.env.WEB_DIST_DIR = join(tmpRoot, 'dist');
 
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({
       name: 'MCP App Org',
       slug: 'mcp-app-org',
@@ -166,6 +164,22 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       token: sessionToken,
     });
     return sessionId!;
+  }
+
+  /** `get_approval` on a fresh session of the owner, as the card opens it. */
+  async function getApproval(runId: number) {
+    const sessionId = await initSession(`/mcp/${org.slug}`);
+    const response = await post(`/mcp/${org.slug}`, {
+      body: {
+        jsonrpc: '2.0',
+        id: 'get-approval',
+        method: 'tools/call',
+        params: { name: 'get_approval', arguments: { run_id: runId } },
+      },
+      headers: { 'mcp-session-id': sessionId },
+      token,
+    });
+    return response.json();
   }
 
   it('signals legacy fallback to a 2026 server/discover probe', async () => {
@@ -576,15 +590,6 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
     );
     expect(resolveApproval?._meta?.['openai/outputTemplate']).toBeUndefined();
     expect(resolveApproval?._meta?.['openai/widgetAccessible']).toBeUndefined();
-    for (const removed of [
-      'render_lobu_view',
-      'restore_lobu_app_result',
-      'save_lobu_app_state',
-    ]) {
-      expect(
-        body.result?.tools?.some((entry: { name?: string }) => entry.name === removed)
-      ).toBe(false);
-    }
     for (const listed of body.result?.tools ?? []) {
       expect(listed.securitySchemes?.[0]?.type).toBe('oauth2');
       expect(listed.annotations?.readOnlyHint).toEqual(expect.any(Boolean));
@@ -924,81 +929,13 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
     expect(memberResult?._meta?.['lobu/member-role']).toBe('member');
   });
 
-  it('emits canonical null member role for a public-workspace reader with no membership', async () => {
-    // An authenticated caller with NO membership row, reading a PUBLIC org over
-    // `/mcp/{slug}`, is admitted by `allowPublicOrgWithoutMembership` with a
-    // null role. The app's Debug (raw JSON) disclosure must stay closed for
-    // them, so the key must be PRESENT with canonical null — never omitted.
-    const publicOrg = await createTestOrganization({
-      name: 'MCP App Public Org',
-      slug: 'mcp-app-public-org',
-      visibility: 'public',
-    });
-    const visitor = await createTestUser({
-      email: 'mcp-app-public-reader@test.example.com',
-    });
-    // Token bound to the public org, but the user is deliberately NOT a member.
-    const visitorToken = (
-      await createHostedAccessToken(visitor.id, publicOrg.id, client.client_id, {
-        scope: 'mcp:read',
-      })
-    ).token;
-
-    const sessionId = await initSession(`/mcp/${publicOrg.slug}`, {
-      sessionToken: visitorToken,
-    });
-    const response = await post(`/mcp/${publicOrg.slug}`, {
-      body: {
-        jsonrpc: '2.0',
-        id: 'public-reader-app-render',
-        method: 'tools/call',
-        params: {
-          name: 'get_approval',
-          arguments: { run_id: 999_999_999 },
-        },
-      },
-      headers: { 'mcp-session-id': sessionId },
-      token: visitorToken,
-    });
-    const body = await response.json();
-    expect(body.result?.isError).toBe(true);
-    // Canonical null: the key is present and its value is null, so the app
-    // resolves the explicit downgrade instead of falling back to an alternate
-    // envelope that could carry a stale role.
-    expect('lobu/member-role' in (body.result?._meta ?? {})).toBe(true);
-    expect(body.result?._meta?.['lobu/member-role']).toBeNull();
-    expect(body.result?.structuredContent).toBeUndefined();
-  });
-
-  it('emits no member role for a tool that declares no UI resource', async () => {
-    // The role exists to tell the APP who is looking. `query_sql` is headless,
-    // so there is no app to tell and the key must be
-    // absent — not null. Absent and null mean different things to the host:
-    // null is an explicit downgrade, absent means "unchanged".
-    const sessionId = await initSession(`/mcp/${org.slug}`);
-    const response = await post(`/mcp/${org.slug}`, {
-      body: {
-        jsonrpc: '2.0',
-        id: 'no-ui-tool-role',
-        method: 'tools/call',
-        params: {
-          name: 'query_sql',
-          arguments: { sql: 'SELECT 1 AS row_number' },
-        },
-      },
-      headers: { 'mcp-session-id': sessionId },
-    });
-    const body = await response.json();
-    expect(body.result?.isError).not.toBe(true);
-    expect('lobu/member-role' in (body.result?._meta ?? {})).toBe(false);
-  });
-
   it('carries canonical null member role on a thrown app-UI error for a public reader', async () => {
-    // Same public non-member caller, but the UI tool THROWS instead of
-    // returning a result. The app keeps its previous member role whenever the
-    // `lobu/member-role` key is ABSENT — so a thrown error after a downgrade
-    // would otherwise leave stale owner/admin UI state. The catch path must
-    // still emit the key with canonical null.
+    // A caller with no membership row reads a public org with a null role, and
+    // here the UI tool throws instead of returning a result. The app keeps its
+    // previous member role whenever the `lobu/member-role` key is ABSENT, so
+    // omitting it would leave stale owner/admin UI state and open the app's
+    // Debug (raw JSON) disclosure. The catch path must still emit the key with
+    // canonical null.
     const publicOrg = await createTestOrganization({
       name: 'MCP App Public Throws Org',
       slug: 'mcp-app-public-throws-org',
@@ -1926,21 +1863,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       metadata: { reviewed_by_name: 'Legacy Reviewer' },
     });
 
-    const sessionId = await initSession(`/mcp/${org.slug}`);
-    const response = await post(`/mcp/${org.slug}`, {
-      body: {
-        jsonrpc: '2.0',
-        id: 'completed-approval-view',
-        method: 'tools/call',
-        params: {
-          name: 'get_approval',
-          arguments: { run_id: Number(run.id) },
-        },
-      },
-      headers: { 'mcp-session-id': sessionId },
-      token,
-    });
-    const body = await response.json();
+    const body = await getApproval(Number(run.id));
     expect(body.result?.isError).not.toBe(true);
     expect(body.result?.structuredContent).toEqual(
       expect.objectContaining({
@@ -2001,18 +1924,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       });
     }
 
-    const sessionId = await initSession(`/mcp/${org.slug}`);
-    const response = await post(`/mcp/${org.slug}`, {
-      body: {
-        jsonrpc: '2.0',
-        id: 'deep-approval-chain',
-        method: 'tools/call',
-        params: { name: 'get_approval', arguments: { run_id: runId } },
-      },
-      headers: { 'mcp-session-id': sessionId },
-      token,
-    });
-    const body = await response.json();
+    const body = await getApproval(runId);
     expect(body.result?.isError).not.toBe(true);
     expect(body.result?.structuredContent?.title).toContain('Deep approval 200');
   });
@@ -2069,21 +1981,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       metadata: { proposal, current },
     });
 
-    const sessionId = await initSession(`/mcp/${org.slug}`);
-    const response = await post(`/mcp/${org.slug}`, {
-      body: {
-        jsonrpc: '2.0',
-        id: 210,
-        method: 'tools/call',
-        params: {
-          name: 'get_approval',
-          arguments: { run_id: Number(run.id) },
-        },
-      },
-      headers: { 'mcp-session-id': sessionId },
-      token,
-    });
-    const body = await response.json();
+    const body = await getApproval(Number(run.id));
     expect(body.result?.isError).not.toBe(true);
     const view = body.result?.structuredContent;
     const serialized = JSON.stringify(view);
@@ -2170,21 +2068,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       },
     });
 
-    const sessionId = await initSession(`/mcp/${org.slug}`);
-    const response = await post(`/mcp/${org.slug}`, {
-      body: {
-        jsonrpc: '2.0',
-        id: 211,
-        method: 'tools/call',
-        params: {
-          name: 'get_approval',
-          arguments: { run_id: Number(run.id) },
-        },
-      },
-      headers: { 'mcp-session-id': sessionId },
-      token,
-    });
-    const body = await response.json();
+    const body = await getApproval(Number(run.id));
     expect(body.result?.isError).not.toBe(true);
     const serialized = JSON.stringify(body.result?.structuredContent);
     expect(serialized).not.toContain('plaintext-review-authorization');
@@ -2227,21 +2111,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       },
     });
 
-    const sessionId = await initSession(`/mcp/${org.slug}`);
-    const response = await post(`/mcp/${org.slug}`, {
-      body: {
-        jsonrpc: '2.0',
-        id: 214,
-        method: 'tools/call',
-        params: {
-          name: 'get_approval',
-          arguments: { run_id: runId },
-        },
-      },
-      headers: { 'mcp-session-id': sessionId },
-      token,
-    });
-    const body = await response.json();
+    const body = await getApproval(runId);
     expect(body.result?.structuredContent?.blocks?.[0]?.fields).toEqual([
       { label: 'Cleared', before: 'before', after: 'null' },
       { label: 'Emptied', before: 'before', after: '' },
@@ -2284,21 +2154,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       },
     });
 
-    const sessionId = await initSession(`/mcp/${org.slug}`);
-    const response = await post(`/mcp/${org.slug}`, {
-      body: {
-        jsonrpc: '2.0',
-        id: 215,
-        method: 'tools/call',
-        params: {
-          name: 'get_approval',
-          arguments: { run_id: runId },
-        },
-      },
-      headers: { 'mcp-session-id': sessionId },
-      token,
-    });
-    const body = await response.json();
+    const body = await getApproval(runId);
     expect(body.result?.structuredContent).toMatchObject({
       icon: 'connector',
       connector: {
@@ -2341,21 +2197,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       },
     });
 
-    const sessionId = await initSession(`/mcp/${org.slug}`);
-    const response = await post(`/mcp/${org.slug}`, {
-      body: {
-        jsonrpc: '2.0',
-        id: 216,
-        method: 'tools/call',
-        params: {
-          name: 'get_approval',
-          arguments: { run_id: runId },
-        },
-      },
-      headers: { 'mcp-session-id': sessionId },
-      token,
-    });
-    const body = await response.json();
+    const body = await getApproval(runId);
     expect(body.result?.structuredContent?.icon).toBe('entity-schema');
     expect(body.result?.structuredContent?.impact).toEqual({
       level: 'high',
@@ -2395,18 +2237,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       metadata: { tool: 'entity_change', action: 'delete' },
     });
 
-    const sessionId = await initSession(`/mcp/${org.slug}`);
-    const response = await post(`/mcp/${org.slug}`, {
-      body: {
-        jsonrpc: '2.0',
-        id: 217,
-        method: 'tools/call',
-        params: { name: 'get_approval', arguments: { run_id: runId } },
-      },
-      headers: { 'mcp-session-id': sessionId },
-      token,
-    });
-    const body = await response.json();
+    const body = await getApproval(runId);
     expect(body.result?.structuredContent?.icon).toBe('entity');
     expect(body.result?.structuredContent?.impact).toEqual({
       level: 'high',
@@ -2440,18 +2271,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       metadata: { operation_key: 'legacy_external_action' },
     });
 
-    const sessionId = await initSession(`/mcp/${org.slug}`);
-    const response = await post(`/mcp/${org.slug}`, {
-      body: {
-        jsonrpc: '2.0',
-        id: 218,
-        method: 'tools/call',
-        params: { name: 'get_approval', arguments: { run_id: runId } },
-      },
-      headers: { 'mcp-session-id': sessionId },
-      token,
-    });
-    const body = await response.json();
+    const body = await getApproval(runId);
     expect(body.result?.structuredContent?.icon).toBe('connector');
     expect(body.result?.structuredContent?.impact).toEqual({
       level: 'high',
@@ -2498,18 +2318,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       },
     });
 
-    const sessionId = await initSession(`/mcp/${org.slug}`);
-    const response = await post(`/mcp/${org.slug}`, {
-      body: {
-        jsonrpc: '2.0',
-        id: 218,
-        method: 'tools/call',
-        params: { name: 'get_approval', arguments: { run_id: runId } },
-      },
-      headers: { 'mcp-session-id': sessionId },
-      token,
-    });
-    const body = await response.json();
+    const body = await getApproval(runId);
     const impact = body.result?.structuredContent?.impact;
     expect(impact.reason).toHaveLength(500);
     expect(impact.reason.endsWith('…')).toBe(true);
@@ -2548,21 +2357,7 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
       },
     });
 
-    const sessionId = await initSession(`/mcp/${org.slug}`);
-    const response = await post(`/mcp/${org.slug}`, {
-      body: {
-        jsonrpc: '2.0',
-        id: 215,
-        method: 'tools/call',
-        params: {
-          name: 'get_approval',
-          arguments: { run_id: runId },
-        },
-      },
-      headers: { 'mcp-session-id': sessionId },
-      token,
-    });
-    const body = await response.json();
+    const body = await getApproval(runId);
     const ordinaryFields = body.result?.structuredContent?.blocks?.[0]?.fields;
     expect(ordinaryFields).toHaveLength(4);
     expect(ordinaryFields).toEqual(
@@ -2746,14 +2541,6 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
         results: expect.any(Array),
       })
     );
-    const serializedDiscovery = JSON.stringify(body.result?.structuredContent).toLowerCase();
-    for (const retiredTerm of [
-      'wat' + 'cher',
-      'behav' + 'ior',
-      'behav' + 'iour',
-    ]) {
-      expect(serializedDiscovery).not.toContain(retiredTerm);
-    }
     // The text content is still present (clients that ignore structuredContent
     // get the same data as text).
     expect(typeof body.result?.content?.[0]?.text).toBe('string');

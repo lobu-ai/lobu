@@ -11,11 +11,10 @@
  */
 
 import { HTTPException } from 'hono/http-exception';
-import type { Context } from 'hono';
 import postgres from 'postgres';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DbClient } from '../../../db/client';
-import type { Env } from '../../../index';
+import { getMetricsText } from '../../../gateway/metrics/prometheus';
 import { insertEvent, lockEventDedupIdentity } from '../../../utils/insert-event';
 import * as feedPageCommit from '../../../connectors/feed-page-commit';
 import * as eventWriter from '../../../utils/insert-event';
@@ -24,27 +23,10 @@ import logger from '../../../utils/logger';
 import { streamContent } from '../../../worker-api';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import { createTestOrganization } from '../../setup/test-fixtures';
+import { mockWorkerCtx } from '../../setup/worker-ctx';
 
 const WORKER_ID = 'worker-page-commit';
 const OLD_CHECKPOINT = { cursor: 'page-0' };
-
-function mockWorkerCtx(body: unknown): {
-  ctx: Context<{ Bindings: Env }>;
-  result: () => { body: unknown; status: number };
-} {
-  let captured: { body: unknown; status: number } = { body: undefined, status: 200 };
-  const ctx = {
-    req: { json: async () => body, method: 'POST', path: '/', raw: new Request('http://localhost/') },
-    var: {},
-    get: () => undefined,
-    set: () => undefined,
-    json: (b: unknown, status?: number) => {
-      captured = { body: b, status: status ?? 200 };
-      return captured as unknown as Response;
-    },
-  } as unknown as Context<{ Bindings: Env }>;
-  return { ctx, result: () => captured };
-}
 
 async function seedConnection(slug: string) {
   const sql = getTestDb();
@@ -115,13 +97,18 @@ async function feedCheckpoint(feedId: number): Promise<unknown> {
   return row?.checkpoint;
 }
 
+const pageRetries = () => Number(getMetricsText().match(
+  /^lobu_db_conn_retry_total\{op="stream\.page",outcome="retried"\} (\d+)$/m
+)?.[1] ?? 0);
+
 /** Poll until some backend is blocked by `tx`'s session; throw on a deadline. */
 async function waitUntilBlockedBy(tx: postgres.TransactionSql): Promise<void> {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
+    // Not pg_stat_activity: a transaction sees one snapshot of it, without later backends.
     const [row] = await tx<{ c: number }[]>`
-      SELECT count(*)::int AS c FROM pg_stat_activity
-      WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))
+      SELECT count(*)::int AS c FROM pg_locks
+      WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
     `;
     if ((row?.c ?? 0) > 0) return;
     await new Promise((resolve) => setTimeout(resolve, 25));
@@ -162,6 +149,7 @@ describe('feed page commit', () => {
       .mockRejectedValueOnce(error);
     const logged = vi.spyOn(logger, 'error');
     const consoleError = vi.spyOn(console, 'error');
+    const retried = pageRetries();
     const batch = {
       run_id: runId, worker_id: WORKER_ID, checkpoint: { cursor: 'page-1' },
       items: [item('first'), item('second')],
@@ -180,6 +168,7 @@ describe('feed page commit', () => {
         total: 2, items: [{ origin_id: 'first' }, { origin_id: 'second' }],
       });
     }
+    expect(pageRetries()).toBe(retried + 1);
     expect(insert).toHaveBeenCalledTimes(4);
     // Replay the whole page on a fresh transaction, never its broken handle.
     expect(insert.mock.calls[2][1]?.sql).not.toBe(insert.mock.calls[0][1]?.sql);
@@ -216,30 +205,6 @@ describe('feed page commit', () => {
     expect(insert).toHaveBeenCalledTimes(2);
     expect(await currentOriginIds(connectionId)).toEqual(['first', 'second']);
     expect(await feedCheckpoint(feedId)).toEqual({ cursor: 'page-1' });
-  });
-
-  it('logs and counts the page retry', async () => {
-    const { runId } = await seed();
-    const error = Object.assign(new Error('write CONNECTION_CLOSED pooler.example.test:5432'), {
-      code: 'CONNECTION_CLOSED',
-    });
-    const realInsert = eventWriter.insertEvent;
-    vi.spyOn(eventWriter, 'insertEvent')
-      .mockImplementationOnce(realInsert)
-      .mockRejectedValueOnce(error);
-    const warned = vi.spyOn(logger, 'warn');
-    const { ctx, result } = mockWorkerCtx({
-      run_id: runId, worker_id: WORKER_ID, checkpoint: { cursor: 'page-1' },
-      items: [item('first'), item('second')],
-    });
-
-    await streamContent(ctx);
-
-    expect(result().status).toBe(200);
-    expect(warned).toHaveBeenCalledWith(
-      expect.objectContaining({ op: 'stream.page', attempt: 1 }),
-      expect.stringContaining('retrying query on a fresh connection')
-    );
   });
 
   it.each([
@@ -461,7 +426,7 @@ describe('feed page commit', () => {
     const { racing } = await first.begin(async (tx) => {
       await write(tx, 'first version');
       const racing = second.begin((tx2) => write(tx2, 'second version'));
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await waitUntilBlockedBy(tx);
       return { racing };
     });
     await racing;

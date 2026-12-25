@@ -32,27 +32,21 @@ describe("per-connection ACL sync lock", () => {
 	});
 
 	it("skips a second sync of the SAME connection while one is in flight", async () => {
+		const entered = deferred();
 		const held = deferred();
 		let secondRan = false;
 
 		const holder = withAclConnectionSyncLock(connectionId, async () => {
+			entered.release();
 			await held.promise;
 			return "first";
 		});
+		await entered.promise;
 
-		// The holder is inside its body only once the lock is taken; poll for the
-		// contended outcome rather than sleeping a fixed interval.
-		let contended = await withAclConnectionSyncLock(connectionId, async () => {
+		const contended = await withAclConnectionSyncLock(connectionId, async () => {
 			secondRan = true;
 			return "second";
 		});
-		for (let i = 0; i < 100 && contended.ran; i++) {
-			await new Promise((resolve) => setTimeout(resolve, 20));
-			contended = await withAclConnectionSyncLock(connectionId, async () => {
-				secondRan = true;
-				return "second";
-			});
-		}
 
 		held.release();
 		const first = await holder;
@@ -66,11 +60,14 @@ describe("per-connection ACL sync lock", () => {
 	});
 
 	it("does not serialize DIFFERENT connections", async () => {
+		const entered = deferred();
 		const held = deferred();
 		const holder = withAclConnectionSyncLock(`${connectionId}-a`, async () => {
+			entered.release();
 			await held.promise;
 			return "a";
 		});
+		await entered.promise;
 
 		const other = await withAclConnectionSyncLock(`${connectionId}-b`, async () => "b");
 

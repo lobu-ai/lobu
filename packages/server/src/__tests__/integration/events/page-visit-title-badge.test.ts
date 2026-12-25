@@ -16,7 +16,6 @@ import {
   createTestOrganization,
   createTestUser,
   addUserToOrganization,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('page_visit title badge normalization', () => {
@@ -25,7 +24,6 @@ describe('page_visit title badge normalization', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const org = await createTestOrganization({ name: 'Badge Org' });
     orgId = org.id;
     const user = await createTestUser({ email: 'badge-test@example.com' });

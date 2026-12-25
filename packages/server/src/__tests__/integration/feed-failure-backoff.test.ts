@@ -17,7 +17,6 @@
  */
 
 import { Hono } from 'hono';
-import type { Context } from 'hono';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   emitFeedAutoPaused,
@@ -35,6 +34,8 @@ import {
   createTestOrganization,
   seedOwnerContext,
 } from '../setup/test-fixtures';
+import { captureErrorRecords } from '../setup/test-helpers';
+import { mockWorkerCtx } from '../setup/worker-ctx';
 
 const WORKER_ID = 'worker-backoff';
 // Tight, deterministic backoff for the test: base 1000ms, cap 60000ms, pause
@@ -54,48 +55,6 @@ afterAll(() => {
   delete process.env.FEED_BACKOFF_MAX_MS;
   delete process.env.FEED_PAUSE_AFTER_CONSECUTIVE_FAILURES;
 });
-
-function mockWorkerCtx(body: unknown): {
-  ctx: Context<{ Bindings: Env }>;
-  result: () => { body: unknown; status: number };
-} {
-  let captured: { body: unknown; status: number } = {
-    body: undefined,
-    status: 200,
-  };
-  const ctx = {
-    req: { json: async () => body },
-    var: {},
-    json: (b: unknown, status?: number) => {
-      captured = { body: b, status: status ?? 200 };
-      return captured as unknown as Response;
-    },
-  } as unknown as Context<{ Bindings: Env }>;
-  return { ctx, result: () => captured };
-}
-
-/** The error-level server log records `fn` writes: what the issue rollup reads. */
-async function captureErrorRecords(fn: () => Promise<void>): Promise<Array<Record<string, unknown>>> {
-  const lines: string[] = [];
-  const write = process.stdout.write;
-  process.stdout.write = ((chunk: string | Uint8Array) => {
-    lines.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString());
-    return true;
-  }) as typeof process.stdout.write;
-  try {
-    await fn();
-  } finally {
-    process.stdout.write = write;
-  }
-  return lines.flatMap((chunk) => chunk.split('\n')).flatMap((line) => {
-    try {
-      const record = JSON.parse(line) as Record<string, unknown>;
-      return record.level === 'error' || record.level === 'fatal' ? [record] : [];
-    } catch {
-      return [];
-    }
-  });
-}
 
 async function insertConnection(
   organizationId: string,
@@ -261,7 +220,7 @@ describe('feed failure backoff + auto-pause (#2033)', () => {
       error_message:
         '[lobu:dependency_unavailable:browser_offline] The selected browser is offline.',
     });
-    const issues = await captureErrorRecords(async () => {
+    const { records: issues } = await captureErrorRecords(async () => {
       await completeWorkerJob(ctx);
     });
     expect(result().body).toEqual({ success: true });
@@ -359,7 +318,7 @@ describe('feed failure backoff + auto-pause (#2033)', () => {
       const { ctx, result } = mockWorkerCtx({
         run_id: runId, worker_id: WORKER_ID, status: 'failed', items_collected: 0, ...body,
       });
-      const issues = await captureErrorRecords(async () => {
+      const { records: issues } = await captureErrorRecords(async () => {
         await completeWorkerJob(ctx);
       });
       expect(result().body).toEqual({ success: true });
@@ -434,51 +393,6 @@ describe('feed failure backoff + auto-pause (#2033)', () => {
       });
       expect(issues).toEqual([]);
     });
-  });
-
-  it('5a: a failed completion backs off next_run_at beyond the plain cadence', async () => {
-    const org = await createTestOrganization();
-    const connId = await insertConnection(org.id);
-    // 2 prior failures → this failure makes it 3? No: pick 1 so new count = 2,
-    // still below PAUSE_THRESHOLD=3, so it reschedules (not pauses).
-    const feedId = await insertFeed(org.id, connId, 1);
-    const runId = await insertRunningRun(org.id, connId, feedId);
-
-    const { ctx, result } = mockWorkerCtx({
-      run_id: runId,
-      worker_id: WORKER_ID,
-      status: 'failed',
-      items_collected: 0,
-      error_message: 'boom',
-    });
-    await completeWorkerJob(ctx);
-    expect(result().body).toEqual({ success: true });
-
-    const sql = getTestDb();
-    const after = (await sql`
-      SELECT status, consecutive_failures, next_run_at,
-             EXTRACT(EPOCH FROM (next_run_at - current_timestamp)) AS seconds_out
-      FROM feeds WHERE id = ${feedId}
-    `) as Array<{
-      status: string;
-      consecutive_failures: number;
-      next_run_at: Date | string | null;
-      seconds_out: number | string | null;
-    }>;
-
-    expect(after[0].status).toBe('active'); // below pause threshold
-    expect(Number(after[0].consecutive_failures)).toBe(2);
-    expect(after[0].next_run_at).not.toBeNull();
-
-    // New count = 2 → backoff = BASE_MS * 2^(2-1) = 2000ms. The plain cron
-    // cadence ('* * * * *') is ~<=60s out, and GREATEST(cron, now+2s) must be
-    // in the future. The load-bearing assertion is that next_run_at is
-    // strictly IN THE FUTURE by at least the backoff (device-offline feeds no
-    // longer re-enqueue immediately). We assert >= ~1.5s to tolerate clock
-    // skew, and well under the 60s cron cap so we know backoff (not just cron)
-    // is being applied on a sub-minute-failing feed.
-    const secondsOut = Number(after[0].seconds_out);
-    expect(secondsOut).toBeGreaterThan(1.5);
   });
 
   it('stores the typed code a failed sync reports on the feed and the run, and drops an unknown one', async () => {

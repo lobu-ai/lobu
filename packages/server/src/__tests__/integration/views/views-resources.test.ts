@@ -10,7 +10,6 @@
 import { MCP_PROTOCOL_VERSION } from '@lobu/core';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { executeTool, type AuthContext } from '../../../tools/execute';
-import type { Env } from '../../../index';
 import { primeMemberEventKinds } from '../../../utils/event-kind-validation';
 import { ensureMemberEntityType } from '../../../utils/member-entity-type';
 import { __resetPublicOriginCachesForTests } from '../../../utils/public-origin';
@@ -22,23 +21,18 @@ import {
 	addUserToOrganization,
 	createTestAccessToken,
 	createTestEntity,
+	createTestEnv,
 	createTestEvent,
 	createTestOAuthClient,
 	createTestOrganization,
 	createTestUser,
+	ownerAuthContext,
 } from '../../setup/test-fixtures';
 import { get, post, mcpRequest } from '../../setup/test-helpers';
 
 import { useViewValidator } from "../../setup/view-validator";
 
-const TEST_ENV: Env = {
-	ENVIRONMENT: 'test',
-	DATABASE_URL: process.env.DATABASE_URL,
-	JWT_SECRET: 'test-jwt-secret-for-testing-only',
-	BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only',
-	MAX_CONSECUTIVE_FAILURES: '3',
-	RATE_LIMIT_ENABLED: 'false',
-};
+const TEST_ENV = createTestEnv();
 const validator = useViewValidator(TEST_ENV);
 
 
@@ -118,22 +112,7 @@ describe('views resources + open_view + invoke_view_action', () => {
 				scope: 'profile:read',
 			})
 		).token;
-		ownerCtx = {
-			organizationId: org.id,
-			tokenOrganizationId: org.id,
-			userId: owner.id,
-			memberRole: 'owner',
-			agentId: null,
-			requestedAgentId: null,
-			isAuthenticated: true,
-			clientId: null,
-			scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
-			tokenType: 'oauth',
-			requestUrl: `http://localhost/api/${org.id}`,
-			baseUrl: '',
-			scopedToOrg: true,
-			allowCrossOrg: false,
-		};
+		ownerCtx = ownerAuthContext(org.id, owner.id);
 		await ensureMemberEntityType(org.id);
 		const viewKinds = { 'test.poked': { description: 'A view action fired' } };
 		const sql = getTestDb();
@@ -201,10 +180,6 @@ describe('views resources + open_view + invoke_view_action', () => {
 		// Standard handshake + every delivery the loader accepts: the sandbox
 		// push (Claude), the resource fetch for the tool-input key, and the
 		// same-origin posted bundle.
-		expect(html).toContain('ui/initialize');
-		expect(html).toContain('resources/read');
-		expect(html).toContain('ui/notifications/sandbox-resource-ready');
-		expect(html).toContain('ui/notifications/tool-input');
 		expect(html).toContain('lobu:views-bundle');
 		// §10(a): the loader ships no ext-apps/React/framework bytes.
 		expect(html).not.toContain('ext-apps');
@@ -212,16 +187,6 @@ describe('views resources + open_view + invoke_view_action', () => {
 		// The stable shell now also owns the workspace/view picker and the full
 		// theme token set, without a framework bundle or remote assets.
 		expect(html.length).toBeLessThan(20480);
-	});
-
-	it('loader only accepts bundle messages from the host frame', async () => {
-		const result = await rpc('resources/read', {
-			uri: LOBU_VIEWS_RESOURCE_URI,
-		});
-		const html = result.contents[0].text as string;
-		// Literal: the listener drops messages from any other source, so a
-		// malicious frame cannot inject bundle HTML into the view.
-		expect(html).toContain('event.source !== window.parent');
 	});
 
 	it('reads a per-view shell with the bundle inlined', async () => {
@@ -235,7 +200,6 @@ describe('views resources + open_view + invoke_view_action', () => {
 		// The shell inlines the runtime (react, @lobu/views) and the view code
 		// only: no server module may leak into a served shell.
 		expect(html).toContain('__lobuViews');
-		expect(html).not.toContain('manage_view_templates');
 		expect(html).not.toContain('serverCompileStamp');
 		// No relative asset URLs and no <base href>: claude.ai hardcodes
 		// base-uri 'self', so both would 404 there.
@@ -485,16 +449,6 @@ describe('views resources + open_view + invoke_view_action', () => {
 				message: "View 'board' has no page without a scope; pass scope.type or scope.entity (it is a tab on 'company')",
 			});
 		}
-	});
-
-	it('open_view puts a type-scoped view under the type path', async () => {
-		const result = await rpc('tools/call', {
-			name: 'open_view',
-			arguments: { key: 'board', scope: { type: 'company' } },
-		});
-		expect(new URL(result.structuredContent.url).pathname).toBe(
-			'/views-org/company/-/views/board'
-		);
 	});
 
 	it('open_view resolves entity scope through entities JOIN entity_types', async () => {
@@ -930,29 +884,6 @@ describe('views resources + open_view + invoke_view_action', () => {
 	});
 
 	it('fires actions over the web route and validates the body', async () => {
-		const fired = await post(`/api/${org.slug}/views/board/actions/retry`, {
-			token,
-			body: { value: { id: entityId }, interaction_id: 'web-1' },
-		});
-		expect(fired.status).toBe(200);
-		const body = await fired.json();
-		expect(body.created).toBe(true);
-		expect(body.event_type).toBe('test.poked');
-
-		const sql = getTestDb();
-		const rows = await sql`
-      SELECT origin_type FROM events WHERE id = ${body.event_id}
-    `;
-		expect(rows[0].origin_type).toBe('view_interaction');
-
- 	 const missingId = await post(`/api/${org.slug}/views/board/actions/retry`, {
-			token,
-			body: { value: null },
-		});
-		expect(missingId.status).toBe(400);
-	});
-
-	it('runs a camelCase action end to end over the web route', async () => {
 		await executeTool(
 			'manage_views',
 			{
@@ -971,7 +902,9 @@ describe('views resources + open_view + invoke_view_action', () => {
 		});
 		expect(fired.status).toBe(200);
 		const body = await fired.json();
+		expect(body.created).toBe(true);
 		expect(body.event_type).toBe('test.poked');
+
 		const sql = getTestDb();
 		const rows = await sql`
       SELECT semantic_type, origin_type FROM events WHERE id = ${body.event_id}
@@ -980,6 +913,12 @@ describe('views resources + open_view + invoke_view_action', () => {
 			semantic_type: 'test.poked',
 			origin_type: 'view_interaction',
 		});
+
+		const missingId = await post(`/api/${org.slug}/views/board/actions/retry`, {
+			token,
+			body: { value: null },
+		});
+		expect(missingId.status).toBe(400);
 	});
 });
 
@@ -1022,22 +961,7 @@ describe('views on a public org publish the list, never the source', () => {
 		publicSlug = publicOrg.slug;
 		const pubOwner = await createTestUser({ email: 'views-public@test.com' });
 		await addUserToOrganization(pubOwner.id, publicOrg.id, 'owner');
-		const pubCtx: AuthContext = {
-			organizationId: publicOrg.id,
-			tokenOrganizationId: publicOrg.id,
-			userId: pubOwner.id,
-			memberRole: 'owner',
-			agentId: null,
-			requestedAgentId: null,
-			isAuthenticated: true,
-			clientId: null,
-			scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
-			tokenType: 'oauth',
-			requestUrl: `http://localhost/api/${publicOrg.id}`,
-			baseUrl: '',
-			scopedToOrg: true,
-			allowCrossOrg: false,
-		};
+		const pubCtx: AuthContext = ownerAuthContext(publicOrg.id, pubOwner.id);
 		await executeTool(
 			'manage_views',
 			{

@@ -44,7 +44,6 @@ import {
   createTestOrganization,
   createTestUser,
   createTestLoopPolicy,
-  seedSystemEntityTypes,
 } from './setup/test-fixtures';
 import { post } from './setup/test-helpers';
 import { createAuthProfile } from '../utils/auth-profiles';
@@ -1148,12 +1147,6 @@ afterEach(async () => {
 // Inbound: a connected app calling Lobu's own MCP server
 // ─────────────────────────────────────────────────────────────────────────
 
-/**
- * No built-in that accepts an app subject (only `forbidden-tools`) trips on
- * Lobu's own tools, so the inbound wiring is driven by a pre-tool check this
- * suite registers alongside the built-ins: it denies every call it sees.
- */
-
 /** A hosted web app's OAuth client, and the app key its tokens act as. */
 async function hostedApp(host: string) {
   const redirectUri = `https://${host}/oauth/callback`;
@@ -1262,7 +1255,6 @@ describe("Inbound MCP — app-targeted pre-tool guardrails on Lobu's own tools",
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     orgA = await createTestOrganization({ slug: 'inbound-guardrails-a' });
     orgB = await createTestOrganization({ slug: 'inbound-guardrails-b' });
     const user = await createTestUser({ email: 'inbound-guardrails@example.test' });

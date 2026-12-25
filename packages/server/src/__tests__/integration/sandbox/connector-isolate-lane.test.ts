@@ -10,14 +10,10 @@
  *  2. pins the Node builtins each bundled connector imports — adding `node:fs`
  *     to an isolate-eligible connector fails here instead of at a tenant's
  *     first run;
- *  3. loads every isolate-eligible connector in a real `isolated-vm` context
- *     and checks its default export came out the other side.
+ *  3. constructs the browser-only LinkedIn connector in a real `isolated-vm`
+ *     context and reaches extension dispatch from it.
  *
- * Eligibility is decided by `findIsolateIneligibleBuiltins` — the same function
- * the runtime gates on — rather than restated here: the pin below records what
- * each bundle imports, and the runtime decides which of those disqualify it.
- * Restating it is how `postgres` ended up pinned to a process lane that no
- * longer exists, listing transport builtins it had already stopped importing.
+ * `isolate-executor.test.ts` loads and constructs every bundled connector.
  *
  * Runs under Node (vitest); like `run-script-runtime.test.ts` it FAILS rather
  * than skips when `isolated-vm` cannot load, because a silent skip is exactly
@@ -45,8 +41,8 @@ const CONNECTORS_DIR = join(PACKAGES_DIR, "connectors/src");
  * about what a connector may depend on.
  *
  * Importing a builtin is NOT the same as needing a process — the isolate
- * prelude supplies several of them. {@link ISOLATE_INELIGIBLE} derives the
- * connectors that genuinely cannot run in an isolate from this map.
+ * prelude supplies several of them. Whether each connector loads in an isolate
+ * is `isolate-executor.test.ts`'s first test.
  */
 const CONNECTOR_BUILTIN_IMPORTS: Record<string, string[]> = {
 	// Webhook signature verification (HMAC); `crypto` comes from the prelude.
@@ -60,17 +56,6 @@ const CONNECTOR_BUILTIN_IMPORTS: Record<string, string[]> = {
 	// comes from the prelude).
 	shopify: ["crypto"],
 };
-
-/**
- * Connectors importing a builtin the isolate prelude does not supply, decided
- * by the runtime's own gate so this file cannot drift from it.
- */
-const ISOLATE_INELIGIBLE = Object.keys(CONNECTOR_BUILTIN_IMPORTS).filter(
-	(stem) =>
-		findIsolateIneligibleBuiltins(
-			CONNECTOR_BUILTIN_IMPORTS[stem]!.map((b) => `require("${b}")`).join(";"),
-		).length > 0,
-);
 
 const BUILTINS = new Set(builtinModules);
 function isNodeBuiltin(spec: string): boolean {
@@ -170,33 +155,6 @@ async function loadIsolatedVm(): Promise<IsolatedVm> {
  */
 const GUEST_PREAMBLE = GUEST_PRELUDE;
 
-const GUEST_RUNNER = `
-(function () {
-  var def = module.exports.default;
-  return JSON.stringify({ kind: def === null ? 'null' : typeof def, isClass: typeof def === 'function' && /^class\\b/.test(Function.prototype.toString.call(def)) });
-})()`;
-
-async function loadInIsolate(ivm: IsolatedVm, code: string): Promise<{ kind: string; isClass: boolean }> {
-	const isolate = new ivm.Isolate({ memoryLimit: 256 });
-	try {
-		const context = await isolate.createContext();
-		await context.global.set("global", context.global.derefInto());
-		// The prelude captures its host bridge at eval time and calls it from
-		// module scope (postgres reads its transport there), so a context without
-		// these dies on `applySync` of undefined. Stubs, not fakes: this test asks
-		// whether a connector LOADS, never what a capability returns.
-		const okEnvelope = { __lobu: 1, ok: true, value: undefined };
-		await context.global.set("__host_sync", new ivm.Reference(() => okEnvelope));
-		await context.global.set("__host_async", new ivm.Reference(async () => okEnvelope));
-		await context.global.set("__host_env_json", "{}");
-		const script = await isolate.compileScript(`${GUEST_PREAMBLE}\n${code}\n${GUEST_RUNNER}`);
-		const out = (await script.run(context, { timeout: 10_000, copy: true })) as string;
-		return JSON.parse(out);
-	} finally {
-		isolate.dispose();
-	}
-}
-
 const HEAVY_INPUT = /(^|\/)(winston|@opentelemetry|@grpc)(\/|$)|packages\/core\/dist\/(index|logger|credentials)\.js$/;
 
 describe("connector isolate lane", () => {
@@ -218,30 +176,6 @@ describe("connector isolate lane", () => {
 		}
 		expect(actual).toEqual(CONNECTOR_BUILTIN_IMPORTS);
 	});
-
-	it("loads every isolate-eligible bundled connector in a V8 isolate", async () => {
-		const ivm = await loadIsolatedVm();
-		const all = listBundledConnectors();
-		const eligible = all.filter((f) => !ISOLATE_INELIGIBLE.includes(f.replace(/\.ts$/, "")));
-		// Every ineligible entry must name a real connector file.
-		expect(eligible.length).toBe(all.length - ISOLATE_INELIGIBLE.length);
-		// EVERY bundled connector is isolate-eligible. `os_shell` was the last
-		// exception and it is gone: shell execution belongs to the device daemon
-		// builtin, which the gateway never compiled. Anything appearing here is a
-		// connector that would be silently dropped from the catalog.
-		expect(ISOLATE_INELIGIBLE).toEqual([]);
-		expect(eligible.length).toBeGreaterThan(15);
-		for (const file of eligible) {
-			const report = await bundle(join(CONNECTORS_DIR, file));
-			let loaded: { kind: string; isClass: boolean };
-			try {
-				loaded = await loadInIsolate(ivm, report.code);
-			} catch (error) {
-				throw new Error(`${file} failed to load in an isolate: ${error instanceof Error ? error.message : String(error)}`);
-			}
-			expect(loaded.kind, `${file} default export`).toMatch(/^(function|object)$/);
-		}
-	});
 });
 
 /**
@@ -255,22 +189,6 @@ describe("connector isolate lane", () => {
  */
 describe("linkedin: live browser connector", () => {
 	const ENTRY = join(CONNECTORS_DIR, "linkedin.ts");
-
-	it("compiles to an isolate-eligible bundle so the live feeds can load", async () => {
-		const report = await bundle(ENTRY);
-		// The gate the runtime itself applies, not a restatement of it.
-		expect(findIsolateIneligibleBuiltins(report.code)).toEqual([]);
-		// `fs`/`path` appearing here is the regression this test exists for.
-		expect([...report.builtins.keys()].sort()).toEqual([]);
-	});
-
-	it("loads and executes in a real isolate, exposing the connector's feeds", async () => {
-		const ivm = await loadIsolatedVm();
-		const report = await bundle(ENTRY);
-		const loaded = await loadInIsolate(ivm, report.code);
-		expect(loaded.kind).toBe("function");
-		expect(loaded.isClass).toBe(true);
-	});
 
 	/**
 	 * Construction and feed dispatch inside the guest — not just module init.

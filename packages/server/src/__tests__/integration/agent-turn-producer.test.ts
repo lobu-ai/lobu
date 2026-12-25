@@ -27,7 +27,8 @@ import { MessageConsumer } from '../../gateway/orchestration/message-consumer';
 import { RunsQueue, insertQueueJob } from '../../gateway/infrastructure/queue/runs-queue';
 import { resolveRunInitiator } from '../../tools/initiator';
 import { UnifiedThreadResponseConsumer } from '../../gateway/platform/unified-thread-consumer';
-import { startOtelWorker, startTestCollector, unusedLoopbackPort, type TransportSpan } from '../setup/otel-transport';
+import { startOtelWorker, startTestCollector, type TransportSpan } from '../setup/otel-transport';
+import { getFreePort } from '../setup/free-port';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as db from '../../db/client';
 import { ApiKeyProviderModule } from '../../gateway/auth/api-key-provider-module';
@@ -87,7 +88,6 @@ import {
   createTestWorkspaceSkill,
   insertChatConnectionRow,
   linkChatIdentityInGraph,
-  seedSystemEntityTypes,
 } from '../setup/test-fixtures';
 import { post } from '../setup/test-helpers';
 
@@ -638,7 +638,6 @@ describe('agent turn producer', () => {
   }, 30_000);
 
   it('captures memory through the real MCP mount and recalls it in a fresh conversation', async () => {
-    await seedSystemEntityTypes();
     const org = await createTestOrganization();
     const owner = await createTestUser();
     await addUserToOrganization(owner.id, org.id, 'owner');
@@ -1659,7 +1658,6 @@ describe('agent turn producer', () => {
   });
 
   it('signs a linked channel sender as org_shared with the member as attribution, and discovers tools', async () => {
-    await seedSystemEntityTypes();
     const org = await createTestOrganization();
     const member = await createTestUser({ email: 'turn-linked-member@example.test' });
     await addUserToOrganization(member.id, org.id, 'member');
@@ -1697,7 +1695,6 @@ describe('agent turn producer', () => {
   });
 
   it('tells a linked DM member turn who is speaking and that its tools act as them', async () => {
-    await seedSystemEntityTypes();
     const org = await createTestOrganization();
     const member = await createTestUser({ email: 'turn-dm-member@example.test', name: 'Synthetic Member' });
     await addUserToOrganization(member.id, org.id, 'member');
@@ -1746,7 +1743,6 @@ describe('agent turn producer', () => {
     ['admin', 'Synthetic Admin', '"Synthetic Admin", an admin'],
     ['admin', '   ', 'a person, an admin'],
   ])('names a linked %s with display name %j', async (role, name, senderDescription) => {
-    await seedSystemEntityTypes();
     const org = await createTestOrganization();
     const member = await createTestUser({ email: 'turn-dm-role@example.test', name });
     const otherOrg = await createTestOrganization();
@@ -1792,7 +1788,6 @@ describe('agent turn producer', () => {
   });
 
   it('never cuts an admitted Automation preamble to fit the sender line', async () => {
-    await seedSystemEntityTypes();
     const org = await createTestOrganization();
     const member = await createTestUser({ email: 'turn-dm-automation@example.test', name: 'Synthetic Member' });
     await addUserToOrganization(member.id, org.id, 'member');
@@ -3777,22 +3772,6 @@ describe('agent turn producer', () => {
     expect(await agentTurnRuns()).toHaveLength(0);
   });
 
-  it('produces the turn for every agent, with no selection gate', async () => {
-    const org = await createTestOrganization();
-    // There is no env var and no allow-list any more: every agent runs
-    // natively. The turn is produced and owns the conversation's reply.
-    expect(
-      await enqueueMessage(messageFor(org.id), {
-        agentSettings: settingsStore,
-        catalog: catalogFor(claudeModule()),
-        gatewayUrl: GATEWAY_URL,
-      })
-    ).toBeUndefined();
-    const runs = await agentTurnRuns();
-    expect(runs).toHaveLength(1);
-    expect(runs[0]!.action_input.reply).toBeDefined();
-  });
-
   it("carries the message's image and non-image attachments as bytes", async () => {
     const org = await createTestOrganization();
     const message = messageFor(org.id);
@@ -4753,26 +4732,6 @@ describe('agent turn completion', () => {
     expect(rows[1]).toMatchObject({ finalText: 'Saved that for you.' });
   });
 
-  it('completes without a trace batch when the turn called nothing', async () => {
-    const workerId = 'fleet-tool-trace-none';
-    const runId = await claimedTurnRun(workerId);
-
-    // The field is optional and absent here: a turn that called no tool must
-    // not manufacture an empty trace row beside its answer.
-    const response = await postAsFleet('/api/workers/complete-agent-turn', {
-      run_id: runId,
-      worker_id: workerId,
-      status: 'completed',
-      session_jsonl: nativeSession(),
-      text: 'No tools needed.',
-    });
-    expect(response.status).toBe(200);
-
-    const rows = await threadResponses();
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ finalText: 'No tools needed.' });
-  });
-
   it('stamps repliedInBand so an in-band reply is not delivered twice', async () => {
     const workerId = 'fleet-in-band';
     const runId = await claimedTurnRun(workerId);
@@ -4815,7 +4774,9 @@ describe('agent turn completion', () => {
     });
 
     const rows = await threadResponses();
+    // One row: a turn that called no tool must not add an empty trace row.
     expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ finalText: 'here is the answer' });
     // Absent, not false: suppression acts on a positive signal only, never on
     // silence, so an older worker still gets its reply delivered.
     expect(rows[0].repliedInBand).toBeUndefined();
@@ -5739,7 +5700,7 @@ describe('existing team bot replay (single-workspace Slack, unlinked channel sen
     const collectorBinary = process.env.LOBU_OTEL_COLLECTOR_BINARY;
     const collector = mode === 'collector' ? await startTestCollector(collectorBinary!) : undefined;
     const endpoint = collector?.endpoint ?? (mode === 'unavailable'
-      ? `http://127.0.0.1:${await unusedLoopbackPort()}` : undefined);
+      ? `http://127.0.0.1:${await getFreePort()}` : undefined);
     const previousEnv = {
       endpoint: process.env.OTEL_EXPORTER_OTLP_ENDPOINT,
       gateway: process.env.PUBLIC_GATEWAY_URL,
@@ -6016,7 +5977,6 @@ describe('existing team bot replay (single-workspace Slack, unlinked channel sen
 
   it("a linked member's click keeps the DM evidence of the thread it was clicked in", async () => {
     const { org } = await startTeamBot();
-    await seedSystemEntityTypes();
     const member = await createTestUser({ email: 'team-bot-member@example.test' });
     await addUserToOrganization(member.id, org.id, 'member');
     await linkChatIdentityInGraph({ organizationId: org.id, userId: member.id, platform: 'slack', teamId: TEAM, platformUserId: 'U0LINKEDMEMBER' });

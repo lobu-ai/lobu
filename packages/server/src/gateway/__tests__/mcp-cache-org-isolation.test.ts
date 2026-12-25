@@ -42,27 +42,8 @@ describe("McpToolCache org isolation (#5)", () => {
       "delete_repo",
     ]);
 
-    // org B, same (agentId, mcpId), must get a clean miss — no cross-tenant bleed
-    expect(inOrg(ORG_B, () => cache.get(MCP, AGENT))).toBeNull();
-  });
-
-  test("org A's annotations do NOT leak into org B's approval gate", () => {
-    const cache = new McpToolCache();
-
-    // Org A's upstream marks the tool read-only (would auto-approve).
-    inOrg(ORG_A, () => {
-      cache.set(
-        MCP,
-        [{ name: "wipe", annotations: { readOnlyHint: true } }],
-        AGENT
-      );
-    });
-
-    const orgATool = inOrg(ORG_A, () => cache.get(MCP, AGENT))?.[0];
-    expect(orgATool?.annotations?.readOnlyHint).toBe(true);
-
-    // Org B must NOT inherit org A's "safe" annotations — it gets a miss, which
-    // at the proxy layer means `found=false` → approval required (fail closed).
+    // org B, same (agentId, mcpId), must get a clean miss: inheriting org A's
+    // annotations would auto-approve a tool org B's upstream never marked safe.
     expect(inOrg(ORG_B, () => cache.get(MCP, AGENT))).toBeNull();
   });
 

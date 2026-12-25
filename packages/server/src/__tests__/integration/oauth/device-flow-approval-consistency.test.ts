@@ -16,76 +16,35 @@
  * body carries no success signal, which is the guard the UI regression needed.
  */
 
-import { Hono } from 'hono';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { oauthRoutes } from '../../../auth/oauth/routes';
 import { hashToken } from '../../../auth/oauth/utils';
-import type { Env } from '../../../index';
 import { initWorkspaceProvider } from '../../../workspace';
+import { buildApp, call, type OAuthApp } from '../../setup/oauth-app';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
   createTestOrganization,
   createTestSession,
   createTestUser,
+  markPersonalOrg,
 } from '../../setup/test-fixtures';
 
-const ORIGIN = 'http://localhost';
 const DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
 // The exact scope string `lobu login` requests (packages/cli/src/internal/oauth.ts).
 const CLI_SCOPE =
   'device_worker:run mcp:read mcp:write mcp:admin profile:read connections:token';
 
-const TEST_ENV = {
-  ENVIRONMENT: 'test',
-  DATABASE_URL: process.env.DATABASE_URL,
-  JWT_SECRET: 'test-jwt-secret-for-testing-only',
-  BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only',
-  RATE_LIMIT_ENABLED: 'false',
-} as unknown as Env;
-
-function buildApp(): Hono<{ Bindings: Env }> {
-  const app = new Hono<{ Bindings: Env }>();
-  app.route('/', oauthRoutes);
-  return app;
-}
-
-function call(
-  app: Hono<{ Bindings: Env }>,
-  method: string,
-  path: string,
-  options?: { body?: unknown; cookie?: string }
-): Promise<Response> {
-  return app.fetch(
-    new Request(`${ORIGIN}${path}`, {
-      method,
-      headers: {
-        'Content-Type': 'application/json',
-        Origin: ORIGIN,
-        ...(options?.cookie ? { Cookie: options.cookie } : {}),
-      },
-      ...(options?.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
-    }),
-    TEST_ENV
-  );
-}
-
 /** A user with a personal org, as the device-worker branch force-binds to it. */
 async function createDeviceUser(name: string) {
-  const sql = getTestDb();
   const personalOrg = await createTestOrganization({ name: `${name} Personal` });
   const user = await createTestUser({ name });
-  await sql`
-    UPDATE "organization"
-    SET metadata = ${JSON.stringify({ personal_org_for_user_id: user.id })}
-    WHERE id = ${personalOrg.id}
-  `;
+  await markPersonalOrg(personalOrg.id, user.id);
   await addUserToOrganization(user.id, personalOrg.id, 'owner');
   const session = await createTestSession(user.id);
   return { user, personalOrg, session };
 }
 
-async function registerCliClient(app: Hono<{ Bindings: Env }>, name: string) {
+async function registerCliClient(app: OAuthApp, name: string) {
   const response = await call(app, 'POST', '/oauth/register', {
     body: {
       client_name: name,
@@ -97,7 +56,7 @@ async function registerCliClient(app: Hono<{ Bindings: Env }>, name: string) {
   return (await response.json()) as { client_id: string };
 }
 
-async function startDeviceAuthorization(app: Hono<{ Bindings: Env }>, clientId: string) {
+async function startDeviceAuthorization(app: OAuthApp, clientId: string) {
   const response = await call(app, 'POST', '/oauth/device_authorization', {
     body: { client_id: clientId, scope: CLI_SCOPE },
   });
@@ -110,7 +69,7 @@ async function startDeviceAuthorization(app: Hono<{ Bindings: Env }>, clientId: 
   };
 }
 
-function pollToken(app: Hono<{ Bindings: Env }>, deviceCode: string, clientId: string) {
+function pollToken(app: OAuthApp, deviceCode: string, clientId: string) {
   return call(app, 'POST', '/oauth/token', {
     body: { grant_type: DEVICE_GRANT, device_code: deviceCode, client_id: clientId },
   });

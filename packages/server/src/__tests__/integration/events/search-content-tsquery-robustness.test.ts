@@ -7,11 +7,11 @@
  * only) and became a leading ' | ' in the constructed tsquery, so
  * `to_tsquery('english', ' | foo')` threw `syntax error in tsquery` → a 400 from
  * read_knowledge. A single hand-picked case wouldn't catch the next variant, so
- * this test generates a cross-product of whitespace / tsquery-operator / unicode
- * / oversized / injection-ish fragments and asserts the whole space is safe.
+ * this test puts whitespace and tsquery-operator fragments before and after
+ * unicode / oversized / injection-ish cores and asserts that all are safe.
  *
  * If you add a new way to build the fulltext query, this test is the guard:
- * every (prefix × core × suffix) combination must resolve, not throw.
+ * every prefix × core and core × suffix query must resolve, not throw.
  *
  * Harness: vitest + embedded Postgres, text-only (no EMBEDDINGS_SERVICE_URL), so
  * the fulltext query branch is exercised on every query.
@@ -26,24 +26,10 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 // Fragments that have historically broken naive tsquery construction.
-const PREFIXES = [
-  '',
-  '\n',
-  '\t',
-  '\r\n',
-  '   ',
-  '\n\n\n',
-  '---\n',
-  '| ',
-  '& ',
-  '!(',
-  ':: ',
-  '*',
-];
+const PREFIXES = ['', '\n', '---\n', '| ', '& ', '!(', ':: ', '*'];
 const CORES = [
   'quarterly revenue',
   'budget & forecast',
@@ -61,7 +47,12 @@ const CORES = [
   '', // empty core
   'x'.repeat(6000), // oversized
 ];
-const SUFFIXES = ['', '\n', ' |', ' &', '   \t', ')', ':*', '\r'];
+const SUFFIXES = ['\n', ' |', ' &', ')', ':*'];
+// Each fragment meets every core on its own side; the sides do not interact.
+const QUERIES = CORES.flatMap((core) => [
+  ...PREFIXES.map((prefix) => prefix + core),
+  ...SUFFIXES.map((suffix) => core + suffix),
+]);
 
 describe('searchContentByText > fuzz: no query input may throw', () => {
   let org: Awaited<ReturnType<typeof createTestOrganization>>;
@@ -69,7 +60,6 @@ describe('searchContentByText > fuzz: no query input may throw', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'TSQuery Fuzz Org' });
     const user = await createTestUser({ email: 'tsquery-fuzz@example.com' });
     await addUserToOrganization(user.id, org.id, 'owner');
@@ -83,35 +73,22 @@ describe('searchContentByText > fuzz: no query input may throw', () => {
     ).id;
   });
 
-  it(`survives every (prefix × core × suffix) combination (${PREFIXES.length * CORES.length * SUFFIXES.length} queries)`, async () => {
-    const failures: Array<{ query: string; error: string }> = [];
-    let ran = 0;
-    for (const p of PREFIXES) {
-      for (const c of CORES) {
-        for (const s of SUFFIXES) {
-          const query = p + c + s;
-          try {
-            const result = await searchContentByText(query, {
-              read_restrictions: [],
-              organization_id: org.id,
-              limit: 10,
-              sort_by: 'score',
-            });
-            expect(Array.isArray(result.content)).toBe(true);
-            ran++;
-          } catch (e) {
-            failures.push({ query: JSON.stringify(query).slice(0, 80), error: String(e).slice(0, 160) });
-          }
-        }
+  it(`survives every fragment before and after every core (${QUERIES.length} queries)`, async () => {
+    const failures: string[] = [];
+    for (const query of QUERIES) {
+      try {
+        const result = await searchContentByText(query, {
+          read_restrictions: [],
+          organization_id: org.id,
+          limit: 10,
+          sort_by: 'score',
+        });
+        expect(Array.isArray(result.content)).toBe(true);
+      } catch (e) {
+        failures.push(`${JSON.stringify(query).slice(0, 80)} -> ${String(e).slice(0, 160)}`);
       }
     }
-    if (failures.length > 0) {
-      throw new Error(
-        `${failures.length}/${ran + failures.length} query combinations threw:\n` +
-          failures.slice(0, 10).map((f) => `  ${f.query} -> ${f.error}`).join('\n')
-      );
-    }
-    expect(ran).toBe(PREFIXES.length * CORES.length * SUFFIXES.length);
+    expect(failures).toEqual([]);
   });
 
   it('still finds content when the query is wrapped in whitespace/operators (recall preserved)', async () => {

@@ -20,7 +20,6 @@ import {
   createTestOrganization,
   createTestPAT,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { get, mcpListTools, mcpRequest, mcpToolsCall, post } from '../../setup/test-helpers';
 
@@ -42,7 +41,6 @@ describe('MCP query_sdk / run_sdk tool surface', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const org = await createTestOrganization({ name: 'Query Tool Org', slug: 'query-tool-org' });
     ownerOrgId = org.id;
     ownerSlug = org.slug;

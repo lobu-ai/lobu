@@ -28,7 +28,7 @@ interface UserLike {
 // slug raise a constraint violation, so the candidate-derivation layer must
 // avoid them up front; extra app-level entries are defense-in-depth against
 // route-collision squatting.
-export const RESERVED_SLUGS = RESERVED_PATHS_SET;
+const RESERVED_SLUGS = RESERVED_PATHS_SET;
 
 const MAX_SLUG_LENGTH = 48;
 const MAX_COLLISION_ATTEMPTS = 100;

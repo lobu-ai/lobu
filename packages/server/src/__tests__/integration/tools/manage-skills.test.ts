@@ -6,7 +6,6 @@
  */
 import { beforeAll, describe, expect, it } from "vitest";
 import { upsertEntityApprovalPolicy } from "../../../authz/entity-policy";
-import type { Env } from "../../../index";
 import { buildSkillsNamespace } from "../../../sandbox/namespaces/skills";
 import type { AuthContext } from "../../../tools/execute";
 import { executeTool, toToolContext } from "../../../tools/execute";
@@ -16,18 +15,14 @@ import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	addUserToOrganization,
 	createTestAgent,
+	createTestEnv,
 	createTestOrganization,
 	createTestUser,
 	createTestWorkspaceSkill,
+	ownerAuthContext,
 } from "../../setup/test-fixtures";
 
-const TEST_ENV: Env = {
-	ENVIRONMENT: "test",
-	DATABASE_URL: process.env.DATABASE_URL,
-	JWT_SECRET: "test-jwt-secret-for-testing-only",
-	BETTER_AUTH_SECRET: "test-auth-secret-for-testing-only",
-	RATE_LIMIT_ENABLED: "false",
-};
+const TEST_ENV = createTestEnv();
 
 interface ListResult {
 	items: Array<{ id: string; name: string; sort_order: number; archived: boolean; applies_to: unknown[] }>;
@@ -46,22 +41,8 @@ const ctxFor = (
 	memberRole: string,
 	agentId: string | null = null,
 	scopes: string[] = ["mcp:read"],
-): AuthContext => ({
-	organizationId: orgId,
-	tokenOrganizationId: orgId,
-	userId,
-	memberRole,
-	agentId,
-	requestedAgentId: agentId,
-	isAuthenticated: true,
-	clientId: null,
-	scopes,
-	tokenType: "oauth",
-	requestUrl: `http://localhost/api/${orgId}`,
-	baseUrl: "",
-	scopedToOrg: true,
-	allowCrossOrg: false,
-});
+): AuthContext =>
+	ownerAuthContext(orgId, userId, { memberRole, agentId, requestedAgentId: agentId, scopes });
 
 describe("manage_skills", () => {
 	let orgId: string;

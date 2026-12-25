@@ -24,7 +24,6 @@ import {
 	createTestEntity,
 	createTestOrganization,
 	createTestUser,
-	seedSystemEntityTypes,
 } from "../../setup/test-fixtures";
 
 const env = {} as Env;
@@ -128,7 +127,6 @@ describe("manage_entity write-denial audit", () => {
 	beforeEach(async () => {
 		await cleanupTestDatabase();
 		await initWorkspaceProvider();
-		await seedSystemEntityTypes();
 	});
 
 	it("persists a privacy-safe create denial while creating no entity", async () => {

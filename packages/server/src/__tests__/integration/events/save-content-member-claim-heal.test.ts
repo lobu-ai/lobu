@@ -26,7 +26,6 @@ import {
   createTestEntity,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('saveContent > $member auth_user_id claim heals poison source', () => {
@@ -40,7 +39,6 @@ describe('saveContent > $member auth_user_id claim heals poison source', () => {
 
   beforeEach(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Member Claim Heal Org' });
     user = await createTestUser({ email: 'claim-heal@example.com' });
     await addUserToOrganization(user.id, org.id, 'owner');

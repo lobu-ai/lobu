@@ -98,7 +98,7 @@ describe("upsertEdges", () => {
 			LANGUAGE plpgsql
 			AS $$
 			BEGIN
-				PERFORM pg_sleep(0.5);
+				PERFORM pg_sleep(0.2);
 				RETURN NEW;
 			END
 			$$

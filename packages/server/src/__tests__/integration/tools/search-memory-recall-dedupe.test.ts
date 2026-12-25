@@ -22,7 +22,6 @@ import {
   createTestEntity,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const EMBEDDING_DIM = 768;
@@ -78,7 +77,6 @@ describe('search_memory recall collapses identical content', () => {
 
     await cleanupTestDatabase();
     await initWorkspaceProvider();
-    await seedSystemEntityTypes();
     const org = await createTestOrganization({ name: 'Recall Dedupe Org' });
     orgId = org.id;
     const user = await createTestUser({ email: 'recall-dedupe@example.com' });
