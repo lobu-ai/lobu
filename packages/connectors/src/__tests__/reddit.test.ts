@@ -1042,7 +1042,7 @@ describe('RedditConnector live source reads', () => {
         ...readOptions,
         match: { path: 'subreddit', values: ['lobu'] },
       })
-    ).rejects.toThrow('do not support match filters');
+    ).rejects.toThrow("cannot filter on 'subreddit'");
 
     globalThis.fetch = (async () => listing([redditPost('loop')], 't3_loop')) as typeof fetch;
     await expect(

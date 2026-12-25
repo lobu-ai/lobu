@@ -85,14 +85,14 @@ gate_require_docker() {
 
 gate_unit() {
   bun test packages/core packages/cli --timeout 30000 || return 1
-  bun test packages/plugin-api packages/plugin-host packages/plugin-toolkit packages/plugin-memory packages/plugin-conversations packages/plugin-media packages/plugin-mcp --timeout 30000 || return 1
+  bun test packages/plugin-api packages/plugin-host packages/plugin-toolkit packages/plugin-memory packages/plugin-conversations packages/plugin-media --timeout 30000 || return 1
   bun test packages/server/src/__tests__/unit --timeout 30000 || return 1
   bun test packages/server/src/auth/__tests__/system-provider-resolution.test.ts --timeout 30000 || return 1
   bun test packages/server/src/utils/__tests__/device-pin-tombstones.test.ts packages/server/src/tools/admin/manage_operations/__tests__/activity-feed-collapse.test.ts --timeout 30000 || return 1
   bun test packages/server/src/utils/__tests__/catalog-connectors-compile.test.ts packages/server/src/utils/__tests__/compiler-core.test.ts packages/server/src/utils/__tests__/build-catalog-manifests-exit.test.ts --timeout 30000 || return 1
   bun test packages/connector-worker --timeout 30000 || return 1
   bun test packages/client packages/promptfoo-provider --timeout 30000 || return 1
-  bun test packages/connector-sdk --timeout 30000 || return 1
+  bun test packages/connector-sdk packages/device-connectors --timeout 30000 || return 1
   bun test packages/connectors --timeout 30000 || return 1
   bun test packages/embeddings --timeout 30000 || return 1
   bun test examples/personal-agent --timeout 30000 || return 1

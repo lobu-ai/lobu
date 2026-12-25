@@ -268,7 +268,7 @@ jobs:
 
       - name: native plugin packages (bun:test)
         run: |
-          bun test packages/plugin-api packages/plugin-host packages/plugin-toolkit packages/plugin-memory packages/plugin-conversations packages/plugin-media packages/plugin-mcp --coverage --timeout 30000
+          bun test packages/plugin-api packages/plugin-host packages/plugin-toolkit packages/plugin-memory packages/plugin-conversations packages/plugin-media --coverage --timeout 30000
           mv coverage/lcov.info coverage/plugin-runtime.lcov.info
 
       - name: server (bun:test units)
@@ -307,10 +307,10 @@ jobs:
           bun test packages/client packages/promptfoo-provider --coverage --timeout 30000
           mv coverage/lcov.info coverage/client-promptfoo.lcov.info
 
-      - name: connector-sdk (bun:test)
+      - name: connector-sdk / device-connectors (bun:test)
         # Checkpoint/watermark + url-guards moved here from bundled scraper-utils.
         run: |
-          bun test packages/connector-sdk --coverage --timeout 30000
+          bun test packages/connector-sdk packages/device-connectors --coverage --timeout 30000
           mv coverage/lcov.info coverage/connector-sdk.lcov.info
 
       - name: connectors (bun:test)

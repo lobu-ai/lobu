@@ -1519,8 +1519,8 @@ describe('agent turn producer', () => {
           description: 'Write data',
           input_schema: { type: 'object', properties: { code: { type: 'string' } } },
         },
-        // No description and no schema published: the same defaults
-        // `@lobu/plugin-mcp` fills in.
+        // No description and no schema published: the producer fills in
+        // these defaults.
         {
           mcp_id: 'lobu-memory',
           name: 'query_sql',

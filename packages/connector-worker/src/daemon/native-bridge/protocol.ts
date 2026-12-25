@@ -142,10 +142,6 @@ export class NativeBridgeFrameDecoder {
       throw new NativeBridgeProtocolError('native bridge EOF in the middle of a frame');
     }
   }
-
-  get bufferedByteLength(): number {
-    return this.buffered.byteLength;
-  }
 }
 
 function validateBodyLength(bodyLength: number): void {

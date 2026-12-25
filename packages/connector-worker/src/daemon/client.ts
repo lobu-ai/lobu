@@ -688,19 +688,7 @@ export class WorkerClient implements ExecutorClient {
     runId: number,
     req: CompleteAutomationRequest
   ): Promise<CompleteAutomationResponse> {
-    const path = `/api/workers/me/runs/${runId}/complete-automation`;
-    const response = await fetch(`${this.apiUrl}${path}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...this.authHeaders(),
-      },
-      body: JSON.stringify(req),
-    });
-    if (!response.ok) {
-      const text = await response.text();
-      throw new WorkerHttpError(response.status, path, text);
-    }
+    const response = await this.post(`/api/workers/me/runs/${runId}/complete-automation`, req);
     let body: unknown;
     try {
       body = await response.json();
