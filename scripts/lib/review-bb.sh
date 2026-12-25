@@ -37,6 +37,8 @@
 
 # shellcheck source=scripts/lib/review-cache.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/review-cache.sh"
+# shellcheck source=scripts/lib/review-github.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/review-github.sh"
 
 # Owned BB child for cancellation. Set on spawn, cleared on settle.
 REVIEW_BB_CHILD_ID=""
