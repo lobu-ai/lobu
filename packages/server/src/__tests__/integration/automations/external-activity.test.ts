@@ -7,7 +7,7 @@ import { materializeDueAutomationRuns, dispatchPendingAutomationRuns, sweepStale
 import { handleListDue } from '../../../tools/admin/manage_automations/list-due';
 import { handleClaimNextWindow } from '../../../tools/admin/manage_automations/claim-next-window';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { addUserToOrganization, createAccountAccessToken, createTestAccessToken, createTestAgent, createTestEvent, createTestOAuthClient, createTestUser, seedOwnerContext, settledArrival } from '../../setup/test-fixtures';
+import { addUserToOrganization, arrivalsSettled, createAccountAccessToken, createTestAccessToken, createTestAgent, createTestEvent, createTestOAuthClient, createTestUser, seedOwnerContext, settledArrival } from '../../setup/test-fixtures';
 import { mcpRequest, mcpToolsCall } from '../../setup/test-helpers';
 import { createNotificationForUsers, markAsRead } from '../../../notifications/service';
 import * as workspaceGrants from '../../../auth/oauth/workspace-grants';
@@ -380,6 +380,7 @@ describe('external Automation activity', () => {
     await expect(api.automations.claimNextWindow({ automation_id: id })).resolves.toMatchObject({ status: 'completed' });
     const [skipped] = await sql`SELECT approved_input FROM runs WHERE automation_id = ${Number(id)}`;
     await createTestEvent({ organization_id: ctx.organizationId!, content: 'Late source item', occurred_at: new Date('2000-01-01T00:00:00Z') });
+    await arrivalsSettled();
     await sql`UPDATE automations SET next_run_at = NOW() - INTERVAL '1 minute' WHERE id = ${Number(id)}`;
     const claim = await api.automations.claimNextWindow({ automation_id: id });
     expect(claim.context.window_start).toBe(skipped.approved_input.window_end);

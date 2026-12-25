@@ -8,7 +8,7 @@ import { automationArrivalHorizon } from "../../../utils/window-utils";
 import { ToolUserError } from "../../../utils/errors";
 import { initWorkspaceProvider } from "../../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
-import { createTestAgent, createTestConnection, createTestEvent, seedOwnerContext } from "../../setup/test-fixtures";
+import { arrivalsSettled, createTestAgent, createTestConnection, createTestEvent, seedOwnerContext, settledArrival } from "../../setup/test-fixtures";
 
 describe("scheduled Automation unchanged gate", () => {
 	beforeAll(async () => {
@@ -47,6 +47,7 @@ describe("scheduled Automation unchanged gate", () => {
 		}
 		await sql`UPDATE automations SET next_run_at = now() - interval '1 minute' WHERE id = ${created.automation_id}`;
 		const [initial] = await sql`SELECT next_run_at, next_window_start FROM automations WHERE id = ${created.automation_id}`;
+		await arrivalsSettled();
 		return { sql, ctx, automationId: created.automation_id, feedId: feed.id, initial };
 	}
 
@@ -200,7 +201,7 @@ describe("scheduled Automation unchanged gate", () => {
 			triggers: [{ kind: "schedule", cron: "* * * * *", execution: "window", skip_if_unchanged: true }],
 		}, {} as Env, ctx) as { automation_id: string };
 		const sql = getTestDb();
-		await createTestEvent({ organization_id: org.id, content: "An invalid numeric arrival", metadata: { count: "invalid" } });
+		await createTestEvent({ organization_id: org.id, content: "An invalid numeric arrival", metadata: { count: "invalid" }, created_at: settledArrival() });
 		const [initial] = await sql`SELECT next_window_start FROM automations WHERE id = ${created.automation_id}`;
 
 		for (let attempt = 1; attempt <= 5; attempt++) {
@@ -238,7 +239,7 @@ describe("scheduled Automation unchanged gate", () => {
 			triggers: [{ kind: "schedule", cron: "* * * * *", execution: "window", skip_if_unchanged: true }],
 		}, {} as Env, ctx) as { automation_id: string };
 		const sql = getTestDb();
-		await createTestEvent({ organization_id: org.id, content: "Invalid count", metadata: { count: "invalid" } });
+		await createTestEvent({ organization_id: org.id, content: "Invalid count", metadata: { count: "invalid" }, created_at: settledArrival() });
 		await sql`UPDATE automations SET next_run_at = now() - interval '1 minute' WHERE id = ${created.automation_id}`;
 		const [initial] = await sql`SELECT next_run_at, next_window_start FROM automations WHERE id = ${created.automation_id}`;
 		await sql.unsafe(`CREATE FUNCTION synthetic_reject_source_failure() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -457,6 +458,7 @@ describe("scheduled Automation unchanged gate", () => {
 			WHERE id = ${automationId}
 		`;
 
+		await arrivalsSettled();
 		const nextResult = await materializeDueAutomationRuns({} as Env, sql);
 		expect(nextResult).toMatchObject({
 			dueAutomations: 1,

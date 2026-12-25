@@ -25,6 +25,7 @@ import type { ToolContext } from '../../tools/registry';
 import { provisionMemberAndCoreIdentities } from '../../auth/subject-identities';
 import { listCatalogConnectorDefinitions } from '../../utils/connector-catalog';
 import { ensureRelationshipType, upsertEdges } from '../../utils/edge-writes';
+import { readArrivalHorizon } from '../../utils/window-utils';
 import { MANUAL_RELATIONSHIP_CLAIM_KEY } from '../../utils/relationship-claims';
 import { withAclEdgeWrite } from '../../utils/relationship-validation';
 import { getTestDb } from './test-db';
@@ -924,6 +925,18 @@ interface TestEvent {
  */
 export function settledArrival(): Date {
   return new Date(Date.now() - 30 * 60_000);
+}
+
+/**
+ * Wait until a window opened now reaches everything stored so far. For rows that
+ * must arrive after an earlier window, which {@link settledArrival} would not.
+ */
+export async function arrivalsSettled(): Promise<void> {
+  const sql = getTestDb();
+  const [{ stored_by }] = await sql<{ stored_by: Date }[]>`SELECT clock_timestamp() AS stored_by`;
+  while ((await readArrivalHorizon(sql)) <= new Date(stored_by)) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 }
 
 export async function createTestEvent(options: {

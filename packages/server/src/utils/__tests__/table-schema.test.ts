@@ -321,12 +321,10 @@ describe('QUERYABLE_SCHEMA vs database (drift detection)', () => {
   }
 
   it('resolves every exposed relation to a real physical table', async (ctx) => {
-    const databaseUrl = inject('databaseUrl');
-    if (!databaseUrl) {
+    if (!inject('databaseUrl')) {
       ctx.skip();
       return;
     }
-    process.env.DATABASE_URL = databaseUrl;
 
     // A relation that resolves to nothing means both drift directions silently
     // pass for it. Assert coverage explicitly rather than letting a `continue`
@@ -343,15 +341,11 @@ describe('QUERYABLE_SCHEMA vs database (drift detection)', () => {
   });
 
   it('should have every DB column listed in the schema (or intentionally omitted)', async (ctx) => {
-    const databaseUrl = inject('databaseUrl');
-    if (!databaseUrl) {
+    if (!inject('databaseUrl')) {
       // Only reachable when SKIP_TEST_DB_SETUP=1 — no backend to diff against.
       ctx.skip();
       return;
     }
-    // Defensive: pin the env the db client reads to the authoritative URL from
-    // global-setup, independent of env-propagation timing into this fork.
-    process.env.DATABASE_URL = databaseUrl;
 
     const byRelation = await loadDbColumns();
 
@@ -373,12 +367,10 @@ describe('QUERYABLE_SCHEMA vs database (drift detection)', () => {
   });
 
   it('should not list a schema column the physical table does not have', async (ctx) => {
-    const databaseUrl = inject('databaseUrl');
-    if (!databaseUrl) {
+    if (!inject('databaseUrl')) {
       ctx.skip();
       return;
     }
-    process.env.DATABASE_URL = databaseUrl;
 
     // The direction that was missing. A phantom column is injected into the
     // generated CTE's explicit projection, so it does not degrade one query —
@@ -405,12 +397,10 @@ describe('QUERYABLE_SCHEMA vs database (drift detection)', () => {
   });
 
   it('should execute graph CTEs with local and public relationship types only', async (ctx) => {
-    const databaseUrl = inject('databaseUrl');
-    if (!databaseUrl) {
+    if (!inject('databaseUrl')) {
       ctx.skip();
       return;
     }
-    process.env.DATABASE_URL = databaseUrl;
 
     const { getDb } = await import('../../db/client');
     const sql = getDb();
