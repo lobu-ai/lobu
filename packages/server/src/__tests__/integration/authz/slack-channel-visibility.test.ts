@@ -998,6 +998,11 @@ describe("slack channel visibility gate (e2e via search_memory)", () => {
 		expect((await sync()).ok).toBe(true);
 		expect(await readable()).toEqual(["C01ENG"]);
 
+		// Archiving the last binding leaves nothing to sync, but must still retract.
+		await sql`UPDATE automations SET status = 'archived' WHERE organization_id = ${org.id}`;
+		expect((await sync()).ok).toBe(true);
+		expect(await readable()).toEqual([]);
+
 		// Retiring a channel retracts access only; it must not rename the channel.
 		const names = await sql<{ name: string }>`
 			SELECT e.name FROM entities e

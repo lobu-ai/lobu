@@ -140,9 +140,39 @@ export class UserAuthProfileStore {
     profile: AuthProfile,
     options: { makePrimary?: boolean; organizationId?: string } = {}
   ): Promise<AuthProfile> {
-    return this.inTransaction((store, tx) =>
+    const { next, replaced } = await this.inTransaction((store, tx) =>
       store.upsertLocked(tx, userId, agentId, profile, options)
     );
+    // Secret names carry the profile id, so a replacement under a new id leaves
+    // the old profile's secrets with nothing pointing at them. Without a caller
+    // transaction a delete commits on its own, so it waits for the new profile
+    // to be stored, and a failure costs only an unused secret.
+    try {
+      await this.deleteProfileSecrets(userId, agentId, replaced);
+    } catch (error) {
+      if (this.transaction) throw error;
+      logger.warn("Failed to delete a replaced auth profile's secrets", {
+        userId,
+        agentId,
+        error: getErrorMessage(error),
+      });
+    }
+    return next;
+  }
+
+  private async deleteProfileSecrets(
+    userId: string,
+    agentId: string,
+    profiles: AuthProfile[]
+  ): Promise<number> {
+    let deleted = 0;
+    for (const profile of profiles) {
+      deleted += await deleteSecretsByPrefix(
+        this.secretStore,
+        buildProfileSecretPrefix(userId, agentId, profile.id)
+      );
+    }
+    return deleted;
   }
 
   private async upsertLocked(
@@ -151,7 +181,7 @@ export class UserAuthProfileStore {
     agentId: string,
     profile: AuthProfile,
     options: { makePrimary?: boolean; organizationId?: string }
-  ): Promise<AuthProfile> {
+  ): Promise<{ next: AuthProfile; replaced: AuthProfile[] }> {
     // Initialize before locking so concurrent first writes serialize too.
     await sql`INSERT INTO user_auth_profiles (user_id, agent_id, profiles, organization_id, updated_at) VALUES (${userId}, ${agentId}, '[]'::jsonb, ${options.organizationId ?? null}, now()) ON CONFLICT (user_id, agent_id) DO NOTHING`;
     await sql`SELECT user_id FROM user_auth_profiles WHERE user_id = ${userId} AND agent_id = ${agentId} FOR UPDATE`;
@@ -206,15 +236,7 @@ export class UserAuthProfileStore {
         organization_id = COALESCE(EXCLUDED.organization_id, user_auth_profiles.organization_id),
         updated_at = now()
     `;
-    // Secret names carry the profile id, so a replacement under a new id leaves
-    // the old profile's secrets with nothing pointing at them.
-    for (const old of replaced) {
-      await deleteSecretsByPrefix(
-        this.secretStore,
-        buildProfileSecretPrefix(userId, agentId, old.id)
-      );
-    }
-    return next;
+    return { next, replaced };
   }
 
   /**
@@ -265,9 +287,13 @@ export class UserAuthProfileStore {
     agentId: string,
     options: { provider: string; profileId?: string }
   ): Promise<{ removed: AuthProfile[]; secretsDeleted: number }> {
-    return this.inTransaction((store, tx) =>
+    const removed = await this.inTransaction((store, tx) =>
       store.removeLocked(tx, userId, agentId, options)
     );
+    return {
+      removed,
+      secretsDeleted: await this.deleteProfileSecrets(userId, agentId, removed),
+    };
   }
 
   private async removeLocked(
@@ -275,11 +301,11 @@ export class UserAuthProfileStore {
     userId: string,
     agentId: string,
     options: { provider: string; profileId?: string }
-  ): Promise<{ removed: AuthProfile[]; secretsDeleted: number }> {
+  ): Promise<AuthProfile[]> {
     await sql`SELECT user_id FROM user_auth_profiles WHERE user_id = ${userId} AND agent_id = ${agentId} FOR UPDATE`;
     const current = await this.list(userId, agentId);
     if (current.length === 0) {
-      return { removed: [], secretsDeleted: 0 };
+      return [];
     }
 
     const removed = current.filter((profile) => {
@@ -304,15 +330,7 @@ export class UserAuthProfileStore {
       `;
     }
 
-    let secretsDeleted = 0;
-    for (const profile of removed) {
-      secretsDeleted += await deleteSecretsByPrefix(
-        this.secretStore,
-        buildProfileSecretPrefix(userId, agentId, profile.id)
-      );
-    }
-
-    return { removed, secretsDeleted };
+    return removed;
   }
 
   /**
