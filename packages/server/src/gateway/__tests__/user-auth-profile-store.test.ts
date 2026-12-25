@@ -141,6 +141,28 @@ describe("UserAuthProfileStore", () => {
     }
   );
 
+  test.each(["reconnect", "remove"] as const)(
+    "a %s whose secret cleanup fails never brings back a profile without secrets",
+    async (operation) => {
+      await store.upsert("u1", "agent-1", profile("old", "claude"));
+      let deletes = 0;
+      const failing = new PostgresSecretStore();
+      const originalDelete = failing.delete.bind(failing);
+      failing.delete = async (name) => {
+        if (++deletes === 2) throw new Error("secret backend down");
+        await originalDelete(name);
+      };
+      const failingStore = new UserAuthProfileStore(failing);
+      await (operation === "reconnect"
+        ? failingStore.upsert("u1", "agent-1", profile("new", "claude"))
+        : failingStore.remove("u1", "agent-1", { provider: "claude" }).catch(() => undefined));
+
+      expect(deletes).toBe(2);
+      expect((await store.list("u1", "agent-1")).map((entry) => entry.id))
+        .toEqual(operation === "reconnect" ? ["new"] : []);
+    }
+  );
+
   test("suspension is idempotent, preserves secrets, and cannot overwrite a reconnect", async () => {
     const stored = await store.upsert("u1", "agent-1", {
       id: "oauth-old",

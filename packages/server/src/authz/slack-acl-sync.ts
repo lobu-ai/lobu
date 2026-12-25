@@ -218,10 +218,6 @@ async function syncSlackConnectionAclLocked(
       r.team_id &&
       (!connScopesWorkspace || r.team_id === connTeamId),
   );
-  if (slackRows.length === 0) {
-    return { ok: true, teamsSynced: 0, channelsSynced: 0 };
-  }
-
   // Group channels by workspace/team — one graph build per team.
   const byTeam = new Map<string, string[]>();
   for (const r of slackRows) {
@@ -261,7 +257,10 @@ async function syncSlackConnectionAclLocked(
       [...byTeam].flatMap(([teamId, ids]) => ids.map((id) => slackChannelKey(teamId, id))),
     );
     const retired = (await listGrantedResourceKeys(graph)).filter((key) => !boundKeys.has(key));
-    await buildAccessGraph({ ...graph, resources: retired.map((key) => ({ key, members: [] })) });
+    if (retired.length > 0) {
+      await buildAccessGraph({ ...graph, resources: retired.map((key) => ({ key, members: [] })) });
+    }
+    if (byTeam.size === 0) return { ok: true, teamsSynced: 0, channelsSynced: 0 };
 
     for (const [teamId, channelIds] of byTeam) {
       const identity = await deps.resolveBotIdentity({ organizationId, teamId, connectionId });
