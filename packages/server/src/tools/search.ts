@@ -3533,14 +3533,18 @@ async function fetchConnectionsForEntity(
       ) as entity_names,
       c.created_at,
       c.updated_at,
-      COALESCE(COUNT(f.id), 0) as content_count
+      (
+        SELECT COUNT(*) FROM (
+          SELECT 1 FROM current_event_records f
+          WHERE f.connection_id = c.id
+          LIMIT ${CONTENT_COUNT_PROBE_LIMIT}
+        ) content_probe
+      ) as content_count
     FROM connections c
-    LEFT JOIN current_event_records f ON f.connection_id = c.id
     WHERE ${sql.unsafe(connectionLinkedToBusinessEntitySql(String(entityId), 'c', 'c.organization_id'))}
       AND c.organization_id = ${scope.organizationId}
       AND c.deleted_at IS NULL
       ${sql.unsafe(compileConnectionRowVisibility(scope, 'c'))}
-    GROUP BY c.id, c.connector_key, c.display_name, c.status, c.config, c.created_at, c.updated_at
     ORDER BY
       CASE c.status
         WHEN 'active' THEN 1
