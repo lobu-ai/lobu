@@ -423,7 +423,7 @@ describe("whatsAppWebAdapterProgram send_message", () => {
 });
 
 describe("whatsAppWebAdapterProgram connection readiness", () => {
-  function install(socketModules: Record<string, unknown>) {
+  function install(socketModules: Record<string, unknown>, pathname = "/") {
     let now = 1_000;
     const modules: Record<string, unknown> = {
       WAWebCollections: { Chat: { _models: [{}] }, Msg: { _models: [] } },
@@ -438,12 +438,14 @@ describe("whatsAppWebAdapterProgram connection readiness", () => {
       "window",
       "document",
       "Date",
+      "location",
       `${WHATSAPP_ADAPTER_INSTALL};`,
     )(
       globals,
       { require: (name: string) => modules[name] ?? null },
       { querySelector: () => null },
       { now: () => now },
+      { origin: "https://web.whatsapp.com", pathname },
     );
     const invoke = (op = "probe") =>
       globals.__owlettoWhatsAppAdapterV1.invoke({
@@ -515,18 +517,55 @@ describe("whatsAppWebAdapterProgram connection readiness", () => {
       "window",
       "document",
       "Date",
+      "location",
       `return ${expression};`,
     )(
       globals,
       { require: (name: string) => modules[name] ?? null },
       { querySelector: () => (signedIn ? null : {}) },
       { now: () => now },
+      { origin: "https://web.whatsapp.com", pathname: "/" },
     );
     expect(await probe()).toEqual({ ready: false, state: "hydrating", reason: "stores_settling" });
     now += 501;
     expect(await probe()).toEqual({ ready: true, state: "ready" });
     signedIn = false;
     expect(await probe()).toEqual({ ready: false, state: "logged_out", reason: "qr_code_visible" });
+  });
+
+  // WhatsApp Web sends a signed-out visitor to /login/, a page that loads
+  // neither the message stores nor, until "Continue to WhatsApp Web" is
+  // pressed, a QR code.
+  it("reports the sign-in page as signed out before any QR code or store loads", async () => {
+    const page = install({ WAWebCollections: null }, "/login/");
+    expect(await page.settle()).toMatchObject({
+      ok: false,
+      error: { state: "logged_out", reason: "login_page" },
+    });
+  });
+
+  // On a phone the signed-out page loads the stores but shows no QR code.
+  it("reports an unpaired page without a QR code as signed out, but only once WhatsApp says so", async () => {
+    const signedOut = (state: string) =>
+      install({
+        WAWebUserPrefsMeUser: { getMaybeMePnUser: () => null },
+        WAWebSocketModel: { Socket: { state, stream: "DISCONNECTED" } },
+      }).settle();
+    expect(await signedOut("UNPAIRED")).toMatchObject({
+      ok: false,
+      error: { state: "logged_out", reason: "device_unpaired" },
+    });
+    expect(await signedOut("UNLAUNCHED")).toMatchObject({
+      ok: false,
+      error: { state: "hydrating", reason: "authenticated_self_identity_unavailable" },
+    });
+  });
+
+  it("keeps waiting for the stores on a page that is not the sign-in page", async () => {
+    expect(await install({ WAWebCollections: null }).settle()).toMatchObject({
+      ok: false,
+      error: { state: "hydrating", reason: "collections_unavailable" },
+    });
   });
 
   it("does not claim readiness when connection modules disappear", async () => {

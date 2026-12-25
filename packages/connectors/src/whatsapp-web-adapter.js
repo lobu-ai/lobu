@@ -789,6 +789,10 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
         reason: "whatsapp_runtime_unavailable",
       };
     }
+    // A signed-out visitor is sent to /login/, which never loads the stores.
+    if (location.pathname.startsWith("/login")) {
+      return { ready: false, state: "logged_out", reason: "login_page" };
+    }
     const collections = requireFirst(["WAWebCollections"]);
     if (!collections?.Msg || !collections?.Chat) {
       return {
@@ -806,6 +810,12 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     if (!me && qrVisible) {
       return { ready: false, state: "logged_out", reason: "qr_code_visible" };
     }
+    // A phone sees "Continue to WhatsApp Web" before any QR code, so read
+    // WhatsApp's own verdict: a page that is still starting says UNLAUNCHED.
+    const socket = requireFirst(["WAWebSocketModel"])?.Socket;
+    if (!me && socket?.state === "UNPAIRED") {
+      return { ready: false, state: "logged_out", reason: "device_unpaired" };
+    }
     if (!me) {
       return {
         ready: false,
@@ -818,7 +828,6 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     // Current WhatsApp exposes account and transport state separately. An
     // authenticated account can retain hydrated stores while its stream is
     // disconnected; those cached messages are not a successful live read.
-    const socket = requireFirst(["WAWebSocketModel"])?.Socket;
     const connection =
       socket ??
       requireFirst(["WAWebSocketState", "WAWebConn", "WAWebConnectionState"]);
