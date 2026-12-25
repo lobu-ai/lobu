@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { chatCommand } from "../commands/chat.js";
 
 const stdoutWrite = process.stdout.write;
@@ -275,4 +277,279 @@ test("batched ephemeral terminates only its member request", async () => {
   expect(result.stdout).toContain("CURRENT NOTICE");
   expect(result.stdout).not.toContain("OLD NOTICE");
   expect(result.exitCode).toBe(0);
+});
+
+describe("chat reconnects a dropped event stream", () => {
+  type Connection = {
+    id: string;
+    /** Writes one event the way the gateway does, with its cursor last. */
+    send(event: string, data: Record<string, unknown>, cursor?: number): void;
+    write(text: string): void;
+    end(): void;
+    reset(): void;
+    refuse(status: number): void;
+  };
+
+  /** Runs one chat; the nth connection to the stream is handled by `script[n]`, the last one repeating. */
+  async function runDropped(
+    script: ((connection: Connection) => unknown)[],
+    options: { json?: boolean; idleMs?: number } = {}
+  ) {
+    process.env.LOBU_API_TOKEN = "synthetic-token";
+    process.env.LOBU_CHAT_IDLE_TIMEOUT_MS = String(options.idleMs ?? 4000);
+    const output = { stdout: "", stderr: "" };
+    for (const key of ["stdout", "stderr"] as const) {
+      process[key].write = ((chunk: unknown, cb?: unknown) => {
+        output[key] += String(chunk);
+        if (typeof cb === "function") cb();
+        return true;
+      }) as typeof process.stdout.write;
+    }
+    const cursors: (string | undefined)[] = [];
+    let posted: (id: string) => void;
+    const messageId = new Promise<string>((resolve) => {
+      posted = resolve;
+    });
+    const server = createServer(async (request, response) => {
+      if (request.url?.endsWith("/events")) {
+        const handle = script[Math.min(cursors.length, script.length - 1)];
+        cursors.push(request.headers["last-event-id"] as string | undefined);
+        const id = await messageId;
+        const open = () => {
+          if (response.headersSent) return;
+          response.writeHead(200, { "Content-Type": "text/event-stream" });
+          response.write("event: connected\ndata: {}\n\n");
+        };
+        await handle?.({
+          id,
+          write: (text) => response.write(text),
+          send(event, data, cursor) {
+            open();
+            const body = JSON.stringify({ messageId: id, ...data });
+            const idLine = cursor === undefined ? "" : `\nid: ${cursor}`;
+            response.write(`event: ${event}\ndata: ${body}${idLine}\n\n`);
+          },
+          end() {
+            open();
+            response.end();
+          },
+          reset: () => request.socket.resetAndDestroy(),
+          refuse: (status) => response.writeHead(status).end(),
+        });
+        return;
+      }
+      let raw = "";
+      for await (const chunk of request) raw += chunk;
+      response.setHeader("Content-Type", "application/json");
+      if (request.url?.endsWith("/agents")) {
+        response.end('{"agentId":"synthetic-session","token":"synthetic"}');
+        return;
+      }
+      posted(JSON.parse(raw).messageId);
+      response.end('{"success":true}');
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve)
+    );
+    const startedAt = Date.now();
+    try {
+      await chatCommand("/tmp", "QUESTION", {
+        gateway: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        agent: "synthetic-agent",
+        org: "synthetic-org",
+        context: "synthetic-context",
+        json: options.json,
+      });
+      return {
+        ...output,
+        cursors,
+        elapsedMs: Date.now() - startedAt,
+        exitCode: process.exitCode ?? 0,
+      };
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+  test("resumes from the last event after the stream ends mid-turn", async () => {
+    const result = await runDropped([
+      (c) => {
+        c.send("output", { content: "Let me check. " }, 101);
+        c.send("output", { content: "The answer" }, 102);
+        c.end();
+      },
+      (c) => {
+        // 102 again: replicas can deliver slightly out of cursor order.
+        c.send("output", { content: "The answer" }, 102);
+        c.send("output", { content: " is 42." }, 103);
+        c.send("complete", { finalText: "The answer is 42." }, 104);
+      },
+    ]);
+    expect(result).toMatchObject({
+      stdout: "Let me check. The answer is 42.\n",
+      stderr: "",
+      cursors: [undefined, "102"],
+      exitCode: 0,
+    });
+  });
+
+  test("retries a socket reset and a gateway that is not ready yet", async () => {
+    const result = await runDropped([
+      async (c) => {
+        c.send("output", { content: "Half" }, 101);
+        await settle();
+        c.reset();
+      },
+      (c) => c.refuse(503),
+      (c) => c.reset(),
+      (c) => c.send("complete", { finalText: "Half and half" }, 102),
+    ]);
+    expect(result).toMatchObject({
+      stdout: "Half and half\n",
+      stderr: "",
+      cursors: [undefined, "101", "101", "101"],
+      exitCode: 0,
+    });
+  });
+
+  test("an event cut before its cursor is replayed, not printed twice", async () => {
+    const result = await runDropped([
+      (c) => {
+        c.send("output", { content: "one" }, 101);
+        c.write(
+          `event: output\ndata: ${JSON.stringify({ messageId: c.id, content: " two" })}\n`
+        );
+        c.end();
+      },
+      (c) => {
+        c.send("output", { content: " two" }, 102);
+        c.send("complete", {}, 103);
+      },
+    ]);
+    expect(result.cursors).toEqual([undefined, "101"]);
+    expect(result.stdout).toBe("one two\n");
+  });
+
+  // What the new replica can still replay varies: nothing, only the tail, or a
+  // turn that was run again from the start.
+  for (const [name, replayed, finalText, expected] of [
+    ["the backlog is gone", [], "AB C D", "AB C D\n"],
+    ["the backlog lost its start", [" D"], "AB C D", "AB C D\n"],
+    ["the turn ran again", ["AB", " C D"], "AB C D", "AB C D\n"],
+    ["the answer came later", ["-check. ", "AB"], "ABC", "AB-check. ABC\n"],
+    ["no final text is sent", [" C"], undefined, "AB C\n"],
+  ] as const) {
+    test(`prints the reply once when ${name}`, async () => {
+      const result = await runDropped([
+        (c) => {
+          c.send("output", { content: "AB" }, 101);
+          c.end();
+        },
+        (c) => {
+          let cursor = 200;
+          for (const content of replayed)
+            c.send("output", { content }, ++cursor);
+          c.send("complete", { finalText }, ++cursor);
+        },
+      ]);
+      expect(result).toMatchObject({ stdout: expected, exitCode: 0 });
+    });
+  }
+
+  test("keeps text received after a reconnect when the turn fails", async () => {
+    const result = await runDropped([
+      (c) => {
+        c.send("output", { content: "one" }, 101);
+        c.end();
+      },
+      (c) => {
+        c.send("output", { content: " two" }, 102);
+        c.send("error", { error: "SYNTHETIC FAILURE" }, 103);
+      },
+    ]);
+    expect(result.stdout).toBe("one two\n");
+    expect(result.stderr).toContain("SYNTHETIC FAILURE");
+    expect(result.exitCode).toBe(1);
+  });
+
+  test("--json prints each event once", async () => {
+    const result = await runDropped(
+      [
+        (c) => {
+          c.send("output", { content: "one" }, 101);
+          c.end();
+        },
+        (c) => {
+          c.send("output", { content: "one" }, 101);
+          c.send("output", { content: " two" }, 102);
+          c.send("complete", { finalText: "one two" }, 103);
+        },
+      ],
+      { json: true }
+    );
+    const events = result.stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(events.map((e) => [e.event, e.content ?? e.finalText])).toEqual([
+      ["connected", undefined],
+      ["output", "one"],
+      ["output", " two"],
+      ["complete", "one two"],
+    ]);
+  });
+
+  test("gives up with the closed message when the server never comes back", async () => {
+    const result = await runDropped(
+      [
+        (c) => {
+          c.send("output", { content: "partial" }, 101);
+          c.end();
+        },
+        (c) => c.reset(),
+      ],
+      { idleMs: 1200 }
+    );
+    expect(result.cursors.length).toBeGreaterThan(1);
+    expect(result.stdout).toBe("partial");
+    expect(result.stderr).toContain("closed before the agent finished");
+    expect(result.exitCode).toBe(1);
+  });
+
+  test("stops when a reconnect is refused", async () => {
+    for (const status of [401, 403, 404]) {
+      const result = await runDropped([
+        (c) => {
+          c.send("output", { content: "partial" }, 101);
+          c.end();
+        },
+        (c) => c.refuse(status),
+      ]);
+      expect(result.cursors).toEqual([undefined, "101"]);
+      expect(result.stderr).toContain(`SSE connection failed (${status})`);
+      expect(result.exitCode).toBe(1);
+      process.exitCode = 0;
+    }
+  });
+
+  test("reconnecting and replayed events do not extend the idle budget", async () => {
+    // Every connection opens, repeats what was already delivered, and drops.
+    const result = await runDropped(
+      [
+        (c) => {
+          c.send("output", { content: "partial" }, 101);
+          c.end();
+        },
+      ],
+      { idleMs: 1200 }
+    );
+    expect(result.cursors.length).toBeGreaterThan(1);
+    expect(result.elapsedMs).toBeLessThan(2500);
+    expect(result.stdout).toBe("partial");
+    expect(result.stderr).toContain("closed before the agent finished");
+    expect(result.exitCode).toBe(1);
+  });
 });
