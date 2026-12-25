@@ -410,7 +410,7 @@ review_bb_inline_prompt() {
 # review_bb_pr_number: best-effort PR number for titles; empty when unknown.
 review_bb_pr_number() {
   command -v gh >/dev/null 2>&1 || return 0
-  gh pr view --json number --jq '.number // empty' 2>/dev/null || true
+  github_branch_pr open 2>/dev/null | jq -r .number || true
 }
 
 # Correct representation/decision inconsistencies in the completed review only.

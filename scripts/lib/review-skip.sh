@@ -31,7 +31,7 @@ review_skip_hard_escalate() {
   local path="$1"
   case "$path" in
     scripts/review*|scripts/lib/review*|prompts/*|docs/REVIEW_SCHEMA.md|Makefile|makefile|.github/*|AGENTS.md|CLAUDE.md|*/AGENTS.md|*/CLAUDE.md|skills/*|.claude/*|.agents/*|.codex/*) return 0 ;;
-    db/migrations/*|db/schema.sql) return 0 ;;
+    db/migrations/*) return 0 ;;
     package.json) return 0 ;;
     config/*|.env*|.gitmodules) return 0 ;;
     bun.lock) return 1 ;;

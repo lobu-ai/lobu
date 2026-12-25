@@ -326,7 +326,7 @@ Backend:
 - `src/mcp-handler.ts` (lines 100–170, 350–360)
 - `src/auth/tool-access.ts`
 - `src/automations/reaction-executor.ts`
-- `db/schema.sql` (additions for `execute_invocation` + FK on `event`)
+- `db/migrations/` (additions for `execute_invocation` + FK on `event`)
 
 Frontend:
 - `src/components/sidebar/organization-dropdown.tsx`
