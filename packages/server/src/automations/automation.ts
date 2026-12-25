@@ -1422,7 +1422,7 @@ async function dispatchAutomationRun(
 		return failAutomationRun(sql, run, "Embedded Lobu is not available.");
 	}
 
-	const serviceToken = await getLobuServiceToken(run.organization_id);
+	const serviceToken = await getLobuServiceToken(run.organization_id, payload.agent_id);
 	if (!serviceToken) {
 		return failAutomationRun(
 			sql,
