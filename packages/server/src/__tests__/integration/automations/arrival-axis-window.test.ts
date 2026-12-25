@@ -39,7 +39,7 @@ import { materializeDueAutomationRuns } from '../../../automations/automation';
 import type { DbClient } from '../../../db/client';
 import type { Env } from '../../../index';
 import { insertEvent } from '../../../utils/insert-event';
-import { automationArrivalSettleMs } from '../../../utils/window-utils';
+import { automationArrivalSettleMs, readArrivalHorizon } from '../../../utils/window-utils';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
@@ -494,6 +494,29 @@ describe('an Automation window and a writer still open across it', () => {
     const second = await claim();
     expect(second.context.content.map((r) => r.id)).toContain(rowId);
     await complete(second);
+  });
+
+  it('does not end at the last statement of a listener that a notification wakes', async () => {
+    const db = getTestDb();
+    const { unlisten } = await db.listen('arrival_axis_wake', () => {});
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      const readFrom = Date.now();
+      let reading = true;
+      const notifying = (async () => {
+        while (reading) await db.notify('arrival_axis_wake', '');
+      })();
+      let oldest = readFrom;
+      // Each read has a few percent chance of seeing the listener mid-wake.
+      for (let read = 0; read < 1_500; read++) {
+        oldest = Math.min(oldest, (await readArrivalHorizon(db as unknown as DbClient)).getTime());
+      }
+      reading = false;
+      await notifying;
+      expect(readFrom - oldest).toBeLessThan(1_000);
+    } finally {
+      await unlisten();
+    }
   });
 });
 
