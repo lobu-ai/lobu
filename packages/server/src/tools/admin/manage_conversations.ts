@@ -28,7 +28,7 @@ import {
   SendConversationMessageAction,
 } from "@lobu/core/contracts/tools/manage-conversations";
 import type { Static } from "@sinclair/typebox";
-import { createDbClientFromEnv } from "../../db/client";
+import { getDb } from "../../db/client";
 import { buildApiConversationId } from "../../gateway/services/api-conversation-id";
 import {
   type ConversationListRow,
@@ -41,7 +41,6 @@ import {
   resolveAgentOptions,
 } from "../../gateway/services/platform-helpers";
 import { runOutputGuardrailScan } from "../../gateway/guardrails/output-scan";
-import type { Env } from "../../index";
 import { getLobuCoreServices } from "../../lobu/gateway";
 import { ToolUserError } from "../../utils/errors";
 import { isAdminOrOwnerRole } from "../access-control";
@@ -77,9 +76,8 @@ function serializeRow(r: ConversationListRow) {
 async function assertAgentInOrg(
   agentId: string,
   ctx: ToolContext,
-  env: Env,
 ): Promise<void> {
-  const sql = createDbClientFromEnv(env);
+  const sql = getDb();
   const rows = await sql`
     SELECT 1 FROM agents
     WHERE organization_id = ${ctx.organizationId} AND id = ${agentId}
@@ -93,7 +91,6 @@ async function assertAgentInOrg(
 async function handleList(
   args: Static<typeof ListConversationsAction>,
   ctx: ToolContext,
-  env: Env,
 ) {
   // A conversation listing exposes titles (message content). Require an
   // authenticated caller — an anonymous public read must not enumerate them.
@@ -103,7 +100,7 @@ async function handleList(
       401,
     );
   }
-  await assertAgentInOrg(args.agent_id, ctx, env);
+  await assertAgentInOrg(args.agent_id, ctx);
   // Scope from ROLE, not merely "has a userId": an admin/owner sees every
   // conversation; a plain member sees only their own owned threads. (Deriving
   // scope from `ctx.userId` alone inverted this — an admin was limited to their
@@ -124,12 +121,11 @@ async function handleList(
 async function handleGet(
   args: Static<typeof GetConversationAction>,
   ctx: ToolContext,
-  env: Env,
 ) {
   if (!ctx.userId) {
     throw new ToolUserError("get requires an authenticated caller", 401);
   }
-  await assertAgentInOrg(args.agent_id, ctx, env);
+  await assertAgentInOrg(args.agent_id, ctx);
   const platform = args.platform?.toLowerCase();
   const row = await getConversation({
     organizationId: ctx.organizationId,
@@ -170,7 +166,6 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 async function handleSend(
   args: Static<typeof SendConversationMessageAction>,
   ctx: ToolContext,
-  env: Env,
 ) {
   const text = args.text;
   if (!text.trim()) {
@@ -181,7 +176,7 @@ async function handleSend(
       "send requires an authenticated caller (the conversation is bound to the caller's user id)",
     );
   }
-  await assertAgentInOrg(args.agent_id, ctx, env);
+  await assertAgentInOrg(args.agent_id, ctx);
 
   const coreServices = getLobuCoreServices();
   const queueProducer = coreServices?.getQueueProducer?.();

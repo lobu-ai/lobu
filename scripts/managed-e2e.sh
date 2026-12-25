@@ -81,17 +81,12 @@ fi
 
 MOCK_PID=""; DATA_PID=""; CLOUD_PID=""; LOCAL_PID=""
 
-kill_pg_orphans() {
-  pkill -9 -f "embedded-postgres/darwin-arm64/native/bin/postgres" 2>/dev/null || true
-  pkill -9 -f "embedded-postgres/.*/native/bin/postgres" 2>/dev/null || true
-}
 cleanup() {
   [ -n "$LOCAL_PID" ] && kill -9 "$LOCAL_PID" 2>/dev/null || true
   [ -n "$CLOUD_PID" ] && kill -9 "$CLOUD_PID" 2>/dev/null || true
   [ -n "$MOCK_PID" ] && kill -9 "$MOCK_PID" 2>/dev/null || true
   [ -n "$DATA_PID" ] && kill -9 "$DATA_PID" 2>/dev/null || true
   for p in "$CLOUD_PORT" "$LOCAL_PORT" "$MOCK_PORT" "$MOCK_DATA_PORT" "$CLOUD_PG_PORT" "$LOCAL_PG_PORT"; do lobu_kill_listening_port "$p"; done
-  kill_pg_orphans
 }
 trap cleanup EXIT
 
@@ -110,7 +105,7 @@ echo "▶ node $(node --version) | cloud :$CLOUD_PORT (pg :$CLOUD_PG_PORT) | loc
 command -v psql >/dev/null || fail "psql not found (needed to seed/inspect the embedded clusters)"
 
 rm -rf "$RUN_DIR"; mkdir -p "$CLOUD_DATA" "$LOCAL_DATA" "$CLOUD_CFG" "$LOCAL_CFG"
-cleanup  # free ports / kill orphans from a prior run
+cleanup  # free ports from a prior run
 
 # 0) Embedded-PG ICU prep (no-op on macOS; needed on Linux/CI).
 node "$SDK_HARNESS/fix-embedded-pg-icu.mjs" || fail "could not prepare embedded-postgres ICU symlinks"

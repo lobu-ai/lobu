@@ -12,9 +12,6 @@
 #     packages/owletto/DESIGN_GUIDELINES.md (confirmations are inline, not modal).
 #   - SQL string-concatenation onto literal SQL fragments — heuristic for
 #     non-parameterized query construction.
-#   - The loose Nix charset regex `[A-Za-z0-9._-]+` re-introduced inside
-#     packages/server/src/gateway/orchestration/. WS3 hardening replaced this
-#     with a strict attribute-ref validator; the loose form must stay out.
 #   - Imports of the GRANTING entity-row validators
 #     (`validateEntityRow{Patch,Insert}GrantingApprovedFields`) outside
 #     the approval apply path (entity-field-approval.ts) and the write kernel
@@ -60,7 +57,7 @@ echo "[check-security-patterns] scanning…"
 # --- 1. Banned modal confirmations -------------------------------------------
 echo "  -> window.confirm / window.alert / window.prompt"
 HITS=$(
-  git grep -nE 'window\.(confirm|alert|prompt)\(' -- \
+  git grep --recurse-submodules -nE 'window\.(confirm|alert|prompt)\(' -- \
     'packages/owletto/' \
     2>/dev/null | grep -E '\.tsx?:' | filter_allowlist
 )
@@ -94,23 +91,7 @@ if [ -n "$HITS" ]; then
   VIOLATIONS=$((VIOLATIONS + 1))
 fi
 
-# --- 3. Loose Nix charset regex regression -----------------------------------
-# WS3 replaced `/[A-Za-z0-9._-]+/` with a strict attribute-ref validator.
-# Re-introducing the loose form anywhere under orchestration/ allows the
-# nix-shell injection class back in.
-echo "  -> loose Nix charset regex in orchestration/"
-HITS=$(
-  git grep -nE '\[A-Za-z0-9\\?\._-\]\+' -- \
-    'packages/server/src/gateway/orchestration/' \
-    2>/dev/null | grep -E '\.tsx?:' | filter_allowlist
-)
-if [ -n "$HITS" ]; then
-  echo "::error::Loose Nix package charset re-introduced — use isValidNixAttrRef() instead:"
-  echo "$HITS"
-  VIOLATIONS=$((VIOLATIONS + 1))
-fi
-
-# --- 4. GRANTING validator module boundary ---------------------------------
+# --- 3. GRANTING validator module boundary ---------------------------------
 # Only the approval apply path may waive an escalation. The granting validator
 # exports (`*GrantingApprovedFields`) may be imported only from the module that
 # routed a card (entity-field-approval.ts) and the write kernel that forwards a

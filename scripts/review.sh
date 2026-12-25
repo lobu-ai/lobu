@@ -341,11 +341,6 @@ run_reviewer_inline() {
   REVIEW_INLINE_DIAGNOSTIC_FILE=""
 }
 
-run_reviewer() {
-  local prompt_file="$1"
-  run_reviewer_inline "$prompt_file"
-}
-
 review_exit_cleanup() {
   local ec=$? post_failure_status=0
   trap - EXIT INT TERM HUP
@@ -579,7 +574,7 @@ JS
     printf '\nDriving agent instructions: %s\n' "$PARENT_INSTRUCTIONS" >> "$REVIEW_PROMPT_FILE"
   fi
   printf '\n\nEmit only the JSON verdict, binding verification.tree to %s.\n' "$REVIEW_TREE" >> "$REVIEW_PROMPT_FILE"
-  run_reviewer "$REVIEW_PROMPT_FILE"
+  run_reviewer_inline "$REVIEW_PROMPT_FILE"
   rm -f "$REVIEW_PROMPT_FILE"
 
   VERDICT="$RAW"
@@ -596,7 +591,7 @@ JS
     fi
     finalize_review_status error "Independent $REVIEWER_CLI_SELECTED review could not be completed"
     review_fail_closed_message "$REVIEWER_CLI_SELECTED" "$REVIEW_FAILURE_DETAIL" >&2
-    echo "logs: ${BUILD_LOG:-} $CI_CHECKS_FILE" >&2
+    echo "logs: $CI_CHECKS_FILE" >&2
     echo "full reviewer output: $REVIEW_RUN_DIR/reviewer-output.log" >&2
     echo "reviewer diagnostics: $REVIEW_RUN_DIR/reviewer-output.stderr" >&2
     exit 1

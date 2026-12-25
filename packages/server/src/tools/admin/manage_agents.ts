@@ -48,8 +48,7 @@ import {
   agentConfigReadAllowed,
   assertAgentConfigReadAllowed,
 } from '../../authz/agent-config-access';
-import { createDbClientFromEnv, getDb, type DbClient } from '../../db/client';
-import type { Env } from '../../index';
+import { getDb, type DbClient } from '../../db/client';
 import {
   readAgentModels,
   resolveAgentModelInfo,
@@ -231,10 +230,9 @@ async function validateField(
 
 async function handleList(
   _args: ListArgs,
-  ctx: ToolContext,
-  env: Env
+  ctx: ToolContext
 ): Promise<ManageAgentsResult> {
-  const sql = createDbClientFromEnv(env);
+  const sql = getDb();
   const rows = await sql`
     SELECT
       a.id,
@@ -270,13 +268,12 @@ async function handleList(
 
 async function handleGet(
   args: GetArgs,
-  ctx: ToolContext,
-  env: Env
+  ctx: ToolContext
 ): Promise<ManageAgentsResult> {
   // Gate before the lookup so a denied target does not distinguish "exists" vs
   // "forbidden" via timing alone more than a 404 would — we still 403 on deny
   // after confirming org membership of the id when found; missing stays 404.
-  const sql = createDbClientFromEnv(env);
+  const sql = getDb();
   const snapshot = await orgContext.run({ organizationId: ctx.organizationId }, () =>
     sql.begin(async (tx) => {
       const [row] = await tx`
@@ -320,8 +317,7 @@ function agentConfigAudit(ctx: ToolContext) {
  */
 export async function applyCreate(
   args: CreateArgs,
-  ctx: ToolContext,
-  env: Env
+  ctx: ToolContext
 ): Promise<ManageAgentsResult> {
   // Created agents must have an owner to attribute them to — without one the
   // agents row exists but the per-user ownership path can't reach it.
@@ -337,7 +333,7 @@ export async function applyCreate(
     const value = argValue(args, field.key);
     if (value !== undefined) await validateField(ctx, field, value);
   }
-  const sql = createDbClientFromEnv(env);
+  const sql = getDb();
   const ownerUserId = ctx.userId;
   const explicitModel = argValue(args, 'default_model');
   const seedModels =
@@ -362,7 +358,6 @@ export async function applyCreate(
 export async function applyUpdate(
   args: UpdateArgs,
   ctx: ToolContext,
-  env: Env,
   /**
    * Pre-image captured when a queued update was proposed; absent for immediate
    * (human) applies, which overwrite unconditionally. When present, each field
@@ -387,7 +382,7 @@ export async function applyUpdate(
   const updatedFields: string[] = [];
   const skippedFields: string[] = [];
   await orgContext.run({ organizationId: ctx.organizationId }, () =>
-    createDbClientFromEnv(env).begin(async (tx) => {
+    getDb().begin(async (tx) => {
       await lockOrganizationForRelationshipClaims(tx, ctx.organizationId);
       const [row] = await tx`
         SELECT name, description, identity_md
@@ -504,13 +499,12 @@ async function assertSettingsValid(
 
 export async function applyDelete(
   args: DeleteArgs,
-  ctx: ToolContext,
-  env: Env
+  ctx: ToolContext
 ): Promise<ManageAgentsResult> {
   const deleted = await orgContext.run(
     { organizationId: ctx.organizationId },
     () =>
-      createDbClientFromEnv(env).begin(async (tx) => {
+      getDb().begin(async (tx) => {
         await lockOrganizationForRelationshipClaims(tx, ctx.organizationId);
         await tx`
           SELECT id
@@ -531,10 +525,9 @@ export async function applyDelete(
 /** Fetch the current agent row so the approval card can diff proposed vs current. */
 async function fetchCurrentAgent(
   organizationId: string,
-  agentId: string,
-  env: Env
+  agentId: string
 ): Promise<Record<string, unknown> | null> {
-  const sql = createDbClientFromEnv(env);
+  const sql = getDb();
   const rows = await sql`
     SELECT id, name, description, identity_md
     FROM agents
@@ -610,7 +603,6 @@ function buildProposal(args: WriteArgs): ManageAgentsProposal {
 async function queueWriteForApproval(
   args: WriteArgs,
   ctx: ToolContext,
-  env: Env,
   actor: ActingPrincipal
 ): Promise<ManageAgentsResult> {
   const proposal = buildProposal(args);
@@ -633,7 +625,7 @@ async function queueWriteForApproval(
   }
 
   const sql = getDb();
-  const current = await fetchCurrentAgent(ctx.organizationId, proposal.agent_id, env);
+  const current = await fetchCurrentAgent(ctx.organizationId, proposal.agent_id);
   if (proposal.action === 'create' && current) {
     throw new ToolUserError(`Agent "${proposal.agent_id}" already exists`, 409);
   }
@@ -741,7 +733,6 @@ async function queueWriteForApproval(
 export async function applyManageAgentsProposal(
   proposal: ManageAgentsProposal,
   ctx: ToolContext,
-  env: Env,
   ownerUserId: string | null
 ): Promise<ManageAgentsResult> {
   // Rebuild the action's args from the proposal, loop-driven off the schema so
@@ -769,14 +760,14 @@ export async function applyManageAgentsProposal(
     args.action === 'create' ? { ...ctx, userId: ownerUserId } : ctx;
   switch (args.action) {
     case 'create':
-      return applyCreate(args, applyCtx, env);
+      return applyCreate(args, applyCtx);
     case 'update':
       // Queued apply: every field needs a pre-image. A legacy pending run with
       // no `base` compares against `{}`, so it skips every field rather than
       // blind-overwriting a newer human edit — fail closed.
-      return applyUpdate(args, applyCtx, env, proposal.base ?? {});
+      return applyUpdate(args, applyCtx, proposal.base ?? {});
     case 'delete':
-      return applyDelete(args, applyCtx, env);
+      return applyDelete(args, applyCtx);
   }
 }
 
@@ -784,16 +775,16 @@ export async function applyManageAgentsProposal(
 // Main Function
 // ============================================
 
-type Handler<A> = (args: A, ctx: ToolContext, env: Env) => Promise<ManageAgentsResult>;
+type Handler<A> = (args: A, ctx: ToolContext) => Promise<ManageAgentsResult>;
 
 /** Run the org-level access check for the action's tier before its handler. */
 function orgGated<A>(
   requireAccess: (sql: DbClient, ctx: ToolContext) => Promise<void>,
   handler: Handler<A>
 ): Handler<A> {
-  return async (args, ctx, env) => {
-    await requireAccess(createDbClientFromEnv(env), ctx);
-    return handler(args, ctx, env);
+  return async (args, ctx) => {
+    await requireAccess(getDb(), ctx);
+    return handler(args, ctx);
   };
 }
 
@@ -806,8 +797,7 @@ function orgGated<A>(
  */
 async function dispatchAgentWrite(
   args: WriteArgs,
-  ctx: ToolContext,
-  env: Env
+  ctx: ToolContext
 ): Promise<ManageAgentsResult> {
   const { action } = args;
   // Resolve identity through the shared seam so an automation reaction (which sets
@@ -835,18 +825,18 @@ async function dispatchAgentWrite(
     );
   }
   if (decision === 'require_approval') {
-    return queueWriteForApproval(args, ctx, env, actor);
+    return queueWriteForApproval(args, ctx, actor);
   }
   // allow → apply immediately (validate the proposal first so an immediate apply
   // enforces the same required-field checks the queued path does).
   buildProposal(args);
   switch (args.action) {
     case 'create':
-      return applyCreate(args, ctx, env);
+      return applyCreate(args, ctx);
     case 'update':
-      return applyUpdate(args, ctx, env);
+      return applyUpdate(args, ctx);
     case 'delete':
-      return applyDelete(args, ctx, env);
+      return applyDelete(args, ctx);
   }
 }
 

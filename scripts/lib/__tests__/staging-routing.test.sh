@@ -105,7 +105,13 @@ cat >"$STUBS/gh" <<'STUB'
 #!/usr/bin/env bash
 printf 'gh %s\n' "$*" >>"$KUBECTL_LOG"
 case "$1 $2" in
-  "pr list") printf '%s' "$FAKE_OPEN_PRS"; exit "$FAKE_GH_LIST_STATUS" ;;
+  "pr list")
+    # Every open PR carries FAKE_PR_LABELS; the caller's own filter picks them.
+    printf '%s' "$FAKE_OPEN_PRS" |
+      jq -c --arg label "$FAKE_PR_LABELS" '{number: ., labels: [{name: $label}]}' |
+      jq -rs "${*: -1}"
+    exit "$FAKE_GH_LIST_STATUS"
+    ;;
   "pr view") printf '%s' "$FAKE_PR_LABELS"; exit "$FAKE_GH_VIEW_STATUS" ;;
 esac
 exit 0
@@ -521,12 +527,11 @@ assert_logged "preview router rollout" 'staging-target=offline'
 assert_logged "preview router rollout" "$(restored_private 12)"
 
 # Single-holder rests on gh answering. A rate limit or 5xx read through a pipe
-# would take grep's status and pass for "that PR is not labelled", leaving two
-# PRs labelled `staging` while one holds the route — so it has to abort instead,
-# and abort before the host is pointed anywhere. By then this PR's preview is
+# would pass for "no other PR is labelled", leaving two PRs labelled `staging`
+# while one holds the route — so it has to abort instead, and abort before the host is pointed anywhere. By then this PR's preview is
 # already carrying the public-host settings, so the run also has to hand them
 # back on its way out.
-FAKE_OPEN_PRS=$'11\n' FAKE_GH_VIEW_STATUS=1 assert_fails "gh outage reading labels" preview 12
+FAKE_GH_VIEW_STATUS=1 assert_fails "gh outage reading labels" preview 12
 assert_not_logged "gh outage reading labels" 'staging-owner=pr-12'
 assert_not_logged "gh outage reading labels" 'PUBLIC_GATEWAY_URL=https://staging.lobu.ai/lobu'
 FAKE_GH_LIST_STATUS=1 assert_fails "gh outage listing PRs" preview 12

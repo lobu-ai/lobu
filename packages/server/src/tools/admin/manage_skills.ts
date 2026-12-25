@@ -43,8 +43,7 @@ import {
   skillConfigReadAllowedFor,
 } from '../../authz/skill-config-access';
 import { listCatalogEntries } from '../../catalog/load';
-import { createDbClientFromEnv, type DbClient, getDb, pgBigintArray } from '../../db/client';
-import type { Env } from '../../index';
+import { type DbClient, getDb, pgBigintArray } from '../../db/client';
 import {
   applySkillWrite,
   checkSkillWrite,
@@ -363,12 +362,12 @@ export async function revealSkillApprovalProposals(
   }
 }
 
-const writeAction = (args: WriteArgs, ctx: ToolContext, env: Env) =>
-  requireOrgWriteAccess(createDbClientFromEnv(env), ctx).then(() => governSkillWrite(args, ctx));
+const writeAction = (args: WriteArgs, ctx: ToolContext) =>
+  requireOrgWriteAccess(getDb(), ctx).then(() => governSkillWrite(args, ctx));
 
 const manageSkillsTool = defineActionTool('manage_skills', {
-  list: action(ListSkillsAction, async (args, ctx, env) => {
-    const sql = createDbClientFromEnv(env);
+  list: action(ListSkillsAction, async (args, ctx) => {
+    const sql = getDb();
     await requireOrgReadAccess(sql, ctx);
     await assertSkillConfigReadAllowed(ctx);
     return listWorkspaceSkills(sql, ctx.organizationId, {
@@ -377,8 +376,8 @@ const manageSkillsTool = defineActionTool('manage_skills', {
       limit: args.limit ?? SKILLS_LIST_DEFAULT_LIMIT,
     });
   }),
-  get: action(GetSkillAction, async (args, ctx, env) => {
-    const sql = createDbClientFromEnv(env);
+  get: action(GetSkillAction, async (args, ctx) => {
+    const sql = getDb();
     await requireOrgReadAccess(sql, ctx);
     await assertSkillConfigReadAllowed(ctx);
     if ((args.id === undefined) === (args.name === undefined)) {

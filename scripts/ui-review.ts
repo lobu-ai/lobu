@@ -48,9 +48,17 @@ function run(command: string, args: string[], input?: string): string {
     cwd: process.cwd(),
     encoding: "utf8",
     input,
+    // A compare response carries the full patch of up to 300 files.
+    maxBuffer: 64 * 1024 * 1024,
   });
   if (result.status !== 0) {
-    const detail = (result.stderr || result.stdout || "unknown error").trim();
+    // Never stdout: the caller matches this text for transient errors, and a
+    // partial response can quote one (`typeof` contains "EOF").
+    const detail = (
+      result.error?.message ||
+      result.stderr ||
+      "unknown error"
+    ).trim();
     throw new Error(`${command} ${args.join(" ")} failed: ${detail}`);
   }
   return result.stdout.trim();

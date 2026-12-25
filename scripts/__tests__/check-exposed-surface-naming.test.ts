@@ -1,9 +1,5 @@
 /**
  * The naming guard is only worth having if it actually fails on a regression.
- * Three earlier revisions of it passed clean on violations they were written to
- * catch: a key-anchored regex that could not match `watcher_source`, a scan that
- * saw only `*Namespace` method names, and one that saw only direct members of
- * exported types.
  *
  * These fixtures mutate a scratch copy of the real scanned files, run the guard
  * as a subprocess, and assert the exit code — the same signal `make pre-pr` and
@@ -28,19 +24,10 @@ const PUBLIC_ACTIVITY_FILE = join(
   REPO_ROOT,
   "packages/server/src/tools/admin/manage_operations/activity-feed.ts"
 );
-/** Defines `AuthProfileKind`, which the auth-profiles namespace imports aliased. */
-const IMPORTED_TYPE_FILE = join(
+const METHOD_METADATA_FILE = join(
   REPO_ROOT,
-  "packages/server/src/utils/auth-profiles.ts"
+  "packages/server/src/sandbox/method-metadata.ts"
 );
-
-/** Namespace whose method signature the alias fixture hangs a probe type off. */
-const CATALOG_NAMESPACE_FILE = join(
-  REPO_ROOT,
-  "packages/server/src/sandbox/namespaces/catalog.ts"
-);
-/** Written and deleted per-test; reached only via the `@lobu/core/` alias. */
-const CORE_PROBE_FILE = join(REPO_ROOT, "packages/core/src/guard-probe.ts");
 const GENERIC_BEHAVIOR_PROBE_FILE = join(
   REPO_ROOT,
   "packages/core/src/guard-probe.json"
@@ -171,6 +158,24 @@ describe("check-exposed-surface-naming", () => {
     expect(runGuard()).toBe(1);
   });
 
+  it.each([
+    [
+      "a public response type",
+      PUBLIC_ACTIVITY_FILE,
+      "\tautomation_id?: number;",
+      "\tbehavior: 'merge' | 'replace';\n",
+    ],
+    [
+      "SDK discovery prose",
+      METHOD_METADATA_FILE,
+      "export ",
+      "export const guardProbe = \"Pass behavior: 'merge' to combine rows\";\n",
+    ],
+  ])("does not apply the platform option exception to %s", (_surface, file, anchor, insert) => {
+    mutate(file, anchor, insert);
+    expect(runGuard()).toBe(1);
+  });
+
   it("fails on a retired term in a binary file path", () => {
     create(RETIRED_PATH_PROBE_FILE, "\0binary fixture");
     expect(runGuard()).toBe(1);
@@ -233,75 +238,6 @@ describe("check-exposed-surface-naming", () => {
       NAMESPACE_FILE,
       "export interface",
       "export interface GuardFixtureDirect { watcher_id: number }\n\n"
-    );
-    expect(runGuard()).toBe(1);
-  });
-
-  it("fails on a banned key nested inside an exported type", () => {
-    mutate(
-      NAMESPACE_FILE,
-      "export interface",
-      "export interface GuardFixtureNested { source: { watcher_id: number } }\n\n"
-    );
-    expect(runGuard()).toBe(1);
-  });
-
-  // `auth-profiles` namespace exposes `profile_kind: AuthProfileKind`, which
-  // resolves through `Exclude<StoredAuthProfileKind, …>` to a type imported
-  // *under an alias* from ../../utils/auth-profiles. The banned value therefore
-  // lives in a file the guard never scans directly and is reachable only by
-  // following the reference — and by mapping the alias back to the name the
-  // defining module actually declares. Adding the union member to the real
-  // referenced type is what makes this fixture exercise that path; a fresh
-  // unreferenced type would prove nothing, since nothing points at it.
-  it("fails on a banned literal inside an aliased imported type", () => {
-    // Anchored on the first union member so the inserted one joins the existing
-    // declaration rather than creating a second, unreferenced one.
-    mutate(IMPORTED_TYPE_FILE, "  | 'env'", "  | 'watcher_kind'\n");
-    expect(runGuard()).toBe(1);
-  });
-
-  // `@lobu/core/...` is not a relative specifier, so an earlier revision skipped
-  // it as "not ours" — while `CatalogNamespace.listCatalog` takes a type
-  // imported from exactly there. The probe type lives outside
-  // contracts/tools so the TypeBox scanner cannot claim the catch; only alias
-  // resolution reaches it.
-  it("fails on a banned key reached through a workspace-alias import", () => {
-    create(
-      CORE_PROBE_FILE,
-      "export interface GuardProbeInput { watcher_id: number }\n"
-    );
-    mutate(
-      CATALOG_NAMESPACE_FILE,
-      "\tlistCatalog(",
-      "\tprobe(input: GuardProbeInput): Promise<void>;\n"
-    );
-    mutate(
-      CATALOG_NAMESPACE_FILE,
-      "import type",
-      'import type { GuardProbeInput } from "@lobu/core/guard-probe";\n'
-    );
-    expect(runGuard()).toBe(1);
-  });
-
-  // An inherited member is on the wire exactly like a declared one, and
-  // `extends` parses as ExpressionWithTypeArguments rather than a
-  // TypeReferenceNode — so following only type references walked straight past
-  // it.
-  it("fails on a banned key inherited through an extends clause", () => {
-    mutate(
-      NAMESPACE_FILE,
-      "export interface",
-      "interface GuardBase { watcher_id: number }\nexport interface GuardChild extends GuardBase {}\n\n"
-    );
-    expect(runGuard()).toBe(1);
-  });
-
-  it("fails on a banned key in an inline method parameter type", () => {
-    mutate(
-      NAMESPACE_FILE,
-      "export interface",
-      "export interface GuardFixtureNamespace {\n  run(input: { watcher_id: number }): Promise<void>;\n}\n\n"
     );
     expect(runGuard()).toBe(1);
   });

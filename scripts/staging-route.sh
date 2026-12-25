@@ -289,24 +289,22 @@ EOF
 strip_other_staging_labels() {
   local keep="${1:-}"
   [ -n "${GH_TOKEN:-}" ] || return 0
-  # Each gh call gets its own assignment and its own `|| return 1`. Read
-  # straight from a pipe or a process substitution, this shell would take
-  # grep's status (or an empty list): a rate limit or 5xx would read as "no
-  # other PR is labelled" and leave two PRs holding `staging` while one holds
-  # the route. The explicit return is what carries that failure out: the
-  # routing callers run this inside the condition of an `if !`, where Bash
-  # disables errexit, so `-e` alone would let a gh outage pass for "nobody
-  # else holds the label" and route anyway.
-  local numbers number labels
-  numbers="$(gh pr list --state open --limit 200 --json number --jq '.[].number')" || return 1
+  # Each gh call gets its own `|| return 1`, and the list its own assignment.
+  # Read straight from a pipe or a process substitution, this shell would take
+  # an empty list: a rate limit or 5xx would read as "no other PR is labelled"
+  # and leave two PRs holding `staging` while one holds the route. The explicit
+  # return is what carries that failure out: the routing callers run this
+  # inside the condition of an `if !`, where Bash disables errexit, so `-e`
+  # alone would let a gh outage pass for "nobody else holds the label" and
+  # route anyway.
+  local numbers number
+  numbers="$(gh pr list --state open --limit 200 --json number,labels \
+    --jq '.[] | select(any(.labels[]; .name == "staging")) | .number')" || return 1
   while IFS= read -r number; do
     [ -z "$number" ] && continue
     [ -n "$keep" ] && [ "$number" = "$keep" ] && continue
-    labels="$(gh pr view "$number" --json labels --jq '.labels[].name')" || return 1
-    if printf '%s\n' "$labels" | grep -qx staging; then
-      gh pr edit "$number" --remove-label staging || return 1
-      echo "stripped staging label from PR #$number"
-    fi
+    gh pr edit "$number" --remove-label staging || return 1
+    echo "stripped staging label from PR #$number"
   done <<<"$numbers"
 }
 
