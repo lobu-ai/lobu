@@ -2778,7 +2778,7 @@ export async function listEntities(
         AND ${feedLinkedToBusinessEntitySql('e.id', 'f', 'c', 'e.organization_id')}
     ) ac ON true
     LEFT JOIN LATERAL (SELECT COUNT(*) as cnt FROM automations i WHERE e.id = ANY(i.entity_ids)) ic ON true
-    LEFT JOIN LATERAL (SELECT COUNT(*) as cnt FROM entities c WHERE c.parent_id = e.id AND ${childReadPredicate}) cc ON true
+    LEFT JOIN LATERAL (SELECT COUNT(*) as cnt FROM entities c WHERE c.parent_id = e.id AND c.deleted_at IS NULL AND ${childReadPredicate}) cc ON true
     WHERE ${whereClause}
   `;
 

@@ -2933,7 +2933,7 @@ function entitySelectColumns(callerOrgParamIdx: number, scope: AuthzScope, visib
     ), 0)
   ELSE 0 END as active_connection_count,
   CASE WHEN ${ownOrg} THEN
-    COALESCE((SELECT COUNT(*) FROM entities c WHERE c.parent_id = e.id AND c.organization_id = e.organization_id AND ${childReadPredicate}), 0)
+    COALESCE((SELECT COUNT(*) FROM entities c WHERE c.parent_id = e.id AND c.organization_id = e.organization_id AND c.deleted_at IS NULL AND ${childReadPredicate}), 0)
   ELSE 0 END as children_count,
   CASE WHEN ${ownOrg} THEN
     COALESCE((SELECT COUNT(*) FROM automations i WHERE e.id = ANY(i.entity_ids) AND i.organization_id = e.organization_id), 0)
@@ -3413,7 +3413,7 @@ async function formatEntityResult(
       FROM entities e
       JOIN entity_types et ON et.id = e.entity_type_id
       WHERE e.parent_id = $2
-        AND e.organization_id = $3 AND ${childReadPredicate}
+        AND e.organization_id = $3 AND e.deleted_at IS NULL AND ${childReadPredicate}
       ORDER BY e.created_at DESC
       LIMIT ${MAX_CHILDREN}
     `, childParams, searchReadBounds(detailsLifetime));
