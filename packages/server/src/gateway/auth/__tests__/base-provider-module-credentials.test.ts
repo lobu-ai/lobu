@@ -129,9 +129,11 @@ describe("BaseProviderModule.hasCredentials org-shared key fallback", () => {
     const mod = makeModule(false);
     const context = { organizationId: "org-1" };
     expect(await mod.hasCredentials("agent-1", context)).toBe(true);
-    expect(await mod.buildEnvVars("agent-1", {}, context)).toEqual({
-      Z_AI_API_KEY: "zai-inference-provider-key",
-    });
+    expect(
+      await mod.resolveModelListingCredential("agent-1", context, {
+        includeSystemEnv: false,
+      })
+    ).toEqual({ value: "zai-inference-provider-key", kind: "api-key" });
   });
 
   test("returns false when a custom upstream has no usable org key, even with a profile", async () => {

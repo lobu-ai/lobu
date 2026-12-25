@@ -1243,7 +1243,6 @@ export class MessageHandlerBridge {
         executionConfig:
           "executionConfig" in target ? target.executionConfig : undefined,
         conversationHistory: sharedHistory,
-        recordHistory: false,
         ephemeralContext: [automationContext, historyContext].filter(Boolean).join("\n\n") || undefined,
         senderUsername: message.author?.userName,
         senderDisplayName: message.author?.fullName,
@@ -1466,13 +1465,8 @@ export class MessageHandlerBridge {
   }
 
   /**
-   * Shared enqueue tail for inbound turns. Owns the history append, payload
-   * build, queue enqueue, and typing indicator that `handleMessage` and
-   * `ingestClick` both perform identically; each caller supplies its
-   * inbound-specific fields (message text, sender hints, span name, …).
-   *
-   * `senderDisplayName` doubles as the history `authorName` — both callers
-   * pass the same value for the two.
+   * Enqueue tail for inbound turns: payload build, queue enqueue, and typing
+   * indicator. The caller has already read and appended the channel history.
    */
   private async enqueueUserTurn(args: {
     agentId: string;
@@ -1512,10 +1506,9 @@ export class MessageHandlerBridge {
     senderDisplayName?: string;
     responseThreadId?: string;
     extraMetadata?: Record<string, unknown>;
-    conversationHistory?: Awaited<
+    conversationHistory: Awaited<
       ReturnType<ConversationStateStore["getHistory"]>
     >;
-    recordHistory?: boolean;
     spanName: string;
     logMessage: string;
     logExtra?: Record<string, unknown>;
@@ -1540,8 +1533,7 @@ export class MessageHandlerBridge {
       senderDisplayName,
       responseThreadId,
       extraMetadata,
-      conversationHistory: suppliedConversationHistory,
-      recordHistory = true,
+      conversationHistory,
       spanName,
       logMessage,
       logExtra,
@@ -1550,30 +1542,6 @@ export class MessageHandlerBridge {
       throw new Error("organizationId is required for agent message routing");
     }
     const platform = this.connection.platform;
-
-    const conversationState = this.conversationState();
-    const conversationHistory =
-      suppliedConversationHistory ??
-      (await conversationState?.getHistory(
-        this.connection.id,
-        channelId,
-        conversationId
-      )) ??
-      [];
-
-    if (recordHistory) {
-      await conversationState?.appendHistory(
-        this.connection.id,
-        channelId,
-        conversationId,
-        {
-          role: "user",
-          content: messageText,
-          authorName: senderDisplayName,
-          timestamp: Date.now(),
-        }
-      );
-    }
 
     // Build payload and enqueue
     const traceId = generateTraceId(messageId);

@@ -1,8 +1,8 @@
 /**
  * Short-lived credential leases for connector-contributed agent tooling.
  *
- * A LEASE is a short-lived, provider-derived credential minted per deployment
- * and injected into the agent sandbox as a real env var. This does not weaken
+ * A LEASE is a short-lived, provider-derived credential minted per sandbox
+ * command and attached to it as a real env var. This does not weaken
  * the workers-never-receive-durable-credentials invariant: what the worker
  * holds expires on its own (GitHub installation tokens last ~1h) and can be
  * revoked at the provider without touching the stored connection credential,
@@ -12,13 +12,10 @@
  * egress proxy raw-tunnels HTTPS CONNECT traffic, so it cannot replace an
  * opaque placeholder inside a CLI's TLS request.
  *
- * Multi-replica: minting is STATELESS per deployment. No lease is persisted and
- * no replica reads another's lease; two pods minting for the same connection
- * simply hold two independently valid tokens. Expiry is the provider's: the
- * deployment records its earliest lease expiry and the warm path recycles the
- * worker before that point, so a re-mint happens on the next turn rather than
- * mid-run. Refreshing a credential INSIDE a running sandbox is still out of
- * scope — the env var is read at process start.
+ * Multi-replica: minting is STATELESS. No lease is persisted and no replica
+ * reads another's lease; two pods minting for the same connection simply hold
+ * two independently valid tokens. Expiry is the provider's. Refreshing a
+ * credential INSIDE a running command is out of scope: it reads its env once.
  */
 
 import { createLogger } from "@lobu/core";
@@ -32,11 +29,8 @@ import type { AppInstallationStore } from "../../lobu/stores/app-installation-st
 const logger = createLogger("credential-lease");
 
 /**
- * Minimum life a lease token must have left to be reused from cache.
- *
- * Must exceed the deployment manager's recycle margin (5 min): a recycle that
- * re-mints inside the margin gets the same token back, re-records the same
- * expiry, and recycles again on the next turn.
+ * Minimum life a lease token must have left to be reused from cache, so the
+ * command it is attached to does not outlive it.
  */
 const LEASE_MIN_TTL_MS = 10 * 60_000;
 
@@ -221,12 +215,8 @@ export class GitHubCredentialLeaseProvider implements CredentialLeaseProvider {
     let minted: MintedInstallationToken;
     try {
       minted = await getInstallationTokenRegistry().mintFor(installWithKeys, {
-        // A lease is baked into a sandbox that reads its env once at startup,
-        // so a cached token with a few minutes left would produce a worker
-        // that is born nearly dead — and the deployment would immediately
-        // recycle itself for expiry, hand back the SAME cached token, and
-        // churn a cold start every turn. Demand more runway than the recycle
-        // margin so a re-mint always makes progress.
+        // A command reads its env once at startup, so a cached token with a
+        // few minutes left could lapse while the command is still running.
         minTtlMs: LEASE_MIN_TTL_MS,
       });
     } catch (error) {

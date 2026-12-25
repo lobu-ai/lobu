@@ -1,14 +1,13 @@
 /**
  * Conversation sandbox pins are a dispatch boundary: a remote runtime trusts
- * the signed per-run token and does not resolve the conversation realm again.
- * A resolver error must therefore retry the durable message before any token
- * is minted or any worker input is delivered. A successful resolution keeps
- * stamping the immutable provider + sandbox pin into that token.
+ * the turn's signed token and does not resolve the conversation realm again.
+ * A resolver error must therefore retry the durable message before any turn is
+ * produced. A successful resolution hands the immutable provider + sandbox pin
+ * to the producer, which signs it into that token (`mintTurnToken`).
  */
 
 import {
   afterAll,
-  beforeAll,
   beforeEach,
   describe,
   expect,
@@ -16,17 +15,21 @@ import {
   spyOn,
   test,
 } from "bun:test";
-import * as core from "@lobu/core";
-import type { MessagePayload } from "@lobu/core";
+import { ErrorCode, type MessagePayload } from "@lobu/core";
 import type { AgentRuntimeSelection } from "../../lobu/stores/sandbox-store.js";
 import type { IMessageQueue } from "../infrastructure/queue/index.js";
-import type {
-  DeploymentManager,
-} from "../orchestration/deployment-manager.js";
-import { ensureEncryptionKey } from "./helpers/db-setup.js";
+import * as producer from "../orchestration/agent-turn-producer.js";
+import type { DeploymentManager } from "../orchestration/deployment-manager.js";
+import { TestMessageConsumer } from "./helpers/test-message-consumer.js";
 
-const mintWorkerToken = spyOn(core, "generateWorkerToken");
-const { TestMessageConsumer } = await import("./helpers/test-message-consumer.js");
+// The producer needs Postgres; stand in for it and keep the pin it is handed.
+const turnPins: Array<AgentRuntimeSelection | undefined> = [];
+const enqueueTurn = spyOn(producer, "enqueueAgentTurn").mockImplementation(
+  async (_data, deps) => {
+    turnPins.push(deps.runtime);
+    return null;
+  },
+);
 const resolveRuntimeSelection = mock(
   async (): Promise<AgentRuntimeSelection> => ({}),
 );
@@ -51,39 +54,15 @@ function payload(): MessagePayload {
   } as MessagePayload;
 }
 
-/**
- * `workerInputs` used to be filled from the queue's `thread_message_*` sends —
- * the managed subprocess lane's worker queue, now deleted. The pinned token is
- * stamped onto the payload well before the turn is produced, and
- * `recordRunInput` is the first seam that sees it, so the capture moves there.
- * Same payload, same token, same assertions.
- */
-function makeQueue(): {
-  queue: IMessageQueue;
-  workerInputs: MessagePayload[];
-  recordInput: (payload: MessagePayload, deploymentName: string) => Promise<void>;
-} {
-  const workerInputs: MessagePayload[] = [];
-  const queue = {
+function makeQueue(): IMessageQueue {
+  return {
     start: mock(async () => {}),
     stop: mock(async () => {}),
     createQueue: mock(async () => {}),
     send: mock(async () => "job-1"),
     work: mock(async () => {}),
-    pauseWorker: mock(async () => {}),
-    resumeWorker: mock(async () => {}),
-    getQueueStats: mock(async () => ({
-      waiting: 0,
-      active: 0,
-      completed: 0,
-      failed: 0,
-    })),
     isHealthy: mock(() => true),
   } as unknown as IMessageQueue;
-  const recordInput = async (payload: MessagePayload) => {
-    workerInputs.push({ ...payload } as MessagePayload);
-  };
-  return { queue, workerInputs, recordInput };
 }
 
 function makeDeploymentManager(): DeploymentManager {
@@ -104,86 +83,49 @@ async function handle(
   ).handleMessage({ id: "1", data });
 }
 
-beforeAll(() => {
-  ensureEncryptionKey();
-});
-
 beforeEach(() => {
   resolveRuntimeSelection.mockReset();
-  mintWorkerToken.mockClear();
+  turnPins.length = 0;
 });
 
 afterAll(() => {
-  mintWorkerToken.mockRestore();
+  enqueueTurn.mockRestore();
 });
 
 describe("conversation pin at the message-consumer chokepoint", () => {
-  test("resolver failure retries before token mint or worker delivery", async () => {
+  const consumer = () =>
+    new PinTestMessageConsumer(makeDeploymentManager(), makeQueue());
+
+  test("resolver failure retries before any turn is produced", async () => {
     resolveRuntimeSelection.mockRejectedValue(
       new Error("pin database unavailable"),
     );
-    const { queue, workerInputs, recordInput } = makeQueue();
-    const data = payload();
-    const consumer = new PinTestMessageConsumer(
-      makeDeploymentManager(),
-      queue,
-      recordInput,
-    );
 
-    const dispatch = handle(consumer, data);
-
-    await expect(dispatch).rejects.toMatchObject({
-      code: core.ErrorCode.QUEUE_JOB_PROCESSING_FAILED,
+    await expect(handle(consumer(), payload())).rejects.toMatchObject({
+      code: ErrorCode.QUEUE_JOB_PROCESSING_FAILED,
       shouldRetry: true,
     });
-    expect(mintWorkerToken).not.toHaveBeenCalled();
-    expect(data.runJobToken).toBeUndefined();
-    expect(workerInputs).toHaveLength(0);
+    expect(turnPins).toHaveLength(0);
   });
 
-  test("resolved realm remains pinned in the per-run worker token", async () => {
+  test("the resolved realm reaches the turn", async () => {
     resolveRuntimeSelection.mockResolvedValue({
       runtimeProviderId: "vercel",
       sandboxId: "sbx-pinned",
     });
-    const { queue, workerInputs, recordInput } = makeQueue();
-    const consumer = new PinTestMessageConsumer(
-      makeDeploymentManager(),
-      queue,
-      recordInput,
-    );
 
-    // The producer needs Postgres. The pin is stamped before it runs.
-    await handle(consumer, payload()).catch(() => {});
+    await handle(consumer(), payload());
 
-    expect(mintWorkerToken).toHaveBeenCalledTimes(1);
-    expect(workerInputs).toHaveLength(1);
-    const token = workerInputs[0]?.runJobToken;
-    expect(token).toBeTruthy();
-    expect(core.verifyWorkerToken(token as string)).toMatchObject({
-      runtimeProviderId: "vercel",
-      sandboxId: "sbx-pinned",
-    });
+    expect(turnPins).toEqual([
+      { runtimeProviderId: "vercel", sandboxId: "sbx-pinned" },
+    ]);
   });
 
-  test("a successful no-realm resolution still delivers an unpinned token", async () => {
+  test("a successful no-realm resolution still produces an unpinned turn", async () => {
     resolveRuntimeSelection.mockResolvedValue({});
-    const { queue, workerInputs, recordInput } = makeQueue();
-    const consumer = new PinTestMessageConsumer(
-      makeDeploymentManager(),
-      queue,
-      recordInput,
-    );
 
-    // The producer needs Postgres. The pin is stamped before it runs.
-    await handle(consumer, payload()).catch(() => {});
+    await handle(consumer(), payload());
 
-    expect(mintWorkerToken).toHaveBeenCalledTimes(1);
-    expect(workerInputs).toHaveLength(1);
-    const token = workerInputs[0]?.runJobToken;
-    expect(token).toBeTruthy();
-    const claims = core.verifyWorkerToken(token as string);
-    expect(claims?.runtimeProviderId).toBeUndefined();
-    expect(claims?.sandboxId).toBeUndefined();
+    expect(turnPins).toEqual([{}]);
   });
 });

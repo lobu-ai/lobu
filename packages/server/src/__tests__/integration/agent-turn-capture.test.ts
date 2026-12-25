@@ -17,7 +17,6 @@ import { registerGatewayRuntimeProvider } from '../../gateway/runtime/registry';
 import { resolveAddressableTargets } from '../../gateway/conversations/authorization';
 import { McpProxy } from '../../gateway/auth/mcp/proxy';
 import { SecretProxy } from '../../gateway/proxy/secret-proxy';
-import { WorkerGateway } from '../../gateway/worker-dispatch/worker-gateway';
 import { __setChatInstanceManagerForTests } from '../../lobu/gateway';
 import * as db from '../../db/client';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
@@ -46,8 +45,7 @@ describe('native capture over HTTP and Postgres', () => {
   const writeArtifact = vi.fn(async () => { throw new Error('artifact writes must be captured'); });
   const upstream = vi.fn();
   let proxy: McpProxy;
-  let workerGateway: WorkerGateway;
-  const queueReply = vi.fn(async () => {});
+  const unadmitted = vi.fn();
 
   async function request(path: string, body: unknown, credential = token, headers: Record<string, string> = {}) {
     return fetch(origin + path, {
@@ -83,8 +81,7 @@ describe('native capture over HTTP and Postgres', () => {
     __setChatInstanceManagerForTests({ postToConversation: delivered, reactToMessage: delivered, editMessage: delivered, deleteMessage: delivered });
     registerGatewayRuntimeProvider({ id: 'capture-fixture-runtime', credentialFields: [], exec: runtimeExec });
     const app = new Hono();
-    workerGateway = new WorkerGateway({ send: queueReply } as never);
-    app.route('/worker', workerGateway.getApp());
+    app.post('/unadmitted', (c) => { unadmitted(); return c.json({ success: true }); });
     app.route('/lobu', createInteractionRoutes({ postLinkButton: delivered } as never));
     app.route('/lobu', createImageRoutes({ generate: generated } as never));
     app.route('/lobu', createAudioRoutes({ synthesize: generated } as never));
@@ -164,10 +161,8 @@ describe('native capture over HTTP and Postgres', () => {
       ['/internal/conversations/schedule-followup', { runAt: new Date(Date.now() + 60_000).toISOString(), prompt: 'synthetic followup', idempotencyKey: 'capture-followup' }, 'conversations.schedule-followup'],
       ...['react', 'edit', 'delete'].map((action): [string, unknown, string] => [`/internal/conversations/${action}`, { thread: target, message: 'capture-message', emoji: 'check', text: 'synthetic edit' }, `conversations.${action}`]),
     ];
-    for (const [suffix, field, action] of [['upload', 'file', 'files.upload'], ['upload-batch', 'files', 'files.upload_batch']]) {
-      const form = new FormData(); form.append(field, new File(['synthetic'], 'capture.txt'));
-      cases.push([`/internal/files/${suffix}`, form, action]);
-    }
+    const form = new FormData(); form.append('file', new File(['synthetic'], 'capture.txt'));
+    cases.push(['/internal/files/upload', form, 'files.upload']);
     for (const [path, body, action] of cases) {
       const response = await request('/lobu' + path, body);
       expect(response.status, `${path}: ${await response.clone().text()}`).toBe(200);
@@ -254,11 +249,11 @@ describe('native capture over HTTP and Postgres', () => {
     expect((await mcpCall(mintGatewayMcpToken(another)!, captureSession, 'save_memory', { text: 'must not write' })).status).toBe(400);
   });
 
-  it('refuses the old worker reply endpoint before the native guest can enqueue delivery', async () => {
+  it('refuses a gateway route that is neither the inference nor a tool endpoint', async () => {
     const [row] = await getTestDb()`SELECT action_input->'turn'->'provider' AS provider FROM runs WHERE id = ${runId}`;
     const code = `exports.runAgentTurn = async () => {
       try {
-        const response = await fetch(${JSON.stringify(origin + '/worker/response')}, {
+        const response = await fetch(${JSON.stringify(origin + '/unadmitted')}, {
           method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ delta: 'synthetic shadow escape' }),
         });
@@ -272,7 +267,7 @@ describe('native capture over HTTP and Postgres', () => {
     expect(result.mode).toBe('agent_turn');
     if (result.mode !== 'agent_turn') throw new Error('Expected agent turn');
     expect(JSON.parse(result.turn.text)).toMatchObject({ error: expect.stringContaining('admitted inference or tool endpoint') });
-    expect(queueReply).not.toHaveBeenCalled();
+    expect(unadmitted).not.toHaveBeenCalled();
   });
 
   it('pins capture in the actual isolate host despite forged headers and refuses raw sockets', async () => {

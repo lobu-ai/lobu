@@ -1822,21 +1822,6 @@ export class ChatInstanceManager {
   }
 
   private async startInstance(connection: PlatformConnection): Promise<void> {
-    // Adapterless platforms (`rest`) have nothing to boot: no Chat SDK
-    // adapter, no webhook, no `instances` entry. Returning early keeps the
-    // connection `active` (not `error`), so boot-time reconciliation on every
-    // replica treats the row as healthy instead of retrying a doomed adapter
-    // start. All lifecycle paths funnel through here (initialize(),
-    // addConnection(), restartConnection(), updateConnection()'s restart),
-    // so this is the single skip point.
-    if (isAdapterlessPlatform(connection.platform)) {
-      logger.debug(
-        { id: connection.id, platform: connection.platform },
-				"Adapterless platform — persisted only, no chat instance to start",
-      );
-      return;
-    }
-
     // Multi-tenant secret resolution: PostgresSecretStore.get/put route
     // by AsyncLocalStorage org context (see #516). Some callers reach
     // here with org context already bound (HTTP routes via agent-routes

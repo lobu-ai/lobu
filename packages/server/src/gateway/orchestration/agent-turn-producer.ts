@@ -273,7 +273,7 @@ export interface TurnInstructionSource {
  * Composes the three agent layers, the platform's identity block, policy
  * rules, workspace contract, each MCP server's own instructions and the date.
  * Seeded skills remain files, so the prompt names their directory only when
- * this turn can read it.
+ * this turn has some.
  *
  * The guest applies this string VERBATIM as Pi's system prompt, so anything
  * Pi's own prompt builder would have added — the current date among them — has
@@ -287,11 +287,10 @@ function composeTurnSystemPrompt(
   },
   platformInstructions: string,
   mcpInstructions: string[],
-  workspace: boolean,
   canUpload: boolean,
   remoteBash: boolean,
   toolNames: readonly string[],
-  seeded: { files: boolean; skills: boolean } = { files: false, skills: false },
+  seeded: { files: boolean; skills: boolean },
   now: Date = new Date()
 ): string {
   const sections: string[] = [];
@@ -317,7 +316,7 @@ function composeTurnSystemPrompt(
   // them, which is how the model learns the rule the guest enforces.
   const policyRules = renderAlwaysOnToolPolicyRulesFor(toolNames);
   if (policyRules) sections.push(policyRules);
-  if (workspace) sections.push(workspaceInstructions(canUpload, seeded, remoteBash));
+  sections.push(workspaceInstructions(canUpload, seeded, remoteBash));
   for (const instructions of mcpInstructions) {
     const text = instructions.trim();
     if (text) sections.push(text);
@@ -377,14 +376,6 @@ function workspaceInstructions(
     );
   }
   return lines.join("\n");
-}
-
-/** Whether this tool manifest has a command that can open seeded files. */
-function canReadSeededFiles(
-  builtin: readonly BuiltinTool[],
-  remoteBash: boolean
-): boolean {
-  return builtin.includes("read") || (builtin.includes("bash") && !remoteBash);
 }
 
 /**
@@ -1202,26 +1193,17 @@ export async function enqueueAgentTurn(
         settings ?? {},
         platformInstructions,
         mcpInstructions,
-        builtin.length > 0,
-        // The guest drops `upload_file` when the turn has no workspace, so the
-        // prompt must not promise it either.
-        builtin.length > 0 && media.includes("upload_file"),
-        builtin.includes("bash") && Boolean(deps.runtime?.runtimeProviderId),
+        media.includes("upload_file"),
+        Boolean(deps.runtime?.runtimeProviderId),
         // Every tool the model will actually be offered, whichever family it
         // came from: an MCP server's `search_memory` earns the thread-history
         // rule exactly as the conversation plugin's `send_message` earns the
         // channel-participation one.
         [...tools.definitions.map((tool) => tool.name), ...gateway, ...media, ...builtin],
-        (() => {
-          const canRead = canReadSeededFiles(
-            builtin,
-            Boolean(deps.runtime?.runtimeProviderId)
-          );
-          return {
-            files: canRead && attachments.files.some((file) => file.data !== undefined),
-            skills: canRead && skills.length > 0,
-          };
-        })()
+        {
+          files: attachments.files.some((file) => file.data !== undefined),
+          skills: skills.length > 0,
+        }
       ),
       // History is read under the conversation claim, after prior turns finish.
       session_jsonl: "",

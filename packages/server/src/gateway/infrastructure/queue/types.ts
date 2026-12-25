@@ -106,13 +106,6 @@ export function isDeferralError(err: unknown): boolean {
   );
 }
 
-export interface QueueStats {
-  waiting: number;
-  active: number;
-  completed: number;
-  failed: number;
-}
-
 export type JobHandler<T = any> = (job: QueueJob<T>) => Promise<void>;
 
 /**
@@ -142,28 +135,11 @@ export interface IMessageQueue {
 
   /**
    * Subscribe to a queue and process jobs.
-   * @param startPaused - If true, worker is created but won't process jobs until resumeWorker() is called.
    */
   work<T>(
     queueName: string,
-    handler: JobHandler<T>,
-    options?: { startPaused?: boolean }
+    handler: JobHandler<T>
   ): Promise<void>;
-
-  /**
-   * Pause a queue worker (stops processing jobs)
-   */
-  pauseWorker(queueName: string): Promise<void>;
-
-  /**
-   * Resume a queue worker (starts processing jobs)
-   */
-  resumeWorker(queueName: string): Promise<void>;
-
-  /**
-   * Get detailed queue statistics
-   */
-  getQueueStats(queueName: string): Promise<QueueStats>;
 
   /**
    * Check if queue is healthy/connected

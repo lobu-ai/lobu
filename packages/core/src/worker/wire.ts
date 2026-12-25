@@ -83,27 +83,15 @@ export interface MessagePayload {
   runId?: number;
 
   /**
-   * Per-run worker JWT bound to `runId` above. Minted by the runs-queue
-   * dispatcher (`MessageConsumer.handleMessage`) so the snapshot route can
-   * require `tokenData.runId === body.runId` and reject any attempt by a
-   * same-(org, agent, conv) deployment-lifetime token to write under a
-   * different run's slot — codex round 2 finding A on PR #865.
+   * Formerly the per-run worker JWT. No longer written: an agent turn's
+   * credential is minted by the gateway's turn producer. Kept so existing
+   * importers of this type still compile.
    */
   runJobToken?: string;
 
   /**
-   * This conversation's PINNED runtime provider for the bash backend, resolved
-   * per-turn by the gateway from the immutable sandbox pin (`resolvePinnedSelection`).
-   * Frozen on the conversation's first turn so an agent repoint never moves an
-   * existing conversation's sandbox realm.
-   *
-   *  - a provider id (e.g. `"vercel"`) → route bash to that remote runtime;
-   *  - absent → local just-bash.
-   *
-   * The pinned provider is ALSO a signed claim in `runJobToken` (the remote
-   * runtime route reads it from the token, never this body field) — this field
-   * exists only so the worker's backend selection is per-turn-accurate on a warm
-   * deployment reused across conversations pinned to different realms.
+   * No longer written: a turn's pinned runtime provider is a claim on its signed
+   * token. Kept so existing importers of this type still compile.
    */
   runtimeProviderId?: string;
 
@@ -111,20 +99,8 @@ export interface MessagePayload {
   nixConfig?: NixConfig;
 
   /**
-   * Digest of the org's connector-contributed agent tooling (which connections
-   * contribute, which installation each points at, and what it declares),
-   * resolved and stamped by the gateway at ENQUEUE time
-   * (`MessageConsumer.foldConnectorTooling`).
-   *
-   * Read at the dispatch chokepoint (the owner pod's job router) and compared
-   * against the fingerprint the target deployment was BUILT with: a worker
-   * reads its env once at process start, so a mismatch means the warm sandbox
-   * is missing a CLI/credential or still authenticating as a repointed
-   * installation, and must be recycled before this turn is delivered. Absent
-   * means the enqueue path predates the stamp, so the dispatch gate treats it
-   * as "no evidence of change". Not a secret (it is a SHA-256 digest of
-   * connection identity, never of credential material), so it is safe on the
-   * worker-visible payload.
+   * No longer written or read by the gateway. Kept so existing importers of
+   * this type still compile.
    */
   toolingFingerprint?: string;
 

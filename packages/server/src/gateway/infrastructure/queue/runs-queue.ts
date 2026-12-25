@@ -42,7 +42,6 @@ import {
   type JobHandler,
   type QueueJob,
   type QueueOptions,
-  type QueueStats,
 } from "./types.js";
 
 const logger = createLogger("runs-queue");
@@ -101,7 +100,6 @@ interface QueueWorker {
   runType: LobuRunType;
   handler: JobHandler<unknown>;
   concurrency: number;
-  paused: boolean;
   stopped: boolean;
   /** Claims issued to `claimOne` that have not returned yet. */
   claiming: number;
@@ -281,10 +279,6 @@ export class RunsQueue implements IMessageQueue {
   /** Set true on stop(); send/work check this and refuse new work. */
   private shuttingDown = false;
 
-  isShuttingDown(): boolean {
-    return this.shuttingDown;
-  }
-
   /** Workers keyed by queue name. */
   private workers = new Map<string, QueueWorker>();
   /** Per-channel subscribers, keyed by full per-queue_name channel. */
@@ -447,7 +441,6 @@ export class RunsQueue implements IMessageQueue {
   async work<T>(
     queueName: string,
     handler: JobHandler<T>,
-    options?: { startPaused?: boolean },
   ): Promise<void> {
     if (!this.isConnected) throw new Error("RunsQueue not started");
     if (this.shuttingDown) {
@@ -463,7 +456,6 @@ export class RunsQueue implements IMessageQueue {
     const existing = this.workers.get(queueName);
     if (existing) {
       existing.handler = handler as JobHandler<unknown>;
-      existing.paused = options?.startPaused ?? false;
       existing.wakeup();
       await this.ensureChannelListened(notifyChannelFor(queueName));
       return;
@@ -476,7 +468,6 @@ export class RunsQueue implements IMessageQueue {
       runType,
       handler: handler as JobHandler<unknown>,
       concurrency: DEFAULT_WORKER_CONCURRENCY,
-      paused: options?.startPaused ?? false,
       stopped: false,
       claiming: 0,
       active: 0,
@@ -508,14 +499,6 @@ export class RunsQueue implements IMessageQueue {
       // Readiness drain begins before queue.stop(): finish active handlers but
       // leave new work for a replica that will remain available.
       while (!worker.stopped && !isShuttingDown()) {
-        if (worker.paused) {
-          await this.sleep(intervals.runsPollIntervalMs, worker, () => {
-            resolveWake = null;
-          }, (resolve) => {
-            resolveWake = resolve;
-          });
-          continue;
-        }
         if (worker.active >= worker.concurrency) {
           await this.sleep(50, worker, () => {
             resolveWake = null;
@@ -563,49 +546,6 @@ export class RunsQueue implements IMessageQueue {
       }
     };
     void loop();
-  }
-
-  async pauseWorker(queueName: string): Promise<void> {
-    const w = this.workers.get(queueName);
-    if (!w) return;
-    w.paused = true;
-  }
-
-  async resumeWorker(queueName: string): Promise<void> {
-    const w = this.workers.get(queueName);
-    if (!w) return;
-    w.paused = false;
-    w.wakeup();
-  }
-
-  async getQueueStats(queueName: string): Promise<QueueStats> {
-    const sql = getDb();
-    const rows = await sql<{
-      waiting: number;
-      active: number;
-      completed: number;
-      failed: number;
-    }>`
-      SELECT
-        COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0)::int AS waiting,
-        COALESCE(SUM(CASE WHEN status IN ('claimed','running') THEN 1 ELSE 0 END), 0)::int AS active,
-        COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0)::int AS completed,
-        COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)::int AS failed
-      FROM public.runs
-      WHERE queue_name = ${queueName}
-    `;
-    const row = rows[0] ?? {} as Partial<{
-      waiting: number;
-      active: number;
-      completed: number;
-      failed: number;
-    }>;
-    return {
-      waiting: Number(row.waiting ?? 0),
-      active: Number(row.active ?? 0),
-      completed: Number(row.completed ?? 0),
-      failed: Number(row.failed ?? 0),
-    };
   }
 
   // ── Internals ───────────────────────────────────────────────────────────

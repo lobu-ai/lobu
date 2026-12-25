@@ -11,8 +11,6 @@
  * payload and delegates delta/completion shape to it.
  */
 
-import { unlink } from "node:fs/promises";
-import { resolve } from "node:path";
 import {
   createLogger,
   type SuggestedPrompt,
@@ -519,7 +517,7 @@ export class ChatResponseBridge implements ResponseRenderer {
       }
     }
 
-    // Session reset: clear history and delete session file
+    // Session reset: clear history and stored transcripts
     const completionMd = readPlatformMetadata(payload.platformMetadata);
     if (completionMd.sessionReset) {
       const agentId = completionMd.agentId;
@@ -540,33 +538,10 @@ export class ChatResponseBridge implements ResponseRenderer {
         );
       }
       if (agentId) {
-        try {
-          const sessionPath = resolve(
-            "workspaces",
-            agentId,
-            ".lobu",
-            "session.jsonl"
-          );
-          await unlink(sessionPath);
-          logger.info(
-            { agentId, sessionPath },
-            "Deleted session file for session reset"
-          );
-        } catch (error) {
-          // File may not exist — that's fine
-          logger.debug(
-            { agentId, error: String(error) },
-            "No session file to delete on reset"
-          );
-        }
-
-        // The next worker boot would rehydrate from Postgres unless we
-        // also purge the snapshot rows for this conversation. The
-        // worker's reset path does the same purge via the
-        // `/worker/transcript/snapshot` DELETE endpoint, but we
-        // belt-and-suspenders here in case the worker exited before it
-        // got to that step. Resolve the org via `agents.organization_id`
-        // — the bridge doesn't carry org on the response payload.
+        // The next turn would rehydrate from Postgres unless we also purge
+        // the snapshot rows for this conversation. Resolve the org via
+        // `agents.organization_id` — the bridge doesn't carry org on the
+        // response payload.
         try {
           const sql = getDb();
           const deleted = await sql<{ id: number }>`
