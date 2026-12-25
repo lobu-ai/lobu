@@ -14,10 +14,12 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import type { RemoteAutomation } from "../../apply/client.js";
@@ -375,6 +377,31 @@ function fullOrgRoutes(): Record<
 }
 
 describe("lobu init --from-org", () => {
+  test("keeps the files an existing repo already has", async () => {
+    const dir = mkFixtureDir();
+    const own: Record<string, string> = {
+      "AGENTS.md": "# My agent rules\n",
+      "TESTING.md": "# My tests\n",
+      ".env.example": "MINE=\n",
+      "skills/triage/SKILL.md": "my own skill\n",
+    };
+    mkdirSync(join(dir, "skills", "triage"), { recursive: true });
+    for (const [name, body] of Object.entries(own)) {
+      writeFileSync(join(dir, name), body);
+    }
+    writeFileSync(join(dir, ".gitignore"), "dist\n");
+    await initFromOrg({
+      targetDir: dir,
+      fetchImpl: buildFetch(fullOrgRoutes()),
+    });
+    for (const [name, body] of Object.entries(own)) {
+      expect(readFileSync(join(dir, name), "utf-8")).toBe(body);
+    }
+    expect(readFileSync(join(dir, ".gitignore"), "utf-8")).toBe(
+      "dist\n.env\n.lobu/\nnode_modules/\n"
+    );
+  });
+
   test("bootstraps a project that round-trips through loadDesiredStateFromConfig", async () => {
     const dir = mkFixtureDir();
     const stdout = spyOn(process.stdout, "write");

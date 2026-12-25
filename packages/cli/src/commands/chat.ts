@@ -123,6 +123,18 @@ export async function chatCommand(
   prompt: string,
   options: ChatOptions
 ): Promise<void> {
+  const platformUser = options.user ? parsePlatformUser(options.user) : null;
+  const usageError =
+    options.user !== undefined && !platformUser
+      ? "--user must be <platform>:<id>, for example telegram:12345."
+      : platformUser && (options.dryRun || options.new)
+        ? `${options.dryRun ? "--dry-run" : "--new"} does not work with --user. Nothing was sent.`
+        : undefined;
+  if (usageError) {
+    console.error(chalk.red(`\n  ${usageError}\n`));
+    process.exit(1);
+  }
+
   let gatewayUrl: string;
   if (options.gateway) {
     gatewayUrl = options.gateway;
@@ -150,7 +162,6 @@ export async function chatCommand(
   }
 
   const agentId = options.agent ?? (await resolveAgentId(cwd));
-  const platformUser = options.user ? parsePlatformUser(options.user) : null;
   const contextName = options.context ?? (await getCurrentContextName());
   // Explicit `--org` overrides the context's activeOrg for this invocation
   // only (no config write). Threaded as `x-lobu-org` on every Agent API call.
@@ -197,11 +208,10 @@ function parsePlatformUser(
   user: string
 ): { platform: string; userId: string } | null {
   const colonIndex = user.indexOf(":");
-  if (colonIndex === -1) return null;
-  return {
-    platform: user.slice(0, colonIndex),
-    userId: user.slice(colonIndex + 1),
-  };
+  const platform = user.slice(0, colonIndex).trim();
+  const userId = user.slice(colonIndex + 1).trim();
+  if (colonIndex === -1 || !platform || !userId) return null;
+  return { platform, userId };
 }
 
 async function sendViaPlatform(

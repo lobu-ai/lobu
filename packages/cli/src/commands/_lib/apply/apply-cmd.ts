@@ -76,8 +76,8 @@ import {
   renderProgress,
 } from "./render.js";
 import {
-  declaredConnectorKeys,
   isRecord,
+  locallyDeclaredConnectorKeys,
   referencedConnectorKeys,
 } from "./shared.js";
 
@@ -725,23 +725,6 @@ export function validateConnectorState(
     validateConnectionAgainstConnector(connection, authProfilesBySlug, schemas);
   }
   return warnings;
-}
-
-// Connector keys declared locally (`*.connector.ts` / `type: connector`).
-// A `type: connector` doc carries a resolved `key`; a `connectorFromFile()`
-// source has `key === null` (the server compiles it) but a best-effort
-// `declaredKeyHint` parsed statically from the source. Both belong in the
-// schema-skip set: a connection referencing a locally-supplied connector must
-// be validated against the FRESHLY-uploaded definition (post-install), not the
-// stale server schema — otherwise re-applying a connector whose feed set
-// changed rejects the new feeds. The hint only widens this skip set; the
-// authoritative key still comes from the server at install time.
-export function locallyDeclaredConnectorKeys(state: DesiredState): Set<string> {
-  const keys = declaredConnectorKeys(state.connectors.definitions);
-  for (const def of state.connectors.definitions) {
-    if (def.declaredKeyHint) keys.add(def.declaredKeyHint);
-  }
-  return keys;
 }
 
 /**
@@ -1769,14 +1752,16 @@ async function applyProject(
    *   - `--only memory` rebuilds memory but carries prior connector ownership.
    */
   const recordableBaseline = (
-    snapshot: RemoteSnapshot
+    snapshot: RemoteSnapshot,
+    installedConnectorKeys?: string[]
   ): BaselineRecord | undefined => {
     if (opts.only === "agents") return baselineRecord ?? undefined;
     const built = buildAttributionAndOwned(
       state,
       snapshot,
       resolvedOrg?.id,
-      prune
+      prune,
+      installedConnectorKeys
     );
     // Navigation is full-apply only: a partial run keeps the last record.
     if (opts.only !== undefined && baselineRecord?.attribution.navigation) {
@@ -2016,7 +2001,10 @@ async function applyProject(
           opts.only,
           prune
         );
-        baselineRecordForRecording = recordableBaseline(postRemote);
+        baselineRecordForRecording = recordableBaseline(
+          postRemote,
+          Object.keys(connectorVersions)
+        );
         skillsForRecording = recordableSkills(postRemote);
         if (!opts.only) {
           pins = {

@@ -427,6 +427,81 @@ export default defineConfig({ agents: [], connectors: [connectorFromFile("./fixt
     );
   });
 
+  test.each([
+    [
+      "a class",
+      `export default class Fixture {
+      definition = { key: "zz.applyfixture", name: "Fixture", version: "1.0.0" };
+      async execute() { return { success: true }; }
+    }`,
+    ],
+    [
+      // No \`definition = {\` literal: only the server's answer reveals the key.
+      "defineConnector",
+      `import { defineConnector } from "@lobu/connector-sdk";
+export default defineConnector({ key: "zz.applyfixture", name: "Fixture", version: "1.0.0" });`,
+    ],
+  ])("prune uninstalls the last local connector once the config drops it (%s)", async (_label, source) => {
+    const config = (connectors: string) =>
+      `import { defineConfig, connectorFromFile } from "@lobu/cli/config";
+export default defineConfig({ agents: [], prune: true, connectors: [${connectors}] });`;
+    const dir = mkProject(
+      config(`connectorFromFile("./fixture.connector.ts")`)
+    );
+    writeFileSync(join(dir, "fixture.connector.ts"), source);
+    const { fetchStub } = makeFetch();
+    let installed = false;
+    let manifest: unknown;
+    const fetchConnector = (async (url, init) => {
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+      if (String(url).includes("/manage_catalog"))
+        return Response.json({
+          installed: {
+            connectors: {
+              items: installed
+                ? [
+                    {
+                      id: "zz.applyfixture",
+                      name: "Fixture",
+                      detail: {
+                        installed: true,
+                        connector_definition_id: 11,
+                        version: "1.0.0",
+                      },
+                    },
+                  ]
+                : [],
+            },
+          },
+        });
+      if (String(url).endsWith("/deployments/latest"))
+        return Response.json({ deployment: manifest ? { manifest } : null });
+      if (String(url).endsWith("/deployments")) manifest = body.manifest;
+      if (body.action === "install_connector") {
+        installed = true;
+        return Response.json({
+          installed: true,
+          connector_key: "zz.applyfixture",
+          version: "1.0.0",
+        });
+      }
+      if (body.action === "uninstall_connector") {
+        expect(body.connector_key).toBe("zz.applyfixture");
+        installed = false;
+        return Response.json({ success: true });
+      }
+      if (String(url).includes("/manage_connections"))
+        return Response.json({ connections: [] });
+      return fetchStub(url, init);
+    }) as typeof fetch;
+
+    await runApply(dir, fetchConnector);
+    expect(installed).toBe(true);
+    writeFileSync(join(dir, "lobu.config.ts"), config(""));
+    await runApply(dir, fetchConnector);
+    expect(installed).toBe(false);
+  });
+
   test("a persona edit leaves undeclared model fallbacks unmanaged", async () => {
     const dir = mkProject(configWithFeed(`{ feed: "threads" }`));
     writeFileSync(join(dir, "agents", "triage", "SOUL.md"), "Updated persona");

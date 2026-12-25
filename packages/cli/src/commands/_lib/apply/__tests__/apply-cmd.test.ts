@@ -2,7 +2,6 @@ import { describe, expect, mock, spyOn, test } from "bun:test";
 import { ApiError } from "../../../memory/_lib/errors.js";
 import {
   executePlan,
-  locallyDeclaredConnectorKeys,
   pushProviderApiKeys,
   readBoundedBody,
   validateConnectorState,
@@ -19,6 +18,7 @@ import {
   validateConnectionAgainstConnector,
 } from "../desired-state.js";
 import { computeDiff, type DiffPlan, type RemoteSnapshot } from "../diff.js";
+import { locallyDeclaredConnectorKeys } from "../shared.js";
 
 // Minimal DesiredState with just the connectors slice populated.
 function stateWith(connectors: DesiredState["connectors"]): DesiredState {

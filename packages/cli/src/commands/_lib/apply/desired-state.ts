@@ -1450,7 +1450,7 @@ export async function loadDesiredStateFromConfig(
       return skills.map((skill) => ({ agentId: agent.id, skill }));
     })
   );
-  // `--only memory` maps no agents, so it reconciles no skills either.
+  // `--only memory` reconciles neither agents nor their skills.
   if (opts.only !== "memory") {
     state.skills = mergeDeclaredSkills(declaredSkills.flat());
   }
