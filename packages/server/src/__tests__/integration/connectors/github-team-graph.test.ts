@@ -8,6 +8,7 @@
  * installs (no members) build nothing.
  */
 
+import GitHubConnector from '@lobu/connectors/github';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   applyEventAttributions,
@@ -20,6 +21,7 @@ import {
   createTestConnectorDefinition,
   createTestOrganization,
   createTestUser,
+  declaredFeedsSchema,
 } from '../../setup/test-fixtures';
 
 async function ensureType(orgId: string, slug: string, name: string): Promise<void> {
@@ -137,28 +139,7 @@ describe('github team graph', () => {
       key: 'github',
       name: 'GitHub',
       organization_id: org.id,
-      feeds_schema: {
-        issues: {
-          eventKinds: {
-            issue: {
-              attributions: [
-                {
-                  role: 'authored_by',
-                  autoCreate: true,
-                  target: {
-                    entityType: 'person',
-                    titlePath: 'metadata.author_login',
-                    identities: [
-                      { namespace: 'github_user_id', eventPath: 'metadata.author_id' },
-                      { namespace: 'github_login', eventPath: 'metadata.author_login' },
-                    ],
-                  },
-                },
-              ],
-            },
-          },
-        },
-      },
+      feeds_schema: declaredFeedsSchema(new GitHubConnector().definition),
     });
     clearEntityLinkRulesCache();
     await applyEventAttributions({

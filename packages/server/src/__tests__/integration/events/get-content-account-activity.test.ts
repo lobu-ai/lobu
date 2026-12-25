@@ -1,6 +1,7 @@
+import type postgres from 'postgres';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { ContentItem } from '@lobu/connector-sdk';
-import { getDb, pgTextArray } from '../../../db/client';
+import { getDb } from '../../../db/client';
 import type { Env } from '../../../index';
 import { recordToolInvocationAudit } from '../../../tools/audit';
 import { getAccountContent } from '../../../tools/get_content';
@@ -170,20 +171,21 @@ describe('actor-owned MCP audit reads', () => {
           THEN 'fixture-index-page' ELSE 'fixture-unrelated-history' END)
       FROM generate_series(1, 12000) n`;
     await sql`ANALYZE events`;
-    const plan = await sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
-      SELECT e.id, oc.client_name FROM (
-        SELECT e.* FROM unnest(${pgTextArray([clientId])}::text[]) requested(client_id)
-        CROSS JOIN LATERAL (
-          SELECT e.* FROM events e
-          WHERE e.created_by = ${userId} AND e.semantic_type = 'audit'
-            AND e.origin_type = 'tool_invocation' AND e.client_id = requested.client_id
-            AND COALESCE(NULLIF(e.metadata->>'mcp_conversation_id', ''),
-              NULLIF(e.metadata->>'mcp_session_id', '')) = 'fixture-index-page'
-            AND (e.occurred_at, e.id) < ('2026-09-07T10:01:00Z'::timestamptz, 99999999)
-          ORDER BY e.occurred_at DESC, e.id DESC LIMIT 11
-        ) e ORDER BY e.occurred_at DESC, e.id DESC LIMIT 11
-      ) e LEFT JOIN oauth_clients oc ON oc.id = e.client_id
-      ORDER BY e.occurred_at DESC, e.id DESC`;
+    // Plan the statement the read itself sends, not a copy of it.
+    const db = sql as unknown as postgres.Sql;
+    const debug = db.options.debug;
+    let statement: { text: string; params: unknown[] } | undefined;
+    db.options.debug = (_connection, text, params) => {
+      if (text.includes('LEFT JOIN oauth_clients')) statement = { text, params };
+    };
+    try {
+      const page = await read({ mcp_activity_id: 'fixture-index-page', client_ids: [clientId], limit: 10,
+        before_occurred_at: '2026-09-07T10:01:00Z', before_id: 99999999 });
+      expect(page.content).toHaveLength(10);
+    } finally {
+      db.options.debug = debug;
+    }
+    const plan = await sql.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${statement!.text}`, statement!.params);
     type PlanNode = { 'Index Name'?: string; 'Actual Rows'?: number; Plans?: PlanNode[] };
     const queryPlan = plan[0]!['QUERY PLAN'][0];
     const nodes: PlanNode[] = [];
@@ -192,7 +194,6 @@ describe('actor-owned MCP audit reads', () => {
     const eventScan = nodes.find(node => node['Index Name'] === 'events_mcp_actor_activity');
     expect(eventScan).toBeDefined();
     expect(eventScan!['Actual Rows']).toBeLessThanOrEqual(11);
-    console.info('Actor activity cursor query plan:', JSON.stringify(queryPlan));
   });
 
   it('does not invent ownership after account deletion clears attribution', async () => {

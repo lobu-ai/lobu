@@ -12,10 +12,9 @@
  *      gateway marks the row 'timeout', returns timeout
  *   4. late-claim: the claim lands just before the queue deadline, so only the
  *      post-claim budget can carry the wait to completion.
- *   5. race: worker posts completion AFTER our timeout decision but
- *      BEFORE we re-read. The atomic UPDATE in completeActionRun
- *      (status='running' AND claimed_by=worker_id guard) must reject
- *      the worker write so the gateway's verdict stands.
+ *   5. race: the worker's real completion request lands AFTER our timeout
+ *      decision. finalizeRun's lease fence must reject it so the gateway's
+ *      verdict stands.
  *   6. abort: an already-aborted signal short-circuits the poll loop.
  *   7. post-claim budget resolution: an action whose declared input schema
  *      bounds `timeout_ms` extends the post-claim wait to the requested value
@@ -135,9 +134,8 @@ async function insertPendingActionRun(
   return rows[0].id;
 }
 
-// Worker-side completion guarded by the atomic clause we use in
-// production: status='running' AND claimed_by=worker — so a stale
-// claimant or a terminal-state row results in a no-op.
+// Stands in for the device's completion while a waiter is polling: writes the
+// terminal row directly, without the cards and artifacts the endpoint adds.
 async function workerCompleteAction(
   runId: number,
   workerId: string,
@@ -208,6 +206,14 @@ async function waitForBackendBlockedBy(blockerPid: number): Promise<void> {
 
 const FAST_BUDGETS = { queueMs: 400, postClaimMs: 600, pollMs: 30 };
 const WORKER_ID = 'worker-test';
+
+/** The worker's own completion request, arriving after the gateway closed the run. */
+async function postLateCompletion(runId: number): Promise<unknown> {
+  const response = await post('/api/workers/complete-action', {
+    body: { run_id: runId, worker_id: WORKER_ID, status: 'success', action_output: { late: true } },
+  });
+  return response.json();
+}
 
 /**
  * A `sleep` boundary that lets the "worker" act exactly once, on the first
@@ -605,9 +611,8 @@ describe('waitForDeviceActionRun', () => {
     const connId = await insertChromeConnection(org.id);
     const runId = await insertPendingActionRun(org.id, connId, {});
     // Claim immediately but never complete — exhausts post-claim
-    // budget. The waiter writes status='timeout'. Then the "worker"
-    // tries to post completion; the atomic UPDATE should reject it
-    // because status is no longer 'running'.
+    // budget. The waiter writes status='timeout'. Then the worker posts
+    // its completion, which must not reopen the run.
     await claim(runId, WORKER_ID);
 
     const out = await waitForDeviceActionRunWithOptions(runId, org.id, {
@@ -618,10 +623,7 @@ describe('waitForDeviceActionRun', () => {
     expect(out.status).toBe('timeout');
 
     // Worker arrives late.
-    const wrote = await workerCompleteAction(runId, WORKER_ID, 'success', {
-      foo: 'bar',
-    });
-    expect(wrote).toBe(false); // atomic UPDATE rejected
+    expect(await postLateCompletion(runId)).toEqual({ success: false, reason: 'already_finalized' });
 
     const sql = getTestDb();
     const final = (await sql`
@@ -772,7 +774,9 @@ describe('waitForDeviceActionRun', () => {
     expect(cards[0].interaction_error).toBe(out.error_message);
     // An aborted pending operation must not become claimable later.
     if (!claimed) await claim(runId, WORKER_ID);
-    expect(await workerCompleteAction(runId, WORKER_ID, 'success', { late: true })).toBe(false);
+    expect(await postLateCompletion(runId)).toEqual({ success: false, reason: 'already_finalized' });
+    expect(await sql`SELECT status, error_message, action_output FROM runs WHERE id = ${runId}`)
+      .toEqual([{ ...rows[0], action_output: null }]);
   });
 
   it('preserves a worker result that arrives before caller cancellation is observed', async () => {
