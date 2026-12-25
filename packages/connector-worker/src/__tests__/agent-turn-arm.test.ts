@@ -1164,6 +1164,8 @@ describe("executeAgentTurnRun streaming", () => {
    */
   test("fails honestly when tool traces exceed the retained receipt capacity instead of dropping them", async () => {
     const reported: Reported = { calls: [] };
+    const beats: HeartbeatCall[] = [];
+    let beatsDuringTurn = 0;
     const executor: SyncExecutor = {
       execute: async (_code, _job, hooks) => {
         for (let i = 0; i < TURN_TOOL_EVENT_QUEUE_MAX + 5; i += 1) {
@@ -1181,6 +1183,7 @@ describe("executeAgentTurnRun streaming", () => {
             output: `out-${i}`,
           });
         }
+        beatsDuringTurn = beats.length;
         return {
           mode: "agent_turn",
           turn: { text: "done", stopReason: "stop", usage: null, consumedInputs: [], sessionJsonl: SESSION_JSONL },
@@ -1190,12 +1193,15 @@ describe("executeAgentTurnRun streaming", () => {
 
     // Silent beats, so nothing drains: the queue itself must hold the line.
     const outcome = await executeAgentTurnRun(
-      fakeClient(reported, undefined, "silent") as never,
+      fakeClient(reported, beats, "silent") as never,
       turnJob(),
       {},
       cfgWith(executor)
     );
 
+    // One drain beat that retires nothing is enough: each more would hold the
+    // completion for up to another heartbeat timeout.
+    expect(beats.length - beatsDuringTurn).toBe(1);
     expect(outcome.error).toMatch(/retained tool receipt capacity/);
     expect(reported.calls).toHaveLength(1);
     const completion = reported.calls[0]!;
