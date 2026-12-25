@@ -59,7 +59,7 @@ export class Gateway {
 	private isRunning = false;
 
 	constructor(
-		private readonly config: GatewayConfig,
+		config: GatewayConfig,
 		options?: GatewayOptions,
 	) {
 		this.coreServices = new CoreServices(config, {
@@ -152,8 +152,7 @@ export class Gateway {
 		await this.unifiedConsumer.start();
 
 		// 6. Start the turn-liveness deadline sweep — the cross-replica backstop
-		// that fails a turn whose worker hung or whose pod died (the fast path in
-		// DeploymentManager covers an observed crash instantly).
+		// that fails a turn whose worker hung or whose pod died.
 		startTurnTimeoutSweep();
 
 		this.isRunning = true;
@@ -196,23 +195,6 @@ export class Gateway {
 
 		this.isRunning = false;
 		logger.info("✅ Gateway stopped");
-	}
-
-	/**
-	 * Get gateway status
-	 */
-	getStatus(): {
-		isRunning: boolean;
-		platforms: string[];
-		config: Partial<GatewayConfig>;
-	} {
-		return {
-			isRunning: this.isRunning,
-			platforms: Array.from(this.platforms.keys()),
-			config: {
-				queues: this.config.queues,
-			},
-		};
 	}
 
 	/**

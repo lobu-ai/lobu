@@ -98,13 +98,7 @@ function makeQueue(): {
 
 function makeDeploymentManager(): DeploymentManager {
   return {
-    listDeployments: mock(async () => [
-      { deploymentName: DEPLOYMENT_NAME, status: "running" },
-    ]),
-    scaleDeployment: mock(async () => {}),
-    updateDeploymentActivity: mock(async () => {}),
     syncNetworkConfigGrants: mock(async () => {}),
-    createWorkerDeployment: mock(async () => {}),
     getProviderCatalogService: () => undefined,
   } as unknown as DeploymentManager;
 }

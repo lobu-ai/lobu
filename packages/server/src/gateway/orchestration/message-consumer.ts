@@ -408,13 +408,9 @@ export class MessageConsumer {
       // provider from the signed runJobToken below, never this body field.
       data.runtimeProviderId = runtimeSelection.runtimeProviderId;
 
-      // Stamp the resolved tooling fingerprint onto the payload so the
-      // dispatch chokepoint (the owner pod's job router) can compare it
-      // against the fingerprint the target deployment was built with, without
-      // re-resolving per delivery attempt. Resolution failures propagate: a
-      // DB error is not evidence that a worker is fresh, so the outer queue
-      // handler retries instead of delivering on unknown durable state.
-      data.toolingFingerprint = await this.foldConnectorTooling(data);
+      // Resolution failures propagate: a DB error is not evidence that nothing
+      // contributes, so the outer queue handler retries instead.
+      await this.foldConnectorTooling(data);
 
       data.runJobToken = buildRunJobToken({
         userId: data.userId,
@@ -541,15 +537,11 @@ export class MessageConsumer {
         organizationId: data.organizationId,
       });
 
-      // EXACT-MODEL GATE (enqueue chokepoint — covers cold AND warm/resumed):
-      // BOTH the cold and warm paths funnel through here before
-      // `sendToWorkerQueue` serializes `data.agentOptions.model` into the queue
-      // job that the worker reads verbatim. Deployment-time enforcement is too
-      // late — warm workers never re-run createWorkerDeployment. So enforce the
-      // agent's exact allow-list on the payload model NOW, before it's persisted.
+      // EXACT-MODEL GATE: enforce the agent's exact allow-list on the payload
+      // model before the turn is enqueued with it.
       await this.enforceModelPolicyAtEnqueue(data);
 
-      // Reconcile declared egress domains on every dispatch, cold or warm.
+      // Reconcile declared egress domains on every dispatch.
       // The HTTP proxy reads these grants; reconcile against Postgres so config
       // changes take effect across replicas. Unchanged rows need no writes.
       await this.deploymentManager.syncNetworkConfigGrants(data);
@@ -613,28 +605,20 @@ export class MessageConsumer {
   }
 
   /**
-   * Send message to worker queue for the worker to consume
-   */
-  /**
    * Enforce the agent's exact-model allow-list on the OUTBOUND payload model,
    * at enqueue time. This is the authoritative gate: every dispatch lane
    * (direct API, Listen bridge, chat-instance, automation HTTP, scheduled-job
-   * direct enqueue) — cold, warm, or resumed — funnels through `handleMessage`
-   * → here → `sendToWorkerQueue`, which serializes `data.agentOptions.model`
-   * into the queue job the worker reads verbatim. Mutating the model here
-   * guarantees a disallowed/stale/sentinel model can never reach the worker,
-   * regardless of whether a deployment is (re)created.
+   * direct enqueue) funnels through `handleMessage` → here → the agent turn.
    *
    * Uses `resolveDispatchModel` so a disallowed/sentinel request is replaced
    * with the first listed ref that is non-sentinel AND
    * routable, not merely non-sentinel.
    *
    * FAILS CLOSED on a policy-lookup error: a DB/catalog blip must NEVER let a
-   * disallowed or sentinel model reach the worker. Since the warm path never
-   * re-runs createWorkerDeployment, we cannot rely on the deployment-time gate
-   * as a fallback — so when the lookup throws AND a model was requested, we DROP
-   * the model (worker resolves the agent/org default or surfaces
-   * NO_MODEL_CONFIGURED), never leaving the unvalidated requested model in place.
+   * disallowed or sentinel model reach the turn. When the lookup throws AND a
+   * model was requested, we DROP the model (the turn resolves the agent/org
+   * default or surfaces NO_MODEL_CONFIGURED), never leaving the unvalidated
+   * requested model in place.
    */
   private async enforceModelPolicyAtEnqueue(
     data: MessagePayload
@@ -644,8 +628,8 @@ export class MessageConsumer {
     // FAIL CLOSED when we cannot scope/run a policy check for a REQUESTED model:
     //  - no agentId → can't identify the agent's policy;
     //  - no catalog → the ProviderCatalogService isn't wired yet (startup, or a
-    //    persisted job drained before wiring). The warm worker would otherwise
-    //    read the unvalidated model verbatim.
+    //    persisted job drained before wiring). The turn would otherwise run the
+    //    unvalidated model.
     // In every such case we DROP the model rather than silently pass it.
     if (!data.agentId) {
       logger.warn(
@@ -701,8 +685,8 @@ export class MessageConsumer {
       }
     } catch (err) {
       // FAIL CLOSED: never leave an unvalidated requested model on the payload.
-      // The warm path won't re-gate at deployment time, so a lookup failure must
-      // drop the model rather than let a possibly-disallowed/sentinel model run.
+      // Nothing re-gates it later, so a lookup failure must drop the model
+      // rather than let a possibly-disallowed/sentinel model run.
       logger.warn(
         { agentId: data.agentId, err: getErrorMessage(err) },
         "Enqueue-time model gate: policy lookup FAILED — dropping the requested model (fail-closed)"
@@ -711,14 +695,6 @@ export class MessageConsumer {
     }
   }
 
-
-  /**
-   * Acquire a per-process lock for deployment creation. Prevents two
-   * concurrent message handlers from racing to create the same deployment.
-   * In embedded mode the gateway is single-process; an in-memory Map is
-   * the right primitive here (TTL is not needed because the lock is held
-   * for the duration of the awaited create call and released in finally).
-   */
   /** Test seam around the durable conversation-pin resolver. */
   protected resolveRuntimeSelection(
     args: Parameters<typeof resolvePinnedSelection>[0]
@@ -733,15 +709,14 @@ export class MessageConsumer {
    * MUST run before the per-run worker token is minted: a remote runtime trusts
    * only the signed claim, never the payload body. Packages are folded as well
    * as domains because `syncNetworkConfigGrants` reconciles this payload against
-   * the grant store on the warm path and derives the nix binary-cache hosts from
+   * the grant store on every dispatch and derives the nix binary-cache hosts from
    * `nixConfig.packages` — folding domains alone lets that reconcile revoke the
    * substituter hosts the contributed packages depend on.
    *
    * Infrastructure failures propagate so the queue retries the enclosing
-   * dispatch. Once the fingerprint participates in the delivery gate, a failed
-   * lookup cannot safely mean "no evidence of change."
+   * dispatch rather than running it without its packages and domains.
    */
-  protected async foldConnectorTooling(data: MessagePayload): Promise<string> {
+  protected async foldConnectorTooling(data: MessagePayload): Promise<void> {
     const contribution = await resolveAgentToolingDeclaration({
       organizationId: data.organizationId,
     });
@@ -767,7 +742,6 @@ export class MessageConsumer {
         ],
       };
     }
-    return contribution.fingerprint;
   }
 
 

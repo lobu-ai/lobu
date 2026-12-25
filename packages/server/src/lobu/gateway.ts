@@ -371,7 +371,7 @@ export async function initLobuGateway(options?: {
 		logger.info("[Lobu] Embedded worker egress proxy started");
 
 		logger.info("[Lobu] Starting embedded orchestrator");
-		orchestrator = new Orchestrator(gatewayConfig.orchestration);
+		orchestrator = new Orchestrator();
 		await orchestrator.start();
 		logger.info("[Lobu] Embedded orchestrator started");
 
@@ -400,7 +400,6 @@ export async function initLobuGateway(options?: {
 
 		coreServices = gateway.getCoreServices();
 		await orchestrator.injectCoreServices(
-			coreServices.getSecretStore(),
 			coreServices.getProviderCatalogService(),
 			coreServices.getGrantStore() ?? undefined,
 			coreServices.getAgentSettingsStore() ?? undefined,

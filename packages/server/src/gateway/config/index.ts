@@ -1,47 +1,9 @@
 #!/usr/bin/env bun
 
-import type { AgentOptions, LogLevel } from "@lobu/core";
-import {
-  DEFAULTS as CORE_DEFAULTS,
-  createLogger,
-  getOptionalBoolean,
-  getOptionalEnv,
-  getOptionalNumber,
-  getRequiredEnv,
-  TIME,
-} from "@lobu/core";
-import type { OrchestratorConfig } from "../orchestration/deployment-manager.js";
+import { createLogger, getOptionalEnv, getRequiredEnv } from "@lobu/core";
 import { normalizePublicGatewayUrl } from "../../utils/public-origin.js";
 
 const logger = createLogger("cli-config");
-const GATEWAY_DEFAULTS = {
-  HTTP_PORT: 3000,
-  PUBLIC_GATEWAY_URL: "",
-  QUEUE_DIRECT_MESSAGE: "direct_message",
-  QUEUE_MESSAGE_QUEUE: "message_queue",
-  // Leave enough of the default turn-liveness budget (`turnDefaultDeadlineMs`)
-  // for the worst-case warm path: a stale-worker check, two fresh starts,
-  // teardown, and backoff.
-  WORKER_STARTUP_TIMEOUT_SECONDS: 10,
-  WORKER_IDLE_CLEANUP_MINUTES: 60,
-  MAX_WORKER_DEPLOYMENTS: 100,
-  WORKER_STALE_TIMEOUT_MINUTES: 10,
-  CLEANUP_INITIAL_DELAY_MS: TIME.FIVE_SECONDS_MS,
-  CLEANUP_INTERVAL_MS: 60000,
-  CLEANUP_VERY_OLD_DAYS: 7,
-  LOBU_DEV_PROJECT_PATH: "/app",
-  LOG_LEVEL: "INFO" as const,
-  EMBEDDED_MAX_CONCURRENT_SESSIONS: 100,
-  EMBEDDED_MAX_MEMORY_PER_SESSION_MB: 256,
-  EMBEDDED_BASH_MAX_COMMAND_COUNT: 50_000,
-  EMBEDDED_BASH_MAX_LOOP_ITERATIONS: 50_000,
-  EMBEDDED_BASH_MAX_CALL_DEPTH: 50,
-} as const;
-
-const DEFAULTS = {
-  ...CORE_DEFAULTS,
-  ...GATEWAY_DEFAULTS,
-} as const;
 
 /** Recursively makes all properties optional */
 type DeepPartial<T> = {
@@ -81,21 +43,9 @@ export interface AgentConfig {
  */
 export interface GatewayConfig {
   agents?: AgentConfig[];
-  agentDefaults: Partial<AgentOptions>;
-  sessionTimeoutMinutes: number;
-  logLevel: LogLevel;
-  queues: {
-    directMessage: string;
-    messageQueue: string;
-    retryLimit: number;
-    retryDelay: number;
-    expireInHours: number;
-  };
   anthropicProxy: {
-    enabled: boolean;
     anthropicBaseUrl?: string;
   };
-  orchestration: OrchestratorConfig;
   mcp: {
     publicGatewayUrl: string;
   };
@@ -183,119 +133,14 @@ export function buildGatewayConfig(
   // the runtime trust the env.
   getRequiredEnv("DATABASE_URL");
 
-  const defaultMemoryFlushEnabled = getOptionalBoolean(
-    "AGENT_DEFAULT_MEMORY_FLUSH_ENABLED",
-    true
-  );
-  const defaultMemoryFlushSoftThresholdTokens = getOptionalNumber(
-    "AGENT_DEFAULT_MEMORY_FLUSH_SOFT_THRESHOLD_TOKENS",
-    4000
-  );
-  const defaultMemoryFlushSystemPrompt = getOptionalEnv(
-    "AGENT_DEFAULT_MEMORY_FLUSH_SYSTEM_PROMPT",
-    "Session nearing compaction. Store durable memories now."
-  );
-  const defaultMemoryFlushPrompt = getOptionalEnv(
-    "AGENT_DEFAULT_MEMORY_FLUSH_PROMPT",
-    "Write any lasting notes to memory using available memory tools. Reply with NO_REPLY if nothing to store."
-  );
-  const publicGatewayUrlRaw = getOptionalEnv(
-    "PUBLIC_GATEWAY_URL",
-    DEFAULTS.PUBLIC_GATEWAY_URL
-  );
+  const publicGatewayUrlRaw = getOptionalEnv("PUBLIC_GATEWAY_URL", "");
   const publicGatewayUrl = publicGatewayUrlRaw
     ? normalizePublicGatewayUrl(publicGatewayUrlRaw)
     : "";
   const config: GatewayConfig = {
-    agentDefaults: {
-      runtime: process.env.AGENT_RUNTIME || process.env.AGENT_DEFAULT_RUNTIME,
-      model: process.env.AGENT_DEFAULT_MODEL,
-      timeoutMinutes: process.env.TIMEOUT_MINUTES
-        ? Number(process.env.TIMEOUT_MINUTES)
-        : undefined,
-      compaction: {
-        memoryFlush: {
-          enabled: defaultMemoryFlushEnabled,
-          softThresholdTokens: defaultMemoryFlushSoftThresholdTokens,
-          systemPrompt: defaultMemoryFlushSystemPrompt,
-          prompt: defaultMemoryFlushPrompt,
-        },
-      },
-    },
-    sessionTimeoutMinutes: getOptionalNumber(
-      "SESSION_TIMEOUT_MINUTES",
-      DEFAULTS.SESSION_TIMEOUT_MINUTES
-    ),
-    logLevel: (process.env.LOG_LEVEL as LogLevel) || DEFAULTS.LOG_LEVEL,
-    queues: {
-      directMessage: getOptionalEnv(
-        "QUEUE_DIRECT_MESSAGE",
-        DEFAULTS.QUEUE_DIRECT_MESSAGE
-      ),
-      messageQueue: getOptionalEnv(
-        "QUEUE_MESSAGE_QUEUE",
-        DEFAULTS.QUEUE_MESSAGE_QUEUE
-      ),
-      retryLimit: getOptionalNumber(
-        "QUEUE_RETRY_LIMIT",
-        DEFAULTS.QUEUE_RETRY_LIMIT
-      ),
-      retryDelay: getOptionalNumber(
-        "QUEUE_RETRY_DELAY",
-        DEFAULTS.QUEUE_RETRY_DELAY_SECONDS
-      ),
-      expireInHours: getOptionalNumber(
-        "QUEUE_EXPIRE_HOURS",
-        DEFAULTS.QUEUE_EXPIRE_HOURS
-      ),
-    },
     anthropicProxy: {
-      enabled: true,
       anthropicBaseUrl:
         process.env.SECRET_PROXY_UPSTREAM_URL || process.env.ANTHROPIC_BASE_URL,
-    },
-    orchestration: {
-      queues: {
-        retryLimit: getOptionalNumber(
-          "QUEUE_RETRY_LIMIT",
-          DEFAULTS.QUEUE_RETRY_LIMIT
-        ),
-        retryDelay: getOptionalNumber(
-          "QUEUE_RETRY_DELAY",
-          DEFAULTS.QUEUE_RETRY_DELAY_SECONDS
-        ),
-        expireInSeconds:
-          getOptionalNumber("QUEUE_EXPIRE_HOURS", DEFAULTS.QUEUE_EXPIRE_HOURS) *
-          TIME.HOUR_SECONDS,
-      },
-      worker: {
-        startupTimeoutSeconds: getOptionalNumber(
-          "WORKER_STARTUP_TIMEOUT_SECONDS",
-          DEFAULTS.WORKER_STARTUP_TIMEOUT_SECONDS
-        ),
-        idleCleanupMinutes: getOptionalNumber(
-          "WORKER_IDLE_CLEANUP_MINUTES",
-          DEFAULTS.WORKER_IDLE_CLEANUP_MINUTES
-        ),
-        maxDeployments: getOptionalNumber(
-          "MAX_WORKER_DEPLOYMENTS",
-          DEFAULTS.MAX_WORKER_DEPLOYMENTS
-        ),
-      },
-      cleanup: {
-        initialDelayMs: getOptionalNumber(
-          "CLEANUP_INITIAL_DELAY_MS",
-          DEFAULTS.CLEANUP_INITIAL_DELAY_MS
-        ),
-        intervalMs: getOptionalNumber(
-          "CLEANUP_INTERVAL_MS",
-          DEFAULTS.CLEANUP_INTERVAL_MS
-        ),
-        veryOldDays: getOptionalNumber(
-          "CLEANUP_VERY_OLD_DAYS",
-          DEFAULTS.CLEANUP_VERY_OLD_DAYS
-        ),
-      },
     },
     mcp: {
       publicGatewayUrl,

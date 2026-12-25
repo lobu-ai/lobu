@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import { OrchestratorError } from "@lobu/core";
-import { nixPackageAttrRef } from "../../gateway/orchestration/deployment-manager";
+import { nixPackageAttrRef } from "@lobu/connector-sdk/nix-package";
+
+const INVALID = "Invalid nix package name";
 
 describe("nixPackageAttrRef", () => {
   it("accepts plain leaf package names", () => {
@@ -26,40 +27,32 @@ describe("nixPackageAttrRef", () => {
   });
 
   it("rejects Nix-expression injection via shell metacharacters", () => {
-    expect(() => nixPackageAttrRef("pkgs.x; touch /tmp/pwn")).toThrow(
-      OrchestratorError
-    );
-    expect(() => nixPackageAttrRef("pkgs;builtins.exec")).toThrow(
-      OrchestratorError
-    );
-    expect(() => nixPackageAttrRef("foo_bar;builtins.exec")).toThrow(
-      OrchestratorError
-    );
+    expect(() => nixPackageAttrRef("pkgs.x; touch /tmp/pwn")).toThrow(INVALID);
+    expect(() => nixPackageAttrRef("pkgs;builtins.exec")).toThrow(INVALID);
+    expect(() => nixPackageAttrRef("foo_bar;builtins.exec")).toThrow(INVALID);
   });
 
   it("rejects boolean/operator expressions", () => {
-    expect(() => nixPackageAttrRef("a && b")).toThrow(OrchestratorError);
+    expect(() => nixPackageAttrRef("a && b")).toThrow(INVALID);
   });
 
   it("rejects import expressions", () => {
-    expect(() => nixPackageAttrRef("import ./evil.nix")).toThrow(
-      OrchestratorError
-    );
+    expect(() => nixPackageAttrRef("import ./evil.nix")).toThrow(INVALID);
   });
 
   it("rejects dotted attr paths outside the known namespace allowlist", () => {
-    expect(() => nixPackageAttrRef("pkgs.fetchurl")).toThrow(OrchestratorError);
-    expect(() => nixPackageAttrRef("builtins.exec")).toThrow(OrchestratorError);
+    expect(() => nixPackageAttrRef("pkgs.fetchurl")).toThrow(INVALID);
+    expect(() => nixPackageAttrRef("builtins.exec")).toThrow(INVALID);
   });
 
   it("rejects nested attr paths even within a known namespace", () => {
     expect(() =>
       nixPackageAttrRef("python3Packages.foo.bar")
-    ).toThrow(OrchestratorError);
+    ).toThrow(INVALID);
   });
 
   it("rejects empty and uppercase-only leaf names", () => {
-    expect(() => nixPackageAttrRef("")).toThrow(OrchestratorError);
-    expect(() => nixPackageAttrRef("RipGrep")).toThrow(OrchestratorError);
+    expect(() => nixPackageAttrRef("")).toThrow(INVALID);
+    expect(() => nixPackageAttrRef("RipGrep")).toThrow(INVALID);
   });
 });

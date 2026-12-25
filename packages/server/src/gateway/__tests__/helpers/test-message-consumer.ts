@@ -26,9 +26,7 @@ export class TestMessageConsumer extends MessageConsumer {
   }
 
   /** No connector tooling contribution — fake-based tests never need one. */
-  protected async foldConnectorTooling(_data: MessagePayload): Promise<string> {
-    return "";
-  }
+  protected async foldConnectorTooling(_data: MessagePayload): Promise<void> {}
 
   /** No sandbox pin — individual pin tests override this with their outcome. */
   protected async resolveRuntimeSelection(): Promise<AgentRuntimeSelection> {

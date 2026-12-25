@@ -3,7 +3,7 @@
  *
  * The resolver suite proves what the DB rows resolve to; this proves the
  * CONSUMER actually folds it into the payload, and that the fold happens before
- * the per-run worker token is minted. A remote runtime trusts only the signed
+ * the turn's worker token is minted. A remote runtime trusts only the signed
  * claim, so a contribution that lands after the mint reaches the sandbox as
  * nothing at all — and no resolver-level assertion can see that.
  */
@@ -11,15 +11,9 @@
 import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { type MessagePayload, verifyWorkerToken } from "@lobu/core";
 import { getDb } from "../../db/client.js";
-import {
-  buildRunJobToken,
-  MessageConsumer,
-} from "../orchestration/message-consumer.js";
-import {
-  DeploymentManager,
-  type DeploymentInfo,
-  type OrchestratorConfig,
-} from "../orchestration/deployment-manager.js";
+import { mintTurnToken } from "../orchestration/agent-turn-producer.js";
+import { MessageConsumer } from "../orchestration/message-consumer.js";
+import { DeploymentManager } from "../orchestration/deployment-manager.js";
 import type { IMessageQueue } from "../infrastructure/queue/index.js";
 import {
   ensureDbForGatewayTests,
@@ -30,40 +24,16 @@ import {
 const ORG = "test-org";
 const AGENT = "agent-1";
 
-const CONFIG: OrchestratorConfig = {
-  queues: { retryLimit: 3, retryDelay: 5, expireInSeconds: 300 },
-  worker: { idleCleanupMinutes: 60, maxDeployments: 10 },
-  cleanup: { initialDelayMs: 5000, intervalMs: 60000, veryOldDays: 7 },
-};
-
-class NoopManager extends DeploymentManager {
-  async listDeployments(): Promise<DeploymentInfo[]> {
-    return [];
-  }
-  protected async spawnDeployment(): Promise<void> {}
-  async scaleDeployment(): Promise<void> {}
-  async deleteDeployment(): Promise<void> {}
-  async updateDeploymentActivity(): Promise<void> {}
-  async validateWorkerImage(): Promise<void> {}
-  protected getDispatcherHost(): string {
-    return "localhost";
-  }
-}
-
 /** Exposes the protected fold. */
 class TestConsumer extends MessageConsumer {
-  fold(data: MessagePayload): Promise<string> {
-    return (
-      this as unknown as {
-        foldConnectorTooling(d: MessagePayload): Promise<string>;
-      }
-    ).foldConnectorTooling(data);
+  fold(data: MessagePayload): Promise<void> {
+    return this.foldConnectorTooling(data);
   }
 }
 
 function buildConsumer(): TestConsumer {
   return new TestConsumer(
-    new NoopManager(CONFIG),
+    new DeploymentManager(),
     {} as unknown as IMessageQueue,
     async () => {}
   );
@@ -145,32 +115,17 @@ describe("connector tooling on the enqueue path", () => {
     expect(data.networkConfig?.allowedDomains).toContain("api.github.com");
   });
 
-  test("INVARIANT: contributed domains reach the SIGNED per-run token", async () => {
+  test("INVARIANT: contributed domains reach the SIGNED turn token", async () => {
     // The remote runtime route reads the allowlist from the verified token and
     // never from the request body, so a fold that landed after the mint would
     // leave a remote sandbox with no egress — invisible to any assertion on the
-    // payload alone. Mints the token the same way handleMessage does, AFTER the
+    // payload alone. Mints the token the way the turn producer does, AFTER the
     // fold, and reads it back through verification.
     await seedGitHubTooling();
     const data = payload();
 
     await buildConsumer().fold(data);
-    const token = buildRunJobToken({
-      userId: data.userId,
-      conversationId: data.conversationId,
-      deploymentName: "deploy-1",
-      channelId: data.channelId,
-      teamId: data.teamId,
-      agentId: data.agentId,
-      organizationId: data.organizationId,
-      platform: data.platform,
-      platformMetadata: data.platformMetadata,
-      // handleMessage mints with the id of the run row it just created; the
-      // fold under test does not touch either claim.
-      runId: 1,
-      messageId: data.messageId,
-      allowedDomains: data.networkConfig?.allowedDomains,
-    });
+    const token = await mintTurnToken(data, 1);
 
     const claims = verifyWorkerToken(token);
     expect(claims?.allowedDomains).toEqual(
@@ -187,7 +142,7 @@ describe("connector tooling on the enqueue path", () => {
     expect(data.networkConfig).toBeUndefined();
   });
 
-  test("a resolution failure propagates so durable tooling state is not guessed", async () => {
+  test("a resolution failure propagates so the turn never runs without its tooling", async () => {
     await seedGitHubTooling();
     const data = payload({
       organizationId: undefined as unknown as string,

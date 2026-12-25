@@ -487,22 +487,10 @@ describe('MessageConsumer — wired input guardrail', () => {
       isHealthy: () => true,
     };
 
-    // Stub deployment manager — happy-path branches need it for
-    // listDeployments / scaleDeployment / etc, but the trip path
-    // short-circuits before any of those are called.
-    const fakeDeployments: DeploymentManager = {
-      listDeployments: async () => [],
-      scaleDeployment: async () => {},
-      updateDeploymentActivity: async () => {},
-      createWorkerDeployment: async () => {},
+    // Stub deployment manager — the trip path short-circuits before the
+    // grant sync is called.
+    const fakeDeployments = {
       syncNetworkConfigGrants: async () => {},
-      deleteDeployment: async () => {},
-      validateWorkerImage: async () => {},
-      setSecretStore: () => {},
-      setGrantStore: () => {},
-      setProviderCatalogService: () => {},
-      setProviderModules: () => {},
-      reconcileDeployments: async () => {},
     } as unknown as DeploymentManager;
 
     const consumer = new TestableMessageConsumer(fakeDeployments);
@@ -576,9 +564,7 @@ describe('MessageConsumer — wired input guardrail', () => {
       }),
       isHealthy: () => true,
     };
-    const fakeDeployments = {
-      listDeployments: async () => [],
-    } as unknown as DeploymentManager;
+    const fakeDeployments = {} as unknown as DeploymentManager;
 
     const consumer = new TestableMessageConsumer(fakeDeployments);
     (consumer as any).queue = fakeQueue;
@@ -648,18 +634,7 @@ describe('MessageConsumer — wired input guardrail', () => {
       isHealthy: () => true,
     };
     const fakeDeployments = {
-      listDeployments: async () => [],
-      scaleDeployment: async () => {},
-      updateDeploymentActivity: async () => {},
-      createWorkerDeployment: async () => {},
       syncNetworkConfigGrants: async () => {},
-      deleteDeployment: async () => {},
-      validateWorkerImage: async () => {},
-      setSecretStore: () => {},
-      setGrantStore: () => {},
-      setProviderCatalogService: () => {},
-      setProviderModules: () => {},
-      reconcileDeployments: async () => {},
     } as unknown as DeploymentManager;
 
     const consumer = new TestableMessageConsumer(fakeDeployments);
