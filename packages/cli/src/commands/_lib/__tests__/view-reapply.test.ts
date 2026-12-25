@@ -157,7 +157,7 @@ describe("startViewReapply", () => {
       await sleep(100);
       text = "B";
       writeFileSync(file, "B");
-      // Let the watcher report B first, so a follow-up is due when we close.
+      // Let the file change to B arrive first, so a follow-up is due when we close.
       await sleep(50);
       loop.close();
       // Past B's would-be timer, A's completion, and another full debounce:

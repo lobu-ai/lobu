@@ -116,7 +116,7 @@ describe("lobu connect plans", () => {
     const home = mkdtempSync(join(tmpdir(), "lobu-connect-claude-"));
     const stored = join(home, "url");
     const log = join(home, "calls");
-    // Same behaviour as the real CLI: `mcp add` refuses a name it already has.
+    // Like the real CLI: `mcp add` refuses a name it already has.
     writeFileSync(
       join(home, "claude"),
       `#!/bin/sh
