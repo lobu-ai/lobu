@@ -750,6 +750,22 @@ describe('entity schema CRUD', () => {
       expect(await isSymmetric('rename-target')).toBe(true);
       await owner.entity_schema.deleteRelType({ slug: 'rename-target' });
     });
+
+    it('records a purpose change in the audit event', async () => {
+      await owner.entity_schema.createRelType({ slug: 'purpose-target', name: 'purpose-target' });
+      await owner.entity_schema.manage({
+        schema_type: 'relationship_type',
+        action: 'update',
+        slug: 'purpose-target',
+        purpose: 'identity',
+      });
+      const [audit] = await getTestDb()`
+        SELECT metadata FROM events
+        WHERE metadata->>'resource_kind' = 'relationship-type' AND metadata->>'resource_id' = 'purpose-target'
+        ORDER BY id DESC LIMIT 1`;
+      expect(audit.metadata).toMatchObject({ op: 'updated', changed_fields: ['purpose'] });
+      await owner.entity_schema.deleteRelType({ slug: 'purpose-target' });
+    });
   });
 
   describe('access control', () => {

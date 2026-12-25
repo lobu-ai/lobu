@@ -2117,6 +2117,7 @@ async function rtHandleUpdate(
   `;
 
   const rtChangedFields = [
+    ...(args.purpose !== undefined ? ['purpose'] : []),
     ...(args.name !== undefined ? ['name'] : []),
     ...(args.description !== undefined ? ['description'] : []),
     ...(args.metadata_schema !== undefined ? ['metadata_schema'] : []),
