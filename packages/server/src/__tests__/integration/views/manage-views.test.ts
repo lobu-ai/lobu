@@ -15,7 +15,7 @@ import { contentHash } from "@lobu/core/contracts/tools/view-content-hash";
 import { executeTool, type AuthContext } from "../../../tools/execute";
 import { ToolUserError } from "../../../utils/errors";
 import { compileView, setView as storeView, getView, viewRuntimeScript } from "../../../views/views";
-import { VALIDATION_TIMEOUT_MS } from "../../../views/validation-contract";
+import { VALIDATION_TIMEOUT_MS, type ValidationRequest } from "../../../views/validation-contract";
 import { initWorkspaceProvider } from "../../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import { viewModule } from "./view-module";
@@ -217,13 +217,22 @@ export default function Board() {
     TEST_ENV.VIEW_VALIDATOR_URL = `http://127.0.0.1:${(runner.address() as {port:number}).port}`;
     const map = { key: 'map', attach: [{ workspace: true }], actions: {}, resources: ['https://tiles.example.com'] };
     try {
-      // Two saves validating at once share the single-flight runner: the
-      // second waits its turn instead of failing as "runner unavailable".
-      const [declared, concurrent] = await Promise.all([
-        setView('export default function Map() { return <img alt="tile" src="https://tiles.example.com/0/0/0.png" />; }', map),
-        setView(REACT_SOURCE, { key: 'concurrent', attach: [{ workspace: true }], actions: {} }),
+      // Two validations at once share the single-flight runner: the second
+      // waits its turn instead of failing as "runner unavailable".
+      const request: ValidationRequest = {
+        artifact: { html: '<div id="root"></div><script>parent.postMessage({jsonrpc:"2.0",method:"ui/notifications/initialized"},"*")</script>', runtime: '', assets: {} },
+        scenarios: [{ theme: 'light', displayMode: 'inline', queryState: 'empty', scope: {}, params: {} }],
+        resources: [],
+      };
+      const validate = async () => {
+        const response = await fetch(new URL('/validate', TEST_ENV.VIEW_VALIDATOR_URL), { method: 'POST', body: JSON.stringify(request) });
+        return { status: response.status, ...(await response.json()) };
+      };
+      expect(await Promise.all([validate(), validate()])).toEqual([
+        expect.objectContaining({ status: 200, passed: true }),
+        expect.objectContaining({ status: 200, passed: true }),
       ]);
-      expect(concurrent.view.key).toBe('concurrent');
+      const declared = await setView('export default function Map() { return <img alt="tile" src="https://tiles.example.com/0/0/0.png" />; }', map);
       expect(declared.view.resources).toEqual(['https://tiles.example.com']);
       const before = await getView(orgId, 'map');
       await expect(setView('export default function Map() { return <img alt="tile" src="https://elsewhere.example.org/0/0/0.png" />; }', map))
