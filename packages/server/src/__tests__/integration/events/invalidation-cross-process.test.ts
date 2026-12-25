@@ -238,14 +238,16 @@ describe("cross-replica content invalidation", () => {
 		try {
 			const before = stream.frames.length;
 			// Kill this process's LISTEN backend: NOTIFYs sent before it
-			// re-subscribes are lost, so clients must re-read durable state.
-			await getTestDb()`
+			// re-subscribes are lost, so clients must re-read durable state. Every
+			// channel shares it, so its last statement may be another's UNLISTEN.
+			const killed = await getTestDb()`
 				SELECT pg_terminate_backend(pid)
 				FROM pg_stat_activity
 				WHERE datname = current_database()
 				  AND pid <> pg_backend_pid()
-				  AND query ILIKE 'listen%'
+				  AND query ~* '^(un)?listen'
 			`;
+			expect(killed.length).toBeGreaterThan(0);
 			const resync = await stream.waitFor((frame) => frame.startsWith("event: connected"), 10_000, before);
 			expect(resync).not.toBeNull();
 

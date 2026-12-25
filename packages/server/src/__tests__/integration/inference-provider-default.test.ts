@@ -355,10 +355,15 @@ describe('inference provider org default', () => {
     const org = await newOrg();
     await create(org.id, 'openai', 'gpt-4o-mini');
     await signInWithModel(org.id, 'claude');
-    // Simulate a row written before the oauth rule existed.
+    // Simulate a row written before the oauth rule existed. Two statements: the
+    // unique index allows one default at every step, not only at the end.
     await getDb()`
-      UPDATE inference_providers SET is_default = (slug = 'claude')
+      UPDATE inference_providers SET is_default = false
       WHERE organization_id = ${org.id}
+    `;
+    await getDb()`
+      UPDATE inference_providers SET is_default = true
+      WHERE organization_id = ${org.id} AND slug = 'claude'
     `;
     expect(await defaultSlug(org.id)).toBe('claude');
 
