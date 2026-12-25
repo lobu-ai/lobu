@@ -8,6 +8,13 @@
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { cleanupTestDatabase, getTestDb } from "../../../__tests__/setup/test-db";
+import {
+  addUserToOrganization,
+  createTestOrganization,
+  createTestSession,
+  createTestUser,
+} from "../../../__tests__/setup/test-fixtures";
+import { post } from "../../../__tests__/setup/test-helpers";
 import { readSandboxSecret, writeSandboxSecret } from "../provider-secrets";
 import { createSandbox, deleteSandbox } from "../sandbox-store";
 
@@ -79,6 +86,39 @@ describe("deleteSandbox credential sweep", () => {
     expect(await readSandboxSecret(b.id, "token", ORG)).toBe(
       "vercel-token-bbbb"
     );
+  });
+
+  it("leaves nothing behind when storing the credential fails during create", async () => {
+    const db = getTestDb();
+    const org = await createTestOrganization({ name: "Sandbox create" });
+    const user = await createTestUser();
+    await addUserToOrganization(user.id, org.id, "owner");
+    const { cookieHeader } = await createTestSession(user.id);
+    const create = () =>
+      post(`/api/${org.slug}/sandboxes`, {
+        body: {
+          name: "vercel-prod",
+          provider_kind: "vercel",
+          credential: { token: "tok", teamId: "team", projectId: "project" },
+        },
+        cookie: cookieHeader,
+      });
+    const stored = async () => ({
+      sandboxes: (await db`SELECT id FROM sandboxes WHERE organization_id = ${org.id}`).length,
+      secrets: (await db`SELECT name FROM agent_secrets WHERE organization_id = ${org.id}`).length,
+    });
+
+    // The last field fails after the row and the first two fields are written.
+    await db`ALTER TABLE agent_secrets ADD CONSTRAINT refuse_project_id CHECK (name NOT LIKE '%:projectId')`;
+    try {
+      expect((await create()).status).toBe(500);
+    } finally {
+      await db`ALTER TABLE agent_secrets DROP CONSTRAINT refuse_project_id`;
+    }
+    expect(await stored()).toEqual({ sandboxes: 0, secrets: 0 });
+
+    expect((await create()).status).toBe(201);
+    expect(await stored()).toEqual({ sandboxes: 1, secrets: 3 });
   });
 
   it("succeeds for a sandbox that was never credentialed", async () => {
