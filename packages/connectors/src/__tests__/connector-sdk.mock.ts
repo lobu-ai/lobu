@@ -6,24 +6,10 @@
 // single source for that superset — `mock.module('@lobu/connector-sdk',
 // connectorSdkMock)` in each test file.
 //
-// The SDK pulls in playwright; stubbing lets the pure connector logic be
-// imported without the browser stack. The runtime-only symbols throw if a
-// test actually reaches them; extensionDomScrape and the paginateBy* generators
-// are faithfully re-implemented so connectors that delegate their sync loops
-// exercise the real paging semantics (the real helpers have their own tests in
-// packages/connector-sdk). Those stay inline for historical reasons only —
-// neither build copier runs this file.
-
-// The file OUTPUT helpers are imported rather than re-implemented: a hand-copy
-// that drifted would let a connector pass its tests while manufacturing a
-// U+FFFD in prod. `file-output.ts` and `file-input.ts` import nothing, so they
-// drag in none of the browser stack.
-import * as fileInput from '../../../connector-sdk/src/file-input.js';
-import * as fileOutput from '../../../connector-sdk/src/file-output.js';
-import { requireBrowser } from '../../../connector-sdk/src/browser-requirement.js';
-import * as browserHandoffBanner from '../../../connector-sdk/src/browser-handoff-banner.js';
-import * as browserSourceRead from '../../../connector-sdk/src/browser-source-read.js';
-import { IDENTITY } from '../../../connector-sdk/src/identity-namespaces.js';
+// It is the real SDK with only its transports replaced: HTTP (no retries), the
+// extension scrapers and `sleep`. Everything else is the shipped code, so a
+// connector test cannot pass against a copy that drifted.
+import * as realSdk from '../../../connector-sdk/src/index.js';
 
 interface DomScrapeOpts {
   dispatcher: {
@@ -36,38 +22,6 @@ interface DomScrapeOpts {
   allowedOrigins: string[];
   persistent?: boolean;
   focus?: boolean;
-}
-
-// Faithful copies of the SDK's pure pagination generators (no browser stack).
-// Kept byte-for-byte in step with packages/connector-sdk/src/pagination.ts.
-async function* paginateByCursor<T, C = string>(
-  fetchPage: (cursor: C | null) => Promise<{ items: T[]; nextCursor: C | null | undefined }>,
-  options: { maxPages?: number; initialCursor?: C | null; delayMs?: number } = {}
-): AsyncGenerator<T[], void, void> {
-  const maxPages = options.maxPages ?? Number.POSITIVE_INFINITY;
-  let cursor: C | null = options.initialCursor ?? null;
-  for (let page = 0; page < maxPages; page++) {
-    if (page > 0 && options.delayMs) await new Promise((r) => setTimeout(r, options.delayMs));
-    const { items, nextCursor } = await fetchPage(cursor);
-    yield items;
-    if (nextCursor === null || nextCursor === undefined) return;
-    cursor = nextCursor;
-  }
-}
-
-async function* paginateByOffset<T>(
-  fetchPage: (offset: number, pageSize: number) => Promise<{ items: T[]; hasMore: boolean }>,
-  options: { pageSize: number; maxPages?: number; startOffset?: number; delayMs?: number }
-): AsyncGenerator<T[], void, void> {
-  const maxPages = options.maxPages ?? Number.POSITIVE_INFINITY;
-  let offset = options.startOffset ?? 0;
-  for (let page = 0; page < maxPages; page++) {
-    if (page > 0 && options.delayMs) await new Promise((r) => setTimeout(r, options.delayMs));
-    const { items, hasMore } = await fetchPage(offset, options.pageSize);
-    yield items;
-    if (!hasMore) return;
-    offset += options.pageSize;
-  }
 }
 
 export class HttpStatusError extends Error {
@@ -148,49 +102,6 @@ export function httpClientFromRaw(raw: RawFetch, errorPrefix = 'HTTP') {
 }
 
 export function connectorSdkMock() {
-  const notUsed = (name: string) => () => {
-    throw new Error(`${name} is not used in connector unit tests`);
-  };
-  class ConnectorRuntime {
-    definition!: {
-      key: string;
-      feeds?: Record<
-        string,
-        {
-          sync?: (ctx: unknown) => Promise<unknown>;
-          read?: (ctx: unknown) => Promise<unknown>;
-          observe?: (ctx: unknown) => Promise<void>;
-        }
-      >;
-    };
-
-    async sync(ctx: { feedKey: string }): Promise<unknown> {
-      const handler = this.definition.feeds?.[ctx.feedKey]?.sync;
-      if (!handler) {
-        throw new Error(
-          `${this.definition.key} feed '${ctx.feedKey}' does not support sync`,
-        );
-      }
-      return handler(ctx);
-    }
-
-    async observe(ctx: { feedKey: string }): Promise<void> {
-      const handler = this.definition.feeds?.[ctx.feedKey]?.observe;
-      if (!handler) throw new Error("Feed has no listener setup");
-      await handler(ctx);
-    }
-
-    async read(ctx: { feedKey: string }): Promise<unknown> {
-      const handler = this.definition.feeds?.[ctx.feedKey]?.read;
-      if (!handler) {
-        throw new Error(
-          `${this.definition.key} feed '${ctx.feedKey}' does not support source reads`,
-        );
-      }
-      return handler(ctx);
-    }
-  }
-  class IntegrationConnector extends ConnectorRuntime {}
   // Connectors create their HTTP client as a class field at construction, so a
   // throwing stub would break `new XConnector()`. Every method is a faithful
   // minimal implementation over global fetch (see httpClientFromRaw), so tests
@@ -211,16 +122,7 @@ export function connectorSdkMock() {
     }, options.errorPrefix);
 
   return {
-    requireBrowser,
-    ...fileInput,
-    ...fileOutput,
-    ...browserHandoffBanner,
-    ...browserSourceRead,
-    // Real generic identity namespaces: connectors read them at module load.
-    IDENTITY,
-    // Sole platform entity-type slug for ACL-gated resources. Must stay in step
-    // with ACL_RESOURCE_TYPE_SLUG in packages/connector-sdk/src/acl-source.ts.
-    ACL_RESOURCE_TYPE_SLUG: '$resource',
+    ...realSdk,
     HttpStatusError,
     extensionNetworkSync: async (opts: {
       dispatcher: {
@@ -308,20 +210,7 @@ export function connectorSdkMock() {
       };
     },
     createHttpClient,
-    // Faithful copy of connector-sdk checkpoint/timestamp-watermark.ts — must
-    // honor the checkpoint arg; a passthrough stub leaks via Bun's global mock
-    // registry and breaks the SDK's timestamp-watermark.test when connector tests run first.
-    filterByCheckpoint: <T extends { occurred_at: Date }>(
-      events: T[],
-      checkpoint: Record<string, unknown> | null
-    ): T[] => {
-      const lastTimestamp = checkpoint?.last_timestamp as string | undefined;
-      if (!lastTimestamp) return events;
-      const cutoff = new Date(lastTimestamp);
-      return events.filter((e) => e.occurred_at >= cutoff);
-    },
     sleep: async () => {},
-    validatePublicUrl: (url: string) => url,
     // Mirrors the missing-credential throw of connector-sdk/src/http-client.ts
     // `requireBearerClient` — connector tests assert this message, so the label
     // fallback order must stay in step. On the success path it hands back the
@@ -336,15 +225,6 @@ export function connectorSdkMock() {
         throw new Error(`${label} requires OAuth authentication.`);
       }
       return createHttpClient();
-    },
-    paginateByCursor,
-    paginateByOffset,
-    ConnectorRuntime,
-    IntegrationConnector,
-    calculateEngagementScore: () => 0,
-    SubscriptionCandidateSchema: {
-      type: 'object',
-      properties: {},
     },
     extensionDomScrape: async (opts: DomScrapeOpts) => {
       const observation = await opts.dispatcher.dispatch('navigate', {

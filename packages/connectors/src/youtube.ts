@@ -641,9 +641,9 @@ export default class YouTubeConnector extends ConnectorRuntime {
     }
   }
 
-  private resolveAuth(ctx: SyncContext): YouTubeAuth {
+  private resolveAuth(ctx: Pick<ActionContext, 'credentials' | 'config'>): YouTubeAuth {
     const accessToken = ctx.credentials?.accessToken as string | undefined;
-    const apiKey = (ctx.config.YOUTUBE_API_KEY as string) || undefined;
+    const apiKey = (ctx.config?.YOUTUBE_API_KEY as string) || undefined;
     if (!accessToken && !apiKey) {
       throw new Error('YouTube requires either OAuth (Google) or a YOUTUBE_API_KEY.');
     }
@@ -665,7 +665,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
 
   async execute(ctx: ActionContext): Promise<ActionResult> {
     try {
-      const auth = this.resolveAuthFromAction(ctx);
+      const auth = this.resolveAuth(ctx);
       switch (ctx.actionKey) {
         case 'search':
           return await this.actionSearchPublic(auth, ctx.input);
@@ -689,15 +689,6 @@ export default class YouTubeConnector extends ConnectorRuntime {
         error: error instanceof Error ? error.message : String(error),
       };
     }
-  }
-
-  private resolveAuthFromAction(ctx: ActionContext): YouTubeAuth {
-    const accessToken = ctx.credentials?.accessToken as string | undefined;
-    const apiKey = (ctx.config?.YOUTUBE_API_KEY as string) || undefined;
-    if (!accessToken && !apiKey) {
-      throw new Error('YouTube requires either OAuth (Google) or a YOUTUBE_API_KEY.');
-    }
-    return { accessToken, apiKey };
   }
 
   private async actionSearchPublic(
@@ -762,20 +753,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
     this.requireOAuth(auth, 'list_playlists');
     const maxResults = Math.min(Math.max((input.max_results as number) ?? 25, 1), 100);
     const playlists: PlaylistSummary[] = [];
-    const pages = paginateByCursor<YouTubePlaylist, string>(
-      async (cursor) => {
-        const params = new URLSearchParams({
-          part: 'snippet,contentDetails',
-          mine: 'true',
-          maxResults: '50',
-        });
-        if (cursor) params.set('pageToken', cursor);
-        const response = await this.apiGet(`${this.BASE_URL}/playlists?${params.toString()}`, auth);
-        const data = (await response.json()) as YouTubePlaylistResponse;
-        return { items: data.items ?? [], nextCursor: data.nextPageToken };
-      },
-      { maxPages: this.MAX_PAGES, delayMs: this.RATE_LIMIT_MS }
-    );
+    const pages = this.playlistPages(auth);
     for await (const batch of pages) {
       for (const playlist of batch) {
         if (playlists.length >= maxResults) break;
@@ -842,20 +820,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
     const events: EventEnvelope[] = [];
     let collectedPlaylists = 0;
 
-    const playlistPages = paginateByCursor<YouTubePlaylist, string>(
-      async (cursor) => {
-        const params = new URLSearchParams({
-          part: 'snippet,contentDetails',
-          mine: 'true',
-          maxResults: '50',
-        });
-        if (cursor) params.set('pageToken', cursor);
-        const response = await this.apiGet(`${this.BASE_URL}/playlists?${params.toString()}`, auth);
-        const data = (await response.json()) as YouTubePlaylistResponse;
-        return { items: data.items ?? [], nextCursor: data.nextPageToken };
-      },
-      { maxPages: this.MAX_PAGES, delayMs: this.RATE_LIMIT_MS }
-    );
+    const playlistPages = this.playlistPages(auth);
 
     for await (const playlists of playlistPages) {
       for (const playlist of playlists) {
@@ -1177,6 +1142,43 @@ export default class YouTubeConnector extends ConnectorRuntime {
     return likesPlaylistId;
   }
 
+  private playlistPages(auth: YouTubeAuth) {
+    return paginateByCursor<YouTubePlaylist, string>(
+      async (cursor) => {
+        const params = new URLSearchParams({
+          part: 'snippet,contentDetails',
+          mine: 'true',
+          maxResults: '50',
+        });
+        if (cursor) params.set('pageToken', cursor);
+        const response = await this.apiGet(`${this.BASE_URL}/playlists?${params.toString()}`, auth);
+        const data = (await response.json()) as YouTubePlaylistResponse;
+        return { items: data.items ?? [], nextCursor: data.nextPageToken };
+      },
+      { maxPages: this.MAX_PAGES, delayMs: this.RATE_LIMIT_MS }
+    );
+  }
+
+  private playlistItemPages(auth: YouTubeAuth, playlistId: string) {
+    return paginateByCursor<YouTubePlaylistItem, string>(
+      async (cursor) => {
+        const listParams = new URLSearchParams({
+          part: 'snippet,contentDetails',
+          playlistId,
+          maxResults: '50',
+        });
+        if (cursor) listParams.set('pageToken', cursor);
+        const response = await this.apiGet(
+          `${this.BASE_URL}/playlistItems?${listParams.toString()}`,
+          auth
+        );
+        const data = (await response.json()) as YouTubePlaylistItemResponse;
+        return { items: data.items ?? [], nextCursor: data.nextPageToken };
+      },
+      { maxPages: this.MAX_PAGES, delayMs: this.RATE_LIMIT_MS }
+    );
+  }
+
   private async collectPlaylistVideoEvents(params: {
     auth: YouTubeAuth;
     playlistId: string;
@@ -1188,23 +1190,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
     const events: EventEnvelope[] = [];
     let collected = 0;
 
-    const itemPages = paginateByCursor<YouTubePlaylistItem, string>(
-      async (cursor) => {
-        const listParams = new URLSearchParams({
-          part: 'snippet,contentDetails',
-          playlistId: params.playlistId,
-          maxResults: '50',
-        });
-        if (cursor) listParams.set('pageToken', cursor);
-        const response = await this.apiGet(
-          `${this.BASE_URL}/playlistItems?${listParams.toString()}`,
-          params.auth
-        );
-        const data = (await response.json()) as YouTubePlaylistItemResponse;
-        return { items: data.items ?? [], nextCursor: data.nextPageToken };
-      },
-      { maxPages: this.MAX_PAGES, delayMs: this.RATE_LIMIT_MS }
-    );
+    const itemPages = this.playlistItemPages(params.auth, params.playlistId);
 
     for await (const items of itemPages) {
       for (const item of items) {
@@ -1363,23 +1349,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
     maxResults: number;
   }): Promise<VideoSummary[]> {
     const videos: VideoSummary[] = [];
-    const pages = paginateByCursor<YouTubePlaylistItem, string>(
-      async (cursor) => {
-        const listParams = new URLSearchParams({
-          part: 'snippet,contentDetails',
-          playlistId: params.playlistId,
-          maxResults: '50',
-        });
-        if (cursor) listParams.set('pageToken', cursor);
-        const response = await this.apiGet(
-          `${this.BASE_URL}/playlistItems?${listParams.toString()}`,
-          params.auth
-        );
-        const data = (await response.json()) as YouTubePlaylistItemResponse;
-        return { items: data.items ?? [], nextCursor: data.nextPageToken };
-      },
-      { maxPages: this.MAX_PAGES, delayMs: this.RATE_LIMIT_MS }
-    );
+    const pages = this.playlistItemPages(params.auth, params.playlistId);
     for await (const items of pages) {
       for (const item of items) {
         if (videos.length >= params.maxResults) return videos;

@@ -211,13 +211,17 @@ export function matchesBeforeArgumentData(
  * segment separators. Substitution boundaries are split rather than recursed so
  * the substituted command body is checked as its own segment. Quoted operators
  * (e.g. `echo "a; b"`) are intentionally left intact — they are data, not a new
- * command — while unquoted ones start a new segment.
+ * command — while unquoted ones start a new segment. A substitution inside
+ * double quotes is unquoted until its own close, so its operators split too.
  */
 export function splitShellCommands(command: string): string[] {
   const segments: string[] = [];
   let current = "";
   let inSingle = false;
   let inDouble = false;
+  // Open substitutions that began inside double quotes. `outer` is the quoted
+  // command they interrupt; it resumes at the matching close.
+  const substitutions: { close: string; depth: number; outer: string }[] = [];
 
   const push = () => {
     const trimmed = current.trim();
@@ -243,16 +247,37 @@ export function splitShellCommands(command: string): string[] {
     if (inDouble) {
       // Inside double quotes only `$( … )` / backticks introduce a new command;
       // everything else (including `;`, `&&`, `|`) is literal data.
+      const opensParen = ch === "$" && next === "(";
       if (ch === '"') {
         inDouble = false;
-      } else if (ch === "$" && next === "(") {
-        push();
-        i++; // consume "("
-      } else if (ch === "`") {
-        push();
+      } else if (ch === "\\" && next !== undefined) {
+        if (next !== "\n") current += ch + next;
+        i++; // an escaped quote, `$` or backtick is literal
+      } else if (opensParen || ch === "`") {
+        substitutions.push({
+          close: opensParen ? ")" : "`",
+          depth: 0,
+          outer: current,
+        });
+        current = "";
+        inDouble = false;
+        if (opensParen) i++; // consume "("
       } else {
         current += ch;
       }
+      continue;
+    }
+
+    const substitution = substitutions.at(-1);
+    if (
+      substitution &&
+      ch === substitution.close &&
+      (ch === "`" || substitution.depth === 0)
+    ) {
+      push();
+      current = substitution.outer;
+      substitutions.pop();
+      inDouble = true;
       continue;
     }
 
@@ -284,9 +309,15 @@ export function splitShellCommands(command: string): string[] {
       continue;
     }
 
+    if (substitution) {
+      if (ch === "(") substitution.depth++;
+      else if (ch === ")") substitution.depth--;
+    }
+
     // Command-substitution boundaries become segment separators so the
     // substituted body is checked on its own.
     if (ch === "$" && next === "(") {
+      if (substitution) substitution.depth++;
       push();
       i++; // consume "("
       continue;
@@ -295,6 +326,7 @@ export function splitShellCommands(command: string): string[] {
     // boundary starts a new segment and the substituted body is checked on its
     // own (e.g. `cat <(rm -rf /)` must not let `rm` ride inside the `cat` segment).
     if ((ch === "<" || ch === ">") && next === "(") {
+      if (substitution) substitution.depth++;
       push();
       i++; // consume "("
       continue;
@@ -321,5 +353,9 @@ export function splitShellCommands(command: string): string[] {
   }
 
   push();
+  for (const { outer } of substitutions) {
+    current = outer;
+    push();
+  }
   return segments;
 }

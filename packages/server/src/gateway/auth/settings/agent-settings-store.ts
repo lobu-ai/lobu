@@ -152,17 +152,6 @@ export class AgentSettingsStore {
     await this.configStore.updateSettings(agentId, updates);
   }
 
-  async deleteSettings(agentId: string): Promise<void> {
-    this.ephemeralAuthProfiles.delete(agentId);
-    await this.configStore.deleteSettings(agentId);
-    logger.info(`Deleted settings for agent ${agentId}`);
-  }
-
-  async hasSettings(agentId: string): Promise<boolean> {
-    const settings = await this.getSettings(agentId);
-    return settings !== null;
-  }
-
   /** Agent metadata (name, owner, …). Declared agents have no persisted row. */
   async getMetadata(agentId: string): Promise<AgentMetadata | null> {
     if (this.declaredAgents?.get(agentId)) return null;
