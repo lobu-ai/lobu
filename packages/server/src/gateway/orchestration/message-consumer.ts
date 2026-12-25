@@ -449,8 +449,7 @@ export class MessageConsumer {
 
       // Input-stage guardrails: short-circuit dispatch when an enabled
       // guardrail trips. We surface the trip reason to the user via the
-      // `thread_response` queue (same path `trackFailedDeployment` uses)
-      // and skip both the worker queue enqueue and the deployment ensure.
+      // `thread_response` queue and skip the turn enqueue.
       // The trip is captured here but DELIVERED below (outside the fail-open
       // try-catch) so a delivery failure can't be swallowed into dispatch.
       let inputTrip: { reason: string; guardrail: string } | null = null;
@@ -526,7 +525,7 @@ export class MessageConsumer {
       // Arm the turn-liveness marker BEFORE the message is deliverable to the
       // worker. The marker is the durable record that this turn owes the client
       // a terminal event; it is discharged on the worker's reply and otherwise
-      // failed (fast path on crash, deadline backstop on hang/pod-death) into a
+      // failed (run reaper on crash, deadline backstop on hang/pod-death) into a
       // terminal `error`. Arming first closes a race where an already-running
       // worker could reply before the marker exists — the discharge would
       // no-op, then a stale marker would be armed and the sweep would emit a

@@ -55,7 +55,6 @@ import { sweepStalePendingInteractions } from "../connections/pending-interactio
 import { createGatewayStateAdapter } from "../connections/state-adapter.js";
 import type { RuntimeProviderCredentialResolver } from "../embedded.js";
 import { ArtifactStore } from "../files/artifact-store.js";
-import { WorkerGateway } from "../worker-dispatch/worker-gateway.js";
 import type { IMessageQueue } from "../infrastructure/queue/index.js";
 import { QueueProducer, RunsQueue } from "../infrastructure/queue/index.js";
 import { sweepCompletedRuns } from "../infrastructure/queue/runs-queue.js";
@@ -148,7 +147,6 @@ export class CoreServices {
 	// ============================================================================
 	// Worker Gateway
 	// ============================================================================
-	private workerGateway?: WorkerGateway;
 
 	// ============================================================================
 	// Agent Configuration Services
@@ -780,10 +778,6 @@ export class CoreServices {
 		});
 		logger.debug("MCP proxy initialized");
 
-		// Initialize worker gateway
-		this.workerGateway = new WorkerGateway(this.queue);
-		logger.debug("Worker gateway initialized");
-
 		// Initialize all registered modules
 		await moduleRegistry.initAll();
 		logger.debug("Modules initialized");
@@ -964,10 +958,6 @@ export class CoreServices {
 	getSecretStore(): SecretStoreRegistry {
 		if (!this.secretStore) throw new Error("Secret store not initialized");
 		return this.secretStore;
-	}
-
-	getWorkerGateway(): WorkerGateway | undefined {
-		return this.workerGateway;
 	}
 
 	getMcpProxy(): McpProxy | undefined {

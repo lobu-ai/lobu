@@ -1,11 +1,8 @@
 /**
- * Worker-facing snapshot endpoints for Lobu agent transcripts.
+ * Worker-facing snapshot endpoint for Lobu agent transcripts.
  *
- * Mounted at `/worker/transcript/snapshot`:
- *   GET  → return the latest `terminal_status='completed'` snapshot for
- *          this worker's (org, agent, conversation), as raw JSONL bytes.
- *          404 when no completed snapshot exists.
- *   POST → write a snapshot row for the current run.
+ * `POST /worker/transcript/snapshot` writes a snapshot row for the current
+ * run. The gateway reads snapshots back itself (`readSnapshotJsonl`).
  *
  * Authentication is the existing worker JWT (Bearer token). All routing
  * inputs (org, agent, conv) come from the verified token — the request
@@ -35,10 +32,6 @@ import { MAX_SNAPSHOT_BYTES } from "../services/transcript-snapshot.js";
 import { routeFailure } from "../../diagnostics.js";
 
 const logger = createLogger("worker-transcript");
-
-interface SnapshotRow {
-  snapshot_jsonl: string;
-}
 
 function authenticate(c: Context): WorkerTokenData | null {
   const authHeader = c.req.header("authorization");
@@ -121,39 +114,6 @@ async function isRunOwnedByJwtScope(
 
 export function createTranscriptRoutes(): Hono {
   const app = new Hono();
-
-  /** GET — hydrate latest completed snapshot for this (org, agent, conv). */
-  app.get("/snapshot", async (c) => {
-    const token = authenticate(c);
-    if (!token) return c.json({ error: "Invalid token" }, 401);
-
-    const { organizationId, agentId, conversationId } = token;
-    if (!organizationId || !agentId || !conversationId) {
-      // organizationId is optional on the WorkerTokenData type but
-      // production tokens always set it. Reject defensively rather than
-      // falling back to NULL and matching every tenant's snapshot.
-      return c.json({ error: "Token missing required scope" }, 400);
-    }
-
-    const sql = getDb();
-    const rows = await sql<SnapshotRow>`
-      SELECT snapshot_jsonl
-      FROM public.agent_transcript_snapshot
-      WHERE organization_id = ${organizationId}
-        AND agent_id = ${agentId}
-        AND conversation_id = ${conversationId}
-        AND terminal_status = 'completed'
-      ORDER BY run_id DESC
-      LIMIT 1
-    `;
-    const row = rows[0];
-    if (!row) {
-      return c.json({ error: "No snapshot found" }, 404);
-    }
-    return c.body(row.snapshot_jsonl, 200, {
-      "content-type": "application/x-ndjson; charset=utf-8",
-    });
-  });
 
   /** POST — write a snapshot for the worker's current run. */
   app.post("/snapshot", async (c) => {
@@ -277,45 +237,6 @@ export function createTranscriptRoutes(): Hono {
       return c.json({ id: inserted[0]!.id });
     } catch (err) {
       throw routeFailure(c, c.json({ error: "Internal error" }, 500), err, "Snapshot INSERT failed");
-    }
-  });
-
-  /**
-   * DELETE — purge all snapshot rows for this worker's (org, agent, conv).
-   *
-   * Called by the worker's session-reset path so the next boot doesn't
-   * rehydrate the now-flushed conversation from Postgres. The local
-   * session.jsonl is still unlinked separately by the reset handler;
-   * this endpoint covers the second leg now that snapshot mode is the
-   * default.
-   *
-   * Scope comes from the JWT; no body. Idempotent — deleting zero rows
-   * is success.
-   */
-  app.delete("/snapshot", async (c) => {
-    const token = authenticate(c);
-    if (!token) return c.json({ error: "Invalid token" }, 401);
-
-    const { organizationId, agentId, conversationId } = token;
-    if (!organizationId || !agentId || !conversationId) {
-      return c.json({ error: "Token missing required scope" }, 400);
-    }
-
-    const sql = getDb();
-    try {
-      const deleted = await sql<{ id: number }>`
-        DELETE FROM public.agent_transcript_snapshot
-        WHERE organization_id = ${organizationId}
-          AND agent_id = ${agentId}
-          AND conversation_id = ${conversationId}
-        RETURNING id
-      `;
-      logger.info(
-        `Purged ${deleted.length} snapshot row(s) for (${organizationId}, ${agentId}, ${conversationId}) on session reset`
-      );
-      return c.json({ deleted: deleted.length });
-    } catch (err) {
-      throw routeFailure(c, c.json({ error: "Internal error" }, 500), err, "Snapshot DELETE failed");
     }
   });
 

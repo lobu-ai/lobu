@@ -73,7 +73,6 @@ const GATEWAY_TOOL_ROUTES: Record<string, string> = {
   "POST /internal/conversations/delete": "delete_message",
   "POST /internal/interactions/create": "ask_user",
   "POST /internal/files/upload": "upload_file",
-  "POST /internal/files/upload-batch": "upload_file",
   "POST /internal/images/generate": "generate_image",
   "POST /internal/audio/synthesize": "generate_audio",
   "POST /internal/runtime/exec": "bash",
@@ -86,7 +85,7 @@ const CAPTURE_ROUTES = new Set([
   "POST /internal/conversations/schedule-followup", "POST /internal/conversations/react",
   "POST /internal/conversations/edit", "POST /internal/conversations/delete",
   "POST /internal/interactions/create",
-  "POST /internal/files/upload", "POST /internal/files/upload-batch",
+  "POST /internal/files/upload",
   "POST /internal/images/generate", "POST /internal/audio/synthesize",
   "POST /internal/runtime/exec",
 ]);
@@ -100,7 +99,7 @@ const CONFINED_CHAT_DENIED_ROUTES = new Set([
   "GET /internal/conversations/list", "GET /internal/conversations/read",
   "POST /internal/conversations/send", "POST /internal/conversations/present-event",
   "POST /internal/conversations/schedule-followup",
-  "POST /internal/files/upload", "POST /internal/files/upload-batch",
+  "POST /internal/files/upload",
   "POST /internal/images/generate", "POST /internal/audio/synthesize",
   "POST /internal/runtime/exec",
 ]);

@@ -1377,8 +1377,7 @@ export const HeartbeatRequestSchema = Type.Object({
    * claimed on a pod that does not hold the client's socket).
    *
    * Routing is deliberately absent. The server reads where to deliver from the
-   * run's own row, never from this body — a worker may be compromised, and the
-   * same rule already governs `/worker/response`.
+   * run's own row, never from this body — a worker may be compromised.
    */
   turn_delta: Type.Optional(
     Type.Object({
