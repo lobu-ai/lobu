@@ -67,7 +67,8 @@ export function createInteractionRoutes(
   const router = new Hono<WorkerContext>();
 
   /**
-   * Post a question with button options (non-blocking)
+   * Post a question with button options, or a link button (non-blocking).
+   * Approval cards are not posted here: the server sends one when it holds a change.
    * POST /internal/interactions/create
    */
   router.post(
