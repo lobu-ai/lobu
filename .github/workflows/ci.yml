@@ -268,7 +268,7 @@ jobs:
 
       - name: native plugin packages (bun:test)
         run: |
-          bun test packages/plugin-api packages/plugin-host packages/plugin-toolkit packages/plugin-memory packages/plugin-conversations packages/plugin-media packages/plugin-mcp --coverage --timeout 30000
+          bun test packages/plugin-api packages/plugin-host packages/plugin-toolkit packages/plugin-memory packages/plugin-conversations packages/plugin-media --coverage --timeout 30000
           mv coverage/lcov.info coverage/plugin-runtime.lcov.info
 
       - name: server (bun:test units)

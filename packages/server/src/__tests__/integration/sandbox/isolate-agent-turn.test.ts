@@ -228,8 +228,7 @@ let internalReply: { status: number; body: unknown } = { status: 200, body: { id
 /**
  * The memory MCP server the `lobu-memory` plugin's hooks call. `search_memory`
  * before the model runs, `save_memory` after it answers — the same two tools,
- * on the same MCP route, that the subprocess lane invokes through
- * `@lobu/plugin-mcp`.
+ * on the MCP route the turn's own tools use.
  */
 const MEMORY_MCP_ID = "lobu";
 const MEMORY_SAVE_RECEIPT = {

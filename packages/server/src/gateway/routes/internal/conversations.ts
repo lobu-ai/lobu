@@ -279,7 +279,7 @@ export function createConversationsRoutes(): Hono<WorkerContext> {
     }
   });
 
-  // GET /conversations/read?target=<handle>&limit=&before=
+  // GET /conversations/read?target=<handle>&limit=
   router.get("/conversations/read", authenticateWorker, async (c) => {
     try {
       const worker = getVerifiedWorker(c);

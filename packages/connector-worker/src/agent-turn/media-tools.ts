@@ -20,10 +20,7 @@ import {
   createMediaTools,
   type MediaFilePort,
   type MediaFileResolution,
-  // The PORTABLE entry point, not the package root: the root defaults the file
-  // port to the `node:fs` one, and a Node builtin anywhere in an isolate
-  // bundle is rejected outright by `assertIsolateEligible`.
-} from '@lobu/plugin-media/portable';
+} from '@lobu/plugin-media';
 import type { AgentTool } from '@mariozechner/pi-agent-core';
 import type { InMemoryFs } from 'just-bash/browser';
 import { perCallInputRun } from './gateway-tools.js';
