@@ -10,6 +10,8 @@ import GoogleDriveConnector from "@lobu/connectors/google_drive";
 import LinkedInConnector from "@lobu/connectors/linkedin";
 import RedditConnector from "@lobu/connectors/reddit";
 import TikTokConnector from "@lobu/connectors/tiktok_web";
+import WhatsAppWebConnector from "@lobu/connectors/whatsapp_web";
+import XConnector from "@lobu/connectors/x";
 import YouTubeConnector from "@lobu/connectors/youtube";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { upsertEntityApprovalPolicy } from "../../../authz/entity-policy";
@@ -24,7 +26,7 @@ import { post } from "../../setup/test-helpers";
 import { serveWorkerJobs } from "../../setup/worker-poll";
 
 const GOOGLE = { google_drive: GoogleDriveConnector, google_gmail: GmailConnector, youtube: YouTubeConnector };
-const BROWSER = { linkedin: LinkedInConnector, reddit: RedditConnector, tiktok_web: TikTokConnector };
+const BROWSER = { linkedin: LinkedInConnector, reddit: RedditConnector, tiktok_web: TikTokConnector, whatsapp_web: WhatsAppWebConnector, x: XConnector };
 type Source = keyof typeof GOOGLE | keyof typeof BROWSER;
 
 const WORKER_ID = "failure-codes-browser";
@@ -33,7 +35,10 @@ const EXTENSION = {
 	worker_id: WORKER_ID, platform: "chrome-extension", app_version: "9.9.0",
 	capabilities: { "browser.debugger": true, "browser.tabs": true },
 };
-const LINKEDIN_ACCOUNT = "urn:li:fs_miniProfile:synthetic-member";
+/** The account each browser connection was saved for. */
+const ACCOUNTS = {
+	linkedin: "urn:li:fs_miniProfile:synthetic-member", whatsapp_web: "15550000001@c.us", x: "1000",
+};
 const TIKTOK_POST = "https://www.tiktok.com/@example_creator/video/7000000000000000001";
 
 /** How the paired browser answers one Chrome step. */
@@ -132,12 +137,14 @@ describe("the code a bundled connector's failed action is recorded under", () =>
 				await sql`UPDATE connections SET device_worker_id = ${worker.id}::uuid WHERE id = ${connection.id}`;
 			}
 		}
-		const linkedInProfile = await createAuthProfile({
-			organizationId: orgId, connectorKey: "demo.failure.linkedin", displayName: "LinkedIn browser",
-			profileKind: "browser_session", authData: { mode: "live", account_id: LINKEDIN_ACCOUNT },
-			deviceWorkerId: worker.id, status: "active", createdBy: userId,
-		});
-		await sql`UPDATE connections SET auth_profile_id = ${linkedInProfile.id} WHERE id = ${connections.linkedin}`;
+		for (const [source, account_id] of Object.entries(ACCOUNTS) as Array<[keyof typeof ACCOUNTS, string]>) {
+			const profile = await createAuthProfile({
+				organizationId: orgId, connectorKey: `demo.failure.${source}`, displayName: `${source} browser`,
+				profileKind: "browser_session", authData: { mode: "live", account_id },
+				deviceWorkerId: worker.id, status: "active", createdBy: userId,
+			});
+			await sql`UPDATE connections SET auth_profile_id = ${profile.id} WHERE id = ${connections[source]}`;
+		}
 
 		vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
 			const url = new URL(input instanceof Request ? input.url : String(input));
@@ -208,6 +215,9 @@ describe("the code a bundled connector's failed action is recorded under", () =>
 		["tiktok_web", "set_like", { post_url: TIKTOK_POST, liked: true }],
 		["linkedin", "list_sent_invitations", {}],
 		["linkedin", "send_message", { conversation_id: "synthetic-thread", text: "Hello" }],
+		["x", "set_like", { tweet_id: "1234567890", liked: true }],
+		["x", "send_message", { conversation_id: "1000-2000", text: "Hello" }],
+		["whatsapp_web", "search_messages", { query: "Hello" }],
 	] as const)("%s %s keeps the code its Chrome step failed with", async (source, action, input) => {
 		const recorded = await run(source, action, input, (step) =>
 			step === "navigate" ? refused("UPSTREAM_TIMEOUT", "navigate: the page did not finish loading") : done());
@@ -235,6 +245,7 @@ describe("the code a bundled connector's failed action is recorded under", () =>
 		["linkedin", "prepare_message", { conversation_url: "https://www.linkedin.com/messaging/", body: "Draft" }, "conversation_url must be"],
 		["linkedin", "set_follow", { target_url: "https://www.linkedin.com/feed/", following: true }, "target_url must be"],
 		["linkedin", "set_like", { post_url: "https://www.linkedin.com/feed/", liked: true }, "post_url must identify"],
+		["x", "set_like", { tweet_url: "https://x.com/synthetic_peer", liked: true }, "exact X post"],
 	] as const)("%s %s refuses an unusable link as the caller's, before any Chrome step", async (source, action, input, message) => {
 		expect(await run(source, action, input, () => done())).toEqual({
 			status: "failed", code: "VALIDATION", kind: "user", message: expect.stringContaining(message),
@@ -253,22 +264,34 @@ describe("the code a bundled connector's failed action is recorded under", () =>
 		expect(recorded).toEqual({ status: "failed", code, kind, message: expect.stringContaining("no Connect option") });
 	});
 
-	it("linkedin names a connection without its saved account as unfinished setup", async () => {
+	it("whatsapp_web records a signed-out page as a missing sign-in", async () => {
+		const recorded = await run("whatsapp_web", "search_messages", { query: "Hello" }, (step) =>
+			done(step === "evaluate" ? { value: { ok: false, error: { state: "logged_out", reason: "signed out" } } } : { tab_id: 7 }));
+		expect(recorded).toEqual({ status: "failed", code: "AUTH_MISSING", kind: "user", message: expect.stringContaining("not signed in") });
+	});
+
+	it("x records its account check as an interruption", async () => {
+		const recorded = await run("x", "send_message", { conversation_id: "1000-2000", text: "Hello" }, () =>
+			done({ tab_id: 7, current_url: "https://x.com/account/access" }));
+		expect(recorded).toMatchObject({ status: "failed", code: "BROWSER_INTERRUPTED", kind: "user" });
+	});
+
+	it.each([
+		["linkedin", "list_sent_invitations", {}],
+		["linkedin", "send_message", { conversation_id: "synthetic-thread", text: "Hello" }],
+		["x", "send_message", { conversation_id: "1000-2000", text: "Hello" }],
+		["whatsapp_web", "search_messages", { query: "Hello" }],
+	] as const)("%s %s names a connection without its saved account as unfinished setup", async (source, action, input) => {
 		const sql = getTestDb();
-		const [{ auth_profile_id }] = await sql`SELECT auth_profile_id FROM connections WHERE id = ${connections.linkedin}`;
-		await sql`UPDATE connections SET auth_profile_id = NULL WHERE id = ${connections.linkedin}`;
+		const [{ auth_profile_id }] = await sql`SELECT auth_profile_id FROM connections WHERE id = ${connections[source]}`;
+		await sql`UPDATE connections SET auth_profile_id = NULL WHERE id = ${connections[source]}`;
 		try {
-			for (const [action, input] of [
-				["list_sent_invitations", {}],
-				["send_message", { conversation_id: "synthetic-thread", text: "Hello" }],
-			] as const) {
-				expect(await run("linkedin", action, input, () => done())).toEqual({
-					status: "failed", code: "PRECONDITION_FAILED", kind: "user", message: expect.stringContaining("saved account"),
-				});
-			}
+			expect(await run(source, action, input, () => done())).toEqual({
+				status: "failed", code: "PRECONDITION_FAILED", kind: "user", message: expect.stringContaining("saved account"),
+			});
 			expect(steps).toEqual([]);
 		} finally {
-			await sql`UPDATE connections SET auth_profile_id = ${auth_profile_id} WHERE id = ${connections.linkedin}`;
+			await sql`UPDATE connections SET auth_profile_id = ${auth_profile_id} WHERE id = ${connections[source]}`;
 		}
 	});
 });

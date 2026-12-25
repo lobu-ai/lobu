@@ -195,6 +195,20 @@ export const intervals = {
     return parseEnvInt('RUNS_POLL_INTERVAL_MS', 200);
   },
 
+  /** Days an ended run is kept. The queue sweep (`sweepCompletedRuns`) and the
+   *  all-lane housekeeping (`checkStalledExecutions`) both read this, so
+   *  neither deletes what the other keeps. */
+  get runsRetentionDays(): number {
+    return Math.max(1, parseEnvInt('RUNS_RETENTION_DAYS', 30));
+  },
+
+  /** Days a FAILED run is kept: the dead-letter record an operator inspects or
+   *  replays. Never shorter than `runsRetentionDays`, which is the default. */
+  get failedRunsRetentionDays(): number {
+    const completed = intervals.runsRetentionDays;
+    return Math.max(completed, parseEnvInt('FAILED_RUNS_RETENTION_DAYS', completed));
+  },
+
   /** Recheck cadence inside a HELD worker claim, deliberately coarser than
    *  `runsPollIntervalMs`. That 200ms is sized for ONE in-process queue loop
    *  per replica; a held claim applies its cadence per in-flight HTTP request,

@@ -310,13 +310,13 @@ describe('generic execute', () => {
     expect(result).toMatchObject({ success: false, error_code: toolCode, output: { http_status: status } });
   });
 
-  test('returns an ActionResult when transport fails', async () => {
-    const result = await executeGoogleAction(
+  test('lets a transport failure through for the runtime to classify', async () => {
+    const result = executeGoogleAction(
       compiledApis.calendar_v3,
       { actionKey: 'events_insert', input: { body: {} }, credentials: null, config: {} },
       { raw: async () => { throw new TypeError('fetch failed'); } } as never
     );
-    expect(result).toEqual({ success: false, error: 'fetch failed' });
+    await expect(result).rejects.toThrow('fetch failed');
   });
 
   test('applies policy defaults and returns the JSON body', async () => {
