@@ -382,7 +382,7 @@ describe('automation config audit #3664', () => {
   });
 
   it.each([
-    { label: 'draft proposed cadence', publish: false, propose: true },
+    { label: 'draft prompt only', publish: false, propose: false },
     { label: 'published prompt only', publish: true, propose: false },
     { label: 'published cadence', publish: true, propose: true },
   ])('F6 coherent snapshots for $label', async ({ label, publish, propose }) => {
@@ -401,24 +401,23 @@ describe('automation config audit #3664', () => {
     const { before, state } = last.payload_data;
     expect(before.prompt).toBe('v1 prompt');
     expect(state.prompt).toBe('v2 prompt');
-    const touched = publish && propose;
     for (const field of ['schedule', 'timezone', 'triggers']) {
       // Full-document diff consumers must see the same projection on both sides.
       expect(Object.hasOwn(before, field)).toBe(Object.hasOwn(state, field));
-      if (!touched) {
+      if (!propose) {
         expect(before[field]).toEqual(state[field]);
         expect(last.metadata.changed_fields).not.toContain(field);
       } else {
         expect(last.metadata.changed_fields).toContain(field);
       }
     }
-    if (touched) {
+    if (propose) {
       expect(before).toMatchObject({ schedule: cadence.cron, timezone: cadence.timezone, triggers: [cadence] });
       expect(state).toMatchObject({ schedule: proposed.cron, timezone: proposed.timezone, triggers: [proposed] });
     }
     const sql = getTestDb();
     const [live] = await sql`SELECT schedule, timezone, triggers FROM automations WHERE id = ${Number(created.automation_id)}`;
-    const expected = touched ? proposed : cadence;
+    const expected = propose ? proposed : cadence;
     expect(live).toMatchObject({ schedule: expected.cron, timezone: expected.timezone, triggers: [expected] });
   });
 

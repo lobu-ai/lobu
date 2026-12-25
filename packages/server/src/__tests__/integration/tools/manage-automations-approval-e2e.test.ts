@@ -22,6 +22,7 @@ import { upsertEntityApprovalPolicy } from "../../../authz/entity-policy";
 import type { Env } from "../../../index";
 import type { AuthContext } from "../../../tools/execute";
 import { executeTool } from "../../../tools/execute";
+import type { ToolUserError } from "../../../utils/errors";
 import { initWorkspaceProvider } from "../../../workspace";
 import { expectHeldWithItsNotification } from "../../setup/held-approval";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
@@ -704,6 +705,64 @@ describe("manage_automations — builder gate e2e", () => {
 		expect(run.status).toBe("completed");
 		const [row] = await sql`SELECT to_jsonb(tags) AS tags FROM automations WHERE id = ${created.automation_id}`;
 		expect(row.tags).toEqual(["proposed"]);
+	});
+
+	it("refuses a draft version with fields that only a current version applies, before anything is written", async () => {
+		const created = (await executeTool("manage_automations", {
+			action: "create", slug: "draft-ignored-fields", prompt: "Original", managed_agent_id: agentId,
+		}, TEST_ENV, ownerCtx)) as { automation_id: string };
+		const sql = getTestDb();
+		const readState = async () => {
+			const [row] = await sql`SELECT
+				(SELECT count(*)::int FROM automation_versions WHERE automation_id = ${created.automation_id}) AS versions,
+				(SELECT count(*)::int FROM runs WHERE organization_id = ${orgId} AND action_key = 'manage_automations') AS queued`;
+			return row;
+		};
+		const before = await readState();
+		const triggers = [{ kind: "schedule", cron: "0 9 * * *" }];
+		for (const caller of [agentCtx, ownerCtx]) {
+			for (const ignored of [{ triggers }, { sources: [] }, { triggers, sources: [] }]) {
+				const error = await executeTool("manage_automations", {
+					action: "create_version", automation_id: created.automation_id,
+					prompt: "Draft", set_as_current: false, ...ignored,
+				}, TEST_ENV, caller).then(() => null, (caught: ToolUserError) => caught);
+				expect(error?.httpStatus).toBe(400);
+				for (const field of ["triggers", "sources"]) {
+					expect(error?.message.includes(`'${field}'`)).toBe(field in ignored);
+				}
+			}
+		}
+		expect(await readState()).toEqual(before);
+	});
+
+	it("approves a draft queued with ignored fields and audits only what it wrote", async () => {
+		const source = { name: "items", query: "SELECT id, payload_text FROM events" };
+		const created = (await executeTool("manage_automations", {
+			action: "create", slug: "queued-draft-ignored-fields", prompt: "Original", managed_agent_id: agentId,
+			sources: [source],
+		}, TEST_ENV, ownerCtx)) as { automation_id: string };
+		const pending = (await executeTool("manage_automations", {
+			action: "create_version", automation_id: created.automation_id, prompt: "Draft", set_as_current: false,
+		}, TEST_ENV, agentCtx)) as PendingApproval;
+		const sql = getTestDb();
+		// The request now refuses these fields; a proposal queued before that can still hold them.
+		await sql`UPDATE runs SET action_input = jsonb_set(action_input, '{args}', (action_input->'args') || ${sql.json({
+			sources: [], triggers: [{ kind: "schedule", cron: "0 9 * * *" }],
+		})}) WHERE id = ${pending.run_id} AND organization_id = ${orgId}`;
+		await executeTool("manage_operations", { action: "approve", run_id: pending.run_id }, TEST_ENV, ownerCtx);
+		const [run] = await sql`SELECT status FROM runs WHERE id = ${pending.run_id}`;
+		expect(run.status).toBe("completed");
+		const [row] = await sql`SELECT a.version, a.sources, a.triggers,
+			(SELECT prompt FROM automation_versions WHERE automation_id = a.id ORDER BY version DESC LIMIT 1) AS draft_prompt
+			FROM automations a WHERE id = ${created.automation_id}`;
+		expect(row).toMatchObject({ version: 1, sources: [source], triggers: [], draft_prompt: "Draft" });
+		const [change] = await sql`SELECT metadata, payload_data FROM events
+			WHERE organization_id = ${orgId} AND semantic_type = 'change'
+				AND metadata->>'resource_kind' = 'automation' AND metadata->>'resource_id' = ${created.automation_id}
+			ORDER BY id DESC LIMIT 1`;
+		expect(change.metadata.action).toBe("create_version");
+		expect(change.metadata.changed_fields).toEqual(["version", "prompt"]);
+		expect(change.payload_data.state.sources).toEqual([source]);
 	});
 
 	it("rejects set_reaction_script with no reaction_script (would silently clear)", async () => {

@@ -652,7 +652,7 @@ export default async (_ctx, client) => {
 	},
 	"automations.createVersion": {
 		summary:
-			"Create a new Automation version. Version-owned fields include name, description, prompt, skills, sources, outputs, and reactions guidance. Outputs use the same entity/event contract as create and require window execution. Triggers may move with the version; other runtime config is refused — use update.",
+			"Create a new Automation version. Version-owned fields include name, description, prompt, skills, sources, outputs, and reactions guidance. Outputs use the same entity/event contract as create and require window execution. Triggers may move with the version; other runtime config is refused — use update. A draft (set_as_current: false) refuses sources and triggers, which apply only when the version becomes current.",
 		access: "admin",
 	},
 	"automations.trigger": {
