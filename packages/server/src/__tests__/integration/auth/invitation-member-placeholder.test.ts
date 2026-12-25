@@ -253,6 +253,30 @@ describe("a $member record that shows another person's email", () => {
 		}
 	});
 
+	it("provisions a person onto the record they already resolve to", async () => {
+		const sql = getTestDb();
+		const provision = (userId: string, address: string) =>
+			provisionMemberAndCoreIdentities(org.id, { userId, email: address, name: "Member", role: "admin" });
+		const [holder] = await sql`SELECT id FROM "user" WHERE email = 'moved@test.example.com'`;
+
+		// Under a new address, which the record does not show.
+		expect((await provision(holder.id, "moved@test.example.com")).memberEntityId).toBe(holderRecordId);
+
+		// A record two people already share, from before ownership was checked.
+		await sql`
+      INSERT INTO entity_identities (organization_id, entity_id, namespace, identifier, source_connector)
+      VALUES (${org.id}, ${holderRecordId}, 'auth_user_id', ${newcomer.id}, 'auth:signup')
+    `;
+		expect((await provision(newcomer.id, email)).memberEntityId).toBe(holderRecordId);
+
+		const members = await sql`
+      SELECT e.id FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
+      WHERE et.slug = '$member' AND e.organization_id = ${org.id} AND e.deleted_at IS NULL
+        AND e.metadata->>'email' IN (${email}, 'moved@test.example.com')
+    `;
+		expect(members.map((row) => Number(row.id))).toEqual([holderRecordId]);
+	});
+
 	it("keeps the holder's record through an invitation, its acceptance and a removal", async () => {
 		const before = await holderState();
 

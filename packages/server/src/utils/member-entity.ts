@@ -7,6 +7,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { resolveRequesterMemberEntityId } from '../authz/channel-visibility';
 import { unvalidatedEntityRowPatch, validateEntityRowPatch } from "../authz/entity-row-validation";
 import { type DbClient, getDb } from '../db/client';
 import {
@@ -49,16 +50,16 @@ async function lockMemberRecordsByEmail(
   organizationId: string,
   emailField: string,
   email: string
-): Promise<Array<{ id: number; metadata: Record<string, unknown> | null; claimed: boolean }>> {
+): Promise<Array<{ id: number; metadata: Record<string, unknown> | null }>> {
   // `OF e` keeps the lock on the member rows: a bare FOR UPDATE would also
   // lock the org's shared `$member` entity_types row, serializing unrelated
   // member writes against each other and against ensureMemberEntityType.
-  return tx.unsafe<{ id: number; metadata: Record<string, unknown> | null; claimed: boolean }>(
-    `SELECT e.id, e.metadata, claim.claimed
+  return tx.unsafe<{ id: number; metadata: Record<string, unknown> | null }>(
+    `SELECT e.id, e.metadata
      FROM entities e
      JOIN entity_types et ON et.id = e.entity_type_id
      CROSS JOIN LATERAL (
-       SELECT count(*) > 0 AS claimed, count(*) > count(u.id) AS someone_elses
+       SELECT count(*) > count(u.id) AS someone_elses
        FROM entity_identities ei
        LEFT JOIN "user" u ON u.id = ei.identifier AND lower(u.email) = lower($3)
        WHERE ei.entity_id = e.id
@@ -105,8 +106,8 @@ interface EnsureMemberEntityParams {
 }
 
 /**
- * Create a $member entity if the org has none for the given email that is unclaimed
- * or this person's own, and return its id.
+ * Return the $member entity of this person, or else one for the given email that is
+ * not someone else's; create it if the org has neither.
  * Ensures the built-in $member type has the expected metadata schema first.
  * Uses skipHooks to avoid circular invitation creation from auth callbacks.
  */
@@ -138,10 +139,14 @@ export async function ensureMemberEntity(params: EnsureMemberEntityParams): Prom
         hashtextextended(${JSON.stringify(['member-entity', params.organizationId, params.email])}, 0)
       )
     `;
-    const records = await lockMemberRecordsByEmail(tx, params.organizationId, emailField, params.email);
-    // A record already claimed by this person wins over an unclaimed one.
-    const existing = records.find((record) => record.claimed) ?? records[0];
-    let memberEntityId = existing ? Number(existing.id) : null;
+    // The record this person already resolves to wins, whatever email it shows.
+    let memberEntityId = await resolveRequesterMemberEntityId(
+      tx, params.organizationId, params.userId ?? null
+    );
+    if (memberEntityId === null) {
+      const [record] = await lockMemberRecordsByEmail(tx, params.organizationId, emailField, params.email);
+      memberEntityId = record ? Number(record.id) : null;
+    }
     if (memberEntityId === null) {
       const metadata: Record<string, unknown> = {
         [emailField]: params.email,
