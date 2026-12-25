@@ -406,10 +406,14 @@ export function inspectMcpJsonRpcBody(
 	}
 }
 
-/** Bound long-lived SSE/raw responses without buffering them. */
+/**
+ * Bound long-lived SSE/raw responses without buffering them. `signal` breaks the
+ * response with an error. `bindEnd` registers a callback that ends it cleanly
+ * instead, and returns its detach. Both cancel the upstream.
+ */
 export function boundStreamingResponse(
 	response: Response,
-	options: { signal?: AbortSignal; frameLimit?: number; cleanup?: (error?: unknown, bytes?: number) => void; onCancel?: () => void } = {},
+	options: { signal?: AbortSignal; bindEnd?: (end: () => void) => () => void; frameLimit?: number; cleanup?: (error?: unknown, bytes?: number) => void; onCancel?: () => void } = {},
 ): Response {
 	if (!response.body) {
 		options.cleanup?.(undefined, 0);
@@ -421,6 +425,7 @@ export function boundStreamingResponse(
 	let totalBytes = 0;
 	let settled = false;
 	let removeAbort: (() => void) | undefined;
+	let detachEnd: (() => void) | undefined;
 	let readerReleased = false;
 	const releaseReader = () => {
 		if (readerReleased) return;
@@ -438,6 +443,7 @@ export function boundStreamingResponse(
 		if (settled) return false;
 		settled = true;
 		removeAbort?.();
+		detachEnd?.();
 		options.cleanup?.(error, totalBytes);
 		return true;
 	};
@@ -455,6 +461,12 @@ export function boundStreamingResponse(
 				removeAbort = () => options.signal?.removeEventListener("abort", abort);
 				if (options.signal.aborted) abort();
 			}
+			if (settled) return;
+			detachEnd = options.bindEnd?.(() => {
+				if (!settle()) return;
+				void cancelAndRelease().catch(() => undefined);
+				controller.close();
+			});
 		},
 		async pull(controller) {
 			try {
@@ -487,6 +499,7 @@ export function boundStreamingResponse(
 			options.onCancel?.();
 			options.cleanup?.(undefined, totalBytes);
 			removeAbort?.();
+			detachEnd?.();
 			return cancelAndRelease(reason);
 		},
 	});
