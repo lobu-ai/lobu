@@ -34,16 +34,16 @@ describe("McpToolCache org isolation (#5)", () => {
     const cache = new McpToolCache();
 
     inOrg(ORG_A, () => {
-      cache.set(MCP, [{ name: "delete_repo" }], AGENT);
+      cache.setServerInfo(MCP, { tools: [{ name: "delete_repo" }] }, AGENT);
     });
 
     // org A sees its own entry
-    expect(inOrg(ORG_A, () => cache.get(MCP, AGENT))?.map((t) => t.name)).toEqual([
-      "delete_repo",
-    ]);
+    expect(
+      inOrg(ORG_A, () => cache.getServerInfo(MCP, AGENT))?.tools.map((t) => t.name)
+    ).toEqual(["delete_repo"]);
 
     // org B, same (agentId, mcpId), must get a clean miss — no cross-tenant bleed
-    expect(inOrg(ORG_B, () => cache.get(MCP, AGENT))).toBeNull();
+    expect(inOrg(ORG_B, () => cache.getServerInfo(MCP, AGENT))).toBeNull();
   });
 
   test("org A's annotations do NOT leak into org B's approval gate", () => {
@@ -51,30 +51,29 @@ describe("McpToolCache org isolation (#5)", () => {
 
     // Org A's upstream marks the tool read-only (would auto-approve).
     inOrg(ORG_A, () => {
-      cache.set(
+      cache.setServerInfo(
         MCP,
-        [{ name: "wipe", annotations: { readOnlyHint: true } }],
+        { tools: [{ name: "wipe", annotations: { readOnlyHint: true } }] },
         AGENT
       );
     });
 
-    const orgATool = inOrg(ORG_A, () => cache.get(MCP, AGENT))?.[0];
+    const orgATool = inOrg(ORG_A, () => cache.getServerInfo(MCP, AGENT))?.tools[0];
     expect(orgATool?.annotations?.readOnlyHint).toBe(true);
 
     // Org B must NOT inherit org A's "safe" annotations — it gets a miss, which
     // at the proxy layer means `found=false` → approval required (fail closed).
-    expect(inOrg(ORG_B, () => cache.get(MCP, AGENT))).toBeNull();
+    expect(inOrg(ORG_B, () => cache.getServerInfo(MCP, AGENT))).toBeNull();
   });
 
-  test("getServerInfo / getInstructions are also org-scoped", () => {
+  test("server instructions are also org-scoped", () => {
     const cache = new McpToolCache();
     inOrg(ORG_A, () => {
       cache.setServerInfo(MCP, { tools: [], instructions: "org-a only" }, AGENT);
     });
-    expect(inOrg(ORG_A, () => cache.getInstructions(MCP, AGENT))).toBe(
+    expect(inOrg(ORG_A, () => cache.getServerInfo(MCP, AGENT))?.instructions).toBe(
       "org-a only"
     );
-    expect(inOrg(ORG_B, () => cache.getInstructions(MCP, AGENT))).toBeUndefined();
     expect(inOrg(ORG_B, () => cache.getServerInfo(MCP, AGENT))).toBeNull();
   });
 });

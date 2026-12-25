@@ -6,6 +6,8 @@ import {
   OAuthStateStore,
   sweepExpiredOAuthStates,
 } from "../auth/oauth/state-store.js";
+import type { ExternalAuthClient } from "../auth/external/client.js";
+import { createConnectAuthRoutes } from "../routes/public/connect-auth.js";
 import {
   ensureDbForGatewayTests,
   resetTestDatabase,
@@ -136,5 +138,39 @@ describe("OAuthStateStore (Postgres-backed)", () => {
 
     // Live one still consumable.
     expect(await store.consume(live)).not.toBeNull();
+  });
+
+  test("browser sign-in handoff spends its state once, even for parallel callbacks", async () => {
+    const exchanged: unknown[][] = [];
+    const client = {
+      generateCodeVerifier: () => "verifier-1",
+      buildAuthUrl: async (state: string, _verifier: string, redirectUri: string) =>
+        `https://idp.example/authorize?${new URLSearchParams({ state, redirect_uri: redirectUri })}`,
+      exchangeCodeForToken: async (...args: unknown[]) => {
+        exchanged.push(args);
+        return { accessToken: "access" };
+      },
+      fetchUserInfo: async () => ({ sub: "user-1" }),
+    } as unknown as ExternalAuthClient;
+    const app = createConnectAuthRoutes({ externalAuthClient: client });
+
+    const login = await app.request(
+      "https://gateway.example/connect/oauth/login?returnUrl=/agents"
+    );
+    expect(login.status).toBe(302);
+    const authorize = new URL(login.headers.get("location")!);
+    const redirectUri = "https://gateway.example/connect/oauth/callback";
+    expect(authorize.searchParams.get("redirect_uri")).toBe(redirectUri);
+
+    const callback = `${redirectUri}?code=code-1&state=${authorize.searchParams.get("state")}`;
+    const responses = await Promise.all([app.request(callback), app.request(callback)]);
+    expect(responses.map((res) => res.status).sort()).toEqual([302, 410]);
+    expect(exchanged).toEqual([["code-1", "verifier-1", redirectUri]]);
+
+    const signedIn = responses.find((res) => res.status === 302)!;
+    expect(signedIn.headers.get("location")).toBe("/agents");
+    expect(signedIn.headers.get("set-cookie")).toBeTruthy();
+    const refused = responses.find((res) => res.status === 410)!;
+    expect(refused.headers.get("set-cookie")).toBeNull();
   });
 });

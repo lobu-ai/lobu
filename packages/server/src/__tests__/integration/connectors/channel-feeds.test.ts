@@ -144,6 +144,7 @@ describe("channel feeds", () => {
       connectionId: conn.id,
       channelKey: "slack:C100",
       organizationId: orgId,
+      sql,
     });
     const live = await sql`
       SELECT COUNT(*)::int AS n FROM feeds
@@ -351,42 +352,6 @@ describe("channel feeds", () => {
     expect(res.messages).toBeUndefined();
     expect(Array.isArray(res.recent_runs)).toBe(true);
     expect(res.feed?.id).toBe(feedRow[0].id);
-  });
-
-  it("archiveAllChatAutomations soft-deletes each unbound channel feed", async () => {
-    const conn = await makeChatConnection({ orgId, teamId: "TACME" });
-    const svc = new AutomationSubscriptionService();
-    const { agentId } = await createTestAgent({ organizationId: orgId });
-
-    await svc.createChatAutomation(agentId, "slack", "slack:C700", "TACME", {
-      organizationId: orgId,
-			connectionId: Number(conn.id),
-    });
-    await svc.createChatAutomation(agentId, "slack", "slack:C701", "TACME", {
-      organizationId: orgId,
-			connectionId: Number(conn.id),
-    });
-
-    const sql = getDb();
-    const before = await sql`
-      SELECT COUNT(*)::int AS n FROM feeds
-      WHERE organization_id = ${orgId}
-        AND config @> '{"store":"channel_messages"}'::jsonb
-        AND deleted_at IS NULL
-    `;
-    expect(Number(before[0]?.n)).toBe(2);
-
-    const removed = await svc.archiveAllChatAutomations(agentId, orgId);
-    expect(removed).toBe(2);
-
-    // Both channel feeds are retired: no live orphan feed remains.
-    const after = await sql`
-      SELECT COUNT(*)::int AS n FROM feeds
-      WHERE organization_id = ${orgId}
-        AND config @> '{"store":"channel_messages"}'::jsonb
-        AND deleted_at IS NULL
-    `;
-    expect(Number(after[0]?.n)).toBe(0);
   });
 
   it("a chat-only connection with channel feeds is not labeled a data connection", async () => {

@@ -282,10 +282,6 @@ export class AuthProfilesManager {
     }
   }
 
-  getDeclaredAgents(): DeclaredAgentRegistry {
-    return this.declaredAgents;
-  }
-
   getUserAuthProfileStore(): UserAuthProfileStore {
     return this.userAuthProfiles;
   }
