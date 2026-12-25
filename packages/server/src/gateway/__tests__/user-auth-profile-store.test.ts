@@ -1,6 +1,8 @@
 import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { getDb } from "../../db/client.js";
+import { orgContext } from "../../lobu/stores/org-context.js";
 import { PostgresSecretStore } from "../../lobu/stores/postgres-secret-store.js";
+import type { AuthProfile } from "@lobu/core";
 import { UserAuthProfileStore } from "../auth/settings/user-auth-profile-store.js";
 import {
   ensureEncryptionKey,
@@ -23,7 +25,122 @@ beforeEach(async () => {
   store = new UserAuthProfileStore(secretStore);
 });
 
+function profile(id: string, provider: string, model = "*"): AuthProfile {
+  return {
+    id,
+    provider,
+    credential: `${id}-access`,
+    authType: "oauth",
+    label: id,
+    model,
+    createdAt: 0,
+    metadata: { refreshToken: `${id}-refresh`, expiresAt: 1 },
+  };
+}
+
+/** The backend blocked on a lock while running a statement over the profiles table. */
+async function blockedProfileWriter(): Promise<number> {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const rows = await getDb()<{ pid: number }>`
+      SELECT pid FROM pg_stat_activity
+      WHERE datname = current_database() AND wait_event_type = 'Lock'
+        AND query ILIKE '%user_auth_profiles%'
+    `;
+    if (rows[0]) return rows[0].pid;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("No blocked user_auth_profiles statement");
+}
+
 describe("UserAuthProfileStore", () => {
+  test.each(["upsert", "remove"] as const)(
+    "a concurrent %s keeps a sign-in committed while it waited",
+    async (operation) => {
+      await store.upsert("u1", "agent-1", profile("claude-1", "claude"));
+      let concurrent!: Promise<unknown>;
+      await getDb().begin(async (tx) => {
+        // An org sign-in stores its profile inside its own transaction.
+        await new UserAuthProfileStore(new PostgresSecretStore(tx), tx)
+          .upsert("u1", "agent-1", profile("chatgpt-1", "chatgpt"));
+        concurrent = operation === "upsert"
+          ? store.upsert("u1", "agent-1", profile("claude-1", "claude"), { makePrimary: false })
+          : store.remove("u1", "agent-1", { provider: "claude" });
+        concurrent.catch(() => undefined);
+        await blockedProfileWriter();
+      });
+      await concurrent;
+
+      const ids = (await store.list("u1", "agent-1")).map((entry) => entry.id).sort();
+      expect(ids).toEqual(operation === "upsert" ? ["chatgpt-1", "claude-1"] : ["chatgpt-1"]);
+    }
+  );
+
+  test("an upsert whose read fails leaves the stored sign-ins alone", async () => {
+    const existing = await store.upsert("u1", "agent-1", profile("claude-1", "claude"));
+    let writing!: Promise<unknown>;
+    await getDb().begin(async (tx) => {
+      await tx`LOCK TABLE user_auth_profiles IN ACCESS EXCLUSIVE MODE`;
+      writing = store.upsert("u1", "agent-1", profile("chatgpt-1", "chatgpt"));
+      writing.catch(() => undefined);
+      await tx`SELECT pg_cancel_backend(${await blockedProfileWriter()}::int)`;
+    });
+    await writing.catch(() => undefined);
+    expect(await store.list("u1", "agent-1")).toEqual([existing]);
+    await expect(writing).rejects.toThrow();
+  });
+
+  test("many concurrent upserts to one row all land", async () => {
+    const ids = Array.from({ length: 12 }, (_, index) => `p${index}`);
+    await Promise.all(
+      ids.map((id) => store.upsert("u1", "agent-1", profile(id, id)))
+    );
+    const stored = (await store.list("u1", "agent-1")).map((entry) => entry.id);
+    expect(stored.sort()).toEqual(ids.sort());
+  });
+
+  test.each(["standalone", "transactional"] as const)(
+    "a %s reconnect deletes the replaced profile's secrets and no others",
+    async (mode) => {
+      const inOrg = <T>(organizationId: string, run: () => Promise<T>) =>
+        orgContext.run({ organizationId }, run);
+      const replaced = await inOrg("org-a", async () => {
+        const stored = await store.upsert("u1", "agent-1", profile("old", "claude"));
+        await store.upsert("u1", "agent-1", profile("old-2", "claude", "other-model"));
+        await store.upsert("u1", "agent-1", profile("chatgpt-1", "chatgpt"));
+        await store.upsert("u2", "agent-1", profile("old", "claude"));
+        await store.upsert("u1", "agent-2", profile("old", "claude"));
+        return stored;
+      });
+      const names = async () =>
+        (await getDb()<{ key: string }>`
+          SELECT organization_id || ':' || name AS key FROM agent_secrets
+        `).map((row) => row.key).sort();
+      const nameOf = (ref: string) => decodeURIComponent(ref.replace("secret://", ""));
+      const oldNames = [replaced.credentialRef!, replaced.metadata!.refreshTokenRef!].map(nameOf);
+      // The same user, agent and profile ids can exist in another workspace.
+      await inOrg("org-b", async () => {
+        for (const name of oldNames) await secretStore.put(name, "org-b-secret");
+      });
+      const before = await names();
+
+      const reconnected = await inOrg("org-a", () =>
+        mode === "standalone"
+          ? store.upsert("u1", "agent-1", profile("new", "claude"))
+          : getDb().begin((tx) =>
+              new UserAuthProfileStore(new PostgresSecretStore(tx), tx)
+                .upsert("u1", "agent-1", profile("new", "claude"))
+            )
+      );
+
+      const newNames = [reconnected.credentialRef!, reconnected.metadata!.refreshTokenRef!].map(nameOf);
+      const gone = oldNames.map((name) => `org-a:${name}`);
+      expect(before).toEqual(expect.arrayContaining(gone));
+      expect(await names()).toEqual(
+        [...before.filter((key) => !gone.includes(key)), ...newNames.map((name) => `org-a:${name}`)].sort()
+      );
+    }
+  );
+
   test("suspension is idempotent, preserves secrets, and cannot overwrite a reconnect", async () => {
     const stored = await store.upsert("u1", "agent-1", {
       id: "oauth-old",

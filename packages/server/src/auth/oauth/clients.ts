@@ -5,7 +5,8 @@
  * Implements RFC 7591 Dynamic Client Registration.
  */
 
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
 import type { DbClient } from '../../db/client';
 import { pgTextArray, parsePgTextArray } from '../../db/client';
 import { recordLifecycleEvent } from '../../utils/insert-event';
@@ -91,27 +92,31 @@ function raiseMcpScope(scope: string | null | undefined, level: OAuthMcpLevel | 
   return canonicalizeOAuthScopeGrant(`${effective} mcp:${level}`);
 }
 
+// Unauthenticated callers reach these checks; the synchronous form would hold
+// the event loop for each one.
+const scrypt = promisify<string, Buffer, number, Buffer>(scryptCallback);
+
 /**
  * Hash a client secret using scrypt (similar security to bcrypt)
  * Format: salt:hash (both hex encoded)
  */
-export function hashClientSecret(secret: string): string {
+export async function hashClientSecret(secret: string): Promise<string> {
   const salt = randomBytes(16);
-  const hash = scryptSync(secret, salt, 64);
+  const hash = await scrypt(secret, salt, 64);
   return `${salt.toString('hex')}:${hash.toString('hex')}`;
 }
 
 /**
  * Verify a client secret against a stored hash
  */
-function verifyClientSecret(secret: string, storedHash: string): boolean {
+async function verifyClientSecret(secret: string, storedHash: string): Promise<boolean> {
   try {
     const [saltHex, hashHex] = storedHash.split(':');
     if (!saltHex || !hashHex) return false;
 
     const salt = Buffer.from(saltHex, 'hex');
     const expectedHash = Buffer.from(hashHex, 'hex');
-    const actualHash = scryptSync(secret, salt, 64);
+    const actualHash = await scrypt(secret, salt, 64);
 
     return timingSafeEqual(expectedHash, actualHash);
   } catch {
@@ -243,7 +248,7 @@ export class OAuthClientsStore {
     const clientSecret = generateClientSecret();
 
     // Hash the client secret for storage
-    const clientSecretHash = hashClientSecret(clientSecret);
+    const clientSecretHash = await hashClientSecret(clientSecret);
 
     // Client secret expires in 1 year
     const clientSecretExpiresAt = new Date(Date.now() + 365 * 24 * 3600 * 1000);

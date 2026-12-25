@@ -112,12 +112,11 @@ export async function resolveConnectToken(token: string): Promise<ConnectTokenRo
   const sql = getDb();
 
   const rows = await sql`
-    SELECT ct.*, cd.name AS connector_name
-    FROM connect_tokens ct
-    LEFT JOIN connector_definitions cd ON cd.key = ct.connector_key AND cd.status = 'active'
-    WHERE ct.token = ${token}
-      AND ct.status = 'pending'
-      AND ct.expires_at > NOW()
+    SELECT *
+    FROM connect_tokens
+    WHERE token = ${token}
+      AND status = 'pending'
+      AND expires_at > NOW()
     LIMIT 1
   `;
 

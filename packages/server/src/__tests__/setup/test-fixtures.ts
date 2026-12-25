@@ -472,7 +472,7 @@ export async function createTestOAuthClient(options?: {
       token_endpoint_auth_method, client_name, software_id, software_version, metadata, created_at, updated_at
     ) VALUES (
       ${client_id},
-      ${hashClientSecret(client_secret)},
+      ${await hashClientSecret(client_secret)},
       ${pgTextArray(redirect_uris)}::text[],
       ${pgTextArray(grant_types)}::text[],
       ${pgTextArray(['code'])}::text[],

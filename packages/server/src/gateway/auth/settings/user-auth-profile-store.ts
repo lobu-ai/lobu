@@ -3,7 +3,7 @@ import {
 	createLogger,
 	getErrorMessage,
 } from "@lobu/core";
-import { type DbClient, getDb } from "../../../db/client.js";
+import { type DbClient, getDb, getLockDb } from "../../../db/client.js";
 import { organizationIdLiveSql } from "../../../workspace/deletion-state.js";
 import {
   deleteSecretsByPrefix,
@@ -109,6 +109,22 @@ export class UserAuthProfileStore {
   }
 
   /**
+   * Run a read-modify-write of one row's profiles in a transaction. Without a
+   * caller transaction it opens one on the dedicated lock pool: the secret
+   * store uses the main pool, and waiting writers holding every slot there
+   * would starve the writer they wait for.
+   */
+  private inTransaction<T>(
+    write: (store: UserAuthProfileStore, tx: DbClient) => Promise<T>
+  ): Promise<T> {
+    if (this.transaction) return write(this, this.transaction);
+    return getLockDb().begin((lock) => {
+      const tx = lock as unknown as DbClient;
+      return write(new UserAuthProfileStore(this.secretStore, tx), tx);
+    }) as Promise<T>;
+  }
+
+  /**
    * Insert or update a profile. The supplied profile is normalized through
    * the secret store: any plaintext credential/refreshToken is moved into
    * the secret store and replaced with a ref before persistence.
@@ -124,15 +140,26 @@ export class UserAuthProfileStore {
     profile: AuthProfile,
     options: { makePrimary?: boolean; organizationId?: string } = {}
   ): Promise<AuthProfile> {
-    if (this.transaction) {
-      // Initialize before locking so concurrent first writes serialize too.
-      await this.transaction`INSERT INTO user_auth_profiles (user_id, agent_id, profiles, organization_id, updated_at) VALUES (${userId}, ${agentId}, '[]'::jsonb, ${options.organizationId ?? null}, now()) ON CONFLICT (user_id, agent_id) DO NOTHING`;
-      await this.transaction`SELECT user_id FROM user_auth_profiles WHERE user_id = ${userId} AND agent_id = ${agentId} FOR UPDATE`;
-    }
+    return this.inTransaction((store, tx) =>
+      store.upsertLocked(tx, userId, agentId, profile, options)
+    );
+  }
+
+  private async upsertLocked(
+    sql: DbClient,
+    userId: string,
+    agentId: string,
+    profile: AuthProfile,
+    options: { makePrimary?: boolean; organizationId?: string }
+  ): Promise<AuthProfile> {
+    // Initialize before locking so concurrent first writes serialize too.
+    await sql`INSERT INTO user_auth_profiles (user_id, agent_id, profiles, organization_id, updated_at) VALUES (${userId}, ${agentId}, '[]'::jsonb, ${options.organizationId ?? null}, now()) ON CONFLICT (user_id, agent_id) DO NOTHING`;
+    await sql`SELECT user_id FROM user_auth_profiles WHERE user_id = ${userId} AND agent_id = ${agentId} FOR UPDATE`;
     const persisted = await this.persistSecrets(userId, agentId, profile);
     const current = await this.list(userId, agentId);
 
     let preservedCreatedAt = persisted.createdAt;
+    const replaced: AuthProfile[] = [];
     const filtered = current.filter((existing) => {
       if (existing.id === persisted.id) {
         preservedCreatedAt = existing.createdAt;
@@ -143,6 +170,7 @@ export class UserAuthProfileStore {
         existing.model === persisted.model
       ) {
         preservedCreatedAt = existing.createdAt;
+        replaced.push(existing);
         return false;
       }
       return true;
@@ -170,7 +198,6 @@ export class UserAuthProfileStore {
     // derived via the agents join in `scanAllOAuth`. COALESCE keeps an already
     // stored org id if a later upsert omits it.
     const organizationId = options.organizationId ?? null;
-    const sql = this.transaction ?? getDb();
     await sql`
       INSERT INTO user_auth_profiles (user_id, agent_id, profiles, organization_id, updated_at)
       VALUES (${userId}, ${agentId}, ${sql.json(ordered)}, ${organizationId}, now())
@@ -179,6 +206,14 @@ export class UserAuthProfileStore {
         organization_id = COALESCE(EXCLUDED.organization_id, user_auth_profiles.organization_id),
         updated_at = now()
     `;
+    // Secret names carry the profile id, so a replacement under a new id leaves
+    // the old profile's secrets with nothing pointing at them.
+    for (const old of replaced) {
+      await deleteSecretsByPrefix(
+        this.secretStore,
+        buildProfileSecretPrefix(userId, agentId, old.id)
+      );
+    }
     return next;
   }
 
@@ -230,6 +265,18 @@ export class UserAuthProfileStore {
     agentId: string,
     options: { provider: string; profileId?: string }
   ): Promise<{ removed: AuthProfile[]; secretsDeleted: number }> {
+    return this.inTransaction((store, tx) =>
+      store.removeLocked(tx, userId, agentId, options)
+    );
+  }
+
+  private async removeLocked(
+    sql: DbClient,
+    userId: string,
+    agentId: string,
+    options: { provider: string; profileId?: string }
+  ): Promise<{ removed: AuthProfile[]; secretsDeleted: number }> {
+    await sql`SELECT user_id FROM user_auth_profiles WHERE user_id = ${userId} AND agent_id = ${agentId} FOR UPDATE`;
     const current = await this.list(userId, agentId);
     if (current.length === 0) {
       return { removed: [], secretsDeleted: 0 };
@@ -242,7 +289,6 @@ export class UserAuthProfileStore {
     });
     const remaining = current.filter((profile) => !removed.includes(profile));
 
-    const sql = this.transaction ?? getDb();
     if (remaining.length > 0) {
       await sql`
         INSERT INTO user_auth_profiles (user_id, agent_id, profiles, updated_at)
