@@ -437,6 +437,45 @@ describe('activity feed queries stay organization-bounded', () => {
     expect(overScope).toEqual([]);
   });
 
+  it('answers a common word from the newest rows, and still finds one they do not hold', async () => {
+    const sql = getTestDb();
+    const [{ id: orgId }] = await sql`
+      SELECT organization_id AS id FROM events WHERE origin_id = 'other-1'`;
+    const search = async (query: string, organizationId = orgId as string) => {
+      const captured: CapturedQuery[] = [];
+      const result = await searchContentBySingleQuery(capturingClient(sql, captured), query, {
+        read_restrictions: [],
+        organization_id: organizationId,
+        sort_by: 'score',
+        limit: 5,
+        approximate_candidate_search: true,
+        query_embedding: Array.from({ length: 768 }, (_, i) => i === 0 ? 1 : 0),
+      });
+      expect(result.partial_recall).not.toBe(true);
+      const lookup = captured.find((c) => isPhraseLookup(c.query))!;
+      const candidates = await runBoundedRecallQuery(sql as unknown as DbClient, lookup.query, lookup.params);
+      return { lookup, ids: candidates.map((row) => Number(row.id)) };
+    };
+
+    // Every row of this workspace holds the word, so the newest ones fill the
+    // candidate limit and the index lookup never starts.
+    const common = await search('xrarecorpz');
+    const newest = await sql`SELECT id FROM events WHERE organization_id = ${orgId}
+      ORDER BY id DESC LIMIT 200`;
+    expect(common.ids).toEqual(newest.map((row) => Number(row.id)));
+    const checked = (await planOf(common.lookup, true))
+      .filter((node) => /payload_text ~~\*/.test(`${node.Filter} ${node['Recheck Cond']}`))
+      .reduce((rows, node) => rows + Number(node['Actual Loops'])
+        * (Number(node['Actual Rows']) + Number(node['Rows Removed by Filter'] ?? 0)), 0);
+    expect(checked).toBeLessThanOrEqual(1_000);
+
+    // The same word in a workspace that holds it once, inside a longer word.
+    const rare = await createTestOrganization({ name: 'Common word held once' });
+    const [held] = await sql`INSERT INTO events (organization_id, semantic_type, payload_text, occurred_at, origin_id)
+      VALUES (${rare.id}, 'content', 'see (docs/Subxrarecorpzed.md)', now(), 'held-once') RETURNING id`;
+    expect((await search('xrarecorpz', rare.id)).ids).toEqual([Number(held.id)]);
+  });
+
   it('narrows a phrase by its inner words and checks the whole phrase before the candidate limit', async () => {
     const sql = getTestDb();
     const org = await createTestOrganization({ name: 'Selective phrase' });
