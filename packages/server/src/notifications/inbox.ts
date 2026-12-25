@@ -6,7 +6,7 @@ import { isInProcessSystemCall } from '../tools/access-control';
 import { ToolUserError } from '../utils/errors';
 import { enforceInboundPreToolGuardrails } from '../tools/inbound-guardrails';
 import { getOrgBySlug } from '../workspace/multi-tenant';
-import { getAjv } from '../utils/ajv-singleton';
+import { compileSchema } from '../utils/ajv-singleton';
 import { exceedsValidationLimits } from '../utils/metadata-limits';
 import type { EventKindDefinition } from '../utils/event-kind-validation';
 import { getRateLimiter } from '../utils/rate-limiter';
@@ -83,7 +83,7 @@ export async function submitNotificationInbox(input: InboxSubmitInput, ctx: Tool
     const receiver = await loadInboxKinds(input.organization, tx, true);
     const kind = receiver?.event_kinds?.[input.inbox];
     if (!receiver || !published(kind)) throw new ToolUserError('Published inbox not found', 404, 'NOT_FOUND');
-    const validate = getAjv().compile(kind.metadataSchema ?? { type: 'object' });
+    const validate = compileSchema(kind.metadataSchema ?? { type: 'object' });
     if (!validate(data)) throw new ToolUserError('Report data does not match the published inbox schema', 422, 'VALIDATION');
     // AJV can coerce primitive fields; enforce the persisted byte size too.
     if (Buffer.byteLength(JSON.stringify(data), 'utf8') > 16384)

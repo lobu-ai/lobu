@@ -97,6 +97,16 @@ describe('validateSaveContentSemanticType > entity-type kinds', () => {
     expect(result.valid).toBe(true);
   });
 
+  it('validates repeated saves of a kind whose schema carries an $id', async () => {
+    await setMemberKinds({
+      note: { metadataSchema: { $id: 'https://example.test/note.json', ...metadataSchema } },
+    });
+    for (const item of ['post', 'comment']) {
+      const result = await validateSaveContentSemanticType('note', { item }, org.id);
+      expect(result.valid).toBe(true);
+    }
+  });
+
   it('validates connector items against the installed definition, not an archived one', async () => {
     const install = (version: string, kind: string) =>
       createTestConnectorDefinition({
