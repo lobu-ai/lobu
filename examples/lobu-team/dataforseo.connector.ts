@@ -26,6 +26,7 @@
  * these actions do NOT claim `idempotentHint`.
  */
 
+import { createHash } from "node:crypto";
 import {
   type ActionContext,
   type ActionResult,
@@ -131,7 +132,8 @@ async function postEnvelope(
   login: string,
   password: string,
   body: unknown,
-  fetchImpl: FetchLike = fetch
+  fetchImpl: FetchLike = fetch,
+  label = "request"
 ): Promise<DataForSeoEnvelope> {
   const response = await fetchImpl(`${API_BASE}${path}`, {
     method: "POST",
@@ -141,7 +143,7 @@ async function postEnvelope(
     },
     body: JSON.stringify(body),
   });
-  await assertHttpOk(response, "request");
+  await assertHttpOk(response, label);
   return (await response.json()) as DataForSeoEnvelope;
 }
 
@@ -238,12 +240,8 @@ function readAiAnswer(engine: AiEngine, result: AiResult) {
 
 // ── SERP live ─────────────────────────────────────────────────────────────
 
-interface SerpLiveInput {
+interface SerpLiveInput extends LocaleOptions {
   keyword?: string;
-  location_code?: number;
-  location_name?: string;
-  language_code?: string;
-  language_name?: string;
   depth?: number;
   device?: string;
 }
@@ -399,17 +397,32 @@ const languageProps = {
   },
 };
 
-// ── Rank tracking feed (Standard method) ─────────────────────────────────
-// Cheap bulk path: task_post (≤100/call) → tasks_ready poll → task_get.
-// One event per keyword per day; resyncs supersede via the stable origin_id.
-
-interface RankTrackingConfig {
-  keywords?: string[];
-  target_domain?: string;
+interface LocaleOptions {
   location_code?: number;
   location_name?: string;
   language_code?: string;
   language_name?: string;
+}
+
+/** A name wins over a code; with neither, the defaults apply. Pure. */
+function localeFields(opts: LocaleOptions): Record<string, unknown> {
+  return {
+    ...(opts.location_name
+      ? { location_name: opts.location_name }
+      : { location_code: opts.location_code ?? DEFAULT_LOCATION_CODE }),
+    ...(opts.language_name
+      ? { language_name: opts.language_name }
+      : { language_code: opts.language_code ?? DEFAULT_LANGUAGE_CODE }),
+  };
+}
+
+// ── Rank tracking feed (Standard method) ─────────────────────────────────
+// Cheap bulk path: task_post (≤100/call) → tasks_ready poll → task_get.
+// One event per keyword per day; resyncs supersede via the stable origin_id.
+
+interface RankTrackingConfig extends LocaleOptions {
+  keywords?: string[];
+  target_domain?: string;
   depth?: number;
   device?: string;
   priority?: number;
@@ -423,8 +436,7 @@ interface PendingRankTask {
 }
 
 export interface RankTrackingCheckpoint {
-  /** Checkpoints written before 1.1.1 can lack the task timestamp. */
-  pending?: Array<Omit<PendingRankTask, "posted_at"> & { posted_at?: string }>;
+  pending?: PendingRankTask[];
   /**
    * Keywords whose task posted on `day` (UTC) is settled: recorded, failed, or
    * expired. Each keyword is posted (billed) at most once per day; a `more`
@@ -434,13 +446,20 @@ export interface RankTrackingCheckpoint {
   last_sync_at?: string;
 }
 
-/** URL/host-safe slug for origin_id. Pure. */
+/**
+ * URL/host-safe slug for origin_id. A keyword the slug cannot spell in full
+ * ("c++ hosting", "open-source", any non-Latin script) gets a short hash, so
+ * two keywords never share an id. Pure.
+ */
 function slugifyKeyword(keyword: string): string {
-  return keyword
-    .toLowerCase()
+  const lower = keyword.toLowerCase();
+  const slug = lower
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 80);
+  if (slug.replaceAll("-", " ") === lower) return slug;
+  const hash = createHash("sha256").update(lower).digest("hex").slice(0, 8);
+  return `${slug}-${hash}`;
 }
 
 /** Stable origin_id: same keyword + same UTC day = same id across syncs. Pure. */
@@ -466,37 +485,17 @@ function findTargetHit(
  */
 function buildRankTasks(
   keywords: string[],
-  opts: {
-    location_code?: number;
-    location_name?: string;
-    language_code?: string;
-    language_name?: string;
-    depth: number;
-    device: string;
-    priority?: number;
-  }
+  opts: LocaleOptions & { depth: number; device: string; priority?: number }
 ): Array<Record<string, unknown>> {
-  return keywords.map((keyword) => {
-    const task: Record<string, unknown> = {
-      keyword,
-      location_code: opts.location_code ?? DEFAULT_LOCATION_CODE,
-      language_code: opts.language_code ?? DEFAULT_LANGUAGE_CODE,
-      depth: opts.depth,
-      device: opts.device,
-      tag: keyword.slice(0, 255),
-    };
-    if (opts.location_name) {
-      delete task.location_code;
-      task.location_name = opts.location_name;
-    }
-    if (opts.language_name) {
-      delete task.language_code;
-      task.language_name = opts.language_name;
-    }
+  return keywords.map((keyword) => ({
+    keyword,
+    ...localeFields(opts),
+    depth: opts.depth,
+    device: opts.device,
+    tag: keyword.slice(0, 255),
     // priority is opt-in only: high-priority tasks cost more.
-    if (opts.priority === 2) task.priority = 2;
-    return task;
-  });
+    ...(opts.priority === 2 ? { priority: 2 } : {}),
+  }));
 }
 
 const rankTrackingConfigSchema = {
@@ -569,16 +568,14 @@ async function postRankTasks(
   password: string,
   fetchImpl: FetchLike = fetch
 ): Promise<{ created: PendingRankTask[]; rejected: RejectedRankTask[] }> {
-  const response = await fetchImpl(`${API_BASE}${SERP_TASK_POST_PATH}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: basicAuthHeader(login, password),
-    },
-    body: JSON.stringify(tasks),
-  });
-  await assertHttpOk(response, "task_post");
-  const envelope = (await response.json()) as DataForSeoEnvelope;
+  const envelope = await postEnvelope(
+    SERP_TASK_POST_PATH,
+    login,
+    password,
+    tasks,
+    fetchImpl,
+    "task_post"
+  );
   if (envelope.status_code !== 20000 || !Array.isArray(envelope.tasks)) {
     throw new Error(
       `DataForSEO task_post error ${envelope.status_code}: ${envelope.status_message ?? "unknown"}`
@@ -659,7 +656,7 @@ export default class DataForSeoConnector extends ConnectorRuntime {
     name: "DataForSEO",
     description:
       "On-demand SEO reads via DataForSEO Live endpoints plus scheduled rank tracking via the Standard method. Read-only; every paid call reports its cost.",
-    version: "1.2.2",
+    version: "1.2.3",
     faviconDomain: "dataforseo.com",
     authSchema: {
       methods: [
@@ -705,7 +702,9 @@ export default class DataForSeoConnector extends ConnectorRuntime {
                 rank_group: { type: "number" },
                 rank_absolute: { type: "number" },
                 url: { type: "string" },
+                breadcrumb: { type: "string" },
                 organic_total: { type: "number" },
+                unidentified_total: { type: "number" },
                 check_url: { type: "string" },
                 cost: { type: "number" },
               },
@@ -870,19 +869,10 @@ export default class DataForSeoConnector extends ConnectorRuntime {
 
     const task: Record<string, unknown> = {
       keyword,
-      location_code: input.location_code ?? DEFAULT_LOCATION_CODE,
-      language_code: input.language_code ?? DEFAULT_LANGUAGE_CODE,
+      ...localeFields(input),
       depth,
       device: input.device ?? "desktop",
     };
-    if (input.location_name) {
-      delete task.location_code;
-      task.location_name = input.location_name;
-    }
-    if (input.language_name) {
-      delete task.language_code;
-      task.language_name = input.language_name;
-    }
 
     const { payload, cost } = await postLive<unknown[]>(
       SERP_LIVE_PATH,
@@ -905,13 +895,7 @@ export default class DataForSeoConnector extends ConnectorRuntime {
 
   private async searchVolume(ctx: ActionContext): Promise<ActionResult> {
     const { login, password } = readCredentials(ctx.config);
-    const input = ctx.input as {
-      keywords?: string[];
-      location_code?: number;
-      location_name?: string;
-      language_code?: string;
-      language_name?: string;
-    };
+    const input = ctx.input as LocaleOptions & { keywords?: string[] };
     const keywords = (input.keywords ?? [])
       .map((k) => k.trim())
       .filter(Boolean);
@@ -924,17 +908,8 @@ export default class DataForSeoConnector extends ConnectorRuntime {
 
     const task: Record<string, unknown> = {
       keywords,
-      location_code: input.location_code ?? DEFAULT_LOCATION_CODE,
-      language_code: input.language_code ?? DEFAULT_LANGUAGE_CODE,
+      ...localeFields(input),
     };
-    if (input.location_name) {
-      delete task.location_code;
-      task.location_name = input.location_name;
-    }
-    if (input.language_name) {
-      delete task.language_code;
-      task.language_name = input.language_name;
-    }
 
     const { payload, cost } = await postLive<unknown>(
       SEARCH_VOLUME_LIVE_PATH,
@@ -991,12 +966,21 @@ export default class DataForSeoConnector extends ConnectorRuntime {
         : hit?.url;
     // Without a site these could be the target, so a miss is not certain.
     const unidentified = parsed.items.filter((item) => !item.domain).length;
-    const title = hit
-      ? `${keyword} — #${hit.rank_absolute} (${hit.domain})`
-      : `${keyword} — target not in top ${parsed.items.length}`;
+    const total = parsed.items.length;
+    let title = `${keyword} — top ${total} results`;
+    let finding = parsed.items
+      .map((item) => `#${item.rank_absolute} ${item.domain || item.url}`)
+      .join(", ");
+    if (hit) {
+      title = `${keyword} — #${hit.rank_absolute} (${hit.domain})`;
+      finding = `rank ${hit.rank_absolute} at ${page}`;
+    } else if (targetDomain) {
+      title = `${keyword} — target not in top ${total}`;
+      finding = "target domain not found in organic results";
+    }
     const lines = [
-      `Keyword "${keyword}": ${hit ? `rank ${hit.rank_absolute} at ${page}` : "target domain not found in organic results"}.`,
-      `${parsed.items.length} organic results${parsed.check_url ? ` (${parsed.check_url})` : ""}.`,
+      `Keyword "${keyword}": ${finding || "no organic results"}.`,
+      `${total} organic results${parsed.check_url ? ` (${parsed.check_url})` : ""}.`,
       ...(unidentified > 0
         ? [`${unidentified} of them did not name their site.`]
         : []),
@@ -1015,7 +999,7 @@ export default class DataForSeoConnector extends ConnectorRuntime {
         rank_absolute: hit?.rank_absolute,
         url: hit?.url,
         breadcrumb: hit?.breadcrumb,
-        organic_total: parsed.items.length,
+        organic_total: total,
         unidentified_total: unidentified,
         check_url: parsed.check_url,
         cost,
@@ -1054,27 +1038,16 @@ export default class DataForSeoConnector extends ConnectorRuntime {
     let found = 0;
     let skipped = 0;
     const now = Date.now();
-    let normalized = false;
     let pending: PendingRankTask[] = [];
-    for (const stored of checkpoint.pending ?? []) {
-      const postedAt = stored.posted_at;
-      const valid = postedAt && Number.isFinite(Date.parse(postedAt));
-      const fallback = checkpoint.last_sync_at;
-      const task: PendingRankTask = {
-        ...stored,
-        posted_at: valid
-          ? postedAt
-          : fallback && Number.isFinite(Date.parse(fallback))
-            ? new Date(fallback).toISOString()
-            : new Date(now).toISOString(),
-      };
-      if (!valid) normalized = true;
-      if (now - Date.parse(task.posted_at) <= MAX_PENDING_AGE_MS) {
+    for (const task of checkpoint.pending ?? []) {
+      const age = now - Date.parse(task.posted_at);
+      if (age <= MAX_PENDING_AGE_MS) {
         pending.push(task);
-      } else {
-        settle(task);
-        skipped += 1;
+        continue;
       }
+      // A task without a readable time (NaN) belongs to no day: just drop it.
+      if (age > MAX_PENDING_AGE_MS) settle(task);
+      skipped += 1;
     }
 
     const commit = async (): Promise<void> => {
@@ -1131,9 +1104,6 @@ export default class DataForSeoConnector extends ConnectorRuntime {
       pending = stillPending;
     };
 
-    // Persist a legacy task's inferred age before a poll can fail. Otherwise
-    // every retry would reset its age and a paid task could live forever.
-    if (normalized) await commit();
     await collectReady();
 
     const pendingKeywords = new Set(pending.map((task) => task.keyword));
