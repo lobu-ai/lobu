@@ -267,28 +267,27 @@ async function handleTestAuthProfile(
 }
 
 /**
- * When an oauth_app profile is revoked/errored, any connection that mints
- * tokens against it can no longer authenticate. Flip those connections to
- * pending_auth so the UI surfaces the breakage; the admin re-pins or rotates
- * the app, then operators re-authorize the connection.
+ * Undo revokeOAuthAppProfileAtomic's cascade once the app works again. The app
+ * is not the grant: a connection whose own account is revoked, or was never
+ * authorized, still needs its owner's consent and stays as it is.
  */
-async function syncConnectionsForOAuthAppProfile(
+async function restoreConnectionsForOAuthAppProfile(
   organizationId: string,
   authProfileId: number,
-  active: boolean,
-  transaction?: DbClient
+  tx: DbClient
 ): Promise<void> {
-  const sql = transaction ?? getDb();
-  const nextConnectionStatus = active ? 'active' : 'pending_auth';
-
-  await sql`
-    UPDATE connections
-    SET status = ${nextConnectionStatus},
+  await tx`
+    UPDATE connections c
+    SET status = 'active',
         updated_at = NOW()
-    WHERE organization_id = ${organizationId}
-      AND app_auth_profile_id = ${authProfileId}
-      AND deleted_at IS NULL
-      AND status <> 'paused'
+    FROM auth_profiles account
+    WHERE c.organization_id = ${organizationId}
+      AND c.app_auth_profile_id = ${authProfileId}
+      AND c.deleted_at IS NULL
+      AND c.status = 'pending_auth'
+      AND account.id = c.auth_profile_id
+      AND account.organization_id = c.organization_id
+      AND account.status = 'active'
   `;
 }
 
@@ -809,8 +808,8 @@ async function handleUpdateAuthProfile(
         nextStatus: authProfile.status,
       }, tx);
       if (atomic) authProfile = atomic;
-    } else if (authProfile.status === 'active') {
-      await syncConnectionsForOAuthAppProfile(ctx.organizationId, authProfile.id, true, tx);
+    } else if (authProfile.status === 'active' && before.status !== 'active') {
+      await restoreConnectionsForOAuthAppProfile(ctx.organizationId, authProfile.id, tx);
     }
   }
 

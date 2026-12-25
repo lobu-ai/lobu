@@ -136,6 +136,53 @@ describe("manage_feeds cross-org entity_ids", () => {
 		});
 	});
 
+	it.each(["feed", "connection"])("fails feeds.update after its %s was deleted as a typed NOT_FOUND", async (deleted) => {
+		const connection = await createTestConnection({
+			organization_id: ownerOrgId,
+			connector_key: "github",
+			created_by: ownerUserId,
+			createDefaultFeed: false,
+		});
+		const { feed } = (await owner.feeds.create({ connection_id: Number(connection.id), feed_key: "default" })) as {
+			feed: { id: number };
+		};
+		const sql = getTestDb();
+		if (deleted === "feed") await owner.feeds.delete({ feed_id: feed.id });
+		else await sql`UPDATE connections SET deleted_at = NOW() WHERE id = ${connection.id}`;
+		const read = async () => (await sql`SELECT status, display_name, updated_at FROM feeds WHERE id = ${feed.id}`)[0];
+		const before = await read();
+
+		const error = await owner.feeds
+			.update({ feed_id: feed.id, status: "active", display_name: "Resumed" })
+			.catch((reason: unknown) => reason);
+
+		expect(error).toMatchObject({ result: { error_code: "NOT_FOUND" } });
+		expect(await read()).toEqual(before);
+	});
+
+	it("rejects a deleted entity on create and as a new link, but keeps one the feed already has", async () => {
+		const entity = (name: string) =>
+			createTestEntity({ name, entity_type: "company", organization_id: ownerOrgId, created_by: ownerUserId });
+		const linked = Number((await entity("Linked then deleted")).id);
+		const unlinked = Number((await entity("Never linked")).id);
+		const create = (entityId: number) =>
+			owner.feeds.create({ connection_id: connectionId, feed_key: "default", entity_ids: [entityId] });
+		const { feed } = (await create(linked)) as { feed: { id: number } };
+		await getTestDb()`UPDATE entities SET deleted_at = NOW() WHERE id IN (${linked}, ${unlinked})`;
+
+		await expect(create(unlinked)).rejects.toThrow(String(unlinked));
+		await expect(
+			owner.feeds.update({ feed_id: feed.id, entity_ids: [linked, unlinked] }),
+		).rejects.toThrow(`do not exist): ${unlinked}`);
+		// An edit form resends the stored list; that must not block an unrelated change.
+		const updated = (await owner.feeds.update({
+			feed_id: feed.id,
+			display_name: "Renamed",
+			entity_ids: [linked, inOrgEntityId],
+		})) as { feed: { display_name: string } };
+		expect(updated.feed.display_name).toBe("Renamed");
+	});
+
 	it("rejects create_feed when an entity_id belongs to another org", async () => {
 		const error = await owner.feeds
 			.create({
