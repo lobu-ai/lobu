@@ -293,7 +293,6 @@ export function formatToolResult(
     save_memory: formatSaveMemoryResult,
     get_automation: formatGetAutomationResult,
     read_knowledge: formatGetContentResult,
-    manage_automations: formatManageAutomationsResult,
     query_sql: formatQuerySqlResult,
     get_approval: formatLobuViewResult,
   };
@@ -396,17 +395,8 @@ function formatSearchResult(result: any, options: FormatterOptions): string {
     md = '# 🔍 Search Results\n\n';
   } else if (!entity && matches.length === 0) {
     md = `# ❌ No Results Found\n\n${suggestion || 'No matching entities found.'}\n\n`;
-  } else if (entity?.parent_id != null) {
-    md = formatSearchChildEntityResult(
-      {
-        matches,
-        selected: entity,
-        metadata: result.metadata,
-      },
-      options
-    );
   } else {
-    md = formatSearchRootEntityResult(
+    md = formatSearchEntityResult(
       {
         matches,
         selected: entity,
@@ -550,9 +540,9 @@ function formatContentSnippets(content: any[]): string {
 }
 
 /**
- * Format search results for root entities
+ * Format search results that contain entity matches
  */
-function formatSearchRootEntityResult(result: any, _options: FormatterOptions): string {
+function formatSearchEntityResult(result: any, _options: FormatterOptions): string {
   const { matches, created, selected, scheduled_feeds, feed_candidates, suggestion, metadata } =
     result;
 
@@ -614,18 +604,19 @@ function formatSearchRootEntityResult(result: any, _options: FormatterOptions): 
         },
       });
     }
-
-    // Show suggestion text
-    if (suggestion) {
-      md += `## 💡 Suggestion\n\n${suggestion}\n\n`;
-    }
   }
 
-  // Additional matches
-  if (matches.length > 1) {
-    md += `## Other Matches (${matches.length - 1})\n\n`;
-    matches.slice(1).forEach((match: Entity, idx: number) => {
-      md += `### ${idx + 2}. ${match.name}\n\n`;
+  // Show suggestion text
+  if (suggestion) {
+    md += `## 💡 Suggestion\n\n${suggestion}\n\n`;
+  }
+
+  // Matches not shown above. A name tie across workspaces selects none of them.
+  const others = selected ? matches.slice(1) : matches;
+  if (others.length > 0) {
+    md += `## ${selected ? 'Other Matches' : 'Matches'} (${others.length})\n\n`;
+    others.forEach((match: Entity, idx: number) => {
+      md += `### ${idx + (selected ? 2 : 1)}. ${match.name}\n\n`;
       md += formatEntityCard(match);
       md += '\n\n';
     });
@@ -780,34 +771,6 @@ function formatEntityCard(entity: Entity): string {
 }
 
 /**
- * Format search results for child entities
- */
-function formatSearchChildEntityResult(result: any, _options: FormatterOptions): string {
-  const { matches, selected } = result;
-
-  let md = '';
-
-  if (matches.length > 0) {
-    md += '# 🔍 Search Results\n\n';
-  } else {
-    md += '# ❌ No Results Found\n\n';
-    return md;
-  }
-
-  if (selected) {
-    md += formatEntityCard(selected);
-  } else {
-    matches.forEach((match: Entity, idx: number) => {
-      md += `## ${idx + 1}. ${match.name}\n\n`;
-      md += formatEntityCard(match);
-      md += '\n\n';
-    });
-  }
-
-  return md;
-}
-
-/**
  * Format get_automation result (window-based)
  */
 function formatGetAutomationResult(result: any, _options: FormatterOptions): string {
@@ -936,134 +899,6 @@ function formatExtractedData(data: any, indent: number = 0): string {
     });
   } else {
     md += `${prefix}${data}\n`;
-  }
-
-  return md;
-}
-
-/**
- * Format manage_automations result
- */
-function formatManageAutomationsResult(result: any, _options: FormatterOptions): string {
-  const { action, summary, automations, results } = result;
-
-  let md = `# 📊 Automation Management: ${action}\n\n`;
-
-  if (Array.isArray(result.templates)) {
-    md += `## Templates (${result.templates.length})\n\n`;
-    if (result.templates.length === 0) {
-      md += '*No templates found.*\n';
-      return md;
-    }
-
-    for (const template of result.templates) {
-      md += `### ${template.name || template.slug}\n`;
-      if (template.template_id) md += `- **ID**: \`${template.template_id}\`\n`;
-      if (template.slug) md += `- **Slug**: ${template.slug}\n`;
-      if (template.current_version) md += `- **Current Version**: ${template.current_version}\n`;
-      if (template.version) md += `- **Version**: ${template.version}\n`;
-      if (template.automations_count !== undefined) {
-        md += `- **Automations**: ${template.automations_count}\n`;
-      }
-      if (template.installed !== undefined) {
-        md += `- **Installed**: ${template.installed ? 'Yes' : 'No'}\n`;
-      }
-      if (template.description) md += `- **Description**: ${template.description}\n`;
-      md += '\n';
-    }
-
-    return md;
-  }
-
-  if (action === 'create' && result.template_id && !result.automation_id) {
-    md += '## New Template Created\n\n';
-    md += `- **ID**: \`${result.template_id}\`\n`;
-    md += `- **Slug**: ${result.slug}\n`;
-    md += `- **Version**: ${result.version}\n`;
-    return md;
-  }
-
-  if (action === 'install' && result.template_id) {
-    md += '## Template Installed\n\n';
-    md += `- **ID**: \`${result.template_id}\`\n`;
-    md += `- **Slug**: ${result.slug}\n`;
-    md += `- **Version**: ${result.version}\n`;
-    md += `- **Updated**: ${result.updated ? 'Yes' : 'No'}\n`;
-    if (result.message) md += `- **Message**: ${result.message}\n`;
-    return md;
-  }
-
-  if (action === 'set_reaction_script') {
-    md += '## Reaction Script\n\n';
-    md += `- **Automation ID**: \`${result.automation_id}\`\n`;
-    md += `- **Installed**: ${result.has_script ? 'Yes' : 'No'}\n`;
-    if (result.message) md += `- **Message**: ${result.message}\n`;
-    return md;
-  }
-
-  if (summary) {
-    md += '## Summary\n\n';
-    md += `- **Total**: ${summary.total}\n`;
-    md += `- **Successful**: ✅ ${summary.successful}\n`;
-    md += `- **Failed**: ❌ ${summary.failed}\n\n`;
-  }
-
-  // Show detailed results for operations that return them (delete, upgrade)
-  if (results && results.length > 0 && action === 'delete') {
-    const failedResults = results.filter((r: any) => !r.success);
-    const successfulResults = results.filter((r: any) => r.success);
-
-    if (failedResults.length > 0) {
-      md += '## ❌ Failed Operations\n\n';
-      for (const r of failedResults) {
-        md += `- **Automation ID**: \`${r.automation_id}\`\n`;
-        md += `  - **Error**: ${r.message}\n\n`;
-      }
-    }
-
-    if (successfulResults.length > 0) {
-      md += '## ✅ Successful Operations\n\n';
-      for (const r of successfulResults) {
-        md += `- **Automation ID**: \`${r.automation_id}\`\n`;
-        md += `  - **Status**: ${r.message}\n\n`;
-      }
-    }
-  }
-
-  if (action === 'create' && result.automation_id) {
-    md += '## New Automation Created\n\n';
-    md += `- **ID**: \`${result.automation_id}\`\n`;
-    md += `- **Template Version**: ${result.template_version}\n`;
-    md += `- **Status**: ${result.status}\n`;
-    if (result.view_url) {
-      md += `- **View**: [${result.view_url}](${result.view_url})\n`;
-    }
-  }
-
-  if (action === 'complete_window') {
-    md += '## ✅ Window Completed\n\n';
-    md += `- **Automation ID**: \`${result.automation_id}\`\n`;
-    md += `- **Run ID**: \`${result.run_id}\`\n`;
-    md += `- **Period**: ${result.window_start?.substring(0, 10)} - ${result.window_end?.substring(0, 10)}\n`;
-    md += `- **Content Linked**: ${result.content_linked}\n`;
-  }
-
-  if (action === 'list' && automations && automations.length > 0) {
-    md += `## Automations (${automations.length})\n\n`;
-    for (const automation of automations) {
-      md += `### ${automation.name || automation.template_slug}\n`;
-      md += `- **ID**: \`${automation.automation_id}\`\n`;
-      md += `- **Template**: ${automation.template_slug} (v${automation.template_version})\n`;
-      md += `- **Status**: ${automation.status}\n`;
-      md += `- **Entity**: ${automation.entity_name} (${automation.entity_type})\n`;
-      if (automation.schedule) {
-        md += `- **Schedule**: ${automation.schedule}\n`;
-      }
-      md += `- **Pending Content**: ${automation.pending_content_count ?? 'N/A'}\n`;
-      md += '\n';
-    }
-  } else if (action === 'list') {
-    md += '*No Automations found.*\n';
   }
 
   return md;
