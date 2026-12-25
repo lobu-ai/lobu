@@ -32,6 +32,14 @@ describe("server Vitest runtime", () => {
     expect(() => assertNodeVitestRuntime({ node: "26.7.0" })).not.toThrow();
   });
 
+  test("rejects any other Node major, naming the one to install", () => {
+    for (const node of ["22.24.0", "2.6.0", "260.0.0"]) {
+      expect(() => assertNodeVitestRuntime({ node })).toThrow(
+        `needs Node 26 (.node-version), not ${node}`
+      );
+    }
+  });
+
   test("rejects bunx even when its current Vitest child honors the Node shebang", () => {
     expect(() =>
       assertNodeVitestRuntime({ node: "26.7.0" }, "bunx")
