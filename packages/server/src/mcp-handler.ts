@@ -1266,28 +1266,29 @@ async function hydrateScopedMemberRole(env: Env, authCtx: AuthContext): Promise<
   authCtx.memberRole = await resolveMembershipRole(env, authCtx.organizationId, authCtx.userId);
 }
 
-const RECOVERY_OAUTH_BEARER_REQUIRED = Symbol('recovery-oauth-bearer-required');
+const RECOVERY_BEARER_REQUIRED = Symbol('recovery-bearer-required');
 
 async function recoverSessionAuthContext(
   c: Context<{ Bindings: Env }>,
   sessionId: string
-): Promise<SessionAuthContext | typeof RECOVERY_OAUTH_BEARER_REQUIRED | null> {
+): Promise<SessionAuthContext | typeof RECOVERY_BEARER_REQUIRED | null> {
   const persisted = await mcpSessionStore.getSession(sessionId);
   if (!persisted) return null;
 
   const authCtx = await resolveSessionAuth(c);
 
   // OAuth sessions are identifiable by their persisted client FK. A missing
-  // (or non-OAuth) bearer is an authentication failure, not evidence that the
-  // server-issued session id is invalid. Preserve the row so an unauthenticated
-  // request cannot terminate a victim's cross-replica session and a bearer
-  // retry can recover it normally.
-  if (persisted.isAuthenticated && persisted.clientId && authCtx.tokenType !== 'oauth') {
-    return RECOVERY_OAUTH_BEARER_REQUIRED;
+  // (or, for them, non-OAuth) bearer is an authentication failure, not evidence
+  // that the server-issued session id is invalid, so a retry with the bearer
+  // recovers the session normally.
+  if (
+    persisted.isAuthenticated &&
+    (!authCtx.isAuthenticated || (persisted.clientId && authCtx.tokenType !== 'oauth'))
+  ) {
+    return RECOVERY_BEARER_REQUIRED;
   }
 
   if (persisted.isAuthenticated) {
-    if (!authCtx.isAuthenticated) return null;
     if (persisted.userId && persisted.userId !== authCtx.userId) return null;
     if (persisted.clientId && persisted.clientId !== authCtx.clientId) return null;
   }
@@ -1358,8 +1359,8 @@ export async function resolveRestToolAuthContext(c: Context<{ Bindings: Env }>):
   // Always use persisted recovery, even on the pod owning the MCP transport:
   // current request auth and the shared row are authoritative for every call.
   const authCtx = await recoverSessionAuthContext(c, sessionId);
-  if (authCtx === RECOVERY_OAUTH_BEARER_REQUIRED) {
-    throw new ToolUserError('A valid OAuth bearer token is required to use this MCP session.', 401);
+  if (authCtx === RECOVERY_BEARER_REQUIRED) {
+    throw new ToolUserError('This MCP session requires a valid bearer token of the type it was initialized with.', 401);
   }
   // Update-only: a revoke committed during validation must deny execution,
   // never recreate the session. A mismatch must not revoke the owner's row.
@@ -2082,52 +2083,55 @@ export async function handleMcp(c: Context<{ Bindings: Env }>): Promise<Response
 
   // Stale session ID with non-initialize request → require a fresh initialize.
   if (sessionId && !sessions.has(sessionId) && req.method === 'POST') {
+    let isInitialize = true;
     try {
       const body = await req.clone().json();
       const messages = Array.isArray(body) ? body : [body];
-      const isInitialize = messages.some((m: any) => m.method === 'initialize');
-      if (!isInitialize) {
-        // Recover ONLY from a persisted, server-issued session row — e.g. a
-        // cross-replica hop or pod restart within the TTL, where `getSession`
-        // proves the id was genuinely issued and is still valid. We deliberately
-        // do NOT re-mint a session from request auth alone for an id with no
-        // persisted record: that would accept (and persist a row under) any
-        // caller-supplied session id. Per the MCP Streamable HTTP spec, an
-        // unknown/expired session must instead yield 404 so the client starts a
-        // fresh session via `initialize` with a new server-generated id.
-        const recoveredAuthCtx = await recoverSessionAuthContext(c, sessionId);
-        if (recoveredAuthCtx === RECOVERY_OAUTH_BEARER_REQUIRED) {
-          return buildUnauthorizedResponse(
-            req,
-            'oauth_bearer_required',
-            'A valid OAuth bearer token is required on every authenticated MCP request.'
-          );
-        }
-        if (recoveredAuthCtx) {
-          const { transport, server } = createSessionTransport(
-            c.env,
-            recoveredAuthCtx,
-            () => sessionId
-          );
-          await server.connect(transport);
-          await initializeRecoveredSession(transport, sessionId, req.url);
-          // Recovery may only refresh the row that authorized it. A revoke can
-          // delete that row after recoverSessionAuthContext reads it; an upsert
-          // here would resurrect the revoked session.
-          if (!(await refreshSessionState(sessionId, recoveredAuthCtx))) {
-            sessions.delete(sessionId);
-            transport.close?.();
-            return buildSessionNotFoundResponse(req, 'row_missing');
-          }
-          await recordMcpClientActivity(c.env, recoveredAuthCtx, req);
-          return handleTransportRequest(transport, req, clientIP, c.var.mcpAuthInfo?.agentTurn ?? null, recoveredAuthCtx);
-        }
-
-        await deletePersistedSession(sessionId);
-        return buildSessionNotFoundResponse(req, 'not_recoverable');
-      }
+      isInitialize = messages.some((m: any) => m.method === 'initialize');
     } catch {
       // Body parse failure — fall through to create new session
+    }
+    if (!isInitialize) {
+      // Recover ONLY from a persisted, server-issued session row — e.g. a
+      // cross-replica hop or pod restart within the TTL, where `getSession`
+      // proves the id was genuinely issued and is still valid. We deliberately
+      // do NOT re-mint a session from request auth alone for an id with no
+      // persisted record: that would accept (and persist a row under) any
+      // caller-supplied session id. Per the MCP Streamable HTTP spec, an
+      // unknown/expired session must instead yield 404 so the client starts a
+      // fresh session via `initialize` with a new server-generated id.
+      const recoveredAuthCtx = await recoverSessionAuthContext(c, sessionId);
+      if (recoveredAuthCtx === RECOVERY_BEARER_REQUIRED) {
+        return c.var.mcpIsAuthenticated
+          ? buildUnauthorizedResponse(
+              req,
+              'oauth_bearer_required',
+              'A valid OAuth bearer token is required on every authenticated MCP request.'
+            )
+          : buildUnauthorizedResponse(req, 'missing_token', 'Valid authentication is required on every authenticated MCP request.');
+      }
+      if (recoveredAuthCtx) {
+        const { transport, server } = createSessionTransport(
+          c.env,
+          recoveredAuthCtx,
+          () => sessionId
+        );
+        await server.connect(transport);
+        await initializeRecoveredSession(transport, sessionId, req.url);
+        // Recovery may only refresh the row that authorized it. A revoke can
+        // delete that row after recoverSessionAuthContext reads it; an upsert
+        // here would resurrect the revoked session.
+        if (!(await refreshSessionState(sessionId, recoveredAuthCtx))) {
+          sessions.delete(sessionId);
+          transport.close?.();
+          return buildSessionNotFoundResponse(req, 'row_missing');
+        }
+        await recordMcpClientActivity(c.env, recoveredAuthCtx, req);
+        return handleTransportRequest(transport, req, clientIP, c.var.mcpAuthInfo?.agentTurn ?? null, recoveredAuthCtx);
+      }
+
+      // Keep the row: this caller may not be the session's owner.
+      return buildSessionNotFoundResponse(req, 'not_recoverable');
     }
   }
 

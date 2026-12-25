@@ -626,7 +626,9 @@ export async function callTool(
       credentials,
       orgId,
       connectorKey,
-      connectionId
+      connectionId,
+      options?.signal,
+      options?.timeoutMs
     );
     response = await send();
   }

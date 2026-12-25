@@ -1416,6 +1416,39 @@ describe('MCP refresh-on-401 (dead access token)', () => {
     expect(refreshHits).toBe(1);
   });
 
+  it.each(['deadline', 'cancellation'])('keeps the caller\'s %s while re-initializing after a rejected tool call', async (limit) => {
+    const { connectionId, organizationId } = await seedOAuthMcpConnection();
+    const caller = new AbortController();
+    let initializeHits = 0;
+    let startedHanging = 0;
+    globalThis.fetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url) === 'https://demo.example/oauth/token') {
+        return jsonResponse({ access_token: 'fresh-access-token', refresh_token: 'rotated', expires_in: 3600 });
+      }
+      const { method } = JSON.parse(String(init?.body)) as { method: string };
+      if (method === 'tools/call') return new Response('{}', { status: 401 });
+      if (method !== 'initialize') return jsonResponse({ jsonrpc: '2.0', id: null, result: {} });
+      initializeHits += 1;
+      if (initializeHits === 1) {
+        return jsonResponse({
+          jsonrpc: '2.0', id: 0,
+          result: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: { tools: {} } },
+        }, 'session-hang');
+      }
+      startedHanging = Date.now();
+      if (limit === 'cancellation') setTimeout(() => caller.abort(), 50);
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      });
+    }) as typeof fetch;
+
+    await expect(callTool('mcp.refresh-demo', config, organizationId, 'do_thing', {}, connectionId,
+      limit === 'deadline' ? { timeoutMs: 2_000 } : { signal: caller.signal }
+    )).rejects.toThrow();
+    expect(initializeHits).toBe(2);
+    expect(Date.now() - startedHanging).toBeLessThan(5_000);
+  });
+
   it('does not rotate again when another replica already replaced the rejected token', async () => {
     const { connectionId, organizationId } = await seedOAuthMcpConnection();
     let refreshHits = 0;

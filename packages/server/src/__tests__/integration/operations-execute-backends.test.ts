@@ -1,5 +1,6 @@
 import { upsertEntityApprovalPolicy } from "../../authz/entity-policy";
 import { resolveRunConnectorPolicy } from "../../authz/operation-run-policy";
+import { getOperationForConnection } from "../../operations/connector-operations";
 import { connectionOperationsExecutor } from "../../gateway/connections/platforms/connector-chat-platform";
 import type { PlatformConnection } from "../../gateway/connections/types";
 import GoogleCalendarConnector from "@lobu/connectors/google_calendar";
@@ -74,6 +75,7 @@ describe("operations.execute backend lifecycle", () => {
 	let sourceRunId: number;
 	let failedTransportCallCount = 0;
 	let failDiscoveryConnectionId: number | null = null;
+	let openApiSpecDown = false;
 
 	beforeAll(async () => {
 		await cleanupTestDatabase();
@@ -347,6 +349,9 @@ describe("operations.execute backend lifecycle", () => {
 						return jsonResponse({ id: "deleted-file", name: "notes.txt", mimeType: "text/plain", size: "12" });
 					}
 					return jsonResponse({ error: { code: 404, message: "File not found: deleted-file.", status: "NOT_FOUND" } }, 404);
+				}
+				if (openApiSpecDown && url.startsWith("https://api.example.test/openapi-")) {
+					return new Response("spec host unavailable", { status: 503 });
 				}
 				if (url === "https://api.example.test/openapi-execute-backends.json") {
 					return jsonResponse({
@@ -2359,6 +2364,50 @@ describe("operations.execute backend lifecycle", () => {
 			await sql`
 				UPDATE connector_definitions
 				SET openapi_config = ${sql.json(original)}
+				WHERE organization_id = ${orgId} AND key = ${HTTP}
+			`;
+		}
+	});
+
+	it("reports a spec outage as an upstream failure, never as a missing operation", async () => {
+		const sql = getTestDb();
+		const execute = (operation_key: string, path: Record<string, string>) => manageOperations(
+			{ action: "execute", connection_id: httpConnectionId, operation_key, input: { path } }, {} as Env, ctx);
+		const read = () => execute("get_repo", { owner: "acme", repo: "widgets" });
+		const [original] = await sql<{ openapi_config: Record<string, unknown>; actions_schema: Record<string, unknown> | null }>`
+			SELECT openapi_config, actions_schema FROM connector_definitions WHERE organization_id = ${orgId} AND key = ${HTTP}
+		`;
+		expect(await read()).toMatchObject({ status: "completed" });
+		const held = await execute("delete_item", { id: "held-in-outage" }) as { run_id: number };
+		openApiSpecDown = true;
+		const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6 * 60_000);
+		try {
+			// A replica that has loaded the spec before keeps using that copy.
+			expect(await read()).toMatchObject({ status: "completed" });
+
+			// One that never has cannot tell whether the operation exists.
+			await sql`
+				UPDATE connector_definitions
+				SET openapi_config = ${sql.json({ ...original.openapi_config, specUrl: "https://api.example.test/openapi-never-loaded.json" })},
+					actions_schema = ${sql.json({ local_echo: { name: "Local echo", kind: "read" } })}
+				WHERE organization_id = ${orgId} AND key = ${HTTP}
+			`;
+			const unavailable = { code: "UPSTREAM_UNAVAILABLE", retryable: true };
+			await expect(read()).rejects.toMatchObject(unavailable);
+			await expect(manageOperations({ action: "approve", run_id: held.run_id }, {} as Env, ctx)).rejects.toMatchObject(unavailable);
+			expect(await manageOperations({
+				action: "approve_batch", scope: { connection_id: httpConnectionId, action_key: "delete_item" },
+			}, {} as Env, ctx)).toMatchObject({ approved_count: 0, failed_count: expect.any(Number) });
+			const [run] = await sql`SELECT status, approval_status FROM runs WHERE id = ${held.run_id}`;
+			expect(run).toEqual({ status: "pending", approval_status: "pending" });
+			expect((await getOperationForConnection(orgId, httpConnectionId, "local_echo"))?.operation.backend).toBe("local_action");
+		} finally {
+			clock.mockRestore();
+			openApiSpecDown = false;
+			await sql`
+				UPDATE connector_definitions
+				SET openapi_config = ${sql.json(original.openapi_config)},
+					actions_schema = ${original.actions_schema === null ? null : sql.json(original.actions_schema)}
 				WHERE organization_id = ${orgId} AND key = ${HTTP}
 			`;
 		}
