@@ -776,6 +776,15 @@ describe('one change starts each subscriber once', () => {
     expect(content.map((row) => Number(row.id))).toEqual([activations[0]!.eventId]);
   }
 
+  /** The history filtered to one member lists the change once, not once per audit row. */
+  async function expectOneHistoryRow(workspace: TestWorkspace, memberId: string) {
+    const { content } = (await workspace.owner.knowledge.read({
+      resource_kind: 'member',
+      resource_id: memberId,
+    })) as { content: Array<{ metadata: { category: string } }> };
+    expect(content.map((row) => row.metadata.category)).toEqual(['workspace']);
+  }
+
   it('runs once for a deleted connection', async () => {
     const { workspace, organizationId, entity, unbound, bound, matching } = await scenario(
       'connection.deleted',
@@ -937,6 +946,7 @@ describe('one change starts each subscriber once', () => {
       ])
     ).toEqual([1, 1, 1, 1]);
     await expectActivationReadableByMember(organizationId, owner.id);
+    await expectOneHistoryRow(workspace, String(membership!.id));
   });
 
   it('runs once for a member removed through the sign-in route', async () => {
@@ -969,6 +979,7 @@ describe('one change starts each subscriber once', () => {
       ])
     ).toEqual([1, 1, 1, 1]);
     await expectActivationReadableByMember(organizationId, owner.id);
+    await expectOneHistoryRow(workspace, String(membership!.id));
   });
 
   it('runs once for an added member', async () => {
@@ -990,5 +1001,10 @@ describe('one change starts each subscriber once', () => {
       await runsPerSubscriber(organizationId, 'member.created', 2, [unbound, ...matching])
     ).toEqual([1, 1]);
     await expectActivationReadableByMember(organizationId, workspace.users.owner.id);
+    const [membership] = await getTestDb()`
+      SELECT id FROM member
+      WHERE "organizationId" = ${organizationId} AND "userId" = ${joiner.id}
+    `;
+    await expectOneHistoryRow(workspace, String(membership!.id));
   });
 });

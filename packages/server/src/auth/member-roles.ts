@@ -59,7 +59,7 @@ export async function removeMemberInTransaction(
   await recordLifecycleEvent({
     organizationId: params.organizationId, entityType: 'member', op: 'deleted',
     entityId: member.userId as string, summary, createdBy: params.actorId,
-    matchFields: { resource_kind: 'member', resource_id: member.id, actor_source: params.actorSource },
+    extra: { member_id: member.id }, matchFields: { actor_source: params.actorSource },
   }, sql);
 }
 
