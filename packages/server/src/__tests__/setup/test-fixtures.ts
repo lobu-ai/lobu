@@ -19,6 +19,8 @@ import { generateSecureToken, hashToken } from '../../auth/oauth/utils';
 import { pgBigintArray, pgTextArray } from '../../db/client';
 import { ensureUniqueConnectionSlug } from '../../utils/connections';
 import { getConfiguredEmbeddingModel } from '../../utils/embeddings';
+import type { Env } from '../../index';
+import type { AuthContext } from '../../tools/execute';
 import type { ToolContext } from '../../tools/registry';
 import { provisionMemberAndCoreIdentities } from '../../auth/subject-identities';
 import { listCatalogConnectorDefinitions } from '../../utils/connector-catalog';
@@ -28,6 +30,18 @@ import { withAclEdgeWrite } from '../../utils/relationship-validation';
 import { getTestDb } from './test-db';
 
 const TEST_AUTH_SECRET = 'test-auth-secret-for-testing-only';
+
+/** The bindings a tool or route call runs with; a fresh object per suite. */
+export function createTestEnv(): Env {
+  return {
+    ENVIRONMENT: 'test',
+    DATABASE_URL: process.env.DATABASE_URL,
+    JWT_SECRET: 'test-jwt-secret-for-testing-only',
+    BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
+    MAX_CONSECUTIVE_FAILURES: '3',
+    RATE_LIMIT_ENABLED: 'false',
+  };
+}
 
 // ============================================
 // Organization Fixtures
@@ -150,6 +164,40 @@ export function ownerToolContext(
     scopedToOrg: true,
     allowCrossOrg: false,
   } as ToolContext;
+}
+
+/** An org owner's `AuthContext` with full MCP scopes, as `executeTool` takes it. */
+export function ownerAuthContext(
+  organizationId: string,
+  userId: string,
+  overrides: Partial<AuthContext> = {}
+): AuthContext {
+  return {
+    organizationId,
+    tokenOrganizationId: organizationId,
+    userId,
+    memberRole: 'owner',
+    agentId: null,
+    requestedAgentId: null,
+    isAuthenticated: true,
+    clientId: null,
+    scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
+    tokenType: 'oauth',
+    requestUrl: `http://localhost/api/${organizationId}`,
+    baseUrl: '',
+    scopedToOrg: true,
+    allowCrossOrg: false,
+    ...overrides,
+  };
+}
+
+/** Mark an org as the user's personal workspace, as provisioning stores it. */
+export async function markPersonalOrg(organizationId: string, userId: string): Promise<void> {
+  await getTestDb()`
+    UPDATE "organization"
+    SET metadata = ${JSON.stringify({ personal_org_for_user_id: userId })}
+    WHERE id = ${organizationId}
+  `;
 }
 
 /**

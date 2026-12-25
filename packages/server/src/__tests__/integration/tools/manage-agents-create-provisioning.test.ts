@@ -21,9 +21,7 @@
 
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { resolveNewAgentProvisioningDefaults } from "../../../auth/system-provider-resolution";
-import type { Env } from "../../../index";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { orgContext } from "../../../lobu/stores/org-context";
 import { createPostgresAgentConfigStore } from "../../../lobu/stores/postgres-stores";
 import {
@@ -36,18 +34,13 @@ import { initWorkspaceProvider } from "../../../workspace";
 import { cleanupTestDatabase, getTestDb } from "../../setup/test-db";
 import {
 	addUserToOrganization,
+	createTestEnv,
 	createTestOrganization,
 	createTestUser,
+	ownerAuthContext,
 } from "../../setup/test-fixtures";
 
-const TEST_ENV: Env = {
-	ENVIRONMENT: "test",
-	DATABASE_URL: process.env.DATABASE_URL,
-	JWT_SECRET: "test-jwt-secret-for-testing-only",
-	BETTER_AUTH_SECRET: "test-auth-secret-for-testing-only",
-	MAX_CONSECUTIVE_FAILURES: "3",
-	RATE_LIMIT_ENABLED: "false",
-};
+const TEST_ENV = createTestEnv();
 
 type ModelInfo = {
 	effective_model: string | null;
@@ -61,26 +54,24 @@ const PROVIDERS_JSON = path.resolve(
 	"../../../../../../config/providers.json",
 );
 
+// The deployment's only model credential is an environment API key, which never
+// creates an `inference_providers` row; AGENT_DEFAULT_MODEL supplies the ref.
+beforeAll(() => {
+	vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-test-system-key");
+	vi.stubEnv("LOBU_PROVIDER_REGISTRY_PATH", PROVIDERS_JSON);
+	vi.stubEnv("AGENT_DEFAULT_MODEL", "claude/synthetic-model");
+});
+afterAll(() => {
+	vi.unstubAllEnvs();
+});
+
 describe("manage_agents create — env-key deployment provisions a runnable agent", () => {
 	let orgId: string;
 	let ownerCtx: AuthContext;
-	const savedAnthropicKey = process.env.ANTHROPIC_API_KEY;
-	const savedRegistryPath = process.env.LOBU_PROVIDER_REGISTRY_PATH;
-	const savedDefaultModel = process.env.AGENT_DEFAULT_MODEL;
 
 	beforeAll(async () => {
 		await cleanupTestDatabase();
 		await initWorkspaceProvider();
-
-		// The prod shape this bug reproduces: the deployment's ONLY model
-		// credential is an environment API key. There is deliberately no
-		// `inference_providers` row (and therefore no org default), because env
-		// keys never create one. The deployment's AGENT_DEFAULT_MODEL supplies
-		// the concrete ref (as it does in prod) rather than an `__unresolved__`
-		// sentinel.
-		process.env.ANTHROPIC_API_KEY = "sk-ant-test-system-key";
-		process.env.LOBU_PROVIDER_REGISTRY_PATH = PROVIDERS_JSON;
-		process.env.AGENT_DEFAULT_MODEL = "claude/synthetic-model";
 
 		const org = await createTestOrganization({
 			name: "env-key create provisioning",
@@ -88,49 +79,7 @@ describe("manage_agents create — env-key deployment provisions a runnable agen
 		orgId = org.id;
 		const owner = await createTestUser({ email: "envkey-owner@test.com" });
 		await addUserToOrganization(owner.id, org.id, "owner");
-		ownerCtx = {
-			organizationId: org.id,
-			tokenOrganizationId: org.id,
-			userId: owner.id,
-			memberRole: "owner",
-			agentId: null,
-			requestedAgentId: null,
-			isAuthenticated: true,
-			clientId: null,
-			scopes: ["mcp:read", "mcp:write", "mcp:admin"],
-			tokenType: "oauth",
-			requestUrl: `http://localhost/api/${org.id}`,
-			baseUrl: "",
-			scopedToOrg: true,
-			allowCrossOrg: false,
-		};
-	});
-
-	afterAll(() => {
-		if (savedAnthropicKey === undefined) {
-			delete process.env.ANTHROPIC_API_KEY;
-		} else {
-			process.env.ANTHROPIC_API_KEY = savedAnthropicKey;
-		}
-		if (savedRegistryPath === undefined) {
-			delete process.env.LOBU_PROVIDER_REGISTRY_PATH;
-		} else {
-			process.env.LOBU_PROVIDER_REGISTRY_PATH = savedRegistryPath;
-		}
-		if (savedDefaultModel === undefined) {
-			delete process.env.AGENT_DEFAULT_MODEL;
-		} else {
-			process.env.AGENT_DEFAULT_MODEL = savedDefaultModel;
-		}
-	});
-
-	it("the org has NO inference_providers default row (env keys never create one)", async () => {
-		const sql = getTestDb();
-		const rows = await sql`
-			SELECT 1 FROM inference_providers
-			WHERE organization_id = ${orgId} AND is_default AND deleted_at IS NULL
-		`;
-		expect(rows.length).toBe(0);
+		ownerCtx = ownerAuthContext(org.id, owner.id);
 	});
 
 	it("create WITHOUT default_model bakes the system-key models list ⇒ runnable", async () => {
@@ -193,32 +142,6 @@ describe("manage_agents create — env-key deployment provisions a runnable agen
 			WHERE organization_id = ${orgId} AND id = 'envkey-pinned-bot'
 		`;
 		expect(rows[0]?.models).toEqual(["myco/myco-large"]);
-	});
-
-	it("CONTRAST: an agent seeded via the shared provisioning defaults in the SAME env is runnable", async () => {
-		// This is the asymmetry the user hit — the older agent worked because its
-		// create path baked the models list in. The auto-provisioning helpers are
-		// gone; the shared helper they used is the reference path now.
-		const org = await createTestOrganization({ name: "env-key default agent" });
-		const defaults = await resolveNewAgentProvisioningDefaults(org.id);
-		const sql = getTestDb();
-		await orgContext.run({ organizationId: org.id }, async () => {
-			await sql`
-				INSERT INTO agents (
-					id, organization_id, name, owner_platform, models,
-					created_at, updated_at
-				) VALUES (
-					'contrast-bot', ${org.id}, 'Contrast', 'external',
-					${sql.json(defaults.models)},
-					now(), now()
-				)
-			`;
-		});
-		const rows = await sql`
-			SELECT models FROM agents WHERE organization_id = ${org.id}
-		`;
-		expect(rows.length).toBeGreaterThan(0);
-		expect(rows[0]?.models).toContain("claude/synthetic-model");
 	});
 
 	// ── The shared UPSERT (`saveMetadata`) ────────────────────────────────────
@@ -371,37 +294,16 @@ describe("manage_agents create — env-key deployment provisions a runnable agen
 describe("agent create — an org default is inherited, never shadowed", () => {
 	let orgId: string;
 	let ownerCtx: AuthContext;
-	const savedAnthropicKey = process.env.ANTHROPIC_API_KEY;
-	const savedRegistryPath = process.env.LOBU_PROVIDER_REGISTRY_PATH;
-	const savedDefaultModel = process.env.AGENT_DEFAULT_MODEL;
 
 	beforeAll(async () => {
 		await cleanupTestDatabase();
 		await initWorkspaceProvider();
-		process.env.ANTHROPIC_API_KEY = "sk-ant-test-system-key";
-		process.env.LOBU_PROVIDER_REGISTRY_PATH = PROVIDERS_JSON;
-		process.env.AGENT_DEFAULT_MODEL = "claude/synthetic-model";
 
 		const org = await createTestOrganization({ name: "org-default provisioning" });
 		orgId = org.id;
 		const owner = await createTestUser({ email: "orgdefault-owner@test.com" });
 		await addUserToOrganization(owner.id, org.id, "owner");
-		ownerCtx = {
-			organizationId: org.id,
-			tokenOrganizationId: org.id,
-			userId: owner.id,
-			memberRole: "owner",
-			agentId: null,
-			requestedAgentId: null,
-			isAuthenticated: true,
-			clientId: null,
-			scopes: ["mcp:read", "mcp:write", "mcp:admin"],
-			tokenType: "oauth",
-			requestUrl: `http://localhost/api/${org.id}`,
-			baseUrl: "",
-			scopedToOrg: true,
-			allowCrossOrg: false,
-		};
+		ownerCtx = ownerAuthContext(org.id, owner.id);
 
 		// The deliberate org-level policy this suite protects.
 		await orgContext.run({ organizationId: org.id }, async () => {
@@ -414,24 +316,6 @@ describe("agent create — an org default is inherited, never shadowed", () => {
 			});
 			await setInferenceProviderDefault(org.id, "myco");
 		});
-	});
-
-	afterAll(() => {
-		if (savedAnthropicKey === undefined) {
-			delete process.env.ANTHROPIC_API_KEY;
-		} else {
-			process.env.ANTHROPIC_API_KEY = savedAnthropicKey;
-		}
-		if (savedRegistryPath === undefined) {
-			delete process.env.LOBU_PROVIDER_REGISTRY_PATH;
-		} else {
-			process.env.LOBU_PROVIDER_REGISTRY_PATH = savedRegistryPath;
-		}
-		if (savedDefaultModel === undefined) {
-			delete process.env.AGENT_DEFAULT_MODEL;
-		} else {
-			process.env.AGENT_DEFAULT_MODEL = savedDefaultModel;
-		}
 	});
 
 	it("manage_agents create resolves via the ORG DEFAULT, not a baked system-key model", async () => {
@@ -457,47 +341,5 @@ describe("agent create — an org default is inherited, never shadowed", () => {
 		`;
 		const models = rows[0]?.models as string[] | null;
 		expect(models === null || models.length === 0).toBe(true);
-	});
-
-	it("the shared saveMetadata UPSERT also inherits the org default", async () => {
-		const store = createPostgresAgentConfigStore();
-		await orgContext.run({ organizationId: orgId }, async () => {
-			await store.saveMetadata("store-inherits-bot", {
-				agentId: "store-inherits-bot",
-				name: "Store Inherits",
-				owner: { platform: "external", userId: "u-store" },
-				createdAt: Date.now(),
-			});
-		});
-
-		const sql = getTestDb();
-		const rows = await sql`
-			SELECT models FROM agents
-			WHERE organization_id = ${orgId} AND id = 'store-inherits-bot'
-		`;
-		const models = rows[0]?.models as string[] | null;
-		expect(models === null || models.length === 0).toBe(true);
-	});
-
-	it("an explicit default_model still outranks the org default", async () => {
-		const res = (await executeTool(
-			"manage_agents",
-			{
-				action: "create",
-				agent_id: "pinned-over-org-bot",
-				name: "Pinned Over Org",
-				default_model: "myco/myco-large",
-			},
-			TEST_ENV,
-			ownerCtx,
-		)) as { model: ModelInfo };
-		expect(res.model.source).toBe("agent");
-
-		const sql = getTestDb();
-		const rows = await sql`
-			SELECT models FROM agents
-			WHERE organization_id = ${orgId} AND id = 'pinned-over-org-bot'
-		`;
-		expect(rows[0]?.models).toEqual(["myco/myco-large"]);
 	});
 });

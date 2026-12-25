@@ -18,7 +18,7 @@ import {
   createTestOrganization,
   createTestUser,
 } from '../../setup/test-fixtures';
-import { post } from '../../setup/test-helpers';
+import { ensureMcpSession, post } from '../../setup/test-helpers';
 
 describe('MCP SDK tier reporting', () => {
   let org: Awaited<ReturnType<typeof createTestOrganization>>;
@@ -32,30 +32,6 @@ describe('MCP SDK tier reporting', () => {
     await addUserToOrganization(owner.id, org.id, 'owner');
     client = await createTestOAuthClient();
   });
-
-  async function session(token: string) {
-    const init = await post(`/mcp/${org.slug}`, {
-      body: {
-        jsonrpc: '2.0',
-        id: '__init__',
-        method: 'initialize',
-        params: {
-          protocolVersion: '2025-03-26',
-          capabilities: {},
-          clientInfo: { name: 'lobu-test', version: '1.0' },
-        },
-      },
-      token,
-    });
-    const sessionId = init.headers.get('mcp-session-id');
-    expect(sessionId).toBeTruthy();
-    await post(`/mcp/${org.slug}`, {
-      body: { jsonrpc: '2.0', method: 'notifications/initialized' },
-      headers: { 'mcp-session-id': sessionId! },
-      token,
-    });
-    return sessionId!;
-  }
 
   async function callTool(token: string, sessionId: string, name: string, args: unknown) {
     const res = await post(`/mcp/${org.slug}`, {
@@ -82,7 +58,7 @@ describe('MCP SDK tier reporting', () => {
     const { token } = await createTestAccessToken(owner.id, org.id, client.client_id, {
       scope: 'mcp:write profile:read',
     });
-    const sessionId = await session(token);
+    const sessionId = await ensureMcpSession({ token, orgSlug: org.slug });
     const search = () => callTool(token, sessionId, 'search_sdk', { query: 'postcard' });
     const before = await search();
     expect(before).toContain(key);
@@ -96,12 +72,14 @@ describe('MCP SDK tier reporting', () => {
     const { token } = await createTestAccessToken(owner.id, org.id, client.client_id, {
       scope: 'mcp:write profile:read',
     });
-    const sessionId = await session(token);
+    const sessionId = await ensureMcpSession({ token, orgSlug: org.slug });
 
     const text = await callTool(token, sessionId, 'search_sdk', {
       query: 'feeds.trigger connections.test authProfiles.test',
     });
 
+    // They stay listed, so a call raises the mcp:admin OAuth challenge instead
+    // of the method silently vanishing from discovery.
     // The bug: these advertised "operate (mcp:write)" — the tier the caller
     // already held — so the client retried into a hard admin rejection.
     for (const path of ['feeds.trigger', 'connections.test', 'authProfiles.test']) {
@@ -116,7 +94,7 @@ describe('MCP SDK tier reporting', () => {
     const { token } = await createTestAccessToken(owner.id, org.id, client.client_id, {
       scope: 'mcp:write profile:read',
     });
-    const sessionId = await session(token);
+    const sessionId = await ensureMcpSession({ token, orgSlug: org.slug });
 
     const text = await callTool(token, sessionId, 'run_sdk', {
       dry_run: true,
@@ -134,18 +112,5 @@ describe('MCP SDK tier reporting', () => {
     expect(text).not.toMatch(/"required_access":\s*"external"/);
     // The marker itself is still present and correct.
     expect(text).toMatch(/"access":\s*"external"/);
-  });
-
-  it('keeps admin-enforced external methods visible so progressive OAuth can fire', async () => {
-    const { token } = await createTestAccessToken(owner.id, org.id, client.client_id, {
-      scope: 'mcp:write profile:read',
-    });
-    const sessionId = await session(token);
-
-    // Reporting got stricter; VISIBILITY must not. An owner on mcp:write still
-    // sees the method, so calling it raises the mcp:admin OAuth challenge
-    // instead of the method silently vanishing from discovery.
-    const text = await callTool(token, sessionId, 'search_sdk', { query: 'connections.test' });
-    expect(text).toContain('connections.test');
   });
 });

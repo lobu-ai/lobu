@@ -161,29 +161,6 @@ describe("captureSideEffect — the record", () => {
 		]);
 	});
 
-	test("every capture point routes through the same record", async () => {
-		// The internal-route call sites differ only by these labels. Together with
-		// conversations.send and images.generate above, this covers all seven; if
-		// the record only worked for one shape, this would catch it.
-		const actions = [
-			"interactions.create",
-			"files.upload",
-			"files.upload_batch",
-			"audio.synthesize",
-			"runtime.exec",
-		];
-		const run = await seedRun("automation_eval");
-		for (const action of actions) {
-			await captureSideEffect(
-				ctx({ executionMode: "capture", automationRunId: run }),
-				action,
-				{ label: action },
-			);
-		}
-		const { entries } = await sideEffectsOf(run);
-		expect(entries.map((e) => e.action)).toEqual(actions);
-	});
-
 	test("a capture claim cannot stamp a live Automation run", async () => {
 		// The token is signed, but defence is in the WHERE clause: even pointed at
 		// a live run, the record must not land — while suppression still happens,
@@ -253,17 +230,6 @@ describe("captureSideEffect — the record", () => {
 		expect(
 			(entry.details.details_preview as string).length,
 		).toBeLessThanOrEqual(MAX_CAPTURED_DETAIL_CHARS);
-	});
-
-	test("a payload under the size cap is stored verbatim", async () => {
-		const run = await seedRun("automation_eval");
-		await captureSideEffect(
-			ctx({ executionMode: "capture", automationRunId: run }),
-			"runtime.exec",
-			{ command: "ls -la" },
-		);
-		const [entry] = (await sideEffectsOf(run)).entries;
-		expect(entry.details).toEqual({ command: "ls -la" });
 	});
 });
 

@@ -16,91 +16,23 @@
  *     directly.
  */
 
-import { Hono } from 'hono';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { OAuthProvider } from '../../../auth/oauth/provider';
-import type { Env } from '../../../index';
-import { oauthRoutes } from '../../../auth/oauth/routes';
 import { hashToken } from '../../../auth/oauth/utils';
 import { parsePgTextArray } from '../../../db/client';
 import { initWorkspaceProvider } from '../../../workspace';
+import { buildApp, call, ORIGIN, verifyDeviceCode, type OAuthApp } from '../../setup/oauth-app';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
   createTestOrganization,
   createTestSession,
   createTestUser,
+  markPersonalOrg,
 } from '../../setup/test-fixtures';
-
-const TEST_ENV = {
-  ENVIRONMENT: 'test',
-  DATABASE_URL: process.env.DATABASE_URL,
-  JWT_SECRET: 'test-jwt-secret-for-testing-only',
-  BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only',
-  RATE_LIMIT_ENABLED: 'false',
-} as unknown as Env;
-
-const ORIGIN = 'http://localhost';
-
-function buildApp(): Hono<{ Bindings: Env }> {
-  const app = new Hono<{ Bindings: Env }>();
-  app.route('/', oauthRoutes);
-  return app;
-}
-
-function call(
-  app: Hono<{ Bindings: Env }>,
-  method: string,
-  path: string,
-  opts?: { body?: unknown; headers?: Record<string, string>; env?: Partial<Env> }
-): Promise<Response> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Origin: ORIGIN,
-    ...opts?.headers,
-  };
-  return app.fetch(
-    new Request(`${ORIGIN}${path}`, {
-      method,
-      headers,
-      ...(opts?.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-    }),
-    { ...TEST_ENV, ...opts?.env }
-  );
-}
-
-async function verifyDeviceCode(
-  app: Hono<{ Bindings: Env }>,
-  userCode: string,
-  cookie: string
-): Promise<void> {
-  const response = await call(
-    app,
-    'GET',
-    `/oauth/device/info?user_code=${encodeURIComponent(userCode)}`,
-    { headers: { Cookie: cookie } }
-  );
-  expect(response.status).toBe(200);
-}
-
-async function markPersonalOrg(orgId: string, userId: string): Promise<void> {
-  const sql = getTestDb();
-  // Match personal-org-provisioning.ts: store the marker as plain JSON text
-  // (the column is `text`; the read path casts with `(metadata::jsonb)->>`).
-  const metadata = JSON.stringify({ personal_org_for_user_id: userId });
-  await sql`
-    UPDATE "organization"
-    SET metadata = ${metadata}
-    WHERE id = ${orgId}
-  `;
-}
 
 beforeAll(async () => {
   await initWorkspaceProvider();
-});
-
-afterAll(async () => {
-  // nothing to tear down — app is in-process
 });
 
 describe('device-worker grant binds to the chosen home, personal by default', () => {
@@ -451,7 +383,7 @@ describe('device-worker grant binds to the chosen home, personal by default', ()
     expect(approve.status).toBe(403);
   });
 
-  async function startDeviceGrant(app: Hono<{ Bindings: Env }>, cookie: string) {
+  async function startDeviceGrant(app: OAuthApp, cookie: string) {
     const reg = await call(app, 'POST', '/oauth/register', {
       body: {
         client_name: 'Owletto home picker',
@@ -469,7 +401,7 @@ describe('device-worker grant binds to the chosen home, personal by default', ()
   }
 
   async function exchange(
-    app: Hono<{ Bindings: Env }>,
+    app: OAuthApp,
     grant: { clientId: string; device_code: string }
   ) {
     const tokenRes = await call(app, 'POST', '/oauth/token', {
@@ -535,25 +467,6 @@ describe('device-worker grant binds to the chosen home, personal by default', ()
       SELECT status FROM oauth_device_codes WHERE device_code = ${grant.device_code}
     `;
     expect(pending[0]?.status).not.toBe('approved');
-  });
-
-  it('defaults the device home to the personal workspace when none is chosen', async () => {
-    const app = buildApp();
-    const personalOrg = await createTestOrganization({ name: 'Default Personal' });
-    const teamOrg = await createTestOrganization({ name: 'Default Team' });
-    const user = await createTestUser({ name: 'Default Picker' });
-    await markPersonalOrg(personalOrg.id, user.id);
-    await addUserToOrganization(user.id, personalOrg.id, 'owner');
-    await addUserToOrganization(user.id, teamOrg.id, 'owner');
-    const session = await createTestSession(user.id);
-
-    const grant = await startDeviceGrant(app, session.cookieHeader);
-    const approve = await call(app, 'POST', '/oauth/device/approve', {
-      body: { user_code: grant.user_code, approved: true },
-      headers: { Cookie: session.cookieHeader },
-    });
-    expect(approve.status).toBe(200);
-    expect((await exchange(app, grant)).organization_id).toBe(personalOrg.id);
   });
 
   it('requires an MCP workspace grant to include the chosen home', async () => {

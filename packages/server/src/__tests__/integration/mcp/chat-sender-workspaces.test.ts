@@ -17,7 +17,7 @@
  * so the claim the middleware reads is the claim the producer writes.
  */
 
-import { mintGatewayMcpToken, verifyWorkerToken, type MessagePayload } from '@lobu/core';
+import { verifyWorkerToken } from '@lobu/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { upsertEntityApprovalPolicy } from '../../../authz/entity-policy';
 import { provisionMemberAndCoreIdentities } from '../../../auth/subject-identities';
@@ -32,87 +32,33 @@ import {
   createTestOrganization,
   createTestUser,
   linkChatIdentityInGraph,
-  insertAgentTurnRun,
 } from '../../setup/test-fixtures';
+import { type ChatEvidence, chatTurnGatewayToken, DIRECT_AUTH, openTurnSession, slackChatMessage } from '../../setup/chat-turn';
 import { post } from '../../setup/test-helpers';
 
 const AGENT_ID = 'chat-reach-agent';
 const TEAM_ID = 'T0REACH';
 const SENDER_PLATFORM_ID = 'U0REACHSENDER';
 const STRANGER_PLATFORM_ID = 'U0REACHSTRANGER';
-const MESSAGE_ID = '1787292000.000888';
 const CONNECTOR_KEY = 'demo.chat.reach.local';
 
-const INITIALIZE_BODY = {
-  jsonrpc: '2.0',
-  method: 'initialize',
-  params: {
-    protocolVersion: '2025-03-26',
-    capabilities: {},
-    clientInfo: { name: 'chat-turn', version: '1.0.0' },
-  },
-  id: 0,
-};
+const THREAD = { agentId: AGENT_ID, teamId: TEAM_ID, channel: 'C0REACH', threadId: '1787292000.000888', connectionId: 'slackinst-chat-reach' };
 
-interface Evidence {
-  isDirect?: boolean;
-  senderVouched?: boolean;
-}
-
-/** A Slack chat message exactly as the Chat SDK bridge enqueues it. */
-function slackChatMessage(organizationId: string, senderPlatformId: string, evidence: Evidence): MessagePayload {
-  return {
-    userId: senderPlatformId,
-    conversationId: `slack:C0REACH:${MESSAGE_ID}`,
-    messageId: MESSAGE_ID,
-    channelId: 'slack:C0REACH',
-    teamId: `slack:${TEAM_ID}`,
-    agentId: AGENT_ID,
-    organizationId,
-    botId: 'slack',
-    platform: 'slack',
-    messageText: 'add this to my personal workspace',
-    platformMetadata: {
-      connectionId: 'slackinst-chat-reach',
-      teamId: TEAM_ID,
-      senderId: senderPlatformId,
-      responseThreadId: `slack:C0REACH:${MESSAGE_ID}`,
-      ...(evidence.isDirect !== undefined ? { isDirect: evidence.isDirect } : {}),
-      ...(evidence.senderVouched ? { senderVouched: true } : {}),
-    },
-    agentOptions: {},
-  } as MessagePayload;
-}
-
-async function turnToken(organizationId: string, senderPlatformId: string, evidence: Evidence): Promise<string> {
-  const message = slackChatMessage(organizationId, senderPlatformId, evidence);
-  return mintTurnToken(message, await insertAgentTurnRun(message));
-}
-
-async function gatewayToken(organizationId: string, senderPlatformId: string, evidence: Evidence): Promise<string> {
-  const token = mintGatewayMcpToken(await turnToken(organizationId, senderPlatformId, evidence));
-  if (!token) throw new Error('chat turn token did not verify');
-  return token;
-}
-
-const DIRECT_AUTH = { 'X-Lobu-Memory-Direct-Auth': '1' };
+const turnToken = (organizationId: string, sender: string, evidence: ChatEvidence) =>
+  mintTurnToken(slackChatMessage(THREAD, organizationId, sender, evidence), 1);
+const gatewayToken = (organizationId: string, sender: string, evidence: ChatEvidence) =>
+  chatTurnGatewayToken(slackChatMessage(THREAD, organizationId, sender, evidence));
 
 /** One MCP session on the home workspace, as the turn's tool hop opens it. */
-async function openTurnSession(orgSlug: string, token: string) {
-  const response = await post(`/mcp/${orgSlug}`, { body: INITIALIZE_BODY, token, headers: DIRECT_AUTH });
-  expect(response.status).toBe(200);
-  const sessionId = response.headers.get('mcp-session-id') as string;
-  await post(`/mcp/${orgSlug}`, {
-    body: { jsonrpc: '2.0', method: 'notifications/initialized' },
-    token,
-    headers: { ...DIRECT_AUTH, 'mcp-session-id': sessionId },
-  });
+async function turnCaller(orgSlug: string, token: string) {
+  const session = await openTurnSession(orgSlug, token);
+  expect(session.status).toBe(200);
   let requestId = 0;
   return async (name: string, args: Record<string, unknown>, requestToken = token) => {
     const call = await post(`/mcp/${orgSlug}`, {
       body: { jsonrpc: '2.0', id: ++requestId, method: 'tools/call', params: { name, arguments: args } },
       token: requestToken,
-      headers: { ...DIRECT_AUTH, 'mcp-session-id': sessionId },
+      headers: { ...DIRECT_AUTH, 'mcp-session-id': session.sessionId as string },
     });
     expect(call.status).toBe(200);
     const body = (await call.json()) as {
@@ -174,7 +120,7 @@ describe('chat turn: the sender\'s workspaces, reachable from a direct message o
   });
 
   it('acts as the sender in another workspace they belong to, through client.org and workspace arguments', async () => {
-    const call = await openTurnSession(home.slug, await gatewayToken(home.id, SENDER_PLATFORM_ID, { isDirect: true }));
+    const call = await turnCaller(home.slug, await gatewayToken(home.id, SENDER_PLATFORM_ID, { isDirect: true }));
 
     const selected = await call('query_sdk', sdk(
       `const ws = await client.org('${personal.slug}'); return (await ws.organizations.current()).id;`,
@@ -223,7 +169,7 @@ describe('chat turn: the sender\'s workspaces, reachable from a direct message o
     // Fail closed: the sender is an ordinary member at home and an owner of
     // the personal workspace, and a chat turn never gets admin-tier SDK
     // methods from a role it holds elsewhere.
-    const call = await openTurnSession(home.slug, await gatewayToken(home.id, SENDER_PLATFORM_ID, { isDirect: true }));
+    const call = await turnCaller(home.slug, await gatewayToken(home.id, SENDER_PLATFORM_ID, { isDirect: true }));
     const createType = await call('run_sdk', sdk(
       `const ws = await client.org('${personal.slug}'); return await ws.entitySchema.createType({ slug: 'chat_reach_owned', name: 'Chat reach test' });`,
     ));
@@ -233,7 +179,7 @@ describe('chat turn: the sender\'s workspaces, reachable from a direct message o
   });
 
   it('refuses a workspace the sender is not a member of, without revealing it', async () => {
-    const call = await openTurnSession(home.slug, await gatewayToken(home.id, SENDER_PLATFORM_ID, { isDirect: true }));
+    const call = await turnCaller(home.slug, await gatewayToken(home.id, SENDER_PLATFORM_ID, { isDirect: true }));
     const viaSdk = await call('query_sdk', sdk(`return (await client.org('${foreign.slug}')).organizations.current();`));
     expect(viaSdk.text).toContain('Workspace is not available for this authorization');
     expect(viaSdk.text).not.toContain(foreign.id);
@@ -242,7 +188,7 @@ describe('chat turn: the sender\'s workspaces, reachable from a direct message o
   });
 
   it('refuses another workspace once the sender\'s membership there is removed after the mint', async () => {
-    const call = await openTurnSession(home.slug, await gatewayToken(home.id, SENDER_PLATFORM_ID, { isDirect: true }));
+    const call = await turnCaller(home.slug, await gatewayToken(home.id, SENDER_PLATFORM_ID, { isDirect: true }));
     await getTestDb()`DELETE FROM "member" WHERE "organizationId" = ${personal.id} AND "userId" = ${sender.id}`;
     const viaSdk = await call('query_sdk', sdk(`return (await client.org('${personal.slug}')).organizations.current();`));
     expect(viaSdk.text).toContain('Workspace is not available for this authorization');
@@ -255,7 +201,7 @@ describe('chat turn: the sender\'s workspaces, reachable from a direct message o
   });
 
   it('keeps a group-conversation turn in its own workspace', async () => {
-    const call = await openTurnSession(home.slug, await gatewayToken(home.id, SENDER_PLATFORM_ID, { isDirect: false }));
+    const call = await turnCaller(home.slug, await gatewayToken(home.id, SENDER_PLATFORM_ID, { isDirect: false }));
     const viaSdk = await call('query_sdk', sdk(`return (await client.org('${personal.slug}')).organizations.current();`));
     expect(viaSdk.text).toContain('CrossOrgAccessDenied');
     expect(viaSdk.text).not.toContain(personal.id);
@@ -266,7 +212,7 @@ describe('chat turn: the sender\'s workspaces, reachable from a direct message o
   it('keeps a paused group request from borrowing a concurrent direct message workspace grant', async () => {
     const groupToken = await gatewayToken(home.id, SENDER_PLATFORM_ID, { isDirect: false });
     const dmToken = await gatewayToken(home.id, SENDER_PLATFORM_ID, { isDirect: true });
-    const call = await openTurnSession(home.slug, groupToken);
+    const call = await turnCaller(home.slug, groupToken);
     const refreshSession = McpSessionStore.prototype.refreshSession;
     let paused = false;
     let resume!: () => void;
@@ -310,7 +256,7 @@ describe('chat turn: the sender\'s workspaces, reachable from a direct message o
   });
 
   it('keeps a vouched org_shared sender in its own workspace', async () => {
-    const call = await openTurnSession(home.slug, await gatewayToken(home.id, STRANGER_PLATFORM_ID, { isDirect: true, senderVouched: true }));
+    const call = await turnCaller(home.slug, await gatewayToken(home.id, STRANGER_PLATFORM_ID, { isDirect: true, senderVouched: true }));
     const viaSdk = await call('query_sdk', sdk(`return (await client.org('${personal.slug}')).organizations.current();`));
     expect(viaSdk.text).toContain('CrossOrgAccessDenied');
     const viaSearch = await call('search_memory', { query: 'anything', workspace: personal.slug });
@@ -322,7 +268,7 @@ describe('chat turn: the sender\'s workspaces, reachable from a direct message o
     await createTestAgent({ organizationId: publicOrg.id, agentId: AGENT_ID, ownerUserId: owner.id });
     expect(verifyWorkerToken(await turnToken(publicOrg.id, STRANGER_PLATFORM_ID, { isDirect: true }))?.chatAccess)
       .toBe('public_visitor');
-    const call = await openTurnSession(publicOrg.slug, await gatewayToken(publicOrg.id, STRANGER_PLATFORM_ID, { isDirect: true }));
+    const call = await turnCaller(publicOrg.slug, await gatewayToken(publicOrg.id, STRANGER_PLATFORM_ID, { isDirect: true }));
     const viaSearch = await call('search_memory', { query: 'anything', workspace: personal.slug });
     expect(viaSearch.isError).toBe(true);
   });
@@ -353,7 +299,7 @@ describe('chat turn: the sender\'s workspaces, reachable from a direct message o
       resourceClass: 'connector_action', operationKey: `${CONNECTOR_KEY}::wipe`, effects: { execute: 'deny' },
     });
 
-    const call = await openTurnSession(home.slug, await gatewayToken(home.id, SENDER_PLATFORM_ID, { isDirect: true }));
+    const call = await turnCaller(home.slug, await gatewayToken(home.id, SENDER_PLATFORM_ID, { isDirect: true }));
     const execute = (operation: string) => call('run_sdk', sdk(
       `const ws = await client.org('${personal.slug}');
        return await ws.operations.execute({ connection_id: ${connection.id}, operation_key: '${operation}', input: {} });`,
