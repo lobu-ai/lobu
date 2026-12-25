@@ -38,6 +38,45 @@ export async function resolveMemberSchemaFields(
   );
 }
 
+/**
+ * Lock the live `$member` records showing this email, except those that belong
+ * to someone else. The email only finds a record; its live `auth_user_id` claim
+ * says whose it is, and that person may since have moved to another address.
+ * Writing to such a record would hand it to whoever has the address now.
+ */
+async function lockMemberRecordsByEmail(
+  tx: DbClient,
+  organizationId: string,
+  emailField: string,
+  email: string
+): Promise<Array<{ id: number; metadata: Record<string, unknown> | null; claimed: boolean }>> {
+  // `OF e` keeps the lock on the member rows: a bare FOR UPDATE would also
+  // lock the org's shared `$member` entity_types row, serializing unrelated
+  // member writes against each other and against ensureMemberEntityType.
+  return tx.unsafe<{ id: number; metadata: Record<string, unknown> | null; claimed: boolean }>(
+    `SELECT e.id, e.metadata, claim.claimed
+     FROM entities e
+     JOIN entity_types et ON et.id = e.entity_type_id
+     CROSS JOIN LATERAL (
+       SELECT count(*) > 0 AS claimed, count(*) > count(u.id) AS someone_elses
+       FROM entity_identities ei
+       LEFT JOIN "user" u ON u.id = ei.identifier AND lower(u.email) = lower($3)
+       WHERE ei.entity_id = e.id
+         AND ei.organization_id = e.organization_id
+         AND ei.namespace = 'auth_user_id'
+         AND ei.deleted_at IS NULL
+     ) claim
+     WHERE et.slug = '$member'
+       AND e.organization_id = $1
+       AND e.metadata->>$2 = $3
+       AND e.deleted_at IS NULL
+       AND NOT claim.someone_elses
+     ORDER BY e.id
+     FOR UPDATE OF e`,
+    [organizationId, emailField, email]
+  );
+}
+
 interface EnsureMemberEntityParams {
   organizationId: string;
   /**
@@ -66,11 +105,12 @@ interface EnsureMemberEntityParams {
 }
 
 /**
- * Create a $member entity if one doesn't already exist for the given email in the org.
+ * Create a $member entity if the org has none for the given email that is unclaimed
+ * or this person's own, and return its id.
  * Ensures the built-in $member type has the expected metadata schema first.
  * Uses skipHooks to avoid circular invitation creation from auth callbacks.
  */
-export async function ensureMemberEntity(params: EnsureMemberEntityParams): Promise<void> {
+export async function ensureMemberEntity(params: EnsureMemberEntityParams): Promise<number> {
   const sql = getDb();
 
   await ensureMemberEntityType(params.organizationId);
@@ -90,7 +130,7 @@ export async function ensureMemberEntity(params: EnsureMemberEntityParams): Prom
     }
   }
 
-  await withEntityWriteTransaction(sql, async (tx) => {
+  return withEntityWriteTransaction(sql, async (tx) => {
     // Serialize the email lookup and insert across replicas. Random slugs let
     // namesakes coexist, but cannot themselves make provisioning idempotent.
     await tx`
@@ -98,19 +138,10 @@ export async function ensureMemberEntity(params: EnsureMemberEntityParams): Prom
         hashtextextended(${JSON.stringify(['member-entity', params.organizationId, params.email])}, 0)
       )
     `;
-    const rows = await tx.unsafe<{ id: number }>(
-      `SELECT e.id
-      FROM entities e
-      JOIN entity_types et ON et.id = e.entity_type_id
-      WHERE et.slug = '$member'
-        AND e.organization_id = $1
-        AND e.metadata->>$2 = $3
-        AND e.deleted_at IS NULL
-      LIMIT 1`,
-      [params.organizationId, emailField, params.email]
-    );
-    // Check if a $member entity with this email already exists; create it if not.
-    let memberEntityId = rows.length > 0 ? Number(rows[0].id) : null;
+    const records = await lockMemberRecordsByEmail(tx, params.organizationId, emailField, params.email);
+    // A record already claimed by this person wins over an unclaimed one.
+    const existing = records.find((record) => record.claimed) ?? records[0];
+    let memberEntityId = existing ? Number(existing.id) : null;
     if (memberEntityId === null) {
       const metadata: Record<string, unknown> = {
         [emailField]: params.email,
@@ -147,7 +178,7 @@ export async function ensureMemberEntity(params: EnsureMemberEntityParams): Prom
     // to existing members too so ones created before this gets backfilled. The
     // 'auth:signup' source is the gate's anti-hijack guard — only written here from
     // trusted server-side provisioning with a verified user id.
-    if (params.userId && memberEntityId !== null) {
+    if (params.userId) {
       await tx`
         INSERT INTO entity_identities (
           organization_id, entity_id, namespace, identifier, source_connector, scope_key
@@ -158,6 +189,7 @@ export async function ensureMemberEntity(params: EnsureMemberEntityParams): Prom
         DO NOTHING
       `;
     }
+    return memberEntityId;
   });
 }
 
@@ -174,23 +206,7 @@ export async function updateMemberEntityStatus(
   const { emailField } = await resolveMemberSchemaFields(organizationId);
   const sql = getDb();
   await withEntityWriteTransaction(sql, async (tx) => {
-    // `OF e` keeps the lock on the member rows: a bare FOR UPDATE would also
-    // lock the org's shared `$member` entity_types row, serializing unrelated
-    // member writes against each other and against ensureMemberEntityType.
-    const rows = await tx.unsafe<{ id: number; metadata: Record<string, unknown> | null }>(
-      `SELECT e.id, e.metadata
-       FROM entities e
-       JOIN entity_types et ON et.id = e.entity_type_id
-       WHERE et.slug = '$member'
-         AND et.organization_id = $1
-         AND et.deleted_at IS NULL
-         AND e.organization_id = $1
-         AND e.metadata->>$2 = $3
-         AND e.deleted_at IS NULL
-       ORDER BY e.id
-       FOR UPDATE OF e`,
-      [organizationId, emailField, email]
-    );
+    const rows = await lockMemberRecordsByEmail(tx, organizationId, emailField, email);
 
     // Duplicate live members are legacy-invalid but the old status projection
     // updated all of them. Preserve that repair-friendly result while each
@@ -264,20 +280,7 @@ export async function deleteMemberEntity(organizationId: string, email: string):
   const { emailField } = await resolveMemberSchemaFields(organizationId);
   const sql = getDb();
   await withEntityWriteTransaction(sql, async (tx) => {
-    const rows = await tx.unsafe<{ id: number }>(
-      `SELECT e.id
-       FROM entities e
-       JOIN entity_types et ON et.id = e.entity_type_id
-       WHERE et.slug = '$member'
-         AND et.organization_id = $1
-         AND et.deleted_at IS NULL
-         AND e.organization_id = $1
-         AND e.metadata->>$2 = $3
-         AND e.deleted_at IS NULL
-       ORDER BY e.id
-       FOR UPDATE OF e`,
-      [organizationId, emailField, email]
-    );
+    const rows = await lockMemberRecordsByEmail(tx, organizationId, emailField, email);
     await patchEntityRows({
       tx,
       ids: rows.map((row) => Number(row.id)),

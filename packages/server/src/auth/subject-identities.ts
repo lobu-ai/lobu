@@ -21,10 +21,7 @@ import {
 	resolveMemberOrgsForUser,
 } from "../identity/member-orgs";
 import logger from "../utils/logger";
-import {
-	ensureMemberEntity,
-	resolveMemberSchemaFields,
-} from "../utils/member-entity";
+import { ensureMemberEntity } from "../utils/member-entity";
 import {
 	CHAT_LOGIN_IDENTITIES,
 	type ChatLoginIdentityDeps,
@@ -250,27 +247,6 @@ export async function adoptChatIdentityOntoMember(
 	return mine.length > 0 ? "already-owned" : "conflict";
 }
 
-async function findMemberEntityIdByEmail(
-	sql: Sql,
-	organizationId: string,
-	email: string,
-): Promise<number | null> {
-	const { emailField } = await resolveMemberSchemaFields(organizationId);
-	const rows = await sql.unsafe(
-		`SELECT e.id
-    FROM entities e
-    JOIN entity_types et ON et.id = e.entity_type_id
-    WHERE et.slug = '$member'
-      AND e.organization_id = $1
-      AND e.metadata->>$2 = $3
-      AND e.deleted_at IS NULL
-    LIMIT 1`,
-		[organizationId, emailField, email],
-	);
-	if (rows.length === 0) return null;
-	return Number(rows[0].id);
-}
-
 /**
  * Create a $member entity for the user in the given org and write the core
  * personal identifiers (auth_user_id, email). Idempotent — safe to call again.
@@ -292,7 +268,7 @@ export async function provisionMemberAndCoreIdentities(
 		);
 	}
 
-	await ensureMemberEntity({
+	const memberEntityId = await ensureMemberEntity({
 		organizationId,
 		userId: subject.userId,
 		name: subject.name?.trim() || subject.email.split("@")[0],
@@ -301,17 +277,6 @@ export async function provisionMemberAndCoreIdentities(
 		role: subject.role ?? "owner",
 		status: "active",
 	});
-
-	const memberEntityId = await findMemberEntityIdByEmail(
-		sql,
-		organizationId,
-		subject.email,
-	);
-	if (memberEntityId === null) {
-		throw new Error(
-			`Failed to locate $member entity for user ${subject.userId} in org ${organizationId} after ensureMemberEntity`,
-		);
-	}
 
 	await writeIdentities(sql, organizationId, memberEntityId, "auth:signup", [
 		{ namespace: "auth_user_id", identifier: subject.userId },

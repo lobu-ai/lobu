@@ -194,17 +194,6 @@ describe("member claim repair", () => {
         AND deleted_at IS NULL
     `;
 
-		// The record carrying this member's email already belongs to someone else.
-		// Adopting it would let both users act as the same member.
-		await seedUserAndMember("u_first", "shared@acme.test");
-		await provisionMemberAndCoreIdentities(ORG_ID, {
-			userId: "u_first",
-			email: "shared@acme.test",
-			name: "First",
-		});
-		await sql`UPDATE "user" SET email = 'moved@acme.test' WHERE id = 'u_first'`;
-		await seedUserAndMember("u_second", "shared@acme.test");
-
 		const before = await claims();
 		const result = await runMemberClaimRepair();
 
@@ -214,10 +203,36 @@ describe("member claim repair", () => {
 				["u_person", [ORG_ID, "claim_blocked"]],
 				["u_deleted", [ORG_ID, "claim_blocked"]],
 				["u_wrong_source", [ORG_ID, "claim_blocked"]],
-				["u_second", [ORG_ID, "email_held_by_another_member"]],
 			]),
 		);
 		expect(await claims()).toEqual(before);
+	});
+
+	test("gives a member their own record when another user's shows their email", async () => {
+		const sql = getDb();
+		await seedUserAndMember("u_first", "shared@acme.test", "owner");
+		const { memberEntityId } = await provisionMemberAndCoreIdentities(ORG_ID, {
+			userId: "u_first",
+			email: "shared@acme.test",
+			name: "First",
+			role: "owner",
+		});
+		await sql`UPDATE "user" SET email = 'moved@acme.test' WHERE id = 'u_first'`;
+		await seedUserAndMember("u_second", "shared@acme.test");
+		const firstState = () => sql`
+      SELECT to_jsonb(e) AS record,
+        (SELECT jsonb_agg(to_jsonb(ei) ORDER BY ei.id) FROM entity_identities ei WHERE ei.entity_id = e.id) AS claims
+      FROM entities e WHERE e.id = ${memberEntityId}
+    `;
+		const before = await firstState();
+
+		await expect(runMemberClaimRepair()).resolves.toEqual({ repaired: 1, unrepaired: [] });
+
+		expect(await resolves("u_second")).toBe(true);
+		expect(await firstState()).toEqual(before);
+		expect((await memberRecords("shared@acme.test")).filter((row) => row.id !== memberEntityId)).toEqual([
+			{ id: expect.any(Number), role: "member", status: "active" },
+		]);
 	});
 
 	test("works past members it cannot repair when a run is limited", async () => {
