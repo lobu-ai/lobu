@@ -28,6 +28,7 @@ import {
 	createTestEvent,
 	createTestOrganization,
 	createTestUser,
+	settledArrival,
 } from "../../setup/test-fixtures";
 import { TestApiClient } from "../../setup/test-mcp-client";
 
@@ -96,12 +97,9 @@ describe("a custom event source may omit the keyset cursor columns", () => {
 				connection_id: connectionId,
 				feed_id: feedId,
 				content: `projection row ${i}`,
-				// Distinct timestamps so keyset ordering is deterministic, all within
-				// seconds of now so `since: 'today'` cannot lose one to midnight.
+				// Distinct timestamps so keyset ordering is deterministic.
 				occurred_at: new Date(Date.now() - i * 1000),
-				// A window stops at the oldest open transaction, so rows stored this
-				// instant drop out of it while any other write is still committing.
-				created_at: new Date(Date.now() - 5_000),
+				created_at: settledArrival(),
 			});
 		}
 	});
@@ -130,7 +128,7 @@ describe("a custom event source may omit the keyset cursor columns", () => {
 
 		const result = (await owner.knowledge.read({
 			automation_id: automationId,
-			since: "today",
+			since: "yesterday",
 			until: "today",
 			limit: PAGE_LIMIT,
 		})) as ReadResult;
@@ -157,7 +155,7 @@ describe("a custom event source may omit the keyset cursor columns", () => {
 
 		const first = (await owner.knowledge.read({
 			automation_id: automationId,
-			since: "today",
+			since: "yesterday",
 			until: "today",
 			limit: PAGE_LIMIT,
 		})) as ReadResult;
@@ -167,7 +165,7 @@ describe("a custom event source may omit the keyset cursor columns", () => {
 
 		const second = (await owner.knowledge.read({
 			automation_id: automationId,
-			since: "today",
+			since: "yesterday",
 			until: "today",
 			limit: PAGE_LIMIT,
 			before_occurred_at: first.page.next_cursor?.occurred_at,
@@ -193,6 +191,7 @@ describe("a custom event source may omit the keyset cursor columns", () => {
 			feed_id: feedId,
 			content: "undateable row",
 			occurred_at: new Date(),
+			created_at: settledArrival(),
 		});
 		await sql`
       UPDATE events SET occurred_at = NULL
@@ -206,7 +205,7 @@ describe("a custom event source may omit the keyset cursor columns", () => {
 
 		const result = (await owner.knowledge.read({
 			automation_id: automationId,
-			since: "today",
+			since: "yesterday",
 			until: "today",
 			limit: SEEDED_EVENTS + 5,
 		})) as ReadResult;
