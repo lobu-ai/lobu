@@ -17,7 +17,7 @@ export function assertNodeVitestRuntime(
   if (!versions.bun && lifecycleEvent !== 'bunx') return;
 
   throw new Error(
-    '@lobu/server Vitest must run under Node: integration files share one Postgres and require a single fork worker.\n' +
+    '@lobu/server Vitest must run under Node: integration files share a module graph and need its fork workers.\n' +
       `Use: ${NODE_VITEST_COMMAND}`
   );
 }

@@ -247,7 +247,7 @@ jobs:
       # `bun test` steps.
       - name: core / cli (bun:test)
         run: |
-          bun test packages/core packages/cli --coverage --timeout 30000
+          bun test packages/core packages/cli --coverage --parallel --timeout 30000
           mv coverage/lcov.info coverage/core-cli.lcov.info
 
       - name: views guest runtime (bun:test)
@@ -296,7 +296,7 @@ jobs:
 
       - name: connector-worker (bun:test)
         run: |
-          bun test packages/connector-worker --coverage --timeout 30000
+          bun test packages/connector-worker --coverage --parallel --timeout 30000
           mv coverage/lcov.info coverage/connector-worker.lcov.info
 
       - name: client / promptfoo-provider (bun:test)
@@ -315,7 +315,7 @@ jobs:
 
       - name: connectors (bun:test)
         run: |
-          bun test packages/connectors --coverage --timeout 30000
+          bun test packages/connectors --coverage --parallel --timeout 30000
           mv coverage/lcov.info coverage/connectors.lcov.info
 
       - name: embeddings (bun:test)
@@ -728,15 +728,13 @@ jobs:
         if: steps.submodule.outputs.stubbed != 'true'
         run: bun scripts/view-native-smoke.ts
 
-  # Backend integration tests need a real Postgres + pgvector. The Vitest
-  # files share a module graph and database within one process, so each shard
-  # remains single-forked; the shards themselves get isolated runners and
-  # databases. This preserves the hermeticity constraints in vitest.config.ts
-  # while removing the old 5-7 minute serial Vitest step from CI's critical
-  # path. `integration` below remains the stable required check and fails
-  # closed unless every shard and Bun/Postgres suite succeeds.
+  # Backend integration tests need a real Postgres + pgvector. Each shard runs
+  # several Vitest workers, and each worker owns a copy of the migrated
+  # database (vitest.config.ts). `integration` below remains the
+  # stable required check and fails closed unless every shard and Bun/Postgres
+  # suite succeeds.
   server-integration-vitest:
-    name: integration-vitest (${{ matrix.shard }}/5)
+    name: integration-vitest (${{ matrix.shard }}/3)
     needs: [check-author, paths]
     if: needs.paths.outputs.packages == 'true'
     runs-on: ${{ needs.check-author.outputs.runner }}
@@ -744,7 +742,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3]
     services:
       postgres:
         # PostgreSQL 18.6, pinned: a floating pg18 tag moved CI to 18.7 unannounced and changed query plans. Bump deliberately.
@@ -762,17 +760,6 @@ jobs:
           --health-retries 10
     env:
       DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5433/lobu_test
-      # The integration suite runs all 70+ test files in a single forked
-      # process (vitest.config.ts: pool:'forks', maxWorkers:1). With the
-      # production default of `DB_POOL_MAX=20` plus the test pool's `max:5`
-      # the suite has ~26 sockets to play with — fine on its own, but
-      # `idle_timeout:0` in db/client.ts keeps every connection forever, so
-      # any transient burst across 750+ tests accumulates and the singleton
-      # pgvector image (max_connections=100) starts rejecting with
-      # "sorry, too many clients already" deep into the run.
-      # Capping the app pool to 5 keeps the worst-case socket count at
-      # 5 (app) + 5 (test) + 3 (advisory-lock pool, db/client.ts getLockDb)
-      # + 1 (LISTEN) = 14, well below the CI budget.
       DB_POOL_MAX: '5'
     steps:
       - uses: actions/checkout@v7
@@ -869,15 +856,20 @@ jobs:
           done
           PGPASSWORD=postgres psql -h 127.0.0.1 -p 5433 -U postgres -d lobu_test \
             -c "CREATE EXTENSION IF NOT EXISTS vector"
-      - name: Raise maintenance_work_mem for ivfflat index builds
+      - name: Size Postgres for the suite
         # The baseline idx_events_embedding ivfflat index (lists=1000) needs
         # ~150MB to build; the default 64MB fails with "memory required is
-        # 150 MB". Service containers can't override the postgres command, so
-        # set it at the system level + reload (reload-context GUC, so fresh
-        # sessions pick it up).
+        # 150 MB". The workers' pools together pass the default 100
+        # connections. Service containers can't override the postgres command,
+        # so set both at the system level and restart.
         run: |
           PGPASSWORD=postgres psql -h 127.0.0.1 -p 5433 -U postgres \
-            -c "ALTER SYSTEM SET maintenance_work_mem='256MB'" -c "SELECT pg_reload_conf()"
+            -c "ALTER SYSTEM SET maintenance_work_mem='256MB'" -c "ALTER SYSTEM SET max_connections=500"
+          docker restart ${{ job.services.postgres.id }}
+          for _ in {1..20}; do
+            if pg_isready -h 127.0.0.1 -p 5433 -U postgres; then break; fi
+            sleep 1
+          done
 
       # The gateway integration suite includes real extension profiles talking
       # to the production HTTP handlers and Postgres. Vitest owns sharding, so
@@ -905,7 +897,7 @@ jobs:
             "$profile" "$browser_cache" > "$RUNNER_TEMP/$profile"
           sudo apparmor_parser -r "$RUNNER_TEMP/$profile"
 
-      - name: server integration suite shard ${{ matrix.shard }}/5 (vitest under Node)
+      - name: server integration suite shard ${{ matrix.shard }}/3 (vitest under Node)
         working-directory: packages/server
         # Fail-closed double gate (#1216): vitest's exit code alone went green
         # on a run with 8 failed tests (a `beforeExit` hook from a transitive
@@ -915,14 +907,14 @@ jobs:
         # report (crashed run) also fails.
         run: |
           bun run test -- run --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/vitest-report.json" \
-            --shard=${{ matrix.shard }}/5 \
+            --shard=${{ matrix.shard }}/3 \
             --coverage.enabled --coverage.provider=v8 --coverage.reporter=lcov --coverage.reportsDirectory=coverage
           mv coverage/lcov.info coverage/vitest-shard-${{ matrix.shard }}.lcov.info
           node ../../scripts/assert-vitest-report-clean.mjs "$RUNNER_TEMP/vitest-report.json"
 
       # Per-file durations feed packages/server/scripts/update-shard-timings.mjs,
       # which refreshes the table the shard sequencer balances on.
-      - name: Upload vitest report shard ${{ matrix.shard }}/5
+      - name: Upload vitest report shard ${{ matrix.shard }}/3
         if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -931,7 +923,7 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-      - name: Upload server integration coverage shard ${{ matrix.shard }}/5
+      - name: Upload server integration coverage shard ${{ matrix.shard }}/3
         if: always()
         uses: codecov/codecov-action@v7
         with:
@@ -1079,8 +1071,7 @@ jobs:
         # gateway suites are not mutually hermetic — co-running the whole tree in
         # one process leaks DB rows and module singletons across files (org rows,
         # service registries) and fails. A process per dir gives each dir a clean
-        # module registry, matching Vitest's single fork worker here. `find`
-        # auto-discovers every nested directory, including
+        # module registry. `find` auto-discovers every nested directory, including
         # src/gateway/infrastructure/queue (#1238). Run all dirs and fail at the
         # end so one run reports every failing dir, not just the first.
         # The root __tests__ tree (including its ordinary child directories)

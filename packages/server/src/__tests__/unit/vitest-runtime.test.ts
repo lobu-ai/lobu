@@ -23,7 +23,7 @@ describe("server Vitest runtime", () => {
     expect(() =>
       assertNodeVitestRuntime({ node: "26.7.0", bun: "1.3.5" })
     ).toThrow(
-      "@lobu/server Vitest must run under Node: integration files share one Postgres and require a single fork worker.\n" +
+      "@lobu/server Vitest must run under Node: integration files share a module graph and need its fork workers.\n" +
         "Use: cd packages/server && bun run test -- run <files>"
     );
   });
