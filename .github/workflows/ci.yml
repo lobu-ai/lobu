@@ -1204,6 +1204,7 @@ jobs:
       - name: Run biome lint check
         run: bun run lint
 
+      # Gate scripts only: their own tests run in `unit` with the rest of scripts/.
       - name: Static security guards
         # The former security-tests workflow duplicated unit/integration test
         # execution in three extra jobs on every revision. Its one unique gate
@@ -1225,19 +1226,6 @@ jobs:
         # aligned so a partial vocabulary cutover cannot reach production.
         run: bun scripts/check-exposed-surface-naming.ts
 
-      - name: Exposed-surface naming gate fixtures
-        # The guard itself is the thing most likely to rot silently: four earlier
-        # revisions PASSED CLEAN on violations they were written to catch. These
-        # fixtures mutate the real scanned files and assert the exit code, so a
-        # guard that stops catching regressions fails here instead of going quiet.
-        run: bun test scripts/__tests__/check-exposed-surface-naming.test.ts --timeout 30000
-
-      - name: Isolate lane parity gate
-        # The isolate agent lane must offer every tool the subprocess lane does,
-        # read from the lists both lanes are built from. A tool added to one
-        # lane fails here until it reaches the other.
-        run: bun test scripts/__tests__/isolate-lane-parity.test.ts --timeout 30000
-
       - name: Gateway LLM client gate
         # packages/server speaks to model providers through ONE client
         # (gateway/inference/gateway-completion.ts). A new per-feature
@@ -1245,25 +1233,6 @@ jobs:
         # suggest-followups and the query rewriter ended up reading env vars no
         # environment set — dead on every request since launch.
         run: node scripts/check-gateway-llm-calls.mjs
-
-      - name: Gateway LLM client gate fixtures
-        # Same reasoning as the naming-gate fixtures above: a guard that stops
-        # catching its violations is worse than no guard, because it reads as
-        # proof. These seed real violations and assert the exit code.
-        run: bun test scripts/__tests__/check-gateway-llm-calls.test.ts --timeout 30000
-
-      - name: Publish manifest gate fixtures
-        # @lobu/worker@14.3.0 shipped five private workspace dependencies at
-        # their `0.0.0` placeholder versions, so external installs failed
-        # (#2186). These fixtures exercise the publish transform's guard.
-        run: bun test scripts/__tests__/publish-packages-guard.test.ts --timeout 30000
-
-      - name: Image tag derivation
-        # Decides which docker tags a build publishes. `latest` used to follow
-        # every main commit (#2184); the logic that stopped that lives in a
-        # script precisely so it is testable — as embedded workflow shell it
-        # could only be exercised by cutting a real release.
-        run: bun test scripts/__tests__/derive-image-tags.test.ts --timeout 30000
 
       - name: Release publish ordering
         # 14.9.0 and 14.10.0 never reached npm: release-please dispatched
@@ -1282,13 +1251,6 @@ jobs:
           OWLETTO_SUBMODULE_STUBBED: ${{ steps.submodule.outputs.stubbed }}
         run: bun test scripts/__tests__/sparkle-appcast-order.test.ts --timeout 30000
 
-      - name: Release image audit decision table
-        # The scheduled audit (release-image-audit.yml) is the only thing that
-        # notices a release which published no image — a run evicted from its
-        # concurrency queue fails nothing. A wrong decision table here silently
-        # disables that alarm, so it is pinned by tests like the tag logic above.
-        run: bun test scripts/__tests__/audit-release-images.test.ts --timeout 30000
-
       - name: Mac bundle-identity gate
         # The Release bundle id keys the URL scheme, the Keychain service name,
         # and the Sparkle update path, so drift there stops every installed app
@@ -1301,14 +1263,6 @@ jobs:
           OWLETTO_SUBMODULE_STUBBED: ${{ steps.submodule.outputs.stubbed }}
         run: bun test scripts/__tests__/check-mac-bundle-ids.test.ts --timeout 30000
 
-      - name: Merge integrity decision table
-        # #2273 was based on another feature branch; squashing that base away
-        # left GitHub reporting it MERGED with its fix absent from main, while
-        # #2279 stayed open describing that exact bug. Every required check was
-        # green. Same reasoning as the gates above — the guard is pinned here so
-        # it cannot quietly stop catching the thing it exists for.
-        run: bun test scripts/__tests__/check-merge-integrity.test.ts --timeout 30000
-
       - name: Review output schema dialect
         # prompts/review-output-schema.json is handed to BOTH reviewer CLIs —
         # `claude --json-schema` and `codex exec --output-schema` — and the
@@ -1319,24 +1273,10 @@ jobs:
         # schema to the reference-free shape both CLIs load.
         run: bun test scripts/__tests__/review-output-schema.test.ts --timeout 30000
 
-      - name: Migration runner guards
-        # migrate-up.mjs --check-pending exit status 3 (nothing pending) and
-        # 4 (every pending migration marked -- lobu:no-quiesce) are the ONLY
-        # statuses that let the chart's pre-upgrade hook skip its
-        # scale-to-zero quiesce (charts/lobu/files/migrate-upgrade.sh). These
-        # pin the fail-closed paths: an unreachable ledger, a missing
-        # DATABASE_URL, or a duplicate migration version must never read as
-        # "nothing pending", or an incompatible migration applies while the
-        # old pods are still serving.
-        run: |
-          bun test scripts/__tests__/migrate-up-check-pending.test.ts --timeout 30000
-
       - name: Migration deploy-window declaration
         # Require an explicit choice before the pre-upgrade hook decides
         # whether to stop old replicas (docs/MIGRATIONS.md).
-        run: |
-          node scripts/check-migration-quiesce.mjs
-          bun test scripts/__tests__/check-migration-quiesce.test.ts --timeout 30000
+        run: node scripts/check-migration-quiesce.mjs
 
       - name: Raw-array SQL-param gate
         # packages/server's postgres.js client runs fetch_types:false, where a raw
@@ -1349,9 +1289,7 @@ jobs:
         # Production entity-row writes must converge on entity-management.ts.
         # Historical bypasses are fingerprinted as a shrinking allowlist; both a
         # new literal write and a dynamic table target fail this required lane.
-        run: |
-          bun scripts/check-entity-write-funnel.mjs
-          bun test scripts/__tests__/check-entity-write-funnel.test.ts --timeout 30000
+        run: bun scripts/check-entity-write-funnel.mjs
 
       - name: Connection-visibility compiler gate
         # The per-user connection-visibility READ-SEAM gate (connection_id IN
@@ -1371,9 +1309,6 @@ jobs:
         # lines over 4,229), and manage_operations.ts sat at 3,488 over 627 —
         # an abandoned extraction, shape-identical to the finished ones.
         run: bun scripts/check-directory-structure.mjs
-
-      - name: Directory-structure gate tests
-        run: bun test scripts/__tests__/check-directory-structure.test.ts --timeout 30000
 
       - name: Review tooling shell tests
         # These previously ran inside scripts/review.sh's local unit stage; the
