@@ -1021,6 +1021,16 @@ export async function pollWorkerJob(c: Context<{ Bindings: Env }>) {
             -- (1) Connector-worker lanes: sync / action / auth.
             (
               r.run_type IN ('sync', 'action', 'auth')
+              -- A sign-in asks the person who started it for a secret, so of
+              -- all devices only a registered one of theirs may take it.
+              AND (
+                ${!isUserScopedWorker}
+                OR r.run_type <> 'auth'
+                OR (
+                  r.created_by_user_id = ${effectiveWorkerUserId}
+                  AND ${deviceWorkerId}::uuid IS NOT NULL
+                )
+              )
               -- Work bound to a tombstoned connection never runs, whichever
               -- deletion path left the row pending; the reaper terminalizes it.
               AND con.deleted_at IS NULL

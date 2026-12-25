@@ -2,8 +2,8 @@
  * Shared helpers for the worker API.
  *
  * `authorizeRunForWorker` — re-used by heartbeat, stream, complete,
- * complete-automation, complete-action, and complete-auth to verify the caller
- * owns the run it's acting on.
+ * complete-automation, complete-action, and the sign-in endpoints to verify the
+ * caller owns the run it's acting on.
  *
  * `normalizeAdvertisedCapabilities` / `normalizeAgentKinds` — sanitise the raw
  * capabilities map and agent-kind list the device sends on poll.
@@ -65,7 +65,9 @@ export function normalizeAgentKinds(kinds: unknown): string[] | null {
  * `worker_id` is client-supplied and only unique per install, so (b) alone is
  * not a sufficient gate — (c) keeps a worker from heartbeating/completing some
  * unrelated org's run by guessing a `(run_id, worker_id)` pair. (a) stops
- * re-touching a pending/finished run.
+ * re-touching a pending/finished run. A sign-in run carries what a person typed
+ * and stores their credentials, and an org has several members, so it also has
+ * to be claimed by a device this user owns under that `worker_id`.
  *
  * Returns a Hono response on rejection, or null on pass.
  */
@@ -83,6 +85,8 @@ export async function authorizeRunForWorker(
      * (scope + claimed_by) is still enforced.
      */
     allowTerminal?: boolean;
+    /** Refuse any run that is not a sign-in (`run_type = 'auth'`). */
+    signInOnly?: boolean;
   }
 ): Promise<Response | null> {
   if (c.var.workerAuthMode !== 'user') {
@@ -92,7 +96,8 @@ export async function authorizeRunForWorker(
   const orgIds = c.var.workerOrgIds ?? [];
   const sql = getDb();
   const rows = (await sql`
-    SELECT r.status, r.claimed_by, r.organization_id,
+    SELECT r.status, r.claimed_by, r.organization_id, r.run_type,
+           claimer.user_id AS claimer_user_id, claimer.worker_id AS claimer_worker_id,
            dw.user_id AS device_owner,
            wdw.user_id AS automation_device_owner
     FROM runs r
@@ -100,12 +105,16 @@ export async function authorizeRunForWorker(
     LEFT JOIN device_workers dw ON dw.id = con.device_worker_id
     LEFT JOIN automations w ON w.id = r.automation_id
     LEFT JOIN device_workers wdw ON wdw.id = w.device_worker_id
+    LEFT JOIN device_workers claimer ON claimer.id = r.executed_by_device_worker_id
     WHERE r.id = ${runId}
     LIMIT 1
   `) as unknown as Array<{
     status: string;
     claimed_by: string | null;
     organization_id: string;
+    run_type: string;
+    claimer_user_id: string | null;
+    claimer_worker_id: string | null;
     device_owner: string | null;
     automation_device_owner: string | null;
   }>;
@@ -127,6 +136,18 @@ export async function authorizeRunForWorker(
     return c.json({ error: 'worker_id is required' }, 400);
   }
   if (run.claimed_by !== expectedWorkerId) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+  if (run.run_type === 'auth') {
+    const tokenWorkerId = c.var.mcpAuthInfo?.workerId ?? expectedWorkerId;
+    if (
+      run.claimer_user_id !== workerUserId ||
+      run.claimer_worker_id !== expectedWorkerId ||
+      tokenWorkerId !== expectedWorkerId
+    ) {
+      return c.json({ error: 'Forbidden' }, 403);
+    }
+  } else if (opts?.signInOnly) {
     return c.json({ error: 'Forbidden' }, 403);
   }
   return null;
