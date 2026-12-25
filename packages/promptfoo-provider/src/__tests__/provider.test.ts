@@ -445,3 +445,80 @@ describe("LobuProvider retained HTTP backlog", () => {
     }
   });
 });
+
+describe("LobuProvider turn outcome over HTTP", () => {
+  const partial = { content: "partial" };
+  const closed = "Event stream closed before the agent finished";
+  test.each([
+    ["cut after some text", [["output", partial]], true, "partial", closed],
+    ["cut before any text", [], true, "", closed],
+    [
+      "completed",
+      [
+        ["output", partial],
+        ["complete", { finalText: "partial answer" }],
+      ],
+      true,
+      "partial answer",
+      undefined,
+    ],
+    [
+      "failed by the agent",
+      [
+        ["output", partial],
+        ["error", { error: "agent failure" }],
+      ],
+      true,
+      "partial",
+      "agent failure",
+    ],
+    ["silent until the timeout", [["output", partial]], false, "", "Timeout"],
+  ] as Array<
+    [string, Array<[string, object]>, boolean, string, string | undefined]
+  >)("a turn %s", async (_name, events, ends, output, error) => {
+    let messageId = "";
+    const gateway = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path.endsWith("/messages")) {
+          ({ messageId } = (await request.json()) as { messageId: string });
+          return Response.json({ messageId });
+        }
+        if (path.endsWith("/events")) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                const frames = events
+                  .map(([name, data]) => sseEvent(name, { messageId, ...data }))
+                  .join("");
+                controller.enqueue(
+                  new TextEncoder().encode(sseEvent("connected", {}) + frames)
+                );
+                if (ends) controller.close();
+              },
+            }),
+            { headers: { "Content-Type": "text/event-stream" } }
+          );
+        }
+        return Response.json({ agentId: "test-session", token: "session" });
+      },
+    });
+    try {
+      const result = await new LobuProvider({
+        config: {
+          agent: "test-agent",
+          token: "test-token",
+          gateway: gateway.url.toString(),
+          timeoutMs: 300,
+        },
+      }).callApi("question");
+      expect({ output: result.output, error: result.error }).toEqual({
+        output,
+        error,
+      });
+    } finally {
+      await gateway.stop(true);
+    }
+  });
+});
