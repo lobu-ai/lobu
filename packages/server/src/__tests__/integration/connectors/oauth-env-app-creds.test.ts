@@ -917,6 +917,28 @@ describe('every oauth_app writer stamps the route the client was entered for', (
     ]);
   });
 
+  it('update_connector_auth reads the active install, never an archived one', async () => {
+    const { org, ctx } = await orgWithConnectors();
+    const update = () => manageConnections(
+      { action: 'update_connector_auth', connector_key: WORKSPACE_KEY, auth_values: credentials }, TEST_ENV, ctx);
+    // What uninstall leaves behind.
+    await getTestDb()`
+      UPDATE connector_definitions SET status = 'archived' WHERE organization_id = ${org.id} AND key = ${WORKSPACE_KEY}
+    `;
+    expect(await update()).toMatchObject({ error_code: 'NOT_FOUND' });
+    expect(await stampsFor(org.id, WORKSPACE_KEY)).toEqual([]);
+
+    const reinstalledRoute = { ...WORKSPACE_ROUTE, tokenUrl: 'https://reinstalled-provider.example/token' };
+    await createTestConnectorDefinition({
+      key: WORKSPACE_KEY, name: 'Workspace Reddit', organization_id: org.id,
+      auth_schema: { methods: [reinstalledRoute] }, feeds_schema: { items: {} },
+    });
+    expect(await update()).not.toHaveProperty('error');
+    expect(await stampsFor(org.id, WORKSPACE_KEY)).toEqual([
+      { route: oauthCredentialRouteKey(reinstalledRoute), catalog: false, deployment: false },
+    ]);
+  });
+
   it('a metadata-only edit keeps the stamp, and replacing the client re-stamps it for the current route', async () => {
     const { org, ctx } = await orgWithConnectors();
     const created = await manageAuthProfiles({
@@ -1515,5 +1537,10 @@ describe('connector OAuth connect — app profile setup', () => {
 			WHERE organization_id = ${org.id} AND connector_key = 'jira'
 		`;
 		expect(rows).toHaveLength(0);
+		// The event log is append-only: nothing may record a connection that was never kept.
+		const events = await getTestDb()`
+			SELECT title FROM events WHERE organization_id = ${org.id} AND title LIKE 'Connection %created'
+		`;
+		expect(events).toEqual([]);
 	});
 });

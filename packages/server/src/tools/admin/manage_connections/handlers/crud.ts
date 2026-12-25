@@ -1556,7 +1556,7 @@ export async function handleUpdate(
   // Verify ownership
   const existingRows = await sql`
     SELECT c.id, c.connector_key, c.auth_profile_id, c.app_auth_profile_id, c.created_by,
-           c.config, c.credential_mode, c.device_worker_id, cd.auth_schema, cd.options_schema,
+           c.config, c.credential_mode, c.device_worker_id, c.entity_ids, cd.auth_schema, cd.options_schema,
            cd.feeds_schema
     FROM connections c
     LEFT JOIN LATERAL (
@@ -1588,6 +1588,7 @@ export async function handleUpdate(
     config: Record<string, unknown> | null;
 		credential_mode: "byo" | "managed" | null;
     device_worker_id: string | null;
+    entity_ids: unknown;
   };
 
   if (deviceQueryAction(existing.options_schema) && (
@@ -2043,7 +2044,7 @@ export async function handleUpdate(
   // Reject cross-org entity_ids on update too (skip when clearing to []).
   if (args.entity_ids !== undefined && args.entity_ids.length > 0) {
     try {
-      await assertEntityIdsInOrg(sql, organizationId, args.entity_ids);
+      await assertEntityIdsInOrg(sql, organizationId, args.entity_ids, parsePgNumberArray(existing.entity_ids));
     } catch (err) {
       const failure = { error: getErrorMessage(err) };
       return err instanceof ToolUserError && err.code ? withFailureCode(failure, err.code) : failure;

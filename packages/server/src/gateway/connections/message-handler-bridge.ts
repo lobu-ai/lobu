@@ -15,6 +15,7 @@ import {
   runInSpanContext,
 } from "@lobu/core";
 import { runtimeConnectionIdToSlug } from "../../lobu/stores/connections-projection.js";
+import { runInKnownOrg } from "../../lobu/stores/org-context.js";
 import {
   previewUnlinkedNotice,
   workspaceUnlinkedNotice,
@@ -885,10 +886,12 @@ export class MessageHandlerBridge {
     if (transcriptionService && audioBytes.length > 0) {
       for (const audio of audioBytes) {
         try {
-          const result = await transcriptionService.transcribe(
-            audio.buffer,
-            agentId,
-            audio.mimeType
+          const result = await runInKnownOrg(routingOrgId, () =>
+            transcriptionService.transcribe(
+              audio.buffer,
+              agentId,
+              audio.mimeType
+            )
           );
           if ("text" in result && result.text) {
             messageText = messageText

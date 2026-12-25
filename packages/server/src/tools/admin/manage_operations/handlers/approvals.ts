@@ -2088,7 +2088,11 @@ export async function handleApproveBatch(
 			{ action: "approve", run_id: runId },
 			ctx,
 			env,
-		);
+		).catch((error: unknown) => {
+			// The run stays pending, and the rest of the batch still gets its turn.
+			if (error instanceof ToolUserError && error.code === "UPSTREAM_UNAVAILABLE") return { error: error.message };
+			throw error;
+		});
 		if ("error" in result) failed += 1;
 		else approved += 1;
 	}
