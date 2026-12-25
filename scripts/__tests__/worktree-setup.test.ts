@@ -1,6 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -151,4 +158,100 @@ test.each([
   for (const marker of ["substitution-ran", "backtick-ran", "command-ran"]) {
     expect(existsSync(join(repo, marker))).toBe(false);
   }
+});
+
+/** A checkout with the real task scripts, both origins, and stubbed tools. */
+function taskFixture() {
+  const { root, source, repo } = fixture();
+  const scripts = resolve(import.meta.dir, "..");
+  mkdirSync(join(repo, "scripts/lib"), { recursive: true });
+  for (const file of [
+    "task-setup.sh",
+    "task-clean.sh",
+    "lib/worktree-setup.sh",
+    "lib/db-name.sh",
+  ]) {
+    cpSync(join(scripts, file), join(repo, "scripts", file));
+  }
+  writeFileSync(join(repo, ".gitignore"), ".env*\n.task\n.claude\n");
+  run(repo, ["git", "add", "--", "scripts", ".gitignore"]);
+  run(repo, ["git", "commit", "-qm", "scripts"]);
+  const origin = join(root, "origin.git");
+  run(root, ["git", "init", "-q", "--bare", "-b", "main", origin]);
+  run(repo, ["git", "remote", "add", "origin", origin]);
+  run(repo, ["git", "push", "-q", "-u", "origin", "main"]);
+
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  for (const tool of ["bun", "node", "lobu", "psql"]) {
+    writeFileSync(
+      join(bin, tool),
+      `#!/bin/sh\necho "${tool} $*" >> "${root}/calls"\n[ ! -e "${root}/fail-${tool}" ]\n`,
+      { mode: 0o755 }
+    );
+  }
+  const task = (script: string, ...args: string[]) => {
+    rmSync(join(root, "calls"), { force: true });
+    const result = spawnSync("bash", [`scripts/${script}`, "demo", ...args], {
+      cwd: repo,
+      env: {
+        ...env,
+        HOME: root,
+        USER: "test",
+        PATH: `${bin}:${process.env.PATH}`,
+        BB_ENVIRONMENT_ID: "",
+      },
+      encoding: "utf8",
+    });
+    return { code: result.status, output: result.stdout + result.stderr };
+  };
+  const worktree = join(repo, ".claude/worktrees/demo");
+  return {
+    root,
+    source,
+    repo,
+    worktree,
+    owletto: join(worktree, "packages/owletto"),
+    task,
+  };
+}
+
+test("task-setup resumes a worktree whose install failed", () => {
+  const { root, worktree, task } = taskFixture();
+  writeFileSync(join(root, "fail-bun"), "");
+  expect(task("task-setup.sh").code).not.toBe(0);
+  expect(existsSync(worktree)).toBe(true);
+
+  rmSync(join(root, "fail-bun"));
+  expect(task("task-setup.sh").code).toBe(0);
+  const calls = () => run(root, ["cat", "calls"]);
+  expect(calls()).toContain("bun install");
+  expect(calls()).toContain("node scripts/build-packages.mjs");
+
+  // A finished worktree only refreshes its env files.
+  writeFileSync(join(root, "fail-bun"), "");
+  expect(task("task-setup.sh").code).toBe(0);
+});
+
+test("task-clean keeps unpushed Owletto commits on a branch lobu does not have", () => {
+  const { worktree, owletto, task } = taskFixture();
+  expect(task("task-setup.sh").code).toBe(0);
+  run(owletto, ["git", "switch", "-q", "-c", "feat/other"]);
+  const work = commitFile(owletto, "local", "local work");
+  // Moving HEAD away must not hide the branch either.
+  run(owletto, ["git", "switch", "-q", "feat/demo"]);
+
+  expect(task("task-clean.sh").code).toBe(1);
+  expect(run(owletto, ["git", "rev-parse", "feat/other"])).toBe(work);
+
+  run(owletto, ["git", "push", "-q", "origin", "feat/other"]);
+  expect(task("task-clean.sh").code).toBe(0);
+  expect(existsSync(worktree)).toBe(false);
+});
+
+test("task-clean removes a worktree whose Owletto was never checked out", () => {
+  const { repo, worktree, task } = taskFixture();
+  run(repo, ["git", "worktree", "add", "-q", "-b", "feat/demo", worktree]);
+  expect(task("task-clean.sh").code).toBe(0);
+  expect(existsSync(worktree)).toBe(false);
 });

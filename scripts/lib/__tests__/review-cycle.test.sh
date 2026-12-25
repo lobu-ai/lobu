@@ -49,12 +49,14 @@ while [ $# -gt 0 ]; do
     --model) model="$2"; shift 2 ;;
     --output-schema) schema="$2"; shift 2 ;;
     --output-last-message) out="$2"; shift 2 ;;
+    -) prompt="$(cat)"; shift ;;
     *) prompt="$1"; shift ;;
   esac
 done
 [ "$model" = "${EXPECTED_REVIEW_MODEL:-gpt-6.1-sol}" ]
 case "$schema" in
-  *ui-review-agent*) printf '%s\n' '{"has_ui_surface":false,"reasoning":"fixture","verification_summary":"checked fixture"}' > "$out"; exit ;;
+  *ui-review-agent*) [[ "$prompt" == *'end of fixture context'* ]] || exit 9
+    printf '%s\n' '{"has_ui_surface":false,"reasoning":"fixture","verification_summary":"checked fixture"}' > "$out"; exit ;;
 esac
 printf '%s\n' "$mode" >> "$TEST_STATE/phases"
 if [ "$mode" = workspace-write ]; then
@@ -140,7 +142,8 @@ handoff() {
   rm -rf "$(dirname "$file")"
 }
 # The UI entrypoint uses the same env-file loading and exported override rules.
-printf 'fixture context\n' > "$tmp/context"
+# A pointer range's patches can exceed the 128 KiB Linux allows one argument.
+{ head -c 200000 /dev/zero | tr '\0' x; printf '\nend of fixture context\n'; } > "$tmp/context"
 bash scripts/ui-review-agent.sh "$tmp/context" "$tmp/ui.json" > "$tmp/output" 2>&1 || fail 'UI reviewer env-file model did not load'
 jq -e '.reviewer == "codex" and .has_ui_surface == false' "$tmp/ui.json" >/dev/null || fail 'UI reviewer did not return a verdict'
 EXPECTED_REVIEW_MODEL=exported-sol CODEX_REVIEW_MODEL=exported-sol \

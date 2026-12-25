@@ -164,7 +164,11 @@ if (endpoint.startsWith("repos/lobu-ai/lobu/compare/")) {
     // patches would exercise the refusal path rather than the case under test.
     files: JSON.parse(
       process.env.MOCK_OWLETTO_FILES || '[{"filename":"src/app.tsx"}]'
-    ).map((file) => ({ patch: "@@ -1 +1 @@\\n-old\\n+new", ...file })),
+    ).map((file) => ({
+      patch: process.env.MOCK_LARGE_OWLETTO_COMPARISON === "1"
+        ? "x".repeat(2 * 1024 * 1024) : "@@ -1 +1 @@\\n-old\\n+new",
+      ...file,
+    })),
   });
 } else if (endpoint.includes("/collaborators/") && endpoint.endsWith("/permission")) {
   output({ permission: "admin" });
@@ -292,6 +296,17 @@ describe("ui-review command", () => {
       state: "success",
       description: "No Owletto pointer change",
     });
+  });
+
+  it("reads an Owletto comparison larger than Node's default subprocess buffer", () => {
+    const fixture = createFixture();
+    const result = runUiReview(fixture, {
+      MOCK_LARGE_OWLETTO_COMPARISON: "1",
+      MOCK_OWLETTO_FILES: JSON.stringify([
+        { filename: "deploy/k8s/apps/lobu/base/helmrelease.yaml" },
+      ]),
+    });
+    expectExit(result, 0);
   });
 
   it("ignores a pointer update that landed only on the target branch", () => {
