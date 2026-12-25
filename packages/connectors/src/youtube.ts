@@ -31,6 +31,7 @@ import {
   type SyncContext,
   type SyncResult,
 } from '@lobu/connector-sdk';
+import { ActionRefusal, refusalResult } from './action-refusal';
 
 /** What one YouTube sync gathers before it is committed. */
 type YouTubeSyncPage = {
@@ -652,8 +653,9 @@ export default class YouTubeConnector extends ConnectorRuntime {
 
   private requireOAuth(auth: YouTubeAuth, feed: string): string {
     if (!auth.accessToken) {
-      throw new Error(
-        `YouTube feed '${feed}' requires OAuth (youtube.readonly). Connect a Google account.`
+      throw new ActionRefusal(
+        `YouTube feed '${feed}' requires OAuth (youtube.readonly). Connect a Google account.`,
+        'AUTH_MISSING'
       );
     }
     return auth.accessToken;
@@ -681,13 +683,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
           return { success: false, error: `Unknown action: ${ctx.actionKey}` };
       }
     } catch (error) {
-      // An upstream HTTP failure reaches the runtime with its status, which
-      // classifies it; only this connector's own refusals become a result.
-      if (error instanceof HttpStatusError) throw error;
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
+      return refusalResult(error);
     }
   }
 
@@ -695,7 +691,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
     const accessToken = ctx.credentials?.accessToken as string | undefined;
     const apiKey = (ctx.config?.YOUTUBE_API_KEY as string) || undefined;
     if (!accessToken && !apiKey) {
-      throw new Error('YouTube requires either OAuth (Google) or a YOUTUBE_API_KEY.');
+      throw new ActionRefusal('YouTube requires either OAuth (Google) or a YOUTUBE_API_KEY.', 'AUTH_MISSING');
     }
     return { accessToken, apiKey };
   }
