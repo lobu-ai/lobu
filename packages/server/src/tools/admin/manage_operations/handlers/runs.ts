@@ -24,8 +24,8 @@ import type { ToolContext } from "../../../registry";
 import { isPublicReader } from "../../../access-control";
 import type { ConnectorPolicyPrincipal } from "../../../../authz/connector-policy";
 import { resolvePolicyPrincipal } from "../../../../authz/policy-principal";
-import { compileRunConnectionVisibility } from "../../../../authz/connection-visibility";
-import { eventReadScopeFromToolContext } from "../../../../authz/event-read-scope";
+import { compileProposedChangeVisibility, compileRunConnectionVisibility } from "../../../../authz/connection-visibility";
+import { type EventReadScope, eventReadScopeFromToolContext } from "../../../../authz/event-read-scope";
 import { listOrgActivity } from "../activity-feed";
 import { ENTITY_CHANGE_ACTION_KEYS } from "../../run-decider";
 import {
@@ -46,6 +46,7 @@ export async function handleListActivity(
 		organizationId: ctx.organizationId,
 		userId: ctx.userId,
 		automationReadPrincipalId: ctx.automationReadPrincipalId,
+		restrictions: (await eventReadScopeFromToolContext(sql, ctx)).restrictions,
 		ownerSlug,
 		limit: args.limit,
 		includeNotifications: args.include_notifications,
@@ -91,9 +92,12 @@ async function skillBodiesFor(
 }
 
 function publicRunRecord(
-	row: Record<string, unknown>,
+	{ proposal_readable: proposalReadable, ...stored }: Record<string, unknown>,
 	skillBodies: boolean,
 ): Record<string, unknown> {
+	const row: Record<string, unknown> = proposalReadable
+		? stored
+		: { ...stored, input: null, output: null, error_message: null };
 	const dependency = row.run_type === "action" && typeof row.error_message === "string"
 		? parseDependencyUnavailableError(row.error_message) : null;
 	const publicRecord: Record<string, unknown> = {
@@ -128,8 +132,7 @@ function publicRunRecord(
  * so `total` cannot leak hidden runs) and get_run (a hidden run reads as a
  * missing one). The fragment embeds only server-derived values, escaped.
  */
-async function runVisibilitySql(sql: ReturnType<typeof getDb>, ctx: ToolContext): Promise<string> {
-  const read = await eventReadScopeFromToolContext(sql, ctx);
+function runVisibilitySql(read: EventReadScope): string {
   return compileRunConnectionVisibility(read.scope, "r", read.restrictions);
 }
 
@@ -195,9 +198,10 @@ export async function handleListRuns(
   }
 
   const sql = getDb();
+  const read = await eventReadScopeFromToolContext(sql, ctx);
 
   // Shared WHERE fragment so the count and page queries can't drift apart.
-  let where = sql`r.organization_id = ${ctx.organizationId} ${sql.unsafe(await runVisibilitySql(sql, ctx))}`;
+  let where = sql`r.organization_id = ${ctx.organizationId} ${sql.unsafe(runVisibilitySql(read))}`;
   if (args.run_types && args.run_types.length > 0) {
     // fetch_types:false means JS arrays aren't auto-serialized — use the
     // PG array-literal helpers (see db/client.ts).
@@ -268,6 +272,7 @@ export async function handleListRuns(
            c.display_name AS connection_display_name,
            r.target_device_worker_id,
            r.executed_by_device_worker_id,
+           ${sql.unsafe(compileProposedChangeVisibility("r", read.restrictions))} AS proposal_readable,
            ${runDeviceAttribution(sql)} AS device_worker_id
     FROM runs r
     LEFT JOIN feeds f ON f.id = r.feed_id
@@ -321,6 +326,7 @@ export async function handleGetRun(
 	ctx: ToolContext,
 ): Promise<ManageOperationsResult> {
   const sql = getDb();
+  const read = await eventReadScopeFromToolContext(sql, ctx);
   // Include 'internal' runs (builder / entity-change approvals), not just
   // connector 'action' runs: list_runs surfaces them and approve/reject act on
   // them, so a caller that can list and approve an internal run must be able to
@@ -350,6 +356,7 @@ export async function handleGetRun(
            r.exit_reason, r.exit_code, r.exit_signal, r.output_tail,
            r.target_device_worker_id,
            r.executed_by_device_worker_id,
+           ${sql.unsafe(compileProposedChangeVisibility("r", read.restrictions))} AS proposal_readable,
            ${runDeviceAttribution(sql)} AS device_worker_id,
            c.display_name AS connection_display_name
     FROM runs r
@@ -357,7 +364,7 @@ export async function handleGetRun(
     WHERE r.id = ${args.run_id}
       AND r.organization_id = ${ctx.organizationId}
       AND r.run_type <> ALL(${pgTextArray([...LIST_RUNS_DEFAULT_EXCLUDED_RUN_TYPES])}::text[])
-      ${sql.unsafe(await runVisibilitySql(sql, ctx))}
+      ${sql.unsafe(runVisibilitySql(read))}
     LIMIT 1
   `;
 	if (rows.length === 0) return withFailureCode({ error: "Run not found" }, "NOT_FOUND");

@@ -1,4 +1,5 @@
 import { type Static, Type } from '@sinclair/typebox';
+import { eventReadScopeFromToolContext } from './authz/event-read-scope';
 import { listDueExternalWork } from './automations/external-activity';
 import { getDb } from './db/client';
 import { unreadNotificationFilter } from './notifications/service';
@@ -62,7 +63,8 @@ function claimCheck(ctx: ToolContext): boolean {
 
 async function countUnread(ctx: ToolContext, userId: string): Promise<number> {
   const sql = getDb();
-  const filter = unreadNotificationFilter(sql, userId);
+  const { restrictions } = await eventReadScopeFromToolContext(sql, ctx);
+  const filter = unreadNotificationFilter(sql, userId, restrictions);
   const rows = await sql`
     SELECT 1
     FROM notification_targets t

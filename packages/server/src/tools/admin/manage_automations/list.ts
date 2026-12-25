@@ -7,6 +7,7 @@ import {
 	type ListAutomationsArgs,
 	type ListAutomationsResult,
 } from "@lobu/core/contracts/tools/manage-automations";
+import { eventReadScopeFromToolContext } from "../../../authz/event-read-scope";
 import { getDb } from "../../../db/client";
 import { flagPinnedSkillCopies } from "../../../skills/workspace-skills";
 import type { Env } from "../../../index";
@@ -49,6 +50,7 @@ export async function handleList(
 		}
 	}
 
+	const read = await eventReadScopeFromToolContext(sql, ctx);
 	let query = `
     SELECT
       i.id as automation_id,
@@ -127,7 +129,7 @@ export async function handleList(
     LEFT JOIN entities parent ON e.parent_id = parent.id
     LEFT JOIN entity_types pet ON pet.id = parent.entity_type_id
     LEFT JOIN automation_versions cv ON i.current_version_id = cv.id
-    ${buildLatestAutomationRunJoinSql("i", "wr")}
+    ${buildLatestAutomationRunJoinSql(read, "i", "wr")}
   `;
 
 	const conditions: string[] = [];

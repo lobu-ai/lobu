@@ -9,6 +9,8 @@ import {
 	automationTriggerSignals,
 	isWorkspaceEventTriggerSignal,
 } from "../automations/workspace-event-contract";
+import { compileRunConnectionVisibility } from "../authz/connection-visibility";
+import type { EventReadScope } from "../authz/event-read-scope";
 import { intervals } from "../config/intervals";
 import type { DbClient } from "../db/client";
 import { getDb, pgBigintArray, pgTextArray } from "../db/client";
@@ -141,13 +143,21 @@ interface QueueAutomationRunResult {
 	windowEnd: Date;
 }
 
+/**
+ * The Automation's latest run, for its health and status. The error text can
+ * quote what the run read, so it is null unless the caller may open the run.
+ */
 export function buildLatestAutomationRunJoinSql(
+	read: Pick<EventReadScope, "scope" | "restrictions">,
 	automationAlias = "i",
 	runAlias = "wr"
 ): string {
 	return `
     LEFT JOIN LATERAL (
-      SELECT r.id, r.status, r.outcome, r.error_message, r.created_at, r.completed_at
+      SELECT r.id, r.status, r.outcome, r.created_at, r.completed_at,
+        CASE WHEN r.error_message IS NOT NULL
+          ${compileRunConnectionVisibility(read.scope, "r", read.restrictions)}
+        THEN r.error_message END AS error_message
       FROM runs r
       WHERE r.automation_id = ${automationAlias}.id
         AND r.run_type = 'automation'

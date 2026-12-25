@@ -391,4 +391,37 @@ describe('Automation run history read access', () => {
     expect(JSON.stringify(filtered)).toContain('mail body');
     expect(JSON.stringify(filtered)).not.toContain('correction');
   });
+
+  it("shows the latest run's error to its readers only, and its status to all", async () => {
+    const sql = getTestDb();
+    for (const key of KEYS) {
+      const [failed] = await sql`
+        INSERT INTO runs (organization_id, run_type, automation_id, status, error_message, created_at, completed_at)
+        VALUES (${ws.org.id}, 'automation', ${automationId}, 'failed', ${`${key}-error`}, clock_timestamp(), clock_timestamp())
+        RETURNING id
+      `;
+      await sql`
+        INSERT INTO automation_run_events (run_id, event_id, automation_id)
+        SELECT ${failed.id}, event_id, automation_id FROM automation_run_events WHERE run_id = ${runs[key]}
+      `;
+      for (const [reader, client, expected] of readers()) {
+        const { automation } = (await client.automations.get({ automation_id: automationId } as never)) as {
+          automation: unknown;
+        };
+        const { automations } = (await client.automations.list({ automation_id: automationId } as never)) as {
+          automations: unknown[];
+        };
+        const { items } = (await client.operations.listActivity({ kinds: ['automation'], aggregate: false } as never)) as {
+          items: Array<{ run_id?: number }>;
+        };
+        const shown = expected.includes(key) ? [key] : [];
+        const card = items.filter((item) => Number(item.run_id) === Number(failed.id));
+        expect({
+          get: present(automation, 'error'), list: present(automations, 'error'), activity: present(card, 'error'),
+        }, `${reader}: ${key}`).toEqual({ get: shown, list: shown, activity: shown });
+        expect(automation, reader).toMatchObject({ automation_run: { status: 'failed' }, health: 'degraded' });
+        expect(automations, reader).toMatchObject([{ automation_run_status: 'failed', health: 'degraded' }]);
+      }
+    }
+  });
 });
