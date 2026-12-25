@@ -29,7 +29,6 @@ import {
   createTestUser,
   denyAgentRecordRead,
   grantTestResource,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const NOT_READABLE = /not found or is not readable/;
@@ -76,7 +75,6 @@ describe('event read scope', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     const sql = getTestDb();
 
     const org = await createTestOrganization({ name: 'Read Scope Org', visibility: 'public' });

@@ -25,7 +25,6 @@ import {
   createTestOrganization,
   createTestPAT,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { get, post } from '../../setup/test-helpers';
 
@@ -37,7 +36,6 @@ describe('MCP session recovery', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Recovery Org' });
     publicOrg = await createTestOrganization({ name: 'Recovery Public Org', visibility: 'public' });
     user = await createTestUser({});

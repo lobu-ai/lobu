@@ -35,7 +35,6 @@ import {
   createTestOrganization,
   createTestUser,
   linkChatIdentityInGraph,
-  seedSystemEntityTypes,
   insertAgentTurnRun,
 } from '../../setup/test-fixtures';
 import { post, mcpToolsCall } from '../../setup/test-helpers';
@@ -144,7 +143,6 @@ describe('chat turn principal: the verified sender, never the agent owner', () =
 
   beforeEach(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Chat Principal Org' });
     owner = await createTestUser({ email: 'chat-principal-owner@example.test' });
     linkedMember = await createTestUser({ email: 'chat-principal-member@example.test' });

@@ -53,7 +53,6 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 type Org = Awaited<ReturnType<typeof createTestOrganization>>;
@@ -101,7 +100,6 @@ async function registerClient(opts: {
 beforeAll(async () => {
   await initWorkspaceProvider();
   await cleanupTestDatabase();
-  await seedSystemEntityTypes();
 });
 
 describe('getContent > client_id scopes events to one OAuth client', () => {

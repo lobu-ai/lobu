@@ -33,7 +33,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('supersession > hidden, not deleted', () => {
@@ -48,7 +47,6 @@ describe('supersession > hidden, not deleted', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Supersession Contract Org' });
     user = await createTestUser({ email: 'supersession@example.com' });
@@ -188,7 +186,6 @@ describe('supersession > denormalized superseded_by lineage', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Superseded-By Lineage Org' });
     entity = await createTestEntity({

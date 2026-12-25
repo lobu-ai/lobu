@@ -12,9 +12,10 @@
  * That 401-vs-404 split is the auth proof, without a live agent runtime.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { encrypt } from "@lobu/core";
+import { encrypt, generateWorkerToken } from "@lobu/core";
 import { createAgentApi } from "../routes/public/agent.js";
 import { setAuthProvider } from "../routes/public/settings-auth.js";
+import { SseManager } from "../services/sse-manager.js";
 
 const TEST_KEY =
   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -82,5 +83,46 @@ describe("GET /api/v1/agents/:id/events — embedded SSE ticket auth", () => {
     expect(
       await eventsStatus(`?since=1700000000001&token=${encodeURIComponent(ticket("u1"))}`),
     ).toBe(404);
+  });
+});
+
+describe("GET /api/v1/agents/:id/events — disconnect", () => {
+  test("an abort during the initial writes leaves no connection registered", async () => {
+    const client = new AbortController();
+    const added: string[] = [];
+    // The client goes away right after it is registered, while the route is
+    // still awaiting its `connected` write.
+    const sseManager = new (class extends SseManager {
+      override addConnection(...args: Parameters<SseManager["addConnection"]>) {
+        super.addConnection(...args);
+        added.push(args[0]);
+        queueMicrotask(() => client.abort());
+      }
+    })();
+    const app = createAgentApi({
+      queueProducer: {} as never,
+      sessionManager: {
+        async getSession() {
+          return { agentId: "agent-1", conversationId: "conv-1", organizationId: "org-1" };
+        },
+      } as never,
+      sseManager,
+      publicGatewayUrl: "http://localhost:8787",
+      artifactStore: {} as never,
+    });
+    const token = generateWorkerToken("u1", "conv-1", "deploy-1", {
+      channelId: "ch-1",
+      agentId: "agent-1",
+      organizationId: "org-1",
+    });
+
+    const res = await app.request("/api/v1/agents/conv-1/events", {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: client.signal,
+    });
+
+    expect(res.status).toBe(200);
+    expect(added).toEqual(["conv-1"]);
+    expect(sseManager.hasActiveConnection("conv-1")).toBe(false);
   });
 });

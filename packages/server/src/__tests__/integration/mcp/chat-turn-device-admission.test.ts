@@ -18,7 +18,6 @@ import {
   createTestOrganization,
   createTestUser,
   linkChatIdentityInGraph,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { post } from '../../setup/test-helpers';
 
@@ -122,7 +121,6 @@ describe('chat-turn admission to device-pinned connections', () => {
 
   beforeEach(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Device Admission Org' });
     const admin = await createTestUser({ email: 'device-admission-admin@example.test' });
     const deviceOwner = await createTestUser({ email: 'device-admission-owner@example.test' });

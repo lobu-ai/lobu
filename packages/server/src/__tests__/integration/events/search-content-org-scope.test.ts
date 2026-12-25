@@ -20,7 +20,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('searchContentByText > org-scope visibility', () => {
@@ -37,7 +36,6 @@ describe('searchContentByText > org-scope visibility', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     callerOrg = await createTestOrganization({ name: 'Caller Org' });
     otherOrg = await createTestOrganization({ name: 'Other Org' });

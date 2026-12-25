@@ -47,7 +47,6 @@ import {
   createTestOrganization,
   createTestUser,
   ownerToolContext,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const env = {} as never;
@@ -58,7 +57,6 @@ describe('buildWorkspaceInstructions render fixes', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Render Org' });
     const sql = getTestDb();
 

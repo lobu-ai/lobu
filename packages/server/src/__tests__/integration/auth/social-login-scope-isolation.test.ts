@@ -9,7 +9,6 @@ import {
   createTestConnectorDefinition,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
@@ -20,7 +19,6 @@ const DRIVE_FEED = 'synthetic.drive.feed';
 describe('social-login provisioning isolates scopes per connector', () => {
   beforeEach(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     vi.resetModules();
     vi.doMock('../../../connect/oauth-providers', async (importOriginal) => ({
       ...(await importOriginal<typeof import('../../../connect/oauth-providers')>()),

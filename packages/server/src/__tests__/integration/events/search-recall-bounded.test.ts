@@ -27,7 +27,6 @@ import {
   createTestEntity,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 /**
@@ -60,7 +59,6 @@ describe('recall query budget', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     await initWorkspaceProvider();
   });
 

@@ -39,7 +39,11 @@ import {
   SdkScriptResultSchema,
   toMcpPublicSdkScriptResult,
 } from "../../../tools/sdk_run";
-import { AccessDeniedError, scopeDenialMessage } from "../../../tools/access-control";
+import {
+  AccessDeniedError,
+  McpScopeRequiredError,
+  scopeDenialMessage,
+} from "../../../tools/access-control";
 import {
   validateToolResult,
   withValidatedArgs,
@@ -2181,5 +2185,235 @@ describe("sandbox access denials", () => {
     expect(result.error?.message).toContain("Ask an owner of synthetic-org");
     expect(result.error).not.toHaveProperty("stack");
     expect(classifySdkScriptError(result.error!)).toEqual({ code: "PERMISSION", retryable: false });
+  });
+});
+
+describe("sandbox client proxy", () => {
+  it("ownKeys returns no duplicates", async () => {
+    const result = await runScript({
+      source:
+        "export default async (_ctx, client) => { const k = Reflect.ownKeys(client); return { dupes: k.length !== new Set(k).size }; };",
+      sdk: stubSDK({ entities: { list: async () => [] } as never }),
+      sdkMode: "read",
+    });
+    expect(result).toMatchObject({ success: true, returnValue: { dupes: false } });
+  });
+
+  it("dry-run skips write methods and returns a side-effect preview", async () => {
+    let created = false;
+    const sdk = stubSDK({
+      entities: {
+        list: async () => [{ id: 1, name: "Acme" }],
+        create: async () => {
+          created = true;
+          return { id: 2 };
+        },
+      } as never,
+    });
+    const result = await runScript({
+      source: `
+        export default async (_ctx, client) => {
+          const before = await client.entities.list({ entity_type: 'company' });
+          const create = await client.entities.create({
+            type: 'company',
+            name: 'Dry Run Co',
+            metadata: {
+              api_key: 'secret-value',
+              access_token: 'access-secret',
+              client_secret: 'client-secret',
+              cookie: 'session-cookie',
+              public_note: 'safe',
+            },
+          });
+          return { before, create };
+        };
+      `,
+      sdk,
+      sdkMode: "full",
+      dryRun: true,
+    });
+    expect(result.success).toBe(true);
+    expect(created).toBe(false);
+    expect(result.returnValue).toEqual({
+      before: [{ id: 1, name: "Acme" }],
+      create: { dry_run: true, skipped_call: "entities.create", access: "write" },
+    });
+    expect(result.sideEffectPreview).toEqual([
+      {
+        path: "entities.create",
+        orgPath: [],
+        access: "write",
+        args: [
+          {
+            type: "company",
+            name: "Dry Run Co",
+            metadata: {
+              api_key: "[redacted]",
+              access_token: "[redacted]",
+              client_secret: "[redacted]",
+              cookie: "[redacted]",
+              public_note: "safe",
+            },
+          },
+        ],
+        skipped: true,
+        required_access: "write",
+        authorization_status: "not_evaluated",
+      },
+    ]);
+  });
+});
+
+// The guest proxy filters by the manifest, but it consults `Set.prototype.has`,
+// which a script can replace. These calls therefore reach the host, which must
+// re-enforce the manifest, the org-slug guard and `allowCrossOrg` itself.
+describe("host-side manifest enforcement", () => {
+  const widenedClient = (call: string) => `export default async (_ctx, client) => {
+    const has = Set.prototype.has;
+    Set.prototype.has = function (key) { return key === "entities" ? has.call(this, key) : true; };
+    return ${call};
+  };`;
+
+  it.each(["wipeEverything", "hasOwnProperty"])(
+    "rejects un-manifested entities.%s in run_sdk mode",
+    async (method) => {
+      const wipeEverything = vi.fn(async () => ({ wiped: true }));
+      const result = await runScript({
+        source: widenedClient(`client.entities.${method}({})`),
+        sdk: stubSDK({ entities: { wipeEverything } as never }),
+        sdkMode: "full",
+      });
+      expect(result.success).toBe(false);
+      expect(result.error?.message).toContain(`Unknown SDK method: 'entities.${method}'`);
+      expect(result.sdkCalls).toBe(1);
+      expect(wipeEverything).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["a __proto__ org slug", "__proto__", true, /Invalid org slug/],
+    ["any org path when allowCrossOrg is false", "other-org", false, /CrossOrgAccessDenied/],
+  ])("rejects %s before calling target.org", async (_label, slug, allowCrossOrg, message) => {
+    const org = vi.fn(async () => stubSDK());
+    const result = await runScript({
+      source: widenedClient(`client.org(${JSON.stringify(slug)}).entities.list({})`),
+      sdk: stubSDK({ org, entities: { list: async () => [] } as never }),
+      sdkMode: "full",
+      allowCrossOrg,
+    });
+    expect(result.success).toBe(false);
+    expect(result.error?.message).toMatch(message);
+    expect(result.sdkCalls).toBe(1);
+    expect(org).not.toHaveBeenCalled();
+  });
+});
+
+// The tally of change-capable dispatches is kept outside the byte-capped call
+// trace, whose ring evicts the OLDEST entries: a summary derived from the trace
+// would lose the early writes of exactly the runs that timed out mid-write.
+describe("sandbox started-side-effect tally", () => {
+  it("survives trace eviction that drops every early write", async () => {
+    let updates = 0;
+    const result = await runScript({
+      source: `export default async (ctx, client) => {
+        for (let i = 0; i < 40; i++) {
+          await client.entities.update({ id: i, note: "x".repeat(400) });
+        }
+        for (let i = 0; i < 5; i++) await client.entities.list({});
+        return "done";
+      }`,
+      sdk: stubSDK({
+        entities: {
+          update: async () => {
+            updates++;
+            return { ok: true };
+          },
+          list: async () => [],
+        },
+      } as never),
+      sdkMode: "full",
+      maxAccessLevel: "admin",
+      // Small enough that the 40 writes cannot all fit; oldest get evicted.
+      limits: { traceBytes: 2_048 },
+    });
+    expect(result.success).toBe(true);
+    expect(updates).toBe(40);
+
+    // The trace lost entries...
+    expect(result.traceDropped).toBeGreaterThan(0);
+    const writesLeftInTrace = result.sdkCallTrace.filter(
+      (entry) => entry.access === "write",
+    ).length;
+    expect(writesLeftInTrace).toBeLessThan(40);
+
+    // ...but the tally is complete and argument-free.
+    const update = result.startedSideEffects.find(
+      (entry) => entry.path === "entities.update",
+    );
+    expect(update).toEqual({ path: "entities.update", access: "write", count: 40 });
+    expect(JSON.stringify(result.startedSideEffects)).not.toContain("xxxx");
+  });
+
+  it("records nothing for a read-only run", async () => {
+    const result = await runScript({
+      source: `export default async (ctx, client) => {
+        await client.entities.list({});
+        return "read";
+      }`,
+      sdk: stubSDK({ entities: { list: async () => [] } } as never),
+      sdkMode: "read",
+    });
+    expect(result.success).toBe(true);
+    expect(result.startedSideEffects).toEqual([]);
+  });
+
+  it("records nothing when dry-run skipped the writes", async () => {
+    const result = await runScript({
+      source: `export default async (ctx, client) => {
+        await client.entities.update({ id: 1 });
+        return "skipped";
+      }`,
+      sdk: stubSDK({
+        entities: {
+          update: async () => {
+            throw new Error("dry-run must not dispatch this");
+          },
+        },
+      } as never),
+      sdkMode: "full",
+      maxAccessLevel: "admin",
+      dryRun: true,
+    });
+    expect(result.startedSideEffects).toEqual([]);
+    expect(result.skippedCalls).toBe(1);
+  });
+
+  it("carries an admin-scope denial across the isolate with prior side effects intact", async () => {
+    const result = await runScript({
+      source: `export default async (ctx, client) => {
+        await client.entities.update({ id: 1 });
+        await client.agents.delete({ agent_id: "agent-1" });
+      }`,
+      sdk: stubSDK({
+        entities: { update: async () => ({ ok: true }) },
+        agents: {
+          delete: async () => {
+            throw new McpScopeRequiredError(
+              "manage_agents.delete needs admin access. This connection to example-org was approved without it, and tokens are not upgraded on refresh.",
+              "mcp:admin",
+            );
+          },
+        },
+      } as never),
+      sdkMode: "full",
+      maxAccessLevel: "admin",
+    });
+    expect(result.success).toBe(false);
+    expect(result.error?.message).toContain("admin access");
+    expect(result.requiredMcpScopes).toEqual(["mcp:admin"]);
+    expect(result.startedSideEffects).toEqual([
+      { path: "entities.update", access: "write", count: 1 },
+      { path: "agents.delete", access: "admin", count: 1 },
+    ]);
   });
 });

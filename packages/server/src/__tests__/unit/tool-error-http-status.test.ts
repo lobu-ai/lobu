@@ -10,32 +10,12 @@
  */
 
 import { describe, expect, it } from 'bun:test';
-import type { ToolErrorCode } from '@lobu/core';
+import { TOOL_ERRORS, type ToolErrorCode } from '@lobu/core';
 import { ToolUserError, toolErrorHttpStatus } from '../../utils/errors';
 
 const CDN_SUBSTITUTED_STATUSES = [502, 504];
 
-// Keyed by the union, so adding a `ToolErrorCode` without covering it here
-// fails to compile rather than silently escaping this suite.
-const ALL_CODES = Object.keys({
-  AUTH_MISSING: true,
-  BROWSER_INTERRUPTED: true,
-  AUTH_INVALID: true,
-  NOT_FOUND: true,
-  VALIDATION: true,
-  PERMISSION: true,
-  MANUAL_EDIT_NOT_ALLOWED: true,
-  PRECONDITION_FAILED: true,
-  ACTION_FAILED: true,
-  STALE_REF: true,
-  FIELD_NOT_EMPTY: true,
-  RATE_LIMITED: true,
-  UPSTREAM_TIMEOUT: true,
-  UPSTREAM_5XX: true,
-  NETWORK: true,
-  UPSTREAM_UNAVAILABLE: true,
-  INTERNAL: true,
-} satisfies Record<ToolErrorCode, true>) as ToolErrorCode[];
+const ALL_CODES = Object.keys(TOOL_ERRORS) as ToolErrorCode[];
 
 describe('toolErrorHttpStatus', () => {
   it('never maps a code onto a substituted status', () => {

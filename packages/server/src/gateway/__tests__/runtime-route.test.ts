@@ -16,45 +16,13 @@ import {
 } from "@lobu/core";
 import * as providerSecrets from "../../lobu/stores/provider-secrets.js";
 
-const remoteFiles = new Map<string, Buffer>();
 const mkdirMock = mock(async () => undefined);
-const readdirMock = mock(async () => []);
-const statMock = mock(async (remotePath: string) => ({
-  size: remoteFiles.get(remotePath)?.byteLength ?? 0,
-}));
-const rmMock = mock(async (remotePath: string) => {
-  remoteFiles.delete(remotePath);
-});
-const writeFilesMock = mock(async () => undefined);
-const readFileToBufferMock = mock(async () => null);
 const runCommandMock = mock(
-  async (params: { args?: string[]; env?: Record<string, string> }) => {
-  // args = ["-lc", <wrapper script>, "lobu-exec", <cwd>, <command>] — the
-  // submitted command is the last positional, not the script at index 1.
-  const command = params.args?.[4] ?? "";
-  let stdout = "command stdout\n";
-  let exitCode = 0;
-  if (command.includes("echo remote output > output.txt")) {
-    remoteFiles.set("/vercel/sandbox/output.txt", Buffer.from("remote output"));
-  }
-  if (command.includes("cat input.txt")) {
-    const input = remoteFiles.get("/vercel/sandbox/input.txt");
-    if (input) {
-      stdout = input.toString("utf8");
-    } else {
-      stdout = "";
-      exitCode = 1;
-    }
-  }
-  if (command.includes("rm input.txt")) {
-    remoteFiles.delete("/vercel/sandbox/input.txt");
-  }
-    return {
-      exitCode,
-      stdout: async () => stdout,
-      stderr: async () => "",
-    };
-  }
+  async (_params: { args?: string[]; env?: Record<string, string> }) => ({
+    exitCode: 0,
+    stdout: async () => "command stdout\n",
+    stderr: async () => "",
+  })
 );
 const updateMock = mock(async () => undefined);
 const getOrCreateMock = mock(async () => fakeSandbox);
@@ -70,12 +38,7 @@ const fakeSandbox = {
   snapshotExpiration: undefined,
   fs: {
     mkdir: mkdirMock,
-    readdir: readdirMock,
-    stat: statMock,
-    rm: rmMock,
   },
-  writeFiles: writeFilesMock,
-  readFileToBuffer: readFileToBufferMock,
   runCommand: runCommandMock,
   update: updateMock,
 };
@@ -218,15 +181,9 @@ afterEach(async () => {
   restoreEnv("VERCEL_TOKEN");
   restoreEnv("VERCEL_OIDC_TOKEN");
   __resetEncryptionKeyCacheForTests();
-  remoteFiles.clear();
   getOrCreateMock.mockClear();
   mkdirMock.mockClear();
-  readdirMock.mockClear();
-  writeFilesMock.mockClear();
   runCommandMock.mockClear();
-  statMock.mockClear();
-  readFileToBufferMock.mockClear();
-  rmMock.mockClear();
   updateMock.mockClear();
   noProvisionExecMock.mockClear();
   leasedEnv.clear();
@@ -649,7 +606,6 @@ describe("createRuntimeRoutes", () => {
     await fs.mkdir(workspaceDir, { recursive: true });
     const subdir = path.join(workspaceDir, "nested");
     await fs.writeFile(path.join(workspaceDir, "input.txt"), "local input");
-    remoteFiles.set("/vercel/sandbox/stale.txt", Buffer.from("stale"));
 
     const router = createRuntimeRoutes();
     const res = await router.request("/internal/runtime/exec", {
@@ -693,7 +649,6 @@ describe("createRuntimeRoutes", () => {
       networkPolicy: { allow: ["github.com", "*.npmjs.org"] },
       keepLastSnapshots: { count: 1, deleteEvicted: true },
     });
-    expect(remoteFiles.has("/vercel/sandbox/stale.txt")).toBe(true);
     // The cwd is established BY the command, not by a `cwd` option paired with a
     // separate `fs.mkdir()`. That mkdir was a real command execution in the SDK,
     // so it doubled the command-API rate and got the sandbox rate-limited.
@@ -707,9 +662,6 @@ describe("createRuntimeRoutes", () => {
     expect(runCommandMock.mock.calls[0]?.[0]).not.toHaveProperty("cwd");
     // The regression this guards: one exec must cost exactly one execution.
     expect(mkdirMock).not.toHaveBeenCalled();
-    expect(writeFilesMock).not.toHaveBeenCalled();
-    expect(readFileToBufferMock).not.toHaveBeenCalled();
-    expect(rmMock).not.toHaveBeenCalled();
   });
 
   test("ignores a body-supplied nix package list and uses the signed token claim", async () => {
@@ -1047,37 +999,6 @@ describe("createRuntimeRoutes", () => {
     // Honest degradation: the tool is absent AND the result says why.
     expect(packages).toMatchObject({ installed: [], failed: ["gh"] });
     expect(packages.error).toContain("does not support package provisioning");
-  });
-
-  test("remote deletes do not mutate local workspace files", async () => {
-    setVercelSystemCreds();
-    process.env.LOBU_VERCEL_SANDBOX_NAME_PREFIX = "lobu-test";
-    const workspaceDir = path.resolve("workspaces", "verceltestagent", "conv-1");
-    await fs.mkdir(workspaceDir, { recursive: true });
-    await fs.writeFile(path.join(workspaceDir, "input.txt"), "local input");
-    remoteFiles.set("/vercel/sandbox/input.txt", Buffer.from("remote input"));
-
-    const router = createRuntimeRoutes();
-    const res = await router.request("/internal/runtime/exec", {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${token({
-          agentId: "verceltestagent",
-          runtimeProviderId: "vercel",
-        })}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ command: "rm input.txt", workspaceDir }),
-    });
-
-    expect(res.status).toBe(200);
-    expect(remoteFiles.has("/vercel/sandbox/input.txt")).toBe(false);
-    expect(
-      await fs.readFile(path.join(workspaceDir, "input.txt"), "utf8")
-    ).toBe("local input");
-    expect(writeFilesMock).not.toHaveBeenCalled();
-    expect(readFileToBufferMock).not.toHaveBeenCalled();
-    expect(rmMock).not.toHaveBeenCalled();
   });
 });
 

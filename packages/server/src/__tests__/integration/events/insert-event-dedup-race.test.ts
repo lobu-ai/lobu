@@ -36,7 +36,6 @@ import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   createTestConnection,
   createTestOrganization,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('insertEvent > concurrent dedup on (connection_id, origin_id)', () => {
@@ -46,7 +45,6 @@ describe('insertEvent > concurrent dedup on (connection_id, origin_id)', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Dedup Race Org' });
     const conn = await createTestConnection({

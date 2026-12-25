@@ -23,7 +23,6 @@ import type { IMessageQueue } from "../infrastructure/queue/index.js";
 import type {
   DeploymentManager,
 } from "../orchestration/deployment-manager.js";
-import { generateDeploymentName } from "../orchestration/deployment-manager.js";
 import { ensureEncryptionKey } from "./helpers/db-setup.js";
 
 const mintWorkerToken = spyOn(core, "generateWorkerToken");
@@ -37,15 +36,6 @@ class PinTestMessageConsumer extends TestMessageConsumer {
     return resolveRuntimeSelection();
   }
 }
-
-const DEPLOYMENT_NAME = generateDeploymentName({
-  organizationId: "org-1",
-  agentId: "agent-1",
-  userId: "user-1",
-  platform: "slack",
-  channelId: "chan-1",
-  conversationId: "conv-1",
-});
 
 function payload(): MessagePayload {
   return {
@@ -98,13 +88,7 @@ function makeQueue(): {
 
 function makeDeploymentManager(): DeploymentManager {
   return {
-    listDeployments: mock(async () => [
-      { deploymentName: DEPLOYMENT_NAME, status: "running" },
-    ]),
-    scaleDeployment: mock(async () => {}),
-    updateDeploymentActivity: mock(async () => {}),
     syncNetworkConfigGrants: mock(async () => {}),
-    createWorkerDeployment: mock(async () => {}),
     getProviderCatalogService: () => undefined,
   } as unknown as DeploymentManager;
 }

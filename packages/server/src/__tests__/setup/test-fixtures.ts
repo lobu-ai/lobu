@@ -27,7 +27,6 @@ import { MANUAL_RELATIONSHIP_CLAIM_KEY } from '../../utils/relationship-claims';
 import { withAclEdgeWrite } from '../../utils/relationship-validation';
 import { getTestDb } from './test-db';
 
-const TEST_SYSTEM_ORG_ID = 'default';
 const TEST_AUTH_SECRET = 'test-auth-secret-for-testing-only';
 
 // ============================================
@@ -215,18 +214,6 @@ export async function createTestAgent(options: {
 // ============================================
 
 /**
- * Seed a chat connection directly into the unified `connections` table in the
- * folded shape the runtime reads (mirror of `upsertChatConnectionProjection` +
- * the Stage-1 backfill). Replaces the legacy `INSERT INTO agent_connections`
- * fixture now that `connections` is the sole source of truth.
- *
- * `id` is the runtime connection id; the slug is derived the same way the
- * projection does (`slackinst-` ids pass through, everything else gets the
- * `agentconn-` namespace). `settings` and `metadata` fold into
- * `config.{settings,chatMetadata}`; `metadata.teamId` lifts into the first-class
- * `external_tenant_id` column. Legacy status maps stopped/* → paused.
- */
-/**
  * Insert a workspace library skill and its subjects directly, skipping the
  * manage_skills writer and its policy, for tests that only read the library. `appliesTo` defaults to every
  * principal; pass agent ids to scope it.
@@ -279,6 +266,18 @@ export function createTestLoopPolicy(
   });
 }
 
+/**
+ * Seed a chat connection directly into the unified `connections` table in the
+ * folded shape the runtime reads (mirror of `upsertChatConnectionProjection` +
+ * the Stage-1 backfill). Replaces the legacy `INSERT INTO agent_connections`
+ * fixture now that `connections` is the sole source of truth.
+ *
+ * `id` is the runtime connection id; the slug is derived the same way the
+ * projection does (`slackinst-` ids pass through, everything else gets the
+ * `agentconn-` namespace). `settings` and `metadata` fold into
+ * `config.{settings,chatMetadata}`; `metadata.teamId` lifts into the first-class
+ * `external_tenant_id` column. Legacy status maps stopped/* → paused.
+ */
 export async function insertChatConnectionRow(opts: {
   id: string;
   organizationId: string;
@@ -353,91 +352,6 @@ interface TestEntity {
   organization_id: string;
 }
 
-/**
- * Re-seed system entity types after cleanupTestDatabase() truncates them.
- * Must be called in beforeAll if tests use manage_entity (which validates entity_type).
- */
-export async function seedSystemEntityTypes(): Promise<void> {
-  const sql = getTestDb();
-
-  await sql`
-    INSERT INTO "organization" (id, name, slug, "createdAt")
-    VALUES (${TEST_SYSTEM_ORG_ID}, 'Lobu System', 'public-lobu', NOW())
-    ON CONFLICT (id) DO NOTHING
-  `;
-
-  // Brand gets a typed schema so metadata-validation tests can verify constraints
-  const brandSchema = JSON.stringify({
-    type: 'object',
-    properties: {
-      industry: { type: 'string' },
-      founded_year: { type: 'number' },
-      headquarters: { type: 'string' },
-      website: { type: 'string' },
-      domain: { type: 'string' },
-      category: { type: 'string' },
-    },
-    additionalProperties: true,
-  });
-
-  const types: [string, string, string, string, string][] = [
-    [
-      'brand',
-      'Brand',
-      'A company, product line, or brand identity',
-      '🏢',
-      brandSchema,
-    ],
-    ['product', 'Product', 'A specific product, app, or service', '📦', '{}'],
-    ['competitor', 'Competitor', 'A competing brand or product', '🎯', '{}'],
-    ['feature', 'Feature', 'A product feature or capability', '✨', '{}'],
-    ['campaign', 'Campaign', 'A marketing campaign or initiative', '📢', '{}'],
-    ['topic', 'Topic', 'A subject area or theme to monitor', '💡', '{}'],
-  ];
-
-  for (const [slug, name, description, icon, schema] of types) {
-    const existing = await sql`
-      SELECT id
-      FROM entity_types
-      WHERE slug = ${slug}
-        AND organization_id = ${TEST_SYSTEM_ORG_ID}
-      LIMIT 1
-    `;
-    if (existing.length === 0) {
-      await sql`
-        INSERT INTO entity_types (
-          organization_id,
-          slug,
-          name,
-          description,
-          icon,
-          metadata_schema,
-          created_at,
-          updated_at
-        )
-        VALUES (
-          ${TEST_SYSTEM_ORG_ID},
-          ${slug},
-          ${name},
-          ${description},
-          ${icon},
-          ${sql.json(JSON.parse(schema))},
-          current_timestamp,
-          current_timestamp
-        )
-      `;
-    } else {
-      // Always refresh the schema in case a prior test run used an empty one
-      await sql`
-        UPDATE entity_types
-        SET metadata_schema = ${sql.json(JSON.parse(schema))}
-        WHERE slug = ${slug}
-          AND organization_id = ${TEST_SYSTEM_ORG_ID}
-      `;
-    }
-  }
-}
-
 export async function createTestEntity(options: {
   name: string;
   entity_type?: string;
@@ -468,9 +382,8 @@ export async function createTestEntity(options: {
     }
   }
 
-  // Tests routinely create entities in fresh orgs without first calling
-  // seedSystemEntityTypes(); ensure the requested type exists so the FK
-  // (entities.entity_type_id) resolves without forcing every test to seed.
+  // Tests routinely create entities in fresh orgs; ensure the requested type
+  // exists so the FK (entities.entity_type_id) resolves without a separate seed.
   const entityTypeSlug = options.entity_type || 'brand';
   let typeRows = await sql<{ id: number }[]>`
     SELECT id FROM entity_types
@@ -646,30 +559,6 @@ export async function createAccountAccessToken(
     WHERE token_hash = ${hashToken(credentials.token)}
   `;
   return { token: credentials.token };
-}
-
-export async function createExpiredAccessToken(
-  userId: string,
-  organizationId: string,
-  clientId: string,
-): Promise<TestAccessToken> {
-  const sql = getTestDb();
-  const token = generateSecureToken(32);
-  const tokenHash = hashToken(token);
-  const id = generateSecureToken(16);
-  const expiresAt = new Date(Date.now() - 3600 * 1000); // Expired 1 hour ago
-
-  await sql`
-    INSERT INTO oauth_tokens (
-      id, token_type, token_hash, client_id, user_id, organization_id,
-      scope, expires_at, created_at
-    ) VALUES (
-      ${id}, 'access', ${tokenHash}, ${clientId}, ${userId}, ${organizationId},
-      'mcp:read mcp:write', ${expiresAt}, NOW() - INTERVAL '2 hours'
-    )
-  `;
-
-  return { token, userId, organizationId };
 }
 
 // ============================================

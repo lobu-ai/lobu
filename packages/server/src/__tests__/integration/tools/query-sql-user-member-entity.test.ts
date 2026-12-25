@@ -19,7 +19,6 @@ import {
   createTestEntity,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 let orgId = '';
@@ -63,7 +62,6 @@ async function pair(organizationId: string, userId: string): Promise<number> {
 describe('query_sql user.member_entity_id', () => {
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     await initWorkspaceProvider();
     const sql = getTestDb();
 

@@ -10,7 +10,6 @@ import {
 	addUserToOrganization,
 	createTestOrganization,
 	createTestUser,
-	seedSystemEntityTypes,
 } from "../../setup/test-fixtures";
 
 const testEnv: Env = {
@@ -32,7 +31,6 @@ describe("ClientSDK entities.create field pass-through", () => {
 
 	beforeAll(async () => {
 		await cleanupTestDatabase();
-		await seedSystemEntityTypes();
 		await initWorkspaceProvider();
 		const org = await createTestOrganization({
 			name: "Passthrough Org",

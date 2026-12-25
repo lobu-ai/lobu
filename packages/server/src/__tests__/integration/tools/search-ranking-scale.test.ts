@@ -26,7 +26,6 @@ import {
   createTestEntity,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const EMBEDDING_DIM = 768;
@@ -74,7 +73,6 @@ describe('content search ranking scale', () => {
 
     await cleanupTestDatabase();
     await initWorkspaceProvider();
-    await seedSystemEntityTypes();
     const org = await createTestOrganization({ name: 'Ranking Scale Org' });
     orgId = org.id;
     const user = await createTestUser({ email: 'ranking-scale@example.com' });

@@ -27,7 +27,6 @@ import {
   createTestUser,
   insertChatConnectionRow,
   linkChatIdentityInGraph,
-  seedSystemEntityTypes,
   insertAgentTurnRun,
 } from '../../setup/test-fixtures';
 import { post } from '../../setup/test-helpers';
@@ -199,7 +198,6 @@ function asInput(runId: number) {
 describe('a repeated turn write runs once per input message', () => {
   beforeEach(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Turn Write Dedupe Org' });
     const admin = await createTestUser({ email: 'turn-write-admin@example.test' });
     const owner = await createTestUser({ email: 'turn-write-owner@example.test' });

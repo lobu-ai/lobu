@@ -13,7 +13,7 @@ import { initWorkspaceProvider } from '../../workspace';
 
 let workspaceReady: Promise<void> | null = null;
 
-function ensureWorkspaceProvider(): Promise<void> {
+export function ensureWorkspaceProvider(): Promise<void> {
   if (!workspaceReady) {
     workspaceReady = initWorkspaceProvider().then(() => {});
   }
@@ -27,7 +27,7 @@ function ensureWorkspaceProvider(): Promise<void> {
 /**
  * Default test environment variables
  */
-const testEnv: Env = {
+export const testEnv: Env = {
   ENVIRONMENT: 'test',
   DATABASE_URL: process.env.DATABASE_URL,
   JWT_SECRET: 'test-jwt-secret-for-testing-only',
@@ -127,24 +127,11 @@ export async function postForm(
   form: Record<string, string>,
   options?: { cookie?: string; env?: Partial<Env> }
 ): Promise<TestResponse> {
-  await ensureWorkspaceProvider();
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/x-www-form-urlencoded',
-  };
-  if (options?.cookie) headers.Cookie = options.cookie;
-  const request = new Request(`http://localhost${path}`, {
-    method: 'POST',
-    headers,
-    body: new URLSearchParams(form).toString(),
+  return post(path, {
+    ...options,
+    rawBody: new URLSearchParams(form).toString(),
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
   });
-  const env = { ...testEnv, ...options?.env };
-  const response = await app.fetch(request, env);
-  return {
-    status: response.status,
-    headers: response.headers,
-    json: () => response.json(),
-    text: () => response.text(),
-  };
 }
 
 // ============================================

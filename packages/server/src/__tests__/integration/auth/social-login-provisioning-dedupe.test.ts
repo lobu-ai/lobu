@@ -18,7 +18,6 @@ import {
   createTestConnectorDefinition,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const GMAIL_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
@@ -31,7 +30,6 @@ describe('social-login connection provisioning dedupes by account', () => {
 
   beforeEach(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     vi.resetModules();
     provisionCalls = 0;
     userinfoUrls = [];

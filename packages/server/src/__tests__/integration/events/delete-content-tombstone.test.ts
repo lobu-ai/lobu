@@ -30,7 +30,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('deleteContent (tombstone) > end-to-end', () => {
@@ -41,7 +40,6 @@ describe('deleteContent (tombstone) > end-to-end', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     callerOrg = await createTestOrganization({ name: 'Tombstone Caller Org' });
     otherOrg = await createTestOrganization({ name: 'Tombstone Other Org' });

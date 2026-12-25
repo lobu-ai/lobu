@@ -12,7 +12,6 @@ import {
   createTestConnectorDefinition,
   createTestEntity,
   createTestOrganization,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { post } from '../../setup/test-helpers';
 
@@ -39,7 +38,6 @@ describe('triggerEmbedBackfill outbox query', () => {
     process.env.EMBEDDINGS_MODEL = MODEL;
 
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     const org = await createTestOrganization({ name: 'Backfill Scan Org' });
     orgId = org.id;
@@ -211,7 +209,6 @@ describe('triggerEmbedBackfill org-per-tick cap (serialize)', () => {
     process.env.EMBEDDINGS_MODEL = MODEL;
 
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     for (let i = 0; i < 3; i++) {
       const org = await createTestOrganization({ name: `Cap Org ${i}` });

@@ -24,7 +24,6 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { get, post } from '../../setup/test-helpers';
 
@@ -83,7 +82,6 @@ describe('MCP App resources — ui:// serving (host-authored view)', () => {
     process.env.WEB_DIST_DIR = join(tmpRoot, 'dist');
 
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({
       name: 'MCP App Org',
       slug: 'mcp-app-org',
