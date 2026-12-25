@@ -198,7 +198,7 @@ export async function handleList(
 
 	let counts: Map<number, { pending: number; historical: number }>;
 	try {
-		counts = await batchCountUnanalyzedContent(automationIds);
+		counts = await batchCountUnanalyzedContent(automationIds, read);
 	} catch (error) {
 		logger.error(
 			{ error },

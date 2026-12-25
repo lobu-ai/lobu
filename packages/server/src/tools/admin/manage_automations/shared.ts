@@ -688,15 +688,18 @@ export async function requireAutomationAccess(
 // Batch content counting
 // ============================================
 
+import { type EventReadScope, eventReadSql } from '../../../authz/event-read-scope';
 import { entityLinkMatchSql } from '../../../utils/content-search';
 import { getErrorMessage } from '@lobu/core';
 
 /**
- * Batch count unanalyzed content for multiple automations in a single query.
- * Returns a map of automation_id -> count of content not yet analyzed by any run.
+ * Batch count unanalyzed content for multiple automations in a single query:
+ * content linked to the automation's entities, readable to the caller, and not
+ * yet analyzed by any run.
  */
 export async function batchCountUnanalyzedContent(
-  automationIds: number[]
+  automationIds: number[],
+  read: EventReadScope
 ): Promise<Map<number, { pending: number; historical: number }>> {
   if (automationIds.length === 0) {
     return new Map();
@@ -706,16 +709,13 @@ export async function batchCountUnanalyzedContent(
 
   const placeholders = automationIds.map((_, i) => `$${i + 1}`).join(', ');
 
-  // The "total content" count joins current_event_records on the entity link
-  // for every automation in the result. On high-volume entities this scans
-  // 100K+ rows per Automation and dominates list latency (8-12s on
-  // prod for orgs with even a single Reddit-Digest-class automation).
-  //
-  // Cap the per-automation total at TOTAL_CAP rows. The badge derived from
-  // `pending_count = total - analyzed` becomes "TOTAL_CAP+ - analyzed"
-  // semantics above the cap; the only consumer is a list-row badge that
-  // doesn't need exact counts above a threshold.
+  // On high-volume entities the entity link matches 100K+ rows per Automation,
+  // which dominated list latency (8-12s on prod for orgs with even a single
+  // Reddit-Digest-class automation). So look at TOTAL_CAP rows at most: the only
+  // consumer is a list-row badge that doesn't need exact counts above it.
   const TOTAL_CAP = 1000;
+  const params: unknown[] = [...automationIds];
+  const readable = eventReadSql(read, 'f', params);
   const result = await sql.unsafe(
     `
     WITH automation_entities AS (
@@ -723,36 +723,22 @@ export async function batchCountUnanalyzedContent(
       FROM automations i
       WHERE i.id IN (${placeholders})
         AND array_length(i.entity_ids, 1) > 0
-    ),
-    analyzed_counts AS (
-      -- Link rows carry a denormalized automation_id, so count analyzed events
-      -- directly without joining through runs.
-      SELECT
-        ie.automation_id,
-        COUNT(DISTINCT iwc.event_id) as analyzed_count
-      FROM (SELECT DISTINCT automation_id FROM automation_entities) ie
-      LEFT JOIN automation_run_events iwc ON iwc.automation_id = ie.automation_id
-      GROUP BY ie.automation_id
-    ),
-    total_counts AS (
-      SELECT
-        wid AS automation_id,
-        (SELECT COUNT(*) FROM (
-          SELECT 1 FROM automation_entities ie
-          JOIN current_event_records f ON ${entityLinkMatchSql('ie.entity_id::bigint', 'f')}
-          WHERE ie.automation_id = wid
-          LIMIT ${TOTAL_CAP}
-        ) capped) AS total_count
-      FROM (SELECT DISTINCT automation_id AS wid FROM automation_entities) per_automation
     )
     SELECT
-      ac.automation_id,
-      CAST(GREATEST(COALESCE(tc.total_count, 0) - COALESCE(ac.analyzed_count, 0), 0) AS INTEGER) as pending_count,
+      wid AS automation_id,
+      (SELECT COUNT(*)::int FROM (
+        SELECT f.id FROM automation_entities ie
+        JOIN current_event_records f ON ${entityLinkMatchSql('ie.entity_id::bigint', 'f')}
+        WHERE ie.automation_id = wid ${readable}
+        LIMIT ${TOTAL_CAP}
+      ) capped WHERE NOT EXISTS (
+        SELECT 1 FROM automation_run_events analyzed
+        WHERE analyzed.event_id = capped.id AND analyzed.automation_id = wid
+      )) AS pending_count,
       0 as historical_count
-    FROM analyzed_counts ac
-    LEFT JOIN total_counts tc ON tc.automation_id = ac.automation_id
+    FROM (SELECT DISTINCT automation_id AS wid FROM automation_entities) per_automation
     `,
-    automationIds
+    params
   );
 
   const counts = new Map<number, { pending: number; historical: number }>();

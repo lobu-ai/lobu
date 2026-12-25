@@ -52,6 +52,7 @@ import { parseJson, parseRecordArray, toNullableScore } from './types';
 import { stableJson } from '../../utils/insert-event';
 import { sourceReadScopeFromToolContext } from '../../authz/scope';
 import { entityReadRestrictions } from '../../authz/entity-read-policy';
+import { eventReadSqlLiteral } from '../../authz/event-read-scope';
 
 // ============================================
 // Content Query (inlined from automation-content-query)
@@ -1121,6 +1122,15 @@ export async function handleAutomationMode(
     ? automation.entities
     : (parseJson(automation.entities) ?? []);
 
+  const historyRead = {
+    scope: { organizationId: context.organizationId, principal: visibilityUserId },
+    restrictions: context.agentId || context.actingAutomationId ? await entityReadRestrictions(sql, context) : [],
+    // Automation mode already requires membership or the Automation's own run.
+    excludeOperationalTrail: false,
+    excludeWorkspaceAudit: context.excludeWorkspaceAudit ?? false,
+    actingAutomationId: trustedSessionAutomation(context)?.automationId,
+  };
+
   // Compute unprocessed ranges when no specific date range requested
   // This helps agents understand what months need processing.
   // Bounded to the recent-arrival horizon (same 90-day precedent as
@@ -1134,6 +1144,7 @@ export async function handleAutomationMode(
     const lookbackIso = new Date(
       Date.now() - UNPROCESSED_RANGES_LOOKBACK_DAYS * 24 * 60 * 60 * 1000
     ).toISOString();
+    const readable = eventReadSqlLiteral(historyRead, 'c');
     // Query content and linked counts by month in parallel
     const [monthlyContent, monthlyLinked] = await Promise.all([
       sql.unsafe(
@@ -1145,11 +1156,11 @@ export async function handleAutomationMode(
         WHERE c.entity_ids && ARRAY[${entityIdPlaceholders}]::bigint[]
           AND ${approvalNoticeExclusionSql('c')}
           AND c.created_at >= $${sourceEntityIds.length + 1}::timestamptz
-          AND c.organization_id = $${sourceEntityIds.length + 2}
+          ${readable}
         GROUP BY DATE_TRUNC('month', c.created_at)
         ORDER BY month
       `,
-        [...sourceEntityIds, lookbackIso, context.organizationId]
+        [...sourceEntityIds, lookbackIso]
       ),
       sql.unsafe(
         `
@@ -1160,11 +1171,11 @@ export async function handleAutomationMode(
         JOIN automation_run_events iwc ON c.id = iwc.event_id
         WHERE c.entity_ids && ARRAY[${entityIdPlaceholders}]::bigint[]
           AND c.created_at >= $${sourceEntityIds.length + 1}::timestamptz
-          AND c.organization_id = $${sourceEntityIds.length + 2}
-          AND iwc.automation_id = $${sourceEntityIds.length + 3}
+          ${readable}
+          AND iwc.automation_id = $${sourceEntityIds.length + 2}
         GROUP BY DATE_TRUNC('month', c.created_at)
       `,
-        [...sourceEntityIds, lookbackIso, context.organizationId, automationId]
+        [...sourceEntityIds, lookbackIso, automationId]
       ),
     ]);
 
@@ -1189,13 +1200,6 @@ export async function handleAutomationMode(
   const unavailable = (source: string) => (err: unknown) => {
     logger.warn({ err, source }, '[get_content] Failed to fetch Automation context');
     return undefined;
-  };
-  const historyRead = {
-    scope: { organizationId: context.organizationId, principal: visibilityUserId },
-    restrictions: context.agentId || context.actingAutomationId ? await entityReadRestrictions(sql, context) : [],
-    // Automation mode already requires membership or the Automation's own run.
-    excludeOperationalTrail: false,
-    actingAutomationId: trustedSessionAutomation(context)?.automationId,
   };
   const [pastReactions, operations, pastFeedback] = await Promise.all([
     getPastReactionsSummary(historyRead, automationId, 30).catch(unavailable('past_reactions')),

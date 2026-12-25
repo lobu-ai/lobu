@@ -15,6 +15,7 @@ import type { EntityIdentity } from '@lobu/core/contracts/tools/manage-entity';
 import { attachEntityIdentities, identityMemberExistsSql, identityMemberIdsSql, identityRootSql } from './entity-identity';
 import { type EntityReadRestrictions, entityReadPolicySql, entityReadRestrictions, filterEntityReadRows } from '../authz/entity-read-policy';
 import { PRIVATE_TARGET_SQL } from './relationship-claims';
+import { type EventReadScope, eventReadScopeFromToolContext, eventReadSql } from '../authz/event-read-scope';
 import { readableRelationshipSql } from '../authz/relationship-read-policy';
 import { ACL_RESOURCE_TYPE_SLUG, type EntityMetrics } from "@lobu/connector-sdk";
 import { classifyToolError, getErrorMessage, slugify } from "@lobu/core";
@@ -56,7 +57,6 @@ import {
 	entityLinkMatchSql,
 	STANDARD_IDENTITY_NAMESPACES,
 } from "./content-search";
-import { buildConnectionVisibilityClause } from "./content-search/visibility";
 import {
 	computeFieldMerge,
 	type FieldControl,
@@ -1821,51 +1821,15 @@ export async function getEntity(
   if (!ctx.organizationId) return null;
   const includeDeleted = opts?.includeDeleted ?? false;
 
-  // Operational counts always scope to the caller's org. When `e` is a
-  // public-catalog entity, totals reflect the caller's events/feeds/automations/
-  // children that reference it — never cross-tenant activity around the
-  // public row.
-  //
-  // Visibility branches checked here:
-  //   1. caller's own org (always readable)
-  //   2. public-catalog entity (anyone reads, except `$member`)
-  const visibility = buildConnectionVisibilityClause({
-    organizationId: ctx.organizationId, userId: ctx.userId, personalMemoryPrincipal: ctx.personalMemoryPrincipal, baseParamIndex: 3,
-  }, 'ev');
-  const params: unknown[] = [ctx.organizationId, entityId, ...visibility.params];
+  // Readable: the caller's own org, or a public-catalog entity (except `$member`).
+  const params: unknown[] = [ctx.organizationId, entityId];
   const restrictions = opts?.readRestrictions ?? [];
   const readPredicate = entityReadPolicySql(restrictions, 'e', params);
   const parentReadPredicate = entityReadPolicySql(restrictions, 'pe', params);
-  const childReadPredicate = entityReadPolicySql(restrictions, 'c', params);
   const result = await sql.unsafe<CreatedEntity>(`
     SELECT
       e.id, e.organization_id, e.entity_type_id::int AS entity_type_id, et.slug AS entity_type, e.name, e.slug, pe.id AS parent_id, e.metadata, e.created_at,
-      pe.name as parent_name, pe.slug as parent_slug, pet.slug as parent_entity_type,
-      (
-        SELECT COUNT(*) FROM current_event_records ev
-        WHERE ${entityLinkMatchSql('e.id::bigint', 'ev')}
-          AND ev.organization_id = $1 ${visibility.sql}
-      ) as total_content,
-      (
-        SELECT COUNT(DISTINCT c.connector_key)
-        FROM feeds f
-        JOIN connections c ON c.id = f.connection_id
-        WHERE f.organization_id = $1
-          AND f.deleted_at IS NULL
-          AND c.deleted_at IS NULL
-          AND ${feedLinkedToBusinessEntitySql('e.id', 'f', 'c', 'e.organization_id')}
-      ) as active_connections,
-      (
-        SELECT COUNT(*) FROM automations i
-        WHERE e.id = ANY(i.entity_ids)
-          AND i.organization_id = $1
-      ) as automations_count,
-      (
-        SELECT COUNT(*) FROM entities c
-        WHERE c.parent_id = e.id
-          AND c.organization_id = $1
-          AND c.deleted_at IS NULL AND ${childReadPredicate}
-      ) as children_count
+      pe.name as parent_name, pe.slug as parent_slug, pet.slug as parent_entity_type
     FROM entities e
     JOIN entity_types et ON et.id = e.entity_type_id
     LEFT JOIN entities pe ON e.parent_id = pe.id AND ${parentReadPredicate}
@@ -2465,8 +2429,7 @@ async function batchTotalContentCounts(
 	db: DbClient,
 	opts: {
 		organizationId: string;
-		userId: string | null;
-		personalMemoryPrincipal?: string | null;
+		eventRead: EventReadScope;
 		entityIds: number[];
 		/** Cancels the running statement and skips the rest. */
 		signal?: AbortSignal;
@@ -2536,10 +2499,7 @@ async function batchTotalContentCounts(
 	}));
 	const params: unknown[] = [opts.organizationId, JSON.stringify(page)];
 	const orgParam = "$1::text";
-	const visibility = buildConnectionVisibilityClause({
-		organizationId: opts.organizationId, userId: opts.userId, personalMemoryPrincipal: opts.personalMemoryPrincipal, baseParamIndex: params.length + 1,
-	}, 'e2');
-	params.push(...visibility.params);
+	const readable = eventReadSql(opts.eventRead, 'e2', params);
 	const probed = correlatedEntityLinkBranches('page', orgParam)
 		.map((branch) => `${branch} AND e2.superseded_by IS NULL`)
 		.join('\n      UNION\n      ');
@@ -2552,7 +2512,7 @@ async function batchTotalContentCounts(
 	const rows = await cancellable(db.unsafe<{ eid: number | string; cnt: number | string }>(
 		`SELECT page.eid, (SELECT COUNT(*) FROM (
       ${probed}
-    ) u JOIN events e2 ON e2.id = u.id WHERE true ${visibility.sql}) AS cnt
+    ) u JOIN events e2 ON e2.id = u.id WHERE true ${readable}) AS cnt
     FROM jsonb_to_recordset($2::text::jsonb) page(eid bigint, members bigint[], scopes jsonb)
     JOIN entities owner ON owner.id = page.eid AND owner.organization_id = ${orgParam}`,
 		params,
@@ -2756,10 +2716,8 @@ export async function listEntities(
   const childReadPredicate = entityReadPolicySql(readRestrictions, 'c', params);
 	const enrichParamCount = params.length;
 
-  const visibility = buildConnectionVisibilityClause({
-    organizationId: ctx.organizationId, userId: ctx.userId, personalMemoryPrincipal: ctx.personalMemoryPrincipal, baseParamIndex: params.length + 1,
-  }, 'ev');
-  params.push(...visibility.params);
+  const eventRead: EventReadScope = { ...(await eventReadScopeFromToolContext(sql, ctx)), restrictions: readRestrictions };
+  const readable = eventReadSql(eventRead, 'ev', params);
 
   const plainSort = metadataSortField !== null || sortBy === 'name' || sortBy === 'created_at' || sortBy === 'domain';
 
@@ -2768,7 +2726,7 @@ export async function listEntities(
     JOIN entity_types et ON et.id = e.entity_type_id
     LEFT JOIN entities pe ON e.parent_id = pe.id AND ${parentReadPredicate}
     LEFT JOIN entity_types pet ON pet.id = pe.entity_type_id
-    ${plainSort ? '' : `LEFT JOIN LATERAL (SELECT COUNT(*) as cnt FROM current_event_records ev WHERE ${entityLinkMatchSql('e.id::bigint', 'ev')} AND ev.organization_id = e.organization_id ${visibility.sql}) tc ON true`}
+    ${plainSort ? '' : `LEFT JOIN LATERAL (SELECT COUNT(*) as cnt FROM current_event_records ev WHERE ${entityLinkMatchSql('e.id::bigint', 'ev')} AND ev.organization_id = e.organization_id ${readable}) tc ON true`}
     LEFT JOIN LATERAL (
       SELECT COUNT(DISTINCT c.connector_key) as cnt
       FROM feeds f
@@ -2835,8 +2793,7 @@ export async function listEntities(
         : Promise.resolve([] as CreatedEntity[]),
       batchTotalContentCounts(db, {
         organizationId: ctx.organizationId,
-        userId: ctx.userId ?? null,
-        personalMemoryPrincipal: ctx.personalMemoryPrincipal,
+        eventRead,
         entityIds: ids,
         signal: ctx.abortSignal,
       }),

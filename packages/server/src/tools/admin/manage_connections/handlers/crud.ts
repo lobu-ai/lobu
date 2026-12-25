@@ -99,6 +99,7 @@ import { ToolUserError, withFailureCode } from '../../../../utils/errors';
 import { CONNECT_TOKEN_EXPIRED_ERROR } from "../../../../utils/connect-tokens";
 import { OAUTH_ACCOUNT_BINDING_ERROR, oauthAccountOwnershipError } from '../../../../authz/oauth-account-ownership';
 import { compileConnectionRowVisibility } from "../../../../authz/connection-visibility";
+import { eventReadScopeFromToolContext, managedEventCountSqlLiteral } from "../../../../authz/event-read-scope";
 import { authzScopeFromToolContext } from "../../../../authz/scope";
 import { resolveUsernames } from "../../../../utils/resolve-usernames";
 import {
@@ -580,6 +581,10 @@ export async function handleGet(
 ): Promise<ManageConnectionsResult> {
   const sql = getDb();
   const { organizationId } = ctx;
+  const isAdmin = await resolveCallerIsAdmin(sql, ctx);
+  const countable = sql.unsafe(
+    managedEventCountSqlLiteral(await eventReadScopeFromToolContext(sql, ctx), "e", isAdmin)
+  );
 
   let query = sql`
     SELECT c.*,
@@ -609,7 +614,7 @@ export async function handleGet(
               AND NOT (dw.id IS NOT NULL AND dw.last_seen_at > now() - make_interval(secs => ${DEVICE_ONLINE_WINDOW_SECONDS}))
              THEN 'offline'
            END AS device_status,
-           (SELECT COUNT(*) FROM current_event_records e WHERE e.connection_id = c.id)::int AS event_count,
+           (SELECT COUNT(*) FROM current_event_records e WHERE e.connection_id = c.id ${countable})::int AS event_count,
            -- feed_count = TOTAL live feeds (drives the feeds rail, channels
            -- included). data_feed_count excludes streaming channels so the DATA
            -- facet stays off for a pure-chat connection (mirrors list).
@@ -647,7 +652,7 @@ export async function handleGet(
       AND c.deleted_at IS NULL
   `;
 
-  if (!(await resolveCallerIsAdmin(sql, ctx))) {
+  if (!isAdmin) {
     query = sql`${query} ${sql.unsafe(compileConnectionRowVisibility(authzScopeFromToolContext(ctx), "c"))}`;
   }
 

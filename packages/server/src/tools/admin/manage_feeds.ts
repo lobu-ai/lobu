@@ -46,7 +46,7 @@ import {
   compileSourceEventVisibility,
   sqlLiteral,
 } from '../../authz/connection-visibility';
-import { eventReadScopeFromToolContext } from '../../authz/event-read-scope';
+import { eventReadScopeFromToolContext, managedEventCountSqlLiteral } from '../../authz/event-read-scope';
 import { readSourceFeedPage, SourceCursorError } from '../../lib/source-feed-page';
 import { authzScopeFromToolContext, sourceReadScopeFromToolContext } from '../../authz/scope';
 import { resolveAutomationConnectionVisibilityUserId } from '../../authz/automation-connection-visibility';
@@ -358,6 +358,9 @@ async function handleListFeeds(
   // Counting a feed's history scans every stored event it wrote: seconds on a
   // busy connection. Only a caller that shows the number asks for it.
   const countEvents = args.include_event_count === true;
+  const countable = countEvents
+    ? managedEventCountSqlLiteral(await eventReadScopeFromToolContext(sql, ctx), 'e', !visibilityFilter)
+    : '';
   const eventCounts = countEvents
     ? sql`,
     event_counts AS (
@@ -373,6 +376,7 @@ async function handleListFeeds(
         AND e.connection_id = ANY(ARRAY(SELECT DISTINCT connection_id FROM page))
         AND e.feed_key = ANY(ARRAY(SELECT DISTINCT feed_key FROM page WHERE feed_key IS NOT NULL))
         AND e.superseded_by IS NULL
+        ${sql.unsafe(countable)}
       GROUP BY e.connection_id, e.feed_key
     )`
     : sql``;
