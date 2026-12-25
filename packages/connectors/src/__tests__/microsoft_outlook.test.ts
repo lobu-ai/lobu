@@ -46,8 +46,9 @@ function graphEvent(id: string) {
     bodyPreview: `Agenda ${id}`,
     organizer: { emailAddress: { name: 'Organizer', address: 'owner@example.com' } },
     attendees: [{ emailAddress: { name: 'Guest', address: 'guest@example.com' } }],
-    start: { dateTime: '2026-08-28T10:00:00Z', timeZone: 'UTC' },
-    end: { dateTime: '2026-08-28T11:00:00Z', timeZone: 'UTC' },
+    // Graph states UTC beside the time, never as an offset inside it.
+    start: { dateTime: '2026-08-28T10:00:00.0000000', timeZone: 'UTC' },
+    end: { dateTime: '2026-08-28T11:00:00.0000000', timeZone: 'UTC' },
     location: { displayName: 'Room 1' },
     isAllDay: false,
     isCancelled: false,
@@ -159,11 +160,16 @@ describe('MicrosoftOutlookConnector runtime', () => {
     globalThis.fetch = (async () => Response.json({ value: [graphEvent('meeting')] })) as typeof fetch;
 
     const connector = new MicrosoftOutlookConnector();
+    const zone = process.env.TZ;
+    process.env.TZ = 'America/New_York';
     const result = await runSync(connector, {
       feedKey: 'calendar',
       config: { max_results: 10, lookback_days: 7, lookahead_days: 30 },
       credentials: { accessToken: 'token' },
       checkpoint: {},
+    }).finally(() => {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
     });
 
     expect(result.events).toHaveLength(1);
@@ -173,9 +179,10 @@ describe('MicrosoftOutlookConnector runtime', () => {
       metadata: {
         organizer: 'owner@example.com',
         attendee_count: 1,
-        start_time: '2026-08-28T10:00:00Z',
+        start_time: '2026-08-28T10:00:00.0000000',
       },
     });
+    expect(result.events[0].occurred_at.toISOString()).toBe('2026-08-28T10:00:00.000Z');
     expect(
       Object.keys(connector.definition.feeds.calendar.eventKinds)
     ).toContain(result.events[0].origin_type);
@@ -307,6 +314,13 @@ describe('Outlook attachment download', () => {
     // it — a 20 MB reply the caller never asked for, and an OOM on the isolate.
     expect(urls[0]).toContain('$select=id,name,contentType,size,isInline');
     expect(urls[0]).not.toContain('contentBytes');
+  });
+
+  test.each(['list_attachments', 'download_attachment'])('%s accepts the origin_id the messages feed emits', async (actionKey) => {
+    const { run, urls } = setup();
+    const result = await run(actionKey, { message_id: 'outlook_msg_msg-1', attachment_id: 'att-file' });
+    expect(result.success).toBe(true);
+    expect(new URL(urls[0]).pathname).toContain('/me/messages/msg-1/attachments');
   });
 
   test('a binary attachment is published byte-identical and not inlined', async () => {

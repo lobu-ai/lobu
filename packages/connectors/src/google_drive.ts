@@ -161,14 +161,9 @@ const EXPORT_MIME_TYPES: Record<string, string> = {
 const MAX_INLINE_TEXT_BYTES = 256 * 1024;
 
 /**
- * Grace window subtracted from `last_sync_at` before deciding a file's content
- * is unchanged.
- *
- * `modifiedTime` comes from Google's clock and `last_sync_at` from ours. Only a
- * file modified strictly BEFORE the previous sync can be safely skipped, and a
- * few minutes of skew in the wrong direction would otherwise make a genuinely
- * edited file look old and get skipped. Erring by this much only costs a
- * redundant fetch; erring the other way loses an edit.
+ * Grace window subtracted from `last_sync_at` before deciding a file is
+ * unchanged. `modifiedTime` comes from Google's clock and `last_sync_at` from
+ * ours, so skew must not make a genuinely edited file look old.
  */
 const CONTENT_SKEW_GRACE_MS = 5 * 60 * 1000;
 
@@ -634,7 +629,8 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     for await (const items of pages) {
       const events: EventEnvelope[] = [];
       for (const file of items) {
-        events.push(await this.driveFileToEnvelope(http, file, includeContent, 'upserted'));
+        const envelope = await this.driveFileToEnvelope(http, file, includeContent, 'upserted');
+        if (envelope) events.push(envelope);
       }
       collected += events.length;
       // Only Drive withholding a nextPageToken proves the traversal exhausted,
@@ -1020,7 +1016,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
         byteCount: number;
         exportedAs?: string;
       }
-    | { ok: false; error: string }
+    | { ok: false; error: string; transient?: boolean }
   > {
     const request = this.contentRequest(file);
     if (!request.ok) return request;
@@ -1033,7 +1029,15 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
       };
     }
 
-    const response = await http.raw(request.url);
+    let response: Response;
+    try {
+      response = await http.raw(request.url);
+    } catch (error) {
+      // The client throws once its retries on a transient status run out. A 429
+      // is about the account, not this file, so it still ends the run.
+      if (!(error instanceof HttpStatusError) || error.status === 429) throw error;
+      return { ok: false, error: error.message, transient: true };
+    }
     if (!response.ok) {
       return {
         ok: false,
@@ -1148,7 +1152,7 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     includeContent: boolean,
     changeType: string,
     lastSyncAt?: string
-  ): Promise<EventEnvelope> {
+  ): Promise<EventEnvelope | null> {
     const modified = file.modifiedTime || file.createdTime;
     const occurredAt = modified ? new Date(modified) : new Date();
 
@@ -1166,13 +1170,16 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
     // `content_error` makes the two tellable apart, and the `download_file`
     // action can still fetch on demand — which is the recovery path, not a
     // retry queue whose state would grow without bound.
-    if (includeContent && this.shouldInlineContent(file, lastSyncAt)) {
+    if (includeContent && this.shouldInlineContent(file)) {
       const fetched = await this.fetchTextContent(http, file, MAX_INLINE_TEXT_BYTES);
       if (fetched.ok) {
         payloadText = fetched.text;
         contentIncluded = true;
         contentTruncated = fetched.truncated;
       } else {
+        // This event would replace the stored text with nothing, and an
+        // unchanged file (one merely opened) has no other news to record.
+        if (fetched.transient && this.unchangedSince(file, lastSyncAt)) return null;
         contentError = fetched.error;
       }
     }
@@ -1230,28 +1237,18 @@ export default class GoogleDriveConnector extends ConnectorRuntime<
    * files report no size at all, so an exportable Doc always qualifies and its
    * export is bounded by `fetchTextContent`'s own cap instead.
    */
-  private shouldInlineContent(file: DriveFile, lastSyncAt?: string): boolean {
-    // A file can appear in `changes.list` because somebody merely OPENED it —
-    // that bumps `viewedByMeTime` and `version` while leaving `modifiedTime`
-    // untouched (verified against the live API). Re-exporting a document on
-    // every human view is pure waste, so when the file was last modified before
-    // our previous sync, its content is already what we stored.
-    if (lastSyncAt && file.modifiedTime) {
-      const modified = Date.parse(file.modifiedTime);
-      const since = Date.parse(lastSyncAt);
-      if (
-        Number.isFinite(modified) &&
-        Number.isFinite(since) &&
-        modified < since - CONTENT_SKEW_GRACE_MS
-      ) {
-        return false;
-      }
-    }
+  private shouldInlineContent(file: DriveFile): boolean {
     if (exportMimeTypeFor(file.mimeType)) return true;
     if (isGoogleNative(file.mimeType)) return false;
     if (!isTextualMimeType(file.mimeType)) return false;
     const size = parseSize(file.size);
     return size === undefined || size <= MAX_INLINE_TEXT_BYTES;
+  }
+
+  /** `changes.list` also returns files somebody merely opened or re-shared. */
+  private unchangedSince(file: DriveFile, lastSyncAt: string | undefined): boolean {
+    if (!lastSyncAt || !file.modifiedTime) return false;
+    return Date.parse(file.modifiedTime) < Date.parse(lastSyncAt) - CONTENT_SKEW_GRACE_MS;
   }
 
   private driveFileToRow(file: DriveFile): Record<string, unknown> {

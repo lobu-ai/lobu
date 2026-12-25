@@ -843,6 +843,8 @@ describe("isHomeFeedNoise", () => {
 		expect(
 			isHomeFeedNoise("Promoted · buy this thing now with extra words"),
 		).toBe(true);
+		expect(isHomeFeedNoise("Just got promoted to senior engineer!")).toBe(false);
+		expect(isHomeFeedNoise("Promoted to senior engineer today")).toBe(false);
 		expect(
 			isHomeFeedNoise("A genuine tweet with enough body to pass the filter"),
 		).toBe(false);
@@ -1106,6 +1108,126 @@ describe("XConnector browser-first routing", () => {
 				liked_by_id: "1000000001",
 				liked_by_handle: "testuser",
 			});
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	});
+
+	test.each([
+		["liked_tweets", "like.read", "/2/users/1000000001/liked_tweets"],
+		["bookmarks", "bookmark.read", "/2/users/1000000001/bookmarks"],
+		["direct_messages", "dm.read", "/2/dm_events"],
+	])("a %s OAuth sync stops re-reading at the list it already has", async (feedKey, scope, path) => {
+		const originalFetch = globalThis.fetch;
+		// Newest first, 100 a page: 1,000 rows are ten pages.
+		let list = Array.from({ length: 1000 }, (_, i) => String(5000 - i));
+		let requests: string[] = [];
+		globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+			const url = new URL(String(input));
+			requests.push(url.pathname);
+			if (url.pathname === "/2/users/me") {
+				return Response.json({ data: { id: "1000000001", username: "testuser" } });
+			}
+			expect(url.pathname).toBe(path);
+			const start = Number(url.searchParams.get("pagination_token") ?? 0);
+			const next = start + 100;
+			return Response.json({
+				data: list.slice(start, next).map((id) => ({
+					id,
+					text: `Row ${id}`,
+					created_at: "2026-01-01T00:00:00.000Z",
+					sender_id: "1000000002",
+					dm_conversation_id: "1000000001-1000000002",
+					event_type: "MessageCreate",
+				})),
+				meta: next < list.length ? { next_token: String(next) } : {},
+			});
+		}) as typeof fetch;
+
+		let checkpoint: Record<string, unknown> | null = null;
+		const sync = async (config = {}) => {
+			requests = [];
+			const result = await runSync(new XConnector(), {
+				feedKey,
+				config,
+				checkpoint,
+				credentials: {
+					provider: "twitter",
+					accessToken: "oauth-token",
+					scope: `${scope} tweet.read users.read`,
+				},
+				entityIds: [],
+			});
+			checkpoint = result.checkpoint;
+			return {
+				ids: result.events.map((event) => event.origin_id),
+				pages: requests.filter((pathname) => pathname === path).length,
+			};
+		};
+		try {
+			// A checkpoint from before the list head was stored reads everything once.
+			checkpoint = { last_tweet_id: "5000", last_dm_event_id: "5000" };
+			expect((await sync()).pages).toBe(10);
+
+			// Nothing new: two pages, so counters on recent rows still refresh.
+			const idle = await sync();
+			expect(idle.pages).toBe(2);
+			expect(idle.ids.length).toBeGreaterThanOrEqual(199);
+
+			// Arrivals across several pages are all read before the known row.
+			list = [...Array.from({ length: 250 }, (_, i) => String(5250 - i)), ...list];
+			const arrivals = await sync();
+			expect(arrivals.pages).toBe(3);
+			for (let id = 5001; id <= 5250; id++) expect(arrivals.ids).toContain(String(id));
+
+			// The known row is gone, or more pages are asked for: read them all.
+			list = list.slice(1);
+			expect((await sync()).pages).toBe(10);
+			expect((await sync()).pages).toBe(2);
+			expect((await sync({ max_scrolls: 12 })).pages).toBe(12);
+			expect((await sync({ max_scrolls: 12 })).pages).toBe(2);
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	});
+
+	test.each([
+		["my_tweets", {}, []],
+		["liked_tweets", {}, []],
+		["my_tweets", { account_handle: "@testuser" }, []],
+		["my_tweets", { account_handle: "Other" }, ["/2/users/by/username/Other"]],
+	])("%s with %j reads the signed-in user once", async (feedKey, config, lookups) => {
+		const originalFetch = globalThis.fetch;
+		const requests: string[] = [];
+		globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+			const { pathname } = new URL(String(input));
+			requests.push(pathname);
+			if (pathname === "/2/users/me") {
+				return Response.json({ data: { id: "1000000001", username: "TestUser" } });
+			}
+			if (pathname.startsWith("/2/users/by/username/")) {
+				return Response.json({ data: { id: "1000000009" } });
+			}
+			return Response.json({ data: [], meta: {} });
+		}) as typeof fetch;
+		try {
+			await runSync(new XConnector(), {
+				feedKey,
+				config,
+				checkpoint: null,
+				credentials: {
+					provider: "twitter",
+					accessToken: "oauth-token",
+					scope: "like.read tweet.read users.read",
+				},
+				entityIds: [],
+			});
+			const owner = lookups.length > 0 ? "1000000009" : "1000000001";
+			expect(requests).toEqual([
+				"/2/users/me",
+				...lookups,
+				`/2/users/${owner}/${feedKey === "my_tweets" ? "tweets" : feedKey}`,
+			]);
 		} finally {
 			globalThis.fetch = originalFetch;
 		}

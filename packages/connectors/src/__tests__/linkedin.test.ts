@@ -392,6 +392,41 @@ describe("buildHomeFeedEvents", () => {
     expect(events).toEqual([]);
   });
 
+  test("dates posts and comments by their ids, not by the sync", () => {
+    const id = (at: string) => String(BigInt(Date.parse(at)) << 22n);
+    const postedAt = "2026-05-01T08:00:00.000Z";
+    const commentedAt = "2026-05-02T09:30:00.000Z";
+    const post = id(postedAt);
+    const rows = [
+      {
+        id: "post_token",
+        body: "A dated post with enough text to keep in the feed",
+        author: "Fixture Author",
+        post_identity: `urn:li:activity:${post}`,
+      },
+      {
+        id: `replaceableComment_urn:li:comment:(urn:li:activity:${post},${id(commentedAt)})`,
+        body: "Great work!",
+        author: "Fixture Commenter",
+      },
+      {
+        // This comment id carries no plausible time.
+        id: `replaceableComment_urn:li:comment:(urn:li:activity:${post},2222222222222222222)`,
+        body: "Congratulations!",
+        author: "Fixture Commenter",
+      },
+    ];
+    const first = buildHomeFeedEvents(rows, new Date("2026-05-29T12:00:00.000Z"));
+    const second = buildHomeFeedEvents(rows, new Date("2026-05-29T13:00:00.000Z"));
+    expect(first.map((event) => event.occurred_at.toISOString())).toEqual([
+      postedAt,
+      commentedAt,
+      postedAt,
+    ]);
+    // The same rows seen again produce no new stored version.
+    expect(second).toEqual(first);
+  });
+
   test("links a native comment to its copied-link parent when post identity is empty", () => {
     const occurredAt = new Date("2026-08-23T10:00:00.000Z");
     const events = buildHomeFeedEvents(
@@ -2511,7 +2546,7 @@ describe("LinkedInConnector home_feed", () => {
             document.body.append(option);
           });
       },
-      undefined,
+      { waitMs: 0 },
       // No iterative harvest follows this terminal pass. The unique replacement
       // must receive its own fresh expansion attempt immediately.
       { max: 0, stall: 0, waitMs: 0 }
@@ -2598,7 +2633,7 @@ describe("LinkedInConnector home_feed", () => {
         <div id="replaceableComment_urn:li:comment:(urn:li:activity:8333333333333333333,8444444444444444441)"><p>Commenter One • First rendered fixture comment</p></div>
         <div id="replaceableComment_urn:li:comment:(urn:li:activity:8333333333333333333,8444444444444444442)"><p>Commenter Two • Second rendered fixture comment</p></div>
         <div id="replaceableComment_urn:li:comment:(urn:li:activity:8333333333333333333,8444444444444444443)"><p>Commenter Three • Third rendered fixture comment</p></div>
-      </div>`);
+      </div>`, undefined, { waitMs: 0 });
 
     expect(res.events.map((event: any) => event.origin_id)).toEqual([
       "li_home_activity_8333333333333333333",
@@ -3382,6 +3417,66 @@ describe("LinkedInConnector live post author identity (member id)", () => {
       author_company_url: "https://www.linkedin.com/company/acme",
     });
     expect(res.events[0].metadata.author_member_id).toBeUndefined();
+  });
+
+  test.each(["company_updates", "jobs"])(
+    "%s reports LinkedIn's security check as signed out",
+    async (feedKey) => {
+      await expect(
+        runSync(new LinkedInConnector(), {
+          feedKey,
+          config: { company_url: "https://www.linkedin.com/company/acme/" },
+          checkpoint: {},
+          browser: {
+            dispatch: async () => ({
+              tab_id: 1,
+              current_url: "https://www.linkedin.com/checkpoint/challenge/verify",
+              result: { responses: [] },
+            }),
+          },
+        } as never)
+      ).rejects.toMatchObject({ code: "AUTH_MISSING" });
+    }
+  );
+
+  test("company_updates collects new posts listed below a pinned one", async () => {
+    // An activity id carries its creation time; Voyager often sends no other date.
+    const post = (name: string, postedAt: string) => ({
+      entityUrn: `urn:li:activity:${BigInt(Date.parse(postedAt)) << 22n}`,
+      commentary: { text: { text: name } },
+    });
+    const older = post("older", "2026-03-01T00:00:00.000Z");
+    const pinned = post("pinned", "2026-03-02T00:00:00.000Z");
+    const sync = (elements: unknown[], checkpoint: unknown) =>
+      runSync(new LinkedInConnector(), {
+        feedKey: "company_updates",
+        config: { company_url: "https://www.linkedin.com/company/acme/" },
+        checkpoint,
+        browser: {
+          dispatch: async () => ({
+            tab_id: 1,
+            result: {
+              responses: [
+                { body: JSON.stringify({ data: { data: { feed: { elements } } } }) },
+              ],
+            },
+          }),
+        },
+      } as never);
+    const texts = (run: { events: Array<{ payload_text: string }> }) =>
+      run.events.map((event) => event.payload_text);
+
+    const first = await sync([pinned, older], {});
+    expect(texts(first)).toEqual(["pinned", "older"]);
+    const fresh = post("fresh", "2026-03-03T00:00:00.000Z");
+    const second = await sync([pinned, fresh, older], first.checkpoint);
+    expect(texts(second)).toEqual(["fresh"]);
+    expect(second.events[0].occurred_at.toISOString()).toBe(
+      "2026-03-03T00:00:00.000Z"
+    );
+    const newest = post("newest", "2026-03-04T00:00:00.000Z");
+    const third = await sync([pinned, newest, fresh, older], second.checkpoint);
+    expect(texts(third)).toEqual(["newest"]);
   });
 
   test("company_updates declares a company author keyed on the company slug", () => {
