@@ -68,6 +68,27 @@ test('stories enrichment short-circuits after consecutive egress failures', asyn
   expect(contentFetches).toBeLessThanOrEqual(3);
 }, 20_000);
 
+test('an article body that never finishes is given up on', async () => {
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (new URL(url).hostname === 'hn.algolia.com') return Response.json(algoliaPage(1));
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('<html>'));
+        init?.signal?.addEventListener('abort', () => controller.error(init.signal?.reason));
+      },
+    });
+    return new Response(body, { headers: { 'content-type': 'text/html' } });
+  }) as typeof fetch;
+
+  const { default: HackerNewsConnector } = await import('../hackernews');
+  const connector = new HackerNewsConnector();
+  Object.assign(connector, { CONTENT_FETCH_TIMEOUT: 50 });
+  // biome-ignore lint/suspicious/noExplicitAny: minimal SyncContext for unit test
+  const result = await runSync(connector, { feedKey: 'stories', config: { search_query: 'x' } } as any);
+  expect(result.events.map((event) => event.origin_id)).toEqual(['hn_story_0']);
+}, 3_000);
+
 test('sustained Algolia 429s end the search at the sync budget', async () => {
   let searches = 0;
   globalThis.fetch = (async () => {

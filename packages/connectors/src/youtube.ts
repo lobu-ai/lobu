@@ -235,6 +235,8 @@ interface PlaylistSummary {
 interface YouTubeCheckpoint {
   last_published_at?: string;
   next_page_token?: string;
+  /** Publish time of the newest video the `videos` search has read. */
+  newest_video_at?: string;
 }
 
 /**
@@ -943,7 +945,13 @@ export default class YouTubeConnector extends ConnectorRuntime {
     const events: EventEnvelope[] = [];
     const seenIds = new Set<string>();
 
-    let pageToken: string | undefined = checkpoint.next_page_token;
+    let pageToken: string | undefined;
+    let newestVideoAt = checkpoint.newest_video_at;
+    // Every run starts at the newest videos, then rejoins the search an earlier
+    // run left unfinished once it is back at videos already read.
+    let pending = newestVideoAt && checkpoint.next_page_token
+      ? { knownFrom: Date.parse(newestVideoAt), token: checkpoint.next_page_token }
+      : null;
     let totalCollected = 0;
     // Cursors YouTube rejected during this run. Remembering the token itself —
     // not merely "a recovery happened" — is what makes the restart safe: page
@@ -993,18 +1001,25 @@ export default class YouTubeConnector extends ConnectorRuntime {
             ? undefined
             : searchData.nextPageToken;
         pageToken = next;
-        return { items: searchData.items, nextCursor: next };
+        let { items } = searchData;
+        if (cursor === null) newestVideoAt = items[0]?.snippet.publishedAt ?? newestVideoAt;
+        if (next && pending) {
+          const { knownFrom, token } = pending;
+          items = items.filter((item) => Date.parse(item.snippet.publishedAt) > knownFrom);
+          if (items.length < searchData.items.length) {
+            pageToken = token;
+            pending = null;
+          }
+        }
+        return { items, nextCursor: searchData.items.length > 0 ? pageToken : null };
       },
       {
-        initialCursor: checkpoint.next_page_token ?? null,
         maxPages: this.MAX_PAGES,
         delayMs: this.RATE_LIMIT_MS,
       }
     );
 
     for await (const searchItems of searchPages) {
-      if (searchItems.length === 0) break;
-
       const videoIds: string[] = [];
       for (const item of searchItems) {
         const videoId = item.id.videoId;
@@ -1110,6 +1125,7 @@ export default class YouTubeConnector extends ConnectorRuntime {
     const newCheckpoint: YouTubeCheckpoint = {
       last_published_at: latestPublishedAt ?? checkpoint.last_published_at,
       next_page_token: pageToken,
+      newest_video_at: newestVideoAt,
     };
 
     return {

@@ -5,6 +5,7 @@
  */
 
 import {
+  afterEach,
   beforeEach,
   describe,
   expect,
@@ -614,6 +615,16 @@ describe("live row text", () => {
 // ── readiness over the generic bridge ──────────────────────────────────
 
 describe("readiness over the generic chrome bridge", () => {
+  // Skip the 500 ms pause between readiness probes; other timers keep their delay.
+  const realSetTimeout = globalThis.setTimeout;
+  beforeEach(() => {
+    globalThis.setTimeout = ((run: () => void, ms?: number) =>
+      realSetTimeout(run, ms === 500 ? 0 : ms)) as typeof setTimeout;
+  });
+  afterEach(() => {
+    globalThis.setTimeout = realSetTimeout;
+  });
+
   it("navigates into the persistent agent window and probes before reading", async () => {
     const { dispatcher, calls, adapterOps } = makeDispatcher({
       probe: READY,

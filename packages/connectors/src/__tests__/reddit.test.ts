@@ -385,6 +385,7 @@ describe('RedditConnector runtime', () => {
     }) as typeof fetch;
 
     const connector = new RedditConnector();
+    connector.RATE_LIMIT_MS = 0;
     const result = await runSync(connector, {
       feedKey: 'posts',
       config: { subreddit: 'lobu' },

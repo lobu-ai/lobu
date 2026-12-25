@@ -114,9 +114,12 @@ function nextGitHubCursor(info: GitHubPageInfo | undefined, current?: string): s
 
 interface GitHubCheckpoint {
   last_sync_at?: string;
+  /** Default-branch head of the last completed commits scan. */
+  commits_head_sha?: string;
   commits?: {
     since: string;
     started_at: string;
+    base_sha?: string;
     head_sha?: string;
     next_page: number;
   };
@@ -311,7 +314,12 @@ const LOOKBACK_PROP = {
 } as const;
 
 const STARGAZER_PROFILE_REFRESH_MS = 30 * 24 * 60 * 60 * 1000;
+/** Profiles read per page of 100 stargazers. */
 const STARGAZER_PROFILE_FETCH_LIMIT = 25;
+/** Every unfinished run saves both star lists, so read several pages before saving. */
+const STARGAZER_PAGES_PER_RUN = 10;
+/** No page starts after this, so the run ends well before the host's 10-minute limit. */
+const STARGAZER_TIME_BUDGET_MS = 2 * 60 * 1000;
 
 // Resume after at most 30 data pages, keeping the same immutable commit graph.
 const COMMITS_MAX_PAGES = 30;
@@ -1230,6 +1238,7 @@ export default class GitHubConnector extends ConnectorRuntime {
       ? { ...checkpoint.commits }
       : {
           since: sinceIso,
+          base_sha: checkpoint.commits_head_sha,
           // Use the start, not the end of a potentially multi-run scan. Round down
           // to GitHub's timestamp precision so commits in this second are replayed.
           started_at: new Date(Math.floor(Date.now() / 1000) * 1000).toISOString(),
@@ -1242,7 +1251,7 @@ export default class GitHubConnector extends ConnectorRuntime {
     });
     const complete = () => ({
       events,
-      checkpoint: { last_sync_at: progress.started_at },
+      checkpoint: { last_sync_at: progress.started_at, commits_head_sha: progress.head_sha },
       status: 'complete' as const,
     });
 
@@ -1258,19 +1267,37 @@ export default class GitHubConnector extends ConnectorRuntime {
       progress.head_sha = head[0]?.sha;
       if (!progress.head_sha) return more();
     }
+    if (progress.base_sha === progress.head_sha) return complete();
 
     for (let page = 0; page < COMMITS_MAX_PAGES; page++) {
-      const query = new URLSearchParams({
-        per_page: '100',
-        page: String(progress.next_page),
-        since: progress.since,
+      const query = new URLSearchParams({ per_page: '100', page: String(progress.next_page) });
+      let commits: GitHubCommitLike[] | undefined;
+      if (progress.base_sha) {
+        // `since` filters on the commit date, so it misses a commit made before
+        // the last scan and pushed after it. Compare the two heads instead.
+        const range = `${progress.base_sha}...${progress.head_sha}`;
+        try {
+          const compared = await this.requestJson<{ commits?: GitHubCommitLike[] }>({
+            url: `${githubRepoApiUrl(repo, `/compare/${range}`)}?${query.toString()}`,
+            token,
+          });
+          commits = compared?.commits;
+        } catch (error) {
+          if (!(error instanceof HttpStatusError)) throw error;
+          // GitHub cannot compare them, e.g. a force push dropped the old head.
+          progress.base_sha = undefined;
+          progress.next_page = 1;
+          continue;
+        }
+      } else {
+        query.set('since', progress.since);
         // New commits and force pushes cannot move offsets in this snapshot.
-        sha: progress.head_sha,
-      });
-      const commits = await this.requestJson<GitHubCommitLike[]>({
-        url: `${githubRepoApiUrl(repo, '/commits')}?${query.toString()}`,
-        token,
-      });
+        query.set('sha', progress.head_sha);
+        commits = await this.requestJson<GitHubCommitLike[]>({
+          url: `${githubRepoApiUrl(repo, '/commits')}?${query.toString()}`,
+          token,
+        });
+      }
       // An empty body is indeterminate, not evidence that history is exhausted.
       if (!Array.isArray(commits)) return more();
       for (const commit of commits) {
@@ -1399,6 +1426,8 @@ export default class GitHubConnector extends ConnectorRuntime {
         if (!comment.body) return null;
 
         const issueNumber = comment.issue_url?.match(/\/issues\/(\d+)$/)?.[1];
+        // GitHub lists a pull request's conversation comments here too.
+        const isPR = Boolean(comment.html_url?.includes('/pull/'));
         return {
           origin_id: `issue_comment_${repo.owner}_${repo.repo}_${comment.id}`,
           payload_text: comment.body,
@@ -1408,11 +1437,12 @@ export default class GitHubConnector extends ConnectorRuntime {
           origin_type: 'issue_comment',
           score: toInt(comment.reactions?.total_count, 0),
           origin_parent_id: issueNumber
-            ? `issue_${repo.owner}_${repo.repo}_${issueNumber}`
+            ? `${isPR ? 'pr' : 'issue'}_${repo.owner}_${repo.repo}_${issueNumber}`
             : undefined,
           metadata: {
             updated_at: comment.updated_at,
             reactions: comment.reactions ?? {},
+            ...(isPR && issueNumber ? { pull_number: Number(issueNumber) } : {}),
             ...this.buildAuthorMetadata(comment.user),
           },
         };
@@ -1651,56 +1681,66 @@ export default class GitHubConnector extends ConnectorRuntime {
     const now = new Date(scan.started_at);
     const repoInfo = await this.fetchRepository(repo, token);
     const target = this.buildRepoTarget(repo, repoInfo);
-    let remainingProfileFetches = STARGAZER_PROFILE_FETCH_LIMIT;
-
-    const query = new URLSearchParams({ per_page: '100', page: String(scan.page) });
-    const stargazers = await this.requestJson<GitHubStargazerLike[]>({
-      url: `${githubRepoApiUrl(repo, '/stargazers')}?${query.toString()}`,
-      token, accept: 'application/vnd.github.star+json',
+    const deadline = Date.now() + STARGAZER_TIME_BUDGET_MS;
+    let page = scan.page;
+    let current = scan.current;
+    const unfinished = () => ({
+      events,
+      checkpoint: { ...checkpoint, stargazer_scan: { ...scan, page, current } },
+      status: 'more' as const,
     });
-    if (!Array.isArray(stargazers)) {
-      return { events: [], checkpoint: { ...checkpoint, stargazer_scan: scan }, status: 'more' };
-    }
-    for (const stargazer of stargazers) {
-      const user = stargazer.user ?? stargazer;
-      const login = user.login;
-      if (!login) continue;
 
-      const key = githubUserIdentityKey({ userId: user.id, login });
-      const starredAtIso = toIsoOrUndefined(stargazer.starred_at) ?? now.toISOString();
-      const starredAt = new Date(starredAtIso);
-      if (Number.isNaN(starredAt.getTime())) continue;
-
-      const previousStargazer = previousByKey.get(key);
-      const shouldRefreshProfile = this.shouldRefreshStargazerProfile(previousStargazer, now);
-      const profileFetchedAt = shouldRefreshProfile && remainingProfileFetches > 0
-        ? await this.enqueueStargazerProfileEvent({
-            events,
-            login,
-            token,
-            fallback: user,
-            fetchedAt: now,
-          })
-        : (previousStargazer?.profile_fetched_at ?? null);
-      if (shouldRefreshProfile && remainingProfileFetches > 0) remainingProfileFetches -= 1;
-
-      currentStargazers.push({
-        key,
-        login,
-        starred_at: starredAt.toISOString(),
-        user_id: user.id ?? previousStargazer?.user_id ?? null,
-        user_type: user.type ?? previousStargazer?.user_type ?? null,
-        html_url: user.html_url ?? previousStargazer?.html_url ?? `https://github.com/${login}`,
-        profile_fetched_at: profileFetchedAt,
+    while (true) {
+      if (page - scan.page === STARGAZER_PAGES_PER_RUN || Date.now() >= deadline) return unfinished();
+      let remainingProfileFetches = STARGAZER_PROFILE_FETCH_LIMIT;
+      const query = new URLSearchParams({ per_page: '100', page: String(page) });
+      const stargazers = await this.requestJson<GitHubStargazerLike[]>({
+        url: `${githubRepoApiUrl(repo, '/stargazers')}?${query.toString()}`,
+        token, accept: 'application/vnd.github.star+json',
       });
-
-      if (!previousStargazer) {
-        events.push(this.stargazerEvent({ repo, user, login, starredAt, target, source: 'github_stargazers_snapshot' }));
+      if (!Array.isArray(stargazers)) {
+        return unfinished();
       }
-    }
-    const current = [...new Map(currentStargazers.map(star => [star.key, star])).values()];
-    if (stargazers.length === 100) {
-      return { events, checkpoint: { ...checkpoint, stargazer_scan: { ...scan, page: scan.page + 1, current } }, status: 'more' };
+      for (const stargazer of stargazers) {
+        const user = stargazer.user ?? stargazer;
+        const login = user.login;
+        if (!login) continue;
+
+        const key = githubUserIdentityKey({ userId: user.id, login });
+        const starredAtIso = toIsoOrUndefined(stargazer.starred_at) ?? now.toISOString();
+        const starredAt = new Date(starredAtIso);
+        if (Number.isNaN(starredAt.getTime())) continue;
+
+        const previousStargazer = previousByKey.get(key);
+        const shouldRefreshProfile = this.shouldRefreshStargazerProfile(previousStargazer, now);
+        const profileFetchedAt = shouldRefreshProfile && remainingProfileFetches > 0
+          ? await this.enqueueStargazerProfileEvent({
+              events,
+              login,
+              token,
+              previousFetchedAt: previousStargazer?.profile_fetched_at ?? null,
+              fetchedAt: now,
+            })
+          : (previousStargazer?.profile_fetched_at ?? null);
+        if (shouldRefreshProfile && remainingProfileFetches > 0) remainingProfileFetches -= 1;
+
+        currentStargazers.push({
+          key,
+          login,
+          starred_at: starredAt.toISOString(),
+          user_id: user.id ?? previousStargazer?.user_id ?? null,
+          user_type: user.type ?? previousStargazer?.user_type ?? null,
+          html_url: user.html_url ?? previousStargazer?.html_url ?? `https://github.com/${login}`,
+          profile_fetched_at: profileFetchedAt,
+        });
+
+        if (!previousStargazer) {
+          events.push(this.stargazerEvent({ repo, user, login, starredAt, target, source: 'github_stargazers_snapshot' }));
+        }
+      }
+      current = [...new Map(currentStargazers.map(star => [star.key, star])).values()];
+      if (stargazers.length < 100) break;
+      page += 1;
     }
 
     const currentKeys = new Set(currentStargazers.map((stargazer) => stargazer.key));
@@ -1801,10 +1841,22 @@ export default class GitHubConnector extends ConnectorRuntime {
     events: EventEnvelope[];
     login: string;
     token: string | null;
-    fallback: GitHubStargazerLike['user'] | GitHubStargazerLike;
+    previousFetchedAt: string | null;
     fetchedAt: Date;
-  }): Promise<string> {
-    const profile = await this.fetchUserProfile(params.login, params.token, params.fallback);
+  }): Promise<string | null> {
+    let profile: GitHubUserProfile;
+    try {
+      profile = await this.requestJson<GitHubUserProfile>({
+        url: `https://api.github.com/users/${encodeGitHubPathSegment(params.login, 'user login')}`,
+        token: params.token,
+      });
+    } catch (error) {
+      // Keep the stored profile. A failure is retried on the next sync; a
+      // profile that does not exist waits for the normal refresh.
+      return error instanceof HttpStatusError && error.status === 404
+        ? params.fetchedAt.toISOString()
+        : params.previousFetchedAt;
+    }
     const profileUrl = profile.html_url ?? `https://github.com/${params.login}`;
     const occurredAt = new Date(
       toIsoOrUndefined(profile.updated_at) ?? params.fetchedAt.toISOString()
@@ -1853,28 +1905,6 @@ export default class GitHubConnector extends ConnectorRuntime {
     });
 
     return params.fetchedAt.toISOString();
-  }
-
-  private async fetchUserProfile(
-    login: string,
-    token: string | null,
-    fallback: GitHubStargazerLike['user'] | GitHubStargazerLike
-  ): Promise<GitHubUserProfile> {
-    try {
-      return await this.requestJson<GitHubUserProfile>({
-        url: `https://api.github.com/users/${encodeGitHubPathSegment(login, 'user login')}`,
-        token,
-      });
-    } catch {
-      return {
-        id: fallback?.id,
-        login,
-        html_url: fallback?.html_url ?? `https://github.com/${login}`,
-        avatar_url: fallback?.avatar_url,
-        type: fallback?.type,
-        site_admin: fallback?.site_admin,
-      };
-    }
   }
 
   private async fetchRepository(

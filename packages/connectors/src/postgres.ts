@@ -94,7 +94,7 @@ const configSchema = {
     cursor_column: {
       type: 'string',
       description:
-        'A monotonically non-decreasing, NOT NULL result column (e.g. created_at, id) used as the incremental watermark.',
+        'A monotonically non-decreasing, NOT NULL result column (e.g. created_at, id) used as the incremental watermark. It also dates each row when it is a date; with an id cursor, map occurred_at to a date column.',
     },
     mapping: {
       type: 'object',
@@ -780,7 +780,11 @@ export default class PostgresConnector extends ConnectorRuntime {
     const pick = (key: string | undefined, fallbackCol: string): unknown =>
       key ? row[key] : row[fallbackCol];
 
-    const occurredRaw = m.occurred_at ? row[m.occurred_at] : (row.occurred_at ?? row[cursorCol]);
+    // A cursor can be a row id, which parses as a date in 1970 or the year 5000.
+    // bigint and numeric ids arrive as strings of digits.
+    const cursor = row[cursorCol];
+    const cursorDate = cursor instanceof Date || Number.isNaN(Number(cursor)) ? cursor : undefined;
+    const occurredRaw = m.occurred_at ? row[m.occurred_at] : (row.occurred_at ?? cursorDate);
     const titleRaw = pick(m.title, 'title');
     const authorRaw = pick(m.author_name, 'author_name');
     const sourceRaw = pick(m.source_url, 'source_url');

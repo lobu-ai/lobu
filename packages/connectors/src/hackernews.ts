@@ -742,25 +742,23 @@ export default class HackerNewsConnector extends ConnectorRuntime {
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.CONTENT_FETCH_TIMEOUT);
-    let response: Response;
     try {
-      response = await this.bestEffortHttp.raw(url, {
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; HNBot/1.0)',
-          Accept: 'text/html,application/xhtml+xml',
-        },
-      });
-    } catch (error) {
-      // The site answered with a transient status: no article, egress is fine.
-      if (error instanceof HttpStatusError) return { ok: false, network: false };
-      // Timeout/abort/DNS/connection refused — a genuine egress failure.
-      return { ok: false, network: true };
-    } finally {
-      clearTimeout(timeoutId);
-    }
+      let response: Response;
+      try {
+        response = await this.bestEffortHttp.raw(url, {
+          signal: controller.signal,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; HNBot/1.0)',
+            Accept: 'text/html,application/xhtml+xml',
+          },
+        });
+      } catch (error) {
+        // The site answered with a transient status: no article, egress is fine.
+        if (error instanceof HttpStatusError) return { ok: false, network: false };
+        // Timeout/abort/DNS/connection refused — a genuine egress failure.
+        return { ok: false, network: true };
+      }
 
-    try {
       if (!response.ok) return { ok: false, network: false };
 
       const contentType = response.headers.get('content-type') ?? '';
@@ -806,6 +804,9 @@ export default class HackerNewsConnector extends ConnectorRuntime {
       // A body-read/parse error after a successful response isn't an egress
       // outage — treat as a skip, not a network failure.
       return { ok: false, network: false };
+    } finally {
+      // Only now: the timeout must also end a body that never finishes.
+      clearTimeout(timeoutId);
     }
   }
 }

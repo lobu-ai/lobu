@@ -64,15 +64,16 @@ export function fakeClient<T extends { raw: (url: string, init?: RequestInit) =>
 
 /**
  * The SDK `HttpClient` surface built over one `raw` transport, mirroring
- * connector-sdk/src/http-client.ts minus retries: `raw` hands back any status,
- * every other method throws HttpStatusError on a non-2xx. Tests that fake a
- * connector's client pass their own `raw` so the connector's `request`/`json`
- * paths see the same status handling the SDK gives them.
+ * connector-sdk/src/http-client.ts minus retries: `raw` hands back a status
+ * except a transient one (408, 429, 5xx), every other method throws
+ * HttpStatusError on a non-2xx. Tests that fake a connector's client pass their
+ * own `raw` so the connector sees the same status handling the SDK gives it.
  */
-export function httpClientFromRaw(raw: RawFetch, errorPrefix = 'HTTP') {
-  const request = async (url: string, init?: RequestInit) => {
-    const response = await raw(url, init);
-    if (response.ok) return response;
+export function httpClientFromRaw(send: RawFetch, errorPrefix = 'HTTP') {
+  const attempt = async (url: string, init: RequestInit | undefined, throwOnAnyError: boolean) => {
+    const response = await send(url, init);
+    const transient = response.status === 408 || response.status === 429 || response.status >= 500;
+    if (response.ok || (!transient && !throwOnAnyError)) return response;
     throw new HttpStatusError({
       prefix: errorPrefix,
       method: (init?.method ?? 'GET').toUpperCase(),
@@ -82,6 +83,8 @@ export function httpClientFromRaw(raw: RawFetch, errorPrefix = 'HTTP') {
       bodyText: await response.text(),
     });
   };
+  const raw: RawFetch = (url, init) => attempt(url, init, false);
+  const request: RawFetch = (url, init) => attempt(url, init, true);
   const json = async (url: string, init?: RequestInit) => (await request(url, init)).json();
   return {
     raw,
@@ -133,6 +136,7 @@ export function connectorSdkMock() {
       };
       url: string;
       parseResponse: (url: string, json: unknown) => unknown[];
+      checkAuth?: (currentUrl: string) => boolean;
       config?: {
         maxScrolls?: number;
         interceptPatterns?: Array<string | { regex: string; flags?: string }>;
@@ -152,6 +156,12 @@ export function connectorSdkMock() {
         network_intercept: true,
         url: opts.url,
       });
+      const landedUrl = observation?.current_url;
+      if (typeof landedUrl === 'string' && opts.checkAuth?.(landedUrl) === false) {
+        throw Object.assign(new Error('extensionNetworkSync: auth check failed'), {
+          code: 'AUTH_MISSING',
+        });
+      }
       // The extension buffers only responses whose URL matches a regex
       // intercept pattern; responses without a URL stand for matched ones.
       const regexes = (opts.config?.interceptPatterns ?? []).flatMap((p) =>
@@ -177,8 +187,7 @@ export function connectorSdkMock() {
           ),
         );
       }
-      // This stub models response parsing and custom pagination only. It does not
-      // model the real SDK's checkAuth or responseTimeoutMs semantics.
+      // This stub does not model the real SDK's responseTimeoutMs semantics.
       if (opts.triggerNextPage) {
         const tabId = Number(observation?.tab_id ?? 1);
         for (let page = 0; page < (opts.config?.maxScrolls ?? 0); page++) {

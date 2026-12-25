@@ -9,6 +9,7 @@ import {
 
 const BASE = 'https://gmail.googleapis.com/gmail/v1/users/me';
 const REQUEST_BUDGET = 20;
+const HISTORY_PAGE_SIZE = 100;
 
 export interface GmailReferenceState {
   version: 1;
@@ -290,7 +291,7 @@ export async function syncGmailReferences(
       const params = new URLSearchParams({
         startHistoryId: state.history_id,
         historyTypes: 'messageAdded',
-        maxResults: '1',
+        maxResults: String(HISTORY_PAGE_SIZE),
         fields:
           'history(id,messagesAdded(message(id,threadId))),historyId,nextPageToken',
       });
@@ -321,9 +322,8 @@ export async function syncGmailReferences(
       if (!Array.isArray(records))
         throw new Error('Gmail returned invalid history records');
       const token = pageToken(page.nextPageToken);
-      if (records.length > 1)
+      if (records.length > HISTORY_PAGE_SIZE)
         throw new Error('Gmail history exceeded its requested record budget');
-      const record = records[0];
       if (records.length === 0) {
         if (token) {
           const recent = nextTokens(
@@ -343,58 +343,64 @@ export async function syncGmailReferences(
         await commit([], next);
         return { status: 'complete', metadata: { items_found: found } };
       }
-      const recordId = historyId(record?.id);
-      if (
-        BigInt(recordId) <= BigInt(state.history_id) ||
-        BigInt(recordId) > BigInt(head)
-      )
-        throw new Error('Gmail returned an invalid history boundary');
-      if (state.partial && recordId !== state.partial.record_id)
-        return recover('history_anchor_missing');
-      const messages = additions(record);
-      const digest = Array.from(
-        new Uint8Array(
-          await crypto.subtle.digest(
-            'SHA-256',
-            new TextEncoder().encode(JSON.stringify(messages)),
-          ),
-        ),
-        (byte) => byte.toString(16).padStart(2, '0'),
-      ).join('');
-      if (
-        state.partial &&
-        (state.partial.digest !== digest ||
-          !messages.some(
-            (message) => message.id === state.partial?.after_message_id,
-          ))
-      )
-        return recover('history_anchor_changed');
-      const unread = state.partial
-        ? messages.filter(
-            (message) => message.id > state.partial!.after_message_id,
-          )
-        : messages;
-      const batch = unread.slice(0, maximum - inspected);
       const events: EventEnvelope[] = [];
-      for (const message of batch) {
-        events.push(messageReference(state, message));
-        inspected++;
+      const next = { ...state };
+      let consumed = 0;
+      for (const record of records) {
+        if (inspected >= maximum) break;
+        const recordId = historyId(record?.id);
+        if (
+          BigInt(recordId) <= BigInt(state.history_id) ||
+          BigInt(recordId) < BigInt(next.history_id) ||
+          BigInt(recordId) > BigInt(head)
+        )
+          throw new Error('Gmail returned an invalid history boundary');
+        // Only the first record can be the one a previous run left half read.
+        const partial = next.partial;
+        if (partial && recordId !== partial.record_id)
+          return recover('history_anchor_missing');
+        const messages = additions(record);
+        const digest = Array.from(
+          new Uint8Array(
+            await crypto.subtle.digest(
+              'SHA-256',
+              new TextEncoder().encode(JSON.stringify(messages)),
+            ),
+          ),
+          (byte) => byte.toString(16).padStart(2, '0'),
+        ).join('');
+        if (
+          partial &&
+          (partial.digest !== digest ||
+            !messages.some((message) => message.id === partial.after_message_id))
+        )
+          return recover('history_anchor_changed');
+        const unread = partial
+          ? messages.filter((message) => message.id > partial.after_message_id)
+          : messages;
+        const batch = unread.slice(0, maximum - inspected);
+        for (const message of batch)
+          events.push(messageReference(state, message));
+        inspected += batch.length;
+        if (batch.length < unread.length) {
+          next.partial = {
+            record_id: recordId,
+            after_message_id: batch[batch.length - 1].id,
+            digest,
+          };
+          break;
+        }
+        next.history_id = recordId;
+        delete next.partial;
+        // The page token belongs to the boundary this record just moved.
+        delete next.history_page;
+        consumed++;
       }
       found += events.length;
-      const next = { ...state };
-      if (batch.length < unread.length) {
-        next.partial = {
-          record_id: recordId,
-          after_message_id: batch[batch.length - 1].id,
-          digest,
-        };
-      } else {
-        next.history_id = token ? recordId : head;
-        delete next.partial;
-        delete next.history_page;
-      }
+      const complete = consumed === records.length && !token;
+      if (complete) next.history_id = head;
       await commit(events, next);
-      if (!next.partial && !token)
+      if (complete)
         return { status: 'complete', metadata: { items_found: found } };
     }
     if (inspected >= maximum)
