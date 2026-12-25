@@ -107,13 +107,6 @@ export function createInteractionRoutes(
           return errorResponse(c, CHAT_SENDER_NOT_LINKED, 403);
         }
 
-        // A card without a usable run id can never be decided. Refuse it before
-        // posting; the worker treats a failed card as best-effort.
-        const runId = Number(body.runId);
-        if (interactionType === "tool_approval" && !(Number.isSafeInteger(runId) && runId > 0)) {
-          return errorResponse(c, "runId must be a positive integer", 400);
-        }
-
         logger.info(
           `Posting ${interactionType} for conversation ${conversationId}`
         );
@@ -162,7 +155,7 @@ export function createInteractionRoutes(
                 teamId,
                 connectionId,
                 platform || "unknown",
-                runId,
+                Number(body.runId),
                 typeof body.action === "string" ? body.action : "change",
                 (body.proposal ?? null) as Record<string, unknown> | null,
                 (body.current ?? null) as Record<string, unknown> | null,
@@ -185,14 +178,11 @@ export function createInteractionRoutes(
               // worker does) so the history endpoint can replay it. Routing-metadata
               // only; `events` is append-only for DELETE, and once the approval is
               // resolved the superseding event drops it from current_event_records.
-              // The run id comes from the request body, so the token's workspace
-              // bounds it; a card for a run elsewhere is posted but not stamped.
               await getDb()`
                 UPDATE events
                 SET metadata = coalesce(metadata, '{}'::jsonb)
                   || jsonb_build_object('conversationId', ${conversationId}::text)
-                WHERE run_id = ${runId}
-                  AND organization_id = ${worker.organizationId ?? null}
+                WHERE run_id = ${Number(body.runId)}
                   AND interaction_type = 'approval'
                   AND interaction_status = 'pending'
               `;
