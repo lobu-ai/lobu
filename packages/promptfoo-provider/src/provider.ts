@@ -403,7 +403,7 @@ export class LobuProvider {
         }
       }
 
-      return finalize();
+      return finalize({ error: "Stream closed before the turn completed" });
     } catch (err: unknown) {
       if (err instanceof Error && err.name === "AbortError") {
         return { text: "", latencyMs: Date.now() - start, error: "Timeout" };
