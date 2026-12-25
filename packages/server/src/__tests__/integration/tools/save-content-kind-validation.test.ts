@@ -6,11 +6,16 @@ import {
   readEventKindRegistry,
   resolveEventKindDefinition,
   type EventKindDefinition,
+  validateConnectorEventSemanticType,
   validateSaveContentSemanticType,
 } from '../../../utils/event-kind-validation';
 import { ensureMemberEntityType } from '../../../utils/member-entity-type';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createTestEntity, createTestOrganization } from '../../setup/test-fixtures';
+import {
+  createTestConnectorDefinition,
+  createTestEntity,
+  createTestOrganization,
+} from '../../setup/test-fixtures';
 
 describe('validateSaveContentSemanticType > entity-type kinds', () => {
   let org: Awaited<ReturnType<typeof createTestOrganization>>;
@@ -90,6 +95,28 @@ describe('validateSaveContentSemanticType > entity-type kinds', () => {
       [entity.id]
     );
     expect(result.valid).toBe(true);
+  });
+
+  it('validates connector items against the installed definition, not an archived one', async () => {
+    const install = (version: string, kind: string) =>
+      createTestConnectorDefinition({
+        key: 'test.reinstalled',
+        name: 'Reinstalled',
+        version,
+        organization_id: org.id,
+        feeds_schema: { items: { eventKinds: { [kind]: {} } } },
+      });
+    await install('1.0.0', 'old_kind');
+    await sql`
+      UPDATE connector_definitions SET status = 'archived'
+      WHERE organization_id = ${org.id} AND key = 'test.reinstalled'
+    `;
+    await install('2.0.0', 'new_kind');
+
+    const validate = (kind: string) =>
+      validateConnectorEventSemanticType(kind, {}, 'test.reinstalled', 'items', org.id);
+    expect((await validate('new_kind')).errors).toEqual([]);
+    expect((await validate('old_kind')).valid).toBe(false);
   });
 
   it('reports the metadata mismatch, not an unknown kind, when the linked type declares it', async () => {

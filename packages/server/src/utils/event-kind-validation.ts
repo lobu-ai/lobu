@@ -242,6 +242,7 @@ async function getConnectorEventKinds(
       FROM connector_definitions
       WHERE key = ${connectorKey}
         AND organization_id = ${orgId}
+        AND status = 'active'
       LIMIT 1
     `;
     if (rows.length > 0) {
