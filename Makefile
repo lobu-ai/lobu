@@ -357,18 +357,18 @@ pre-pr:
 	@# Typecheck resolves @lobu/* against built dist, not src. Without this a
 	@# stale core dist yields PHANTOM errors on any contract change (e.g. a new
 	@# field the dist predates) — the exact trap CI avoids by building first.
-	@make build-packages
+	@# No later step reads the server bundle or the Owletto apps, so skip them.
+	@node scripts/build-packages.mjs --skip-applications
 	@# The same two scripts .husky/pre-commit runs. The root tsconfig is the
 	@# only one that typechecks packages/core with noUncheckedIndexedAccess, so
 	@# without it "pre-pr clean" still failed the commit hook. Both take ~2s.
 	@echo "🔎 [2/6] Root typecheck + biome check (same scripts as the commit hook)..."
 	@bun run typecheck
 	@bun run check
-	@echo "🔎 [3/6] Strict typecheck (per-package)..."
-	@for pkg in server connector-worker connector-sdk device-connectors plugin-api plugin-host plugin-toolkit plugin-memory plugin-conversations plugin-media plugin-mcp embeddings views cli; do \
-		echo "   typecheck packages/$$pkg..."; \
-		( cd "packages/$$pkg" && bunx tsc --noEmit ) || exit $$?; \
-	done
+	@# The other packages that the root tsconfig excludes ran their own `tsc` as
+	@# their build in step 1. The server's build is a bundle, so check it here.
+	@echo "🔎 [3/6] Server typecheck..."
+	@cd packages/server && bunx tsc --noEmit
 	@echo "🔎 [4/6] Dead-code gate (knip --include files)..."
 	@bun run knip --include files
 	@echo "🔎 [5/6] Exposed surface naming (Automation is canonical)..."
