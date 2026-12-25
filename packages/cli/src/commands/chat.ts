@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import chalk from "chalk";
 import { LOBU_CONFIG_DIR } from "../internal/context.js";
 import {
@@ -458,6 +459,74 @@ function resolveIdleTimeoutMs(): number {
     : DEFAULT_IDLE_TIMEOUT_MS;
 }
 
+// Delay before a dropped event stream is reopened, doubled up to the maximum
+// until the agent is heard from again.
+const RECONNECT_MIN_MS = 250;
+const RECONNECT_MAX_MS = 5_000;
+
+interface SseFrame {
+  event: string;
+  /** The gateway's resume cursor, echoed back as `Last-Event-ID`. */
+  id: string;
+  data: string;
+}
+
+/**
+ * Whole frames only: the gateway writes `id:` last, so an event cut off before
+ * its blank line is left for the next connection to replay.
+ */
+async function* readFrames(
+  body: ReadableStream<Uint8Array>,
+  wait: <T>(operation: Promise<T>) => Promise<T>
+): AsyncGenerator<SseFrame> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let frame: SseFrame = { event: "", id: "", data: "" };
+  try {
+    while (true) {
+      const { done, value } = await wait(reader.read());
+      if (done) return;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.startsWith("event: ")) frame.event = line.slice(7).trim();
+        else if (line.startsWith("id: ")) frame.id = line.slice(4).trim();
+        else if (line.startsWith("data: ")) frame.data = line.slice(6);
+        else if (line === "") {
+          if (frame.event) yield frame;
+          frame = { event: "", id: "", data: "" };
+        }
+      }
+    }
+  } finally {
+    // Release the connection now; otherwise it stays open until GC.
+    await reader.cancel().catch(() => undefined);
+  }
+}
+
+/**
+ * What is still to print when a turn completes after a reconnect. `printed` is
+ * what the terminal already shows and `held` the text received since, which
+ * may miss a part or, when the turn ran again, start over. `finalText` is the
+ * whole answer, but without anything the agent said before its last tool call.
+ */
+function unprintedReply(
+  printed: string,
+  held: string,
+  finalText: string
+): string {
+  const missingFrom = (shown: string) => {
+    let overlap = Math.min(shown.length, finalText.length);
+    while (!shown.endsWith(finalText.slice(0, overlap))) overlap -= 1;
+    return finalText.slice(overlap);
+  };
+  return finalText.includes(held)
+    ? missingFrom(printed)
+    : held + missingFrom(printed + held);
+}
+
 async function streamResponse(
   sseUrl: string,
   token: string,
@@ -473,9 +542,9 @@ async function streamResponse(
   // terminal event. Only substantive events postpone it.
   //
   // Correspondingly generous: a single `os.shell` call may legitimately run
-  // 150s with nothing to report, and an agent can chain several. A dead
-  // TRANSPORT does not need this timer at all — the socket dropping rejects
-  // `reader.read()` and surfaces immediately.
+  // 150s with nothing to report, and an agent can chain several. A dropped
+  // connection is reopened within the same allowance, so it also bounds the
+  // wait for a gateway that never comes back.
   const IDLE_TIMEOUT_MS = resolveIdleTimeoutMs();
 
   let idleTimedOut = false;
@@ -494,10 +563,13 @@ async function streamResponse(
   // rendering output or waiting for a human at an approval prompt, aborting a
   // perfectly healthy turn.
   let idleBudgetMs = IDLE_TIMEOUT_MS;
+  let retryDelayMs = RECONNECT_MIN_MS;
 
   /** A `ping` is the connection talking, not the agent; it refills nothing. */
   const noteAgentActivity = (event: string) => {
-    if (event !== "ping") idleBudgetMs = IDLE_TIMEOUT_MS;
+    if (event === "ping") return;
+    idleBudgetMs = IDLE_TIMEOUT_MS;
+    retryDelayMs = RECONNECT_MIN_MS;
   };
 
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -521,159 +593,198 @@ async function streamResponse(
     }
   };
 
-  // Tracked across try/finally so we can cancel the body stream on early
-  // `return` paths (complete / error / ephemeral). Without this, the reader
-  // holds the lock and the SSE connection stays open until GC.
-  let readerForCleanup: { cancel(reason?: unknown): Promise<void> } | undefined;
+  let connections = 0;
+  /** Whether the latest of them is still open. */
+  let live = false;
+  let refusedStatus: number | undefined;
+  let lastEventId: string | undefined;
+  // Replicas can deliver slightly out of cursor order, so a resume may repeat
+  // an event. A repeat is neither printed nor counted as agent activity.
+  const handled = new Set<string>();
+  // Events without a cursor (an older gateway) leave no point to resume from.
+  let resumable = true;
+
+  /** The turn's events, across as many connections as they take. */
+  async function* receive(): AsyncGenerator<SseFrame> {
+    while (true) {
+      try {
+        const res = await waitForStream(
+          fetch(sseUrl, {
+            headers: agentApiHeaders(
+              token,
+              options.org,
+              lastEventId ? { "Last-Event-ID": lastEventId } : undefined
+            ),
+            signal: controller.signal,
+          })
+        );
+        if (res.ok && res.body) {
+          connections += 1;
+          live = true;
+          yield* readFrames(res.body, waitForStream);
+        } else if (connections === 0) {
+          console.error(
+            chalk.red(`\n  SSE connection failed (${res.status})\n`)
+          );
+          process.exit(1);
+        } else {
+          await res.body?.cancel();
+          if (![502, 503, 504].includes(res.status)) {
+            refusedStatus = res.status;
+            return;
+          }
+        }
+      } catch (error) {
+        if (connections === 0 || controller.signal.aborted) throw error;
+      }
+      live = false;
+      if (!resumable) return;
+      await waitForStream(
+        sleep(retryDelayMs, undefined, { signal: controller.signal })
+      );
+      retryDelayMs = Math.min(retryDelayMs * 2, RECONNECT_MAX_MS);
+    }
+  }
+
+  let outputText = "";
+  // Text received after a reconnect may follow a gap, so it is not printed
+  // until the terminal event shows what is missing.
+  let heldText = "";
+  const releaseHeldText = () => writeStdout(heldText);
+  const failStream = async (message: string) => {
+    await releaseHeldText();
+    await writeStderr(chalk.red(`\n  ${message}\n`));
+    process.exitCode = 1;
+  };
+  const closedMessage =
+    "Stream closed before the agent finished. The turn may still be running server-side.";
 
   try {
-    const res = await waitForStream(
-      fetch(sseUrl, {
-        headers: agentApiHeaders(token, options.org),
-        signal: controller.signal,
-      })
-    );
-
-    if (!res.ok || !res.body) {
-      console.error(chalk.red(`\n  SSE connection failed (${res.status})\n`));
-      process.exit(1);
-    }
-
-    const reader = res.body.getReader();
-    readerForCleanup = reader;
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let currentEvent = "";
     let sawFileUploadedEvent = false;
     let sawSandboxLink = false;
-    let outputText = "";
 
-    while (true) {
-      const { done, value } = await waitForStream(reader.read());
-      if (done) {
-        await writeStderr(
-          chalk.red(
-            "\n  Stream closed before the agent finished. The turn may still be running server-side.\n"
-          )
+    for await (const frame of receive()) {
+      const currentEvent = frame.event;
+      const data = parseJSON(frame.data);
+      if (!data) continue;
+      const transportEvent =
+        currentEvent === "connected" || currentEvent === "ping";
+      const interactionEvent = [
+        "tool-approval",
+        "question",
+        "link-button",
+        "suggestion",
+      ].includes(currentEvent);
+      const matches = interactionEvent
+        ? data.turnMessageId === options.expectedMessageId
+        : data.messageId === options.expectedMessageId ||
+          ((currentEvent === "complete" ||
+            currentEvent === "error" ||
+            currentEvent === "ephemeral") &&
+            Array.isArray(data.processedMessageIds) &&
+            data.processedMessageIds.includes(options.expectedMessageId));
+      if (frame.id) {
+        const key = `${frame.id} ${frame.event} ${frame.data}`;
+        if (handled.has(key)) continue;
+        handled.add(key);
+        lastEventId = frame.id;
+      } else if (!transportEvent) {
+        resumable = false;
+      }
+      if (!transportEvent && !matches) continue;
+      if (currentEvent === "connected" && connections > 1) continue;
+      if (matches) noteAgentActivity(currentEvent);
+
+      if (options.json) {
+        await writeStdout(
+          `${JSON.stringify({ event: currentEvent, ...data })}\n`
         );
-        process.exitCode = 1;
-        return;
+        if (
+          currentEvent === "complete" ||
+          currentEvent === "error" ||
+          currentEvent === "ephemeral"
+        ) {
+          if (currentEvent === "error") process.exitCode = 1;
+          controller.abort();
+          return;
+        }
+        continue;
       }
 
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-
-      for (const line of lines) {
-        if (line.startsWith("event: ")) {
-          currentEvent = line.slice(7).trim();
-        } else if (line.startsWith("data: ") && currentEvent) {
-          const data = parseJSON(line.slice(6));
-          if (!data) continue;
-          const transportEvent =
-            currentEvent === "connected" || currentEvent === "ping";
-          const interactionEvent = [
-            "tool-approval",
-            "question",
-            "link-button",
-            "suggestion",
-          ].includes(currentEvent);
-          const matches = interactionEvent
-            ? data.turnMessageId === options.expectedMessageId
-            : data.messageId === options.expectedMessageId ||
-              ((currentEvent === "complete" ||
-                currentEvent === "error" ||
-                currentEvent === "ephemeral") &&
-                Array.isArray(data.processedMessageIds) &&
-                data.processedMessageIds.includes(options.expectedMessageId));
-          if (!transportEvent && !matches) {
-            currentEvent = "";
-            continue;
-          }
-          if (matches) noteAgentActivity(currentEvent);
-
-          if (options.json) {
-            await writeStdout(
-              `${JSON.stringify({ event: currentEvent, ...data })}\n`
-            );
-            if (
-              currentEvent === "complete" ||
-              currentEvent === "error" ||
-              currentEvent === "ephemeral"
-            ) {
-              if (currentEvent === "error") process.exitCode = 1;
-              controller.abort();
-              return;
+      switch (currentEvent) {
+        case "output":
+          if (typeof data.content === "string") {
+            if (data.content.includes("sandbox:/")) {
+              sawSandboxLink = true;
             }
-            currentEvent = "";
-            continue;
+            if (connections > 1) {
+              heldText += data.content;
+            } else {
+              outputText += data.content;
+              await writeStdout(data.content);
+            }
           }
-
-          switch (currentEvent) {
-            case "output":
-              if (typeof data.content === "string") {
-                if (data.content.includes("sandbox:/")) {
-                  sawSandboxLink = true;
-                }
-                outputText += data.content;
-                await writeStdout(data.content);
-              }
-              break;
-            case "ephemeral":
-              if (typeof data.content === "string") {
-                await writeStderr(`\n${renderMarkdown(data.content)}\n`);
-              }
-              controller.abort();
-              return;
-            case "tool-approval":
-            case "link-button":
-            case "question":
-            case "suggestion":
-            case "file-uploaded":
-              if (currentEvent === "file-uploaded") {
-                sawFileUploadedEvent = true;
-              }
-              await writeStderr(
-                `${JSON.stringify({ event: currentEvent, ...data })}\n`
-              );
-              break;
-            case "complete":
-              // Batch members may have no matching deltas. The terminal reply
-              // is authoritative and also repairs a missed suffix on reconnect.
-              if (
-                typeof data.finalText === "string" &&
-                data.finalText.startsWith(outputText)
-              ) {
-                await writeStdout(data.finalText.slice(outputText.length));
-              }
-              await writeStdout("\n");
-              if (sawSandboxLink && !sawFileUploadedEvent) {
-                await writeStderr(
-                  chalk.red(
-                    "\n  Warning: assistant output contained a sandbox/local file link, but no file-uploaded event was emitted. Treat this as a failed file-delivery attempt.\n"
-                  )
-                );
-              }
-              controller.abort();
-              return;
-            case "error":
-              await writeStdout("\n");
-              await writeStderr(
-                chalk.red(`\n  Agent error: ${String(data.error)}\n`)
-              );
-              // Surface the failure to the shell — a script wrapping `lobu chat`
-              // must not see exit 0 when the agent run errored.
-              process.exitCode = 1;
-              controller.abort();
-              return;
+          break;
+        case "ephemeral":
+          await releaseHeldText();
+          if (typeof data.content === "string") {
+            await writeStderr(`\n${renderMarkdown(data.content)}\n`);
           }
-
-          currentEvent = "";
-        } else if (line === "") {
-          currentEvent = "";
-        }
+          controller.abort();
+          return;
+        case "tool-approval":
+        case "link-button":
+        case "question":
+        case "suggestion":
+        case "file-uploaded":
+          if (currentEvent === "file-uploaded") {
+            sawFileUploadedEvent = true;
+          }
+          await writeStderr(
+            `${JSON.stringify({ event: currentEvent, ...data })}\n`
+          );
+          break;
+        case "complete":
+          // Batch members may have no matching deltas. The terminal reply
+          // is authoritative and also repairs a missed suffix on reconnect.
+          if (connections > 1) {
+            const finalText =
+              typeof data.finalText === "string" ? data.finalText : "";
+            await writeStdout(unprintedReply(outputText, heldText, finalText));
+          } else if (
+            typeof data.finalText === "string" &&
+            data.finalText.startsWith(outputText)
+          ) {
+            await writeStdout(data.finalText.slice(outputText.length));
+          }
+          await writeStdout("\n");
+          if (sawSandboxLink && !sawFileUploadedEvent) {
+            await writeStderr(
+              chalk.red(
+                "\n  Warning: assistant output contained a sandbox/local file link, but no file-uploaded event was emitted. Treat this as a failed file-delivery attempt.\n"
+              )
+            );
+          }
+          controller.abort();
+          return;
+        case "error":
+          await releaseHeldText();
+          await writeStdout("\n");
+          await writeStderr(
+            chalk.red(`\n  Agent error: ${String(data.error)}\n`)
+          );
+          // Surface the failure to the shell — a script wrapping `lobu chat`
+          // must not see exit 0 when the agent run errored.
+          process.exitCode = 1;
+          controller.abort();
+          return;
       }
     }
+    await failStream(
+      refusedStatus === undefined
+        ? closedMessage
+        : `SSE connection failed (${refusedStatus})`
+    );
   } catch (err: unknown) {
     if (err instanceof Error && err.name === "AbortError") {
       // Every terminal event (complete / error / ephemeral) aborts deliberately
@@ -684,22 +795,14 @@ async function streamResponse(
         IDLE_TIMEOUT_MS % 1000 === 0
           ? `${IDLE_TIMEOUT_MS / 1000}s`
           : `${IDLE_TIMEOUT_MS}ms`;
-      await writeStderr(
-        chalk.red(
-          `\n  Stream timed out: no data from the agent for ${timeoutLabel}. The turn may still be running server-side.\n`
-        )
+      await failStream(
+        connections > 0 && !live
+          ? closedMessage
+          : `Stream timed out: no data from the agent for ${timeoutLabel}. The turn may still be running server-side.`
       );
-      process.exitCode = 1;
       return;
     }
     throw err;
-  } finally {
-    clearIdleTimer();
-    if (readerForCleanup) {
-      // Cancel the body stream so the underlying connection is released
-      // immediately on early return — otherwise the lock stays held until GC.
-      await readerForCleanup.cancel().catch(() => undefined);
-    }
   }
 }
 
