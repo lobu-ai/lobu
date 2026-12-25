@@ -61,14 +61,6 @@ function makeQueue(): IMessageQueue {
     createQueue: mock(async () => {}),
     send: mock(async () => "job-1"),
     work: mock(async () => {}),
-    pauseWorker: mock(async () => {}),
-    resumeWorker: mock(async () => {}),
-    getQueueStats: mock(async () => ({
-      waiting: 0,
-      active: 0,
-      completed: 0,
-      failed: 0,
-    })),
     isHealthy: mock(() => true),
   } as unknown as IMessageQueue;
 }

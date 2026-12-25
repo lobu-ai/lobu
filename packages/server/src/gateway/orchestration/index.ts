@@ -79,8 +79,4 @@ export class Orchestrator {
       logger.error("❌ Error stopping orchestrator:", error);
     }
   }
-
-  async getQueueStats() {
-    return this.queueConsumer.getQueueStats();
-  }
 }

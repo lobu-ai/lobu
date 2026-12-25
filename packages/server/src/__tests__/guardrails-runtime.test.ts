@@ -476,14 +476,6 @@ describe('MessageConsumer — wired input guardrail', () => {
         return 'job-id';
       },
       work: async () => {},
-      pauseWorker: async () => {},
-      resumeWorker: async () => {},
-      getQueueStats: async () => ({
-        waiting: 0,
-        active: 0,
-        completed: 0,
-        failed: 0,
-      }),
       isHealthy: () => true,
     };
 
@@ -554,14 +546,6 @@ describe('MessageConsumer — wired input guardrail', () => {
         return 'job-id';
       },
       work: async () => {},
-      pauseWorker: async () => {},
-      resumeWorker: async () => {},
-      getQueueStats: async () => ({
-        waiting: 0,
-        active: 0,
-        completed: 0,
-        failed: 0,
-      }),
       isHealthy: () => true,
     };
     const fakeDeployments = {} as unknown as DeploymentManager;
@@ -623,14 +607,6 @@ describe('MessageConsumer — wired input guardrail', () => {
         return 'job-id';
       },
       work: async () => {},
-      pauseWorker: async () => {},
-      resumeWorker: async () => {},
-      getQueueStats: async () => ({
-        waiting: 0,
-        active: 0,
-        completed: 0,
-        failed: 0,
-      }),
       isHealthy: () => true,
     };
     const fakeDeployments = {

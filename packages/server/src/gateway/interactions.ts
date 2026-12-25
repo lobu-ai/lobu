@@ -147,21 +147,6 @@ export interface PostedDurableApproval extends PostedInteraction {
  * User clicks → platform converts to regular message → normal queue.
  */
 export class InteractionService extends EventEmitter {
-  private beforeCreateHook?: (
-    userId: string,
-    conversationId: string
-  ) => Promise<void>;
-
-  /**
-   * Set a hook to run before creating interactions.
-   * Used by platforms to stop streams before interaction messages appear.
-   */
-  setBeforeCreateHook(
-    hook: (userId: string, conversationId: string) => Promise<void>
-  ): void {
-    this.beforeCreateHook = hook;
-  }
-
   /**
    * Post a question with button options (non-blocking, fire-and-forget).
    * Emits "question:created" for platform renderers.
@@ -179,9 +164,6 @@ export class InteractionService extends EventEmitter {
     turnMessageId?: string
   ): Promise<PostedQuestion> {
     assertRoutableInteraction(connectionId, platform, "question");
-    if (this.beforeCreateHook) {
-      await this.beforeCreateHook(userId, conversationId);
-    }
 
     const posted: PostedQuestion = {
       id: `q_${randomUUID()}`,
@@ -227,9 +209,6 @@ export class InteractionService extends EventEmitter {
     turnMessageId?: string
   ): Promise<PostedSuggestion> {
     assertRoutableInteraction(connectionId, platform, "suggestion");
-    if (this.beforeCreateHook) {
-      await this.beforeCreateHook(userId, conversationId);
-    }
 
     const posted: PostedSuggestion = {
       // Short id, deliberately: chat button action ids embed it as
@@ -283,9 +262,6 @@ export class InteractionService extends EventEmitter {
     turnMessageId?: string
   ): Promise<PostedDurableApproval> {
     assertRoutableInteraction(connectionId, platform, "approval card");
-    if (this.beforeCreateHook) {
-      await this.beforeCreateHook(userId, conversationId);
-    }
 
     const posted: PostedDurableApproval = {
       id: `appr_${randomUUID()}`,
@@ -334,9 +310,6 @@ export class InteractionService extends EventEmitter {
   ): Promise<PostedLinkButton> {
     assertRoutableInteraction(connectionId, platform, "link button");
     assertSafeLinkButtonUrl(url);
-    if (this.beforeCreateHook) {
-      await this.beforeCreateHook(userId, conversationId);
-    }
 
     const posted: PostedLinkButton = {
       id: `lb_${randomUUID()}`,

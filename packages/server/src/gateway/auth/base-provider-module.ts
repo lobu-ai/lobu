@@ -1,4 +1,4 @@
-import { createLogger, type SdkCompat } from "@lobu/core";
+import type { SdkCompat } from "@lobu/core";
 import { Hono } from "hono";
 import { resolveOrgId } from "../../lobu/stores/org-context.js";
 import { readOrgSharedProviderApiKey } from "../../lobu/stores/provider-secrets.js";
@@ -13,8 +13,6 @@ import {
 import { resolveUrlInvariant } from "./inference-invariant.js";
 import { resolveEnv } from "./mcp/string-substitution.js";
 import type { AuthProfilesManager } from "./settings/auth-profiles-manager.js";
-
-const logger = createLogger("base-provider-module");
 
 /** Whether two base URLs name the same upstream, ignoring trailing slashes. */
 export function sameProviderDiscoveryUpstream(a: string, b: string): boolean {
@@ -90,7 +88,6 @@ interface BaseProviderConfig {
  * Subclasses provide a config object and optionally override:
  * - `setupRoutes(app)` to add provider-specific routes
  * - `listModels()` for the provider's live model listing
- * - `buildEnvVars()` for custom env var injection
  * - `hasSystemKey()` / `injectSystemKeyFallback()` for multi-env-var logic
  */
 export abstract class BaseProviderModule
@@ -196,7 +193,7 @@ export abstract class BaseProviderModule
       context
     );
     if (hasProfile) return true;
-    // Mirror the resolution chain in `buildEnvVars`: when no per-user auth
+    // Mirror the resolution chain in `resolveCredential`: when no per-user auth
     // profile exists, the org's inference-provider row key (written by
     // `lobu apply` / the console; row-unique vault name) is a valid credential
     // too. Without this, `lobu apply`-provisioned providers report no
@@ -276,9 +273,7 @@ export abstract class BaseProviderModule
    *
    * Returns the credential, which tier produced it, and its kind (a profile's
    * non-api-key sign-in is `oauth`), so callers can keep their tier-specific
-   * logging and present it upstream correctly. `buildEnvVars` omits the system-env tier (the
-   * worker resolves that via `injectSystemKeyFallback`); `getCredential`
-   * includes it.
+   * logging and present it upstream correctly.
    */
   protected async resolveCredential(
     agentId: string,
@@ -346,28 +341,6 @@ export abstract class BaseProviderModule
     }
 
     return null;
-  }
-
-  async buildEnvVars(
-    agentId: string,
-    envVars: Record<string, string>,
-    context?: ProviderCredentialContext
-  ): Promise<Record<string, string>> {
-    const credVar = this.providerConfig.credentialEnvVarName;
-    if (!envVars[credVar]) {
-      const resolved = await this.resolveCredential(agentId, context, {
-        includeSystemEnv: false,
-      });
-      if (resolved) {
-        logger.info(
-          resolved.source === "org"
-            ? `Injecting ${credVar} for agent ${agentId} (${this.providerId}) from org-shared secret`
-            : `Injecting ${credVar} for agent ${agentId} (${this.providerId})`
-        );
-        envVars[credVar] = resolved.credential;
-      }
-    }
-    return envVars;
   }
 
   async resolveModelListingCredential(

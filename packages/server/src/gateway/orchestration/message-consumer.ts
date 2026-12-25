@@ -50,7 +50,6 @@ const logger = createLogger("orchestrator");
 export class MessageConsumer {
   private queue: IMessageQueue;
   private deploymentManager: DeploymentManager;
-  private isRunning = false;
   private agentSettingsStore?: AgentSettingsStore;
   private agentTurnMcp?: AgentTurnDeps["mcp"];
   private agentTurnArtifacts?: AgentTurnDeps["artifacts"];
@@ -96,7 +95,6 @@ export class MessageConsumer {
   async start(): Promise<void> {
     try {
       await this.queue.start();
-      this.isRunning = true;
 
       // Create the messages queue if it doesn't exist
       await this.queue.createQueue("messages");
@@ -122,7 +120,6 @@ export class MessageConsumer {
   }
 
   async stop(): Promise<void> {
-    this.isRunning = false;
     await this.queue.stop();
   }
 
@@ -341,23 +338,21 @@ export class MessageConsumer {
       // The trip is captured here but DELIVERED below (outside the fail-open
       // try-catch) so a delivery failure can't be swallowed into dispatch.
       let inputTrip: { reason: string; guardrail: string } | null = null;
-      if (data.organizationId && data.agentId) {
-        try {
-          inputTrip = await evaluateLoopPolicy({
-            organizationId: data.organizationId,
-            principal: agentLoopPrincipal(
-              data.agentId,
-              platformMetadataString(data.platformMetadata, "source"),
-              effectiveConversationId,
-            ),
-            userId: data.userId,
-            conversationId: effectiveConversationId,
-            hook: "message_in",
-            input: { text: data.messageText ?? "", platform: data.platform },
-          });
-        } catch (err) {
-          logger.warn({ agentId: data.agentId, err: getErrorMessage(err) }, "Message policy check failed — proceeding");
-        }
+      try {
+        inputTrip = await evaluateLoopPolicy({
+          organizationId: data.organizationId,
+          principal: agentLoopPrincipal(
+            data.agentId,
+            platformMetadataString(data.platformMetadata, "source"),
+            effectiveConversationId,
+          ),
+          userId: data.userId,
+          conversationId: effectiveConversationId,
+          hook: "message_in",
+          input: { text: data.messageText ?? "", platform: data.platform },
+        });
+      } catch (err) {
+        logger.warn({ agentId: data.agentId, err: getErrorMessage(err) }, "Message policy check failed — proceeding");
       }
 
       // Deliver a guardrail rejection OUTSIDE the fail-open try-catch above. A
@@ -514,38 +509,15 @@ export class MessageConsumer {
   ): Promise<void> {
     const requested = data.agentOptions?.model;
     if (!requested) return;
-    // FAIL CLOSED when we cannot scope/run a policy check for a REQUESTED model:
-    //  - no agentId → can't identify the agent's policy;
-    //  - no catalog → the ProviderCatalogService isn't wired yet (startup, or a
-    //    persisted job drained before wiring). The turn would otherwise run the
-    //    unvalidated model.
-    // In every such case we DROP the model rather than silently pass it.
-    if (!data.agentId) {
-      logger.warn(
-        { requestedModel: requested },
-        "Enqueue-time model gate: missing agentId — dropping the requested model (fail-closed)"
-      );
-      if (data.agentOptions) delete data.agentOptions.model;
-      return;
-    }
+    // FAIL CLOSED when the ProviderCatalogService isn't wired yet (startup, or a
+    // persisted job drained before wiring): the turn would otherwise run the
+    // unvalidated model. `handleMessage` already refused a payload with no
+    // agentId or organizationId, so the policy read below is always org-scoped.
     const catalog = this.deploymentManager.getProviderCatalogService?.();
     if (!catalog) {
       logger.warn(
         { agentId: data.agentId, requestedModel: requested },
         "Enqueue-time model gate: ProviderCatalogService not wired — dropping the requested model (fail-closed)"
-      );
-      if (data.agentOptions) delete data.agentOptions.model;
-      return;
-    }
-    // CROSS-TENANT GUARD: a policy-enforcement read MUST be org-scoped. A
-    // declared agent id (e.g. `lobu-builder`) exists in EVERY org, so an
-    // id-only lookup could enforce another tenant's models list. If the org is
-    // somehow missing here, fail closed (drop the model) rather than risk
-    // gating against the wrong org's policy.
-    if (!data.organizationId) {
-      logger.warn(
-        { agentId: data.agentId, requestedModel: requested },
-        "Enqueue-time model gate: missing organizationId — dropping the requested model (fail-closed, cross-tenant guard)"
       );
       if (data.agentOptions) delete data.agentOptions.model;
       return;
@@ -633,33 +605,4 @@ export class MessageConsumer {
     }
   }
 
-
-
-  /**
-   * Get queue statistics
-   */
-  async getQueueStats(): Promise<{
-    messages?: {
-      waiting: number;
-      active: number;
-      completed: number;
-      failed: number;
-    };
-    isRunning: boolean;
-    error?: string;
-  }> {
-    try {
-      const stats = await this.queue.getQueueStats("messages");
-      return {
-        messages: stats,
-        isRunning: this.isRunning,
-      };
-    } catch (error) {
-      logger.error("Failed to get queue stats:", error);
-      return {
-        isRunning: this.isRunning,
-        error: getErrorMessage(error),
-      };
-    }
-  }
 }

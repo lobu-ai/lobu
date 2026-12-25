@@ -185,19 +185,6 @@ export class ConversationStateStore {
     ]);
   }
 
-  async hasHistory(
-    connectionId: string,
-    channelId: string,
-    conversationId: string = channelId
-  ): Promise<boolean> {
-    const entries = await this.getEntries(
-      connectionId,
-      channelId,
-      conversationId
-    );
-    return entries.length > 0;
-  }
-
   /**
    * True when the connection has stored history under ANY conversation scope
    * within the given channel. Conversation-agnostic — used by connection

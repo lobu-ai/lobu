@@ -1,21 +1,14 @@
-import { createLogger } from "@lobu/core";
 import type {
   ModelListingCredential,
   ProviderModel,
 } from "../../modules/module-system.js";
 import { BaseProviderModule } from "../base-provider-module.js";
 import { resolveEnv } from "../mcp/string-substitution.js";
-import type { OAuthCredentials } from "../oauth/credentials.js";
-import {
-  type AuthProfilesManager,
-  createAuthProfileLabel,
-} from "../settings/auth-profiles-manager.js";
+import type { AuthProfilesManager } from "../settings/auth-profiles-manager.js";
 import { fetchProviderModels } from "../utils/fetch-provider-models.js";
 
-const logger = createLogger("claude-oauth-module");
-
 /**
- * Claude OAuth Module - Handles credential injection and live model listing for Claude.
+ * Claude OAuth Module - Credential lookup and live model listing for Claude.
  * OAuth login/logout is handled by the generic settings web page routes.
  */
 export class ClaudeOAuthModule extends BaseProviderModule {
@@ -99,30 +92,6 @@ export class ClaudeOAuthModule extends BaseProviderModule {
     return envVars;
   }
 
-  override async buildEnvVars(
-    agentId: string,
-    envVars: Record<string, string>,
-    context?: import("../../embedded.js").ProviderCredentialContext
-  ): Promise<Record<string, string>> {
-    const profile = await this.authProfilesManager.getBestProfile(
-      agentId,
-      this.providerId,
-      undefined,
-      context
-    );
-
-    if (profile?.credential) {
-      logger.info(`Injecting ${profile.authType} profile for space ${agentId}`);
-      if (profile.authType === "oauth") {
-        envVars.CLAUDE_CODE_OAUTH_TOKEN = profile.credential;
-      } else {
-        envVars.ANTHROPIC_API_KEY = profile.credential;
-      }
-    }
-
-    return envVars;
-  }
-
   /**
    * Anthropic's live model listing. An OAuth sign-in rides Bearer; an API key
    * rides `x-api-key`. No credential → `null` (connect one to list).
@@ -152,49 +121,6 @@ export class ClaudeOAuthModule extends BaseProviderModule {
           return id ? { id, label: item.display_name } : null;
         });
       },
-    });
-  }
-
-  async setCredentials(
-    agentId: string,
-    userId: string,
-    credentials: unknown
-  ): Promise<void> {
-    await this.saveOAuthCredentials(
-      agentId,
-      userId,
-      credentials as OAuthCredentials
-    );
-  }
-
-  async deleteCredentials(agentId: string, userId: string): Promise<void> {
-    await this.authProfilesManager.deleteProviderProfiles(
-      agentId,
-      this.providerId,
-      { userId }
-    );
-  }
-
-  private async saveOAuthCredentials(
-    agentId: string,
-    userId: string,
-    credentials: OAuthCredentials
-  ): Promise<void> {
-    await this.authProfilesManager.upsertProfile({
-      agentId,
-      userId,
-      provider: this.providerId,
-      credential: credentials.accessToken,
-      authType: "oauth",
-      label: createAuthProfileLabel(
-        this.providerDisplayName,
-        credentials.accessToken
-      ),
-      metadata: {
-        refreshToken: credentials.refreshToken,
-        expiresAt: credentials.expiresAt,
-      },
-      makePrimary: true,
     });
   }
 }
