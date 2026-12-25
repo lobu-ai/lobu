@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { setTimeout as sleep } from "node:timers/promises";
 import type { AgentTurnInput } from "@lobu/connector-worker/agent-turn";
 import { CREDENTIAL_PLACEHOLDER_PREFIX } from "@lobu/connector-worker/egress";
 import {
@@ -114,14 +113,40 @@ const RESOLVE_FAILURE_WINDOW_MS = 5 * 60 * 1000;
 
 /**
  * Whether a 400 is really an empty balance. Anthropic reports one as a plain
- * `invalid_request_error`, so only the message tells it from a caller fault.
- * The relay waits on this, so a body that is not complete within a second is
- * left unclassified.
+ * `invalid_request_error`, so only the message tells it from a caller fault. An
+ * error that names a `code` or `param` is a caller fault whose message may quote
+ * the request. The relay waits on this, so a body that is not complete within a
+ * second is left unclassified.
  */
 async function isBalanceExhausted(response: Response): Promise<boolean> {
   if (response.status !== 400) return false;
-  const body = await Promise.race([response.clone().text(), sleep(1000, "")]);
-  return PROVIDER_BALANCE_EXHAUSTED.test(body);
+  const reader = response.clone().body?.getReader();
+  if (!reader) return false;
+  // Not awaited: cancelling one branch of a cloned body settles only once the
+  // relayed branch is done too.
+  const stop = () => void reader.cancel().catch(() => undefined);
+  const timer = setTimeout(stop, 1000);
+  const decoder = new TextDecoder();
+  let body = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      body += decoder.decode(value, { stream: true });
+      if (body.length > 64 * 1024) {
+        stop();
+        return false;
+      }
+    }
+    const { error } = JSON.parse(body);
+    return (
+      !error.code && !error.param && PROVIDER_BALANCE_EXHAUSTED.test(error.message)
+    );
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 interface FailureBucket {

@@ -436,6 +436,59 @@ describe("secret proxy — inference-provider health writeback", () => {
     }
   });
 
+  test("a 400 that only quotes the caller's words leaves the provider row alone", async () => {
+    await seedProvider("org-1", "zai");
+    const restore = mockUpstream(
+      400,
+      {},
+      JSON.stringify({
+        error: {
+          type: "invalid_request_error",
+          code: "invalid_value",
+          param: "messages[0].role",
+          message: "Invalid value: 'out of credits'.",
+        },
+      })
+    );
+    try {
+      const res = await driveProxiedTurn(makeProxy("org-1"));
+      expect(res.status).toBe(400);
+      expect(await providerHealth("org-1", "zai")).toEqual({
+        status: "active",
+        error_message: null,
+      });
+    } finally {
+      restore();
+    }
+  });
+
+  test("an endless 400 body stops being read once the caller leaves", async () => {
+    await seedProvider("org-1", "zai");
+    let cancelled = false;
+    const endless = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        controller.enqueue(new Uint8Array(1024));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const restore = mockUpstream(
+      400,
+      { "transfer-encoding": "chunked" },
+      endless
+    );
+    try {
+      const res = await driveProxiedTurn(makeProxy("org-1"));
+      expect(res.status).toBe(400);
+      await res.body?.cancel();
+      expect(cancelled).toBe(true);
+    } finally {
+      restore();
+    }
+  });
+
   test("a 400 whose body stalls is relayed instead of held for classification", async () => {
     await seedProvider("org-1", "zai");
     let finish = () => {};
