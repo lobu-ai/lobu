@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { AgentTurnInput } from "@lobu/connector-worker/agent-turn";
 import { CREDENTIAL_PLACEHOLDER_PREFIX } from "@lobu/connector-worker/egress";
 import {
+  AgentErrorCode,
   createLogger,
   isSdkCompat,
+  PROVIDER_BALANCE_EXHAUSTED,
   SDK_COMPAT_PROTOCOLS,
   type SecretRef,
   verifyWorkerToken,
@@ -108,6 +111,18 @@ function defaultPlaceholderTtlSeconds(): number {
  */
 const RESOLVE_FAILURE_THRESHOLD = 20;
 const RESOLVE_FAILURE_WINDOW_MS = 5 * 60 * 1000;
+
+/**
+ * Whether a 400 is really an empty balance. Anthropic reports one as a plain
+ * `invalid_request_error`, so only the message tells it from a caller fault.
+ * The relay waits on this, so a body that is not complete within a second is
+ * left unclassified.
+ */
+async function isBalanceExhausted(response: Response): Promise<boolean> {
+  if (response.status !== 400) return false;
+  const body = await Promise.race([response.clone().text(), sleep(1000, "")]);
+  return PROVIDER_BALANCE_EXHAUSTED.test(body);
+}
 
 interface FailureBucket {
   count: number;
@@ -1303,7 +1318,9 @@ export class SecretProxy {
    * Record provider health from the upstream HTTP status.
    *
    * The status→verdict mapping lives in `classifyProviderHealthStatus`; see
-   * there for why it is status-only and why it is narrow.
+   * there for why it is status-only and why it is narrow. The one exception is
+   * an empty balance reported as a 400, which `isBalanceExhausted` reads from
+   * the body.
    *
    * Deliberately fires for EVERY proxied request of the slug — including
    * non-chat calls like `/v1/models` probes, not only served completions as
@@ -1337,7 +1354,11 @@ export class SecretProxy {
         if (deploymentName) await clearTurnProviderFailed(deploymentName);
         return;
       }
-      const code = classifyProviderHealthStatus(response.status);
+      const code =
+        classifyProviderHealthStatus(response.status) ??
+        ((await isBalanceExhausted(response))
+          ? AgentErrorCode.PROVIDER_QUOTA_EXHAUSTED
+          : undefined);
       if (!code) {
         const availabilityCode = isPost
           ? classifyProviderAvailabilityStatus(response.status)

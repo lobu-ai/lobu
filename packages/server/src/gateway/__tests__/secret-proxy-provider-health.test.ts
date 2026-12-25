@@ -122,10 +122,14 @@ async function driveProxiedTurn(proxy: InstanceType<typeof SecretProxy>) {
 }
 
 /** Swap globalThis.fetch for one upstream response; returns a restorer. */
-function mockUpstream(status: number, headers: Record<string, string> = {}) {
+function mockUpstream(
+  status: number,
+  headers: Record<string, string> = {},
+  body: BodyInit = JSON.stringify({ ok: status < 400 })
+) {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () =>
-    new Response(JSON.stringify({ ok: status < 400 }), {
+    new Response(body, {
       status,
       headers: { "content-type": "application/json", ...headers },
     });
@@ -402,6 +406,59 @@ describe("secret proxy — inference-provider health writeback", () => {
       const res = await driveProxiedTurn(proxy);
       expect(res.status).toBe(400);
       expect((await providerHealth("org-1", "zai")).status).toBe("error");
+    } finally {
+      restore();
+    }
+  });
+
+  test("an empty balance reported as a 400 marks the provider row error", async () => {
+    // Anthropic's balance wall is a 400 `invalid_request_error`, so its status
+    // alone reads as a caller fault.
+    await seedProvider("org-1", "zai");
+    const body = JSON.stringify({
+      type: "error",
+      error: {
+        type: "invalid_request_error",
+        message: "Your credit balance is too low to access the Anthropic API.",
+      },
+    });
+    const restore = mockUpstream(400, {}, body);
+    try {
+      const res = await driveProxiedTurn(makeProxy("org-1"));
+      expect(res.status).toBe(400);
+      expect(await res.text()).toBe(body);
+      expect(await providerHealth("org-1", "zai")).toEqual({
+        status: "error",
+        error_message: "HTTP 400 — PROVIDER_QUOTA_EXHAUSTED",
+      });
+    } finally {
+      restore();
+    }
+  });
+
+  test("a 400 whose body stalls is relayed instead of held for classification", async () => {
+    await seedProvider("org-1", "zai");
+    let finish = () => {};
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const encoder = new TextEncoder();
+        controller.enqueue(encoder.encode("credit balance is "));
+        finish = () => {
+          controller.enqueue(encoder.encode("too low"));
+          controller.close();
+        };
+      },
+    });
+    const restore = mockUpstream(
+      400,
+      { "transfer-encoding": "chunked" },
+      stalled
+    );
+    try {
+      const res = await driveProxiedTurn(makeProxy("org-1"));
+      expect(res.status).toBe(400);
+      finish();
+      expect(await res.text()).toBe("credit balance is too low");
     } finally {
       restore();
     }
