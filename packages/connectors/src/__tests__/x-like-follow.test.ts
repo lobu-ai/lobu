@@ -187,16 +187,16 @@ describe("X set_like", () => {
 			},
 		};
 		try {
-			const result = await new XConnector().execute({
-				actionKey: "set_like",
-				input: { tweet_url: postUrl, liked: true },
-				credentials: null,
-				config: {},
-				sessionState: { account_id: SELF },
-				browser,
-			});
-			expect(result.success).toBe(false);
-			expect(result.error).toContain("another account");
+			await expect(
+				new XConnector().execute({
+					actionKey: "set_like",
+					input: { tweet_url: postUrl, liked: true },
+					credentials: null,
+					config: {},
+					sessionState: { account_id: SELF },
+					browser,
+				}),
+			).rejects.toThrow("another account");
 			expect(clicks()).toBe(0);
 			expect(calls).toEqual(["navigate", "evaluate", "close_tab"]);
 		} finally {

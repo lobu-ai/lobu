@@ -65,6 +65,7 @@ import {
 	type SyncResult,
 	truncateHandoffReason as truncateSharedHandoffReason,
 } from "@lobu/connector-sdk";
+import { ActionRefusal, InputError, refusalResult } from "./action-refusal.js";
 import {
 	prepareActivatedDraft,
 	runDraftPageProgram,
@@ -1806,8 +1807,9 @@ function requireXBrowser(
 	ctx: Pick<SyncContext, "browser">,
 ): ChromeActionDispatcher {
 	if (!ctx.browser) {
-		throw new Error(
+		throw new ActionRefusal(
 			"Use a separate X connection authenticated through your paired Chrome browser for browser-only feeds and actions.",
+			"PRECONDITION_FAILED",
 		);
 	}
 	return requireBrowser(ctx);
@@ -3387,7 +3389,8 @@ export function assertXPageOpen(url: string | undefined): true {
 	const wall = X_AUTH_WALL_PATHS.find(
 		(wall) => path === wall || path.startsWith(`${wall}/`),
 	);
-	if (wall === X_ACCOUNT_CHECK_PATH) throw new Error(X_ACCOUNT_CHECK_MESSAGE);
+	if (wall === X_ACCOUNT_CHECK_PATH)
+		throw new ActionRefusal(X_ACCOUNT_CHECK_MESSAGE, "BROWSER_INTERRUPTED");
 	if (wall) {
 		throw Object.assign(
 			new Error(
@@ -3417,7 +3420,7 @@ export async function prepareXReply(
 ): Promise<PrepareReplyResult> {
 	const body = opts.body.trim();
 	if (!body) {
-		throw new Error("prepare_reply: body must be non-empty");
+		throw new InputError("prepare_reply: body must be non-empty");
 	}
 	// No length check here on purpose. X does not count UTF-16 code units: every
 	// URL counts as 23 regardless of its real length, CJK and emoji count 2, and
@@ -3428,7 +3431,7 @@ export async function prepareXReply(
 	// whether it will accept the draft, via `submit_blocked` below.
 	const tweetUrl = normalizeXPostUrl(opts.tweetUrl);
 	if (!tweetUrl) {
-		throw new Error(
+		throw new InputError(
 			`prepare_reply: invalid tweet_url / tweet_id: ${JSON.stringify(opts.tweetUrl)}`,
 		);
 	}
@@ -3530,8 +3533,9 @@ function requireXAccount(ctx: {
 }): string {
 	const account = ctx.sessionState?.account_id;
 	if (typeof account !== "string" || !/^[0-9]{1,20}$/.test(account))
-		throw new Error(
+		throw new ActionRefusal(
 			"X saved account identity is unavailable; reconnect this connection",
+			"PRECONDITION_FAILED",
 		);
 	return account;
 }
@@ -4261,7 +4265,7 @@ export default class XConnector extends ConnectorRuntime {
 		try {
 			if (ctx.actionKey === "set_like") {
 				if (typeof ctx.input.liked !== "boolean")
-					return { success: false, error: "liked must be a boolean" };
+					throw new InputError("liked must be a boolean");
 				const tweetRef =
 					(typeof ctx.input.tweet_url === "string" &&
 						ctx.input.tweet_url.trim()) ||
@@ -4270,10 +4274,9 @@ export default class XConnector extends ConnectorRuntime {
 					"";
 				const tweetUrl = tweetRef ? normalizeXPostUrl(tweetRef) : null;
 				if (!tweetUrl)
-					return {
-						success: false,
-						error: "tweet_url or tweet_id must identify an exact X post",
-					};
+					throw new InputError(
+						"tweet_url or tweet_id must identify an exact X post",
+					);
 				const browser = requireXBrowser(ctx);
 				const output = await setXLike(browser, {
 					tweetUrl,
@@ -4285,16 +4288,15 @@ export default class XConnector extends ConnectorRuntime {
 			}
 			if (ctx.actionKey === "set_follow") {
 				if (typeof ctx.input.following !== "boolean")
-					return { success: false, error: "following must be a boolean" };
+					throw new InputError("following must be a boolean");
 				const handle =
 					typeof ctx.input.handle === "string"
 						? parseXHandleInput(ctx.input.handle)
 						: null;
 				if (!handle)
-					return {
-						success: false,
-						error: "handle must be an X handle or x.com profile URL",
-					};
+					throw new InputError(
+						"handle must be an X handle or x.com profile URL",
+					);
 				const browser = requireXBrowser(ctx);
 				const output = await setXFollow(browser, {
 					handle,
@@ -4326,7 +4328,7 @@ export default class XConnector extends ConnectorRuntime {
 			const body =
 				typeof ctx.input.body === "string" ? ctx.input.body.trim() : "";
 			if (!body) {
-				return { success: false, error: "body is required" };
+				throw new InputError("body is required");
 			}
 			const tweetRef =
 				(typeof ctx.input.tweet_url === "string" &&
@@ -4334,7 +4336,7 @@ export default class XConnector extends ConnectorRuntime {
 				(typeof ctx.input.tweet_id === "string" && ctx.input.tweet_id.trim()) ||
 				"";
 			if (!tweetRef) {
-				return { success: false, error: "tweet_url or tweet_id is required" };
+				throw new InputError("tweet_url or tweet_id is required");
 			}
 			const output = await prepareXReply(requireXBrowser(ctx), {
 				tweetUrl: tweetRef,
@@ -4346,15 +4348,7 @@ export default class XConnector extends ConnectorRuntime {
 			});
 			return { success: true, output: { ...output } };
 		} catch (error) {
-			// Keep a sign-in code: operation recovery reads it, never the text.
-			const code = (error as { code?: unknown } | null)?.code;
-			return {
-				success: false,
-				error: error instanceof Error ? error.message : String(error),
-				...(code === "AUTH_MISSING" || code === "AUTH_INVALID"
-					? { error_code: code }
-					: {}),
-			};
+			return refusalResult(error);
 		}
 	}
 

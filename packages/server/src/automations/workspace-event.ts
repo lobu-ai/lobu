@@ -90,12 +90,19 @@ function subscribableEventType(
  * `entity_type`/`entity_id`, and entity-history rows name a deletion
  * `action: '<kind>_deleted'`. Only one row activates per change, so a filter
  * written for another row's names must hold on the row that stands in for it.
+ * The other names are answered here and not stored: a history read filters on
+ * the stored ones, and would list the change once per row.
  */
 function matchableFields(
   event: Pick<WorkspaceEventRecord, 'auditEventType' | 'metadata'>
 ): Record<string, unknown> {
-  const { resource_kind, resource_id, op } = event.metadata;
-  if (event.auditEventType === null || resource_kind === undefined) return event.metadata;
+  const { resource_kind, resource_id, entity_type, entity_id, op, extra } = event.metadata;
+  if (event.auditEventType === null) return event.metadata;
+  if (resource_kind === undefined) {
+    // A removed member's lifecycle row names the user; the membership is in `extra`.
+    const { member_id } = (extra ?? {}) as { member_id?: unknown };
+    return { resource_kind: entity_type, resource_id: member_id ?? entity_id, ...event.metadata };
+  }
   return {
     entity_type: resource_kind,
     entity_id: resource_id,

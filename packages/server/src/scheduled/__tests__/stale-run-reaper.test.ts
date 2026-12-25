@@ -20,6 +20,7 @@ import {
 	ensureDbForGatewayTests,
 	resetTestDatabase,
 } from "../../gateway/__tests__/helpers/db-setup";
+import { sweepCompletedRuns } from "../../gateway/infrastructure/queue/runs-queue";
 import type { Env } from "../../index";
 import {
 	checkStalledExecutions,
@@ -1394,5 +1395,53 @@ describe("checkStalledExecutions — no longer reaps (F15)", () => {
 
 		expect(await statusOf(stale)).toBe("running");
 		expect(await statusOf(Number(oldRows[0].id))).toBe("missing");
+	});
+
+	async function seedEndedRun(runType: string, status: string, daysAgo: number) {
+		const [row] = await getDb()`
+      INSERT INTO runs (organization_id, run_type, status, approval_status, completed_at, created_at)
+      VALUES (${ORG_ID}, ${runType}, ${status}, 'auto',
+        now() - ${daysAgo}::int * interval '1 day', now() - ${daysAgo}::int * interval '1 day')
+      RETURNING id
+    `;
+		return Number(row.id);
+	}
+
+	// Both deletions run in production: the queue sweep and this housekeeping.
+	async function survivors(env: Record<string, string>, ids: number[]) {
+		for (const [name, value] of Object.entries(env)) process.env[name] = value;
+		try {
+			await sweepCompletedRuns();
+			await checkStalledExecutions({} as Env);
+		} finally {
+			for (const name of Object.keys(env)) delete process.env[name];
+		}
+		const kept = [];
+		for (const id of ids) if ((await statusOf(id)) !== "missing") kept.push(id);
+		return kept;
+	}
+
+	test.each(["chat_message", "sync"])("keeps %s runs for a longer configured retention", async (runType) => {
+		const completed = await seedEndedRun(runType, "completed", 40);
+		const failed = await seedEndedRun(runType, "failed", 70);
+		const expired = [
+			await seedEndedRun(runType, "completed", 70),
+			await seedEndedRun(runType, "failed", 100),
+		];
+		expect(
+			await survivors(
+				{ RUNS_RETENTION_DAYS: "60", FAILED_RUNS_RETENTION_DAYS: "90" },
+				[completed, failed, ...expired],
+			),
+		).toEqual([completed, failed]);
+	});
+
+	test("a shorter retention prunes queue runs only, never other runs before 30 days", async () => {
+		const queueRun = await seedEndedRun("chat_message", "completed", 10);
+		const sync = await seedEndedRun("sync", "completed", 10);
+		const oldSync = await seedEndedRun("sync", "failed", 40);
+		expect(
+			await survivors({ RUNS_RETENTION_DAYS: "7" }, [queueRun, sync, oldSync]),
+		).toEqual([sync]);
 	});
 });

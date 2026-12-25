@@ -24,6 +24,7 @@ import {
   type FeedObserveContext,
   type RuntimeConnectorDefinition,
 } from "@lobu/connector-sdk";
+import { ActionRefusal, refusalResult } from "./action-refusal.js";
 import {
   type ChatFilter,
   messageContentKind,
@@ -65,7 +66,10 @@ interface WhatsAppWebConfig {
 function requireWhatsAppAccount(ctx: { sessionState?: Record<string, unknown> | null }): string {
   const account = ctx.sessionState?.account_id;
   if (typeof account !== "string" || !/^[0-9]+@(c\.us|s\.whatsapp\.net|lid)$/.test(account)) {
-    throw new Error("WhatsApp saved account identity is unavailable; reconnect this connection");
+    throw new ActionRefusal(
+      "WhatsApp saved account identity is unavailable; reconnect this connection",
+      "PRECONDITION_FAILED"
+    );
   }
   return account;
 }
@@ -297,8 +301,9 @@ async function readyWhatsAppTab(
           .catch(() => undefined);
       }
       if (verdict?.state === "logged_out") {
-        throw new Error(
-          "WhatsApp Web is not signed in on the paired Chrome. Open https://web.whatsapp.com and scan the QR from WhatsApp → Settings → Linked Devices, then retry."
+        throw new ActionRefusal(
+          "WhatsApp Web is not signed in on the paired Chrome. Open https://web.whatsapp.com and scan the QR from WhatsApp → Settings → Linked Devices, then retry.",
+          "AUTH_MISSING"
         );
       }
     }
@@ -788,15 +793,7 @@ export default class WhatsAppWebConnector extends ConnectorRuntime<
         ),
       };
     } catch (error) {
-      // A refused request carries its status out as a thrown error, the one
-      // shape the runtime reads a cause from; a returned refusal is recorded
-      // as an unclassified connector failure.
-      if (error instanceof WhatsAppAdapterError && error.status !== undefined)
-        throw error;
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
+      return refusalResult(error);
     }
   }
 }

@@ -1406,6 +1406,64 @@ describe("shutdown ordering (live drain)", () => {
 		20_000,
 	);
 
+	it("ends a relayed MCP event stream on shutdown but lets a relayed POST finish", async () => {
+		// The upstream's stream has no end of its own, so the relay used to hold
+		// the listener until the whole close budget ran out.
+		const { McpProxy } = await import("../gateway/auth/mcp/proxy");
+		const { generateWorkerToken } = await import("@lobu/core");
+		const upstreamClosed: string[] = [];
+		const upstream = http.createServer((req, res) => {
+			res.on("close", () => {
+				if (!res.writableFinished) upstreamClosed.push(req.url ?? "");
+			});
+			req.resume();
+			if (req.url === "/silent") return;
+			res.writeHead(200, { "content-type": "text/event-stream", "mcp-session-id": "synthetic-session" });
+			if (req.method === "GET") {
+				res.write(": open\n\n");
+				return;
+			}
+			res.write("event: message\n");
+			setTimeout(() => res.end('data: {"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-03-26"}}\n\n'), 300);
+		});
+		await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+		const upstreamUrl = `http://127.0.0.1:${(upstream.address() as net.AddressInfo).port}`;
+		const { Hono } = await import("hono");
+		const lobuApp = new Hono();
+		lobuApp.route("/relay", new McpProxy({
+			getHttpServer: async (id: string) => ({ id, upstreamUrl: `${upstreamUrl}/${id}`, internal: true }),
+			getAllHttpServers: async () => new Map(),
+		} as never, {}).getApp());
+		const { port, exited } = await bootLifecycle(lobuApp, { HTTP_CLOSE_TIMEOUT_MS: "8000" }, []);
+		const token = generateWorkerToken("synthetic-user", "synthetic-conversation", "synthetic-deployment", {
+			channelId: "synthetic-channel", agentId: "synthetic-agent", organizationId: "synthetic-org",
+		});
+		const relay = (path: string, init: RequestInit = {}) => fetch(`http://127.0.0.1:${port}/lobu/relay/${path}`, {
+			...init, headers: { authorization: `Bearer ${token}`, accept: "application/json, text/event-stream" },
+		});
+		try {
+			const stream = (await relay("open")).body!.getReader();
+			expect(new TextDecoder().decode((await stream.read()).value)).toBe(": open\n\n");
+			// An upstream may send no headers until it has an event.
+			const silent = relay("silent").then((response) => response.text());
+			const post = await relay("open", {
+				method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "ping" }),
+			});
+			const startedAt = Date.now();
+			process.emit("SIGTERM");
+			await exited;
+			expect(Date.now() - startedAt).toBeLessThan(4_000);
+			// Ended, not broken: the client reconnects without an error.
+			expect((await stream.read()).done).toBe(true);
+			expect(await silent).toContain("error");
+			expect(await post.text()).toContain('"result"');
+			await vi.waitFor(() => expect(upstreamClosed.sort()).toEqual(["/open", "/silent"]));
+		} finally {
+			upstream.closeAllConnections();
+			await new Promise((resolve) => upstream.close(resolve));
+		}
+	}, 20_000);
+
 	it.each([
 		["waits for", "3000"],
 		["stays bounded by", "100"],

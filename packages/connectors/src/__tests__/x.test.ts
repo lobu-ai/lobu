@@ -2930,17 +2930,17 @@ describe("prepareXReply", () => {
 		const { browser, pastes } = postPage(composerHtml(), {
 			currentUrl: "https://x.com/i/flow/login",
 		});
-		const result = await new XConnector().execute({
-			actionKey: "prepare_reply",
-			input: { tweet_id: POST_ID, body: "hi" },
-			credentials: null,
-			config: {},
-			browser,
-		});
-		expect(result).toMatchObject({
-			success: false,
-			error: expect.stringMatching(/Not logged into X/),
-			error_code: "AUTH_MISSING",
+		await expect(
+			new XConnector().execute({
+				actionKey: "prepare_reply",
+				input: { tweet_id: POST_ID, body: "hi" },
+				credentials: null,
+				config: {},
+				browser,
+			}),
+		).rejects.toMatchObject({
+			message: expect.stringMatching(/Not logged into X/),
+			code: "AUTH_MISSING",
 		});
 		expect(pastes).toEqual([]);
 	});

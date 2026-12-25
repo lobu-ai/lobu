@@ -1527,9 +1527,9 @@ describe('Gmail MIME body charset', () => {
         'encoded-thread': { message_id: 'encoded-message', error: expect.stringContaining('Gmail body decode') },
       });
       expect(result.checkpoint.last_sync_at).toBeDefined();
-      const read = await connector.execute({ actionKey: 'get_thread', input: { thread_id: 'encoded-thread' }, credentials: context.credentials });
-      expect(read.success).toBe(false);
-      expect(read.error).toContain('Gmail body decode');
+      await expect(
+        connector.execute({ actionKey: 'get_thread', input: { thread_id: 'encoded-thread' }, credentials: context.credentials })
+      ).rejects.toThrow('Gmail body decode');
     });
   }
 });
@@ -1936,10 +1936,9 @@ describe('Gmail threads larger than the per-response transport cap', () => {
 
   test('get_thread refuses partial output after an oversized message', async () => {
     const { connector } = setup('oversized');
-    const result = await connector.execute({ actionKey: 'get_thread', input: { thread_id: 'large-thread' }, credentials });
-    expect(result.success).toBe(false);
-    expect(result.error).toContain('cap');
-    expect(result.output).toBeUndefined();
+    await expect(
+      connector.execute({ actionKey: 'get_thread', input: { thread_id: 'large-thread' }, credentials })
+    ).rejects.toThrow('cap');
   });
 
   test.each([

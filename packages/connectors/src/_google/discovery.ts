@@ -9,6 +9,7 @@
  * come from Google's own description instead of being retyped per action.
  */
 import { fileInputSchema, MAX_CONNECTOR_FILE_BYTES } from '@lobu/connector-sdk';
+import { InputError } from '../action-refusal';
 
 export interface DiscoverySchema {
   id?: string;
@@ -116,7 +117,7 @@ function expandPath(template: string, values: Record<string, unknown>, methodId:
   return template.replace(/\{(\+?)([^}]+)\}/g, (_, reserved: string, name: string) => {
     const value = values[name];
     if (value === undefined || value === null || value === '') {
-      throw new Error(`${methodId} requires path parameter "${name}".`);
+      throw new InputError(`${methodId} requires path parameter "${name}".`);
     }
     const text = String(value);
     return reserved ? text.split('/').map(encodeURIComponent).join('/') : encodeURIComponent(text);
@@ -136,7 +137,7 @@ export function buildGoogleRequest(
   options: { media?: 'download'; upload?: UploadMedia } = {}
 ): GoogleRequest {
   const uploadPath = options.upload ? uploadProtocol(method)?.path : undefined;
-  if (options.upload && !uploadPath) throw new Error(`${method.id} does not accept a file upload.`);
+  if (options.upload && !uploadPath) throw new InputError(`${method.id} does not accept a file upload.`);
   // Concatenated, not `new URL(path, base)`: a relative path whose first
   // segment holds a colon (`spaces:search`) would parse as a URL scheme. An
   // upload path is absolute from the API host (`/upload/drive/v3/files`).

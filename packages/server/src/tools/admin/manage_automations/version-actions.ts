@@ -72,6 +72,10 @@ export async function handleCreateVersion(
     throw new ToolUserError('automation_id is required for create_version action', 400);
   }
   const auditAutomationId: string | number = args.automation_id;
+  const setAsCurrent = args.set_as_current !== false;
+  // Written to the live row, which a draft leaves alone. Requests refuse them on
+  // a draft; a proposal queued before that check can still carry them.
+  const requested = setAsCurrent ? { sources: args.sources, triggers: args.triggers } : {};
 
   // Get current automation + resolve the group root. Versioned config
   // (prompt/schema/template) is shared across the entire group
@@ -134,7 +138,7 @@ export async function handleCreateVersion(
     automationRows[0].sources,
     [] as Array<{ name: string; query: string }>
   );
-  const sources = args.sources !== undefined ? args.sources : storedSources;
+  const sources = requested.sources ?? storedSources;
   // Pinned skills follow the same passed-vs-omitted intent split as sources: an
   // explicit name list replaces (`[]` clears) and is resolved against the
   // library below; omission inherits the previous version's frozen copies so a
@@ -225,12 +229,12 @@ export async function handleCreateVersion(
   }
 
   const triggerWrite = resolveAutomationTriggerWrite({
-    triggers: args.triggers,
+    triggers: requested.triggers,
     currentTriggers: automationRows[0].triggers ?? [],
   });
   const previousTriggers = automationRows[0].triggers ?? [];
   const triggersChanged =
-    args.triggers !== undefined &&
+    requested.triggers !== undefined &&
     !automationTriggersEqual(previousTriggers, triggerWrite.triggers);
   if (versionOrganizationId && triggersChanged) {
     await assertAutomationTriggerConnections(
@@ -243,8 +247,7 @@ export async function handleCreateVersion(
 
   // Executor matrix on the LIVE row (set_as_current writes triggers to it):
   // same trigger compatibility and assignment authorization as create/update.
-  const setAsCurrentForMatrix = args.set_as_current !== false;
-  if (setAsCurrentForMatrix && versionOrganizationId && triggersChanged) {
+  if (versionOrganizationId && triggersChanged) {
     const rowDefaults: AutomationExecutorDefaults = {
       agentId: (automationRows[0].managed_agent_id as string | null) ?? null,
       deviceWorkerId:
@@ -270,7 +273,6 @@ export async function handleCreateVersion(
   // every sibling's final trigger set (the targeted row uses
   // triggerWrite.triggers). The reaction script is shared, so the same value
   // satisfies (or fails) every sibling identically.
-  const setAsCurrent = args.set_as_current !== false;
   const reactionScript = automationRows[0].reaction_script as string | null;
   if (setAsCurrent) {
     for (const sibling of siblingRows) {
@@ -358,7 +360,7 @@ export async function handleCreateVersion(
       for (const row of preimageRows) {
         if (row.reaction_script_compiled) assertAutomationModuleConfiguration({
           ...row, prompt, skills, outputs,
-          triggers: args.triggers !== undefined ? triggerWrite.triggers : row.triggers,
+          triggers: requested.triggers !== undefined ? triggerWrite.triggers : row.triggers,
         }, await inspectAutomationScriptExports(row.reaction_script_compiled));
         await assertMacosDevicePinHasManagedAgent(tx, {
           agentId: row.managed_agent_id as string | null,
@@ -401,7 +403,7 @@ export async function handleCreateVersion(
     // every automation in the group; per-assignment fields (sources,
     // schedule) update only the targeted row.
     if (setAsCurrent) {
-      const shouldUpdateTriggers = args.triggers !== undefined;
+      const shouldUpdateTriggers = requested.triggers !== undefined;
       const scheduleValue = triggerWrite.schedule;
       const timezoneValue = triggerWrite.timezone;
       // Recompute next_run_at when the cadence OR its zone changes, mixing
@@ -454,7 +456,7 @@ export async function handleCreateVersion(
       // Cadence writes land on the live row only when the new version becomes
       // current. A draft (set_as_current=false) leaves schedule/timezone/
       // triggers untouched, so the audit must not claim them.
-      const touchesCadenceForAudit = setAsCurrent && args.triggers !== undefined;
+      const touchesCadenceForAudit = requested.triggers !== undefined;
       await insertToolConfigChange(ctx, {
         organizationId: versionOrganizationId,
         resourceKind: 'automation',
@@ -493,7 +495,7 @@ export async function handleCreateVersion(
           'version',
           ...(promptEdited ? ['prompt'] : []),
           ...(args.name !== undefined ? ['name'] : []),
-          ...(args.sources !== undefined ? ['sources'] : []),
+          ...(requested.sources !== undefined ? ['sources'] : []),
           ...(args.outputs !== undefined ? ['outputs'] : []),
           ...(args.reactions_guidance !== undefined ? ['reactions_guidance'] : []),
           ...(touchesCadenceForAudit ? ['schedule', 'timezone'] : []),
@@ -503,7 +505,7 @@ export async function handleCreateVersion(
     }
   });
 
-  if (versionOrganizationId && setAsCurrent && triggersChanged) {
+  if (versionOrganizationId && triggersChanged) {
     await syncAutomationChannelFeedsBestEffort({
       organizationId: versionOrganizationId,
       before: previousTriggers,
