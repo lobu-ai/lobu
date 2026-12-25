@@ -184,20 +184,18 @@ function errorWithRedactedMessage(error: unknown, fallbackName: string): Record<
   return named && payload ? { ...named, message: payload.message } : null;
 }
 
-function manageAutomationsIdentity(args: Record<string, unknown>): {
+function manageAutomationsIdentity(params: ToolInvocationAuditParams): {
   action: string | null;
   automation_id: string | null;
   automation_ids: string[];
 } {
-  const validActions = new Set([
-    'list', 'create', 'update', 'create_version', 'create_from_version',
-    'claim_next_window', 'complete_window', 'trigger', 'delete',
-    'set_reaction_script', 'get_versions', 'get_version_details',
-    'get_component_reference', 'submit_feedback', 'get_feedback', 'list_promoted',
-  ]);
-  const action = typeof args.action === 'string' && validActions.has(args.action)
-    ? args.action
-    : null;
+  const args = asObject(params.args);
+  // The sanitizer keeps an action only when the tool's own schema declares it.
+  const { action: declared } = asObject(
+    sanitizeAuditArgs({ action: args.action }, getTool(params.toolName)?.inputSchema)
+  );
+  const action =
+    typeof declared === 'string' && declared !== REDACTED_SENTINEL ? declared : null;
   const validId = (value: unknown): string | null => {
     if (typeof value !== 'string' && typeof value !== 'number') return null;
     const text = String(value);
@@ -219,7 +217,7 @@ function buildManageAutomationsInvocationPayload(
   params: ToolInvocationAuditParams,
   result: Record<string, unknown>
 ): Record<string, unknown> | null {
-  const identity = manageAutomationsIdentity(params.args as Record<string, unknown>);
+  const identity = manageAutomationsIdentity(params);
   const sanitizedArgsJson = JSON.stringify(
     sanitizeAuditArgs(params.args, getTool(params.toolName)?.inputSchema)
   );
@@ -385,7 +383,7 @@ export async function recordToolInvocationAudit(
     const success = payload.success === true;
     const identity =
       params.toolName === 'manage_automations'
-        ? manageAutomationsIdentity(params.args as Record<string, unknown>)
+        ? manageAutomationsIdentity(params)
         : null;
     // Request-bearing tools and call headings can carry personal DM content
     // in scripts, previews, traces and errors, including on failures. Generic
