@@ -355,11 +355,23 @@ async function serveStaticFile(
 	const body = await fs.readFile(filePath);
 	const extension = path.extname(filePath).toLowerCase();
 	const isHtml = extension === ".html";
+	// Built assets carry a content hash in their name, and the entry page links
+	// the icons and manifest with one in `?v=`. Any other file (the logo, fonts)
+	// keeps its URL when it changes.
+	const isFingerprinted =
+		path.posix.normalize(c.req.path).startsWith("/assets/") || Boolean(c.req.query("v"));
 
 	c.header("Content-Type", getContentTypeForStaticFile(filePath));
 	// The HTML references assets from the current image. After a rollout, an
 	// older entry page can point to chunks that no longer exist at the origin.
-	c.header("Cache-Control", isHtml ? "no-store" : "public, max-age=31536000, immutable");
+	c.header(
+		"Cache-Control",
+		isHtml
+			? "no-store"
+			: isFingerprinted
+				? "public, max-age=31536000, immutable"
+				: "public, max-age=86400",
+	);
 	if (isHtml) {
 		return c.html(injectRuntimeConfig(body.toString("utf-8")));
 	}
