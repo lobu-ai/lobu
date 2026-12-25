@@ -678,7 +678,7 @@ async function queueAutomationWriteForApproval(
   const displayInput = pickAutomationApprovalDisplayFields(args);
   const inputSchema = buildAutomationApprovalInputSchema(displayInput);
   const delivery = await resolveApprovalDelivery(ctx);
-  const { runId, eventId } = await getDb().begin((tx) => holdInternalApproval(tx, ctx, {
+  const { runId, eventId, message } = await getDb().begin((tx) => holdInternalApproval(tx, ctx, {
     actionKey: MANAGE_AUTOMATIONS_ACTION_KEY,
     proposal,
     proposer: acting.principal,
@@ -716,10 +716,7 @@ async function queueAutomationWriteForApproval(
     run_id: runId,
     event_id: eventId,
     status: 'pending_approval',
-    // An interactive approval card (change details + Approve/Reject buttons) is
-    // rendered into the chat from this result — so instruct the model to stay
-    // terse and NOT restate the change or paste a link.
-    message: `${label} is queued for approval. A confirmation card with the change details and Approve/Reject buttons is now shown to the user in the chat — reply with at most one short sentence and do NOT restate the change or include an approval link.`,
+    message,
     proposal,
     current,
   };
