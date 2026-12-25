@@ -12,15 +12,33 @@
  * — that claim is the observable proof it left the queue.
  */
 import { createServer } from 'node:http';
+import { serve } from '@hono/node-server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { dispatchNextPendingAutomationRuns } from '../../../automations/automation';
 import type { DbClient } from '../../../db/client';
 import { ApiResponseRenderer } from '../../../gateway/api/response-renderer';
+import { ExternalAuthClient } from '../../../gateway/auth/external/client';
+import { UserAgentsStore } from '../../../gateway/auth/user-agents-store';
+import { ConversationStateStore } from '../../../gateway/connections/conversation-state-store';
+import { createGatewayStateAdapter } from '../../../gateway/connections/state-adapter';
+import { QueueProducer, RunsQueue } from '../../../gateway/infrastructure/queue';
+import { createAgentApi } from '../../../gateway/routes/public/agent';
+import { SessionManager, StateAdapterSessionStore } from '../../../gateway/services/session-manager';
+import { app } from '../../../index';
+import { createPostgresAgentConfigStore } from '../../../lobu/stores/postgres-stores';
 import { createAutomationRun } from '../../../runs/queue-service';
 import { computePendingWindow } from '../../../utils/window-utils';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import { createTestAgent, createTestEntity } from '../../setup/test-fixtures';
 import { TestApiClient, TestWorkspace } from '../../setup/test-mcp-client';
+
+const HOURLY_WINDOW = {
+  kind: 'schedule',
+  cron: '0 * * * *',
+  execution: 'window',
+  active_run: 'coalesce',
+  skip_if_unchanged: false,
+};
 
 async function setup(slug: string) {
   const sql = getTestDb();
@@ -45,15 +63,7 @@ async function setup(slug: string) {
     entity_id: entity.id,
     slug,
     prompt: 'Summarize content.',
-    triggers: [
-      {
-        kind: 'schedule',
-        cron: '0 * * * *',
-        execution: 'window',
-        active_run: 'coalesce',
-        skip_if_unchanged: false,
-      },
-    ],
+    triggers: [HOURLY_WINDOW],
     managed_agent_id: agent.agentId,
   })) as { automation_id: string };
   return {
@@ -316,4 +326,177 @@ describe('Automation dispatcher ownership across HTTP waits', () => {
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     }
   });
+});
+
+describe('Automation dispatch identity', () => {
+  beforeEach(async () => {
+    await cleanupTestDatabase();
+  });
+
+  /** An Automation on an agent owned by `ownerUserId`, created by `creator`. */
+  async function automationFor(
+    workspace: TestWorkspace,
+    slug: string,
+    ownerUserId: string,
+    creator: TestApiClient
+  ): Promise<Harness> {
+    const { agentId } = await createTestAgent({
+      organizationId: workspace.org.id,
+      ownerUserId,
+      agentId: slug,
+    });
+    const created = (await creator.automations.create({
+      slug,
+      prompt: 'Summarize content.',
+      triggers: [HOURLY_WINDOW],
+      managed_agent_id: agentId,
+    })) as { automation_id: string };
+    return {
+      sql: getTestDb(),
+      api: creator,
+      organizationId: workspace.org.id,
+      agentId,
+      automationId: Number(created.automation_id),
+    };
+  }
+
+  /** Dispatch through the real session route, userinfo endpoint and queue. */
+  async function dispatchThroughGateway(runIds: number[]) {
+    let agentApi: ReturnType<typeof createAgentApi> | undefined;
+    let baseUrl = '';
+    const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
+      const listening = serve(
+        {
+          hostname: '127.0.0.1',
+          port: 0,
+          fetch: (request) =>
+            new URL(request.url).pathname.startsWith('/api/v1/agents')
+              ? (agentApi as NonNullable<typeof agentApi>).fetch(request)
+              : app.fetch(request, { ...process.env, PUBLIC_WEB_URL: baseUrl } as never),
+        },
+        (info) => {
+          baseUrl = `http://127.0.0.1:${info.port}`;
+          resolve(listening);
+        }
+      );
+    });
+    const oauthClientCache = new Map<string, string>();
+    const queue = new RunsQueue();
+    const state = createGatewayStateAdapter();
+    const priorUrl = process.env.DISPATCHER_URL;
+    try {
+      await queue.start();
+      await state.connect();
+      const queueProducer = new QueueProducer(queue);
+      await queueProducer.start();
+      agentApi = createAgentApi({
+        queueProducer,
+        sessionManager: new SessionManager(
+          new StateAdapterSessionStore(new ConversationStateStore(state))
+        ),
+        publicGatewayUrl: baseUrl,
+        externalAuthClient: ExternalAuthClient.fromConfig({
+          issuerUrl: baseUrl,
+          publicGatewayUrl: baseUrl,
+          cacheStore: {
+            get: async (key) => oauthClientCache.get(key) ?? null,
+            set: async (key, value) => void oauthClientCache.set(key, value),
+          },
+        }) ?? undefined,
+        userAgentsStore: new UserAgentsStore(),
+        agentMetadataStore: createPostgresAgentConfigStore(),
+      } as unknown as Parameters<typeof createAgentApi>[0]);
+      process.env.DISPATCHER_URL = baseUrl;
+      vi.resetModules();
+      vi.doMock('../../../lobu/gateway', async () => ({
+        ...await vi.importActual<typeof import('../../../lobu/gateway')>('../../../lobu/gateway'),
+        isLobuGatewayRunning: () => true,
+      }));
+      const { dispatchPendingAutomationRuns } = await import('../../../automations/automation');
+      await dispatchPendingAutomationRuns({ db: getTestDb() as unknown as DbClient, runIds });
+    } finally {
+      vi.doUnmock('../../../lobu/gateway');
+      vi.resetModules();
+      if (priorUrl === undefined) delete process.env.DISPATCHER_URL;
+      else process.env.DISPATCHER_URL = priorUrl;
+      await queue.stop();
+      await state.disconnect();
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  }
+
+  async function queuedTurns(h: Harness): Promise<number> {
+    const [row] = await h.sql`
+      SELECT count(*)::int AS count FROM runs
+      WHERE organization_id = ${h.organizationId} AND run_type <> 'automation'
+        AND action_input->>'agentId' = ${h.agentId}
+    `;
+    return Number(row.count);
+  }
+
+  it('starts runs for every admin-owned agent, whoever created the Automation', async () => {
+    const workspace = await TestWorkspace.create({ name: 'Dispatch Identity' });
+    const { owner, admin } = workspace.users;
+    // One workspace, one agent per admin: whichever admin an unordered lookup
+    // returns first, the other one's agent would be refused.
+    const ownersAgent = await automationFor(workspace, 'agent-of-owner', owner.id, workspace.admin);
+    const adminsAgent = await automationFor(workspace, 'agent-of-admin', admin.id, workspace.owner);
+    const runs = [await insertFollowUp(ownersAgent), await insertFollowUp(adminsAgent)];
+
+    await dispatchThroughGateway(runs);
+
+    expect(await Promise.all([runState(ownersAgent, runs[0]), runState(adminsAgent, runs[1])])).toEqual([
+      { status: 'running', claimed_by: 'lobu:agent-of-owner', error_message: null },
+      { status: 'running', claimed_by: 'lobu:agent-of-admin', error_message: null },
+    ]);
+    expect([await queuedTurns(ownersAgent), await queuedTurns(adminsAgent)]).toEqual([1, 1]);
+  });
+
+  it('uses an admin the agent is shared with when its owner has left', async () => {
+    const workspace = await TestWorkspace.create({ name: 'Dispatch Shared Agent' });
+    const { owner, admin } = workspace.users;
+    const agents = [
+      await automationFor(workspace, 'shared-with-owner', 'departed-user', workspace.owner),
+      await automationFor(workspace, 'shared-with-admin', 'departed-user', workspace.owner),
+    ];
+    await new UserAgentsStore().addAgent('external', owner.id, agents[0].agentId, workspace.org.id);
+    await new UserAgentsStore().addAgent('external', admin.id, agents[1].agentId, workspace.org.id);
+    const runs = [await insertFollowUp(agents[0]), await insertFollowUp(agents[1])];
+
+    await dispatchThroughGateway(runs);
+
+    expect((await runState(agents[0], runs[0])).status).toBe('running');
+    expect((await runState(agents[1], runs[1])).status).toBe('running');
+  });
+
+  it.each(['plain member', 'former member', 'nobody'] as const)(
+    'never borrows an identity for an agent owned by %s',
+    async (ownedBy) => {
+      const workspace = await TestWorkspace.create({ name: 'Dispatch No Admin Owner' });
+      const h = await automationFor(
+        workspace,
+        'agent-without-admin-owner',
+        workspace.users.member.id,
+        workspace.owner
+      );
+      if (ownedBy === 'former member') {
+        await h.sql`DELETE FROM "member" WHERE "userId" = ${workspace.users.member.id}`;
+      } else if (ownedBy === 'nobody') {
+        await h.sql`UPDATE agents SET owner_platform = NULL, owner_user_id = NULL WHERE id = ${h.agentId}`;
+      }
+      const runId = await insertFollowUp(h);
+
+      await dispatchThroughGateway([runId]);
+
+      const state = await runState(h, runId);
+      expect(state.status).toBe('failed');
+      expect(state.error_message).toContain('(403)');
+      expect(await queuedTurns(h)).toBe(0);
+      const minted = await h.sql`
+        SELECT 1 FROM oauth_tokens
+        WHERE client_id = 'lobu-internal' AND user_id = ${workspace.users.member.id}
+      `;
+      expect(minted).toHaveLength(0);
+    }
+  );
 });
