@@ -89,7 +89,9 @@ export default defineConfig({
       "**/node_modules/**",
       "**/dist/**",
     ],
-    testTimeout: 30_000,
+    // Files share the machine with two others, so a test that spawns processes
+    // takes about twice as long as it does alone.
+    testTimeout: 60_000,
     hookTimeout: 60_000,
     // Files truncate the database between tests, so each worker gets its own
     // copy of the migrated one and `worker-database.ts` points it there.
