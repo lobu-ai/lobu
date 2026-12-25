@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import nodeFs from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -285,7 +286,7 @@ describe('GitFileSource hides .git from the connector', () => {
   });
 });
 
-describe('GitFileSource redirect downgrade protection', () => {
+describe('GitFileSource against an https server', () => {
   let cacheRoot: string;
   let originalWorkspaceDir: string | undefined;
   let originalTlsReject: string | undefined;
@@ -307,6 +308,64 @@ describe('GitFileSource redirect downgrade protection', () => {
     if (originalTlsReject === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
     else process.env.NODE_TLS_REJECT_UNAUTHORIZED = originalTlsReject;
     await rm(cacheRoot, { recursive: true, force: true });
+  });
+
+  test('a later fetch() returns the new tip of the branch', async () => {
+    const repo = join(cacheRoot, 'upstream');
+    const upstream = (...args: string[]) =>
+      execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@e.com', ...args]);
+    await mkdir(repo);
+    upstream('init', '-q', '-b', 'main');
+    const publish = async (content: string) => {
+      await writeFile(join(repo, 'a.json'), content);
+      upstream('add', 'a.json');
+      upstream('commit', '-q', '-m', content);
+    };
+    await publish('v1');
+
+    const server = createHttpsServer({ cert: TEST_TLS_CERT, key: TEST_TLS_KEY }, (req, res) => {
+      const [path, query = ''] = (req.url ?? '').split('?');
+      const cgi = spawn('git', ['http-backend'], {
+        env: {
+          ...process.env,
+          GIT_PROJECT_ROOT: cacheRoot,
+          GIT_HTTP_EXPORT_ALL: '1',
+          PATH_INFO: path,
+          QUERY_STRING: query,
+          REQUEST_METHOD: req.method,
+          CONTENT_TYPE: req.headers['content-type'] ?? '',
+          HTTP_CONTENT_ENCODING: req.headers['content-encoding']?.toString() ?? '',
+        },
+      });
+      req.pipe(cgi.stdin);
+      const chunks: Buffer[] = [];
+      cgi.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+      cgi.on('close', () => {
+        const output = Buffer.concat(chunks);
+        const headerEnd = output.indexOf('\r\n\r\n');
+        for (const line of output.subarray(0, headerEnd).toString().split('\r\n')) {
+          const [name, value] = line.split(': ');
+          if (name && value && name !== 'Status') res.setHeader(name, value);
+        }
+        res.end(output.subarray(headerEnd + 4));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const source = new GitFileSource(`git+https://127.0.0.1:${port}/upstream@main`);
+      const first = await source.fetch();
+      expect(await first.readText('a.json')).toBe('v1');
+
+      for (const content of ['v2', 'v3']) {
+        await publish(content);
+        const next = await source.fetch();
+        expect(await next.readText('a.json')).toBe(content);
+      }
+      expect((await source.diffSinceRef(first.ref)).modified).toEqual(['a.json']);
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
   });
 
   test('rejects fetch() when an https endpoint 302s to http', async () => {

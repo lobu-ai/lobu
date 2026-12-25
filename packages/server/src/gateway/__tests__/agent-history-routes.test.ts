@@ -683,6 +683,15 @@ describe("agent history routes", () => {
 			`/api/v1/agents/agent-1/history/conversations/${encodeURIComponent(conversationId)}/messages`,
 		);
 		expect(ownerRead.status).toBe(200);
+		const messages = (await ownerRead.json()).messages;
+		expect(messages.length).toBeGreaterThan(0);
+		for (const limit of ["abc", "-1", "0"]) {
+			const read = await requestAs(
+				USER_ID,
+				`/api/v1/agents/agent-1/history/conversations/${encodeURIComponent(conversationId)}/messages?limit=${limit}`,
+			);
+			expect((await read.json()).messages).toEqual(messages);
+		}
 
 		const memberRead = await requestAs(
 			member.id,

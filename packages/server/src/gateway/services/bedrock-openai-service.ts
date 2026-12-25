@@ -1,4 +1,4 @@
-import { getModel, type Model } from "@mariozechner/pi-ai";
+import { type AssistantMessageEvent, getModel, type Model } from "@mariozechner/pi-ai";
 // pi-ai 0.73 tightened its `exports` map: the bedrock provider is no longer
 // reachable at the deep `dist/providers/amazon-bedrock.js` path and is exposed
 // as `bedrockProviderModule` from the `./bedrock-provider` subpath instead.
@@ -16,24 +16,6 @@ import {
 } from "./bedrock-model-catalog.js";
 
 const logger = createLogger("bedrock-openai-service");
-
-type BedrockStreamEvent = {
-  type: string;
-  contentIndex?: number;
-  delta?: string;
-  toolCall?: { id: string; name: string };
-  reason?: string;
-  message?: {
-    usage?: {
-      input?: number;
-      output?: number;
-      cacheRead?: number;
-      cacheWrite?: number;
-      totalTokens?: number;
-    };
-  };
-  error?: { errorMessage?: string };
-};
 
 interface OpenAITextPart {
   type: "text";
@@ -335,7 +317,7 @@ function createChunk(
 
 function createSseStream(
   requestModel: string,
-  stream: AsyncIterable<BedrockStreamEvent>,
+  stream: AsyncIterable<AssistantMessageEvent>,
   includeUsage: boolean
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -390,10 +372,9 @@ function createSseStream(
             continue;
           }
 
-          if (
-            event.type === "toolcall_start" &&
-            event.contentIndex !== undefined
-          ) {
+          if (event.type === "toolcall_start") {
+            const toolCall = event.partial.content[event.contentIndex];
+            if (toolCall?.type !== "toolCall") continue;
             const toolIndex = nextToolIndex++;
             toolIndexes.set(event.contentIndex, toolIndex);
             writeData(
@@ -404,10 +385,10 @@ function createSseStream(
                     tool_calls: [
                       {
                         index: toolIndex,
-                        id: event.toolCall?.id || "",
+                        id: toolCall.id,
                         type: "function",
                         function: {
-                          name: event.toolCall?.name || "",
+                          name: toolCall.name,
                           arguments: "",
                         },
                       },
@@ -674,7 +655,7 @@ export class BedrockOpenAIService {
         ...(stopSequences.length > 0 ? { stopSequences } : {}),
         ...(toolChoice ? { toolChoice } : {}),
       }
-    ) as AsyncIterable<BedrockStreamEvent>;
+    ) as AsyncIterable<AssistantMessageEvent>;
 
     return new Response(
       createSseStream(
