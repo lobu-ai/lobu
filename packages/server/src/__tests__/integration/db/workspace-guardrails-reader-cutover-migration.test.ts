@@ -6,13 +6,12 @@
  * ROLLED BACK, so the shared integration DB is not mutated.
  */
 
-import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { getDb } from '../../../db/client';
 import { listEntityApprovalPolicies } from '../../../authz/entity-policy';
 import { loadMigrationUpSection } from '../../../db/migration-loader';
+import { resolveMigrationsDir } from '../../setup/test-db';
 import { createTestOrganization } from '../../setup/test-fixtures';
 
 const CREATE_LIBRARY = '20261125120000_workspace_skills_and_guardrails.sql';
@@ -20,17 +19,7 @@ const MIGRATION = '20261125140000_workspace_guardrails_reader_cutover.sql';
 const POLICY_CUTOVER = '20261126040000_backfill_loop_policies.sql';
 const RETIRE_LIBRARY = '20261126050000_drop_legacy_workspace_guardrails.sql';
 
-function resolveMigrationsDir(): string {
-  let dir = __dirname;
-  for (let i = 0; i < 8; i++) {
-    const candidate = join(dir, 'db/migrations');
-    if (existsSync(candidate)) return candidate;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  throw new Error('Could not locate db/migrations from the test directory');
-}
+const migrationsDir = resolveMigrationsDir(process.cwd());
 
 class Rollback extends Error {}
 
@@ -51,7 +40,7 @@ async function inRollback<T>(body: (tx: Sql) => Promise<T>): Promise<T> {
       await tx.unsafe(`ALTER TABLE agents
         ADD COLUMN guardrails jsonb DEFAULT '[]'::jsonb,
         ADD COLUMN guardrails_inline jsonb DEFAULT '[]'::jsonb`);
-      await tx.unsafe(loadMigrationUpSection(resolveMigrationsDir(), CREATE_LIBRARY));
+      await tx.unsafe(loadMigrationUpSection(migrationsDir, CREATE_LIBRARY));
       await tx`DROP INDEX IF EXISTS write_approval_policies_loop_lookup`;
       result = await body(tx);
       throw new Rollback();
@@ -69,7 +58,7 @@ async function insertAgent(tx: Sql, orgId: string, agentId: string, guardrails: 
   `;
 }
 
-const up = () => loadMigrationUpSection(resolveMigrationsDir(), MIGRATION);
+const up = () => loadMigrationUpSection(migrationsDir, MIGRATION);
 
 describe('loop policy cutover', () => {
   it('copies active checks to the same agent', async () => {
@@ -78,7 +67,7 @@ describe('loop policy cutover', () => {
     await inRollback(async (tx) => {
       await insertAgent(tx, orgId, agentId, ['secret-scan', 'pii-scan', 'forbidden-tools']);
       await tx.unsafe(up());
-      const retire = loadMigrationUpSection(resolveMigrationsDir(), RETIRE_LIBRARY);
+      const retire = loadMigrationUpSection(migrationsDir, RETIRE_LIBRARY);
       await expect(tx.savepoint((sp: Sql) => sp.unsafe(retire))).rejects.toThrow(
         'Complete the loop policy backfill'
       );
@@ -95,7 +84,7 @@ describe('loop policy cutover', () => {
         WHERE organization_id = ${orgId} AND name IN ('disabled', 'archived')
       `;
 
-      await tx.unsafe(loadMigrationUpSection(resolveMigrationsDir(), POLICY_CUTOVER));
+      await tx.unsafe(loadMigrationUpSection(migrationsDir, POLICY_CUTOVER));
       const summaries = async (hook: 'message_in' | 'reply_out' | 'tool_call') => {
         const policies = await listEntityApprovalPolicies(orgId, 'connector_action', tx, hook);
         expect(policies.every(rule => rule.principalKind === 'agent' && rule.principalId === agentId &&
