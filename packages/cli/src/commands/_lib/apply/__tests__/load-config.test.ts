@@ -264,13 +264,12 @@ export default defineConfig({
       ].join("\n")
     );
 
-    const { state, warnings } = await loadDesiredStateFromConfig({ cwd: dir });
+    const { state } = await loadDesiredStateFromConfig({ cwd: dir });
     const settings = state.agents[0]?.settings;
     expect(settings?.soulMd).toBe("You are the CRM agent.");
     expect(settings?.identityMd).toBe("CRM identity.");
     // Skills live in the workspace library, never in agent settings.
     expect(settings).not.toHaveProperty("skillsConfig");
-    expect(warnings).toEqual([]);
     expect(state.skills).toEqual([
       {
         name: "crm-ops",
@@ -303,9 +302,8 @@ export default defineConfig({
       ].join("\n")
     );
 
-    const { state, warnings } = await loadDesiredStateFromConfig({ cwd: dir });
+    const { state } = await loadDesiredStateFromConfig({ cwd: dir });
     expect(state.agents[0]?.settings).not.toHaveProperty("skillsConfig");
-    expect(warnings).toEqual([]);
     expect(state.skills).toEqual([
       {
         name: "greet",
@@ -696,7 +694,7 @@ export default defineConfig({
     rmSync(dir, { recursive: true, force: true });
     // Present-but-empty must be rejected (not silently skipped) — parity with
     // parseAutomation, which validates whenever the field is present.
-    await expect(write("")).rejects.toThrow(/sibling \.ts file/);
+    await expect(write("")).rejects.toThrow(/needs a path/);
     rmSync(dir, { recursive: true, force: true });
     await expect(write("./notes.md")).rejects.toThrow(/must end in `\.ts`/);
   });
@@ -796,21 +794,6 @@ export default defineConfig({ agents: [a], automations: [defineAutomation({ agen
     } else {
       await expect(load).rejects.toThrow(/library skill names/);
     }
-  });
-
-  test("no connectors/ dir → no definitions", async () => {
-    dir = mkdtempSync(join(import.meta.dir, "nodir-"));
-    writeFileSync(
-      join(dir, "lobu.config.ts"),
-      [
-        `import { defineAgent, defineConfig } from "@lobu/cli/config";`,
-        `export default defineConfig({ agents: [defineAgent({ id: "crm" })] });`,
-        ``,
-      ].join("\n")
-    );
-
-    const { state } = await loadDesiredStateFromConfig({ cwd: dir });
-    expect(state.connectors.definitions).toHaveLength(0);
   });
 
   test("reads entity write rules off disk as RAW source", async () => {

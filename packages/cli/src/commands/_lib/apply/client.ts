@@ -967,14 +967,6 @@ export class ApplyClient {
     );
   }
 
-  /** Soft-delete an org inference provider. */
-  async deleteInferenceProvider(slug: string): Promise<void> {
-    await this.request(
-      "DELETE",
-      `/api/${this.orgSlug}/agents/inference-providers/${encodeURIComponent(slug)}`
-    );
-  }
-
   // ── Skills ────────────────────────────────────────────────────────────────
 
   /**

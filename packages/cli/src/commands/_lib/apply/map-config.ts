@@ -715,14 +715,6 @@ function mapAutomation(automation: Automation): DesiredAutomation {
       );
     }
     if (connection === undefined) return normalizedEventTrigger;
-    if (
-      typeof connection !== "string" &&
-      connectorKey(connection.connector) !== trigger.connector_key
-    ) {
-      throw new ValidationError(
-        `Automation "${automation.slug}" trigger is ${trigger.connector_key}, but connection "${connection.slug}" uses ${connectorKey(connection.connector)}`
-      );
-    }
     const connectionSlug =
       typeof connection === "string" ? connection : connection.slug;
     return { ...normalizedEventTrigger, connectionSlug };

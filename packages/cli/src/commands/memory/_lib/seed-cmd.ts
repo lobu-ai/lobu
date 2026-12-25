@@ -527,9 +527,11 @@ export async function seedMemoryWorkspace(
       ...dataEntities.map((entry) => entry.data.entity_type),
     ])
   );
-  const entityMap = dryRun
-    ? new Map<string, number>()
-    : await loadEntityMap(ctx, entityTypesForLookup);
+  // Only data records refer to entities; a schema-only seed needs none.
+  const entityMap =
+    dryRun || dataRecords.length === 0
+      ? new Map<string, number>()
+      : await loadEntityMap(ctx, entityTypesForLookup);
 
   if (dataEntities.length > 0) {
     printText(`\nData entities (${dataEntities.length}):`);

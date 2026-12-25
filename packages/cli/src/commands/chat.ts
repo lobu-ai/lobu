@@ -5,7 +5,7 @@ import chalk from "chalk";
 import { LOBU_CONFIG_DIR } from "../internal/context.js";
 import {
   agentApiBase,
-  apiBaseFromContextUrl,
+  apiUrlToGatewayOrigin,
   getActiveOrg,
   getAgentApiToken,
   getCurrentContextName,
@@ -146,7 +146,7 @@ export async function chatCommand(
     // gateway was running, or worse, hitting the wrong instance.
     const ctx = await resolveContext(options.context).catch(() => null);
     gatewayUrl = ctx
-      ? apiBaseFromContextUrl(ctx.url)
+      ? apiUrlToGatewayOrigin(ctx.url)
       : await resolveGatewayUrl({ cwd });
   }
   // The Agent API lives under `<origin>/lobu` on every Lobu deployment; the

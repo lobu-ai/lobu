@@ -101,15 +101,6 @@ function renderRow(row: DiffRow): string[] {
   switch (row.verb) {
     case "create":
       lines.push(`  ${prefix} ${label} ${id}`);
-      if (
-        row.kind === "connector-definition" &&
-        row.installedRemotely &&
-        row.desired?.key
-      ) {
-        lines.push(
-          `      ${chalk.dim("(already installed — apply re-pushes source; no-op if unchanged)")}`
-        );
-      }
       if (row.kind === "auth-profile" && row.needsAuth) {
         lines.push(
           `      ${chalk.yellow("⚠")} interactive auth — complete it via the connect URL printed after apply`

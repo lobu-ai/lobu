@@ -452,10 +452,7 @@ async function installConnectorDefinitions(
     const wasInstalled = installedKeys.has(key);
     const installPayload = entry.managed_mcp_source
       ? { sourceCode: entry.managed_mcp_source }
-      : entry.source_uri
-        ? { sourceUri: entry.source_uri }
-        : null;
-    if (!installPayload) continue;
+      : { sourceUri: entry.source_uri ?? undefined };
     const result = await client.installConnector(installPayload);
     mutated = true;
     const origin = entry.managed_mcp_source ? "managed" : "bundled";
@@ -1348,13 +1345,9 @@ async function applyProject(
 ): Promise<void> {
   const cwd = opts.cwd ?? process.cwd();
   const fetchImpl = opts.fetchImpl ?? fetch;
-  const { state, configPath, warnings } = prepared;
+  const { state, configPath } = prepared;
 
   printText(chalk.dim(`Config: ${configPath}`));
-  for (const warning of warnings) {
-    printText(chalk.yellow(`Warning: ${warning}`));
-  }
-
   // Required secrets gate: fail before any network mutation.
   const { missing } = checkRequiredSecrets(state);
   if (missing.length > 0) {

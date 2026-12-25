@@ -1,5 +1,6 @@
 import { ApiError } from "../commands/memory/_lib/errors.js";
 import {
+  apiUrlToGatewayOrigin,
   findContextByUrl,
   getActiveOrg,
   resolveContext,
@@ -148,7 +149,7 @@ export async function resolveApiClient(
   options: ApiClientOptions = {}
 ): Promise<ResolvedApiClient> {
   const target = await resolveApiTarget(options);
-  const apiBaseUrl = apiBaseFromContextUrl(target.url);
+  const apiBaseUrl = apiUrlToGatewayOrigin(target.url);
   const token = process.env.LOBU_API_TOKEN || (await getToken(target.name));
 
   if (!token) {
@@ -189,7 +190,7 @@ export async function listOrganizations(
   return getOrganizationsFromUserInfo(
     target.name,
     token,
-    apiBaseFromContextUrl(target.url),
+    apiUrlToGatewayOrigin(target.url),
     options.fetchImpl,
     { useStoredUserInfoEndpoint: target.useStoredUserInfoEndpoint }
   );
@@ -212,8 +213,8 @@ async function resolveApiTarget(
     return { ...matched, useStoredUserInfoEndpoint: true };
   }
 
-  const apiBaseUrl = apiBaseFromContextUrl(options.apiUrl);
-  const contextApiBaseUrl = apiBaseFromContextUrl(requested.url);
+  const apiBaseUrl = apiUrlToGatewayOrigin(options.apiUrl);
+  const contextApiBaseUrl = apiUrlToGatewayOrigin(requested.url);
   if (!process.env.LOBU_API_TOKEN && apiBaseUrl !== contextApiBaseUrl) {
     throw new ApiError(
       `Refusing to send stored context credentials for "${requested.name}" to ${apiBaseUrl}. Add a context for that URL or set LOBU_API_TOKEN explicitly.`
@@ -225,14 +226,6 @@ async function resolveApiTarget(
     url: options.apiUrl,
     useStoredUserInfoEndpoint: apiBaseUrl === contextApiBaseUrl,
   };
-}
-
-export function apiBaseFromContextUrl(apiUrl: string): string {
-  const url = new URL(apiUrl);
-  url.pathname = "";
-  url.search = "";
-  url.hash = "";
-  return url.toString().replace(/\/+$/, "");
 }
 
 async function resolveOrgSlug(
@@ -345,7 +338,7 @@ export async function readContextWorkspaceAccess(
   try {
     response = await requestUserInfo(
       creds.oauth?.userinfoEndpoint ??
-        `${apiBaseFromContextUrl(context.url)}/oauth/userinfo`,
+        `${apiUrlToGatewayOrigin(context.url)}/oauth/userinfo`,
       creds.accessToken,
       { fetchImpl: options.fetchImpl, timeoutMs: options.timeoutMs, retries: 0 }
     );

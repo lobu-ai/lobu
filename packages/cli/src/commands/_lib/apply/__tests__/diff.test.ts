@@ -1194,9 +1194,6 @@ describe("apply diff — automations", () => {
     const row = plan.rows.find((r) => r.kind === "automation");
     expect(row?.verb).toBe("update");
     expect(row?.changedFields).toEqual(["reaction_script"]);
-    expect(
-      (row as { reactionScriptDeclared?: boolean }).reactionScriptDeclared
-    ).toBe(true);
   });
 
   test("drift when remote automation not declared in models", () => {
@@ -1784,7 +1781,6 @@ describe("apply diff — connectors", () => {
     });
     const row = plan.rows.find((r) => r.kind === "connector-definition");
     expect(row?.verb).toBe(verb);
-    expect(row?.installedRemotely).toBe(verb === "update");
     expect(renderPlan(plan)).toContain(
       `${verb === "update" ? "~" : "+"} connector-definition ${key ? `${key} (from connectors/acme.connector.ts)` : "connectors/acme.connector.ts"}`
     );

@@ -406,18 +406,9 @@ export async function initCommand(
   // Database: local embedded Postgres (zero-config) or an existing one. The
   // chosen value is written verbatim to DATABASE_URL — `file://.` boots an
   // isolated embedded PG under ./.lobu/pgdata; a postgres:// URL connects out.
-  const databaseChoice = await promptOrDefault({
-    flag: undefined,
-    useDefaults,
-    defaultValue: "embedded",
-    validate: (v: string) =>
-      v === "embedded" ||
-      v === "external" ||
-      /^(postgres(ql)?|file):/i.test(v.trim())
-        ? true
-        : "Must be 'embedded', 'external', or a postgres:// / file:// URL",
-    prompt: () =>
-      select<string>({
+  const databaseChoice = useDefaults
+    ? "embedded"
+    : await select<string>({
         message: "Database?",
         choices: [
           {
@@ -427,8 +418,7 @@ export async function initCommand(
           { name: "Connect to an existing Postgres", value: "external" },
         ],
         default: "embedded",
-      }),
-  });
+      });
 
   let databaseUrl: string;
   if (databaseChoice === "external") {
@@ -441,9 +431,6 @@ export async function initCommand(
             : "Must be a postgres:// URL",
       })
     ).trim();
-  } else if (/^(postgres(ql)?|file):/i.test(databaseChoice.trim())) {
-    // A URL passed directly (e.g. via --yes with an explicit value).
-    databaseUrl = databaseChoice.trim();
   } else {
     // embedded → isolated per-project Postgres at ./.lobu/pgdata
     databaseUrl = "file://.";
@@ -620,13 +607,10 @@ export async function initCommand(
   }
 
   let allowedDomains: string;
-  let disallowedDomains: string;
   if (networkPolicy === "open") {
     allowedDomains = "*";
-    disallowedDomains = "";
   } else if (networkPolicy === "isolated") {
     allowedDomains = "";
-    disallowedDomains = "";
   } else {
     allowedDomains = [
       "registry.npmjs.org",
@@ -639,15 +623,8 @@ export async function initCommand(
       "pypi.org",
       "files.pythonhosted.org",
     ].join(",");
-    disallowedDomains = "";
   }
   const encryptionKey = randomBytes(32).toString("hex");
-
-  const answers = {
-    encryptionKey,
-    allowedDomains,
-    disallowedDomains,
-  };
 
   const spinner = ora("Creating Lobu project...").start();
   const keptFiles: string[] = [];
@@ -655,7 +632,7 @@ export async function initCommand(
   try {
     await generateLobuConfig(projectDir, {
       agentName: projectName,
-      allowedDomains: answers.allowedDomains,
+      allowedDomains,
       providerId: providerId || undefined,
       providerEnvVar: selectedProvider?.providers?.[0]?.envVarName,
       providerModel,
@@ -668,12 +645,12 @@ export async function initCommand(
     const variables = {
       PROJECT_NAME: projectName,
       CLI_VERSION: cliVersion,
-      ENCRYPTION_KEY: answers.encryptionKey,
+      ENCRYPTION_KEY: encryptionKey,
       GATEWAY_PORT: gatewayPort,
       WORKER_PROXY_PORT: workerProxyPort,
       DATABASE_URL: databaseUrl,
-      WORKER_ALLOWED_DOMAINS: answers.allowedDomains,
-      WORKER_DISALLOWED_DOMAINS: answers.disallowedDomains,
+      WORKER_ALLOWED_DOMAINS: allowedDomains,
+      WORKER_DISALLOWED_DOMAINS: "",
     };
 
     await renderTemplate(".env.tmpl", variables, join(projectDir, ".env"));
@@ -690,12 +667,12 @@ export async function initCommand(
     // write isn't world-readable on multi-user hosts (default umask 022).
     await chmod(join(projectDir, ".env"), 0o600).catch(() => undefined);
 
-    const envVarsToFill = new Set<string>();
     if (selectedProvider?.providers?.[0]?.envVarName) {
-      envVarsToFill.add(selectedProvider.providers[0].envVarName);
-    }
-    for (const envVar of envVarsToFill) {
-      await setLocalEnvValue(projectDir, envVar, "");
+      await setLocalEnvValue(
+        projectDir,
+        selectedProvider.providers[0].envVarName,
+        ""
+      );
     }
 
     if (publicGatewayUrl) {
@@ -916,7 +893,6 @@ async function generateLobuConfig(
     includeLobuMemory?: boolean;
     lobuOrg?: string;
     lobuName?: string;
-    lobuDescription?: string;
   }
 ): Promise<void> {
   const id = options.agentName;
@@ -967,10 +943,7 @@ async function generateLobuConfig(
     const name = options.lobuName ?? humanizeSlug(options.agentName);
     configFields.push(
       `  org: ${JSON.stringify(org)},`,
-      `  orgName: ${JSON.stringify(name)},`,
-      ...(options.lobuDescription
-        ? [`  orgDescription: ${JSON.stringify(options.lobuDescription)},`]
-        : [])
+      `  orgName: ${JSON.stringify(name)},`
     );
   }
   configFields.push("  agents: [agent],");

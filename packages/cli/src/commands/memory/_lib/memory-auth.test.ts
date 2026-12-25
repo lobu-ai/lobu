@@ -270,19 +270,4 @@ describe("memory auth URL resolution", () => {
       expect(code).toBe(0);
     });
   });
-
-  const e2e = process.env.LOBU_E2E_MEMORY === "1" ? test : test.skip;
-
-  e2e("memory run works against a real MCP server", async () => {
-    const writeSpy = spyOn(process.stdout, "write").mockImplementation(
-      () => true
-    );
-
-    await memoryRunCommand("list_organizations", "{}", {
-      context: process.env.LOBU_E2E_CONTEXT,
-      org: process.env.LOBU_E2E_MEMORY_ORG,
-    });
-
-    expect(writeSpy).toHaveBeenCalledWith(expect.stringContaining("content"));
-  });
 });
