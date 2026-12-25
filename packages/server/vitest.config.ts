@@ -31,6 +31,10 @@ export default defineConfig({
     // separate process whose env does not reliably reach the forked workers.
     env: {
       AUTOMATION_ARRIVAL_SETTLE_MS: "0",
+      // The secret test-fixtures.ts signs sessions with. Files on one worker
+      // share cached auth instances, so one built from the process environment
+      // must accept those sessions too.
+      BETTER_AUTH_SECRET: "test-auth-secret-for-testing-only",
     },
     // Integration tests need a DB ready before any test file starts. Unit tests
     // don't touch the DB, so they run fast regardless.

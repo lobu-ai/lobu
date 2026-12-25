@@ -7,7 +7,7 @@
  * verifiable password hash).
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { verifyPassword } from 'better-auth/crypto';
 import {
   INSTALL_OPERATOR_KIND,
@@ -31,9 +31,6 @@ describe('ensureInstallOperator', () => {
     // Stable, deterministic test secret so verifyPassword can be checked.
     process.env.ENCRYPTION_KEY = VALID_KEY;
   });
-
-  // Files share a worker, and a cached instance keeps the secret it was built with.
-  afterEach(clearAuthCacheForTests);
 
   it('creates the install_operator user + credential account on a fresh DB', async () => {
     const { userId, created } = await ensureInstallOperator();
