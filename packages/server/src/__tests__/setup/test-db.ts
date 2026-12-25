@@ -22,7 +22,7 @@ import { clearMcpSessions } from './mcp-session-cache';
  * historical semantics (vitest invoked from repo root) still works even when
  * no match is found upstream.
  */
-function resolveMigrationsDir(startDir: string): string {
+export function resolveMigrationsDir(startDir: string): string {
   let dir = startDir;
   for (let i = 0; i < 6; i++) {
     const candidate = join(dir, 'db/migrations');

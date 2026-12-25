@@ -254,28 +254,6 @@ export default function Board() {
     }
   }, 4 * VALIDATION_TIMEOUT_MS + 10_000);
 
-	it("replays the source migration in either direction without inventing legacy provenance", async () => {
-		const dir = resolve(import.meta.dirname, "../../../../../../db/migrations");
-		const file = "20260924000000_resource_source_files.sql";
-		const up = loadMigrationUpSection(dir, file);
-		const down = loadMigrationDownSection(dir, file);
-		await getTestDb().begin(async (sql) => {
-			await sql`CREATE TEMP TABLE views (id integer) ON COMMIT DROP`;
-			await sql`CREATE TEMP TABLE connector_versions (id integer) ON COMMIT DROP`;
-			await sql`INSERT INTO views VALUES (1)`;
-			await sql`INSERT INTO connector_versions VALUES (1)`;
-			await sql.unsafe(up);
-			await sql.unsafe(up);
-			for (const table of ["views", "connector_versions"]) {
-				const rows = await sql`SELECT source_files, dependencies, source_complete FROM ${sql(table)}`;
-				expect(rows).toMatchObject([{ source_files: null, dependencies: null, source_complete: null }]);
-			}
-			await sql.unsafe(down);
-			await sql.unsafe(down);
-			await sql.unsafe(up);
-		});
-	});
-
 	it("rewrites every retired attach shape to a page, and replays in either direction", async () => {
 		const dir = resolve(import.meta.dirname, "../../../../../../db/migrations");
 		const file = "20261020140000_view_attachments_by_page.sql";

@@ -59,6 +59,17 @@ describe('migration invariants', () => {
       })).rejects.toBe(rollback);
     });
 
+    it('refuses an exact connector rule that names neither a connector nor a connection', async () => {
+      const org = await createTestOrganization();
+      await expect(getTestDb()`
+        INSERT INTO write_approval_policies (organization_id, resource_class, operation_key)
+        VALUES (${org.id}, 'connector_action', 'demo.connector::send')
+      `).rejects.toMatchObject({
+        code: '23514',
+        constraint_name: 'write_approval_policies_exact_target_check',
+      });
+    });
+
     it('auth_profiles has the per-user pending oauth_account unique index (#1121)', async () => {
       const sql = getTestDb();
       const rows = await sql<{ indexdef: string }[]>`
