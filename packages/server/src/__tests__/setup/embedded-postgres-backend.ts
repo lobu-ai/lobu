@@ -10,7 +10,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -200,7 +200,8 @@ export async function startEmbeddedBackend(): Promise<EmbeddedBackend> {
   const child = (pg as unknown as { process?: { spawnfile?: string } }).process;
   const pgCtl = child?.spawnfile ? join(dirname(child.spawnfile), 'pg_ctl') : null;
   activeExitStopImpl = () => {
-    if (!pgCtl) return;
+    // The library's own signal hook may already have stopped and removed it.
+    if (!pgCtl || !existsSync(dataDir)) return;
     spawnSync(pgCtl, ['stop', '-D', dataDir, '-m', 'fast', '-w'], {
       stdio: 'ignore',
       timeout: 5000,
