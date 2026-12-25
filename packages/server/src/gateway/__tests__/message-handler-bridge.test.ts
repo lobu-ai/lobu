@@ -549,6 +549,35 @@ describe("MessageHandlerBridge.handleMessage — thread backfill", () => {
     );
   });
 
+  test("a reply sent after the mention is not kept as its context", async () => {
+    const fetchMessages = mock(async () => ({
+      messages: [
+        priorMessage("M1", "before the mention", false, 1),
+        priorMessage("M_NEW", "what was the prior context?", false, 2),
+        priorMessage("M3", "after the mention", false, 3),
+      ],
+    }));
+    const { bridge, conversationState, adapter } = createBridgeHarness({
+      fetchMessages,
+    });
+
+    await bridge.handleMessage(
+      makeThread(adapter),
+      makeMessage({ id: "M_NEW" }),
+      "mention",
+    );
+
+    const entries = await conversationState.getEntries(
+      CONN_ID,
+      CHANNEL_ID,
+      THREAD_ID,
+    );
+    expect(entries.map((e) => e.content)).toEqual([
+      "before the mention",
+      "what was the prior context?",
+    ]);
+  });
+
   test("second mention in the same thread does not refetch — claim is one-shot", async () => {
     const fetchMessages = mock(async () => ({
       messages: [priorMessage("M1", "hello", false, 1)],
