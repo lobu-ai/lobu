@@ -222,16 +222,7 @@ describe("durable notification delivery", () => {
     expect(after.metadata).not.toEqual(before.metadata);
   });
 
-  it("#3665 exposes provider receipt state on the notification read path used by the UI", async () => {
-    const h = await setup();
-    const event = await createNotificationForUsers([h.user.id], h.params);
-    await deliverNotificationTask({ organizationId: h.org.id, eventId: Number(event.eventId) });
-    const { notifications } = await listNotifications({ organizationId: h.org.id, userId: h.user.id });
-    expect(notifications).toHaveLength(1);
-    expect(notifications[0]).toHaveProperty("delivery");
-  });
-
-  it("exposes queued, dispatched, then accepted evidence without changing existing inbox/activity meanings", async () => {
+  it("#3665 exposes queued, dispatched, then accepted evidence without changing existing inbox/activity meanings", async () => {
     const h = await setup();
     const sql = getTestDb();
     const [sourceRun] = await sql`

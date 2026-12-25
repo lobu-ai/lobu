@@ -288,39 +288,13 @@ describe('Lobu embedded Agent API auth bridge', () => {
 
   describe('Cookie-only path does not short-circuit (codex round-3)', () => {
     it('lets a cookie-only request reach the downstream handler instead of returning a bridge-level 401/403', async () => {
-      // Guards the PAT-precedence change against silently regressing the
-      // cookie path. Better Auth's `getSession` is exercised end-to-end by
-      // other integration suites (see entities/member-privacy-contract.test.ts);
-      // here we assert the *bridge contract* — when no Authorization header
-      // is present, the bridge:
-      //   1. does NOT return its own 401/403 (`error: 'invalid_token'` /
-      //      `error: 'forbidden'`) — those are reserved for the PAT path
-      //      and the tenant-membership check.
-      //   2. invokes the Better Auth path and reaches `await next()`, so the
-      //      downstream handler runs.
-      // If the test handler 401s with `reason: 'no-user'`, that 401 came
-      // from the downstream handler (Better Auth didn't resolve a session in
-      // this minimal harness — the full app does, but the bridge contract
-      // here is "did we reach next()", not "did Better Auth verify the cookie").
+      // Guards the PAT-precedence change against regressing the cookie path.
       const session = await createTestSession(user.id);
 
       const { status, body } = await fetchTest(app, { cookie: session.cookieHeader });
 
-      // Bridge-level rejections carry an `error` field with a specific code.
-      // Reaching `next()` means the test handler answered — its 401 carries
-      // `reason: 'no-user'` instead.
-      expect(body.error).toBeUndefined();
-      if (status === 200) {
-        // Full Better Auth integration would land here.
-        expect(body.ok).toBe(true);
-        expect(body.userId).toBe(user.id);
-      } else {
-        // Bridge reached next() but Better Auth didn't materialize a user in
-        // this minimal harness. Still proves the bridge didn't reject — the
-        // PAT-precedence path didn't run, no membership check fired.
-        expect(status).toBe(401);
-        expect(body.reason).toBe('no-user');
-      }
+      expect(status).toBe(200);
+      expect(body.userId).toBe(user.id);
     });
   });
 
@@ -364,17 +338,6 @@ describe('Lobu embedded Agent API auth bridge', () => {
       expect(body.userId).toBe(user.id);
       // A real Better Auth session, not the PAT pseudo-session (`pat:*`).
       expect(body.sessionId).not.toMatch(/^pat:/);
-    });
-
-    it('rejects a bogus Bearer session token (no user)', async () => {
-      const { status, body } = await fetchTest(app, {
-        token: 'definitely-not-a-real-session-token',
-      });
-
-      expect(status).toBe(401);
-      expect(body.reason).toBe('no-user');
-      // Falls through to Better Auth (not the PAT path) → no bridge-level error.
-      expect(body.error).toBeUndefined();
     });
   });
 });

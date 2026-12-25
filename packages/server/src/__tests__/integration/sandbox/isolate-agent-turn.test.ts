@@ -504,6 +504,8 @@ describe("agent turn on the isolate lane", () => {
 
 	it("streams a turn: deltas reach the host while the response is still open", async () => {
 		hits = [];
+		memoryCalls = [];
+		toolScript = [];
 		armFirstDeltaGate();
 		const run = await runTurn(turnJob());
 
@@ -521,6 +523,11 @@ describe("agent turn on the isolate lane", () => {
 		expect(hits[0]?.url).toBe("/v1/messages");
 		expect(hits[0]?.authorization).toBe(`Bearer ${GATEWAY_PLACEHOLDER}`);
 		expect(JSON.parse(hits[0]?.body ?? "{}")).toMatchObject({ model: "claude-test", system: expect.anything() });
+		// `[]` and absent are different answers: absent cannot prove a miss,
+		// empty asserts one.
+		expect(run.output.toolsUsed).toEqual([]);
+		// A turn that carries no memory runs no memory hook.
+		expect(memoryCalls).toEqual([]);
 	}, 120_000);
 
 	it("admits the OpenAI Responses endpoint through the agent-turn egress gate", async () => {
@@ -626,6 +633,7 @@ describe("agent turn on the isolate lane", () => {
 
 		expect(run.output.text).toBe("Hello from the isolate");
 		expect(run.output.stopReason).toBe("stop");
+		expect(run.output.toolsUsed).toEqual(["query_sdk"]);
 		// Two provider calls around one tool call: usage is the turn's total.
 		expect(run.output.usage).toEqual({ input: 16, output: 10 });
 
@@ -715,18 +723,6 @@ describe("agent turn on the isolate lane", () => {
 			"toolResult",
 			"assistant",
 		]);
-	}, 120_000);
-
-	// The fallback the retired lane's suite proved was needed: a turn whose only
-	// assistant text arrives as deltas with no separate final message must still
-	// answer with that text rather than an empty string.
-	it("answers from the stream when a turn produces one message and no tool call", async () => {
-		hits = [];
-		toolScript = [];
-		armFirstDeltaGate();
-		const run = await runTurn(turnJob());
-
-		expect(run.output.text).toBe("Hello from the isolate");
 	}, 120_000);
 
 	// R9: retrieval evidence has to be summarised in the GUEST, from the result
@@ -1261,28 +1257,6 @@ describe("agent turn on the isolate lane", () => {
 		// is what the user gets, not "" — which Slack posts as nothing at all.
 		expect(run.output.text).toBe("Still counting; one more query.");
 	}, 240_000);
-
-	it("reports every tool it called", async () => {
-		hits = [];
-		toolReply = { status: 200, body: { content: [{ type: "text", text: "4" }] } };
-		toolScript = [{ id: "toolu_c1", name: "query_sdk", input: { code: "entities.count()" } }];
-		armFirstDeltaGate();
-		const run = await runTurn(toolJob());
-
-		expect(run.output.toolsUsed).toEqual(["query_sdk"]);
-	}, 120_000);
-
-	it("reports an EMPTY ledger for a turn that called nothing", async () => {
-		hits = [];
-		toolScript = [];
-		armFirstDeltaGate();
-		const run = await runTurn(turnJob());
-
-		// `[]` and absent are different answers: absent cannot prove a miss,
-		// empty asserts one. This is the case that has to be reported, not
-		// omitted.
-		expect(run.output.toolsUsed).toEqual([]);
-	}, 120_000);
 
 	it("hands a failed gateway tool to the model as text and lets the turn finish", async () => {
 		hits = [];
@@ -2041,16 +2015,6 @@ describe("agent turn on the isolate lane", () => {
 		// No <lobu-memory> block reached the model, because nothing was recalled.
 		const provider = hits.find((h) => h.url === "/v1/messages");
 		expect(provider?.body).not.toContain("<lobu-memory>");
-	}, 120_000);
-
-	it("runs no memory hook at all for a turn that carries no memory", async () => {
-		hits = [];
-		memoryCalls = [];
-		toolScript = [];
-		armFirstDeltaGate();
-		const run = await runTurn(turnJob());
-		expect(run.output.text).toBe("Hello from the isolate");
-		expect(memoryCalls).toEqual([]);
 	}, 120_000);
 
 	// ---------------------------------------------------------------------

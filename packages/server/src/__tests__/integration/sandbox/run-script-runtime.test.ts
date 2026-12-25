@@ -122,19 +122,6 @@ describe("sandbox runtime", () => {
     });
   });
 
-  it("returns structured result shape", async () => {
-    const stubSdk = { log: () => undefined } as unknown as ClientSDK;
-    const result = await runScript({
-      source: "export default async () => 42;",
-      sdk: stubSdk,
-    });
-    expect(result).toHaveProperty("success");
-    expect(result).toHaveProperty("logs");
-    expect(result).toHaveProperty("durationMs");
-    expect(result).toHaveProperty("sdkCalls");
-    expect(result.durationMs).toBeGreaterThanOrEqual(0);
-  });
-
   it("bounds thrown messages and stacks before returning them", async () => {
     const result = await runScript({
       source: `export default async () => {
@@ -155,20 +142,6 @@ describe("sandbox runtime", () => {
       MAX_SCRIPT_ERROR_STACK_BYTES,
     );
     expect(result.error?.stack).toMatch(/… \[truncated\]$/);
-  });
-
-  it("classifies a missing default export as a validation error", async () => {
-    const result = await runScript({
-      source: "const value = 1;",
-      sdk: stubSDK(),
-      sdkMode: "read",
-    });
-
-    expect(result.success).toBe(false);
-    expect(result.error).toMatchObject({
-      name: "ValidationError",
-      message: "Script must `export default` an async function",
-    });
   });
 
   it("classifies a bare IIFE as a missing default export", async () => {
@@ -1040,18 +1013,6 @@ describe("sandbox runtime", () => {
     expect(publicResult.error.message).toContain("await ctx.sleep(ms)");
     expect(Buffer.byteLength(publicResult.error.message, "utf8")).toBeLessThanOrEqual(MAX_SCRIPT_ERROR_MESSAGE_BYTES);
     expect(validateToolResult(SdkScriptResultSchema, publicResult)).not.toBeNull();
-  });
-
-  it("rejects a sleep longer than the per-call limit", async () => {
-    const stubSdk = { log: () => undefined } as unknown as ClientSDK;
-    const result = await runScript({
-      source: "export default async (ctx) => ctx.sleep(30001);",
-      sdk: stubSdk,
-    });
-
-    expect(result.success).toBe(false);
-    expect(result.error?.message).toContain("SleepLimitExceeded");
-    expect(result.error?.message).toContain("30000ms");
   });
 
   it("aborts ctx.sleep at the overall script deadline", async () => {

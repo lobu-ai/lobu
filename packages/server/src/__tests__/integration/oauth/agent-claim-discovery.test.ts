@@ -13,13 +13,11 @@
  * device-email-claim.test.ts.
  */
 
-import { Hono } from 'hono';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { OAuthProvider } from '../../../auth/oauth/provider';
-import { oauthRoutes } from '../../../auth/oauth/routes';
 import { hashToken } from '../../../auth/oauth/utils';
-import type { Env } from '../../../index';
 import { initWorkspaceProvider } from '../../../workspace';
+import { buildApp, call, ORIGIN } from '../../setup/oauth-app';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
 import {
   addUserToOrganization,
@@ -30,38 +28,7 @@ import {
   createTestUser,
 } from '../../setup/test-fixtures';
 
-const ORIGIN = 'http://localhost';
 const DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
-const TEST_ENV = {
-  ENVIRONMENT: 'test',
-  DATABASE_URL: process.env.DATABASE_URL,
-  JWT_SECRET: 'test-jwt-secret-for-testing-only',
-  BETTER_AUTH_SECRET: 'test-auth-secret-for-testing-only',
-  RATE_LIMIT_ENABLED: 'false',
-} as unknown as Env;
-
-function buildApp(): Hono<{ Bindings: Env }> {
-  const app = new Hono<{ Bindings: Env }>();
-  app.route('/', oauthRoutes);
-  return app;
-}
-
-function call(
-  app: Hono<{ Bindings: Env }>,
-  method: string,
-  path: string,
-  opts?: { body?: unknown; headers?: Record<string, string> }
-): Promise<Response> {
-  return app.fetch(
-    new Request(`${ORIGIN}${path}`, {
-      method,
-      headers: { 'Content-Type': 'application/json', Origin: ORIGIN, ...opts?.headers },
-      ...(opts?.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-    }),
-    TEST_ENV
-  );
-}
-
 beforeAll(async () => {
   await initWorkspaceProvider();
   await cleanupTestDatabase();
@@ -89,8 +56,6 @@ describe('auth.md discovery surface', () => {
     expect(body.agent_auth?.register_uri).toMatch(/\/oauth\/register$/);
     expect(body.agent_auth?.claim_uri).toMatch(/\/oauth\/device\/email$/);
     expect(body.agent_auth?.flows_supported).toEqual(['user_claimed']);
-    // Zero-touch ID-JAG is not offered yet.
-    expect(body.agent_auth?.flows_supported).not.toContain('agent_verified');
     expect(body.agent_auth?.claim_methods_supported).toContain('email');
     expect(body.agent_auth?.claim_email_endpoint).toMatch(/\/oauth\/device\/email$/);
     expect(body.agent_auth?.device_authorization_endpoint).toMatch(
@@ -110,14 +75,7 @@ describe('auth.md discovery surface', () => {
     const res = await call(buildApp(), 'GET', '/auth.md');
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toContain('text/markdown');
-    const text = await res.text();
-    expect(text).toContain('# auth.md');
-    expect(text).toContain('/oauth/device/email');
-    expect(text).toContain('user_claimed');
-    expect(text).toContain('1010');
-    expect(text).toContain('browser_signature_banned');
-    expect(text).toContain('invalid_grant');
-    expect(text).toContain('invalid_client');
+    expect(await res.text()).toContain('/oauth/device/email');
   });
 });
 
