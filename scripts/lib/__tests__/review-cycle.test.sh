@@ -22,21 +22,24 @@ cp "$repo_root/scripts/review.sh" "$repo_root/scripts/ui-review-agent.sh" "$tmp/
 cp "$repo_root"/prompts/review-* "$repo_root"/prompts/ui-review-agent-* "$tmp/repo/prompts/"
 cat > "$tmp/bin/gh" <<'CLI'
 #!/usr/bin/env bash
+# REST only: `gh auth status` and GraphQL-backed commands fail, as they do in
+# cloud agent sessions.
 case "$1 $2" in
-  'auth status') exit 0 ;;
-  'repo view') echo test/repo ;;
   'run list') echo "${TEST_CI_GREEN:-true}" ;;
-  'pr view')
-    [ -n "${TEST_PR:-}" ] || exit 1
-    if [[ "$*" == *--jq* ]]; then echo "$TEST_PR"; else printf '{"number":%s,"url":"u"}\n' "$TEST_PR"; fi ;;
   'api -X')
     # Drain a piped body like the real gh does; exiting unread races the
     # writer into SIGPIPE, which pipefail turns into a spurious review failure.
     if [[ "$*" == *'--input -'* ]]; then cat > /dev/null; fi
+    if [ "${TEST_READ_ONLY:-false}" = true ]; then echo 'gh: writes refused (HTTP 403)' >&2; exit 1; fi
     if [ "${TEST_STATUS_FAIL:-false}" = true ] && [[ "$*" == *state=success* ]]; then exit 1; fi
     printf '%s\n' "$*" >> "$TEST_STATE/statuses" ;;
   'api repos/'*'/comments') ;;
-  'api '*) echo 'unit: completed success' ;;
+  'api repos/'*'/pulls?'*) [ -z "${TEST_PR:-}" ] || printf '{"number":%s,"html_url":"u"}\n' "$TEST_PR" ;;
+  'api repos/'*'/check-runs?'*) echo '{"total_count":1,"check_runs":[{"id":1,"name":"unit","app":{"slug":"a"},"check_suite":{"id":1},"status":"completed","conclusion":"success"}]}' ;;
+  'api repos/'*'/actions/runs?'*) echo '{"total_count":0,"workflow_runs":[]}' ;;
+  'api repos/'*'/status?'*) echo '{"total_count":0,"statuses":[]}' ;;
+  'api repos/{owner}/{repo}') ;;
+  *) exit 1 ;;
 esac
 CLI
 cat > "$tmp/bin/codex" <<'CLI'
@@ -145,9 +148,14 @@ bash scripts/ui-review-agent.sh "$tmp/context" "$tmp/ui.json" > "$tmp/output" 2>
 jq -e '.reviewer == "codex" and .has_ui_surface == false' "$tmp/ui.json" >/dev/null || fail 'UI reviewer did not return a verdict'
 EXPECTED_REVIEW_MODEL=exported-sol CODEX_REVIEW_MODEL=exported-sol \
   bash scripts/ui-review-agent.sh "$tmp/context" "$tmp/ui.json" > "$tmp/output" 2>&1 || fail 'UI reviewer exported model was overridden'
+# A login that can read GitHub but not write statuses stops before the model.
+TEST_READ_ONLY=true run_case clean
+[ "$rc" = 2 ] && [ "$(count reads)" = 0 ] || fail 'a review that cannot be published must not run the model'
+grep -q 'HTTP 403' "$tmp/output" && grep -q 'stopping before the model review' "$tmp/output" || fail 'read-only login did not say why it stopped'
 # Semantic review starts before CI, and publication retries spend no tokens.
 TEST_CI_GREEN=false run_case clean
 [ "$rc" = 2 ] && [ "$(count reads)" = 1 ] && [ "$(count writes)" = 0 ] || fail 'review should run alongside CI'
+grep -q '^>>   unit: pass$' "$tmp/output" || fail 'reviewer did not receive the CI snapshot'
 no_success
 bash scripts/review.sh > "$tmp/output" 2>&1 || fail 'saved review should publish after CI'
 sed -n 's/^>> review run: //p' "$tmp/output" >> "$tmp/roots"

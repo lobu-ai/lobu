@@ -17,7 +17,12 @@ const script = fileURLToPath(new URL("../land.sh", import.meta.url));
 interface Scenario {
   protection?: Array<string[] | null>;
   checks?: Record<string, string>;
-  requiredChecks?: string[];
+  statuses?: Record<string, string>;
+  runs?: Array<[name: string, conclusion: string, suite: number]>;
+  fillerRuns?: number;
+  pages?: number;
+  rulesetChecks?: string[];
+  mergeState?: string[];
   private?: boolean;
   rule?: object | null;
   rulesets?: number;
@@ -29,6 +34,8 @@ interface Scenario {
   mergePending?: boolean;
   mergeReadError?: boolean;
   branch?: string;
+  openPrs?: number[] | null;
+  headReadError?: boolean;
 }
 
 function run(
@@ -36,6 +43,7 @@ function run(
   options: {
     required?: string;
     merge?: boolean;
+    number?: string;
     submodule?: string;
     child?: boolean;
     uninitializedChild?: boolean;
@@ -94,13 +102,20 @@ function run(
     const settings = {
       head,
       protection: [["unit", "review"]],
-      checks: { unit: "pass", review: "pass" },
+      checks: { unit: "success" },
+      statuses: { review: "success" },
       ...scenario,
     };
     const state = join(root, "state.json");
     writeFileSync(
       state,
-      JSON.stringify({ calls: [], views: 0, protection: 0, clock: 0 })
+      JSON.stringify({
+        calls: [],
+        views: 0,
+        mergeReads: 0,
+        protection: 0,
+        clock: 0,
+      })
     );
     const gh = join(bin, "gh");
     writeFileSync(
@@ -113,35 +128,64 @@ const state = JSON.parse(fs.readFileSync(file, "utf8"));
 const args = process.argv.slice(2);
 state.calls.push({ args, cwd: process.cwd() });
 function finish(value, code = 0) { fs.writeFileSync(file, JSON.stringify(state)); if (value) console.log(value); process.exit(code); }
-if (args[0] === "repo") finish("example/project");
-if (args[0] === "api" && args[1] === "graphql") {
+if (args[0] === "repo" && s.private !== undefined) finish("example/project");
+if (args[0] === "api" && args[1] === "graphql" && s.private !== undefined) {
   if (s.graphqlError) finish("", 1);
-  finish(JSON.stringify({ data: { repository: { isPrivate: s.private !== false, ref: s.missingRef ? null : { branchProtectionRule: s.rule ?? null }, rulesets: { totalCount: s.rulesets ?? 0 } } } }));
+  finish(JSON.stringify({ data: { repository: { isPrivate: s.private, ref: s.missingRef ? null : { branchProtectionRule: s.rule ?? null }, rulesets: { totalCount: s.rulesets ?? 0 } } } }));
 }
-if (args[0] === "api") {
-  const list = s.protection[Math.min(state.protection++, s.protection.length - 1)];
-  finish(list === null ? "" : list.join("\\n"), list === null ? 1 : 0);
+// Everything else must work where GraphQL is refused, as in cloud sessions.
+if (args[0] !== "api" || args[1] === "graphql") finish("GraphQL is not available", 1);
+const filter = args.includes("--jq") ? args[args.indexOf("--jq") + 1] : ".";
+function reply(value) {
+  const { execFileSync } = require("node:child_process");
+  finish(execFileSync("jq", ["-rc", filter], { input: JSON.stringify(value), encoding: "utf8" }).trim());
 }
-if (args[0] === "pr" && args[1] === "view") {
-  const fields = args[args.indexOf("--json") + 1];
-  if (fields.includes("headRefOid")) {
+if (args[1] === "-X") {
+  if (args[2] !== "PUT" || !args[3].endsWith("/pulls/7/merge")) finish("unexpected write", 2);
+  if (s.mergeReadError) finish("", 1);
+  reply({ merged: !s.mergePending, sha: "c".repeat(40) });
+}
+const url = new URL(args[1], "https://api.example.invalid/");
+const path = decodeURI(url.pathname);
+const page = (key, items) => {
+  const number = Number(url.searchParams.get("page"));
+  const size = Number(url.searchParams.get("per_page"));
+  reply({ total_count: items.length, [key]: number > (s.pages ?? Infinity) ? [] : items.slice((number - 1) * size, number * size) });
+};
+if (path.endsWith("/pulls")) {
+  if (s.openPrs === null) finish("", 1);
+  reply(url.searchParams.get("state") === "open" ? s.openPrs.map((number) => ({ number })) : []);
+}
+if (path.endsWith("/pulls/7")) {
+  if (filter.includes("head.sha")) {
+    if (s.headReadError) finish("", 1);
     const count = state.views++;
-    const sha = count && s.changedHead ? "b".repeat(40) : (state.head ?? s.head);
-    const base = count && s.changedBase ? "other" : (s.branch ?? "main");
-    finish(fields.includes("baseRefName") ? sha + "\\t" + base : sha);
+    reply({ head: { sha: count && s.changedHead ? "b".repeat(40) : (state.head ?? s.head) }, base: { ref: count && s.changedBase ? "other" : (s.branch ?? "main") } });
   }
-  if (fields === "mergeCommit") finish(s.mergePending || s.mergeReadError ? "" : "c".repeat(40), s.mergeReadError ? 1 : 0);
-  if (fields === "headRefName") finish("feature");
+  reply({ head: { ref: "feature" }, mergeable_state: s.mergeState?.[Math.min(state.mergeReads++, s.mergeState.length - 1)] ?? "clean" });
 }
-if (args[0] === "pr" && args[1] === "checks") {
+if (path.includes("/rules/branches/")) reply([{ type: "deletion" }, { type: "required_status_checks", parameters: { required_status_checks: (s.rulesetChecks ?? []).map((context) => ({ context })) } }]);
+if (path.includes("/branches/")) {
+  const contexts = s.protection[Math.min(state.protection++, s.protection.length - 1)];
+  if (contexts === null) finish("", 1);
+  reply({ protection: { required_status_checks: { contexts, checks: [] } } });
+}
+if (path.endsWith("/check-runs")) {
   if (s.changedLocalAndRemote && !state.head) {
     const { execFileSync } = require("node:child_process");
     execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "--no-verify", "-qm", "changed"]);
     state.head = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
   }
-  finish(Object.entries(s.checks).filter(([name]) => !args.includes("--required") || (s.requiredChecks ?? ["unit", "review"]).includes(name)).map(([name, bucket]) => name + "\\t" + bucket + "\\thttps://example.invalid/check").join("\\n"));
+  const filler = Array.from({ length: s.fillerRuns ?? 0 }, (_, i) => ["filler-" + i, "success", 1]);
+  const runs = [...filler, ...(s.runs ?? Object.entries(s.checks).map(([name, conclusion]) => [name, conclusion, 1]))];
+  page("check_runs", runs.map(([name, conclusion, suite], id) => ({
+    id, name, app: { slug: "actions" }, check_suite: { id: suite }, html_url: "https://example.invalid/check",
+    status: conclusion === "pending" ? "in_progress" : "completed", conclusion: conclusion === "pending" ? null : conclusion,
+  })));
 }
-if (args[0] === "pr" && args[1] === "merge") finish("merged");
+// Suites 1 and 2 are two runs of one workflow; suite 3 is another workflow.
+if (path.endsWith("/actions/runs")) page("workflow_runs", [1, 2, 3].map((id) => ({ check_suite_id: id, workflow_id: id === 3 ? 20 : 10, event: "pull_request" })));
+if (path.endsWith("/status")) page("statuses", Object.entries(s.statuses).map(([context, state]) => ({ context, state, target_url: null })));
 finish("unexpected mock gh command: " + args.join(" "), 2);
 `
     );
@@ -165,7 +209,7 @@ fs.writeFileSync(file, JSON.stringify(state));
       timeout: 10000,
       env: {
         ...process.env,
-        N: "7",
+        N: options.number ?? "7",
         CHECK_ONLY: options.merge ? "0" : "1",
         TIMEOUT_MIN: "1",
         REQUIRED_CHECKS: options.required ?? "",
@@ -186,32 +230,111 @@ fs.writeFileSync(file, JSON.stringify(state));
 }
 
 const merged = (r: ReturnType<typeof run>) =>
-  r.calls.some((c) => c.args[0] === "pr" && c.args[1] === "merge");
+  r.calls.some((c) => c.args.includes("PUT"));
 
 describe("land command policy", () => {
-  it("retains normal protected-repository checks", () => {
+  it("accepts passing and skipped required checks", () => {
     expect(run().status).toBe(0);
+    expect(run({ checks: { unit: "skipped" } }).status).toBe(0);
   });
-  it("retains additional checks GitHub marks required through rulesets", () => {
-    const r = run(
-      {
-        checks: { unit: "pass", review: "pass", security: "fail" },
-        requiredChecks: ["unit", "review", "security"],
-      },
-      { required: "unit", merge: true }
+  it("finds the open pull request of the current branch", () => {
+    const found = run({ openPrs: [7] }, { number: "" });
+    expect(found.status, found.stderr).toBe(0);
+    expect(found.stdout).toContain("resolved PR #7");
+    expect(run({ openPrs: [] }, { number: "" }).stderr).toContain("no open PR");
+    expect(run({ openPrs: null }, { number: "" }).stderr).toContain(
+      "could not query GitHub"
     );
+  });
+  it("refuses when GitHub cannot return the pull request head", () => {
+    const r = run({ headReadError: true }, { merge: true });
     expect(r.status).not.toBe(0);
     expect(merged(r)).toBe(false);
   });
+  for (const [name, checks] of Object.entries({
+    failed: { unit: "success", security: "failure" },
+    unreported: { unit: "success" },
+  })) {
+    it(`refuses a ${name} check required only through a ruleset`, () => {
+      const r = run(
+        { checks, rulesetChecks: ["security"] },
+        { required: "unit", merge: true }
+      );
+      expect(r.status).not.toBe(0);
+      expect(merged(r)).toBe(false);
+    });
+  }
+  it("reads commit statuses as well as check runs", () => {
+    for (const review of ["failure", "error", "pending"]) {
+      const r = run({ statuses: { review } }, { merge: true });
+      expect(r.status).not.toBe(0);
+      expect(merged(r)).toBe(false);
+    }
+  });
+  it("finds a failed required check beyond the first page", () => {
+    const late = { fillerRuns: 150, checks: { unit: "failure" } };
+    const r = run(late, { merge: true });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("FAILING checks");
+    expect(merged(r)).toBe(false);
+    expect(run({ ...late, checks: { unit: "success" } }).status).toBe(0);
+  });
+  it("does not merge from a check list that ended early", () => {
+    const r = run(
+      { runs: [["unit", "success", 1]], fillerRuns: 150, pages: 1 },
+      { merge: true }
+    );
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("TIMED OUT");
+    expect(merged(r)).toBe(false);
+  });
+  it("lets a rerun replace only the same workflow's result", () => {
+    const replaced = run({
+      runs: [
+        ["unit", "cancelled", 1],
+        ["unit", "success", 2],
+      ],
+    });
+    expect(replaced.status, replaced.stderr).toBe(0);
+    const reruns: Scenario["runs"][] = [
+      [
+        ["unit", "success", 1],
+        ["unit", "failure", 2],
+      ],
+      [
+        ["unit", "failure", 1],
+        ["unit", "success", 3],
+      ],
+    ];
+    for (const runs of reruns) {
+      const r = run({ runs }, { merge: true });
+      expect(r.status).not.toBe(0);
+      expect(merged(r)).toBe(false);
+    }
+  });
+  it("does not merge a pull request GitHub reports as blocked", () => {
+    for (const mergeState of [["blocked"], ["behind"], ["unknown"]]) {
+      const r = run({ mergeState }, { merge: true });
+      expect(r.status).not.toBe(0);
+      expect(merged(r)).toBe(false);
+    }
+    expect(
+      run({ mergeState: ["unknown", "clean"] }, { merge: true }).status
+    ).toBe(0);
+  });
   it("permits explicit checks only after confirming an unprotected private repo", () => {
-    const r = run({ protection: [null] }, { required: "unit,review" });
+    const r = run(
+      { protection: [null], private: true },
+      { required: "unit,review" }
+    );
     expect(r.status, r.stderr).toBe(0);
     expect(merged(r)).toBe(false);
   });
   it("also handles an empty protection list with explicit checks", () => {
-    expect(run({ protection: [[]] }, { required: "unit,review" }).status).toBe(
-      0
-    );
+    expect(
+      run({ protection: [[]], private: true }, { required: "unit,review" })
+        .status
+    ).toBe(0);
   });
   for (const [name, policy] of Object.entries({
     public: { private: false },
@@ -222,7 +345,7 @@ describe("land command policy", () => {
   })) {
     it(`refuses explicit fallback when policy is ${name}`, () => {
       const r = run(
-        { protection: [null], ...policy },
+        { protection: [null], private: true, ...policy },
         { required: "unit,review", merge: true }
       );
       expect(r.status).not.toBe(0);
@@ -232,33 +355,28 @@ describe("land command policy", () => {
   it("does not infer requirements when the caller supplied none", () => {
     expect(run({ protection: [null] }).status).not.toBe(0);
   });
-  for (const bucket of ["fail", "cancel", "pending", "unknown"]) {
-    it(`does not merge a required ${bucket} check`, () => {
-      const r = run(
-        { protection: [null], checks: { unit: "pass", review: bucket } },
-        { required: "unit,review", merge: true }
-      );
+  for (const conclusion of ["failure", "cancelled", "pending", "unknown"]) {
+    it(`does not merge a required ${conclusion} check`, () => {
+      const r = run({ checks: { unit: conclusion } }, { merge: true });
       expect(r.status).not.toBe(0);
       expect(merged(r)).toBe(false);
     });
   }
   it("refuses a required check which has never reported", () => {
-    const r = run(
-      { protection: [null], checks: { unit: "pass" } },
-      { required: "unit,review", merge: true }
-    );
-    expect(r.status).not.toBe(0);
-    expect(merged(r)).toBe(false);
+    for (const scenario of [{ checks: {} }, { statuses: {} }]) {
+      const r = run(scenario, { merge: true });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("never reported");
+      expect(merged(r)).toBe(false);
+    }
   });
   it("unions explicit checks with GitHub requirements instead of replacing them", () => {
-    expect(
-      run({ checks: { unit: "pass" } }, { required: "unit" }).status
-    ).not.toBe(0);
+    expect(run({ statuses: {} }, { required: "unit" }).status).not.toBe(0);
     expect(run({}, { required: "security" }).status).not.toBe(0);
   });
   it("refuses newly added protection requirements before merging", () => {
     const r = run(
-      { protection: [null, ["security"]] },
+      { protection: [null, ["security"]], private: true },
       { required: "unit,review", merge: true }
     );
     expect(r.status).not.toBe(0);
@@ -276,15 +394,12 @@ describe("land command policy", () => {
     });
   }
   it("merges normally, locks the exact SHA and never requests admin bypass", () => {
-    const r = run(
-      { protection: [null] },
-      { required: "unit,review", merge: true }
-    );
+    const r = run({}, { merge: true });
     expect(r.status, r.stderr).toBe(0);
-    const args = r.calls.find((c) => c.args[1] === "merge")?.args;
-    expect(args).toContain("--match-head-commit");
-    expect(args).toContain(r.head);
-    expect(args).not.toContain("--admin");
+    const args = r.calls.find((c) => c.args.includes("PUT"))?.args;
+    expect(args).toContain("merge_method=squash");
+    expect(args).toContain(`sha=${r.head}`);
+    expect(r.stdout).toContain(`squash commit: ${"c".repeat(40)}`);
   });
   for (const state of ["mergePending", "mergeReadError"] as const) {
     it(`does not report a completed merge when ${state}`, () => {
@@ -297,9 +412,9 @@ describe("land command policy", () => {
   it("reads the PR target branch rather than assuming main", () => {
     const r = run({ branch: "release/next" });
     expect(r.status, r.stderr).toBe(0);
-    expect(r.calls.find((c) => c.args[0] === "api")?.args[1]).toContain(
-      "release%2Fnext"
-    );
+    expect(
+      r.calls.some((c) => c.args[1].includes("/branches/release%2Fnext"))
+    ).toBe(true);
   });
   it("runs the parent helper against a registered submodule", () => {
     const r = run({}, { submodule: "packages/frontend", child: true });
