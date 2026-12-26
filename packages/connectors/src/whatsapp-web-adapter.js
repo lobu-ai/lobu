@@ -400,11 +400,7 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     "WAWebRevokeMessage",
   ];
   const EDIT_MODULES = ["WAWebSendMessageEditAction", "WAWebEditMessage"];
-  const DRAFT_MODULES = [
-    "WAWebChatDraftUtils",
-    "WAWebSetDraft",
-    "WAWebComposeBoxActions",
-  ];
+  const DRAFT_MODULES = ["WAWebUpdateDraftMessageChatAction"];
 
   function modelData(model) {
     return model?.attributes ?? model?._data ?? model ?? {};
@@ -942,11 +938,7 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
       search_messages:
         hasFunction(search, ["searchMessages", "searchMsgs", "search"]) ||
         Boolean(requireFirst(["WAWebCollections"])?.Msg),
-      draft_message: hasFunction(draft, [
-        "setDraft",
-        "setChatDraft",
-        "saveDraft",
-      ]),
+      draft_message: hasFunction(draft, ["updateDraftMessageChat"]),
       // `addAndSendTextMsg` is the two-step API's delivery half; a build that
       // offers only that pair can still send, so probing for the one-shot
       // names alone would report the capability unavailable while it works.
@@ -1301,49 +1293,11 @@ export function whatsAppWebAdapterProgram(adapterVersion) {
     const chat = await resolveChat(collections, input);
     const text = String(input?.text ?? "");
     if (!text.trim()) throw new RequestError("invalid_request", "text is required");
-    const draft = {
-      body: text,
-      timestamp: Math.floor(Date.now() / 1_000),
-      type: "chat",
-      mentionedJidList: [],
-      quotedMsg: null,
-    };
-    const module = requireFirst(DRAFT_MODULES);
-    let applied = false;
-    for (const fn of [
-      module?.setDraft,
-      module?.setChatDraft,
-      module?.saveDraft,
-    ]) {
-      if (typeof fn !== "function") continue;
-      try {
-        assertAccount(account);
-        await fn.call(module, chat, draft);
-        applied = true;
-        break;
-      } catch {
-        try {
-          assertAccount(account);
-          await fn.call(module, draft, chat);
-          applied = true;
-          break;
-        } catch {
-          /* WhatsApp's private module graph throws freely; a miss is not fatal. */
-        }
-      }
-    }
-    if (!applied && typeof chat?.setDraft === "function") {
-      assertAccount(account);
-      await chat.setDraft(draft);
-      applied = true;
-    }
-    if (!applied)
-      throw new Error(
-        "WhatsApp draft capability is unavailable in this web build"
-      );
-    const stored = modelData(chat).draft ?? chat.get?.("draft") ?? null;
-    if (!stored || typeof stored !== "object" || stored.body !== text) {
-      throw new Error("WhatsApp rejected the persistent draft shape");
+    const draft = { text, timestamp: Math.floor(Date.now() / 1_000) };
+    assertAccount(account);
+    await requireFirst(DRAFT_MODULES).updateDraftMessageChat(chat.id, draft);
+    if (chat.draftMessage?.text !== text) {
+      throw new Error("WhatsApp did not keep the draft");
     }
     return {
       drafted: true,
