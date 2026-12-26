@@ -23,6 +23,7 @@ import {
 	createTestEvent,
 	createTestOrganization,
 	createTestUser,
+	settledArrival,
 } from "../../setup/test-fixtures";
 import { TestApiClient } from "../../setup/test-mcp-client";
 
@@ -124,6 +125,7 @@ describe("manage_automations source-id + cross-org guards", () => {
 			feed_id: Number(feed.id),
 			content: "Feedback from the default feed.",
 			occurred_at: new Date(),
+			created_at: settledArrival(),
 		});
 		const customer = await createTestEntity({
 			name: "Source Ref Customer",
@@ -145,7 +147,7 @@ describe("manage_automations source-id + cross-org guards", () => {
 
 		const result = (await owner.knowledge.read({
 			automation_id: created.automation_id,
-			since: "today",
+			since: "yesterday",
 			until: "today",
 		})) as {
 			content: Array<{ id: number }>;
@@ -178,7 +180,7 @@ describe("manage_automations source-id + cross-org guards", () => {
 
 		const orgResult = (await owner.knowledge.read({
 			automation_id: orgScoped.automation_id,
-			since: "today",
+			since: "yesterday",
 			until: "today",
 		})) as {
 			total: number;
