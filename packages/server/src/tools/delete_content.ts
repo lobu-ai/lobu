@@ -57,6 +57,7 @@ export const deleteContent = withValidatedArgs(
     ctx: ToolContext
   ): Promise<DeleteContentResult | PendingActionApproval> => {
     await requireDeleteAccess(ctx);
+    requestedIds(args);
     return (await governAction('delete_knowledge', 'delete', args, ctx)) ?? deleteContentImpl(args, env, ctx);
   }
 );
@@ -79,10 +80,7 @@ async function deleteContentImpl(
   _env: Env,
   ctx: ToolContext
 ): Promise<DeleteContentResult> {
-  const requested = collectIds(args);
-  if (requested.length === 0) {
-    throw new ToolUserError('Provide content_id or a non-empty content_ids array', 400, 'VALIDATION');
-  }
+  const requested = requestedIds(args);
 
   const sql = getDb();
 
@@ -161,9 +159,13 @@ async function deleteContentImpl(
   };
 }
 
-function collectIds(args: DeleteContentArgs): number[] {
+function requestedIds(args: DeleteContentArgs): number[] {
   const ids: number[] = [];
   if (typeof args.content_id === 'number') ids.push(args.content_id);
   if (Array.isArray(args.content_ids)) ids.push(...args.content_ids);
-  return Array.from(new Set(ids.filter((id) => Number.isFinite(id) && id > 0)));
+  const requested = Array.from(new Set(ids.filter((id) => Number.isFinite(id) && id > 0)));
+  if (requested.length === 0) {
+    throw new ToolUserError('Provide content_id or a non-empty content_ids array', 400, 'VALIDATION');
+  }
+  return requested;
 }

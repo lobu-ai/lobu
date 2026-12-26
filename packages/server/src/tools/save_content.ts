@@ -245,15 +245,7 @@ function unlinkedFromMetadata(metadata: Record<string, unknown>): UnlinkedEntity
 // Handler
 // ============================================
 
-export const saveContent = withValidatedArgs(
-  'save_memory',
-  SaveContentSchema,
-  async (args: SaveContentArgs, env: Env, ctx: ToolContext) => {
-    // A memory rule allows or refuses a save; it never holds one.
-    await governAction('save_memory', args.supersedes_event_id == null ? 'create' : 'supersede', args, ctx);
-    return saveContentImpl(args, env, ctx);
-  }
-);
+export const saveContent = withValidatedArgs('save_memory', SaveContentSchema, saveContentImpl);
 
 async function saveContentImpl(
   input: SaveContentArgs,
@@ -277,6 +269,9 @@ async function saveContentImpl(
       );
     }
   }
+
+  // A memory rule allows or refuses a save; it never holds one.
+  await governAction('save_memory', args.supersedes_event_id == null ? 'create' : 'supersede', args, ctx);
 
   const sql = getDb();
 
