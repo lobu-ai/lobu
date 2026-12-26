@@ -1769,6 +1769,8 @@ function createSessionTransport(
   sessionIdGenerator: () => string
 ): { transport: WebStandardStreamableHTTPServerTransport; server: Server } {
   const transport = new WebStandardStreamableHTTPServerTransport({
+    // withSSEHeartbeat already does this, and refreshes the session as it does.
+    keepAliveMs: 0,
     sessionIdGenerator,
     // Keep request/response traffic in-band. Inspector and other clients keep
     // one standalone GET SSE stream open for server notifications; finite
