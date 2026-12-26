@@ -595,6 +595,7 @@ describe("whatsAppWebAdapterProgram message actions", () => {
     onEdit?: (...args: unknown[]) => unknown;
     onReact?: (...args: unknown[]) => unknown;
   }) {
+    const chat = { promises: {} as Record<string, unknown> };
     const message: any = {
       attributes: {
         id: { fromMe: true, id: "3EB0ACT", _serialized: "true_x@c.us_3EB0ACT" },
@@ -623,9 +624,20 @@ describe("whatsAppWebAdapterProgram message actions", () => {
       // Mirrors the live build: `WAWebChatSendMessages` resolves first and is
       // the one carrying `sendRevokeMsgs`.
       WAWebChatSendMessages: {
-        sendRevokeMsgs: () => {
-          message.attributes.isRevoked = true;
+        // `sendRevokeMsgs(chat, { type, list }, clearMedia)`. It reads
+        // `chat.promises` before anything else, so a list there throws.
+        sendRevokeMsgs: (
+          target: typeof chat,
+          messages: { type: string; list: any[] },
+          clearMedia: boolean,
+        ) => {
+          if (target.promises.sendRevokeMsgs) return;
+          if (messages.type !== "message" || clearMedia !== true) return;
+          for (const item of messages.list) item.attributes.isRevoked = true;
         },
+      },
+      WAWebFrontendMsgGetters: {
+        getChat: (item: unknown) => (item === message ? chat : null),
       },
     };
     const globals: Record<string, any> = {};
@@ -726,6 +738,23 @@ describe("whatsAppWebAdapterProgram message actions", () => {
     });
     expect(result.ok).toBe(false);
     expect(result.error.reason).toContain("revokable");
+  });
+
+  it("revokes through the message's chat", async () => {
+    const { adapter, message } = install({
+      capability: { canSenderRevokeMsg: () => true },
+    });
+    const result = await adapter.invoke({
+      op: "revoke_message",
+      adapter_version: V,
+      input: { message_id: "3EB0ACT" },
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      revoked: true,
+      message_id: "3EB0ACT",
+    });
+    expect(message.attributes.isRevoked).toBe(true);
   });
 
   it("confirms a reaction through hasReaction when no list exists", async () => {
