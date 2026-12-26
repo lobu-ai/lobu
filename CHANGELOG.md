@@ -26,6 +26,78 @@ upgrading. Find them with `list_feeds` (`status: "paused"`) and resume each one
 you want with `update_feed` (`status: "active"`). Re-entering credentials
 through a connect link needs at least one enabled feed on the connection.
 
+## [29.2.0](https://github.com/lobu-ai/lobu/compare/lobu-v29.1.0...lobu-v29.2.0) (2026-12-26)
+
+
+### Features
+
+* **auth:** accept Sign in with Apple from Lobu's iPhone app ([#5673](https://github.com/lobu-ai/lobu/issues/5673)) ([09e03f7](https://github.com/lobu-ai/lobu/commit/09e03f791e516ea7e663fdce431494651fa9a33a))
+* **auth:** let a person delete their account ([#5672](https://github.com/lobu-ai/lobu/issues/5672)) ([b3b51ac](https://github.com/lobu-ai/lobu/commit/b3b51accc011079aa856baf021e9d99a779842ef))
+* **sdk:** print search_sdk signatures from the schemas calls are checked against ([#5658](https://github.com/lobu-ai/lobu/issues/5658)) ([fd209b2](https://github.com/lobu-ai/lobu/commit/fd209b20779195b5638de23afe2c79527406217f))
+* **search:** index literal text by workspace ([#5730](https://github.com/lobu-ai/lobu/issues/5730)) ([f938d40](https://github.com/lobu-ai/lobu/commit/f938d406fec0496ce921d453154cf0c93a2a134a))
+
+
+### Bug Fixes
+
+* **approvals:** save a held configuration change together with its notification ([#5679](https://github.com/lobu-ai/lobu/issues/5679)) ([87b3f60](https://github.com/lobu-ai/lobu/commit/87b3f60090700d1c7157bf0de3815fb8887e076e))
+* **approvals:** settle an approved change when the server stops partway ([#5668](https://github.com/lobu-ai/lobu/issues/5668)) ([c293526](https://github.com/lobu-ai/lobu/commit/c2935266d301db8e4a5a88231954e38d35cc4c33))
+* **auth:** accept a /mcp login on the workspace URLs it was granted ([#5670](https://github.com/lobu-ai/lobu/issues/5670)) ([0d24395](https://github.com/lobu-ai/lobu/commit/0d243950a948a61d4f3935623f08a8cc97a8322c))
+* **auth:** never attach a person to another member's record by email ([#5712](https://github.com/lobu-ai/lobu/issues/5712)) ([f2186d5](https://github.com/lobu-ai/lobu/commit/f2186d5339ebb07cad821288eca38296bbe8e8d4))
+* **auth:** repair members whose workspace identity was lost instead of only counting them ([#5663](https://github.com/lobu-ai/lobu/issues/5663)) ([8156433](https://github.com/lobu-ai/lobu/commit/815643305c6ca2adfe19879dd00b3b2d447372f2))
+* **auth:** tell a refused agent how to recover, and log every refusal ([#5666](https://github.com/lobu-ai/lobu/issues/5666)) ([de2816c](https://github.com/lobu-ai/lobu/commit/de2816cc26203ae5e33fe85d83148fefff3f3f4e))
+* **authz:** stop reporting a GitHub connection with no feeds as an access failure ([#5662](https://github.com/lobu-ai/lobu/issues/5662)) ([44d92ac](https://github.com/lobu-ai/lobu/commit/44d92ac4189cf4eefbac08529df9066a70cd83ec))
+* **automations:** dispatch as an admin the session route accepts ([#5715](https://github.com/lobu-ai/lobu/issues/5715)) ([2412abf](https://github.com/lobu-ai/lobu/commit/2412abf8bb7096749a9a9bc32e3735748090ef34))
+* **automations:** keep a run's error out of the auto-pause notice ([#5723](https://github.com/lobu-ai/lobu/issues/5723)) ([2d5bf31](https://github.com/lobu-ai/lobu/commit/2d5bf31a01c6c55e44fe3e0626e8dc01b6be98e8))
+* **automations:** refuse draft versions with fields only a current one applies ([#5687](https://github.com/lobu-ai/lobu/issues/5687)) ([9ca9ca3](https://github.com/lobu-ai/lobu/commit/9ca9ca323347099985b0605997de1b0d0efe21bd))
+* **automations:** refuse edit fields that would be dropped ([#5677](https://github.com/lobu-ai/lobu/issues/5677)) ([0c61a22](https://github.com/lobu-ai/lobu/commit/0c61a22c99e89a003a75c7c7e977e8e2152726e8))
+* **automations:** show a run's error only to those who may open the run ([#5718](https://github.com/lobu-ai/lobu/issues/5718)) ([06c90f5](https://github.com/lobu-ai/lobu/commit/06c90f52f6ed805910fe7537807fd195fc11ee6f))
+* **automations:** stop a run that fails at device pickup from repeating every minute ([#5654](https://github.com/lobu-ai/lobu/issues/5654)) ([8dc518b](https://github.com/lobu-ai/lobu/commit/8dc518bcf281fc2d2d1b079c9d58237fa8834ab6))
+* **cli:** export every Automation setting init --from-org can carry ([#5656](https://github.com/lobu-ai/lobu/issues/5656)) ([0c69f03](https://github.com/lobu-ai/lobu/commit/0c69f03fdd74b20402a0cf8baabd2292da7e2c43))
+* **cli:** let apply change an Automation's skills after the first apply ([#5657](https://github.com/lobu-ai/lobu/issues/5657)) ([ca06723](https://github.com/lobu-ai/lobu/commit/ca06723822be37324d398b23caab2c15ef260690))
+* **cli:** lobu run applies the edited config, not the first one it loaded ([#5664](https://github.com/lobu-ai/lobu/issues/5664)) ([ddf1ab9](https://github.com/lobu-ai/lobu/commit/ddf1ab964efb9d9c44fb28cbb20b9ddc840ffc59))
+* **cli:** resume a chat whose event stream drops mid-turn ([#5689](https://github.com/lobu-ai/lobu/issues/5689)) ([5336cc8](https://github.com/lobu-ai/lobu/commit/5336cc8fdc4a65f9db2056e08330e7135c3193be))
+* **connectors:** close every background tab a connector opens ([#5659](https://github.com/lobu-ai/lobu/issues/5659)) ([460fc4b](https://github.com/lobu-ai/lobu/commit/460fc4bb11fea01058dc7f979f6c63060ded15cc))
+* **connectors:** finish a TikTok read when its page only loads in view ([#5642](https://github.com/lobu-ai/lobu/issues/5642)) ([6d8d8da](https://github.com/lobu-ai/lobu/commit/6d8d8dadf379abfb066256bccf5d3e20f8b9bebe))
+* **connectors:** pass the chat when deleting a WhatsApp message for everyone ([#5729](https://github.com/lobu-ai/lobu/issues/5729)) ([23fc8bf](https://github.com/lobu-ai/lobu/commit/23fc8bfa8b005d3a89162491bf8bb51fc6d9e214))
+* **connectors:** read LinkedIn notifications streamed as template arguments ([#5728](https://github.com/lobu-ai/lobu/issues/5728)) ([f251581](https://github.com/lobu-ai/lobu/commit/f2515812e9fe48bb8c5a1015cc49e3f5001d0369))
+* **connectors:** record why a LinkedIn, Reddit, TikTok or Google action failed ([#5653](https://github.com/lobu-ai/lobu/issues/5653)) ([32cf866](https://github.com/lobu-ai/lobu/commit/32cf8668e8ae2daa19b30d099f863a67fe9f4544))
+* **connectors:** record why an X, WhatsApp, GitHub, Outlook or Google action failed ([#5686](https://github.com/lobu-ai/lobu/issues/5686)) ([48e6ebb](https://github.com/lobu-ai/lobu/commit/48e6ebb6b750548f74102b821018e1778a05fbdf))
+* **deps:** update dependencies with published security fixes ([#5726](https://github.com/lobu-ai/lobu/issues/5726)) ([197ee29](https://github.com/lobu-ai/lobu/commit/197ee29909e74716a623d7f72e4f748082e7b4b9))
+* **events:** apply one read rule wherever stored events are returned ([#5675](https://github.com/lobu-ai/lobu/issues/5675)) ([6fe9df4](https://github.com/lobu-ai/lobu/commit/6fe9df4868c34e7da91c7256947c67790df664b6))
+* **events:** count only the events a reader can open ([#5719](https://github.com/lobu-ai/lobu/issues/5719)) ([ac8be3d](https://github.com/lobu-ai/lobu/commit/ac8be3da26be71c0fecb2fe5138d01ee0a27c44a))
+* **events:** list a member change once in that member's history ([#5691](https://github.com/lobu-ai/lobu/issues/5691)) ([17823c0](https://github.com/lobu-ai/lobu/commit/17823c0cb0ba798be1425059d9c5b12f09111fbf))
+* **events:** start each subscribed Automation once per change ([#5678](https://github.com/lobu-ai/lobu/issues/5678)) ([b6e1097](https://github.com/lobu-ai/lobu/commit/b6e10978870bc9c027619ea8c7a38ba4c856b7ae))
+* **examples:** read Glassdoor reviews from the company's own page ([#5645](https://github.com/lobu-ai/lobu/issues/5645)) ([05e78c4](https://github.com/lobu-ai/lobu/commit/05e78c48fb0aa1201ee49e4d85aab0c1af3cbc4d))
+* **feeds:** count a failed sync by its cause, not always as a Lobu fault ([#5651](https://github.com/lobu-ai/lobu/issues/5651)) ([66eded4](https://github.com/lobu-ai/lobu/commit/66eded493a7beda711dd5136f83796aa1c301d94))
+* **mcp:** end relayed event streams when the server shuts down ([#5690](https://github.com/lobu-ai/lobu/issues/5690)) ([e042775](https://github.com/lobu-ai/lobu/commit/e0427758f7a631b397834312d2d4299b1ccdb3c2))
+* **members:** retire the right record when a membership or invitation ends ([#5724](https://github.com/lobu-ai/lobu/issues/5724)) ([c7b157b](https://github.com/lobu-ai/lobu/commit/c7b157b1185935794172635ba2b253e9584701b7))
+* **notifications:** say plainly when a browser draft expired unopened ([#5735](https://github.com/lobu-ai/lobu/issues/5735)) ([928da54](https://github.com/lobu-ai/lobu/commit/928da54169469286692a5aeb823b4ce62166f543))
+* **operations:** finish every side effect when an operation run ends early ([#5667](https://github.com/lobu-ai/lobu/issues/5667)) ([d49f3d8](https://github.com/lobu-ai/lobu/commit/d49f3d83c62fa6f9223574df8a55719d0ef0a540))
+* **operations:** say an action never ran when its device is offline ([#5650](https://github.com/lobu-ai/lobu/issues/5650)) ([97f29ce](https://github.com/lobu-ai/lobu/commit/97f29ce287bf2acacb08f04bc06f9e158f86c3dc))
+* **promptfoo-provider:** report a cut event stream as an error ([#5692](https://github.com/lobu-ai/lobu/issues/5692)) ([f6424b2](https://github.com/lobu-ai/lobu/commit/f6424b2ad9471bec8b2fbc16db133b3e184c2374))
+* **reddit:** fill the comment box of Reddit's phone layout ([#5674](https://github.com/lobu-ai/lobu/issues/5674)) ([b20db2d](https://github.com/lobu-ai/lobu/commit/b20db2ddc6161e4441b962597d3ad9741cf458a2))
+* **release:** publish the CLI only after npm serves everything it downloads ([#5644](https://github.com/lobu-ai/lobu/issues/5644)) ([5b0c9bb](https://github.com/lobu-ai/lobu/commit/5b0c9bb94105405b914448d595c62c5a9ffe87da))
+* **runs:** honour the configured retention in both run deletions ([#5688](https://github.com/lobu-ai/lobu/issues/5688)) ([3b586b4](https://github.com/lobu-ai/lobu/commit/3b586b401af54c82ec8f4b6ee9e83db7ce8295fd))
+* **search:** answer a common word from the newest rows ([#5720](https://github.com/lobu-ai/lobu/issues/5720)) ([5f2aec7](https://github.com/lobu-ai/lobu/commit/5f2aec78726a62e876107373c6169702fec728df))
+* **search:** give search_memory one deadline and keep partial results ([#5680](https://github.com/lobu-ai/lobu/issues/5680)) ([4de6dce](https://github.com/lobu-ai/lobu/commit/4de6dce4108953d2b48eeb3156351fa4e024caae))
+* **search:** keep Postgres JIT out of time-limited reads ([#5733](https://github.com/lobu-ai/lobu/issues/5733)) ([273df6d](https://github.com/lobu-ai/lobu/commit/273df6de8a5ab758cdcf0db9bd36a9919bcd5ed9))
+* **server:** apply connection visibility to workspace page previews and classification totals ([#5648](https://github.com/lobu-ai/lobu/issues/5648)) ([c710ac5](https://github.com/lobu-ai/lobu/commit/c710ac504b644d35cbba96ef298b721429122e46))
+* **server:** end open event streams at shutdown so a deploy does not wait on them ([#5660](https://github.com/lobu-ai/lobu/issues/5660)) ([03d2424](https://github.com/lobu-ai/lobu/commit/03d2424d84449005a7ca69f7d603691ddadbeaeb))
+* **server:** keep idle connections open longer than the proxy does ([#5661](https://github.com/lobu-ai/lobu/issues/5661)) ([d9df9b9](https://github.com/lobu-ai/lobu/commit/d9df9b94e3dac92bab0d53e8778b00d9a124b3b5))
+* **whatsapp:** save drafts through WhatsApp Web's current action ([#5727](https://github.com/lobu-ai/lobu/issues/5727)) ([2bfa284](https://github.com/lobu-ai/lobu/commit/2bfa284eb68c561b6a2f50e181439311d0a20e58))
+* **whatsapp:** say signed out on sign-in pages without a QR code ([#5721](https://github.com/lobu-ai/lobu/issues/5721)) ([270a438](https://github.com/lobu-ai/lobu/commit/270a4382c340a551b521bfea27eb16632e0667e8))
+* **worker:** keep a finished run's result when the gateway is restarting ([#5652](https://github.com/lobu-ai/lobu/issues/5652)) ([5a29a04](https://github.com/lobu-ai/lobu/commit/5a29a0467c998d5832e17f4a9db6d6b859ad17d4))
+* **workers:** give a team device the sign-in of its connection ([#5725](https://github.com/lobu-ai/lobu/issues/5725)) ([8421052](https://github.com/lobu-ai/lobu/commit/8421052cbbb0ca1521a9b149c2a61802248c12fa))
+* **workers:** let a device finish the sign-in it claimed ([#5717](https://github.com/lobu-ai/lobu/issues/5717)) ([f0c3017](https://github.com/lobu-ai/lobu/commit/f0c3017c9f5329fbf8cf235c6a1df6aa4819ccfd))
+* **workers:** return a claimed run to the queue when its poll was dropped ([#5655](https://github.com/lobu-ai/lobu/issues/5655)) ([53f414f](https://github.com/lobu-ai/lobu/commit/53f414f3d4ab1d81e57448739b5f5fc9e1b5a535))
+
+
+### Performance Improvements
+
+* **knowledge:** read a long edit history by id without re-walking it ([#5731](https://github.com/lobu-ai/lobu/issues/5731)) ([384e823](https://github.com/lobu-ai/lobu/commit/384e823c1b49942ac9e75c69347c50a076ef09ba))
+* **search:** find a phrase by its words before checking its text ([#5647](https://github.com/lobu-ai/lobu/issues/5647)) ([a75a8dd](https://github.com/lobu-ai/lobu/commit/a75a8dddfa59b0bfe2cc079cdbef369fb49c71ec))
+* **search:** leave run bookkeeping out of the semantic index ([#5643](https://github.com/lobu-ai/lobu/issues/5643)) ([2193fd4](https://github.com/lobu-ai/lobu/commit/2193fd4dbc75fb1bc1e6fe8a116ed4253ad61b6f))
+
 ## [29.1.0](https://github.com/lobu-ai/lobu/compare/lobu-v29.0.0...lobu-v29.1.0) (2026-12-23)
 
 
