@@ -21,7 +21,7 @@ import { manageEntity } from '../../../tools/admin/manage_entity';
 import type { ToolContext } from '../../../tools/registry';
 import { initWorkspaceProvider } from '../../../workspace';
 import { cleanupTestDatabase, getTestDb } from '../../setup/test-db';
-import { createTestAgent, seedSystemEntityTypes } from '../../setup/test-fixtures';
+import { createTestAgent } from '../../setup/test-fixtures';
 import { TestApiClient, TestWorkspace } from '../../setup/test-mcp-client';
 
 async function orgWithAutomation(name: string, slug: string) {
@@ -98,7 +98,6 @@ describe('resolveWriteCreatorUserId (real DB)', () => {
 
   it('manage_entity create under a headless automation session stamps the automation owner', async () => {
     await initWorkspaceProvider();
-    await seedSystemEntityTypes();
     const org = await orgWithAutomation('Headless Create Org', 'precall-scan');
     const sql = getTestDb();
     // An "auto" entity-write policy for the owner agent, so the create clears the

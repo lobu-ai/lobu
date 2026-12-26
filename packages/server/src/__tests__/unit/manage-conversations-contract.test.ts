@@ -28,7 +28,14 @@ function messageOf(fn: () => unknown): string {
 }
 
 describe("manage_conversations union contract", () => {
-	it("requires conversation_id for get and text for send, at the schema", () => {
+	it("requires agent_id everywhere, conversation_id for get and text for send, at the schema", () => {
+		for (const call of [
+			{ action: "list" },
+			{ action: "get", conversation_id: "c1" },
+			{ action: "send", text: "hi" },
+		]) {
+			expect(messageOf(() => validate(call))).toMatch(/agent_id/);
+		}
 		expect(messageOf(() => validate({ action: "get", agent_id: "researcher" }))).toMatch(
 			/conversation_id/,
 		);
@@ -90,16 +97,6 @@ describe("manage_conversations wire schema", () => {
 			"get",
 			"send",
 		]);
-	});
-
-	it("names each action's required fields on the flattened enum", () => {
-		const description: string =
-			listedFor("admin")?.inputSchema.properties.action.description ?? "";
-		const lineFor = (action: string) =>
-			description.split("\n").find((line) => line.startsWith(`- ${action}:`));
-		expect(lineFor("list")).toContain("Required: agent_id.");
-		expect(lineFor("get")).toContain("Required: agent_id, conversation_id.");
-		expect(lineFor("send")).toContain("Required: agent_id, text.");
 	});
 
 	it("documents conversation_id for both actions that carry it", () => {

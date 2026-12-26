@@ -102,13 +102,41 @@ describe('isReservedIp', () => {
     '::ffff:7f00:1',
     '::7f00:1',
     '::a9fe:a9fe',
+    '::ffff:169.254.169.254',
+    '::ffff:10.0.0.1',
+    '::ffff:192.168.1.1',
+    '::ffff:c0a8:101',
+    '::c0a8:101',
+    '::1%lo',
+    'fe80::1%eth0',
     '64:ff9b::7f00:1',
+    '64:ff9b::a9fe:a9fe',
+    '64:ff9b:0:0:0:0:7f00:1', // fully expanded: a prefix string match misses it
+    '64:ff9b:0:0:0:0:a9fe:a9fe',
+    // edges of ranges, and neighbours of the NAT64 well-known prefix
+    '0.1.2.3',
+    '127.255.255.254',
+    '172.31.255.255',
+    '169.254.0.1',
+    'ff01::1',
+    '64:ff9b:0:ffff::1',
+    '64:ff9b:2::1',
   ];
   for (const ip of reserved) {
     test(`blocks ${ip}`, () => expect(isReservedIp(ip)).toBe(true));
   }
 
-  const publicAddrs = ['8.8.8.8', '1.1.1.1', '2001:4860:4860::8888', '93.184.216.34'];
+  const publicAddrs = [
+    '8.8.8.8',
+    '1.1.1.1',
+    '2001:4860:4860::8888',
+    '93.184.216.34',
+    '172.32.0.1', // just outside 172.16/12
+    '::ffff:8.8.8.8',
+    '::ffff:808:808',
+    '::808:808',
+    '64:ff9b:0:0:0:0:808:808',
+  ];
   for (const ip of publicAddrs) {
     test(`allows public ${ip}`, () => expect(isReservedIp(ip)).toBe(false));
   }
@@ -254,9 +282,10 @@ describe('isBlockedIp — IANA global-reachability matrix', () => {
     '4000::1',
   ];
   for (const ip of nonGlobal) {
-    test(`${ip} is blocked under block-private`, () =>
-      expect(isBlockedIp(ip, BLOCK)).toBe(true)
-    );
+    test(`${ip} is reserved and blocked under block-private`, () => {
+      expect(isReservedIp(ip)).toBe(true);
+      expect(isBlockedIp(ip, BLOCK)).toBe(true);
+    });
   }
 
   const globalExceptions = [
@@ -276,9 +305,10 @@ describe('isBlockedIp — IANA global-reachability matrix', () => {
     '64:ff9b::808:808',
   ];
   for (const ip of globalExceptions) {
-    test(`${ip} stays reachable under block-private`, () =>
-      expect(isBlockedIp(ip, BLOCK)).toBe(false)
-    );
+    test(`${ip} stays reachable under block-private`, () => {
+      expect(isReservedIp(ip)).toBe(false);
+      expect(isBlockedIp(ip, BLOCK)).toBe(false);
+    });
   }
 
   test('allow-private keeps its trusted self-hosted semantics', () => {

@@ -87,7 +87,6 @@ import {
   createTestWorkspaceSkill,
   insertChatConnectionRow,
   linkChatIdentityInGraph,
-  seedSystemEntityTypes,
 } from '../setup/test-fixtures';
 import { post } from '../setup/test-helpers';
 
@@ -638,7 +637,6 @@ describe('agent turn producer', () => {
   }, 30_000);
 
   it('captures memory through the real MCP mount and recalls it in a fresh conversation', async () => {
-    await seedSystemEntityTypes();
     const org = await createTestOrganization();
     const owner = await createTestUser();
     await addUserToOrganization(owner.id, org.id, 'owner');
@@ -1659,7 +1657,6 @@ describe('agent turn producer', () => {
   });
 
   it('signs a linked channel sender as org_shared with the member as attribution, and discovers tools', async () => {
-    await seedSystemEntityTypes();
     const org = await createTestOrganization();
     const member = await createTestUser({ email: 'turn-linked-member@example.test' });
     await addUserToOrganization(member.id, org.id, 'member');
@@ -1697,7 +1694,6 @@ describe('agent turn producer', () => {
   });
 
   it('tells a linked DM member turn who is speaking and that its tools act as them', async () => {
-    await seedSystemEntityTypes();
     const org = await createTestOrganization();
     const member = await createTestUser({ email: 'turn-dm-member@example.test', name: 'Synthetic Member' });
     await addUserToOrganization(member.id, org.id, 'member');
@@ -1746,7 +1742,6 @@ describe('agent turn producer', () => {
     ['admin', 'Synthetic Admin', '"Synthetic Admin", an admin'],
     ['admin', '   ', 'a person, an admin'],
   ])('names a linked %s with display name %j', async (role, name, senderDescription) => {
-    await seedSystemEntityTypes();
     const org = await createTestOrganization();
     const member = await createTestUser({ email: 'turn-dm-role@example.test', name });
     const otherOrg = await createTestOrganization();
@@ -1792,7 +1787,6 @@ describe('agent turn producer', () => {
   });
 
   it('never cuts an admitted Automation preamble to fit the sender line', async () => {
-    await seedSystemEntityTypes();
     const org = await createTestOrganization();
     const member = await createTestUser({ email: 'turn-dm-automation@example.test', name: 'Synthetic Member' });
     await addUserToOrganization(member.id, org.id, 'member');
@@ -6016,7 +6010,6 @@ describe('existing team bot replay (single-workspace Slack, unlinked channel sen
 
   it("a linked member's click keeps the DM evidence of the thread it was clicked in", async () => {
     const { org } = await startTeamBot();
-    await seedSystemEntityTypes();
     const member = await createTestUser({ email: 'team-bot-member@example.test' });
     await addUserToOrganization(member.id, org.id, 'member');
     await linkChatIdentityInGraph({ organizationId: org.id, userId: member.id, platform: 'slack', teamId: TEAM, platformUserId: 'U0LINKEDMEMBER' });

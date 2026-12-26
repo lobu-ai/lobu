@@ -21,7 +21,7 @@ import { WorkerGateway } from '../../gateway/worker-dispatch/worker-gateway';
 import { __setChatInstanceManagerForTests } from '../../lobu/gateway';
 import * as db from '../../db/client';
 import { cleanupTestDatabase, getTestDb } from '../setup/test-db';
-import { createTestAgent, createTestOrganization, createTestUser, addUserToOrganization, insertChatConnectionRow, linkChatIdentityInGraph, seedSystemEntityTypes } from '../setup/test-fixtures';
+import { createTestAgent, createTestOrganization, createTestUser, addUserToOrganization, insertChatConnectionRow, linkChatIdentityInGraph } from '../setup/test-fixtures';
 import { createTestAutomationSubscription } from '../setup/automation-subscriptions';
 import { post } from '../setup/test-helpers';
 
@@ -70,7 +70,6 @@ describe('native capture over HTTP and Postgres', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization();
     const owner = await createTestUser();
     await addUserToOrganization(owner.id, org.id, 'owner');

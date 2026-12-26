@@ -13,7 +13,6 @@ import {
   createTestOrganization,
   createTestUser,
   ownerToolContext,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { post } from '../../setup/test-helpers';
 
@@ -28,7 +27,6 @@ describe('worker MCP session agent identity', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'Worker Identity Org' });
     user = await createTestUser({});
     await addUserToOrganization(user.id, org.id, 'owner');

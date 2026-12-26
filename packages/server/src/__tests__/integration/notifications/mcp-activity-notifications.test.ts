@@ -26,7 +26,6 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { get } from '../../setup/test-helpers';
 
@@ -74,7 +73,6 @@ describe('MCP activity notification attribution', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     const organization = await createTestOrganization({
       name: 'MCP Activity Notification Org',
@@ -377,7 +375,6 @@ describe('MCP activity notification attribution', () => {
 describe('notification list > source attribution', () => {
   it('carries the complete linked source and originator attribution', async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     const sql = getDb();
     const org = await createTestOrganization({ name: 'Attr Notification Org' });

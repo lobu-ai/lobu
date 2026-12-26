@@ -31,7 +31,6 @@ import {
   addUserToOrganization,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 /**
@@ -79,7 +78,6 @@ describe('getContent > content_ids resolves the full supersede chain', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Chain Resolve Org' });
     user = await createTestUser({ email: 'chain-resolve@example.com' });

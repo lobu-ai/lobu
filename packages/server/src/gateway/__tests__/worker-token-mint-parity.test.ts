@@ -11,13 +11,10 @@ process.env.ENCRYPTION_KEY ??=
   "0000000000000000000000000000000000000000000000000000000000000000";
 
 /**
- * Stronger regression than `runjobtoken-connectionid.test.ts`. That test pinned
- * the contract by calling `generateWorkerToken` directly with connectionId — it
- * never exercised the actual MINT, which is where the #1274 P0 lived
- * (MessageConsumer minted the per-run token WITHOUT connectionId, so every
- * chat `ask_user` 500'd at `assertRoutableInteraction`).
+ * Regression for the #1274 P0: MessageConsumer minted the per-run token WITHOUT
+ * connectionId, so every chat `ask_user` 500'd at `assertRoutableInteraction`.
  *
- * Here we drive the REAL mint functions (`buildRunJobToken`,
+ * We drive the REAL mint functions (`buildRunJobToken`,
  * `buildDeploymentWorkerToken`) — the exact code the gateway runs — and assert
  * claim PARITY against everything the verified-worker-token consumers read:
  *

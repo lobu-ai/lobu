@@ -31,7 +31,6 @@ import {
   createTestEntity,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const EMBEDDING_DIM = 768;
@@ -79,7 +78,6 @@ describe('embedding model swap E2E (Finding #3)', () => {
     process.env.EMBEDDINGS_MODEL = MODEL_A;
 
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     const org = await createTestOrganization({ name: 'Model Swap Org' });
     orgId = org.id;

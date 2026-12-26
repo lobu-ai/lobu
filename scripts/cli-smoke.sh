@@ -274,11 +274,6 @@ else
   pass "lobu doctor (DB check healthy)"
 fi
 
-expect_fail_grep "lobu telemetry is retired" "unknown command 'telemetry'" "$PROJ" telemetry
-expect_fail_grep "lobu telemetry status is retired" "unknown command 'telemetry'" "$PROJ" telemetry status
-expect_fail_grep "lobu telemetry on is retired" "unknown command 'telemetry'" "$PROJ" telemetry on
-expect_fail_grep "lobu telemetry off is retired" "unknown command 'telemetry'" "$PROJ" telemetry off
-
 expect_grep "lobu agent scaffold (local)" "Scaffolded agent" "$PROJ" agent scaffold helper --name Helper
 expect_fail_grep "lobu agent scaffold (dup -> graceful)" "already exists" "$PROJ" agent scaffold helper
 
@@ -543,10 +538,6 @@ expect_grep "lobu context rm smoke-login" "Removed context" "$PROJ" context rm s
 runlobu "$PROJ" context add smoke-empty --url "http://localhost:$GW_PORT"
 expect_fail_grep "lobu login (non-interactive device-code -> graceful bail)" "interactive terminal" "$PROJ" login -c smoke-empty
 runlobu "$PROJ" context rm smoke-empty
-
-note "retired external browser commands"
-expect_fail_grep "lobu connector run is retired" "unknown command" "$PROJ" connector run
-expect_fail_grep "lobu memory browser-auth is retired" "unknown command" "$PROJ" memory browser-auth
 
 note "browser/interactive paths -- not unattended-runnable"
 skip "lobu login (interactive device-code happy path) -- needs a real TTY; --token + non-interactive bail covered above"

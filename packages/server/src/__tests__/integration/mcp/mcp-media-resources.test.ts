@@ -28,7 +28,6 @@ import {
   createTestOAuthClient,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 import { post } from '../../setup/test-helpers';
 import { syntheticImage } from '../../../../../../scripts/__tests__/fixtures/synthetic-image';
@@ -109,7 +108,6 @@ describe('MCP media resources', () => {
     restoreCoreServices = () => coreServices.mockRestore();
 
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({
       name: 'MCP Media Org',
       slug: 'mcp-media-org',

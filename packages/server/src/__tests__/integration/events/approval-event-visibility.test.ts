@@ -36,7 +36,6 @@ import {
   createTestConnection,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 function ctxFor(
@@ -74,7 +73,6 @@ describe('interaction events on ACL-enforced connections (approval permalink pat
   });
   beforeEach(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     clearEntityLinkRulesCache();
   });
 

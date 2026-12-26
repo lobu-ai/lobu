@@ -25,7 +25,6 @@ import {
   createTestEntity,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 const EMAIL = 'instinct-agent-test2@mail.instinct.com';
@@ -50,7 +49,6 @@ describe('search_memory > exact-identifier entity match', () => {
   beforeAll(async () => {
     await cleanupTestDatabase();
     await initWorkspaceProvider();
-    await seedSystemEntityTypes();
 
     const org = await createTestOrganization({ name: 'Identifier Match Org' });
     orgId = org.id;

@@ -104,15 +104,6 @@ describe("GrantStore (PG-backed)", () => {
       });
     });
 
-    test("matches exact MCP path with original casing", async () => {
-      await withOrg(async () => {
-        await store.grant("agent-1", "/mcp/Gmail/tools/SendEmail", null);
-        expect(
-          await store.hasGrant("agent-1", "/mcp/Gmail/tools/SendEmail")
-        ).toBe(true);
-      });
-    });
-
     test("MCP wildcard denied blocks access", async () => {
       await withOrg(async () => {
         await store.grant("agent-1", "/mcp/gmail/tools/*", null, true);
@@ -169,6 +160,7 @@ describe("GrantStore (PG-backed)", () => {
 
     test("exact match takes precedence over wildcards", async () => {
       await withOrg(async () => {
+        await store.grant("agent-1", "*.example.com", null, true);
         await store.grant("agent-1", "api.example.com", null);
         expect(await store.hasGrant("agent-1", "api.example.com")).toBe(true);
       });

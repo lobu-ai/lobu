@@ -2,15 +2,11 @@
  * Security-hardening tests for the worker network proxy.
  *
  * Covers edge cases that the existing test suite does not reach:
- *   - IP-address blocking (ranges, IPv4-mapped IPv6, zone IDs, IPv6 variants)
  *   - Domain-pattern matching bypasses (wildcard boundary, case, CONNECT IPv6)
  *
- * NOTE: NAT64 address translation (64:ff9b::/96 prefix) IS handled. The IP
- * normalization + reserved-range matcher live in the shared
- * `@lobu/connector-sdk/ip-reachability` (`isReservedIp`), which the proxy
- * reaches through the shared `@lobu/connector-worker/egress` transport. A
- * 64:ff9b::7f00:1 literal decodes to 127.0.0.1 and is blocked — see
- * http-proxy.test.ts and ip-reachability-matcher.test.ts.
+ * The IP normalization + reserved-range matcher is
+ * `@lobu/connector-sdk/ip-reachability`, tested there; the proxy reaches it
+ * through the shared `@lobu/connector-worker/egress` transport.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -21,7 +17,6 @@ import {
   __resetEncryptionKeyCacheForTests,
   generateWorkerTokenPair,
 } from "@lobu/core";
-import { isReservedIp } from "@lobu/connector-sdk/ip-reachability";
 import { withFreePortRetry } from "../../__tests__/setup/free-port.js";
 import {
   __testOnly,
@@ -130,141 +125,6 @@ const NOOP_REVOKED_STORE = {
   isRevoked: async () => false,
   isRevokedCached: () => false,
 } as unknown as Parameters<typeof setProxyRevokedTokenStore>[0];
-
-// ─── isReservedIp — unit tests ─────────────────────────────────────────
-
-describe("isReservedIp — unit coverage", () => {
-  // ── Private IPv4 ranges ────────────────────────────────────────────────
-
-  test("blocks 0.0.0.0 (unspecified IPv4 / 0.0.0.0/8)", () => {
-    expect(isReservedIp("0.0.0.0")).toBe(true);
-  });
-
-  test("blocks 127.0.0.1 (loopback / 127.0.0.0/8)", () => {
-    expect(isReservedIp("127.0.0.1")).toBe(true);
-  });
-
-  test("blocks 127.255.255.254 (within loopback /8)", () => {
-    expect(isReservedIp("127.255.255.254")).toBe(true);
-  });
-
-  test("blocks 10.0.0.1 (RFC-1918 10.0.0.0/8)", () => {
-    expect(isReservedIp("10.0.0.1")).toBe(true);
-  });
-
-  test("blocks 192.168.1.1 (RFC-1918 192.168.0.0/16)", () => {
-    expect(isReservedIp("192.168.1.1")).toBe(true);
-  });
-
-  test("blocks 172.16.0.1 (RFC-1918 172.16.0.0/12 lower boundary)", () => {
-    expect(isReservedIp("172.16.0.1")).toBe(true);
-  });
-
-  test("blocks 172.31.255.255 (RFC-1918 172.16.0.0/12 upper boundary)", () => {
-    expect(isReservedIp("172.31.255.255")).toBe(true);
-  });
-
-  test("allows 172.32.0.1 (just outside 172.16.0.0/12 range)", () => {
-    expect(isReservedIp("172.32.0.1")).toBe(false);
-  });
-
-  test("blocks 169.254.0.1 (link-local / 169.254.0.0/16)", () => {
-    expect(isReservedIp("169.254.0.1")).toBe(true);
-  });
-
-  test("blocks 100.64.0.1 (CGNAT / 100.64.0.0/10)", () => {
-    expect(isReservedIp("100.64.0.1")).toBe(true);
-  });
-
-  test("does not block a public IPv4 (8.8.8.8)", () => {
-    expect(isReservedIp("8.8.8.8")).toBe(false);
-  });
-
-  // ── IPv6 ranges ────────────────────────────────────────────────────────
-
-  test("blocks ::1 (IPv6 loopback)", () => {
-    expect(isReservedIp("::1")).toBe(true);
-  });
-
-  test("blocks :: (IPv6 unspecified)", () => {
-    expect(isReservedIp("::")).toBe(true);
-  });
-
-  test("blocks fe80::1 (IPv6 link-local / fe80::/10)", () => {
-    expect(isReservedIp("fe80::1")).toBe(true);
-  });
-
-  test("blocks fc00::1 (IPv6 unique-local / fc00::/7)", () => {
-    expect(isReservedIp("fc00::1")).toBe(true);
-  });
-
-  test("blocks ff01::1 (IPv6 multicast / ff00::/8)", () => {
-    expect(isReservedIp("ff01::1")).toBe(true);
-  });
-
-  test("does not block a public IPv6 (2606:4700:4700::1111)", () => {
-    expect(isReservedIp("2606:4700:4700::1111")).toBe(false);
-  });
-
-  // ── IPv4-mapped IPv6 — dotted form ─────────────────────────────────────
-
-  test("blocks ::ffff:127.0.0.1 (IPv4-mapped loopback — dotted form)", () => {
-    expect(isReservedIp("::ffff:127.0.0.1")).toBe(true);
-  });
-
-  test("blocks ::ffff:192.168.1.1 (IPv4-mapped private — dotted form)", () => {
-    expect(isReservedIp("::ffff:192.168.1.1")).toBe(true);
-  });
-
-  test("allows ::ffff:8.8.8.8 (IPv4-mapped public — dotted form)", () => {
-    expect(isReservedIp("::ffff:8.8.8.8")).toBe(false);
-  });
-
-  // ── IPv4-mapped IPv6 — hex form ─────────────────────────────────────────
-  // The proxy's parseMappedIpv4HexAddress converts ::ffff:hhhh:hhhh → IPv4.
-
-  test("blocks ::ffff:7f00:1 (IPv4-mapped loopback 127.0.0.1 — hex form)", () => {
-    expect(isReservedIp("::ffff:7f00:1")).toBe(true);
-  });
-
-  test("blocks ::ffff:c0a8:101 (IPv4-mapped 192.168.1.1 — hex form)", () => {
-    expect(isReservedIp("::ffff:c0a8:101")).toBe(true);
-  });
-
-  test("allows ::ffff:808:808 (IPv4-mapped 8.8.8.8 — hex form)", () => {
-    expect(isReservedIp("::ffff:808:808")).toBe(false);
-  });
-
-  // ── Zone IDs ───────────────────────────────────────────────────────────
-  // The proxy strips zone IDs via ip.split("%", 1)[0] before checking.
-
-  test("blocks ::1%lo (loopback with zone ID)", () => {
-    expect(isReservedIp("::1%lo")).toBe(true);
-  });
-
-  test("blocks fe80::1%eth0 (link-local with zone ID)", () => {
-    expect(isReservedIp("fe80::1%eth0")).toBe(true);
-  });
-
-  // ── Non-IP literals fall through to DNS ───────────────────────────────
-
-  test("returns false for a hostname (not an IP literal — falls through to DNS)", () => {
-    expect(isReservedIp("example.com")).toBe(false);
-  });
-
-  // NAT64 well-known prefix (64:ff9b::/96) translates to IPv4 destinations.
-  // `isReservedIp` decodes the trailing 32 bits and runs them
-  // through the IPv4 blocklist, so a synthesised loopback address must be
-  // blocked the same way `127.0.0.1` is.
-
-  test("NAT64: 64:ff9b::7f00:1 (→127.0.0.1) is blocked", () => {
-    expect(isReservedIp("64:ff9b::7f00:1")).toBe(true);
-  });
-
-  test("NAT64: expanded form 64:ff9b:0:0:0:0:7f00:1 is blocked", () => {
-    expect(isReservedIp("64:ff9b:0:0:0:0:7f00:1")).toBe(true);
-  });
-});
 
 // ─── Domain filtering — security edge cases (proxy integration) ───────────────
 // These tests spin up a proxy per describe-group with a shared global config.

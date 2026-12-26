@@ -34,7 +34,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 describe('saveContent > supersession robustness', () => {
@@ -45,7 +44,6 @@ describe('saveContent > supersession robustness', () => {
   beforeAll(async () => {
     await initWorkspaceProvider();
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
 
     org = await createTestOrganization({ name: 'Supersede Race Org' });
     user = await createTestUser({ email: 'supersede-race@example.com' });

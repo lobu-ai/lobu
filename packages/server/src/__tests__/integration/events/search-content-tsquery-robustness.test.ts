@@ -26,7 +26,6 @@ import {
   createTestEvent,
   createTestOrganization,
   createTestUser,
-  seedSystemEntityTypes,
 } from '../../setup/test-fixtures';
 
 // Fragments that have historically broken naive tsquery construction.
@@ -69,7 +68,6 @@ describe('searchContentByText > fuzz: no query input may throw', () => {
 
   beforeAll(async () => {
     await cleanupTestDatabase();
-    await seedSystemEntityTypes();
     org = await createTestOrganization({ name: 'TSQuery Fuzz Org' });
     const user = await createTestUser({ email: 'tsquery-fuzz@example.com' });
     await addUserToOrganization(user.id, org.id, 'owner');

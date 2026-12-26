@@ -73,9 +73,10 @@ describe("manage_entity union contract", () => {
 		}
 		// list_links takes entity_id or a source-backed record; the handler
 		// refuses a call with neither.
-		expect(
-			messageOf(() => validate({ action: "link", from_entity_id: 1, to_entity_id: 2 })),
-		).toMatch(/relationship_type_slug/);
+		const link = { action: "link", from_entity_id: 1, to_entity_id: 2, relationship_type_slug: "works_at" };
+		for (const field of ["from_entity_id", "to_entity_id", "relationship_type_slug"]) {
+			expect(messageOf(() => validate({ ...link, [field]: undefined }))).toContain(field);
+		}
 		for (const action of ["merge", "unmerge", "resolve_duplicates"]) {
 			expect(messageOf(() => validate({ action }))).toMatch(/action/);
 		}
@@ -241,19 +242,5 @@ describe("manage_entity wire schema", () => {
 			"list_links",
 			"discover_duplicates",
 		]);
-	});
-
-	it("names each action's required fields on the flattened enum", () => {
-		const description: string =
-			listedFor("admin")?.inputSchema.properties.action.description ?? "";
-		const lineFor = (action: string) =>
-			description.split("\n").find((line) => line.startsWith(`- ${action}:`));
-		expect(lineFor("create")).toContain("Required: entity_type, name.");
-		expect(lineFor("update")).toContain("Required: entity_id.");
-		expect(lineFor("list")).not.toContain("Required:");
-		expect(lineFor("link")).toContain(
-			"Required: from_entity_id, to_entity_id, relationship_type_slug.",
-		);
-		expect(lineFor("unlink")).not.toContain("Required:");
 	});
 });

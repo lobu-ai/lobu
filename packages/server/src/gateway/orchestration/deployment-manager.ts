@@ -66,7 +66,7 @@ export interface OrchestratorConfig {
   };
 }
 
-export interface DeploymentInfo {
+interface DeploymentInfo {
   deploymentName: string;
   lastActivity: Date;
   minutesIdle: number;
