@@ -16,8 +16,8 @@
 #   ./scripts/review.sh --full          # force the independent review
 #                                       # (same as REVIEWER_MODE=full)
 #
-# Runs in $PWD — assumes deps installed. Push the branch first: the CI
-# snapshot is empty for unpushed commits (the review still runs, diff-only).
+# Runs in $PWD — assumes deps installed. Push the branch first: GitHub refuses a
+# status on a commit it does not have, which stops the run before the model.
 #
 # If a PR exists for the current branch, also posts an idempotent PR comment
 # with the verdict (marker-keyed upsert). It posts a commit status named by
@@ -28,7 +28,8 @@
 # Reviewer selection: Codex reviews by default in every harness, because it is
 # the stricter reviewer. Override with REVIEWER_CLI=codex|claude.
 # Auth uses the operator's selected CLI auth for the local review verdict, and
-# `gh auth token` for GitHub (optional — missing auth just skips posting).
+# `gh` for GitHub (optional — missing auth just skips posting, but a login that
+# may not write commit statuses stops the run before the model).
 # Commit statuses use the legacy Statuses API because `gh api check-runs`
 # requires GitHub App auth, and a user PAT cannot create check-runs.
 
@@ -49,6 +50,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/lib/review-skip.sh"
 # shellcheck source=scripts/lib/review-cache.sh
 . "$SCRIPT_DIR/lib/review-cache.sh"
+# shellcheck source=scripts/lib/review-github.sh
+. "$SCRIPT_DIR/lib/review-github.sh"
 
 # --- preflight --------------------------------------------------------------
 
@@ -60,7 +63,7 @@ review_refuse_submodule || exit 2
 review_load_config "$(git rev-parse --show-toplevel)"
 
 GH_AVAILABLE=1
-if ! command -v gh >/dev/null 2>&1 || ! gh auth status >/dev/null 2>&1; then
+if ! command -v gh >/dev/null 2>&1 || ! gh api 'repos/{owner}/{repo}' >/dev/null 2>&1; then
   GH_AVAILABLE=0
   echo ">> gh unavailable or not authed — will skip GitHub post"
 fi
@@ -178,9 +181,7 @@ post_review_status() {
   local state="$1"
   local description="$2"
   local target_url="${3:-}"
-  local repo
-  repo="$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)"
-  [ -n "$repo" ] || return 0
+  local reason
 
   # GitHub commit status descriptions are capped at 140 chars.
   description="${description:0:140}"
@@ -188,8 +189,8 @@ post_review_status() {
   if [ -n "$target_url" ]; then
     args+=(-f "target_url=$target_url")
   fi
-  gh api -X POST "repos/$repo/statuses/$HEAD_SHA" "${args[@]}" >/dev/null 2>&1 \
-    || { echo ">> could not post '$PI_REVIEW_STATUS_CONTEXT'; rerun to publish the saved verdict" >&2; return 1; }
+  reason="$(gh api -X POST "repos/{owner}/{repo}/statuses/$HEAD_SHA" "${args[@]}" 2>&1 >/dev/null)" \
+    || { echo ">> could not post '$PI_REVIEW_STATUS_CONTEXT' (${reason//$'\n'/ })" >&2; return 1; }
 }
 
 REVIEW_STATUS_STARTED=0
@@ -209,7 +210,10 @@ finalize_review_status() {
     REVIEW_STATUS_FINALIZED=1
     return 2
   fi
-  post_review_status "$1" "$2" "${3:-}"
+  post_review_status "$1" "$2" "${3:-}" || {
+    echo ">> rerun to publish the saved verdict" >&2
+    return 1
+  }
   REVIEW_STATUS_FINALIZED=1
 }
 
@@ -220,10 +224,9 @@ SKIP_MARKER="<!-- pi-review-skipped -->"
 # Distinct marker + wording so a skipped merge is greppable/auditable, unlike a
 # plain "success" status whose description nothing downstream parses.
 post_skip_comment() {
-  local description="$1" pr_json pr_number existing body
+  local description="$1" pr_number existing body
   [ "$GH_AVAILABLE" = "1" ] || return 0
-  pr_json="$(gh pr view --json number 2>/dev/null || true)"
-  pr_number="$(echo "$pr_json" | jq -r '.number // empty' 2>/dev/null || true)"
+  pr_number="$(github_branch_pr open 2>/dev/null | jq -r .number || true)"
   [ -n "$pr_number" ] || return 0
   existing="$(gh api "repos/lobu-ai/lobu/issues/$pr_number/comments" --paginate --jq ".[] | select(.body | startswith(\"$SKIP_MARKER\")) | .id" | head -n1)"
   body="$SKIP_MARKER
@@ -418,7 +421,7 @@ CYCLE_FILE="$(review_cycle_file)"
 # its reviewer thread, which may be archived by now.
 REVIEW_CYCLE_PR=""
 if [ "$GH_AVAILABLE" = "1" ]; then
-  REVIEW_CYCLE_PR="$(gh pr view --json number --jq '.number // empty' 2>/dev/null || true)"
+  REVIEW_CYCLE_PR="$(github_branch_pr open 2>/dev/null | jq -r .number || true)"
 fi
 if [ -f "$CYCLE_FILE" ] && [ -n "$REVIEW_CYCLE_PR" ] &&
    jq -e --arg pr "$REVIEW_CYCLE_PR" '(.pr // "") != "" and .pr != $pr' "$CYCLE_FILE" >/dev/null 2>&1; then
@@ -502,8 +505,13 @@ while :; do
     else
       review_require_reviewer
     fi
+    # The pending post also proves that this login can publish the verdict.
+    # Cloud agent sessions can read GitHub but may not write commit statuses.
+    post_review_status pending "$REVIEWER_CLI_SELECTED review running" || {
+      echo "!! stopping before the model review: its verdict could not be published. Run make review where gh may write commit statuses." >&2
+      exit 2
+    }
     REVIEW_STATUS_STARTED=1
-    post_review_status pending "$REVIEWER_CLI_SELECTED review running"
   fi
 
   # --- run path: snapshot and reviewer ------------------------------------
@@ -519,10 +527,8 @@ while :; do
   CI_CHECKS_FILE="$REVIEW_RUN_DIR/ci-checks.txt"
   CI_SNAPSHOT_OK=0
   if [ "$GH_AVAILABLE" = "1" ]; then
-    REPO_NWO="$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)"
-    if [ -n "$REPO_NWO" ] && gh api "repos/$REPO_NWO/commits/$HEAD_SHA/check-runs" --paginate \
-        -q '.check_runs[] | "\(.name): \(.status)\(if .conclusion != null then " " + .conclusion else "" end)"' \
-        2>/dev/null | sort -u > "$CI_CHECKS_FILE" && [ -s "$CI_CHECKS_FILE" ]; then
+    if github_checks "$HEAD_SHA" 2>/dev/null | awk -F'\t' '{print $1 ": " $2}' \
+        | sort -u > "$CI_CHECKS_FILE" && [ -s "$CI_CHECKS_FILE" ]; then
       CI_SNAPSHOT_OK=1
     fi
   fi
@@ -719,9 +725,9 @@ echo "=========================================="
 PR_NUMBER=""
 PR_URL=""
 if [ "$GH_AVAILABLE" = "1" ]; then
-  PR_JSON="$(gh pr view --json number,url 2>/dev/null || true)"
-  PR_NUMBER="$(echo "$PR_JSON" | jq -r '.number // empty' 2>/dev/null || true)"
-  PR_URL="$(echo "$PR_JSON" | jq -r '.url // empty' 2>/dev/null || true)"
+  PR_JSON="$(github_branch_pr open 2>/dev/null || true)"
+  PR_NUMBER="$(jq -r .number <<<"$PR_JSON")"
+  PR_URL="$(jq -r .html_url <<<"$PR_JSON")"
 fi
 
 if [ "$STATUS_STATE" = success ] && ! ci_run_green_for_head; then
