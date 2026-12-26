@@ -81,15 +81,25 @@ function bounded(text: string, max: number): string {
 }
 
 // The budget includes JSON escaping; the excerpt keeps the opening and ending.
-function quotedExcerpt(text: string, budget: number): string {
+// When those would leave out `passage`, the text around it replaces the ending.
+function quotedExcerpt(text: string, budget: number, passage = ""): string {
   const whole = quoted(text);
   if (whole.length <= budget) return whole;
   const marker = "\n[... excerpt truncated ...]\n";
+  const match = passage ? text.indexOf(passage) : -1;
   let keep = budget - quoted(marker).length - 2;
   while (keep > 0) {
     const head = Math.floor(keep / 3);
+    const rest = keep - head;
+    const ending = text.length - rest;
+    const leftOut =
+      match >= 0 && match + passage.length > head && match < ending;
+    const around = match - Math.max(0, Math.floor((rest - passage.length) / 2));
+    const from = leftOut ? Math.min(around, ending) : ending;
     const excerpt = quoted(
-      text.slice(0, head) + marker + text.slice(-(keep - head))
+      (from > head
+        ? text.slice(0, head) + marker + text.slice(from, from + rest)
+        : text.slice(0, keep)) + (from < ending ? marker : "")
     );
     if (excerpt.length <= budget) return excerpt;
     // A code unit can expand to six JSON characters; keep both ends even
@@ -169,6 +179,8 @@ function stringOf(value: unknown): string {
 interface RecalledMemory {
   label: string;
   text: string;
+  /** The part of `text` the search matched, when it is not the opening. */
+  passage?: string;
   factId?: number;
 }
 
@@ -376,7 +388,7 @@ function renderRecall(
       whole.length <= room
         ? whole
         : room - prefix.length >= MIN_CUT_RECORD_CHARS
-          ? `${prefix}${quotedExcerpt(memory.text, room - prefix.length)}`
+          ? `${prefix}${quotedExcerpt(memory.text, room - prefix.length, memory.passage)}`
           : null;
     if (!line) break;
     if (heading) add(heading);
@@ -577,7 +589,13 @@ export function createMemoryPlugin(
               : userEvidence(snippet);
           // A previous copy of the question cannot substantiate its answer.
           if (text === `User (verbatim): ${quoted(prompt)}`) return [];
-          return text ? [memoryOf(row, text, hit)] : [];
+          if (!text) return [];
+          const memory = memoryOf(row, text, hit);
+          return [
+            snippet.startsWith("…")
+              ? { ...memory, passage: snippet.replace(/^…|…$/g, "").trim() }
+              : memory,
+          ];
         });
         // Chat transcript hits are not events and cannot be read by id; they
         // follow the ranked memories as the search returned them.
