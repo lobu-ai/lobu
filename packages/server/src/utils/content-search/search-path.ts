@@ -126,6 +126,15 @@ const SUBSTRING_RECALL_TIMEOUT_MS = 1200;
 // word in a third of the rows took 4.3s through the index and 20ms this way. The bound
 // is what a common word this workspace or caller never sees costs on top.
 const NEWEST_ROWS = 40_000;
+// Checking the text of the rows that may hold the query is nearly all of the
+// arm's work, but the planner expects few such rows for a phrase that is not in
+// its statistics. All three costs have to go for it to use parallel workers
+// then. On a large synthetic workspace a phrase of two common words took 1.6s
+// in one process and 0.7s this way. With every slot busy it gains nothing.
+const SUBSTRING_PARALLEL_SETTINGS = `
+  SET LOCAL parallel_setup_cost = 0;
+  SET LOCAL parallel_tuple_cost = 0;
+  SET LOCAL min_parallel_table_scan_size = 0`;
 // Allow one wave ahead of us. Wait outside the pool with bounded backoff.
 const SUBSTRING_ADMISSION_DELAYS_MS = [25, 50, 100, 200, 250, 250, 250, 100];
 
@@ -190,6 +199,7 @@ async function readSubstringCandidates<T extends { id: string } = { id: string }
         LIMIT 1
       `), substringSignal);
       if (admitted.length === 0) return null;
+      await tx.unsafe(SUBSTRING_PARALLEL_SETTINGS);
       return cancellable(tx.unsafe<T>(query, params), substringSignal);
     });
     let rows = await tryRead();
