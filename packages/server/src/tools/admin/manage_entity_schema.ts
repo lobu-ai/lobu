@@ -788,7 +788,7 @@ async function governEntitySchemaMutation(
     };
   }
 
-  const { runId, eventId, approvalUrl, proposal } = outcome;
+  const { runId, eventId, approvalUrl, message, proposal } = outcome;
 
   return {
     schema_type: proposal.schema_type,
@@ -797,9 +797,7 @@ async function governEntitySchemaMutation(
     run_id: runId,
     event_id: eventId,
     ...(approvalUrl ? { approval_url: approvalUrl } : {}),
-    message: approvalUrl
-      ? `Entity schema mutation is queued for human approval. Call get_approval with run_id ${runId} to show the embedded confirmation, or give the user approval_url.`
-      : `Entity schema mutation is queued for human approval. Call get_approval with run_id ${runId} to show the embedded confirmation.`,
+    message,
     proposal,
     current: proposal.current,
   };
