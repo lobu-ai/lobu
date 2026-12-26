@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { AgentTurnInput } from "@lobu/connector-worker/agent-turn";
 import { CREDENTIAL_PLACEHOLDER_PREFIX } from "@lobu/connector-worker/egress";
 import {
+  AgentErrorCode,
   createLogger,
   isSdkCompat,
+  PROVIDER_BALANCE_EXHAUSTED,
   SDK_COMPAT_PROTOCOLS,
   type SecretRef,
   verifyWorkerToken,
@@ -108,6 +110,49 @@ function defaultPlaceholderTtlSeconds(): number {
  */
 const RESOLVE_FAILURE_THRESHOLD = 20;
 const RESOLVE_FAILURE_WINDOW_MS = 5 * 60 * 1000;
+
+/**
+ * Bounds on the diagnostic read of a provider error body. Balance errors are
+ * short JSON documents that arrive at once; anything larger or slower is
+ * relayed unclassified rather than holding up the caller.
+ */
+const ERROR_BODY_PROBE_MAX_BYTES = 16 * 1024;
+const ERROR_BODY_PROBE_TIMEOUT_MS = 1000;
+
+/**
+ * Read a copy of an error body for classification, leaving `response` itself
+ * unread. Returns null unless the complete body arrived within both bounds.
+ */
+async function readErrorBodyForClassification(
+  response: Response
+): Promise<string | null> {
+  const reader = response.clone().body?.getReader();
+  if (!reader) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), ERROR_BODY_PROBE_TIMEOUT_MS);
+  });
+  const readAll = async (): Promise<string | null> => {
+    const decoder = new TextDecoder();
+    let text = "";
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      size += value.byteLength;
+      if (size > ERROR_BODY_PROBE_MAX_BYTES) return null;
+      text += decoder.decode(value, { stream: true });
+    }
+  };
+  try {
+    return await Promise.race([readAll(), timedOut]);
+  } finally {
+    clearTimeout(timer);
+    // Not awaited: cancelling one branch of a cloned body only settles once
+    // the other branch, which the caller is still about to read, is done too.
+    reader.cancel().catch(() => undefined);
+  }
+}
 
 interface FailureBucket {
   count: number;
@@ -1337,7 +1382,18 @@ export class SecretProxy {
         if (deploymentName) await clearTurnProviderFailed(deploymentName);
         return;
       }
-      const code = classifyProviderHealthStatus(response.status);
+      let code = classifyProviderHealthStatus(response.status);
+      if (
+        !code &&
+        response.status >= 400 &&
+        response.status < 500 &&
+        !response.headers.get("content-type")?.includes("text/event-stream")
+      ) {
+        const bodyText = await readErrorBodyForClassification(response);
+        if (bodyText !== null && PROVIDER_BALANCE_EXHAUSTED.test(bodyText)) {
+          code = AgentErrorCode.PROVIDER_QUOTA_EXHAUSTED;
+        }
+      }
       if (!code) {
         const availabilityCode = isPost
           ? classifyProviderAvailabilityStatus(response.status)
