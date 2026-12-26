@@ -2432,7 +2432,16 @@ export class ChatInstanceManager {
   }
 
   private async exclusiveTickInner(): Promise<void> {
-    const stored = await this.connectionStore.listConnections();
+    const platforms = Object.entries(PLATFORM_REGISTRY)
+      .filter(([, descriptor]) => descriptor.requiresExclusiveStart)
+      .map(([platform]) => platform);
+    const stored = (
+      await Promise.all(
+        platforms.map((platform) =>
+          this.connectionStore.listConnections({ platform }),
+        ),
+      )
+    ).flat();
 
     const exclusiveRows = new Map<string, StoredConnection>();
     for (const s of stored) {

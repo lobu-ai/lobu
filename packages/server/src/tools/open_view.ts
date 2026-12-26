@@ -16,7 +16,7 @@ import {
 import { viewScopeShapeError } from "@lobu/core/contracts/tools/view-scope";
 import { getOrganizationSlug } from "../utils/url-builder";
 import { getView, LOBU_VIEWS_RESOURCE_URI, viewResourceUri, type StoredView } from "../views/views";
-import { listLiveGrantedMemberWorkspaces } from "../auth/oauth/workspace-grants";
+import { listLiveGrantMemberships } from "../auth/oauth/workspace-grants";
 import { resolveToolWorkspaceTarget } from "../sandbox/client-sdk";
 import { getDb } from "../db/client";
 import { requireWorkspaceContext } from "./access-control";
@@ -83,7 +83,7 @@ async function openViewPicker(args: OpenViewArgs, ctx: AccountToolContext): Prom
 	if (!ctx.isAuthenticated || !ctx.userId) throw new ToolUserError("Sign in to browse workspace views.", 401);
 	if (args.scope !== undefined || args.params !== undefined) throw new ToolUserError("Pass a view key with scope or params.", 400);
 	const ids = ctx.allowCrossOrg ? ctx.grantedOrganizationIds ?? [] : ctx.organizationId ? [ctx.organizationId] : [];
-	const workspaces = await listLiveGrantedMemberWorkspaces({ userId: ctx.userId, grantedOrganizationIds: ids });
+	const workspaces = await listLiveGrantMemberships({ userId: ctx.userId, grantedOrganizationIds: ids });
 	const selected = args.workspace ? await resolveViewWorkspace(ctx, args.workspace) : ctx.organizationId ? requireWorkspaceContext(ctx) : null;
 	const workspace = selected ? workspaces.find(w => w.id === selected.organizationId) : undefined;
 	if (selected && !workspace) throw new ToolUserError("Workspace is not available for this authorization.", 403, "PERMISSION");

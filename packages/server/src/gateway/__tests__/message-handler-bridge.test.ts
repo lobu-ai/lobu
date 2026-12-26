@@ -15,7 +15,10 @@ import {
 import { matchingAutomationTriggers } from "../../automations/event-trigger.js";
 import { normalizeStatefulChatCommand } from "../commands/command-spelling.js";
 import * as channelTranscript from "../connections/channel-transcript.js";
-import { ConversationStateStore } from "../connections/conversation-state-store.js";
+import {
+  ConversationStateStore,
+  MAX_HISTORY_MESSAGES,
+} from "../connections/conversation-state-store.js";
 import {
   buildAttachmentTranscriptText,
   type InboundAttachmentLike,
@@ -503,6 +506,76 @@ describe("MessageHandlerBridge.handleMessage — thread backfill", () => {
 		);
     expect(entries[0]?.role).toBe("user");
     expect(entries[1]?.role).toBe("assistant");
+  });
+
+  test("a mention late in a long thread keeps the newest messages, oldest first", async () => {
+    const thread80 = Array.from({ length: 80 }, (_, i) =>
+      priorMessage(`M${i + 1}`, `message ${i + 1}`, false, i + 1),
+    );
+    // Pages the way the Chat SDK contract states it: `forward` starts at the
+    // oldest message, `backward` ends at the newest, both chronological.
+    const fetchMessages = mock(
+      async (_id: string, options: { limit: number; direction?: string }) => ({
+        messages:
+          options.direction === "forward"
+            ? thread80.slice(0, options.limit)
+            : thread80.slice(-options.limit),
+      }),
+    );
+    const { bridge, conversationState, adapter } = createBridgeHarness({
+      fetchMessages,
+    });
+    const appendHistory = spyOn(conversationState, "appendHistory");
+    capturedMessages.length = 0;
+
+    await bridge.handleMessage(makeThread(adapter), makeMessage(), "mention");
+
+    const transcript = capturedMessages.map((m) => m.text);
+    expect(transcript.filter((text) => text.startsWith("message "))).toEqual(
+      thread80.slice(-50).map((m) => m.text),
+    );
+    const entries = await conversationState.getEntries(
+      CONN_ID,
+      CHANNEL_ID,
+      THREAD_ID,
+    );
+    expect(entries.map((e) => e.content)).toEqual([
+      ...thread80.slice(-9).map((m) => m.text),
+      "what was the prior context?",
+    ]);
+    // Entries the list would trim straight away are never written.
+    expect(appendHistory.mock.calls.length).toBeLessThanOrEqual(
+      MAX_HISTORY_MESSAGES + 1,
+    );
+  });
+
+  test("a reply sent after the mention is not kept as its context", async () => {
+    const fetchMessages = mock(async () => ({
+      messages: [
+        priorMessage("M1", "before the mention", false, 1),
+        priorMessage("M_NEW", "what was the prior context?", false, 2),
+        priorMessage("M3", "after the mention", false, 3),
+      ],
+    }));
+    const { bridge, conversationState, adapter } = createBridgeHarness({
+      fetchMessages,
+    });
+
+    await bridge.handleMessage(
+      makeThread(adapter),
+      makeMessage({ id: "M_NEW" }),
+      "mention",
+    );
+
+    const entries = await conversationState.getEntries(
+      CONN_ID,
+      CHANNEL_ID,
+      THREAD_ID,
+    );
+    expect(entries.map((e) => e.content)).toEqual([
+      "before the mention",
+      "what was the prior context?",
+    ]);
   });
 
   test("second mention in the same thread does not refetch — claim is one-shot", async () => {

@@ -67,7 +67,8 @@ export interface LiveGrantMembership {
  * Return only grant entries for which membership is live right now.  The
  * unnest join preserves consent order and deliberately bypasses membership
  * caches so removal takes effect on every replica immediately. Dispatch reads
- * this directly; display callers use {@link listLiveGrantedMemberWorkspaces}.
+ * this directly; a caller that shows which one is personal uses
+ * {@link listLiveGrantedMemberWorkspaces}.
  */
 export async function listLiveGrantMemberships({
 	sql = getDb(),
@@ -135,10 +136,10 @@ export async function resolveGrantedWorkspaceTarget({
 	userId: string;
 	grantedOrganizationIds: readonly string[];
 	slugOrId: string;
-}): Promise<GrantedMemberWorkspace | null> {
+}): Promise<LiveGrantMembership | null> {
 	const target = slugOrId.trim();
 	if (!target) return null;
-	const workspaces = await listLiveGrantedMemberWorkspaces({
+	const workspaces = await listLiveGrantMemberships({
 		sql,
 		userId,
 		grantedOrganizationIds,

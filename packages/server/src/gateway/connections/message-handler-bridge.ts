@@ -1029,18 +1029,21 @@ export class MessageHandlerBridge {
         if (adapter?.fetchMessages) {
           const result = await adapter.fetchMessages(thread.id, {
             limit: 50,
-            direction: recentThreadContext ? "backward" : "forward",
+            // The newest page: adapters return it oldest first, like `forward`.
+            direction: "backward",
           });
-          const priorMessages = (result.messages ?? []).filter((prior: { id?: string; text?: string }) =>
-            prior.id !== messageId && prior.text?.trim());
-          const firstRetained = recentThreadContext ? priorMessages.length - MAX_HISTORY_MESSAGES : 0;
-          for (const [index, prior] of priorMessages.entries()) {
+          const messages = (result.messages ?? []).filter((prior: { text?: string }) => prior.text?.trim());
+          // The newest page can already hold replies sent after this message.
+          const own = messages.findIndex((prior: { id?: string }) => prior.id === messageId);
+          const historyEnd = own === -1 ? messages.length : own;
+          for (const [index, prior] of messages.entries()) {
+            if (index === own) continue;
             const text = prior.text.trim();
             const sentAt =
               prior.metadata?.dateSent instanceof Date
                 ? prior.metadata.dateSent.getTime()
                 : Date.now();
-            if (index >= firstRetained) {
+            if (index < historyEnd && index >= historyEnd - MAX_HISTORY_MESSAGES) {
               await conversationState.appendHistory(
                 this.connection.id,
                 channelId,

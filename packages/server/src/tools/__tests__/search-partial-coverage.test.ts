@@ -103,8 +103,8 @@ describe('search_memory without a query embedding', () => {
 
   it.each([false, true])('preserves recall cancellation (federated=%s)', async (federated) => {
     mockEmptyDatabase();
-    vi.spyOn(workspaceGrants, 'listLiveGrantedMemberWorkspaces').mockResolvedValue([
-      { id: 'synthetic-org', slug: 'synthetic-workspace', name: 'Synthetic Workspace', role: 'owner', personal: false },
+    vi.spyOn(workspaceGrants, 'listLiveGrantMemberships').mockResolvedValue([
+      { id: 'synthetic-org', slug: 'synthetic-workspace', name: 'Synthetic Workspace', role: 'owner' },
     ]);
     const caller = new AbortController();
     const reason = new Error('synthetic caller cancellation');
