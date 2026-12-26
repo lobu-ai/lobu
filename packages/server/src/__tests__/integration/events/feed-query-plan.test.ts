@@ -486,6 +486,9 @@ describe('activity feed queries stay organization-bounded', () => {
           || CASE g WHEN 7 THEN 'a marker feed' WHEN 9 THEN 'see (Submarker feeds/notes.md)' ELSE repeat('filler ', 40) END,
         now(), 'common-' || g
       FROM generate_series(1, 20000) g`;
+    // Rows an index has not merged yet add to its cost, and how many there are
+    // depends on what ran before. Merge them, so the plan does not.
+    await sql`SELECT gin_clean_pending_list('idx_events_live_org_content_trgm')`;
     await sql`ANALYZE events`;
     const captured: CapturedQuery[] = [];
     const result = await searchContentBySingleQuery(capturingClient(sql, captured), 'marker feed', {
